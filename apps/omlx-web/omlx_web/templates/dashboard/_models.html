@@ -1039,7 +1039,7 @@
 
                     <!-- ==================== QUANTIZER TAB ==================== -->
                     <div x-show="modelsTab === 'quantizer'" x-cloak
-                         x-effect="oqSelectedModelPath; oqLevel; oqPreserveNgram; oqApplyModelPolicy(); oqRefreshEstimate()">
+                         x-effect="quantFormat; symPreset; symQuantizeExperts; oqSelectedModelPath; oqLevel; oqPreserveNgram; oqApplyModelPolicy(); oqRefreshEstimate()">
                         <!-- Header -->
                         <div class="mb-8">
                             <h2 class="text-xs font-bold uppercase tracking-widest text-neutral-400 mb-2">{{ t('models.oq.section_label') }}</h2>
@@ -1049,25 +1049,41 @@
 
                         <!-- Quantization Form -->
                         <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden mb-6">
-                            <div class="flex items-center gap-3 px-4 sm:px-6 py-4 bg-neutral-50 border-b border-neutral-200">
-                                <i data-lucide="sparkles" class="w-4 h-4 text-neutral-500"></i>
-                                <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('models.oq.form_section') }}</span>
+                            <div class="flex items-center justify-between gap-3 px-4 sm:px-6 py-4 bg-neutral-50 border-b border-neutral-200 flex-wrap">
+                                <div class="flex items-center gap-3">
+                                    <i data-lucide="sparkles" class="w-4 h-4 text-neutral-500"></i>
+                                    <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('models.oq.form_section') }}</span>
+                                </div>
+                                <div class="flex items-center gap-1 bg-neutral-200/70 p-0.5 rounded-full">
+                                    <button type="button"
+                                            @click="quantFormat = 'oq'; oqSelectedModelPath = ''"
+                                            :class="quantFormat === 'oq' ? 'bg-white text-neutral-900 shadow-sm' : 'text-neutral-600 hover:text-neutral-900'"
+                                            class="px-3 py-1 text-xs font-semibold rounded-full transition-all">
+                                        {{ t('models.oq.format_oq') }}
+                                    </button>
+                                    <button type="button"
+                                            @click="quantFormat = 'gomlx_sym'; oqSelectedModelPath = ''"
+                                            :class="quantFormat === 'gomlx_sym' ? 'bg-white text-neutral-900 shadow-sm' : 'text-neutral-600 hover:text-neutral-900'"
+                                            class="px-3 py-1 text-xs font-semibold rounded-full transition-all">
+                                        {{ t('models.oq.format_gomlx_sym') }}
+                                    </button>
+                                </div>
                             </div>
                             <div class="px-6 py-5">
                                 <div class="flex items-end gap-4 flex-wrap">
                                     <!-- Model Selector -->
                                     <div class="flex-1">
-                                        <label class="block text-xs font-medium text-neutral-500 uppercase tracking-wider mb-1.5">{{ t('models.oq.select_model') }} <span class="normal-case font-normal">{{ t('models.oq.full_precision_only') }}</span></label>
+                                        <label class="block text-xs font-medium text-neutral-500 uppercase tracking-wider mb-1.5">{{ t('models.oq.select_model') }} <span class="normal-case font-normal" x-text="quantFormat === 'gomlx_sym' && (symPreset === 'dense_w6s' || symPreset === 'dense_w8s') ? t('models.oq.sym_mlx_quantized_only') : t('models.oq.full_precision_only')"></span></label>
                                         <select x-model="oqSelectedModelPath"
                                                 class="w-full px-4 py-2.5 bg-white border border-neutral-300 rounded-lg text-sm text-neutral-900 focus:outline-none focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
                                             <option value="">{{ t('models.oq.select_placeholder') }}</option>
-                                            <template x-for="m in oqModels" :key="m.path">
+                                            <template x-for="m in (quantFormat === 'gomlx_sym' ? symSourceModels() : oqModels)" :key="m.path">
                                                 <option :value="m.path" x-text="(m.source_repo_id || m.name) + ' (' + m.size_formatted + ')'"></option>
                                             </template>
                                         </select>
                                     </div>
-                                    <!-- Sensitivity Model (optional, all models) -->
-                                    <div class="flex-1" x-show="oqSelectedModelPath && oqSensitivityModelCandidates().length > 0 && !(oqSelectedModelType() === 'deepseek_v41' && oqLevel === 4)" x-cloak>
+                                    <!-- Sensitivity Model (optional, oQ only) -->
+                                    <div class="flex-1" x-show="quantFormat === 'oq' && oqSelectedModelPath && oqSensitivityModelCandidates().length > 0 && !(oqSelectedModelType() === 'deepseek_v41' && oqLevel === 4)" x-cloak>
                                         <div class="flex items-center gap-1.5 mb-1.5">
                                             <label class="block text-xs font-medium text-neutral-500 uppercase tracking-wider">{{ t('models.oq.sensitivity_model') }}</label>
                                             <span class="cursor-help" @mouseenter="$refs.sensTip.style.display='block'" @mouseleave="$refs.sensTip.style.display='none'">
@@ -1088,13 +1104,30 @@
                                         </select>
                                     </div>
                                     <!-- oQ Level Selector -->
-                                    <div class="w-40 shrink-0">
+                                    <div class="w-40 shrink-0" x-show="quantFormat === 'oq'">
                                         <label class="block text-xs font-medium text-neutral-500 uppercase tracking-wider mb-1.5">{{ t('models.oq.level') }}</label>
                                         <select x-model.number="oqLevel"
                                                 class="w-full px-4 py-2.5 bg-white border border-neutral-300 rounded-lg text-sm text-neutral-900 focus:outline-none focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
                                             <template x-for="level in oqAvailableLevels()" :key="level">
                                                 <option :value="level" x-text="oqLevelLabel(level)" :selected="level === oqLevel"></option>
                                             </template>
+                                        </select>
+                                    </div>
+                                    <!-- GoMLX SymBlock Preset Selector -->
+                                    <div class="w-60 shrink-0" x-show="quantFormat === 'gomlx_sym'" x-cloak>
+                                        <label class="block text-xs font-medium text-neutral-500 uppercase tracking-wider mb-1.5">{{ t('models.oq.sym_preset') }}</label>
+                                        <select x-model="symPreset"
+                                                @change="if ((symPreset === 'dense_w6s' || symPreset === 'dense_w8s') && !symSourceModels().some(m => m.path === oqSelectedModelPath)) oqSelectedModelPath = ''"
+                                                class="w-full px-4 py-2.5 bg-white border border-neutral-300 rounded-lg text-sm text-neutral-900 focus:outline-none focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
+                                            <option value="w6s">W6S — Beats FP8 (GS=128)</option>
+                                            <option value="w8s">W8S — Max Quality &amp; Prefill</option>
+                                            <option value="hybrid_w6_w4">Hybrid W6/W4</option>
+                                            <option value="hybrid_w8_w4">Hybrid W8/W4</option>
+                                            <option value="moe_w6_w4">MoE W6/W4 (SymSwitchLinear)</option>
+                                            <option value="moe_w8_w4">MoE W8/W4 (SymSwitchLinear)</option>
+                                            <option value="w4s">W4S — Fastest Decode</option>
+                                            <option value="dense_w6s">Dense W6S (Hybrid MLX MoE)</option>
+                                            <option value="dense_w8s">Dense W8S (Hybrid MLX MoE)</option>
                                         </select>
                                     </div>
                                     <!-- Start Button -->
@@ -1115,8 +1148,39 @@
                                     </div>
                                     <p x-show="oqEstimateError" x-text="oqEstimateError" role="status" class="text-xs text-amber-700"></p>
                                 </div>
+                                <!-- GoMLX SymBlock Options -->
+                                <div x-show="quantFormat === 'gomlx_sym'" x-cloak class="mt-4 border-t border-neutral-100 pt-3 space-y-3">
+                                    <div class="flex items-center justify-between">
+                                        <div class="flex-1 min-w-0 pr-3">
+                                            <span class="text-sm text-neutral-600">{{ t('models.oq.sym_hadamard_label') }}</span>
+                                            <p class="text-xs text-neutral-400 mt-0.5 leading-relaxed">{{ t('models.oq.sym_hadamard_help') }}</p>
+                                        </div>
+                                        {{ ui.switch('symHadamard', 'symHadamard = !symHadamard', extra_cls='flex-shrink-0') }}
+                                    </div>
+                                    <div class="flex items-center justify-between">
+                                        <div class="flex-1 min-w-0 pr-3">
+                                            <span class="text-sm text-neutral-600">{{ t('models.oq.sym_mse_clip_label') }}</span>
+                                            <p class="text-xs text-neutral-400 mt-0.5 leading-relaxed">{{ t('models.oq.sym_mse_clip_help') }}</p>
+                                        </div>
+                                        {{ ui.switch('symMseClip', 'symMseClip = !symMseClip', extra_cls='flex-shrink-0') }}
+                                    </div>
+                                    <div x-show="symPreset !== 'dense_w6s' && symPreset !== 'dense_w8s'" class="flex items-center justify-between">
+                                        <div class="flex-1 min-w-0 pr-3">
+                                            <span class="text-sm text-neutral-600">{{ t('models.oq.sym_experts_label') }}</span>
+                                            <p class="text-xs text-neutral-400 mt-0.5 leading-relaxed">{{ t('models.oq.sym_experts_help') }}</p>
+                                        </div>
+                                        {{ ui.switch('symQuantizeExperts', 'symQuantizeExperts = !symQuantizeExperts', extra_cls='flex-shrink-0') }}
+                                    </div>
+                                    <div class="flex items-center justify-between">
+                                        <div class="flex-1 min-w-0 pr-3">
+                                            <span class="text-sm text-neutral-600">{{ t('models.oq.sym_hessian_label') }}</span>
+                                            <p class="text-xs text-neutral-400 mt-0.5 leading-relaxed">{{ t('models.oq.sym_hessian_help') }}</p>
+                                        </div>
+                                        {{ ui.switch('symHessianRefine', 'symHessianRefine = !symHessianRefine', extra_cls='flex-shrink-0') }}
+                                    </div>
+                                </div>
                                 <!-- Enhanced quantization (oQe) -->
-                                <div class="mt-4 border-t border-neutral-100 pt-3 space-y-3">
+                                <div x-show="quantFormat === 'oq'" class="mt-4 border-t border-neutral-100 pt-3 space-y-3">
                                     <div class="flex items-center justify-between">
                                         <div class="flex-1 min-w-0 pr-3">
                                             <span class="text-sm text-neutral-600">{{ t('models.oq.enhanced_label') }}</span>
@@ -1156,7 +1220,7 @@
                                     </div>
                                 </div>
                                 <!-- Advanced Settings -->
-                                <div class="mt-4 border-t border-neutral-100 pt-3">
+                                <div x-show="quantFormat === 'oq'" class="mt-4 border-t border-neutral-100 pt-3">
                                     <button @click="oqAdvancedOpen = !oqAdvancedOpen"
                                             class="flex items-center gap-1.5 text-sm text-neutral-500 hover:text-neutral-700 transition-colors">
                                         <i :data-lucide="oqAdvancedOpen ? 'chevron-down' : 'chevron-right'" class="w-3.5 h-3.5"></i>

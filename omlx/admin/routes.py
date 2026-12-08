@@ -1004,10 +1004,11 @@ class MSRetryRequest(BaseModel):
 
 
 class OQStartRequest(BaseModel):
-    """Request model for starting an oQ quantization task."""
+    """Request model for starting an oQ or GoMLX SymBlock quantization task."""
 
     model_path: str
-    oq_level: float
+    quant_format: str = "oq"
+    oq_level: float = 4.0
     group_size: int = 64
     sensitivity_model_path: str = ""
     text_only: bool = False
@@ -1023,6 +1024,11 @@ class OQStartRequest(BaseModel):
     mtp_assistant_model_path: str = ""
     preserve_ngram_table: bool = False
     hadamard: bool = False
+    sym_preset: str = "w6s"
+    sym_mse_clip: bool = True
+    sym_quantize_experts: bool = False
+    sym_hessian_refine: bool = False
+    sym_include_quantized: bool = False
 
 
 class HFUploadRequest(BaseModel):
@@ -9382,7 +9388,11 @@ async def list_oq_models(is_admin: bool = Depends(require_admin)):
 @router.get("/api/oq/estimate")
 async def estimate_oq(
     model_path: str,
-    oq_level: float,
+    oq_level: float = 4.0,
+    quant_format: str = "oq",
+    sym_preset: str = "w6s",
+    sym_quantize_experts: bool = False,
+    sym_include_quantized: bool = False,
     preserve_mtp: bool = False,
     preserve_ngram_table: bool = False,
     text_only: bool = False,
@@ -9390,7 +9400,33 @@ async def estimate_oq(
     mtp_assistant_model_path: str = "",
     is_admin: bool = Depends(require_admin),
 ):
-    """Estimate effective bpw and output size for a model at given oQ level."""
+    """Estimate effective bpw and output size for a model at given oQ or GoMLX preset."""
+    if quant_format == "gomlx_sym":
+        from ..sym_block_int import PRESETS, estimate_sym_block_int
+        from .oq_manager import _format_size
+
+        if sym_preset not in PRESETS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid GoMLX preset. Must be one of {sorted(PRESETS)}",
+            )
+        try:
+            est = await asyncio.to_thread(
+                estimate_sym_block_int,
+                model_path,
+                sym_preset,
+                quantize_experts=sym_quantize_experts,
+                include_quantized=sym_include_quantized,
+            )
+            return {
+                **est,
+                "output_size_bytes": est["estimated_size_bytes"],
+                "output_size_formatted": _format_size(est["estimated_size_bytes"]),
+                "memory_streaming_formatted": _format_size(est["memory_streaming"]),
+            }
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
     from ..oq import estimate_bpw_and_size
 
     try:
@@ -9414,11 +9450,40 @@ async def start_oq_quantization(
     request: OQStartRequest,
     is_admin: bool = Depends(require_admin),
 ):
-    """Start an oQ quantization task."""
-    from ..oq import OQ_LEVELS
-
+    """Start an oQ or GoMLX SymBlock quantization task."""
     if _oq_manager is None:
         raise HTTPException(status_code=503, detail="oQ quantizer not initialized")
+
+    if request.quant_format == "gomlx_sym":
+        from ..sym_block_int import PRESETS
+
+        if request.sym_preset not in PRESETS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid GoMLX preset. Must be one of {sorted(PRESETS)}",
+            )
+        try:
+            task = await _oq_manager.start_sym_quantization(
+                model_path=request.model_path,
+                preset=request.sym_preset,
+                hadamard=request.hadamard,
+                mse_clip=request.sym_mse_clip,
+                quantize_experts=request.sym_quantize_experts,
+                hessian_refine=request.sym_hessian_refine,
+                include_quantized=request.sym_include_quantized,
+            )
+            return {"success": True, "task": task.to_dict()}
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    if request.quant_format != "oq":
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid quant_format. Must be 'oq' or 'gomlx_sym'",
+        )
+
+    from ..oq import OQ_LEVELS
+
     if request.oq_level not in OQ_LEVELS:
         raise HTTPException(
             status_code=400,

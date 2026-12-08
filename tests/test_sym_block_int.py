@@ -4,17 +4,28 @@
 from __future__ import annotations
 
 import json
-import numpy as np
-import pytest
+from pathlib import Path
+
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
+import pytest
+from mlx.utils import tree_flatten
 
 from omlx.custom_kernels.quant_matmul import fast
 from omlx.sym_block_int import (
     SYM_QUANT_METHOD,
     SymBlockLinear,
+    SymSwitchLinear,
+    _filter_strict_weights,
+    compute_block_hessian,
     convert_model_to_sym_block_int,
+    estimate_sym_block_int,
     install_sym_block_int_shells,
+    install_sym_runtime,
+    pack_sym_weights,
+    quantize_checkpoint_streaming,
+    release_wrapped,
     save_sym_block_int_checkpoint,
     sym_block_shared_call,
     sym_block_stacked_call,
@@ -234,3 +245,366 @@ def test_dense_preset_preserves_mlx_quantization_and_skips_switch_mlp(tmp_path):
     saved_cfg = json.loads((out_dir / "config.json").read_text())
     assert saved_cfg["quantization_config"]["quant_method"] == SYM_QUANT_METHOD
     assert saved_cfg["quantization"] == orig_mlx_q
+
+
+@requires_sym_kernels
+@pytest.mark.parametrize("bits", [4, 6, 8])
+@pytest.mark.parametrize("hadamard", [False, True])
+def test_sym_switch_linear_matches_reference(bits, hadamard):
+    from mlx_lm.models.switch_layers import SwitchLinear
+
+    rng = np.random.default_rng(100 + bits + int(hadamard))
+    E, N, K = 4, 128, 256
+    sl = SwitchLinear(K, N, E, bias=True)
+    sl.weight = mx.array((rng.standard_normal((E, N, K)) * 0.05).astype(np.float32), mx.bfloat16)
+    sl.bias = mx.array((rng.standard_normal((E, N)) * 0.02).astype(np.float32), mx.bfloat16)
+
+    sw = SymSwitchLinear.from_switch_linear(sl, bits=bits, hadamard=hadamard, mse_clip=True)
+    assert sw.weight.shape == (E, N, (K * bits) // 32)
+    assert sw.scales.shape == (E, N, K // 128)
+
+    # Unsorted MoE decode shape: x [B, 1, 1, K], indices [B, top_k]
+    x = mx.array((rng.standard_normal((3, 1, 1, K)) * 0.5).astype(np.float32), mx.bfloat16)
+    idx = mx.array([[0, 2], [3, 1], [2, 0]], dtype=mx.uint32)
+    got = sw(x, idx)
+    ref = sl(x, idx)
+    mx.eval(got, ref)
+    assert got.shape == ref.shape == (3, 2, 1, N)
+    rel_rmse = float(
+        mx.sqrt(mx.mean((got.astype(mx.float32) - ref.astype(mx.float32)) ** 2))
+        / mx.sqrt(mx.mean(ref.astype(mx.float32) ** 2))
+    )
+    tol = {8: 0.015, 6: 0.04, 4: 0.14}[bits]
+    assert rel_rmse < tol
+
+    # Sorted MoE shape: x [R, 1, K], indices [R]
+    x_s = mx.array((rng.standard_normal((6, 1, K)) * 0.5).astype(np.float32), mx.bfloat16)
+    idx_s = mx.array([0, 0, 1, 2, 2, 3], dtype=mx.uint32)
+    got_s = sw(x_s, idx_s, sorted_indices=True)
+    ref_s = sl(x_s, idx_s, sorted_indices=True)
+    mx.eval(got_s, ref_s)
+    assert got_s.shape == ref_s.shape == (6, 1, N)
+
+
+@requires_sym_kernels
+def test_sym_rmsnorm_fwht_128_and_producer_fusion():
+    rng = np.random.default_rng(202)
+
+    class TinyBlock(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.input_layernorm = nn.RMSNorm(256, eps=1e-6)
+            self.self_attn = nn.Module()
+            self.self_attn.q_proj = nn.Linear(256, 128, bias=False)
+            self.self_attn.k_proj = nn.Linear(256, 128, bias=False)
+            self.self_attn.q_proj.weight = mx.array(
+                (rng.standard_normal((128, 256)) * 0.05).astype(np.float32), mx.bfloat16
+            )
+            self.self_attn.k_proj.weight = mx.array(
+                (rng.standard_normal((128, 256)) * 0.05).astype(np.float32), mx.bfloat16
+            )
+
+        def __call__(self, x):
+            h = self.input_layernorm(x)
+            return self.self_attn.q_proj(h), self.self_attn.k_proj(h)
+
+    class TinyModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = [TinyBlock()]
+
+        def __call__(self, x):
+            return self.layers[0](x)
+
+    model = TinyModel()
+    convert_model_to_sym_block_int(model, preset="w6s", hadamard=True)
+    x = mx.array((rng.standard_normal((1, 4, 256)) * 0.5).astype(np.float32), mx.bfloat16)
+    q_unfused, k_unfused = model(x)
+    mx.eval(q_unfused, k_unfused)
+
+    fused_count = install_sym_runtime(model)
+    assert fused_count == 1
+    q_fused, k_fused = model(x)
+    mx.eval(q_fused, k_fused)
+    np.testing.assert_allclose(
+        np.array(q_fused.astype(mx.float32)),
+        np.array(q_unfused.astype(mx.float32)),
+        atol=2e-2,
+        rtol=2e-2,
+    )
+    np.testing.assert_allclose(
+        np.array(k_fused.astype(mx.float32)),
+        np.array(k_unfused.astype(mx.float32)),
+        atol=2e-2,
+        rtol=2e-2,
+    )
+
+    # Wrapping a downstream projection (like LoRA) releases producer norm fusion cleanly.
+    model.layers[0].self_attn.q_proj = nn.Linear(256, 128, bias=False)
+    assert release_wrapped(model) == 1
+    assert type(model.layers[0].input_layernorm) is nn.RMSNorm
+
+
+@requires_sym_kernels
+@pytest.mark.parametrize("bits", [4, 6])
+def test_sym_imatrix_and_hessian_refinement_reduces_output_error(bits):
+    rng = np.random.default_rng(303 + bits)
+    N, K = 128, 256
+    # Correlated calibration activations with strong channel anisotropy.
+    basis = rng.standard_normal((K, 32)).astype(np.float32)
+    z = rng.standard_normal((128, 32)).astype(np.float32)
+    x_cal = mx.array((z @ basis.T).astype(np.float32), mx.bfloat16)
+    w = mx.array((rng.standard_normal((N, K)) * 0.08).astype(np.float32), mx.bfloat16)
+
+    H = compute_block_hessian(x_cal, hadamard=True)
+    pw_base, sc_base = pack_sym_weights(w, bits, hadamard=True, mse_clip=True)
+    pw_ref, sc_ref = pack_sym_weights(w, bits, hadamard=True, mse_clip=True, hessian=H)
+
+    dq_base = fast.sym_dequant(pw_base, sc_base, bits).astype(mx.float32)
+    dq_ref = fast.sym_dequant(pw_ref, sc_ref, bits).astype(mx.float32)
+    x_rot = fast.sym_fwht_128(x_cal).astype(mx.float32)
+    w_rot = fast.sym_fwht_128(w).astype(mx.float32)
+
+    y_true = x_rot @ w_rot.T
+    err_base = float(mx.mean((x_rot @ dq_base.T - y_true) ** 2))
+    err_ref = float(mx.mean((x_rot @ dq_ref.T - y_true) ** 2))
+    assert err_ref < err_base
+
+
+@requires_sym_kernels
+def test_streaming_quantize_estimate_and_strict_load(tmp_path):
+    from mlx_lm.models.switch_layers import SwitchLinear
+
+    rng = np.random.default_rng(404)
+    src_dir = tmp_path / "src_model"
+    out_dir = tmp_path / "out_model"
+    src_dir.mkdir()
+
+    class TinyMoeNet(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = [nn.Module()]
+            self.layers[0].self_attn = nn.Module()
+            self.layers[0].self_attn.q_proj = nn.Linear(256, 128, bias=False)
+            self.layers[0].mlp = nn.Module()
+            self.layers[0].mlp.switch_mlp = nn.Module()
+            self.layers[0].mlp.switch_mlp.gate_proj = SwitchLinear(256, 128, 4, bias=False)
+            self.lm_head = nn.Linear(256, 128, bias=False)
+
+    net = TinyMoeNet()
+    net.layers[0].self_attn.q_proj.weight = mx.array(
+        (rng.standard_normal((128, 256)) * 0.05).astype(np.float32), mx.bfloat16
+    )
+    net.layers[0].mlp.switch_mlp.gate_proj.weight = mx.array(
+        (rng.standard_normal((4, 128, 256)) * 0.05).astype(np.float32), mx.bfloat16
+    )
+    net.lm_head.weight = mx.array(
+        (rng.standard_normal((128, 256)) * 0.05).astype(np.float32), mx.bfloat16
+    )
+    weights = dict(tree_flatten(net.parameters()))
+    mx.eval(*weights.values())
+    mx.save_safetensors(str(src_dir / "model.safetensors"), weights)
+    (src_dir / "config.json").write_text(
+        json.dumps({"model_type": "tiny_moe", "num_hidden_layers": 1, "num_experts": 4}) + "\n"
+    )
+
+    est = estimate_sym_block_int(src_dir, preset="moe_w6_w4")
+    assert est["converted_tensors"] == 2
+    assert est["estimated_size_bytes"] < est["source_size_bytes"]
+    assert 4.0 < est["effective_bpw"] < 12.0
+
+    progress_events: list[tuple[str, float]] = []
+    qcfg = quantize_checkpoint_streaming(
+        src_dir,
+        out_dir,
+        preset="moe_w6_w4",
+        hadamard=True,
+        mse_clip=True,
+        progress_cb=lambda phase, pct, *_a: progress_events.append((phase, pct)),
+    )
+    assert progress_events
+    assert set(qcfg["layers"].keys()) == {"layers.0.self_attn.q_proj"}
+    assert set(qcfg["switch_layers"].keys()) == {"layers.0.mlp.switch_mlp.gate_proj"}
+    assert qcfg["layers"]["layers.0.self_attn.q_proj"]["bits"] == 6
+    assert qcfg["switch_layers"]["layers.0.mlp.switch_mlp.gate_proj"]["bits"] == 4
+
+    reloaded = TinyMoeNet()
+    installed = install_sym_block_int_shells(reloaded, qcfg)
+    assert installed == 2
+    assert isinstance(reloaded.layers[0].self_attn.q_proj, SymBlockLinear)
+    assert isinstance(reloaded.layers[0].mlp.switch_mlp.gate_proj, SymSwitchLinear)
+
+    loaded_weights = mx.load(str(out_dir / "model.safetensors"))
+    strict_items = _filter_strict_weights(reloaded, loaded_weights)
+    reloaded.load_weights(strict_items, strict=True)
+
+    # Strict validation rejects missing and unexpected keys.
+    missing_w = dict(loaded_weights)
+    missing_w.pop("lm_head.weight")
+    with pytest.raises(ValueError, match="missing"):
+        _filter_strict_weights(reloaded, missing_w)
+
+    extra_w = dict(loaded_weights)
+    extra_w["stray.unknown.weight"] = mx.zeros((4,))
+    with pytest.raises(ValueError, match="unexpected"):
+        _filter_strict_weights(reloaded, extra_w)
+
+
+@requires_sym_kernels
+def test_lora_adapter_attaches_to_sym_block_linear_and_refuses_switch(tmp_path):
+    from mlx_lm.models.switch_layers import SwitchLinear
+    from omlx.lora_adapters import AdapterError, LoRALinear, apply_adapter
+
+    class TinyLayer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.input_layernorm = nn.RMSNorm(256, eps=1e-6)
+            self.self_attn = nn.Module()
+            self.self_attn.q_proj = nn.Linear(256, 128, bias=False)
+            self.mlp = nn.Module()
+            self.mlp.switch_mlp = nn.Module()
+            self.mlp.switch_mlp.gate_proj = SwitchLinear(256, 128, 4, bias=False)
+
+    class TinyLM(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = [TinyLayer()]
+
+    model = TinyLM()
+    convert_model_to_sym_block_int(model, preset="moe_w6_w4", hadamard=True)
+    assert install_sym_runtime(model) == 1
+
+    # Valid PEFT LoRA targeting SymBlockLinear q_proj
+    adapter_dir = tmp_path / "lora_q"
+    adapter_dir.mkdir()
+    (adapter_dir / "adapter_config.json").write_text(
+        json.dumps({"peft_type": "LORA", "r": 4, "lora_alpha": 8})
+    )
+    mx.save_safetensors(
+        str(adapter_dir / "adapter_model.safetensors"),
+        {
+            "model.layers.0.self_attn.q_proj.lora_A.weight": mx.ones((4, 256), dtype=mx.bfloat16) * 0.01,
+            "model.layers.0.self_attn.q_proj.lora_B.weight": mx.ones((128, 4), dtype=mx.bfloat16) * 0.01,
+        },
+    )
+    wrapped = apply_adapter(model, adapter_dir)
+    assert wrapped == 1
+    assert isinstance(model.layers[0].self_attn.q_proj, LoRALinear)
+    assert type(model.layers[0].input_layernorm) is nn.RMSNorm
+    out = model.layers[0].self_attn.q_proj(mx.ones((1, 2, 256), dtype=mx.bfloat16))
+    mx.eval(out)
+    assert out.shape == (1, 2, 128)
+
+    # Adapter targeting SymSwitchLinear is refused cleanly
+    bad_dir = tmp_path / "lora_switch"
+    bad_dir.mkdir()
+    (bad_dir / "adapter_config.json").write_text(
+        json.dumps({"peft_type": "LORA", "r": 4, "lora_alpha": 8})
+    )
+    mx.save_safetensors(
+        str(bad_dir / "adapter_model.safetensors"),
+        {
+            "model.layers.0.mlp.switch_mlp.gate_proj.lora_A.weight": mx.ones((4, 256), dtype=mx.bfloat16),
+            "model.layers.0.mlp.switch_mlp.gate_proj.lora_B.weight": mx.ones((128, 4), dtype=mx.bfloat16),
+        },
+    )
+    with pytest.raises(AdapterError, match="MoE"):
+        apply_adapter(model, bad_dir)
+
+
+@requires_sym_kernels
+def test_oq_manager_creates_gomlx_sym_quant_end_to_end(tmp_path):
+    import asyncio
+    from omlx.admin.oq_manager import OQManager, QuantStatus
+
+    src_dir = tmp_path / "Tiny-BF16"
+    src_dir.mkdir()
+    w = mx.random.normal((128, 256)).astype(mx.bfloat16) * 0.05
+    mx.eval(w)
+    mx.save_safetensors(
+        str(src_dir / "model.safetensors"),
+        {"layers.0.self_attn.q_proj.weight": w, "lm_head.weight": w},
+    )
+    (src_dir / "config.json").write_text(
+        json.dumps({"model_type": "tiny_lm", "num_hidden_layers": 1, "hidden_size": 256})
+    )
+
+    async def _run():
+        mgr = OQManager([str(tmp_path)])
+        task = await mgr.start_sym_quantization(str(src_dir), preset="w6s", hadamard=True)
+        assert task.quant_format == "gomlx_sym"
+        assert task.sym_preset == "w6s"
+        assert task.output_name == "Tiny-BF16-GoMLX-W6S"
+        active = mgr._active_tasks.get(task.task_id)
+        if active is not None:
+            await active
+        assert task.status == QuantStatus.COMPLETED
+        assert task.progress == 100.0
+        out_cfg = json.loads((Path(task.output_path) / "config.json").read_text())
+        assert out_cfg["quantization_config"]["quant_method"] == SYM_QUANT_METHOD
+        assert out_cfg["quantization_config"]["preset"] == "w6s"
+
+        # Discovered as quantized GoMLX checkpoint in list_quantizable_models
+        _sources, all_models = await mgr.list_quantizable_models()
+        found = [m for m in all_models if m["name"] == "Tiny-BF16-GoMLX-W6S"]
+        assert len(found) == 1
+        assert found[0]["is_gomlx_sym"] is True
+        assert found[0]["gomlx_sym_preset"] == "w6s"
+        assert found[0]["is_quantized"] is True
+
+    asyncio.run(_run())
+
+
+@requires_sym_kernels
+def test_admin_api_estimate_and_start_gomlx_sym(tmp_path):
+    import asyncio
+    from omlx.admin import routes
+    from omlx.admin.oq_manager import OQManager
+
+    src_dir = tmp_path / "Tiny-API"
+    src_dir.mkdir()
+    w = mx.random.normal((128, 256)).astype(mx.bfloat16) * 0.05
+    mx.eval(w)
+    mx.save_safetensors(
+        str(src_dir / "model.safetensors"),
+        {"layers.0.self_attn.q_proj.weight": w, "lm_head.weight": w},
+    )
+    (src_dir / "config.json").write_text(
+        json.dumps({"model_type": "tiny_lm", "num_hidden_layers": 1, "hidden_size": 256})
+    )
+
+    async def _run():
+        mgr = OQManager([str(tmp_path)])
+        prev = routes._oq_manager
+        routes._oq_manager = mgr
+        try:
+            est = await routes.estimate_oq(
+                model_path=str(src_dir),
+                quant_format="gomlx_sym",
+                sym_preset="w6s",
+                is_admin=True,
+            )
+            assert est["preset"] == "w6s"
+            assert est["converted_tensors"] == 1
+            assert est["output_size_bytes"] > 0
+            assert est["output_size_formatted"]
+
+            req = routes.OQStartRequest(
+                model_path=str(src_dir),
+                quant_format="gomlx_sym",
+                sym_preset="w6s",
+                hadamard=True,
+                sym_mse_clip=True,
+            )
+            resp = await routes.start_oq_quantization(req, is_admin=True)
+            assert resp["success"] is True
+            assert resp["task"]["quant_format"] == "gomlx_sym"
+            assert resp["task"]["sym_preset"] == "w6s"
+            active = mgr._active_tasks.get(resp["task"]["task_id"])
+            if active is not None:
+                await active
+            assert mgr._tasks[resp["task"]["task_id"]].status.value == "completed"
+        finally:
+            routes._oq_manager = prev
+
+    asyncio.run(_run())

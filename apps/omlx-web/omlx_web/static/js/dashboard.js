@@ -635,7 +635,13 @@
             msModelDetail: null,
             msModelDetailLoading: false,
 
-            // oQ Quantizer state
+            // oQ / GoMLX Quantizer state
+            quantFormat: 'oq',
+            symPreset: 'w6s',
+            symHadamard: true,
+            symMseClip: true,
+            symQuantizeExperts: false,
+            symHessianRefine: false,
             oqModels: [],
             oqAllModels: [],
             oqModelsLoaded: false,
@@ -8104,8 +8110,45 @@
                 }
             },
 
+            symSourceModels() {
+                if (this.symPreset === 'dense_w6s' || this.symPreset === 'dense_w8s') {
+                    return this.oqAllModels.filter(m => m.is_mlx_quantized);
+                }
+                return this.oqModels;
+            },
+
+            symPresetLabel(preset) {
+                const labels = {
+                    w6s: 'GoMLX W6S (Beats FP8)',
+                    w8s: 'GoMLX W8S (Max Quality)',
+                    hybrid_w6_w4: 'GoMLX Hybrid W6/W4',
+                    hybrid_w8_w4: 'GoMLX Hybrid W8/W4',
+                    moe_w6_w4: 'GoMLX MoE W6/W4 (Switch)',
+                    moe_w8_w4: 'GoMLX MoE W8/W4 (Switch)',
+                    w4s: 'GoMLX W4S (Fastest)',
+                    dense_w6s: 'GoMLX Dense W6S (Hybrid MoE)',
+                    dense_w8s: 'GoMLX Dense W8S (Hybrid MoE)',
+                };
+                return labels[preset] || preset;
+            },
+
+            symSelectedModelHasExperts() {
+                const m = this.symSourceModels().find(x => x.path === this.oqSelectedModelPath);
+                return Boolean(m && (m.num_experts || 0) > 0);
+            },
+
             oqOutputOptions() {
+                if (this.quantFormat === 'gomlx_sym') {
+                    return {
+                        quant_format: 'gomlx_sym',
+                        model_path: this.oqSelectedModelPath,
+                        sym_preset: this.symPreset,
+                        sym_quantize_experts: this.symQuantizeExperts || this.symPreset === 'moe_w6_w4' || this.symPreset === 'moe_w8_w4',
+                        sym_include_quantized: this.symPreset === 'dense_w6s' || this.symPreset === 'dense_w8s',
+                    };
+                }
                 return {
+                    quant_format: 'oq',
                     model_path: this.oqSelectedModelPath,
                     oq_level: this.oqLevel,
                     group_size: 64,
@@ -8124,25 +8167,39 @@
                 this.oqSuccess = '';
                 this.oqStarting = true;
                 try {
-                    const payload = {
-                        ...this.oqOutputOptions(),
-                        sensitivity_model_path: this.oqSensitivityModelPath,
-                    };
-                    if (this.oqEnhanced) {
-                        payload.enhanced = true;
-                        payload.hadamard = this.oqHadamardActive();
-                        payload.imatrix_reuse_cache = this.oqeReuseImatrixCache;
-                        payload.imatrix_cache_path = this.oqeImatrixCachePath.trim();
-                        payload.imatrix_strict = this.oqeStrictImatrix;
+                    let payload;
+                    if (this.quantFormat === 'gomlx_sym') {
+                        payload = {
+                            ...this.oqOutputOptions(),
+                            hadamard: this.symHadamard,
+                            sym_mse_clip: this.symMseClip,
+                            sym_hessian_refine: this.symHessianRefine,
+                        };
+                    } else {
+                        payload = {
+                            ...this.oqOutputOptions(),
+                            sensitivity_model_path: this.oqSensitivityModelPath,
+                        };
+                        if (this.oqEnhanced) {
+                            payload.enhanced = true;
+                            payload.hadamard = this.oqHadamardActive();
+                            payload.imatrix_reuse_cache = this.oqeReuseImatrixCache;
+                            payload.imatrix_cache_path = this.oqeImatrixCachePath.trim();
+                            payload.imatrix_strict = this.oqeStrictImatrix;
+                        }
                     }
                     const { ok } = await this._apiJson('/admin/api/oq/start', {
                         method: 'POST', body: payload, errorField: 'oqError',
                         fallbackErrorKey: 'js.error.start_quantization_failed', redirectOn401: false,
                     });
                     if (ok) {
-                        const model = this.oqModels.find(m => m.path === this.oqSelectedModelPath);
+                        const pool = this.quantFormat === 'gomlx_sym' ? this.symSourceModels() : this.oqModels;
+                        const model = pool.find(m => m.path === this.oqSelectedModelPath);
                         const name = model ? model.name : this.oqSelectedModelPath;
-                        this.oqSuccess = window.t('models.oq.quantization_started').replace('{name}', name).replace('{model}', this.oqLevelLabel(this.oqLevel));
+                        const targetLabel = this.quantFormat === 'gomlx_sym'
+                            ? this.symPresetLabel(this.symPreset)
+                            : this.oqLevelLabel(this.oqLevel);
+                        this.oqSuccess = window.t('models.oq.quantization_started').replace('{name}', name).replace('{model}', targetLabel);
                         await this.loadOQTasks();
                         this.startOQRefresh();
                         setTimeout(() => { this.oqSuccess = ''; }, 5000);

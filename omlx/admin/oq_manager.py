@@ -94,9 +94,17 @@ class QuantTask:
     preserve_ngram_table: bool = False
     hadamard: bool = False
     trust_remote_code: bool = False
+    quant_format: str = "oq"
+    sym_preset: str = ""
+    sym_mse_clip: bool = True
+    sym_quantize_experts: bool = False
+    sym_hessian_refine: bool = False
+    sym_include_quantized: bool = False
 
     @property
     def variant(self) -> str:
+        if self.quant_format == "gomlx_sym":
+            return self.sym_preset
         return "h" if self.hadamard else ("e" if self.enhanced else "")
 
     def to_dict(self) -> dict:
@@ -105,6 +113,8 @@ class QuantTask:
             "task_id": self.task_id,
             "model_name": self.model_name,
             "model_path": self.model_path,
+            "quant_format": self.quant_format,
+            "sym_preset": self.sym_preset,
             "oq_level": self.oq_level,
             "output_name": self.output_name,
             "output_path": self.output_path,
@@ -269,6 +279,19 @@ class OQManager:
                             has_mtp = _has_mtp_heads(
                                 config
                             ) and _checkpoint_has_mtp_weights(path)
+                            qcfg = config.get("quantization_config")
+                            is_gomlx_sym = (
+                                isinstance(qcfg, dict)
+                                and str(qcfg.get("quant_method") or "").lower()
+                                == "gomlx_sym_block_int"
+                            )
+                            num_experts = (
+                                config.get("num_local_experts", 0)
+                                or config.get("num_experts", 0)
+                                or tc.get("num_experts", 0)
+                                or (tc.get("n_routed_experts", 0) if is_v41 else 0)
+                                or 0
+                            )
                             info = {
                                 "name": display_name,
                                 "path": str(path),
@@ -278,7 +301,17 @@ class OQManager:
                                 "model_type": config.get("model_type", "")
                                 or tc.get("model_type", ""),
                                 "is_quantized": "quantization" in config
-                                or "omlx_deepseek_v41" in config,
+                                or "omlx_deepseek_v41" in config
+                                or is_gomlx_sym,
+                                "is_mlx_quantized": isinstance(
+                                    config.get("quantization"), dict
+                                )
+                                and not is_gomlx_sym,
+                                "is_gomlx_sym": is_gomlx_sym,
+                                "gomlx_sym_preset": qcfg.get("preset", "")
+                                if is_gomlx_sym
+                                else "",
+                                "num_experts": num_experts,
                                 # Treat vision_config / vit_config / mm_vision_tower as VLM
                                 # evidence (Molmo / Molmo2 use vit_config; FastVLM uses
                                 # mm_vision_tower). Same predicate as model_discovery.
@@ -528,6 +561,79 @@ class OQManager:
         )
         return task
 
+    async def start_sym_quantization(
+        self,
+        model_path: str,
+        preset: str = "w6s",
+        *,
+        hadamard: bool = True,
+        mse_clip: bool = True,
+        quantize_experts: bool = False,
+        hessian_refine: bool = False,
+        include_quantized: bool = False,
+    ) -> QuantTask:
+        """Start a GoMLX Symmetric Block-Integer quantization task."""
+        from ..sym_block_int import PRESETS
+
+        if preset not in PRESETS:
+            raise ValueError(
+                f"Invalid GoMLX preset {preset!r}. Must be one of {sorted(PRESETS)}"
+            )
+        source = Path(model_path)
+        if not source.exists() or not (source / "config.json").exists():
+            raise ValueError(f"Model not found: {model_path}")
+        source_size = _safetensors_size(source)
+        if source_size == 0:
+            raise ValueError(f"No .safetensors files found in {model_path}")
+
+        model_name, output_base_name = _source_model_names(source)
+        preset_tag = preset.replace("_", "-").upper()
+        suffix = f"-GoMLX-{preset_tag}"
+        if hessian_refine:
+            suffix += "-Hessian"
+        output_name = f"{output_base_name}{suffix}"
+        output_path = self._output_dir / output_name
+
+        if output_path.exists():
+            raise ValueError(
+                f"Output directory already exists: {output_path}. "
+                "Delete it first via the Manager tab."
+            )
+        for existing in self._tasks.values():
+            if existing.output_path == str(output_path) and existing.status in _ACTIVE_STATUSES:
+                raise ValueError(f"Another quantization is writing to {output_path}")
+
+        dense_bits, _ = PRESETS[preset]
+        task_id = str(uuid.uuid4())
+        task = QuantTask(
+            task_id=task_id,
+            model_name=model_name,
+            model_path=model_path,
+            oq_level=float(dense_bits),
+            output_name=output_name,
+            output_path=str(output_path),
+            source_size=source_size,
+            group_size=128,
+            hadamard=hadamard,
+            quant_format="gomlx_sym",
+            sym_preset=preset,
+            sym_mse_clip=mse_clip,
+            sym_quantize_experts=quantize_experts,
+            sym_hessian_refine=hessian_refine,
+            sym_include_quantized=include_quantized,
+        )
+        self._tasks[task_id] = task
+        self._active_tasks[task_id] = asyncio.create_task(
+            self._run_quantization(task_id)
+        )
+        logger.info(
+            "GoMLX SymBlock quantization queued: %s -> %s (task_id=%s)",
+            model_name,
+            output_name,
+            task_id,
+        )
+        return task
+
     async def cancel_quantization(self, task_id: str) -> bool:
         """Cancel an active quantization task."""
         task = self._tasks.get(task_id)
@@ -671,32 +777,48 @@ class OQManager:
                     self._estimate_progress(task_id)
                 )
 
-                from ..oq import quantize_oq_streaming
+                if task.quant_format == "gomlx_sym":
+                    from ..sym_block_int import quantize_checkpoint_streaming
 
-                await asyncio.to_thread(
-                    quantize_oq_streaming,
-                    task.model_path,
-                    task.output_path,
-                    task.oq_level,
-                    task.group_size,
-                    _progress_cb,
-                    task.text_only,
-                    None,  # target_bpw
-                    None,  # hard_cap_bpw
-                    task.sensitivity_model_path,
-                    task.dtype,
-                    task.preserve_mtp,
-                    task.auto_proxy_sensitivity,
-                    trust_remote_code=task.trust_remote_code,
-                    enhanced=task.enhanced,
-                    imatrix_cache_path=task.imatrix_cache_path,
-                    imatrix_reuse_cache=task.imatrix_reuse_cache,
-                    imatrix_strict=task.imatrix_strict,
-                    imatrix_num_samples=task.imatrix_num_samples,
-                    imatrix_seq_length=task.imatrix_seq_length,
-                    preserve_ngram_table=task.preserve_ngram_table,
-                    hadamard=task.hadamard,
-                )
+                    await asyncio.to_thread(
+                        quantize_checkpoint_streaming,
+                        task.model_path,
+                        task.output_path,
+                        preset=task.sym_preset or "w6s",
+                        hadamard=task.hadamard,
+                        mse_clip=task.sym_mse_clip,
+                        quantize_experts=task.sym_quantize_experts,
+                        hessian_refine=task.sym_hessian_refine,
+                        include_quantized=task.sym_include_quantized,
+                        progress_cb=_progress_cb,
+                    )
+                else:
+                    from ..oq import quantize_oq_streaming
+
+                    await asyncio.to_thread(
+                        quantize_oq_streaming,
+                        task.model_path,
+                        task.output_path,
+                        task.oq_level,
+                        task.group_size,
+                        _progress_cb,
+                        task.text_only,
+                        None,  # target_bpw
+                        None,  # hard_cap_bpw
+                        task.sensitivity_model_path,
+                        task.dtype,
+                        task.preserve_mtp,
+                        task.auto_proxy_sensitivity,
+                        trust_remote_code=task.trust_remote_code,
+                        enhanced=task.enhanced,
+                        imatrix_cache_path=task.imatrix_cache_path,
+                        imatrix_reuse_cache=task.imatrix_reuse_cache,
+                        imatrix_strict=task.imatrix_strict,
+                        imatrix_num_samples=task.imatrix_num_samples,
+                        imatrix_seq_length=task.imatrix_seq_length,
+                        preserve_ngram_table=task.preserve_ngram_table,
+                        hadamard=task.hadamard,
+                    )
 
                 if task_id in self._cancelled:
                     return
@@ -809,11 +931,15 @@ class OQManager:
     @staticmethod
     def _phase_label(phase: str, oq_level: float, variant: str = "") -> str:
         """Human-readable phase label."""
-        oq_label = f"oQ{oq_level:g}{variant}"
+        if variant and variant not in ("e", "h"):
+            label_tag = f"GoMLX {variant.replace('_', '-').upper()}"
+        else:
+            label_tag = f"oQ{oq_level:g}{variant}"
         labels = {
             "loading": "Loading model...",
+            "calibrating": "Collecting Hessian calibration...",
             "imatrix": "Collecting oQe imatrix...",
-            "quantizing": f"Quantizing to {oq_label}...",
+            "quantizing": f"Quantizing to {label_tag}...",
             "refine": "Refining oQe codes...",
             "oqh": "Writing oQh tensors...",
             "saving": "Saving quantized model...",
@@ -829,7 +955,7 @@ class OQManager:
                 if current.isdigit() and total.isdigit()
                 else 0
             )
-            label = f"{oq_label}: {pct}%"
+            label = f"{label_tag}: {pct}%"
             if eta:
                 label += f" ({eta} remaining)"
             return label
