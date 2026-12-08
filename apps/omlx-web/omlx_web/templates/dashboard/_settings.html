@@ -1115,6 +1115,16 @@
                                         <span class="text-sm text-neutral-400">GB</span>
                                     </div>
                                 </div>
+                                {% call ui.setting_row('settings.integrations.splash.sparse_kv_memory', 'settings.integrations.splash.sparse_kv_memory_hint') %}
+                                    <div class="flex items-center gap-2">
+                                        <input type="number" min="1" step="1"
+                                               :value="globalSettings.integrations.splash_sparse_kv_memory_gb ?? ''"
+                                               @change="saveSplashSize('splash_sparse_kv_memory_gb', $event.target, 1)"
+                                               placeholder="{{ t('settings.integrations.splash.auto') }}"
+                                               class="w-24 px-3 py-2 text-sm text-right border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
+                                        <span class="text-sm text-neutral-400">GB</span>
+                                    </div>
+                                {% endcall %}
                                 {% call ui.setting_row('settings.integrations.splash.max_concurrent', 'settings.integrations.splash.max_concurrent_hint') %}
                                     <select :value="globalSettings.integrations.splash_max_concurrent_requests ?? ''"
                                             @change="globalSettings.integrations.splash_max_concurrent_requests = optionalNumber($event.target.value); saveIntegrationSettings()"

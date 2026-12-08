@@ -364,6 +364,17 @@ def _cache_at_offset(cache: List[Any], target: int) -> Optional[List[Any]]:
     return cloned if saw_offset else None
 
 
+def _head_cache_arrays(cache: list[Any]) -> list[Any]:
+    import mlx.core as mx
+
+    arrays = []
+    for entry in _iter_cache_entries(cache, flatten=True):
+        for value in vars(entry).values():
+            members = value if isinstance(value, tuple) else (value,)
+            arrays.extend(x for x in members if isinstance(x, mx.array))
+    return arrays
+
+
 def _snapshot_arrays(snapshot: _MtpPrefixSnapshot) -> list[Any]:
     """Arrays that must be materialized to sever the live prefill graph."""
     import mlx.core as mx
@@ -371,10 +382,7 @@ def _snapshot_arrays(snapshot: _MtpPrefixSnapshot) -> list[Any]:
     arrays: list[Any] = []
     if isinstance(snapshot.pending_hidden, mx.array):
         arrays.append(snapshot.pending_hidden)
-    for entry in _iter_cache_entries(snapshot.mtp_cache, flatten=True):
-        for value in vars(entry).values():
-            if isinstance(value, mx.array):
-                arrays.append(value)
+    arrays.extend(_head_cache_arrays(snapshot.mtp_cache))
     return arrays
 
 
@@ -1019,17 +1027,6 @@ def _defer_decode_history(host):
         ctx.decode_deferred = True
 
 
-def _cache_kv_arrays(mtp_cache) -> list[Any]:
-    values = []
-    for layer in mtp_cache:
-        for part in getattr(layer, "caches", (layer,)):
-            for attr in ("keys", "values"):
-                val = getattr(part, attr, None)
-                if val is not None:
-                    values.append(val)
-    return values
-
-
 def _pair_pending(mx, pending_hidden, hidden, inputs):
     if pending_hidden is None:
         return hidden[:, :-1], inputs[:, 1:]
@@ -1083,7 +1080,7 @@ def _flush_deferred_history(model, ctx, chunk_size=512):
         )
         # Match prompt priming's asynchronous materialization: no CPU/GPU
         # barrier, and the catch-up work belongs to MTP reactivation cost.
-        mx.async_eval(_cache_kv_arrays(ctx.mtp_cache))
+        mx.async_eval(_head_cache_arrays(ctx.mtp_cache))
     ctx.folded += count
     ctx.deferred_pairs = []
 
@@ -1184,7 +1181,7 @@ def _capture_single(
     # Materialize the head-cache buffers per chunk so the fold graph never
     # accumulates across a long prefill; the (1,1,H) pending row is evaluated
     # alongside so the chunk's full hidden can be freed.
-    mx.async_eval([ctx.pending_hidden] + _cache_kv_arrays(ctx.mtp_cache))
+    mx.async_eval([ctx.pending_hidden, *_head_cache_arrays(ctx.mtp_cache)])
 
 
 def take_primed(model, cache, main_tok, *, uid=None, cache_offset=None):

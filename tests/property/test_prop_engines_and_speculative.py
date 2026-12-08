@@ -34,6 +34,8 @@ from omlx.patches.mlx_lm_mtp.batch_generator import (
     _DepthController,
     _MtpParkState,
 )
+from omlx.patches.mlx_lm_mtp.prompt_priming import _head_cache_arrays
+from omlx.patches.mlx_vlm_mtp._qwen35_vlm_shared import make_mtp_mlp
 from omlx.specprefill.draft import _last_reachable_boundary
 from omlx.specprefill.planning import plan_specprefill_target
 from omlx.specprefill.policy import plan_specprefill_scoring
@@ -574,3 +576,61 @@ def test_specprefill_target_and_scoring_plan_invariants(
     if boundary is not None:
         assert cached_len < boundary < len(all_tokens)
         assert boundary % block_size == 0
+
+
+@given(
+    backbone_experts=st.integers(min_value=0, max_value=128),
+    backbone_topk=st.integers(min_value=1, max_value=8),
+    mtp_experts=st.one_of(st.none(), st.integers(min_value=0, max_value=64)),
+    mtp_topk=st.one_of(st.none(), st.integers(min_value=1, max_value=8)),
+    n_tuple_arrays=st.integers(min_value=1, max_value=4),
+)
+def test_mtp_num_experts_factory_and_head_cache_arrays_invariants(
+    backbone_experts: int,
+    backbone_topk: int,
+    mtp_experts: int | None,
+    mtp_topk: int | None,
+    n_tuple_arrays: int,
+) -> None:
+    import mlx.core as mx
+
+    args = SimpleNamespace(
+        hidden_size=64,
+        intermediate_size=128,
+        num_experts=backbone_experts,
+        num_experts_per_tok=backbone_topk,
+        mtp_num_experts=mtp_experts,
+        mtp_num_experts_per_tok=mtp_topk,
+    )
+    created: dict[str, object] = {}
+
+    def sparse_cls(a):
+        created["kind"] = "sparse"
+        created["args"] = a
+        return ("sparse", a.num_experts, a.num_experts_per_tok)
+
+    def dense_cls(h, inter):
+        created["kind"] = "dense"
+        return ("dense", h, inter)
+
+    res = make_mtp_mlp(args, sparse_cls, dense_cls)
+    # Original args must never be mutated.
+    assert args.num_experts == backbone_experts
+    assert args.num_experts_per_tok == backbone_topk
+
+    eff_exp = mtp_experts if mtp_experts is not None else backbone_experts
+    if eff_exp > 0:
+        expected_topk = mtp_topk if mtp_topk is not None else backbone_topk
+        assert res == ("sparse", eff_exp, expected_topk)
+        assert created["args"] is not args
+    else:
+        assert res == ("dense", 64, 128)
+
+    # _head_cache_arrays collects every mx.array from direct fields, tuples, and sub-caches.
+    direct = mx.zeros((1,))
+    tup = tuple(mx.ones((1,)) for _ in range(n_tuple_arrays))
+    sub = SimpleNamespace(keys=direct, q_state=tup, offset=4, note="ignore")
+    container = SimpleNamespace(caches=[sub])
+    collected = _head_cache_arrays([container])
+    assert len(collected) == 1 + n_tuple_arrays
+    assert all(isinstance(arr, mx.array) for arr in collected)

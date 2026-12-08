@@ -535,3 +535,33 @@ def test_live_bug_a6_responses_api_delta_done_consistency():
         )
 
     asyncio.run(_run())
+
+
+def test_live_inv_auth_01_local_origin_and_cross_site_lockout():
+    """Live conformance for INV-AUTH-01: cross-site and DNS-rebound requests cannot bypass lockout."""
+    from omlx.admin import auth
+
+    local = SimpleNamespace(
+        client=SimpleNamespace(host="127.0.0.1"),
+        scope={"server": ("127.0.0.1", 8000)},
+        url=SimpleNamespace(hostname="127.0.0.1", netloc="127.0.0.1:8000"),
+        headers={"origin": "http://127.0.0.1:8000"},
+    )
+    cross_origin = SimpleNamespace(
+        client=SimpleNamespace(host="127.0.0.1"),
+        scope={"server": ("127.0.0.1", 8000)},
+        url=SimpleNamespace(hostname="127.0.0.1", netloc="127.0.0.1:8000"),
+        headers={"origin": "https://attacker.example"},
+    )
+    dns_rebound = SimpleNamespace(
+        client=SimpleNamespace(host="127.0.0.1"),
+        scope={"server": ("127.0.0.1", 8000)},
+        url=SimpleNamespace(hostname="attacker.example", netloc="attacker.example:8000"),
+        headers={},
+    )
+    assert auth.is_local_origin(local) is True
+    assert auth._client_key(local) is None
+    assert auth.is_local_origin(cross_origin) is False
+    assert auth._client_key(cross_origin) == "cross-site"
+    assert auth.is_local_origin(dns_rebound) is False
+    assert auth._client_key(dns_rebound) == "cross-site"

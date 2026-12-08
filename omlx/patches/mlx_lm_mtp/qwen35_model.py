@@ -118,11 +118,14 @@ def apply() -> bool:
 # ---------------------------------------------------------------------------
 
 def _patch_text_model_args(q35: Any) -> None:
-    """Wrap ``TextModelArgs.from_dict`` to retain ``mtp_num_hidden_layers``."""
+    """Wrap ``TextModelArgs.from_dict`` to retain MTP config attributes."""
+    from ..mlx_vlm_mtp._qwen35_vlm_shared import set_mtp_expert_attrs
+
     wrap_args_from_dict(
         q35.TextModelArgs,
         marker="_omlx_mtp_from_dict_patched",
         attr_name="mtp_num_hidden_layers",
+        extend_fn=set_mtp_expert_attrs,
     )
 
 
@@ -132,16 +135,12 @@ def _patch_text_model_args(q35: Any) -> None:
 
 def _register_mtp_classes(q35: Any) -> None:
     """Attach ``MTPDecoderLayer`` / ``MTPModule`` to the qwen3_5 module."""
-    from ..mlx_vlm_mtp._qwen35_vlm_shared import register_mtp_classes
+    from ..mlx_vlm_mtp._qwen35_vlm_shared import make_mtp_mlp, register_mtp_classes
 
     register_mtp_classes(
         q35,
         attention_cls=q35.Attention,
-        mlp_factory=lambda args: (
-            q35.SparseMoeBlock(args)
-            if args.num_experts > 0
-            else q35.MLP(args.hidden_size, args.intermediate_size)
-        ),
+        mlp_factory=lambda args: make_mtp_mlp(args, q35.SparseMoeBlock, q35.MLP),
         create_attention_mask=q35.create_attention_mask,
         position_ids_3d=False,
     )
@@ -691,7 +690,7 @@ def _patch_outer_model(q35: Any) -> None:
     cls._omlx_mtp_patched = True
 
     if not getattr(cls, "_omlx_mtp_norm_repair_patched", False):
-        original_load_weights = cls.load_weights
+        own_load_weights = cls.__dict__.get("load_weights")
 
         def load_weights(self, weights, strict=True):
             from .norm_repair import repair_legacy_head_norms
@@ -700,7 +699,9 @@ def _patch_outer_model(q35: Any) -> None:
                 weights, _ = repair_legacy_head_norms(weights)
             except Exception:
                 logger.warning("MTP head-norm repair failed", exc_info=True)
-            return original_load_weights(self, weights, strict=strict)
+            if own_load_weights is not None:
+                return own_load_weights(self, weights, strict=strict)
+            return super(cls, self).load_weights(weights, strict=strict)
 
         cls.load_weights = load_weights
         cls._omlx_mtp_norm_repair_patched = True
@@ -751,17 +752,23 @@ def _patch_qwen3_5_moe() -> None:
             getattr(self.language_model.args, "num_experts", 0) or 0
         )
 
-        def _unfuse_or_stack(prefix: str, *, fused_sentinel: str | None = None, stacked_sentinel: str | None = None) -> None:
+        def _unfuse_or_stack(
+            prefix: str,
+            *,
+            fused_sentinel: str | None = None,
+            stacked_sentinel: str | None = None,
+            experts: int = num_experts,
+        ) -> None:
             if f"{prefix}.switch_mlp.gate_proj.weight" in new_weights:
                 return
             if fused_sentinel is not None and fused_sentinel in new_weights:
                 _unfuse_experts(new_weights, prefix)
             elif stacked_sentinel is not None and stacked_sentinel in new_weights:
-                _stack_per_expert(new_weights, prefix, num_experts)
+                _stack_per_expert(new_weights, prefix, experts)
             elif fused_sentinel is None and stacked_sentinel is None:
                 _unfuse_experts(new_weights, prefix)
-                if f"{prefix}.switch_mlp.gate_proj.weight" not in new_weights and num_experts > 0:
-                    _stack_per_expert(new_weights, prefix, num_experts)
+                if f"{prefix}.switch_mlp.gate_proj.weight" not in new_weights and experts > 0:
+                    _stack_per_expert(new_weights, prefix, experts)
 
         for l in range(self.language_model.args.num_hidden_layers):
             _unfuse_or_stack(f"language_model.model.layers.{l}.mlp")
@@ -775,12 +782,17 @@ def _patch_qwen3_5_moe() -> None:
                 )
             else:
                 mtp_is_fused = "language_model.mtp.layers.0.mlp.experts.gate_up_proj" in new_weights
+                mtp_exp = int(
+                    getattr(self.language_model.args, "mtp_num_experts", None)
+                    or num_experts
+                )
                 for layer_idx in range(mtp_num):
                     prefix = f"language_model.mtp.layers.{layer_idx}.mlp"
                     _unfuse_or_stack(
                         prefix,
                         fused_sentinel=f"{prefix}.experts.gate_up_proj" if mtp_is_fused else None,
                         stacked_sentinel=None if mtp_is_fused else f"{prefix}.experts.0.gate_proj.weight",
+                        experts=mtp_exp,
                     )
 
         return self.language_model.sanitize(new_weights)

@@ -7,6 +7,7 @@ import logging
 from typing import Any
 
 from ._qwen35_vlm_shared import (
+    make_mtp_mlp,
     patch_text_config as _patch_text_config,
     patch_vlm_model_adapter as _patch_vlm_model_adapter,
     patch_vlm_language_model,
@@ -58,15 +59,10 @@ def _register_mtp_classes_for_vlm(q35moe_lang: Any) -> None:
 
     SparseMoeBlock = q35moe_lang.Qwen3_5MoeSparseMoeBlock
 
-    def mlp_factory(args):
-        if int(getattr(args, "num_experts", 0) or 0) > 0:
-            return SparseMoeBlock(args)
-        return Qwen3_5MLP(args.hidden_size, args.intermediate_size)
-
     register_mtp_classes(
         q35moe_lang,
         attention_cls=Qwen3_5Attention,
-        mlp_factory=mlp_factory,
+        mlp_factory=lambda args: make_mtp_mlp(args, SparseMoeBlock, Qwen3_5MLP),
         create_attention_mask=create_attention_mask,
     )
 

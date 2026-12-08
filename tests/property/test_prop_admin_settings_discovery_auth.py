@@ -26,6 +26,7 @@ from omlx.admin.auth import (
     compare_keys,
     create_session_token,
     fingerprint_key,
+    is_local_origin,
     validate_api_key,
     verify_any_api_key,
     verify_session_token,
@@ -500,17 +501,39 @@ def test_auth_key_validation_session_signing_and_remote_lockout_invariants(
         assert verify_session_token(tampered) is False
 
     # Remote IP locks out strictly after KEY_FAILURES_PER_LOCKOUT wrong attempts;
-    # loopback is never locked out.
+    # same-origin loopback is never locked out, while cross-site requests on
+    # loopback share the "cross-site" lockout budget.
     remote_conn = SimpleNamespace(
         client=SimpleNamespace(host=remote_ip),
         scope={"server": ("10.0.0.1", 8000)},
+        url=SimpleNamespace(hostname="10.0.0.1", netloc="10.0.0.1:8000"),
+        headers={},
     )
     loopback_conn = SimpleNamespace(
         client=SimpleNamespace(host="127.0.0.1"),
         scope={"server": ("127.0.0.1", 8000)},
+        url=SimpleNamespace(hostname="127.0.0.1", netloc="127.0.0.1:8000"),
+        headers={},
     )
+    cross_site_conn = SimpleNamespace(
+        client=SimpleNamespace(host="127.0.0.1"),
+        scope={"server": ("127.0.0.1", 8000)},
+        url=SimpleNamespace(hostname="127.0.0.1", netloc="127.0.0.1:8000"),
+        headers={"origin": "https://evil.example"},
+    )
+    rebound_conn = SimpleNamespace(
+        client=SimpleNamespace(host="127.0.0.1"),
+        scope={"server": ("127.0.0.1", 8000)},
+        url=SimpleNamespace(hostname="evil.example", netloc="evil.example:8000"),
+        headers={},
+    )
+    assert is_local_origin(loopback_conn) is True
+    assert is_local_origin(cross_site_conn) is False
+    assert is_local_origin(rebound_conn) is False
+
     with auth._key_failures_lock:
         auth._key_failures.pop(remote_ip, None)
+        auth._key_failures.pop("cross-site", None)
     try:
         for _ in range(KEY_FAILURES_PER_LOCKOUT):
             assert check_api_key(remote_conn, lambda: False) is False
@@ -519,10 +542,32 @@ def test_auth_key_validation_session_signing_and_remote_lockout_invariants(
         assert exc_info.value.status_code == 429
         assert int(exc_info.value.headers["Retry-After"]) <= KEY_FIRST_LOCKOUT_SECONDS
 
-        # Loopback remains unaffected
+        # Cross-site browser requests over loopback are locked out too
+        for _ in range(KEY_FAILURES_PER_LOCKOUT):
+            assert check_api_key(cross_site_conn, lambda: False) is False
+        with pytest.raises(KeyLockout) as cs_exc:
+            check_api_key(rebound_conn, lambda: True)
+        assert cs_exc.value.status_code == 429
+
+        # Same-origin loopback remains unaffected
         for _ in range(KEY_FAILURES_PER_LOCKOUT + 2):
             assert check_api_key(loopback_conn, lambda: False) is False
         assert check_api_key(loopback_conn, lambda: True) is True
     finally:
         with auth._key_failures_lock:
             auth._key_failures.pop(remote_ip, None)
+            auth._key_failures.pop("cross-site", None)
+
+
+@given(
+    sparse_kv_gb=st.one_of(
+        st.none(),
+        st.floats(min_value=-100.0, max_value=512.0, allow_nan=False, allow_infinity=False),
+    )
+)
+def test_splash_sparse_kv_memory_setting_validation(sparse_kv_gb: float | None) -> None:
+    gs = GlobalSettings()
+    gs.integrations.splash_sparse_kv_memory_gb = sparse_kv_gb
+    errors = gs.validate()
+    has_sparse_error = any("splash_sparse_kv_memory_gb" in e for e in errors)
+    assert has_sparse_error is (sparse_kv_gb is not None and sparse_kv_gb <= 0)

@@ -1332,3 +1332,44 @@ def test_bug_01_and_inv_clu_04_proportional_layer_allocation():
     )
     s_post.add(violation)
     assert_unsat(s_post, "INV-CLU-04")
+
+
+def test_inv_auth_01_local_origin_and_cross_site_lockout():
+    """INV-AUTH-01: Cross-site or DNS-rebound requests never bypass loopback auth or lockout."""
+    s = z3.Solver()
+    peer_loopback = z3.Bool("peer_loopback")
+    peer_is_server = z3.Bool("peer_is_server")
+    url_host_loopback = z3.Bool("url_host_loopback")
+    url_host_is_server = z3.Bool("url_host_is_server")
+    has_origin = z3.Bool("has_origin")
+    origin_matches_netloc = z3.Bool("origin_matches_netloc")
+    bind_loopback = z3.Bool("bind_loopback")
+    skip_auth = z3.Bool("skip_auth")
+
+    # Model of is_local_origin(conn)
+    is_local_origin = z3.And(
+        z3.Or(url_host_loopback, url_host_is_server),
+        z3.Or(z3.Not(has_origin), origin_matches_netloc),
+    )
+
+    # Model of _client_key(conn) is None (exempt from lockout)
+    peer_is_local = z3.Or(peer_loopback, peer_is_server)
+    lockout_exempt = z3.And(peer_is_local, is_local_origin)
+
+    # Model of no-auth admin / MCP bypass and first-key setup
+    no_auth_allowed = z3.And(bind_loopback, skip_auth, is_local_origin)
+    first_key_setup_allowed = z3.And(bind_loopback, peer_loopback, is_local_origin)
+
+    # Foreign browser page: either cross-site Origin header or DNS-rebound Host header.
+    foreign_page = z3.Or(
+        z3.And(has_origin, z3.Not(origin_matches_netloc)),
+        z3.And(z3.Not(url_host_loopback), z3.Not(url_host_is_server)),
+    )
+
+    # Prove NO foreign page can ever be lockout-exempt, bypass no-auth, or run first-key setup.
+    violation = z3.And(
+        foreign_page,
+        z3.Or(lockout_exempt, no_auth_allowed, first_key_setup_allowed),
+    )
+    s.add(violation)
+    assert_unsat(s, "INV-AUTH-01")

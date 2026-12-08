@@ -47,6 +47,7 @@ _STEP_GROWN_KV_CACHE_TYPES: tuple[type, ...] = ()
 _REGULAR_SINGLETON_CACHE_TYPES: tuple[type, ...] = ()
 _TQ_SINGLETON_CACHE_TYPE: type[Any] | None = None
 
+from .api.thinking import final_turn_start
 from .decode_activity import get_decode_activity
 from .exceptions import (
     InvalidRequestError,
@@ -2690,13 +2691,15 @@ def opened_think_end(
     start_ids: list[int] | tuple[int, ...],
     end_ids: list[int] | tuple[int, ...],
     marker_pairs: dict[int, int] | None = None,
+    turn_start: int | None = None,
 ) -> tuple[int, ...] | None:
     """Return the end marker of the think block the prompt leaves open, or None.
 
     With ``marker_pairs`` (start token -> end token), the last of the final
     three tokens that is a marker decides. Otherwise the last ``start_ids``
     among the final tokens opens a block unless ``end_ids``, or the first
-    token of an ``end_ids`` cut short by the prompt end, follows it.
+    token of an ``end_ids`` cut short by the prompt end, follows it. Given
+    ``turn_start``, that search spans from that index instead of the tail.
     """
     if marker_pairs:
         for token in reversed(prompt_token_ids[-3:]):
@@ -2708,7 +2711,11 @@ def opened_think_end(
     start, end = list(start_ids), list(end_ids)
     if not start:
         return None
-    tail = list(prompt_token_ids[-max(3, len(start) + 2) :])
+    tail = (
+        list(prompt_token_ids[turn_start:])
+        if turn_start is not None
+        else list(prompt_token_ids[-max(3, len(start) + 2) :])
+    )
     for index in range(len(tail) - len(start), -1, -1):
         if tail[index : index + len(start)] == start:
             after = tail[index + len(start) :]
@@ -9825,7 +9832,12 @@ class Scheduler:
             return False
         end_ids = self._resolve_think_end_token_ids() or ()
         return (
-            opened_think_end(request.prompt_token_ids, think_start_ids, end_ids)
+            opened_think_end(
+                request.prompt_token_ids,
+                think_start_ids,
+                end_ids,
+                turn_start=final_turn_start(self.tokenizer, request.prompt_token_ids),
+            )
             is not None
         )
 

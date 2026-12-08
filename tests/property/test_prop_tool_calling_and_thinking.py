@@ -28,8 +28,11 @@ from omlx.api.thinking import (
     ThinkingBudgetProcessor,
     ThinkingParser,
     extract_thinking,
+    final_turn_start,
     normalize_think_tags,
+    prompt_opens_thinking,
 )
+from omlx.scheduler import opened_think_end
 from omlx.api.tool_calling import (
     ToolCallStreamFilter,
     _repair_json_value,
@@ -398,3 +401,48 @@ def test_grammar_constraint_processor_sync_rollback_and_stop_mask(
 
     assert proc_a.is_terminated == proc_b.is_terminated
     assert proc_a._speculative == proc_b._speculative
+
+
+@given(
+    prior_tokens=st.lists(st.sampled_from([10, 11, 20, 21, 30]), min_size=0, max_size=12),
+    final_tokens=st.lists(st.sampled_from([10, 11, 20, 21]), min_size=0, max_size=12),
+    include_turn_marker=st.booleans(),
+)
+def test_final_turn_start_and_opened_think_end_invariants(
+    prior_tokens: list[int],
+    final_tokens: list[int],
+    include_turn_marker: bool,
+) -> None:
+    # 30 = <|im_start|>, 20 = <think>, 21 = </think>, 10/11 = ordinary tokens
+    tok_map = {"<|im_start|>": 30, "<think>": 20, "</think>": 21}
+    tokenizer = SimpleNamespace(
+        think_start="<think>",
+        think_start_id=20,
+        think_end="</think>",
+        think_end_id=21,
+        unk_token_id=0,
+        convert_tokens_to_ids=lambda s: tok_map.get(s, 0),
+    )
+    prompt = list(prior_tokens)
+    if include_turn_marker:
+        expected_turn_start = len(prompt)
+        prompt.append(30)
+        prompt.extend(final_tokens)
+    else:
+        prompt.extend(final_tokens)
+        expected_turn_start = (
+            max((i for i, t in enumerate(prompt) if t == 30), default=None)
+        )
+
+    got_turn = final_turn_start(tokenizer, prompt)
+    assert got_turn == expected_turn_start
+
+    sched_open = opened_think_end(prompt, [20], [21], turn_start=got_turn) is not None
+    api_open, _tag = prompt_opens_thinking(tokenizer, "", prompt_token_ids=prompt)
+    assert sched_open is api_open
+
+    if got_turn is not None:
+        span = prompt[got_turn:]
+        last_open = max((i for i, t in enumerate(span) if t == 20), default=-1)
+        expected_open = last_open >= 0 and 21 not in span[last_open + 1 :]
+        assert sched_open is expected_open
