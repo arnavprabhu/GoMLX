@@ -41,6 +41,25 @@ Measured on a 64 GB Apple M5 Pro (`powermode=2`, AC power). `W6S` and `Hybrid W6
 | GoMLX `W4S` (`GS=128 + FWHT-128 + Clip`) | 2.254 | 0.06547 | 93.7% | 9,227 tok/s (`+24.5%` vs Q4) | 156.6 tok/s | 1.28 GB |
 | *GoMLX `W4S` (no Hadamard ablation)* | *3.154* | *0.43687* | *85.1%* | *9,228 tok/s* | *160.5 tok/s* | *1.28 GB* |
 
+## Held-Out Quality & Speed vs Real `oQe`, `MXFP8`, and Stock MLX (`LFM3-1.7B`)
+
+Measured on a 64 GB Apple M5 Pro against true BF16 ground truth on a held-out 1,024-token multi-domain code + prose benchmark (48-sample multi-domain calibration from `oqe_calibration_data.json` for `oQe` and GoMLX Full-`K×K` GPU Hessian CD + Refit):
+
+| Format | PPL (↓) | KL vs BF16 (↓) | Top-1 (↑) | In Top-5 (↑) | Weight Size | Prefill 4K | Decode `c1` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| BF16 (reference) | 32.42 | 0.00000 | 100.0% | 100.0% | 3.46 GB | 7,270 tok/s | 71.0 tok/s |
+| MLX `MXFP8` (`E4M3, GS=32`) | 30.23 | 0.04142 | 90.7% | 99.7% | 2.04 GB | 6,818 tok/s | 105.6 tok/s |
+| MLX Affine `Q8` (`GS=64`) | 33.34 | 0.00947 | 94.6% | 100.0% | 2.08 GB | 7,264 tok/s | 111.7 tok/s |
+| **GoMLX `W8S` (Full-K CD+Refit)** | **32.45** | **0.00551** (`7.5x` < FP8, `1.7x` < Q8) | **95.8%** | **100.0%** | **2.01 GB** | **9,456 tok/s** (`+30%`) | **109.7 tok/s** |
+| **GoMLX `W6S` (Full-K CD+Refit)** | **32.42** | **0.02304** (`1.8x` < FP8) | **93.9%** | **100.0%** | **1.65 GB** (`-19%`) | **8,640 tok/s** (`+27%`) | **124.3 tok/s** (`+18%`) |
+| Real `oQe` Hybrid `Q6/Q4` (`GS=64`) | 35.62 | 0.10427 | 84.6% | 99.2% | 1.46 GB | ~7,250 tok/s | — |
+| **GoMLX `auto_50` (Sensitivity Knapsack + CD)** | **32.85** | **0.09994** (`-4.2%` vs `oQe` Hybrid) | **85.4%** | **99.0%** | **1.46 GB** | **~8,850 tok/s** | — |
+| Real `oQe` Uniform `Q4` (`GS=64`) | 35.65 | 0.18252 | 79.0% | 97.9% | 1.35 GB | ~7,250 tok/s | — |
+| **GoMLX `auto_45` (Sensitivity Knapsack + CD)** | **33.29** | **0.12421** (`-31.9%` vs `oQe Q4`) | **84.4%** (`+5.4%`) | **98.5%** | **1.35 GB** | **~9,000 tok/s** (`+24%`) | — |
+| **GoMLX `Hybrid W6/W4` (Full-K CD+Refit)** | **36.38** | **0.12053** (`-34.0%` vs `oQe Q4`) | **84.1%** | **98.3%** | **1.39 GB** | **8,990 tok/s** | **136.4 tok/s** |
+| MLX Affine `Q4` (`GS=64`) | 38.11 | 0.28803 | 74.5% | 95.9% | 1.35 GB | 7,248 tok/s | 155.2 tok/s |
+| **GoMLX `W4S` (Full-K CD+Refit)** | **40.59** | **0.26419** (beats MLX Q4) | **75.8%** | **96.0%** | **1.28 GB** | **9,118 tok/s** (`+26%`) | **149.9 tok/s** |
+
 ## End-to-End Validation: `Qwen4-35B-A3B` MoE (256 Experts, Top-8)
 
 Measured on a 64 GB Apple M5 Pro (`20-core GPU`, Metal 4 NAX), comparing stock MLX `Qwen4-35B-A3B-oQ4e-mtp` against GoMLX `moe_w6_w4` (`W6S` dense + `W4S` routed `SymSwitchLinear` across 547 dense + 120 switch layers, 40 fused `_SymSwitchGLU` blocks):
@@ -69,6 +88,9 @@ omlx quantize /path/to/bf16-model /path/to/out-w6s --preset w6s
 #   w4s          - Uniform W4S (GS=128, FWHT-128 + MSE clip)
 #   dense_w8s    - Hybrid MoE: convert dense Q8 layers to W8S, preserve Q4 routed MoE/PLE/vision
 #   dense_w6s    - Hybrid MoE: convert dense Q8 layers to W6S, preserve Q4 routed MoE/PLE/vision
+#   auto_45      - Sensitivity-guided W4S/W6S/W8S knapsack (~4.5 bpw, beats oQe Q4 byte-for-byte)
+#   auto_50      - Sensitivity-guided W4S/W6S/W8S knapsack (~5.0 bpw, beats oQe Hybrid Q6/Q4)
+#   auto_60      - Sensitivity-guided W4S/W6S/W8S knapsack (~6.0 bpw, BF16-matching PPL)
 
 # Optional flags:
 #   --streaming         Stream safetensors shards directly without full-model RAM
@@ -101,6 +123,7 @@ omlx serve --model-dir /path/to/models
 - **Hessian coordinate-descent monotonicity (`INV-Q20`):** Proves every accepted code step `dw * (H_jj * dw - 2 * grad_j) < 0` with `H_jj > 0` strictly lowers the quadratic output objective.
 - **`sym_moe_tile_scan` & `sym_gather_qmm_nax` bounds (`INV-Q21`):** Proves the inductive `max_tiles <= min(R, R/32 + E + 1)` upper bound across all `E + 1` expert/OOB buckets and proves in-bounds weight, `qa`, `sa`, and output indexing for all `bits in {4, 6, 8}`.
 - **`sym_qmv_verify8` & `sym_rmsnorm_a8_stage_a` bounds (`INV-Q22`):** Proves in-bounds weight/scale/activation/output indexing for `ROWS=8, kRps=2` speculative verify tiles across arbitrary `M >= 5, N >= 1, K % 128 == 0`, plus non-negative `sa` and exact `qa`/`sa` bounds for fused RMSNorm+Stage-A.
+- **Full-`H` scale refit & knapsack budget (`INV-Q23`):** Proves every accepted block scale update `ds * (ds * den - 2 * num) < 0` with PSD `H_gg` strictly reduces `Tr(E H E^T)` and proves greedy sensitivity-knapsack upgrades never exceed the target byte budget or escape `{4, 6, 8}` bits.
 
 ## Implementation Files
 

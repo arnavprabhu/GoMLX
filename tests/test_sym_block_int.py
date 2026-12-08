@@ -796,3 +796,101 @@ def test_sym_preserve_mtp_streaming_and_save(tmp_path):
     dropped_cfg = json.loads((out_drop / "config.json").read_text())
     assert "mtp.fc_hidden.weight" not in dropped_weights
     assert "mtp_num_hidden_layers" not in dropped_cfg
+
+
+@requires_sym_kernels
+def test_sym_full_gram_cd_refit_and_sensitivity_planner():
+    from omlx.sym_block_int import (
+        collect_sym_layer_hessians,
+        plan_sym_bits_by_sensitivity,
+    )
+
+    class _TinyCalModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed_tokens = nn.Embedding(64, 256)
+            self.w_sensitive = nn.Linear(256, 128, bias=False)
+            self.w_easy = nn.Linear(256, 128, bias=False)
+            self.lm_head = nn.Linear(256, 64, bias=False)
+
+        def __call__(self, x):
+            h = self.embed_tokens(x).astype(mx.bfloat16)
+            a = self.w_sensitive(h)
+            b = self.w_easy(h)
+            return self.lm_head(h) + mx.mean(a + b) * 0.0
+
+    class _FakeTok:
+        def encode(self, text: str):
+            return [((ord(c) + i) % 60) + 1 for i, c in enumerate(text[:64])]
+
+    mx.random.seed(42)
+    m = _TinyCalModel()
+    m.w_sensitive.weight = mx.random.normal((128, 256)).astype(mx.bfloat16) * 0.5
+    m.w_easy.weight = mx.zeros((128, 256), dtype=mx.bfloat16)
+    mx.eval(m.parameters())
+
+    grams = collect_sym_layer_hessians(m, _FakeTok(), hadamard=True, num_samples=4, seq_length=32)
+    assert "w_sensitive" in grams and "w_easy" in grams
+    assert grams["w_sensitive"].shape == (1, 256, 256)
+
+    # Full-K GPU CD + Refit strictly reduces (or matches) full-H quadratic output error vs RTN
+    w = m.w_sensitive.weight
+    H = grams["w_sensitive"][0]
+    pw_rtn, sc_rtn = pack_sym_weights(w, 4, hadamard=True, mse_clip=True)
+    pw_cd, sc_cd = pack_sym_weights(w, 4, hadamard=True, mse_clip=True, hessian=grams["w_sensitive"])
+    w_rot = mx.hadamard_transform(w.astype(mx.float32).reshape(128, 2, 128)).reshape(128, 256)
+    e_rtn = w_rot - fast.sym_dequant(pw_rtn, sc_rtn, 4).astype(mx.float32)
+    e_cd = w_rot - fast.sym_dequant(pw_cd, sc_cd, 4).astype(mx.float32)
+    obj_rtn = float(mx.sum((e_rtn @ H) * e_rtn))
+    obj_cd = float(mx.sum((e_cd @ H) * e_cd))
+    assert obj_cd <= obj_rtn
+
+    # Sensitivity planner allocates higher bits to w_sensitive than w_easy under tight budget
+    plan = plan_sym_bits_by_sensitivity(m, grams, target_bpw=5.2, hadamard=True)
+    assert plan["w_sensitive"] > plan["w_easy"]
+
+
+@requires_sym_kernels
+def test_sym_switch_glu_decode_shares_fwht_across_up_and_gate():
+    from unittest.mock import patch
+    from mlx_lm.models.switch_layers import SwitchGLU
+    from omlx.sym_block_int import (
+        SymSwitchLinear,
+        _clear_sym_rot_memo,
+        install_sym_runtime,
+    )
+
+    E, K, N = 4, 256, 128
+    mx.random.seed(19)
+    glu = SwitchGLU(K, N, E)
+    for attr in ("gate_proj", "up_proj", "down_proj"):
+        in_d = K if attr != "down_proj" else N
+        out_d = N if attr != "down_proj" else K
+        sw = SymSwitchLinear(in_d, out_d, E, bits=4, hadamard=True)
+        sw.nax_min_routes = 10**9
+        pws, scs = [], []
+        for _ in range(E):
+            pw, sc = pack_sym_weights(
+                mx.random.normal((out_d, in_d)).astype(mx.bfloat16) * 0.05, 4, hadamard=True
+            )
+            pws.append(pw); scs.append(sc)
+        sw.weight = mx.contiguous(mx.stack(pws, axis=0))
+        sw.scales = mx.contiguous(mx.stack(scs, axis=0))
+        setattr(glu, attr, sw)
+
+    class _Wrap(nn.Module):
+        def __init__(self, g):
+            super().__init__()
+            self.layers = [nn.Module()]
+            self.layers[0].mlp = nn.Module()
+            self.layers[0].mlp.switch_mlp = g
+
+    install_sym_runtime(_Wrap(glu))
+    _clear_sym_rot_memo()
+    x = mx.random.normal((1, 2, K)).astype(mx.bfloat16)
+    idx = mx.array([[[0, 2], [3, 1]]], dtype=mx.uint32)
+    with patch.object(fast, "sym_fwht_128", wraps=fast.sym_fwht_128) as spy_fwht:
+        out = glu(x, idx)
+        mx.eval(out)
+        # up_proj rotates x once and caches it so gate_proj skips sym_fwht_128!
+        assert spy_fwht.call_count == 1

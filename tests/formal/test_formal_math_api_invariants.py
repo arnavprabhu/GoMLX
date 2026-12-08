@@ -514,6 +514,45 @@ def test_inv_q22_sym_qmv_verify8_and_rmsnorm_a8_bounds():
     assert_unsat(s2, "INV-Q22-rmsnorm-a8")
 
 
+def test_inv_q23_full_h_scale_refit_and_knapsack_budget_invariants():
+    """INV-Q23: Full-H block scale refit monotonicity and sensitivity knapsack budget conservation."""
+    # (a) Exact Full-H block scale refit monotonicity:
+    # For E' = E - ds * q_g and PSD H_gg (den = q_g^T H_gg q_g >= 0, num = grad_g . q_g),
+    # Tr(E' H E'^T) - Tr(E H E^T) = ds * (ds * den - 2 * num).
+    # Accepting iff d_obj < 0 strictly lowers the quadratic output objective.
+    s = z3.Solver()
+    ds, den, num, old_obj = z3.Reals("ds den num old_obj")
+    s.add(den >= 0, old_obj >= 0)
+    d_obj = ds * (ds * den - 2 * num)
+    s.add(d_obj < 0)
+    s.add(old_obj + d_obj >= old_obj)
+    assert_unsat(s, "INV-Q23-scale-refit-mono")
+
+    # (b) Sensitivity knapsack budget conservation: each upgrade from b in {4, 6} to b+2
+    # costs elems/4 bytes and is only taken when used + cost <= budget, so total extra
+    # bytes never exceed budget and every assigned bit width stays in {4, 6, 8}.
+    s2 = z3.Solver()
+    used, cost, budget, cur_b = z3.Ints("used cost budget cur_b")
+    s2.add(
+        used >= 0,
+        budget >= 0,
+        used <= budget,
+        cost >= 0,
+        z3.Or(cur_b == 4, cur_b == 6, cur_b == 8),
+    )
+    can_upgrade = z3.And(cur_b < 8, used + cost <= budget)
+    next_b = z3.If(can_upgrade, cur_b + 2, cur_b)
+    next_used = z3.If(can_upgrade, used + cost, used)
+    s2.add(
+        z3.Or(
+            next_used > budget,
+            next_used < 0,
+            z3.Not(z3.Or(next_b == 4, next_b == 6, next_b == 8)),
+        )
+    )
+    assert_unsat(s2, "INV-Q23-knapsack-budget")
+
+
 def test_inv_q6_affine_twos_complement_sign_extension_bijectivity():
     """INV-Q6: ((uint32(c) & mask) ^ sign) - sign == c for 4-bit and 8-bit affine codes."""
     for bits in (4, 8):

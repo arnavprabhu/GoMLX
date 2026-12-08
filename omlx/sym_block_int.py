@@ -49,9 +49,17 @@ PRESETS: dict[str, tuple[int, int]] = {
     "moe_w8_w4": (8, 4),
     "dense_w6s": (6, 6),
     "dense_w8s": (8, 8),
+    "auto_45": (6, 4),
+    "auto_50": (6, 4),
+    "auto_60": (6, 6),
 }
 _DENSE_ONLY_PRESETS = frozenset(("dense_w6s", "dense_w8s"))
 _MOE_EXPERT_PRESETS = frozenset(("moe_w6_w4", "moe_w8_w4"))
+_AUTO_BUDGET_BPW: dict[str, float] = {
+    "auto_45": 4.50,
+    "auto_50": 5.00,
+    "auto_60": 6.00,
+}
 
 
 class _SymRotMemo(threading.local):
@@ -242,9 +250,11 @@ def _hessian_refine_codes(
     hessian: mx.array,
     qmax: float,
     *,
+    qmin: float | None = None,
     sweeps: int = 2,
 ) -> mx.array:
     """Vectorized coordinate-descent rounding minimizing ``Tr((W - Wq) H (W - Wq)^T)``."""
+    lo = -qmax if qmin is None else float(qmin)
     N, G, B = int(wf.shape[0]), int(wf.shape[1]), int(wf.shape[2])
     if hessian.shape != (G, B, B):
         raise ValueError(
@@ -259,30 +269,83 @@ def _hessian_refine_codes(
     h_diag = mx.maximum(mx.diagonal(H, axis1=-2, axis2=-1), 1e-12)  # [G, 128]
 
     for _ in range(sweeps):
-        # Update each coordinate j across all G blocks and N output rows at once.
-        # Compute full gradient E @ H once per sweep and maintain it via rank-1 updates.
         grad = mx.matmul(err, H)  # [G, N, 128]
         for j in range(B):
-            g_j = grad[:, :, j]  # [G, N]
-            hd_j = h_diag[:, j : j + 1]  # [G, 1]
-            s_j = s_gn[:, :, 0]  # [G, N]
+            g_j = grad[:, :, j]
+            hd_j = h_diag[:, j : j + 1]
+            s_j = s_gn[:, :, 0]
             denom = mx.maximum(s_j * hd_j, 1e-12)
             raw_step = mx.clip(mx.round(g_j / denom), -1.0, 1.0)
             old_q = q_gn[:, :, j]
-            new_q = mx.clip(old_q + raw_step, -qmax, qmax)
+            new_q = mx.clip(old_q + raw_step, lo, qmax)
             step = new_q - old_q
             dw = step * s_j
-            # Exact quadratic objective change: dw * (H_jj * dw - 2 * grad_j)
             d_obj = dw * (hd_j * dw - 2.0 * g_j)
             accept = (s_j > 0.0) & (step != 0.0) & (d_obj < 0.0)
             eff_step = mx.where(accept, step, 0.0)
             eff_dw = eff_step * s_j
             q_gn = q_gn.at[:, :, j].add(eff_step)
             err = err.at[:, :, j].add(-eff_dw)
-            # Rank-1 update of grad = err @ H: grad -= eff_dw[:, :, None] * H[:, j:j+1, :]
             grad = grad - eff_dw[:, :, None] * H[:, j : j + 1, :]
 
     return mx.round(q_gn).astype(mx.int32).transpose(1, 0, 2)
+
+
+def _hessian_refine_full_gpu(
+    wf: mx.array,
+    scales_f: mx.array,
+    q_blk: mx.array,
+    gram_full: mx.array,
+    bits: int,
+    scale_dtype: mx.Dtype,
+    *,
+    rounds: int = 2,
+    refit_scales: bool = True,
+) -> tuple[mx.array, mx.array]:
+    """Full-KxK GPU coordinate descent + exact Full-H block scale refit."""
+    from . import oq
+
+    N, G, B = int(wf.shape[0]), int(wf.shape[1]), int(wf.shape[2])
+    K = G * B
+    qmin = float(-(1 << (bits - 1)))
+    H = gram_full.astype(mx.float32)
+    if H.ndim == 2:
+        H = H[None]
+    H0 = H[0]
+    w3 = wf.reshape(1, N, K)
+    u3 = (q_blk.astype(mx.float32) - qmin).reshape(1, N, K)
+    cur_s = scales_f
+    n_rounds = 1 if bits == 8 else max(1, rounds)
+
+    for _ in range(n_rounds):
+        s64 = mx.repeat(cur_s, 2, axis=-1)[None]
+        b64 = qmin * s64
+        u3, _, _ = oq._refine_code_block(w3, u3, s64, b64, H, bits, 64)
+        mx.eval(u3)
+        if refit_scales:
+            q_cur = u3[0] + qmin
+            err = w3[0] - q_cur * mx.repeat(cur_s, B, axis=-1)
+            grad = err @ H0
+            new_s_cols: list[mx.array] = []
+            for g in range(G):
+                c0, c1 = g * B, (g + 1) * B
+                qg = q_cur[:, c0:c1]
+                Hgg = H0[c0:c1, c0:c1]
+                den = mx.sum((qg @ Hgg) * qg, axis=-1)
+                num = mx.sum(grad[:, c0:c1] * qg, axis=-1)
+                ds = mx.where(den > 1e-12, num / mx.maximum(den, 1e-12), 0.0)
+                sg = cur_s[:, g]
+                s_cand = mx.maximum(sg + ds, 0.0).astype(scale_dtype).astype(mx.float32)
+                eff_ds = s_cand - sg
+                d_obj = eff_ds * (eff_ds * den - 2.0 * num)
+                eff_ds = mx.where(d_obj < 0.0, eff_ds, 0.0)
+                new_s_cols.append(sg + eff_ds)
+                grad = grad - (eff_ds[:, None] * qg) @ H0[c0:c1, :]
+            cur_s = mx.stack(new_s_cols, axis=-1)
+            mx.eval(cur_s)
+
+    q_out = mx.round(u3[0] + qmin).astype(mx.int32).reshape(N, G, B)
+    return q_out, cur_s
 
 
 def pack_sym_weights(
@@ -298,9 +361,9 @@ def pack_sym_weights(
 
     Returns ``(packed_weight uint32 [N, K*bits/32], scales [N, K/128])``.
     Optional ``imatrix`` (``[K]`` diagonal importance) and ``hessian``
-    (``[K/128, 128, 128]`` per-block rotated Gram matrix) improve scale
-    selection and perform monotonically non-increasing Hessian rounding
-    refinement.
+    (either block-diagonal ``[K/128, 128, 128]`` or full rotated Gram
+    ``[K, K]`` / ``[1, K, K]``) improve scale selection and run monotonically
+    non-increasing Hessian rounding refinement.
     """
     if bits not in SYM_SUPPORTED_BITS:
         raise ValueError(f"Unsupported bits={bits}; expected one of {SYM_SUPPORTED_BITS}")
@@ -309,60 +372,124 @@ def pack_sym_weights(
     N, K = int(weight.shape[0]), int(weight.shape[1])
     if K % SYM_GROUP_SIZE != 0:
         raise ValueError(f"K={K} must be a multiple of {SYM_GROUP_SIZE}")
-    if weight.dtype not in (mx.float16, mx.bfloat16):
-        weight = weight.astype(mx.bfloat16)
+    dt = weight.dtype if weight.dtype in (mx.float16, mx.bfloat16) else mx.bfloat16
 
     G = K // SYM_GROUP_SIZE
-    w_rot = fast.sym_fwht_128(mx.contiguous(weight)) if hadamard else weight
-    wf = w_rot.astype(mx.float32).reshape(N, G, SYM_GROUP_SIZE)
+    wf = weight.astype(mx.float32).reshape(N, G, SYM_GROUP_SIZE)
+    if hadamard:
+        wf = mx.hadamard_transform(wf)
+    qmin = float(-(1 << (bits - 1)))
     qmax = float((1 << (bits - 1)) - 1)
     amax = mx.max(mx.abs(wf), axis=-1)
+    rms = mx.sqrt(mx.mean(wf * wf, axis=-1))
 
+    is_full_gram = False
     chan_weights: mx.array | None = None
     if hessian is not None:
-        if hessian.shape != (G, SYM_GROUP_SIZE, SYM_GROUP_SIZE):
+        if hessian.shape == (K, K) or hessian.shape == (1, K, K):
+            is_full_gram = True
+            h_mat = hessian[0] if hessian.ndim == 3 else hessian
+            chan_weights = mx.maximum(
+                mx.diagonal(h_mat.astype(mx.float32)), 1e-12
+            ).reshape(1, G, SYM_GROUP_SIZE)
+        elif hessian.shape == (G, SYM_GROUP_SIZE, SYM_GROUP_SIZE):
+            chan_weights = mx.maximum(
+                mx.diagonal(hessian.astype(mx.float32), axis1=-2, axis2=-1), 1e-12
+            )[None, :, :]
+        else:
             raise ValueError(
-                f"Expected hessian shape ({G}, {SYM_GROUP_SIZE}, {SYM_GROUP_SIZE}), "
-                f"got {hessian.shape}"
+                f"Expected hessian shape ({G}, {SYM_GROUP_SIZE}, {SYM_GROUP_SIZE}) "
+                f"or ({K}, {K}), got {hessian.shape}"
             )
-        chan_weights = mx.maximum(
-            mx.diagonal(hessian.astype(mx.float32), axis1=-2, axis2=-1), 1e-12
-        )[None, :, :]
     elif imatrix is not None:
         imp = mx.maximum(imatrix.astype(mx.float32).reshape(G, SYM_GROUP_SIZE), 1e-12)
         if hadamard:
-            # Diagonal of H diag(imp) H^T is the per-block mean of imp.
             imp = mx.broadcast_to(
                 mx.mean(imp, axis=-1, keepdims=True), (G, SYM_GROUP_SIZE)
             )
         chan_weights = imp[None, :, :]
 
+    scales_f = mx.where(amax > 0, amax / qmax, 0.0).astype(dt).astype(mx.float32)
     if mse_clip and bits < 8:
-        # Per-block grid search for (importance/Hessian-weighted) MSE-optimal clip.
-        best_err = mx.full(amax.shape, float("inf"), dtype=mx.float32)
-        best_amax = amax
-        alphas = (0.78, 0.84, 0.90, 0.95, 1.00) if bits == 4 else (0.86, 0.92, 0.96, 1.00)
-        for alpha in alphas:
-            cand = amax * alpha
-            sc_f = mx.where(cand > 0, cand / qmax, 0.0)
-            inv = mx.where(sc_f > 0, 1.0 / sc_f, 0.0)
-            q_c = mx.clip(mx.round(wf * inv[..., None]), -qmax, qmax)
-            sq_err = (wf - q_c * sc_f[..., None]) ** 2
-            if chan_weights is not None:
-                err = mx.sum(sq_err * chan_weights, axis=-1)
-            else:
-                err = mx.mean(sq_err, axis=-1)
+        if bits == 4:
+            rms_mults = (
+                0.24, 0.26, 0.28, 0.30, 0.32, 0.34, 0.36, 0.38,
+                0.40, 0.42, 0.44, 0.46, 0.48, 0.50, 0.52, 0.54, 0.56,
+            )
+            amax_mults = (0.72, 0.80, 0.88, 0.95, 1.00)
+        else:
+            rms_mults = (
+                0.065, 0.072, 0.078, 0.085, 0.092, 0.098,
+                0.105, 0.112, 0.120, 0.128, 0.136, 0.145,
+            )
+            amax_mults = (0.85, 0.92, 0.96, 1.00)
+        cands = [rms * f for f in rms_mults] + [amax * (a / qmax) for a in amax_mults]
+        best_err = mx.full((N, G), float("inf"), dtype=mx.float32)
+        best_s = scales_f
+        for s_raw in cands:
+            s_c = s_raw.astype(dt).astype(mx.float32)
+            inv_c = mx.where(s_c > 0, 1.0 / mx.maximum(s_c, 1e-30), 0.0)
+            q_c = mx.clip(mx.round(wf * inv_c[..., None]), qmin, qmax)
+            sq_err = (wf - q_c * s_c[..., None]) ** 2
+            err = (
+                mx.sum(sq_err * chan_weights, axis=-1)
+                if chan_weights is not None
+                else mx.mean(sq_err, axis=-1)
+            )
             better = err < best_err
             best_err = mx.where(better, err, best_err)
-            best_amax = mx.where(better, cand, best_amax)
-        amax = best_amax
+            best_s = mx.where(better, s_c, best_s)
+        # Closed-form alternating WLS refit (bf16-aware monotonic acceptance)
+        for _ in range(3):
+            inv_c = mx.where(best_s > 0, 1.0 / mx.maximum(best_s, 1e-30), 0.0)
+            q_c = mx.clip(mx.round(wf * inv_c[..., None]), qmin, qmax)
+            if chan_weights is not None:
+                num = mx.sum((wf * q_c) * chan_weights, axis=-1)
+                den = mx.sum((q_c * q_c) * chan_weights, axis=-1)
+            else:
+                num = mx.sum(wf * q_c, axis=-1)
+                den = mx.sum(q_c * q_c, axis=-1)
+            s_fit = mx.where(
+                den > 0, mx.maximum(num / mx.maximum(den, 1e-30), 0.0), best_s
+            )
+            s_c = s_fit.astype(dt).astype(mx.float32)
+            inv_n = mx.where(s_c > 0, 1.0 / mx.maximum(s_c, 1e-30), 0.0)
+            q_n = mx.clip(mx.round(wf * inv_n[..., None]), qmin, qmax)
+            sq_err = (wf - q_n * s_c[..., None]) ** 2
+            err_n = (
+                mx.sum(sq_err * chan_weights, axis=-1)
+                if chan_weights is not None
+                else mx.mean(sq_err, axis=-1)
+            )
+            take = err_n < best_err
+            best_err = mx.where(take, err_n, best_err)
+            best_s = mx.where(take, s_c, best_s)
+        scales_f = best_s
+    elif mse_clip and bits == 8 and chan_weights is not None:
+        best_err = mx.full((N, G), float("inf"), dtype=mx.float32)
+        best_s = scales_f
+        for alpha in (0.96, 0.98, 1.00, 1.005):
+            s_c = (amax * (alpha / qmax)).astype(dt).astype(mx.float32)
+            inv_c = mx.where(s_c > 0, 1.0 / mx.maximum(s_c, 1e-30), 0.0)
+            q_c = mx.clip(mx.round(wf * inv_c[..., None]), qmin, qmax)
+            err = mx.sum(((wf - q_c * s_c[..., None]) ** 2) * chan_weights, axis=-1)
+            better = err < best_err
+            best_err = mx.where(better, err, best_err)
+            best_s = mx.where(better, s_c, best_s)
+        scales_f = best_s
 
-    scales = mx.where(amax > 0, amax / qmax, 0.0).astype(weight.dtype)
-    scales_f = scales.astype(mx.float32)
-    inv = mx.where(scales_f > 0, 1.0 / scales_f, 0.0)
-    q_blk = mx.clip(mx.round(wf * inv[..., None]), -qmax, qmax).astype(mx.int32)
+    inv = mx.where(scales_f > 0, 1.0 / mx.maximum(scales_f, 1e-30), 0.0)
+    q_blk = mx.clip(mx.round(wf * inv[..., None]), qmin, qmax).astype(mx.int32)
     if hessian is not None:
-        q_blk = _hessian_refine_codes(wf, scales_f, q_blk, hessian, qmax)
+        if is_full_gram:
+            q_blk, scales_f = _hessian_refine_full_gpu(
+                wf, scales_f, q_blk, hessian, bits, dt, refit_scales=mse_clip
+            )
+        else:
+            q_blk = _hessian_refine_codes(
+                wf, scales_f, q_blk, hessian, qmax, qmin=qmin
+            )
+    scales = scales_f.astype(dt)
     q = q_blk.reshape(N, K // 16, 4, 4)
 
     if bits == 8:
@@ -680,8 +807,9 @@ class SymSwitchLinear(nn.Module):
                     x_src = x_src.astype(self.scales.dtype)
                 x_2d = mx.contiguous(x_src.reshape(x_rows, K))
                 if effective_hadamard and total_routes > x_rows:
-                    # Share one FWHT-128 across all top_k experts per token.
+                    # Share one FWHT-128 across all top_k experts and sibling up/gate projections.
                     x_2d = fast.sym_fwht_128(x_2d)
+                    _remember_sym_rot(x, x_2d.reshape(x.shape))
                     effective_hadamard = False
                 out = fast.sym_gather_qmv(
                     x_2d,
@@ -1267,6 +1395,7 @@ def convert_model_to_sym_block_int(
     quantize_experts: bool = False,
     imatrices: dict[str, mx.array] | None = None,
     hessians: dict[str, mx.array] | None = None,
+    bit_plan: dict[str, int] | None = None,
     a8_min_tokens: int = _DEFAULT_A8_MIN_TOKENS,
 ) -> dict[str, Any]:
     """Replace eligible linear and optional MoE switch modules with symmetric block-int.
@@ -1315,15 +1444,18 @@ def convert_model_to_sym_block_int(
             continue
         if "embed" in path or path.endswith("lm_head"):
             continue
-        bits = (
-            dense_bits
-            if dense_only
-            else (
-                mlp_bits
-                if (is_switch or _is_mlp_body_path(path, total_layers))
-                else dense_bits
+        if bit_plan is not None and path in bit_plan:
+            bits = int(bit_plan[path])
+        else:
+            bits = (
+                dense_bits
+                if dense_only
+                else (
+                    mlp_bits
+                    if (is_switch or _is_mlp_body_path(path, total_layers))
+                    else dense_bits
+                )
             )
-        )
         targets.append((path, mod, bits, is_switch))
 
     for path, mod, bits, is_switch in targets:
@@ -1917,21 +2049,53 @@ def estimate_sym_block_int(
     }
 
 
-def collect_sym_layer_hessians(
-    model: nn.Module,
-    tokenizer: Any,
-    *,
-    hadamard: bool = True,
-    num_samples: int = 8,
-    seq_length: int = 256,
-    progress_cb: Callable[..., None] | None = None,
-) -> dict[str, mx.array]:
-    """Collect per-module rotated block Hessians ``[K/128, 128, 128]`` via calibration forwards."""
+_GRAM_HOOK_SUBCLASSES: dict[type, type] = {}
+
+
+class _SymGramHook:
+    """Linear subclass mixin accumulating rotated input Gram matrices X_rot^T X_rot."""
+
+    def __call__(self, x: mx.array) -> mx.array:
+        p = self._sym_gram_path
+        k_dim = self._sym_gram_k
+        hadamard = self._sym_gram_hadamard
+        grams = self._sym_gram_store
+        counts = self._sym_gram_counts
+        x2 = mx.stop_gradient(x.reshape(-1, k_dim)).astype(mx.float32)
+        if hadamard:
+            x2 = mx.hadamard_transform(
+                x2.reshape(-1, k_dim // SYM_GROUP_SIZE, SYM_GROUP_SIZE)
+            ).reshape(-1, k_dim)
+        g = x2.T @ x2
+        mx.eval(g)
+        if p not in grams:
+            grams[p] = g
+            counts[p] = int(x2.shape[0])
+        else:
+            grams[p] = grams[p] + g
+            counts[p] += int(x2.shape[0])
+            mx.eval(grams[p])
+        return super().__call__(x)
+
+
+def _load_sym_calibration_texts(num_samples: int) -> list[str]:
     calib_file = Path(__file__).parent / "oqe_calibration_data.json"
     texts: list[str] = []
     if calib_file.is_file():
         raw = json.loads(calib_file.read_text())
-        if isinstance(raw, list):
+        if isinstance(raw, dict):
+            cats = [k for k, v in raw.items() if isinstance(v, list) and v]
+            per_cat = max(1, (num_samples + max(1, len(cats)) - 1) // max(1, len(cats)))
+            for i in range(per_cat):
+                for c in cats:
+                    if i < len(raw[c]):
+                        item = raw[c][i]
+                        texts.append(
+                            str(item.get("text", item))
+                            if isinstance(item, dict)
+                            else str(item)
+                        )
+        elif isinstance(raw, list):
             texts = [
                 str(item.get("text", item)) if isinstance(item, dict) else str(item)
                 for item in raw
@@ -1941,33 +2105,49 @@ def collect_sym_layer_hessians(
             "The quick brown fox jumps over the lazy dog. " * 16,
             "def fibonacci(n):\n    return n if n < 2 else fibonacci(n-1) + fibonacci(n-2)\n" * 8,
         ]
-    texts = texts[: max(1, num_samples)]
+    return texts[: max(1, num_samples)]
 
-    captured: dict[str, list[mx.array]] = {}
-    originals: list[nn.Module] = []
+
+def collect_sym_layer_hessians(
+    model: nn.Module,
+    tokenizer: Any,
+    *,
+    hadamard: bool = True,
+    num_samples: int = 48,
+    seq_length: int = 256,
+    progress_cb: Callable[..., None] | None = None,
+) -> dict[str, mx.array]:
+    """Collect per-module full rotated Gram matrices ``[1, K, K]`` via calibration forwards."""
+    from . import oq
+
+    texts = _load_sym_calibration_texts(num_samples)
+    grams: dict[str, mx.array] = {}
+    counts: dict[str, int] = {}
+    hooked: list[nn.Module] = []
+
     for path, mod in model.named_modules():
         if not isinstance(mod, nn.Linear):
             continue
-        if "embed" in path or path.endswith("lm_head"):
+        if "embed" in path or path.endswith("lm_head") or "vision" in path:
             continue
         in_dims = int(mod.weight.shape[1])
         if in_dims % SYM_GROUP_SIZE != 0:
             continue
-        orig_call = mod.__call__
+        base = type(mod)
+        hcls = _GRAM_HOOK_SUBCLASSES.get(base)
+        if hcls is None:
+            hcls = type(f"SymGram{base.__name__}", (_SymGramHook, base), {})
+            _GRAM_HOOK_SUBCLASSES[base] = hcls
+        object.__setattr__(mod, "_sym_gram_orig_cls", base)
+        object.__setattr__(mod, "_sym_gram_path", path)
+        object.__setattr__(mod, "_sym_gram_k", in_dims)
+        object.__setattr__(mod, "_sym_gram_hadamard", bool(hadamard))
+        object.__setattr__(mod, "_sym_gram_store", grams)
+        object.__setattr__(mod, "_sym_gram_counts", counts)
+        mod.__class__ = hcls
+        hooked.append(mod)
 
-        def _make_hook(p: str, fn: Any):
-            def _hook(x: mx.array):
-                if p not in captured:
-                    captured[p] = []
-                if len(captured[p]) < num_samples:
-                    captured[p].append(mx.stop_gradient(x.reshape(-1, x.shape[-1])))
-                return fn(x)
-
-            return _hook
-
-        originals.append(mod)
-        object.__setattr__(mod, "__call__", _make_hook(path, orig_call))
-
+    runner = getattr(model, "language_model", model)
     try:
         for idx, text in enumerate(texts):
             if progress_cb is not None:
@@ -1977,21 +2157,98 @@ def collect_sym_layer_hessians(
                     f"Calibration sample {idx + 1}/{len(texts)}",
                 )
             ids = tokenizer.encode(text)[:seq_length]
-            if len(ids) < 2:
+            if len(ids) < 16:
                 continue
-            out = model(mx.array([ids], dtype=mx.int32))
-            mx.eval(out)
+            out = runner(mx.array([ids], dtype=mx.int32))
+            mx.eval(getattr(out, "logits", out))
     finally:
-        for mod in originals:
-            object.__delattr__(mod, "__call__")
+        for mod in hooked:
+            mod.__class__ = mod._sym_gram_orig_cls
 
     hessians: dict[str, mx.array] = {}
-    for path, xs in captured.items():
-        x_cat = mx.concatenate(xs, axis=0)
-        hessians[path] = compute_block_hessian(x_cat, hadamard=hadamard)
-        mx.eval(hessians[path])
+    for path, gram in grams.items():
+        hessians[path] = oq._shrunk_gram(gram / float(max(1, counts[path])))
     mx.clear_cache()
     return hessians
+
+
+def plan_sym_bits_by_sensitivity(
+    model: nn.Module,
+    hessians: dict[str, mx.array],
+    target_bpw: float,
+    *,
+    hadamard: bool = True,
+) -> dict[str, int]:
+    """Greedy Hessian-sensitivity knapsack allocating W4S/W6S/W8S to match ``target_bpw``."""
+    sens: dict[str, tuple[dict[int, float], int]] = {}
+    total_elems = 0
+    for path, mod in model.named_modules():
+        if path not in hessians or not isinstance(mod, nn.Linear):
+            continue
+        w = mod.weight
+        N, K = int(w.shape[0]), int(w.shape[1])
+        G = K // SYM_GROUP_SIZE
+        dt = w.dtype if w.dtype in (mx.float16, mx.bfloat16) else mx.bfloat16
+        wf = w.astype(mx.float32).reshape(N, G, SYM_GROUP_SIZE)
+        if hadamard:
+            wf = mx.hadamard_transform(wf)
+        H = hessians[path]
+        h_diag = (
+            mx.maximum(mx.diagonal(H[0] if H.ndim == 3 and H.shape[0] == 1 else H), 1e-12)
+            .astype(mx.float32)
+            .reshape(1, G, SYM_GROUP_SIZE)
+            if H.ndim == 2 or (H.ndim == 3 and H.shape[0] == 1)
+            else mx.maximum(mx.diagonal(H.astype(mx.float32), axis1=-2, axis2=-1), 1e-12)[None]
+        )
+        sig = max(float(mx.sum((wf * wf) * h_diag).item()), 1e-12)
+        amax = mx.max(mx.abs(wf), axis=-1)
+        rms = mx.sqrt(mx.mean(wf * wf, axis=-1))
+        errs: dict[int, float] = {}
+        for b in SYM_SUPPORTED_BITS:
+            qmin = float(-(1 << (b - 1)))
+            qmax = float((1 << (b - 1)) - 1)
+            if b == 4:
+                s = (rms * 0.35).astype(dt).astype(mx.float32)
+            elif b == 6:
+                s = (rms * 0.10).astype(dt).astype(mx.float32)
+            else:
+                s = mx.where(amax > 0, amax / qmax, 0.0).astype(dt).astype(mx.float32)
+            inv = mx.where(s > 0, 1.0 / mx.maximum(s, 1e-30), 0.0)
+            q = mx.clip(mx.round(wf * inv[..., None]), qmin, qmax)
+            errs[b] = float(mx.sum(((wf - q * s[..., None]) ** 2) * h_diag).item()) / sig
+        elems = N * K
+        sens[path] = (errs, elems)
+        total_elems += elems
+
+    plan = {p: 4 for p in sens}
+    # Base W4S uses 4.125 bpw (4 bits weight + 0.125 bits scale per element).
+    extra_bpw = max(0.0, float(target_bpw) - 4.125)
+    extra_bytes_budget = int((extra_bpw * total_elems) / 8.0)
+    used = 0
+    while True:
+        best_p: str | None = None
+        best_next_b = 4
+        best_ratio = 0.0
+        best_cost = 0
+        for p, (errs, elems) in sens.items():
+            cur_b = plan[p]
+            if cur_b >= 8:
+                continue
+            nxt_b = 6 if cur_b == 4 else 8
+            cost = elems // 4  # +2 bits per weight = elems / 4 bytes
+            if used + cost > extra_bytes_budget:
+                continue
+            ratio = (errs[cur_b] - errs[nxt_b]) / max(1, cost)
+            if ratio > best_ratio:
+                best_ratio = ratio
+                best_p = p
+                best_next_b = nxt_b
+                best_cost = cost
+        if best_p is None:
+            break
+        plan[best_p] = best_next_b
+        used += best_cost
+    return plan
 
 
 def _pack_float_tensor(
@@ -2295,7 +2552,8 @@ def quantize_checkpoint(
     max_shard_bytes: int = 4_500_000_000,
 ) -> dict[str, Any]:
     """Convert a local checkpoint to ``gomlx_sym_block_int`` and save it."""
-    if streaming and not hessian_refine:
+    use_auto = preset in _AUTO_BUDGET_BPW
+    if streaming and not hessian_refine and not use_auto:
         return quantize_checkpoint_streaming(
             src_dir,
             out_dir,
@@ -2346,11 +2604,16 @@ def quantize_checkpoint(
         resolved_vlm = False
 
     hessians: dict[str, mx.array] | None = None
-    if hessian_refine:
+    bit_plan: dict[str, int] | None = None
+    if hessian_refine or use_auto:
         tok = getattr(tokenizer, "tokenizer", tokenizer)
         hessians = collect_sym_layer_hessians(
             model, tok, hadamard=hadamard, progress_cb=progress_cb
         )
+        if use_auto:
+            bit_plan = plan_sym_bits_by_sensitivity(
+                model, hessians, _AUTO_BUDGET_BPW[preset], hadamard=hadamard
+            )
 
     if progress_cb is not None:
         progress_cb("quantizing", 50.0, f"Packing {preset} weights...")
@@ -2362,6 +2625,7 @@ def quantize_checkpoint(
         include_quantized=include_quantized,
         quantize_experts=quantize_experts,
         hessians=hessians,
+        bit_plan=bit_plan,
     )
     quant_config["is_vlm"] = resolved_vlm
     quant_config["preserve_mlx_quantization"] = has_src_mlx_quant and (
