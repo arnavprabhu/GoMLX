@@ -6,36 +6,67 @@
   </picture>
 </p>
 
-<h1 align="center">oMLX</h1>
-<p align="center"><b>LLM inference, optimized for your Mac</b><br>Continuous batching and tiered KV caching, managed directly from your menu bar.</p>
+<h1 align="center">GoMLX</h1>
+<p align="center"><b>Apple M5 NAX & Symmetric Block-Integer optimized LLM inference for macOS</b><br>A performance-focused fork of <a href="https://github.com/jundot/omlx"><b>jundot/omlx</b></a> with custom Metal 4 NAX kernels, Hadamard-rotated <code>W8S</code>/<code>W6S</code>/<code>W4S</code> quantization, and Qwen4/DFlash2 optimizations.</p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License">
   <img src="https://img.shields.io/badge/python-3.11--3.13-green" alt="Python 3.11-3.13">
-  <img src="https://img.shields.io/badge/platform-Apple%20Silicon-black?logo=apple" alt="Apple Silicon">
+  <img src="https://img.shields.io/badge/platform-Apple%20Silicon%20(M1--M5%20NAX)-black?logo=apple" alt="Apple Silicon">
+  <img src="https://img.shields.io/badge/upstream-jundot%2Fomlx-informational" alt="Upstream jundot/omlx">
 </p>
 
 <p align="center">
-  <a href="mailto:junkim.dot@gmail.com">junkim.dot@gmail.com</a> · <a href="https://omlx.ai/me">https://omlx.ai/me</a>
-</p>
-
-<p align="center">
+  <a href="#whats-new-in-gomlx">What's New in GoMLX</a> ·
+  <a href="docs/SYM_BLOCK_INT.md">Symmetric Block-Integer Quantization</a> ·
   <a href="#install">Install</a> ·
   <a href="#quickstart">Quickstart</a> ·
   <a href="#features">Features</a> ·
-  <a href="#models">Models</a> ·
-  <a href="#cli-configuration">CLI Configuration</a> ·
-  <a href="https://omlx.ai/benchmarks">Benchmarks</a> ·
-  <a href="https://omlx.ai">oMLX.ai</a>
+  <a href="#acknowledgments">Acknowledgments</a>
 </p>
 
-<p align="center">
-  <b>English</b> ·
-  <a href="README.zh.md">中文</a> ·
-  <a href="README.ko.md">한국어</a> ·
-  <a href="README.ja.md">日本語</a> ·
-  <a href="README.it.md">Italiano</a>
-</p>
+---
+
+> **Upstream Credit:** GoMLX is forked from **[jundot/omlx](https://github.com/jundot/omlx)** (Apache 2.0) by [Jun Kim](https://omlx.ai/me) and contributors. All core serving, continuous batching, tiered hot/SSD KV caching, admin dashboard, and macOS menu-bar app architecture come from upstream oMLX. GoMLX builds on top of `jundot/omlx` to push Apple M5 Metal 4 NAX integer quantization and prefill/decode throughput.
+
+## What's New in GoMLX
+
+### 1. Custom M5 NAX Symmetric Block-Integer Quantization (`W8S` / `W6S` / `W4S`, `GS=128`)
+Apple M5 NAX has no native FP8xFP8 tensor unit, so FP8/MXFP8 falls back to BF16 dequant (`30.5 TFLOPS` on M5 Pro) while paying 8-bit decode bandwidth. GoMLX adds a full symmetric zero-point-free block-integer subsystem ([docs/SYM_BLOCK_INT.md](docs/SYM_BLOCK_INT.md)):
+- **Metal 4 NAX prefill GEMM (`sym_int_nax.metal`):** `W8S` (**51.0 TOPS**), `W4S` (**45.7 TOPS**), and `W6S` (**42.2 TOPS**) at `GS=128` with zero bias metadata, zero activation code sums (`Ra`), and one unified natural-order Stage A across all bit widths.
+- **Fused in-register block-Hadamard (`FWHT-128`):** Smears weight & activation outliers per 128-element block inside Stage A (`0.305 ms` on `[8192, 2048]`, zero extra DRAM passes) and in `6.0 us` on decode, cutting `W4S` KL-divergence by **6.7x**.
+- **Lossless BF16/FP16 decode GEMV (`sym_qmv`):** Batch-1 decode dequantizes symmetric weights in registers (`scale * q`, 1 FMA, no activation quantization).
+- **CLI quantizer & transparent `omlx serve` loader:** `omlx quantize <model> <out> --preset w6s|w8s|hybrid_w6_w4|hybrid_w8_w4|w4s`.
+
+#### Verified `LFM3-1.7B` Benchmark (64 GB Apple M5 Pro, `powermode=2`)
+
+| Format | PPL | KL vs BF16 | Top-1 Match | Prefill 4K | Decode `c1` | Weight Size |
+|---|---:|---:|---:|---:|---:|---:|
+| BF16 (reference) | 2.154 | 0.00000 | 100.0% | 7,455 tok/s | 74.7 tok/s | 3.46 GB |
+| Native MLX `MXFP8` (E4M3, `GS=32`) | 2.170 | 0.00842 | 97.3% | 6,992 tok/s | 112.7 tok/s | 2.04 GB |
+| **GoMLX `W8S` (`GS=128 + FWHT-128`)** | **2.148** | **0.00102** (`8.3x` lower) | **99.3%** | **9,570 tok/s** (`+36.9%`) | 112.1 tok/s | 2.01 GB |
+| **GoMLX `W6S` (`GS=128 + FWHT-128 + Clip`)** | **2.173** | **0.00530** (`1.6x` lower) | **98.1%** | **8,727 tok/s** (`+24.8%`) | **129.3 tok/s** (`+14.7%`) | **1.65 GB** (`-19%`) |
+| **GoMLX `Hybrid W8/W4` (`FWHT-128 + Clip`)** | 2.194 | 0.03509 | 96.1% | **9,373 tok/s** (`+34.1%`) | **140.3 tok/s** (`+24.5%`) | 1.50 GB (`-26%`) |
+| **GoMLX `Hybrid W6/W4` (`FWHT-128 + Clip`)** | 2.203 | 0.03553 | 96.0% | **9,079 tok/s** (`+29.9%`) | **146.2 tok/s** (`+29.7%`) | 1.39 GB (`-32%`) |
+| MLX Affine Q4 (`GS=64`) | 2.200 | 0.06885 | 94.0% | 7,409 tok/s | 161.3 tok/s | 1.35 GB |
+
+> **`GoMLX W6S` strictly dominates native `MXFP8 E4M3` across all four axes:** `1.6x` lower KL-divergence, `+24.8%` faster prefill, `+14.7%` faster decode, and `-19%` smaller weights.
+
+### 2. M5 INT8 NAX Prefill, Qwen4 & DFlash2 Optimizations
+- **Single-pass vectorized `oq_a8` Stage A (`oq_a8.metal`):** Replaces 3–4 dispatches + copies/transposes with one vectorized pass (`0.73 ms -> 0.17–0.20 ms` on `[8192, 2048]`, `0.90 ms -> 0.30 ms` / `332 GB/s` on `[65536, 512]`, bit-exact).
+- **Q8-A8 `cb`-folding & `GS=128` (`oq_q8_a8_nax.metal`):** `44.2 -> 46.9 TOPS` (bit-exact) and routes Qwen4's 40 `shared_expert` Q8 `GS=128` MLPs onto INT8 NAX.
+- **Shared Stage A on Qwen4 GDN & QSA:** Shares one Stage A across `(in_proj_qkv, in_proj_z)` and `(q_proj, k_proj, v_proj, index_qk_proj)` and routes `index_qk_proj` to Q8-A8.
+- **Language-adaptive pruned DFlash2 draft `lm_head` & QSA KV reserve fix:** Cuts draft head compute on 248K-vocab Qwen4 while staying 100% lossless (6/6 exact greedy match), and eliminates redundant QSA KV cache reallocations.
+
+#### Verified `Qwen4-35B-A3B-oQ4e-mtp` End-to-End Server Benchmark (64 GB Apple M5 Pro)
+
+| Configuration | `c1` Decode | `c4` Agg. | Prefill 4K | Prefill 32K | Prefill 128K (Needles) | Peak Mem |
+|---|---:|---:|---:|---:|---:|---:|
+| Baseline (no kernels / no DFlash2) | 78.6 tok/s | 150.2 tok/s | 2,658 tok/s | 2,656 tok/s | — | 40.8 GB |
+| **GoMLX Lossless** (DFlash2 + pruned head + QSA fix) | **111.4** (greedy) | 168.4 tok/s | 3,096 tok/s | 3,085 tok/s | 2,657 tok/s (`48.0s`, 3/3) | 40.8 GB (46.2 GB @ 128K) |
+| **GoMLX M5 INT8 NAX** (prefill-only A8 + lossless decode) | **113.8** (142.2 peak) | **175.2 tok/s** | **3,568 tok/s** | **3,577 tok/s** | **3,051 tok/s** (`41.8s`, 3/3) | 40.8 GB (46.2 GB @ 128K) |
+
+Converting Qwen4's 260 dense Q8 layers in-place to `SymBlockLinear` further lifts live `T=8192` prefill by `+12.2%` (`Sym-W8S`) and `+8.1%` (`Sym-W6S`, with faster no-spec decode `66.9` vs `65.7 tok/s` and `-25%` dense weight bytes).
 
 ---
 
@@ -71,14 +102,17 @@ omlx start
 omlx restart
 ```
 
-### From Source
+### From Source (GoMLX)
 
 ```bash
-git clone https://github.com/jundot/omlx.git
-cd omlx
-make install                # Editable install with the web UI and native custom kernels
+git clone https://github.com/arnavprabhu/GoMLX.git
+cd GoMLX
+make install                # Editable install with the web UI and native M5 NAX custom kernels (requires full Xcode)
 # No full Xcode? make install-no-kernels installs without the kernels
 make mcp                    # Optional: MCP support, restart `omlx serve` to load it
+
+# Quantize any local BF16/FP16 model into GoMLX Symmetric Block-Integer (W6S beats FP8 on quality, prefill, decode & RAM)
+omlx quantize /path/to/bf16-model ~/.omlx/models/my-model-w6s --preset w6s
 ```
 
 Requires macOS 15.0+ (Sequoia), Python 3.11–3.13, and Apple Silicon (M1/M2/M3/M4/M5).
@@ -502,6 +536,7 @@ Contributions are welcome! See [Contributing Guide](docs/CONTRIBUTING.md) for de
 
 ## Acknowledgments
 
+- **[oMLX](https://github.com/jundot/omlx)** by [Jun Kim](https://omlx.ai/me) and contributors - GoMLX is forked from `jundot/omlx` and inherits its serving engine, continuous batching, tiered hot/SSD KV cache, admin dashboard, and macOS menu-bar app
 - [MLX](https://github.com/ml-explore/mlx) and [mlx-lm](https://github.com/ml-explore/mlx-lm) by Apple
 - [mlx-vlm](https://github.com/Neywa-Labs/mlx-vlm) - Vision-language model inference on Apple Silicon
 - [vllm-mlx](https://github.com/waybarrios/vllm-mlx) - oMLX started from vllm-mlx v0.1.0 and evolved significantly with multi-model serving, tiered KV caching, VLM with full paged cache support, an admin panel, and a macOS menu bar app

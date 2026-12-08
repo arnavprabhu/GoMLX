@@ -1883,6 +1883,11 @@ def maybe_load_custom_quantization(
     if not quant_method:
         return None
 
+    if quant_method.lower() == "gomlx_sym_block_int":
+        from ..sym_block_int import load_sym_block_int_model
+
+        return load_sym_block_int_model(model_name, is_vlm=is_vlm)
+
     if quant_method.lower() == "compressed-tensors":
         from ..patches import qwen38_modelopt_mixed
 

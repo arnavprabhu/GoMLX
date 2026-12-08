@@ -15,6 +15,7 @@
 #include "mxfp8_qmv.h"
 #include "nax.h"
 #include "oq_a8.h"
+#include "sym_int.h"
 
 namespace nb = nanobind;
 using namespace nb::literals;
@@ -583,6 +584,41 @@ NB_MODULE(_ext, m) {
       "weight"_a,
       "bits"_a,
       "group_count"_a,
+      "stream"_a = nb::none());
+  m.def(
+      "sym_fwht_128",
+      &omlx::quant_matmul::sym_fwht_128,
+      "x"_a,
+      "stream"_a = nb::none());
+  m.def(
+      "sym_a8_stage_a",
+      &omlx::quant_matmul::sym_a8_stage_a,
+      "x"_a,
+      "hadamard"_a = false,
+      "stream"_a = nb::none());
+  m.def(
+      "sym_qmm_t_nax",
+      &omlx::quant_matmul::sym_qmm_t_nax,
+      "qa"_a,
+      "sa"_a,
+      "weight"_a,
+      "scales"_a,
+      "bits"_a,
+      "stream"_a = nb::none());
+  m.def(
+      "sym_qmv",
+      &omlx::quant_matmul::sym_qmv,
+      "x"_a,
+      "weight"_a,
+      "scales"_a,
+      "bits"_a,
+      "stream"_a = nb::none());
+  m.def(
+      "sym_dequant",
+      &omlx::quant_matmul::sym_dequant,
+      "weight"_a,
+      "scales"_a,
+      "bits"_a,
       "stream"_a = nb::none());
   m.def(
       "moe_weighted_sum",

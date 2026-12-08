@@ -488,6 +488,80 @@ def oq_a8_stage_a_natural(
     return qa, sa, ra
 
 
+def sym_int_available() -> bool:
+    """True when the GoMLX symmetric block-integer native kernels are built."""
+    return _ext is not None and hasattr(_ext, "sym_qmv")
+
+
+def sym_int_nax_available() -> bool:
+    """True when the M5 NAX symmetric block-integer GEMM can run."""
+    return sym_int_available() and oq_a8_available()
+
+
+def sym_fwht_128(x: mx.array, *, stream=None) -> mx.array:
+    """Orthonormal 128-point Fast Walsh-Hadamard Transform along the last axis."""
+    if _ext is None or not hasattr(_ext, "sym_fwht_128"):
+        raise RuntimeError("sym_fwht_128 native kernel is unavailable")
+    return _ext.sym_fwht_128(x, **_native_stream_kwargs(stream))
+
+
+def sym_a8_stage_a(
+    x: mx.array,
+    hadamard: bool = False,
+    *,
+    stream=None,
+) -> tuple[mx.array, mx.array]:
+    """Fused GS=128 Stage A returning (Qa int8 [..., K], Sa float32 [K/128, M])."""
+    if _ext is None or not hasattr(_ext, "sym_a8_stage_a"):
+        raise RuntimeError("sym_a8_stage_a native kernel is unavailable")
+    qa, sa = _ext.sym_a8_stage_a(x, hadamard, **_native_stream_kwargs(stream))
+    return qa, sa
+
+
+def sym_qmm_t_nax(
+    qa: mx.array,
+    sa: mx.array,
+    weight: mx.array,
+    scales: mx.array,
+    bits: int,
+    *,
+    stream=None,
+) -> mx.array:
+    """M5 NAX symmetric block-integer GEMM (W8S/W6S/W4S, GS=128)."""
+    if _ext is None or not hasattr(_ext, "sym_qmm_t_nax"):
+        raise RuntimeError("sym_qmm_t_nax native kernel is unavailable")
+    return _ext.sym_qmm_t_nax(
+        qa, sa, weight, scales, bits, **_native_stream_kwargs(stream)
+    )
+
+
+def sym_qmv(
+    x: mx.array,
+    weight: mx.array,
+    scales: mx.array,
+    bits: int,
+    *,
+    stream=None,
+) -> mx.array:
+    """Symmetric A16 decode GEMV / small-M matmul (W8S/W6S/W4S, GS=128)."""
+    if _ext is None or not hasattr(_ext, "sym_qmv"):
+        raise RuntimeError("sym_qmv native kernel is unavailable")
+    return _ext.sym_qmv(x, weight, scales, bits, **_native_stream_kwargs(stream))
+
+
+def sym_dequant(
+    weight: mx.array,
+    scales: mx.array,
+    bits: int,
+    *,
+    stream=None,
+) -> mx.array:
+    """Reference dequantization for packed symmetric W8S/W6S/W4S weights."""
+    if _ext is None or not hasattr(_ext, "sym_dequant"):
+        raise RuntimeError("sym_dequant native kernel is unavailable")
+    return _ext.sym_dequant(weight, scales, bits, **_native_stream_kwargs(stream))
+
+
 def oq_a8_decode_weights(
     weight: mx.array,
     bits: int,

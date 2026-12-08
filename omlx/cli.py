@@ -1726,6 +1726,40 @@ Example directory structure:
         help="Emit machine-readable JSON",
     )
 
+    quantize_parser = subparsers.add_parser(
+        "quantize",
+        help="Quantize a local model into GoMLX Symmetric Block-Integer (M5 NAX)",
+    )
+    quantize_parser.add_argument(
+        "model_path",
+        help="Path to the source BF16/FP16/MLX model directory",
+    )
+    quantize_parser.add_argument(
+        "output_dir",
+        help="Directory to write the quantized GoMLX checkpoint",
+    )
+    quantize_parser.add_argument(
+        "--preset",
+        choices=("w8s", "w6s", "w4s", "hybrid_w6_w4", "hybrid_w8_w4"),
+        default="w6s",
+        help="Quantization preset (default: w6s)",
+    )
+    quantize_parser.add_argument(
+        "--no-hadamard",
+        action="store_true",
+        help="Disable block-Hadamard (FWHT-128) outlier smoothing",
+    )
+    quantize_parser.add_argument(
+        "--no-mse-clip",
+        action="store_true",
+        help="Disable per-block MSE-optimal clipping for W4S/W6S",
+    )
+    quantize_parser.add_argument(
+        "--include-quantized",
+        action="store_true",
+        help="Also re-pack existing QuantizedLinear layers into SymBlockLinear",
+    )
+
     # Split launch's forwarding separator before argparse. parse_known_args()
     # inconsistently retains it when known options precede it, and stripping it
     # afterward cannot distinguish it from a separator intended for the tool.
@@ -1758,6 +1792,22 @@ Example directory structure:
             sys.exit(diagnose_command(args))
         elif args.command == "cluster":
             sys.exit(cluster_command(args))
+        elif args.command == "quantize":
+            from .sym_block_int import quantize_checkpoint
+
+            qcfg = quantize_checkpoint(
+                args.model_path,
+                args.output_dir,
+                preset=args.preset,
+                hadamard=not args.no_hadamard,
+                mse_clip=not args.no_mse_clip,
+                include_quantized=args.include_quantized,
+            )
+            print(
+                f"Quantized {len(qcfg['layers'])} layers ({args.preset}, "
+                f"hadamard={qcfg['hadamard']}, mse_clip={qcfg['mse_clip']}) -> "
+                f"{args.output_dir}"
+            )
         else:
             parser.print_help()
             sys.exit(1)

@@ -55,6 +55,7 @@ def _custom_kernel_build_kwargs() -> dict:
                 f"{quant}/moe_weighted_sum.metal",
                 f"{quant}/mxfp8_qmv.metal",
                 f"{quant}/oq_a8.metal",
+                f"{quant}/sym_int.metal",
                 f"{quant}/ane/ane_hybrid.metal",
             ],
         ),
@@ -70,6 +71,7 @@ def _custom_kernel_build_kwargs() -> dict:
                     f"{quant}/affine_qmm_nax.metal",
                     f"{quant}/oq_a8_nax.metal",
                     f"{quant}/oq_q8_a8_nax.metal",
+                    f"{quant}/sym_int_nax.metal",
                 ],
                 deployment_target="26.2",
             )
@@ -146,6 +148,7 @@ def _custom_kernel_build_kwargs() -> dict:
                     f"{quant}/moe_weighted_sum.cpp",
                     f"{quant}/mxfp8_qmv.cpp",
                     f"{quant}/oq_a8.cpp",
+                    f"{quant}/sym_int.cpp",
                     f"{quant}/ane/ane_hybrid.mm",
                 ],
                 include_dirs=[quant, shared],

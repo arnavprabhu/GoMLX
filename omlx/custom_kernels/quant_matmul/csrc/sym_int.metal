@@ -1,0 +1,335 @@
+// Symmetric block-integer (GS=128, zero-point=0) Stage A, FWHT-128,
+// A16 decode GEMV, and dequantization reference kernels for GoMLX.
+//
+// Compiles into the classic metallib so all Apple Silicon GPUs can run Stage A,
+// FWHT-128, and symmetric decode GEMV; M5 NAX prefill GEMM lives in
+// sym_int_nax.metal.
+
+// clang-format off
+#include <metal_stdlib>
+
+#include "mlx/backend/metal/kernels/utils.h"
+// clang-format on
+
+using namespace metal;
+
+namespace {
+constant constexpr int kSymGroup = 128;
+constant constexpr float kInvSqrt128 = 0.08838834764831845f;
+
+// In-register 128-point orthonormal Fast Walsh-Hadamard Transform across
+// 16 consecutive lanes (lane16 = simd_lid & 15), 8 elements per lane.
+METAL_FUNC void sym_fwht_128_in_reg(thread float f[8], int lane16) {
+  // Stage 1: stride 1
+  {
+    float a0 = f[0] + f[1], b0 = f[0] - f[1];
+    float a1 = f[2] + f[3], b1 = f[2] - f[3];
+    float a2 = f[4] + f[5], b2 = f[4] - f[5];
+    float a3 = f[6] + f[7], b3 = f[6] - f[7];
+    f[0] = a0; f[1] = b0; f[2] = a1; f[3] = b1;
+    f[4] = a2; f[5] = b2; f[6] = a3; f[7] = b3;
+  }
+  // Stage 2: stride 2
+  {
+    float a0 = f[0] + f[2], b0 = f[0] - f[2];
+    float a1 = f[1] + f[3], b1 = f[1] - f[3];
+    float a2 = f[4] + f[6], b2 = f[4] - f[6];
+    float a3 = f[5] + f[7], b3 = f[5] - f[7];
+    f[0] = a0; f[2] = b0; f[1] = a1; f[3] = b1;
+    f[4] = a2; f[6] = b2; f[5] = a3; f[7] = b3;
+  }
+  // Stage 3: stride 4
+  #pragma clang loop unroll(full)
+  for (int i = 0; i < 4; ++i) {
+    float a = f[i] + f[i + 4];
+    float b = f[i] - f[i + 4];
+    f[i] = a;
+    f[i + 4] = b;
+  }
+  // Stages 4..7: strides 8, 16, 32, 64 across the 16-lane sub-group.
+  #pragma clang loop unroll(full)
+  for (int mask = 1; mask <= 8; mask <<= 1) {
+    const bool upper = (lane16 & mask) != 0;
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < 8; ++i) {
+      const float p = simd_shuffle_xor(f[i], mask);
+      f[i] = upper ? (p - f[i]) : (f[i] + p);
+    }
+  }
+  #pragma clang loop unroll(full)
+  for (int i = 0; i < 8; ++i) {
+    f[i] *= kInvSqrt128;
+  }
+}
+
+template <int BITS>
+METAL_FUNC char4 sym_decode_quad(
+    uint32_t w0,
+    uint32_t w1,
+    uint32_t w2,
+    uint32_t w3,
+    int t) {
+  if (BITS == 8) {
+    const uint32_t w = (t == 0) ? w0 : (t == 1) ? w1 : (t == 2) ? w2 : w3;
+    return as_type<char4>(w);
+  }
+  const uint32_t wp = (t < 2) ? w0 : w1;
+  const uint32_t lo = (wp >> (4 * (t & 1))) & 0x0f0f0f0fu;
+  if (BITS == 4) {
+    return as_type<char4>(lo) - char4(8);
+  }
+  const uint32_t hi = ((w2 >> (2 * t)) & 0x03030303u) << 4;
+  return as_type<char4>(lo | hi) - char4(32);
+}
+} // namespace
+
+// Standalone in-place-equivalent orthonormal FWHT-128 on [..., K] (K % 128 == 0).
+template <typename T>
+[[kernel]] void sym_fwht_128(
+    const device T* x [[buffer(0)]],
+    device T* y [[buffer(1)]],
+    const constant int& K [[buffer(2)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  const int groups = K / kSymGroup;
+  const int sub = int(simd_lid >> 4); // 0..1 (2 blocks per simdgroup)
+  const int lane16 = int(simd_lid & 15);
+  const int g = int(tgid.x) * 8 + int(simd_gid) * 2 + sub;
+  const int row = int(tgid.y);
+  if (g >= groups) {
+    return;
+  }
+  const size_t off =
+      size_t(row) * size_t(K) + size_t(g) * kSymGroup + size_t(lane16) * 8;
+  const device vec<T, 4>* xr4 = reinterpret_cast<const device vec<T, 4>*>(x + off);
+  const vec<T, 4> a0 = xr4[0];
+  const vec<T, 4> a1 = xr4[1];
+  float f[8] = {
+      float(a0[0]), float(a0[1]), float(a0[2]), float(a0[3]),
+      float(a1[0]), float(a1[1]), float(a1[2]), float(a1[3]),
+  };
+  sym_fwht_128_in_reg(f, lane16);
+  device vec<T, 4>* yr4 = reinterpret_cast<device vec<T, 4>*>(y + off);
+  yr4[0] = vec<T, 4>(T(f[0]), T(f[1]), T(f[2]), T(f[3]));
+  yr4[1] = vec<T, 4>(T(f[4]), T(f[5]), T(f[6]), T(f[7]));
+}
+
+#define instantiate_sym_fwht_128(type)                                        \
+  instantiate_kernel("sym_fwht_128_" #type, sym_fwht_128, type)
+
+instantiate_sym_fwht_128(float16_t);
+instantiate_sym_fwht_128(bfloat16_t);
+
+// Fused GS=128 Stage A: optional FWHT-128 + symmetric INT8 quantization.
+// Emits natural-order Qa [..., K] and group-major Sa [K/128, M]. Zero Ra.
+template <typename T, int HADAMARD>
+[[kernel]] void sym_a8_stage_a(
+    const device T* x [[buffer(0)]],
+    device int8_t* qa [[buffer(1)]],
+    device float* sa [[buffer(2)]],
+    const constant int& K [[buffer(3)]],
+    const constant int& M [[buffer(4)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  const int groups = K / kSymGroup;
+  const int sub = int(simd_lid >> 4);
+  const int lane16 = int(simd_lid & 15);
+  const int g = int(tgid.x) * 8 + int(simd_gid) * 2 + sub;
+  const int row = int(tgid.y);
+  if (g >= groups) {
+    return;
+  }
+
+  const size_t off =
+      size_t(row) * size_t(K) + size_t(g) * kSymGroup + size_t(lane16) * 8;
+  const device vec<T, 4>* xr4 = reinterpret_cast<const device vec<T, 4>*>(x + off);
+  const vec<T, 4> a0 = xr4[0];
+  const vec<T, 4> a1 = xr4[1];
+  float f[8] = {
+      float(a0[0]), float(a0[1]), float(a0[2]), float(a0[3]),
+      float(a1[0]), float(a1[1]), float(a1[2]), float(a1[3]),
+  };
+
+  if (HADAMARD != 0) {
+    sym_fwht_128_in_reg(f, lane16);
+  }
+
+  float amax = max(
+      max(max(abs(f[0]), abs(f[1])), max(abs(f[2]), abs(f[3]))),
+      max(max(abs(f[4]), abs(f[5])), max(abs(f[6]), abs(f[7]))));
+  amax = max(amax, simd_shuffle_xor(amax, 1));
+  amax = max(amax, simd_shuffle_xor(amax, 2));
+  amax = max(amax, simd_shuffle_xor(amax, 4));
+  amax = max(amax, simd_shuffle_xor(amax, 8));
+
+  const float inv_scale = amax > 0.0f ? (127.0f / amax) : 0.0f;
+  if (lane16 == 0) {
+    sa[size_t(g) * size_t(M) + size_t(row)] = amax > 0.0f ? (amax / 127.0f) : 0.0f;
+  }
+
+  device char4* qr4 = reinterpret_cast<device char4*>(qa + off);
+  qr4[0] = char4(
+      int(clamp(rint(f[0] * inv_scale), -127.0f, 127.0f)),
+      int(clamp(rint(f[1] * inv_scale), -127.0f, 127.0f)),
+      int(clamp(rint(f[2] * inv_scale), -127.0f, 127.0f)),
+      int(clamp(rint(f[3] * inv_scale), -127.0f, 127.0f)));
+  qr4[1] = char4(
+      int(clamp(rint(f[4] * inv_scale), -127.0f, 127.0f)),
+      int(clamp(rint(f[5] * inv_scale), -127.0f, 127.0f)),
+      int(clamp(rint(f[6] * inv_scale), -127.0f, 127.0f)),
+      int(clamp(rint(f[7] * inv_scale), -127.0f, 127.0f)));
+}
+
+#define instantiate_sym_a8_stage_a(type, hadamard)                            \
+  instantiate_kernel(                                                         \
+      "sym_a8_stage_a_" #type "_h" #hadamard,                                 \
+      sym_a8_stage_a,                                                         \
+      type,                                                                   \
+      hadamard)
+
+instantiate_sym_a8_stage_a(float16_t, 0);
+instantiate_sym_a8_stage_a(float16_t, 1);
+instantiate_sym_a8_stage_a(bfloat16_t, 0);
+instantiate_sym_a8_stage_a(bfloat16_t, 1);
+
+// High-bandwidth symmetric A16 decode GEMV: Y[m, n] = sum_k X[m, k] * W[n, k].
+// Each simdgroup computes 4 output rows while reusing X in registers across all
+// 4 rows. Grid: (ceil(N / 16), M, 1), threadgroup: (32, 4, 1).
+template <typename T, int BITS>
+[[kernel]] void sym_qmv(
+    const device T* x [[buffer(0)]],
+    const device uint32_t* w [[buffer(1)]],
+    const device T* scales [[buffer(2)]],
+    device T* out [[buffer(3)]],
+    const constant int& K [[buffer(4)]],
+    const constant int& N [[buffer(5)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  constexpr int kRunWords = (BITS == 8) ? 4 : (BITS == 6) ? 3 : 2;
+  constexpr int kRowsPerSg = 4;
+
+  const int row_m = int(tgid.y);
+  const int n_base = int(tgid.x) * 16 + int(simd_gid) * kRowsPerSg;
+  if (n_base >= N) {
+    return;
+  }
+  const int n_rows = min(kRowsPerSg, N - n_base);
+  const int runs = K / 16;
+  const int groups = K / kSymGroup;
+  const size_t w_stride = size_t(runs) * size_t(kRunWords);
+
+  const device T* xr = x + size_t(row_m) * size_t(K);
+  const device uint32_t* wbase = w + size_t(n_base) * w_stride;
+  const device T* sbase = scales + size_t(n_base) * size_t(groups);
+
+  float acc[kRowsPerSg] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+  for (int run = int(simd_lid); run < runs; run += 32) {
+    const int g = run >> 3;
+    const device vec<T, 4>* xr4 =
+        reinterpret_cast<const device vec<T, 4>*>(xr + size_t(run) * 16);
+    const vec<T, 4> x0 = xr4[0];
+    const vec<T, 4> x1 = xr4[1];
+    const vec<T, 4> x2 = xr4[2];
+    const vec<T, 4> x3 = xr4[3];
+    const float4 fx0 = float4(float(x0[0]), float(x0[1]), float(x0[2]), float(x0[3]));
+    const float4 fx1 = float4(float(x1[0]), float(x1[1]), float(x1[2]), float(x1[3]));
+    const float4 fx2 = float4(float(x2[0]), float(x2[1]), float(x2[2]), float(x2[3]));
+    const float4 fx3 = float4(float(x3[0]), float(x3[1]), float(x3[2]), float(x3[3]));
+
+    const size_t w_off = size_t(run) * size_t(kRunWords);
+    #pragma clang loop unroll(full)
+    for (int r = 0; r < kRowsPerSg; ++r) {
+      if (r < n_rows) {
+        const device uint32_t* wr = wbase + size_t(r) * w_stride + w_off;
+        uint32_t w0 = wr[0];
+        uint32_t w1 = wr[1];
+        uint32_t w2 = (BITS >= 6) ? wr[2] : 0u;
+        uint32_t w3 = (BITS == 8) ? wr[3] : 0u;
+
+        const char4 q0 = sym_decode_quad<BITS>(w0, w1, w2, w3, 0);
+        const char4 q1 = sym_decode_quad<BITS>(w0, w1, w2, w3, 1);
+        const char4 q2 = sym_decode_quad<BITS>(w0, w1, w2, w3, 2);
+        const char4 q3 = sym_decode_quad<BITS>(w0, w1, w2, w3, 3);
+
+        float dot = metal::dot(fx0, float4(q0)) + metal::dot(fx1, float4(q1)) +
+            metal::dot(fx2, float4(q2)) + metal::dot(fx3, float4(q3));
+        const float sw = float(sbase[size_t(r) * size_t(groups) + size_t(g)]);
+        acc[r] = metal::fma(sw, dot, acc[r]);
+      }
+    }
+  }
+
+  #pragma clang loop unroll(full)
+  for (int r = 0; r < kRowsPerSg; ++r) {
+    if (r < n_rows) {
+      const float sum = simd_sum(acc[r]);
+      if (simd_lid == 0) {
+        out[size_t(row_m) * size_t(N) + size_t(n_base + r)] = T(sum);
+      }
+    }
+  }
+}
+
+#define instantiate_sym_qmv(type, bits)                                       \
+  instantiate_kernel("sym_qmv_q" #bits "_" #type, sym_qmv, type, bits)
+
+instantiate_sym_qmv(float16_t, 4);
+instantiate_sym_qmv(float16_t, 6);
+instantiate_sym_qmv(float16_t, 8);
+instantiate_sym_qmv(bfloat16_t, 4);
+instantiate_sym_qmv(bfloat16_t, 6);
+instantiate_sym_qmv(bfloat16_t, 8);
+
+// Reference dequantization kernel: packed [N, K*bits/32] + scales [N, K/128]
+// -> [N, K] in scales.dtype.
+template <typename T, int BITS>
+[[kernel]] void sym_dequant(
+    const device uint32_t* w [[buffer(0)]],
+    const device T* scales [[buffer(1)]],
+    device T* out [[buffer(2)]],
+    const constant int& K [[buffer(3)]],
+    const constant int& N [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]) {
+  constexpr int kRunWords = (BITS == 8) ? 4 : (BITS == 6) ? 3 : 2;
+  const int run = int(gid.x);
+  const int n = int(gid.y);
+  const int runs = K / 16;
+  if (run >= runs || n >= N) {
+    return;
+  }
+  const int groups = K / kSymGroup;
+  const int g = run >> 3;
+  const float sw = float(scales[size_t(n) * size_t(groups) + size_t(g)]);
+  const device uint32_t* wr =
+      w + (size_t(n) * size_t(runs) + size_t(run)) * size_t(kRunWords);
+  const uint32_t w0 = wr[0];
+  const uint32_t w1 = wr[1];
+  const uint32_t w2 = (BITS >= 6) ? wr[2] : 0u;
+  const uint32_t w3 = (BITS == 8) ? wr[3] : 0u;
+
+  device vec<T, 4>* dst =
+      reinterpret_cast<device vec<T, 4>*>(out + size_t(n) * size_t(K) + size_t(run) * 16);
+  #pragma clang loop unroll(full)
+  for (int t = 0; t < 4; ++t) {
+    const char4 q = sym_decode_quad<BITS>(w0, w1, w2, w3, t);
+    dst[t] = vec<T, 4>(
+        T(float(q.x) * sw),
+        T(float(q.y) * sw),
+        T(float(q.z) * sw),
+        T(float(q.w) * sw));
+  }
+}
+
+#define instantiate_sym_dequant(type, bits)                                   \
+  instantiate_kernel("sym_dequant_q" #bits "_" #type, sym_dequant, type, bits)
+
+instantiate_sym_dequant(float16_t, 4);
+instantiate_sym_dequant(float16_t, 6);
+instantiate_sym_dequant(float16_t, 8);
+instantiate_sym_dequant(bfloat16_t, 4);
+instantiate_sym_dequant(bfloat16_t, 6);
+instantiate_sym_dequant(bfloat16_t, 8);
