@@ -252,7 +252,8 @@ class SymQmmTNaxPrimitive : public Primitive {
 
 class SymQmvPrimitive : public Primitive {
  public:
-  SymQmvPrimitive(Stream stream, int bits) : Primitive(stream), bits_(bits) {}
+  SymQmvPrimitive(Stream stream, int bits, bool hadamard)
+      : Primitive(stream), bits_(bits), hadamard_(hadamard) {}
 
   void eval_cpu(
       const std::vector<array>& /* inputs */,
@@ -273,13 +274,26 @@ class SymQmvPrimitive : public Primitive {
     const int K = x.shape(-1);
     const int N = weight.shape(0);
     const int M = static_cast<int>(x.size() / K);
+    const int hflag = hadamard_ ? 1 : 0;
+    const int tile_rows = (M == 1) ? 1
+        : (M == 2)                 ? 2
+        : (M == 3 || M == 5 || M == 6) ? 3
+                                       : 4;
 
-    std::string kname;
-    concatenate(kname, "sym_qmv_q", bits_, "_", sym_type_name(out.dtype()));
     auto lib = d.get_library(kSymClassicMetallib, binary_dir());
-    auto kernel = d.get_kernel(kname, lib);
-
     auto& enc = metal::get_command_encoder(s);
+    std::string kname;
+    concatenate(
+        kname,
+        "sym_qmv_q",
+        bits_,
+        "_",
+        sym_type_name(out.dtype()),
+        "_r",
+        tile_rows,
+        "_h",
+        hflag);
+    auto kernel = d.get_kernel(kname, lib);
     enc.set_compute_pipeline_state(kernel);
     enc.set_input_array(x, 0);
     enc.set_input_array(weight, 1);
@@ -287,9 +301,10 @@ class SymQmvPrimitive : public Primitive {
     enc.set_output_array(out, 3);
     enc.set_bytes(K, 4);
     enc.set_bytes(N, 5);
-
+    enc.set_bytes(M, 6);
     enc.dispatch_threadgroups(
-        MTL::Size((N + 15) / 16, M, 1), MTL::Size(32, 4, 1));
+        MTL::Size((N + 7) / 8, (M + tile_rows - 1) / tile_rows, 1),
+        MTL::Size(32, 2, 1));
   }
 
   DEFINE_NAME(SymQmvPrimitive)
@@ -300,14 +315,15 @@ class SymQmvPrimitive : public Primitive {
   }
   bool is_equivalent(const Primitive& other) const override {
     const auto& rhs = static_cast<const SymQmvPrimitive&>(other);
-    return bits_ == rhs.bits_;
+    return bits_ == rhs.bits_ && hadamard_ == rhs.hadamard_;
   }
   auto state() const {
-    return bits_;
+    return std::make_pair(bits_, hadamard_);
   }
 
  private:
   int bits_;
+  bool hadamard_;
 };
 
 class SymDequantPrimitive : public Primitive {
@@ -476,6 +492,7 @@ array sym_qmv(
     const array& weight,
     const array& scales,
     int bits,
+    bool hadamard,
     StreamOrDevice s) {
   if (!sym_bits_supported(bits)) {
     throw std::invalid_argument(
@@ -514,7 +531,7 @@ array sym_qmv(
   return array(
       std::move(out_shape),
       x.dtype(),
-      std::make_shared<SymQmvPrimitive>(stream, bits),
+      std::make_shared<SymQmvPrimitive>(stream, bits, hadamard),
       {x, weight, scales});
 }
 

@@ -35,6 +35,7 @@ from omlx.patches.vlm_batch_kv_capacity import _ladder_capacity
 from omlx.patches import row_exact_gemv, row_exact_qmv
 from omlx.patches.module_cache import stacked_weights
 from omlx.patches.qwen35_oq_a8 import oq_a8_shared_linears
+from omlx.sym_block_int import SymBlockLinear, sym_block_shared_call
 from omlx.patches.qwen35_verify_qmm import _is_armed as is_verify_armed
 from omlx.patches.qwen35_verify_qmm import is_row_exact_armed
 
@@ -2073,18 +2074,25 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 (self.q_proj, self.k_proj, self.v_proj), x
             )
         else:
-            shared = oq_a8_shared_linears(
-                self,
-                x,
-                (self.q_proj, self.k_proj, self.v_proj, self.indexer.index_qk_proj),
+            qkv_idx = (
+                self.q_proj,
+                self.k_proj,
+                self.v_proj,
+                self.indexer.index_qk_proj,
             )
-            if shared is not None:
-                q_proj_output, keys, values, projected = shared
-            else:
-                q_proj_output, keys, values = tuple(
-                    projection(x)
-                    for projection in (self.q_proj, self.k_proj, self.v_proj)
+            if all(isinstance(p, SymBlockLinear) for p in qkv_idx):
+                q_proj_output, keys, values, projected = sym_block_shared_call(
+                    x, qkv_idx
                 )
+            else:
+                shared = oq_a8_shared_linears(self, x, qkv_idx)
+                if shared is not None:
+                    q_proj_output, keys, values, projected = shared
+                else:
+                    q_proj_output, keys, values = tuple(
+                        projection(x)
+                        for projection in (self.q_proj, self.k_proj, self.v_proj)
+                    )
         past_len = cache.offset
         text_position_ids, rotary_position_ids = _split_text_mrope_positions(
             position_ids, batch, length, past_len
@@ -2672,11 +2680,19 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         batch, length, _ = x.shape
         indexer = self.indexer
         ratio = indexer.compress_ratio
-        projected = (
-            _target_verify_linear(indexer.index_qk_proj, x)
-            if target_verify
-            else indexer.index_qk_proj(x)
-        ).reshape(batch, length, indexer.n_heads + indexer.kv_heads, indexer.head_dim)
+        qkv_idx = (self.q_proj, self.k_proj, self.v_proj, indexer.index_qk_proj)
+        sym_qkv = all(isinstance(p, SymBlockLinear) for p in qkv_idx)
+        if sym_qkv:
+            q_proj_output, keys, values, projected = sym_block_shared_call(x, qkv_idx)
+            projected = projected.reshape(
+                batch, length, indexer.n_heads + indexer.kv_heads, indexer.head_dim
+            )
+        else:
+            projected = (
+                _target_verify_linear(indexer.index_qk_proj, x)
+                if target_verify
+                else indexer.index_qk_proj(x)
+            ).reshape(batch, length, indexer.n_heads + indexer.kv_heads, indexer.head_dim)
         index_positions = (
             position_ids
             if position_ids is not None
@@ -2695,11 +2711,12 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             cache_tag=indexer,
         )
 
-        q_proj_output, keys, values = (
-            _target_verify_linears((self.q_proj, self.k_proj, self.v_proj), x)
-            if target_verify
-            else (self.q_proj(x), self.k_proj(x), self.v_proj(x))
-        )
+        if not sym_qkv:
+            q_proj_output, keys, values = (
+                _target_verify_linears((self.q_proj, self.k_proj, self.v_proj), x)
+                if target_verify
+                else (self.q_proj(x), self.k_proj(x), self.v_proj(x))
+            )
         queries, keys, values, gate, _ = self._prepare_projected_qkv(
             q_proj_output, keys, values, cache, position_ids, None, None
         )
@@ -3060,6 +3077,12 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             return False
         if not self._prep_ready(x, 3 if position_ids is None else position_ids.ndim):
             return False
+        if all(isinstance(proj, SymBlockLinear) for proj in projs):
+            return (
+                x.dtype in (mx.bfloat16, mx.float16)
+                and mx.default_device() == mx.gpu
+                and all(proj.scales.dtype == x.dtype for proj in projs)
+            )
         if all(isinstance(proj, nn.QuantizedLinear) for proj in projs):
             return (
                 row_exact_qmv._group_plan(
@@ -3093,7 +3116,9 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         rows = x.shape[1]
         indexer = self.indexer
         projs = (self.q_proj, self.k_proj, self.v_proj, indexer.index_qk_proj)
-        if isinstance(self.q_proj, nn.QuantizedLinear):
+        if isinstance(self.q_proj, SymBlockLinear):
+            q_out, k_out, v_out, index_out = sym_block_shared_call(x, projs)
+        elif isinstance(self.q_proj, nn.QuantizedLinear):
             q_out, k_out, v_out, index_out = row_exact_qmv.quantized_linears_tiled(
                 projs,
                 x,
@@ -3119,6 +3144,8 @@ class Qwen4ExpAttention(Qwen3_5Attention):
 
     def _fused_output(self, output: mx.array, rows: int) -> mx.array:
         """``o_proj`` of the gated rows in one launch (each row's one-row bits)."""
+        if isinstance(self.o_proj, SymBlockLinear):
+            return self.o_proj(output)
         if isinstance(self.o_proj, nn.QuantizedLinear):
             projected = row_exact_qmv.quantized_linears_tiled(
                 (self.o_proj,), output, *_fused_tile(rows)

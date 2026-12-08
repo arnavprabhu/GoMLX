@@ -52,6 +52,8 @@ omlx quantize /path/to/bf16-model /path/to/out-w6s --preset w6s
 #   hybrid_w8_w4 - W8S attention/dense/first+last + W4S MLP body
 #   hybrid_w6_w4 - W6S attention/dense/first+last + W4S MLP body
 #   w4s          - Uniform W4S (GS=128, FWHT-128 + MSE clip)
+#   dense_w8s    - Hybrid MoE: convert dense Q8 layers to W8S, preserve Q4 routed MoE/PLE/vision
+#   dense_w6s    - Hybrid MoE: convert dense Q8 layers to W6S, preserve Q4 routed MoE/PLE/vision
 
 # Serve transparently with omlx (auto-detected via quantization_config.quant_method == "gomlx_sym_block_int")
 omlx serve --model-dir /path/to/models

@@ -1740,7 +1740,7 @@ Example directory structure:
     )
     quantize_parser.add_argument(
         "--preset",
-        choices=("w8s", "w6s", "w4s", "hybrid_w6_w4", "hybrid_w8_w4"),
+        choices=("w8s", "w6s", "w4s", "hybrid_w6_w4", "hybrid_w8_w4", "dense_w6s", "dense_w8s"),
         default="w6s",
         help="Quantization preset (default: w6s)",
     )

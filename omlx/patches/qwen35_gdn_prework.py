@@ -42,6 +42,11 @@ import mlx.nn as nn
 from mlx_lm.models.gated_delta import normalize_qk
 from mlx_vlm.speculative.ops import linear as vlm_linear
 
+from ..sym_block_int import (
+    SymBlockLinear,
+    sym_block_shared_call,
+    sym_block_stacked_call,
+)
 from . import qwen35_gdn_verify_fused, row_exact_gemv
 from .module_cache import cached_per_module, stacked_weights
 from .qwen35_oq_a8 import oq_a8_shared_linears
@@ -996,14 +1001,21 @@ def _qwen4_prefill(module, inputs, cache):
     from mlx_vlm.models.qwen3_5 import language as q35
 
     length = inputs.shape[1]
-    shared = oq_a8_shared_linears(
-        module, inputs, (module.in_proj_qkv, module.in_proj_z)
-    )
-    if shared is not None:
-        mixed_qkv, z = shared
+    if isinstance(module.in_proj_qkv, SymBlockLinear) and isinstance(
+        module.in_proj_z, SymBlockLinear
+    ):
+        mixed_qkv, z = sym_block_shared_call(
+            inputs, (module.in_proj_qkv, module.in_proj_z)
+        )
     else:
-        mixed_qkv = module.in_proj_qkv(inputs)
-        z = module.in_proj_z(inputs)
+        shared = oq_a8_shared_linears(
+            module, inputs, (module.in_proj_qkv, module.in_proj_z)
+        )
+        if shared is not None:
+            mixed_qkv, z = shared
+        else:
+            mixed_qkv = module.in_proj_qkv(inputs)
+            z = module.in_proj_z(inputs)
     b, a = module._project_gates(inputs)
     conv_state = cache[0]
     if conv_state is None:
@@ -1384,6 +1396,13 @@ def _canonical_dense_projection(linear, rows, dtype, in_dim):
 def _canonical_projection(linear, rows, dtype, in_dim):
     if _canonical_dense_projection(linear, rows, dtype, in_dim):
         return True
+    if isinstance(linear, SymBlockLinear):
+        return (
+            linear.output_dims == rows
+            and linear.input_dims == in_dim
+            and linear.scales.dtype == dtype
+            and "bias" not in linear
+        )
     # The q4 prefill routing reclasses these projections to a QuantizedLinear
     # subclass; the fused decode reads their packed storage, not their forward.
     if not isinstance(linear, nn.QuantizedLinear) or linear.mode != "affine":
@@ -1695,11 +1714,38 @@ def _build_qwen4_verify_plan(module):
     out = module.out_proj
     fused = _one_row_fused_projections(projections, dtype)
     if fused is None:
-        dense_fused = _one_row_fused_dense_projections(projections, dtype)
-        if dense_fused is None or type(out) is not nn.Linear:
-            return None
-        in_rows = _dense_verify_proj(dense_fused[0])
-        out_rows = _dense_verify_proj(out.weight)
+        if (
+            isinstance(module.in_proj_qkv, SymBlockLinear)
+            and isinstance(module.in_proj_z, SymBlockLinear)
+            and isinstance(out, SymBlockLinear)
+        ):
+            qkv_z = (module.in_proj_qkv, module.in_proj_z)
+            in_b, in_a = module.in_proj_b, module.in_proj_a
+            fused_ba = _one_row_fused_projections((in_b, in_a), dtype)
+
+            def in_rows(x):
+                stacked_res = sym_block_stacked_call(x, qkv_z)
+                if stacked_res is not None:
+                    qkvz = stacked_res[0]
+                else:
+                    qkv, z = sym_block_shared_call(x, qkv_z)
+                    qkvz = mx.concatenate([qkv, z], axis=-1)
+                if fused_ba is not None:
+                    bw, bs, bb, _, bgs, bbits, bmode = fused_ba
+                    ba = mx.quantized_matmul(
+                        x, bw, scales=bs, biases=bb, transpose=True,
+                        group_size=bgs, bits=bbits, mode=bmode,
+                    )
+                    return mx.concatenate([qkvz, ba], axis=-1)
+                return mx.concatenate([qkvz, in_b(x), in_a(x)], axis=-1)
+
+            out_rows = out
+        else:
+            dense_fused = _one_row_fused_dense_projections(projections, dtype)
+            if dense_fused is None or type(out) is not nn.Linear:
+                return None
+            in_rows = _dense_verify_proj(dense_fused[0])
+            out_rows = _dense_verify_proj(out.weight)
     else:
         if not isinstance(out, nn.QuantizedLinear):
             return None
@@ -1871,7 +1917,15 @@ def _qwen4_batch_decode(module, plan, inputs, cache):
             )
         mixed_qkv, z, b, a = mx.split(proj, split, axis=-1)
     else:
-        mixed_qkv, z, b, a = (linear(inputs) for linear in projections)
+        if isinstance(projections[0], SymBlockLinear) and isinstance(
+            projections[1], SymBlockLinear
+        ):
+            mixed_qkv, z = sym_block_shared_call(
+                inputs, (projections[0], projections[1])
+            )
+            b, a = projections[2](inputs), projections[3](inputs)
+        else:
+            mixed_qkv, z, b, a = (linear(inputs) for linear in projections)
     conv_state, state, gated = qwen4_batch_decode_step_fused(
         mixed_qkv, z, b, a, cache[0], conv_w, q_scale, A_log, dt_bias, cache[1], norm_w,
         eps, hk, hv, dk, dv,
@@ -2041,7 +2095,15 @@ def apply_qwen35_gdn_prework_patch() -> bool:
             out_qmv,
         ) = plan
         if fused is None:
-            mixed_qkv, z, b, a = (linear(inputs) for linear in projections)
+            if isinstance(projections[0], SymBlockLinear) and isinstance(
+                projections[1], SymBlockLinear
+            ):
+                mixed_qkv, z = sym_block_shared_call(
+                    inputs, (projections[0], projections[1])
+                )
+                b, a = projections[2](inputs), projections[3](inputs)
+            else:
+                mixed_qkv, z, b, a = (linear(inputs) for linear in projections)
         else:
             weights, w_scales, w_biases, split_indices, group_size, bits, mode = fused
             if mode == "dense":

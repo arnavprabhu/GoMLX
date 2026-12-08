@@ -16,6 +16,7 @@ from typing import Any
 import mlx.core as mx
 import mlx.nn as nn
 
+from ..sym_block_int import SymBlockLinear, sym_block_shared_call
 from .m5_gather_qmm_a8 import _mtp_module_ids, tag_routed_a8_modules
 from .qwen35_packed_linear import PackedLinear
 
@@ -507,6 +508,11 @@ _SWIGLU = None
 
 def _make_patched_mlp(orig_call):
     def patched(self, x, *args, **kwargs):
+        gate = getattr(self, "gate_proj", None)
+        up = getattr(self, "up_proj", None)
+        if isinstance(gate, SymBlockLinear) and isinstance(up, SymBlockLinear):
+            g, u = sym_block_shared_call(x, (gate, up))
+            return self.down_proj(_swiglu()(g, u))
         # Skip single-token decoding before probing kernels or importing SwiGLU.
         config = getattr(self, _CONFIG_ATTR, None)
         if (

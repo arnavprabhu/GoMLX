@@ -36,11 +36,13 @@ mx::array sym_qmm_t_nax(
 
 // Symmetric A16 decode GEMV / small-M matmul: X x packed W{4,6,8}S -> Y.
 // Works for any N >= 1 and K % 128 == 0 without activation quantization.
+// When hadamard is true, fuses orthonormal FWHT-128 in registers.
 mx::array sym_qmv(
     const mx::array& x,
     const mx::array& weight,
     const mx::array& scales,
     int bits,
+    bool hadamard = false,
     mx::StreamOrDevice s = {});
 
 // Reference dequantization of packed W{4,6,8}S weights to scales.dtype [N, K].

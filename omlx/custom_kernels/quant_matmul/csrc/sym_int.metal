@@ -194,95 +194,186 @@ instantiate_sym_a8_stage_a(float16_t, 1);
 instantiate_sym_a8_stage_a(bfloat16_t, 0);
 instantiate_sym_a8_stage_a(bfloat16_t, 1);
 
-// High-bandwidth symmetric A16 decode GEMV: Y[m, n] = sum_k X[m, k] * W[n, k].
-// Each simdgroup computes 4 output rows while reusing X in registers across all
-// 4 rows. Grid: (ceil(N / 16), M, 1), threadgroup: (32, 4, 1).
-template <typename T, int BITS>
-[[kernel]] void sym_qmv(
+// Decode 8 consecutive signed symmetric weights (elements 0..7 when hi_half==0,
+// elements 8..15 when hi_half==1) from one 16-element packed run.
+template <int BITS>
+METAL_FUNC void sym_decode_oct(
+    const device uint32_t* wr,
+    int hi_half,
+    thread float4& q0,
+    thread float4& q1) {
+  if (BITS == 8) {
+    const uint32_t a = wr[hi_half * 2];
+    const uint32_t b = wr[hi_half * 2 + 1];
+    q0 = float4(as_type<char4>(a));
+    q1 = float4(as_type<char4>(b));
+    return;
+  }
+  const uint32_t wp = wr[hi_half];
+  const uint32_t lo0 = wp & 0x0f0f0f0fu;
+  const uint32_t lo1 = (wp >> 4) & 0x0f0f0f0fu;
+  if (BITS == 4) {
+    q0 = float4(as_type<char4>(lo0) - char4(8));
+    q1 = float4(as_type<char4>(lo1) - char4(8));
+    return;
+  }
+  const uint32_t w2 = wr[2];
+  const uint32_t hi0 = ((w2 >> (hi_half * 4)) & 0x03030303u) << 4;
+  const uint32_t hi1 = ((w2 >> (hi_half * 4 + 2)) & 0x03030303u) << 4;
+  q0 = float4(as_type<char4>(lo0 | hi0) - char4(32));
+  q1 = float4(as_type<char4>(lo1 | hi1) - char4(32));
+}
+
+// High-bandwidth symmetric A16 GEMV/small-M tile matching M5's optimal
+// 8-values/lane x 4-output-rows/simdgroup layout with zero bias, GS=128
+// scales, compile-time unrolled ROWS (1..4), and optional fused in-register
+// FWHT-128 (shared across all 4 output rows).
+// Grid: (ceil(N / 8), ceil(M / ROWS), 1), threadgroup: (32, 2, 1).
+template <typename T, int BITS, int ROWS, int HADAMARD>
+[[kernel]] void sym_qmv_tile(
     const device T* x [[buffer(0)]],
     const device uint32_t* w [[buffer(1)]],
     const device T* scales [[buffer(2)]],
     device T* out [[buffer(3)]],
     const constant int& K [[buffer(4)]],
     const constant int& N [[buffer(5)]],
+    const constant int& M [[buffer(6)]],
     uint3 tgid [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
   constexpr int kRunWords = (BITS == 8) ? 4 : (BITS == 6) ? 3 : 2;
-  constexpr int kRowsPerSg = 4;
+  constexpr int kRps = 4;
 
-  const int row_m = int(tgid.y);
-  const int n_base = int(tgid.x) * 16 + int(simd_gid) * kRowsPerSg;
-  if (n_base >= N) {
+  const int m_base = int(tgid.y) * ROWS;
+  const int n_base = int(tgid.x) * (2 * kRps) + int(simd_gid) * kRps;
+  if (n_base >= N || m_base >= M) {
     return;
   }
-  const int n_rows = min(kRowsPerSg, N - n_base);
+  const int n_rows = min(kRps, N - n_base);
+  const int m_rows = min(ROWS, M - m_base);
   const int runs = K / 16;
   const int groups = K / kSymGroup;
   const size_t w_stride = size_t(runs) * size_t(kRunWords);
 
-  const device T* xr = x + size_t(row_m) * size_t(K);
   const device uint32_t* wbase = w + size_t(n_base) * w_stride;
   const device T* sbase = scales + size_t(n_base) * size_t(groups);
 
-  float acc[kRowsPerSg] = {0.0f, 0.0f, 0.0f, 0.0f};
-
-  for (int run = int(simd_lid); run < runs; run += 32) {
-    const int g = run >> 3;
-    const device vec<T, 4>* xr4 =
-        reinterpret_cast<const device vec<T, 4>*>(xr + size_t(run) * 16);
-    const vec<T, 4> x0 = xr4[0];
-    const vec<T, 4> x1 = xr4[1];
-    const vec<T, 4> x2 = xr4[2];
-    const vec<T, 4> x3 = xr4[3];
-    const float4 fx0 = float4(float(x0[0]), float(x0[1]), float(x0[2]), float(x0[3]));
-    const float4 fx1 = float4(float(x1[0]), float(x1[1]), float(x1[2]), float(x1[3]));
-    const float4 fx2 = float4(float(x2[0]), float(x2[1]), float(x2[2]), float(x2[3]));
-    const float4 fx3 = float4(float(x3[0]), float(x3[1]), float(x3[2]), float(x3[3]));
-
-    const size_t w_off = size_t(run) * size_t(kRunWords);
+  float acc[ROWS][kRps];
+  #pragma clang loop unroll(full)
+  for (int i = 0; i < ROWS; ++i) {
     #pragma clang loop unroll(full)
-    for (int r = 0; r < kRowsPerSg; ++r) {
+    for (int r = 0; r < kRps; ++r) {
+      acc[i][r] = 0.0f;
+    }
+  }
+
+  const int lane = int(simd_lid);
+  const int hi_half = lane & 1;
+  const int lane16 = lane & 15;
+
+  for (int k = 0; k < K; k += 256) {
+    const int k_elem = k + lane * 8;
+    if (k_elem >= K) {
+      break;
+    }
+    const int run = k_elem >> 4;
+    const int g = k_elem >> 7;
+    const size_t w_off = size_t(run) * size_t(kRunWords);
+
+    float4 xs0[ROWS], xs1[ROWS];
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < ROWS; ++i) {
+      const int row_idx = m_base + min(i, m_rows - 1);
+      const device vec<T, 4>* xr4 = reinterpret_cast<const device vec<T, 4>*>(
+          x + size_t(row_idx) * size_t(K) + size_t(k_elem));
+      const vec<T, 4> a0 = xr4[0];
+      const vec<T, 4> a1 = xr4[1];
+      if (HADAMARD) {
+        float xf[8] = {
+            float(a0[0]), float(a0[1]), float(a0[2]), float(a0[3]),
+            float(a1[0]), float(a1[1]), float(a1[2]), float(a1[3])};
+        sym_fwht_128_in_reg(xf, lane16);
+        xs0[i] = float4(xf[0], xf[1], xf[2], xf[3]);
+        xs1[i] = float4(xf[4], xf[5], xf[6], xf[7]);
+      } else {
+        xs0[i] = float4(float(a0[0]), float(a0[1]), float(a0[2]), float(a0[3]));
+        xs1[i] = float4(float(a1[0]), float(a1[1]), float(a1[2]), float(a1[3]));
+      }
+    }
+
+    #pragma clang loop unroll(full)
+    for (int r = 0; r < kRps; ++r) {
       if (r < n_rows) {
-        const device uint32_t* wr = wbase + size_t(r) * w_stride + w_off;
-        uint32_t w0 = wr[0];
-        uint32_t w1 = wr[1];
-        uint32_t w2 = (BITS >= 6) ? wr[2] : 0u;
-        uint32_t w3 = (BITS == 8) ? wr[3] : 0u;
-
-        const char4 q0 = sym_decode_quad<BITS>(w0, w1, w2, w3, 0);
-        const char4 q1 = sym_decode_quad<BITS>(w0, w1, w2, w3, 1);
-        const char4 q2 = sym_decode_quad<BITS>(w0, w1, w2, w3, 2);
-        const char4 q3 = sym_decode_quad<BITS>(w0, w1, w2, w3, 3);
-
-        float dot = metal::dot(fx0, float4(q0)) + metal::dot(fx1, float4(q1)) +
-            metal::dot(fx2, float4(q2)) + metal::dot(fx3, float4(q3));
+        float4 q0, q1;
+        sym_decode_oct<BITS>(wbase + size_t(r) * w_stride + w_off, hi_half, q0, q1);
         const float sw = float(sbase[size_t(r) * size_t(groups) + size_t(g)]);
-        acc[r] = metal::fma(sw, dot, acc[r]);
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < ROWS; ++i) {
+          const float dot = metal::dot(xs0[i], q0) + metal::dot(xs1[i], q1);
+          acc[i][r] = metal::fma(sw, dot, acc[i][r]);
+        }
       }
     }
   }
 
   #pragma clang loop unroll(full)
-  for (int r = 0; r < kRowsPerSg; ++r) {
-    if (r < n_rows) {
-      const float sum = simd_sum(acc[r]);
-      if (simd_lid == 0) {
-        out[size_t(row_m) * size_t(N) + size_t(n_base + r)] = T(sum);
+  for (int i = 0; i < ROWS; ++i) {
+    if (i < m_rows) {
+      #pragma clang loop unroll(full)
+      for (int r = 0; r < kRps; ++r) {
+        if (r < n_rows) {
+          const float sum = simd_sum(acc[i][r]);
+          if (simd_lid == 0) {
+            out[size_t(m_base + i) * size_t(N) + size_t(n_base + r)] = T(sum);
+          }
+        }
       }
     }
   }
 }
 
-#define instantiate_sym_qmv(type, bits)                                       \
-  instantiate_kernel("sym_qmv_q" #bits "_" #type, sym_qmv, type, bits)
+#define instantiate_sym_qmv_tile_rows(type, bits, hadamard)                   \
+  instantiate_kernel(                                                         \
+      "sym_qmv_q" #bits "_" #type "_r1_h" #hadamard,                          \
+      sym_qmv_tile,                                                           \
+      type,                                                                   \
+      bits,                                                                   \
+      1,                                                                      \
+      hadamard);                                                              \
+  instantiate_kernel(                                                         \
+      "sym_qmv_q" #bits "_" #type "_r2_h" #hadamard,                          \
+      sym_qmv_tile,                                                           \
+      type,                                                                   \
+      bits,                                                                   \
+      2,                                                                      \
+      hadamard);                                                              \
+  instantiate_kernel(                                                         \
+      "sym_qmv_q" #bits "_" #type "_r3_h" #hadamard,                          \
+      sym_qmv_tile,                                                           \
+      type,                                                                   \
+      bits,                                                                   \
+      3,                                                                      \
+      hadamard);                                                              \
+  instantiate_kernel(                                                         \
+      "sym_qmv_q" #bits "_" #type "_r4_h" #hadamard,                          \
+      sym_qmv_tile,                                                           \
+      type,                                                                   \
+      bits,                                                                   \
+      4,                                                                      \
+      hadamard)
 
-instantiate_sym_qmv(float16_t, 4);
-instantiate_sym_qmv(float16_t, 6);
-instantiate_sym_qmv(float16_t, 8);
-instantiate_sym_qmv(bfloat16_t, 4);
-instantiate_sym_qmv(bfloat16_t, 6);
-instantiate_sym_qmv(bfloat16_t, 8);
+instantiate_sym_qmv_tile_rows(float16_t, 4, 0);
+instantiate_sym_qmv_tile_rows(float16_t, 6, 0);
+instantiate_sym_qmv_tile_rows(float16_t, 8, 0);
+instantiate_sym_qmv_tile_rows(bfloat16_t, 4, 0);
+instantiate_sym_qmv_tile_rows(bfloat16_t, 6, 0);
+instantiate_sym_qmv_tile_rows(bfloat16_t, 8, 0);
+instantiate_sym_qmv_tile_rows(float16_t, 4, 1);
+instantiate_sym_qmv_tile_rows(float16_t, 6, 1);
+instantiate_sym_qmv_tile_rows(float16_t, 8, 1);
+instantiate_sym_qmv_tile_rows(bfloat16_t, 4, 1);
+instantiate_sym_qmv_tile_rows(bfloat16_t, 6, 1);
+instantiate_sym_qmv_tile_rows(bfloat16_t, 8, 1);
 
 // Reference dequantization kernel: packed [N, K*bits/32] + scales [N, K/128]
 // -> [N, K] in scales.dtype.

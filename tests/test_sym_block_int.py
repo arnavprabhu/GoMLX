@@ -17,6 +17,7 @@ from omlx.sym_block_int import (
     install_sym_block_int_shells,
     save_sym_block_int_checkpoint,
     sym_block_shared_call,
+    sym_block_stacked_call,
 )
 
 requires_sym_kernels = pytest.mark.skipif(
@@ -141,3 +142,95 @@ def test_convert_and_checkpoint_roundtrip(tmp_path):
     np.testing.assert_array_equal(
         np.array(y_orig.astype(mx.float32)), np.array(y_new.astype(mx.float32))
     )
+
+
+@requires_sym_kernels
+@pytest.mark.parametrize("bits", [4, 6, 8])
+@pytest.mark.parametrize("hadamard", [False, True])
+@pytest.mark.parametrize("rows", [1, 2, 3, 4, 5, 6, 9])
+def test_sym_qmv_tile_multi_row_parity(bits, hadamard, rows):
+    rng = np.random.default_rng(200 + bits * 17 + rows + int(hadamard))
+    lin = nn.Linear(256, 70, bias=False)
+    lin.weight = mx.array(
+        (rng.standard_normal((70, 256)) * 0.06).astype(np.float32), mx.bfloat16
+    )
+    sym = SymBlockLinear.from_linear(lin, bits=bits, hadamard=hadamard, a8_min_tokens=64)
+    wd = fast.sym_dequant(sym.weight, sym.scales, bits)
+    x = mx.array((rng.standard_normal((1, rows, 256)) * 0.4).astype(np.float32), mx.bfloat16)
+
+    got = fast.sym_qmv(x, sym.weight, sym.scales, bits, hadamard=hadamard)
+    x_rot = fast.sym_fwht_128(x) if hadamard else x
+    ref = x_rot.astype(mx.float32) @ wd.astype(mx.float32).T
+    mx.eval(got, ref)
+    rmse = float(
+        mx.sqrt(mx.mean((got.astype(mx.float32) - ref) ** 2))
+        / mx.sqrt(mx.mean(ref ** 2))
+    )
+    assert rmse < 0.008
+
+
+@requires_sym_kernels
+def test_sym_block_stacked_call_matches_individual():
+    rng = np.random.default_rng(77)
+    l0 = nn.Linear(256, 128, bias=False)
+    l1 = nn.Linear(256, 64, bias=False)
+    l0.weight = mx.array((rng.standard_normal((128, 256)) * 0.05).astype(np.float32), mx.bfloat16)
+    l1.weight = mx.array((rng.standard_normal((64, 256)) * 0.05).astype(np.float32), mx.bfloat16)
+
+    s0 = SymBlockLinear.from_linear(l0, bits=8, hadamard=True, a8_min_tokens=16)
+    s1 = SymBlockLinear.from_linear(l1, bits=8, hadamard=True, a8_min_tokens=16)
+
+    for seq_len in (1, 4, 32):
+        x = mx.array((rng.standard_normal((1, seq_len, 256)) * 0.5).astype(np.float32), mx.bfloat16)
+        r0, r1 = s0(x), s1(x)
+        g0, g1 = sym_block_shared_call(x, (s0, s1))
+        stacked = sym_block_stacked_call(x, (s0, s1))
+        assert stacked is not None
+        cat_out, splits = stacked
+        mx.eval(r0, r1, g0, g1, cat_out)
+        assert splits == [128]
+        np.testing.assert_array_equal(np.array(g0.astype(mx.float32)), np.array(r0.astype(mx.float32)))
+        np.testing.assert_array_equal(np.array(g1.astype(mx.float32)), np.array(r1.astype(mx.float32)))
+        np.testing.assert_array_equal(
+            np.array(cat_out.astype(mx.float32)),
+            np.concatenate([np.array(r0.astype(mx.float32)), np.array(r1.astype(mx.float32))], axis=-1),
+        )
+
+
+@requires_sym_kernels
+def test_dense_preset_preserves_mlx_quantization_and_skips_switch_mlp(tmp_path):
+    class TinyMoe(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.self_attn = nn.Module()
+            self.self_attn.q_proj = nn.QuantizedLinear(
+                256, 128, bias=False, group_size=64, bits=8
+            )
+            self.switch_mlp = nn.Module()
+            self.switch_mlp.gate_proj = nn.QuantizedLinear(
+                256, 128, bias=False, group_size=64, bits=4
+            )
+            self.lm_head = nn.QuantizedLinear(
+                256, 128, bias=False, group_size=64, bits=6
+            )
+
+    src_dir = tmp_path / "src"
+    out_dir = tmp_path / "out"
+    src_dir.mkdir()
+    orig_mlx_q = {"bits": 4, "group_size": 64, "mode": "affine"}
+    (src_dir / "config.json").write_text(
+        json.dumps({"model_type": "tiny_moe", "quantization": orig_mlx_q}) + "\n"
+    )
+
+    model = TinyMoe()
+    mx.eval(model.parameters())
+    qcfg = convert_model_to_sym_block_int(model, preset="dense_w8s", hadamard=True)
+    assert set(qcfg["layers"].keys()) == {"self_attn.q_proj"}
+    assert qcfg["layers"]["self_attn.q_proj"]["bits"] == 8
+    assert isinstance(model.switch_mlp.gate_proj, nn.QuantizedLinear)
+    assert isinstance(model.lm_head, nn.QuantizedLinear)
+
+    save_sym_block_int_checkpoint(model, src_dir, out_dir, qcfg)
+    saved_cfg = json.loads((out_dir / "config.json").read_text())
+    assert saved_cfg["quantization_config"]["quant_method"] == SYM_QUANT_METHOD
+    assert saved_cfg["quantization"] == orig_mlx_q

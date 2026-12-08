@@ -612,6 +612,7 @@ NB_MODULE(_ext, m) {
       "weight"_a,
       "scales"_a,
       "bits"_a,
+      "hadamard"_a = false,
       "stream"_a = nb::none());
   m.def(
       "sym_dequant",

@@ -31,7 +31,7 @@ logger = logging.getLogger(__name__)
 SYM_QUANT_METHOD = "gomlx_sym_block_int"
 SYM_GROUP_SIZE = 128
 SYM_SUPPORTED_BITS = (4, 6, 8)
-_DEFAULT_A8_MIN_TOKENS = 128
+_DEFAULT_A8_MIN_TOKENS = 16
 
 # Sensitivity-matched presets: (dense_bits, mlp_bits)
 PRESETS: dict[str, tuple[int, int]] = {
@@ -40,7 +40,20 @@ PRESETS: dict[str, tuple[int, int]] = {
     "w4s": (4, 4),
     "hybrid_w6_w4": (6, 4),
     "hybrid_w8_w4": (8, 4),
+    "dense_w6s": (6, 6),
+    "dense_w8s": (8, 8),
 }
+_DENSE_ONLY_PRESETS = frozenset(("dense_w6s", "dense_w8s"))
+_DENSE_SKIP_MARKERS = (
+    "hyper_connection",
+    "shared_expert_gate",
+    ".ple.",
+    "visual.",
+    "vision_tower",
+    "mtp.",
+    "switch_mlp",
+    "embed",
+)
 
 _MLP_MARKERS = (
     ".feed_forward.",
@@ -208,9 +221,15 @@ class SymBlockLinear(nn.Module):
             qa, sa = fast.sym_a8_stage_a(x_in, hadamard=self.hadamard)
             out = fast.sym_qmm_t_nax(qa, sa, self.weight, self.scales, self.bits)
         else:
-            if self.hadamard:
+            if self.hadamard and m > 1:
                 x_in = fast.sym_fwht_128(x_in)
-            out = fast.sym_qmv(x_in, self.weight, self.scales, self.bits)
+                out = fast.sym_qmv(
+                    x_in, self.weight, self.scales, self.bits, hadamard=False
+                )
+            else:
+                out = fast.sym_qmv(
+                    x_in, self.weight, self.scales, self.bits, hadamard=self.hadamard
+                )
         if "bias" in self:
             out = out + self.bias
         return out
@@ -264,6 +283,78 @@ class SymBlockLinear(nn.Module):
         return layer
 
 
+def _sym_stacked_weights(
+    linears: tuple[SymBlockLinear, ...],
+) -> tuple[mx.array, mx.array, list[int]] | None:
+    """Row-concatenate uniform SymBlockLinear weights once with zero extra RAM."""
+    if len(linears) < 2:
+        return None
+    first = linears[0]
+    bits = first.bits
+    hadamard = first.hadamard
+    dtype = first.scales.dtype
+    if not all(
+        lin.bits == bits
+        and lin.hadamard == hadamard
+        and lin.scales.dtype == dtype
+        and "bias" not in lin
+        for lin in linears
+    ):
+        return None
+    key = tuple((id(lin), id(lin.weight), id(lin.scales)) for lin in linears)
+    cached = getattr(first, "_sym_stacked_cache", None)
+    if cached is not None and cached[0] == key:
+        return cached[1], cached[2], cached[3]
+
+    weights = mx.concatenate([lin.weight for lin in linears], axis=0)
+    scales = mx.concatenate([lin.scales for lin in linears], axis=0)
+    mx.eval(weights, scales)
+    splits: list[int] = []
+    offset = 0
+    for lin in linears:
+        rows = lin.output_dims
+        lin.weight = weights[offset : offset + rows]
+        lin.scales = scales[offset : offset + rows]
+        offset += rows
+        splits.append(offset)
+    splits.pop()
+    mx.eval([(lin.weight, lin.scales) for lin in linears])
+    mx.clear_cache()
+    new_key = tuple((id(lin), id(lin.weight), id(lin.scales)) for lin in linears)
+    first._sym_stacked_cache = (new_key, weights, scales, splits)
+    return weights, scales, splits
+
+
+def sym_block_stacked_call(
+    x: mx.array, linears: tuple[SymBlockLinear, ...]
+) -> tuple[mx.array, list[int]] | None:
+    """Run uniform ``SymBlockLinear`` projections in one fused launch, returning ``(out, splits)``."""
+    stacked = _sym_stacked_weights(linears)
+    if stacked is None:
+        return None
+    first = linears[0]
+    weights, scales, splits = stacked
+    x_in = mx.contiguous(x)
+    if x_in.dtype != first.scales.dtype:
+        x_in = x_in.astype(first.scales.dtype)
+    m = x_in.size // int(x_in.shape[-1])
+    hadamard = first.hadamard
+    if (
+        m >= first.a8_min_tokens
+        and int(weights.shape[0]) % 64 == 0
+        and fast.sym_int_nax_available()
+    ):
+        qa, sa = fast.sym_a8_stage_a(x_in, hadamard=hadamard)
+        out = fast.sym_qmm_t_nax(qa, sa, weights, scales, first.bits)
+    elif hadamard and m > 1:
+        out = fast.sym_qmv(
+            fast.sym_fwht_128(x_in), weights, scales, first.bits, hadamard=False
+        )
+    else:
+        out = fast.sym_qmv(x_in, weights, scales, first.bits, hadamard=hadamard)
+    return out, splits
+
+
 def sym_block_shared_call(
     x: mx.array, linears: tuple[SymBlockLinear, ...]
 ) -> tuple[mx.array, ...]:
@@ -272,6 +363,11 @@ def sym_block_shared_call(
     Works even across mixed bit widths (e.g., W8S + W4S) because all bit widths
     share the same natural-order GS=128 activation representation.
     """
+    stacked_res = sym_block_stacked_call(x, linears)
+    if stacked_res is not None:
+        out, splits = stacked_res
+        return tuple(mx.split(out, splits, axis=-1))
+
     first = linears[0]
     x_in = mx.contiguous(x)
     if x_in.dtype != first.scales.dtype:
@@ -297,13 +393,21 @@ def sym_block_shared_call(
 
     shared_x = (
         fast.sym_fwht_128(x_in)
-        if hadamard and all(lin.hadamard for lin in linears)
+        if m > 1 and hadamard and all(lin.hadamard for lin in linears)
         else None
     )
     outs = []
     for lin in linears:
-        lx = shared_x if shared_x is not None else (fast.sym_fwht_128(x_in) if lin.hadamard else x_in)
-        y = fast.sym_qmv(lx, lin.weight, lin.scales, lin.bits)
+        if shared_x is not None:
+            y = fast.sym_qmv(shared_x, lin.weight, lin.scales, lin.bits, hadamard=False)
+        elif m > 1 and lin.hadamard:
+            y = fast.sym_qmv(
+                fast.sym_fwht_128(x_in), lin.weight, lin.scales, lin.bits, hadamard=False
+            )
+        else:
+            y = fast.sym_qmv(
+                x_in, lin.weight, lin.scales, lin.bits, hadamard=lin.hadamard
+            )
         if "bias" in lin:
             y = y + lin.bias
         outs.append(y)
@@ -351,6 +455,7 @@ def convert_model_to_sym_block_int(
     if preset not in PRESETS:
         raise ValueError(f"Unknown preset {preset!r}; choose from {sorted(PRESETS)}")
     dense_bits, mlp_bits = PRESETS[preset]
+    dense_only = preset in _DENSE_ONLY_PRESETS
     total_layers = _infer_layer_count(model)
 
     layer_specs: dict[str, dict[str, Any]] = {}
@@ -359,8 +464,12 @@ def convert_model_to_sym_block_int(
         if not path:
             continue
         if isinstance(mod, nn.Linear):
+            if dense_only:
+                continue
             out_dims, in_dims = int(mod.weight.shape[0]), int(mod.weight.shape[1])
-        elif include_quantized and isinstance(mod, nn.QuantizedLinear):
+        elif (include_quantized or dense_only) and isinstance(mod, nn.QuantizedLinear):
+            if dense_only and (mod.bits != 8 or any(m in path for m in _DENSE_SKIP_MARKERS)):
+                continue
             out_dims = int(mod.weight.shape[0])
             in_dims = int(mod.scales.shape[1]) * int(mod.group_size)
         else:
@@ -369,7 +478,11 @@ def convert_model_to_sym_block_int(
             continue
         if "embed" in path or path.endswith("lm_head"):
             continue
-        bits = mlp_bits if _is_mlp_body_path(path, total_layers) else dense_bits
+        bits = (
+            dense_bits
+            if dense_only
+            else (mlp_bits if _is_mlp_body_path(path, total_layers) else dense_bits)
+        )
         targets.append((path, mod, bits))
 
     for path, mod, bits in targets:
@@ -390,7 +503,7 @@ def convert_model_to_sym_block_int(
             "dtype": "float16" if sym.scales.dtype == mx.float16 else "bfloat16",
         }
 
-    return {
+    result: dict[str, Any] = {
         "quant_method": SYM_QUANT_METHOD,
         "group_size": SYM_GROUP_SIZE,
         "preset": preset,
@@ -399,6 +512,9 @@ def convert_model_to_sym_block_int(
         "a8_min_tokens": a8_min_tokens,
         "layers": layer_specs,
     }
+    if dense_only:
+        result["preserve_mlx_quantization"] = True
+    return result
 
 
 def _copy_non_weight_files(src_dir: Path, out_dir: Path) -> None:
@@ -427,7 +543,19 @@ def save_sym_block_int_checkpoint(
     _copy_non_weight_files(src_path, out_path)
 
     config = json.loads((src_path / "config.json").read_text())
-    config.pop("quantization", None)
+    sym_layers = set((quant_config.get("layers") or {}).keys())
+    if quant_config.get("preserve_mlx_quantization") and isinstance(
+        config.get("quantization"), dict
+    ):
+        # Keep MLX quantization metadata for unconverted layers (e.g. routed
+        # MoE experts, PLE, hyper-connections, lm_head), removing only keys
+        # replaced by SymBlockLinear.
+        mlx_q = {
+            k: v for k, v in config["quantization"].items() if k not in sym_layers
+        }
+        config["quantization"] = mlx_q
+    else:
+        config.pop("quantization", None)
     config["quantization_config"] = quant_config
     (out_path / "config.json").write_text(json.dumps(config, indent=2) + "\n")
 
@@ -490,50 +618,123 @@ def install_sym_block_int_shells(
 def load_sym_block_int_model(
     model_dir: str | Path, *, is_vlm: bool
 ) -> tuple[nn.Module, Any]:
-    """Load a ``gomlx_sym_block_int`` checkpoint for ``mlx-vlm`` or ``mlx-lm``."""
+    """Load a ``gomlx_sym_block_int`` checkpoint (pure or hybrid with MLX quant)."""
     model_path = Path(model_dir)
     config = json.loads((model_path / "config.json").read_text())
     quant_config = config.get("quantization_config") or {}
     if quant_config.get("quant_method") != SYM_QUANT_METHOD:
         raise ValueError(f"{model_path} is not a {SYM_QUANT_METHOD} checkpoint")
 
-    # Build unquantized model skeleton first, swap in SymBlockLinear shells,
-    # then load safetensors weights.
+    sym_layers = set((quant_config.get("layers") or {}).keys())
+    mlx_quant = config.get("quantization") if isinstance(config.get("quantization"), dict) else None
     raw_config = dict(config)
     raw_config.pop("quantization_config", None)
-    raw_config.pop("quantization", None)
+    if mlx_quant is None:
+        raw_config.pop("quantization", None)
+
+    weights: dict[str, mx.array] = {}
+    index_file = model_path / "model.safetensors.index.json"
+    if index_file.exists():
+        weight_map = json.loads(index_file.read_text()).get("weight_map", {})
+        shard_files = [
+            model_path / s for s in sorted(set(weight_map.values())) if (model_path / s).exists()
+        ]
+    else:
+        shard_files = sorted(model_path.glob("*.safetensors"))
+    for sf in shard_files:
+        weights.update(mx.load(str(sf)))
 
     if is_vlm:
-        from mlx_vlm.utils import get_model_and_args, load_processor
+        from mlx_vlm.utils import (
+            _has_quantized_weights,
+            _quantization_for_module_path,
+            _quantization_for_path,
+            apply_generation_config_defaults,
+            get_model_and_args,
+            load_processor,
+            skip_multimodal_module,
+            update_module_configs,
+        )
 
-        model_class, _ = get_model_and_args(raw_config)
+        raw_config.setdefault("text_config", raw_config.pop("llm_config", {}))
+        raw_config.setdefault("vision_config", {})
+        raw_config.setdefault("audio_config", {})
+        model_class, _ = get_model_and_args(raw_config, model_path=model_path)
         model_cfg = model_class.ModelConfig.from_dict(raw_config)
+        model_cfg = update_module_configs(
+            model_cfg,
+            model_class,
+            raw_config,
+            ["text", "vision", "perceiver", "projector", "audio"],
+        )
+        model_cfg = apply_generation_config_defaults(model_cfg, raw_config)
+        if hasattr(model_cfg, "model_path"):
+            model_cfg.model_path = str(model_path)
         model = model_class.Model(model_cfg)
-        processor = load_processor(model_path)
+        processor = load_processor(model_path, trust_remote_code=True)
+
+        if mlx_quant is not None:
+            skip_vision = (raw_config.get("vision_config") or {}).get("skip_vision", False)
+
+            def _pred(p, m):
+                if p in sym_layers:
+                    return False
+                per_mod = _quantization_for_module_path(mlx_quant, p, model)
+                if skip_multimodal_module(p) and skip_vision and not _has_quantized_weights(p, weights):
+                    return False
+                mod_q = per_mod if per_mod is not None else _quantization_for_path(mlx_quant, p)
+                if mod_q.get("bits") == 1:
+                    return False
+                if per_mod is not None:
+                    return per_mod
+                if not hasattr(m, "to_quantized"):
+                    return False
+                if hasattr(m, "weight") and m.weight.size % 64 != 0:
+                    return False
+                return f"{p}.scales" in weights
+
+            nn.quantize(
+                model,
+                group_size=mlx_quant["group_size"],
+                bits=mlx_quant["bits"],
+                mode=mlx_quant.get("mode", "affine"),
+                class_predicate=_pred,
+            )
     else:
         from mlx_lm.utils import _get_classes, load_tokenizer
 
         model_class, model_args_class = _get_classes(raw_config)
         model = model_class(model_args_class.from_dict(raw_config))
         processor = load_tokenizer(model_path)
+        if mlx_quant is not None:
+            def _lm_pred(p, m):
+                if p in sym_layers or not hasattr(m, "to_quantized"):
+                    return False
+                return f"{p}.scales" in weights
+
+            nn.quantize(
+                model,
+                group_size=mlx_quant["group_size"],
+                bits=mlx_quant["bits"],
+                mode=mlx_quant.get("mode", "affine"),
+                class_predicate=_lm_pred,
+            )
 
     installed = install_sym_block_int_shells(model, quant_config)
-    weights: dict[str, mx.array] = {}
-    for sf in sorted(model_path.glob("*.safetensors")):
-        weights.update(mx.load(str(sf)))
     if hasattr(model, "sanitize"):
-        # Only sanitize keys not already matching SymBlockLinear layout.
         sym_keys = set(dict(tree_flatten(model.parameters())).keys())
         if not sym_keys.issubset(weights.keys()):
             weights = model.sanitize(weights)
     model.load_weights(list(weights.items()), strict=False)
     mx.eval(model.parameters())
+    model.model_path = model_path
     model.eval()
     logger.info(
-        "Loaded %s checkpoint (%s, %d SymBlockLinear layers, hadamard=%s)",
+        "Loaded %s checkpoint (%s, %d SymBlockLinear layers, hybrid=%s, hadamard=%s)",
         SYM_QUANT_METHOD,
         quant_config.get("preset", "custom"),
         installed,
+        mlx_quant is not None,
         quant_config.get("hadamard", True),
     )
     return model, processor
@@ -551,6 +752,16 @@ def quantize_checkpoint(
 ) -> dict[str, Any]:
     """Load a local checkpoint, convert to ``SymBlockLinear``, and save it."""
     src_path = Path(src_dir)
+    src_cfg = json.loads((src_path / "config.json").read_text())
+    has_src_mlx_quant = isinstance(src_cfg.get("quantization"), dict)
+
+    from omlx.utils.model_loading import maybe_apply_pre_load_patches
+
+    try:
+        maybe_apply_pre_load_patches(str(src_path), for_vlm=(is_vlm is not False))
+    except Exception:
+        pass
+
     if is_vlm is None:
         try:
             import mlx_vlm
@@ -581,5 +792,8 @@ def quantize_checkpoint(
         include_quantized=include_quantized,
     )
     quant_config["is_vlm"] = resolved_vlm
+    quant_config["preserve_mlx_quantization"] = has_src_mlx_quant and (
+        preset in _DENSE_ONLY_PRESETS or include_quantized
+    )
     save_sym_block_int_checkpoint(model, src_path, out_dir, quant_config)
     return quant_config

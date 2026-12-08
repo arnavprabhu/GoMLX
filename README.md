@@ -39,11 +39,12 @@
 
 Ready-to-run checkpoints published under [`arnavprabhu`](https://huggingface.co/arnavprabhu) (auto-detected by `omlx serve`):
 
-| HuggingFace Repo | Preset | Size | Headline vs Native MLX `MXFP8 E4M3` (M5 Pro) |
+| HuggingFace Repo | Preset | Size | Headline Performance (64 GB Apple M5 Pro) |
 |---|---|---:|---|
-| [**`arnavprabhu/LFM3-1.7B-GoMLX-W6S`**](https://huggingface.co/arnavprabhu/LFM3-1.7B-GoMLX-W6S) | `w6s` (`GS=128 + FWHT-128 + Clip`) | **1.65 GB** | **`1.6×` lower KL**, **`+24.8%` prefill**, **`+14.7%` decode**, **`-19%` RAM** |
-| [**`arnavprabhu/LFM3-1.7B-GoMLX-W8S`**](https://huggingface.co/arnavprabhu/LFM3-1.7B-GoMLX-W8S) | `w8s` (`GS=128 + FWHT-128`) | **2.01 GB** | **`8.3×` lower KL** (`99.3%` Top-1), **`+36.9%` prefill** (`9,570 tok/s`) |
-| [**`arnavprabhu/LFM3-1.7B-GoMLX-Hybrid-W6-W4`**](https://huggingface.co/arnavprabhu/LFM3-1.7B-GoMLX-Hybrid-W6-W4) | `hybrid_w6_w4` (`FWHT-128 + Clip`) | **1.39 GB** | **`2.0×` lower KL than MLX Q4**, **`+29.9%` prefill**, **`+29.7%` decode** |
+| [**`arnavprabhu/Qwen4-35B-A3B-GoMLX-W8S-Q4`**](https://huggingface.co/arnavprabhu/Qwen4-35B-A3B-GoMLX-W8S-Q4) | `dense_w8s` (`260 W8S + Q4 MoE`) | **35.1 GB** | **`3,600 tok/s` 32K prefill**, **`149 tok/s` peak DFlash2**, **`3/3` @ 128K** (`47.2 GB`), **`10.2s` startup** |
+| [**`arnavprabhu/LFM3-1.7B-GoMLX-W6S`**](https://huggingface.co/arnavprabhu/LFM3-1.7B-GoMLX-W6S) | `w6s` (`GS=128 + FWHT-128 + Clip`) | **1.65 GB** | **`1.6×` lower KL**, **`+24.8%` prefill**, **`+14.7%` decode**, **`-19%` RAM** vs `MXFP8` |
+| [**`arnavprabhu/LFM3-1.7B-GoMLX-W8S`**](https://huggingface.co/arnavprabhu/LFM3-1.7B-GoMLX-W8S) | `w8s` (`GS=128 + FWHT-128`) | **2.01 GB** | **`8.3×` lower KL** (`99.3%` Top-1), **`+36.9%` prefill** (`9,570 tok/s`) vs `MXFP8` |
+| [**`arnavprabhu/LFM3-1.7B-GoMLX-Hybrid-W6-W4`**](https://huggingface.co/arnavprabhu/LFM3-1.7B-GoMLX-Hybrid-W6-W4) | `hybrid_w6_w4` (`FWHT-128 + Clip`) | **1.39 GB** | **`2.0×` lower KL than MLX Q4**, **`+29.9%` prefill**, **`+29.7%` decode** vs `MXFP8` |
 
 ## What's New in GoMLX
 
@@ -51,8 +52,8 @@ Ready-to-run checkpoints published under [`arnavprabhu`](https://huggingface.co/
 Apple M5 NAX has no native FP8×FP8 tensor unit, so FP8/MXFP8 falls back to BF16 dequant (`30.5 TFLOPS` on M5 Pro) while paying 8-bit decode bandwidth. GoMLX adds a full symmetric zero-point-free block-integer subsystem ([docs/SYM_BLOCK_INT.md](docs/SYM_BLOCK_INT.md)):
 - **Metal 4 NAX prefill GEMM (`sym_int_nax.metal`):** `W8S` (**51.0 TOPS**), `W4S` (**45.7 TOPS**), and `W6S` (**42.2 TOPS**) at `GS=128` with zero bias metadata, zero activation code sums (`Ra`), and one unified natural-order Stage A across all bit widths.
 - **Fused in-register block-Hadamard (`FWHT-128`):** Smears weight & activation outliers per 128-element block inside Stage A (`0.305 ms` on `[8192, 2048]`, zero extra DRAM passes) and in `6.0 µs` on decode, cutting `W4S` KL-divergence by **6.7×**.
-- **Lossless BF16/FP16 decode GEMV (`sym_qmv`):** Batch-1 decode dequantizes symmetric weights in registers (`scale * q`, 1 FMA, no activation quantization).
-- **CLI quantizer & transparent `omlx serve` loader:** `omlx quantize <model> <out> --preset w6s|w8s|hybrid_w6_w4|hybrid_w8_w4|w4s`.
+- **Lossless BF16/FP16 multi-row decode GEMV (`sym_qmv_tile`):** Batch-1..15 decode and DFlash2 verification dequantize symmetric weights in registers (`scale * q`, 1 FMA, zero bias, fused in-register `FWHT-128` shared across 4 output rows).
+- **CLI quantizer & transparent hybrid `omlx serve` loader:** `omlx quantize <model> <out> --preset w6s|w8s|hybrid_w6_w4|hybrid_w8_w4|w4s|dense_w8s|dense_w6s` (with `dense_w8s`/`dense_w6s` preserving routed MoE Q4, PLE, and vision weights in hybrid checkpoints).
 
 #### Verified `LFM3-1.7B` Benchmark (64 GB Apple M5 Pro, `powermode=2`)
 
@@ -74,15 +75,14 @@ Apple M5 NAX has no native FP8×FP8 tensor unit, so FP8/MXFP8 falls back to BF16
 - **Shared Stage A on Qwen4 GDN & QSA:** Shares one Stage A across `(in_proj_qkv, in_proj_z)` and `(q_proj, k_proj, v_proj, index_qk_proj)` and routes `index_qk_proj` to Q8-A8.
 - **Language-adaptive pruned DFlash2 draft `lm_head` & QSA KV reserve fix:** Cuts draft head compute on 248K-vocab Qwen4 while staying 100% lossless (6/6 exact greedy match), and eliminates redundant QSA KV cache reallocations.
 
-#### Verified `Qwen4-35B-A3B-oQ4e-mtp` End-to-End Server Benchmark (64 GB Apple M5 Pro)
+#### Verified `Qwen4-35B-A3B` End-to-End Server Benchmark (64 GB Apple M5 Pro)
 
-| Configuration | `c1` Decode | `c4` Agg. | Prefill 4K | Prefill 32K | Prefill 128K (Needles) | Peak Mem |
+| Configuration | `c1` Decode | `c4` Agg. | Prefill 4K | Prefill 32K | Prefill 128K (Needles) | Startup / Peak Mem |
 |---|---:|---:|---:|---:|---:|---:|
-| Baseline (no kernels / no DFlash2) | 78.6 tok/s | 150.2 tok/s | 2,658 tok/s | 2,656 tok/s | — | 40.8 GB |
-| **GoMLX Lossless** (DFlash2 + pruned head + QSA fix) | **111.4** (greedy) | 168.4 tok/s | 3,096 tok/s | 3,085 tok/s | 2,657 tok/s (`48.0s`, 3/3) | 40.8 GB (46.2 GB @ 128K) |
-| **GoMLX M5 INT8 NAX** (prefill-only A8 + lossless decode) | **113.8** (142.2 peak) | **175.2 tok/s** | **3,568 tok/s** | **3,577 tok/s** | **3,051 tok/s** (`41.8s`, 3/3) | 40.8 GB (46.2 GB @ 128K) |
-
-Converting Qwen4's 260 dense Q8 layers in-place to `SymBlockLinear` further lifts live `T=8192` prefill by `+12.2%` (`Sym-W8S`) and `+8.1%` (`Sym-W6S`, with faster no-spec decode `66.9` vs `65.7 tok/s` and `-25%` dense weight bytes).
+| Baseline (`oQ4e-mtp`, no kernels / no DFlash2) | 78.6 tok/s | 150.2 tok/s | 2,658 tok/s | 2,656 tok/s | — | 11.1s / 40.8 GB |
+| **GoMLX Lossless** (`oQ4e-mtp` + DFlash2 + pruned head + QSA fix) | **111.4** (greedy) | 168.4 tok/s | 3,096 tok/s | 3,085 tok/s | 2,657 tok/s (`48.0s`, 3/3) | 11.1s / 40.8 GB (46.2 GB @ 128K) |
+| **GoMLX M5 INT8 NAX** (`oQ4e-mtp` + prefill A8 + lossless decode) | **113.8** (142.2 peak) | **175.2 tok/s** | 3,568 tok/s | 3,577 tok/s | **3,051 tok/s** (`41.8s`, 3/3) | 11.1s / 40.8 GB (46.2 GB @ 128K) |
+| [**`Qwen4-35B-A3B-GoMLX-W8S-Q4`**](https://huggingface.co/arnavprabhu/Qwen4-35B-A3B-GoMLX-W8S-Q4) (`260 W8S + Q4 MoE`) | **106.3** (**149.0 peak**) | **163.7 tok/s** | **3,581 tok/s** | **3,600 tok/s** | **2,993 tok/s** (`41.6s`, 3/3) | **10.2s** / 40.8 GB (47.2 GB @ 128K) |
 
 ---
 

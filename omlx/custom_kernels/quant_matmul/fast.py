@@ -540,13 +540,16 @@ def sym_qmv(
     weight: mx.array,
     scales: mx.array,
     bits: int,
+    hadamard: bool = False,
     *,
     stream=None,
 ) -> mx.array:
     """Symmetric A16 decode GEMV / small-M matmul (W8S/W6S/W4S, GS=128)."""
     if _ext is None or not hasattr(_ext, "sym_qmv"):
         raise RuntimeError("sym_qmv native kernel is unavailable")
-    return _ext.sym_qmv(x, weight, scales, bits, **_native_stream_kwargs(stream))
+    return _ext.sym_qmv(
+        x, weight, scales, bits, hadamard, **_native_stream_kwargs(stream)
+    )
 
 
 def sym_dequant(
