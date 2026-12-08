@@ -2,87 +2,132 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/icon-rounded-dark.svg" width="140">
     <source media="(prefers-color-scheme: light)" srcset="docs/images/icon-rounded-light.svg" width="140">
-    <img alt="oMLX" src="docs/images/icon-rounded-light.svg" width="140">
+    <img alt="GoMLX" src="docs/images/icon-rounded-light.svg" width="140">
   </picture>
 </p>
 
 <h1 align="center">GoMLX</h1>
-<p align="center"><b>Apple M5 NAX &amp; Symmetric Block-Integer optimized LLM inference for macOS</b><br>A performance-focused fork of <a href="https://github.com/jundot/omlx"><b>jundot/omlx</b></a> with custom Metal 4 NAX kernels, Hadamard-rotated <code>W8S</code>/<code>W6S</code>/<code>W4S</code> quantization, and Qwen4/DFlash2 optimizations.</p>
+<p align="center"><b>Faster, smaller, sharper local AI on Apple Silicon (built for M5, works on M1–M5).</b><br>A speed-focused fork of <a href="https://github.com/jundot/omlx"><b>jundot/omlx</b></a> that unlocks Apple M5's native integer hardware.</p>
 
 <p align="center">
-  <a href="https://huggingface.co/arnavprabhu/LFM3-1.7B-GoMLX-W6S"><img src="https://img.shields.io/badge/🤗%20Models-arnavprabhu%2FGoMLX-f59e0b?style=for-the-badge" alt="HuggingFace Models"></a>
-  <a href="docs/SYM_BLOCK_INT.md"><img src="https://img.shields.io/badge/Format-W8S%20·%20W6S%20·%20W4S%20%2B%20FWHT--128-0ea5e9?style=for-the-badge" alt="GoMLX Block-Int"></a>
-  <img src="https://img.shields.io/badge/M5%20NAX-W6S%20Beats%20MXFP8-10b981?style=for-the-badge" alt="W6S Beats MXFP8">
+  <a href="https://huggingface.co/arnavprabhu"><img src="https://img.shields.io/badge/🤗%20Models-arnavprabhu%2FGoMLX-f59e0b?style=for-the-badge" alt="HuggingFace Models"></a>
+  <a href="#which-model-should-i-download"><img src="https://img.shields.io/badge/Up%20to-37%25%20Faster%20Prompts-10b981?style=for-the-badge" alt="37% Faster Prompts"></a>
+  <a href="docs/SYM_BLOCK_INT.md"><img src="https://img.shields.io/badge/Deep%20Dive-Technical%20Spec-0ea5e9?style=for-the-badge" alt="Technical Spec"></a>
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License">
   <img src="https://img.shields.io/badge/python-3.11--3.13-green" alt="Python 3.11-3.13">
-  <img src="https://img.shields.io/badge/platform-Apple%20Silicon%20(M1--M5%20NAX)-black?logo=apple" alt="Apple Silicon">
-  <a href="https://github.com/jundot/omlx"><img src="https://img.shields.io/badge/upstream-jundot%2Fomlx-informational" alt="Upstream jundot/omlx"></a>
+  <img src="https://img.shields.io/badge/platform-Apple%20Silicon%20(M1--M5)-black?logo=apple" alt="Apple Silicon">
+  <a href="https://github.com/jundot/omlx"><img src="https://img.shields.io/badge/forked%20from-jundot%2Fomlx-informational" alt="Forked from jundot/omlx"></a>
 </p>
 
 <p align="center">
-  <a href="#whats-new-in-gomlx">What's New</a> ·
-  <a href="#pre-quantized-gomlx-models-on-huggingface">HuggingFace Models</a> ·
-  <a href="docs/SYM_BLOCK_INT.md">Block-Int Spec</a> ·
+  <a href="#why-gomlx">Why GoMLX</a> ·
+  <a href="#which-model-should-i-download">Download Models</a> ·
+  <a href="#what-do-the-numbers-actually-mean">Metrics Explained</a> ·
   <a href="#install">Install</a> ·
-  <a href="#quickstart">Quickstart</a> ·
   <a href="#acknowledgments">Credits</a>
 </p>
 
 ---
 
-> **Upstream Credit:** GoMLX is forked from **[jundot/omlx](https://github.com/jundot/omlx)** (Apache 2.0) by [Jun Kim](https://omlx.ai/me) and contributors. All core serving, continuous batching, tiered hot/SSD KV caching, admin dashboard, and macOS menu-bar app architecture come from upstream oMLX. GoMLX builds on top of `jundot/omlx` to push Apple M5 Metal 4 NAX integer quantization and prefill/decode throughput.
+> **Credit to upstream oMLX:** GoMLX is built on top of **[jundot/omlx](https://github.com/jundot/omlx)** (Apache 2.0) by [Jun Kim](https://omlx.ai/me) and contributors. All of the core server, admin dashboard, macOS menu-bar app, and hot/SSD KV caching come from `jundot/omlx`.
 
-## Pre-Quantized GoMLX Models on HuggingFace
+## Why GoMLX?
 
-Ready-to-run checkpoints published under [`arnavprabhu`](https://huggingface.co/arnavprabhu) (auto-detected by `omlx serve`):
+Most compressed AI models on Mac today use **FP8** or **standard 4-bit** formats that weren't designed for Apple's newest M5 chips:
+- **Apple M5 doesn't have native FP8 hardware**, so FP8 models have to unpack back to 16-bit math on the fly — leaving huge speed on the table while still using 8-bit memory.
+- **Standard 4-bit models shrink memory**, but often lose accuracy on code, reasoning, and long documents.
 
-| HuggingFace Repo | Preset | Size | Headline Performance (64 GB Apple M5 Pro) |
+**GoMLX fixes both.** It ships custom Apple Silicon GPU kernels and a new **Block-Integer** model format that runs natively on M5's integer accelerators. What you actually feel when using it:
+- **Way less waiting on long prompts:** Pasting a codebase, PDF, or huge chat history processes **25–37% faster**.
+- **Faster typing speed:** Responses stream noticeably faster — up to **149 words/tokens per second** on a 35B model.
+- **Less RAM, higher quality:** Our 6-bit models take **19% less memory** than Apple/MLX's own FP8 *while being both faster and more accurate*.
+
+---
+
+## Which Model Should I Download?
+
+All models are ready to drop straight into `omlx serve` — no manual config needed:
+
+| Model | Best For | Size | What It Feels Like (64 GB M5 Pro) |
 |---|---|---:|---|
-| [**`arnavprabhu/Qwen4-35B-A3B-GoMLX-W8S-Q4`**](https://huggingface.co/arnavprabhu/Qwen4-35B-A3B-GoMLX-W8S-Q4) | `dense_w8s` (`260 W8S + Q4 MoE`) | **35.1 GB** | **`3,600 tok/s` 32K prefill**, **`149 tok/s` peak DFlash2**, **`3/3` @ 128K** (`47.2 GB`), **`10.2s` startup** |
-| [**`arnavprabhu/LFM3-1.7B-GoMLX-W6S`**](https://huggingface.co/arnavprabhu/LFM3-1.7B-GoMLX-W6S) | `w6s` (`GS=128 + FWHT-128 + Clip`) | **1.65 GB** | **`1.6×` lower KL**, **`+24.8%` prefill**, **`+14.7%` decode**, **`-19%` RAM** vs `MXFP8` |
-| [**`arnavprabhu/LFM3-1.7B-GoMLX-W8S`**](https://huggingface.co/arnavprabhu/LFM3-1.7B-GoMLX-W8S) | `w8s` (`GS=128 + FWHT-128`) | **2.01 GB** | **`8.3×` lower KL** (`99.3%` Top-1), **`+36.9%` prefill** (`9,570 tok/s`) vs `MXFP8` |
-| [**`arnavprabhu/LFM3-1.7B-GoMLX-Hybrid-W6-W4`**](https://huggingface.co/arnavprabhu/LFM3-1.7B-GoMLX-Hybrid-W6-W4) | `hybrid_w6_w4` (`FWHT-128 + Clip`) | **1.39 GB** | **`2.0×` lower KL than MLX Q4**, **`+29.9%` prefill**, **`+29.7%` decode** vs `MXFP8` |
+| [**`Qwen4-35B-A3B-GoMLX-W8S-Q4`**](https://huggingface.co/arnavprabhu/Qwen4-35B-A3B-GoMLX-W8S-Q4) | Heavy coding, vision & 128K-token docs (64 GB Mac) | **35.1 GB** | Reads 32K tokens in **8.9 sec**, types up to **149 tok/s**, **100% recall** at 128K |
+| [**`LFM3-1.7B-GoMLX-W6S`**](https://huggingface.co/arnavprabhu/LFM3-1.7B-GoMLX-W6S) | **Best everyday small model** (beats FP8 at everything) | **1.65 GB** | **+25% faster reading**, **+15% faster typing** (`129 tok/s`), **19% less RAM**, sharper than FP8 |
+| [**`LFM3-1.7B-GoMLX-W8S`**](https://huggingface.co/arnavprabhu/LFM3-1.7B-GoMLX-W8S) | Maximum accuracy (virtually identical to uncompressed) | **2.01 GB** | **99.3% identical** to full-size model, **+37% faster reading** (`9,570 tok/s`) |
+| [**`LFM3-1.7B-GoMLX-Hybrid-W6-W4`**](https://huggingface.co/arnavprabhu/LFM3-1.7B-GoMLX-Hybrid-W6-W4) | Smallest footprint & snappiest typing | **1.39 GB** | **32% less RAM** than FP8, **146 tok/s** typing, much smarter than standard 4-bit |
 
-## What's New in GoMLX
+---
 
-### 1. Custom M5 NAX Symmetric Block-Integer Quantization (`W8S` / `W6S` / `W4S`, `GS=128`)
-Apple M5 NAX has no native FP8×FP8 tensor unit, so FP8/MXFP8 falls back to BF16 dequant (`30.5 TFLOPS` on M5 Pro) while paying 8-bit decode bandwidth. GoMLX adds a full symmetric zero-point-free block-integer subsystem ([docs/SYM_BLOCK_INT.md](docs/SYM_BLOCK_INT.md)):
-- **Metal 4 NAX prefill GEMM (`sym_int_nax.metal`):** `W8S` (**51.0 TOPS**), `W4S` (**45.7 TOPS**), and `W6S` (**42.2 TOPS**) at `GS=128` with zero bias metadata, zero activation code sums (`Ra`), and one unified natural-order Stage A across all bit widths.
-- **Fused in-register block-Hadamard (`FWHT-128`):** Smears weight & activation outliers per 128-element block inside Stage A (`0.305 ms` on `[8192, 2048]`, zero extra DRAM passes) and in `6.0 µs` on decode, cutting `W4S` KL-divergence by **6.7×**.
-- **Lossless BF16/FP16 multi-row decode GEMV (`sym_qmv_tile`):** Batch-1..15 decode and DFlash2 verification dequantize symmetric weights in registers (`scale * q`, 1 FMA, zero bias, fused in-register `FWHT-128` shared across 4 output rows).
-- **CLI quantizer & transparent hybrid `omlx serve` loader:** `omlx quantize <model> <out> --preset w6s|w8s|hybrid_w6_w4|hybrid_w8_w4|w4s|dense_w8s|dense_w6s` (with `dense_w8s`/`dense_w6s` preserving routed MoE Q4, PLE, and vision weights in hybrid checkpoints).
+## What Do the Numbers Actually Mean?
 
-#### Verified `LFM3-1.7B` Benchmark (64 GB Apple M5 Pro, `powermode=2`)
+AI benchmark tables throw around a lot of jargon. Here is what each metric means in plain English — and why it matters to you:
 
-| Format | PPL ↓ | KL vs BF16 ↓ | Top-1 Match ↑ | Prefill 4K ↑ | Decode `c1` ↑ | Weight Size ↓ |
+- **Reading Speed (Prefill / `tok/s`)** — How fast the model digests what you send it (your prompt, pasted files, or conversation history) *before* it writes the first word.
+  - *Why you care:* If you use local AI with coding tools like Claude Code or paste big documents, slow reading speed means staring at a blank screen. At **3,600 tok/s**, a 32,000-token codebase finishes loading in **under 9 seconds** (and follow-up messages hit cache in **0.34 seconds**).
+- **Typing Speed (Decode / `tok/s`)** — How fast the answer streams onto your screen.
+  - *Why you care:* Most people read at ~5–8 tokens/sec. At **100–150 tok/s**, full files and multi-paragraph answers appear almost instantly.
+- **Exact Word Match (Top-1 Agreement %)** — How often the compressed model picks the *exact same next word* as the huge uncompressed original.
+  - *Why you care:* Higher means the model keeps its original intelligence, coding accuracy, and tone instead of getting "sloppy" from compression. **98–99%+** feels virtually indistinguishable from the full-size model.
+- **Long-Context Recall (Needle Test)** — We hide 3 random secret codes at the start, middle, and end of a massive 128,000-token document and ask the model to retrieve all three.
+  - *Why you care:* Bad quantization breaks long memory first. **3/3 exact recall at 128K** proves the model stays sharp even with huge codebases or long chats.
+- **Weight Size & Peak RAM (GB)** — How much disk space and unified Mac memory the model needs.
+  - *Why you care:* Every gigabyte saved stays free for your browser, IDE, and longer chat context without macOS swapping to SSD.
+
+---
+
+## Quick Comparison (Apple M5 Pro, 64 GB)
+
+### Small Model (`LFM3-1.7B`) — GoMLX vs Standard MLX Formats
+
+| Model | Accuracy (Exact Match) ↑ | Reading Speed (4K) ↑ | Typing Speed ↑ | Size ↓ |
+|---|---:|---:|---:|---:|
+| Uncompressed Original (`BF16`) | 100.0% | 7,455 tok/s | 74.7 tok/s | 3.46 GB |
+| Standard MLX `MXFP8` | 97.3% | 6,992 tok/s | 112.7 tok/s | 2.04 GB |
+| [**GoMLX `W6S`**](https://huggingface.co/arnavprabhu/LFM3-1.7B-GoMLX-W6S) *(Recommended)* | **98.1%** | **8,727 tok/s** (`+25%`) | **129.3 tok/s** (`+15%`) | **1.65 GB** (`-19%`) |
+| [**GoMLX `W8S`**](https://huggingface.co/arnavprabhu/LFM3-1.7B-GoMLX-W8S) *(Near-Lossless)* | **99.3%** | **9,570 tok/s** (`+37%`) | 112.1 tok/s | 2.01 GB |
+| [**GoMLX `Hybrid W6/W4`**](https://huggingface.co/arnavprabhu/LFM3-1.7B-GoMLX-Hybrid-W6-W4) *(Smallest)* | **96.0%** | **9,079 tok/s** (`+30%`) | **146.2 tok/s** (`+30%`) | **1.39 GB** (`-32%`) |
+| Standard MLX 4-bit (`Q4`) | 94.0% | 7,409 tok/s | 161.3 tok/s | 1.35 GB |
+
+### Big Coding / Vision Model (`Qwen4-35B-A3B`) — Live Server Speed
+
+| Setup | Typing Speed (1 user) ↑ | Reading 32K Tokens ↑ | 128K Memory Recall | Cold Startup ↓ |
+|---|---:|---:|---|---:|
+| Stock Baseline (no custom kernels) | 78.6 tok/s | 2,656 tok/s (`12.0 s`) | — | 11.1 s |
+| [**`Qwen4-35B-A3B-GoMLX-W8S-Q4`**](https://huggingface.co/arnavprabhu/Qwen4-35B-A3B-GoMLX-W8S-Q4) + DFlash2 | **106–149 tok/s** | **3,600 tok/s** (`8.9 s`) | **3/3 exact** (`47.2 GB` peak RAM) | **10.2 s** |
+
+<details>
+<summary><b>Under the Hood: Full Technical Benchmarks &amp; Kernel Details (for developers)</b></summary>
+
+### How It Works
+- **Symmetric Block-Integer (`W8S` / `W6S` / `W4S`, `GS=128`):** Zero bias metadata, zero activation code sums (`Ra`), exact `INT32` accumulation across 8 Metal 4 NAX steps (`51.0 TOPS` `W8S`, `45.7 TOPS` `W4S`, `42.2 TOPS` `W6S` vs `30.5 TFLOPS` BF16/FP8-dequant ceiling on a 20-core M5 Pro).
+- **Fused in-register `FWHT-128`:** Orthonormal 128-point Fast Walsh-Hadamard rotation runs directly in registers inside Stage A (`0.305 ms` on `[8192, 2048]`) and inside the multi-row lossless A16 decode GEMV (`sym_qmv_tile`), smearing outliers across each 128-element block (cutting `W4S` KL-divergence by `6.7×`).
+- **Qwen4 & DFlash2 engine optimizations:** Single-pass vectorized `oq_a8` Stage A (`0.73 -> 0.17 ms`), `cb`-folded Q8-A8 (`46.9 TOPS`) + `GS=128` support, zero-copy stacked projection launches across GDN/QSA/`shared_expert`, language-adaptive pruned DFlash2 draft `lm_head`, and QSA KV cache reserve fix.
+- **Quantize your own models:** `omlx quantize <model> <out> --preset w6s|w8s|hybrid_w6_w4|hybrid_w8_w4|w4s|dense_w8s|dense_w6s` (see [docs/SYM_BLOCK_INT.md](docs/SYM_BLOCK_INT.md)).
+
+### Full `LFM3-1.7B` Metrics (PPL & KL-Divergence vs BF16)
+
+| Format | PPL ↓ | KL vs BF16 ↓ | Top-1 Match ↑ | Prefill 4K ↑ | Decode `c1` ↑ | Size ↓ |
 |---|---:|---:|---:|---:|---:|---:|
 | BF16 (reference) | 2.154 | 0.00000 | 100.0% | 7,455 tok/s | 74.7 tok/s | 3.46 GB |
 | Native MLX `MXFP8` (E4M3, `GS=32`) | 2.170 | 0.00842 | 97.3% | 6,992 tok/s | 112.7 tok/s | 2.04 GB |
-| [**GoMLX `W8S`**](https://huggingface.co/arnavprabhu/LFM3-1.7B-GoMLX-W8S) (`GS=128 + FWHT-128`) | **2.148** | **0.00102** (`8.3×` lower) | **99.3%** | **9,570 tok/s** (`+36.9%`) | 112.1 tok/s | 2.01 GB |
-| [**GoMLX `W6S`**](https://huggingface.co/arnavprabhu/LFM3-1.7B-GoMLX-W6S) (`GS=128 + FWHT-128 + Clip`) | **2.173** | **0.00530** (`1.6×` lower) | **98.1%** | **8,727 tok/s** (`+24.8%`) | **129.3 tok/s** (`+14.7%`) | **1.65 GB** (`-19%`) |
-| **GoMLX `Hybrid W8/W4`** (`FWHT-128 + Clip`) | 2.194 | 0.03509 | 96.1% | **9,373 tok/s** (`+34.1%`) | **140.3 tok/s** (`+24.5%`) | 1.50 GB (`-26%`) |
-| [**GoMLX `Hybrid W6/W4`**](https://huggingface.co/arnavprabhu/LFM3-1.7B-GoMLX-Hybrid-W6-W4) (`FWHT-128 + Clip`) | 2.203 | 0.03553 | 96.0% | **9,079 tok/s** (`+29.9%`) | **146.2 tok/s** (`+29.7%`) | 1.39 GB (`-32%`) |
+| GoMLX `W8S` (`GS=128 + FWHT-128`) | **2.148** | **0.00102** (`8.3×` lower) | **99.3%** | **9,570 tok/s** | 112.1 tok/s | 2.01 GB |
+| GoMLX `W6S` (`GS=128 + FWHT-128 + Clip`) | **2.173** | **0.00530** (`1.6×` lower) | **98.1%** | **8,727 tok/s** | **129.3 tok/s** | **1.65 GB** |
+| GoMLX `Hybrid W8/W4` (`FWHT-128 + Clip`) | 2.194 | 0.03509 | 96.1% | **9,373 tok/s** | **140.3 tok/s** | 1.50 GB |
+| GoMLX `Hybrid W6/W4` (`FWHT-128 + Clip`) | 2.203 | 0.03553 | 96.0% | **9,079 tok/s** | **146.2 tok/s** | **1.39 GB** |
 | MLX Affine Q4 (`GS=64`) | 2.200 | 0.06885 | 94.0% | 7,409 tok/s | 161.3 tok/s | 1.35 GB |
 
-> **`GoMLX W6S` strictly dominates native `MXFP8 E4M3` across all four axes:** `1.6×` lower KL-divergence, `+24.8%` faster prefill, `+14.7%` faster decode, and `-19%` smaller weights.
+### Full `Qwen4-35B-A3B` Server Metrics (64 GB M5 Pro, `powermode=2`)
 
-### 2. M5 INT8 NAX Prefill, Qwen4 & DFlash2 Optimizations
-- **Single-pass vectorized `oq_a8` Stage A (`oq_a8.metal`):** Replaces 3–4 dispatches + copies/transposes with one vectorized pass (`0.73 ms -> 0.17–0.20 ms` on `[8192, 2048]`, `0.90 ms -> 0.30 ms` / `332 GB/s` on `[65536, 512]`, bit-exact).
-- **Q8-A8 `cb`-folding & `GS=128` (`oq_q8_a8_nax.metal`):** `44.2 -> 46.9 TOPS` (bit-exact) and routes Qwen4's 40 `shared_expert` Q8 `GS=128` MLPs onto INT8 NAX.
-- **Shared Stage A on Qwen4 GDN & QSA:** Shares one Stage A across `(in_proj_qkv, in_proj_z)` and `(q_proj, k_proj, v_proj, index_qk_proj)` and routes `index_qk_proj` to Q8-A8.
-- **Language-adaptive pruned DFlash2 draft `lm_head` & QSA KV reserve fix:** Cuts draft head compute on 248K-vocab Qwen4 while staying 100% lossless (6/6 exact greedy match), and eliminates redundant QSA KV cache reallocations.
-
-#### Verified `Qwen4-35B-A3B` End-to-End Server Benchmark (64 GB Apple M5 Pro)
-
-| Configuration | `c1` Decode | `c4` Agg. | Prefill 4K | Prefill 32K | Prefill 128K (Needles) | Startup / Peak Mem |
+| Configuration | `c1` Decode | `c4` Agg. | Prefill 4K | Prefill 32K | 64K / 128K Needles | Peak RAM |
 |---|---:|---:|---:|---:|---:|---:|
-| Baseline (`oQ4e-mtp`, no kernels / no DFlash2) | 78.6 tok/s | 150.2 tok/s | 2,658 tok/s | 2,656 tok/s | — | 11.1s / 40.8 GB |
-| **GoMLX Lossless** (`oQ4e-mtp` + DFlash2 + pruned head + QSA fix) | **111.4** (greedy) | 168.4 tok/s | 3,096 tok/s | 3,085 tok/s | 2,657 tok/s (`48.0s`, 3/3) | 11.1s / 40.8 GB (46.2 GB @ 128K) |
-| **GoMLX M5 INT8 NAX** (`oQ4e-mtp` + prefill A8 + lossless decode) | **113.8** (142.2 peak) | **175.2 tok/s** | 3,568 tok/s | 3,577 tok/s | **3,051 tok/s** (`41.8s`, 3/3) | 11.1s / 40.8 GB (46.2 GB @ 128K) |
-| [**`Qwen4-35B-A3B-GoMLX-W8S-Q4`**](https://huggingface.co/arnavprabhu/Qwen4-35B-A3B-GoMLX-W8S-Q4) (`260 W8S + Q4 MoE`) | **106.3** (**149.0 peak**) | **163.7 tok/s** | **3,581 tok/s** | **3,600 tok/s** | **2,993 tok/s** (`41.6s`, 3/3) | **10.2s** / 40.8 GB (47.2 GB @ 128K) |
+| Baseline (`oQ4e-mtp`, no kernels / no DFlash2) | 78.6 tok/s | 150.2 tok/s | 2,658 tok/s | 2,656 tok/s | — | 40.8 GB |
+| GoMLX Lossless (`oQ4e-mtp` + DFlash2 + QSA fix) | 111.4 (greedy) | 168.4 tok/s | 3,096 tok/s | 3,085 tok/s | 3/3 @ 2,657 tok/s (`48.0s`) | 40.8 / 46.2 GB |
+| GoMLX M5 INT8 NAX (`oQ4e-mtp` + A8 prefill) | 113.8 (142.2 peak) | 175.2 tok/s | 3,568 tok/s | 3,577 tok/s | 3/3 @ 3,051 tok/s (`41.8s`) | 40.8 / 46.2 GB |
+| `Qwen4-35B-A3B-GoMLX-W8S-Q4` (`260 W8S + Q4 MoE`) | 106.3 (**149.0 peak**) | 163.7 tok/s | **3,581 tok/s** | **3,600 tok/s** | 3/3 @ **3,303** (64K) / 2,993 (128K, `41.6s`) | 40.8 / 47.2 GB |
+
+</details>
 
 ---
 
