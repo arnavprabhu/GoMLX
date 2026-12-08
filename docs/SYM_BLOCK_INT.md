@@ -1,10 +1,11 @@
 # GoMLX Symmetric Block-Integer (`W8S` / `W6S` / `W4S`, `GS=128`)
 
-GoMLX introduces a custom **Apple M5 Metal 4 NAX Symmetric Block-Integer** quantization format (`gomlx_sym_block_int`) designed specifically for Apple Silicon's integer tensor units, built on top of [jundot/omlx](https://github.com/jundot/omlx).
+GoMLX introduces a custom **Apple Silicon (M5 & M6 Metal 4 NAX) Symmetric Block-Integer** quantization format (`gomlx_sym_block_int`) designed for Apple Silicon's integer tensor units (with classic Metal decode GEMV running on M1-M6), built on top of [jundot/omlx](https://github.com/jundot/omlx).
 
-## Why Block-Integer Instead of FP8 on Apple M5?
+## Why Block-Integer Instead of FP8 on Apple M5 & M6?
 
-Apple M5's NAX matrix accelerator has no native FP8xFP8 tensor instruction, so FP8/MXFP8 weights dequantize to BF16 (`30.5 TFLOPS` ceiling on a 20-core M5 Pro) while still paying full 8-bit memory bandwidth during decode.
+- **Apple M5:** M5's NAX matrix accelerator has no native FP8xFP8 tensor instruction, so FP8/MXFP8 weights dequantize to BF16 (`30.5 TFLOPS` ceiling on a 20-core M5 Pro) while still paying full 8-bit memory bandwidth during decode.
+- **Apple M6:** M6 adds native hardware FP8 on its per-core Neural Accelerators (narrowing the prefill gap vs FP8), while automatically enabling GoMLX's INT8 NAX kernels (`gen >= 17`). Even on M6, GoMLX `W8S` retains higher accuracy than FP8 (`99.3%` vs `97.3%` Top-1, `8.3x` lower KL), and `W6S` / `Hybrid W6/W4` retain faster bandwidth-bound decode and `19-32%` lower memory footprint.
 
 GoMLX's symmetric block-integer format eliminates zero-points, weight biases, and activation code sums (`Ra`), accumulating exact `INT32` products across full `GS=128` blocks (8 NAX steps) before a single FP32 scale epilogue:
 

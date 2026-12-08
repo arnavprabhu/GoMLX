@@ -7,7 +7,7 @@
 </p>
 
 <h1 align="center">GoMLX</h1>
-<p align="center"><b>Faster, smaller, sharper local AI on Apple Silicon (built for M5, works on M1–M5).</b><br>A speed-focused fork of <a href="https://github.com/jundot/omlx"><b>jundot/omlx</b></a> that unlocks Apple M5's native integer hardware.</p>
+<p align="center"><b>Faster, smaller, sharper local AI on Apple Silicon (M1–M6, built for M5 &amp; M6 NAX).</b><br>A speed-focused fork of <a href="https://github.com/jundot/omlx"><b>jundot/omlx</b></a> with custom Metal 4 NAX integer kernels, Hadamard block-integer models, and Qwen4/DFlash2 optimizations.</p>
 
 <p align="center">
   <a href="https://huggingface.co/arnavprabhu"><img src="https://img.shields.io/badge/🤗%20Models-arnavprabhu%2FGoMLX-f59e0b?style=for-the-badge" alt="HuggingFace Models"></a>
@@ -18,7 +18,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License">
   <img src="https://img.shields.io/badge/python-3.11--3.13-green" alt="Python 3.11-3.13">
-  <img src="https://img.shields.io/badge/platform-Apple%20Silicon%20(M1--M5)-black?logo=apple" alt="Apple Silicon">
+  <img src="https://img.shields.io/badge/platform-Apple%20Silicon%20(M1--M6)-black?logo=apple" alt="Apple Silicon">
   <a href="https://github.com/jundot/omlx"><img src="https://img.shields.io/badge/forked%20from-jundot%2Fomlx-informational" alt="Forked from jundot/omlx"></a>
 </p>
 
@@ -36,11 +36,12 @@
 
 ## Why GoMLX?
 
-Most compressed AI models on Mac today use **FP8** or **standard 4-bit** formats that weren't designed for Apple's newest M5 chips:
-- **Apple M5 doesn't have native FP8 hardware**, so FP8 models have to unpack back to 16-bit math on the fly — leaving huge speed on the table while still using 8-bit memory.
+Most compressed AI models on Mac today use **FP8** or **standard 4-bit** formats that leave speed, memory, or accuracy on the table:
+- **On Apple M5**, there is no native FP8 hardware, so FP8 models have to unpack back to 16-bit math on the fly — slowing down prompt processing while still using 8-bit memory.
+- **On Apple M6**, native FP8 hardware narrows the prompt-speed gap, but **typing speed (decode) is still memory-bandwidth bound** and **symmetric block-integer + Hadamard rotation still delivers sharper accuracy** (`99.3%` vs `97.3%`) and **19–32% less RAM** (`W6S` / `Hybrid`).
 - **Standard 4-bit models shrink memory**, but often lose accuracy on code, reasoning, and long documents.
 
-**GoMLX fixes both.** It ships custom Apple Silicon GPU kernels and a new **Block-Integer** model format that runs natively on M5's integer accelerators. What you actually feel when using it:
+**GoMLX fixes this across M1–M6** (with automatic Metal 4 NAX hardware acceleration on **M5 and M6**). What you actually feel when using it:
 - **Way less waiting on long prompts:** Pasting a codebase, PDF, or huge chat history processes **25–37% faster**.
 - **Faster typing speed:** Responses stream noticeably faster — up to **149 words/tokens per second** on a 35B model.
 - **Less RAM, higher quality:** Our 6-bit models take **19% less memory** than Apple/MLX's own FP8 *while being both faster and more accurate*.
