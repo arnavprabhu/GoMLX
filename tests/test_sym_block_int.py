@@ -608,3 +608,191 @@ def test_admin_api_estimate_and_start_gomlx_sym(tmp_path):
             routes._oq_manager = prev
 
     asyncio.run(_run())
+
+
+@requires_sym_kernels
+def test_sym_stage_a_memoization_and_fused_rmsnorm_a8():
+    from unittest.mock import patch
+    from omlx.sym_block_int import (
+        SymBlockLinear,
+        _SymDualNorm,
+        _clear_sym_rot_memo,
+        install_sym_runtime,
+    )
+
+    if not fast.sym_int_nax_available():
+        pytest.skip("NAX kernels unavailable")
+
+    class _Block(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.input_layernorm = nn.RMSNorm(256)
+            self.self_attn = nn.Module()
+            self.self_attn.q_proj = SymBlockLinear(256, 128, bits=6, hadamard=True)
+            self.self_attn.k_proj = SymBlockLinear(256, 128, bits=6, hadamard=True)
+            self.self_attn.v_proj = SymBlockLinear(256, 128, bits=4, hadamard=True)
+
+    class _Model(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = [_Block()]
+
+    mx.random.seed(7)
+    m = _Model()
+    for name in ("q_proj", "k_proj", "v_proj"):
+        lin = getattr(m.layers[0].self_attn, name)
+        pw, sc = pack_sym_weights(
+            mx.random.normal((128, 256)).astype(mx.bfloat16) * 0.05,
+            lin.bits,
+            hadamard=True,
+        )
+        lin.weight, lin.scales = pw, sc
+    m.layers[0].input_layernorm.weight = mx.ones((256,), dtype=mx.bfloat16)
+    assert install_sym_runtime(m) == 1
+    assert isinstance(m.layers[0].input_layernorm, _SymDualNorm)
+
+    # Prefill M=12 (>= _DEFAULT_A8_MIN_TOKENS=9): _SymDualNorm runs sym_rmsnorm_a8_stage_a
+    # once and all 3 projections reuse cached (qa, sa) with ZERO sym_a8_stage_a calls!
+    _clear_sym_rot_memo()
+    x = mx.random.normal((1, 12, 256)).astype(mx.bfloat16)
+    with patch.object(fast, "sym_a8_stage_a", wraps=fast.sym_a8_stage_a) as spy_a8:
+        h = m.layers[0].input_layernorm(x)
+        q = m.layers[0].self_attn.q_proj(h)
+        k = m.layers[0].self_attn.k_proj(h)
+        v = m.layers[0].self_attn.v_proj(h)
+        mx.eval(q, k, v)
+        assert spy_a8.call_count == 0
+
+    # Without fused norm, sibling projections still share 1 sym_a8_stage_a call (not 3).
+    _clear_sym_rot_memo()
+    x_raw = mx.random.normal((1, 12, 256)).astype(mx.bfloat16)
+    with patch.object(fast, "sym_a8_stage_a", wraps=fast.sym_a8_stage_a) as spy_a8:
+        q = m.layers[0].self_attn.q_proj(x_raw)
+        k = m.layers[0].self_attn.k_proj(x_raw)
+        v = m.layers[0].self_attn.v_proj(x_raw)
+        mx.eval(q, k, v)
+        assert spy_a8.call_count == 1
+
+
+@requires_sym_kernels
+def test_sym_switch_glu_nax_prefill_and_release():
+    from mlx_lm.models.switch_layers import SwitchGLU
+    from omlx.sym_block_int import (
+        SymSwitchLinear,
+        _SymSwitchGLU,
+        _clear_sym_rot_memo,
+        install_sym_runtime,
+        release_wrapped,
+    )
+
+    if not (fast.sym_int_nax_available() and fast.has_symbol("sym_gather_qmm_nax")):
+        pytest.skip("sym_gather_qmm_nax unavailable")
+
+    E, K, N = 8, 256, 128
+    mx.random.seed(11)
+    glu_ref = SwitchGLU(K, N, E)
+    glu_sym = SwitchGLU(K, N, E)
+    for attr in ("gate_proj", "up_proj", "down_proj"):
+        in_d = K if attr != "down_proj" else N
+        out_d = N if attr != "down_proj" else K
+        sw = SymSwitchLinear(in_d, out_d, E, bits=4, hadamard=True)
+        sw.nax_min_routes = 16
+        pws, scs = [], []
+        for _ in range(E):
+            pw, sc = pack_sym_weights(
+                mx.random.normal((out_d, in_d)).astype(mx.bfloat16) * 0.05,
+                4,
+                hadamard=True,
+                mse_clip=False,
+            )
+            pws.append(pw)
+            scs.append(sc)
+        sw.weight = mx.contiguous(mx.stack(pws, axis=0))
+        sw.scales = mx.contiguous(mx.stack(scs, axis=0))
+        setattr(glu_sym, attr, sw)
+        # Reference clone with NAX disabled so it uses sym_gather_qmv
+        sw_ref = SymSwitchLinear(in_d, out_d, E, bits=4, hadamard=True)
+        sw_ref.nax_min_routes = 10**9
+        sw_ref.weight = sw.weight
+        sw_ref.scales = sw.scales
+        setattr(glu_ref, attr, sw_ref)
+
+    class _Layer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.post_attention_layernorm = nn.RMSNorm(K)
+            self.mlp = nn.Module()
+            self.mlp.switch_mlp = glu_sym
+
+    class _Model(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = [_Layer()]
+
+    model = _Model()
+    model.layers[0].post_attention_layernorm.weight = mx.ones((K,), dtype=mx.bfloat16)
+    assert install_sym_runtime(model) == 1
+    assert isinstance(model.layers[0].mlp.switch_mlp, _SymSwitchGLU)
+
+    _clear_sym_rot_memo()
+    x = mx.random.normal((1, 32, K)).astype(mx.bfloat16)
+    idx = mx.random.randint(0, E, (1, 32, 4)).astype(mx.uint32)
+    h = model.layers[0].post_attention_layernorm(x)
+    out_sym = model.layers[0].mlp.switch_mlp(h, idx)
+    out_ref = glu_ref(h, idx)
+    mx.eval(out_sym, out_ref)
+    rel = float(
+        mx.sqrt(mx.mean((out_sym.astype(mx.float32) - out_ref.astype(mx.float32)) ** 2))
+        / mx.sqrt(mx.mean(out_ref.astype(mx.float32) ** 2))
+    )
+    assert rel < 0.03
+
+    # Wrapping a child releases _SymSwitchGLU cleanly
+    model.layers[0].mlp.switch_mlp.gate_proj = nn.Linear(K, N)
+    assert release_wrapped(model) >= 1
+    assert not isinstance(model.layers[0].mlp.switch_mlp, _SymSwitchGLU)
+
+
+@requires_sym_kernels
+def test_sym_preserve_mtp_streaming_and_save(tmp_path):
+    from omlx.sym_block_int import quantize_checkpoint_streaming
+
+    src_dir = tmp_path / "src_mtp"
+    src_dir.mkdir()
+    w = mx.random.normal((128, 256)).astype(mx.bfloat16) * 0.05
+    mtp_w = mx.random.normal((64, 64)).astype(mx.bfloat16) * 0.05
+    mx.eval(w, mtp_w)
+    mx.save_safetensors(
+        str(src_dir / "model.safetensors"),
+        {
+            "layers.0.self_attn.q_proj.weight": w,
+            "mtp.fc_hidden.weight": mtp_w,
+            "lm_head.weight": w,
+        },
+    )
+    (src_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "tiny_lm",
+                "num_hidden_layers": 1,
+                "hidden_size": 256,
+                "mtp_num_hidden_layers": 1,
+            }
+        )
+    )
+
+    out_keep = tmp_path / "out_keep"
+    q_keep = quantize_checkpoint_streaming(src_dir, out_keep, preset="w6s", preserve_mtp=True)
+    assert q_keep["preserve_mtp"] is True
+    kept_weights = mx.load(str(out_keep / "model.safetensors"))
+    kept_cfg = json.loads((out_keep / "config.json").read_text())
+    assert "mtp.fc_hidden.weight" in kept_weights
+    assert kept_cfg["mtp_num_hidden_layers"] == 1
+
+    out_drop = tmp_path / "out_drop"
+    q_drop = quantize_checkpoint_streaming(src_dir, out_drop, preset="w6s", preserve_mtp=False)
+    assert q_drop["preserve_mtp"] is False
+    dropped_weights = mx.load(str(out_drop / "model.safetensors"))
+    dropped_cfg = json.loads((out_drop / "config.json").read_text())
+    assert "mtp.fc_hidden.weight" not in dropped_weights
+    assert "mtp_num_hidden_layers" not in dropped_cfg

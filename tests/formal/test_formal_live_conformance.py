@@ -602,3 +602,76 @@ def test_live_inv_q19_q20_sym_gather_rmsnorm_and_hessian():
     obj0 = float(mx.sum(e0 * (e0 @ H[0])))
     obj1 = float(mx.sum(e1 * (e1 @ H[0])))
     assert obj1 <= obj0 + 1e-5
+
+
+def test_live_inv_q21_q22_sym_moe_nax_verify8_and_rmsnorm_a8():
+    """Live conformance for INV-Q21 (sym_moe_tile_scan + sym_gather_qmm_nax) and INV-Q22 (verify8 + rmsnorm_a8)."""
+    from omlx.custom_kernels.quant_matmul import fast
+    from omlx.sym_block_int import pack_sym_weights
+
+    if not fast.sym_int_available():
+        pytest.skip("sym_int native kernels unavailable")
+
+    mx.random.seed(2026)
+    # INV-Q22a: sym_qmv_verify8 on odd N=65, K=384 (K % 256 == 128 tail!) and M=5, 8, 12
+    w_odd = mx.random.normal((65, 384)).astype(mx.bfloat16) * 0.05
+    pw, sc = pack_sym_weights(w_odd, 6, hadamard=True)
+    w_dq = fast.sym_dequant(pw, sc, 6)
+    for M in (5, 8, 12):
+        xm = mx.random.normal((M, 384)).astype(mx.bfloat16)
+        xr = fast.sym_fwht_128(xm)
+        got = fast.sym_qmv(xr, pw, sc, 6, hadamard=False)
+        ref = xr @ w_dq.T
+        mx.eval(got, ref)
+        rel = float(
+            mx.sqrt(mx.mean((got.astype(mx.float32) - ref.astype(mx.float32)) ** 2))
+            / mx.sqrt(mx.mean(ref.astype(mx.float32) ** 2))
+        )
+        assert rel < 0.01
+
+    # INV-Q22b: sym_rmsnorm_a8_stage_a matches sym_rmsnorm_fwht_128 + sym_a8_stage_a
+    x_norm = mx.random.normal((16, 256)).astype(mx.bfloat16)
+    nw = mx.random.normal((256,)).astype(mx.bfloat16)
+    plain, qa, sa = fast.sym_rmsnorm_a8_stage_a(x_norm, nw, 1e-6, hadamard=True)
+    rot_ref, plain_ref = fast.sym_rmsnorm_fwht_128(x_norm, nw, 1e-6)
+    qa_ref, sa_ref = fast.sym_a8_stage_a(rot_ref, hadamard=False)
+    mx.eval(plain, qa, sa, plain_ref, qa_ref, sa_ref)
+    assert float(mx.max(mx.abs(plain - plain_ref))) == 0.0
+    assert float(mx.min(sa)) >= 0.0
+    assert int(mx.max(mx.abs(qa.astype(mx.int32) - qa_ref.astype(mx.int32)))) <= 1
+
+    # INV-Q21: sym_moe_tile_scan + sym_gather_qmm_nax on M5 NAX with OOB experts
+    if fast.sym_int_nax_available() and fast.has_symbol("sym_gather_qmm_nax"):
+        E, N, K = 8, 128, 256
+        M_tok, top_k = 32, 4
+        R = M_tok * top_k
+        pws, scs = [], []
+        for _ in range(E):
+            pwi, sci = pack_sym_weights(
+                mx.random.normal((N, K)).astype(mx.bfloat16) * 0.05, 4, hadamard=True
+            )
+            pws.append(pwi)
+            scs.append(sci)
+        W = mx.contiguous(mx.stack(pws, axis=0))
+        S = mx.contiguous(mx.stack(scs, axis=0))
+        xm = mx.random.normal((M_tok, K)).astype(mx.bfloat16)
+        idx = mx.random.randint(0, E + 2, (M_tok, top_k)).astype(mx.uint32)
+        idx_flat = idx.reshape(-1)
+        order = mx.argsort(idx_flat).astype(mx.uint32)
+        sidx = mx.take(idx_flat, order, axis=0)
+        tmeta, tcnt = fast.sym_moe_tile_scan(sidx, E)
+        qa_m, sa_m = fast.sym_a8_stage_a(xm, hadamard=True)
+        got = fast.sym_gather_qmm_nax(
+            qa_m, sa_m, W, S, tmeta, tcnt, order, 4, routes_per_x=top_k, use_order=True
+        )
+        ref = fast.sym_gather_qmv(
+            fast.sym_fwht_128(xm), W, S, idx_flat, 4, hadamard=False
+        )
+        mx.eval(got, ref, tcnt)
+        assert int(tcnt[0]) <= min(R, R // 32 + E + 1)
+        assert float(mx.max(mx.abs(mx.where((idx_flat >= E)[:, None], got, 0)))) == 0.0
+        rel = float(
+            mx.sqrt(mx.mean((got.astype(mx.float32) - ref.astype(mx.float32)) ** 2))
+            / mx.sqrt(mx.mean(ref.astype(mx.float32) ** 2))
+        )
+        assert rel < 0.02

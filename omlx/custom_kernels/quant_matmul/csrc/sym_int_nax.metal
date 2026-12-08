@@ -291,4 +291,288 @@ instantiate_sym_qmm_t_nax_tiles(6, bfloat16_t);
 instantiate_sym_qmm_t_nax_tiles(8, float16_t);
 instantiate_sym_qmm_t_nax_tiles(8, bfloat16_t);
 
+// Sorted-RHS M5 NAX INT8xINT8->INT32 gathered GEMM for routed MoE experts.
+// Each threadgroup computes 64 output rows (wn=2, 2 simdgroups) x up to 32
+// routes belonging to a single expert from tile_meta[tid.y].
+// ORDER_MODE:
+//   0: contiguous-in (pos), contiguous-out (pos)
+//   1: gather-in (row_order[pos]), scatter-out (row_order[pos])
+//   2: gather-in (row_order[pos]), contiguous-out (pos) [SwitchGLU up/gate]
+//   3: contiguous-in (pos), scatter-out (row_order[pos]) [SwitchGLU down]
+template <typename T, int BITS, int ORDER_MODE>
+[[kernel]] void sym_gather_qmm_nax(
+    const device int8_t* qa [[buffer(0)]],
+    const device float* sa [[buffer(1)]],
+    const device uint32_t* w [[buffer(2)]],
+    const device T* scales [[buffer(3)]],
+    const device uint4* tile_meta [[buffer(4)]],
+    const device uint32_t* tile_count [[buffer(5)]],
+    const device uint32_t* row_order [[buffer(6)]],
+    device T* out [[buffer(7)]],
+    const constant int& K [[buffer(8)]],
+    const constant int& N [[buffer(9)]],
+    const constant int& E [[buffer(10)]],
+    const constant int& M_x [[buffer(11)]],
+    const constant int& routes_per_x [[buffer(12)]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  constexpr int kRunWords = (BITS == 8) ? 4 : (BITS == 6) ? 3 : 2;
+  constexpr int kGroupWords = 8 * kRunWords;
+  constexpr int BN = 2 * kSymFragM * 2; // 64 output rows per TG (wn=2)
+  constexpr bool kGatherIn = (ORDER_MODE == 1) || (ORDER_MODE == 2);
+  constexpr bool kScatterOut = (ORDER_MODE == 1) || (ORDER_MODE == 3);
+
+  const uint tile_id = tid.y;
+  if (tile_id >= tile_count[0]) {
+    return;
+  }
+
+  const uint4 meta = tile_meta[tile_id];
+  const uint expert = meta.x;
+  const int pos_start = int(meta.y);
+  const int pos_len = int(meta.z);
+  const int n_base = int(tid.x) * BN + int(simd_gid) * (2 * kSymFragM);
+
+  if (expert >= uint(E)) {
+    const int n_col = n_base + int(simd_lid);
+    for (int p = 0; p < pos_len; ++p) {
+      const int pos = pos_start + p;
+      const int out_r = kScatterOut ? int(row_order[pos]) : pos;
+      out[size_t(out_r) * size_t(N) + size_t(n_col)] = T(0.0f);
+    }
+    return;
+  }
+
+  const int groups = K / kSymGroup;
+  const short2 coord = BaseNAXFrag::get_coord();
+  const int y = int(coord.y);
+  const int x = int(coord.x);
+  const int cx = x >> 2;
+
+  constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+      kSymFragM,
+      kSymFragN,
+      kSymFragK,
+      /* transpose_left = */ false,
+      /* transpose_right = */ true,
+      /* relaxed_precision = */ false,
+      mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  constexpr auto desc_set = mpp::tensor_ops::matmul2d_descriptor(
+      kSymFragM,
+      kSymFragN,
+      kSymFragK,
+      false,
+      true,
+      false,
+      mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+
+  mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+  mpp::tensor_ops::matmul2d<desc_set, metal::execution_simdgroup> op_set;
+
+  auto ct_a =
+      op.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+  auto ct_b =
+      op.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+  auto acc0 = op.template get_destination_cooperative_tensor<
+      decltype(ct_a),
+      decltype(ct_b),
+      int32_t>();
+  auto acc1 = op.template get_destination_cooperative_tensor<
+      decltype(ct_a),
+      decltype(ct_b),
+      int32_t>();
+
+  float Cf[2][kSymDestElems];
+  STEEL_PRAGMA_UNROLL
+  for (int i = 0; i < 2; ++i) {
+    STEEL_PRAGMA_UNROLL
+    for (int e = 0; e < kSymDestElems; ++e) {
+      Cf[i][e] = 0.0f;
+    }
+  }
+
+  const int n_lane = n_base + y;
+  const size_t w_row_words = size_t(groups) * size_t(kGroupWords);
+  const size_t w_expert_base = size_t(expert) * size_t(N) * w_row_words;
+  const device uint32_t* w_rows[4];
+  STEEL_PRAGMA_UNROLL
+  for (int q = 0; q < 4; ++q) {
+    const int nr = n_lane + (q & 1) * 8 + (q >> 1) * 16;
+    w_rows[q] =
+        w + w_expert_base + size_t(nr) * w_row_words + size_t(cx) * size_t(kRunWords);
+  }
+
+  const device int8_t* qa_rows[4];
+  STEEL_PRAGMA_UNROLL
+  for (int q = 0; q < 4; ++q) {
+    const int p_off = y + (q & 1) * 8 + (q >> 1) * 16;
+    const int pos = pos_start + min(p_off, pos_len - 1);
+    const int in_r = kGatherIn ? int(row_order[pos]) : pos;
+    const int x_row = (routes_per_x == 1) ? in_r : (in_r / routes_per_x);
+    qa_rows[q] = qa + size_t(x_row) * size_t(K) + size_t(cx) * 16;
+  }
+
+  int sa_xrow[2][4];
+  int out_route[2][4];
+  STEEL_PRAGMA_UNROLL
+  for (int h = 0; h < 2; ++h) {
+    STEEL_PRAGMA_UNROLL
+    for (int c = 0; c < 4; ++c) {
+      const int p = h * kSymFragM + x + c;
+      const int pos = pos_start + min(p, pos_len - 1);
+      const int in_r = kGatherIn ? int(row_order[pos]) : pos;
+      out_route[h][c] = kScatterOut ? int(row_order[pos]) : pos;
+      sa_xrow[h][c] = (routes_per_x == 1) ? in_r : (in_r / routes_per_x);
+    }
+  }
+
+  const device T* srow =
+      scales + (size_t(expert) * size_t(N) + size_t(n_lane)) * size_t(groups);
+  const size_t meta_stride8 = size_t(8) * size_t(groups);
+  const size_t meta_stride16 = size_t(16) * size_t(groups);
+
+  for (int g = 0; g < groups; ++g) {
+    const size_t g_w_off = size_t(g) * size_t(kGroupWords);
+    const size_t g_qa_off = size_t(g) * size_t(kSymGroup);
+
+    STEEL_PRAGMA_UNROLL
+    for (int sub = 0; sub < 2; ++sub) {
+      const size_t sub_w_off = g_w_off + size_t(sub) * size_t(4 * kRunWords);
+      const size_t sub_qa_off = g_qa_off + size_t(sub) * 64;
+
+      uint2 wg4[4];
+      uint3 wg6[4];
+      uint4 wg8[4];
+      STEEL_PRAGMA_UNROLL
+      for (int q = 0; q < 4; ++q) {
+        const device uint32_t* wr = w_rows[q] + sub_w_off;
+        if (BITS == 8) {
+          wg8[q] = *reinterpret_cast<const device uint4*>(wr);
+        } else if (BITS == 6) {
+          wg6[q] = uint3(wr[0], wr[1], wr[2]);
+        } else {
+          wg4[q] = *reinterpret_cast<const device uint2*>(wr);
+        }
+      }
+
+      STEEL_PRAGMA_UNROLL
+      for (int t = 0; t < 4; ++t) {
+        STEEL_PRAGMA_UNROLL
+        for (int q = 0; q < 4; ++q) {
+          const int base = (q >> 1) * kSymElemsPerFrag + (q & 1) * 4;
+          const char4 quad = as_type<char4>(
+              *reinterpret_cast<const device uint32_t*>(
+                  qa_rows[q] + sub_qa_off + size_t(t) * 4));
+          ct_b[base + 0] = quad.x;
+          ct_b[base + 1] = quad.y;
+          ct_b[base + 2] = quad.z;
+          ct_b[base + 3] = quad.w;
+        }
+        STEEL_PRAGMA_UNROLL
+        for (int i = 0; i < 2; ++i) {
+          STEEL_PRAGMA_UNROLL
+          for (int r = 0; r < 2; ++r) {
+            const int idx = i * 2 + r;
+            char4 quad;
+            if (BITS == 8) {
+              quad = as_type<char4>(wg8[idx][t]);
+            } else if (BITS == 6) {
+              quad = sym_nax_decode_quad<6>(
+                  wg6[idx].x, wg6[idx].y, wg6[idx].z, 0u, t);
+            } else {
+              quad = sym_nax_decode_quad<4>(wg4[idx].x, wg4[idx].y, 0u, 0u, t);
+            }
+            ct_a[r * 4 + 0] = quad.x;
+            ct_a[r * 4 + 1] = quad.y;
+            ct_a[r * 4 + 2] = quad.z;
+            ct_a[r * 4 + 3] = quad.w;
+          }
+          if (sub == 0 && t == 0) {
+            if (i == 0) {
+              op_set.run(ct_a, ct_b, acc0);
+            } else {
+              op_set.run(ct_a, ct_b, acc1);
+            }
+          } else {
+            if (i == 0) {
+              op.run(ct_a, ct_b, acc0);
+            } else {
+              op.run(ct_a, ct_b, acc1);
+            }
+          }
+        }
+      }
+    }
+
+    const device float* arow = sa + size_t(g) * size_t(M_x);
+    float s_g[2][4];
+    STEEL_PRAGMA_UNROLL
+    for (int h = 0; h < 2; ++h) {
+      STEEL_PRAGMA_UNROLL
+      for (int c = 0; c < 4; ++c) {
+        s_g[h][c] = arow[sa_xrow[h][c]];
+      }
+    }
+
+    float swv[2][2];
+    STEEL_PRAGMA_UNROLL
+    for (int i = 0; i < 2; ++i) {
+      STEEL_PRAGMA_UNROLL
+      for (int r = 0; r < 2; ++r) {
+        swv[i][r] = float(srow
+                              [size_t(r) * meta_stride8 +
+                               size_t(i) * meta_stride16 + size_t(g)]);
+      }
+    }
+
+    STEEL_PRAGMA_UNROLL
+    for (int e = 0; e < kSymDestElems; ++e) {
+      const int h = e >> 3;
+      const int r = (e & 7) >> 2;
+      const int c = e & 3;
+      const float sg = s_g[h][c];
+      Cf[0][e] = metal::fma(sg * swv[0][r], float(acc0[e]), Cf[0][e]);
+      Cf[1][e] = metal::fma(sg * swv[1][r], float(acc1[e]), Cf[1][e]);
+    }
+  }
+
+  STEEL_PRAGMA_UNROLL
+  for (int i = 0; i < 2; ++i) {
+    STEEL_PRAGMA_UNROLL
+    for (int e = 0; e < kSymDestElems; ++e) {
+      const int h = e >> 3;
+      const int r = (e & 7) >> 2;
+      const int c = e & 3;
+      const int p = h * kSymFragM + x + c;
+      if (p < pos_len) {
+        const int n = n_base + i * kSymFragM + y + r * 8;
+        out[size_t(out_route[h][c]) * size_t(N) + size_t(n)] =
+            static_cast<T>(Cf[i][e]);
+      }
+    }
+  }
+}
+
+#define instantiate_sym_gather_qmm_nax(bits, type, use_order)                 \
+  instantiate_kernel(                                                         \
+      "sym_gather_qmm_nax_q" #bits "_" #type "_o" #use_order,                 \
+      sym_gather_qmm_nax,                                                     \
+      type,                                                                   \
+      bits,                                                                   \
+      use_order)
+
+#define instantiate_sym_gather_qmm_nax_all(bits, type)                        \
+  instantiate_sym_gather_qmm_nax(bits, type, 0);                              \
+  instantiate_sym_gather_qmm_nax(bits, type, 1);                              \
+  instantiate_sym_gather_qmm_nax(bits, type, 2);                              \
+  instantiate_sym_gather_qmm_nax(bits, type, 3)
+
+instantiate_sym_gather_qmm_nax_all(4, float16_t);
+instantiate_sym_gather_qmm_nax_all(4, bfloat16_t);
+instantiate_sym_gather_qmm_nax_all(6, float16_t);
+instantiate_sym_gather_qmm_nax_all(6, bfloat16_t);
+instantiate_sym_gather_qmm_nax_all(8, float16_t);
+instantiate_sym_gather_qmm_nax_all(8, bfloat16_t);
+
 #endif // __has_include(<MetalPerformancePrimitives/MetalPerformancePrimitives.h>)

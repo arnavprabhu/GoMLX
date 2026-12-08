@@ -34,7 +34,8 @@ logger = logging.getLogger(__name__)
 SYM_QUANT_METHOD = "gomlx_sym_block_int"
 SYM_GROUP_SIZE = 128
 SYM_SUPPORTED_BITS = (4, 6, 8)
-_DEFAULT_A8_MIN_TOKENS = 16
+_DEFAULT_A8_MIN_TOKENS = 9
+_DEFAULT_MOE_NAX_MIN_ROUTES = 64
 _SYM_MEMO_SIZE = 8
 
 # Sensitivity-matched presets: (dense_bits, mlp_bits)
@@ -56,6 +57,10 @@ _MOE_EXPERT_PRESETS = frozenset(("moe_w6_w4", "moe_w8_w4"))
 class _SymRotMemo(threading.local):
     def __init__(self) -> None:
         self.entries: list[tuple[weakref.ref, mx.array]] = []
+        self.a8_entries: list[tuple[weakref.ref, bool, mx.array, mx.array]] = []
+        self.moe_tile_entries: list[
+            tuple[weakref.ref, int, bool, mx.array, mx.array, mx.array]
+        ] = []
 
 
 _SYM_ROT_MEMO = _SymRotMemo()
@@ -79,8 +84,81 @@ def _lookup_sym_rot(x: mx.array) -> mx.array | None:
     return None
 
 
+def _remember_sym_a8(
+    x: mx.array, hadamard: bool, qa: mx.array, sa: mx.array
+) -> None:
+    entries = _SYM_ROT_MEMO.a8_entries
+
+    def _drop(ref: weakref.ref) -> None:
+        entries[:] = [e for e in entries if e[0] is not ref]
+
+    entries.append((weakref.ref(x, _drop), bool(hadamard), qa, sa))
+    if len(entries) > _SYM_MEMO_SIZE:
+        del entries[0]
+
+
+def _lookup_sym_a8(x: mx.array, hadamard: bool) -> tuple[mx.array, mx.array] | None:
+    h = bool(hadamard)
+    for ref, entry_h, qa, sa in reversed(_SYM_ROT_MEMO.a8_entries):
+        if entry_h == h and ref() is x:
+            return qa, sa
+    return None
+
+
+def _remember_sym_moe_tiles(
+    indices: mx.array,
+    num_experts: int,
+    sorted_indices: bool,
+    tile_meta: mx.array,
+    tile_count: mx.array,
+    row_order: mx.array,
+) -> None:
+    entries = _SYM_ROT_MEMO.moe_tile_entries
+
+    def _drop(ref: weakref.ref) -> None:
+        entries[:] = [e for e in entries if e[0] is not ref]
+
+    entries.append(
+        (
+            weakref.ref(indices, _drop),
+            int(num_experts),
+            bool(sorted_indices),
+            tile_meta,
+            tile_count,
+            row_order,
+        )
+    )
+    if len(entries) > _SYM_MEMO_SIZE:
+        del entries[0]
+
+
+def _lookup_sym_moe_tiles(
+    indices: mx.array, num_experts: int, sorted_indices: bool
+) -> tuple[mx.array, mx.array, mx.array] | None:
+    ne = int(num_experts)
+    si = bool(sorted_indices)
+    for ref, e, s, tile_meta, tile_count, row_order in reversed(
+        _SYM_ROT_MEMO.moe_tile_entries
+    ):
+        if e == ne and s == si and ref() is indices:
+            return tile_meta, tile_count, row_order
+    return None
+
+
+def _propagate_sym_memo(src: mx.array, dst: mx.array) -> None:
+    rot = _lookup_sym_rot(src)
+    if rot is not None:
+        _remember_sym_rot(dst, rot.reshape(dst.shape))
+    for h in (True, False):
+        a8 = _lookup_sym_a8(src, h)
+        if a8 is not None:
+            _remember_sym_a8(dst, h, a8[0], a8[1])
+
+
 def _clear_sym_rot_memo() -> None:
     _SYM_ROT_MEMO.entries.clear()
+    _SYM_ROT_MEMO.a8_entries.clear()
+    _SYM_ROT_MEMO.moe_tile_entries.clear()
 _DENSE_SKIP_MARKERS = (
     "hyper_connection",
     "shared_expert_gate",
@@ -355,24 +433,35 @@ class SymBlockLinear(nn.Module):
             self.bias = mx.zeros((self.output_dims,), dtype=dtype)
 
     def __call__(self, x: mx.array) -> mx.array:
-        pre_rot = _lookup_sym_rot(x) if self.hadamard else None
-        effective_hadamard = self.hadamard and pre_rot is None
-        x_in = mx.contiguous(pre_rot if pre_rot is not None else x)
-        if x_in.dtype != self.scales.dtype:
-            x_in = x_in.astype(self.scales.dtype)
-        m = x_in.size // int(x_in.shape[-1])
+        m = x.size // int(x.shape[-1])
         if (
             m >= self.a8_min_tokens
             and self.output_dims % 64 == 0
             and fast.sym_int_nax_available()
         ):
-            qa, sa = fast.sym_a8_stage_a(x_in, hadamard=effective_hadamard)
+            cached_a8 = _lookup_sym_a8(x, self.hadamard)
+            if cached_a8 is not None and cached_a8[0].shape == x.shape:
+                qa, sa = cached_a8
+            else:
+                pre_rot = _lookup_sym_rot(x) if self.hadamard else None
+                effective_hadamard = self.hadamard and pre_rot is None
+                x_in = mx.contiguous(pre_rot if pre_rot is not None else x)
+                if x_in.dtype != self.scales.dtype:
+                    x_in = x_in.astype(self.scales.dtype)
+                qa, sa = fast.sym_a8_stage_a(x_in, hadamard=effective_hadamard)
+                _remember_sym_a8(x, self.hadamard, qa, sa)
             out = fast.sym_qmm_t_nax(qa, sa, self.weight, self.scales, self.bits)
         else:
+            pre_rot = _lookup_sym_rot(x) if self.hadamard else None
+            effective_hadamard = self.hadamard and pre_rot is None
+            x_in = mx.contiguous(pre_rot if pre_rot is not None else x)
+            if x_in.dtype != self.scales.dtype:
+                x_in = x_in.astype(self.scales.dtype)
             if effective_hadamard and m > 1:
-                x_in = fast.sym_fwht_128(x_in)
+                x_rot = fast.sym_fwht_128(x_in)
+                _remember_sym_rot(x, x_rot)
                 out = fast.sym_qmv(
-                    x_in, self.weight, self.scales, self.bits, hadamard=False
+                    x_rot, self.weight, self.scales, self.bits, hadamard=False
                 )
             else:
                 out = fast.sym_qmv(
@@ -469,6 +558,7 @@ class SymSwitchLinear(nn.Module):
         self.bits = int(bits)
         self.group_size = SYM_GROUP_SIZE
         self.hadamard = bool(hadamard)
+        self.nax_min_routes = max(_DEFAULT_MOE_NAX_MIN_ROUTES, 2 * self.num_experts)
         self.weight = mx.zeros(
             (self.num_experts, self.output_dims, (self.input_dims * self.bits) // 32),
             dtype=mx.uint32,
@@ -480,41 +570,135 @@ class SymSwitchLinear(nn.Module):
         if bias:
             self.bias = mx.zeros((self.num_experts, self.output_dims), dtype=dtype)
 
+    def _should_use_nax(self, total_routes: int) -> bool:
+        return (
+            total_routes >= self.nax_min_routes
+            and self.output_dims % 64 == 0
+            and fast.sym_int_nax_available()
+            and fast.has_symbol("sym_gather_qmm_nax")
+            and fast.has_symbol("sym_moe_tile_scan")
+        )
+
+    def _run_nax_gather(
+        self,
+        x_orig: mx.array,
+        x_2d: mx.array,
+        indices: mx.array,
+        effective_hadamard: bool,
+        sorted_indices: bool,
+        routes_per_x: int,
+    ) -> mx.array:
+        K = self.input_dims
+        x_rows = x_2d.size // K
+        cached_a8 = _lookup_sym_a8(x_orig, self.hadamard)
+        if cached_a8 is not None and cached_a8[0].size // K == x_rows:
+            qa, sa = cached_a8
+        else:
+            qa, sa = fast.sym_a8_stage_a(x_2d, hadamard=effective_hadamard)
+            _remember_sym_a8(x_orig, self.hadamard, qa, sa)
+
+        cached_tiles = _lookup_sym_moe_tiles(
+            indices, self.num_experts, sorted_indices
+        )
+        if cached_tiles is not None:
+            tile_meta, tile_count, row_order = cached_tiles
+        else:
+            idx_flat = mx.contiguous(indices.reshape(-1))
+            if idx_flat.dtype != mx.uint32:
+                idx_flat = idx_flat.astype(mx.uint32)
+            if sorted_indices:
+                tile_meta, tile_count = fast.sym_moe_tile_scan(
+                    idx_flat, self.num_experts
+                )
+                row_order = idx_flat
+            else:
+                row_order = mx.argsort(idx_flat).astype(mx.uint32)
+                sorted_idx = mx.take(idx_flat, row_order, axis=0)
+                tile_meta, tile_count = fast.sym_moe_tile_scan(
+                    sorted_idx, self.num_experts
+                )
+            _remember_sym_moe_tiles(
+                indices,
+                self.num_experts,
+                sorted_indices,
+                tile_meta,
+                tile_count,
+                row_order,
+            )
+
+        return fast.sym_gather_qmm_nax(
+            qa,
+            sa,
+            self.weight,
+            self.scales,
+            tile_meta,
+            tile_count,
+            row_order,
+            self.bits,
+            routes_per_x=routes_per_x,
+            use_order=not sorted_indices,
+        )
+
     def __call__(
         self, x: mx.array, indices: mx.array, sorted_indices: bool = False
     ) -> mx.array:
-        del sorted_indices
-        pre_rot = _lookup_sym_rot(x) if self.hadamard else None
-        effective_hadamard = self.hadamard and pre_rot is None
-        x_src = pre_rot if pre_rot is not None else x
-        if x_src.dtype != self.scales.dtype:
-            x_src = x_src.astype(self.scales.dtype)
-
         K = self.input_dims
-        x_rows = x_src.size // K
+        x_rows = x.size // K
         total_routes = int(indices.size)
         if total_routes == 0:
-            out = mx.zeros((*indices.shape, 1, self.output_dims), dtype=x_src.dtype)
-            return out
+            out_dtype = x.dtype if x.dtype == self.scales.dtype else self.scales.dtype
+            return mx.zeros((*indices.shape, 1, self.output_dims), dtype=out_dtype)
 
         # Match MLX SwitchLinear broadcasting when x has trailing [..., 1, K].
-        if x_src.ndim >= 2 and x_src.shape[-2] == 1 and total_routes % x_rows == 0:
-            x_2d = mx.contiguous(x_src.reshape(x_rows, K))
-            if effective_hadamard and total_routes > x_rows:
-                # Share one FWHT-128 across all top_k experts per token.
-                x_2d = fast.sym_fwht_128(x_2d)
-                effective_hadamard = False
-            out = fast.sym_gather_qmv(
-                x_2d,
-                self.weight,
-                self.scales,
-                indices,
-                self.bits,
-                hadamard=effective_hadamard,
-            )
-            out = mx.expand_dims(out, -2)
+        if x.ndim >= 2 and x.shape[-2] == 1 and total_routes % x_rows == 0:
+            routes_per_x = total_routes // x_rows
+            if self._should_use_nax(total_routes):
+                cached_a8 = _lookup_sym_a8(x, self.hadamard)
+                if cached_a8 is not None and cached_a8[0].size // K == x_rows:
+                    x_2d = mx.contiguous(x.reshape(x_rows, K))
+                    effective_hadamard = False
+                else:
+                    pre_rot = _lookup_sym_rot(x) if self.hadamard else None
+                    effective_hadamard = self.hadamard and pre_rot is None
+                    x_src = pre_rot if pre_rot is not None else x
+                    if x_src.dtype != self.scales.dtype:
+                        x_src = x_src.astype(self.scales.dtype)
+                    x_2d = mx.contiguous(x_src.reshape(x_rows, K))
+                out = self._run_nax_gather(
+                    x,
+                    x_2d,
+                    indices,
+                    effective_hadamard,
+                    bool(sorted_indices),
+                    routes_per_x,
+                ).reshape(*indices.shape, 1, self.output_dims)
+            else:
+                pre_rot = _lookup_sym_rot(x) if self.hadamard else None
+                effective_hadamard = self.hadamard and pre_rot is None
+                x_src = pre_rot if pre_rot is not None else x
+                if x_src.dtype != self.scales.dtype:
+                    x_src = x_src.astype(self.scales.dtype)
+                x_2d = mx.contiguous(x_src.reshape(x_rows, K))
+                if effective_hadamard and total_routes > x_rows:
+                    # Share one FWHT-128 across all top_k experts per token.
+                    x_2d = fast.sym_fwht_128(x_2d)
+                    effective_hadamard = False
+                out = fast.sym_gather_qmv(
+                    x_2d,
+                    self.weight,
+                    self.scales,
+                    indices,
+                    self.bits,
+                    hadamard=effective_hadamard,
+                )
+                out = mx.expand_dims(out, -2)
         else:
             # General broadcast fallback: expand x and indices to a common batch shape.
+            pre_rot = _lookup_sym_rot(x) if self.hadamard else None
+            effective_hadamard = self.hadamard and pre_rot is None
+            x_src = pre_rot if pre_rot is not None else x
+            if x_src.dtype != self.scales.dtype:
+                x_src = x_src.astype(self.scales.dtype)
             x_batch = x_src.shape[:-2]
             idx_batch = indices.shape
             b_shape = mx.broadcast_shapes(x_batch, idx_batch)
@@ -527,17 +711,27 @@ class SymSwitchLinear(nn.Module):
                     mx.expand_dims(indices, -1), (*b_shape, m_inner)
                 ).reshape(-1)
             )
-            if effective_hadamard:
-                x_exp = fast.sym_fwht_128(x_exp)
-                effective_hadamard = False
-            out = fast.sym_gather_qmv(
-                x_exp,
-                self.weight,
-                self.scales,
-                idx_exp,
-                self.bits,
-                hadamard=effective_hadamard,
-            ).reshape(*b_shape, m_inner, self.output_dims)
+            if self._should_use_nax(int(idx_exp.size)):
+                out = self._run_nax_gather(
+                    x_exp,
+                    x_exp,
+                    idx_exp,
+                    effective_hadamard,
+                    bool(sorted_indices),
+                    1,
+                ).reshape(*b_shape, m_inner, self.output_dims)
+            else:
+                if effective_hadamard:
+                    x_exp = fast.sym_fwht_128(x_exp)
+                    effective_hadamard = False
+                out = fast.sym_gather_qmv(
+                    x_exp,
+                    self.weight,
+                    self.scales,
+                    idx_exp,
+                    self.bits,
+                    hadamard=effective_hadamard,
+                ).reshape(*b_shape, m_inner, self.output_dims)
 
         if "bias" in self:
             out = out + mx.expand_dims(self["bias"][indices], -2)
@@ -609,10 +803,11 @@ class SymSwitchLinear(nn.Module):
 
 
 _SYM_NORM_SUBCLASSES: dict[type, type] = {}
+_SYM_SWITCH_GLU_SUBCLASSES: dict[type, type] = {}
 
 
 class _SymDualNorm:
-    """RMSNorm mixin emitting both plain and FWHT-128 rotated outputs in one kernel."""
+    """RMSNorm mixin emitting plain + rotated (decode) or plain + Stage-A (prefill)."""
 
     def __call__(self, x: mx.array) -> mx.array:
         weight = self.get("weight") if hasattr(self, "get") else getattr(self, "weight", None)
@@ -626,10 +821,146 @@ class _SymDualNorm:
             and x.shape[-1] % SYM_GROUP_SIZE == 0
             and fast.sym_int_available()
         ):
+            m = x.size // int(x.shape[-1])
+            if (
+                x.ndim >= 2
+                and m >= _DEFAULT_A8_MIN_TOKENS
+                and fast.sym_int_nax_available()
+                and fast.has_symbol("sym_rmsnorm_a8_stage_a")
+            ):
+                plain, qa, sa = fast.sym_rmsnorm_a8_stage_a(
+                    x, weight, eps, hadamard=True
+                )
+                _remember_sym_a8(plain, True, qa, sa)
+                return plain
             rot, plain = fast.sym_rmsnorm_fwht_128(x, weight, eps)
             _remember_sym_rot(plain, rot)
             return plain
         return super().__call__(x)
+
+
+class _SymSwitchGLU:
+    """SwitchGLU mixin avoiding _gather_sort/_scatter_unsort copies for SymSwitchLinear."""
+
+    def __call__(self, x: mx.array, indices: mx.array) -> mx.array:
+        idx = mx.stop_gradient(indices)
+        total_routes = int(idx.size)
+        up = self.up_proj
+        gate = self.gate_proj
+        down = self.down_proj
+        if (
+            total_routes > 0
+            and up._should_use_nax(total_routes)
+            and gate._should_use_nax(total_routes)
+            and down._should_use_nax(total_routes)
+            and "bias" not in up
+            and "bias" not in gate
+            and "bias" not in down
+        ):
+            K = up.input_dims
+            x_rows = x.size // K
+            if x_rows > 0 and total_routes % x_rows == 0:
+                routes_per_x = total_routes // x_rows
+                cached_a8 = _lookup_sym_a8(x, up.hadamard)
+                if cached_a8 is not None and cached_a8[0].size // K == x_rows:
+                    qa, sa = cached_a8
+                else:
+                    pre_rot = _lookup_sym_rot(x) if up.hadamard else None
+                    eff_h = up.hadamard and pre_rot is None
+                    x_src = pre_rot if pre_rot is not None else x
+                    if x_src.dtype != up.scales.dtype:
+                        x_src = x_src.astype(up.scales.dtype)
+                    qa, sa = fast.sym_a8_stage_a(
+                        mx.contiguous(x_src.reshape(x_rows, K)), hadamard=eff_h
+                    )
+                    _remember_sym_a8(x, up.hadamard, qa, sa)
+
+                cached_tiles = _lookup_sym_moe_tiles(idx, up.num_experts, False)
+                if cached_tiles is not None:
+                    tile_meta, tile_count, row_order = cached_tiles
+                else:
+                    idx_flat = mx.contiguous(idx.reshape(-1))
+                    if idx_flat.dtype != mx.uint32:
+                        idx_flat = idx_flat.astype(mx.uint32)
+                    row_order = mx.argsort(idx_flat).astype(mx.uint32)
+                    sorted_idx = mx.take(idx_flat, row_order, axis=0)
+                    tile_meta, tile_count = fast.sym_moe_tile_scan(
+                        sorted_idx, up.num_experts
+                    )
+                    _remember_sym_moe_tiles(
+                        idx, up.num_experts, False, tile_meta, tile_count, row_order
+                    )
+
+                x_up = fast.sym_gather_qmm_nax(
+                    qa,
+                    sa,
+                    up.weight,
+                    up.scales,
+                    tile_meta,
+                    tile_count,
+                    row_order,
+                    up.bits,
+                    routes_per_x=routes_per_x,
+                    order_mode=2,
+                )
+                if gate.hadamard == up.hadamard:
+                    qa_g, sa_g = qa, sa
+                else:
+                    x_g = mx.contiguous(x.reshape(x_rows, K))
+                    if x_g.dtype != gate.scales.dtype:
+                        x_g = x_g.astype(gate.scales.dtype)
+                    qa_g, sa_g = fast.sym_a8_stage_a(x_g, hadamard=gate.hadamard)
+                x_gate = fast.sym_gather_qmm_nax(
+                    qa_g,
+                    sa_g,
+                    gate.weight,
+                    gate.scales,
+                    tile_meta,
+                    tile_count,
+                    row_order,
+                    gate.bits,
+                    routes_per_x=routes_per_x,
+                    order_mode=2,
+                )
+                act = self.activation(x_up, x_gate)
+                if act.dtype != down.scales.dtype:
+                    act = act.astype(down.scales.dtype)
+                qa_d, sa_d = fast.sym_a8_stage_a(
+                    mx.contiguous(act), hadamard=down.hadamard
+                )
+                out = fast.sym_gather_qmm_nax(
+                    qa_d,
+                    sa_d,
+                    down.weight,
+                    down.scales,
+                    tile_meta,
+                    tile_count,
+                    row_order,
+                    down.bits,
+                    routes_per_x=1,
+                    order_mode=3,
+                )
+                return out.reshape(*idx.shape, down.output_dims)
+
+        x_exp = mx.expand_dims(x, (-2, -3))
+        _propagate_sym_memo(x, x_exp)
+        x_up = up(x_exp, idx, sorted_indices=False)
+        x_gate = gate(x_exp, idx, sorted_indices=False)
+        out = down(self.activation(x_up, x_gate), idx, sorted_indices=False)
+        return out.squeeze(-2)
+
+
+def _rebase_sym_switch_glu(mod: nn.Module) -> bool:
+    base = type(mod)
+    if issubclass(base, _SymSwitchGLU):
+        return False
+    cls = _SYM_SWITCH_GLU_SUBCLASSES.get(base)
+    if cls is None:
+        cls = type(f"Sym{base.__name__}", (_SymSwitchGLU, base), {})
+        _SYM_SWITCH_GLU_SUBCLASSES[base] = cls
+    object.__setattr__(mod, "_sym_orig_cls", base)
+    mod.__class__ = cls
+    return True
 
 
 def _rebase_sym_norm(norm: nn.Module, readers: list[tuple[nn.Module, str]]) -> bool:
@@ -684,15 +1015,25 @@ def install_sym_runtime(model: nn.Module) -> int:
             if attn_readers and _rebase_sym_norm(attn_norm, attn_readers):
                 fused += 1
 
+        mlp = getattr(layer, "mlp", None) or getattr(layer, "feed_forward", None)
+        switch_mlp = getattr(mlp, "switch_mlp", None) if mlp is not None else None
+        if (
+            switch_mlp is not None
+            and isinstance(getattr(switch_mlp, "gate_proj", None), SymSwitchLinear)
+            and isinstance(getattr(switch_mlp, "up_proj", None), SymSwitchLinear)
+            and isinstance(getattr(switch_mlp, "down_proj", None), SymSwitchLinear)
+            and hasattr(switch_mlp, "activation")
+        ):
+            _rebase_sym_switch_glu(switch_mlp)
+
         mlp_norm = getattr(layer, "post_attention_layernorm", None) or getattr(layer, "ffn_norm", None)
         if isinstance(mlp_norm, nn.RMSNorm):
-            mlp = getattr(layer, "mlp", None) or getattr(layer, "feed_forward", None)
             mlp_readers = _collect_sym_readers(
                 mlp, ("gate_proj", "up_proj", "w1", "w3")
             )
             if mlp is not None:
                 mlp_readers += _collect_sym_readers(
-                    getattr(mlp, "switch_mlp", None), ("gate_proj", "up_proj")
+                    switch_mlp, ("gate_proj", "up_proj")
                 ) + _collect_sym_readers(
                     getattr(mlp, "shared_expert", None), ("gate_proj", "up_proj")
                 )
@@ -702,9 +1043,20 @@ def install_sym_runtime(model: nn.Module) -> int:
 
 
 def release_wrapped(model: nn.Module) -> int:
-    """Restore any fused RMSNorm whose downstream SymBlockLinear was wrapped (e.g. LoRA)."""
+    """Restore any fused RMSNorm/SwitchGLU whose SymBlock module was wrapped (e.g. LoRA)."""
     released = 0
     for _, mod in model.named_modules():
+        if isinstance(mod, _SymSwitchGLU):
+            if not (
+                isinstance(getattr(mod, "gate_proj", None), SymSwitchLinear)
+                and isinstance(getattr(mod, "up_proj", None), SymSwitchLinear)
+                and isinstance(getattr(mod, "down_proj", None), SymSwitchLinear)
+            ):
+                orig = getattr(mod, "_sym_orig_cls", None)
+                if orig is not None:
+                    mod.__class__ = orig
+                    released += 1
+            continue
         if not isinstance(mod, _SymDualNorm):
             continue
         readers = getattr(mod, "_sym_norm_readers", ())
@@ -1044,12 +1396,24 @@ def _copy_non_weight_files(src_dir: Path, out_dir: Path) -> None:
         shutil.copy2(item, out_dir / item.name)
 
 
+def _is_mtp_key(key: str) -> bool:
+    return key.startswith(("mtp.", "language_model.mtp."))
+
+
+def _strip_mtp_config_keys(config: dict[str, Any]) -> None:
+    for cfg in (config, config.get("text_config")):
+        if isinstance(cfg, dict):
+            cfg.pop("mtp_num_hidden_layers", None)
+            cfg.pop("num_nextn_predict_layers", None)
+
+
 def save_sym_block_int_checkpoint(
     model: nn.Module,
     src_dir: str | Path,
     out_dir: str | Path,
     quant_config: dict[str, Any],
     *,
+    preserve_mtp: bool = True,
     max_shard_bytes: int = 4_500_000_000,
 ) -> Path:
     """Save a converted model and ``config.json`` to ``out_dir``."""
@@ -1068,15 +1432,37 @@ def save_sym_block_int_checkpoint(
         # MoE experts, PLE, hyper-connections, lm_head), removing only keys
         # replaced by SymBlockLinear.
         mlx_q = {
-            k: v for k, v in config["quantization"].items() if k not in sym_layers
+            k: v
+            for k, v in config["quantization"].items()
+            if k not in sym_layers and (preserve_mtp or not _is_mtp_key(k))
         }
         config["quantization"] = mlx_q
     else:
         config.pop("quantization", None)
+    if not preserve_mtp:
+        _strip_mtp_config_keys(config)
+
+    weights = dict(tree_flatten(model.parameters()))
+    if not preserve_mtp:
+        weights = {k: v for k, v in weights.items() if not _is_mtp_key(k)}
+    else:
+        # Preserve source MTP head tensors that mlx_lm/mlx_vlm drop during load.
+        _, src_headers = _read_safetensors_headers(src_path)
+        mtp_by_shard: dict[Path, list[str]] = {}
+        for key, (shard, _, _) in src_headers.items():
+            if _is_mtp_key(key) and key not in weights:
+                mtp_by_shard.setdefault(shard, []).append(key)
+        for shard, mkeys in mtp_by_shard.items():
+            sdata = mx.load(str(shard))
+            for k in mkeys:
+                if k in sdata:
+                    weights[k] = sdata[k]
+            del sdata
+
+    quant_config["preserve_mtp"] = bool(preserve_mtp)
     config["quantization_config"] = quant_config
     (out_path / "config.json").write_text(json.dumps(config, indent=2) + "\n")
 
-    weights = dict(tree_flatten(model.parameters()))
     mx.eval(*weights.values())
 
     shards: list[dict[str, mx.array]] = [{}]
@@ -1663,6 +2049,7 @@ def quantize_checkpoint_streaming(
     quantize_experts: bool = False,
     hessian_refine: bool = False,
     include_quantized: bool = False,
+    preserve_mtp: bool = True,
     is_vlm: bool | None = None,
     progress_cb: Callable[..., None] | None = None,
     max_shard_bytes: int = 4_500_000_000,
@@ -1679,6 +2066,7 @@ def quantize_checkpoint_streaming(
             include_quantized=include_quantized,
             quantize_experts=quantize_experts,
             hessian_refine=True,
+            preserve_mtp=preserve_mtp,
             progress_cb=progress_cb,
             max_shard_bytes=max_shard_bytes,
         )
@@ -1822,6 +2210,9 @@ def quantize_checkpoint_streaming(
                         )
                     continue
 
+            if not preserve_mtp and _is_mtp_key(key):
+                continue
+
             _add_tensor(key, shard_data[key])
         del shard_data
         mx.clear_cache()
@@ -1868,15 +2259,20 @@ def quantize_checkpoint_streaming(
             for k in ("vision_config", "vit_config", "mm_vision_tower")
         ),
         "preserve_mlx_quantization": preserve_mlx,
+        "preserve_mtp": bool(preserve_mtp),
     }
     if switch_specs:
         quant_config["switch_layers"] = switch_specs
     if preserve_mlx and isinstance(config.get("quantization"), dict):
         config["quantization"] = {
-            k: v for k, v in config["quantization"].items() if k not in converted_set
+            k: v
+            for k, v in config["quantization"].items()
+            if k not in converted_set and (preserve_mtp or not _is_mtp_key(k))
         }
     else:
         config.pop("quantization", None)
+    if not preserve_mtp:
+        _strip_mtp_config_keys(config)
     config["quantization_config"] = quant_config
     (out_path / "config.json").write_text(json.dumps(config, indent=2) + "\n")
     return quant_config
@@ -1894,6 +2290,7 @@ def quantize_checkpoint(
     quantize_experts: bool = False,
     hessian_refine: bool = False,
     streaming: bool = False,
+    preserve_mtp: bool = True,
     progress_cb: Callable[..., None] | None = None,
     max_shard_bytes: int = 4_500_000_000,
 ) -> dict[str, Any]:
@@ -1907,6 +2304,7 @@ def quantize_checkpoint(
             mse_clip=mse_clip,
             quantize_experts=quantize_experts,
             include_quantized=include_quantized,
+            preserve_mtp=preserve_mtp,
             is_vlm=is_vlm,
             progress_cb=progress_cb,
             max_shard_bytes=max_shard_bytes,
@@ -1972,6 +2370,11 @@ def quantize_checkpoint(
     if progress_cb is not None:
         progress_cb("saving", 90.0, "Writing checkpoint shards...")
     save_sym_block_int_checkpoint(
-        model, src_path, out_dir, quant_config, max_shard_bytes=max_shard_bytes
+        model,
+        src_path,
+        out_dir,
+        quant_config,
+        preserve_mtp=preserve_mtp,
+        max_shard_bytes=max_shard_bytes,
     )
     return quant_config

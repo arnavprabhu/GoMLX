@@ -203,10 +203,9 @@ METAL_FUNC void sym_decode_oct(
     thread float4& q0,
     thread float4& q1) {
   if (BITS == 8) {
-    const uint32_t a = wr[hi_half * 2];
-    const uint32_t b = wr[hi_half * 2 + 1];
-    q0 = float4(as_type<char4>(a));
-    q1 = float4(as_type<char4>(b));
+    const uint2 ab = *reinterpret_cast<const device uint2*>(wr + hi_half * 2);
+    q0 = float4(as_type<char4>(ab.x));
+    q1 = float4(as_type<char4>(ab.y));
     return;
   }
   const uint32_t wp = wr[hi_half];
@@ -258,6 +257,15 @@ template <typename T, int BITS, int ROWS, int HADAMARD>
   const device uint32_t* wbase = w + size_t(n_base) * w_stride;
   const device T* sbase = scales + size_t(n_base) * size_t(groups);
 
+  const device uint32_t* w_ptrs[kRps];
+  const device T* s_ptrs[kRps];
+  #pragma clang loop unroll(full)
+  for (int r = 0; r < kRps; ++r) {
+    const int r_eff = min(r, n_rows - 1);
+    w_ptrs[r] = wbase + size_t(r_eff) * w_stride;
+    s_ptrs[r] = sbase + size_t(r_eff) * size_t(groups);
+  }
+
   float acc[ROWS][kRps];
   #pragma clang loop unroll(full)
   for (int i = 0; i < ROWS; ++i) {
@@ -270,12 +278,10 @@ template <typename T, int BITS, int ROWS, int HADAMARD>
   const int lane = int(simd_lid);
   const int hi_half = lane & 1;
   const int lane16 = lane & 15;
+  const int k_full = K & ~255;
 
-  for (int k = 0; k < K; k += 256) {
+  for (int k = 0; k < k_full; k += 256) {
     const int k_elem = k + lane * 8;
-    if (k_elem >= K) {
-      break;
-    }
     const int run = k_elem >> 4;
     const int g = k_elem >> 7;
     const size_t w_off = size_t(run) * size_t(kRunWords);
@@ -303,15 +309,53 @@ template <typename T, int BITS, int ROWS, int HADAMARD>
 
     #pragma clang loop unroll(full)
     for (int r = 0; r < kRps; ++r) {
-      if (r < n_rows) {
-        float4 q0, q1;
-        sym_decode_oct<BITS>(wbase + size_t(r) * w_stride + w_off, hi_half, q0, q1);
-        const float sw = float(sbase[size_t(r) * size_t(groups) + size_t(g)]);
-        #pragma clang loop unroll(full)
-        for (int i = 0; i < ROWS; ++i) {
-          const float dot = metal::dot(xs0[i], q0) + metal::dot(xs1[i], q1);
-          acc[i][r] = metal::fma(sw, dot, acc[i][r]);
-        }
+      float4 q0, q1;
+      sym_decode_oct<BITS>(w_ptrs[r] + w_off, hi_half, q0, q1);
+      const float sw = float(s_ptrs[r][size_t(g)]);
+      #pragma clang loop unroll(full)
+      for (int i = 0; i < ROWS; ++i) {
+        const float dot = metal::dot(xs0[i], q0) + metal::dot(xs1[i], q1);
+        acc[i][r] = metal::fma(sw, dot, acc[i][r]);
+      }
+    }
+  }
+
+  if (k_full < K && lane < 16) {
+    const int k_elem = k_full + lane * 8;
+    const int run = k_elem >> 4;
+    const int g = k_elem >> 7;
+    const size_t w_off = size_t(run) * size_t(kRunWords);
+
+    float4 xs0[ROWS], xs1[ROWS];
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < ROWS; ++i) {
+      const int row_idx = m_base + min(i, m_rows - 1);
+      const device vec<T, 4>* xr4 = reinterpret_cast<const device vec<T, 4>*>(
+          x + size_t(row_idx) * size_t(K) + size_t(k_elem));
+      const vec<T, 4> a0 = xr4[0];
+      const vec<T, 4> a1 = xr4[1];
+      if (HADAMARD) {
+        float xf[8] = {
+            float(a0[0]), float(a0[1]), float(a0[2]), float(a0[3]),
+            float(a1[0]), float(a1[1]), float(a1[2]), float(a1[3])};
+        sym_fwht_128_in_reg(xf, lane16);
+        xs0[i] = float4(xf[0], xf[1], xf[2], xf[3]);
+        xs1[i] = float4(xf[4], xf[5], xf[6], xf[7]);
+      } else {
+        xs0[i] = float4(float(a0[0]), float(a0[1]), float(a0[2]), float(a0[3]));
+        xs1[i] = float4(float(a1[0]), float(a1[1]), float(a1[2]), float(a1[3]));
+      }
+    }
+
+    #pragma clang loop unroll(full)
+    for (int r = 0; r < kRps; ++r) {
+      float4 q0, q1;
+      sym_decode_oct<BITS>(w_ptrs[r] + w_off, hi_half, q0, q1);
+      const float sw = float(s_ptrs[r][size_t(g)]);
+      #pragma clang loop unroll(full)
+      for (int i = 0; i < ROWS; ++i) {
+        const float dot = metal::dot(xs0[i], q0) + metal::dot(xs1[i], q1);
+        acc[i][r] = metal::fma(sw, dot, acc[i][r]);
       }
     }
   }
@@ -625,3 +669,363 @@ instantiate_sym_gather_qmv(float16_t, 8, 1);
 instantiate_sym_gather_qmv(bfloat16_t, 4, 1);
 instantiate_sym_gather_qmv(bfloat16_t, 6, 1);
 instantiate_sym_gather_qmv(bfloat16_t, 8, 1);
+
+// Speculative-verify symmetric A16 GEMV tile (ROWS=8, kRps=2, 4 simdgroups/TG):
+// streams weights once for M=5..8 (DFlash2/MTP verify) while keeping register
+// pressure low by decoding 2 weight rows once and streaming 8 L1-cached x rows.
+// Grid: (ceil(N / 8), ceil(M / 8), 1), threadgroup: (32, 4, 1).
+template <typename T, int BITS, int HADAMARD>
+[[kernel]] void sym_qmv_verify8(
+    const device T* x [[buffer(0)]],
+    const device uint32_t* w [[buffer(1)]],
+    const device T* scales [[buffer(2)]],
+    device T* out [[buffer(3)]],
+    const constant int& K [[buffer(4)]],
+    const constant int& N [[buffer(5)]],
+    const constant int& M [[buffer(6)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  constexpr int kRunWords = (BITS == 8) ? 4 : (BITS == 6) ? 3 : 2;
+  constexpr int kRows = 8;
+  constexpr int kRps = 2;
+
+  const int m_base = int(tgid.y) * kRows;
+  const int n_base = int(tgid.x) * (4 * kRps) + int(simd_gid) * kRps;
+  if (n_base >= N || m_base >= M) {
+    return;
+  }
+  const int n_rows = min(kRps, N - n_base);
+  const int m_rows = min(kRows, M - m_base);
+  const int runs = K / 16;
+  const int groups = K / kSymGroup;
+  const size_t w_stride = size_t(runs) * size_t(kRunWords);
+
+  const device uint32_t* w0_ptr = w + size_t(n_base) * w_stride;
+  const device uint32_t* w1_ptr =
+      w + size_t(n_base + (n_rows > 1 ? 1 : 0)) * w_stride;
+  const device T* s0_ptr = scales + size_t(n_base) * size_t(groups);
+  const device T* s1_ptr =
+      scales + size_t(n_base + (n_rows > 1 ? 1 : 0)) * size_t(groups);
+
+  float acc[kRows][kRps];
+  #pragma clang loop unroll(full)
+  for (int i = 0; i < kRows; ++i) {
+    acc[i][0] = 0.0f;
+    acc[i][1] = 0.0f;
+  }
+
+  const int lane = int(simd_lid);
+  const int hi_half = lane & 1;
+  const int lane16 = lane & 15;
+  const int k_full = K & ~255;
+
+  for (int k = 0; k < k_full; k += 256) {
+    const int k_elem = k + lane * 8;
+    const int run = k_elem >> 4;
+    const int g = k_elem >> 7;
+    const size_t w_off = size_t(run) * size_t(kRunWords);
+
+    float4 q0_0, q1_0, q0_1, q1_1;
+    sym_decode_oct<BITS>(w0_ptr + w_off, hi_half, q0_0, q1_0);
+    sym_decode_oct<BITS>(w1_ptr + w_off, hi_half, q0_1, q1_1);
+    const float sw0 = float(s0_ptr[size_t(g)]);
+    const float sw1 = float(s1_ptr[size_t(g)]);
+
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < kRows; ++i) {
+      const int row_idx = m_base + min(i, m_rows - 1);
+      const device vec<T, 4>* xr4 = reinterpret_cast<const device vec<T, 4>*>(
+          x + size_t(row_idx) * size_t(K) + size_t(k_elem));
+      const vec<T, 4> a0 = xr4[0];
+      const vec<T, 4> a1 = xr4[1];
+      float4 xs0, xs1;
+      if (HADAMARD) {
+        float xf[8] = {
+            float(a0[0]), float(a0[1]), float(a0[2]), float(a0[3]),
+            float(a1[0]), float(a1[1]), float(a1[2]), float(a1[3])};
+        sym_fwht_128_in_reg(xf, lane16);
+        xs0 = float4(xf[0], xf[1], xf[2], xf[3]);
+        xs1 = float4(xf[4], xf[5], xf[6], xf[7]);
+      } else {
+        xs0 = float4(float(a0[0]), float(a0[1]), float(a0[2]), float(a0[3]));
+        xs1 = float4(float(a1[0]), float(a1[1]), float(a1[2]), float(a1[3]));
+      }
+      acc[i][0] = metal::fma(
+          sw0, metal::dot(xs0, q0_0) + metal::dot(xs1, q1_0), acc[i][0]);
+      acc[i][1] = metal::fma(
+          sw1, metal::dot(xs0, q0_1) + metal::dot(xs1, q1_1), acc[i][1]);
+    }
+  }
+
+  if (k_full < K && lane < 16) {
+    const int k_elem = k_full + lane * 8;
+    const int run = k_elem >> 4;
+    const int g = k_elem >> 7;
+    const size_t w_off = size_t(run) * size_t(kRunWords);
+
+    float4 q0_0, q1_0, q0_1, q1_1;
+    sym_decode_oct<BITS>(w0_ptr + w_off, hi_half, q0_0, q1_0);
+    sym_decode_oct<BITS>(w1_ptr + w_off, hi_half, q0_1, q1_1);
+    const float sw0 = float(s0_ptr[size_t(g)]);
+    const float sw1 = float(s1_ptr[size_t(g)]);
+
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < kRows; ++i) {
+      const int row_idx = m_base + min(i, m_rows - 1);
+      const device vec<T, 4>* xr4 = reinterpret_cast<const device vec<T, 4>*>(
+          x + size_t(row_idx) * size_t(K) + size_t(k_elem));
+      const vec<T, 4> a0 = xr4[0];
+      const vec<T, 4> a1 = xr4[1];
+      float4 xs0, xs1;
+      if (HADAMARD) {
+        float xf[8] = {
+            float(a0[0]), float(a0[1]), float(a0[2]), float(a0[3]),
+            float(a1[0]), float(a1[1]), float(a1[2]), float(a1[3])};
+        sym_fwht_128_in_reg(xf, lane16);
+        xs0 = float4(xf[0], xf[1], xf[2], xf[3]);
+        xs1 = float4(xf[4], xf[5], xf[6], xf[7]);
+      } else {
+        xs0 = float4(float(a0[0]), float(a0[1]), float(a0[2]), float(a0[3]));
+        xs1 = float4(float(a1[0]), float(a1[1]), float(a1[2]), float(a1[3]));
+      }
+      acc[i][0] = metal::fma(
+          sw0, metal::dot(xs0, q0_0) + metal::dot(xs1, q1_0), acc[i][0]);
+      acc[i][1] = metal::fma(
+          sw1, metal::dot(xs0, q0_1) + metal::dot(xs1, q1_1), acc[i][1]);
+    }
+  }
+
+  #pragma clang loop unroll(full)
+  for (int i = 0; i < kRows; ++i) {
+    if (i < m_rows) {
+      #pragma clang loop unroll(full)
+      for (int r = 0; r < kRps; ++r) {
+        if (r < n_rows) {
+          const float sum = simd_sum(acc[i][r]);
+          if (simd_lid == 0) {
+            out[size_t(m_base + i) * size_t(N) + size_t(n_base + r)] = T(sum);
+          }
+        }
+      }
+    }
+  }
+}
+
+#define instantiate_sym_qmv_verify8(type, bits, hadamard)                     \
+  instantiate_kernel(                                                         \
+      "sym_qmv_q" #bits "_" #type "_r8_h" #hadamard,                          \
+      sym_qmv_verify8,                                                        \
+      type,                                                                   \
+      bits,                                                                   \
+      hadamard)
+
+instantiate_sym_qmv_verify8(float16_t, 4, 0);
+instantiate_sym_qmv_verify8(float16_t, 6, 0);
+instantiate_sym_qmv_verify8(float16_t, 8, 0);
+instantiate_sym_qmv_verify8(bfloat16_t, 4, 0);
+instantiate_sym_qmv_verify8(bfloat16_t, 6, 0);
+instantiate_sym_qmv_verify8(bfloat16_t, 8, 0);
+instantiate_sym_qmv_verify8(float16_t, 4, 1);
+instantiate_sym_qmv_verify8(float16_t, 6, 1);
+instantiate_sym_qmv_verify8(float16_t, 8, 1);
+instantiate_sym_qmv_verify8(bfloat16_t, 4, 1);
+instantiate_sym_qmv_verify8(bfloat16_t, 6, 1);
+instantiate_sym_qmv_verify8(bfloat16_t, 8, 1);
+
+// Fused RMSNorm + optional FWHT-128 + GS=128 INT8 Stage A:
+// emits plain [..., K], Qa [..., K] (int8), and Sa [K/128, M] (float32)
+// in one pass with zero intermediate BF16 rot DRAM round-trip.
+// Grid: (1, M, 1), threadgroup: (128, 1, 1).
+template <typename T, int HADAMARD>
+[[kernel]] void sym_rmsnorm_a8_stage_a(
+    const device T* x [[buffer(0)]],
+    const device T* weight [[buffer(1)]],
+    device T* plain [[buffer(2)]],
+    device int8_t* qa [[buffer(3)]],
+    device float* sa [[buffer(4)]],
+    const constant int& K [[buffer(5)]],
+    const constant int& M [[buffer(6)]],
+    const constant float& eps [[buffer(7)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  threadgroup float sg_sums[4];
+  const int row = int(tgid.y);
+  const int groups = K / kSymGroup;
+  const int sub = int(simd_lid >> 4);
+  const int lane16 = int(simd_lid & 15);
+  const int sub_id = int(simd_gid) * 2 + sub;
+  const size_t row_off = size_t(row) * size_t(K);
+
+  float sum_sq = 0.0f;
+  for (int g = sub_id; g < groups; g += 8) {
+    const size_t col = size_t(g) * kSymGroup + size_t(lane16) * 8;
+    const device vec<T, 4>* xr4 =
+        reinterpret_cast<const device vec<T, 4>*>(x + row_off + col);
+    const float4 a0 = float4(xr4[0]);
+    const float4 a1 = float4(xr4[1]);
+    sum_sq += metal::dot(a0, a0) + metal::dot(a1, a1);
+  }
+  const float sg_total = simd_sum(sum_sq);
+  if (simd_lid == 0) {
+    sg_sums[simd_gid] = sg_total;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const float row_sum_sq =
+      sg_sums[0] + sg_sums[1] + sg_sums[2] + sg_sums[3];
+  const float inv_rms = metal::rsqrt(row_sum_sq / float(K) + eps);
+
+  for (int g = sub_id; g < groups; g += 8) {
+    const size_t col = size_t(g) * kSymGroup + size_t(lane16) * 8;
+    const device vec<T, 4>* xr4 =
+        reinterpret_cast<const device vec<T, 4>*>(x + row_off + col);
+    const device vec<T, 4>* wr4 =
+        reinterpret_cast<const device vec<T, 4>*>(weight + col);
+    const float4 x0 = float4(xr4[0]) * inv_rms;
+    const float4 x1 = float4(xr4[1]) * inv_rms;
+    const float4 w0 = float4(wr4[0]);
+    const float4 w1 = float4(wr4[1]);
+    const vec<T, 4> p0 = vec<T, 4>(
+        T(x0.x * w0.x), T(x0.y * w0.y), T(x0.z * w0.z), T(x0.w * w0.w));
+    const vec<T, 4> p1 = vec<T, 4>(
+        T(x1.x * w1.x), T(x1.y * w1.y), T(x1.z * w1.z), T(x1.w * w1.w));
+
+    device vec<T, 4>* pr4 =
+        reinterpret_cast<device vec<T, 4>*>(plain + row_off + col);
+    pr4[0] = p0;
+    pr4[1] = p1;
+
+    float f[8] = {
+        float(p0[0]), float(p0[1]), float(p0[2]), float(p0[3]),
+        float(p1[0]), float(p1[1]), float(p1[2]), float(p1[3]),
+    };
+    if (HADAMARD != 0) {
+      sym_fwht_128_in_reg(f, lane16);
+    }
+
+    float amax = max(
+        max(max(abs(f[0]), abs(f[1])), max(abs(f[2]), abs(f[3]))),
+        max(max(abs(f[4]), abs(f[5])), max(abs(f[6]), abs(f[7]))));
+    amax = max(amax, simd_shuffle_xor(amax, 1));
+    amax = max(amax, simd_shuffle_xor(amax, 2));
+    amax = max(amax, simd_shuffle_xor(amax, 4));
+    amax = max(amax, simd_shuffle_xor(amax, 8));
+
+    const float inv_scale = amax > 0.0f ? (127.0f / amax) : 0.0f;
+    if (lane16 == 0) {
+      sa[size_t(g) * size_t(M) + size_t(row)] =
+          amax > 0.0f ? (amax / 127.0f) : 0.0f;
+    }
+
+    device char4* qr4 = reinterpret_cast<device char4*>(qa + row_off + col);
+    qr4[0] = char4(
+        int(clamp(rint(f[0] * inv_scale), -127.0f, 127.0f)),
+        int(clamp(rint(f[1] * inv_scale), -127.0f, 127.0f)),
+        int(clamp(rint(f[2] * inv_scale), -127.0f, 127.0f)),
+        int(clamp(rint(f[3] * inv_scale), -127.0f, 127.0f)));
+    qr4[1] = char4(
+        int(clamp(rint(f[4] * inv_scale), -127.0f, 127.0f)),
+        int(clamp(rint(f[5] * inv_scale), -127.0f, 127.0f)),
+        int(clamp(rint(f[6] * inv_scale), -127.0f, 127.0f)),
+        int(clamp(rint(f[7] * inv_scale), -127.0f, 127.0f)));
+  }
+}
+
+#define instantiate_sym_rmsnorm_a8_stage_a(type, hadamard)                    \
+  instantiate_kernel(                                                         \
+      "sym_rmsnorm_a8_stage_a_" #type "_h" #hadamard,                         \
+      sym_rmsnorm_a8_stage_a,                                                 \
+      type,                                                                   \
+      hadamard)
+
+instantiate_sym_rmsnorm_a8_stage_a(float16_t, 0);
+instantiate_sym_rmsnorm_a8_stage_a(float16_t, 1);
+instantiate_sym_rmsnorm_a8_stage_a(bfloat16_t, 0);
+instantiate_sym_rmsnorm_a8_stage_a(bfloat16_t, 1);
+
+METAL_FUNC uint sym_lower_bound(
+    const device uint32_t* arr,
+    uint n,
+    uint target) {
+  uint lo = 0u;
+  uint hi = n;
+  while (lo < hi) {
+    const uint mid = lo + ((hi - lo) >> 1);
+    if (arr[mid] < target) {
+      lo = mid + 1u;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
+// Single-threadgroup 256-thread MoE tile scheduler over sorted expert IDs.
+// Emits 32-route NAX tiles into tile_meta (expert, pos_start, pos_len, 0) and
+// total active tile count into tile_count[0] with zero host synchronization.
+// Out-of-bounds expert IDs (>= E) collapse into sentinel bucket E.
+[[kernel]] void sym_moe_tile_scan(
+    const device uint32_t* sorted_experts [[buffer(0)]],
+    device uint4* tile_meta [[buffer(1)]],
+    device uint32_t* tile_count [[buffer(2)]],
+    const constant int& R [[buffer(3)]],
+    const constant int& E [[buffer(4)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  threadgroup uint sg_totals[8];
+  threadgroup uint sg_offsets[8];
+  threadgroup uint chunk_total_tg;
+
+  uint tg_base = 0u;
+  const uint n_routes = uint(R);
+  const uint n_experts = uint(E);
+
+  for (uint b_base = 0u; b_base <= n_experts; b_base += 256u) {
+    const uint b = b_base + tid;
+    uint start_b = 0u;
+    uint count_b = 0u;
+    uint tiles_b = 0u;
+    if (b <= n_experts) {
+      start_b = sym_lower_bound(sorted_experts, n_routes, b);
+      const uint end_b = (b == n_experts)
+          ? n_routes
+          : sym_lower_bound(sorted_experts, n_routes, b + 1u);
+      count_b = (end_b > start_b) ? (end_b - start_b) : 0u;
+      tiles_b = (count_b + 31u) >> 5;
+    }
+
+    const uint excl_in_sg = simd_prefix_exclusive_sum(tiles_b);
+    if (simd_lid == 31u) {
+      sg_totals[simd_gid] = excl_in_sg + tiles_b;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (simd_gid == 0u) {
+      const uint v = (simd_lid < 8u) ? sg_totals[simd_lid] : 0u;
+      const uint ex = simd_prefix_exclusive_sum(v);
+      if (simd_lid < 8u) {
+        sg_offsets[simd_lid] = ex;
+      }
+      if (simd_lid == 7u) {
+        chunk_total_tg = ex + v;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint off = tg_base + sg_offsets[simd_gid] + excl_in_sg;
+    for (uint t = 0u; t < tiles_b; ++t) {
+      const uint p0 = start_b + t * 32u;
+      const uint plen = min(32u, count_b - t * 32u);
+      tile_meta[off + t] = uint4(b, p0, plen, 0u);
+    }
+    tg_base += chunk_total_tg;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  if (tid == 0u) {
+    tile_count[0] = tg_base;
+  }
+}

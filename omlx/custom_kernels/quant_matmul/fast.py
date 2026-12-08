@@ -581,6 +581,23 @@ def sym_rmsnorm_fwht_128(
     return rot, plain
 
 
+def sym_rmsnorm_a8_stage_a(
+    x: mx.array,
+    weight: mx.array,
+    eps: float = 1e-6,
+    hadamard: bool = True,
+    *,
+    stream=None,
+) -> tuple[mx.array, mx.array, mx.array]:
+    """Fused RMSNorm + optional FWHT-128 + INT8 Stage A returning ``(plain, qa, sa)``."""
+    if _ext is None or not hasattr(_ext, "sym_rmsnorm_a8_stage_a"):
+        raise RuntimeError("sym_rmsnorm_a8_stage_a native kernel is unavailable")
+    plain, qa, sa = _ext.sym_rmsnorm_a8_stage_a(
+        x, weight, eps, hadamard, **_native_stream_kwargs(stream)
+    )
+    return plain, qa, sa
+
+
 def sym_gather_qmv(
     x: mx.array,
     weight: mx.array,
@@ -601,6 +618,55 @@ def sym_gather_qmv(
         rhs_indices,
         bits,
         hadamard,
+        **_native_stream_kwargs(stream),
+    )
+
+
+def sym_moe_tile_scan(
+    sorted_experts: mx.array,
+    num_experts: int,
+    *,
+    stream=None,
+) -> tuple[mx.array, mx.array]:
+    """Build 32-route NAX tile schedule ``(tile_meta, tile_count)`` on GPU."""
+    if _ext is None or not hasattr(_ext, "sym_moe_tile_scan"):
+        raise RuntimeError("sym_moe_tile_scan native kernel is unavailable")
+    tile_meta, tile_count = _ext.sym_moe_tile_scan(
+        sorted_experts, num_experts, **_native_stream_kwargs(stream)
+    )
+    return tile_meta, tile_count
+
+
+def sym_gather_qmm_nax(
+    qa: mx.array,
+    sa: mx.array,
+    weight: mx.array,
+    scales: mx.array,
+    tile_meta: mx.array,
+    tile_count: mx.array,
+    row_order: mx.array,
+    bits: int,
+    routes_per_x: int = 1,
+    use_order: bool = False,
+    *,
+    order_mode: int | None = None,
+    stream=None,
+) -> mx.array:
+    """Sorted-RHS M5 NAX INT8xINT8->INT32 gathered GEMM for routed MoE experts."""
+    if _ext is None or not hasattr(_ext, "sym_gather_qmm_nax"):
+        raise RuntimeError("sym_gather_qmm_nax native kernel is unavailable")
+    resolved_mode = (1 if use_order else 0) if order_mode is None else int(order_mode)
+    return _ext.sym_gather_qmm_nax(
+        qa,
+        sa,
+        weight,
+        scales,
+        tile_meta,
+        tile_count,
+        row_order,
+        bits,
+        routes_per_x,
+        resolved_mode,
         **_native_stream_kwargs(stream),
     )
 

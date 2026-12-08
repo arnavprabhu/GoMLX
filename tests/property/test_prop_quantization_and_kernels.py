@@ -298,3 +298,75 @@ def test_gguf_reader_roundtrip_skip_strings_and_split_discovery(
         assert len(models[0].projectors) == 1
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+@settings(max_examples=8, deadline=None)
+@given(
+    m_tok=st.sampled_from([16, 24, 32]),
+    top_k=st.sampled_from([2, 4]),
+    num_experts=st.sampled_from([4, 8]),
+    bits=st.sampled_from([4, 6, 8]),
+    sorted_flag=st.booleans(),
+)
+def test_sym_gather_qmm_nax_and_rmsnorm_a8_universal_properties(
+    m_tok: int,
+    top_k: int,
+    num_experts: int,
+    bits: int,
+    sorted_flag: bool,
+) -> None:
+    if not (fast.sym_int_nax_available() and fast.has_symbol("sym_gather_qmm_nax")):
+        return
+    mx.random.seed(123)
+    N, K = 128, 256
+    sw = SymSwitchLinear(K, N, num_experts, bits=bits, hadamard=True)
+    sw.nax_min_routes = 1  # Always exercise the NAX gather path
+    pws, scs = [], []
+    for _ in range(num_experts):
+        pw, sc = pack_sym_weights(
+            mx.random.normal((N, K)).astype(mx.bfloat16) * 0.05,
+            bits,
+            hadamard=True,
+            mse_clip=False,
+        )
+        pws.append(pw)
+        scs.append(sc)
+    sw.weight = mx.contiguous(mx.stack(pws, axis=0))
+    sw.scales = mx.contiguous(mx.stack(scs, axis=0))
+
+    x_tok = mx.random.normal((m_tok, K)).astype(mx.bfloat16)
+    idx = mx.random.randint(0, num_experts + 1, (m_tok, top_k)).astype(mx.uint32)
+    if sorted_flag:
+        order = mx.argsort(idx.reshape(-1)).astype(mx.uint32)
+        idx_in = mx.take(idx.reshape(-1), order, axis=0)
+        x_in = mx.expand_dims(mx.take(x_tok, order // top_k, axis=0), -2)
+        ref = fast.sym_gather_qmv(
+            fast.sym_fwht_128(x_in.squeeze(-2)),
+            sw.weight,
+            sw.scales,
+            idx_in,
+            bits,
+            hadamard=False,
+        )
+        got = sw(x_in, idx_in, sorted_indices=True).squeeze(-2)
+        oob_mask = (idx_in >= num_experts)[:, None]
+    else:
+        x_in = mx.expand_dims(x_tok, (-2, -3))
+        ref = fast.sym_gather_qmv(
+            fast.sym_fwht_128(x_tok),
+            sw.weight,
+            sw.scales,
+            idx,
+            bits,
+            hadamard=False,
+        )
+        got = sw(x_in, idx, sorted_indices=False).squeeze(-2)
+        oob_mask = mx.expand_dims(idx >= num_experts, -1)
+
+    mx.eval(got, ref)
+    assert float(mx.max(mx.abs(mx.where(oob_mask, got, 0)))) == 0.0
+    rel = float(
+        mx.sqrt(mx.mean((got.astype(mx.float32) - ref.astype(mx.float32)) ** 2))
+        / mx.maximum(mx.sqrt(mx.mean(ref.astype(mx.float32) ** 2)), mx.array(1e-6))
+    )
+    assert rel < 0.025

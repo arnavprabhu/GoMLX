@@ -1784,6 +1784,11 @@ Example directory structure:
         action="store_true",
         help="Stream safetensors shards directly without loading the full model into RAM",
     )
+    quantize_parser.add_argument(
+        "--no-preserve-mtp",
+        action="store_true",
+        help="Drop source MTP speculative head weights instead of preserving them",
+    )
 
     # Split launch's forwarding separator before argparse. parse_known_args()
     # inconsistently retains it when known options precede it, and stripping it
@@ -1830,6 +1835,7 @@ Example directory structure:
                 quantize_experts=args.quantize_experts,
                 hessian_refine=args.hessian_refine,
                 streaming=args.streaming,
+                preserve_mtp=not args.no_preserve_mtp,
             )
             sw_count = len(qcfg.get("switch_layers") or {})
             print(

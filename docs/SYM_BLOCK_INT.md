@@ -41,6 +41,18 @@ Measured on a 64 GB Apple M5 Pro (`powermode=2`, AC power). `W6S` and `Hybrid W6
 | GoMLX `W4S` (`GS=128 + FWHT-128 + Clip`) | 2.254 | 0.06547 | 93.7% | 9,227 tok/s (`+24.5%` vs Q4) | 156.6 tok/s | 1.28 GB |
 | *GoMLX `W4S` (no Hadamard ablation)* | *3.154* | *0.43687* | *85.1%* | *9,228 tok/s* | *160.5 tok/s* | *1.28 GB* |
 
+## End-to-End Validation: `Qwen4-35B-A3B` MoE (256 Experts, Top-8)
+
+Measured on a 64 GB Apple M5 Pro (`20-core GPU`, Metal 4 NAX), comparing stock MLX `Qwen4-35B-A3B-oQ4e-mtp` against GoMLX `moe_w6_w4` (`W6S` dense + `W4S` routed `SymSwitchLinear` across 547 dense + 120 switch layers, 40 fused `_SymSwitchGLU` blocks):
+
+| Runtime | Prefill 1K | Prefill 4K | Verify `M=4` | Verify `M=8` | Decode `c1` |
+|---|---:|---:|---:|---:|---:|
+| Stock MLX `oQ4e` (4-bit dense + 4-bit MoE) | 2,127.0 tok/s | 2,286.1 tok/s | 37.16 ms | 31.24 ms | 63.8 tok/s |
+| GoMLX `moe_w6_w4` (prior `sym_gather_qmv` prefill) | 393.1 tok/s | — | 60.99 ms | 37.02 ms | 57.7 tok/s |
+| **GoMLX `moe_w6_w4` (`sym_gather_qmm_nax` + `_SymSwitchGLU`)** | **2,053.7 tok/s** (`5.22x`) | **1,932.3 tok/s** (`+57.7%` vs `order_mode=1`) | **39.89 ms** | **34.83 ms** | **58.3 tok/s** |
+
+On raw MoE kernel ceilings (`E=256, N=512, K=2048, top_k=8, W4S, M=4096 / R=32,768`), `sym_gather_qmm_nax` reaches **`29.36 TOPS`** (`2.34 ms` vs `43.87 ms` for `sym_gather_qmv`, **`18.7x` faster**), with an empirical M5 Pro crossover of `total_routes >= max(64, 2 * num_experts)`.
+
 ## Quickstart CLI
 
 ```bash
@@ -52,8 +64,8 @@ omlx quantize /path/to/bf16-model /path/to/out-w6s --preset w6s
 #   w6s          - Uniform W6S (GS=128, FWHT-128 + MSE clip): beats FP8 on quality, prefill, decode & RAM
 #   hybrid_w8_w4 - W8S attention/dense/first+last + W4S MLP body
 #   hybrid_w6_w4 - W6S attention/dense/first+last + W4S MLP body
-#   moe_w8_w4    - W8S dense + W4S routed MoE experts (SymSwitchLinear + sym_gather_qmv)
-#   moe_w6_w4    - W6S dense + W4S routed MoE experts (SymSwitchLinear + sym_gather_qmv)
+#   moe_w8_w4    - W8S dense + W4S routed MoE experts (SymSwitchLinear + sym_gather_qmm_nax / sym_gather_qmv)
+#   moe_w6_w4    - W6S dense + W4S routed MoE experts (SymSwitchLinear + sym_gather_qmm_nax / sym_gather_qmv)
 #   w4s          - Uniform W4S (GS=128, FWHT-128 + MSE clip)
 #   dense_w8s    - Hybrid MoE: convert dense Q8 layers to W8S, preserve Q4 routed MoE/PLE/vision
 #   dense_w6s    - Hybrid MoE: convert dense Q8 layers to W6S, preserve Q4 routed MoE/PLE/vision
@@ -62,6 +74,7 @@ omlx quantize /path/to/bf16-model /path/to/out-w6s --preset w6s
 #   --streaming         Stream safetensors shards directly without full-model RAM
 #   --quantize-experts  Convert 3D SwitchLinear MoE experts to SymSwitchLinear
 #   --hessian-refine    Collect per-block rotated Hessians and run coordinate-descent rounding refinement
+#   --no-preserve-mtp   Drop source MTP speculative head weights instead of preserving them
 
 # Also available in the Admin Web UI under Models > Quantizer -> "GoMLX SymBlock (M5/M6 NAX)".
 
@@ -71,10 +84,11 @@ omlx serve --model-dir /path/to/models
 
 ## Runtime Capabilities
 
-- **Routed MoE (`SymSwitchLinear` + `sym_gather_qmv`):** Converts 3D `SwitchLinear` / `QuantizedSwitchLinear` experts into packed `W4S`/`W6S`/`W8S` with a dedicated Metal gathered GEMV kernel, sharing a single `FWHT-128` rotation across all `top_k` routed experts per token and guarding out-of-bounds expert indices.
-- **Producer Norm Fusion (`sym_rmsnorm_fwht_128` + `install_sym_runtime`):** Automatically rebases eligible decoder `nn.RMSNorm` instances to emit both `plain` and `FWHT-128`-rotated activations in a single Metal pass, skipping redundant `sym_fwht_128` launches on downstream `SymBlockLinear` / `SymSwitchLinear` readers while preserving `plain` for routers and residual paths.
+- **Routed MoE Prefill & Decode (`SymSwitchLinear` + `_SymSwitchGLU` + `sym_gather_qmm_nax` / `sym_gather_qmv`):** Converts 3D `SwitchLinear` / `QuantizedSwitchLinear` experts into packed `W4S`/`W6S`/`W8S`. Decode/small-batch routes run `sym_gather_qmv`; prefill routes (`total_routes >= max(64, 2 * E)`) run a zero-host-sync GPU tile scheduler (`sym_moe_tile_scan`) feeding M5 Metal 4 NAX `INT8 x INT8 -> INT32` (`sym_gather_qmm_nax`). `_SymSwitchGLU` uses `order_mode=2` (gather-in, contiguous sorted-out for `up`/`gate`) and `order_mode=3` (contiguous-in, scatter-out for `down`) to eliminate `_gather_sort`/`_scatter_unsort` activation copies and run token-level Stage A once.
+- **Producer Norm + Stage-A Fusion (`sym_rmsnorm_fwht_128`, `sym_rmsnorm_a8_stage_a`, `_SymRotMemo`):** Automatically rebases eligible decoder `nn.RMSNorm` instances to emit `(rot, plain)` on decode (`M < 9`) or `(plain, qa, sa)` directly in one Metal pass on prefill (`M >= 9`, `1.41x` faster than unfused on `[4096, 2048]`), while memoizing `(qa, sa)` across sibling projections (`q/k/v`, `gate/up`, shared+routed MoE) and memoizing GPU MoE tile schedules across `up`/`gate`/`down`.
+- **Speculative Verify (`M = 1..15`) Tuning:** `M = 1..4` uses branchless vectorized `sym_qmv_tile` (`ROWS = M`), `M = 5..8` uses single-pass lossless A16 `sym_qmv_verify8` (`ROWS = 8, kRps = 2`), and `M >= 9` switches to single-pass M5 NAX `sym_qmm_t_nax` (`LFM3-1.7B W8S`: `V4 = 9.67 ms`, `V8 = 10.70 ms`, `V12 = 10.72 ms`).
 - **Imatrix & Hessian Coordinate-Descent Refinement (`compute_block_hessian` + `pack_sym_weights`):** Supports diagonal imatrix weighting and per-128-block rotated Gram matrix coordinate descent (`_hessian_refine_codes`), monotonically lowering quadratic output error `Tr((W - Wq) H (W - Wq)^T)`.
-- **Streaming Conversion, Strict Loading & LoRA:** `quantize_checkpoint_streaming` converts BF16/FP16 and MLX-quantized checkpoints shard-by-shard with live progress and cooperative cancellation; `load_sym_block_int_model` validates parameter keys strictly (`strict=True`); `lora_adapters.apply_adapter` attaches PEFT/MLX LoRA adapters directly to `SymBlockLinear` (automatically releasing producer norm fusion via `release_wrapped`) and cleanly refuses `SymSwitchLinear`.
+- **Streaming Conversion, MTP Preservation, Strict Loading & LoRA:** `quantize_checkpoint_streaming` converts BF16/FP16 and MLX-quantized checkpoints shard-by-shard with live progress and cooperative cancellation; `preserve_mtp=True` preserves source `mtp.*` speculative head weights across both streaming and in-memory saves; `load_sym_block_int_model` validates parameter keys strictly (`strict=True`); `lora_adapters.apply_adapter` attaches PEFT/MLX LoRA adapters directly to `SymBlockLinear` (automatically releasing producer norm/`SwitchGLU` fusion via `release_wrapped`) and cleanly refuses `SymSwitchLinear`.
 
 ## Formal Verification
 
@@ -85,6 +99,8 @@ omlx serve --model-dir /path/to/models
 - **`sym_dequant` strided-input contiguity (`BUG-Q1`, `INV-Q4`):** Exhibits the pre-fix counterexample on non-contiguous slices (`pw[::2]`) and proves that enforcing `contiguous(..., allow_col_major=false, stream)` in `sym_dequant` (`sym_int.cpp`) together with `sym_row_contiguous` and `N % 64 == 0, K % 128 == 0` keeps weight indexing and NAX `float4` `sa` loads strictly in bounds.
 - **`sym_gather_qmv` & `sym_rmsnorm_fwht_128` bounds (`INV-Q19`):** Proves in-bounds expert/route/output indexing across all `bits in {4, 6, 8}`, safe OOB expert zeroing, and unique full coverage of every 128-element block in `sym_rmsnorm_fwht_128`.
 - **Hessian coordinate-descent monotonicity (`INV-Q20`):** Proves every accepted code step `dw * (H_jj * dw - 2 * grad_j) < 0` with `H_jj > 0` strictly lowers the quadratic output objective.
+- **`sym_moe_tile_scan` & `sym_gather_qmm_nax` bounds (`INV-Q21`):** Proves the inductive `max_tiles <= min(R, R/32 + E + 1)` upper bound across all `E + 1` expert/OOB buckets and proves in-bounds weight, `qa`, `sa`, and output indexing for all `bits in {4, 6, 8}`.
+- **`sym_qmv_verify8` & `sym_rmsnorm_a8_stage_a` bounds (`INV-Q22`):** Proves in-bounds weight/scale/activation/output indexing for `ROWS=8, kRps=2` speculative verify tiles across arbitrary `M >= 5, N >= 1, K % 128 == 0`, plus non-negative `sa` and exact `qa`/`sa` bounds for fused RMSNorm+Stage-A.
 
 ## Implementation Files
 

@@ -629,6 +629,14 @@ NB_MODULE(_ext, m) {
       "eps"_a = 1e-6f,
       "stream"_a = nb::none());
   m.def(
+      "sym_rmsnorm_a8_stage_a",
+      &omlx::quant_matmul::sym_rmsnorm_a8_stage_a,
+      "x"_a,
+      "weight"_a,
+      "eps"_a = 1e-6f,
+      "hadamard"_a = true,
+      "stream"_a = nb::none());
+  m.def(
       "sym_gather_qmv",
       &omlx::quant_matmul::sym_gather_qmv,
       "x"_a,
@@ -637,6 +645,26 @@ NB_MODULE(_ext, m) {
       "rhs_indices"_a,
       "bits"_a,
       "hadamard"_a = false,
+      "stream"_a = nb::none());
+  m.def(
+      "sym_moe_tile_scan",
+      &omlx::quant_matmul::sym_moe_tile_scan,
+      "sorted_experts"_a,
+      "num_experts"_a,
+      "stream"_a = nb::none());
+  m.def(
+      "sym_gather_qmm_nax",
+      &omlx::quant_matmul::sym_gather_qmm_nax,
+      "qa"_a,
+      "sa"_a,
+      "weight"_a,
+      "scales"_a,
+      "tile_meta"_a,
+      "tile_count"_a,
+      "row_order"_a,
+      "bits"_a,
+      "routes_per_x"_a = 1,
+      "order_mode"_a = 0,
       "stream"_a = nb::none());
   m.def(
       "moe_weighted_sum",

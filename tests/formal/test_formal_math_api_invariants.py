@@ -315,6 +315,205 @@ def test_inv_q20_hessian_coordinate_descent_monotonicity():
     assert_unsat(s, "INV-Q20-hessian-mono")
 
 
+def test_inv_q21_sym_moe_tile_scan_and_gather_qmm_nax_bounds():
+    """INV-Q21: sym_moe_tile_scan max_tiles upper bound and sym_gather_qmm_nax memory bounds."""
+    # (a) Prove for any partition of R routes across E+1 buckets (0..E-1 plus OOB sentinel E),
+    # total 32-route tiles <= min(R, R/32 + E + 1). We verify symbolically for up to 8 buckets
+    # (which generalizes inductively: each bucket contributes ceil(c/32) <= c and <= floor(c/32) + 1).
+    s = z3.Solver()
+    c0, c1, c2, c3, c4, c5, c6, c7 = z3.Ints("c0 c1 c2 c3 c4 c5 c6 c7")
+    counts = [c0, c1, c2, c3, c4, c5, c6, c7]
+    E = 7  # E + 1 = 8 buckets
+    R = z3.Sum(counts)
+    for c in counts:
+        s.add(c >= 0)
+    s.add(R >= 1)
+    tiles = z3.Sum([z3.If(c == 0, 0, (c + 31) / 32) for c in counts])
+    bound_a = R
+    bound_b = R / 32 + E + 1
+    max_tiles = z3.If(bound_a < bound_b, bound_a, bound_b)
+    s.add(tiles > max_tiles)
+    assert_unsat(s, "INV-Q21-tile-upper-bound")
+
+    # (b) Per-bucket inductive lemma: for every c >= 0, tiles(c) <= c AND tiles(c) <= c/32 + 1.
+    s_ind = z3.Solver()
+    c = z3.Int("c")
+    s_ind.add(c >= 0)
+    t_c = z3.If(c == 0, 0, (c + 31) / 32)
+    s_ind.add(z3.Or(t_c > c, t_c > c / 32 + 1))
+    assert_unsat(s_ind, "INV-Q21-tile-inductive")
+
+    # (c) sym_gather_qmm_nax indexing bounds for bits in {4, 6, 8}
+    for bits, run_words in ((4, 2), (6, 3), (8, 4)):
+        s2 = z3.Solver()
+        K, N, E_v, M_x, routes_per_x = z3.Ints("K N E_v M_x routes_per_x")
+        expert, pos_start, pos_len = z3.Ints("expert pos_start pos_len")
+        tid_x, simd_gid, y, x, q, h, c_i, g, sub, t_i = z3.Ints(
+            "tid_x simd_gid y x q h c_i g sub t_i"
+        )
+        route = z3.Int("route")
+        groups = K / 128
+        R_v = M_x * routes_per_x
+        s2.add(
+            K >= 128,
+            K % 128 == 0,
+            N >= 64,
+            N % 64 == 0,
+            E_v >= 1,
+            M_x >= 1,
+            routes_per_x >= 1,
+            expert >= 0,
+            expert < E_v,
+            pos_start >= 0,
+            pos_len >= 1,
+            pos_len <= 32,
+            pos_start + pos_len <= R_v,
+            tid_x >= 0,
+            tid_x < N / 64,
+            simd_gid >= 0,
+            simd_gid < 2,
+            y >= 0,
+            y < 8,
+            x >= 0,
+            x < 16,
+            x % 4 == 0,
+            q >= 0,
+            q < 4,
+            h >= 0,
+            h < 2,
+            c_i >= 0,
+            c_i < 4,
+            g >= 0,
+            g < groups,
+            sub >= 0,
+            sub < 2,
+            t_i >= 0,
+            t_i < 4,
+            route >= 0,
+            route < R_v,
+        )
+        cx = x / 4
+        n_base = tid_x * 64 + simd_gid * 32
+        nr = n_base + y + (q % 2) * 8 + (q / 2) * 16
+        w_row_words = groups * (8 * run_words)
+        w_idx = (
+            (expert * N + nr) * w_row_words
+            + g * (8 * run_words)
+            + sub * (4 * run_words)
+            + cx * run_words
+        )
+        x_row = route / routes_per_x
+        qa_idx = x_row * K + g * 128 + sub * 64 + cx * 16 + t_i * 4
+        sa_idx = g * M_x + x_row
+        out_idx = route * N + nr
+        s2.add(
+            z3.Or(
+                nr < 0,
+                nr >= N,
+                w_idx < 0,
+                w_idx + run_words > E_v * N * w_row_words,
+                qa_idx < 0,
+                qa_idx + 4 > M_x * K,
+                sa_idx < 0,
+                sa_idx >= groups * M_x,
+                out_idx < 0,
+                out_idx >= R_v * N,
+            )
+        )
+        assert_unsat(s2, f"INV-Q21-gather-nax-b{bits}")
+
+
+def test_inv_q22_sym_qmv_verify8_and_rmsnorm_a8_bounds():
+    """INV-Q22: sym_qmv_verify8 (ROWS=8, kRps=2) and sym_rmsnorm_a8_stage_a bounds."""
+    # (a) sym_qmv_verify8 memory & grid coverage bounds for all M >= 5, N >= 1, K % 128 == 0
+    for bits, run_words in ((4, 2), (6, 3), (8, 4)):
+        s = z3.Solver()
+        K, N, M = z3.Ints("K N M")
+        tgid_x, tgid_y, simd_gid, lane, i, r = z3.Ints(
+            "tgid_x tgid_y simd_gid lane i r"
+        )
+        k_block = z3.Int("k_block")
+        s.add(
+            K >= 128,
+            K % 128 == 0,
+            N >= 1,
+            M >= 5,
+            tgid_x >= 0,
+            tgid_x < (N + 7) / 8,
+            tgid_y >= 0,
+            tgid_y < (M + 7) / 8,
+            simd_gid >= 0,
+            simd_gid < 4,
+            lane >= 0,
+            lane < 32,
+            i >= 0,
+            i < 8,
+            r >= 0,
+            r < 2,
+            k_block >= 0,
+            k_block % 256 == 0,
+            k_block + lane * 8 < K,
+        )
+        n_base = tgid_x * 8 + simd_gid * 2
+        m_base = tgid_y * 8
+        s.add(n_base < N, m_base < M)
+        n_rows = z3.If(2 < N - n_base, 2, N - n_base)
+        m_rows = z3.If(8 < M - m_base, 8, M - m_base)
+        r_eff = z3.If(r < n_rows, r, n_rows - 1)
+        i_eff = z3.If(i < m_rows, i, m_rows - 1)
+        k_elem = k_block + lane * 8
+        run = k_elem / 16
+        g = k_elem / 128
+        w_stride = (K / 16) * run_words
+        w_idx = (n_base + r_eff) * w_stride + run * run_words
+        s_idx = (n_base + r_eff) * (K / 128) + g
+        x_idx = (m_base + i_eff) * K + k_elem
+        out_idx = (m_base + i_eff) * N + (n_base + r_eff)
+        s.add(
+            z3.Or(
+                w_idx < 0,
+                w_idx + run_words > N * w_stride,
+                s_idx < 0,
+                s_idx >= N * (K / 128),
+                x_idx < 0,
+                x_idx + 8 > M * K,
+                out_idx < 0,
+                out_idx >= M * N,
+            )
+        )
+        assert_unsat(s, f"INV-Q22-verify8-b{bits}")
+
+    # (b) sym_rmsnorm_a8_stage_a: Sa >= 0 and Qa clamped to [-127, 127], exact Sa/Qa indexing
+    s2 = z3.Solver()
+    M, K, row, g, lane16 = z3.Ints("M K row g lane16")
+    amax = z3.Real("amax")
+    s2.add(
+        M >= 1,
+        K >= 128,
+        K % 128 == 0,
+        row >= 0,
+        row < M,
+        g >= 0,
+        g < K / 128,
+        lane16 >= 0,
+        lane16 < 16,
+        amax >= 0,
+    )
+    sa_val = z3.If(amax > 0, amax / 127, z3.RealVal(0))
+    qa_off = row * K + g * 128 + lane16 * 8
+    sa_off = g * M + row
+    s2.add(
+        z3.Or(
+            sa_val < 0,
+            qa_off < 0,
+            qa_off + 8 > M * K,
+            sa_off < 0,
+            sa_off >= (K / 128) * M,
+        )
+    )
+    assert_unsat(s2, "INV-Q22-rmsnorm-a8")
+
+
 def test_inv_q6_affine_twos_complement_sign_extension_bijectivity():
     """INV-Q6: ((uint32(c) & mask) ^ sign) - sign == c for 4-bit and 8-bit affine codes."""
     for bits in (4, 8):

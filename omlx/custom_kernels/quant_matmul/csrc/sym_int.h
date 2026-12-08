@@ -59,6 +59,15 @@ std::vector<mx::array> sym_rmsnorm_fwht_128(
     float eps = 1e-6f,
     mx::StreamOrDevice s = {});
 
+// Fused RMSNorm + optional FWHT-128 + GS=128 INT8 Stage A:
+// returns {plain [..., K], Qa int8 [..., K], Sa float32 [K/128, M]}.
+std::vector<mx::array> sym_rmsnorm_a8_stage_a(
+    const mx::array& x,
+    const mx::array& weight,
+    float eps = 1e-6f,
+    bool hadamard = true,
+    mx::StreamOrDevice s = {});
+
 // Gathered symmetric A16 GEMV for routed MoE experts (SymSwitchLinear).
 mx::array sym_gather_qmv(
     const mx::array& x,
@@ -67,6 +76,29 @@ mx::array sym_gather_qmv(
     const mx::array& rhs_indices,
     int bits,
     bool hadamard = false,
+    mx::StreamOrDevice s = {});
+
+// Build 32-route NAX tile schedule from sorted non-decreasing expert IDs.
+// Returns {tile_meta [max_tiles, 4] uint32, tile_count [1] uint32}.
+std::vector<mx::array> sym_moe_tile_scan(
+    const mx::array& sorted_experts,
+    int num_experts,
+    mx::StreamOrDevice s = {});
+
+// Sorted-RHS M5 NAX INT8xINT8->INT32 gathered GEMM for routed MoE experts.
+// order_mode: 0=contig-in/contig-out, 1=gather-in/scatter-out,
+// 2=gather-in/contig-out (SwitchGLU up/gate), 3=contig-in/scatter-out (down).
+mx::array sym_gather_qmm_nax(
+    const mx::array& qa,
+    const mx::array& sa,
+    const mx::array& weight,
+    const mx::array& scales,
+    const mx::array& tile_meta,
+    const mx::array& tile_count,
+    const mx::array& row_order,
+    int bits,
+    int routes_per_x = 1,
+    int order_mode = 0,
     mx::StreamOrDevice s = {});
 
 } // namespace omlx::quant_matmul
