@@ -1,9 +1,5 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/images/icon-rounded-dark.svg" width="140">
-    <source media="(prefers-color-scheme: light)" srcset="docs/images/icon-rounded-light.svg" width="140">
-    <img alt="GoMLX" src="docs/images/icon-rounded-light.svg" width="140">
-  </picture>
+  <img alt="GoMLX" src="docs/images/gomlx-logo.png" width="140">
 </p>
 
 <h1 align="center">GoMLX</h1>
