@@ -1,22 +1,62 @@
-# Instructions for oMLX
+# Instructions for GoMLX
 
-These rules are for coding agents that work in this repository. The guide for people is [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md). Read it before you open a pull request.
+These rules are for coding agents that work in this repository (GoMLX, a performance-focused fork of `jundot/omlx`). The guide for people is [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md). Read it before you open a pull request.
 
 These rules apply to the lines you add or change. Older code in this repository does not always follow them, and it is not a model to copy.
+
+## Goals and Priorities
+
+Every change in GoMLX should advance four core engineering priorities:
+
+1. **Performance first on Apple Silicon (M5/M6 Metal 4 NAX & unified memory)**
+   - Eliminate host-device GPU syncs (`mx.eval`, `.item()`) inside per-layer, per-token, or per-slice hot loops; mirror small scalar metadata on the host when safe (e.g. `_left_padding_host`, `_offset_host`).
+   - Keep cold imports fast via PEP 562 `__getattr__` or explicit lazy loaders for heavy packages (`mlx_vlm`, `mlx_audio`, `torch`, `transformers`, `turboquant_kv`).
+   - Keep hot CPU paths O(1) or O(N): avoid O(N^2) prefix slicing, avoid full-key copies for LRU slices (`itertools.islice`), avoid per-token Pydantic roundtrips on SSE streams (while keeping monkeypatch fallback hooks), parse model configs once per model, and use `os.scandir` over recursive globs.
+   - Verify Metal/NAX dispatch thresholds against stock MLX on real hardware so custom kernels never regress smaller shapes (see `m5_gather_qmm` crossover).
+   - Measure before and after on the same Mac, model, and settings; do not ship speculative perf changes without numbers.
+
+2. **Codebase minimalism and anti-bloat**
+   - Prefer deleting dead code, collapsing vendored forks into thin monkey-patches against pinned `mlx-lm`/`mlx-vlm`, and extracting shared abstractions over adding copy-pasted code.
+   - Reuse the shared modules that already exist instead of duplicating logic:
+     - `omlx/patches/_shared_metal.py` (shared MSL header loading and Metal kernel builders)
+     - `omlx/patches/_shared_layers.py` (shared model patch/adapter/MoE/sparse helpers)
+     - `omlx/engine/base.py` (`_BatchedEngineBase` shared by `BatchedEngine` and `VLMBatchedEngine`)
+     - `omlx/eval/mc.py` and `omlx/eval/sandbox.py` (shared evaluation runners and sandbox)
+     - `omlx/admin/_bench_shared.py` and table-driven settings/downloader helpers in `omlx/admin/`
+     - `apps/omlx-cuda-helper/omlx_cuda_helper/families/{_stage_base,_kernel_base}.py`
+     - Jinja macros in `apps/omlx-web/omlx_web/templates/components/ui.html`
+   - When refactoring methods on large classes (`Scheduler`, `_BatchedEngineBase`), preserve compatibility with unit-test stubs (`SimpleNamespace`/`MagicMock`) by invoking internal helpers via the class (`Scheduler._helper(self, ...)`) where tests call unbound methods directly.
+
+3. **Property-based regression coverage (`tests/property/`)**
+   - Turn bugs into universal **Hypothesis** properties or `RuleBasedStateMachine` invariants under `tests/property/` against real production code, not just single hardcoded inputs.
+   - Keep `tests/property/bug_catalog_manifest.json` and `tests/property/test_catalog_coverage.py` at 100% coverage (0 unmapped bug-fix commits, 0 `xfail`s). Fix any real bug Hypothesis uncovers rather than weakening the property.
+
+4. **Formal verification of implicit invariants (`tests/formal/`)**
+   - Encode critical invariants (bit-packing bijectivity, FWHT involution, kernel/threadgroup bounds, memory watermarks and ceilings, cache refcount/budget conservation, scheduler admission/fairness, layer sharding, streaming and stop-sequence state machines) as **Z3 SMT proofs** in `tests/formal/test_formal_runtime_invariants.py` and `tests/formal/test_formal_math_api_invariants.py`.
+   - Pair every discovered counterexample with a live conformance test in `tests/formal/test_formal_live_conformance.py` that runs the Z3-synthesized input against real production Python and rebuilt Metal kernels, fix the root cause, and prove the post-fix model `unsat`.
+
+5. **Workspace and disk hygiene**
+   - Disk space is a premium resource. Clean up dead/old/merged files, stray test artifacts (such as leaked `MagicMock/` directories), temporary CMake build trees (`build/temp.*`, keeping runtime `.so`/`.metallib` artifacts), and temporary scratch files as you go.
+   - For parallel agent work, prefer strictly disjoint file ownership on the shared checkout instead of creating multiple full git worktrees. If a temporary worktree or branch is needed, merge and delete it immediately once done. Never touch unrelated unmerged user worktrees.
 
 ## Commands
 
 - `make dev` installs the server, the web UI and the dev tools, then builds the native custom kernels. On a Mac without full Xcode, use `make dev-no-kernels`.
-- `python -m pytest tests/test_<area>.py` runs the tests for the code you changed. Run those first, then `python -m pytest`. The default run skips tests marked `slow` and `integration`.
+- After editing C++/Metal/header files under `omlx/custom_kernels/`, rebuild the native extensions (`OMLX_WITH_CUSTOM_KERNEL=1 python setup.py build_ext --inplace` or `make dev`), verify live Metal execution, and remove intermediate `build/temp.*` directories while keeping built `.so`/`.metallib` binaries.
+- `python -m pytest tests/test_<area>.py` runs the tests for the code you changed. Run those first, then `python -m pytest tests/formal/`, `python -m pytest tests/property/`, and `python -m pytest`. The default run skips tests marked `slow` and `integration`. Full verification requires `pytest-asyncio`, `hypothesis`, `z3-solver`, and optional `mcp`.
 - `make web` rebuilds the web UI CSS and normalizes the translation files. Run it after you edit a template, JavaScript or `apps/omlx-web/omlx_web/i18n/en.json`.
 - `make app` builds the macOS app. Run it when you change `apps/omlx-mac/`.
 
 ## Layout
 
 - `omlx/` is the server package. It runs without `apps/` and then serves the API only.
+- `omlx/sym_block_int.py`, `omlx/affine4.py`, `omlx/turboquant_kv.py`, `omlx/oq.py`, and `omlx/custom_kernels/` hold GoMLX quantization formats and native C++/Metal/NAX kernels.
+- `omlx/patches/` holds runtime patches for the pinned `mlx-lm` and `mlx-vlm` (shared kernel and layer helpers live in `_shared_metal.py` and `_shared_layers.py`). Prefer thin monkey-patches over vendored file forks.
 - `apps/omlx-web/` is the web UI. It reaches the server only through the admin API.
 - `apps/omlx-mac/` is the SwiftUI app. It starts the server as a subprocess and uses the same admin API.
-- `omlx/patches/` holds runtime patches for the pinned mlx-lm and mlx-vlm. A fix for their behavior goes there.
+- `apps/omlx-cuda-helper/` is the CUDA prefill helper package (shared family bases live in `families/_stage_base.py` and `families/_kernel_base.py`).
+- `tests/formal/` holds Z3 SMT formal invariant proofs and live conformance checks.
+- `tests/property/` holds Hypothesis property-based tests, stateful machines, and `bug_catalog_manifest.json` mapping historical bug-fix commits to property tests.
 
 ## Before you write code
 
@@ -44,7 +84,7 @@ These rules apply to the lines you add or change. Older code in this repository 
 
 ## Code
 
-- Put imports at the top of the file. An optional dependency goes there too, inside `try` and `except ImportError`.
+- Put normal imports at the top of the file (with optional dependencies inside `try` and `except ImportError`). For heavy startup-sensitive modules (`mlx_vlm`, `mlx_audio`, `torch`, `transformers`, `turboquant_kv`), use PEP 562 module `__getattr__` or explicit lazy loaders so cold imports stay fast.
 - Validate input where it enters, such as an API request, a config file or the CLI. Inside, do not check again. Write no `None` check, `hasattr` or `getattr` default for a value the caller always sets.
 - Do not catch an exception to hide it. Write no `except: pass`, and no `except Exception` around code that cannot raise.
 - Do not use `# noqa`, `# type: ignore`, `cast` or `Any` to get a line you wrote past the linter or the type checker. Fix the line.
@@ -58,7 +98,7 @@ These rules apply to the lines you add or change. Older code in this repository 
 
 ## Tests
 
-- A bug fix gets one regression test where a test is practical. It fails without the fix and passes with it.
+- A bug fix gets a regression test (and, where it represents a general invariant or historical failure class, a Hypothesis property test in `tests/property/` and/or a Z3 proof + live conformance check in `tests/formal/`). It fails without the fix and passes with it.
 - Put the test in the existing test file for that code, and reuse its fixtures and helpers. Do not create a test file when one already covers the module.
 - Assert what a caller can observe, with the exact value. Do not assert only that something is set or was called, and do not copy the implementation into the test.
 - Do not add tests for trivial behavior, or several cases that check the same thing.

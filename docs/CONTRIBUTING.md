@@ -2,6 +2,14 @@
 
 GoMLX is a performance-focused fork of [jundot/omlx](https://github.com/jundot/omlx). Thank you for contributing! Bug fixes, Apple Silicon / M5 NAX kernel optimizations, quantization improvements, model support, UI improvements, translations, and documentation are welcome.
 
+## Engineering Priorities
+
+GoMLX prioritizes:
+1. **Apple Silicon performance** (M5/M6 Metal 4 NAX kernels, zero unnecessary host-device GPU syncs, fast lazy imports, O(1)/O(N) cache/scheduler/streaming hot paths, verified with real hardware benchmarks).
+2. **Codebase minimalism** (deleting dead code, preferring thin monkey-patches over vendored forks, and reusing shared helpers in `omlx/patches/_shared_{metal,layers}.py`, `omlx/engine/base.py`, `omlx/eval/mc.py`, and `apps/omlx-web/omlx_web/templates/components/ui.html`).
+3. **Property-based regression safety** (`tests/property/` Hypothesis suites and `RuleBasedStateMachine`s covering historical bug classes via `tests/property/bug_catalog_manifest.json`).
+4. **Formal verification of core invariants** (`tests/formal/` Z3 SMT proofs and live conformance checks covering runtime, cache, memory, quantization, Metal kernels, and streaming state machines).
+
 ## Issues and Feature Requests
 
 - Report GoMLX-specific bugs or kernel/quantization proposals in [GoMLX Issues](https://github.com/arnavprabhu/GoMLX/issues). Include your macOS version, Mac chip and RAM, model, steps to reproduce, and logs.
@@ -38,10 +46,12 @@ Run the relevant tests, then the default suite for code changes:
 
 ```bash
 python -m pytest tests/test_config.py  # Replace with the affected test files
-python -m pytest                      # Excludes slow and integration tests
+python -m pytest tests/formal/         # Z3 SMT invariant proofs and live conformance
+python -m pytest tests/property/       # Hypothesis property tests and bug-catalog coverage
+python -m pytest                       # Excludes slow and integration tests
 ```
 
-See [TESTING.md](TESTING.md) for additional checks. For inference or cache changes, include a representative real-model check when possible, covering affected features such as prefix reuse, streaming, or concurrent requests. State what you ran and what remains untested; CI or mocked tests do not replace hardware validation.
+See [TESTING.md](TESTING.md) for additional checks (including `z3-solver`, `hypothesis`, and `pytest-asyncio` setup). For inference or cache changes, include a representative real-model check when possible, covering affected features such as prefix reuse, streaming, or concurrent requests. State what you ran and what remains untested; CI or mocked tests do not replace hardware validation.
 
 UI and UX changes, in the admin dashboard or the macOS app, must include before and after screenshots of the actual screen in the PR description. Use a short screen recording when the change is about interaction. UI PRs are reviewed once screenshots are attached. Run relevant JavaScript tests and build the macOS app (`make app`) when those components change. The web UI lives in `apps/omlx-web/omlx_web/` and its tests in `apps/omlx-web/tests/`. After editing its templates, JavaScript, or translation keys (`apps/omlx-web/omlx_web/i18n/en.json` is the source), rebuild the CSS and normalize the catalogs:
 
@@ -74,7 +84,7 @@ Describe the problem, your approach, related issues, and validation results. Upd
 
 Address review comments or explain your disagreement, then request another review. After resolving conflicts, preserve fixes already on `main` and rerun relevant checks. CI must pass before merge.
 
-I maintain oMLX independently and normally squash-merge PRs. Review timing depends on scope and the validation needed; focused, reproducible changes help me review faster.
+GoMLX is maintained independently and PRs are normally squash-merged. Review timing depends on scope and the validation needed; focused, reproducible changes help reviews move faster.
 
 For suspected vulnerabilities, follow [SECURITY.md](../SECURITY.md) and report privately.
 

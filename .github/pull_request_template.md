@@ -8,11 +8,11 @@
 
 ## Validation
 
-<!-- What did you run, on which Mac (chip/RAM) and model? For performance changes, include before/after numbers. -->
+<!-- What did you run (unit tests, tests/formal/, tests/property/), on which Mac (chip/RAM) and model? For performance or LOC-reduction changes, include before/after numbers. -->
 
 ## Checklist
 
 - [ ] I wrote the TL;DR myself. No AI wrote or edited it.
-- [ ] I read [CONTRIBUTING.md](https://github.com/jundot/omlx/blob/main/docs/CONTRIBUTING.md).
+- [ ] I read [CONTRIBUTING.md](https://github.com/arnavprabhu/GoMLX/blob/main/docs/CONTRIBUTING.md).
 - [ ] I understand every change in this PR and can explain it in review.
 - [ ] For UI or UX changes, I attached before and after screenshots.
