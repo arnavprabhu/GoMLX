@@ -7,50 +7,66 @@
 </p>
 
 <h1 align="center">GoMLX</h1>
-<p align="center"><b>Apple M5 NAX & Symmetric Block-Integer optimized LLM inference for macOS</b><br>A performance-focused fork of <a href="https://github.com/jundot/omlx"><b>jundot/omlx</b></a> with custom Metal 4 NAX kernels, Hadamard-rotated <code>W8S</code>/<code>W6S</code>/<code>W4S</code> quantization, and Qwen4/DFlash2 optimizations.</p>
+<p align="center"><b>Apple M5 NAX &amp; Symmetric Block-Integer optimized LLM inference for macOS</b><br>A performance-focused fork of <a href="https://github.com/jundot/omlx"><b>jundot/omlx</b></a> with custom Metal 4 NAX kernels, Hadamard-rotated <code>W8S</code>/<code>W6S</code>/<code>W4S</code> quantization, and Qwen4/DFlash2 optimizations.</p>
+
+<p align="center">
+  <a href="https://huggingface.co/arnavprabhu/LFM3-1.7B-GoMLX-W6S"><img src="https://img.shields.io/badge/🤗%20Models-arnavprabhu%2FGoMLX-f59e0b?style=for-the-badge" alt="HuggingFace Models"></a>
+  <a href="docs/SYM_BLOCK_INT.md"><img src="https://img.shields.io/badge/Format-W8S%20·%20W6S%20·%20W4S%20%2B%20FWHT--128-0ea5e9?style=for-the-badge" alt="GoMLX Block-Int"></a>
+  <img src="https://img.shields.io/badge/M5%20NAX-W6S%20Beats%20MXFP8-10b981?style=for-the-badge" alt="W6S Beats MXFP8">
+</p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License">
   <img src="https://img.shields.io/badge/python-3.11--3.13-green" alt="Python 3.11-3.13">
   <img src="https://img.shields.io/badge/platform-Apple%20Silicon%20(M1--M5%20NAX)-black?logo=apple" alt="Apple Silicon">
-  <img src="https://img.shields.io/badge/upstream-jundot%2Fomlx-informational" alt="Upstream jundot/omlx">
+  <a href="https://github.com/jundot/omlx"><img src="https://img.shields.io/badge/upstream-jundot%2Fomlx-informational" alt="Upstream jundot/omlx"></a>
 </p>
 
 <p align="center">
-  <a href="#whats-new-in-gomlx">What's New in GoMLX</a> ·
-  <a href="docs/SYM_BLOCK_INT.md">Symmetric Block-Integer Quantization</a> ·
+  <a href="#whats-new-in-gomlx">What's New</a> ·
+  <a href="#pre-quantized-gomlx-models-on-huggingface">HuggingFace Models</a> ·
+  <a href="docs/SYM_BLOCK_INT.md">Block-Int Spec</a> ·
   <a href="#install">Install</a> ·
   <a href="#quickstart">Quickstart</a> ·
-  <a href="#features">Features</a> ·
-  <a href="#acknowledgments">Acknowledgments</a>
+  <a href="#acknowledgments">Credits</a>
 </p>
 
 ---
 
 > **Upstream Credit:** GoMLX is forked from **[jundot/omlx](https://github.com/jundot/omlx)** (Apache 2.0) by [Jun Kim](https://omlx.ai/me) and contributors. All core serving, continuous batching, tiered hot/SSD KV caching, admin dashboard, and macOS menu-bar app architecture come from upstream oMLX. GoMLX builds on top of `jundot/omlx` to push Apple M5 Metal 4 NAX integer quantization and prefill/decode throughput.
 
+## Pre-Quantized GoMLX Models on HuggingFace
+
+Ready-to-run checkpoints published under [`arnavprabhu`](https://huggingface.co/arnavprabhu) (auto-detected by `omlx serve`):
+
+| HuggingFace Repo | Preset | Size | Headline vs Native MLX `MXFP8 E4M3` (M5 Pro) |
+|---|---|---:|---|
+| [**`arnavprabhu/LFM3-1.7B-GoMLX-W6S`**](https://huggingface.co/arnavprabhu/LFM3-1.7B-GoMLX-W6S) | `w6s` (`GS=128 + FWHT-128 + Clip`) | **1.65 GB** | **`1.6×` lower KL**, **`+24.8%` prefill**, **`+14.7%` decode**, **`-19%` RAM** |
+| [**`arnavprabhu/LFM3-1.7B-GoMLX-W8S`**](https://huggingface.co/arnavprabhu/LFM3-1.7B-GoMLX-W8S) | `w8s` (`GS=128 + FWHT-128`) | **2.01 GB** | **`8.3×` lower KL** (`99.3%` Top-1), **`+36.9%` prefill** (`9,570 tok/s`) |
+| [**`arnavprabhu/LFM3-1.7B-GoMLX-Hybrid-W6-W4`**](https://huggingface.co/arnavprabhu/LFM3-1.7B-GoMLX-Hybrid-W6-W4) | `hybrid_w6_w4` (`FWHT-128 + Clip`) | **1.39 GB** | **`2.0×` lower KL than MLX Q4**, **`+29.9%` prefill**, **`+29.7%` decode** |
+
 ## What's New in GoMLX
 
 ### 1. Custom M5 NAX Symmetric Block-Integer Quantization (`W8S` / `W6S` / `W4S`, `GS=128`)
-Apple M5 NAX has no native FP8xFP8 tensor unit, so FP8/MXFP8 falls back to BF16 dequant (`30.5 TFLOPS` on M5 Pro) while paying 8-bit decode bandwidth. GoMLX adds a full symmetric zero-point-free block-integer subsystem ([docs/SYM_BLOCK_INT.md](docs/SYM_BLOCK_INT.md)):
+Apple M5 NAX has no native FP8×FP8 tensor unit, so FP8/MXFP8 falls back to BF16 dequant (`30.5 TFLOPS` on M5 Pro) while paying 8-bit decode bandwidth. GoMLX adds a full symmetric zero-point-free block-integer subsystem ([docs/SYM_BLOCK_INT.md](docs/SYM_BLOCK_INT.md)):
 - **Metal 4 NAX prefill GEMM (`sym_int_nax.metal`):** `W8S` (**51.0 TOPS**), `W4S` (**45.7 TOPS**), and `W6S` (**42.2 TOPS**) at `GS=128` with zero bias metadata, zero activation code sums (`Ra`), and one unified natural-order Stage A across all bit widths.
-- **Fused in-register block-Hadamard (`FWHT-128`):** Smears weight & activation outliers per 128-element block inside Stage A (`0.305 ms` on `[8192, 2048]`, zero extra DRAM passes) and in `6.0 us` on decode, cutting `W4S` KL-divergence by **6.7x**.
+- **Fused in-register block-Hadamard (`FWHT-128`):** Smears weight & activation outliers per 128-element block inside Stage A (`0.305 ms` on `[8192, 2048]`, zero extra DRAM passes) and in `6.0 µs` on decode, cutting `W4S` KL-divergence by **6.7×**.
 - **Lossless BF16/FP16 decode GEMV (`sym_qmv`):** Batch-1 decode dequantizes symmetric weights in registers (`scale * q`, 1 FMA, no activation quantization).
 - **CLI quantizer & transparent `omlx serve` loader:** `omlx quantize <model> <out> --preset w6s|w8s|hybrid_w6_w4|hybrid_w8_w4|w4s`.
 
 #### Verified `LFM3-1.7B` Benchmark (64 GB Apple M5 Pro, `powermode=2`)
 
-| Format | PPL | KL vs BF16 | Top-1 Match | Prefill 4K | Decode `c1` | Weight Size |
+| Format | PPL ↓ | KL vs BF16 ↓ | Top-1 Match ↑ | Prefill 4K ↑ | Decode `c1` ↑ | Weight Size ↓ |
 |---|---:|---:|---:|---:|---:|---:|
 | BF16 (reference) | 2.154 | 0.00000 | 100.0% | 7,455 tok/s | 74.7 tok/s | 3.46 GB |
 | Native MLX `MXFP8` (E4M3, `GS=32`) | 2.170 | 0.00842 | 97.3% | 6,992 tok/s | 112.7 tok/s | 2.04 GB |
-| **GoMLX `W8S` (`GS=128 + FWHT-128`)** | **2.148** | **0.00102** (`8.3x` lower) | **99.3%** | **9,570 tok/s** (`+36.9%`) | 112.1 tok/s | 2.01 GB |
-| **GoMLX `W6S` (`GS=128 + FWHT-128 + Clip`)** | **2.173** | **0.00530** (`1.6x` lower) | **98.1%** | **8,727 tok/s** (`+24.8%`) | **129.3 tok/s** (`+14.7%`) | **1.65 GB** (`-19%`) |
-| **GoMLX `Hybrid W8/W4` (`FWHT-128 + Clip`)** | 2.194 | 0.03509 | 96.1% | **9,373 tok/s** (`+34.1%`) | **140.3 tok/s** (`+24.5%`) | 1.50 GB (`-26%`) |
-| **GoMLX `Hybrid W6/W4` (`FWHT-128 + Clip`)** | 2.203 | 0.03553 | 96.0% | **9,079 tok/s** (`+29.9%`) | **146.2 tok/s** (`+29.7%`) | 1.39 GB (`-32%`) |
+| [**GoMLX `W8S`**](https://huggingface.co/arnavprabhu/LFM3-1.7B-GoMLX-W8S) (`GS=128 + FWHT-128`) | **2.148** | **0.00102** (`8.3×` lower) | **99.3%** | **9,570 tok/s** (`+36.9%`) | 112.1 tok/s | 2.01 GB |
+| [**GoMLX `W6S`**](https://huggingface.co/arnavprabhu/LFM3-1.7B-GoMLX-W6S) (`GS=128 + FWHT-128 + Clip`) | **2.173** | **0.00530** (`1.6×` lower) | **98.1%** | **8,727 tok/s** (`+24.8%`) | **129.3 tok/s** (`+14.7%`) | **1.65 GB** (`-19%`) |
+| **GoMLX `Hybrid W8/W4`** (`FWHT-128 + Clip`) | 2.194 | 0.03509 | 96.1% | **9,373 tok/s** (`+34.1%`) | **140.3 tok/s** (`+24.5%`) | 1.50 GB (`-26%`) |
+| [**GoMLX `Hybrid W6/W4`**](https://huggingface.co/arnavprabhu/LFM3-1.7B-GoMLX-Hybrid-W6-W4) (`FWHT-128 + Clip`) | 2.203 | 0.03553 | 96.0% | **9,079 tok/s** (`+29.9%`) | **146.2 tok/s** (`+29.7%`) | 1.39 GB (`-32%`) |
 | MLX Affine Q4 (`GS=64`) | 2.200 | 0.06885 | 94.0% | 7,409 tok/s | 161.3 tok/s | 1.35 GB |
 
-> **`GoMLX W6S` strictly dominates native `MXFP8 E4M3` across all four axes:** `1.6x` lower KL-divergence, `+24.8%` faster prefill, `+14.7%` faster decode, and `-19%` smaller weights.
+> **`GoMLX W6S` strictly dominates native `MXFP8 E4M3` across all four axes:** `1.6×` lower KL-divergence, `+24.8%` faster prefill, `+14.7%` faster decode, and `-19%` smaller weights.
 
 ### 2. M5 INT8 NAX Prefill, Qwen4 & DFlash2 Optimizations
 - **Single-pass vectorized `oq_a8` Stage A (`oq_a8.metal`):** Replaces 3–4 dispatches + copies/transposes with one vectorized pass (`0.73 ms -> 0.17–0.20 ms` on `[8192, 2048]`, `0.90 ms -> 0.30 ms` / `332 GB/s` on `[65536, 512]`, bit-exact).
