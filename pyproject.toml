@@ -16,14 +16,14 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "omlx"
 dynamic = ["version"]
-description = "LLM inference server, optimized for your Mac"
+description = "GoMLX: Apple M5 NAX & Symmetric Block-Integer optimized LLM inference server for macOS (fork of jundot/omlx)"
 readme = "README.md"
 license = {text = "Apache-2.0"}
 requires-python = ">=3.11,<3.14"
 authors = [
     {name = "omlx contributors"}
 ]
-keywords = ["llm", "mlx", "apple-silicon", "vllm", "inference", "transformers"]
+keywords = ["llm", "mlx", "apple-silicon", "apple-m5", "nax", "quantization", "hadamard", "speculative-decoding", "vllm", "inference", "transformers"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
@@ -234,9 +234,10 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/jundot/omlx"
-Documentation = "https://github.com/jundot/omlx#readme"
-Repository = "https://github.com/jundot/omlx"
+Homepage = "https://github.com/arnavprabhu/GoMLX"
+Documentation = "https://github.com/arnavprabhu/GoMLX#readme"
+Repository = "https://github.com/arnavprabhu/GoMLX"
+Upstream = "https://github.com/jundot/omlx"
 
 [project.scripts]
 omlx = "omlx.cli:main"

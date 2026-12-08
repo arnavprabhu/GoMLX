@@ -438,6 +438,10 @@ omlx serve --model-dir ~/models \
 
 # Inference and admin APIs only, without the web UI (not saved to settings)
 omlx serve --model-dir ~/models --headless
+
+# Quantize a local BF16/FP16 model into GoMLX Symmetric Block-Integer (W8S/W6S/W4S, GS=128, FWHT-128)
+omlx quantize /path/to/bf16-model ~/models/my-model-w6s --preset w6s
+omlx quantize /path/to/bf16-model ~/models/my-model-hybrid --preset hybrid_w6_w4
 ```
 
 With TLS enabled, `--host` and `--tls-port` (default `8443`) serve HTTPS, and plain HTTP on `--port` moves to `127.0.0.1` for the macOS app and other local tools. `chain.pem` starts with the server certificate, then any intermediates. The certificate must list every DNS name or IP that remote clients use, and those clients need its CA in their trust store. TLS cannot be combined with distributed inference yet.

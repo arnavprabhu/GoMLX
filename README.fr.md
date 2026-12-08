@@ -6,8 +6,8 @@
   </picture>
 </p>
 
-<h1 align="center">oMLX</h1>
-<p align="center"><b>Inférence LLM, optimisée pour votre Mac</b><br>Batching continu et cache KV à plusieurs niveaux, géré directement depuis votre barre de menus.</p>
+<h1 align="center">GoMLX</h1>
+<p align="center"><b>Inférence LLM sur macOS optimisée pour Apple M5 NAX et Symmetric Block-Integer (W8S/W6S/W4S)</b><br>Fork axé performance de <a href="https://github.com/jundot/omlx"><b>jundot/omlx</b></a> avec noyaux Metal 4 NAX, quantification Hadamard block-int et optimisations Qwen4/DFlash2.<br>Pour les benchmarks et la documentation à jour, voir <a href="README.md">English README</a> et <a href="docs/SYM_BLOCK_INT.md">Symmetric Block-Integer</a>.</p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License">

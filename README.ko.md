@@ -6,8 +6,8 @@
   </picture>
 </p>
 
-<h1 align="center">oMLX</h1>
-<p align="center"><b>Mac에 최적화된 LLM 추론 서버</b><br>Continuous Batching과 다단계 KV 캐시로 최적화된 추론 서버를, 메뉴바에서 편리하게</p>
+<h1 align="center">GoMLX</h1>
+<p align="center"><b>Apple M5 NAX 및 대칭 블록 정수(W8S/W6S/W4S)에 최적화된 Mac LLM 추론 서버</b><br><a href="https://github.com/jundot/omlx"><b>jundot/omlx</b></a> 기반 포크로 Metal 4 NAX 커널, Hadamard 대칭 블록 정수 양자화, Qwen4/DFlash2 최적화를 제공합니다.<br>최신 벤치마크와 문서는 <a href="README.md">English README</a> 및 <a href="docs/SYM_BLOCK_INT.md">Symmetric Block-Integer 문서</a>를 참고하세요.</p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License">

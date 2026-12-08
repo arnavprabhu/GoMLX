@@ -1,5 +1,7 @@
 # oQ: oMLX Quantization
 
+> **Apple M5 NAX Symmetric Block-Integer (`W8S` / `W6S` / `W4S`):** On Apple M5 hardware, GoMLX also provides zero-point-free Hadamard-rotated symmetric block-integer quantization (`omlx quantize --preset w6s|w8s|hybrid_w6_w4|hybrid_w8_w4|w4s`). See [Symmetric Block-Integer Quantization](SYM_BLOCK_INT.md) for M5 Pro benchmarks showing `W6S` beating native `MXFP8 E4M3` on quality, prefill, decode, and memory.
+
 oQ turns a full-precision Hugging Face model into a smaller MLX model. The result is a standard MLX safetensors model, so it runs in oMLX and also loads in mlx-lm, mlx-vlm and other apps that read MLX models. No custom loader is needed. The one exception is [oQh](#oqh), which only oMLX can run.
 
 oQ is mixed precision. Before writing anything it measures how much each layer suffers from quantization, then spends extra bits where they help most while keeping the total size close to the level you picked.

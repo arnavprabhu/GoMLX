@@ -34,7 +34,7 @@ omlx/custom_kernels/
 |---|---|---|
 | `attention` | attention over KV (sparse, block-mask, FA-256, decode SDPA) | GLM, DeepSeek V4/V4.1, Qwen3.5/3.6, Qwen4, Hy4 |
 | `sparse_index` | choosing which KV blocks to attend to (indexer scores, top-k) | GLM, DeepSeek V4, Qwen4, MiniMax M3, Hy4 |
-| `quant_matmul` | matmuls on quantized weights, MoE combine, ANE offload | Qwen3.5/3.6, GLM, DeepSeek V4/V4.1, MiMo, K2, MiniMax M3, Hy4 |
+| `quant_matmul` | matmuls on quantized weights (`affine_qmm`, `oq_a8` single-pass vectorized Stage A & `cb`-folded Q8 `GS=64/128` NAX, GoMLX symmetric block-integer `sym_int` / `sym_int_nax` `W8S`/`W6S`/`W4S` `GS=128` with fused `FWHT-128` & `sym_qmv`), MoE combine, ANE offload | Qwen3.5/3.6, Qwen4, LFM3, GLM, DeepSeek V4/V4.1, MiMo, K2, MiniMax M3, Hy4, any `gomlx_sym_block_int` checkpoint |
 | `lowbit` | T5 (base-3 ternary) weights; 1-bit and 2-bit affine run on stock MLX | Bonsai T5 checkpoints |
 | `oqh` | oQh weights: row-scale GEMV and gather GEMV, and the norm / activation kernels that also write the Hadamard-rotated input | oQh checkpoints (Qwen3.5/3.6/3.8, Flash-Next, GLM-5.3, DeepSeek V4.1, Hy4, ERNIE 5.5) |
 

@@ -6,8 +6,8 @@
   </picture>
 </p>
 
-<h1 align="center">oMLX</h1>
-<p align="center"><b>LLM 推理，为你的 Mac 优化</b><br>连续批处理和分层 KV 缓存，直接从菜单栏管理。</p>
+<h1 align="center">GoMLX</h1>
+<p align="center"><b>面向 Apple M5 NAX 与对称块整数（W8S/W6S/W4S）优化的 Mac LLM 推理引擎</b><br>基于 <a href="https://github.com/jundot/omlx"><b>jundot/omlx</b></a> 分支，新增 Metal 4 NAX 核、Hadamard 对称块整数量化与 Qwen4/DFlash2 优化。<br>最新基准测试与文档请参阅 <a href="README.md">English README</a> 与 <a href="docs/SYM_BLOCK_INT.md">Symmetric Block-Integer 文档</a>。</p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License">

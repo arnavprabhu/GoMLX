@@ -1,20 +1,19 @@
-# Contributing to oMLX
+# Contributing to GoMLX
 
-Thank you for contributing! Bug fixes, performance improvements, model support, UI improvements, translations, and documentation are welcome.
+GoMLX is a performance-focused fork of [jundot/omlx](https://github.com/jundot/omlx). Thank you for contributing! Bug fixes, Apple Silicon / M5 NAX kernel optimizations, quantization improvements, model support, UI improvements, translations, and documentation are welcome.
 
 ## Issues and Feature Requests
 
-- Report bugs with the bug report form. Include your oMLX version, Mac chip and RAM, model, steps to reproduce, and logs.
-- Ask questions in [Q&A](https://github.com/jundot/omlx/discussions/categories/q-a).
-- Post feature requests in [Ideas](https://github.com/jundot/omlx/discussions/categories/ideas). If you want to build one yourself, feel free to open a PR right away. Linking the idea helps.
+- Report GoMLX-specific bugs or kernel/quantization proposals in [GoMLX Issues](https://github.com/arnavprabhu/GoMLX/issues). Include your macOS version, Mac chip and RAM, model, steps to reproduce, and logs.
+- For upstream oMLX questions and discussions, see [jundot/omlx Discussions](https://github.com/jundot/omlx/discussions).
 
 ## Getting Started
 
-oMLX requires Apple Silicon, macOS 15.0+, and Python 3.11–3.13. Fork the repository and create a branch from current `main`:
+GoMLX requires Apple Silicon, macOS 15.0+ (macOS 26.2+ & Xcode Metal Toolchain for M5 NAX kernels), and Python 3.11–3.13. Fork the repository and create a branch from current `main`:
 
 ```bash
-git clone https://github.com/<your-username>/omlx.git
-cd omlx
+git clone https://github.com/<your-username>/GoMLX.git
+cd GoMLX
 git checkout -b fix/describe-the-change
 make dev        # Editable install with dev tools and the native custom kernels
 ```

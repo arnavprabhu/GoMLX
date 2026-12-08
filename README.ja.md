@@ -6,8 +6,8 @@
   </picture>
 </p>
 
-<h1 align="center">oMLX</h1>
-<p align="center"><b>Mac向けに最適化されたLLM推論サーバー</b><br>連続バッチングと階層型KVキャッシュを、メニューバーから直接管理します。</p>
+<h1 align="center">GoMLX</h1>
+<p align="center"><b>Apple M5 NAX・対称ブロック整数（W8S/W6S/W4S）向けに最適化されたMac LLM推論サーバー</b><br><a href="https://github.com/jundot/omlx"><b>jundot/omlx</b></a> をベースにしたフォークで、Metal 4 NAXカーネル、Hadamard対称ブロック整数量子化、Qwen4/DFlash2最適化を追加しています。<br>最新のベンチマークとドキュメントは <a href="README.md">English README</a> および <a href="docs/SYM_BLOCK_INT.md">Symmetric Block-Integer ドキュメント</a> をご覧ください。</p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License">
