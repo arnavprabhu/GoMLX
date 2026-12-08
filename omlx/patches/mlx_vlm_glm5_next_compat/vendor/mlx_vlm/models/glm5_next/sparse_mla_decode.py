@@ -6,10 +6,9 @@ windows (plus the incomplete-window tail) and attends to them on NAX; a second
 kernel merges the per-block (max, sum, O) partials in fp32.
 """
 
-import os
-import re
-
 import mlx.core as mx
+
+from omlx.patches._shared_metal import read_mlx_headers
 
 # Key tile: four 32-key column fragments. Head fragments have 16 rows.
 _NAX_COLUMN_FRAGMENTS = 4
@@ -20,24 +19,7 @@ _NAX_LATENT_TILE_ELEMENTS = 4 * _METAL_SIMDGROUP_LANES
 _NAX_MAX_HEAD_FRAGMENTS = 4
 _MERGE_THREADGROUP_LANES = 8 * _METAL_SIMDGROUP_LANES
 
-_INC = os.path.join(os.path.dirname(mx.__file__), "include")
-
-
-def _inline(rel, seen):
-    """Inline an MLX Metal header and its mlx/ includes for metal_kernel."""
-    if rel in seen:
-        return ""
-    seen.add(rel)
-    out = []
-    with open(os.path.join(_INC, rel)) as source:
-        lines = source.readlines()
-    for line in lines:
-        m = re.match(r'\s*#include\s+"(mlx/[^"]+)"', line)
-        if m:
-            out.append(_inline(m.group(1), seen))
-        elif line.strip() != "#pragma once":
-            out.append(line)
-    return "".join(out)
+_NAX_HEADER_PATHS = ("mlx/backend/metal/kernels/steel/attn/nax.h",)
 
 
 _SRC = """
@@ -247,7 +229,7 @@ _kernels = None
 def _get():
     global _kernels
     if _kernels is None:
-        header = _inline("mlx/backend/metal/kernels/steel/attn/nax.h", set())
+        header = read_mlx_headers(_NAX_HEADER_PATHS) or ""
         _kernels = (
             mx.fast.metal_kernel(
                 name="glm53_sparse_mla_decode_blocks",
@@ -318,6 +300,53 @@ def _validate_attention(q, kv, windows, batch_size, query_rows):
         raise ValueError("Unsupported GLM split-K attention inputs")
 
 
+def _launch_split_k_mla(
+    blocks,
+    merge,
+    block_inputs,
+    batch_size: int,
+    query_rows: int,
+    selected_count: int,
+    kpool: int,
+    heads: int,
+    latent_dim: int,
+    dims: mx.array,
+    q_latent: mx.array,
+    mask,
+    key_blocks: int,
+) -> mx.array:
+    rows_total = batch_size * query_rows
+    pm, pl, po = blocks(
+        inputs=block_inputs,
+        template=[
+            ("T", q_latent.dtype),
+            ("H", heads),
+            ("D", latent_dim),
+            ("BK", _SPLIT_K_KEY_TILE_ROWS),
+            ("WM", heads // _NAX_FRAGMENT_HEAD_ROWS),
+            ("WN", _NAX_COLUMN_FRAGMENTS),
+            ("KPOOL", kpool),
+            ("HAS_MASK", mask is not None),
+        ],
+        grid=(key_blocks * heads * 8, rows_total, 1),
+        threadgroup=(heads * 8, 1, 1),
+        output_shapes=[
+            (rows_total, key_blocks, heads),
+            (rows_total, key_blocks, heads),
+            (rows_total, key_blocks, heads, latent_dim),
+        ],
+        output_dtypes=[mx.float32, mx.float32, mx.float32],
+    )
+    return merge(
+        inputs=[pm, pl, po, dims],
+        template=[("T", q_latent.dtype), ("H", heads), ("D", latent_dim)],
+        grid=(rows_total * heads * (latent_dim // 4), 1, 1),
+        threadgroup=(_MERGE_THREADGROUP_LANES, 1, 1),
+        output_shapes=[(batch_size, heads, query_rows, latent_dim)],
+        output_dtypes=[q_latent.dtype],
+    )[0]
+
+
 def sparse_mla_decode(
     q_latent, kv_latent, windows, before, n_pool, scale, kpool=4, mask=None
 ):
@@ -345,8 +374,10 @@ def sparse_mla_decode(
     )
     attn_mask = _attention_mask(mask, 1, query_rows, kv_length)
     blocks, merge = _get()
-    pm, pl, po = blocks(
-        inputs=[
+    return _launch_split_k_mla(
+        blocks,
+        merge,
+        [
             q_latent,
             kv_latent,
             windows.astype(mx.int32),
@@ -354,33 +385,17 @@ def sparse_mla_decode(
             mx.array([scale], dtype=mx.float32),
             attn_mask,
         ],
-        template=[
-            ("T", q_latent.dtype),
-            ("H", heads),
-            ("D", latent_dim),
-            ("BK", key_tile_rows),
-            ("WM", heads // _NAX_FRAGMENT_HEAD_ROWS),
-            ("WN", _NAX_COLUMN_FRAGMENTS),
-            ("KPOOL", kpool),
-            ("HAS_MASK", mask is not None),
-        ],
-        grid=(key_blocks * heads * 8, query_rows, 1),
-        threadgroup=(heads * 8, 1, 1),  # WM * WN simdgroups of 32 lanes
-        output_shapes=[
-            (query_rows, key_blocks, heads),
-            (query_rows, key_blocks, heads),
-            (query_rows, key_blocks, heads, latent_dim),
-        ],
-        output_dtypes=[mx.float32, mx.float32, mx.float32],
+        1,
+        query_rows,
+        selected_count,
+        kpool,
+        heads,
+        latent_dim,
+        dims,
+        q_latent,
+        mask,
+        key_blocks,
     )
-    return merge(
-        inputs=[pm, pl, po, dims],
-        template=[("T", q_latent.dtype), ("H", heads), ("D", latent_dim)],
-        grid=(query_rows * heads * (latent_dim // 4), 1, 1),
-        threadgroup=(_MERGE_THREADGROUP_LANES, 1, 1),
-        output_shapes=[(1, heads, query_rows, latent_dim)],
-        output_dtypes=[q_latent.dtype],
-    )[0]
 
 
 # Batched variant: the same kernel text with query rows flattened to
@@ -464,7 +479,7 @@ _b_kernels = None
 def _get_batched():
     global _b_kernels
     if _b_kernels is None:
-        header = _inline("mlx/backend/metal/kernels/steel/attn/nax.h", set())
+        header = read_mlx_headers(_NAX_HEADER_PATHS) or ""
         _b_kernels = (
             mx.fast.metal_kernel(
                 name="glm53_sparse_mla_decode_blocks_batched",
@@ -516,8 +531,10 @@ def sparse_mla_decode_batched(
     )
     attn_mask = _attention_mask(mask, batch_size, query_rows, kv_len)
     blocks, merge = _get_batched()
-    pm, pl, po = blocks(
-        inputs=[
+    return _launch_split_k_mla(
+        blocks,
+        merge,
+        [
             q_latent,
             kv,
             windows.astype(mx.int32),
@@ -526,30 +543,14 @@ def sparse_mla_decode_batched(
             rows.astype(mx.int32),
             attn_mask,
         ],
-        template=[
-            ("T", q_latent.dtype),
-            ("H", heads),
-            ("D", latent_dim),
-            ("BK", key_tile_rows),
-            ("WM", heads // _NAX_FRAGMENT_HEAD_ROWS),
-            ("WN", _NAX_COLUMN_FRAGMENTS),
-            ("KPOOL", kpool),
-            ("HAS_MASK", mask is not None),
-        ],
-        grid=(key_blocks * heads * 8, batch_size * query_rows, 1),
-        threadgroup=(heads * 8, 1, 1),
-        output_shapes=[
-            (batch_size * query_rows, key_blocks, heads),
-            (batch_size * query_rows, key_blocks, heads),
-            (batch_size * query_rows, key_blocks, heads, latent_dim),
-        ],
-        output_dtypes=[mx.float32, mx.float32, mx.float32],
+        batch_size,
+        query_rows,
+        selected_count,
+        kpool,
+        heads,
+        latent_dim,
+        dims,
+        q_latent,
+        mask,
+        key_blocks,
     )
-    return merge(
-        inputs=[pm, pl, po, dims],
-        template=[("T", q_latent.dtype), ("H", heads), ("D", latent_dim)],
-        grid=(batch_size * query_rows * heads * (latent_dim // 4), 1, 1),
-        threadgroup=(_MERGE_THREADGROUP_LANES, 1, 1),
-        output_shapes=[(batch_size, heads, query_rows, latent_dim)],
-        output_dtypes=[q_latent.dtype],
-    )[0]

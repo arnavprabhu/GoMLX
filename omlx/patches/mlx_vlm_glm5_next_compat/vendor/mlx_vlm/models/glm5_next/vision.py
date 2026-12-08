@@ -108,12 +108,16 @@ class Glm5NextVisionPatchMerger(nn.Module):
     def __call__(self, x: mx.array) -> mx.array:
         x = linear_forward(self.proj, x)
         x = nn.gelu(self.post_projection_norm(x))
-        gate = linear_forward(self.gate_proj, x)
-        up = linear_forward(self.up_proj, x)
-        if self.swiglu_limit is not None:
-            gate = mx.clip(gate, a_min=None, a_max=self.swiglu_limit)
-            up = mx.clip(up, a_min=-self.swiglu_limit, a_max=self.swiglu_limit)
-        return linear_forward(self.down_proj, nn.silu(gate) * up)
+        return _clipped_swiglu(self.gate_proj, self.up_proj, self.down_proj, x, self.swiglu_limit)
+
+
+def _clipped_swiglu(gate_proj, up_proj, down_proj, x: mx.array, limit) -> mx.array:
+    gate = linear_forward(gate_proj, x)
+    up = linear_forward(up_proj, x)
+    if limit is not None:
+        gate = mx.clip(gate, a_min=None, a_max=limit)
+        up = mx.clip(up, a_min=-limit, a_max=limit)
+    return linear_forward(down_proj, nn.silu(gate) * up)
 
 
 class Glm5NextVisionAttention(nn.Module):
@@ -200,12 +204,7 @@ class Glm5NextVisionMLP(nn.Module):
         )
 
     def __call__(self, x: mx.array) -> mx.array:
-        gate = linear_forward(self.gate_proj, x)
-        up = linear_forward(self.up_proj, x)
-        if self.swiglu_limit is not None:
-            gate = mx.clip(gate, a_min=None, a_max=self.swiglu_limit)
-            up = mx.clip(up, a_min=-self.swiglu_limit, a_max=self.swiglu_limit)
-        return linear_forward(self.down_proj, nn.silu(gate) * up)
+        return _clipped_swiglu(self.gate_proj, self.up_proj, self.down_proj, x, self.swiglu_limit)
 
 
 class Glm5NextVisionBlock(nn.Module):

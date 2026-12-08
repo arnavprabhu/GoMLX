@@ -10,17 +10,14 @@ SECURITY NOTE: This benchmark executes model-generated code on the local
 machine. Mitigations: subprocess with timeout, memory limits, temp file cleanup.
 """
 
-import json
 import logging
-import os
 import re
-import subprocess
 import tempfile
 from pathlib import Path
 
 from .base import BaseBenchmark
 from .datasets import deterministic_sample, load_jsonl
-from .sandbox import limited_python_command
+from .sandbox import run_sandboxed_python
 
 logger = logging.getLogger(__name__)
 
@@ -66,25 +63,15 @@ def _extract_code(response: str, prompt: str) -> str:
     response = response.strip()
     imports = _get_imports(prompt)
 
-    # If response contains a code block, extract it
-    match = re.search(r"```python\s*\n(.*?)```", response, re.DOTALL)
-    if match:
-        code = match.group(1).strip()
-        if "def " in code:
-            # Model included full function — prepend imports if missing
-            if imports and not any(line.strip().startswith(("import ", "from ")) for line in code.split("\n")):
-                return imports + "\n\n" + code
-            return code
-        return prompt + code
-
-    match = re.search(r"```\s*\n(.*?)```", response, re.DOTALL)
-    if match:
-        code = match.group(1).strip()
-        if "def " in code:
-            if imports and not any(line.strip().startswith(("import ", "from ")) for line in code.split("\n")):
-                return imports + "\n\n" + code
-            return code
-        return prompt + code
+    for pattern in (r"```python\s*\n(.*?)```", r"```\s*\n(.*?)```"):
+        match = re.search(pattern, response, re.DOTALL)
+        if match:
+            code = match.group(1).strip()
+            if "def " in code:
+                if imports and not any(line.strip().startswith(("import ", "from ")) for line in code.split("\n")):
+                    return imports + "\n\n" + code
+                return code
+            return prompt + code
 
     # No code block — response is the continuation of the prompt
     if response.startswith("def "):
@@ -100,51 +87,12 @@ def _extract_code(response: str, prompt: str) -> str:
 
 
 def _execute_with_tests(code: str, test_code: str, entry_point: str) -> tuple[bool, str]:
-    """Execute generated code with test cases.
-
-    Combines the generated function with test assertions and runs in subprocess.
-
-    Returns:
-        (passed, error_message)
-    """
-    # Build the complete test script
-    script = f"""{code}
-
-{test_code}
-
-check({entry_point})
-"""
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False) as f:
-        f.write(script)
-        tmp_path = f.name
-
-    try:
-        result = subprocess.run(
-            limited_python_command(
-                tmp_path, EXEC_MEMORY_LIMIT_BYTES, EXEC_TIMEOUT_SECONDS + 5
-            ),
-            capture_output=True,
-            text=True,
-            timeout=EXEC_TIMEOUT_SECONDS,
-            env={
-                "PATH": os.environ.get("PATH", "/usr/bin:/usr/local/bin"),
-                "HOME": os.environ.get("HOME", "/tmp"),
-                "LANG": "en_US.UTF-8",
-            },
-        )
-        if result.returncode == 0:
-            return True, ""
-        else:
-            return False, result.stderr[:500]
-    except subprocess.TimeoutExpired:
-        return False, "Execution timed out"
-    except Exception as e:
-        return False, str(e)[:500]
-    finally:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
+    """Execute generated code with test cases."""
+    script = f"{code}\n\n{test_code}\n\ncheck({entry_point})\n"
+    _, ok, err = run_sandboxed_python(
+        script, timeout=EXEC_TIMEOUT_SECONDS, memory_limit_bytes=EXEC_MEMORY_LIMIT_BYTES
+    )
+    return ok, err
 
 
 class HumanEvalBenchmark(BaseBenchmark):

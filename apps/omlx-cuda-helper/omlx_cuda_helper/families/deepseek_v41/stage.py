@@ -10,15 +10,15 @@ before it from the state of the stages before, as the host does after a cut.
 
 from __future__ import annotations
 
-import time
 from pathlib import Path
 
 import mlx.core as mx
 import numpy as np
 
 from ... import checkpoint
-from ...tensors import from_host, load, peak_bytes, to_host
+from ...tensors import from_host, load, to_host
 from ...wire import HostArray
+from .._stage_base import BaseStage, device_name, two_pass_warm
 from . import ngram, quant, resident
 from .config import Config, load_config
 from .layers import COMPRESSED, INDEX_KEYS, PARTIAL_GATE, PARTIAL_KV, Block
@@ -42,14 +42,15 @@ class _Job:
         self.upstream: dict[int, mx.array] = {}
 
 
-class Stage:
+class Stage(BaseStage):
+    _layers_attr = "blocks"
+
     def __init__(self, model_dir: str | Path, first: int, last: int):
         config = self.config = load_config(model_dir)
         if not 0 <= first < last <= config.n_layers:
             raise ValueError(f"Invalid stage [{first}, {last})")
         self.first, self.last = first, last
-        info = mx.device_info()
-        self.device = str(info.get("device_name") or info.get("architecture") or "")
+        self.device = device_name()
         index = checkpoint.tensors(model_dir)
         self.embed = None
         if first == 0:
@@ -69,7 +70,7 @@ class Stage:
             block.check_kernels()
             return block
 
-        self._load_block = load_block
+        self._load_layer = load_block
         self.blocks = [load_block(layer) for layer in range(first, last)]
         self.dtype = self.blocks[0].attn_norm.dtype
         self.hasher = None
@@ -84,23 +85,6 @@ class Stage:
                 if layer not in config.kv_source_layers:
                     self.source = config.kv_source(layer)
                 break
-
-    def memory_bytes(self) -> int:
-        return mx.get_active_memory()
-
-    def peak_bytes(self) -> int:
-        return peak_bytes()
-
-    def drop_layer(self) -> None:
-        """Free the weights of the last layer held."""
-        self.blocks.pop()
-        self.last -= 1
-        mx.clear_cache()
-
-    def add_layer(self) -> None:
-        """Load the layer after the last one held, as the stage loaded it."""
-        self.blocks.append(self._load_block(self.last))
-        self.last += 1
 
     def new_job(self, layers: int) -> _Job:
         return _Job(layers)
@@ -156,17 +140,12 @@ class Stage:
             top = mx.arange(min(config.index_topk, rows), dtype=mx.int32)
             visible = (mx.arange(tokens) + 1)[:, None] // ratio
             boundary["idx"] = mx.where(top < visible, top, -1)[None]
-        seconds = 0.0
-        # The first pass compiles; the second gives the speed of a chunk.
-        for _ in range(2):
-            began = time.perf_counter()
+        def _step() -> None:
             job = self.new_job(self.last - self.first)
             job.upstream = dict(upstream)
             self._forward(job, ids, boundary, None)
-            mx.synchronize()
-            seconds = time.perf_counter() - began
-        mx.clear_cache()
-        return seconds
+
+        return two_pass_warm(_step)
 
     def run(
         self,

@@ -33,15 +33,16 @@ Apply this before ``mlx_vlm.utils.load`` so the patched ``__init__`` runs.
 from __future__ import annotations
 
 import logging
-from typing import Any, Optional
+from typing import Any
 
-from omlx.utils.layer_pipeline import LayerPipeline
 import mlx.core as mx
 import mlx.nn as nn
 
-from .. import glm53_kda_prework
 from ..mlx_lm_mtp import prompt_priming
 from .glm5_next_batch_rollback import rollback_rows
+
+from ..mlx_lm_mtp._model_patch import cache_can_trim, mtp_clamp_accept as _shared_clamp_accept
+from ._qwen35_vlm_shared import patch_vlm_model_adapter as _patch_vlm_model_adapter
 
 logger = logging.getLogger(__name__)
 
@@ -219,288 +220,18 @@ def _register_mtp_classes(g5_lang: Any) -> None:
 
 
 def _patch_linear_attention(g5_lang: Any) -> None:
-    """Capture each KDA layer's verify-block inputs for post-hoc rollback.
-
-    ``batch_generator._call_backbone`` selects the mlx-vlm rollback path only
-    when the forward returns ``gdn_states``, so the sink is also the routing
-    signal. Recording the block inputs and the entry state lets
-    ``rollback_speculative_cache`` replay the accepted prefix on the fused
-    kernel, which is cheaper on the verify path than capturing per step.
-
-    Replaces ``__call__`` rather than wrapping it because the recorded
-    tensors are locals of the stock body. Like the vendor body it first
-    tries the fused decode/verify step, for plain decode and for verify
-    blocks alike; a verify block then records a ``KdaStepCapture`` (the
-    kernel's inputs and entry states) instead of the reference tuple.
-
-    Follows the approach in Blaizzy/mlx-vlm#2044.
-    """
-    cls = g5_lang.Glm5NextLinearAttention
-    if getattr(cls, "_omlx_mtp_capture_patched", False):
-        return
-
-    _l2norm = g5_lang._l2norm
-    linear_forward = g5_lang.linear_forward
-    gated_delta_update = g5_lang.gated_delta_update
-
-    def __call__(self, inputs, mask=None, cache=None, gdn_sink=None):
-        if gdn_sink is None or not _verify_qmm_may_route(g5_lang, self, inputs):
-            fused = self._decode_step(inputs, mask, cache, capture=gdn_sink)
-            if fused is not None:
-                return fused
-        B, S, _ = inputs.shape
-        # Same fused KDA prefill route as the vendor body's gate. The verify
-        # capture path needs the stock locals, so it never takes the shortcut.
-        if gdn_sink is None and glm53_kda_prework.glm53_kda_prefill_eligible(
-            self, inputs, mask, cache
-        ):
-            return glm53_kda_prework.glm53_kda_prefill(self, inputs, cache)
-        has_right_padding = cache is not None and cache.lengths is not None
-        if has_right_padding:
-            mask = mx.arange(S)[None] < cache.lengths[:, None]
-        if self.fuse_in:
-            q_o, k_o, v_o, fa_o, ga_o, b_o = self._fused_in_proj(inputs)
-            mixed = mx.concatenate([q_o, k_o, v_o], axis=-1)
-        else:
-            mixed = mx.concatenate(
-                [self.q_proj(inputs), self.k_proj(inputs), self.v_proj(inputs)],
-                axis=-1,
-            )
-            fa_o = self.forget_gate.f_a_proj(inputs)
-            ga_o = self.g_a_proj(inputs)
-            b_o = self.b_proj(inputs)
-        if mask is not None and mask.dtype == mx.bool_:
-            mixed = mx.where(mask[..., None], mixed, 0)
-
-        if cache is not None and cache[0] is not None:
-            conv_state = cache[0]
-        else:
-            conv_state = mx.zeros(
-                (B, self.conv_kernel_size - 1, self.conv_dim), dtype=inputs.dtype
-            )
-        conv_input = mx.concatenate([conv_state, mixed], axis=1)
-        if cache is not None:
-            state_size = self.conv_kernel_size - 1
-            if has_right_padding:
-                valid_lengths = mx.sum(mask, axis=-1).astype(mx.int32)
-                state_indices = valid_lengths[:, None] + mx.arange(state_size)[None]
-                state_indices = mx.broadcast_to(
-                    state_indices[..., None], (B, state_size, self.conv_dim)
-                )
-                cache[0] = mx.contiguous(
-                    mx.take_along_axis(conv_input, state_indices, axis=1)
-                )
-            else:
-                cache[0] = mx.contiguous(conv_input[:, -state_size:, :])
-        conv_out = nn.silu(self.conv1d(conv_input))
-
-        q, k, v = mx.split(conv_out, [self.qkv_dim, 2 * self.qkv_dim], axis=-1)
-        q = q.reshape(B, S, self.num_heads, self.head_dim)
-        k = k.reshape(B, S, self.num_heads, self.head_dim)
-        v = v.reshape(B, S, self.num_heads, self.head_dim)
-
-        fg = self.forget_gate
-        a = linear_forward(fg.f_b_proj, fa_o).reshape(
-            B, S, self.num_heads, self.head_dim
-        )
-        in_dtype = q.dtype
-        q = (_l2norm(q.astype(mx.float32)) * (self.head_dim**-0.5)).astype(in_dtype)
-        k = _l2norm(k.astype(mx.float32)).astype(in_dtype)
-
-        state = cache[1] if cache is not None else None
-        A_log = fg.A_log.reshape(self.num_heads, 1)
-        dt_bias = fg.dt_bias.reshape(self.num_heads, self.head_dim)
-        lower_bound = fg.safe_gate_lower_bound
-        # Resolved once and stashed: the rollback replay has to run the kernel
-        # with the same mask this forward used, or the state it rebuilds is not
-        # the state an n-token forward would have produced.
-        gate_mask = mask if mask is not None and mask.dtype == mx.bool_ else None
-        if gdn_sink is not None:
-            # Entry state + block inputs; rollback replays the accepted prefix.
-            gdn_sink.append(
-                (
-                    q, k, v, a, b_o, A_log, dt_bias, state,
-                    conv_input, self.conv_kernel_size, lower_bound, gate_mask,
-                )
-            )
-        out, state = gated_delta_update(
-            q, k, v, a, b_o, A_log, dt_bias,
-            state=state,
-            mask=gate_mask,
-            lower_bound=lower_bound,
-        )
-        if cache is not None:
-            cache[1] = state
-            cache.advance(S)
-
-        gate = linear_forward(self.g_b_proj, ga_o).reshape(
-            B, S, self.num_heads, self.head_dim
-        )
-        out = self.o_norm(out, gate).reshape(B, S, -1)
-        return linear_forward(self.o_proj, out)
-
-    cls.__call__ = __call__
-    cls._omlx_mtp_capture_patched = True
-
-
-def _verify_qmm_may_route(g5_lang: Any, attn: Any, inputs: mx.array) -> bool:
-    """Whether the reference KDA body's input projections may take the armed
-    verify-shape qmm routes for this block.
-
-    The reference body makes multi-row ``QuantizedLinear`` calls only for a
-    layer whose projections do not share one quantization (``_fused_in_proj``
-    then runs them one by one, e.g. GLM-5.3's layer 40 with a 5-bit v_proj),
-    while the fused step's grouped matmuls are never routed. Those blocks
-    keep the reference body, so the verify values do not depend on the path.
-    A row-exact verify keeps the fused step, whose grouped projections then
-    run every row with its decode step's arithmetic.
-    """
-    if getattr(attn, "_fused_ready", False) or g5_lang._row_exact_armed():
-        return False
-    return g5_lang.verify_qmm_routed(inputs.shape[0] * inputs.shape[1])
+    """Vendor ``Glm5NextLinearAttention.__call__`` natively supports ``gdn_sink``."""
+    g5_lang.Glm5NextLinearAttention._omlx_mtp_capture_patched = True
 
 
 def _patch_decoder_layer(g5_lang: Any) -> None:
-    """Thread ``gdn_sink`` from the model down to the KDA layers only."""
-    cls = g5_lang.Glm5NextDecoderLayer
-    if getattr(cls, "_omlx_mtp_sink_patched", False):
-        return
-
-    original_call = cls.__call__
-
-    def __call__(self, x, mask=None, cache=None, gdn_sink=None, defer=False):
-        if gdn_sink is None:
-            return original_call(self, x, mask, cache, defer=defer)
-        if isinstance(x, g5_lang._HCDeferred):
-            x = x.materialize()
-        # Capture recurrent state only in KDA layers. Both attention families
-        # can compile the stateless FFN at the bounded MTP verify shapes.
-        residual = x
-        # Same values as attn_hc + input_layernorm (None: not covered).
-        fused = g5_lang._decode_hc_pre(self.attn_hc, self.input_layernorm, x)
-        if fused is None:
-            xc, post, comb = self.attn_hc(x)
-            normed = self.input_layernorm(xc)
-        else:
-            normed, post, comb = fused
-        if self.is_linear:
-            r = self.self_attn(normed, mask, cache, gdn_sink=gdn_sink)
-        else:
-            r = self.self_attn(normed, mask, cache)
-        # One token: hc_expand in one exact dispatch.
-        x = g5_lang._decode_hc_expand(r, residual, post, comb)
-        # The stock FFN half: verify and decode rows share its compiled FFN.
-        return self._ffn_half(x)
-
-    cls.__call__ = __call__
-    cls._omlx_mtp_sink_patched = True
-
-
-# ---------------------------------------------------------------------------
-# Glm5NextModel: expose the pre-norm hidden state.
-# ---------------------------------------------------------------------------
+    """Vendor ``Glm5NextDecoderLayer.__call__`` natively supports ``gdn_sink``."""
+    g5_lang.Glm5NextDecoderLayer._omlx_mtp_sink_patched = True
 
 
 def _patch_model_call(g5_lang: Any) -> None:
-    """Add ``return_raw_hidden`` to ``Glm5NextModel.__call__``.
-
-    The MTP head fuses the trunk's hidden state with the next token's
-    embedding. Stock ``__call__`` only returns ``self.norm(h)``; the raw
-    (pre-final-norm) activation is what chains cleanly across draft steps,
-    and ``hnorm`` inside the block normalises whichever variant it gets.
-
-    The hidden is taken after ``h.mean(axis=2)``, where the HyperConnection
-    streams are already collapsed there, so it is an ordinary
-    ``(B, S, D)`` tensor.
-    """
-    cls = g5_lang.Glm5NextModel
-    if getattr(cls, "_omlx_mtp_call_patched", False):
-        return
-
-    create_attention_mask = g5_lang.create_attention_mask
-    create_ssm_mask = g5_lang.create_ssm_mask
-
-    def __call__(self, inputs, cache=None, inputs_embeds=None,
-                 return_raw_hidden: bool = False, gdn_sink=None,
-                 hidden_sink=None, capture_layer_ids=None, capture_sink=None):
-        h = self.embed_tokens(inputs) if inputs_embeds is None else inputs_embeds
-
-        if cache is None:
-            cache = [None] * len(self.layers)
-
-        fa_cache = cache[self.fa_idx]
-        fa_mask = create_attention_mask(
-            h, fa_cache[0] if fa_cache else None, return_array=True
-        )
-        ssm_mask = create_ssm_mask(h, cache[self.ssm_idx])
-
-        h = mx.broadcast_to(
-            h[:, :, None, :], (h.shape[0], h.shape[1], self.hc_mult, h.shape[2])
-        )
-        h = mx.contiguous(h)
-
-        # This replaces Glm5NextModel.__call__; preserve its prefill memory
-        # policy and its one-token decode early evaluation.
-        prefill = h.shape[1] >= 256
-        # Each completed layer is waited for and the allocator cache is
-        # released (layer-specific buffer sizes would otherwise accumulate).
-        # The last layer stays lazy: a prefill chunk only needs its cache update.
-        pipeline = (
-            LayerPipeline(on_evaluated=mx.clear_cache, lazy_last=True)
-            if prefill
-            else None
-        )
-        # One-token steps and verify blocks (as dispatch-bound) start
-        # evaluating every few layers (scheduling only, same values).
-        eval_every = (
-            g5_lang._DECODE_EVAL_EVERY if h.shape[1] <= _MAX_CHAIN_DEPTH + 1 else 0
-        )
-        n_layers = len(self.layers)
-        # One-token decode defers each layer's last HC expand into the next
-        # layer, as Glm5NextModel.__call__ does.
-        deferred_cls = g5_lang._HCDeferred
-        defer = gdn_sink is None and h.shape[:2] == (1, 1)
-        wanted = set(capture_layer_ids or ())
-        captured = {}
-
-        for i, (layer, c) in enumerate(zip(self.layers, cache)):
-            mask = ssm_mask if layer.is_linear else fa_mask
-            if gdn_sink is not None:
-                h = layer(h, mask=mask, cache=c, gdn_sink=gdn_sink)
-            elif defer:
-                h = layer(h, mask=mask, cache=c, defer=i + 1 < n_layers)
-            else:
-                h = layer(h, mask=mask, cache=c)
-            if i in wanted:
-                # Block drafters read a layer's output with the HC streams
-                # averaged. A deferred expand is materialized for the capture
-                # only; the next layer still consumes the deferral.
-                full = h.materialize() if isinstance(h, deferred_cls) else h
-                captured[i] = full.mean(axis=2)
-            if pipeline is not None and i in wanted:
-                pipeline.push(h, captured[i])
-            elif pipeline is not None:
-                pipeline.push(h)
-            elif eval_every and (i + 1) % eval_every == 0 and i + 1 < n_layers:
-                mx.async_eval(h.arrays() if defer and isinstance(h, deferred_cls) else h)
-        if pipeline is not None:
-            pipeline.drain()
-        if capture_sink is not None:
-            capture_sink.extend(captured[i] for i in capture_layer_ids or ())
-
-        # Collapse the mHC streams first: everything downstream (the final
-        # norm, the lm_head, and the nextn head) consumes the ordinary
-        # (B, S, D) hidden, not the 4-D (B, S, hc_mult, D) internal form.
-        h = h.mean(axis=2)
-        if hidden_sink is not None:
-            hidden_sink.append(h)  # pre-final-norm hidden for the nextn head
-        out = self.norm(h)
-        if return_raw_hidden:
-            return out, h
-        return out
-
-    cls.__call__ = __call__
-    cls._omlx_mtp_call_patched = True
+    """Vendor ``Glm5NextModel.__call__`` natively supports MTP capture & raw hidden."""
+    g5_lang.Glm5NextModel._omlx_mtp_call_patched = True
 
 
 # ---------------------------------------------------------------------------
@@ -760,23 +491,12 @@ def _patch_language_model(g5_lang: Any) -> None:
         return max_a
 
     def mtp_clamp_accept(self, cache, accepted: int, num_drafts: int) -> int:
-        """Largest ``m <= accepted`` whose rollback every sparse layer supports.
-
-        Emitting fewer verified drafts than the acceptance test allowed is
-        always correct: the dropped ones are re-derived next cycle. Lowering
-        the accept count grows the rejected tail, which is what the pooling
-        cache needs, since it can only rebuild a confirmed prefix short
-        enough to stay inside its buffer. Called by the generator before
-        rollback_speculative_cache, so the refusal there stays unreachable
-        in normal operation.
-        """
-        for m in range(int(accepted), -1, -1):
-            n = int(num_drafts) - m
-            if n <= 0 or all(
-                c is None or _is_recurrent(c) or _can_trim(c, n) for c in cache
-            ):
-                return m
-        return 0
+        return _shared_clamp_accept(
+            cache,
+            accepted,
+            num_drafts,
+            skip_predicate=lambda c: c is None or _is_recurrent(c),
+        )
 
     def make_mtp_cache(self):
         """One ``[KVCache, PoolingCache]`` pair per MTP block.
@@ -944,26 +664,8 @@ def _is_recurrent(cache: Any) -> bool:
 
 
 def _can_trim(c: Any, n: int) -> bool:
-    """Non-mutating check that ``c.trim(n)`` will succeed.
-
-    Sparse layers hold ``CacheList(KVCache, PoolingCache)``. The KV half
-    always trims; the pooling half can only undo what its one-update log
-    holds, and its ``remainder`` is an int on the single-sequence cache and
-    a per-sequence list on the batched one. Mirrors the same check in
-    ``mlx_lm_mtp/deepseek_v4_model.py``.
-    """
-    subs = getattr(c, "caches", None)
-    if isinstance(subs, (list, tuple)):
-        return all(_can_trim(sub, n) for sub in subs)
-    remainder = getattr(c, "remainder", None)
-    if remainder is not None:
-        rem_min = remainder if isinstance(remainder, int) else min(remainder)
-        if n <= rem_min:
-            return True
-        can_undo = getattr(c, "_can_undo", None)
-        return bool(can_undo and can_undo(n))
-    is_trimmable = getattr(c, "is_trimmable", None)
-    return bool(callable(is_trimmable) and is_trimmable())
+    """Non-mutating check that ``c.trim(n)`` will succeed."""
+    return cache_can_trim(c, n)
 
 
 def _is_mtp_named(key: str) -> bool:
@@ -979,75 +681,3 @@ def _match_nextn(key: str, n_main: int, n_mtp: int):
             if key.startswith(prefix):
                 return i, key[len(prefix) :]
     return None, ""
-
-
-# ---------------------------------------------------------------------------
-# VLMModelAdapter pass-throughs.
-# ---------------------------------------------------------------------------
-
-
-def _patch_vlm_model_adapter() -> None:
-    """Expose the MTP surface through omlx's VLM adapter.
-
-    ``qwen35_moe_vlm_runtime`` installs the same set when it runs first, so
-    each attribute is added only when absent and this module works in either
-    order.
-    """
-    try:
-        from omlx.models.vlm import VLMModelAdapter
-    except Exception as e:  # noqa: BLE001
-        logger.debug(f"VLMModelAdapter not importable: {e}")
-        return
-
-    if getattr(VLMModelAdapter, "_omlx_glm5_mtp_adapter_patched", False):
-        return
-
-    if not hasattr(VLMModelAdapter, "mtp"):
-
-        @property
-        def mtp(self):
-            return getattr(self._language_model, "mtp", None)
-
-        VLMModelAdapter.mtp = mtp
-
-    if not hasattr(VLMModelAdapter, "mtp_forward"):
-
-        def mtp_forward(self, hidden_states, next_token_ids, mtp_cache,
-                        return_hidden: bool = False, logits_keep: int = 0):
-            return self._language_model.mtp_forward(
-                hidden_states, next_token_ids, mtp_cache,
-                return_hidden=return_hidden, logits_keep=logits_keep,
-            )
-
-        VLMModelAdapter.mtp_forward = mtp_forward
-
-    if not hasattr(VLMModelAdapter, "make_mtp_cache"):
-
-        def make_mtp_cache(self):
-            if hasattr(self._language_model, "make_mtp_cache"):
-                return self._language_model.make_mtp_cache()
-            return []
-
-        VLMModelAdapter.make_mtp_cache = make_mtp_cache
-
-
-    if not hasattr(VLMModelAdapter, "rollback_speculative_cache"):
-
-        def rollback_speculative_cache(self, caches, gdn_states, accepted,
-                                       block_size):
-            return self._language_model.rollback_speculative_cache(
-                caches, gdn_states, accepted, block_size
-            )
-
-        VLMModelAdapter.rollback_speculative_cache = rollback_speculative_cache
-
-    if not hasattr(VLMModelAdapter, "mtp_clamp_accept"):
-
-        def mtp_clamp_accept(self, cache, accepted, num_drafts):
-            fn = getattr(self._language_model, "mtp_clamp_accept", None)
-            if not callable(fn):
-                return accepted
-            return fn(cache, accepted, num_drafts)
-
-        VLMModelAdapter.mtp_clamp_accept = mtp_clamp_accept
-    VLMModelAdapter._omlx_glm5_mtp_adapter_patched = True

@@ -158,6 +158,11 @@ class ExpertOffloadPlan:
         self.excluded_keys.add(key)
         return entry
 
+    def _check_entries(self, entries, want_fn, allowed_fn, err_label):
+        for field, item in entries.items():
+            if item["dtype"] not in allowed_fn(field) or tuple(item["shape"]) != want_fn(field):
+                raise ValueError(f"{err_label}.{field}")
+
     def _projection(self, prefix, proj, logical):
         if self.converted is not None:
             name = f"{prefix}.{proj}"
@@ -165,33 +170,18 @@ class ExpertOffloadPlan:
                 return self._oqh_projection(prefix, name, logical)
             spec = self.converted.get("quantized_modules", {}).get(name)
             entries = {f: self._entry(f"{name}.{f}") for f in _fields(spec)}
-            for field, entry in entries.items():
-                shape = (self.count, *logical)
-                dtype = entry["dtype"]
-                if spec:
-                    bits, group = spec["bits"], spec.get("group_size", 32)
-                    if logical[-1] % group:
-                        raise ValueError(f"Invalid expert group size: {name}")
-                    shape = (
-                        self.count,
-                        logical[0],
-                        (
-                            logical[1] * bits // 32
-                            if field == "weight"
-                            else logical[1] // group
-                        ),
-                    )
-                    allowed = (
-                        {"U32"}
-                        if field == "weight"
-                        else (set(_FLOAT_BYTES) if spec["mode"] == "affine" else {"U8"})
-                    )
-                    if dtype not in allowed:
-                        raise ValueError(f"Invalid expert dtype: {name}.{field}")
-                elif dtype not in _FLOAT_BYTES:
-                    raise ValueError(f"Unsupported expert dtype: {name}")
-                if tuple(entry["shape"]) != shape:
-                    raise ValueError(f"Invalid expert shape: {name}.{field}")
+            if spec:
+                bits, group = spec["bits"], spec.get("group_size", 32)
+                if logical[-1] % group:
+                    raise ValueError(f"Invalid expert group size: {name}")
+                self._check_entries(
+                    entries,
+                    lambda f: (self.count, logical[0], logical[1] * bits // 32 if f == "weight" else logical[1] // group),
+                    lambda f: {"U32"} if f == "weight" else (set(_FLOAT_BYTES) if spec["mode"] == "affine" else {"U8"}),
+                    f"Invalid expert tensor: {name}",
+                )
+            else:
+                self._check_entries(entries, lambda _: (self.count, *logical), lambda _: _FLOAT_BYTES, f"Invalid expert tensor: {name}")
             size = sum(
                 e["data_offsets"][1] - e["data_offsets"][0] for e in entries.values()
             )
@@ -233,15 +223,12 @@ class ExpertOffloadPlan:
                         "scales": self._entry(name + ".scales"),
                         "biases": self._entry(name + ".biases"),
                     }
-                    for field, item in entries.items():
-                        want = (
-                            expected
-                            if field == "weight"
-                            else (logical[0], logical[1] // group)
-                        )
-                        allowed = {"U32"} if field == "weight" else set(_FLOAT_BYTES)
-                        if item["dtype"] not in allowed or tuple(item["shape"]) != want:
-                            raise ValueError(f"Invalid expert tensor: {name}.{field}")
+                    self._check_entries(
+                        entries,
+                        lambda f: expected if f == "weight" else (logical[0], logical[1] // group),
+                        lambda f: {"U32"} if f == "weight" else set(_FLOAT_BYTES),
+                        f"Invalid expert tensor: {name}",
+                    )
                     if entries["scales"]["dtype"] != entries["biases"]["dtype"]:
                         raise ValueError(f"Affine metadata dtypes differ: {name}")
                     # Count every field: expert_bytes sizes the INFLIGHT window.

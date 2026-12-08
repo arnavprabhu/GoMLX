@@ -27,6 +27,11 @@ import sys
 from typing import Any, Dict
 
 from . import deepseek_v4_dspark, prompt_priming
+from ._model_patch import (
+    mtp_clamp_accept,
+    mtp_partial_rollback,
+    wrap_args_from_dict,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -75,26 +80,8 @@ def apply() -> bool:
 
 
 def _patch_model_args(dsv4: Any) -> None:
-    """Wrap ``ModelArgs.from_dict`` so MTP layers get a default compress_ratio.
-
-    PR 15 widens the compress_ratios list from ``num_hidden_layers`` to
-    ``num_hidden_layers + num_nextn_predict_layers`` (default 0, no
-    compression). The original ``__post_init__`` raises if the list length
-    doesn't match num_hidden_layers; we extend the list before that check
-    by wrapping ``from_dict``.
-    """
-    args_cls = dsv4.ModelArgs
-    if "_omlx_mtp_args_patched" in args_cls.__dict__:
-        return
-
-    original_from_dict = args_cls.from_dict.__func__
-
-    def patched_from_dict(cls, params):
-        # Build args via the base ``from_dict`` (which runs ``__post_init__``
-        # and may truncate ``compress_ratios`` back to ``num_hidden_layers``).
-        # Then re-extend the ratio list to cover MTP layers so MTPBlock's
-        # ``DeepseekV4Block(..., layer_idx=n_main+i)`` lookup succeeds.
-        args = original_from_dict(cls, params)
+    """Wrap ``ModelArgs.from_dict`` so MTP layers get a default compress_ratio."""
+    def _extend_ratios(args, params):
         n_main = int(getattr(args, "num_hidden_layers", 0) or 0)
         is_dspark = deepseek_v4_dspark.is_dspark_config(args)
         n_mtp = (
@@ -110,10 +97,8 @@ def _patch_model_args(dsv4: Any) -> None:
             if len(ratios) < n_main + n_mtp:
                 ratios = ratios + [0] * (n_main + n_mtp - len(ratios))
             args.compress_ratios = ratios
-        return args
 
-    args_cls.from_dict = classmethod(patched_from_dict)
-    args_cls._omlx_mtp_args_patched = True
+    wrap_args_from_dict(dsv4.ModelArgs, _extend_ratios, attr_name=None)
 
 
 # ---------------------------------------------------------------------------
@@ -353,40 +338,11 @@ def _patch_model(dsv4: Any) -> None:
         n_confirmed: int = 0,
         skip_lm_head: bool = False,
     ):
-        if skip_lm_head:
-            # Chunked prefill discards per-chunk logits (the prompt's final
-            # token is scored by the first decode step instead). Run the
-            # hidden pass and preserve capture side effects, but skip the
-            # full-vocabulary projection for every chunk.
-            if (
-                getattr(self, "_omlx_dspark_decode_enabled", False)
-                and not n_confirmed
-                and cache is not None
-            ):
-                h, h_aux = self.model(inputs, cache, return_dspark_hidden=True)
-                try:
-                    deepseek_v4_dspark.capture_prompt(self, inputs, h_aux, cache)
-                except Exception:
-                    logger.debug("DeepSeek DSpark prompt capture failed", exc_info=True)
-                return None
-            if not n_confirmed and prompt_priming.capture_eligible(self, cache):
-                h, h_raw = self.model(inputs, cache, return_raw_hidden=True)
-                try:
-                    prompt_priming.maybe_capture(self, inputs, h_raw, cache)
-                except Exception:
-                    logger.debug("MTP prompt-priming capture failed", exc_info=True)
-                return None
-            self.model(inputs, cache)
-            return None
         # ``n_confirmed`` is part of the patched-backbone interface:
         # batch_generator._call_backbone passes n_confirmed=1 during MTP
-        # verify cycles. It only matters for models with module-level
-        # recurrent state (Qwen3.5's GatedDeltaNet splits its forward to
-        # snapshot state after the confirmed prefix). DeepSeek-V4 keeps all
-        # decode state in cache objects (RotatingKVCache / PoolingCache)
-        # and draft rejection rolls back via cache.trim in
-        # _restore_or_trim_caches, so the argument is accepted and unused.
-        if return_hidden:
+        # verify cycles. DeepSeek-V4 keeps all decode state in cache objects
+        # and rolls back via cache.trim in _restore_or_trim_caches.
+        if return_hidden and not skip_lm_head:
             if getattr(self, "_omlx_dspark_decode_enabled", False):
                 h, h_aux = self.model(inputs, cache, return_dspark_hidden=True)
                 return self.lm_head(h), h_aux
@@ -402,19 +358,16 @@ def _patch_model(dsv4: Any) -> None:
                 deepseek_v4_dspark.capture_prompt(self, inputs, h_aux, cache)
             except Exception:
                 logger.debug("DeepSeek DSpark prompt capture failed", exc_info=True)
-            return self.lm_head(h)
-        if not n_confirmed and prompt_priming.capture_eligible(self, cache):
-            # Prompt-priming capture needs the head-input hidden (the raw 4D
-            # Hyper-stream activation), which the stock branch discards
-            # inside self.model — same compute, one extra returned tensor.
+        elif not n_confirmed and prompt_priming.capture_eligible(self, cache):
+            # Prompt-priming capture needs the raw 4D Hyper-stream activation.
             h, h_raw = self.model(inputs, cache, return_raw_hidden=True)
             try:
                 prompt_priming.maybe_capture(self, inputs, h_raw, cache)
             except Exception:
                 logger.debug("MTP prompt-priming capture failed", exc_info=True)
-            return self.lm_head(h)
-        h = self.model(inputs, cache)
-        return self.lm_head(h)
+        else:
+            h = self.model(inputs, cache)
+        return None if skip_lm_head else self.lm_head(h)
 
     def make_mtp_cache(self):
         """Build per-MTP-block caches. Mirrors ``Model.make_cache`` but for the
@@ -628,80 +581,16 @@ def _patch_model(dsv4: Any) -> None:
             return logits, h
         return logits
 
-    def _cache_can_trim(c, n: int) -> bool:
-        """Non-mutating check that ``c.trim(n)`` will succeed.
+    def _clamp_accept(self, cache, accepted: int, num_drafts: int) -> int:
+        return mtp_clamp_accept(cache, accepted, num_drafts)
 
-        Needed because a failed ``trim`` on one layer after earlier layers
-        already trimmed leaves per-layer lengths desynchronised (the hazard
-        ``_restore_or_trim_caches`` documents). PoolingCaches expose the
-        exact undo feasibility; rotating caches accept the trim while the
-        armed undo (or an unrotated buffer) covers it.
-        """
-        if isinstance(c, CacheList):
-            return all(_cache_can_trim(sub, n) for sub in c.caches)
-        remainder = getattr(c, "remainder", None)
-        if remainder is not None:  # PoolingCache / BatchPoolingCache
-            rem_min = remainder if isinstance(remainder, int) else min(remainder)
-            if n <= rem_min:
-                return True
-            can_undo = getattr(c, "_can_undo", None)
-            return bool(can_undo and can_undo(n))
-        is_trimmable = getattr(c, "is_trimmable", None)
-        if callable(is_trimmable) and is_trimmable():
-            return True
-        # Rotated RotatingKVCache: the cache_rollback undo stash covers the
-        # last armed multi-token write.
-        undo = getattr(c, "_mtp_undo", None)
-        if undo is not None:
-            return undo[1].shape[2] >= n
-        return False
-
-    def mtp_clamp_accept(self, cache, accepted: int, num_drafts: int) -> int:
-        """Largest ``m' <= accepted`` whose rollback every layer supports.
-
-        Emitting fewer verified drafts than the acceptance test allowed is
-        always correct (the skipped ones are re-derived next cycle); it
-        just wastes a little verified work. This keeps the chain alive when
-        a PoolingCache can't replay a longer confirmed prefix (its pooled
-        windows can't be reconstructed inside ``trim``).
-        """
-        for m in range(accepted, -1, -1):
-            n = num_drafts - m
-            if n <= 0 or all(_cache_can_trim(c, n) for c in cache):
-                return m
-        return 0
-
-    def mtp_partial_rollback(self, cache, accepted: int, num_drafts: int) -> bool:
-        """Trim the verify window back to ``accepted`` drafts on every layer."""
-        n = num_drafts - accepted
-        if n <= 0:
-            return True
-        if not all(_cache_can_trim(c, n) for c in cache):
-            return False
-        for c in cache:
-            if c.trim(n) != n:
-                logger.warning(
-                    "DeepSeek-V4 MTP rollback trim shortfall on %s",
-                    type(c).__name__,
-                )
-                return False
-        return True
+    def _partial_rollback(self, cache, accepted: int, num_drafts: int) -> bool:
+        return mtp_partial_rollback(cache, accepted, num_drafts, "DeepSeek-V4", logger)
 
     def sanitize(self, weights: Dict[str, Any]) -> Dict[str, Any]:
-        """Combined oMLX-base + PR 15 sanitize.
-
-        oMLX's stock sanitize strips ``mtp.*`` and remaps the FP4 expert
-        weights / Hyper-head names. PR 15 keeps ``mtp.*`` when an MTP head
-        is present, nests block-internal weights under ``.block.``, and
-        stacks routed expert weights for MTP layers as well as backbone
-        layers.
-        """
-        n_layers = self.args.num_hidden_layers
         is_dspark = bool(getattr(self, "_omlx_dspark_decode_enabled", False))
         has_mtp = hasattr(self, "mtp")
         has_mtp_weights = any(k.startswith("mtp.") for k in weights)
-        # Disable MTP module if weights are absent (e.g. quantized checkpoints
-        # that stripped them). Mirrors PR 15's graceful fallback.
         if has_mtp and not has_mtp_weights:
             try:
                 del self.mtp
@@ -710,213 +599,22 @@ def _patch_model(dsv4: Any) -> None:
             has_mtp = False
             self._omlx_mtp_decode_enabled = False
             self._omlx_dspark_decode_enabled = False
-
-        new_weights: Dict[str, Any] = {}
-        for k, v in weights.items():
-            if k.startswith("mtp."):
-                if not has_mtp:
-                    continue
-                new_weights[k] = v
-                continue
-            parts = k.split(".")
-            if len(parts) >= 2 and parts[0] == "layers":
-                try:
-                    if int(parts[1]) >= n_layers:
-                        continue
-                except ValueError:
-                    pass
-            new_weights[k] = v
-        weights = new_weights
-
-        # FP4 dequant pre-pass (oMLX-specific). Identical to the
-        # un-patched body — safe to keep as-is.
-        new_weights = {}
-        for k, v in weights.items():
-            if "tid2eid" in k:
-                new_weights[k] = v.astype(mx.int32)
-
-            if not k.endswith(".scale"):
-                if k not in new_weights:
-                    new_weights[k] = v
-                continue
-
-            wk = k[: -len(".scale")] + ".weight"
-            weight = weights.get(wk)
-            if weight is None:
-                new_weights[k] = v
-                continue
-            if (
-                ".ffn.experts." in wk
-                and ".shared_experts." not in wk
-                and weight.dtype in (mx.int8, mx.uint8)
-                and v.shape[-1] * 16 == weight.shape[-1]
-            ):
-                new_weights[k + "s"] = v
-                new_weights[wk] = weight.view(mx.uint32)
-            elif weight.dtype == mx.uint8:
-                new_weights[k + "s"] = mx.repeat(mx.repeat(v, 4, -1), 128, 0)
-                new_weights[wk] = weight.view(mx.uint32)
-            else:
-                new_weights[k] = v
-        weights = new_weights
-
-        top_remap = {
-            "embed.weight": "model.embed_tokens.weight",
-            "norm.weight": "model.norm.weight",
-            "head.weight": "lm_head.weight",
-            "hc_head_fn": "model.hc_head.fn",
-            "hc_head_base": "model.hc_head.base",
-            "hc_head_scale": "model.hc_head.scale",
-        }
-        for old, new in top_remap.items():
-            if old in weights:
-                weights[new] = weights.pop(old)
-
-        # Block-internal weight key remapping. Legacy Lightning MTP nests
-        # stage weights under ``mtp.<idx>.block``; 0731 DSpark stages are
-        # represented directly at ``mtp.<idx>`` to match the checkpoint.
-        remapped = {}
-        w_remap = {"w1": "gate_proj", "w2": "down_proj", "w3": "up_proj"}
-        mtp_block_subs = (
-            "attn.",
-            "ffn.",
-            "attn_norm.",
-            "ffn_norm.",
-            "hc_attn_",
-            "hc_ffn_",
-            "hc_attn.",
-            "hc_ffn.",
+        mtp_count = (
+            (
+                deepseek_v4_dspark.stage_count(self.args)
+                if is_dspark
+                else self.args.num_nextn_predict_layers
+            )
+            if has_mtp
+            else 0
         )
-        for k, v in weights.items():
-            nk = "model." + k if k.startswith("layers.") else k
-            # MTP block: nest block-internal weights under .block.
-            if nk.startswith("mtp."):
-                parts = nk.split(".", 2)  # ["mtp", "<idx>", "<rest>"]
-                if len(parts) == 3:
-                    rest = parts[2]
-                    if not is_dspark and any(
-                        rest.startswith(s) for s in mtp_block_subs
-                    ):
-                        nk = f"mtp.{parts[1]}.block.{rest}"
-                    for param in ("fn", "base", "scale"):
-                        if rest == f"hc_head_{param}":
-                            nk = f"mtp.{parts[1]}.hc_head.{param}"
-            nk = nk.replace(".ffn.gate.bias", ".ffn.gate.e_score_correction_bias")
-            for sub in ("attn", "ffn"):
-                for param in ("fn", "base", "scale"):
-                    nk = nk.replace(f".hc_{sub}_{param}", f".{sub}_hc.{param}")
-            skip = False
-            for old, new in (
-                (".hc_attn.", ".attn_hc."),
-                (".hc_ffn.", ".ffn_hc."),
-            ):
-                if old in nk:
-                    candidate = nk.replace(old, new)
-                    if candidate in weights or candidate in remapped:
-                        skip = True
-                        break
-                    nk = candidate
-            if skip:
-                continue
-            for old, new in w_remap.items():
-                nk = nk.replace(f".shared_experts.{old}.", f".shared_experts.{new}.")
-            remapped[nk] = v
-        weights = remapped
-
-        # Stack routed expert weights for backbone layers.
-        for layer_idx in range(n_layers):
-            prefix = f"model.layers.{layer_idx}.ffn.experts"
-            for src, dst in (
-                ("w1", "gate_proj"),
-                ("w2", "down_proj"),
-                ("w3", "up_proj"),
-            ):
-                for suffix in ("weight", "scales", "biases"):
-                    key0 = f"{prefix}.0.{src}.{suffix}"
-                    if key0 in weights:
-                        stacked = [
-                            weights.pop(f"{prefix}.{e}.{src}.{suffix}")
-                            for e in range(self.args.n_routed_experts)
-                        ]
-                        weights[
-                            f"model.layers.{layer_idx}.ffn.switch_mlp.{dst}.{suffix}"
-                        ] = mx.stack(stacked)
-
-        # Reshape wo_a from nn.Linear (2D) to MultiLinear (3D) for all layers.
-        for layer_idx in range(n_layers):
-            prefix = f"model.layers.{layer_idx}.attn.wo_a"
-            for key in (f"{prefix}.weight", f"{prefix}.scales", f"{prefix}.biases"):
-                if key in weights and weights[key].ndim == 2:
-                    weights[key] = weights[key].reshape(
-                        self.args.o_groups, self.args.o_lora_rank, -1
-                    )
-
-        # Same wo_a 2D -> 3D reshape for the MTP block's attention. The
-        # ndim==2 gate keeps this idempotent for checkpoints that already
-        # store the 3D MultiLinear layout (e.g. oQ output).
-        if has_mtp:
-            n_mtp = (
-                deepseek_v4_dspark.stage_count(self.args)
-                if is_dspark
-                else self.args.num_nextn_predict_layers
-            )
-            block_part = "" if is_dspark else ".block"
-            for mtp_idx in range(n_mtp):
-                prefix = f"mtp.{mtp_idx}{block_part}.attn.wo_a"
-                for key in (f"{prefix}.weight", f"{prefix}.scales", f"{prefix}.biases"):
-                    if key in weights and weights[key].ndim == 2:
-                        weights[key] = weights[key].reshape(
-                            self.args.o_groups, self.args.o_lora_rank, -1
-                        )
-
-        # Stack routed expert weights for MTP layers (PR 15).
-        if has_mtp:
-            n_mtp = (
-                deepseek_v4_dspark.stage_count(self.args)
-                if is_dspark
-                else self.args.num_nextn_predict_layers
-            )
-            block_part = "" if is_dspark else ".block"
-            for mtp_idx in range(n_mtp):
-                prefix = f"mtp.{mtp_idx}{block_part}.ffn.experts"
-                for src, dst in (
-                    ("w1", "gate_proj"),
-                    ("w2", "down_proj"),
-                    ("w3", "up_proj"),
-                ):
-                    for suffix in ("weight", "scales", "biases"):
-                        key0 = f"{prefix}.0.{src}.{suffix}"
-                        if key0 in weights:
-                            stacked = [
-                                weights.pop(f"{prefix}.{e}.{src}.{suffix}")
-                                for e in range(self.args.n_routed_experts)
-                            ]
-                            weights[
-                                f"mtp.{mtp_idx}{block_part}.ffn.switch_mlp."
-                                f"{dst}.{suffix}"
-                            ] = mx.stack(stacked)
-
-        # Preserve the base DeepSeek sanitizer's affine SwitchGLU dtype
-        # normalization. MLX affine MoE kernels require FP16 scale/bias
-        # metadata when the packed weight is uint32; this applies equally to
-        # backbone and oQ/oQe-quantized DSpark experts.
-        for key, value in list(weights.items()):
-            if (
-                ".ffn.switch_mlp." not in key
-                or not key.endswith((".scales", ".biases"))
-                or value.dtype != mx.bfloat16
-            ):
-                continue
-            stem = key.rsplit(".", 1)[0]
-            if (
-                stem + ".weight" in weights
-                and stem + ".scales" in weights
-                and stem + ".biases" in weights
-                and weights[stem + ".weight"].dtype == mx.uint32
-            ):
-                weights[key] = value.astype(mx.float16)
-
-        return weights
+        return cls._sanitize_weights(
+            weights,
+            self.args,
+            has_mtp=has_mtp,
+            is_dspark=is_dspark,
+            mtp_count=mtp_count,
+        )
 
     if not init_wrapped:
         cls.__init__ = __init__
@@ -930,6 +628,6 @@ def _patch_model(dsv4: Any) -> None:
     cls.dspark_markov = dspark_markov
     cls.dspark_calibration_forward = dspark_calibration_forward
     cls.mtp_take_primed = mtp_take_primed
-    cls.mtp_clamp_accept = mtp_clamp_accept
-    cls.mtp_partial_rollback = mtp_partial_rollback
+    cls.mtp_clamp_accept = _clamp_accept
+    cls.mtp_partial_rollback = _partial_rollback
     cls.sanitize = sanitize

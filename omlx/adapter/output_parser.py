@@ -231,19 +231,13 @@ def _is_minimax_m3_model(
     return "minimax" in lowered and "m3" in lowered
 
 
-class BailingHybridOutputParserSession:
-    """Suppress Ling role markers and XML tool-call protocol envelopes."""
+class _BaseToolFilterParserSession:
+    """Shared detokenizer and dual ToolCallStreamFilter plumbing."""
 
-    def __init__(
-        self,
-        tokenizer: Any,
-        marker_token_ids: set[int],
-        model_path: str | None = None,
-        tools: list[dict] | None = None,
-    ):
+    _filter_label: str = "Output"
+
+    def __init__(self, tokenizer: Any, model_path: str | None = None):
         self._tokenizer = tokenizer
-        self._marker_token_ids = marker_token_ids
-        self._tools = tools
         self._raw_text = ""
         self._detokenizer = create_streaming_detokenizer(tokenizer, model_path)
         if self._detokenizer is not None:
@@ -254,8 +248,8 @@ class BailingHybridOutputParserSession:
 
             self._stream_filter = ToolCallStreamFilter(tokenizer)
             self._visible_filter = ToolCallStreamFilter(tokenizer)
-        except Exception as e:  # noqa: BLE001
-            logger.debug("Ling stream filter unavailable: %s", e)
+        except Exception as e:
+            logger.debug("%s stream filter unavailable: %s", self._filter_label, e)
             self._stream_filter = None
             self._visible_filter = None
 
@@ -266,15 +260,34 @@ class BailingHybridOutputParserSession:
     def _filtered_text(text: str, tool_filter: Any) -> str:
         if not text:
             return ""
-        if tool_filter is not None:
-            return tool_filter.feed(text)
-        return text
+        return tool_filter.feed(text) if tool_filter is not None else text
 
     @staticmethod
     def _finish_filtered_text(tool_filter: Any) -> str:
-        if tool_filter is None:
+        return tool_filter.finish() if tool_filter is not None else ""
+
+    def _finalize_detokenizer_segment(self) -> str:
+        if self._detokenizer is None:
             return ""
-        return tool_filter.finish()
+        self._detokenizer.finalize()
+        return self._detokenizer.last_segment
+
+
+class BailingHybridOutputParserSession(_BaseToolFilterParserSession):
+    """Suppress Ling role markers and XML tool-call protocol envelopes."""
+
+    _filter_label = "Ling"
+
+    def __init__(
+        self,
+        tokenizer: Any,
+        marker_token_ids: set[int],
+        model_path: str | None = None,
+        tools: list[dict] | None = None,
+    ):
+        super().__init__(tokenizer, model_path)
+        self._marker_token_ids = marker_token_ids
+        self._tools = tools
 
     def process_token(self, token_id: int) -> OutputParserTokenResult:
         if token_id in self._marker_token_ids:
@@ -292,19 +305,11 @@ class BailingHybridOutputParserSession:
     def finalize(self) -> OutputParserFinalizeResult:
         stream_text = ""
         visible_text = ""
-        if self._detokenizer is not None:
-            self._detokenizer.finalize()
-            final_text = self._detokenizer.last_segment
-            if final_text:
-                self._raw_text += final_text
-                stream_text += self._filtered_text(
-                    final_text,
-                    self._stream_filter,
-                )
-                visible_text += self._filtered_text(
-                    final_text,
-                    self._visible_filter,
-                )
+        final_text = self._finalize_detokenizer_segment()
+        if final_text:
+            self._raw_text += final_text
+            stream_text += self._filtered_text(final_text, self._stream_filter)
+            visible_text += self._filtered_text(final_text, self._visible_filter)
 
         stream_text += self._finish_filtered_text(self._stream_filter)
         visible_text += self._finish_filtered_text(self._visible_filter)
@@ -341,7 +346,7 @@ class BailingHybridOutputParserSession:
                             "arguments": call.function.arguments,
                         }
                     )
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:
                 logger.debug("Ling tool-call parse failed: %s", e)
 
         return OutputParserFinalizeResult(
@@ -575,7 +580,7 @@ def _token_id_for_text(tokenizer: Any, text: str) -> int | None:
     return None
 
 
-class DeepSeekV4OutputParserSession:
+class DeepSeekV4OutputParserSession(_BaseToolFilterParserSession):
     """Parser session for DeepSeek V4 DSML tool-call output.
 
     A completed DSML tool-call block ends the assistant turn. Without a
@@ -584,44 +589,17 @@ class DeepSeekV4OutputParserSession:
     DSML fragments as visible assistant text.
     """
 
+    _filter_label = "DeepSeek V4"
+
     def __init__(self, tokenizer: Any, model_path: str | None = None):
-        self._tokenizer = tokenizer
+        super().__init__(tokenizer, model_path)
         self._tool_start = (
             getattr(tokenizer, "tool_call_start", None) or _DEEPSEEK_V4_TOOL_CALL_START
         )
         self._tool_end = (
             getattr(tokenizer, "tool_call_end", None) or _DEEPSEEK_V4_TOOL_CALL_END
         )
-        self._raw_text = ""
         self._stopped = False
-        self._detokenizer = create_streaming_detokenizer(tokenizer, model_path)
-        if self._detokenizer is not None:
-            self._detokenizer.reset()
-
-        try:
-            from ..api.tool_calling import ToolCallStreamFilter
-
-            self._stream_filter = ToolCallStreamFilter(tokenizer)
-            self._visible_filter = ToolCallStreamFilter(tokenizer)
-        except Exception as e:  # noqa: BLE001
-            logger.debug("DeepSeek V4 stream filter unavailable: %s", e)
-            self._stream_filter = None
-            self._visible_filter = None
-
-    def _decode_token(self, token_id: int) -> str:
-        return _decode_output_token(self._tokenizer, self._detokenizer, token_id)
-
-    def _filtered_text(self, text: str, tool_filter: Any) -> str:
-        if not text:
-            return ""
-        if tool_filter is not None:
-            return tool_filter.feed(text)
-        return text
-
-    def _finish_filtered_text(self, tool_filter: Any) -> str:
-        if tool_filter is None:
-            return ""
-        return tool_filter.finish()
 
     def _trim_at_first_tool_block_end(self, text: str) -> tuple[str, bool]:
         start_idx = text.find(self._tool_start)
@@ -655,9 +633,8 @@ class DeepSeekV4OutputParserSession:
     def finalize(self) -> OutputParserFinalizeResult:
         stream_text = ""
         visible_text = ""
-        if self._detokenizer is not None and not self._stopped:
-            self._detokenizer.finalize()
-            final_text = self._detokenizer.last_segment
+        if not self._stopped:
+            final_text = self._finalize_detokenizer_segment()
             if final_text:
                 prev_len = len(self._raw_text)
                 combined = self._raw_text + final_text
@@ -684,7 +661,7 @@ class DeepSeekV4OutputParserSession:
                         "arguments": call.function.arguments,
                     }
                 )
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.debug("DeepSeek V4 tool-call parse failed: %s", e)
 
         return OutputParserFinalizeResult(
@@ -695,30 +672,15 @@ class DeepSeekV4OutputParserSession:
         )
 
 
-class MiniMaxM3OutputParserSession:
+class MiniMaxM3OutputParserSession(_BaseToolFilterParserSession):
     """Parser session for MiniMax M3 XML-style tool calls."""
 
+    _filter_label = "MiniMax M3"
+
     def __init__(self, tokenizer: Any, model_path: str | None = None):
-        self._tokenizer = tokenizer
-        self._raw_text = ""
-        self._detokenizer = create_streaming_detokenizer(tokenizer, model_path)
-        if self._detokenizer is not None:
-            self._detokenizer.reset()
-
-        try:
-            from ..api.tool_calling import ToolCallStreamFilter
-
-            self._stream_filter = ToolCallStreamFilter(tokenizer)
-            self._visible_filter = ToolCallStreamFilter(tokenizer)
-        except Exception as e:  # noqa: BLE001
-            logger.debug("MiniMax M3 stream filter unavailable: %s", e)
-            self._stream_filter = None
-            self._visible_filter = None
+        super().__init__(tokenizer, model_path)
         self._stream_normalizer = _MiniMaxM3ProtocolNormalizer()
         self._visible_normalizer = _MiniMaxM3ProtocolNormalizer()
-
-    def _decode_token(self, token_id: int) -> str:
-        return _decode_output_token(self._tokenizer, self._detokenizer, token_id)
 
     def _filtered_text(
         self,
@@ -765,21 +727,19 @@ class MiniMaxM3OutputParserSession:
     def finalize(self) -> OutputParserFinalizeResult:
         stream_text = ""
         visible_text = ""
-        if self._detokenizer is not None:
-            self._detokenizer.finalize()
-            final_text = self._detokenizer.last_segment
-            if final_text:
-                self._raw_text += final_text
-                stream_text += self._filtered_text(
-                    final_text,
-                    self._stream_filter,
-                    self._stream_normalizer,
-                )
-                visible_text += self._filtered_text(
-                    final_text,
-                    self._visible_filter,
-                    self._visible_normalizer,
-                )
+        final_text = self._finalize_detokenizer_segment()
+        if final_text:
+            self._raw_text += final_text
+            stream_text += self._filtered_text(
+                final_text,
+                self._stream_filter,
+                self._stream_normalizer,
+            )
+            visible_text += self._filtered_text(
+                final_text,
+                self._visible_filter,
+                self._visible_normalizer,
+            )
 
         stream_text += self._finish_filtered_text(
             self._stream_filter,
@@ -897,20 +857,12 @@ def _append_missing_json_object_closers(payload: str) -> str | None:
     return payload + "}" * depth
 
 
-class _InklingChannelSplitter:
-    """Streaming splitter for inkling's channel protocol.
+class ChannelProtocolSplitter:
+    """Shared streaming splitter for header/marker-based channel protocols."""
 
-    The assistant turn is a sequence of blocks::
-
-        [<|message_model|>][HEAD]<|content_*|>BODY<|end_message|> ... \
-<|content_model_end_sampling|>
-
-    ``HEAD`` only occurs for tool calls (the function name before
-    ``<|content_invoke_tool_json|>``). Thinking bodies surface on the
-    stream inside oMLX's ``<think>``/``</think>`` markers, text bodies on
-    stream+visible, tool JSON is suppressed (parsed at finalize from the
-    raw text).
-    """
+    _markers: tuple[str, ...] = ()
+    _head_flush_limit: int | None = None
+    _text_channels: tuple[str, ...] = ("text", "thinking")
 
     def __init__(self) -> None:
         self._buffer = ""
@@ -920,28 +872,28 @@ class _InklingChannelSplitter:
         self.stopped = False
 
     def _partial_suffix_len(self, text: str) -> int:
-        max_len = min(len(text), max(len(m) for m in _INKLING_MARKERS) - 1)
+        max_len = min(len(text), max(len(m) for m in self._markers) - 1)
         for size in range(max_len, 0, -1):
             suffix = text[-size:]
-            if any(m.startswith(suffix) for m in _INKLING_MARKERS):
+            if any(m.startswith(suffix) for m in self._markers):
                 return size
         return 0
 
     def _emit_body(self, text: str) -> tuple[str, str]:
         if not text:
             return "", ""
-        if self._channel in ("text", "xml"):
-            return text, text
-        if self._channel == "thinking":
-            # Thinking flows to BOTH channels wrapped in <think> markers
-            # (minimax pattern): the scheduler accumulates only
-            # visible_text into request.output_text, and the API layer
-            # extracts reasoning_content from the <think> block there.
+        if self._channel in self._text_channels:
             return text, text
         if self._channel == "tool":
             return "", ""
-        # Block head: hold until the next marker classifies it.
         self._head += text
+        if (
+            self._head_flush_limit is not None
+            and len(self._head) > self._head_flush_limit
+        ):
+            head, self._head = self._head, ""
+            self._channel = "text"
+            return head, head
         return "", ""
 
     def _flush_head_as_text(self) -> tuple[str, str]:
@@ -950,51 +902,14 @@ class _InklingChannelSplitter:
             return "", ""
         return head, head
 
+    def _close_think(self) -> tuple[str, str]:
+        if not self._think_open:
+            return "", ""
+        self._think_open = False
+        return "</think>", "</think>"
+
     def _handle_marker(self, marker: str) -> tuple[str, str]:
-        stream = visible = ""
-        if marker == _INKLING_CONTENT_THINKING:
-            s, v = self._flush_head_as_text()
-            stream += s
-            visible += v
-            if not self._think_open:
-                stream += "<think>"
-                visible += "<think>"
-                self._think_open = True
-            self._channel = "thinking"
-        elif marker in (_INKLING_CONTENT_TEXT, _INKLING_CONTENT_XML):
-            s, v = self._flush_head_as_text()
-            stream += s
-            visible += v
-            if self._think_open:
-                # A text block after an unterminated thinking block still
-                # closes the visible thinking span.
-                stream += "</think>"
-                visible += "</think>"
-                self._think_open = False
-            self._channel = "text" if marker == _INKLING_CONTENT_TEXT else "xml"
-        elif marker == _INKLING_CONTENT_TOOL_JSON:
-            # Head was the tool name; the JSON payload is parsed at
-            # finalize from the raw text.
-            self._head = ""
-            self._channel = "tool"
-        elif marker == _INKLING_END_MESSAGE:
-            if self._channel == "thinking" and self._think_open:
-                stream += "</think>"
-                visible += "</think>"
-                self._think_open = False
-            s, v = self._flush_head_as_text()
-            stream += s
-            visible += v
-            self._channel = None
-        elif marker == _INKLING_MESSAGE_MODEL:
-            s, v = self._flush_head_as_text()
-            stream += s
-            visible += v
-            self._channel = None
-        elif marker == _INKLING_END_SAMPLING:
-            self.stopped = True
-            self._channel = None
-        return stream, visible
+        raise NotImplementedError
 
     def feed(self, text: str) -> tuple[str, str]:
         if not text:
@@ -1004,7 +919,7 @@ class _InklingChannelSplitter:
         while True:
             first_idx = -1
             first_marker = None
-            for marker in _INKLING_MARKERS:
+            for marker in self._markers:
                 idx = self._buffer.find(marker)
                 if idx >= 0 and (first_idx < 0 or idx < first_idx):
                     first_idx = idx
@@ -1034,37 +949,25 @@ class _InklingChannelSplitter:
         s, v = self._flush_head_as_text()
         stream += s
         visible += v
-        if self._think_open:
-            stream += "</think>"
-            visible += "</think>"
-            self._think_open = False
-        return stream, visible
+        s, v = self._close_think()
+        return stream + s, visible + v
 
 
-class InklingOutputParserSession:
-    """Parser session for inkling channel output (thinking / text / tool)."""
+class BaseChannelOutputParserSession:
+    """Shared detokenizer and token-loop plumbing for channel-splitter sessions."""
 
-    _TOOL_RE = None  # compiled lazily
-
-    def __init__(self, tokenizer: Any, model_path: str | None = None):
-        import re
-
+    def __init__(
+        self,
+        tokenizer: Any,
+        splitter: ChannelProtocolSplitter,
+        model_path: str | None = None,
+    ):
         self._tokenizer = tokenizer
         self._raw_text = ""
-        self._splitter = _InklingChannelSplitter()
+        self._splitter = splitter
         self._detokenizer = create_streaming_detokenizer(tokenizer, model_path)
         if self._detokenizer is not None:
             self._detokenizer.reset()
-        if InklingOutputParserSession._TOOL_RE is None:
-            InklingOutputParserSession._TOOL_RE = re.compile(
-                re.escape(_INKLING_CONTENT_TOOL_JSON)
-                + r"(.*?)(?:"
-                + re.escape(_INKLING_END_MESSAGE)
-                + r"|"
-                + re.escape(_INKLING_END_SAMPLING)
-                + r"|\Z)",
-                re.S,
-            )
 
     def _decode_token(self, token_id: int) -> str:
         return _decode_output_token(self._tokenizer, self._detokenizer, token_id)
@@ -1083,7 +986,7 @@ class InklingOutputParserSession:
             record_token=not is_stop,
         )
 
-    def finalize(self) -> OutputParserFinalizeResult:
+    def _finalize_channel_stream(self) -> tuple[str, str]:
         stream_text = ""
         visible_text = ""
         if self._detokenizer is not None and not self._splitter.stopped:
@@ -1095,8 +998,79 @@ class InklingOutputParserSession:
                 stream_text += s
                 visible_text += v
         s, v = self._splitter.finish()
-        stream_text += s
-        visible_text += v
+        return stream_text + s, visible_text + v
+
+
+class _InklingChannelSplitter(ChannelProtocolSplitter):
+    """Streaming splitter for inkling's channel protocol."""
+
+    _markers = _INKLING_MARKERS
+    _text_channels = ("text", "xml", "thinking")
+
+    def _handle_marker(self, marker: str) -> tuple[str, str]:
+        stream = visible = ""
+        if marker == _INKLING_CONTENT_THINKING:
+            s, v = self._flush_head_as_text()
+            stream += s
+            visible += v
+            if not self._think_open:
+                stream += "<think>"
+                visible += "<think>"
+                self._think_open = True
+            self._channel = "thinking"
+        elif marker in (_INKLING_CONTENT_TEXT, _INKLING_CONTENT_XML):
+            s, v = self._flush_head_as_text()
+            stream += s
+            visible += v
+            s, v = self._close_think()
+            stream += s
+            visible += v
+            self._channel = "text" if marker == _INKLING_CONTENT_TEXT else "xml"
+        elif marker == _INKLING_CONTENT_TOOL_JSON:
+            self._head = ""
+            self._channel = "tool"
+        elif marker == _INKLING_END_MESSAGE:
+            if self._channel == "thinking":
+                s, v = self._close_think()
+                stream += s
+                visible += v
+            s, v = self._flush_head_as_text()
+            stream += s
+            visible += v
+            self._channel = None
+        elif marker == _INKLING_MESSAGE_MODEL:
+            s, v = self._flush_head_as_text()
+            stream += s
+            visible += v
+            self._channel = None
+        elif marker == _INKLING_END_SAMPLING:
+            self.stopped = True
+            self._channel = None
+        return stream, visible
+
+
+class InklingOutputParserSession(BaseChannelOutputParserSession):
+    """Parser session for inkling channel output (thinking / text / tool)."""
+
+    _TOOL_RE = None  # compiled lazily
+
+    def __init__(self, tokenizer: Any, model_path: str | None = None):
+        import re
+
+        super().__init__(tokenizer, _InklingChannelSplitter(), model_path=model_path)
+        if InklingOutputParserSession._TOOL_RE is None:
+            InklingOutputParserSession._TOOL_RE = re.compile(
+                re.escape(_INKLING_CONTENT_TOOL_JSON)
+                + r"(.*?)(?:"
+                + re.escape(_INKLING_END_MESSAGE)
+                + r"|"
+                + re.escape(_INKLING_END_SAMPLING)
+                + r"|\Z)",
+                re.S,
+            )
+
+    def finalize(self) -> OutputParserFinalizeResult:
+        stream_text, visible_text = self._finalize_channel_stream()
 
         tool_calls: list[dict[str, str]] = []
         for match in InklingOutputParserSession._TOOL_RE.finditer(self._raw_text):

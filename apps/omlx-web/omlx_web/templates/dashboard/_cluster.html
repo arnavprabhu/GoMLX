@@ -192,11 +192,10 @@
                 <p class="text-xs text-neutral-400 mt-3">
                     {{ t('cluster.empty.releases_hint') }}
                 </p>
-                <div class="mt-5 border-t border-neutral-100 pt-4 text-left" data-cluster-manual-add>
+                {% macro manual_add_panel(blurb_key, extra_cls='') %}
+                <div class="mt-5 border-t border-neutral-100 pt-4{{ extra_cls }}" data-cluster-manual-add>
                     <div class="text-xs font-semibold text-neutral-600">{{ t('cluster.manual.add_by_ip') }}</div>
-                    <p class="text-xs text-neutral-400 mt-0.5">
-                        {{ t('cluster.manual.blurb_empty') }}
-                    </p>
+                    <p class="text-xs text-neutral-400 mt-0.5">{{ t(blurb_key) }}</p>
                     <div class="mt-2 flex items-center gap-2">
                         <input type="text" x-model="manualAddr"
                                @keydown.enter="submitManualPeer()"
@@ -213,6 +212,8 @@
                     </div>
                     <div class="text-xs text-red-600 mt-1.5" x-show="manualError" x-text="manualError"></div>
                 </div>
+                {% endmacro %}
+                {{ manual_add_panel('cluster.manual.blurb_empty', ' text-left') }}
                 <div class="mt-5 border-t border-neutral-100 pt-4">
                     {% include "dashboard/_cluster_cuda_guide.html" %}
                 </div>
@@ -241,27 +242,7 @@
                     {{ t('cluster.discovering.nothing_showing') }}
                     <span class="font-medium">{{ t('cluster.discovering.local_network') }}</span>.
                 </p>
-                <div class="mt-5 border-t border-neutral-100 pt-4" data-cluster-manual-add>
-                    <div class="text-xs font-semibold text-neutral-600">{{ t('cluster.manual.add_by_ip') }}</div>
-                    <p class="text-xs text-neutral-400 mt-0.5">
-                        {{ t('cluster.manual.blurb_discovering') }}
-                    </p>
-                    <div class="mt-2 flex items-center gap-2">
-                        <input type="text" x-model="manualAddr"
-                               @keydown.enter="submitManualPeer()"
-                               placeholder="{{ t('cluster.manual.placeholder') }}"
-                               class="flex-1 px-3 py-2 text-xs font-mono border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent"
-                               data-cluster-manual-input>
-                        <button type="button" @click="submitManualPeer()"
-                                :disabled="manualBusy"
-                                class="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-neutral-900 rounded-full hover:bg-neutral-800 disabled:opacity-50 whitespace-nowrap"
-                                data-cluster-manual-submit>
-                            <i data-lucide="plus" class="w-3.5 h-3.5"></i>
-                            <span x-text="manualBusy ? window.t('cluster.manual.checking') : window.t('cluster.manual.add_show_code')"></span>
-                        </button>
-                    </div>
-                    <div class="text-xs text-red-600 mt-1.5" x-show="manualError" x-text="manualError"></div>
-                </div>
+                {{ manual_add_panel('cluster.manual.blurb_discovering') }}
                 <div class="mt-5 border-t border-neutral-100 pt-4">
                     {% include "dashboard/_cluster_cuda_guide.html" %}
                 </div>

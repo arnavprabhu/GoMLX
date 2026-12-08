@@ -95,7 +95,7 @@ AI benchmark tables throw around a lot of jargon. Here is what each metric means
 | [**`Qwen4-35B-A3B-GoMLX-W8S-Q4`**](https://huggingface.co/arnavprabhu/Qwen4-35B-A3B-GoMLX-W8S-Q4) + DFlash2 | **106–149 tok/s** | **3,600 tok/s** (`8.9 s`) | **3/3 exact** (`47.2 GB` peak RAM) | **10.2 s** |
 
 <details>
-<summary><b>Under the Hood: Full Technical Benchmarks &amp; Kernel Details (for developers)</b></summary>
+<summary><b>Under the Hood: Full Technical Benchmarks, Kernel &amp; Runtime Optimizations (for developers)</b></summary>
 
 ### How It Works
 - **Symmetric Block-Integer (`W8S` / `W6S` / `W4S`, `GS=128`):** Zero bias metadata, zero activation code sums (`Ra`), exact `INT32` accumulation across 8 Metal 4 NAX steps (`51.0 TOPS` `W8S`, `45.7 TOPS` `W4S`, `42.2 TOPS` `W6S` vs `30.5 TFLOPS` BF16/FP8-dequant ceiling on a 20-core M5 Pro).
@@ -123,6 +123,31 @@ AI benchmark tables throw around a lot of jargon. Here is what each metric means
 | GoMLX Lossless (`oQ4e-mtp` + DFlash2 + QSA fix) | 111.4 (greedy) | 168.4 tok/s | 3,096 tok/s | 3,085 tok/s | 3/3 @ 2,657 tok/s (`48.0s`) | 40.8 / 46.2 GB |
 | GoMLX M5 INT8 NAX (`oQ4e-mtp` + A8 prefill) | 113.8 (142.2 peak) | 175.2 tok/s | 3,568 tok/s | 3,577 tok/s | 3/3 @ 3,051 tok/s (`41.8s`) | 40.8 / 46.2 GB |
 | `Qwen4-35B-A3B-GoMLX-W8S-Q4` (`260 W8S + Q4 MoE`) | 106.3 (**149.0 peak**) | 163.7 tok/s | **3,581 tok/s** | **3,600 tok/s** | 3/3 @ **3,303** (64K) / 2,993 (128K, `41.6s`) | 40.8 / 47.2 GB |
+
+### Runtime, Cache &amp; Startup Optimizations (Apple M5 Pro)
+
+| Area / Symbol | Before → After | Speedup |
+|---|---|---:|
+| SSD cache LRU scan (`omlx/cache/paged_ssd_cache.py`) | `85.56 ms -> 0.070 ms` | **1,222.3x** |
+| `BatchTurboQuantKVCache.make_mask` (`omlx/turboquant_kv.py`) | `1.29 ms -> 0.009 ms` | **143.3x** |
+| `BatchTurboQuantKVCache.extract` (`omlx/turboquant_kv.py`) | `11.25 ms -> 0.199 ms` | **56.5x** |
+| Cold import: `import omlx.turboquant_kv` | `1,863.6 ms -> 35.08 ms` | **53.1x** |
+| Cold import: `import omlx.engine.tts` | `3,658 ms -> 89.5 ms` | **40.9x** |
+| Cold import: `import omlx.scheduler` | `1,540 ms -> 117.1 ms` | **13.2x** |
+| Prefix cache 128K cold miss | — | **27.3x** |
+| Prefix index build ($O(B^2) \to O(B)$, `B=8192`) | — | **26.4x** |
+| Batched SSD save/restore | — | **3.1x–4.9x** |
+| `ToolCallStreamFilter.feed` code/prose fast-path | — | **22.3x** |
+| `Affine4KVCache.attention` fallback | — | **11.0x** |
+| `scheduler._reserve_prefill_capacity` | — | **9.0x** |
+| Per-token SSE chunk encoders | — | **4.5x–6.1x** |
+| `model_discovery._register_model` | — | **6.0x** fewer JSON parses |
+| `m5_gather_qmm` NAX crossover above `M=128` | — | **up to 2.9x** at `M=16..128` |
+| `settings._scan_safetensors_bytes` | — | **2.1x** |
+
+### Codebase Streamlining
+
+- **-27,572 net production LOC deleted** (**-52,600 gross lines** removed across **254 files**) by extracting shared Metal, layer, engine, eval, and web helpers with zero regressions across the test suite.
 
 </details>
 
@@ -562,6 +587,19 @@ cd omlx
 make dev
 pytest
 ```
+
+### Testing &amp; Verification
+
+See [docs/TESTING.md](docs/TESTING.md) for the full test layout and targeted suites, including:
+
+- **Formal verification (`tests/formal/`)**: **70 Z3 SMT invariants** across runtime/cache/memory/cluster (`tests/formal/test_formal_runtime_invariants.py`, 34 invariants) and quantization/kernels/API/streaming (`tests/formal/test_formal_math_api_invariants.py`, 36 invariants), plus **18 live conformance tests** (`tests/formal/test_formal_live_conformance.py`) covering 18 fixed production bugs (including 4 rebuilt Metal/C++ kernel fixes: `t5_qmv` bf16/f32 loads, `t5_qmv_wide` `M=0/1`, `sym_dequant` contiguity, and `oq_a8` layout-0 shape).
+  ```bash
+  python -m pytest tests/formal/   # requires z3-solver
+  ```
+- **Historical bug property-based testing (`tests/property/`)**: **80 Hypothesis property tests and `RuleBasedStateMachine`s** across 10 modules mapping **100% of 2,732 historical bug-fix commits** across **13 subsystems / 59 families** via `tests/property/bug_catalog_manifest.json` (enforced by `tests/property/test_catalog_coverage.py`). Covers 3 newly uncovered and fixed bugs (`apply_min_p(0.0)`, `RealtimeTranscriptionSession.feed_pcm16` odd-byte chunks, and `BatchTurboQuantKVCache.filter` negative `_phys_end`).
+  ```bash
+  python -m pytest tests/property/ # requires hypothesis
+  ```
 
 ### Web UI
 

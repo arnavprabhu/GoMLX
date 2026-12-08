@@ -254,6 +254,19 @@ def _patch_vlm_language_model(g4_lang: Any) -> None:
         """
         return_hidden = kwargs.pop("return_hidden", False)
         kwargs.pop("n_confirmed", None)
+        def _run_with_captures(layer_ids, pick_ids):
+            out = original_call(
+                self,
+                inputs,
+                inputs_embeds,
+                mask,
+                cache,
+                capture_layer_ids=layer_ids,
+                **kwargs,
+            )
+            by_layer = dict(zip(layer_ids, out.hidden_states))
+            return out, [by_layer[i] for i in pick_ids]
+
         if not return_hidden:
             requested = kwargs.pop("capture_layer_ids", None)
             scope = drafter.scope_uids
@@ -272,38 +285,17 @@ def _patch_vlm_language_model(g4_lang: Any) -> None:
                 )
             # The stock forward returns captures in layer order; the drafter
             # concatenates them in its own order.
-            layer_ids = sorted(set(requested))
-            out = original_call(
-                self,
-                inputs,
-                inputs_embeds,
-                mask,
-                cache,
-                capture_layer_ids=layer_ids,
-                **kwargs,
-            )
-            by_layer = dict(zip(layer_ids, out.hidden_states))
-            captures = [by_layer[i] for i in requested]
+            out, captures = _run_with_captures(sorted(set(requested)), requested)
             if observe:
                 drafter.observe(scope, captures)
                 return out
             return dataclasses.replace(out, hidden_states=captures)
         requested = list(kwargs.pop("capture_layer_ids", None) or [])
         last = len(self.model.layers) - 1
-        layer_ids = sorted({*requested, last})
-        out = original_call(
-            self,
-            inputs,
-            inputs_embeds,
-            mask,
-            cache,
-            capture_layer_ids=layer_ids,
-            **kwargs,
-        )
-        by_layer = dict(zip(layer_ids, out.hidden_states))
+        out, picked = _run_with_captures(sorted({*requested, last}), [*requested, last])
         return LanguageModelOutput(
             logits=out.logits,
-            hidden_states=[by_layer[i] for i in requested] + [by_layer[last]],
+            hidden_states=picked,
             gdn_states=[],
         )
 

@@ -1,6 +1,6 @@
 # Test layout
 
-Server tests live in `tests/` and must not depend on `apps/`: after the full run, CI deletes `apps/`, collects the server tests again, and starts `omlx serve` to check the API-only fallback. Web UI tests live in `apps/omlx-web/tests/` and the macOS app's Python tests in `apps/omlx-mac/Tests/python/`. A plain `pytest` runs all three through `testpaths`.
+Server tests live in `tests/` and must not depend on `apps/`: after the full run, CI deletes `apps/`, collects the server tests again, and starts `omlx serve` to check the API-only fallback. Formal verification suites live in `tests/formal/` (requiring `z3-solver`) and Hypothesis property-based suites live in `tests/property/` (requiring `hypothesis`). Web UI tests live in `apps/omlx-web/tests/` and the macOS app's Python tests in `apps/omlx-mac/Tests/python/`. A plain `pytest` runs all three through `testpaths`.
 
 Run `node --test` from `apps/omlx-web/tests/` to discover the standalone dashboard script tests. `test_admin_network_auth_ui.py` runs `network_auth_ui_runner.cjs` with backend-generated cases on stdin.
 
@@ -301,3 +301,17 @@ Run `python -m pytest -q tests/test_gpu_power.py` to check the GPU power limiter
 Run `python -m pytest -q tests/test_prefill_helper.py` for the host side: splits against an unsplit prefill on small models of each family, the SSH and control-channel transports with fake helpers, GPU budgets, and the link-aware layer choice. `test_payload_matches_the_contract_fixture` compares each family's boundary, state and prefix arrays with the recorded fixture in `tests/fixtures/prefill_contract/<family>/`. When it fails because the arrays changed on purpose, raise the adapter's `contract` and record again with `python tests/fixtures/record_prefill_contract.py <family> --force`; a Linux helper is then refused for the family until its own contract is raised too.
 
 Run `python -m pytest -q apps/omlx-cuda-helper/tests` for the Linux helper. `test_protocol.py` pairs the helper with a real `PairingManager` and drives its control channel with the host's `agent` module, `test_chain.py` runs two stage processes with a fake family, and the per-family files replay the same contract fixtures through the helper's own implementation. On CUDA, `test_qwen3_5.py` also checks that an oQh linear equals its weight rotated back and that the rotation has the host's bits, `test_qwen4_exp.py` checks the oQh expert kernel against the experts rebuilt dense, and `test_glm5_next.py` runs GLM-5.3 oQh experts through it. They need no NVIDIA GPU: on a Mac the stages run on Metal, and on the helper machine the same files run on CUDA. CI does not run this folder.
+
+# Formal verification tests (Z3)
+
+Run `python -m pytest tests/formal/` (requires `z3-solver`) to verify **70 Z3 SMT invariants** and **18 live conformance tests**:
+
+- `tests/formal/test_formal_runtime_invariants.py`: proves **34 Z3 SMT invariants** across runtime scheduling, paged/SSD cache state, memory accounting, and cluster behavior.
+- `tests/formal/test_formal_math_api_invariants.py`: proves **36 Z3 SMT invariants** across quantization arithmetic, custom kernel indexing/shapes, API schemas, and streaming behavior.
+- `tests/formal/test_formal_live_conformance.py`: runs **18 live conformance tests** verifying 18 fixed production bugs, including 4 rebuilt Metal/C++ kernel fixes (`t5_qmv` bf16/f32 loads, `t5_qmv_wide` `M=0/1`, `sym_dequant` contiguity, and `oq_a8` layout-0 shape).
+
+# Historical bug property-based tests (Hypothesis)
+
+Run `python -m pytest tests/property/` (requires `hypothesis`) to run **80 Hypothesis property tests and `RuleBasedStateMachine`s** across 10 modules (`test_prop_admin_settings_discovery_auth.py`, `test_prop_api_adapters_and_streaming.py`, `test_prop_cache_and_ssd.py`, `test_prop_cluster_and_prefill_helper.py`, `test_prop_engines_and_speculative.py`, `test_prop_memory_and_enforcer.py`, `test_prop_patches_utils_eval_ui.py`, `test_prop_quantization_and_kernels.py`, `test_prop_scheduler_and_batching.py`, and `test_prop_tool_calling_and_thinking.py`).
+
+`tests/property/bug_catalog_manifest.json` maps **100% of 2,732 historical bug-fix commits** across **13 subsystems / 59 families**, enforced by `tests/property/test_catalog_coverage.py`. The suite also guards 3 newly uncovered and fixed bugs (`apply_min_p(0.0)`, `RealtimeTranscriptionSession.feed_pcm16` odd-byte chunks, and `BatchTurboQuantKVCache.filter` negative `_phys_end`).

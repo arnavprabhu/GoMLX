@@ -489,7 +489,19 @@ _GEMV_FP8_NB = r"""
         if (lane < 4) for (int b = 0; b < NB; ++b) ya[b * NA + row0 + lane] = bfloat16_t(acc[lane * NB + b]);
     }
 """
-_WQB_ROPE_NB = r"""
+_WQB_ROPE_PAIR = r"""
+        const uint d = (ROW_BASE + 2 * pr) % HD;
+        if (d >= uint(HD - RD)) {
+            const uint p = (d - (HD - RD)) / 2;
+            const float cs = cosv[b * (RD / 2) + p], sn = sinv[b * (RD / 2) + p];
+            const float ra = a * cs - c * sn, rc = a * sn + c * cs;
+            a = ra; c = rc;
+        }
+        y[b * N + ROW_BASE + 2 * pr] = bfloat16_t(a);
+        y[b * N + ROW_BASE + 2 * pr + 1] = bfloat16_t(c);"""
+
+_WQB_ROPE_NB = (
+    r"""
     const uint lane = thread_index_in_simdgroup;
     const uint row0 = (threadgroup_position_in_grid.x * 2 + simdgroup_index_in_threadgroup) * 4;
     if (row0 >= uint(N)) return;
@@ -497,18 +509,12 @@ _WQB_ROPE_NB = r"""
     W_ROWS_NB(K, 4, NB, w, sc, bi, row0, x, uint(K), lane, acc);
     if (lane < 2 * NB) {
         const uint b = lane / 2, pr = lane % 2;      // request b, RoPE pair (row0 + 2 pr, +1)
-        float a = float(bfloat16_t(acc[(2 * pr) * NB + b])), c = float(bfloat16_t(acc[(2 * pr + 1) * NB + b]));
-        const uint d = (row0 + 2 * pr) % HD;
-        if (d >= uint(HD - RD)) {
-            const uint p = (d - (HD - RD)) / 2;
-            const float cs = cosv[b * (RD / 2) + p], sn = sinv[b * (RD / 2) + p];
-            const float ra = a * cs - c * sn, rc = a * sn + c * cs;
-            a = ra; c = rc;
-        }
-        y[b * N + row0 + 2 * pr] = bfloat16_t(a);
-        y[b * N + row0 + 2 * pr + 1] = bfloat16_t(c);
+        float a = float(bfloat16_t(acc[(2 * pr) * NB + b])), c = float(bfloat16_t(acc[(2 * pr + 1) * NB + b]));"""
+    + _WQB_ROPE_PAIR.replace("ROW_BASE", "row0")
+    + """
     }
 """
+)
 _WOA_NB = r"""
     threadgroup float yb[NB][32];
     const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
@@ -547,7 +553,8 @@ _GEMV_FP8_MMA = r"""
         else ya[b * NA + r0 + r] = bfloat16_t(v);
     }
 """
-_WQB_ROPE_MMA = r"""
+_WQB_ROPE_MMA = (
+    r"""
     constexpr int CT = (NB + 7) / 8, NB0 = NB < 8 ? NB : 8, NB16 = NB > 8 ? NB : 9;   // column tiles of <= 8 vectors
     threadgroup float red[CT * KS * 64], tile[CT][64];
     const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup, tid = thread_index_in_threadgroup;
@@ -557,18 +564,12 @@ _WQB_ROPE_MMA = r"""
     for (uint i = tid; i < uint(4 * NB); i += KS * 32) {
         const uint pr = i % 4, b = i / 4;                 // request b, RoPE pair (r0 + 2 pr, +1)
         const threadgroup float* tb = tile[b / 8];
-        float a = float(bfloat16_t(tb[(2 * pr) * 8 + b % 8])), c = float(bfloat16_t(tb[(2 * pr + 1) * 8 + b % 8]));
-        const uint d = (r0 + 2 * pr) % HD;
-        if (d >= uint(HD - RD)) {
-            const uint p = (d - (HD - RD)) / 2;
-            const float cs = cosv[b * (RD / 2) + p], sn = sinv[b * (RD / 2) + p];
-            const float ra = a * cs - c * sn, rc = a * sn + c * cs;
-            a = ra; c = rc;
-        }
-        y[b * N + r0 + 2 * pr] = bfloat16_t(a);
-        y[b * N + r0 + 2 * pr + 1] = bfloat16_t(c);
+        float a = float(bfloat16_t(tb[(2 * pr) * 8 + b % 8])), c = float(bfloat16_t(tb[(2 * pr + 1) * 8 + b % 8]));"""
+    + _WQB_ROPE_PAIR.replace("ROW_BASE", "r0")
+    + """
     }
 """
+)
 _WOA_MMA = r"""
     constexpr int CT = (NB + 7) / 8, NB0 = NB < 8 ? NB : 8, NB16 = NB > 8 ? NB : 9;   // column tiles of <= 8 vectors
     // 32 rows (one act_quant group) per threadgroup: 4 row tiles x KS K-splits

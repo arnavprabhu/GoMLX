@@ -1,0 +1,399 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Property-based tests for Subsystem 5: API Adapters & Streaming (Families 5.1-5.7)."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import math
+import struct
+
+import numpy as np
+from hypothesis import given, strategies as st
+
+from omlx.api.anthropic_models import (
+    AnthropicMessage,
+    AnthropicTool,
+    ContentBlockText,
+    ContentBlockToolResult,
+    ContentBlockToolUse,
+    MessagesRequest,
+    ToolChoice,
+)
+from omlx.api.anthropic_utils import (
+    convert_anthropic_to_internal,
+    convert_anthropic_tools_to_internal,
+    format_sse_event,
+    map_finish_reason_to_stop_reason,
+)
+from omlx.api.body_limit import RequestBodySizeLimitMiddleware
+from omlx.api.embedding_utils import (
+    encode_embedding_base64,
+    find_non_finite_embeddings,
+    truncate_embedding,
+)
+from omlx.api.openai_models import ChatCompletionRequest, Message
+from omlx.api.responses_models import InputItem, ResponsesTool
+from omlx.api.responses_utils import (
+    apply_namespace_tool_aliases,
+    convert_responses_input_to_messages,
+    convert_responses_tools,
+    split_namespace_tool_name,
+)
+from omlx.api.utils import (
+    clean_output_text,
+    find_lone_surrogate,
+    prepare_system_messages_for_template,
+)
+from omlx.engine.audio_utils import audio_to_wav_bytes, wav_bytes_to_pcm_frames
+from omlx.server import _chat_keepalive_chunk, _completion_keepalive_chunk
+
+
+# ---------------------------------------------------------------------------
+# Family 5.1: HTTP Server Lifecycle, Body Limits & Middleware Validation
+# ---------------------------------------------------------------------------
+
+
+@given(
+    limit=st.integers(min_value=64, max_value=512),
+    payload_size=st.integers(min_value=0, max_value=1024),
+)
+def test_body_size_limit_middleware_enforces_cap(limit: int, payload_size: int) -> None:
+    statuses: list[int] = []
+
+    async def inner_app(scope, receive, send):
+        while True:
+            msg = await receive()
+            if not msg.get("more_body", False):
+                break
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"{}"})
+
+    mw = RequestBodySizeLimitMiddleware(inner_app, max_bytes=limit)
+    body = b"x" * payload_size
+
+    async def _run():
+        sent_body = False
+
+        async def receive():
+            nonlocal sent_body
+            if not sent_body:
+                sent_body = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(msg):
+            if msg["type"] == "http.response.start":
+                statuses.append(msg["status"])
+
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "path": "/echo",
+            "headers": [(b"content-length", str(payload_size).encode())],
+        }
+        await mw(scope, receive, send)
+
+    asyncio.run(_run())
+    if payload_size > limit:
+        assert statuses == [413]
+    else:
+        assert statuses == [200]
+
+
+# ---------------------------------------------------------------------------
+# Family 5.2: OpenAI Chat/Completions Request Validation & Usage Accounting
+# ---------------------------------------------------------------------------
+
+
+@given(
+    prefix=st.text(alphabet=st.characters(blacklist_categories=("Cs",)), min_size=0, max_size=12),
+    surrogate_cp=st.integers(min_value=0xD800, max_value=0xDFFF),
+    valid_supp=st.text(
+        alphabet=st.characters(min_codepoint=0x10000, max_codepoint=0x10FFFF),
+        min_size=0,
+        max_size=4,
+    ),
+    mid_sys=st.text(alphabet=st.characters(blacklist_categories=("Cs",)), min_size=1, max_size=12),
+    preserves_mid=st.booleans(),
+)
+def test_find_lone_surrogate_and_prepare_system_messages(
+    prefix: str,
+    surrogate_cp: int,
+    valid_supp: str,
+    mid_sys: str,
+    preserves_mid: bool,
+) -> None:
+    clean_val = {"a": prefix + valid_supp, "b": [prefix]}
+    assert find_lone_surrogate(clean_val) is None
+
+    bad_val = {"a": [prefix + chr(surrogate_cp)]}
+    found = find_lone_surrogate(bad_val)
+    assert found is not None
+
+    req = ChatCompletionRequest(
+        model="m",
+        messages=[
+            Message(role="system", content="sys0"),
+            Message(role="user", content="u1"),
+            Message(role="system", content=mid_sys),
+            Message(role="user", content="u2"),
+        ],
+    )
+    assert len(req.messages) == 4
+
+    class _Tok:
+        chat_template = (
+            "{% for m in messages %}{{ m.role }}:{{ m.content }}{% endfor %}"
+            if preserves_mid
+            else "{% if messages[0].role == 'system' %}{{ messages[0].content }}{% endif %}"
+        )
+
+    msgs = [
+        {"role": "system", "content": "sys0"},
+        {"role": "user", "content": "u1"},
+        {"role": "system", "content": mid_sys},
+        {"role": "user", "content": "u2"},
+    ]
+    out = prepare_system_messages_for_template(
+        msgs, _Tok(), unsupported_mid_system_policy="merge"
+    )
+    assert isinstance(out, list) and len(out) >= 2
+    assert clean_output_text("hello") == "hello"
+
+
+# ---------------------------------------------------------------------------
+# Family 5.3: Anthropic /v1/messages Schema, Tool Order & SSE Translation
+# ---------------------------------------------------------------------------
+
+
+@given(
+    reverse_results=st.booleans(),
+    trailing_assistant_text=st.text(
+        alphabet=st.characters(whitelist_categories=("Lu", "Ll", "Nd"), max_codepoint=127),
+        min_size=1,
+        max_size=16,
+    ),
+    finish_reason=st.sampled_from(["stop", "length", "tool_calls", None]),
+    has_tools=st.booleans(),
+)
+def test_anthropic_conversion_tool_result_order_and_finish_reason(
+    reverse_results: bool,
+    trailing_assistant_text: str,
+    finish_reason: str | None,
+    has_tools: bool,
+) -> None:
+    tool_uses = [
+        ContentBlockToolUse(type="tool_use", id="call_1", name="fn_a", input={"x": 1}),
+        ContentBlockToolUse(type="tool_use", id="call_2", name="fn_b", input={"y": 2}),
+    ]
+    tool_results = [
+        ContentBlockToolResult(type="tool_result", tool_use_id="call_1", content="res1"),
+        ContentBlockToolResult(type="tool_result", tool_use_id="call_2", content="res2"),
+    ]
+    if reverse_results:
+        tool_results = list(reversed(tool_results))
+
+    class _ToolTok:
+        has_tool_calling = True
+        chat_template = "{% for m in messages %}{% if m.role == 'tool' %}{{ m.content }}{% endif %}{% endfor %}"
+
+    req = MessagesRequest(
+        model="claude-test",
+        max_tokens=128,
+        messages=[
+            AnthropicMessage(role="user", content="hi"),
+            AnthropicMessage(role="assistant", content=tool_uses),
+            AnthropicMessage(role="user", content=tool_results),
+            AnthropicMessage(role="assistant", content=[ContentBlockText(type="text", text=trailing_assistant_text)]),
+        ],
+        tools=[
+            AnthropicTool(name="fn_a", description="d", input_schema={"type": "object"}),
+            AnthropicTool(name="fn_b", description="d", input_schema={"type": "object"}),
+        ],
+        tool_choice=ToolChoice(type="auto"),
+    )
+    internal = convert_anthropic_to_internal(req, tokenizer=_ToolTok())
+    tool_msgs = [m for m in internal if m.get("role") == "tool"]
+    assert [m["tool_call_id"] for m in tool_msgs] == ["call_1", "call_2"]
+    assert internal[-1]["role"] == "assistant"
+    assert internal[-1].get("partial") is True
+
+    # tool_choice="none" still converts tool schemas deterministically
+    conv_tools = convert_anthropic_tools_to_internal(req.tools)
+    assert conv_tools is not None and len(conv_tools) == 2
+
+    stop_reason = map_finish_reason_to_stop_reason(finish_reason, has_tool_calls=has_tools)
+    assert stop_reason in {"end_turn", "max_tokens", "tool_use", "stop_sequence", None}
+
+    sse = format_sse_event("ping", {"type": "ping"})
+    assert sse.startswith("event: ping\ndata: ") and sse.endswith("\n\n")
+
+
+# ---------------------------------------------------------------------------
+# Family 5.4: Audio/Speech (STT/TTS/STS) & Realtime Session Routing
+# ---------------------------------------------------------------------------
+
+
+@given(
+    sample_rate=st.sampled_from([8000, 16000, 22050, 44100, 48000]),
+    channels=st.integers(min_value=1, max_value=4),
+    n_frames=st.integers(min_value=16, max_value=256),
+    corrupt_bytes=st.binary(min_size=0, max_size=24),
+)
+def test_wav_roundtrip_preserves_channels_rate_and_rejects_corrupt(
+    sample_rate: int,
+    channels: int,
+    n_frames: int,
+    corrupt_bytes: bytes,
+) -> None:
+    arr = np.linspace(-0.5, 0.5, n_frames * channels, dtype=np.float32)
+    if channels > 1:
+        arr = arr.reshape(n_frames, channels)
+    wav_bytes = audio_to_wav_bytes(arr, sample_rate)
+    sr, ch, sw, pcm = wav_bytes_to_pcm_frames(wav_bytes)
+    assert sr == sample_rate
+    assert ch == channels
+    assert sw == 2
+    assert len(pcm) == n_frames * channels * 2
+
+    if not corrupt_bytes.startswith(b"RIFF"):
+        try:
+            wav_bytes_to_pcm_frames(corrupt_bytes)
+            raise AssertionError("Expected ValueError/Exception for malformed WAV bytes")
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Family 5.5: OpenAI Responses API State, Namespace Tools & Schema
+# ---------------------------------------------------------------------------
+
+
+@given(
+    ns=st.from_regex(r"[a-z]{2,8}", fullmatch=True),
+    fn=st.from_regex(r"[a-z]{2,8}", fullmatch=True),
+    preserve_images=st.booleans(),
+)
+def test_responses_namespace_tools_and_vision_stripping(
+    ns: str,
+    fn: str,
+    preserve_images: bool,
+) -> None:
+    tools = [
+        ResponsesTool(
+            type="namespace",
+            name=ns,
+            description="ns",
+            tools=[
+                ResponsesTool(
+                    type="function",
+                    name=fn,
+                    description="test",
+                    parameters={"type": "object"},
+                )
+            ],
+        )
+    ]
+    aliases: dict[str, tuple[str, str]] = {}
+    converted = convert_responses_tools(tools, aliases=aliases)
+    assert converted is not None and len(converted) == 1
+    wire_name = converted[0]["function"]["name"]
+    got_ns, got_fn = split_namespace_tool_name(wire_name, aliases=aliases)
+    assert got_ns == ns and got_fn == fn
+
+    msgs = [
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": wire_name, "arguments": "{}"}}
+            ],
+        }
+    ]
+    apply_namespace_tool_aliases(msgs, aliases)
+
+    items = [
+        InputItem(
+            type="message",
+            role="user",
+            content=[
+                {"type": "input_text", "text": "describe"},
+                {"type": "input_image", "image_url": "data:image/png;base64,AAAA"},
+            ],
+        )
+    ]
+    out_msgs = convert_responses_input_to_messages(items, preserve_images=preserve_images)
+    assert len(out_msgs) == 1
+    content = out_msgs[0]["content"]
+    if not preserve_images:
+        assert isinstance(content, str)
+    else:
+        assert isinstance(content, list)
+        assert any(p.get("type") == "input_image" for p in content if isinstance(p, dict))
+
+
+# ---------------------------------------------------------------------------
+# Family 5.6: Embeddings, Reranking Scores & Multimodal Content Parts
+# ---------------------------------------------------------------------------
+
+
+@given(
+    vec=st.lists(
+        st.one_of(
+            st.floats(min_value=-10.0, max_value=10.0, allow_nan=False, allow_infinity=False),
+            st.sampled_from([float("nan"), float("inf"), float("-inf")]),
+        ),
+        min_size=4,
+        max_size=32,
+    ),
+    dim_choice=st.integers(min_value=1, max_value=32),
+)
+def test_embedding_utils_base64_nonfinite_and_matryoshka_truncation(
+    vec: list[float],
+    dim_choice: int,
+) -> None:
+    has_bad = any(not math.isfinite(x) for x in vec)
+    bad_idx = find_non_finite_embeddings([vec])
+    if has_bad:
+        assert bad_idx == [0]
+        return
+    assert bad_idx == []
+
+    b64 = encode_embedding_base64(vec)
+    raw = base64.b64decode(b64)
+    assert len(raw) == 4 * len(vec)
+    unpacked = list(struct.unpack(f"<{len(vec)}f", raw))
+    for a, b in zip(vec, unpacked):
+        assert math.isclose(a, b, rel_tol=1e-6, abs_tol=1e-6)
+
+    target_dim = min(dim_choice, len(vec))
+    trunc = truncate_embedding(vec, target_dim)
+    assert len(trunc) == target_dim
+    raw_norm_sq = sum(x * x for x in vec[:target_dim])
+    norm_sq = sum(x * x for x in trunc)
+    if target_dim < len(vec) and raw_norm_sq > 1e-30:
+        assert math.isclose(math.sqrt(norm_sq), 1.0, rel_tol=1e-4, abs_tol=1e-4)
+    elif target_dim >= len(vec):
+        assert trunc == vec
+
+
+# ---------------------------------------------------------------------------
+# Family 5.7: SSE Streaming, Keepalive Errors & Client Disconnects
+# ---------------------------------------------------------------------------
+
+
+@given(
+    rid=st.from_regex(r"chatcmpl-[a-z0-9]{4,12}", fullmatch=True),
+    model=st.text(alphabet=st.characters(blacklist_categories=("Cs",)), min_size=1, max_size=24),
+)
+def test_sse_keepalive_chunk_framing_and_model_metadata(
+    rid: str,
+    model: str,
+) -> None:
+    for frame in (_chat_keepalive_chunk(rid, model), _completion_keepalive_chunk(rid, model)):
+        assert frame.startswith("data: ")
+        assert frame.endswith("\n\n")
+        payload = json.loads(frame[len("data: ") : -2])
+        assert payload["id"] == rid
+        assert payload["model"] == model

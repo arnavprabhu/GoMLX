@@ -197,17 +197,9 @@ def _fused_mse_multirow_2pass1_kernel(key_bits: int, val_bits: int, dim: int):
     )
 
 
-def _fused_multirow_mse_attention(
+def _prepare_mse_context(
     real_cache, queries, keys_state, values_state, scale, total
 ):
-    """Run MTP verify attention through the fused multi-row kernel.
-
-    Rows run in groups of ``_FUSED_MULTIROW_MAX_Q_ROWS``, each over the same
-    packed buffers with its own causal end, so a wide verify window never
-    unpacks the KV into dense arrays. Returns None when the states/codecs are
-    outside the kernel envelope (non-MSE codecs, fractional bits, mismatched
-    dims); the caller falls back to the fold / one-shot paths.
-    """
     from mlx_vlm import turboquant as _tq
 
     key_codec = getattr(real_cache, "key_codec", None)
@@ -222,18 +214,51 @@ def _fused_multirow_mse_attention(
         and isinstance(values_state, _tq.TurboQuantMSEState)
     ):
         return None
-    if key_codec.bits != int(key_codec.bits) or value_codec.bits != int(
-        value_codec.bits
-    ):
+    kb, vb = key_codec.bits, value_codec.bits
+    if kb != int(kb) or vb != int(vb):
         return None
-
     B, n_q_heads, L, D = queries.shape
-    if key_codec.dim != D or value_codec.dim != D:
-        return None
-    if keys_state.norms.shape[0] != B:
+    if key_codec.dim != D or value_codec.dim != D or keys_state.norms.shape[0] != B:
         return None
     n_kv_heads = keys_state.norms.shape[1]
+    if n_q_heads % n_kv_heads:
+        return None
+    keys_full, values_full = _full_states(real_cache, keys_state, values_state, total)
     n_repeats = n_q_heads // n_kv_heads
+    grouped = (queries * scale).reshape(B, n_kv_heads, n_repeats, L, D)
+    q_rot = key_codec.prepare_queries(grouped)
+    return _tq, key_codec, value_codec, keys_full, values_full, q_rot, n_kv_heads, n_repeats
+
+
+def _finish_mse_pass2(pass2, inputs, template, n_rows, D):
+    return pass2(
+        inputs=inputs,
+        template=template,
+        grid=(n_rows * 1024, 1, 1),
+        threadgroup=(1024, 1, 1),
+        output_shapes=[(n_rows, D)],
+        output_dtypes=[mx.float32],
+    )[0]
+
+
+def _fused_multirow_mse_attention(
+    real_cache, queries, keys_state, values_state, scale, total
+):
+    """Run MTP verify attention through the fused multi-row kernel.
+
+    Rows run in groups of ``_FUSED_MULTIROW_MAX_Q_ROWS``, each over the same
+    packed buffers with its own causal end, so a wide verify window never
+    unpacks the KV into dense arrays. Returns None when the states/codecs are
+    outside the kernel envelope (non-MSE codecs, fractional bits, mismatched
+    dims); the caller falls back to the fold / one-shot paths.
+    """
+    ctx = _prepare_mse_context(
+        real_cache, queries, keys_state, values_state, scale, total
+    )
+    if ctx is None:
+        return None
+    _tq, key_codec, value_codec, keys_full, values_full, q_rot, n_kv_heads, n_repeats = ctx
+    B, n_q_heads, L, D = queries.shape
 
     pass1 = _fused_mse_multirow_2pass1_kernel(
         int(key_codec.bits), int(value_codec.bits), D
@@ -241,10 +266,6 @@ def _fused_multirow_mse_attention(
     pass2 = _tq._fused_mse_decode_2pass_2_kernel()
     if pass1 is None or pass2 is None:
         return None
-
-    keys_full, values_full = _full_states(real_cache, keys_state, values_state, total)
-    grouped = (queries * scale).reshape(B, n_kv_heads, n_repeats, L, D)
-    q_rot = key_codec.prepare_queries(grouped)
 
     # Same block split table as turboquant's 2-pass decode dispatch.
     if total <= 8192:
@@ -289,14 +310,9 @@ def _fused_multirow_mse_attention(
             ],
             output_dtypes=[mx.float32, mx.float32, mx.float32],
         )
-        out = pass2(
-            inputs=[out_acc, out_sums, out_maxs],
-            template=[("Dim", D), ("Blocks", num_blocks)],
-            grid=(n_rows * 1024, 1, 1),
-            threadgroup=(1024, 1, 1),
-            output_shapes=[(n_rows, D)],
-            output_dtypes=[mx.float32],
-        )[0]
+        out = _finish_mse_pass2(
+            pass2, [out_acc, out_sums, out_maxs], [("Dim", D), ("Blocks", num_blocks)], n_rows, D
+        )
         outs.append(out.reshape(B, n_kv_heads, n_repeats, rows, D))
 
     out_rotated = outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=3)
@@ -596,51 +612,34 @@ def _mma_mse_attention(
     """
     from mlx_vlm import turboquant as _tq
 
-    key_codec = getattr(real_cache, "key_codec", None)
-    value_codec = getattr(real_cache, "value_codec", None)
-    if not (
-        isinstance(key_codec, _tq._TurboQuantMSECodec)
-        and isinstance(value_codec, _tq._TurboQuantMSECodec)
-    ):
-        return None
     if starts is None:
         if not isinstance(getattr(real_cache, "offset", None), int):
             return None
         starts = mx.zeros((1,), dtype=mx.int32)
     keys_state = real_cache._unwrap(keys)
     values_state = real_cache._unwrap(values)
-    if not (
-        isinstance(keys_state, _tq.TurboQuantMSEState)
-        and isinstance(values_state, _tq.TurboQuantMSEState)
-    ):
-        return None
     B, n_q_heads, L, D = queries.shape
+    total = getattr(getattr(keys_state, "norms", None), "shape", (0, 0, -1))[2] if isinstance(keys_state, _tq.TurboQuantMSEState) else -1
+    if total < L:
+        return None
+    ctx = _prepare_mse_context(
+        real_cache, queries, keys_state, values_state, scale, total
+    )
+    if ctx is None:
+        return None
+    _tq, key_codec, value_codec, keys_full, values_full, q_rot, n_kv_heads, n_repeats = ctx
     kb, vb = key_codec.bits, value_codec.bits
     if not (
         starts.shape == (B,)
-        and keys_state.norms.shape[0] == B
-        and kb == int(kb)
-        and vb == int(vb)
         and int(kb) in (1, 2, 4, 8)
         and int(vb) in (1, 2, 4, 8)
-        and key_codec.dim == D
-        and value_codec.dim == D
         and D % (8 * _MMA_SIMDGROUPS) == 0
         and keys_state.norms.dtype == mx.float16
         and values_state.norms.dtype == mx.float16
     ):
         return None
-    n_kv_heads = keys_state.norms.shape[1]
-    if n_q_heads % n_kv_heads:
-        return None
-    total = keys_state.norms.shape[2]
-    if total < L:
-        return None
-    keys_full, values_full = _full_states(real_cache, keys_state, values_state, total)
-    n_repeats = n_q_heads // n_kv_heads
     rows = n_repeats * L
-    grouped = (queries * scale).reshape(B, n_kv_heads, n_repeats, L, D)
-    q_rot = key_codec.prepare_queries(grouped).astype(mx.float32)
+    q_rot = q_rot.astype(mx.float32)
     num_blocks = _mma_blocks(total)
     n_rows = B * n_kv_heads * rows
     out_acc, out_sums, out_maxs = _mma_mse_attention_kernel()(
@@ -675,24 +674,16 @@ def _mma_mse_attention(
         ],
         output_dtypes=[mx.float32, mx.float32, mx.float32],
     )
-    if sinks is None:
-        out = _tq._fused_mse_decode_2pass_2_kernel()(
-            inputs=[out_acc, out_sums, out_maxs],
-            template=[("Dim", D), ("Blocks", num_blocks)],
-            grid=(n_rows * 1024, 1, 1),
-            threadgroup=(1024, 1, 1),
-            output_shapes=[(n_rows, D)],
-            output_dtypes=[mx.float32],
-        )[0]
-    else:
-        out = _sink_reduce_kernel()(
-            inputs=[out_acc, out_sums, out_maxs, sinks],
-            template=[("Dim", D), ("Blocks", num_blocks), ("L", L), ("H", n_q_heads)],
-            grid=(n_rows * 1024, 1, 1),
-            threadgroup=(1024, 1, 1),
-            output_shapes=[(n_rows, D)],
-            output_dtypes=[mx.float32],
-        )[0]
+    pass2 = _tq._fused_mse_decode_2pass_2_kernel() if sinks is None else _sink_reduce_kernel()
+    extra_in = [] if sinks is None else [sinks]
+    extra_tmpl = [] if sinks is None else [("L", L), ("H", n_q_heads)]
+    out = _finish_mse_pass2(
+        pass2,
+        [out_acc, out_sums, out_maxs, *extra_in],
+        [("Dim", D), ("Blocks", num_blocks), *extra_tmpl],
+        n_rows,
+        D,
+    )
     output = value_codec._rotate_inverse(out.reshape(B, n_kv_heads, n_repeats, L, D))
     return output.reshape(B, n_q_heads, L, D).astype(queries.dtype)
 
@@ -879,6 +870,29 @@ def _left_padded_batch_attention(real_cache, queries, keys, values, scale, mask)
     return out
 
 
+def _unwrap_tq_cache(cache):
+    from mlx_vlm.turboquant import TurboQuantKVCache as _TQCache
+
+    from ..turboquant_kv import BatchTurboQuantKVCache
+
+    real_cache = cache
+    if hasattr(cache, "_cache") and not isinstance(
+        cache, (_TQCache, BatchTurboQuantKVCache)
+    ):
+        real_cache = cache._cache
+    if isinstance(real_cache, (_TQCache, BatchTurboQuantKVCache)):
+        return real_cache, BatchTurboQuantKVCache
+    return None, BatchTurboQuantKVCache
+
+
+def _dequantize_sdpa(real_cache, queries, keys, values, scale: float, mask, sinks=None):
+    dk, dv = real_cache.dequantize(keys_state=keys, values_state=values)
+    return mx.fast.scaled_dot_product_attention(
+        queries, dk.astype(queries.dtype), dv.astype(queries.dtype),
+        scale=scale, mask=mask, sinks=sinks,
+    )
+
+
 def _patch_vlm_target_verify_attention() -> None:
     """Make mlx-vlm's qwen3_5 MTP verify attention TurboQuant-safe.
 
@@ -906,16 +920,10 @@ def _patch_vlm_target_verify_attention() -> None:
     original = q35_lang._qwen3_5_left_padded_attention
 
     def patched(queries, keys, values, *, cache, scale, mask):
-        from mlx_vlm.turboquant import TurboQuantKVCache as _TQCache
+        from ..turboquant_kv import _state_length
 
-        from ..turboquant_kv import BatchTurboQuantKVCache, _state_length
-
-        real_cache = cache
-        if hasattr(cache, "_cache") and not isinstance(
-            cache, (_TQCache, BatchTurboQuantKVCache)
-        ):
-            real_cache = cache._cache
-        if not isinstance(real_cache, (_TQCache, BatchTurboQuantKVCache)):
+        real_cache, BatchTurboQuantKVCache = _unwrap_tq_cache(cache)
+        if real_cache is None:
             return original(queries, keys, values, cache=cache, scale=scale, mask=mask)
 
         sdpa = q35_lang.scaled_dot_product_attention
@@ -1001,18 +1009,10 @@ def apply_turboquant_attention_patch() -> bool:
         mask: Optional[mx.array],
         sinks: Optional[mx.array] = None,
     ) -> mx.array:
-        from mlx_vlm.turboquant import TurboQuantKVCache as _TQCache
+        from ..turboquant_kv import _state_length
 
-        from ..turboquant_kv import BatchTurboQuantKVCache, _state_length
-
-        # Detect underlying TQ cache (may be wrapped by proxy objects)
-        real_cache = cache
-        if hasattr(cache, "_cache") and not isinstance(
-            cache, (_TQCache, BatchTurboQuantKVCache)
-        ):
-            real_cache = cache._cache
-
-        if isinstance(real_cache, (_TQCache, BatchTurboQuantKVCache)):
+        real_cache, _ = _unwrap_tq_cache(cache)
+        if real_cache is not None:
             from ..affine4 import Affine4KVCache, Affine8KVCache
 
             if isinstance(real_cache, (Affine4KVCache, Affine8KVCache)):
@@ -1024,33 +1024,14 @@ def apply_turboquant_attention_patch() -> bool:
                     mask=mask,
                     sinks=sinks,
                 )
-            if sinks is not None:
-                # Only the MMA kernel's reduction implements attention sinks.
-                # Elsewhere preserve correctness by falling back to MLX's
-                # sink-aware SDPA over dequantized states (it re-reads the
-                # whole cache every step, so long decodes slow down).
-                if queries.shape[-2] == 1 and mask is None:
-                    result = _mma_mse_attention(
-                        real_cache, queries, keys, values, scale, sinks=sinks
-                    )
-                    if result is not None:
-                        return result
-                dequantized_keys, dequantized_values = real_cache.dequantize(
-                    keys_state=keys,
-                    values_state=values,
-                )
-                return mx.fast.scaled_dot_product_attention(
-                    queries,
-                    dequantized_keys.astype(queries.dtype),
-                    dequantized_values.astype(queries.dtype),
-                    scale=scale,
-                    mask=mask,
-                    sinks=sinks,
-                )
             if queries.shape[-2] == 1 and mask is None:
-                result = _mma_mse_attention(real_cache, queries, keys, values, scale)
+                result = _mma_mse_attention(
+                    real_cache, queries, keys, values, scale, sinks=sinks
+                )
                 if result is not None:
                     return result
+            if sinks is not None:
+                return _dequantize_sdpa(real_cache, queries, keys, values, scale, mask, sinks=sinks)
             if queries.shape[-2] == 1:
                 # Decode (B=1 and B>1). Continuous-batching decode passes a
                 # per-request left-padding array mask; the masked decode_attention
@@ -1130,17 +1111,7 @@ def apply_turboquant_attention_patch() -> bool:
             )
             if result is not None:
                 return result
-            dequantized_keys, dequantized_values = real_cache.dequantize(
-                keys_state=keys,
-                values_state=values,
-            )
-            return mx.fast.scaled_dot_product_attention(
-                queries,
-                dequantized_keys.astype(queries.dtype),
-                dequantized_values.astype(queries.dtype),
-                scale=scale,
-                mask=mask,
-            )
+            return _dequantize_sdpa(real_cache, queries, keys, values, scale, mask)
 
         return original_sdpa(queries, keys, values, cache, scale, mask, sinks)
 

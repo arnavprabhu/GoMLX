@@ -490,6 +490,16 @@ def _patch_language_model(inkling_lang: Any) -> None:
         mtp_cache.cycle_depth = max(1, min(int(depth), len(self.mtp.blocks)))
         mtp_cache.chain_step = -1
 
+    def _stash_cap(stash, k: int) -> int:
+        return (min(int(x.shape[1]) for x in stash.values()) - (k - 1)) if stash else 0
+
+    def _rewind_stash(kv, conv, stash, r: int, k: int) -> None:
+        for idx, roll in stash.items():
+            trimmed = roll[:, : roll.shape[1] - r, :]
+            conv[idx] = trimmed[:, -(k - 1) :, :]
+            stash[idx] = trimmed
+        kv.trim(r)
+
     def _mtp_chained_fold(self, cache, hid_win, tok_win, blocks_n):
         """Committed-only chained fold (the priming shape): pass j covers
         the window minus its last j slots, token stream shifted by j."""
@@ -516,17 +526,11 @@ def _patch_language_model(inkling_lang: Any) -> None:
             end_j = cache.base[j] + kv.offset
             r = end_j - w0
             stash = getattr(conv, "_omlx_verify_xp", None)
-            cap = 0
-            if stash:
-                cap = min(int(x.shape[1]) for x in stash.values()) - (k - 1)
+            cap = _stash_cap(stash, k)
             if r == 0 and cache.valid_rows[j] >= w0:
                 continue
             if r > 0 and r <= cap and cache.valid_rows[j] >= w0:
-                for idx, roll in stash.items():
-                    trimmed = roll[:, : roll.shape[1] - r, :]
-                    conv[idx] = trimmed[:, -(k - 1) :, :]
-                    stash[idx] = trimmed
-                kv.trim(r)
+                _rewind_stash(kv, conv, stash, r, k)
                 continue
             # Reset: stale rows below the window, a hole, or an
             # unrewindable gap. Fresh start at w0 in this block's own
@@ -589,12 +593,13 @@ def _patch_language_model(inkling_lang: Any) -> None:
         for j in range(active):
             kv, conv = cache[j][0], cache[j][1]
             w0 = min(w0, cache.valid_rows[j])
-            stash = getattr(conv, "_omlx_verify_xp", None)
             if kv.offset:
-                cap = 0
-                if stash:
-                    cap = min(int(x.shape[1]) for x in stash.values()) - (k - 1)
-                floor = max(floor, cache.base[j] + kv.offset - cap)
+                floor = max(
+                    floor,
+                    cache.base[j]
+                    + kv.offset
+                    - _stash_cap(getattr(conv, "_omlx_verify_xp", None), k),
+                )
         if floor > w0:
             # Ring/stash-bounded clamp: deep blocks keep some stale
             # provisional rows. Draft quality only — verify stays exact.
@@ -608,14 +613,8 @@ def _patch_language_model(inkling_lang: Any) -> None:
         for j in range(active):
             kv, conv = cache[j][0], cache[j][1]
             r = cache.base[j] + kv.offset - w0
-            if r <= 0:
-                continue
-            stash = conv._omlx_verify_xp
-            for idx, roll in stash.items():
-                trimmed = roll[:, : roll.shape[1] - r, :]
-                conv[idx] = trimmed[:, -(k - 1) :, :]
-                stash[idx] = trimmed
-            kv.trim(r)
+            if r > 0:
+                _rewind_stash(kv, conv, conv._omlx_verify_xp, r, k)
 
         length = f_new - w0
         win_tok = cache.ring_tok[:, -length:]

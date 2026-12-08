@@ -10,15 +10,12 @@ machine. Mitigations: subprocess with timeout, memory limits, temp file cleanup.
 """
 
 import logging
-import os
-import re
-import subprocess
 import tempfile
 from pathlib import Path
 
 from .base import BaseBenchmark
 from .datasets import deterministic_sample, load_jsonl
-from .sandbox import limited_python_command
+from .sandbox import extract_python_code, run_sandboxed_python
 
 logger = logging.getLogger(__name__)
 
@@ -27,71 +24,16 @@ DATA_DIR = Path(__file__).parent / "data"
 EXEC_TIMEOUT_SECONDS = 15
 EXEC_MEMORY_LIMIT_BYTES = 256 * 1024 * 1024
 
-
-def _extract_code(response: str) -> str:
-    """Extract Python code from model response."""
-    match = re.search(r"```python\s*\n(.*?)```", response, re.DOTALL)
-    if match:
-        return match.group(1).strip()
-
-    match = re.search(r"```\s*\n(.*?)```", response, re.DOTALL)
-    if match:
-        return match.group(1).strip()
-
-    lines = response.strip().split("\n")
-    code_lines = []
-    in_code = False
-    for line in lines:
-        if not in_code and (
-            line.startswith("def ")
-            or line.startswith("class ")
-            or line.startswith("import ")
-            or line.startswith("from ")
-            or line.startswith("#")
-        ):
-            in_code = True
-        if in_code:
-            code_lines.append(line)
-
-    return "\n".join(code_lines) if code_lines else response.strip()
+_extract_code = extract_python_code
 
 
 def _execute_with_tests(code: str, test_list: list[str], setup_code: str = "") -> tuple[bool, str]:
     """Execute generated code with assertion-based test cases."""
-    test_code = "\n".join(test_list)
-    script = f"{setup_code}\n{code}\n{test_code}\n"
-
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False) as f:
-        f.write(script)
-        tmp_path = f.name
-
-    try:
-        result = subprocess.run(
-            limited_python_command(
-                tmp_path, EXEC_MEMORY_LIMIT_BYTES, EXEC_TIMEOUT_SECONDS + 5
-            ),
-            capture_output=True,
-            text=True,
-            timeout=EXEC_TIMEOUT_SECONDS,
-            env={
-                "PATH": os.environ.get("PATH", "/usr/bin:/usr/local/bin"),
-                "HOME": os.environ.get("HOME", "/tmp"),
-                "LANG": "en_US.UTF-8",
-            },
-        )
-        if result.returncode == 0:
-            return True, ""
-        else:
-            return False, result.stderr[:500]
-    except subprocess.TimeoutExpired:
-        return False, "Execution timed out"
-    except Exception as e:
-        return False, str(e)[:500]
-    finally:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
+    script = f"{setup_code}\n{code}\n" + "\n".join(test_list) + "\n"
+    _, ok, err = run_sandboxed_python(
+        script, timeout=EXEC_TIMEOUT_SECONDS, memory_limit_bytes=EXEC_MEMORY_LIMIT_BYTES
+    )
+    return ok, err
 
 
 class MBPPBenchmark(BaseBenchmark):

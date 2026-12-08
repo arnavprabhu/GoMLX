@@ -9,15 +9,22 @@ whole; a QSA layer's state is the rows the chunk appended.
 
 from __future__ import annotations
 
-import time
 from pathlib import Path
 
 import mlx.core as mx
 import numpy as np
 
 from ... import checkpoint
-from ...tensors import from_host, load, peak_bytes, to_host, unpack
+from ...tensors import from_host, load, to_host
 from ...wire import HostArray
+from .._stage_base import (
+    BaseStage,
+    device_name,
+    load_embed_parts,
+    resident_layer_names,
+    two_pass_warm,
+    unpack_embedding,
+)
 from . import (
     FIRST_STAGE_MIN,
     check_first_stage,
@@ -35,7 +42,8 @@ Arrays = dict[str, HostArray]
 _QSA_SLOTS = ("k", "v", "ik", "ip")
 
 
-class Stage:
+class Stage(BaseStage):
+    _kernels_mod = kernels
     def __init__(self, model_dir: str | Path, first: int, last: int):
         config = checkpoint.load_config(model_dir)
         text = read_text_config(config)
@@ -45,8 +53,7 @@ class Stage:
                 f"A later stage starts at layer {FIRST_STAGE_MIN} or above"
             )
         self.first, self.last = first, last
-        info = mx.device_info()
-        self.device = str(info.get("device_name") or info.get("architecture") or "")
+        self.device = device_name()
         self.streams = text.get("hc_count", 4)
         self.hidden = text["hidden_size"]
         self.vocab = text["vocab_size"]
@@ -54,16 +61,7 @@ class Stage:
         index = checkpoint.tensors(model_dir)
         embedding = next(n for n in index if n.endswith("embed_tokens.weight"))
         root = embedding.removesuffix("embed_tokens.weight")
-        names = [
-            name
-            for name in index
-            if resident(name)
-            and (
-                first <= layer < last
-                if (layer := checkpoint.layer_of(name)) is not None
-                else first == 0
-            )
-        ]
+        names = resident_layer_names(index, resident, first, last)
         kinds, ple = layer_kinds(text), ple_layers(text)
 
         def load_layer(i: int) -> Layer:
@@ -82,11 +80,7 @@ class Stage:
         if first == 0:
             wanted = [n for n in names if checkpoint.layer_of(n) is None]
             weights = Weights(load(model_dir, wanted), config, root)
-            self.embedding = [
-                weights[f"embed_tokens.{part}"]
-                for part in ("weight", "scales", "biases")
-                if f"embed_tokens.{part}" in weights
-            ]
+            self.embedding = load_embed_parts(weights.arrays, f"{root}embed_tokens")
             self.embedding_quant = weights.quantization("embed_tokens")
             mx.eval(self.embedding)
             self.dtype = self._embed(mx.array([0])).dtype
@@ -94,36 +88,7 @@ class Stage:
             self.dtype = self.layers[0].attn_hc.down.weight.dtype
 
     def _embed(self, tokens: mx.array) -> mx.array:
-        weight, *quantized = (part[tokens] for part in self.embedding)
-        if not quantized:
-            return weight
-        return unpack(weight, *quantized, self.embedding_quant)
-
-    def memory_bytes(self) -> int:
-        return mx.get_active_memory()
-
-    def peak_bytes(self) -> int:
-        return peak_bytes()
-
-    def drop_layer(self) -> None:
-        """Free the weights of the last layer held."""
-        self.layers.pop()
-        self.last -= 1
-        mx.clear_cache()
-
-    def add_layer(self) -> None:
-        """Load the layer after the last one held, as the stage loaded it."""
-        layer = self._load_layer(self.last)
-        if kernels.available():
-            layer.enable_kernels()
-        self.layers.append(layer)
-        self.last += 1
-
-    def new_job(self, layers: int) -> list:
-        return [layer.new_cache() for layer in self.layers[:layers]]
-
-    def trim(self, job: list, layers: int) -> None:
-        del job[layers:]
+        return unpack_embedding(self.embedding, tokens, self.embedding_quant)
 
     def load_prefix(self, job: list, state: Arrays) -> None:
         for j, cache in enumerate(job):
@@ -171,12 +136,6 @@ class Stage:
             mx.eval(h, *state.values(), *(cache.arrays() if layer.qsa else ()))
         return h, state
 
-    def enable_kernels(self) -> None:
-        """Take the CUDA kernels whose results match the plain-ops reference."""
-        if kernels.available():
-            for layer in self.layers:
-                layer.enable_kernels()
-
     def warm(self, tokens: int) -> float:
         self.enable_kernels()
         ids = mx.arange(tokens, dtype=mx.int32) % (self.vocab - 3) + 3
@@ -185,15 +144,9 @@ class Stage:
             shape = (1, tokens, self.streams * self.hidden)
             h = mx.random.normal(shape).astype(self.dtype)
             mx.eval(h)
-        seconds = 0.0
-        # The first pass compiles kernels; the second one is the pace.
-        for _ in range(2):
-            began = time.perf_counter()
-            self._forward(self.new_job(len(self.layers)), ids, h, None)
-            mx.synchronize()
-            seconds = time.perf_counter() - began
-        mx.clear_cache()
-        return seconds
+        return two_pass_warm(
+            lambda: self._forward(self.new_job(len(self.layers)), ids, h, None)
+        )
 
     def run(
         self,

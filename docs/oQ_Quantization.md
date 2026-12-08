@@ -177,6 +177,14 @@ Muse Spark Open output uses the checkpoint layout of mlx-lm's own Muse Spark mod
 
 Muse Spark Open NVFP4 checkpoints keep their NVFP4 routed experts unchanged at oQ4 and above, together with the per-expert tensor scales. oQ quantizes only the other BF16 tensors (attention, the first and last MoE layers, and embeddings). At oQ3 and below, oQ requantizes the routed experts and folds each expert's tensor scale into its weights, so the output is a plain affine checkpoint that mlx-lm also loads.
 
+## Pipeline architecture and verified invariants
+
+- **Unified resident, streaming, oQe, and oQh pipeline (`omlx/oq.py`):** Streamlined `omlx/oq.py` (`-3,127` net LOC) so resident and layer-streamed sensitivity walks, oQe Hessian code refinement (`_refine_oqe_resident`, `_refine_oqe_streamed`, `_refine_oqe_output`), and oQh rotation/quantization (`_write_oqh_output`) share slot execution, batch planning (`_oqe_calibration_batch_plan`), and shard writers (`_OQRefineWriter`, `OqhWriter`).
+- **Non-divisible `bs_row == 1` FP8/MXFP8 padding (`BUG-Q6`, `INV-Q17`):** Fixed `_block_dequant_fp8` in `omlx/oq.py` so the `bs_row == 1` branch pads columns to `target_n = sn * bs_col` (`pad_side = max(0, target_n - n)`) before `reshape(m, sn, bs_col)` and slices back `[:m, :n]`, preventing `ValueError` on unaligned MXFP8 tensors such as `(4, 47)` weights with `(4, 2)` scales.
+- **Z3 decoder bounds and INT32/FP32 exactness (`tests/formal/test_formal_math_api_invariants.py`, `tests/formal/test_formal_live_conformance.py`):**
+  - **Q5/Q6/Q8 register decoder bounds and equivalence (`INV-Q10`):** Proves `oq_decode4_aligned<BITS> == oq_decode4<BITS>` in `omlx/custom_kernels/quant_matmul/csrc/oq_a8_decode.h` and strict `< group_words` (`(64 * bits) // 32`) buffer bounds with no read past a `GS=64` group (`oq_group_words` = 8, 10, 12, 16 for Q4, Q5, Q6, Q8), including Q5 16-bit/20-bit multi-word straddling (alongside `INV-Q16` 5-bit 3-word extraction).
+  - **Q8 centering, `[G, M]` layout, and INT32/FP32 exactness (`BUG-Q3`, `INV-Q11`):** Proves the Q8 centering identity `(q_k ^ 0x80 signed) == q_k - 128` (`[-128, 127]`), `GS=64` accumulator bounds (`|r| <= 64 * 127 = 8,128` in `int16` and `|acc + 128 * r| < 2^24` for exact FP32 conversion in `s * (acc + 128 * r) + b * r`), and exact `[G, M]` (`[K/64, M]`) 2D metadata enforcement in `oq_a8_qmm_t` (rejecting `layout=0` `[M, G]` metadata when `M != G`).
+
 ## Acknowledgments
 
 The importance matrix follows the imatrix approach used by llama.cpp. The least-squares refit was prompted by the 3-bit quantizer in @tacos8me's m5-ultra project. The rounding refinement follows the Flip-Refinement step of [MACaQ](https://arxiv.org/abs/2611.10649) (Huawei Computing Systems Lab).

@@ -31,15 +31,17 @@ from typing import Any
 
 from omlx.utils import hardware
 
+from .collective import run_process_group_command
 from .coordinator_route import listen_addresses
 from .deployment import ClusterDeployment, validate_ssh_target
 from .liveness import (
     _LOOPBACK_TARGETS,
+    _pid_is_live,
     marker_owner_is_live,
     read_marker,
     read_remote_marker,
 )
-from .models import CLUSTER_PROTOCOL_VERSION
+from .models import CLUSTER_PROTOCOL_VERSION, atomic_write_json
 from .performance import performance_profiles_from_records
 from .runtime import read_runtime_markers
 from .ssh_policy import cluster_ssh_options
@@ -231,18 +233,7 @@ def _wait_for_process_group_exit(process_group: int, timeout: float) -> bool:
     return True
 
 
-def _pid_alive(pid: int) -> bool:
-    """Local mirror of ``liveness._pid_is_live`` for reaper bookkeeping."""
-
-    try:
-        os.kill(int(pid), 0)
-    except ProcessLookupError:
-        return False
-    except (PermissionError, OverflowError):
-        return True
-    except (TypeError, ValueError):
-        return False
-    return True
+_pid_alive = _pid_is_live
 
 
 _LAUNCH_MANIFEST_PREFIX = "launch-"
@@ -375,16 +366,7 @@ def _write_launch_manifest(
         ],
     }
     path = _launch_manifest_path(state_dir, deployment.deployment_id)
-    temporary = path.with_name(path.name + ".tmp")
-    descriptor = os.open(
-        temporary,
-        os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
-        0o600,
-    )
-    with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-        json.dump(manifest, stream, indent=2, sort_keys=True)
-        stream.write("\n")
-    os.replace(temporary, path)
+    atomic_write_json(path, manifest)
     return path
 
 
@@ -413,27 +395,24 @@ def _read_launch_manifest(path: Path) -> dict[str, Any] | None:
     return payload
 
 
+def _wait_pid_exit(pid: int, timeout: float) -> bool:
+    deadline = time.monotonic() + max(0.0, timeout)
+    while _pid_alive(pid):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(0.05, remaining))
+    return not _pid_alive(pid)
+
+
 def _kill_local_pid(pid: int, *, grace: float) -> bool:
     """SIGTERM, brief grace, then SIGKILL; True once the pid is gone."""
 
-    with suppress(ProcessLookupError):
-        os.kill(pid, signal.SIGTERM)
-    deadline = time.monotonic() + max(0.0, grace)
-    while _pid_alive(pid):
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
-        time.sleep(min(0.05, remaining))
-    if not _pid_alive(pid):
-        return True
-    with suppress(ProcessLookupError):
-        os.kill(pid, signal.SIGKILL)
-    deadline = time.monotonic() + 2.0
-    while _pid_alive(pid):
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
-        time.sleep(min(0.05, remaining))
+    for sig, window in ((signal.SIGTERM, grace), (signal.SIGKILL, 2.0)):
+        with suppress(ProcessLookupError):
+            os.kill(pid, sig)
+        if _wait_pid_exit(pid, window):
+            return True
     return not _pid_alive(pid)
 
 
@@ -1150,6 +1129,52 @@ def _rank_python_module_argv(
     return ["/bin/sh", "-c", script, "omlx-rank-python", "-m", module]
 
 
+def _mlx_launch_prefix(
+    deployment: ClusterDeployment,
+    *,
+    hostfile: Path,
+    collective_port: int,
+    python_executable: str,
+    cwd: Path | None,
+    module: str,
+) -> list[str]:
+    launcher = (
+        "from mlx._distributed_utils.launch import main; raise SystemExit(main() or 0)"
+    )
+    argv = [
+        python_executable,
+        "-c",
+        launcher,
+        "--hostfile",
+        str(hostfile),
+        "--starting-port",
+        str(collective_port),
+    ]
+    if (
+        deployment.backend == "ring"
+        and deployment.execution.ring_connections_per_ip > 1
+    ):
+        argv.extend(
+            [
+                "--connections-per-ip",
+                str(deployment.execution.ring_connections_per_ip),
+            ]
+        )
+    if cwd is not None:
+        argv.extend(["--cwd", str(cwd)])
+    argv.extend(
+        [
+            "--",
+            *_rank_python_module_argv(
+                [host.python_executable for host in deployment.hosts],
+                fallback=python_executable,
+                module=module,
+            ),
+        ]
+    )
+    return argv
+
+
 def build_mlx_launch_argv(
     deployment: ClusterDeployment,
     *,
@@ -1211,38 +1236,16 @@ def build_mlx_launch_argv(
     if cwd is not None and not cwd.is_absolute():
         raise ValueError("distributed working directory must be absolute")
 
-    launcher = (
-        "from mlx._distributed_utils.launch import main; raise SystemExit(main() or 0)"
+    argv = _mlx_launch_prefix(
+        deployment,
+        hostfile=hostfile,
+        collective_port=collective_port,
+        python_executable=python_executable,
+        cwd=cwd,
+        module="omlx.cluster.inference_worker",
     )
-    argv = [
-        python_executable,
-        "-c",
-        launcher,
-        "--hostfile",
-        str(hostfile),
-        "--starting-port",
-        str(collective_port),
-    ]
-    if (
-        deployment.backend == "ring"
-        and deployment.execution.ring_connections_per_ip > 1
-    ):
-        argv.extend(
-            [
-                "--connections-per-ip",
-                str(deployment.execution.ring_connections_per_ip),
-            ]
-        )
-    if cwd is not None:
-        argv.extend(["--cwd", str(cwd)])
     argv.extend(
         [
-            "--",
-            *_rank_python_module_argv(
-                [host.python_executable for host in deployment.hosts],
-                fallback=python_executable,
-                module="omlx.cluster.inference_worker",
-            ),
             # One shared argv launches every rank; send the ~-form so each rank
             # resolves the model in its own home (worker expands it). A coord
             # absolute path outside ~ is returned unchanged.
@@ -1353,36 +1356,14 @@ def _run_performance_launcher(
     timeout: float,
     env: dict[str, str],
 ) -> subprocess.CompletedProcess[str]:
-    process = subprocess.Popen(
+    return run_process_group_command(
         argv,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
+        timeout=timeout,
         env=env,
-        start_new_session=True,
-    )
-    try:
-        stdout, stderr = process.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired as exc:
-        with suppress(ProcessLookupError):
-            os.killpg(process.pid, signal.SIGTERM)
-        try:
-            stdout, stderr = process.communicate(timeout=2.0)
-        except subprocess.TimeoutExpired:
-            with suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGKILL)
-            stdout, stderr = process.communicate()
-        detail = stderr.strip() or stdout.strip()
-        suffix = f": {detail[-2000:]}" if detail else ""
-        raise DistributedLaunchError(
-            f"performance probe exceeded {timeout:.1f}s{suffix}"
-        ) from exc
-    return subprocess.CompletedProcess(
-        args=argv,
-        returncode=process.returncode,
-        stdout=stdout,
-        stderr=stderr,
+        stdin=subprocess.DEVNULL,
+        error_cls=DistributedLaunchError,
+        timeout_label="performance probe exceeded",
+        tail_chars=2000,
     )
 
 
@@ -1417,40 +1398,13 @@ def run_cluster_performance_probe(
             encoding="utf-8",
         )
         _, collective_port = _available_launch_ports(deployment)
-        launcher = (
-            "from mlx._distributed_utils.launch import main; "
-            "raise SystemExit(main() or 0)"
-        )
-        argv = [
-            python_executable,
-            "-c",
-            launcher,
-            "--hostfile",
-            str(hostfile),
-            "--starting-port",
-            str(collective_port),
-        ]
-        if (
-            deployment.backend == "ring"
-            and deployment.execution.ring_connections_per_ip > 1
-        ):
-            argv.extend(
-                [
-                    "--connections-per-ip",
-                    str(deployment.execution.ring_connections_per_ip),
-                ]
-            )
-        if cwd is not None:
-            argv.extend(["--cwd", str(cwd)])
-        argv.extend(
-            [
-                "--",
-                *_rank_python_module_argv(
-                    [host.python_executable for host in deployment.hosts],
-                    fallback=python_executable,
-                    module="omlx.cluster.performance_worker",
-                ),
-            ]
+        argv = _mlx_launch_prefix(
+            deployment,
+            hostfile=hostfile,
+            collective_port=collective_port,
+            python_executable=python_executable,
+            cwd=cwd,
+            module="omlx.cluster.performance_worker",
         )
         environment = os.environ.copy()
         environment["PATH"] = f"{temporary}{os.pathsep}{environment.get('PATH', '')}"
@@ -1579,46 +1533,29 @@ def _raise_for_ssh_transport_failure(
     raise DistributedLaunchError(f"SSH to {ssh_target} failed: {detail}")
 
 
-def discover_remote_python_executable(
+def _discover_remote_python(
     ssh_target: str,
     *,
-    preferred: str = sys.executable,
-    timeout: float = 8.0,
-    runner: SSHRunner = subprocess.run,
+    candidates: tuple[str, ...],
+    require_omlx: bool,
+    timeout: float,
+    runner: SSHRunner,
+    error_message: str,
 ) -> str:
-    """Find the peer interpreter that can import oMLX without user commands."""
-
-    preferred = _validate_python_executable(preferred)
-    candidates = (
-        preferred,
-        "~/.omlx/bin/omlx-cluster-python",
-        "~/.omlx/bin/omlx-source-python",
-        "/usr/local/bin/python3",
-        "/usr/bin/python3",
-        "python3",
-    )
-    seen: set[str] = set()
-    for candidate in candidates:
-        if candidate in seen:
-            continue
-        seen.add(candidate)
-        # The packaged macOS app and the worker shim are launchers which
-        # assemble PYTHONPATH for an underlying interpreter.  Returning
-        # ``sys.executable`` from a launcher loses that environment and makes
-        # the very next probe fail with ModuleNotFoundError.  Preserve every
-        # path-shaped candidate (absolute or ``~``) exactly as given; only a
-        # bare command name (``python3``) needs ``sys.executable`` to become an
-        # absolute path.
-        script = (
-            f"import os,omlx; print(os.path.expanduser({candidate!r}))"
-            if candidate.startswith(("~", "/"))
-            else "import sys,omlx; print(sys.executable)"
-        )
-        command = (
-            f"{candidate} {shlex.join(['-c', script])}"
-            if candidate.startswith("~")
-            else shlex.join([candidate, "-c", script])
-        )
+    for candidate in dict.fromkeys(candidates):
+        if require_omlx:
+            script = (
+                f"import os,omlx; print(os.path.expanduser({candidate!r}))"
+                if candidate.startswith(("~", "/"))
+                else "import sys,omlx; print(sys.executable)"
+            )
+            command = (
+                f"{candidate} {shlex.join(['-c', script])}"
+                if candidate.startswith("~")
+                else shlex.join([candidate, "-c", script])
+            )
+        else:
+            command = shlex.join([candidate, "-c", "import sys; print(sys.executable)"])
         completed = _run_cluster_ssh(
             ssh_target,
             command,
@@ -1635,8 +1572,33 @@ def discover_remote_python_executable(
             return _validate_python_executable(lines[-1])
         except ValueError:
             continue
-    raise DistributedLaunchError(
-        f"{ssh_target} has no Python interpreter that can import oMLX"
+    raise DistributedLaunchError(error_message)
+
+
+def discover_remote_python_executable(
+    ssh_target: str,
+    *,
+    preferred: str = sys.executable,
+    timeout: float = 8.0,
+    runner: SSHRunner = subprocess.run,
+) -> str:
+    """Find the peer interpreter that can import oMLX without user commands."""
+
+    preferred = _validate_python_executable(preferred)
+    return _discover_remote_python(
+        ssh_target,
+        candidates=(
+            preferred,
+            "~/.omlx/bin/omlx-cluster-python",
+            "~/.omlx/bin/omlx-source-python",
+            "/usr/local/bin/python3",
+            "/usr/bin/python3",
+            "python3",
+        ),
+        require_omlx=True,
+        timeout=timeout,
+        runner=runner,
+        error_message=f"{ssh_target} has no Python interpreter that can import oMLX",
     )
 
 
@@ -1650,32 +1612,13 @@ def discover_remote_system_python(
     """Find a plain peer Python for read-only pre-install hardware inventory."""
 
     preferred = _validate_python_executable(preferred)
-    script = "import sys; print(sys.executable)"
-    candidates = (
-        preferred,
-        "/usr/local/bin/python3",
-        "/usr/bin/python3",
-        "python3",
-    )
-    for candidate in dict.fromkeys(candidates):
-        completed = _run_cluster_ssh(
-            ssh_target,
-            shlex.join([candidate, "-c", script]),
-            timeout=timeout,
-            runner=runner,
-        )
-        _raise_for_ssh_transport_failure(ssh_target, completed)
-        if completed.returncode != 0:
-            continue
-        lines = [line.strip() for line in completed.stdout.splitlines() if line.strip()]
-        if not lines:
-            continue
-        try:
-            return _validate_python_executable(lines[-1])
-        except ValueError:
-            continue
-    raise DistributedLaunchError(
-        f"{ssh_target} has no Python interpreter for hardware discovery"
+    return _discover_remote_python(
+        ssh_target,
+        candidates=(preferred, "/usr/local/bin/python3", "/usr/bin/python3", "python3"),
+        require_omlx=False,
+        timeout=timeout,
+        runner=runner,
+        error_message=f"{ssh_target} has no Python interpreter for hardware discovery",
     )
 
 
@@ -1914,9 +1857,6 @@ def probe_remote_admission_ceiling(
                 runner=runner,
             )
         except DistributedLaunchError as exc:
-            # Carry the discovery reason into the message. Dropping it left
-            # the operator with a bare ModuleNotFoundError repeating every
-            # poll and no indication that a search had even been attempted.
             raise DistributedLaunchError(
                 f"{failure}; no interpreter that can import oMLX was found "
                 f"on {ssh_target}: {exc}"
@@ -1926,8 +1866,6 @@ def probe_remote_admission_ceiling(
                 f"{failure}; {discovered} is the only interpreter "
                 f"{ssh_target} offers and it did not answer"
             )
-        # A silent recovery is how the same stale interpreter got retried
-        # hundreds of times before anyone noticed (#2680).
         logger.info(
             "Memory ceiling probe for %s fell back from %s to the discovered %s",
             ssh_target,

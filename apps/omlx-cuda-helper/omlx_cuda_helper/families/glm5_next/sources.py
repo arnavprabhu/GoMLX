@@ -3,13 +3,12 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+from .._kernel_base import third_party_text
 
 
 def borrowed(project: str, name: str) -> str:
     """Text of a kernel source borrowed from ``project``."""
-    root = Path(__file__).resolve().parents[2] / "third_party"
-    return (root / project / "glm5_next" / name).read_text()
+    return third_party_text(project, "glm5_next", name)
 
 
 # Routed rows back in token order, weighted and summed in float32 like the

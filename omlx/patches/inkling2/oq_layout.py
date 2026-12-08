@@ -17,7 +17,12 @@ from pathlib import Path
 import mlx.core as mx
 
 from . import INKLING2_MODEL_TYPES
-from .loader import _LOOP_QUERIES, _loop_controllers, _loop_message_queries
+from .loader import (
+    _loop_controllers,
+    _loop_message_queries,
+    _map_layer_common,
+    _map_original_common,
+)
 from .model import _unit_rms
 
 SOURCE_PREFIX = "model.llm."
@@ -31,12 +36,6 @@ EMBED_PATH = "model.embed"
 DRAFT_WEIGHTS = "mtp.safetensors"
 
 _ATTENTION_RE = re.compile(r"(?:^|\.)attn\.(?:in_proj|q_proj|k_proj|v_proj|o_proj)$")
-_RENAMES = {
-    "embed.weight": "model.embed.weight",
-    "embed_norm.weight": "model.embed_norm.weight",
-    "norm.weight": "model.norm.weight",
-    "unembed.weight": "lm_head.weight",
-}
 
 
 def is_inkling2(config: dict) -> bool:
@@ -98,42 +97,9 @@ def sanitizer(config: dict, *, text_only: bool = False):
     loop_core = range(loop["core_start"], loop["core_end"]) if loop else range(0)
 
     def sanitize(weights: dict) -> dict:
-        out: dict = {}
-        per_layer: dict[int, dict] = {}
-        loop_queries: dict = {}
-        for key, value in weights.items():
-            if key.startswith(VISUAL_PREFIX):
-                if keep_vision:
-                    out["vision_tower." + key[len(VISUAL_PREFIX) :]] = value
-                continue
-            if not key.startswith(SOURCE_PREFIX):
-                continue
-            name = key[len(SOURCE_PREFIX) :]
-            if name in _RENAMES:
-                out[_RENAMES[name]] = value
-            elif name == "attn_res.output_query":
-                out["model.final_input.query"] = value.reshape(-1, hidden).astype(
-                    mx.float32
-                )
-            elif name.startswith("attn_res.attn_queries."):
-                # attn_queries[i] belongs to layer i + 1 (layer 0 has none).
-                idx = int(name.rsplit(".", 1)[1]) + 1
-                out[f"model.layers.{idx}.attn_input.query"] = value.reshape(
-                    -1, hidden
-                ).astype(mx.float32)
-            elif name.startswith("attn_res.mlp_queries."):
-                idx = int(name.rsplit(".", 1)[1])
-                out[f"model.layers.{idx}.mlp_input.query"] = value.reshape(
-                    -1, hidden
-                ).astype(mx.float32)
-            elif name in _LOOP_QUERIES:
-                loop_queries[name] = value
-            elif name.startswith("layers."):
-                _, idx, rest = name.split(".", 2)
-                per_layer.setdefault(int(idx), {})[rest] = value
-            else:
-                raise ValueError(f"Unmapped Inkling 2 tensor: {key}")
-
+        out, per_layer, loop_queries = _map_original_common(
+            weights, keep_vision=keep_vision, hidden=hidden, strict_unknown=True
+        )
         for idx, d in per_layer.items():
             _map_layer(out, d, idx, hidden, kernel)
         if loop_queries:
@@ -146,50 +112,7 @@ def sanitizer(config: dict, *, text_only: bool = False):
 
 def _map_layer(out: dict, d: dict, idx: int, hidden: int, kernel: int) -> None:
     pre = f"model.layers.{idx}."
-    if "attn.k_sconv.static_w" not in d:
-        out[pre + "attn.in_proj.weight"] = mx.concatenate(
-            [
-                d.pop("attn.wq_du.weight"),
-                d.pop("attn.wk_dv.weight"),
-                d.pop("attn.wv_dv.weight"),
-                d.pop("attn.wr_du.weight"),
-                d.pop("attn.gate_attn.weight"),
-                d.pop("attn.attn_sink_proj.weight"),
-            ],
-            axis=0,
-        )
-        out[pre + "attn.k_conv"] = d.pop("attn.k_sconv.weight").reshape(-1, kernel)
-        out[pre + "attn.v_conv"] = d.pop("attn.v_sconv.weight").reshape(-1, kernel)
-        out[pre + "attn_norm.weight"] = d.pop("attn_norm.weight")
-    else:
-        out[pre + "attn.q_proj.weight"] = mx.concatenate(
-            [
-                d.pop("attn.wq_du.weight"),
-                d.pop("attn.wr_du.weight"),
-                d.pop("attn.gate_attn.weight"),
-                d.pop("attn.attn_sink_proj.weight"),
-            ],
-            axis=0,
-        )
-        out[pre + "attn.k_proj.weight"] = mx.concatenate(
-            [d.pop("attn.wk_dv.weight"), d.pop("attn.k_sconv.weight_proj")], axis=0
-        )
-        out[pre + "attn.v_proj.weight"] = mx.concatenate(
-            [d.pop("attn.wv_dv.weight"), d.pop("attn.v_sconv.weight_proj")], axis=0
-        )
-        out[pre + "attn.k_static"] = d.pop("attn.k_sconv.static_w")
-        out[pre + "attn.v_static"] = d.pop("attn.v_sconv.static_w")
-        for n in ("q", "k", "v"):
-            out[pre + f"{n}_input_norm.weight"] = d.pop(f"{n}_input_norm.weight")
-    out[pre + "attn.o_proj.weight"] = d.pop("attn.wo_ud.weight")
-    out[pre + "attn.q_scale"] = d.pop("attn.q_l2_clip.scale")
-    out[pre + "attn.r_scale"] = d.pop("attn.rel_l2_clip.scale")
-    out[pre + "attn.rel_proj"] = d.pop("attn.rel_logits_proj.proj")
-    out[pre + "attn_conv"] = d.pop("attn_sconv.weight").reshape(hidden, kernel)
-    out[pre + "mlp_conv"] = d.pop("mlp_sconv.weight").reshape(hidden, kernel)
-    out[pre + "mlp_norm.weight"] = d.pop("mlp_norm.weight")
-    out[pre + "mlp.router_weight"] = d.pop("mlp.gate.weight").astype(mx.float32)
-    out[pre + "mlp.router_bias"] = d.pop("mlp.gate.bias").astype(mx.float32)
+    _map_layer_common(out, d, idx, hidden, kernel, "attn.k_sconv.static_w" not in d)
     for which in ("w13", "w2"):
         weight = d.pop(f"mlp.experts.{which}.weight", None)
         if weight is None:

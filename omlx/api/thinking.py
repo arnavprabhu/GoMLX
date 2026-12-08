@@ -24,6 +24,10 @@ _MINIMAX_OPEN_TAG = "<mm:think>"
 _MINIMAX_CLOSE_TAG = "</mm:think>"
 _HY3_OPEN_TAG = "<think:opensource>"
 _HY3_CLOSE_TAG = "</think:opensource>"
+_OPEN_TAGS = (_OPEN_TAG, _MINIMAX_OPEN_TAG, _HY3_OPEN_TAG)
+_CLOSE_TAGS = (_CLOSE_TAG, _MINIMAX_CLOSE_TAG, _HY3_CLOSE_TAG)
+_ALL_TAGS = _OPEN_TAGS + _CLOSE_TAGS
+_MAX_TAG_LEN = max(len(tag) for tag in _ALL_TAGS)
 
 
 def normalize_think_tags(text: str) -> str:
@@ -360,26 +364,22 @@ class ThinkingParser:
                 # Leading-only output opens its block only before any text,
                 # which also takes the scheduler's prefix of a prompt-opened block.
                 can_open = not self._leading_only or not self._text_seen
-                # Try to match <think>
-                if can_open and remaining.startswith(_OPEN_TAG):
+                matched_open = next(
+                    (tag for tag in _OPEN_TAGS if can_open and remaining.startswith(tag)),
+                    None,
+                )
+                if matched_open is not None:
                     self._in_thinking = True
-                    i += _OPEN_LEN
+                    i += len(matched_open)
                     continue
 
-                if can_open and remaining.startswith(_HY3_OPEN_TAG):
-                    self._in_thinking = True
-                    i += len(_HY3_OPEN_TAG)
-                    continue
-
-                # Try to match </think>
-                if remaining.startswith(_CLOSE_TAG):
+                matched_close = next(
+                    (tag for tag in _CLOSE_TAGS if remaining.startswith(tag)),
+                    None,
+                )
+                if matched_close is not None:
                     self._close_thinking()
-                    i += _CLOSE_LEN
-                    continue
-
-                if remaining.startswith(_HY3_CLOSE_TAG):
-                    self._close_thinking()
-                    i += len(_HY3_CLOSE_TAG)
+                    i += len(matched_close)
                     continue
 
                 # Check if it could be a partial tag (not enough chars yet)
@@ -452,7 +452,7 @@ class ThinkingParser:
             and self._in_thinking
             and not self._close_seen
             and not self._content_emitted
-            and self._thinking_accumulated
+            and (self._thinking_accumulated or partial)
         ):
             recovered = "".join(self._thinking_accumulated) + partial
             self._content_emitted = True
@@ -477,12 +477,12 @@ class ThinkingParser:
         yet a complete match.
         """
         length = len(text)
-        if length >= len(_HY3_CLOSE_TAG):
+        if length >= _MAX_TAG_LEN:
             # Long enough to determine - not a partial tag
             return False
 
         # Check against all recognised tags
-        for tag in (_OPEN_TAG, _CLOSE_TAG, _HY3_OPEN_TAG, _HY3_CLOSE_TAG):
+        for tag in _ALL_TAGS:
             if length < len(tag) and tag[:length] == text:
                 return True
 

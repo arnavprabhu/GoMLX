@@ -199,21 +199,25 @@ class _IntOffsetAnchor:
         return _read_offset(self._cache)
 
 
+def _iter_cache_entries(cache: Optional[List[Any]], *, flatten: bool = False):
+    for c in cache or ():
+        subs = getattr(c, "caches", None)
+        if not flatten or subs is None:
+            yield c
+        if subs is not None:
+            yield from subs
+
+
 def _anchor(cache: Optional[List[Any]]) -> Optional[Any]:
     """First cache entry whose offset can be read as an int, as a view.
 
-    Container layers (``CacheList``-style, exposing ``.caches`` — DeepSeek-V4
+    Container layers (``CacheList``-style, exposing ``.caches`` -- DeepSeek-V4
     and GLM-5.2 backbones) are searched one level deep: the container itself
     has no offset but its first sub-cache (RotatingKVCache / KVCache) does.
     """
-    if not cache:
-        return None
-    for c in cache:
+    for c in _iter_cache_entries(cache):
         if _offset_readable(c):
             return _IntOffsetAnchor(c)
-        for sub in getattr(c, "caches", ()) or ():
-            if _offset_readable(sub):
-                return _IntOffsetAnchor(sub)
     return None
 
 
@@ -224,16 +228,10 @@ def _activation_offset(cache: Optional[List[Any]]) -> Optional[int]:
     cache merge: scalar ``KVCache`` entries without singleton passthrough
     become batch caches whose ``offset`` is a 1-element ``mx.array``.
     """
-    if not cache:
-        return None
-    for c in cache:
+    for c in _iter_cache_entries(cache):
         got = _read_offset(c)
         if got is not None:
             return got
-        for sub in getattr(c, "caches", ()) or ():
-            got = _read_offset(sub)
-            if got is not None:
-                return got
     return None
 
 
@@ -322,15 +320,6 @@ def _clone_mtp_cache(cache: List[Any]) -> List[Any]:
     return [clone_one(entry) for entry in cache]
 
 
-def _flat_cache_entries(cache: List[Any]):
-    for entry in cache:
-        subs = getattr(entry, "caches", None)
-        if subs is None:
-            yield entry
-        else:
-            yield from subs
-
-
 def _pooled(entry: Any) -> bool:
     """A PoolingCache-style entry: ``offset`` counts pooled rows."""
     return all(
@@ -351,7 +340,7 @@ def _cache_at_offset(cache: List[Any], target: int) -> Optional[List[Any]]:
         return None
     cloned = _clone_mtp_cache(cache)
     saw_offset = False
-    for entry in _flat_cache_entries(cloned):
+    for entry in _iter_cache_entries(cloned, flatten=True):
         if (
             hasattr(entry, "ratio")
             and hasattr(entry, "remainder")
@@ -382,7 +371,7 @@ def _snapshot_arrays(snapshot: _MtpPrefixSnapshot) -> list[Any]:
     arrays: list[Any] = []
     if isinstance(snapshot.pending_hidden, mx.array):
         arrays.append(snapshot.pending_hidden)
-    for entry in _flat_cache_entries(snapshot.mtp_cache):
+    for entry in _iter_cache_entries(snapshot.mtp_cache, flatten=True):
         for value in vars(entry).values():
             if isinstance(value, mx.array):
                 arrays.append(value)
@@ -774,7 +763,7 @@ def _capture_boundary_candidate(
         import mlx.core as mx
 
         head = None
-        if any(_pooled(e) for e in _flat_cache_entries(ctx.mtp_cache)):
+        if any(_pooled(e) for e in _iter_cache_entries(ctx.mtp_cache, flatten=True)):
             # A pooled head cannot rewind to C-1 after the seam, so copy it
             # now or keep the previous candidate.
             head = _cache_at_offset(ctx.mtp_cache, boundary - 1)
@@ -1030,6 +1019,23 @@ def _defer_decode_history(host):
         ctx.decode_deferred = True
 
 
+def _cache_kv_arrays(mtp_cache) -> list[Any]:
+    values = []
+    for layer in mtp_cache:
+        for part in getattr(layer, "caches", (layer,)):
+            for attr in ("keys", "values"):
+                val = getattr(part, attr, None)
+                if val is not None:
+                    values.append(val)
+    return values
+
+
+def _pair_pending(mx, pending_hidden, hidden, inputs):
+    if pending_hidden is None:
+        return hidden[:, :-1], inputs[:, 1:]
+    return mx.concatenate([pending_hidden, hidden[:, :-1]], axis=1), inputs
+
+
 def _capture_deferred_history(host, inputs, hidden, cache):
     import mlx.core as mx
 
@@ -1049,11 +1055,7 @@ def _capture_deferred_history(host, inputs, hidden, cache):
             drop_ctx(host)
             return True
         raise RuntimeError("Deferred head history lost its request timeline")
-    if ctx.pending_hidden is None:
-        paired_hidden, paired_tokens = hidden[:, :-1], inputs[:, 1:]
-    else:
-        paired_hidden = mx.concatenate([ctx.pending_hidden, hidden[:, :-1]], axis=1)
-        paired_tokens = inputs
+    paired_hidden, paired_tokens = _pair_pending(mx, ctx.pending_hidden, hidden, inputs)
     if paired_tokens.shape[1]:
         ctx.deferred_pairs.append((paired_hidden, paired_tokens))
     ctx.pending_hidden = hidden[:, -1:]
@@ -1081,18 +1083,7 @@ def _flush_deferred_history(model, ctx, chunk_size=512):
         )
         # Match prompt priming's asynchronous materialization: no CPU/GPU
         # barrier, and the catch-up work belongs to MTP reactivation cost.
-        values = []
-        for layer in ctx.mtp_cache:
-            for part in getattr(layer, "caches", (layer,)):
-                values.extend(
-                    v
-                    for v in (
-                        getattr(part, "keys", None),
-                        getattr(part, "values", None),
-                    )
-                    if v is not None
-                )
-        mx.async_eval(values)
+        mx.async_eval(_cache_kv_arrays(ctx.mtp_cache))
     ctx.folded += count
     ctx.deferred_pairs = []
 
@@ -1170,19 +1161,11 @@ def _capture_single(
             return
         setattr(host, _CTX_ATTR, ctx)
 
-    if ctx.pending_hidden is not None:
-        if seq_len > 1:
-            pairs_hidden = mx.concatenate([ctx.pending_hidden, normed[:, :-1]], axis=1)
-        else:
-            pairs_hidden = ctx.pending_hidden
-        pairs_tokens = inputs
-    else:
-        if seq_len <= 1:
-            ctx.pending_hidden = normed[:, -1:]
-            ctx.expected_offset = offset_after
-            return
-        pairs_hidden = normed[:, :-1]
-        pairs_tokens = inputs[:, 1:]
+    if ctx.pending_hidden is None and seq_len <= 1:
+        ctx.pending_hidden = normed[:, -1:]
+        ctx.expected_offset = offset_after
+        return
+    pairs_hidden, pairs_tokens = _pair_pending(mx, ctx.pending_hidden, normed, inputs)
 
     # Fold through the public mtp_forward so every family's head layout
     # (module, block list, CacheList head caches) is handled by its own
@@ -1201,19 +1184,7 @@ def _capture_single(
     # Materialize the head-cache buffers per chunk so the fold graph never
     # accumulates across a long prefill; the (1,1,H) pending row is evaluated
     # alongside so the chunk's full hidden can be freed.
-    evals = [ctx.pending_hidden]
-    flat = []
-    for c in ctx.mtp_cache:
-        subs = getattr(c, "caches", None)
-        flat.extend(subs if subs else (c,))
-    for c in flat:
-        keys = getattr(c, "keys", None)
-        values = getattr(c, "values", None)
-        if keys is not None:
-            evals.append(keys)
-        if values is not None:
-            evals.append(values)
-    mx.async_eval(evals)
+    mx.async_eval([ctx.pending_hidden] + _cache_kv_arrays(ctx.mtp_cache))
 
 
 def take_primed(model, cache, main_tok, *, uid=None, cache_offset=None):
@@ -1274,19 +1245,14 @@ def _take_primed(
         # hook declined without popping it — not ours to consume.
         return None
     drop_ctx(model)
-    if not (ctx.valid and ctx.folded > 0 and ctx.pending_hidden is not None):
-        if ctx.deferred_pairs is not None and not ctx.decode_deferred:
-            raise RuntimeError("Deferred head history activation seam is invalid")
-        return None
     offset = _activation_offset(cache) if cache_offset is None else cache_offset
-    if offset is None or ctx.expected_offset != offset - 1:
+    bad_ctx = not (ctx.valid and ctx.folded > 0 and ctx.pending_hidden is not None)
+    bad_offset = offset is None or ctx.expected_offset != offset - 1
+    if bad_ctx or bad_offset:
         if ctx.deferred_pairs is not None and not ctx.decode_deferred:
             raise RuntimeError("Deferred head history activation seam is invalid")
-        logger.debug(
-            "MTP priming discarded: seam offset mismatch (ctx=%s cache=%s)",
-            ctx.expected_offset,
-            offset,
-        )
+        if not bad_ctx and bad_offset:
+            logger.debug("MTP priming discarded: seam offset mismatch (ctx=%s cache=%s)", ctx.expected_offset, offset)
         return None
     if ctx.deferred_pairs is not None:
         _flush_deferred_history(model, ctx)

@@ -35,6 +35,12 @@ from ..exceptions import PrefillMemoryAbortedError, PrefillMemoryExceededError
 from ..prefill_progress import get_prefill_tracker
 from .benchmark import _generate_prompt
 
+from ._bench_shared import (
+    cleanup_old_runs_from,
+    emit_run_event,
+    get_active_run_from,
+)
+
 logger = logging.getLogger(__name__)
 
 # Module-level storage for context benchmark runs
@@ -133,10 +139,7 @@ def get_run(bench_id: str) -> "ContextBenchmarkRun | None":
 
 def get_active_run() -> "ContextBenchmarkRun | None":
     """Return the currently-running context benchmark, if any."""
-    for run in _context_runs.values():
-        if run.status == "running":
-            return run
-    return None
+    return get_active_run_from(_context_runs)
 
 
 def create_run(request: ContextBenchmarkRequest) -> ContextBenchmarkRun:
@@ -149,27 +152,16 @@ def create_run(request: ContextBenchmarkRequest) -> ContextBenchmarkRun:
 
 def cleanup_old_runs(max_runs: int = 10) -> None:
     """Remove old completed runs to prevent memory leaks."""
-    completed = [
-        (bid, r)
-        for bid, r in _context_runs.items()
-        if r.status in ("completed", "cancelled", "error")
-    ]
-    if len(completed) > max_runs:
-        for bid, _ in completed[:-max_runs]:
-            del _context_runs[bid]
+    cleanup_old_runs_from(_context_runs, max_runs=max_runs)
 
 
 async def _send_event(run: ContextBenchmarkRun, event: dict) -> None:
     """Append an event, mirror progress state, wake subscribers."""
-    async with run.cond:
-        run.events.append(event)
-        if event.get("type") == "progress":
-            run.phase = event.get("phase", run.phase)
-            run.progress = float(event.get("progress", run.progress))
-            run.message = event.get("message", run.message)
-        if event.get("type") in _CTX_TERMINAL_TYPES:
-            run.terminal = True
-        run.cond.notify_all()
+    if event.get("type") == "progress":
+        run.phase = event.get("phase", run.phase)
+        run.progress = float(event.get("progress", run.progress))
+        run.message = event.get("message", run.message)
+    await emit_run_event(run, event, _CTX_TERMINAL_TYPES)
 
 
 async def _progress(

@@ -48,7 +48,24 @@ _FUSED_TG = 512
 _FUSED_BLK = 1024
 
 
-_FUSED_SRC1 = r"""
+_MOE_BRANCH_EXPR = """
+            float t = 0.0f;
+            for (int kk = 0; kk < TOPK; ++kk) {
+                const float pr = (float)mo[(row * TOPK + kk) * H + h] * mw[row * TOPK + kk];
+                t += as_type<float>(as_type<uint>(pr));
+            }
+            const bfloat16_t bv = static_cast<bfloat16_t>(t) + sh[row * H + h];"""
+
+
+def _build_fused_src1(*, moe: bool) -> str:
+    branch_ptr = "" if moe else "\n    const device bfloat16_t* br = branch + row * H;"
+    branch_load = (
+        f"""{_MOE_BRANCH_EXPR}
+            m += post_in[row * 4 + s] * (float)bv;"""
+        if moe
+        else "            m += post_in[row * 4 + s] * (float)br[h];"
+    )
+    return f"""
     const uint row = threadgroup_position_in_grid.y;
     const uint blk = threadgroup_position_in_grid.x;
     const uint tid = thread_position_in_threadgroup.x;
@@ -62,41 +79,70 @@ _FUSED_SRC1 = r"""
     float acc[K + 1];
     for (int k = 0; k <= K; ++k) acc[k] = 0.0f;
     const device bfloat16_t* rin = rows + row * D;
-    device bfloat16_t* rout = new_rows + row * D;
-    const device bfloat16_t* br = branch + row * H;
+    device bfloat16_t* rout = new_rows + row * D;{branch_ptr}
     const int start = blk * B;
     const int stop = metal::min(start + B, D);
-    for (int idx = start + tid; idx < stop; idx += T) {
+    for (int idx = start + tid; idx < stop; idx += T) {{
         const int s = idx / H;
         const int h = idx - s * H;
         float v;
-        if (DO_MIX) {
+        if (DO_MIX) {{
             float m = 0.0f;
             for (int j = 0; j < S; ++j) m += res_in[row * 16 + s * 4 + j] * (float)rin[j * H + h];
-            m += post_in[row * 4 + s] * (float)br[h];
+{branch_load}
             bfloat16_t mb = (bfloat16_t)m;
             rout[idx] = mb;
             v = (float)mb;
-        } else {
+        }} else {{
             v = (float)rin[idx];
             rout[idx] = rin[idx];
-        }
+        }}
         acc[K] += v * v;
         for (int k = 0; k < K; ++k) acc[k] += v * (float)phi[k * D + idx];
-    }
+    }}
     const uint lane = tid % 32;
     const uint sg = tid / 32;
-    for (int k = 0; k <= K; ++k) {
+    for (int k = 0; k <= K; ++k) {{
         float t = simd_sum(acc[k]);
         if (lane == 0) red[sg][k] = t;
-    }
+    }}
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid <= (uint)K) {
+    if (tid <= (uint)K) {{
         float t = 0.0f;
         for (uint g = 0; g < (T + 31) / 32; ++g) t += red[g][tid];
         partial[(row * NBLK + blk) * (K + 1) + tid] = t;
-    }
+    }}
 """
+
+
+def _build_norm_tail_msl(*, write_f32: bool) -> str:
+    store = (
+        """const bfloat16_t o = w[h] * static_cast<bfloat16_t>(xs[i] * local_inv[0]);
+            normed[row * H + h] = o;
+            if (WITH_F32) normed32[row * H + h] = static_cast<float>(o);"""
+        if write_f32
+        else "normed[row * H + h] = w[h] * static_cast<bfloat16_t>(xs[i] * local_inv[0]);"
+    )
+    return f"""
+    acc = simd_sum(acc);
+    if (lane == 0) local_sums[sg] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {{
+        acc = simd_sum(local_sums[lane]);
+        if (lane == 0) local_inv[0] = metal::precise::rsqrt(acc / (uint)H + eps[0]);
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int i = 0; i < 4; ++i) {{
+        const int h = tid * 4 + i;
+        if (h < H) {{
+            {store}
+        }}
+    }}
+"""
+
+
+_FUSED_SRC1 = _build_fused_src1(moe=False)
+_FUSED_SRC1_MOE = _build_fused_src1(moe=True)
 
 
 _FUSED_SRC2 = r"""
@@ -176,38 +222,41 @@ def _fused_kernels():
     return _FUSED_KERNELS["k1"], _FUSED_KERNELS["k2"]
 
 
-def fused_mhc(rows, branch, post, res, mhc, do_mix):
-    """rows (N,4,H) bf16; branch (N,H) bf16 or None; post (N,4) f32; res (N,4,4) f32.
-    Returns new_rows, agg (N,H), post_next, res_next for `mhc`."""
+def _mhc_pass1(rows, branch, post, res, mhc, do_mix, kernel_and_inputs=None):
     n, s, h = rows.shape
     if branch is None:
         branch = mx.zeros((n, h), mx.bfloat16)
         post = mx.zeros((n, 4), mx.float32)
         res = mx.zeros((n, 4, 4), mx.float32)
-    d = s * h
-    nblk = (d + _FUSED_BLK - 1) // _FUSED_BLK
-    k1, k2 = _fused_kernels()
-    new_rows, partial = k1(
-        inputs=[
-            rows,
-            branch,
-            post.astype(mx.float32),
-            res.astype(mx.float32),
-            mhc.fused_phi(),
-        ],
-        template=[
-            ("H_DIM", h),
-            ("DO_MIX", int(bool(do_mix))),
-            ("BLK", _FUSED_BLK),
-            ("NBLK", nblk),
-        ],
+    nblk = (s * h + _FUSED_BLK - 1) // _FUSED_BLK
+    template = [
+        ("H_DIM", h),
+        ("DO_MIX", int(bool(do_mix))),
+        ("BLK", _FUSED_BLK),
+        ("NBLK", nblk),
+    ]
+    if kernel_and_inputs is not None:
+        kernel, inputs, extra = kernel_and_inputs
+        template.extend(extra)
+    else:
+        kernel, inputs = _fused_kernels()[0], [rows, branch]
+    new_rows, partial = kernel(
+        inputs=inputs + [post.astype(mx.float32), res.astype(mx.float32), mhc.fused_phi()],
+        template=template,
         grid=(_FUSED_TG * nblk, n, 1),
         threadgroup=(_FUSED_TG, 1, 1),
         output_shapes=[(n, s, h), (n, nblk, 18)],
         output_dtypes=[mx.bfloat16, mx.float32],
     )
+    return n, h, nblk, new_rows, partial
+
+
+def fused_mhc(rows, branch, post, res, mhc, do_mix):
+    """rows (N,4,H) bf16; branch (N,H) bf16 or None; post (N,4) f32; res (N,4,4) f32.
+    Returns new_rows, agg (N,H), post_next, res_next for `mhc`."""
+    n, h, nblk, new_rows, partial = _mhc_pass1(rows, branch, post, res, mhc, do_mix)
     hb = (h + _FUSED_TG - 1) // _FUSED_TG
-    agg, post_out, res_out = k2(
+    agg, post_out, res_out = _fused_kernels()[1](
         inputs=[partial, new_rows, mhc.fused_params()],
         template=[("H_DIM", h), ("NBLK", nblk)],
         grid=(_FUSED_TG * hb, n, 1),
@@ -292,83 +341,10 @@ _FUSED_SRC2_NORM = r"""
         }
         xs[i] = x;
         acc += x * x;
-    }
-    acc = simd_sum(acc);
-    if (lane == 0) local_sums[sg] = acc;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0) {
-        acc = simd_sum(local_sums[lane]);
-        if (lane == 0) local_inv[0] = metal::precise::rsqrt(acc / (uint)H + eps[0]);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int i = 0; i < 4; ++i) {
-        const int h = tid * 4 + i;
-        if (h < H) {
-            const bfloat16_t o = w[h] * static_cast<bfloat16_t>(xs[i] * local_inv[0]);
-            normed[row * H + h] = o;
-            if (WITH_F32) normed32[row * H + h] = static_cast<float>(o);
-        }
-    }
-"""
+    }""" + _build_norm_tail_msl(write_f32=True)
 
 
-_FUSED_SRC1_MOE = r"""
-    const uint row = threadgroup_position_in_grid.y;
-    const uint blk = threadgroup_position_in_grid.x;
-    const uint tid = thread_position_in_threadgroup.x;
-    const uint T = threads_per_threadgroup.x;
-    const int H = H_DIM;
-    const int S = 4;
-    const int K = 17;
-    const int D = S * H;
-    const int B = BLK;
-    threadgroup float red[32][K + 1];
-    float acc[K + 1];
-    for (int k = 0; k <= K; ++k) acc[k] = 0.0f;
-    const device bfloat16_t* rin = rows + row * D;
-    device bfloat16_t* rout = new_rows + row * D;
-    const int start = blk * B;
-    const int stop = metal::min(start + B, D);
-    for (int idx = start + tid; idx < stop; idx += T) {
-        const int s = idx / H;
-        const int h = idx - s * H;
-        float v;
-        if (DO_MIX) {
-            float m = 0.0f;
-            for (int j = 0; j < S; ++j) m += res_in[row * 16 + s * 4 + j] * (float)rin[j * H + h];
-            float t = 0.0f;
-            for (int kk = 0; kk < TOPK; ++kk) {
-                const float pr = (float)mo[(row * TOPK + kk) * H + h] * mw[row * TOPK + kk];
-                t += as_type<float>(as_type<uint>(pr));
-            }
-            const bfloat16_t bv = static_cast<bfloat16_t>(t) + sh[row * H + h];
-            m += post_in[row * 4 + s] * (float)bv;
-            bfloat16_t mb = (bfloat16_t)m;
-            rout[idx] = mb;
-            v = (float)mb;
-        } else {
-            v = (float)rin[idx];
-            rout[idx] = rin[idx];
-        }
-        acc[K] += v * v;
-        for (int k = 0; k < K; ++k) acc[k] += v * (float)phi[k * D + idx];
-    }
-    const uint lane = tid % 32;
-    const uint sg = tid / 32;
-    for (int k = 0; k <= K; ++k) {
-        float t = simd_sum(acc[k]);
-        if (lane == 0) red[sg][k] = t;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid <= (uint)K) {
-        float t = 0.0f;
-        for (uint g = 0; g < (T + 31) / 32; ++g) t += red[g][tid];
-        partial[(row * NBLK + blk) * (K + 1) + tid] = t;
-    }
-"""
-
-
-_FINAL_SRC = r"""
+_FINAL_SRC = f"""
     const uint row = threadgroup_position_in_grid.y;
     const uint tid = thread_position_in_threadgroup.x;
     const uint lane = tid % 32;
@@ -382,42 +358,23 @@ _FINAL_SRC = r"""
     const device bfloat16_t* rin = rows + row * S * H;
     float xs[4];
     float acc = 0.0f;
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 4; ++i) {{
         const int h = tid * 4 + i;
         float x = 0.0f;
-        if (h < H) {
-            float t = 0.0f;
-            for (int kk = 0; kk < TOPK; ++kk) {
-                const float pr = (float)mo[(row * TOPK + kk) * H + h] * mw[row * TOPK + kk];
-                t += as_type<float>(as_type<uint>(pr));
-            }
-            const bfloat16_t bv = static_cast<bfloat16_t>(t) + sh[row * H + h];
+        if (h < H) {{{_MOE_BRANCH_EXPR}
             float sm = 0.0f;
-            for (int s = 0; s < S; ++s) {
+            for (int s = 0; s < S; ++s) {{
                 float m = 0.0f;
                 for (int j = 0; j < S; ++j) m += res_in[row * 16 + s * 4 + j] * (float)rin[j * H + h];
                 const float pb = post_in[row * 4 + s] * (float)bv;
                 m += as_type<float>(as_type<uint>(pb));
                 sm += (float)(bfloat16_t)m;
-            }
+            }}
             x = (float)static_cast<bfloat16_t>(sm * 0.25f);
-        }
+        }}
         xs[i] = x;
         acc += x * x;
-    }
-    acc = simd_sum(acc);
-    if (lane == 0) local_sums[sg] = acc;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0) {
-        acc = simd_sum(local_sums[lane]);
-        if (lane == 0) local_inv[0] = metal::precise::rsqrt(acc / (uint)H + eps[0]);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int i = 0; i < 4; ++i) {
-        const int h = tid * 4 + i;
-        if (h < H) normed[row * H + h] = w[h] * static_cast<bfloat16_t>(xs[i] * local_inv[0]);
-    }
-"""
+    }}""" + _build_norm_tail_msl(write_f32=False)
 
 
 _ROUTER_SRC = r"""
@@ -592,38 +549,18 @@ def fused_mhc_norm(rows, branch, post, res, mhc, do_mix, norm, with_f32=False):
     (routed out (N,K,H) bf16, weights (N,K) f32, shared (N,H) bf16) to combine in pass1.
     Returns new_rows, normed (N,H) bf16, post_next, res_next and, with `with_f32`, the f32 copy of normed.
     """
-    n, s, h = rows.shape
-    if branch is None:
-        branch = mx.zeros((n, h), mx.bfloat16)
-        post = mx.zeros((n, 4), mx.float32)
-        res = mx.zeros((n, 4, 4), mx.float32)
-    nblk = (s * h + _FUSED_BLK - 1) // _FUSED_BLK
-    template = [
-        ("H_DIM", h),
-        ("DO_MIX", int(bool(do_mix))),
-        ("BLK", _FUSED_BLK),
-        ("NBLK", nblk),
-    ]
-    tail = [post.astype(mx.float32), res.astype(mx.float32), mhc.fused_phi()]
+    kernel_and_inputs = None
     if isinstance(branch, tuple):
+        n, _, h = rows.shape
         mo, mw, sh = branch
         k = mw.shape[-1]
-        kernel, inputs = decode_kernel("pass1_moe"), [
-            rows,
-            mo.reshape(n, k, h),
-            mw.reshape(n, k),
-            sh.reshape(n, h),
-        ]
-        template.append(("TOPK", k))
-    else:
-        kernel, inputs = _fused_kernels()[0], [rows, branch]
-    new_rows, partial = kernel(
-        inputs=inputs + tail,
-        template=template,
-        grid=(_FUSED_TG * nblk, n, 1),
-        threadgroup=(_FUSED_TG, 1, 1),
-        output_shapes=[(n, s, h), (n, nblk, 18)],
-        output_dtypes=[mx.bfloat16, mx.float32],
+        kernel_and_inputs = (
+            decode_kernel("pass1_moe"),
+            [rows, mo.reshape(n, k, h), mw.reshape(n, k), sh.reshape(n, h)],
+            [("TOPK", k)],
+        )
+    n, h, nblk, new_rows, partial = _mhc_pass1(
+        rows, branch, post, res, mhc, do_mix, kernel_and_inputs
     )
     eps = cached_array(norm, "_eps32", lambda: mx.array([norm.eps], mx.float32))
     tg = _norm_threads(h)
@@ -1818,10 +1755,14 @@ class RaonModel(nn.Module):
             and mx.default_device() == mx.gpu
             and mx.metal.is_available()
         )
-        if fused and self.norm.weight.dtype == mx.bfloat16:
-            return self._decode_fusion(h, cache, linear_mask, full_mask)
         if fused:
-            return self._decode_fused(h, cache, linear_mask, full_mask)
+            return self._decode_fused(
+                h,
+                cache,
+                linear_mask,
+                full_mask,
+                fuse_norms=self.norm.weight.dtype == mx.bfloat16,
+            )
         stream = mx.repeat(h[:, :, None], self.streams, axis=2)
         for layer, layer_cache in zip(self.layers, cache):
             stream = layer(
@@ -1829,85 +1770,45 @@ class RaonModel(nn.Module):
             )
         return self.norm(stream.astype(mx.float32).mean(axis=2).astype(h.dtype))
 
-    def _decode_fused(self, h, cache, linear_mask, full_mask):
+    def _decode_fused(self, h, cache, linear_mask, full_mask, *, fuse_norms: bool = False):
+        """Fuse mHC mixing (and norms/MoE combination when ``fuse_norms``) on decode."""
         batch, length, hidden = h.shape
+        shape = (batch, length, hidden)
         rows = mx.repeat(h[:, :, None], self.streams, axis=2).reshape(
             -1, self.streams, hidden
         )
         branch = post = res = None
         for layer, lc in zip(self.layers, cache):
-            rows, agg, post, res = fused_mhc(
-                rows, branch, post, res, layer.self_attn_raon_mhc, branch is not None
-            )
-            x = layer.input_layernorm(agg).reshape(batch, length, hidden)
-            branch = layer.self_attn(
-                x, linear_mask if layer.is_linear else full_mask, lc
-            ).reshape(-1, hidden)
-            rows, agg, post, res = fused_mhc(
-                rows, branch, post, res, layer.mlp_raon_mhc, True
-            )
-            x = layer.post_attention_layernorm(agg).reshape(batch, length, hidden)
-            branch = (
-                layer.moe(x) if layer.is_moe else layer.mlp(x)
-            ).reshape(-1, hidden)
-        rows = MHC.mix(rows, branch, post, res)
-        stream = rows.reshape(batch, length, self.streams, hidden)
-        return self.norm(stream.astype(mx.float32).mean(axis=2).astype(h.dtype))
-
-    def _decode_fusion(self, h, cache, linear_mask, full_mask):
-        """Fuse norms and MoE combination into the mHC decode kernels."""
-        batch, length, hidden = h.shape
-        rows = mx.repeat(h[:, :, None], self.streams, axis=2).reshape(
-            -1, self.streams, hidden
-        )
-        branch = post = res = None
-        for layer, lc in zip(self.layers, cache):
-            rows, x, post, res = fused_mhc_norm(
-                rows,
-                branch,
-                post,
-                res,
-                layer.self_attn_raon_mhc,
-                branch is not None,
-                layer.input_layernorm,
-            )
-            mask = linear_mask if layer.is_linear else full_mask
-            branch = layer.self_attn(
-                x.reshape(batch, length, hidden), mask, lc
-            ).reshape(-1, hidden)
-            if layer.is_moe and layer.moe.fusable():
-                rows, x, post, res, x32 = fused_mhc_norm(
-                    rows,
-                    branch,
-                    post,
-                    res,
-                    layer.mlp_raon_mhc,
-                    True,
-                    layer.post_attention_layernorm,
-                    with_f32=True,
-                )
-                shape = (batch, length, hidden)
-                branch = layer.moe.parts(
-                    x.reshape(shape), x32.reshape(shape)
+            if fuse_norms:
+                rows, x, post, res = fused_mhc_norm(
+                    rows, branch, post, res, layer.self_attn_raon_mhc, branch is not None, layer.input_layernorm
                 )
             else:
-                rows, x, post, res = fused_mhc_norm(
-                    rows,
-                    branch,
-                    post,
-                    res,
-                    layer.mlp_raon_mhc,
-                    True,
-                    layer.post_attention_layernorm,
+                rows, agg, post, res = fused_mhc(
+                    rows, branch, post, res, layer.self_attn_raon_mhc, branch is not None
                 )
-                x = x.reshape(batch, length, hidden)
-                branch = (
-                    layer.moe(x) if layer.is_moe else layer.mlp(x)
-                ).reshape(-1, hidden)
+                x = layer.input_layernorm(agg)
+            mask = linear_mask if layer.is_linear else full_mask
+            branch = layer.self_attn(x.reshape(shape), mask, lc).reshape(-1, hidden)
+            if fuse_norms and layer.is_moe and layer.moe.fusable():
+                rows, x, post, res, x32 = fused_mhc_norm(
+                    rows, branch, post, res, layer.mlp_raon_mhc, True,
+                    layer.post_attention_layernorm, with_f32=True,
+                )
+                branch = layer.moe.parts(x.reshape(shape), x32.reshape(shape))
+            else:
+                if fuse_norms:
+                    rows, x, post, res = fused_mhc_norm(
+                        rows, branch, post, res, layer.mlp_raon_mhc, True, layer.post_attention_layernorm
+                    )
+                else:
+                    rows, agg, post, res = fused_mhc(
+                        rows, branch, post, res, layer.mlp_raon_mhc, True
+                    )
+                    x = layer.post_attention_layernorm(agg)
+                branch = (layer.moe(x.reshape(shape)) if layer.is_moe else layer.mlp(x.reshape(shape))).reshape(-1, hidden)
         if isinstance(branch, tuple):
-            return fused_final(rows, branch, post, res, self.norm).reshape(
-                batch, length, hidden
-            )
+            return fused_final(rows, branch, post, res, self.norm).reshape(shape)
         rows = MHC.mix(rows, branch, post, res)
         stream = rows.reshape(batch, length, self.streams, hidden)
         return self.norm(stream.astype(mx.float32).mean(axis=2).astype(h.dtype))

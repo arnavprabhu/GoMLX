@@ -191,12 +191,11 @@ def supported(q):
 
 
 def fused_mma_attention(q, window, pooled, wi, ci, sink, scale):
+    from .packed_attention import _normalize_packed_inputs
+
     _, length, heads, dim = q.shape
     nw, nc, w, c = window.shape[1], pooled.shape[1], wi.shape[-1], ci.shape[-1]
-    wi = wi.astype(mx.int32) if wi.size else mx.zeros((1,), mx.int32)
-    ci = ci.astype(mx.int32) if ci.size else mx.zeros((1,), mx.int32)
-    window = window if window.size else mx.zeros((1,), mx.uint8)
-    pooled = pooled if pooled.size else mx.zeros((1,), mx.uint8)
+    window, pooled, wi, ci = _normalize_packed_inputs(window, pooled, wi, ci)
     if length * (w + c) < nw + nc:
         kv = _kernel("decode_gather_f32", _DECODE_GATHER, ("window", "pooled", "wi", "ci", "meta"))(
             inputs=[window, pooled, wi, ci, mx.array([w, c, nw, nc, length], mx.int32)],

@@ -6,6 +6,8 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from .._shared_layers import patch_prompt_utils_get_message_json
+
 logger = logging.getLogger(__name__)
 
 # Config model_type carried by baidu/Unlimited-OCR checkpoints.
@@ -37,49 +39,31 @@ def is_applied() -> bool:
     return _APPLIED
 
 
-def _patch_prompt_utils(prompt_utils: Any) -> None:
-    original = getattr(prompt_utils, "get_message_json", None)
-    if original is None or getattr(original, "_omlx_unlimited_ocr_compat", False):
-        return
-
-    def patched_get_message_json(
-        model_name: str,
-        prompt: str,
-        role: str = "user",
-        skip_image_token: bool = False,
-        skip_audio_token: bool = False,
-        num_images: int = 0,
-        num_audios: int = 0,
-        **kwargs,
+def _build_unlimited_ocr_message(
+    prompt_utils: Any,
+    model_name: str,
+    prompt: Any,
+    role: str,
+    skip_image_token: bool,
+    num_images: int,
+):
+    if not _is_unlimited_ocr(model_name):
+        return None
+    content = prompt_utils.extract_text_from_content(prompt)
+    if (
+        role == "user"
+        and not skip_image_token
+        and num_images > 0
+        and "<image>" not in content
     ):
-        if _is_unlimited_ocr(model_name):
-            content = prompt_utils.extract_text_from_content(prompt)
-            # Unlimited-OCR uses a single literal <image> token for one or many
-            # pages, matching upstream infer_multi (MessageFormat.SINGLE_IMAGE_TOKEN).
-            # The model card's prompt already starts with <image>; adding a second
-            # one fails the processor's token count check.
-            if (
-                role == "user"
-                and not skip_image_token
-                and num_images > 0
-                and "<image>" not in content
-            ):
-                content = f"<image>{content}"
-            return {"role": role, "content": content}
-        return original(
-            model_name,
-            prompt,
-            role=role,
-            skip_image_token=skip_image_token,
-            skip_audio_token=skip_audio_token,
-            num_images=num_images,
-            num_audios=num_audios,
-            **kwargs,
-        )
+        content = f"<image>{content}"
+    return {"role": role, "content": content}
 
-    patched_get_message_json._omlx_unlimited_ocr_compat = True
-    patched_get_message_json._omlx_original = original
-    prompt_utils.get_message_json = patched_get_message_json
+
+def _patch_prompt_utils(prompt_utils: Any) -> None:
+    patch_prompt_utils_get_message_json(
+        prompt_utils, "_omlx_unlimited_ocr_compat", _build_unlimited_ocr_message
+    )
 
 
 def _is_unlimited_ocr(model_name: Any) -> bool:

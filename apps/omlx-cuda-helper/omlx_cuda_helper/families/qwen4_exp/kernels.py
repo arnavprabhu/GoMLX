@@ -9,17 +9,23 @@ and GDN recurrence sources live under ``third_party/TensorFold/qwen4_exp``.
 from __future__ import annotations
 
 import logging
-from pathlib import Path
 
 import mlx.core as mx
 
-logger = logging.getLogger(__name__)
+from .._kernel_base import CUDA_FUNCTORS_HEADER as _FUNCTORS
+from .._kernel_base import CUDA_SCALAR_HEADER as _HEADER
+from .._kernel_base import (
+    arrays_close,
+    cached_kernel,
+    run_depthwise_conv_kernel,
+    third_party_text,
+)
 
-_THIRD_PARTY = Path(__file__).resolve().parents[2] / "third_party"
+logger = logging.getLogger(__name__)
 
 
 def _borrowed(name: str) -> str:
-    return (_THIRD_PARTY / "TensorFold" / "qwen4_exp" / name).read_text()
+    return third_party_text("TensorFold", "qwen4_exp", name)
 
 
 def available() -> bool:
@@ -27,66 +33,23 @@ def available() -> bool:
 
 
 def close(got: mx.array, want: mx.array, what: str) -> bool:
-    """Whether a kernel result equals its reference up to float32 rounding.
+    """Whether a kernel result equals its reference up to float32 rounding."""
+    return arrays_close(got, want, what, logger)
 
-    A 16-bit output may round the other way in a few places when the float32
-    sums take another order; anything more is a wrong kernel.
-    """
-    a, b = got.astype(mx.float32), want.astype(mx.float32)
-    error = (mx.linalg.norm(a - b) / mx.maximum(mx.linalg.norm(b), 1e-30)).item()
-    differ = (got != want).astype(mx.float32).mean().item()
-    limit = 1e-5 if want.dtype == mx.float32 else 1e-3
-    if error <= limit and (want.dtype == mx.float32 or differ <= 0.02):
-        return True
-    logger.warning(
-        "%s kernel differs from its reference (relative error %.2e, %.1f%% of "
-        "values); using the reference",
-        what,
-        error,
-        100 * differ,
-    )
-    return False
-
-
-# Conversions the kernels share; the 16-bit types round to nearest even.
-_HEADER = """
-__device__ inline float to_float(float x) { return x; }
-__device__ inline float to_float(__nv_bfloat16 x) { return __bfloat162float(x); }
-__device__ inline float to_float(__half x) { return __half2float(x); }
-__device__ inline void from_float(float x, float* out) { *out = x; }
-__device__ inline void from_float(float x, __nv_bfloat16* out) {
-  *out = __float2bfloat16(x);
-}
-__device__ inline void from_float(float x, __half* out) { *out = __float2half(x); }
-// A float rounded to the dtype of ``like`` and widened again.
-template <typename T> __device__ inline float rounded(float x, const T* like) {
-  T value;
-  from_float(x, &value);
-  return to_float(value);
-}
-"""
-
-
-# MLX's own element functors, so a kernel rounds like the MLX ops it replaces.
-_FUNCTORS = """
-#include "mlx/backend/cuda/device/binary_ops.cuh"
-#include "mlx/backend/cuda/device/unary_ops.cuh"
-#include <cuda_bf16.h>
-"""
 
 _FUNCTOR_KERNELS: dict = {}
 
 
 def _functor_kernel(name: str, inputs: list[str], outputs: list[str], source: str):
-    if name not in _FUNCTOR_KERNELS:
-        _FUNCTOR_KERNELS[name] = mx.fast.cuda_kernel(
-            name=f"qwen4_{name}",
-            input_names=inputs,
-            output_names=outputs,
-            source=source,
-            header=_FUNCTORS,
-        )
-    return _FUNCTOR_KERNELS[name]
+    return cached_kernel(
+        _FUNCTOR_KERNELS,
+        name,
+        name=f"qwen4_{name}",
+        input_names=inputs,
+        output_names=outputs,
+        source=source,
+        header=_FUNCTORS,
+    )
 
 
 class SparseAttention:
@@ -725,47 +688,9 @@ def gated_delta(
     return y, last
 
 
-_DEPTHWISE_CONV = """
-  const size_t elem = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  const size_t rows = x_shape[1] - (TAPS - 1) * DILATION;
-  const size_t channels = x_shape[2];
-  if (elem >= rows * channels) return;
-  const size_t t = elem / channels;
-  const size_t c = elem % channels;
-  // Multiply and add separately: a fused multiply-add would round differently.
-  float acc = __fmul_rn(to_float(x[t * channels + c]), w[c * TAPS]);
-  for (int i = 1; i < TAPS; ++i) {
-    const float tap = to_float(x[(t + size_t(i) * DILATION) * channels + c]);
-    acc = __fadd_rn(acc, __fmul_rn(tap, w[c * TAPS + i]));
-  }
-  from_float(acc, y + elem);
-"""
-_CONV_KERNEL: list = []
-
-
 def depthwise_conv(x: mx.array, taps: mx.array, dilation: int) -> mx.array:
     """``ops.depthwise_conv`` in one launch, with the same float32 rounding."""
-    if not _CONV_KERNEL:
-        _CONV_KERNEL.append(
-            mx.fast.cuda_kernel(
-                name="qwen4_depthwise_conv",
-                input_names=["x", "w"],
-                output_names=["y"],
-                source=_DEPTHWISE_CONV,
-                header=_HEADER,
-            )
-        )
-    rows = x.shape[1] - (taps.shape[1] - 1) * dilation
-    channels = x.shape[2]
-    threads = -(-rows * channels // 256) * 256
-    return _CONV_KERNEL[0](
-        inputs=[x, taps],
-        template=[("TAPS", taps.shape[1]), ("DILATION", dilation)],
-        grid=(threads, 1, 1),
-        threadgroup=(256, 1, 1),
-        output_shapes=[(1, rows, channels)],
-        output_dtypes=[x.dtype],
-    )[0]
+    return run_depthwise_conv_kernel("qwen4", x, taps, dilation=dilation)
 
 
 _SQUARE_SUMS = """

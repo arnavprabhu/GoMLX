@@ -575,7 +575,7 @@ _DOWN_TAIL = r"""
 # pointers are rebound in an inner scope). Threadgroup y is
 # ``block * M + window_row``, so the rows of one weight block run back to
 # back and share its fetch through the cache.
-_GATE_UP_WINDOW_HEAD = r"""
+_GATE_UP_WINDOW_PREFIX = r"""
     const uint simd_gid = simdgroup_index_in_threadgroup;
     const uint simd_lid = thread_index_in_simdgroup;
     constexpr int ROWS = NSG * RPS;
@@ -583,6 +583,9 @@ _GATE_UP_WINDOW_HEAD = r"""
     int b = int(threadgroup_position_in_grid.y) / M;
     float result[2 * RPS];
     const auto x_row = x + window_row * K;
+"""
+
+_GATE_UP_WINDOW_HEAD = _GATE_UP_WINDOW_PREFIX + r"""
     const auto rhs_row = rhs + window_row * TOPK;
     const auto y_row = y + window_row * (TOPK * NI + NS + 1);
     {
@@ -619,14 +622,7 @@ _DOWN_WINDOW_HEAD = r"""
 # launch reads). Every simdgroup of an expert block recomputes selection
 # ``slot`` from the logits with the same arithmetic before streaming its
 # rows, so no launch sits between the router gemv and the experts.
-_GATE_UP_TOPK_HEAD = r"""
-    const uint simd_gid = simdgroup_index_in_threadgroup;
-    const uint simd_lid = thread_index_in_simdgroup;
-    constexpr int ROWS = NSG * RPS;
-    const int window_row = int(threadgroup_position_in_grid.y) % M;
-    int b = int(threadgroup_position_in_grid.y) / M;
-    float result[2 * RPS];
-    const auto x_row = x + window_row * K;
+_GATE_UP_TOPK_HEAD = _GATE_UP_WINDOW_PREFIX + r"""
     const auto logits_row = logits + window_row * NE;
     const auto indices_row = indices + window_row * TOPK;
     const auto scores_row = scores + window_row * TOPK;
@@ -680,25 +676,40 @@ def _name(fmt: _Format) -> str:
     return f"b{fmt.bits}g{fmt.group_size}{'f' if fmt.fast else 's'}"
 
 
-@cache
-def _gate_up_kernel(routed: _Format, shared: _Format | None, gate: _Format | None):
-    """Gate+up/SwiGLU launch; with ``shared`` (and ``gate``) it also runs the
-    shared expert's gate+up and the shared-expert gate row."""
-    header = _COMMON + _format_header("rt", routed)
-    inputs = ["x", "w", "scales", "biases", "rhs"]
-    source = _GATE_UP_HEAD
-    name = f"omlx_qwen35_moe_gate_up_decode_{_name(routed)}"
-    if shared is not None:
+def _build_gate_up_kernel(
+    routed: _Format, shared: _Format | None, gate: _Format | None,
+    prefix: str, route_in: str, head: str, body: str,
+    extra_hdr: str = "", unshared_head: str = "", outputs: tuple[str, ...] = ("y",), close: str = "",
+):
+    header = _COMMON + extra_hdr + _format_header("rt", routed)
+    inputs = ["x", "w", "scales", "biases", route_in]
+    source = head
+    name = f"{prefix}_{_name(routed)}"
+    if shared is None:
+        source += unshared_head
+    else:
         header += _format_header("st", shared) + _format_header("gt", gate)
         inputs += ["sg_w", "sg_s", "sg_b", "su_w", "su_s", "su_b", "g_w", "g_s", "g_b"]
         source += _GATE_UP_SHARED
         name += f"_shared_{_name(shared)}_gate_{_name(gate)}"
     return mx.fast.metal_kernel(
-        name=name,
-        input_names=inputs,
-        output_names=["y"],
-        header=header,
-        source=source + _GATE_UP_ROUTED,
+        name=name, input_names=inputs, output_names=list(outputs),
+        header=header, source=source + body + close,
+    )
+
+
+@cache
+def _gate_up_kernel(routed: _Format, shared: _Format | None, gate: _Format | None):
+    """Gate+up/SwiGLU launch; with ``shared`` (and ``gate``) it also runs the
+    shared expert's gate+up and the shared-expert gate row."""
+    return _build_gate_up_kernel(
+        routed, shared, gate, "omlx_qwen35_moe_gate_up_decode", "rhs", _GATE_UP_HEAD, _GATE_UP_ROUTED
+    )
+
+
+def _down_shared_tail() -> str:
+    return _DOWN_TAIL.replace("SHARED_VALUE", "part[TOPK * RPS + int(simd_lid)]").replace(
+        "GATE_VALUE", "x[TOPK * K + KS]"
     )
 
 
@@ -710,67 +721,35 @@ def _down_kernel(routed: _Format, shared: _Format | None):
     name = f"omlx_qwen35_moe_down_combine_decode_{_name(routed)}"
     if shared is None:
         inputs = ["shared", "gate", "x", "w", "scales", "biases", "rhs", "scores"]
-        source = _DOWN_HEAD + _DOWN_TAIL.replace("SHARED_VALUE", "shared[h]").replace(
-            "GATE_VALUE", "gate[0]"
-        )
+        source = _DOWN_HEAD + _DOWN_TAIL.replace("SHARED_VALUE", "shared[h]").replace("GATE_VALUE", "gate[0]")
     else:
         header += _format_header("sd", shared)
-        # x is the gate+up output: expert rows, shared rows, gate row.
         inputs = ["x", "w", "scales", "biases", "sd_w", "sd_s", "sd_b", "rhs", "scores"]
-        source = (
-            _DOWN_HEAD
-            + _DOWN_SHARED_ROWS
-            + _DOWN_TAIL.replace("SHARED_VALUE", "part[TOPK * RPS + int(simd_lid)]").replace(
-                "GATE_VALUE", "x[TOPK * K + KS]"
-            )
-        )
+        source = _DOWN_HEAD + _DOWN_SHARED_ROWS + _down_shared_tail()
         name += f"_shared_{_name(shared)}"
     return mx.fast.metal_kernel(
-        name=name,
-        input_names=inputs,
-        output_names=["y"],
-        header=header,
-        source=source,
+        name=name, input_names=inputs, output_names=["y"], header=header, source=source
     )
 
 
 @cache
 def _gate_up_window_kernel(routed: _Format, shared: _Format, gate: _Format):
     """The folded gate+up/SwiGLU launch for every row of a verify window."""
-    header = (
-        _COMMON
-        + _format_header("rt", routed)
-        + _format_header("st", shared)
-        + _format_header("gt", gate)
-    )
-    return mx.fast.metal_kernel(
-        name=(
-            f"omlx_qwen35_moe_gate_up_window_{_name(routed)}"
-            f"_shared_{_name(shared)}_gate_{_name(gate)}"
-        ),
-        input_names=[
-            "x", "w", "scales", "biases", "rhs",
-            "sg_w", "sg_s", "sg_b", "su_w", "su_s", "su_b", "g_w", "g_s", "g_b",
-        ],
-        output_names=["y"],
-        header=header,
-        source=_GATE_UP_WINDOW_HEAD + _GATE_UP_SHARED + _GATE_UP_ROUTED + "    }\n",
+    return _build_gate_up_kernel(
+        routed, shared, gate, "omlx_qwen35_moe_gate_up_window", "rhs",
+        _GATE_UP_WINDOW_HEAD, _GATE_UP_ROUTED, close="    }\n",
     )
 
 
 @cache
 def _down_window_kernel(routed: _Format, shared: _Format):
     """The folded down/combine launch for every row of a verify window."""
-    header = _COMMON + _format_header("rd", routed) + _format_header("sd", shared)
-    tail = _DOWN_TAIL.replace("SHARED_VALUE", "part[TOPK * RPS + int(simd_lid)]").replace(
-        "GATE_VALUE", "x[TOPK * K + KS]"
-    )
     return mx.fast.metal_kernel(
         name=f"omlx_qwen35_moe_down_combine_window_{_name(routed)}_shared_{_name(shared)}",
         input_names=["x", "w", "scales", "biases", "sd_w", "sd_s", "sd_b", "rhs", "scores"],
         output_names=["y"],
-        header=header,
-        source=_DOWN_WINDOW_HEAD + _DOWN_SHARED_ROWS + tail + "    }\n",
+        header=_COMMON + _format_header("rd", routed) + _format_header("sd", shared),
+        source=_DOWN_WINDOW_HEAD + _DOWN_SHARED_ROWS + _down_shared_tail() + "    }\n",
     )
 
 
@@ -779,23 +758,11 @@ def _gate_up_topk_kernel(routed: _Format, shared: _Format | None, gate: _Format 
     """Gate+up/SwiGLU with the router softmax + top-k folded in, for M rows;
     with ``shared`` (and ``gate``) it also runs the shared expert's gate+up
     and the shared-expert gate row."""
-    header = _COMMON + TOPK_HEADER + _format_header("rt", routed)
-    inputs = ["x", "w", "scales", "biases", "logits"]
-    source = _GATE_UP_TOPK_HEAD
-    name = f"omlx_qwen35_moe_gate_up_topk_{_name(routed)}"
-    if shared is None:
-        source += _GATE_UP_TOPK_UNSHARED
-    else:
-        header += _format_header("st", shared) + _format_header("gt", gate)
-        inputs += ["sg_w", "sg_s", "sg_b", "su_w", "su_s", "su_b", "g_w", "g_s", "g_b"]
-        source += _GATE_UP_SHARED
-        name += f"_shared_{_name(shared)}_gate_{_name(gate)}"
-    return mx.fast.metal_kernel(
-        name=name,
-        input_names=inputs,
-        output_names=["y", "indices", "scores"],
-        header=header,
-        source=source + _GATE_UP_TOPK_ROUTED + "    }\n",
+    return _build_gate_up_kernel(
+        routed, shared, gate, "omlx_qwen35_moe_gate_up_topk", "logits",
+        _GATE_UP_TOPK_HEAD, _GATE_UP_TOPK_ROUTED,
+        extra_hdr=TOPK_HEADER, unshared_head=_GATE_UP_TOPK_UNSHARED,
+        outputs=("y", "indices", "scores"), close="    }\n",
     )
 
 

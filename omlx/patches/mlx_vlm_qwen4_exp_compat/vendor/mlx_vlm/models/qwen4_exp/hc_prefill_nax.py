@@ -61,6 +61,9 @@ from __future__ import annotations
 
 import mlx.core as mx
 
+from omlx.patches._shared_metal import HC_TG_LOAD_HEADER as _TG_LOAD
+from omlx.patches._shared_metal import get_or_compile_kernel
+
 from .hc_projection import _HEADER as _QDOT_HEADER
 
 _KERNELS: dict[str, object] = {}
@@ -187,18 +190,16 @@ inline short2 hcn_frag_coord(ushort lane) {
 
 typedef vec<float, 8> hcn_acc;
 
-// BaseNAXFrag::mma: C[0..1] += A * B[0..1]^T over one 16-deep K slice.
-template <typename T>
-inline void hcn_mma(
+template <typename T, int K_STEP, int B_SIZE>
+inline void hcn_mma_op(
     thread hcn_acc& c0,
     thread hcn_acc& c1,
-    thread const vec<T, 8>& a,
-    thread const vec<T, 8>& b0,
-    thread const vec<T, 8>& b1) {
+    thread const T* a_ptr,
+    thread const T* b_ptr) {
   constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
       16,
       32,
-      16,
+      K_STEP,
       false,
       true,
       true,
@@ -211,25 +212,26 @@ inline void hcn_mma(
       metal::remove_addrspace_t<decltype(ct_b)>,
       float>();
   _Pragma("clang loop unroll(full)")
-  for (short i = 0; i < 8; i++) {
-    ct_a[i] = a[i];
-  }
+  for (short i = 0; i < K_STEP / 2; i++) ct_a[i] = a_ptr[i];
   _Pragma("clang loop unroll(full)")
-  for (short i = 0; i < 8; i++) {
-    ct_b[i] = b0[i];
-    ct_b[8 + i] = b1[i];
-  }
+  for (short i = 0; i < B_SIZE; i++) ct_b[i] = b_ptr[i];
   _Pragma("clang loop unroll(full)")
-  for (short i = 0; i < 8; i++) {
-    ct_c[i] = c0[i];
-    ct_c[8 + i] = c1[i];
-  }
+  for (short i = 0; i < 8; i++) { ct_c[i] = c0[i]; ct_c[8 + i] = c1[i]; }
   gemm_op.run(ct_a, ct_b, ct_c);
   _Pragma("clang loop unroll(full)")
-  for (short i = 0; i < 8; i++) {
-    c0[i] = ct_c[i];
-    c1[i] = ct_c[8 + i];
-  }
+  for (short i = 0; i < 8; i++) { c0[i] = ct_c[i]; c1[i] = ct_c[8 + i]; }
+}
+
+template <typename T>
+inline void hcn_mma(
+    thread hcn_acc& c0,
+    thread hcn_acc& c1,
+    thread const vec<T, 8>& a,
+    thread const vec<T, 8>& b0,
+    thread const vec<T, 8>& b1) {
+  T ab[8], bb[16];
+  for (short i = 0; i < 8; i++) { ab[i] = a[i]; bb[i] = b0[i]; bb[8 + i] = b1[i]; }
+  hcn_mma_op<T, 16, 16>(c0, c1, ab, bb);
 }
 
 // A fragment (rows fm, fm + 8; columns fn .. fn + 3) of a row-major device
@@ -379,43 +381,43 @@ inline void hcn_mma32(
     thread const vec<T, 8>& b01,
     thread const vec<T, 8>& b10,
     thread const vec<T, 8>& b11) {
-  constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-      16,
-      32,
-      32,
-      false,
-      true,
-      true,
-      mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
-  mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> gemm_op;
-  auto ct_a = gemm_op.template get_left_input_cooperative_tensor<T, T, float>();
-  auto ct_b = gemm_op.template get_right_input_cooperative_tensor<T, T, float>();
-  auto ct_c = gemm_op.template get_destination_cooperative_tensor<
-      metal::remove_addrspace_t<decltype(ct_a)>,
-      metal::remove_addrspace_t<decltype(ct_b)>,
-      float>();
+  T ab[16], bb[32];
   _Pragma("clang loop unroll(full)")
   for (short i = 0; i < 8; i++) {
-    ct_a[i] = a0[i];
-    ct_a[8 + i] = a1[i];
+    ab[i] = a0[i]; ab[8 + i] = a1[i];
+    bb[i] = b00[i]; bb[8 + i] = b01[i]; bb[16 + i] = b10[i]; bb[24 + i] = b11[i];
   }
-  _Pragma("clang loop unroll(full)")
-  for (short i = 0; i < 8; i++) {
-    ct_b[i] = b00[i];
-    ct_b[8 + i] = b01[i];
-    ct_b[16 + i] = b10[i];
-    ct_b[24 + i] = b11[i];
-  }
-  _Pragma("clang loop unroll(full)")
-  for (short i = 0; i < 8; i++) {
-    ct_c[i] = c0[i];
-    ct_c[8 + i] = c1[i];
-  }
-  gemm_op.run(ct_a, ct_b, ct_c);
-  _Pragma("clang loop unroll(full)")
-  for (short i = 0; i < 8; i++) {
-    c0[i] = ct_c[i];
-    c1[i] = ct_c[8 + i];
+  hcn_mma_op<T, 32, 32>(c0, c1, ab, bb);
+}
+
+template <typename T, bool FULL>
+inline void hcn_dense_up_loop(
+    thread hcn_acc (&C)[2][4],
+    const device T* xa,
+    const device T* w0,
+    const device T* w1,
+    const device T* w2,
+    const device T* w3,
+    int R,
+    short2 fc,
+    int rows) {
+  for (int k = 0; k < R; k += 32) {
+    vec<T, 8> A00 = hcn_load_a<T, FULL>(xa + k, R, fc, rows);
+    vec<T, 8> A01 = hcn_load_a<T, FULL>(xa + k + 16, R, fc, rows);
+    vec<T, 8> A10 = hcn_load_a<T, FULL>(xa + 16 * R + k, R, fc, rows - 16);
+    vec<T, 8> A11 = hcn_load_a<T, FULL>(xa + 16 * R + k + 16, R, fc, rows - 16);
+    hcn_mma32<T>(C[0][0], C[0][1], A00, A01,
+                 hcn_load_a<T, true>(w0 + k, R, fc, 16), hcn_load_a<T, true>(w1 + k, R, fc, 16),
+                 hcn_load_a<T, true>(w0 + k + 16, R, fc, 16), hcn_load_a<T, true>(w1 + k + 16, R, fc, 16));
+    hcn_mma32<T>(C[1][0], C[1][1], A10, A11,
+                 hcn_load_a<T, true>(w0 + k, R, fc, 16), hcn_load_a<T, true>(w1 + k, R, fc, 16),
+                 hcn_load_a<T, true>(w0 + k + 16, R, fc, 16), hcn_load_a<T, true>(w1 + k + 16, R, fc, 16));
+    hcn_mma32<T>(C[0][2], C[0][3], A00, A01,
+                 hcn_load_a<T, true>(w2 + k, R, fc, 16), hcn_load_a<T, true>(w3 + k, R, fc, 16),
+                 hcn_load_a<T, true>(w2 + k + 16, R, fc, 16), hcn_load_a<T, true>(w3 + k + 16, R, fc, 16));
+    hcn_mma32<T>(C[1][2], C[1][3], A10, A11,
+                 hcn_load_a<T, true>(w2 + k, R, fc, 16), hcn_load_a<T, true>(w3 + k, R, fc, 16),
+                 hcn_load_a<T, true>(w2 + k + 16, R, fc, 16), hcn_load_a<T, true>(w3 + k + 16, R, fc, 16));
   }
 }
 
@@ -429,51 +431,6 @@ inline bfloat hcn_sigmoid_exact(bfloat x) {
   const bfloat e = bfloat(1.0f + float(bfloat(metal::precise::exp(metal::abs(g)))));
   const bfloat sy = bfloat(metal::precise::divide(1.0f, float(e)));
   return g < 0.0f ? sy : bfloat(1.0f - float(sy));
-}
-"""
-
-# hc_projection's hc_load_vector reading from threadgroup memory (same
-# arithmetic on the same bf16 values).
-_TG_LOAD = r"""
-template <typename T, int N, int bits>
-inline float hc_load_vector_tg(const threadgroup T* x, thread float* xt) {
-    float sum = 0.0f;
-    if (bits == 4) {
-        for (int i = 0; i < N; i += 4) {
-            sum += float(x[i]) + float(x[i + 1]) + float(x[i + 2]) + float(x[i + 3]);
-            xt[i] = x[i];
-            xt[i + 1] = x[i + 1] / 16.0f;
-            xt[i + 2] = x[i + 2] / 256.0f;
-            xt[i + 3] = x[i + 3] / 4096.0f;
-        }
-    } else if (bits == 5) {
-        for (int i = 0; i < N; i += 8) {
-            sum += float(x[i]) + float(x[i + 1]) + float(x[i + 2]) + float(x[i + 3])
-                + float(x[i + 4]) + float(x[i + 5]) + float(x[i + 6]) + float(x[i + 7]);
-            xt[i] = x[i];
-            xt[i + 1] = x[i + 1] / 32.0f;
-            xt[i + 2] = x[i + 2] / 4.0f;
-            xt[i + 3] = x[i + 3] / 128.0f;
-            xt[i + 4] = x[i + 4] / 16.0f;
-            xt[i + 5] = x[i + 5] / 2.0f;
-            xt[i + 6] = x[i + 6] / 64.0f;
-            xt[i + 7] = x[i + 7] / 8.0f;
-        }
-    } else if (bits == 6) {
-        for (int i = 0; i < N; i += 4) {
-            sum += float(x[i]) + float(x[i + 1]) + float(x[i + 2]) + float(x[i + 3]);
-            xt[i] = x[i];
-            xt[i + 1] = x[i + 1] / 64.0f;
-            xt[i + 2] = x[i + 2] / 16.0f;
-            xt[i + 3] = x[i + 3] / 4.0f;
-        }
-    } else if (bits == 8) {
-        for (int i = 0; i < N; ++i) {
-            sum += x[i];
-            xt[i] = x[i];
-        }
-    }
-    return sum;
 }
 """
 
@@ -768,43 +725,9 @@ _UP_DENSE_SOURCE = r"""
         C[m][3] = hcn_acc(0);
     }
     if (y_row + 64 <= M) {
-        for (int k = 0; k < R; k += 32) {
-            vec<T, 8> A00 = hcn_load_a<T, true>(xa + k, R, fc, rows);
-            vec<T, 8> A01 = hcn_load_a<T, true>(xa + k + 16, R, fc, rows);
-            vec<T, 8> A10 = hcn_load_a<T, true>(xa + 16 * R + k, R, fc, rows - 16);
-            vec<T, 8> A11 = hcn_load_a<T, true>(xa + 16 * R + k + 16, R, fc, rows - 16);
-            vec<T, 8> B00 = hcn_load_a<T, true>(w0 + k, R, fc, 16);
-            vec<T, 8> B01 = hcn_load_a<T, true>(w1 + k, R, fc, 16);
-            vec<T, 8> B10 = hcn_load_a<T, true>(w0 + k + 16, R, fc, 16);
-            vec<T, 8> B11 = hcn_load_a<T, true>(w1 + k + 16, R, fc, 16);
-            hcn_mma32<T>(C[0][0], C[0][1], A00, A01, B00, B01, B10, B11);
-            hcn_mma32<T>(C[1][0], C[1][1], A10, A11, B00, B01, B10, B11);
-            vec<T, 8> B20 = hcn_load_a<T, true>(w2 + k, R, fc, 16);
-            vec<T, 8> B21 = hcn_load_a<T, true>(w3 + k, R, fc, 16);
-            vec<T, 8> B30 = hcn_load_a<T, true>(w2 + k + 16, R, fc, 16);
-            vec<T, 8> B31 = hcn_load_a<T, true>(w3 + k + 16, R, fc, 16);
-            hcn_mma32<T>(C[0][2], C[0][3], A00, A01, B20, B21, B30, B31);
-            hcn_mma32<T>(C[1][2], C[1][3], A10, A11, B20, B21, B30, B31);
-        }
+        hcn_dense_up_loop<T, true>(C, xa, w0, w1, w2, w3, R, fc, rows);
     } else {
-        for (int k = 0; k < R; k += 32) {
-            vec<T, 8> A00 = hcn_load_a<T, false>(xa + k, R, fc, rows);
-            vec<T, 8> A01 = hcn_load_a<T, false>(xa + k + 16, R, fc, rows);
-            vec<T, 8> A10 = hcn_load_a<T, false>(xa + 16 * R + k, R, fc, rows - 16);
-            vec<T, 8> A11 = hcn_load_a<T, false>(xa + 16 * R + k + 16, R, fc, rows - 16);
-            vec<T, 8> B00 = hcn_load_a<T, true>(w0 + k, R, fc, 16);
-            vec<T, 8> B01 = hcn_load_a<T, true>(w1 + k, R, fc, 16);
-            vec<T, 8> B10 = hcn_load_a<T, true>(w0 + k + 16, R, fc, 16);
-            vec<T, 8> B11 = hcn_load_a<T, true>(w1 + k + 16, R, fc, 16);
-            hcn_mma32<T>(C[0][0], C[0][1], A00, A01, B00, B01, B10, B11);
-            hcn_mma32<T>(C[1][0], C[1][1], A10, A11, B00, B01, B10, B11);
-            vec<T, 8> B20 = hcn_load_a<T, true>(w2 + k, R, fc, 16);
-            vec<T, 8> B21 = hcn_load_a<T, true>(w3 + k, R, fc, 16);
-            vec<T, 8> B30 = hcn_load_a<T, true>(w2 + k + 16, R, fc, 16);
-            vec<T, 8> B31 = hcn_load_a<T, true>(w3 + k + 16, R, fc, 16);
-            hcn_mma32<T>(C[0][2], C[0][3], A00, A01, B20, B21, B30, B31);
-            hcn_mma32<T>(C[1][2], C[1][3], A10, A11, B20, B21, B30, B31);
-        }
+        hcn_dense_up_loop<T, false>(C, xa, w0, w1, w2, w3, R, fc, rows);
     }
     for (short mm = 0; mm < 2; mm++) {
         for (short r = 0; r < 2; r++) {
@@ -871,18 +794,7 @@ _DOWN_NORMED_SOURCE, _UP_NORMED_SOURCE = _normed_input_sources()
 
 
 def _kernel(name, input_names, output_names, source, header):
-    kernel = _KERNELS.get(name)
-    if kernel is None:
-        kernel = mx.fast.metal_kernel(
-            name=name,
-            input_names=input_names,
-            output_names=output_names,
-            header=header,
-            source=source,
-            ensure_row_contiguous=True,
-        )
-        _KERNELS[name] = kernel
-    return kernel
+    return get_or_compile_kernel(_KERNELS, name, input_names, output_names, source, header)
 
 
 def plain_qmm_nax(rows: int, n_out: int) -> bool:

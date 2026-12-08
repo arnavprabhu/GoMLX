@@ -25,6 +25,8 @@ import logging
 import mlx.core as mx
 import mlx.nn as nn
 
+from ._model_patch import wrap_args_from_dict
+
 logger = logging.getLogger("omlx.mtp.nemotron_h")
 _MARKER = "_omlx_nh_mtp"
 
@@ -69,21 +71,8 @@ def apply() -> bool:
 
 
 def _patch_args(nh):
-    """nemotron_h ModelArgs doesn't declare num_nextn_predict_layers, and
-    BaseModelArgs.from_dict drops unknown keys. Surface it as an instance attr
-    so the patched Model.__init__ can decide whether to attach the MTP head."""
-    A = nh.ModelArgs
-    if getattr(A, "_omlx_nh_mtp_args", False):
-        return
-    orig = A.from_dict.__func__  # unwrap classmethod
-
-    def patched_from_dict(cls, params):
-        inst = orig(cls, params)
-        inst.num_nextn_predict_layers = int(params.get("num_nextn_predict_layers", 0) or 0)
-        return inst
-
-    A.from_dict = classmethod(patched_from_dict)
-    A._omlx_nh_mtp_args = True
+    """Carry ``num_nextn_predict_layers`` onto constructed ModelArgs."""
+    wrap_args_from_dict(nh.ModelArgs, marker="_omlx_nh_mtp_args")
 
 
 # --------------------------------------------------------------------------- #

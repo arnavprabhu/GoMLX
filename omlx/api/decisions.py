@@ -27,13 +27,6 @@ import mlx.core as mx
 import numpy as np
 from pydantic import ValidationError
 
-from ..models.decision import round4
-from ..models.openjev import (
-    choice_confidence,
-    compose_groups,
-    description_text,
-    score_confidence,
-)
 from .decisions_models import (
     ChoiceQuestion,
     DecisionChoiceOption,
@@ -261,6 +254,8 @@ async def _readout_options(
         readouts.extend(final_readouts)
         if final_probs is None:
             return None, readouts
+        from ..models.openjev import compose_groups
+
         probs = compose_groups(parts_probs, final_probs)
     return probs, readouts
 
@@ -287,6 +282,9 @@ async def _answer_question(
 
 def build_answer(question: Any, probs: list[float]) -> dict:
     """Answer object for option probabilities in the question's order."""
+    from ..models.decision import round4
+    from ..models.openjev import choice_confidence, score_confidence
+
     if isinstance(question, PredicateQuestion):
         return {
             "type": "predicate",
@@ -464,6 +462,8 @@ def from_systemone(request: DecisionRequest, answers: dict) -> list[dict]:
 
 def decisions_request(request: SystemOneRequest) -> DecisionRequest:
     """Decisions request for a System One request to a chat model."""
+    from ..models.openjev import description_text
+
     if request.videos:
         raise DecisionsRequestError("this model does not take videos")
     # model_construct skips the Decisions API limits, which System One lacks.

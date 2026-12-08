@@ -136,6 +136,28 @@ def get_ssd_capacity(path: str | Path) -> int:
         return 500 * 1024**3
 
 
+def _scan_safetensors_bytes(root: Path) -> int:
+    total = 0
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    if entry.is_symlink():
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append(Path(entry.path))
+                    elif entry.name.endswith(".safetensors"):
+                        try:
+                            total += entry.stat(follow_symlinks=False).st_size
+                        except FileNotFoundError:
+                            pass  # A runtime writer can evict files during the scan.
+        except OSError:
+            continue
+    return total
+
+
 def get_auto_ssd_cache_size(cache_dir: Path) -> int:
     """Estimate the automatic budget before the runtime cache index is loaded."""
     check_path = cache_dir
@@ -148,15 +170,7 @@ def get_auto_ssd_cache_size(cache_dir: Path) -> int:
     for root in roots:
         if root.is_symlink():
             continue
-        for directory, _, names in os.walk(root, followlinks=False):
-            for name in names:
-                path = Path(directory) / name
-                if path.suffix != ".safetensors" or path.is_symlink():
-                    continue
-                try:
-                    cache_bytes += path.stat().st_size
-                except FileNotFoundError:
-                    pass  # A runtime writer can evict files during the scan.
+        cache_bytes += _scan_safetensors_bytes(root)
     return (free_bytes + cache_bytes) // 2
 
 

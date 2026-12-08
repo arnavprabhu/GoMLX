@@ -132,8 +132,14 @@ _PASS1_SOURCE = r"""
   constexpr int VCH = TK * (V / 8);
   constexpr int CPT = (KCH + VCH + NT - 1) / NT;
 
-  // This thread's 16-byte staging chunks: fixed tile slots, source pointers
-  // advanced by one tile per step.
+  #define MIMO_KV_CHUNK(C_EXPR, BASE_OFF) \
+    const bool isk = (C_EXPR) < KCH; \
+    const int cc = isk ? (C_EXPR) : (C_EXPR) - KCH; \
+    const int per = isk ? (D / 8) : (V / 8); \
+    const int row = cc / per; \
+    const int col = (cc % per) * 8; \
+    threadgroup T* dst = isk ? (ktile + row * KLD + col) : (vtile + row * VLD + col); \
+    const device T* src = isk ? (kbase + ((BASE_OFF) + row) * ks + col * k3) : (vbase + ((BASE_OFF) + row) * vs + col * v3);
   const device T* csrc[CPT];
   threadgroup T* cdst[CPT];
   int crow[CPT];
@@ -141,14 +147,10 @@ _PASS1_SOURCE = r"""
   _Pragma("clang loop unroll(full)")
   for (int j = 0; j < CPT; j++) {
     const int c = tid + j * NT;
-    const bool isk = c < KCH;
-    const int cc = isk ? c : c - KCH;
-    const int per = isk ? (D / 8) : (V / 8);
-    const int row = cc / per;
-    const int col = (cc % per) * 8;
+    MIMO_KV_CHUNK(c, s0)
     crow[j] = c < KCH + VCH ? row : TK;  // TK: no chunk
-    cdst[j] = isk ? (ktile + row * KLD + col) : (vtile + row * VLD + col);
-    csrc[j] = isk ? (kbase + (s0 + row) * ks + col * k3) : (vbase + (s0 + row) * vs + col * v3);
+    cdst[j] = dst;
+    csrc[j] = src;
     cstep[j] = TK * (isk ? ks : vs);
   }
 
@@ -170,14 +172,8 @@ _PASS1_SOURCE = r"""
       }
     } else {
       for (int c = tid; c < KCH + VCH; c += NT) {
-        const bool isk = c < KCH;
-        const int cc = isk ? c : c - KCH;
-        const int per = isk ? (D / 8) : (V / 8);
-        const int row = cc / per;
-        const int col = (cc % per) * 8;
+        MIMO_KV_CHUNK(c, t0)
         const int key = t0 + row;
-        threadgroup T* dst = isk ? (ktile + row * KLD + col) : (vtile + row * VLD + col);
-        const device T* src = isk ? (kbase + key * ks + col * k3) : (vbase + key * vs + col * v3);
         const int64_t e3 = isk ? k3 : v3;
         for (int e = 0; e < 8; e++) {
           dst[e] = key < s1 ? src[e * e3] : T(0);
@@ -194,6 +190,11 @@ _PASS1_SOURCE = r"""
     for (int kk = 0; kk < TK / 8; kk++) {
       S[kk] = simdgroup_matrix<U, 8, 8>(0);
     }
+    #define MIMO_QK_ACC(S_ACC, K_COL, Q_OFF) { \
+      simdgroup_matrix<T, 8, 8> Kt; \
+      simdgroup_load(Kt, ktile + kk * 8 * KLD + (K_COL) * 8, KLD, ulong2(0, 0), true); \
+      simdgroup_multiply_accumulate((S_ACC), Qf[(Q_OFF)], Kt, (S_ACC)); \
+    }
     if (HS == 1) {
       simdgroup_matrix<U, 8, 8> S2[TK / 8];
       _Pragma("clang loop unroll(full)")
@@ -204,12 +205,8 @@ _PASS1_SOURCE = r"""
       for (int kd = 0; kd < DKH; kd++) {
         _Pragma("clang loop unroll(full)")
         for (int kk = 0; kk < TK / 8; kk++) {
-          simdgroup_matrix<T, 8, 8> Kt;
-          simdgroup_load(Kt, ktile + kk * 8 * KLD + kd * 8, KLD, ulong2(0, 0), true);
-          simdgroup_multiply_accumulate(S[kk], Qf[kd], Kt, S[kk]);
-          simdgroup_matrix<T, 8, 8> Kt2;
-          simdgroup_load(Kt2, ktile + kk * 8 * KLD + (DKH + kd) * 8, KLD, ulong2(0, 0), true);
-          simdgroup_multiply_accumulate(S2[kk], Qf[DKH + kd], Kt2, S2[kk]);
+          MIMO_QK_ACC(S[kk], kd, kd)
+          MIMO_QK_ACC(S2[kk], DKH + kd, DKH + kd)
         }
       }
       _Pragma("clang loop unroll(full)")
@@ -222,9 +219,7 @@ _PASS1_SOURCE = r"""
       for (int kd = 0; kd < DKH; kd++) {
         _Pragma("clang loop unroll(full)")
         for (int kk = 0; kk < TK / 8; kk++) {
-          simdgroup_matrix<T, 8, 8> Kt;
-          simdgroup_load(Kt, ktile + kk * 8 * KLD + (hs * DKH + kd) * 8, KLD, ulong2(0, 0), true);
-          simdgroup_multiply_accumulate(S[kk], Qf[kd], Kt, S[kk]);
+          MIMO_QK_ACC(S[kk], hs * DKH + kd, kd)
         }
       }
       _Pragma("clang loop unroll(full)")

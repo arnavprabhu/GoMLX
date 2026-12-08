@@ -584,17 +584,20 @@ array oq_a8_qmm_t(
         << ".";
     throw std::invalid_argument(msg.str());
   }
-  if (ra.size() != static_cast<size_t>(M) * static_cast<size_t>(groups)) {
-    throw std::invalid_argument(
-        "[quant_matmul.oq_a8_qmm_t] Ra does not match [M, K/64].");
+  if (ra.ndim() != 2 || ra.shape(0) != groups || ra.shape(1) != M) {
+    std::ostringstream msg;
+    msg << "[quant_matmul.oq_a8_qmm_t] Ra shape " << ra.shape()
+        << " does not match [K/64, M]=[" << groups << ", " << M << "].";
+    throw std::invalid_argument(msg.str());
   }
-  const size_t expected_sa = act_mode == 0
-      ? static_cast<size_t>(M)
-      : static_cast<size_t>(M) * static_cast<size_t>(groups);
-  if (sa.size() != expected_sa) {
-    throw std::invalid_argument(
-        "[quant_matmul.oq_a8_qmm_t] Sa does not match the "
-        "activation scale mode.");
+  const bool sa_ok = act_mode == 0
+      ? (sa.size() == static_cast<size_t>(M))
+      : (sa.ndim() == 2 && sa.shape(0) == groups && sa.shape(1) == M);
+  if (!sa_ok) {
+    std::ostringstream msg;
+    msg << "[quant_matmul.oq_a8_qmm_t] Sa shape " << sa.shape()
+        << " does not match the activation scale mode " << act_mode << ".";
+    throw std::invalid_argument(msg.str());
   }
 
   // N must tile exactly so the weight decoder can stay bounds-check free; M

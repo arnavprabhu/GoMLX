@@ -506,51 +506,11 @@
                                         <table class="w-full">
                                             <thead>
                                                 <tr class="border-b border-neutral-200">
-                                                    <th class="max-md:hidden px-4 py-3 text-left w-12">
-                                                        <button @click="toggleTableSort('rank')" class="flex items-center gap-1 text-xs font-bold uppercase tracking-wider text-neutral-500 hover:text-neutral-900 transition-colors">
-                                                            #
-                                                            <span x-show="hfTableSort === 'rank'" class="text-neutral-700">
-                                                                <i x-show="hfTableSortDir === 'asc'" data-lucide="chevron-up" class="w-3 h-3"></i>
-                                                                <i x-show="hfTableSortDir === 'desc'" data-lucide="chevron-down" class="w-3 h-3"></i>
-                                                            </span>
-                                                        </button>
-                                                    </th>
-                                                    <th class="px-4 py-3 text-left">
-                                                        <button @click="toggleTableSort('name')" class="flex items-center gap-1 text-xs font-bold uppercase tracking-wider text-neutral-500 hover:text-neutral-900 transition-colors">
-                                                            {{ t('models.table.name') }}
-                                                            <span x-show="hfTableSort === 'name'" class="text-neutral-700">
-                                                                <i x-show="hfTableSortDir === 'asc'" data-lucide="chevron-up" class="w-3 h-3"></i>
-                                                                <i x-show="hfTableSortDir === 'desc'" data-lucide="chevron-down" class="w-3 h-3"></i>
-                                                            </span>
-                                                        </button>
-                                                    </th>
-                                                    <th class="max-md:hidden px-4 py-3 text-left">
-                                                        <button @click="toggleTableSort('size')" class="flex items-center gap-1 text-xs font-bold uppercase tracking-wider text-neutral-500 hover:text-neutral-900 transition-colors">
-                                                            {{ t('models.table.size') }}
-                                                            <span x-show="hfTableSort === 'size'" class="text-neutral-700">
-                                                                <i x-show="hfTableSortDir === 'asc'" data-lucide="chevron-up" class="w-3 h-3"></i>
-                                                                <i x-show="hfTableSortDir === 'desc'" data-lucide="chevron-down" class="w-3 h-3"></i>
-                                                            </span>
-                                                        </button>
-                                                    </th>
-                                                    <th class="max-md:hidden px-4 py-3 text-left">
-                                                        <button @click="toggleTableSort('downloads')" class="flex items-center gap-1 text-xs font-bold uppercase tracking-wider text-neutral-500 hover:text-neutral-900 transition-colors">
-                                                            {{ t('models.table.downloads') }}
-                                                            <span x-show="hfTableSort === 'downloads'" class="text-neutral-700">
-                                                                <i x-show="hfTableSortDir === 'asc'" data-lucide="chevron-up" class="w-3 h-3"></i>
-                                                                <i x-show="hfTableSortDir === 'desc'" data-lucide="chevron-down" class="w-3 h-3"></i>
-                                                            </span>
-                                                        </button>
-                                                    </th>
-                                                    <th class="max-md:hidden px-4 py-3 text-left">
-                                                        <button @click="toggleTableSort('likes')" class="flex items-center gap-1 text-xs font-bold uppercase tracking-wider text-neutral-500 hover:text-neutral-900 transition-colors">
-                                                            {{ t('models.table.likes') }}
-                                                            <span x-show="hfTableSort === 'likes'" class="text-neutral-700">
-                                                                <i x-show="hfTableSortDir === 'asc'" data-lucide="chevron-up" class="w-3 h-3"></i>
-                                                                <i x-show="hfTableSortDir === 'desc'" data-lucide="chevron-down" class="w-3 h-3"></i>
-                                                            </span>
-                                                        </button>
-                                                    </th>
+                                                    {{ ui.sort_th('rank', '#', 'max-md:hidden px-4 py-3 text-left w-12') }}
+                                                    {{ ui.sort_th('name', t('models.table.name'), 'px-4 py-3 text-left') }}
+                                                    {{ ui.sort_th('size', t('models.table.size')) }}
+                                                    {{ ui.sort_th('downloads', t('models.table.downloads')) }}
+                                                    {{ ui.sort_th('likes', t('models.table.likes')) }}
                                                     <th class="max-md:hidden px-4 py-3"></th>
                                                 </tr>
                                             </thead>
@@ -562,6 +522,28 @@
                                                         </td>
                                                     </tr>
                                                 </template>
+                                                {% macro hf_action_badges(pad='px-3 py-1.5') %}
+                                                <span x-show="getMemoryFitStatus(model.size) === 'warning'" x-cloak
+                                                      class="badge bg-amber-50 text-amber-700 border-amber-200 shrink-0">
+                                                    {{ t('models.browse.tight_fit') }}
+                                                </span>
+                                                <span x-show="getMemoryFitStatus(model.size) === 'danger'" x-cloak
+                                                      class="badge bg-red-50 text-red-700 border-red-200 shrink-0">
+                                                    {{ t('models.browse.high_oom_risk') }}
+                                                </span>
+                                                <span x-show="isModelDownloaded(model.repo_id)" x-cloak
+                                                      class="badge bg-green-50 text-green-700 border-green-200 shrink-0 gap-1">
+                                                    <i data-lucide="check" class="w-3 h-3"></i>
+                                                    {{ t('models.browse.downloaded') }}
+                                                </span>
+                                                <button @click="downloadRecommended(model.repo_id)"
+                                                        x-show="!isModelDownloaded(model.repo_id)"
+                                                        :disabled="hfDownloading"
+                                                        class="{{ pad }} text-xs font-medium text-neutral-600 bg-neutral-100 hover:bg-neutral-900 hover:text-white rounded-lg transition-all disabled:opacity-50 disabled:cursor-not-allowed inline-flex items-center gap-1.5">
+                                                    <i data-lucide="download" class="w-3 h-3"></i>
+                                                    {{ t('models.downloader.download_button') }}
+                                                </button>
+                                                {% endmacro %}
                                                 <template x-for="model in getPagedModels(hfRecommendedTab)" :key="model.repo_id">
                                                     <tr class="hover:bg-neutral-50 transition-colors">
                                                         <td class="max-md:hidden px-4 py-3 text-xs text-neutral-400 tabular-nums" x-text="model.rank"></td>
@@ -588,55 +570,13 @@
                                                                 <span x-text="'&#9829; ' + model.likes"></span>
                                                             </div>
                                                             <!-- Mobile: badge + download button on their own row -->
-                                                            <div class="md:hidden flex items-center gap-2 mt-2">
-                                                                <span x-show="getMemoryFitStatus(model.size) === 'warning'" x-cloak
-                                                                      class="badge bg-amber-50 text-amber-700 border-amber-200 shrink-0">
-                                                                    {{ t('models.browse.tight_fit') }}
-                                                                </span>
-                                                                <span x-show="getMemoryFitStatus(model.size) === 'danger'" x-cloak
-                                                                      class="badge bg-red-50 text-red-700 border-red-200 shrink-0">
-                                                                    {{ t('models.browse.high_oom_risk') }}
-                                                                </span>
-                                                                <span x-show="isModelDownloaded(model.repo_id)" x-cloak
-                                                                      class="badge bg-green-50 text-green-700 border-green-200 shrink-0 gap-1">
-                                                                    <i data-lucide="check" class="w-3 h-3"></i>
-                                                                    {{ t('models.browse.downloaded') }}
-                                                                </span>
-                                                                <button @click="downloadRecommended(model.repo_id)"
-                                                                        x-show="!isModelDownloaded(model.repo_id)"
-                                                                        :disabled="hfDownloading"
-                                                                        class="px-3 py-1.5 text-xs font-medium text-neutral-600 bg-neutral-100 hover:bg-neutral-900 hover:text-white rounded-lg transition-all disabled:opacity-50 disabled:cursor-not-allowed inline-flex items-center gap-1.5">
-                                                                    <i data-lucide="download" class="w-3 h-3"></i>
-                                                                    {{ t('models.downloader.download_button') }}
-                                                                </button>
-                                                            </div>
+                                                            <div class="md:hidden flex items-center gap-2 mt-2">{{ hf_action_badges() }}</div>
                                                         </td>
                                                         <td class="max-md:hidden px-4 py-3 text-xs text-neutral-500 whitespace-nowrap" x-text="model.size_formatted"></td>
                                                         <td class="max-md:hidden px-4 py-3 text-xs text-neutral-500 whitespace-nowrap" x-text="formatDownloads(model.downloads)"></td>
                                                         <td class="max-md:hidden px-4 py-3 text-xs text-neutral-500 whitespace-nowrap" x-text="model.likes"></td>
                                                         <td class="max-md:hidden px-4 py-3">
-                                                            <div class="flex justify-end items-center gap-2">
-                                                                <span x-show="getMemoryFitStatus(model.size) === 'warning'" x-cloak
-                                                                      class="badge bg-amber-50 text-amber-700 border-amber-200 shrink-0">
-                                                                    {{ t('models.browse.tight_fit') }}
-                                                                </span>
-                                                                <span x-show="getMemoryFitStatus(model.size) === 'danger'" x-cloak
-                                                                      class="badge bg-red-50 text-red-700 border-red-200 shrink-0">
-                                                                    {{ t('models.browse.high_oom_risk') }}
-                                                                </span>
-                                                                <span x-show="isModelDownloaded(model.repo_id)" x-cloak
-                                                                      class="badge bg-green-50 text-green-700 border-green-200 shrink-0 gap-1">
-                                                                    <i data-lucide="check" class="w-3 h-3"></i>
-                                                                    {{ t('models.browse.downloaded') }}
-                                                                </span>
-                                                                <button @click="downloadRecommended(model.repo_id)"
-                                                                        x-show="!isModelDownloaded(model.repo_id)"
-                                                                        :disabled="hfDownloading"
-                                                                        class="px-3 py-1.5 text-xs font-medium text-neutral-600 bg-neutral-100 hover:bg-neutral-900 hover:text-white rounded-lg transition-all disabled:opacity-50 disabled:cursor-not-allowed inline-flex items-center gap-1.5">
-                                                                    <i data-lucide="download" class="w-3 h-3"></i>
-                                                                    {{ t('models.downloader.download_button') }}
-                                                                </button>
-                                                            </div>
+                                                            <div class="flex justify-end items-center gap-2">{{ hf_action_badges() }}</div>
                                                         </td>
                                                     </tr>
                                                 </template>
@@ -681,42 +621,10 @@
                                             <table class="w-full">
                                                 <thead>
                                                     <tr class="border-b border-neutral-200">
-                                                        <th class="px-4 py-3 text-left">
-                                                            <button @click="toggleTableSort('name')" class="flex items-center gap-1 text-xs font-bold uppercase tracking-wider text-neutral-500 hover:text-neutral-900 transition-colors">
-                                                                {{ t('models.table.name') }}
-                                                                <span x-show="hfTableSort === 'name'" class="text-neutral-700">
-                                                                    <i x-show="hfTableSortDir === 'asc'" data-lucide="chevron-up" class="w-3 h-3"></i>
-                                                                    <i x-show="hfTableSortDir === 'desc'" data-lucide="chevron-down" class="w-3 h-3"></i>
-                                                                </span>
-                                                            </button>
-                                                        </th>
-                                                        <th class="max-md:hidden px-4 py-3 text-left">
-                                                            <button @click="toggleTableSort('size')" class="flex items-center gap-1 text-xs font-bold uppercase tracking-wider text-neutral-500 hover:text-neutral-900 transition-colors">
-                                                                {{ t('models.table.size') }}
-                                                                <span x-show="hfTableSort === 'size'" class="text-neutral-700">
-                                                                    <i x-show="hfTableSortDir === 'asc'" data-lucide="chevron-up" class="w-3 h-3"></i>
-                                                                    <i x-show="hfTableSortDir === 'desc'" data-lucide="chevron-down" class="w-3 h-3"></i>
-                                                                </span>
-                                                            </button>
-                                                        </th>
-                                                        <th class="max-md:hidden px-4 py-3 text-left">
-                                                            <button @click="toggleTableSort('downloads')" class="flex items-center gap-1 text-xs font-bold uppercase tracking-wider text-neutral-500 hover:text-neutral-900 transition-colors">
-                                                                {{ t('models.table.downloads') }}
-                                                                <span x-show="hfTableSort === 'downloads'" class="text-neutral-700">
-                                                                    <i x-show="hfTableSortDir === 'asc'" data-lucide="chevron-up" class="w-3 h-3"></i>
-                                                                    <i x-show="hfTableSortDir === 'desc'" data-lucide="chevron-down" class="w-3 h-3"></i>
-                                                                </span>
-                                                            </button>
-                                                        </th>
-                                                        <th class="max-md:hidden px-4 py-3 text-left">
-                                                            <button @click="toggleTableSort('likes')" class="flex items-center gap-1 text-xs font-bold uppercase tracking-wider text-neutral-500 hover:text-neutral-900 transition-colors">
-                                                                {{ t('models.table.likes') }}
-                                                                <span x-show="hfTableSort === 'likes'" class="text-neutral-700">
-                                                                    <i x-show="hfTableSortDir === 'asc'" data-lucide="chevron-up" class="w-3 h-3"></i>
-                                                                    <i x-show="hfTableSortDir === 'desc'" data-lucide="chevron-down" class="w-3 h-3"></i>
-                                                                </span>
-                                                            </button>
-                                                        </th>
+                                                        {{ ui.sort_th('name', t('models.table.name'), 'px-4 py-3 text-left') }}
+                                                        {{ ui.sort_th('size', t('models.table.size')) }}
+                                                        {{ ui.sort_th('downloads', t('models.table.downloads')) }}
+                                                        {{ ui.sort_th('likes', t('models.table.likes')) }}
                                                         <th class="max-md:hidden px-4 py-3"></th>
                                                     </tr>
                                                 </thead>
@@ -738,55 +646,13 @@
                                                                     <span x-text="'&#9829; ' + model.likes"></span>
                                                                 </div>
                                                                 <!-- Mobile: badge + download button on their own row -->
-                                                                <div class="md:hidden flex items-center gap-2 mt-2">
-                                                                    <span x-show="getMemoryFitStatus(model.size) === 'warning'" x-cloak
-                                                                          class="badge bg-amber-50 text-amber-700 border-amber-200 shrink-0">
-                                                                        {{ t('models.browse.tight_fit') }}
-                                                                    </span>
-                                                                    <span x-show="getMemoryFitStatus(model.size) === 'danger'" x-cloak
-                                                                          class="badge bg-red-50 text-red-700 border-red-200 shrink-0">
-                                                                        {{ t('models.browse.high_oom_risk') }}
-                                                                    </span>
-                                                                    <span x-show="isModelDownloaded(model.repo_id)" x-cloak
-                                                                          class="badge bg-green-50 text-green-700 border-green-200 shrink-0 gap-1">
-                                                                        <i data-lucide="check" class="w-3 h-3"></i>
-                                                                        {{ t('models.browse.downloaded') }}
-                                                                    </span>
-                                                                    <button @click="downloadRecommended(model.repo_id)"
-                                                                            x-show="!isModelDownloaded(model.repo_id)"
-                                                                            :disabled="hfDownloading"
-                                                                            class="px-3 py-1.5 text-xs font-medium text-neutral-600 bg-neutral-100 hover:bg-neutral-900 hover:text-white rounded-lg transition-all disabled:opacity-50 disabled:cursor-not-allowed inline-flex items-center gap-1.5">
-                                                                        <i data-lucide="download" class="w-3 h-3"></i>
-                                                                        {{ t('models.downloader.download_button') }}
-                                                                    </button>
-                                                                </div>
+                                                                <div class="md:hidden flex items-center gap-2 mt-2">{{ hf_action_badges() }}</div>
                                                             </td>
                                                             <td class="max-md:hidden px-4 py-3 text-xs text-neutral-500 whitespace-nowrap" x-text="model.size > 0 ? model.size_formatted : '-'"></td>
                                                             <td class="max-md:hidden px-4 py-3 text-xs text-neutral-500 whitespace-nowrap" x-text="formatDownloads(model.downloads)"></td>
                                                             <td class="max-md:hidden px-4 py-3 text-xs text-neutral-500 whitespace-nowrap" x-text="model.likes"></td>
                                                             <td class="max-md:hidden px-4 py-3">
-                                                                <div class="flex justify-end items-center gap-2">
-                                                                    <span x-show="getMemoryFitStatus(model.size) === 'warning'" x-cloak
-                                                                          class="badge bg-amber-50 text-amber-700 border-amber-200 shrink-0">
-                                                                        {{ t('models.browse.tight_fit') }}
-                                                                    </span>
-                                                                    <span x-show="getMemoryFitStatus(model.size) === 'danger'" x-cloak
-                                                                          class="badge bg-red-50 text-red-700 border-red-200 shrink-0">
-                                                                        {{ t('models.browse.high_oom_risk') }}
-                                                                    </span>
-                                                                    <span x-show="isModelDownloaded(model.repo_id)" x-cloak
-                                                                          class="badge bg-green-50 text-green-700 border-green-200 shrink-0 gap-1">
-                                                                        <i data-lucide="check" class="w-3 h-3"></i>
-                                                                        {{ t('models.browse.downloaded') }}
-                                                                    </span>
-                                                                    <button @click="downloadRecommended(model.repo_id)"
-                                                                            x-show="!isModelDownloaded(model.repo_id)"
-                                                                            :disabled="hfDownloading"
-                                                                            class="px-3 py-1.5 text-xs font-medium text-neutral-600 bg-neutral-100 hover:bg-neutral-900 hover:text-white rounded-lg transition-all disabled:opacity-50 disabled:cursor-not-allowed inline-flex items-center gap-1.5">
-                                                                        <i data-lucide="download" class="w-3 h-3"></i>
-                                                                        {{ t('models.downloader.download_button') }}
-                                                                    </button>
-                                                                </div>
+                                                                <div class="flex justify-end items-center gap-2">{{ hf_action_badges() }}</div>
                                                             </td>
                                                         </tr>
                                                     </template>
@@ -811,8 +677,8 @@
                             </div>
                         </div>
 
-                        <!-- Download Queue Section -->
-                        <template x-if="hfTasks.length > 0">
+                        {% macro download_queue(tasks_expr, title_expr, copy_expr, cancel_fn, retry_fn, remove_fn, progress_el='') %}
+                        <template x-if="{{ tasks_expr }}.length > 0">
                             <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden mb-6">
                                 <div class="flex items-center justify-between px-4 sm:px-6 py-4 bg-neutral-100 border-b border-neutral-200">
                                     <div class="flex items-center gap-3">
@@ -821,15 +687,14 @@
                                     </div>
                                 </div>
                                 <div class="divide-y divide-neutral-100">
-                                    <template x-for="task in hfTasks" :key="task.task_id">
+                                    <template x-for="task in {{ tasks_expr }}" :key="task.task_id">
                                         <div class="px-6 py-4">
                                             <div class="flex items-center justify-between">
                                                 <div class="flex-1 min-w-0">
                                                     <div class="flex items-center gap-2 flex-wrap">
-                                                        <span class="text-sm font-medium text-neutral-900 truncate"
-                                                              x-text="taskGgufFiles(task) ? task.repo_id + ' · ' + taskGgufFiles(task) : task.repo_id"></span>
+                                                        <span class="text-sm font-medium text-neutral-900 truncate" x-text="{{ title_expr }}"></span>
                                                         <button x-show="task.status === 'completed'" x-cloak x-data="{ copied: false }"
-                                                                @click.stop="copyToClipboard(apiModelName(taskModelId(task))); copied = true; setTimeout(() => copied = false, 2000)"
+                                                                @click.stop="copyToClipboard({{ copy_expr }}); copied = true; setTimeout(() => copied = false, 2000)"
                                                                 class="p-1 rounded-md transition-all flex-shrink-0"
                                                                 :class="copied ? 'text-green-500' : 'text-neutral-300 hover:text-neutral-600 hover:bg-neutral-100'"
                                                                 :title="window.t('models.queue.copy_model_name_tooltip')">
@@ -855,12 +720,8 @@
                                                                      :class="task.total_size <= 0 ? 'animate-pulse' : ''"></div>
                                                             </div>
                                                             <div class="flex items-center gap-3 mt-1.5 text-xs text-neutral-400">
-                                                                <template x-if="task.total_size > 0">
-                                                                    <span x-text="formatProgress(task)"></span>
-                                                                </template>
-                                                                <template x-if="task.total_size <= 0">
-                                                                    <span>{{ t('models.queue.downloading') }} &middot; <span x-text="formatSpeed(task)"></span></span>
-                                                                </template>
+                                                                <template x-if="task.total_size > 0">{{ progress_el | safe }}</template>
+                                                                <template x-if="task.total_size <= 0"><span>{{ t('models.queue.downloading') }} &middot; <span x-text="formatSpeed(task)"></span></span></template>
                                                             </div>
                                                         </div>
                                                     </template>
@@ -871,19 +732,19 @@
                                                 </div>
                                                 <div class="flex items-center gap-2 ml-4 shrink-0">
                                                     <button x-show="task.status === 'downloading' || task.status === 'pending'" x-cloak
-                                                            @click="cancelHFDownload(task.task_id)"
+                                                            @click="{{ cancel_fn }}(task.task_id)"
                                                             class="p-1.5 text-neutral-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition-all"
                                                             :title="window.t('models.queue.cancel_tooltip')">
                                                         <i data-lucide="x" class="w-4 h-4"></i>
                                                     </button>
                                                     <button x-show="task.status === 'failed' || task.status === 'cancelled'" x-cloak
-                                                            @click="retryHFDownload(task.task_id)"
+                                                            @click="{{ retry_fn }}(task.task_id)"
                                                             class="p-1.5 text-neutral-400 hover:text-neutral-900 hover:bg-neutral-100 rounded-lg transition-all"
                                                             :title="window.t('models.queue.retry_tooltip') || 'Retry download'">
                                                         <i data-lucide="refresh-cw" class="w-4 h-4"></i>
                                                     </button>
                                                     <button x-show="task.status === 'completed' || task.status === 'failed' || task.status === 'cancelled'" x-cloak
-                                                            @click="removeHFTask(task.task_id)"
+                                                            @click="{{ remove_fn }}(task.task_id)"
                                                             class="p-1.5 text-neutral-400 hover:text-neutral-600 hover:bg-neutral-100 rounded-lg transition-all"
                                                             :title="window.t('models.queue.remove_tooltip')">
                                                         <i data-lucide="trash-2" class="w-4 h-4"></i>
@@ -895,6 +756,9 @@
                                 </div>
                             </div>
                         </template>
+                        {% endmacro %}
+                        <!-- Download Queue Section -->
+                        {{ download_queue('hfTasks', "taskGgufFiles(task) ? task.repo_id + ' · ' + taskGgufFiles(task) : task.repo_id", 'apiModelName(taskModelId(task))', 'cancelHFDownload', 'retryHFDownload', 'removeHFTask', progress_el='<span x-text="formatProgress(task)"></span>') }}
 
                         </div><!-- end HuggingFace Source -->
 
@@ -1080,128 +944,9 @@
                                             </button>
                                         </div>
 
-                                        <!-- Trending tab -->
-                                        <template x-if="msRecommendedLoaded && !msRecommendedLoading">
-                                            <div x-show="msRecommendedTab === 'trending'">
-                                                <div class="divide-y divide-neutral-100">
-                                                    <template x-if="(msRecommended.trending || []).length === 0">
-                                                        <div class="px-6 py-8 text-center">
-                                                            <p class="text-sm text-neutral-500">{{ t('models.browse.no_trending') }}</p>
-                                                        </div>
-                                                    </template>
-                                                    <template x-for="model in getMsPagedModels('trending')" :key="model.repo_id">
-                                                        <div class="px-6 py-3.5 flex items-center justify-between hover:bg-neutral-50 transition-colors">
-                                                            <div class="min-w-0 flex-1">
-                                                                <button @click="openMsModelDetail(model.repo_id)"
-                                                                   class="text-sm font-medium text-neutral-900 hover:underline truncate block transition-colors text-left cursor-pointer" x-text="model.name || model.repo_id"></button>
-                                                                <div class="flex items-center gap-3 mt-0.5">
-                                                                    <span x-show="model.size_formatted" x-cloak class="text-xs text-neutral-400" x-text="model.size_formatted"></span>
-                                                                    <span x-show="model.params" x-cloak class="text-xs text-neutral-400" x-text="model.params_formatted + ' ' + window.t('models.browse.params_suffix')"></span>
-                                                                    <span class="text-xs text-neutral-400" x-text="'&#11015; ' + formatDownloads(model.downloads)"></span>
-                                                                    <span class="text-xs text-neutral-400" x-text="'&#9829; ' + model.likes"></span>
-                                                                </div>
-                                                            </div>
-                                                            <div class="flex items-center gap-2 shrink-0 ml-4">
-                                                                <span x-show="getMemoryFitStatus(model.size) === 'warning'" x-cloak
-                                                                      class="badge bg-amber-50 text-amber-700 border-amber-200">
-                                                                    {{ t('models.browse.tight_fit') }}
-                                                                </span>
-                                                                <span x-show="isModelDownloaded(model.repo_id)" x-cloak
-                                                                      class="badge bg-green-50 text-green-700 border-green-200 shrink-0 gap-1">
-                                                                    <i data-lucide="check" class="w-3 h-3"></i>
-                                                                    {{ t('models.browse.downloaded') }}
-                                                                </span>
-                                                                <button @click="downloadMsModel(model.repo_id)"
-                                                                        x-show="!isModelDownloaded(model.repo_id)"
-                                                                        :disabled="msDownloading"
-                                                                        class="px-3.5 py-1.5 text-xs font-medium text-neutral-600 bg-neutral-100
-                                                                               hover:bg-neutral-900 hover:text-white rounded-lg transition-all
-                                                                               disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1.5">
-                                                                    <i data-lucide="download" class="w-3.5 h-3.5"></i>
-                                                                    {{ t('models.downloader.download_button') }}
-                                                                </button>
-                                                            </div>
-                                                        </div>
-                                                    </template>
-                                                </div>
-                                                <!-- Pagination -->
-                                                <template x-if="getMsTotalPages('trending') > 1">
-                                                    <div class="px-6 py-3 border-t border-neutral-100 flex items-center justify-center gap-1">
-                                                        <template x-for="p in getMsTotalPages('trending')" :key="p">
-                                                            <button @click="setMsPage('trending', p)"
-                                                                    :class="msPage.trending === p
-                                                                        ? 'bg-neutral-900 text-white'
-                                                                        : 'text-neutral-600 hover:bg-neutral-100'"
-                                                                    class="w-8 h-8 text-xs font-medium rounded-lg transition-all"
-                                                                    x-text="p"></button>
-                                                        </template>
-                                                    </div>
-                                                </template>
-                                            </div>
-                                        </template>
-
-                                        <!-- Popular tab -->
-                                        <template x-if="msRecommendedLoaded && !msRecommendedLoading">
-                                            <div x-show="msRecommendedTab === 'popular'">
-                                                <div class="divide-y divide-neutral-100">
-                                                    <template x-if="(msRecommended.popular || []).length === 0">
-                                                        <div class="px-6 py-8 text-center">
-                                                            <p class="text-sm text-neutral-500">{{ t('models.browse.no_popular') }}</p>
-                                                        </div>
-                                                    </template>
-                                                    <template x-for="model in getMsPagedModels('popular')" :key="model.repo_id">
-                                                        <div class="px-6 py-3.5 flex items-center justify-between hover:bg-neutral-50 transition-colors">
-                                                            <div class="min-w-0 flex-1">
-                                                                <button @click="openMsModelDetail(model.repo_id)"
-                                                                   class="text-sm font-medium text-neutral-900 hover:underline truncate block transition-colors text-left cursor-pointer" x-text="model.name || model.repo_id"></button>
-                                                                <div class="flex items-center gap-3 mt-0.5">
-                                                                    <span x-show="model.size_formatted" x-cloak class="text-xs text-neutral-400" x-text="model.size_formatted"></span>
-                                                                    <span x-show="model.params" x-cloak class="text-xs text-neutral-400" x-text="model.params_formatted + ' ' + window.t('models.browse.params_suffix')"></span>
-                                                                    <span class="text-xs text-neutral-400" x-text="'&#11015; ' + formatDownloads(model.downloads)"></span>
-                                                                    <span class="text-xs text-neutral-400" x-text="'&#9829; ' + model.likes"></span>
-                                                                </div>
-                                                            </div>
-                                                            <div class="flex items-center gap-2 shrink-0 ml-4">
-                                                                <span x-show="getMemoryFitStatus(model.size) === 'warning'" x-cloak
-                                                                      class="badge bg-amber-50 text-amber-700 border-amber-200">
-                                                                    {{ t('models.browse.tight_fit') }}
-                                                                </span>
-                                                                <span x-show="isModelDownloaded(model.repo_id)" x-cloak
-                                                                      class="badge bg-green-50 text-green-700 border-green-200 shrink-0 gap-1">
-                                                                    <i data-lucide="check" class="w-3 h-3"></i>
-                                                                    {{ t('models.browse.downloaded') }}
-                                                                </span>
-                                                                <button @click="downloadMsModel(model.repo_id)"
-                                                                        x-show="!isModelDownloaded(model.repo_id)"
-                                                                        :disabled="msDownloading"
-                                                                        class="px-3.5 py-1.5 text-xs font-medium text-neutral-600 bg-neutral-100
-                                                                               hover:bg-neutral-900 hover:text-white rounded-lg transition-all
-                                                                               disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1.5">
-                                                                    <i data-lucide="download" class="w-3.5 h-3.5"></i>
-                                                                    {{ t('models.downloader.download_button') }}
-                                                                </button>
-                                                            </div>
-                                                        </div>
-                                                    </template>
-                                                </div>
-                                                <!-- Pagination -->
-                                                <template x-if="getMsTotalPages('popular') > 1">
-                                                    <div class="px-6 py-3 border-t border-neutral-100 flex items-center justify-center gap-1">
-                                                        <template x-for="p in getMsTotalPages('popular')" :key="p">
-                                                            <button @click="setMsPage('popular', p)"
-                                                                    :class="msPage.popular === p
-                                                                        ? 'bg-neutral-900 text-white'
-                                                                        : 'text-neutral-600 hover:bg-neutral-100'"
-                                                                    class="w-8 h-8 text-xs font-medium rounded-lg transition-all"
-                                                                    x-text="p"></button>
-                                                        </template>
-                                                    </div>
-                                                </template>
-                                            </div>
-                                        </template>
-
-                                        <!-- MS Search Results tab -->
-                                        <div x-show="msRecommendedTab === 'search'">
+                                        {% macro ms_browse_panel(tab, list_expr, empty_key, mono_repo=false, show_warning=true) %}
+                                        <div x-show="msRecommendedTab === '{{ tab }}'">
+                                            {% if tab == 'search' %}
                                             <div x-show="msSearchLoading" x-cloak class="px-6 py-12 text-center">
                                                 <div class="inline-block w-5 h-5 border-2 border-neutral-300 border-t-neutral-600 rounded-full animate-spin mb-3"></div>
                                                 <p class="text-sm text-neutral-500">{{ t('models.browse.searching') }}</p>
@@ -1211,144 +956,79 @@
                                                 <p class="text-sm text-neutral-500">{{ t('models.browse.search_prompt') }}</p>
                                             </div>
                                             <template x-if="msSearchLoaded && !msSearchLoading">
-                                                <div>
-                                                    <template x-if="msSearchResults.length === 0">
+                                            {% endif %}
+                                            <div>
+                                                <div class="divide-y divide-neutral-100">
+                                                    <template x-if="({{ list_expr }}).length === 0">
                                                         <div class="px-6 py-8 text-center">
-                                                            <p class="text-sm text-neutral-500">{{ t('models.browse.no_results') }}</p>
+                                                            <p class="text-sm text-neutral-500">{{ t(empty_key) }}</p>
                                                         </div>
                                                     </template>
-                                                    <div class="divide-y divide-neutral-100">
-                                                        <template x-for="model in getMsPagedModels('search')" :key="model.repo_id">
-                                                            <div class="px-6 py-3.5 flex items-center justify-between hover:bg-neutral-50 transition-colors">
-                                                                <div class="min-w-0 flex-1">
-                                                                    <button @click="openMsModelDetail(model.repo_id)"
-                                                                       class="text-sm font-medium text-neutral-900 hover:underline truncate block transition-colors text-left cursor-pointer font-mono text-xs" x-text="model.repo_id"></button>
-                                                                    <div class="flex items-center gap-3 mt-0.5 flex-wrap">
-                                                                        <span x-show="model.size_formatted" x-cloak class="text-xs text-neutral-400" x-text="model.size_formatted"></span>
-                                                                        <span x-show="model.params" x-cloak class="text-xs text-neutral-400" x-text="model.params_formatted + ' ' + window.t('models.browse.params_suffix')"></span>
-                                                                        <span class="text-xs text-neutral-400" x-text="'&#11015; ' + formatDownloads(model.downloads)"></span>
-                                                                        <span class="text-xs text-neutral-400" x-text="'&#9829; ' + model.likes"></span>
-                                                                    </div>
+                                                    <template x-for="model in getMsPagedModels('{{ tab }}')" :key="model.repo_id">
+                                                        <div class="px-6 py-3.5 flex items-center justify-between hover:bg-neutral-50 transition-colors">
+                                                            <div class="min-w-0 flex-1">
+                                                                <button @click="openMsModelDetail(model.repo_id)"
+                                                                   class="text-sm font-medium text-neutral-900 hover:underline truncate block transition-colors text-left cursor-pointer{{ ' font-mono text-xs' if mono_repo else '' }}" x-text="{{ 'model.repo_id' if mono_repo else 'model.name || model.repo_id' }}"></button>
+                                                                <div class="flex items-center gap-3 mt-0.5 flex-wrap">
+                                                                    <span x-show="model.size_formatted" x-cloak class="text-xs text-neutral-400" x-text="model.size_formatted"></span>
+                                                                    <span x-show="model.params" x-cloak class="text-xs text-neutral-400" x-text="model.params_formatted + ' ' + window.t('models.browse.params_suffix')"></span>
+                                                                    <span class="text-xs text-neutral-400" x-text="'&#11015; ' + formatDownloads(model.downloads)"></span>
+                                                                    <span class="text-xs text-neutral-400" x-text="'&#9829; ' + model.likes"></span>
                                                                 </div>
-                                                                <div class="flex items-center gap-2 shrink-0 ml-4">
-                                                                    <span x-show="isModelDownloaded(model.repo_id)" x-cloak
-                                                                          class="badge bg-green-50 text-green-700 border-green-200 shrink-0 gap-1">
-                                                                        <i data-lucide="check" class="w-3 h-3"></i>
-                                                                        {{ t('models.browse.downloaded') }}
-                                                                    </span>
-                                                                    <button @click="downloadMsModel(model.repo_id)"
-                                                                            x-show="!isModelDownloaded(model.repo_id)"
-                                                                            :disabled="msDownloading"
-                                                                            class="px-3.5 py-1.5 text-xs font-medium text-neutral-600 bg-neutral-100
+                                                            </div>
+                                                            <div class="flex items-center gap-2 shrink-0 ml-4">
+                                                                {% if show_warning %}
+                                                                <span x-show="getMemoryFitStatus(model.size) === 'warning'" x-cloak
+                                                                      class="badge bg-amber-50 text-amber-700 border-amber-200">
+                                                                    {{ t('models.browse.tight_fit') }}
+                                                                </span>
+                                                                {% endif %}
+                                                                <span x-show="isModelDownloaded(model.repo_id)" x-cloak
+                                                                      class="badge bg-green-50 text-green-700 border-green-200 shrink-0 gap-1">
+                                                                    <i data-lucide="check" class="w-3 h-3"></i>
+                                                                    {{ t('models.browse.downloaded') }}
+                                                                </span>
+                                                                <button @click="downloadMsModel(model.repo_id)"
+                                                                        x-show="!isModelDownloaded(model.repo_id)"
+                                                                        :disabled="msDownloading"
+                                                                        class="px-3.5 py-1.5 text-xs font-medium text-neutral-600 bg-neutral-100
                                                                                hover:bg-neutral-900 hover:text-white rounded-lg transition-all
                                                                                disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1.5">
-                                                                        <i data-lucide="download" class="w-3.5 h-3.5"></i>
-                                                                        {{ t('models.downloader.download_button') }}
-                                                                    </button>
-                                                                </div>
+                                                                    <i data-lucide="download" class="w-3.5 h-3.5"></i>
+                                                                    {{ t('models.downloader.download_button') }}
+                                                                </button>
                                                             </div>
-                                                        </template>
-                                                    </div>
-                                                    <template x-if="getMsTotalPages('search') > 1">
-                                                        <div class="px-6 py-3 border-t border-neutral-100 flex items-center justify-center gap-1">
-                                                            <template x-for="p in getMsTotalPages('search')" :key="p">
-                                                                <button @click="setMsPage('search', p)"
-                                                                        :class="msPage.search === p
-                                                                            ? 'bg-neutral-900 text-white'
-                                                                            : 'text-neutral-600 hover:bg-neutral-100'"
-                                                                        class="w-8 h-8 text-xs font-medium rounded-lg transition-all"
-                                                                        x-text="p"></button>
-                                                            </template>
                                                         </div>
                                                     </template>
                                                 </div>
-                                            </template>
-                                        </div>
-                                    </div>
-
-                                    <!-- MS Download Queue -->
-                                    <template x-if="msTasks.length > 0">
-                                        <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden mb-6">
-                                            <div class="flex items-center justify-between px-4 sm:px-6 py-4 bg-neutral-100 border-b border-neutral-200">
-                                                <div class="flex items-center gap-3">
-                                                    <i data-lucide="list" class="w-4 h-4 text-neutral-500"></i>
-                                                    <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('models.queue.section_label') }}</span>
-                                                </div>
-                                            </div>
-                                            <div class="divide-y divide-neutral-100">
-                                                <template x-for="task in msTasks" :key="task.task_id">
-                                                    <div class="px-6 py-4">
-                                                        <div class="flex items-center justify-between">
-                                                            <div class="flex-1 min-w-0">
-                                                                <div class="flex items-center gap-2 flex-wrap">
-                                                                    <span class="text-sm font-medium text-neutral-900 truncate" x-text="task.repo_id"></span>
-                                                                    <button x-show="task.status === 'completed'" x-cloak x-data="{ copied: false }"
-                                                                            @click.stop="copyToClipboard(apiModelName(task.repo_id.split('/').pop())); copied = true; setTimeout(() => copied = false, 2000)"
-                                                                            class="p-1 rounded-md transition-all flex-shrink-0"
-                                                                            :class="copied ? 'text-green-500' : 'text-neutral-300 hover:text-neutral-600 hover:bg-neutral-100'"
-                                                                            :title="window.t('models.queue.copy_model_name_tooltip')">
-                                                                        <svg x-show="!copied" class="w-3.5 h-3.5" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
-                                                                        <svg x-show="copied" x-cloak class="w-3.5 h-3.5" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>
-                                                                    </button>
-                                                                    <span class="badge uppercase tracking-wider shrink-0"
-                                                                          :class="{
-                                                                              'bg-blue-50 text-blue-700 border border-blue-200': task.status === 'downloading',
-                                                                              'bg-green-50 text-green-700 border border-green-200': task.status === 'completed',
-                                                                              'bg-red-50 text-red-700 border border-red-200': task.status === 'failed',
-                                                                              'bg-neutral-100 text-neutral-600 border border-neutral-200': task.status === 'pending',
-                                                                              'bg-orange-50 text-orange-700 border border-orange-200': task.status === 'cancelled',
-                                                                          }"
-                                                                          x-text="task.status"></span>
-                                                                </div>
-                                                                <p x-show="task.error" x-cloak class="text-xs text-red-500 mt-1.5 truncate" x-text="task.error"></p>
-                                                                <template x-if="task.status === 'downloading'">
-                                                                    <div class="mt-2.5">
-                                                                        <div class="h-1.5 bg-neutral-100 rounded-full overflow-hidden">
-                                                                            <div class="h-full bg-neutral-900 rounded-full transition-all duration-500"
-                                                                                 :style="'width: ' + (task.total_size > 0 ? task.progress : 100) + '%'"
-                                                                                 :class="task.total_size <= 0 ? 'animate-pulse' : ''"></div>
-                                                                        </div>
-                                                                        <div class="flex items-center gap-3 mt-1.5 text-xs text-neutral-400">
-                                                                            <template x-if="task.total_size > 0">
-                                                                                <span x-text="formatProgress(task)"></span>
-                                                                            </template>
-                                                                            <template x-if="task.total_size <= 0">
-                                                                                <span>{{ t('models.queue.downloading') }} &middot; <span x-text="formatSpeed(task)"></span></span>
-                                                                            </template>
-                                                                        </div>
-                                                                    </div>
-                                                                </template>
-                                                                <!-- Queued rows read the same explicit 0 B/s the app shows. -->
-                                                                <template x-if="task.status === 'pending'">
-                                                                    <p class="text-xs text-neutral-400 mt-1.5" x-text="formatSpeed(task)"></p>
-                                                                </template>
-                                                            </div>
-                                                            <div class="flex items-center gap-2 ml-4 shrink-0">
-                                                                <button x-show="task.status === 'downloading' || task.status === 'pending'" x-cloak
-                                                                        @click="cancelMSDownload(task.task_id)"
-                                                                        class="p-1.5 text-neutral-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition-all"
-                                                                        :title="window.t('models.queue.cancel_tooltip')">
-                                                                    <i data-lucide="x" class="w-4 h-4"></i>
-                                                                </button>
-                                                                <button x-show="task.status === 'failed' || task.status === 'cancelled'" x-cloak
-                                                                        @click="retryMSDownload(task.task_id)"
-                                                                        class="p-1.5 text-neutral-400 hover:text-neutral-900 hover:bg-neutral-100 rounded-lg transition-all"
-                                                                        title="{{ t('models.queue.retry_tooltip') }}">
-                                                                    <i data-lucide="refresh-cw" class="w-4 h-4"></i>
-                                                                </button>
-                                                                <button x-show="task.status === 'completed' || task.status === 'failed' || task.status === 'cancelled'" x-cloak
-                                                                        @click="removeMSTask(task.task_id)"
-                                                                        class="p-1.5 text-neutral-400 hover:text-neutral-600 hover:bg-neutral-100 rounded-lg transition-all"
-                                                                        :title="window.t('models.queue.remove_tooltip')">
-                                                                    <i data-lucide="trash-2" class="w-4 h-4"></i>
-                                                                </button>
-                                                            </div>
-                                                        </div>
+                                                <template x-if="getMsTotalPages('{{ tab }}') > 1">
+                                                    <div class="px-6 py-3 border-t border-neutral-100 flex items-center justify-center gap-1">
+                                                        <template x-for="p in getMsTotalPages('{{ tab }}')" :key="p">
+                                                            <button @click="setMsPage('{{ tab }}', p)"
+                                                                    :class="msPage['{{ tab }}'] === p
+                                                                        ? 'bg-neutral-900 text-white'
+                                                                        : 'text-neutral-600 hover:bg-neutral-100'"
+                                                                    class="w-8 h-8 text-xs font-medium rounded-lg transition-all"
+                                                                    x-text="p"></button>
+                                                        </template>
                                                     </div>
                                                 </template>
                                             </div>
+                                            {% if tab == 'search' %}</template>{% endif %}
                                         </div>
-                                    </template>
+                                        {% endmacro %}
+                                        <!-- Trending & Popular tabs -->
+                                        <template x-if="msRecommendedLoaded && !msRecommendedLoading">
+                                            {{ ms_browse_panel('trending', 'msRecommended.trending || []', 'models.browse.no_trending') }}
+                                        </template>
+                                        <template x-if="msRecommendedLoaded && !msRecommendedLoading">
+                                            {{ ms_browse_panel('popular', 'msRecommended.popular || []', 'models.browse.no_popular') }}
+                                        </template>
+                                        {{ ms_browse_panel('search', 'msSearchResults || []', 'models.browse.no_results', mono_repo=true, show_warning=false) }}
+                                    </div>
+
+                                    <!-- MS Download Queue -->
+                                    {{ download_queue('msTasks', 'task.repo_id', "apiModelName(task.repo_id.split('/').pop())", 'cancelMSDownload', 'retryMSDownload', 'removeMSTask', progress_el='<span x-text="formatProgress(task)"></span>') }}
                                 </div>
                             </template>
                         </div><!-- end ModelScope Source -->
@@ -1442,15 +1122,7 @@
                                             <span class="text-sm text-neutral-600">{{ t('models.oq.enhanced_label') }}</span>
                                             <p class="text-xs text-neutral-400 mt-0.5 leading-relaxed">{{ t('models.oq.enhanced_help') }}</p>
                                         </div>
-                                        <button type="button"
-                                                role="switch"
-                                                :aria-checked="oqEnhanced"
-                                                @click="oqEnhanced = !oqEnhanced"
-                                                :class="oqEnhanced ? 'bg-black' : 'bg-neutral-200'"
-                                                class="relative flex-shrink-0 w-11 h-6 rounded-full transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-black">
-                                            <span :class="oqEnhanced ? 'translate-x-5' : 'translate-x-0'"
-                                                  class="block w-5 h-5 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"></span>
-                                        </button>
+                                        {{ ui.switch('oqEnhanced', 'oqEnhanced = !oqEnhanced', extra_cls='flex-shrink-0') }}
                                     </div>
                                     <div x-show="oqEnhanced" x-cloak x-transition class="pl-4 border-l border-neutral-200 space-y-3">
                                         <div x-show="oqSelectedModelSupportsOqh()" class="flex items-center justify-between">
@@ -1458,30 +1130,14 @@
                                                 <span class="text-sm text-neutral-600">{{ t('models.oq.hadamard_label') }}</span>
                                                 <p class="text-xs text-neutral-400 mt-0.5 leading-relaxed">{{ t('models.oq.hadamard_help') }}</p>
                                             </div>
-                                            <button type="button"
-                                                    role="switch"
-                                                    :aria-checked="oqHadamard"
-                                                    @click="oqHadamard = !oqHadamard"
-                                                    :class="oqHadamard ? 'bg-black' : 'bg-neutral-200'"
-                                                    class="relative flex-shrink-0 w-11 h-6 rounded-full transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-black">
-                                                <span :class="oqHadamard ? 'translate-x-5' : 'translate-x-0'"
-                                                      class="block w-5 h-5 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"></span>
-                                            </button>
+                                            {{ ui.switch('oqHadamard', 'oqHadamard = !oqHadamard', extra_cls='flex-shrink-0') }}
                                         </div>
                                         <div class="flex items-center justify-between">
                                             <div class="flex-1 min-w-0 pr-3">
                                                 <span class="text-sm text-neutral-600">{{ t('models.oq.imatrix_reuse_cache') }}</span>
                                                 <p class="text-xs text-neutral-400 mt-0.5 leading-relaxed">{{ t('models.oq.imatrix_reuse_cache_help') }}</p>
                                             </div>
-                                            <button type="button"
-                                                    role="switch"
-                                                    :aria-checked="oqeReuseImatrixCache"
-                                                    @click="oqeReuseImatrixCache = !oqeReuseImatrixCache"
-                                                    :class="oqeReuseImatrixCache ? 'bg-black' : 'bg-neutral-200'"
-                                                    class="relative flex-shrink-0 w-11 h-6 rounded-full transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-black">
-                                                <span :class="oqeReuseImatrixCache ? 'translate-x-5' : 'translate-x-0'"
-                                                      class="block w-5 h-5 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"></span>
-                                            </button>
+                                            {{ ui.switch('oqeReuseImatrixCache', 'oqeReuseImatrixCache = !oqeReuseImatrixCache', extra_cls='flex-shrink-0') }}
                                         </div>
                                         <div>
                                             <label class="block text-xs font-medium text-neutral-500 uppercase tracking-wider mb-1.5">{{ t('models.oq.imatrix_cache_path') }}</label>
@@ -1495,15 +1151,7 @@
                                                 <span class="text-sm text-neutral-600">{{ t('models.oq.imatrix_strict') }}</span>
                                                 <p class="text-xs text-neutral-400 mt-0.5 leading-relaxed">{{ t('models.oq.imatrix_strict_help') }}</p>
                                             </div>
-                                            <button type="button"
-                                                    role="switch"
-                                                    :aria-checked="oqeStrictImatrix"
-                                                    @click="oqeStrictImatrix = !oqeStrictImatrix"
-                                                    :class="oqeStrictImatrix ? 'bg-black' : 'bg-neutral-200'"
-                                                    class="relative flex-shrink-0 w-11 h-6 rounded-full transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-black">
-                                                <span :class="oqeStrictImatrix ? 'translate-x-5' : 'translate-x-0'"
-                                                      class="block w-5 h-5 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"></span>
-                                            </button>
+                                            {{ ui.switch('oqeStrictImatrix', 'oqeStrictImatrix = !oqeStrictImatrix', extra_cls='flex-shrink-0') }}
                                         </div>
                                     </div>
                                 </div>
@@ -1518,15 +1166,7 @@
                                         <!-- Text Only (VLM only) -->
                                         <div x-show="oqSelectedModelIsVLM() && oqSelectedModelType() !== 'deepseek_v41'" x-cloak class="flex items-center justify-between">
                                             <span class="text-sm text-neutral-600">{{ t('models.oq.text_only') }}</span>
-                                            <button type="button"
-                                                    role="switch"
-                                                    :aria-checked="oqTextOnly"
-                                                    @click="oqTextOnly = !oqTextOnly"
-                                                    :class="oqTextOnly ? 'bg-black' : 'bg-neutral-200'"
-                                                    class="relative w-11 h-6 rounded-full transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-black">
-                                                <span :class="oqTextOnly ? 'translate-x-5' : 'translate-x-0'"
-                                                      class="block w-5 h-5 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"></span>
-                                            </button>
+                                            {{ ui.switch('oqTextOnly', 'oqTextOnly = !oqTextOnly') }}
                                         </div>
                                         <p x-show="oqTextOnly && oqSelectedModelIsVLM()" x-cloak class="text-xs text-amber-700 leading-relaxed">{{ t('models.oq.text_only_hint') }}</p>
                                         <div x-show="oqSelectedModelHasBundledDspark()" x-cloak>
@@ -1542,19 +1182,7 @@
                                                    x-cloak
                                                    class="text-xs text-amber-700 mt-1 leading-relaxed">{{ t('models.oq.preserve_mtp_unavailable') }}</p>
                                             </div>
-                                            <button type="button"
-                                                    role="switch"
-                                                    :aria-checked="oqPreserveMtp"
-                                                    @click="if (oqSelectedModelHasMtp()) oqPreserveMtp = !oqPreserveMtp"
-                                                    :disabled="!oqSelectedModelHasMtp()"
-                                                    :class="[
-                                                        oqPreserveMtp ? 'bg-black' : 'bg-neutral-200',
-                                                        !oqSelectedModelHasMtp() ? 'opacity-40 cursor-not-allowed' : ''
-                                                    ]"
-                                                    class="relative flex-shrink-0 w-11 h-6 rounded-full transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-black">
-                                                <span :class="oqPreserveMtp ? 'translate-x-5' : 'translate-x-0'"
-                                                      class="block w-5 h-5 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"></span>
-                                            </button>
+                                            {{ ui.switch('oqPreserveMtp', 'if (oqSelectedModelHasMtp()) oqPreserveMtp = !oqPreserveMtp', disabled_expr='!oqSelectedModelHasMtp()', extra_cls='flex-shrink-0') }}
                                         </div>
                                         <!-- Keep the original DeepSeek V4.1 Engram tables (-ngram) -->
                                         <div x-show="oqSelectedModelType() === 'deepseek_v41'" x-cloak class="flex items-center justify-between">
@@ -1562,15 +1190,7 @@
                                                 <span class="text-sm text-neutral-600">{{ t('models.oq.preserve_ngram') }}</span>
                                                 <p class="text-xs text-neutral-400 mt-0.5 leading-relaxed">{{ t('models.oq.preserve_ngram_help') }}</p>
                                             </div>
-                                            <button type="button"
-                                                    role="switch"
-                                                    :aria-checked="oqPreserveNgram"
-                                                    @click="oqPreserveNgram = !oqPreserveNgram"
-                                                    :class="oqPreserveNgram ? 'bg-black' : 'bg-neutral-200'"
-                                                    class="relative flex-shrink-0 w-11 h-6 rounded-full transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-black">
-                                                <span :class="oqPreserveNgram ? 'translate-x-5' : 'translate-x-0'"
-                                                      class="block w-5 h-5 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"></span>
-                                            </button>
+                                            {{ ui.switch('oqPreserveNgram', 'oqPreserveNgram = !oqPreserveNgram', extra_cls='flex-shrink-0') }}
                                         </div>
                                         <!-- Combine an MTP head: gemma4 assistant checkpoint, or a
                                              same-geometry donor's native mtp.* head for qwen3.5/3.6 -->
@@ -2026,27 +1646,13 @@
                                                     <label class="text-xs font-medium text-neutral-500" x-text="window.t('models.uploader.modal_redownload_label')"></label>
                                                     <p class="text-caption text-neutral-400 mt-0.5" x-text="window.t('models.uploader.modal_redownload_hint')"></p>
                                                 </div>
-                                                <button @click="uploadRedownloadNotice = !uploadRedownloadNotice"
-                                                        role="switch"
-                                                        :aria-checked="uploadRedownloadNotice"
-                                                        class="relative w-11 h-6 flex-shrink-0 rounded-full transition-colors duration-300 ml-3"
-                                                        :class="uploadRedownloadNotice ? 'bg-black' : 'bg-neutral-200'">
-                                                    <span class="block w-5 h-5 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"
-                                                          :class="uploadRedownloadNotice ? 'translate-x-5' : 'translate-x-0'"></span>
-                                                </button>
+                                                {{ ui.switch('uploadRedownloadNotice', 'uploadRedownloadNotice = !uploadRedownloadNotice', extra_cls='flex-shrink-0 ml-3') }}
                                             </div>
                                         </template>
                                         <!-- Private toggle -->
                                         <div class="flex items-center justify-between">
                                             <label class="text-xs font-medium text-neutral-500" x-text="window.t('models.uploader.modal_private_label')"></label>
-                                            <button @click="uploadPrivate = !uploadPrivate"
-                                                    role="switch"
-                                                    :aria-checked="uploadPrivate"
-                                                    class="relative w-11 h-6 flex-shrink-0 rounded-full transition-colors duration-300"
-                                                    :class="uploadPrivate ? 'bg-black' : 'bg-neutral-200'">
-                                                <span class="block w-5 h-5 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"
-                                                      :class="uploadPrivate ? 'translate-x-5' : 'translate-x-0'"></span>
-                                            </button>
+                                            {{ ui.switch('uploadPrivate', 'uploadPrivate = !uploadPrivate', extra_cls='flex-shrink-0') }}
                                         </div>
                                     </div>
                                     <!-- Modal footer -->

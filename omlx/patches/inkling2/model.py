@@ -1604,19 +1604,11 @@ class Model(nn.Module):
     ):
         """Text forward; ``drafter`` is the block drafter attached to whichever
         object the generator calls (this model or its VLM language model)."""
-        scope = getattr(drafter, "scope_uids", None)
-        # An ordinary decode step keeps the committed token in the drafter
-        # context.
-        observe = bool(
-            capture_layer_ids is None
-            and not return_hidden
-            and scope
-            and inputs is not None
-            and inputs.ndim == 2
-            and tuple(inputs.shape) == (len(scope), 1)
+        from ..mlx_lm_mtp.drafter_target import drafter_observe_target
+
+        scope, observe, capture_layer_ids = drafter_observe_target(
+            drafter, inputs, return_hidden, capture_layer_ids
         )
-        if observe:
-            capture_layer_ids = list(drafter.target_layer_ids)
         capture = {int(i): None for i in capture_layer_ids or ()}
         h = self.model(inputs, cache, input_embeddings, capture=capture)
         if self.model._reference_visits:

@@ -18,23 +18,16 @@ import mlx.nn as nn
 
 from ... import checkpoint, oqh, tensors
 from ...tensors import Linear
+from .._stage_base import BaseGatedDeltaNet, BaseWeights
+from .._stage_base import depthwise_conv as _shared_depthwise_conv
 from . import kernels
 
 # Bytes of the float32 score sheet one attention step holds.
 _SHEET_BYTES = 1 << 30
 
 
-class Weights:
+class Weights(BaseWeights):
     """Lazy checkpoint tensors under one name prefix, with their quantization."""
-
-    def __init__(self, arrays: dict[str, mx.array], config: dict[str, Any], root: str):
-        self.arrays, self.config, self.root = arrays, config, root
-
-    def at(self, path: str) -> Weights:
-        return Weights(self.arrays, self.config, f"{self.root}{path}.")
-
-    def __getitem__(self, name: str) -> mx.array:
-        return self.arrays[self.root + name]
 
     def linear(self, name: str) -> Linear:
         """A linear layer in the dtype the checkpoint computes in, packed when
@@ -50,36 +43,16 @@ class Weights:
 
 
 def causal_conv(x: mx.array, taps: mx.array) -> mx.array:
-    """Depthwise conv of [1, rows + K - 1, C] with float32 ``taps`` [C, K].
-
-    The taps add up in float32 in order and round once, like the host conv.
-    """
-    rows = x.shape[1] - taps.shape[1] + 1
-    acc = x[:, :rows].astype(mx.float32) * taps[:, 0]
-    for i in range(1, taps.shape[1]):
-        acc = acc + x[:, i : i + rows].astype(mx.float32) * taps[:, i]
-    return acc.astype(x.dtype)
+    """Depthwise conv of [1, rows + K - 1, C] with float32 ``taps`` [C, K]."""
+    return _shared_depthwise_conv(x, taps, 1)
 
 
-class GatedDeltaNet:
+class GatedDeltaNet(BaseGatedDeltaNet):
     """Linear attention: a causal conv and the gated delta recurrence."""
 
     def __init__(self, w: Weights, text: dict[str, Any]):
-        self.key_heads = text["linear_num_key_heads"]
-        self.value_heads = text["linear_num_value_heads"]
-        self.key_dim = text["linear_key_head_dim"]
-        self.value_dim = text["linear_value_head_dim"]
-        self.eps = text["rms_norm_eps"]
-        self.qkv = w.linear("in_proj_qkv")
-        self.z = w.linear("in_proj_z")
-        self.b = w.linear("in_proj_b")
-        self.a = w.linear("in_proj_a")
-        self.out = w.linear("out_proj")
+        super().__init__(w, text)
         oqh.check_shared(self.qkv, self.z, self.b, self.a)
-        self.taps = w["conv1d.weight"][..., 0].astype(mx.float32)
-        self.decay = mx.exp(w["A_log"].astype(mx.float32))
-        self.dt_bias = w["dt_bias"]
-        self.norm_weight = w["norm.weight"]
         self.conv = causal_conv
 
     def enable_kernels(self) -> None:
@@ -92,11 +65,6 @@ class GatedDeltaNet:
             self.conv = kernels.causal_conv
         else:
             kernels.logger.warning("Causal conv kernel differs; using the reference")
-
-    def parameters(self) -> list[mx.array]:
-        linears = (self.qkv, self.z, self.b, self.a, self.out)
-        own = [self.taps, self.decay, self.dt_bias, self.norm_weight]
-        return own + [a for layer in linears for a in layer.parameters()]
 
     def prework(self, qkv: mx.array, window: mx.array | None) -> tuple[mx.array, ...]:
         """(q, k, v, next conv window) from the projected rows [1, rows, C]."""
@@ -118,10 +86,6 @@ class GatedDeltaNet:
         q = (scale**2) * mx.fast.rms_norm(q, None, eps)
         k = scale * mx.fast.rms_norm(k, None, eps)
         return q, k, v, mx.contiguous(conv_in[:, rows:])
-
-    def gates(self, a: mx.array, b: mx.array) -> tuple[mx.array, mx.array]:
-        """(decay in float32, update rate) of each step and value head."""
-        return mx.exp(-self.decay * nn.softplus(a + self.dt_bias)), mx.sigmoid(b)
 
     def finish(self, y: mx.array, z: mx.array) -> mx.array:
         """The recurrence output normalized and gated, [1, rows, value width].

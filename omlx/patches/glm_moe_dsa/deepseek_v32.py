@@ -1,21 +1,12 @@
 # Copyright © 2025 Apple Inc.
 
-import math
-from dataclasses import dataclass
-from typing import Any, Dict, Optional
+from typing import Any, Optional
 
 import mlx.core as mx
 import mlx.nn as nn
-from mlx.nn.layers.distributed import shard_inplace, shard_linear, sum_gradients
+from mlx.nn.layers.distributed import shard_inplace
 
-from mlx_lm.models.activations import swiglu
-from mlx_lm.models.base import (
-    BaseModelArgs,
-    create_attention_mask,
-    scaled_dot_product_attention,
-)
-from mlx_lm.models.cache import CacheList, KVCache
-from mlx_lm.models.mla import MultiLinear
+from mlx_lm.models import deepseek_v32 as _up
 from mlx_lm.models.rope_utils import initialize_rope
 from .kernels import fast as glm_fast
 from .sparse_mla import (
@@ -116,41 +107,19 @@ def _use_glm_moe_inverse_scatter(args) -> bool:
     return getattr(args, "model_type", None) == "glm_moe_dsa"
 
 
-@dataclass
-class ModelArgs(BaseModelArgs):
-    model_type: str = "deepseek_v32"
-    vocab_size: int = 102400
-    hidden_size: int = 4096
-    index_head_dim: int = 128
-    index_n_heads: int = 64
-    index_topk: int = 2048
-    intermediate_size: int = 11008
-    moe_intermediate_size: int = 1407
-    num_hidden_layers: int = 30
-    num_attention_heads: int = 32
-    num_key_value_heads: int = 32
-    n_shared_experts: Optional[int] = None
-    n_routed_experts: Optional[int] = None
-    routed_scaling_factor: float = 1.0
-    kv_lora_rank: int = 512
-    q_lora_rank: int = 1536
-    qk_rope_head_dim: int = 64
-    v_head_dim: int = 128
-    qk_nope_head_dim: int = 128
-    topk_method: str = "noaux_tc"
-    scoring_func: str = "sigmoid"
-    norm_topk_prob: bool = True
-    n_group: int = 1
-    topk_group: int = 1
-    num_experts_per_tok: int = 1
-    moe_layer_freq: int = 1
-    first_k_dense_replace: int = 0
-    max_position_embeddings: int = 2048
-    rms_norm_eps: float = 1e-6
-    rope_theta: float = 10000.0
-    rope_scaling: Dict = None
-    attention_bias: bool = False
-    indexer_rope_interleave: bool = False
+ModelArgs = _up.ModelArgs
+group_expert_select = _up.group_expert_select
+MoEGate = _up.MoEGate
+
+
+def _fuse_proj_pair(weights: dict, prefix: str, a_name: str, b_name: str, out_name: str, *, axis: int) -> None:
+    for suffix in ("weight", "scales", "biases"):
+        a_key = f"{prefix}.{a_name}.{suffix}"
+        b_key = f"{prefix}.{b_name}.{suffix}"
+        if a_key in weights and b_key in weights:
+            weights[f"{prefix}.{out_name}.{suffix}"] = mx.concatenate(
+                [weights.pop(a_key), weights.pop(b_key)], axis=axis
+            )
 
 
 # Decode-shaped multi-row forwards (MTP draft verify, L = depth clamp 8 + 1
@@ -429,153 +398,13 @@ class Indexer(nn.Module):
         return select_topk(scores, prefix_topk_rows)
 
 
-class DeepseekV32Attention(nn.Module):
+class DeepseekV32Attention(_up.DeepseekV32Attention):
     def __init__(self, config: ModelArgs):
-        super().__init__()
-        self.config = config
-        self.hidden_size = config.hidden_size
-        self.num_heads = config.num_attention_heads
-        self.max_position_embeddings = config.max_position_embeddings
-        self.rope_theta = config.rope_theta
-        self.q_lora_rank = config.q_lora_rank
-        self.qk_rope_head_dim = config.qk_rope_head_dim
-        self.kv_lora_rank = config.kv_lora_rank
-        self.v_head_dim = config.v_head_dim
-        self.qk_nope_head_dim = config.qk_nope_head_dim
-        self.q_head_dim = config.qk_nope_head_dim + config.qk_rope_head_dim
-
-        self.scale = self.q_head_dim**-0.5
-
-        self.q_a_proj = nn.Linear(
-            self.hidden_size, self.q_lora_rank, bias=config.attention_bias
-        )
-        self.q_a_layernorm = nn.RMSNorm(self.q_lora_rank, eps=1e-6)
-        self.q_b_proj = nn.Linear(
-            self.q_lora_rank, self.num_heads * self.q_head_dim, bias=False
-        )
-
-        self.kv_a_proj_with_mqa = nn.Linear(
-            self.hidden_size,
-            self.kv_lora_rank + self.qk_rope_head_dim,
-            bias=config.attention_bias,
-        )
-        self.kv_a_layernorm = nn.RMSNorm(self.kv_lora_rank, eps=1e-6)
-        self.embed_q = MultiLinear(
-            self.qk_nope_head_dim, self.kv_lora_rank, self.num_heads
-        )
-        self.unembed_out = MultiLinear(
-            self.kv_lora_rank, self.v_head_dim, self.num_heads
-        )
-
-        self.o_proj = nn.Linear(
-            self.num_heads * self.v_head_dim,
-            self.hidden_size,
-            bias=config.attention_bias,
-        )
-
-        if self.config.rope_scaling is not None:
-            mscale_all_dim = self.config.rope_scaling.get("mscale_all_dim", 0)
-            if mscale_all_dim:
-                scaling_factor = self.config.rope_scaling["factor"]
-                if scaling_factor > 1:
-                    s = 0.1 * mscale_all_dim * math.log(scaling_factor) + 1.0
-                    self.scale = self.scale * s * s
-
+        super().__init__(config)
         self.indexer = Indexer(config)
-        self.rope = initialize_rope(
-            dims=self.qk_rope_head_dim,
-            base=self.rope_theta,
-            traditional=True,
-            max_position_embeddings=self.max_position_embeddings,
-            scaling_config=self.config.rope_scaling,
-        )
-
-    def __call__(
-        self,
-        x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
-    ) -> mx.array:
-        B, L, D = x.shape
-
-        qr = self.q_a_layernorm(self.q_a_proj(x))
-        q = self.q_b_proj(qr)
-
-        q = q.reshape(B, L, self.num_heads, self.q_head_dim).transpose(0, 2, 1, 3)
-        q_nope, q_pe = mx.split(q, [self.qk_nope_head_dim], axis=-1)
-        compressed_kv = self.kv_a_proj_with_mqa(x)
-        compressed_kv, k_pe = mx.split(compressed_kv, [self.kv_lora_rank], axis=-1)
-        k_pe = k_pe.reshape(B, L, 1, self.qk_rope_head_dim).transpose(0, 2, 1, 3)
-        kv_latent = self.kv_a_layernorm(compressed_kv)
-
-        offset = cache[0].offset if cache is not None else 0
-        q_pe = self.rope(q_pe, offset)
-        k_pe = self.rope(k_pe, offset)
-
-        kv_latent = mx.expand_dims(kv_latent, axis=1)
-
-        if cache is not None:
-            kv_latent, k_pe = cache[0].update_and_fetch(kv_latent, k_pe)
-        else:
-            cache = [None] * 2
-
-        topk_indices = self.indexer(x, qr, mask, cache=cache[1])
-        if topk_indices is not None:
-            if L == 1:
-                idx = topk_indices[:, :, 0, :, None]
-                kv_latent = mx.take_along_axis(
-                    kv_latent,
-                    mx.broadcast_to(idx, idx.shape[:-1] + (kv_latent.shape[-1],)),
-                    axis=2,
-                )
-                k_pe = mx.take_along_axis(
-                    k_pe,
-                    mx.broadcast_to(idx, idx.shape[:-1] + (k_pe.shape[-1],)),
-                    axis=2,
-                )
-                if mask is not None:
-                    mask = mx.take_along_axis(mask, topk_indices, axis=-1)
-            else:
-                shape = list(topk_indices.shape)
-                shape[-1] = kv_latent.shape[2]
-                sparse_mask = mx.zeros(shape, dtype=mx.bool_)
-                sparse_mask = mx.put_along_axis(
-                    sparse_mask, topk_indices, mx.array(True), axis=-1
-                )
-                if mask is not None:
-                    sparse_mask = sparse_mask & mask
-                mask = sparse_mask
-        # Ensure the indexer cache is evaluated even if the topk_indices are unused
-        # to keep the graph from getting too large
-        if cache is not None and cache[0] is not None:
-            cache[0].keys = mx.depends(cache[0].keys, (cache[1].keys, cache[1].values))
-
-        pe_scores = (q_pe * self.scale) @ k_pe.swapaxes(-1, -2)
-        if mask is not None:
-            pe_scores = mx.where(
-                mask,
-                pe_scores,
-                mx.array(mx.finfo(pe_scores.dtype).min, pe_scores.dtype),
-            )
-
-        if L == 1:
-            q_nope = self.embed_q(q_nope)
-            k = v = kv_latent
-        else:
-            k = self.embed_q(kv_latent, transpose=False)
-            v = self.unembed_out(kv_latent)
-
-        output = scaled_dot_product_attention(
-            q_nope, k, v, cache=cache, scale=self.scale, mask=pe_scores
-        )
-        if L == 1:
-            output = self.unembed_out(output)
-
-        output = output.transpose(0, 2, 1, 3).reshape(B, L, -1)
-        return self.o_proj(output)
 
 
-class DeepseekV32MLP(nn.Module):
+class DeepseekV32MLP(_up.DeepseekV32MLP):
     def __init__(
         self,
         config: ModelArgs,
@@ -583,102 +412,23 @@ class DeepseekV32MLP(nn.Module):
         intermediate_size: int = None,
         fused_gate_up: bool = False,
     ):
-        super().__init__()
-        self.config = config
-        self.hidden_size = config.hidden_size if hidden_size is None else hidden_size
-        self.intermediate_size = (
-            config.intermediate_size if intermediate_size is None else intermediate_size
-        )
-
+        super().__init__(config, hidden_size=hidden_size, intermediate_size=intermediate_size)
         if fused_gate_up:
+            del self.gate_proj, self.up_proj
             self.gate_up_proj = nn.Linear(
                 self.hidden_size, self.intermediate_size * 2, bias=False
             )
-        else:
-            self.gate_proj = nn.Linear(
-                self.hidden_size, self.intermediate_size, bias=False
-            )
-            self.up_proj = nn.Linear(
-                self.hidden_size, self.intermediate_size, bias=False
-            )
-        self.down_proj = nn.Linear(self.intermediate_size, self.hidden_size, bias=False)
 
     def __call__(self, x):
-        if hasattr(self, "gate_up_proj"):
-            gate, up = mx.split(self.gate_up_proj(x), [self.intermediate_size], axis=-1)
-        else:
-            gate = self.gate_proj(x)
-            up = self.up_proj(x)
-        down_proj = self.down_proj(swiglu(gate, up))
-        return down_proj
+        if not hasattr(self, "gate_up_proj"):
+            return super().__call__(x)
+        gate, up = mx.split(self.gate_up_proj(x), [self.intermediate_size], axis=-1)
+        return self.down_proj(_up.swiglu(gate, up))
 
 
-@mx.compile
-def group_expert_select(
-    gates,
-    e_score_correction_bias,
-    top_k,
-    n_group,
-    topk_group,
-    routed_scaling_factor,
-    norm_topk_prob,
-):
-
-    scores = mx.sigmoid(gates.astype(mx.float32))
-    orig_scores = scores
-    scores = scores + e_score_correction_bias
-    if n_group > 1:
-        scores = mx.unflatten(scores, axis=-1, shape=(n_group, -1))
-        group_scores = mx.topk(scores, 2, axis=-1).sum(axis=-1, keepdims=True)
-        k = n_group - topk_group
-        group_idx = mx.argpartition(group_scores, kth=k - 1, axis=-2)[..., :k, :]
-        scores = mx.put_along_axis(
-            scores, mx.stop_gradient(group_idx), mx.array(0.0), axis=-2
-        )
-        scores = mx.flatten(scores, -2, -1)
-
-    k = top_k
-    inds = mx.argpartition(-scores, kth=k - 1, axis=-1)[..., :k]
-    scores = mx.take_along_axis(orig_scores, inds, axis=-1)
-    if top_k > 1 and norm_topk_prob:
-        denominator = scores.sum(axis=-1, keepdims=True)
-        scores = scores / denominator
-    scores = scores * routed_scaling_factor
-
-    return inds, scores
-
-
-class MoEGate(nn.Module):
+class DeepseekV32MoE(_up.DeepseekV32MoE):
     def __init__(self, config: ModelArgs):
-        super().__init__()
-        self.config = config
-        self.top_k = config.num_experts_per_tok
-        self.norm_topk_prob = config.norm_topk_prob
-        self.n_routed_experts = config.n_routed_experts
-        self.routed_scaling_factor = config.routed_scaling_factor
-        self.n_group = config.n_group
-        self.topk_group = config.topk_group
-        self.weight = mx.zeros((self.n_routed_experts, config.hidden_size))
-        self.e_score_correction_bias = mx.zeros((self.n_routed_experts,))
-        assert config.topk_method == "noaux_tc", "Unsupported topk method."
-
-    def __call__(self, x):
-        return group_expert_select(
-            x @ self.weight.T,
-            self.e_score_correction_bias,
-            self.top_k,
-            self.n_group,
-            self.topk_group,
-            self.routed_scaling_factor,
-            self.norm_topk_prob,
-        )
-
-
-class DeepseekV32MoE(nn.Module):
-    def __init__(self, config: ModelArgs):
-        super().__init__()
-        self.config = config
-        self.num_experts_per_tok = config.num_experts_per_tok
+        super().__init__(config)
         self.switch_mlp = SwitchGLU(
             config.hidden_size,
             config.moe_intermediate_size,
@@ -686,8 +436,6 @@ class DeepseekV32MoE(nn.Module):
             fused_gate_up=_use_glm_moe_fused_gate_up(config),
             inverse_scatter=_use_glm_moe_inverse_scatter(config),
         )
-
-        self.gate = MoEGate(config)
         if config.n_shared_experts is not None:
             intermediate_size = config.moe_intermediate_size * config.n_shared_experts
             self.shared_experts = DeepseekV32MLP(
@@ -696,446 +444,109 @@ class DeepseekV32MoE(nn.Module):
                 fused_gate_up=_use_glm_shared_fused_gate_up(config),
             )
 
-        self.sharding_group = None
-
     def __call__(self, x):
+        if not _use_glm_moe_weighted_sum(self.config) or not hasattr(glm_fast, "moe_weighted_sum"):
+            return super().__call__(x)
         if self.sharding_group is not None:
-            x = sum_gradients(self.sharding_group)(x)
-
+            x = _up.sum_gradients(self.sharding_group)(x)
         inds, scores = self.gate(x)
-        use_weighted_sum = (
-            _use_glm_moe_weighted_sum(self.config)
-            and inds.size >= 64
-            and hasattr(glm_fast, "moe_weighted_sum")
-        )
+        use_weighted_sum = inds.size >= 64
         y = self.switch_mlp(
             x,
             inds,
             scores=scores if use_weighted_sum else None,
             weighted_sum=use_weighted_sum,
         )
-        # Unsummed routes: no weighted sum asked for, or the kernel declined.
         if y.ndim == x.ndim + 1:
             y = (y * scores[..., None]).sum(axis=-2).astype(y.dtype)
         if self.config.n_shared_experts is not None:
             y = y + self.shared_experts(x)
-
         if self.sharding_group is not None:
             y = mx.distributed.all_sum(y, group=self.sharding_group)
-
         return y
 
 
-class DeepseekV32DecoderLayer(nn.Module):
+class DeepseekV32DecoderLayer(_up.DeepseekV32DecoderLayer):
     def __init__(self, config: ModelArgs, layer_idx: int):
-        super().__init__()
+        super().__init__(config, layer_idx)
         self.self_attn = DeepseekV32Attention(config)
-        self.mlp = (
-            DeepseekV32MoE(config)
-            if (
-                config.n_routed_experts is not None
-                and layer_idx >= config.first_k_dense_replace
-                and layer_idx % config.moe_layer_freq == 0
-            )
-            else DeepseekV32MLP(config)
-        )
-        self.input_layernorm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.post_attention_layernorm = nn.RMSNorm(
-            config.hidden_size, eps=config.rms_norm_eps
-        )
-
-    def __call__(
-        self,
-        x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
-    ) -> mx.array:
-        r = self.self_attn(self.input_layernorm(x), mask, cache)
-        h = x + r
-        r = self.mlp(self.post_attention_layernorm(h))
-        return h + r
+        if (
+            config.n_routed_experts is not None
+            and layer_idx >= config.first_k_dense_replace
+            and layer_idx % config.moe_layer_freq == 0
+        ):
+            self.mlp = DeepseekV32MoE(config)
+        else:
+            self.mlp = DeepseekV32MLP(config)
 
 
-class DeepseekV32Model(nn.Module):
+class DeepseekV32Model(_up.DeepseekV32Model):
     def __init__(self, config: ModelArgs):
-        super().__init__()
-        self.vocab_size = config.vocab_size
-        self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
+        super().__init__(config)
         self.layers = [
             DeepseekV32DecoderLayer(config, idx)
             for idx in range(config.num_hidden_layers)
         ]
-        self.start_idx = 0
-        self.end_idx = len(self.layers)
-        self.num_layers = self.end_idx
 
-        self.norm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.pipeline_rank = 0
-        self.pipeline_size = 1
-
-    def pipeline(self, group):
-        # Split layers in reverse so rank=0 gets the last layers and
-        # rank=pipeline_size-1 gets the first
-        self.pipeline_rank = group.rank()
-        self.pipeline_size = group.size()
-        layers_per_rank = len(self.layers) // self.pipeline_size
-        extra = len(self.layers) - layers_per_rank * self.pipeline_size
-        if self.pipeline_rank < extra:
-            layers_per_rank += 1
-        self.start_idx = (self.pipeline_size - self.pipeline_rank - 1) * layers_per_rank
-        self.end_idx = self.start_idx + layers_per_rank
-        self.layers = self.layers[: self.end_idx]
-        self.layers[: self.start_idx] = [None] * self.start_idx
-        self.num_layers = len(self.layers) - self.start_idx
-
-    def __call__(
-        self,
-        x: mx.array,
-        cache: Optional[Any] = None,
-    ) -> mx.array:
-        h = self.embed_tokens(x)
-
-        pipeline_rank = self.pipeline_rank
-        pipeline_size = self.pipeline_size
-
-        if cache is None:
-            cache = [None] * self.num_layers
-        mask = create_attention_mask(
-            h, cache[0][0] if cache[0] else None, return_array=True
-        )
-
-        # Receive from the previous process in the pipeline
-
-        if pipeline_rank < pipeline_size - 1:
-            h = mx.distributed.recv_like(h, (pipeline_rank + 1))
-
-        for i in range(self.num_layers):
-            h = self.layers[self.start_idx + i](h, mask, cache[i])
-
-        # Send to the next process in the pipeline
-        if pipeline_rank != 0:
-            h = mx.distributed.send(h, (pipeline_rank - 1) % pipeline_size)
-            if cache[-1] is not None:
-                cache[-1][0].keys = mx.depends(cache[-1][0].keys, h)
-
-        # Broadcast h while keeping it in the graph
-        if pipeline_size > 1:
-            h = mx.distributed.all_gather(h)[: h.shape[0]]
-
-        return self.norm(h)
+    @property
+    def num_layers(self):
+        return len(self.pipeline_layers)
 
 
-class Model(nn.Module):
+class Model(_up.Model):
     def __init__(self, config: ModelArgs):
-        super().__init__()
-        self.args = config
-        self.model_type = config.model_type
+        super().__init__(config)
         self.model = DeepseekV32Model(config)
-        self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
-
-    def __call__(
-        self,
-        inputs: mx.array,
-        cache: Optional[Any] = None,
-    ):
-        out = self.model(inputs, cache)
-        return self.lm_head(out)
 
     def sanitize(self, weights):
-        # Remove multi-token prediction layers
-        mpt_layer = self.args.num_hidden_layers
-        new_weights = {}
-        for k, v in weights.items():
-            parts = k.split(".")
-            if len(parts) >= 3 and parts[1] == "layers" and int(parts[2]) >= mpt_layer:
-                continue
-            new_weights[k] = v
-        weights = new_weights
-
-        def dequant(weight, scale_inv):
-            dtype = mx.bfloat16
-            weight = mx.from_fp8(weight, dtype=mx.bfloat16)
-            bs = 128  # block size
-            m, n = weight.shape
-            pad_bottom = (-m) % bs
-            pad_side = (-n) % bs
-            weight = mx.pad(weight, ((0, pad_bottom), (0, pad_side)))
-            weight = weight.reshape(
-                ((m + pad_bottom) // bs, bs, (n + pad_side) // bs, bs)
-            )
-            weight = (weight * scale_inv[:, None, :, None]).reshape(
-                m + pad_bottom, n + pad_side
-            )
-            return weight[:m, :n].astype(dtype)
-
-        # Dequantize
-        new_weights = {}
-        for k, v in weights.items():
-            if "weight_scale_inv" in k:
-                scale_inv = v
-                wk = k.replace("_scale_inv", "")
-                weight = weights[wk]
-                weight = dequant(weight, scale_inv)
-                new_weights[wk] = weight
-            elif k not in new_weights:
-                new_weights[k] = v
-        weights = new_weights
-
+        weights = _up.Model.sanitize(self, weights)
         if _use_load_fused_wk_weights_proj(self.args):
-            fused = {}
-            skip_keys = set()
             for l in range(self.args.num_hidden_layers):
                 prefix = f"model.layers.{l}.self_attn.indexer"
-                wk_prefix = f"{prefix}.wk"
-                wp_prefix = f"{prefix}.weights_proj"
-                fused_prefix = f"{prefix}.wk_weights_proj"
-                if (
-                    f"{wk_prefix}.weight" not in weights
-                    or f"{wp_prefix}.weight" not in weights
-                ):
-                    continue
-                for suffix in ("weight", "scales", "biases"):
-                    wk_key = f"{wk_prefix}.{suffix}"
-                    wp_key = f"{wp_prefix}.{suffix}"
-                    if wk_key in weights and wp_key in weights:
-                        fused[f"{fused_prefix}.{suffix}"] = mx.concatenate(
-                            [weights[wk_key], weights[wp_key]], axis=0
-                        )
-                        skip_keys.add(wk_key)
-                        skip_keys.add(wp_key)
-                skip_keys.add(f"{wk_prefix}.bias")
-                skip_keys.add(f"{wp_prefix}.bias")
-            if fused:
-                weights = {
-                    k: v
-                    for k, v in weights.items()
-                    if k not in skip_keys
-                    and ".self_attn.indexer.wk." not in k
-                    and ".self_attn.indexer.weights_proj." not in k
-                }
-                weights.update(fused)
-
-        dequant_mla_proj = _dequant_mla_proj_mode(self.args)
-        dequant_embed_q = dequant_mla_proj in {
-            "1",
-            "true",
-            "all",
-            "both",
-            "embed",
-            "embed_q",
-        }
-        dequant_unembed_out = dequant_mla_proj in {
-            "1",
-            "true",
-            "all",
-            "both",
-            "unembed",
-            "unembed_out",
-            "out",
-        }
-        if (dequant_embed_q or dequant_unembed_out) and isinstance(
-            getattr(self.args, "quantization", None), dict
-        ):
-
-            def dequant_mla_weight(path, input_dims):
-                weight_key = f"{path}.weight"
-                scales_key = f"{path}.scales"
-                biases_key = f"{path}.biases"
-                if weight_key not in weights:
-                    weights.pop(scales_key, None)
-                    weights.pop(biases_key, None)
-                    return
-                scales = weights.pop(scales_key, None)
-                biases = weights.pop(biases_key, None)
-                if scales is None:
-                    return
-                spec = self.args.quantization.get(path, {})
-                bits = spec.get("bits")
-                if bits is None:
-                    bits = (weights[weight_key].shape[-1] * 32) // input_dims
-                group_size = spec.get("group_size")
-                if group_size is None:
-                    group_size = input_dims // scales.shape[-1]
-                mode = spec.get("mode", "affine")
-                weights[weight_key] = mx.dequantize(
-                    weights[weight_key],
-                    scales,
-                    biases,
-                    group_size=group_size,
-                    bits=bits,
-                    mode=mode,
-                    dtype=mx.bfloat16,
-                )
-
+                if f"{prefix}.wk.weight" in weights and f"{prefix}.weights_proj.weight" in weights:
+                    _fuse_proj_pair(weights, prefix, "wk", "weights_proj", "wk_weights_proj", axis=0)
+                    weights.pop(f"{prefix}.wk.bias", None)
+                    weights.pop(f"{prefix}.weights_proj.bias", None)
+        if _use_glm_moe_fused_gate_up(self.args):
             for l in range(self.args.num_hidden_layers):
-                prefix = f"model.layers.{l}.self_attn"
-                if dequant_embed_q:
-                    dequant_mla_weight(f"{prefix}.embed_q", self.args.qk_nope_head_dim)
-                    self.args.quantization.pop(f"{prefix}.embed_q", None)
-                if dequant_unembed_out:
-                    dequant_mla_weight(f"{prefix}.unembed_out", self.args.kv_lora_rank)
-                    self.args.quantization.pop(f"{prefix}.unembed_out", None)
-
-        # Stack experts
-        for l in range(self.args.num_hidden_layers):
-            prefix = f"model.layers.{l}"
-            for n, m in [("w1", "gate_proj"), ("w2", "down_proj"), ("w3", "up_proj")]:
-                for k in ["weight", "scales", "biases"]:
-                    if f"{prefix}.mlp.experts.0.{m}.{k}" in weights:
-                        to_join = [
-                            weights.pop(f"{prefix}.mlp.experts.{e}.{m}.{k}")
-                            for e in range(self.args.n_routed_experts)
-                        ]
-                        weights[f"{prefix}.mlp.switch_mlp.{m}.{k}"] = mx.stack(to_join)
-            if _use_glm_moe_fused_gate_up(self.args):
-                switch_prefix = f"{prefix}.mlp.switch_mlp"
-                for k in ["weight", "scales", "biases"]:
-                    gate_key = f"{switch_prefix}.gate_proj.{k}"
-                    up_key = f"{switch_prefix}.up_proj.{k}"
-                    if gate_key in weights and up_key in weights:
-                        weights[f"{switch_prefix}.gate_up_proj.{k}"] = mx.concatenate(
-                            [weights.pop(gate_key), weights.pop(up_key)],
-                            axis=1,
-                        )
-            if _use_glm_shared_fused_gate_up(self.args):
-                shared_prefix = f"{prefix}.mlp.shared_experts"
-                for k in ["weight", "scales", "biases"]:
-                    gate_key = f"{shared_prefix}.gate_proj.{k}"
-                    up_key = f"{shared_prefix}.up_proj.{k}"
-                    if gate_key in weights and up_key in weights:
-                        weights[f"{shared_prefix}.gate_up_proj.{k}"] = mx.concatenate(
-                            [weights.pop(gate_key), weights.pop(up_key)],
-                            axis=0,
-                        )
-            prefix = f"model.layers.{l}.self_attn"
-            if f"{prefix}.kv_b_proj.weight" in weights:
-                quantized = f"{prefix}.kv_b_proj.scales" in weights
-                v = weights.pop(f"{prefix}.kv_b_proj.weight")
-                head_dim = self.args.qk_nope_head_dim + self.args.v_head_dim
-
-                if quantized:
-                    dims = self.args.kv_lora_rank
-                    scales = weights.pop(f"{prefix}.kv_b_proj.scales")
-                    biases = weights.pop(f"{prefix}.kv_b_proj.biases")
-                    # Try to infer bits and group size
-                    bits = (v.shape[-1] * 32) // dims
-                    group_size = dims // scales.shape[-1]
-                    v = mx.dequantize(
-                        v, scales, biases, bits=bits, group_size=group_size
-                    )
-                num_heads = self.args.num_attention_heads
-                v = v.reshape(num_heads, head_dim, -1)
-                wk = mx.contiguous(
-                    v[:, : self.args.qk_nope_head_dim, :].swapaxes(-1, -2)
+                _fuse_proj_pair(
+                    weights,
+                    f"model.layers.{l}.mlp.switch_mlp",
+                    "gate_proj",
+                    "up_proj",
+                    "gate_up_proj",
+                    axis=1,
                 )
-                wv = mx.contiguous(v[:, self.args.qk_nope_head_dim :, :])
-                if quantized:
-                    if not dequant_embed_q:
-                        wk, wk_scales, wk_biases = mx.quantize(
-                            wk, bits=bits, group_size=group_size
-                        )
-                        weights[f"{prefix}.embed_q.scales"] = wk_scales
-                        weights[f"{prefix}.embed_q.biases"] = wk_biases
-                    if not dequant_unembed_out:
-                        wv, wv_scales, wv_biases = mx.quantize(
-                            wv, bits=bits, group_size=group_size
-                        )
-                        weights[f"{prefix}.unembed_out.scales"] = wv_scales
-                        weights[f"{prefix}.unembed_out.biases"] = wv_biases
-                weights[f"{prefix}.embed_q.weight"] = wk
-                weights[f"{prefix}.unembed_out.weight"] = wv
-
         return weights
 
-    def shard(self, group: Optional[mx.distributed.Group] = None):
+    def shard(self, group=None):
         group = group or mx.distributed.init()
-        N = group.size()
-        rank = group.rank()
+        n, rank = group.size(), group.rank()
         for layer in self.model.layers:
-            layer.self_attn.q_b_proj = shard_linear(
-                layer.self_attn.q_b_proj, "all-to-sharded", group=group
-            )
-
-            layer.self_attn.o_proj = shard_linear(
-                layer.self_attn.o_proj, "sharded-to-all", group=group
-            )
-            layer.self_attn.num_heads //= N
-            num_heads = layer.self_attn.num_heads
-            sh = rank * num_heads
-            eh = sh + num_heads
-
-            def shard_heads(w):
-                return w[sh:eh]
-
-            layer.self_attn.embed_q.apply(shard_heads)
-            layer.self_attn.unembed_out.apply(shard_heads)
-
-            # Shard the MLP
+            layer.self_attn.q_b_proj = _up.shard_linear(layer.self_attn.q_b_proj, "all-to-sharded", group=group)
+            layer.self_attn.o_proj = _up.shard_linear(layer.self_attn.o_proj, "sharded-to-all", group=group)
+            layer.self_attn.num_heads //= n
+            nh = layer.self_attn.num_heads
+            sh, eh = rank * nh, rank * nh + nh
+            layer.self_attn.embed_q.apply(lambda w: w[sh:eh])
+            layer.self_attn.unembed_out.apply(lambda w: w[sh:eh])
             if isinstance(layer.mlp, DeepseekV32MLP):
-                layer.mlp.gate_proj = shard_linear(
-                    layer.mlp.gate_proj, "all-to-sharded", group=group
-                )
-                layer.mlp.down_proj = shard_linear(
-                    layer.mlp.down_proj, "sharded-to-all", group=group
-                )
-                layer.mlp.up_proj = shard_linear(
-                    layer.mlp.up_proj, "all-to-sharded", group=group
-                )
-
-            # Shard the MoE. Shard in place since the MoE should be responsible
-            # for aggregating the results.
-            else:
-                layer.mlp.sharding_group = group = group
-                if hasattr(layer.mlp.shared_experts, "gate_up_proj"):
-                    shard_inplace(
-                        layer.mlp.shared_experts.gate_up_proj,
-                        "all-to-sharded",
-                        group=group,
-                    )
+                for attr, kind in (("gate_proj", "all-to-sharded"), ("down_proj", "sharded-to-all"), ("up_proj", "all-to-sharded")):
+                    setattr(layer.mlp, attr, _up.shard_linear(getattr(layer.mlp, attr), kind, group=group))
+                continue
+            layer.mlp.sharding_group = group
+            for proj, attr, kind in (
+                (layer.mlp.shared_experts, "gate_proj", "all-to-sharded"),
+                (layer.mlp.shared_experts, "up_proj", "all-to-sharded"),
+                (layer.mlp.shared_experts, "down_proj", "sharded-to-all"),
+                (layer.mlp.switch_mlp, "gate_proj", "all-to-sharded"),
+                (layer.mlp.switch_mlp, "up_proj", "all-to-sharded"),
+                (layer.mlp.switch_mlp, "down_proj", "sharded-to-all"),
+            ):
+                if attr == "gate_proj" and hasattr(proj, "gate_up_proj"):
+                    kw = {"segments": 2} if proj is layer.mlp.switch_mlp else {}
+                    shard_inplace(proj.gate_up_proj, kind, group=group, **kw)
+                elif attr == "up_proj" and hasattr(proj, "gate_up_proj"):
+                    continue
                 else:
-                    shard_inplace(
-                        layer.mlp.shared_experts.gate_proj,
-                        "all-to-sharded",
-                        group=group,
-                    )
-                    shard_inplace(
-                        layer.mlp.shared_experts.up_proj,
-                        "all-to-sharded",
-                        group=group,
-                    )
-                shard_inplace(
-                    layer.mlp.shared_experts.down_proj, "sharded-to-all", group=group
-                )
-                if hasattr(layer.mlp.switch_mlp, "gate_up_proj"):
-                    shard_inplace(
-                        layer.mlp.switch_mlp.gate_up_proj,
-                        "all-to-sharded",
-                        segments=2,
-                        group=group,
-                    )
-                else:
-                    shard_inplace(
-                        layer.mlp.switch_mlp.gate_proj,
-                        "all-to-sharded",
-                        group=group,
-                    )
-                    shard_inplace(
-                        layer.mlp.switch_mlp.up_proj, "all-to-sharded", group=group
-                    )
-                shard_inplace(
-                    layer.mlp.switch_mlp.down_proj, "sharded-to-all", group=group
-                )
-
-    @property
-    def layers(self):
-        return self.model.layers[self.model.start_idx : self.model.end_idx]
-
-    @property
-    def cast_predicate(self):
-        def predicate(k):
-            return "e_score_correction_bias" not in k
-
-        return predicate
-
-    def make_cache(self):
-        return [CacheList(KVCache(), KVCache()) for _ in self.layers]
+                    shard_inplace(getattr(proj, attr), kind, group=group)

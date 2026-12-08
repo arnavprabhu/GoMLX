@@ -12,7 +12,6 @@ import logging
 import os
 import shutil
 import time
-import uuid
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -23,7 +22,7 @@ from .hf_downloader import (
     _ETA_WINDOW,
     DownloadStatus,
     DownloadTask,
-    _QueuePersistenceMixin,
+    _BaseDownloader,
     _SpeedMeter,
     _WireSpeedMeter,
     _format_model_size,
@@ -403,7 +402,7 @@ class _AbortCallback:
         pass
 
 
-class MSDownloader(_QueuePersistenceMixin):
+class MSDownloader(_BaseDownloader):
     """Manages ModelScope model downloads with progress tracking.
 
     Uses modelscope.snapshot_download() for actual downloads and polls
@@ -413,6 +412,33 @@ class MSDownloader(_QueuePersistenceMixin):
         model_dir: Directory where downloaded models are stored.
         on_complete: Async callback invoked when a download completes successfully.
     """
+
+    _log_prefix: str = "MS"
+    _cancel_error: str | None = "Cancellation requested. Download will stop shortly."
+
+    @staticmethod
+    async def _list_raw_models(
+        *,
+        mlx_only: bool,
+        page_size: int,
+        query: str | None = None,
+        warn: bool = False,
+    ) -> list[dict] | None:
+        if not mlx_only:
+            return await _fetch_ms_models_rest(query=query, page_size=page_size)
+        api = _get_ms_api()
+        if api is None:
+            logger.warning("ModelScope SDK not available")
+            return None
+        try:
+            data = await asyncio.wait_for(
+                asyncio.to_thread(api.list_models, "mlx-community", page_size=page_size),
+                timeout=_MS_API_TIMEOUT + 5,
+            )
+        except Exception as e:
+            (logger.warning if warn else logger.error)(f"ModelScope request failed: {e}")
+            return None
+        return data.get("Models") or data.get("models") or []
 
     @staticmethod
     async def get_recommended_models(
@@ -437,28 +463,11 @@ class MSDownloader(_QueuePersistenceMixin):
         """
 
         async def _fetch() -> list[dict]:
-            if mlx_only:
-                api = _get_ms_api()
-                if api is None:
-                    logger.warning("ModelScope SDK not available")
-                    return []
-                try:
-                    data = await asyncio.wait_for(
-                        asyncio.to_thread(
-                            api.list_models,
-                            "mlx-community",
-                            page_size=limit,
-                        ),
-                        timeout=_MS_API_TIMEOUT + 5,
-                    )
-                except Exception as e:
-                    logger.warning(f"ModelScope recommended fetch failed: {e}")
-                    return []
-                models_data = data.get("Models", [])
-                if not models_data:
-                    models_data = data.get("models", [])
-            else:
-                models_data = await _fetch_ms_models_rest(page_size=limit)
+            models_data = await MSDownloader._list_raw_models(
+                mlx_only=mlx_only, page_size=limit, warn=True
+            )
+            if models_data is None:
+                return []
 
             results = []
             for entry in models_data:
@@ -532,32 +541,11 @@ class MSDownloader(_QueuePersistenceMixin):
         Returns:
             Dict with 'models' list and 'total' count.
         """
-        if mlx_only:
-            api = _get_ms_api()
-            if api is None:
-                logger.warning("ModelScope SDK not available")
-                return {"models": [], "total": 0}
-
-            try:
-                data = await asyncio.wait_for(
-                    asyncio.to_thread(
-                        api.list_models,
-                        "mlx-community",
-                        page_size=200,
-                    ),
-                    timeout=_MS_API_TIMEOUT + 5,
-                )
-            except Exception as e:
-                logger.error(f"ModelScope search failed: {e}")
-                return {"models": [], "total": 0}
-
-            models_data = data.get("Models", [])
-            if not models_data:
-                models_data = data.get("models", [])
-        else:
-            models_data = await _fetch_ms_models_rest(
-                query=query, page_size=200
-            )
+        models_data = await MSDownloader._list_raw_models(
+            mlx_only=mlx_only, page_size=200, query=query
+        )
+        if models_data is None:
+            return {"models": [], "total": 0}
 
         # Filter by query string (case-insensitive)
         query_lower = query.lower()
@@ -659,13 +647,7 @@ class MSDownloader(_QueuePersistenceMixin):
                 timeout=_MS_API_TIMEOUT + 5,
             )
             if resp.status_code == 200:
-                card_text = resp.text
-                # Strip YAML front matter (between --- markers)
-                if card_text.startswith("---"):
-                    end = card_text.find("---", 3)
-                    if end != -1:
-                        card_text = card_text[end + 3:].strip()
-                model_card = card_text
+                model_card = _BaseDownloader._strip_yaml_front_matter(resp.text)
         except Exception:
             pass  # README not available
 
@@ -697,45 +679,10 @@ class MSDownloader(_QueuePersistenceMixin):
             "updated_at": model_data.get("LastUpdatedTime", ""),
         }
 
-    def __init__(
-        self,
-        model_dir: str,
-        on_complete: Optional[Callable] = None,
-        tasks_file: str | Path | None = None,
-    ):
-        self._model_dir = Path(model_dir)
-        self._tasks: dict[str, DownloadTask] = {}
-        self._active_tasks: dict[str, asyncio.Task] = {}
-        self._progress_tasks: dict[str, asyncio.Task] = {}
-        self._on_complete = on_complete
-        self._cancelled: set[str] = set()
-        self._init_queue(tasks_file)
-        self._download_sem = asyncio.Semaphore(1)
-
-    @property
-    def model_dir(self) -> Path:
-        return self._model_dir
-
-    def update_model_dir(self, new_dir: str) -> None:
-        """Update the model directory path."""
-        self._model_dir = Path(new_dir)
-
     async def start_download(
         self, model_id: str, ms_token: str = ""
     ) -> DownloadTask:
-        """Start downloading a model from ModelScope.
-
-        Args:
-            model_id: ModelScope model ID (e.g., "qwen/Qwen2.5-7B-Instruct-MLX").
-            ms_token: Optional ModelScope token for private models.
-
-        Returns:
-            The created DownloadTask.
-
-        Raises:
-            ValueError: If model_id format is invalid or download is already queued.
-            RuntimeError: If ModelScope SDK is not installed.
-        """
+        """Start downloading a model from ModelScope."""
         if not MS_SDK_AVAILABLE:
             raise RuntimeError(
                 "ModelScope SDK not installed. "
@@ -749,155 +696,13 @@ class MSDownloader(_QueuePersistenceMixin):
                 f"Invalid model ID: '{model_id}'. "
                 "Expected format: 'owner/model' (e.g., 'qwen/Qwen2.5-7B-Instruct-MLX')"
             )
-
-        # Check for duplicate active downloads
-        for task in self._tasks.values():
-            if task.repo_id == model_id and task.status in (
-                DownloadStatus.PENDING,
-                DownloadStatus.DOWNLOADING,
-            ):
-                raise ValueError(
-                    f"Download for '{model_id}' is already in progress"
-                )
-
-        task_id = str(uuid.uuid4())
-        task = DownloadTask(task_id=task_id, repo_id=model_id)
-        task.token = ms_token or ""
-        self._tasks[task_id] = task
-
-        # Start download in background
-        self._active_tasks[task_id] = asyncio.create_task(
-            self._run_download(task_id, ms_token)
-        )
-        self._persist()
-
-        logger.info(f"MS Download queued: {model_id} (task_id={task_id})")
-        return task
-
-    async def cancel_download(self, task_id: str) -> bool:
-        """Cancel an active download.
-
-        The SDK thread stops at its next chunk. Partial files stay so a
-        retry can resume them.
-
-        Args:
-            task_id: The task ID to cancel.
-
-        Returns:
-            True if the task was found and cancelled.
-        """
-        task = self._tasks.get(task_id)
-        if task is None:
-            return False
-
-        if task.status not in (DownloadStatus.PENDING, DownloadStatus.DOWNLOADING):
-            return False
-
-        # Mark as cancelled - the running thread will check this flag
-        self._cancelled.add(task_id)
-        task.status = DownloadStatus.CANCELLED
-        task.error = "Cancellation requested. Download will stop shortly."
-        self._persist()
-
-        # Stop progress polling
-        progress_task = self._progress_tasks.pop(task_id, None)
-        if progress_task and not progress_task.done():
-            progress_task.cancel()
-
-        # The task stays in _active_tasks until its worker stops writing.
-        active_task = self._active_tasks.get(task_id)
-        if active_task and not active_task.done():
-            active_task.cancel()
-
-        logger.info(f"MS Download cancelled: {task.repo_id} (task_id={task_id})")
-        return True
-
-    def remove_task(self, task_id: str) -> bool:
-        """Remove a completed, failed, or cancelled task from the list.
-
-        Args:
-            task_id: The task ID to remove.
-
-        Returns:
-            True if the task was found and removed.
-        """
-        task = self._tasks.get(task_id)
-        if task is None:
-            return False
-
-        if task.status in (DownloadStatus.PENDING, DownloadStatus.DOWNLOADING):
-            return False
-
-        del self._tasks[task_id]
-        self._cancelled.discard(task_id)
-        self._persist()
-        return True
+        return self._enqueue_download(model_id, ms_token)
 
     async def retry_download(
         self, task_id: str, ms_token: str = ""
     ) -> DownloadTask:
-        """Retry a failed or cancelled download, resuming from existing files.
-
-        Args:
-            task_id: The task ID of the failed/cancelled download.
-            ms_token: Optional ModelScope token for private models.
-
-        Returns:
-            The new DownloadTask.
-
-        Raises:
-            ValueError: If task not found or not in retryable state.
-        """
-        old_task = self._tasks.get(task_id)
-        if old_task is None:
-            raise ValueError(f"Task not found: {task_id}")
-
-        if old_task.status not in (DownloadStatus.FAILED, DownloadStatus.CANCELLED):
-            raise ValueError(
-                f"Task {task_id} is not retryable (status: {old_task.status.value})"
-            )
-
-        model_id = old_task.repo_id
-        old_retry_count = old_task.retry_count
-
-        # Start fresh download (snapshot_download resumes from existing files).
-        # An empty retry token keeps the stored one. If it raises, the old
-        # row stays so the user can retry later.
-        new_task = await self.start_download(model_id, ms_token or old_task.token)
-        del self._tasks[task_id]
-        self._cancelled.discard(task_id)
-        new_task.retry_count = old_retry_count + 1
-        self._persist()
-        return new_task
-
-    def get_tasks(self) -> list[dict]:
-        """Return all tasks as serializable dicts, ordered by creation time."""
-        return [
-            task.to_dict()
-            for task in sorted(self._tasks.values(), key=lambda t: t.created_at)
-        ]
-
-    async def shutdown(self) -> None:
-        """Cancel all active downloads and clean up."""
-        # Keep persisted rows as pending/downloading so the next boot
-        # resumes them.
-        self._shutting_down = True
-        # Cancel all progress polling tasks
-        for task_id, progress_task in list(self._progress_tasks.items()):
-            if not progress_task.done():
-                progress_task.cancel()
-        self._progress_tasks.clear()
-
-        # Cancel all active download tasks
-        for task_id, active_task in list(self._active_tasks.items()):
-            if not active_task.done():
-                active_task.cancel()
-                task = self._tasks.get(task_id)
-                if task and task.status == DownloadStatus.DOWNLOADING:
-                    task.status = DownloadStatus.CANCELLED
-        self._active_tasks.clear()
-
-        logger.info("MS Downloader shut down")
+        """Retry a failed or cancelled download, resuming from existing files."""
+        return await self._retry_task(task_id, ms_token)
 
     async def _run_download(self, task_id: str, ms_token: str) -> None:
         """Execute a download task.
@@ -1005,28 +810,11 @@ class MSDownloader(_QueuePersistenceMixin):
                             )
                     return
 
-                # Success
-                task.status = DownloadStatus.COMPLETED
-                task.progress = 100.0
-                task.speed_bps = 0.0
-                task.downloaded_size = task.total_size or self._get_dir_size(
-                    target_dir
+                await self._complete_download(
+                    task,
+                    target_dir,
+                    task.total_size or self._get_dir_size(target_dir),
                 )
-                task.completed_at = time.time()
-
-                logger.info(
-                    f"MS Download completed: {task.repo_id} -> {target_dir} "
-                    f"({time.time() - task.started_at:.1f}s)"
-                )
-
-                # Trigger model pool refresh
-                if self._on_complete:
-                    try:
-                        await self._on_complete()
-                    except Exception as e:
-                        logger.error(
-                            f"Error in download completion callback: {e}"
-                        )
 
         except asyncio.CancelledError:
             if task.status not in (
@@ -1053,15 +841,7 @@ class MSDownloader(_QueuePersistenceMixin):
                     task.error = err_msg
                 logger.error(f"MS Download failed for {task.repo_id}: {e}")
         finally:
-            # Stop progress polling
-            progress_task = self._progress_tasks.pop(task_id, None)
-            if progress_task and not progress_task.done():
-                progress_task.cancel()
-
-            # Remove from active tasks
-            self._active_tasks.pop(task_id, None)
-
-            self._persist()
+            self._finish_run_finally(task_id)
 
     async def _poll_progress(self, task_id: str, target_dir: Path) -> None:
         """Poll the target directory to estimate download progress.
@@ -1093,20 +873,14 @@ class MSDownloader(_QueuePersistenceMixin):
                 activity = self._get_download_activity(target_dir)
                 current_size = activity.logical_size
                 latest_mtime = activity.latest_mtime_ns / 1e9
-                task.downloaded_size = current_size
-                task.speed_bps = speed_meter.add(activity.files)
-                if eta_started_at is None and task.speed_bps > 0:
-                    eta_started_at = time.monotonic()
-                if eta_started_at is not None:
-                    eta_bps = eta_meter.add(task.downloaded_size)
-                    if time.monotonic() - eta_started_at >= _ETA_WARMUP:
-                        task.eta_speed_bps = eta_bps
-
-                if task.total_size > 0:
-                    # Cap at 99% until snapshot_download confirms completion
-                    task.progress = min(
-                        (current_size / task.total_size) * 100, 99.0
-                    )
+                eta_started_at = self._update_task_progress(
+                    task,
+                    current_size,
+                    speed_meter.add(activity.files),
+                    eta_started_at,
+                    eta_meter,
+                    eta_warmup=_ETA_WARMUP,
+                )
 
                 # Activity detection: size change OR file mtime change
                 if current_size != last_size:
@@ -1139,20 +913,3 @@ class MSDownloader(_QueuePersistenceMixin):
         finally:
             task.speed_bps = 0.0
             task.eta_speed_bps = 0.0
-
-    @staticmethod
-    def _get_dir_size(path: Path) -> int:
-        """Calculate total size of all files in a directory."""
-        if not path.exists():
-            return 0
-        total = 0
-        try:
-            for f in path.rglob("*"):
-                if f.is_file():
-                    try:
-                        total += f.stat().st_size
-                    except OSError:
-                        pass
-        except OSError:
-            pass
-        return total

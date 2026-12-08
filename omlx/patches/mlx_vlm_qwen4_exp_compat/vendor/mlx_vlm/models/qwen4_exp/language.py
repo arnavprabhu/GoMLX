@@ -41,7 +41,7 @@ from omlx.patches.qwen35_verify_qmm import is_row_exact_armed
 
 from omlx.patches.vlm_batch_kv_capacity import install_capacity_methods
 
-from .cache import BatchKVCache, KVCache, QuantizedKVCache, dynamic_roll
+from .cache import BatchKVCache, KVCache, QuantizedKVCache
 from mlx_vlm.models.cache import ArraysCache
 from mlx_vlm.speculative.cache_state import start_speculative_cache
 from mlx_vlm.speculative.ops.linear import _target_verify_linear, _target_verify_linears
@@ -491,6 +491,39 @@ class _QSAIndexerCache:
                 size += array.nbytes
         return size
 
+    def _restore_kv_indexer_state(self, value, *, keys_offset):
+        self.keys, self.values, index_keys, index_position_ids = value
+        self.offset = 0 if self.keys is None else keys_offset(self.keys)
+        self._geometric_capacity_managed = False
+        self._restore_indexer_state(index_keys, index_position_ids)
+
+    def trim(self, n):
+        n = min(self.offset, n)
+        super().trim(n)
+        self._trim_indexer(self.offset)
+        return n
+
+    def _extract_indexer_into(self, cache, idx: int):
+        if self.index_keys is not None:
+            index_keys = mx.contiguous(self.index_keys[idx : idx + 1])
+            if self.index_position_ids.ndim == 3:
+                index_position_ids = mx.contiguous(
+                    self.index_position_ids[:, idx : idx + 1]
+                )
+            else:
+                index_position_ids = mx.contiguous(
+                    self.index_position_ids[idx : idx + 1]
+                )
+            cache._restore_indexer_state(index_keys, index_position_ids)
+
+    def _filter_indexer(self, batch_indices):
+        if self.index_keys is not None:
+            self.index_keys = self.index_keys[batch_indices]
+            if self.index_position_ids.ndim == 3:
+                self.index_position_ids = self.index_position_ids[:, batch_indices]
+            else:
+                self.index_position_ids = self.index_position_ids[batch_indices]
+
 
 class QSAKVCache(_QSAIndexerCache, KVCache):
     """KV cache with the raw indexer keys and multimodal positions used by QSA."""
@@ -522,16 +555,7 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
 
     @state.setter
     def state(self, value):
-        self.keys, self.values, index_keys, index_position_ids = value
-        self.offset = 0 if self.keys is None else self.keys.shape[2]
-        self._geometric_capacity_managed = False
-        self._restore_indexer_state(index_keys, index_position_ids)
-
-    def trim(self, n):
-        n = min(self.offset, n)
-        super().trim(n)
-        self._trim_indexer(self.offset)
-        return n
+        self._restore_kv_indexer_state(value, keys_offset=lambda k: k.shape[2])
 
     def extract(self, idx):
         cache = QSAKVCache()
@@ -544,29 +568,14 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
             )
             cache.offset = self.offset
             cache._geometric_capacity_managed = False
-        if self.index_keys is not None:
-            index_keys = mx.contiguous(self.index_keys[idx : idx + 1])
-            if self.index_position_ids.ndim == 3:
-                index_position_ids = mx.contiguous(
-                    self.index_position_ids[:, idx : idx + 1]
-                )
-            else:
-                index_position_ids = mx.contiguous(
-                    self.index_position_ids[idx : idx + 1]
-                )
-            cache._restore_indexer_state(index_keys, index_position_ids)
+        self._extract_indexer_into(cache, idx)
         return cache
 
     def filter(self, batch_indices):
         if self.keys is not None:
             self.keys = self.keys[batch_indices]
             self.values = self.values[batch_indices]
-        if self.index_keys is not None:
-            self.index_keys = self.index_keys[batch_indices]
-            if self.index_position_ids.ndim == 3:
-                self.index_position_ids = self.index_position_ids[:, batch_indices]
-            else:
-                self.index_position_ids = self.index_position_ids[batch_indices]
+        self._filter_indexer(batch_indices)
 
     def to_batch(self, left_padding):
         """Convert a singleton QSA cache without dropping indexer state."""
@@ -1391,16 +1400,7 @@ class QSAQuantizedKVCache(_QSAIndexerCache, QuantizedKVCache):
 
     @state.setter
     def state(self, value):
-        self.keys, self.values, index_keys, index_position_ids = value
-        self.offset = 0 if self.keys is None else self.keys[0].shape[2]
-        self._geometric_capacity_managed = False
-        self._restore_indexer_state(index_keys, index_position_ids)
-
-    def trim(self, n):
-        n = min(self.offset, n)
-        super().trim(n)
-        self._trim_indexer(self.offset)
-        return n
+        self._restore_kv_indexer_state(value, keys_offset=lambda k: k[0].shape[2])
 
     def extract(self, idx):
         cache = QSAQuantizedKVCache(self.group_size, self.bits)
@@ -1415,29 +1415,14 @@ class QSAQuantizedKVCache(_QSAIndexerCache, QuantizedKVCache):
             )
             cache.offset = self.offset
             cache._geometric_capacity_managed = False
-        if self.index_keys is not None:
-            index_keys = mx.contiguous(self.index_keys[idx : idx + 1])
-            if self.index_position_ids.ndim == 3:
-                index_position_ids = mx.contiguous(
-                    self.index_position_ids[:, idx : idx + 1]
-                )
-            else:
-                index_position_ids = mx.contiguous(
-                    self.index_position_ids[idx : idx + 1]
-                )
-            cache._restore_indexer_state(index_keys, index_position_ids)
+        self._extract_indexer_into(cache, idx)
         return cache
 
     def filter(self, batch_indices):
         if self.keys is not None:
             self.keys = tuple(x[batch_indices] for x in self.keys)
             self.values = tuple(x[batch_indices] for x in self.values)
-        if self.index_keys is not None:
-            self.index_keys = self.index_keys[batch_indices]
-            if self.index_position_ids.ndim == 3:
-                self.index_position_ids = self.index_position_ids[:, batch_indices]
-            else:
-                self.index_position_ids = self.index_position_ids[batch_indices]
+        self._filter_indexer(batch_indices)
 
     @property
     def nbytes(self):
@@ -1631,6 +1616,26 @@ class Qwen4ExpQSAIndexer(nn.Module):
         )
         return self.from_projected(projected, cache, position_ids)
 
+    def _append_projected(
+        self,
+        projected: mx.array,
+        cache: Optional[Any],
+        position_ids: Optional[mx.array],
+        *,
+        return_queries: bool = False,
+    ):
+        batch, length, _ = projected.shape
+        projected = projected.reshape(
+            batch, length, self.n_heads + self.kv_heads, self.head_dim
+        )
+        raw_keys = projected[:, :, self.n_heads :].squeeze(2)
+        if cache is not None:
+            cache.update_indexer(raw_keys, position_ids)
+        if not return_queries:
+            return None
+        queries = self.q_layernorm(projected[:, :, : self.n_heads]).transpose(0, 2, 1, 3)
+        return self._apply_rope(queries, position_ids)
+
     def from_projected(
         self,
         qk: mx.array,
@@ -1699,12 +1704,7 @@ class Qwen4ExpQSAIndexer(nn.Module):
                 row_masks.append(
                     mx.pad(row_mask, [(0, 0), (0, 0), (input_padding, 0), (padding, 0)])
                 )
-            raw_keys = qk.reshape(
-                batch, seq_len, self.n_heads + self.kv_heads, self.head_dim
-            )
-            cache.update_indexer(
-                raw_keys[:, :, self.n_heads :].squeeze(2), position_ids
-            )
+            self._append_projected(qk, cache, position_ids)
             return mx.concatenate(row_masks, axis=0)
 
         qk = qk.reshape(batch, seq_len, self.n_heads + self.kv_heads, self.head_dim)
@@ -1943,6 +1943,50 @@ class Qwen4ExpAttention(Qwen3_5Attention):
 
         return _broadcast_text_mrope_position_ids(position_ids, length)
 
+    @staticmethod
+    def _causal_qsa_cache_ok(
+        x: mx.array,
+        mask: Optional[mx.array],
+        cache: Optional[Any],
+        position_embeddings: Optional[tuple[mx.array, mx.array]],
+    ) -> bool:
+        causal_mask = mask is None or (isinstance(mask, str) and mask == "causal")
+        return (
+            x.ndim == 3
+            and x.shape[0] == 1
+            and causal_mask
+            and type(cache) is QSAKVCache
+            and isinstance(cache.offset, int)
+            and position_embeddings is None
+        )
+
+    @staticmethod
+    def _indexer_aligned(cache: QSAKVCache, *, require_nonempty: bool = False) -> bool:
+        if not cache.offset:
+            return not require_nonempty
+        return (
+            cache.index_keys is not None
+            and cache.index_position_ids is not None
+            and cache.index_keys.shape[1] == cache.offset
+            and cache.index_position_ids.shape[-1] == cache.offset
+        )
+
+    @staticmethod
+    def _masked_sdpa_or_fallback(
+        queries: mx.array,
+        keys: mx.array,
+        values: mx.array,
+        mask: mx.array,
+        cache: QSAKVCache,
+        scale: float,
+    ) -> mx.array:
+        output = masked_decode_sdpa(queries, keys, values, mask, scale)
+        if output is not None:
+            return output
+        return q35_language.scaled_dot_product_attention(
+            queries, keys, values, cache=cache, scale=scale, mask=mask
+        )
+
     def _gathered_text_prefill_eligible(
         self,
         x: mx.array,
@@ -1954,14 +1998,8 @@ class Qwen4ExpAttention(Qwen3_5Attention):
     ) -> bool:
         """Fail closed outside the proven contiguous batch-one text shape."""
 
-        causal_mask = mask is None or (isinstance(mask, str) and mask == "causal")
         if not (
-            x.ndim == 3
-            and x.shape[0] == 1
-            and causal_mask
-            and type(cache) is QSAKVCache
-            and isinstance(cache.offset, int)
-            and position_embeddings is None
+            self._causal_qsa_cache_ok(x, mask, cache, position_embeddings)
             and not target_verify
             and qwen4_gathered_prefill_route(
                 x.shape[1], cache.offset, self.indexer.token_budget
@@ -1988,39 +2026,47 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         parity coverage.
         """
 
-        causal_mask = mask is None or (isinstance(mask, str) and mask == "causal")
         if not (
-            x.ndim == 3
-            and x.shape[:2] == (1, 1)
-            and causal_mask
-            and type(cache) is QSAKVCache
-            and isinstance(cache.offset, int)
-            and position_embeddings is None
+            self._causal_qsa_cache_ok(x, mask, cache, position_embeddings)
+            and x.shape[1] == 1
             and not target_verify
             and (
                 position_ids is None
-                or (
-                    position_ids.ndim == 2
-                    and tuple(position_ids.shape) == (1, 1)
-                )
+                or (position_ids.ndim == 2 and tuple(position_ids.shape) == (1, 1))
             )
         ):
             return False
+        if not self._indexer_aligned(cache):
+            return False
+        return (cache.offset + 1) // self.indexer.compress_ratio > self.indexer.block_topk
 
-        # A restored/foreign cache without aligned auxiliary indexer state must
-        # stay on the official path.  The gathered arm cannot safely discover
-        # that mismatch after it has appended the new main K/V row.
-        if cache.offset:
-            if cache.index_keys is None or cache.index_position_ids is None:
-                return False
-            if (
-                cache.index_keys.shape[1] != cache.offset
-                or cache.index_position_ids.shape[-1] != cache.offset
-            ):
-                return False
-
-        prospective_blocks = (cache.offset + 1) // self.indexer.compress_ratio
-        return prospective_blocks > self.indexer.block_topk
+    def _verify_window_eligible(
+        self,
+        x: mx.array,
+        mask: Optional[mx.array],
+        cache: Optional[Any],
+        position_ids: Optional[mx.array],
+        position_embeddings: Optional[tuple[mx.array, mx.array]],
+        target_verify: bool,
+        *,
+        row_exact: bool = False,
+        rank_two_positions: bool = True,
+        require_nonempty: bool = False,
+        past_budget: bool = True,
+    ) -> bool:
+        if not (
+            target_verify
+            and (not row_exact or _row_exact_verify_armed())
+            and x.ndim == 3
+            and x.shape[1] > 1
+            and self._causal_qsa_cache_ok(x, mask, cache, position_embeddings)
+            and (not rank_two_positions or _rank_two_text_position_ids(position_ids, x.shape[1]))
+            and self._indexer_aligned(cache, require_nonempty=require_nonempty)
+        ):
+            return False
+        if past_budget:
+            return cache.offset + x.shape[1] > self.indexer.token_budget
+        return (cache.offset + 1) // self.indexer.compress_ratio > self.indexer.block_topk
 
     def _gathered_text_verify_eligible(
         self,
@@ -2031,42 +2077,18 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         position_embeddings: Optional[tuple[mx.array, mx.array]],
         target_verify: bool,
     ) -> bool:
-        """Lightning MTP verify rows (batch-one text, rank-two positions, aligned
-        indexer) attend only the selected blocks; rollback is unaffected."""
+        return self._verify_window_eligible(
+            x, mask, cache, position_ids, position_embeddings, target_verify
+        )
 
-        if not target_verify:
-            return False
-        causal_mask = mask is None or (isinstance(mask, str) and mask == "causal")
-        if not (
-            x.ndim == 3
-            and x.shape[0] == 1
-            and x.shape[1] > 1
-            and causal_mask
-            and type(cache) is QSAKVCache
-            and isinstance(cache.offset, int)
-            and position_embeddings is None
-            and _rank_two_text_position_ids(position_ids, x.shape[1])
-        ):
-            return False
-        if cache.offset:
-            if cache.index_keys is None or cache.index_position_ids is None:
-                return False
-            if (
-                cache.index_keys.shape[1] != cache.offset
-                or cache.index_position_ids.shape[-1] != cache.offset
-            ):
-                return False
-        return cache.offset + x.shape[1] > self.indexer.token_budget
-
-    def _gathered_text_prefill(
+    def _project_qkv_and_indexer(
         self,
         x: mx.array,
         cache: QSAKVCache,
-        position_ids: Optional[mx.array] = None,
+        position_ids: Optional[mx.array],
+        *,
         target_verify: bool = False,
-    ) -> mx.array:
-        """Project once, append both caches, and attend only to selected K/V."""
-
+    ):
         batch, length, _ = x.shape
         projected = None
         if target_verify:
@@ -2100,7 +2122,6 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         queries, keys, values, gate, _ = self._prepare_projected_qkv(
             q_proj_output, keys, values, cache, rotary_position_ids, None, None
         )
-
         if projected is None:
             projected = (
                 _target_verify_linear(self.indexer.index_qk_proj, x)
@@ -2117,20 +2138,65 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             projected[:, :, : self.indexer.n_heads]
         ).transpose(0, 2, 1, 3)
         raw_index_keys = projected[:, :, self.indexer.n_heads :].squeeze(2)
-        raw_index_keys, full_position_ids = cache.update_indexer(
+        index_queries = self.indexer._apply_rope(
+            index_queries, text_position_ids
+        ).transpose(0, 2, 1, 3)
+        return (
+            past_len,
+            queries,
+            keys,
+            values,
+            gate,
+            index_queries,
             raw_index_keys,
             text_position_ids,
         )
-        pooled_index_keys = cache.pooled_indexer_keys(
+
+    def _pooled_keys(self, cache):
+        return cache.pooled_indexer_keys(
             self.indexer.compress_ratio,
             self.indexer.k_layernorm,
             self.indexer._apply_rope,
             cache_tag=self.indexer,
         )
-        index_queries = self.indexer._apply_rope(
+
+    def _qsa_geom(self) -> dict[str, int]:
+        return {
+            "num_query_heads": self.num_attention_heads,
+            "num_key_value_heads": self.num_key_value_heads,
+            "head_dim": self.head_dim,
+            "indexer_head_dim": self.indexer.head_dim,
+            "compress_ratio": self.indexer.compress_ratio,
+            "token_budget": self.indexer.token_budget,
+        }
+
+    def _gathered_text_prefill(
+        self,
+        x: mx.array,
+        cache: QSAKVCache,
+        position_ids: Optional[mx.array] = None,
+        target_verify: bool = False,
+    ) -> mx.array:
+        """Project once, append both caches, and attend only to selected K/V."""
+
+        batch, length, _ = x.shape
+        (
+            past_len,
+            queries,
+            keys,
+            values,
+            gate,
             index_queries,
+            raw_index_keys,
             text_position_ids,
-        ).transpose(0, 2, 1, 3)
+        ) = self._project_qkv_and_indexer(
+            x, cache, position_ids, target_verify=target_verify
+        )
+        raw_index_keys, full_position_ids = cache.update_indexer(
+            raw_index_keys,
+            text_position_ids,
+        )
+        pooled_index_keys = self._pooled_keys(cache)
 
         # Rows that see at most the QSA block budget select every visible
         # block, so they are plain causal attention over the cached prefix.
@@ -2158,12 +2224,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                     index_queries[:, dense_rows:],
                     raw_index_keys,
                     full_position_ids,
-                    num_query_heads=self.num_attention_heads,
-                    num_key_value_heads=self.num_key_value_heads,
-                    head_dim=self.head_dim,
-                    indexer_head_dim=self.indexer.head_dim,
-                    compress_ratio=self.indexer.compress_ratio,
-                    token_budget=self.indexer.token_budget,
+                    **self._qsa_geom(),
                     index_key_norm=self.indexer.k_layernorm,
                     apply_index_rope=self.indexer._apply_rope,
                     pooled_index_keys=pooled_index_keys,
@@ -2186,40 +2247,18 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         """Append one token and attend only to QSA-selected cached K/V rows."""
 
         batch, length, _ = x.shape
-        q_proj_output, new_keys, new_values = (
-            self.q_proj(x),
-            self.k_proj(x),
-            self.v_proj(x),
-        )
-        past_len = cache.offset
-        text_position_ids, rotary_position_ids = _split_text_mrope_positions(
-            position_ids, batch, length, past_len
-        )
-        queries, keys, values, gate, _ = self._prepare_projected_qkv(
-            q_proj_output, new_keys, new_values, cache, rotary_position_ids, None, None
-        )
-
-        projected = self.indexer.index_qk_proj(x).reshape(
-            batch,
-            length,
-            self.indexer.n_heads + self.indexer.kv_heads,
-            self.indexer.head_dim,
-        )
-        index_queries = self.indexer.q_layernorm(
-            projected[:, :, : self.indexer.n_heads]
-        ).transpose(0, 2, 1, 3)
-        raw_index_keys = projected[:, :, self.indexer.n_heads :].squeeze(2)
-        cache.update_indexer(raw_index_keys, text_position_ids)
-        pooled_index_keys = cache.pooled_indexer_keys(
-            self.indexer.compress_ratio,
-            self.indexer.k_layernorm,
-            self.indexer._apply_rope,
-            cache_tag=self.indexer,
-        )
-        index_queries = self.indexer._apply_rope(
+        (
+            _,
+            queries,
+            keys,
+            values,
+            gate,
             index_queries,
+            raw_index_keys,
             text_position_ids,
-        ).transpose(0, 2, 1, 3)
+        ) = self._project_qkv_and_indexer(x, cache, position_ids)
+        cache.update_indexer(raw_index_keys, text_position_ids)
+        pooled_index_keys = self._pooled_keys(cache)
 
         output = contiguous_causal_gathered_qsa_decode(
             queries,
@@ -2227,51 +2266,12 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             values,
             index_queries,
             pooled_index_keys,
-            num_query_heads=self.num_attention_heads,
-            num_key_value_heads=self.num_key_value_heads,
-            head_dim=self.head_dim,
-            indexer_head_dim=self.indexer.head_dim,
-            compress_ratio=self.indexer.compress_ratio,
-            token_budget=self.indexer.token_budget,
+            **self._qsa_geom(),
         )
         output = output.reshape(batch, length, -1)
         return self.o_proj(output * mx.sigmoid(gate))
 
-    def _row_exact_gathered_verify_eligible(
-        self,
-        x: mx.array,
-        mask: Optional[mx.array],
-        cache: Optional[Any],
-        position_ids: Optional[mx.array],
-        position_embeddings: Optional[tuple[mx.array, mx.array]],
-        target_verify: bool,
-    ) -> bool:
-        """Row-exact Lightning MTP verify windows reaching past the QSA budget
-        with text positions: the arms whose rows a serial decode step would
-        attend through gathered QSA, or densely just below the crossover."""
 
-        if not (target_verify and _row_exact_verify_armed()):
-            return False
-        causal_mask = mask is None or (isinstance(mask, str) and mask == "causal")
-        if not (
-            x.ndim == 3
-            and x.shape[0] == 1
-            and causal_mask
-            and type(cache) is QSAKVCache
-            and isinstance(cache.offset, int)
-            and position_embeddings is None
-            and _rank_two_text_position_ids(position_ids, x.shape[1])
-        ):
-            return False
-        if cache.offset:
-            if cache.index_keys is None or cache.index_position_ids is None:
-                return False
-            if (
-                cache.index_keys.shape[1] != cache.offset
-                or cache.index_position_ids.shape[-1] != cache.offset
-            ):
-                return False
-        return cache.offset + x.shape[1] > self.indexer.token_budget
 
     def _row_exact_gathered_verify(
         self,
@@ -2286,42 +2286,22 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         """
 
         batch, length, _ = x.shape
-        q_proj_output, new_keys, new_values = _target_verify_linears(
-            (self.q_proj, self.k_proj, self.v_proj), x
-        )
-        past_len = cache.offset
-        text_position_ids, rotary_position_ids = _split_text_mrope_positions(
-            position_ids, batch, length, past_len
-        )
-        queries, keys, values, gate, _ = self._prepare_projected_qkv(
-            q_proj_output, new_keys, new_values, cache, rotary_position_ids, None, None
-        )
-
-        projected = _target_verify_linear(self.indexer.index_qk_proj, x).reshape(
-            batch,
-            length,
-            self.indexer.n_heads + self.indexer.kv_heads,
-            self.indexer.head_dim,
-        )
-        index_queries = self.indexer.q_layernorm(
-            projected[:, :, : self.indexer.n_heads]
-        ).transpose(0, 2, 1, 3)
-        raw_index_keys = projected[:, :, self.indexer.n_heads :].squeeze(2)
-        index_queries = self.indexer._apply_rope(
+        (
+            past_len,
+            queries,
+            keys,
+            values,
+            gate,
             index_queries,
+            raw_index_keys,
             text_position_ids,
-        ).transpose(0, 2, 1, 3)
+        ) = self._project_qkv_and_indexer(x, cache, position_ids, target_verify=True)
 
         ratio = self.indexer.compress_ratio
         grouped_scores = None
         if 2 <= length <= 4 and (past_len + 1) // ratio > self.indexer.block_topk:
             cache.update_indexer(raw_index_keys, text_position_ids)
-            bank = cache.pooled_indexer_keys(
-                ratio,
-                self.indexer.k_layernorm,
-                self.indexer._apply_rope,
-                cache_tag=self.indexer,
-            )
+            bank = self._pooled_keys(cache)
             grouped_scores = _portable_indexer_head_scores(
                 index_queries, bank, self.indexer.head_dim
             )
@@ -2342,12 +2322,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             if key_tokens // self.indexer.compress_ratio > self.indexer.block_topk:
                 row_scores = None
                 if grouped_scores is None:
-                    pooled_index_keys = cache.pooled_indexer_keys(
-                        ratio,
-                        self.indexer.k_layernorm,
-                        self.indexer._apply_rope,
-                        cache_tag=self.indexer,
-                    )
+                    pooled_index_keys = self._pooled_keys(cache)
                 else:
                     complete = key_tokens // ratio
                     pooled_index_keys = bank[:, :complete]
@@ -2358,12 +2333,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                     row_values,
                     index_queries[:, row : row + 1],
                     pooled_index_keys,
-                    num_query_heads=self.num_attention_heads,
-                    num_key_value_heads=self.num_key_value_heads,
-                    head_dim=self.head_dim,
-                    indexer_head_dim=self.indexer.head_dim,
-                    compress_ratio=self.indexer.compress_ratio,
-                    token_budget=self.indexer.token_budget,
+                    **self._qsa_geom(),
                     head_scores=row_scores,
                 )
             else:
@@ -2380,44 +2350,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         output = output.reshape(batch, length, -1)
         return _target_verify_linear(self.o_proj, output * mx.sigmoid(gate))
 
-    def _row_exact_masked_verify_eligible(
-        self,
-        x: mx.array,
-        mask: Optional[mx.array],
-        cache: Optional[Any],
-        position_embeddings: Optional[tuple[mx.array, mx.array]],
-        target_verify: bool,
-    ) -> bool:
-        """Multi-row row-exact verify windows whose serial decode steps all take
-        the masked QSA arm (``_masked_decode``): past the block budget from the
-        first row on, positions the gathered arms above do not take. One-row
-        windows keep the path below, which already selects with the decode
-        kernel and runs MLX's SDPA (same bits, faster below ~16K keys)."""
 
-        if not (target_verify and _row_exact_verify_armed()):
-            return False
-        causal_mask = mask is None or (isinstance(mask, str) and mask == "causal")
-        if not (
-            x.ndim == 3
-            and x.shape[0] == 1
-            and x.shape[1] > 1
-            and causal_mask
-            and type(cache) is QSAKVCache
-            and isinstance(cache.offset, int)
-            and position_embeddings is None
-        ):
-            return False
-        index_keys = cache.index_keys
-        index_positions = cache.index_position_ids
-        if (
-            index_keys is None
-            or index_positions is None
-            or index_keys.shape[1] != cache.offset
-            or index_positions.shape[-1] != cache.offset
-        ):
-            return False
-        indexer = self.indexer
-        return (cache.offset + 1) // indexer.compress_ratio > indexer.block_topk
 
     def _row_exact_masked_verify(
         self,
@@ -2453,15 +2386,9 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 if position_ids is not None
                 else indexer._default_position_ids(batch, past_len, length)
             )
-        # The indexer half of ``indexer.from_projected`` for all rows.
-        projected = projected.reshape(
-            batch, length, indexer.n_heads + indexer.kv_heads, indexer.head_dim
+        index_queries = indexer._append_projected(
+            projected, cache, index_positions, return_queries=True
         )
-        index_queries = indexer.q_layernorm(projected[:, :, : indexer.n_heads]).transpose(
-            0, 2, 1, 3
-        )
-        cache.update_indexer(projected[:, :, indexer.n_heads :].squeeze(2), index_positions)
-        index_queries = indexer._apply_rope(index_queries, index_positions)
         raw_pooled_keys = cache.pooled_indexer_keys(
             indexer.compress_ratio,
             indexer.k_layernorm,
@@ -2564,18 +2491,9 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 row_queries = queries[:, :, row : row + 1]
                 row_keys = keys[..., :key_tokens, :]
                 row_values = values[..., :key_tokens, :]
-                row_out = masked_decode_sdpa(
-                    row_queries, row_keys, row_values, row_mask, self.scale
+                row_out = self._masked_sdpa_or_fallback(
+                    row_queries, row_keys, row_values, row_mask, cache, self.scale
                 )
-                if row_out is None:
-                    row_out = q35_language.scaled_dot_product_attention(
-                        row_queries,
-                        row_keys,
-                        row_values,
-                        cache=cache,
-                        scale=self.scale,
-                        mask=row_mask,
-                    )
                 outputs.append(row_out)
             output = mx.concatenate(outputs, axis=2).transpose(0, 2, 1, 3)
             output = output.reshape(batch, length, -1) * gate
@@ -2684,24 +2602,19 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         sym_qkv = all(isinstance(p, SymBlockLinear) for p in qkv_idx)
         if sym_qkv:
             q_proj_output, keys, values, projected = sym_block_shared_call(x, qkv_idx)
-            projected = projected.reshape(
-                batch, length, indexer.n_heads + indexer.kv_heads, indexer.head_dim
-            )
         else:
             projected = (
                 _target_verify_linear(indexer.index_qk_proj, x)
                 if target_verify
                 else indexer.index_qk_proj(x)
-            ).reshape(batch, length, indexer.n_heads + indexer.kv_heads, indexer.head_dim)
+            )
         index_positions = (
             position_ids
             if position_ids is not None
             else indexer._default_position_ids(batch, cache.offset, length)
         )
-        cache.update_indexer(projected[:, :, indexer.n_heads :].squeeze(2), index_positions)
-        index_queries = indexer._apply_rope(
-            indexer.q_layernorm(projected[:, :, : indexer.n_heads]).transpose(0, 2, 1, 3),
-            index_positions,
+        index_queries = indexer._append_projected(
+            projected, cache, index_positions, return_queries=True
         )
         pooled = cache.pooled_indexer_rows(
             paddings,
@@ -2822,33 +2735,32 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             cache._omlx_last_prefill_gathered = True
             return self._gathered_text_prefill(x, cache, position_ids)
 
-        if self._row_exact_gathered_verify_eligible(
-            x,
-            mask,
-            cache,
-            position_ids,
-            position_embeddings,
-            target_verify,
+        if self._verify_window_eligible(
+            x, mask, cache, position_ids, position_embeddings, target_verify, row_exact=True
         ):
             if x.shape[1] > 1:
                 cache._omlx_last_prefill_gathered = True
             return self._row_exact_gathered_verify(x, cache, position_ids)
 
         if self._gathered_text_verify_eligible(
-            x,
-            mask,
-            cache,
-            position_ids,
-            position_embeddings,
-            target_verify,
+            x, mask, cache, position_ids, position_embeddings, target_verify
         ):
             cache._omlx_last_prefill_gathered = True
             return self._gathered_text_prefill(
                 x, cache, position_ids, target_verify=True
             )
 
-        if self._row_exact_masked_verify_eligible(
-            x, mask, cache, position_embeddings, target_verify
+        if self._verify_window_eligible(
+            x,
+            mask,
+            cache,
+            None,
+            position_embeddings,
+            target_verify,
+            row_exact=True,
+            rank_two_positions=False,
+            require_nonempty=True,
+            past_budget=False,
         ):
             cache._omlx_last_prefill_gathered = False
             return self._row_exact_masked_verify(x, cache, position_ids)
@@ -3175,11 +3087,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             x, past, position_ids
         )
         if dense:
-            # indexer.from_projected's append; it then selects every block.
-            index_out = index_out.reshape(
-                1, rows, indexer.n_heads + indexer.kv_heads, indexer.head_dim
-            )
-            cache.update_indexer(index_out[:, :, indexer.n_heads :].squeeze(2), index_positions)
+            indexer._append_projected(index_out, cache, index_positions)
             qsa_mask = None
         else:
             qsa_mask = indexer.from_projected(index_out, cache, index_positions)
@@ -3197,11 +3105,9 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 attn_fused.row_plan(past + 1, past + rows),
             )
         else:
-            output = masked_decode_sdpa(queries, keys, values, qsa_mask, self.scale)
-            if output is None:
-                output = q35_language.scaled_dot_product_attention(
-                    queries, keys, values, cache=cache, scale=self.scale, mask=qsa_mask
-                )
+            output = self._masked_sdpa_or_fallback(
+                queries, keys, values, qsa_mask, cache, self.scale
+            )
             output = output.transpose(0, 2, 1, 3).reshape(1, rows, -1) * gate.reshape(
                 1, rows, -1
             )
@@ -3227,11 +3133,9 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             None,
             mask,
         )
-        output = masked_decode_sdpa(queries, keys, values, mask, self.scale)
-        if output is None:
-            output = q35_language.scaled_dot_product_attention(
-                queries, keys, values, cache=cache, scale=self.scale, mask=mask
-            )
+        output = self._masked_sdpa_or_fallback(
+            queries, keys, values, mask, cache, self.scale
+        )
         output = output.transpose(0, 2, 1, 3).reshape(batch, length, -1)
         return self.o_proj(output * mx.sigmoid(gate))
 

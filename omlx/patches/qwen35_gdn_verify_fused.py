@@ -192,38 +192,41 @@ _MAIN = """
     }
 """
 
+_NORM_GATE_BODY = """
+        auto zp = {zp};
+        auto op = {op};
+        float part = 0.0f;
+        for (int i = 0; i < 4; ++i) {{
+            InT normed = norm_w[lane * 4 + i] * static_cast<InT>(x[i] * inv);
+            float g = static_cast<float>(zp[i]);
+            float sy_g = 1 / (1 + SIGMOID_EXP(metal::abs(g)));
+            float sig = (g < 0) ? sy_g : 1 - sy_g;
+            InT o = static_cast<InT>((g * sig) * static_cast<float>(normed));
+            op[i] = o;
+            part += float(o);
+        }}
+        // Per-64 sums of the output feed the out projection.
+        for (int off = 1; off < 16; off <<= 1)
+            part += simd_shuffle_xor(part, ushort(off));
+        if ((lane & 15) == 0)
+            xs[{xs_idx}] = part;
+"""
+
 # One simdgroup per (row, head) of 128 values: MLX rms_norm then the
 # fp32 SiLU gate of ``_precise_swiglu``.
-_NORM_GATE = """
+_NORM_GATE = f"""
     uint lane = thread_position_in_threadgroup.x;
     uint row = thread_position_in_grid.y;
     auto yp = y + row * 128 + lane * 4;
     float x[4];
     float ss = 0.0f;
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 4; ++i) {{
         x[i] = yp[i];
         ss += x[i] * x[i];
-    }
+    }}
     ss = simd_sum(ss);
     float inv = metal::precise::rsqrt(ss / 128.0f + EPS);
-    auto zp = z + row * 128 + lane * 4;
-    auto op = out + row * 128 + lane * 4;
-    float part = 0.0f;
-    for (int i = 0; i < 4; ++i) {
-        InT normed = norm_w[lane * 4 + i] * static_cast<InT>(x[i] * inv);
-        float g = static_cast<float>(zp[i]);
-        // Match the installed MLX float32 sigmoid arithmetic.
-        float sy = 1 / (1 + SIGMOID_EXP(metal::abs(g)));
-        float sig = (g < 0) ? sy : 1 - sy;
-        InT o = static_cast<InT>((g * sig) * static_cast<float>(normed));
-        op[i] = o;
-        part += float(o);
-    }
-    // Per-64 sums of the output feed the out projection.
-    for (int off = 1; off < 16; off <<= 1)
-        part += simd_shuffle_xor(part, ushort(off));
-    if ((lane & 15) == 0)
-        xs[row * 2 + lane / 16] = part;
+{_NORM_GATE_BODY.format(zp="z + row * 128 + lane * 4", op="out + row * 128 + lane * 4", xs_idx="row * 2 + lane / 16")}
 """
 
 
@@ -249,7 +252,7 @@ def _kernel(main: bool, replay: bool):
         input_names=inputs,
         output_names=outputs,
         source=body,
-        header=_HELPERS,
+        header=_HELPERS + _GDN_STEP_DEF,
     )
     _KERNELS[key] = kernel
     return kernel
@@ -369,25 +372,10 @@ _MEGA_BODY = """
             float bt = tg_b[t];
             auto kp = sk + t * Dk + lane * NK;
             auto qp = sq + t * Dk + lane * NK;
-            float kv0 = 0.0f, kv1 = 0.0f;
-            float kreg[NK];
-            for (int i = 0; i < NK; ++i) {
-                kreg[i] = static_cast<float>(kp[i]);
-                st0[i] *= gt;
-                st1[i] *= gt;
-                kv0 += st0[i] * kreg[i];
-                kv1 += st1[i] * kreg[i];
-            }
-            kv0 = simd_sum(kv0);
-            kv1 = simd_sum(kv1);
-            uint vbase = ((b_idx * T + t) * Hv + hv) * Dv;
-            float d0 = (static_cast<float>(v[vbase + dv0]) - kv0) * bt;
-            float d1 = (static_cast<float>(v[vbase + dv1]) - kv1) * bt;
+            OMLX_GDN_STATE_STEP(v, ((b_idx * T + t) * Hv + hv) * Dv)
             float acc0 = 0.0f, acc1 = 0.0f;
             for (int i = 0; i < NK; ++i) {
                 float qv = static_cast<float>(qp[i]);
-                st0[i] += kreg[i] * d0;
-                st1[i] += kreg[i] * d1;
                 acc0 += st0[i] * qv;
                 acc1 += st1[i] * qv;
             }
@@ -419,22 +407,29 @@ _MEGA_BODY = """
         }
         ss = simd_sum(ss);
         float inv = metal::precise::rsqrt(ss / 128.0f + EPS);
-        auto zp = z + row * 128 + lane * 4;
-        auto op = out + row * 128 + lane * 4;
-        float part = 0.0f;
-        for (int i = 0; i < 4; ++i) {
-            InT normed = norm_w[lane * 4 + i] * static_cast<InT>(x[i] * inv);
-            float g = static_cast<float>(zp[i]);
-            float sy_g = 1 / (1 + SIGMOID_EXP(metal::abs(g)));
-            float sig = (g < 0) ? sy_g : 1 - sy_g;
-            InT o = static_cast<InT>((g * sig) * static_cast<float>(normed));
-            op[i] = o;
-            part += float(o);
-        }
-        for (int off = 1; off < 16; off <<= 1)
-            part += simd_shuffle_xor(part, ushort(off));
-        if ((lane & 15) == 0)
-            xs[row * 2 + lane / 16] = part;
+""" + _NORM_GATE_BODY.format(zp="z + row * 128 + lane * 4", op="out + row * 128 + lane * 4", xs_idx="row * 2 + lane / 16") + """
+    }
+"""
+
+_GDN_STEP_DEF = """
+#define OMLX_GDN_STATE_STEP(VP, VBASE_EXPR) \\
+    float kv0 = 0.0f, kv1 = 0.0f; \\
+    float kreg[NK]; \\
+    for (int i = 0; i < NK; ++i) { \\
+        kreg[i] = static_cast<float>(kp[i]); \\
+        st0[i] *= gt; \\
+        st1[i] *= gt; \\
+        kv0 += st0[i] * kreg[i]; \\
+        kv1 += st1[i] * kreg[i]; \\
+    } \\
+    kv0 = simd_sum(kv0); \\
+    kv1 = simd_sum(kv1); \\
+    uint vbase = (VBASE_EXPR); \\
+    float d0 = (static_cast<float>((VP)[vbase + dv0]) - kv0) * bt; \\
+    float d1 = (static_cast<float>((VP)[vbase + dv1]) - kv1) * bt; \\
+    for (int i = 0; i < NK; ++i) { \\
+        st0[i] += kreg[i] * d0; \\
+        st1[i] += kreg[i] * d1; \\
     }
 """
 
@@ -461,24 +456,7 @@ _MEGA_REPLAY_STEP = """
             float gt = tg_pg[t];
             float bt = tg_pb[t];
             auto kp = pk + ((b_idx * P + t) * Hk + hk) * Dk + lane * NK;
-            float kv0 = 0.0f, kv1 = 0.0f;
-            float kreg[NK];
-            for (int i = 0; i < NK; ++i) {
-                kreg[i] = static_cast<float>(kp[i]);
-                st0[i] *= gt;
-                st1[i] *= gt;
-                kv0 += st0[i] * kreg[i];
-                kv1 += st1[i] * kreg[i];
-            }
-            kv0 = simd_sum(kv0);
-            kv1 = simd_sum(kv1);
-            uint vbase = ((b_idx * P + t) * Hv + hv) * Dv;
-            float d0 = (static_cast<float>(pv[vbase + dv0]) - kv0) * bt;
-            float d1 = (static_cast<float>(pv[vbase + dv1]) - kv1) * bt;
-            for (int i = 0; i < NK; ++i) {
-                st0[i] += kreg[i] * d0;
-                st1[i] += kreg[i] * d1;
-            }
+            OMLX_GDN_STATE_STEP(pv, ((b_idx * P + t) * Hv + hv) * Dv)
         }
         auto o0 = so_base + dv0 * Dk;
         auto o1 = so_base + dv1 * Dk;
@@ -525,7 +503,7 @@ def _mega_kernel(replay: bool, eps: float):
         input_names=inputs,
         output_names=outputs,
         source=body,
-        header=_HELPERS,
+        header=_HELPERS + _GDN_STEP_DEF,
     )
     _KERNELS[key] = kernel
     return kernel

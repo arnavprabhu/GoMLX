@@ -39,6 +39,7 @@ from .memory_guard import (
     guard_rank_load,
     watch_rank_load,
 )
+from .models import atomic_write_json
 from .mtp_sync import ClusterMtpSync
 from .performance import ExecutionSettings
 from .pipeline_compat import (
@@ -556,26 +557,9 @@ class RuntimeMarker:
                     "updated_at": datetime.now(UTC).isoformat(),
                 }
             )
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            descriptor, temporary = tempfile.mkstemp(
-                prefix=f".{self.path.name}.",
-                suffix=".tmp",
-                dir=self.path.parent,
+            atomic_write_json(
+                self.path, payload, prefix=f".{self.path.name}.", compact=True
             )
-            try:
-                with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-                    json.dump(
-                        payload,
-                        stream,
-                        sort_keys=True,
-                        separators=(",", ":"),
-                    )
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                os.replace(temporary, self.path)
-            finally:
-                with suppress(FileNotFoundError):
-                    os.unlink(temporary)
 
     def remove(self) -> None:
         with self._lock, suppress(FileNotFoundError):

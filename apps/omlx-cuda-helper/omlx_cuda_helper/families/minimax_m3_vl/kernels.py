@@ -10,13 +10,12 @@ float32 results in the order of oMLX's Metal backend.
 from __future__ import annotations
 
 import functools
-from pathlib import Path
 
 import mlx.core as mx
 
+from .._kernel_base import third_party_text
 from . import Config
 
-_THIRD_PARTY = Path(__file__).resolve().parents[2] / "third_party"
 # Dynamic shared memory of an expert tile: two A stages, one B tile, the table.
 _EXPERT_SHARED = 2 * 64 * 128 * 2 + 128 * 128 * 2 + 1024
 # Bank formats the expert kernels read, as their FMT template value.
@@ -30,7 +29,7 @@ def available() -> bool:
 
 
 def _source(project: str, name: str) -> str:
-    return (_THIRD_PARTY / project / "minimax_m3_vl" / name).read_text()
+    return third_party_text(project, "minimax_m3_vl", name)
 
 
 @functools.cache

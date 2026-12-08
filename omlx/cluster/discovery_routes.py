@@ -78,6 +78,16 @@ def _cluster_name() -> str:
     return load_cluster_name()
 
 
+def _enforce_probe_rate_limit(request: Request) -> None:
+    client = request.client.host if request.client else "unknown"
+    if not probe_rate_limiter.allow(client):
+        raise HTTPException(
+            status_code=429,
+            detail="probe rate limit exceeded",
+            headers={"Retry-After": "1"},
+        )
+
+
 @discovery_router.get("/node_id")
 async def cluster_node_id_probe(request: Request):
     """Public, rate-limited identity probe used by peer verification.
@@ -88,13 +98,7 @@ async def cluster_node_id_probe(request: Request):
     the cluster name — no capabilities, no device inventory.
     """
 
-    client = request.client.host if request.client else "unknown"
-    if not probe_rate_limiter.allow(client):
-        raise HTTPException(
-            status_code=429,
-            detail="probe rate limit exceeded",
-            headers={"Retry-After": "1"},
-        )
+    _enforce_probe_rate_limit(request)
     try:
         identity = get_node_identity()
     except RuntimeError as exc:
@@ -170,13 +174,7 @@ async def cluster_add_manual_peer(
     service = discovery_service_or_none()
     if service is None:
         raise HTTPException(status_code=503, detail="discovery is disabled")
-    client = request.client.host if request.client else "unknown"
-    if not probe_rate_limiter.allow(client):
-        raise HTTPException(
-            status_code=429,
-            detail="probe rate limit exceeded",
-            headers={"Retry-After": "1"},
-        )
+    _enforce_probe_rate_limit(request)
     try:
         body = await request.json()
     except ValueError as exc:

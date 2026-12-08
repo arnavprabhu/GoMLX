@@ -4,6 +4,8 @@ Base engine interface for oMLX inference.
 """
 
 import asyncio
+import copy
+import functools
 import hashlib
 import logging
 import threading
@@ -16,7 +18,6 @@ from typing import Any, AsyncIterator, Dict, List, Optional
 
 import mlx.core as mx
 
-from omlx.engine_core import get_mlx_executor
 from omlx.request import TokenLogprob
 
 logger = logging.getLogger(__name__)
@@ -763,6 +764,8 @@ class ActivityTrackingMixin:
         Metal buffer races on M3/M4 (#300, #888, #1106).
         """
         self._end_activity(activity_id)
+        from omlx.engine_core import get_mlx_executor
+
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(
             get_mlx_executor(),
@@ -827,3 +830,793 @@ class BaseNonStreamingEngine(ActivityTrackingMixin, ABC):
             Dictionary containing engine statistics.
         """
         pass
+
+
+class _BatchedEngineBase(BaseEngine):
+    """Shared lifecycle, prompt, sampling, and core-wiring base for BatchedEngine and VLMBatchedEngine."""
+
+    def _init_batched_state(
+        self,
+        model_name: str,
+        trust_remote_code: bool,
+        scheduler_config: Any | None,
+        stream_interval: int,
+        enable_thinking: bool | None,
+        model_settings: Any | None,
+        prefill_eviction_callback: Any | None,
+    ) -> None:
+        self._model_name = model_name
+        self._trust_remote_code = trust_remote_code
+        self._scheduler_config = scheduler_config
+        self._stream_interval = stream_interval
+        self._enable_thinking = enable_thinking
+        self._model_settings = model_settings
+        self._prefill_eviction_callback = prefill_eviction_callback
+        self._tokenizer = None
+        self._prefix_tokens = None
+        self._engine = None
+        self._loaded = False
+        self._dflash_drafter: Any | None = None
+        self.specprefill_draft_path: str | None = None
+        self.specprefill_failed_draft: str | None = None
+        self._grammar_compiler = None
+        self._grammar_compiler_init_attempted = False
+
+    def _loaded_model(self) -> Any:
+        return getattr(self, "_model", None)
+
+    def _grammar_target_model(self) -> Any:
+        return self._loaded_model()
+
+    def _grammar_cache_limit_bytes(self) -> int | None:
+        return None
+
+    async def _preflight_or_raise_with_eviction(
+        self,
+        scheduler: Any,
+        *,
+        num_prompt_tokens: int,
+        request_id: str | None,
+    ) -> None:
+        await _run_scheduler_preflight_with_cleanup_retry(
+            scheduler,
+            num_prompt_tokens=num_prompt_tokens,
+            request_id=request_id,
+            eviction_callback=self._prefill_eviction_callback,
+            executor=getattr(
+                getattr(getattr(self, "_engine", None), "engine", None),
+                "_mlx_executor",
+                None,
+            ),
+        )
+
+    @property
+    def model_name(self) -> str:
+        return self._model_name
+
+    @property
+    def tokenizer(self) -> Any:
+        return self._tokenizer
+
+    @property
+    def supports_early_tool_call_streaming(self) -> bool:
+        """Opt in only when the local scheduler has no structured parser."""
+        scheduler = getattr(
+            getattr(getattr(self, "_engine", None), "engine", None),
+            "scheduler",
+            None,
+        )
+        return bool(
+            scheduler is not None
+            and hasattr(scheduler, "_output_parser_factory")
+            and scheduler._output_parser_factory is None
+        )
+
+    @property
+    def dflash_drafter(self) -> Any | None:
+        return self._dflash_drafter
+
+    @property
+    def prefix_cache_enabled(self) -> bool:
+        """True when the scheduler has a BlockAwarePrefixCache wired up."""
+        if self._engine is None:
+            return False
+        try:
+            return self._engine.engine.scheduler.block_aware_cache is not None
+        except AttributeError:
+            return False
+
+    def _model_config_for_extractor(self) -> dict[str, Any] | None:
+        model = self._loaded_model()
+        if model is not None and hasattr(model, "config"):
+            cfg = model.config
+            if hasattr(cfg, "model_type"):
+                return {"model_type": cfg.model_type}
+            if isinstance(cfg, dict):
+                return cfg
+        if (model_type := self.model_type) is not None:
+            return {"model_type": model_type}
+        return None
+
+    @property
+    def message_extractor(self):
+        """Return the model-specific message extractor function, or ``None``."""
+        try:
+            from ..adapter.output_parser import detect_message_extractor
+
+            return detect_message_extractor(
+                self._model_name, self._model_config_for_extractor()
+            )
+        except Exception:
+            return None
+
+    def _init_grammar_compiler(self) -> Any:
+        if self._grammar_compiler is not None:
+            return self._grammar_compiler
+        if self._grammar_compiler_init_attempted:
+            return None
+        self._grammar_compiler_init_attempted = True
+        try:
+            from ..api.grammar import create_grammar_compiler
+
+            kwargs: dict[str, Any] = {
+                "stop_token_ids": self._engine.engine.scheduler._get_stop_tokens(),
+            }
+            limit = self._grammar_cache_limit_bytes()
+            if limit is not None:
+                kwargs["cache_limit_bytes"] = limit
+            self._grammar_compiler = create_grammar_compiler(
+                self._tokenizer,
+                self._grammar_target_model(),
+                **kwargs,
+            )
+            logger.info("GrammarCompiler initialized for %s", self._model_name)
+        except Exception:
+            from ..utils.install import get_install_method
+
+            method = get_install_method()
+            if self.model_type == "k2_horizon":
+                logger.info(
+                    "K2 tool grammar is unavailable; generating unconstrained "
+                    "tool calls with normal API parsing. Install omlx[grammar] "
+                    "to enable tool-name constraints."
+                )
+            elif method == "dmg":
+                logger.warning(
+                    "GrammarCompiler initialization failed for %s on the "
+                    "DMG build. The bundle ships xgrammar against a torch "
+                    "stub; this usually means the bundled xgrammar / tvm-"
+                    "ffi version drifted past what the stub covers.",
+                    self._model_name,
+                )
+            elif method == "homebrew":
+                logger.info(
+                    "Structured output requires xgrammar. "
+                    "Reinstall with: brew reinstall omlx --with-grammar"
+                )
+            else:
+                logger.info(
+                    "Structured output requires xgrammar. "
+                    "Install with: pip install 'omlx[grammar]'"
+                )
+        return self._grammar_compiler
+
+    @property
+    def grammar_compiler(self):
+        """Lazily create and return a GrammarCompiler for this model."""
+        if self._grammar_compiler is not None:
+            return self._grammar_compiler
+        lock = getattr(self, "_grammar_compiler_lock", None)
+        if lock is not None:
+            with lock:
+                return _BatchedEngineBase._init_grammar_compiler(self)
+        return _BatchedEngineBase._init_grammar_compiler(self)
+
+    def active_request_count(self) -> int:
+        engine_core = getattr(self, "_engine", None)
+        if engine_core is not None:
+            inner = getattr(engine_core, "engine", None)
+            if inner is not None:
+                return len(getattr(inner, "_output_collectors", {}))
+        return 0
+
+    def has_active_requests(self) -> bool:
+        return self.active_request_count() > 0
+
+    def get_cache_stats(self) -> dict[str, Any] | None:
+        if self._engine:
+            return self._engine.get_cache_stats()
+        return None
+
+    async def abort_request(
+        self,
+        request_id: str,
+        *,
+        reason: str | None = None,
+        error_code: str | None = None,
+    ) -> bool:
+        """Abort one live request; False when it is unknown or already finished."""
+        core = self._engine.engine if self._engine else None
+        if (
+            core is None
+            or request_id not in core._output_collectors
+            or request_id in core._finished_at
+        ):
+            return False
+        return await core.abort_request(
+            request_id, reason=reason, error_code=error_code
+        )
+
+    async def abort_all_requests(
+        self,
+        *,
+        reason: str | None = None,
+        error_code: str | None = None,
+    ) -> int:
+        if self._engine and self._engine.engine:
+            return await self._engine.engine.abort_all_requests(
+                reason=reason,
+                error_code=error_code,
+            )
+        return 0
+
+    @staticmethod
+    def _pop_specprefill_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
+        """Pop per-request prompt overrides out of ``kwargs``."""
+        specprefill_kwargs: dict[str, Any] = {}
+        for key in (
+            "specprefill",
+            "specprefill_keep_pct",
+            "specprefill_threshold",
+            "specprefill_system_end",
+            "generation_prompt_text",
+            "generation_prompt_persists",
+            "system_prefix_ids",
+        ):
+            if kwargs.get(key) is not None:
+                specprefill_kwargs[key] = kwargs.pop(key)
+        return specprefill_kwargs
+
+    def _prepare_k2_tool_grammar(self, tools, kwargs) -> None:
+        if self.model_type == "k2_horizon" and tools:
+            from ..api.tool_calling import convert_tools_for_template
+            from ..patches.k2_horizon.tool_grammar import compile_tool_grammar
+
+            kwargs["compiled_grammar"] = compile_tool_grammar(
+                self.grammar_compiler,
+                convert_tools_for_template(tools),
+                kwargs.get("compiled_grammar"),
+            )
+
+    def _build_sampling_params(
+        self,
+        *,
+        max_tokens: int,
+        temperature: float,
+        top_p: float,
+        top_k: int,
+        min_p: float,
+        repetition_penalty: float,
+        presence_penalty: float,
+        stop: list[str] | None,
+        kwargs: dict[str, Any],
+        stop_token_ids: list[int] | None = None,
+    ) -> Any:
+        from ..request import SamplingParams
+
+        sp_kwargs: dict[str, Any] = {
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "top_p": top_p,
+            "top_k": top_k,
+            "min_p": min_p,
+            "xtc_probability": kwargs.get("xtc_probability", 0.0),
+            "xtc_threshold": kwargs.get("xtc_threshold", 0.1),
+            "repetition_penalty": repetition_penalty,
+            "repetition_context_size": kwargs.get("repetition_context_size"),
+            "no_repeat_ngram_size": kwargs.get("no_repeat_ngram_size", 0),
+            "ngram_window": kwargs.get("ngram_window", 0),
+            "presence_penalty": presence_penalty,
+            "frequency_penalty": kwargs.get("frequency_penalty", 0.0),
+            "stop": stop or [],
+            "ignore_eos": bool(kwargs.get("ignore_eos", False)),
+            "thinking_budget": kwargs.get("thinking_budget", None),
+            "compiled_grammar": kwargs.get("compiled_grammar", None),
+            "seed": kwargs.get("seed", None),
+            "stop_skips_reasoning": kwargs.get("stop_skips_reasoning", False),
+            "logits_observer": kwargs.get("logits_observer"),
+            "logprobs": bool(kwargs.get("logprobs", False)),
+            "top_logprobs": kwargs.get("top_logprobs"),
+        }
+        if stop_token_ids is not None:
+            sp_kwargs["stop_token_ids"] = stop_token_ids
+        return SamplingParams(**sp_kwargs)
+
+    @staticmethod
+    def _to_generation_output(
+        output: Any, *, streaming: bool = False
+    ) -> GenerationOutput:
+        from ..api.utils import clean_special_tokens
+
+        text = clean_special_tokens(output.output_text)
+        if not streaming:
+            return GenerationOutput(
+                text=text,
+                prompt_tokens=output.prompt_tokens,
+                completion_tokens=output.completion_tokens,
+                finish_reason=output.finish_reason,
+                tool_calls=output.tool_calls,
+                logprobs=output.logprobs,
+                cached_tokens=output.cached_tokens,
+                first_token_at=output.first_token_at,
+            )
+        return GenerationOutput(
+            text=text,
+            new_text=output.new_text,
+            prompt_tokens=output.prompt_tokens,
+            completion_tokens=output.completion_tokens,
+            finished=output.finished,
+            finish_reason=output.finish_reason,
+            tool_calls=output.tool_calls,
+            logprobs=output.logprobs,
+            cached_tokens=output.cached_tokens,
+            generated_at=getattr(output, "generated_at", None),
+            generated_until=getattr(output, "generated_until", None),
+            first_token_at=getattr(output, "first_token_at", None),
+            benchmark_prefill_chunks=(
+                list(chunks)
+                if (chunks := getattr(output, "benchmark_prefill_chunks", []))
+                else []
+            ),
+            benchmark_requested_steps=(
+                list(steps)
+                if (steps := getattr(output, "benchmark_requested_steps", []))
+                else []
+            ),
+            benchmark_boundary_enabled=bool(
+                getattr(output, "benchmark_boundary_enabled", False)
+            ),
+            benchmark_cache_block_size=int(
+                getattr(output, "benchmark_cache_block_size", 0) or 0
+            ),
+        )
+
+    async def _stream_core_outputs(
+        self,
+        *,
+        prompt: str | list[int],
+        sampling_params: Any,
+        tools: list[dict] | None,
+        specprefill_kwargs: dict[str, Any],
+        kwargs: dict[str, Any],
+        log_tag: str,
+        extra_add_request_kwargs: dict[str, Any] | None = None,
+    ) -> AsyncIterator[GenerationOutput]:
+        engine = self._engine
+        request_id = await engine.add_request(
+            prompt=prompt,
+            sampling_params=sampling_params,
+            request_id=kwargs.pop("_request_id", None),
+            tools=tools,
+            skip_cache_store=bool(kwargs.get("skip_cache_store", False)),
+            preserve_reasoning=bool(kwargs.get("preserve_reasoning", False)),
+            benchmark_trace=bool(kwargs.get("benchmark_trace", False)),
+            benchmark_ane_sequence_length=int(
+                kwargs.get("benchmark_ane_sequence_length", 0) or 0
+            ),
+            **(extra_add_request_kwargs or {}),
+            **specprefill_kwargs,
+        )
+
+        finished_normally = False
+        try:
+            async for output in engine.stream_outputs(request_id):
+                if output.finished:
+                    finished_normally = True
+                yield self._to_generation_output(output, streaming=True)
+        except GeneratorExit:
+            logger.info(f"[{log_tag}] GeneratorExit caught for request {request_id}")
+        finally:
+            if not finished_normally:
+                logger.info(
+                    f"[{log_tag}] Aborting request {request_id} (finished_normally={finished_normally})"
+                )
+                await engine.abort_request(request_id)
+
+    def _prepare_template_kwargs_hook(
+        self,
+        template_kwargs: dict[str, Any],
+        messages: list[dict[str, Any]],
+        tools: list[dict] | None,
+        is_partial: bool,
+    ) -> None:
+        pass
+
+    def _on_missing_chat_template(
+        self,
+        exc: ValueError,
+        messages: list[dict[str, Any]],
+        is_partial: bool,
+        add_generation_prompt: bool,
+    ) -> str:
+        raise exc
+
+    def _apply_chat_template(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict] | None = None,
+        chat_template_kwargs: dict[str, Any] | None = None,
+        is_partial: bool | None = None,
+        add_generation_prompt: bool | None = None,
+    ) -> str:
+        from ..api.utils import detect_and_strip_partial
+        from ..reasoning_effort import apply_chat_template_with_reasoning_effort_fallback
+
+        if not hasattr(self._tokenizer, "apply_chat_template"):
+            prompt = "\n".join(f"{m['role']}: {m['content']}" for m in messages)
+            return prompt + "\nassistant:"
+
+        if is_partial is None:
+            is_partial = detect_and_strip_partial(messages)
+        else:
+            for msg in messages:
+                msg.pop("partial", None)
+        if add_generation_prompt is None:
+            add_generation_prompt = not is_partial
+        template_kwargs: dict[str, Any] = {
+            "tokenize": False,
+            "add_generation_prompt": add_generation_prompt,
+        }
+        if is_partial:
+            template_kwargs["continue_final_message"] = True
+        if tools:
+            template_kwargs["tools"] = tools
+        if self._enable_thinking is not None:
+            template_kwargs["enable_thinking"] = self._enable_thinking
+        if chat_template_kwargs:
+            template_kwargs.update(chat_template_kwargs)
+
+        self._prepare_template_kwargs_hook(template_kwargs, messages, tools, is_partial)
+
+        try:
+            return apply_chat_template_with_reasoning_effort_fallback(
+                self._tokenizer,
+                messages,
+                template_kwargs,
+                is_harmony=self.model_type == "gpt_oss",
+            )
+        except TypeError:
+            if chat_template_kwargs:
+                for key in chat_template_kwargs:
+                    template_kwargs.pop(key, None)
+            template_kwargs.pop("tools", None)
+            template_kwargs.pop("enable_thinking", None)
+            return self._tokenizer.apply_chat_template(messages, **template_kwargs)
+        except ValueError as exc:
+            return self._on_missing_chat_template(
+                exc, messages, is_partial, add_generation_prompt
+            )
+        except Exception as e:
+            logger.error(f"Chat template rendering failed: {e}")
+            raise
+
+    def _populate_chat_prompt_metadata(
+        self,
+        messages: list[dict[str, Any]],
+        template_tools: Any,
+        ct_kwargs: dict[str, Any] | None,
+        partial: bool | None,
+        kwargs: dict[str, Any],
+    ) -> None:
+        generation_prompt, persists = self._generation_prompt_text(ct_kwargs, partial)
+        if generation_prompt:
+            kwargs["generation_prompt_text"] = generation_prompt
+            kwargs["generation_prompt_persists"] = persists
+        system_prefix = self._system_prefix_ids(messages, template_tools, ct_kwargs)
+        if system_prefix:
+            kwargs["system_prefix_ids"] = system_prefix
+
+    async def preflight_completion(
+        self,
+        prompt: str,
+        request_id: str | None = None,
+        **kwargs,
+    ) -> None:
+        """Early prefill memory check for plain /v1/completions calls."""
+        if not self._loaded:
+            await self.start()
+        try:
+            num_tokens = len(self._tokenizer.encode(prompt))
+        except Exception as e:
+            logger.warning(
+                "%s.preflight_completion: tokenizer.encode raised %s; "
+                "skipping prefill memory check, real completion path will "
+                "surface the error",
+                type(self).__name__,
+                type(e).__name__,
+            )
+            return
+        scheduler = getattr(getattr(self._engine, "engine", None), "scheduler", None)
+        if scheduler is None:
+            _warn_scheduler_unreachable_once(self, "preflight_completion")
+            return
+        await self._preflight_or_raise_with_eviction(
+            scheduler, num_prompt_tokens=num_tokens, request_id=request_id
+        )
+
+    async def _apply_moe_expert_offload(
+        self, model: Any, loop: asyncio.AbstractEventLoop
+    ) -> tuple[int, Any, Any, Any, Any]:
+        from omlx.engine_core import get_mlx_executor
+
+        moe_offload_wrapped = 0
+        offload_stats = offload_release = offload_restore = offload_releasable = None
+        if getattr(self._model_settings, "moe_expert_offload_enabled", False):
+            from ..patches.moe_expert_offload import (
+                apply_moe_expert_offload,
+                materialize_offload_state,
+                moe_offload_caches,
+                moe_offload_stats,
+                releasable_moe_offload_bytes,
+                release_moe_offload_slots,
+                restore_moe_offload_slots,
+            )
+
+            fraction = float(
+                getattr(
+                    self._model_settings,
+                    "moe_expert_offload_resident_fraction",
+                    0.25,
+                )
+            )
+            moe_offload_wrapped = await loop.run_in_executor(
+                get_mlx_executor(),
+                functools.partial(
+                    apply_moe_expert_offload,
+                    mtp_resident=bool(
+                        getattr(self._model_settings, "mtp_enabled", False)
+                    ),
+                ),
+                model,
+                self._model_name,
+                fraction,
+            )
+            if moe_offload_wrapped:
+                await loop.run_in_executor(
+                    get_mlx_executor(), materialize_offload_state, model
+                )
+                caches = moe_offload_caches(model)
+                offload_stats = functools.partial(moe_offload_stats, caches=caches)
+                offload_release = functools.partial(release_moe_offload_slots, caches)
+                offload_restore = functools.partial(restore_moe_offload_slots, caches)
+                offload_releasable = functools.partial(
+                    releasable_moe_offload_bytes, caches
+                )
+        return (
+            moe_offload_wrapped,
+            offload_stats,
+            offload_release,
+            offload_restore,
+            offload_releasable,
+        )
+
+    async def _apply_post_offload_weight_transforms(
+        self,
+        model: Any,
+        loop: asyncio.AbstractEventLoop,
+        moe_offload_wrapped: int,
+        *,
+        free_t5: bool = False,
+        apply_adapter_fn: Any = None,
+    ) -> None:
+        from omlx.engine_core import get_mlx_executor
+
+        from ..utils.model_loading import apply_activation_fp16, materialize_lazy_state
+
+        await loop.run_in_executor(get_mlx_executor(), materialize_lazy_state, model)
+        await loop.run_in_executor(
+            get_mlx_executor(), apply_activation_fp16, model, self._model_settings
+        )
+        if free_t5:
+            try:
+                from ..patches.bonsai_t5_load import free_t5_biases
+
+                freed = await loop.run_in_executor(
+                    get_mlx_executor(), free_t5_biases, model
+                )
+                if freed > 0:
+                    logger.info(
+                        "t5 bias tensors freed: %.0f MB recovered", freed / 1e6
+                    )
+            except Exception:
+                logger.debug("t5 bias free skipped", exc_info=True)
+
+        lora_path = getattr(self._model_settings, "lora_adapter", None)
+        if lora_path:
+            if apply_adapter_fn is None:
+                from ..lora_adapters import apply_adapter as apply_adapter_fn
+
+            wrapped = await loop.run_in_executor(
+                get_mlx_executor(), apply_adapter_fn, model, lora_path
+            )
+            logger.info("LoRA adapter %s: %d projections", lora_path, wrapped)
+
+        if moe_offload_wrapped:
+            logger.info(
+                "moe expert offload active (%d layers): skipping gate/up fusion",
+                moe_offload_wrapped,
+            )
+        elif (
+            getattr(self._model_settings, "moe_gate_up_fusion_enabled", True)
+            is not False
+        ):
+            try:
+                from ..patches.moe_gate_up_fusion import apply_moe_gate_up_fusion
+
+                await loop.run_in_executor(
+                    get_mlx_executor(), apply_moe_gate_up_fusion, model
+                )
+            except Exception:
+                logger.debug("MoE gate+up fusion not applied", exc_info=True)
+
+    def _qwen_ane_prefill_kwargs(
+        self,
+        ane_fraction: float,
+        requested_seq_len: int,
+        *,
+        install_dispatch: bool,
+        packed_projections: bool,
+    ) -> dict[str, Any]:
+        s = self._model_settings
+        cpu_on = bool(getattr(s, "qwen35_ane_prefill_cpu_enabled", False))
+        fused_down = getattr(s, "qwen35_ane_prefill_fused_down", False)
+        kwargs: dict[str, Any] = {
+            "sequence_length": requested_seq_len,
+            "tail_padding_min_tokens": int(
+                getattr(s, "qwen35_ane_prefill_tail_padding_min_tokens", 0) or 0
+            ),
+            "fraction": ane_fraction,
+            "max_layers": getattr(s, "qwen35_ane_prefill_max_layers", 64),
+            "gdn": getattr(s, "qwen35_ane_prefill_gdn", True),
+            "gdn_fraction": getattr(s, "qwen35_ane_prefill_gdn_fraction", 0.50),
+            "gdn_max_layers": getattr(s, "qwen35_ane_prefill_gdn_max_layers", 48),
+            "dual_ane": getattr(s, "qwen35_ane_prefill_dual_ane", True),
+            "ane_down_fraction": ane_fraction if fused_down else 0.0,
+            "fused_down": fused_down,
+            "cpu_fraction": (
+                getattr(s, "qwen35_ane_prefill_cpu_fraction", 0.135) if cpu_on else 0.0
+            ),
+            "cpu_down_fraction": (
+                getattr(s, "qwen35_ane_prefill_cpu_down_fraction", 0.0)
+                if cpu_on
+                else 0.0
+            ),
+            "cpu_gdn_fraction": (
+                getattr(s, "qwen35_ane_prefill_cpu_gdn_fraction", 0.0)
+                if cpu_on
+                else 0.0
+            ),
+            "cpu_threads": getattr(s, "qwen35_ane_prefill_cpu_threads", 8),
+            "cpu_shared_resource": getattr(
+                s, "qwen35_ane_prefill_cpu_shared_resource", True
+            ),
+        }
+        if not install_dispatch:
+            kwargs["install_dispatch"] = False
+        if packed_projections:
+            kwargs["packed_projections"] = True
+        return kwargs
+
+    def _apply_common_attention_and_moe_patches(self) -> None:
+        s = self._model_settings
+        for setting, default, mod_path, fn_names, label in (
+            (
+                "sdpa256_prefill_enabled",
+                True,
+                "..patches.sdpa256_attention",
+                ("apply_sdpa256_attention_patch",),
+                "sdpa256 attention",
+            ),
+            (
+                "fa256_steel_prefill_enabled",
+                True,
+                "..patches.qwen35_fa256_attention",
+                ("apply_qwen35_fa256_attention_patch",),
+                "Qwen FA-256 steel",
+            ),
+            (
+                None,
+                True,
+                "..patches.qwen35_moe_router",
+                ("apply_qwen35_moe_router_patch",),
+                "Qwen MoE router",
+            ),
+            (
+                "qwen35_moe_weighted_sum_enabled",
+                True,
+                "..patches.qwen35_moe_weighted_sum",
+                ("apply_qwen35_moe_weighted_sum_patch",),
+                "Qwen MoE weighted-sum",
+            ),
+            (
+                "qwen35_ragged_decode_fallback_enabled",
+                True,
+                "..patches.qwen35_ragged_decode",
+                ("apply_qwen35_ragged_decode_patch",),
+                "qwen3_5 ragged decode",
+            ),
+        ):
+            if setting is not None and getattr(s, setting, default) is False:
+                continue
+            try:
+                import importlib
+
+                mod = importlib.import_module(mod_path, package=__package__)
+                for fn_name in fn_names:
+                    getattr(mod, fn_name)()
+            except Exception:
+                logger.debug("%s patch not applied", label, exc_info=True)
+
+    def _wire_scheduler_offload_and_tq(
+        self,
+        scheduler: Any,
+        offload_hooks: tuple[Any, Any, Any, Any],
+        *,
+        tq_warn_glm5: bool = False,
+        tq_log_label: str = "KV cache compression enabled",
+    ) -> None:
+        offload_stats, offload_release, offload_restore, offload_releasable = (
+            offload_hooks
+        )
+        scheduler.moe_offload_stats = offload_stats
+        scheduler.moe_offload_release = offload_release
+        scheduler.moe_offload_restore = offload_restore
+        scheduler.moe_offload_releasable = offload_releasable
+        if self._model_settings is None:
+            return
+        tq_enabled = getattr(self._model_settings, "turboquant_kv_enabled", False)
+        if tq_enabled and tq_warn_glm5 and self.model_type == "glm5_next":
+            logger.warning(
+                "TurboQuant KV cache is not supported for GLM-5.3-Flash's "
+                "composite latent/indexer cache; using the native cache layout"
+            )
+            tq_enabled = False
+        if tq_enabled:
+            from ..patches.turboquant_attention import apply_turboquant_attention_patch
+
+            apply_turboquant_attention_patch()
+            tq_bits = float(getattr(self._model_settings, "turboquant_kv_bits", 4))
+            scheduler._turboquant_kv_bits = tq_bits
+            scheduler._turboquant_kv_scheme = getattr(
+                self._model_settings, "turboquant_kv_scheme", "turboquant"
+            )
+            scheduler._turboquant_skip_last = getattr(
+                self._model_settings, "turboquant_skip_last", True
+            )
+            scheduler._set_model_info_for_monitor()
+            logger.info(
+                "%s: %s, %s bits",
+                tq_log_label,
+                scheduler._turboquant_kv_scheme,
+                tq_bits,
+            )
+
+    @staticmethod
+    def _release_ane_on_stop(model: Any) -> None:
+        if model is None:
+            return
+        try:
+            from ..patches.qwen35_ane_prefill import release_qwen35_ane_prefill
+
+            released, programs = release_qwen35_ane_prefill(model)
+            if released:
+                logger.info(
+                    "Released %d ANE prefill module state(s) (%d program(s)) "
+                    "on engine stop",
+                    released,
+                    programs,
+                )
+        except Exception:
+            logger.warning(
+                "ANE prefill state release failed during stop", exc_info=True
+            )

@@ -2099,19 +2099,30 @@ def allocate_layers_proportional(
     exact = [Fraction(layer_count * share, total) for share in shares]
     counts = [max(1, value.numerator // value.denominator) for value in exact]
     remainder = layer_count - sum(counts)
-    # Σfloor(exact) ≤ layer_count and the one-layer floor adds at most one per
-    # node that floored to zero, so ``remainder`` is never negative.
-    assert remainder >= 0
-    order = sorted(
-        range(node_count),
-        key=lambda index: (
-            -(exact[index] - counts[index]),
-            -shares[index],
-            index,
-        ),
-    )
-    for index in order[:remainder]:
-        counts[index] += 1
+    if remainder > 0:
+        order = sorted(
+            range(node_count),
+            key=lambda index: (
+                -(exact[index] - counts[index]),
+                -shares[index],
+                index,
+            ),
+        )
+        for index in order[:remainder]:
+            counts[index] += 1
+    while remainder < 0:
+        # When 1-layer floors exceed layer_count, trim the most over-allocated
+        # reducible nodes while keeping every node at >= 1 layer.
+        victim = min(
+            (index for index in range(node_count) if counts[index] > 1),
+            key=lambda index: (
+                exact[index] - (counts[index] - 1),
+                shares[index],
+                -index,
+            ),
+        )
+        counts[victim] -= 1
+        remainder += 1
     return tuple(counts)
 
 
@@ -2289,9 +2300,7 @@ def _finish_pipeline_plan(
             for item in assignments
         ],
     }
-    plan_hash = hashlib.sha256(
-        json.dumps(hash_payload, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
+    plan_hash = _plan_digest(hash_payload)
     return ShardPlan(
         model=model,
         assignments=tuple(assignments),
@@ -2497,9 +2506,13 @@ def _tp_stage_budget(
             ),
         )
 
+    capacity_bytes = fixed_weight_bytes + max(stage_layer_capacity, 0)
+    if capacity_bytes <= 0:
+        raise PlanningError("model does not fit the supplied per-node budgets")
+
     return NodeBudget(
         node_id=f"tp-stage-{stage}",
-        capacity_bytes=fixed_weight_bytes + max(stage_layer_capacity, 1),
+        capacity_bytes=capacity_bytes,
         reserve_bytes=0,
         rank=stage,
         performance=performance,
@@ -2584,6 +2597,12 @@ def _tensor_stage_assignment(
     )
 
 
+def _plan_digest(payload: dict[str, object]) -> str:
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
 def _hybrid_shard_plan(
     model: ModelLayout,
     ordered_nodes: Sequence[NodeBudget],
@@ -2608,9 +2627,7 @@ def _hybrid_shard_plan(
         "workload_profile": workload_profile,
         "microbatch_size": microbatch_size,
     }
-    plan_hash = hashlib.sha256(
-        json.dumps(hash_payload, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
+    plan_hash = _plan_digest(hash_payload)
     return ShardPlan(
         model=model,
         assignments=tuple(assignments),

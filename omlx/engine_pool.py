@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import gc
+import inspect
 import json
 import logging
 import time
@@ -940,6 +941,40 @@ class EnginePool:
         if forced:
             logger.warning(message, *args)
 
+    def _resolve_residency_offload_decision(
+        self,
+        entry: EngineEntry,
+        settings: object | None,
+        estimate: object,
+        *,
+        ceiling: int | None,
+        setting_name: str,
+        forced_msg: str,
+        log_decision: bool,
+    ) -> tuple[bool, bool, object | None]:
+        if ceiling is None:
+            ceiling = self._residency_ceiling()
+            if ceiling <= 0:
+                ceiling = self._fallback_admission_ceiling()
+            if ceiling <= 0:
+                ceiling = self._current_ceiling()
+        forced = estimate.force_ssd_offload(
+            ceiling
+        ) or self._resident_leaves_no_prompt_room(estimate, ceiling)
+        if log_decision:
+            self._log_offload_decision_once(
+                entry.model_id,
+                setting_name,
+                forced,
+                forced_msg,
+                entry.model_id,
+                estimate.resident_bytes / 1e9,
+                ceiling / 1e9,
+                estimate.mmap_bytes / 1e9,
+            )
+        requested = bool(settings is not None and getattr(settings, setting_name, False))
+        return requested or forced, forced, estimate if estimate.supported else None
+
     def _qwen4_ple_offload_status(
         self,
         entry: EngineEntry,
@@ -989,33 +1024,20 @@ class EnginePool:
         # Normal residency calls use the stable ceiling so a post-unload
         # vm_stat dip cannot pin the new engine to SSD. Pre-load admission may
         # pass its earlier live ceiling explicitly when only mmap fits.
-        if ceiling is None:
-            ceiling = self._residency_ceiling()
-            if ceiling <= 0:
-                ceiling = self._fallback_admission_ceiling()
-            if ceiling <= 0:
-                ceiling = self._current_ceiling()
-        forced = estimate.force_ssd_offload(
-            ceiling
-        ) or self._resident_leaves_no_prompt_room(estimate, ceiling)
-        if log_decision:
-            self._log_offload_decision_once(
-                entry.model_id,
-                "qwen4_ple_ssd_offload",
-                forced,
+        return self._resolve_residency_offload_decision(
+            entry,
+            settings,
+            estimate,
+            ceiling=ceiling,
+            setting_name="qwen4_ple_ssd_offload",
+            forced_msg=(
                 "Qwen4-Exp PLE forced to SSD for %s: resident %.1fGB leaves no "
                 "room to serve prompts under the %.1fGB memory ceiling (mmap "
                 "needs %.1fGB). Decode will be roughly 2.5x slower than a "
-                "resident load.",
-                entry.model_id,
-                estimate.resident_bytes / 1e9,
-                ceiling / 1e9,
-                estimate.mmap_bytes / 1e9,
-            )
-        requested = bool(
-            settings is not None and getattr(settings, "qwen4_ple_ssd_offload", False)
+                "resident load."
+            ),
+            log_decision=log_decision,
         )
-        return requested or forced, forced, estimate if estimate.supported else None
 
     def _effective_qwen4_model_settings(
         self,
@@ -1078,36 +1100,19 @@ class EnginePool:
                 exc_info=True,
             )
             return False, False, None
-        # Normal residency calls use the stable ceiling so a post-unload
-        # vm_stat dip cannot pin the new engine to SSD. Pre-load admission may
-        # pass its earlier live ceiling explicitly when only mmap fits.
-        if ceiling is None:
-            ceiling = self._residency_ceiling()
-            if ceiling <= 0:
-                ceiling = self._fallback_admission_ceiling()
-            if ceiling <= 0:
-                ceiling = self._current_ceiling()
-        forced = estimate.force_ssd_offload(
-            ceiling
-        ) or self._resident_leaves_no_prompt_room(estimate, ceiling)
-        if log_decision:
-            self._log_offload_decision_once(
-                entry.model_id,
-                "deepseek_v41_engram_ssd_offload",
-                forced,
+        return self._resolve_residency_offload_decision(
+            entry,
+            settings,
+            estimate,
+            ceiling=ceiling,
+            setting_name="deepseek_v41_engram_ssd_offload",
+            forced_msg=(
                 "DeepSeek V4.1 Engram forced to SSD for %s: resident %.1fGB "
                 "leaves no room to serve prompts under the %.1fGB memory "
-                "ceiling (mmap needs %.1fGB).",
-                entry.model_id,
-                estimate.resident_bytes / 1e9,
-                ceiling / 1e9,
-                estimate.mmap_bytes / 1e9,
-            )
-        requested = bool(
-            settings is not None
-            and getattr(settings, "deepseek_v41_engram_ssd_offload", False)
+                "ceiling (mmap needs %.1fGB)."
+            ),
+            log_decision=log_decision,
         )
-        return requested or forced, forced, estimate if estimate.supported else None
 
     def _effective_deepseek_v41_model_settings(
         self,
@@ -2049,23 +2054,6 @@ class EnginePool:
             f"Model '{model_id}' is unavailable after a previous load failure: {detail}. "
             "Reload models after fixing the files to retry.",
         )
-
-    def set_pinned(self, model_id: str, pinned: bool) -> bool:
-        """
-        Set the pinned status for a model.
-
-        Args:
-            model_id: The model ID to update
-            pinned: Whether to pin (True) or unpin (False) the model
-
-        Returns:
-            True if successful, False if model not found.
-        """
-        entry = self._entries.get(model_id)
-        if entry is None:
-            return False
-        entry.is_pinned = pinned
-        return True
 
     def _case_insensitive_entry_match(self, name: str) -> str | None:
         """Find a model entry matching *name* case-insensitively.
@@ -4289,6 +4277,29 @@ class EnginePool:
                 raise asyncio.CancelledError
         task.result()
 
+    async def _stop_uncommitted_engine(
+        self, engine: Any, model_id: str, reason: str
+    ) -> None:
+        stop_fn = getattr(engine, "stop", None)
+        if callable(stop_fn):
+            try:
+                stop_result = stop_fn()
+                if inspect.isawaitable(stop_result):
+                    stop_task = asyncio.ensure_future(stop_result)
+                    while not stop_task.done():
+                        with suppress(asyncio.CancelledError):
+                            await asyncio.shield(stop_task)
+                    stop_task.result()
+            except Exception as e:
+                logger.warning(f"Error stopping {reason} engine for {model_id}: {e}")
+        gc.collect()
+        loop = asyncio.get_running_loop()
+        with suppress(asyncio.CancelledError, Exception):
+            await loop.run_in_executor(
+                get_mlx_executor(),
+                lambda: (mx.synchronize(), mx.clear_cache()),
+            )
+
     async def _load_engine(
         self,
         model_id: str,
@@ -4319,6 +4330,9 @@ class EnginePool:
         entry.abort_loading = False
         resident_size = self._entry_resident_size(entry)
         pre_load_memory = max(mx.get_active_memory(), get_phys_footprint())
+        engine = None
+        engine_started = False
+        engine_stopped = False
         try:
             effective_type = entry.engine_type
             if force_lm and effective_type == "vlm":
@@ -4462,6 +4476,37 @@ class EnginePool:
                     eviction_request=eviction_request,
                 )
 
+            llm_engine_kwargs = {
+                "model_name": entry.model_path,
+                "trust_remote_code": trc,
+                "scheduler_config": self._scheduler_config,
+                "model_settings": model_settings,
+                "prefill_eviction_callback": prefill_eviction_callback,
+            }
+
+            async def _fallback_start(
+                fallback_cls: type, start_error: Exception, warn_msg: str, err_prefix: str
+            ) -> object:
+                logger.warning(warn_msg, model_id, start_error)
+                try:
+                    await engine.stop()
+                except Exception:
+                    pass
+                gc.collect()
+                loop = asyncio.get_running_loop()
+                await loop.run_in_executor(
+                    get_mlx_executor(),
+                    lambda: (mx.synchronize(), mx.clear_cache()),
+                )
+                fallback_engine = fallback_cls(**llm_engine_kwargs)
+                try:
+                    await self._start_engine(fallback_engine)
+                except Exception as fallback_error:
+                    raise RuntimeError(
+                        f"{err_prefix}: {fallback_error}"
+                    ) from start_error
+                return fallback_engine
+
             # Create engine based on engine type
             if engine is None:
                 if deployment is not None:
@@ -4520,13 +4565,7 @@ class EnginePool:
                         scheduler_config=self._scheduler_config,
                     )
                 elif effective_type == "vlm":
-                    engine = VLMBatchedEngine(
-                        model_name=entry.model_path,
-                        trust_remote_code=trc,
-                        scheduler_config=self._scheduler_config,
-                        model_settings=model_settings,
-                        prefill_eviction_callback=prefill_eviction_callback,
-                    )
+                    engine = VLMBatchedEngine(**llm_engine_kwargs)
                 elif entry.engine_type == "audio_stt":
                     engine = STTEngine(model_name=entry.model_path)
                 elif entry.engine_type == "audio_tts":
@@ -4537,13 +4576,7 @@ class EnginePool:
                         config_model_type=entry.config_model_type,
                     )
                 else:
-                    engine = BatchedEngine(
-                        model_name=entry.model_path,
-                        trust_remote_code=trc,
-                        scheduler_config=self._scheduler_config,
-                        model_settings=model_settings,
-                        prefill_eviction_callback=prefill_eviction_callback,
-                    )
+                    engine = BatchedEngine(**llm_engine_kwargs)
 
             if isinstance(engine, SplashEngine):
                 self._starting_external[model_id] = engine
@@ -4571,75 +4604,24 @@ class EnginePool:
                 if hy4_engram_on_ssd or transformers:
                     raise
                 if force_lm and entry.engine_type == "vlm":
-                    # force_lm created a BatchedEngine but mlx-lm can't
-                    # load this VLM model -- fall back to VLMBatchedEngine.
-                    logger.warning(
-                        f"LM loading failed for VLM model {model_id} "
-                        f"(force_lm=True), falling back to VLM engine: "
-                        f"{start_error}"
+                    engine = await _fallback_start(
+                        VLMBatchedEngine,
+                        start_error,
+                        "LM loading failed for VLM model %s (force_lm=True), "
+                        "falling back to VLM engine: %s",
+                        f"LM load failed (force_lm=True): {start_error}; VLM fallback also failed",
                     )
-                    try:
-                        await engine.stop()
-                    except Exception:
-                        pass
-                    gc.collect()
-                    loop = asyncio.get_running_loop()
-                    await loop.run_in_executor(
-                        get_mlx_executor(),
-                        lambda: (mx.synchronize(), mx.clear_cache()),
-                    )
-
-                    engine = VLMBatchedEngine(
-                        model_name=entry.model_path,
-                        trust_remote_code=trc,
-                        scheduler_config=self._scheduler_config,
-                        model_settings=model_settings,
-                        prefill_eviction_callback=prefill_eviction_callback,
-                    )
-                    try:
-                        await self._start_engine(engine)
-                    except Exception as fallback_error:
-                        raise RuntimeError(
-                            f"LM load failed (force_lm=True): {start_error}; "
-                            f"VLM fallback also failed: {fallback_error}"
-                        ) from start_error
-
                     logger.info(
                         f"Successfully loaded {model_id} as VLM "
                         f"(fallback from force_lm)"
                     )
                 elif entry.engine_type == "vlm" and self._has_mlx_lm_path(entry):
-                    # VLM loading failed -- fall back to LLM (BatchedEngine)
-                    logger.warning(
-                        f"VLM loading failed for {model_id}, "
-                        f"falling back to LLM: {start_error}"
+                    engine = await _fallback_start(
+                        BatchedEngine,
+                        start_error,
+                        "VLM loading failed for %s, falling back to LLM: %s",
+                        f"VLM load failed: {start_error}; LLM fallback also failed",
                     )
-                    try:
-                        await engine.stop()
-                    except Exception:
-                        pass
-                    gc.collect()
-                    loop = asyncio.get_running_loop()
-                    await loop.run_in_executor(
-                        get_mlx_executor(),
-                        lambda: (mx.synchronize(), mx.clear_cache()),
-                    )
-
-                    engine = BatchedEngine(
-                        model_name=entry.model_path,
-                        trust_remote_code=trc,
-                        scheduler_config=self._scheduler_config,
-                        model_settings=model_settings,
-                        prefill_eviction_callback=prefill_eviction_callback,
-                    )
-                    try:
-                        await self._start_engine(engine)
-                    except Exception as fallback_error:
-                        raise RuntimeError(
-                            f"VLM load failed: {start_error}; "
-                            f"LLM fallback also failed: {fallback_error}"
-                        ) from start_error
-
                     entry.model_type = "llm"
                     entry.engine_type = "batched"
                     effective_type = "batched"
@@ -4654,19 +4636,13 @@ class EnginePool:
                     # No loaded model will take the started helper over.
                     prepare_prefill_helper(entry.model_path, None, None, None)
 
+            engine_started = True
+
             # Check if memory enforcer requested abort during loading
             if entry.abort_loading:
                 logger.warning(f"Model load aborted by memory enforcer: {model_id}")
-                try:
-                    await engine.stop()
-                except Exception as e:
-                    logger.warning(f"Error stopping aborted engine for {model_id}: {e}")
-                gc.collect()
-                loop = asyncio.get_running_loop()
-                await loop.run_in_executor(
-                    get_mlx_executor(),
-                    lambda: (mx.synchronize(), mx.clear_cache()),
-                )
+                engine_stopped = True
+                await self._stop_uncommitted_engine(engine, model_id, "aborted")
                 raise ModelLoadingError(
                     model_id,
                     f"Model '{model_id}' load aborted: process memory limit exceeded",
@@ -4679,12 +4655,6 @@ class EnginePool:
                 resident_size = engine.reserved_bytes()
                 entry.runtime_estimated_size = resident_size
                 entry.runtime_settle_size = resident_size
-            entry.engine = engine
-            entry.last_access = time.time()
-            self._current_model_memory += resident_size
-            load_completed = True
-            self._clear_load_failure(entry)
-            self._ensure_gpu_keep_warm_task()
 
             # Batched DFlash: load the block drafter and attach it to the
             # Lightning MTP verify path. Fail-soft like the VLM MTP drafter.
@@ -4840,10 +4810,6 @@ class EnginePool:
                 model_id, model_settings
             )
 
-            # Propagate memory limit to new engine's scheduler
-            if self._process_memory_enforcer is not None:
-                self._process_memory_enforcer._propagate_memory_limit()
-
             # Release intermediate Metal buffers from model loading.
             # mlx_lm.load() creates large temporaries (weight transforms,
             # quantization intermediates) that stay in the Metal buffer pool
@@ -4876,27 +4842,32 @@ class EnginePool:
                     f"releasing the freshly loaded engine "
                     f"({format_size(resident_size)})"
                 )
-                entry.engine = None
-                self._current_model_memory = max(
-                    0, self._current_model_memory - resident_size
-                )
-                try:
-                    await engine.stop()
-                except Exception as e:
-                    logger.warning(
-                        f"Error stopping orphaned engine for {model_id}: {e}"
-                    )
-                gc.collect()
-                await loop.run_in_executor(
-                    get_mlx_executor(),
-                    lambda: (mx.synchronize(), mx.clear_cache()),
-                )
+                engine_stopped = True
+                await self._stop_uncommitted_engine(engine, model_id, "orphaned")
                 raise ModelLoadingError(
                     model_id,
                     f"Model '{model_id}' was removed or replaced while it "
                     "was loading; the loaded engine was released. Retry "
                     "the request.",
                 )
+
+            if entry.abort_loading:
+                logger.warning(f"Model load aborted by memory enforcer: {model_id}")
+                engine_stopped = True
+                await self._stop_uncommitted_engine(engine, model_id, "aborted")
+                raise ModelLoadingError(
+                    model_id,
+                    f"Model '{model_id}' load aborted: process memory limit exceeded",
+                )
+
+            entry.engine = engine
+            entry.last_access = time.time()
+            self._current_model_memory += resident_size
+            load_completed = True
+            self._clear_load_failure(entry)
+            self._ensure_gpu_keep_warm_task()
+            if self._process_memory_enforcer is not None:
+                self._process_memory_enforcer._propagate_memory_limit()
 
             logger.info(
                 f"Loaded model: {model_id} "
@@ -4907,9 +4878,15 @@ class EnginePool:
             )
         except asyncio.CancelledError:
             if not load_completed:
+                if engine is not None and engine_started and not engine_stopped:
+                    engine_stopped = True
+                    await self._stop_uncommitted_engine(engine, model_id, "cancelled")
                 self._schedule_failed_load_reclaim(model_id, pre_load_memory)
             raise
         except Exception as exc:
+            if not load_completed and engine is not None and not engine_stopped:
+                engine_stopped = True
+                await self._stop_uncommitted_engine(engine, model_id, "failed")
             # A failed load can leave tens of GB of just-loaded weights
             # reachable only through the propagating exception's traceback
             # frames (loader-internal locals). Running gc/clear_cache

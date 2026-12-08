@@ -79,6 +79,104 @@ def _loop_message_queries(queries: dict, core: range, out: dict) -> None:
         )
 
 
+def _map_original_common(
+    weights: dict,
+    *,
+    keep_vision: bool,
+    hidden: int,
+    strict_unknown: bool,
+) -> tuple[dict, dict[int, dict], dict]:
+    renames = {
+        "embed.weight": "model.embed.weight",
+        "embed_norm.weight": "model.embed_norm.weight",
+        "norm.weight": "model.norm.weight",
+        "unembed.weight": "lm_head.weight",
+    }
+    out: dict = {}
+    per_layer: dict[int, dict] = {}
+    loop_queries: dict = {}
+    for key, value in weights.items():
+        if key.startswith(_VISUAL_PREFIX):
+            if keep_vision:
+                out[_vision_name(key)] = value
+            continue
+        if not key.startswith(_PREFIX):
+            continue
+        name = key[len(_PREFIX) :]
+        if name in renames:
+            out[renames[name]] = value
+        elif name.startswith("attn_res.attn_queries."):
+            idx = int(name.rsplit(".", 1)[1]) + 1
+            out[f"model.layers.{idx}.attn_input.query"] = value.reshape(-1, hidden).astype(
+                mx.float32
+            )
+        elif name.startswith("attn_res.mlp_queries."):
+            idx = int(name.rsplit(".", 1)[1])
+            out[f"model.layers.{idx}.mlp_input.query"] = value.reshape(-1, hidden).astype(
+                mx.float32
+            )
+        elif name == "attn_res.output_query":
+            out["model.final_input.query"] = value.reshape(-1, hidden).astype(mx.float32)
+        elif name in _LOOP_QUERIES:
+            loop_queries[name] = value
+        elif name.startswith("layers."):
+            _, idx, rest = name.split(".", 2)
+            per_layer.setdefault(int(idx), {})[rest] = value
+        elif strict_unknown:
+            raise ValueError(f"Unmapped Inkling 2 tensor: {key}")
+    return out, per_layer, loop_queries
+
+
+def _map_layer_common(
+    out: dict, d: dict, idx: int, hidden: int, kernel: int, sliding: bool
+) -> None:
+    pre = f"model.layers.{idx}."
+    if sliding:
+        out[pre + "attn.in_proj.weight"] = mx.concatenate(
+            [
+                d.pop("attn.wq_du.weight"),
+                d.pop("attn.wk_dv.weight"),
+                d.pop("attn.wv_dv.weight"),
+                d.pop("attn.wr_du.weight"),
+                d.pop("attn.gate_attn.weight"),
+                d.pop("attn.attn_sink_proj.weight"),
+            ],
+            axis=0,
+        )
+        out[pre + "attn.k_conv"] = d.pop("attn.k_sconv.weight").reshape(-1, kernel)
+        out[pre + "attn.v_conv"] = d.pop("attn.v_sconv.weight").reshape(-1, kernel)
+        out[pre + "attn_norm.weight"] = d.pop("attn_norm.weight")
+    else:
+        out[pre + "attn.q_proj.weight"] = mx.concatenate(
+            [
+                d.pop("attn.wq_du.weight"),
+                d.pop("attn.wr_du.weight"),
+                d.pop("attn.gate_attn.weight"),
+                d.pop("attn.attn_sink_proj.weight"),
+            ],
+            axis=0,
+        )
+        out[pre + "attn.k_proj.weight"] = mx.concatenate(
+            [d.pop("attn.wk_dv.weight"), d.pop("attn.k_sconv.weight_proj")], axis=0
+        )
+        out[pre + "attn.v_proj.weight"] = mx.concatenate(
+            [d.pop("attn.wv_dv.weight"), d.pop("attn.v_sconv.weight_proj")], axis=0
+        )
+        out[pre + "attn.k_static"] = d.pop("attn.k_sconv.static_w")
+        out[pre + "attn.v_static"] = d.pop("attn.v_sconv.static_w")
+        for n in ("q", "k", "v"):
+            out[pre + f"{n}_input_norm.weight"] = d.pop(f"{n}_input_norm.weight")
+    out[pre + "attn.o_proj.weight"] = d.pop("attn.wo_ud.weight")
+    out[pre + "attn.q_scale"] = d.pop("attn.q_l2_clip.scale")
+    out[pre + "attn.r_scale"] = d.pop("attn.rel_l2_clip.scale")
+    out[pre + "attn.rel_proj"] = d.pop("attn.rel_logits_proj.proj")
+    out[pre + "attn_conv"] = d.pop("attn_sconv.weight").reshape(hidden, kernel)
+    out[pre + "mlp_conv"] = d.pop("mlp_sconv.weight").reshape(hidden, kernel)
+    out[pre + "mlp_norm.weight"] = d.pop("mlp_norm.weight")
+    out[pre + "mlp.router_weight"] = d.pop("mlp.gate.weight").astype(mx.float32)
+    out[pre + "mlp.router_bias"] = d.pop("mlp.gate.bias").astype(mx.float32)
+
+
 def sanitize_weights(model, weights: dict) -> tuple[dict, dict]:
     """Returns the mapped weights and the routed-expert format per layer."""
     if is_mlx_vlm_layout(weights):
@@ -91,95 +189,13 @@ def sanitize_weights(model, weights: dict) -> tuple[dict, dict]:
     has_vision = getattr(model, "vision_tower", None) is not None
     hidden = args.hidden_size
     k = args.sconv_kernel_size
-    out: dict = {}
+    out, per_layer, loop_queries = _map_original_common(
+        weights, keep_vision=has_vision, hidden=hidden, strict_unknown=False
+    )
     formats: dict[int, str] = {}
-    per_layer: dict[int, dict] = {}
-    loop_queries: dict = {}
-    for key, value in weights.items():
-        if key.startswith(_VISUAL_PREFIX):
-            if has_vision:
-                out[_vision_name(key)] = value
-            continue
-        if not key.startswith(_PREFIX):
-            continue
-        name = key[len(_PREFIX) :]
-        if name == "embed.weight":
-            out["model.embed.weight"] = value
-        elif name == "embed_norm.weight":
-            out["model.embed_norm.weight"] = value
-        elif name == "norm.weight":
-            out["model.norm.weight"] = value
-        elif name == "unembed.weight":
-            out["lm_head.weight"] = value
-        elif name.startswith("attn_res.attn_queries."):
-            # attn_queries[i] belongs to layer i + 1 (layer 0 has none).
-            idx = int(name.rsplit(".", 1)[1]) + 1
-            out[f"model.layers.{idx}.attn_input.query"] = value.reshape(
-                -1, hidden
-            ).astype(mx.float32)
-        elif name.startswith("attn_res.mlp_queries."):
-            idx = int(name.rsplit(".", 1)[1])
-            out[f"model.layers.{idx}.mlp_input.query"] = value.reshape(
-                -1, hidden
-            ).astype(mx.float32)
-        elif name == "attn_res.output_query":
-            out["model.final_input.query"] = value.reshape(-1, hidden).astype(
-                mx.float32
-            )
-        elif name in _LOOP_QUERIES:
-            loop_queries[name] = value
-        elif name.startswith("layers."):
-            _, idx, rest = name.split(".", 2)
-            per_layer.setdefault(int(idx), {})[rest] = value
-
     for idx, d in per_layer.items():
         pre = f"model.layers.{idx}."
-        if args.is_sliding(idx):
-            out[pre + "attn.in_proj.weight"] = mx.concatenate(
-                [
-                    d.pop("attn.wq_du.weight"),
-                    d.pop("attn.wk_dv.weight"),
-                    d.pop("attn.wv_dv.weight"),
-                    d.pop("attn.wr_du.weight"),
-                    d.pop("attn.gate_attn.weight"),
-                    d.pop("attn.attn_sink_proj.weight"),
-                ],
-                axis=0,
-            )
-            out[pre + "attn.k_conv"] = d.pop("attn.k_sconv.weight").reshape(-1, k)
-            out[pre + "attn.v_conv"] = d.pop("attn.v_sconv.weight").reshape(-1, k)
-            out[pre + "attn_norm.weight"] = d.pop("attn_norm.weight")
-        else:
-            out[pre + "attn.q_proj.weight"] = mx.concatenate(
-                [
-                    d.pop("attn.wq_du.weight"),
-                    d.pop("attn.wr_du.weight"),
-                    d.pop("attn.gate_attn.weight"),
-                    d.pop("attn.attn_sink_proj.weight"),
-                ],
-                axis=0,
-            )
-            out[pre + "attn.k_proj.weight"] = mx.concatenate(
-                [d.pop("attn.wk_dv.weight"), d.pop("attn.k_sconv.weight_proj")],
-                axis=0,
-            )
-            out[pre + "attn.v_proj.weight"] = mx.concatenate(
-                [d.pop("attn.wv_dv.weight"), d.pop("attn.v_sconv.weight_proj")],
-                axis=0,
-            )
-            out[pre + "attn.k_static"] = d.pop("attn.k_sconv.static_w")
-            out[pre + "attn.v_static"] = d.pop("attn.v_sconv.static_w")
-            for n in ("q", "k", "v"):
-                out[pre + f"{n}_input_norm.weight"] = d.pop(f"{n}_input_norm.weight")
-        out[pre + "attn.o_proj.weight"] = d.pop("attn.wo_ud.weight")
-        out[pre + "attn.q_scale"] = d.pop("attn.q_l2_clip.scale")
-        out[pre + "attn.r_scale"] = d.pop("attn.rel_l2_clip.scale")
-        out[pre + "attn.rel_proj"] = d.pop("attn.rel_logits_proj.proj")
-        out[pre + "attn_conv"] = d.pop("attn_sconv.weight").reshape(hidden, k)
-        out[pre + "mlp_conv"] = d.pop("mlp_sconv.weight").reshape(hidden, k)
-        out[pre + "mlp_norm.weight"] = d.pop("mlp_norm.weight")
-        out[pre + "mlp.router_weight"] = d.pop("mlp.gate.weight").astype(mx.float32)
-        out[pre + "mlp.router_bias"] = d.pop("mlp.gate.bias").astype(mx.float32)
+        _map_layer_common(out, d, idx, hidden, k, args.is_sliding(idx))
         formats[idx] = _expert_tensors(d, "w13", out, pre)
         if _expert_tensors(d, "w2", out, pre) != formats[idx]:
             raise ValueError(f"Inkling 2 layer {idx} mixes expert formats")
@@ -399,46 +415,76 @@ def _vlm_experts(d: dict, out: dict, pre: str, spec) -> None:
         )
 
 
-def _vlm_layer(d: dict, idx: int, args, quant: dict, out: dict) -> None:
+def _map_layer_shared(
+    d: dict,
+    idx: int,
+    args,
+    quant_spec_for,
+    out: dict,
+    *,
+    conv_suffix: str,
+    q_scale_key: str,
+    r_scale_key: str,
+    rel_proj_key: str,
+    attn_conv_key: str,
+    mlp_conv_key: str,
+    router_bias_key: str,
+) -> str:
     pre = f"model.layers.{idx}."
     a = "self_attn."
     hidden, k = args.hidden_size, args.sconv_kernel_size
     if args.is_sliding(idx):
         parts = [_pop_linear(d, a + n) for n in _VLM_SLIDING_IN_PROJ]
-        _fuse_rows(parts, quant.get(pre + "attn.in_proj"), pre + "attn.in_proj", out)
-        out[pre + "attn.k_conv"] = d.pop(a + "k_sconv.conv.weight").reshape(-1, k)
-        out[pre + "attn.v_conv"] = d.pop(a + "v_sconv.conv.weight").reshape(-1, k)
+        _fuse_rows(parts, quant_spec_for("attn.in_proj"), pre + "attn.in_proj", out)
+        for n in ("k", "v"):
+            out[pre + f"attn.{n}_conv"] = d.pop(a + f"{n}_sconv.{conv_suffix}").reshape(-1, k)
         out[pre + "attn_norm.weight"] = d.pop("input_layernorm.weight")
     else:
         parts = [_pop_linear(d, a + n) for n in _VLM_GLOBAL_Q_PROJ]
-        _fuse_rows(parts, quant.get(pre + "attn.q_proj"), pre + "attn.q_proj", out)
+        _fuse_rows(parts, quant_spec_for("attn.q_proj"), pre + "attn.q_proj", out)
         for n in ("k", "v"):
             parts = [
                 _pop_linear(d, a + f"{n}_proj"),
                 _pop_linear(d, a + f"{n}_sconv.weight_proj"),
             ]
             path = pre + f"attn.{n}_proj"
-            _fuse_rows(parts, quant.get(path), path, out)
+            _fuse_rows(parts, quant_spec_for(f"attn.{n}_proj"), path, out)
             out[pre + f"attn.{n}_static"] = d.pop(a + f"{n}_sconv.static_weight")
         for n in ("q", "k", "v"):
             out[pre + f"{n}_input_norm.weight"] = d.pop(f"{n}_input_layernorm.weight")
     for suffix, value in _pop_linear(d, a + "o_proj").items():
         out[pre + "attn.o_proj." + suffix] = value
-    out[pre + "attn.q_scale"] = d.pop(a + "q_scale")
-    out[pre + "attn.r_scale"] = d.pop(a + "rel_scale")
-    out[pre + "attn.rel_proj"] = d.pop(a + "rel_proj")
-    out[pre + "attn_conv"] = d.pop("attn_sconv.conv.weight").reshape(hidden, k)
-    out[pre + "mlp_conv"] = d.pop("mlp_sconv.conv.weight").reshape(hidden, k)
+    out[pre + "attn.q_scale"] = d.pop(a + q_scale_key)
+    out[pre + "attn.r_scale"] = d.pop(a + r_scale_key)
+    out[pre + "attn.rel_proj"] = d.pop(a + rel_proj_key)
+    out[pre + "attn_conv"] = d.pop(attn_conv_key).reshape(hidden, k)
+    out[pre + "mlp_conv"] = d.pop(mlp_conv_key).reshape(hidden, k)
     out[pre + "mlp_norm.weight"] = d.pop("post_attention_layernorm.weight")
-    out[pre + "mlp.router_weight"] = d.pop("mlp.gate_weight").astype(mx.float32)
-    out[pre + "mlp.router_bias"] = d.pop("mlp.e_score_correction_bias").astype(
-        mx.float32
-    )
+    out[pre + "mlp.router_weight"] = d.pop("mlp.gate_weight").astype(mx.float32) if "mlp.gate_weight" in d else d.pop("mlp.gate.weight").astype(mx.float32)
+    out[pre + "mlp.router_bias"] = d.pop(router_bias_key).astype(mx.float32)
     for src, dst in (("attention_input", "attn_input"), ("mlp_input", "mlp_input")):
         if f"{src}.query" in d:
             out[pre + f"{dst}.query"] = (
                 d.pop(f"{src}.query").reshape(-1, hidden).astype(mx.float32)
             )
+    return pre
+
+
+def _vlm_layer(d: dict, idx: int, args, quant: dict, out: dict) -> None:
+    pre = _map_layer_shared(
+        d,
+        idx,
+        args,
+        lambda sub: quant.get(f"model.layers.{idx}.{sub}"),
+        out,
+        conv_suffix="conv.weight",
+        q_scale_key="q_scale",
+        r_scale_key="rel_scale",
+        rel_proj_key="rel_proj",
+        attn_conv_key="attn_sconv.conv.weight",
+        mlp_conv_key="mlp_sconv.conv.weight",
+        router_bias_key="mlp.e_score_correction_bias",
+    )
     _vlm_experts(d, out, pre, quant.get(pre + "mlp.experts.w13"))
     if "controllers.attn.down_weight" in d:
         _loop_controllers(d, out, pre)
@@ -512,47 +558,20 @@ def is_mlx_lm_layout(weights: dict) -> bool:
 
 
 def _lm_layer(d: dict, idx: int, args, spec: dict, out: dict) -> str:
-    pre = f"model.layers.{idx}."
-    a = "self_attn."
-    hidden, k = args.hidden_size, args.sconv_kernel_size
-    if args.is_sliding(idx):
-        parts = [_pop_linear(d, a + n) for n in _VLM_SLIDING_IN_PROJ]
-        _fuse_rows(parts, spec, pre + "attn.in_proj", out)
-        for n in ("k", "v"):
-            conv = d.pop(a + f"{n}_sconv.conv1d.weight")
-            out[pre + f"attn.{n}_conv"] = conv.reshape(-1, k)
-        out[pre + "attn_norm.weight"] = d.pop("input_layernorm.weight")
-    else:
-        parts = [_pop_linear(d, a + n) for n in _VLM_GLOBAL_Q_PROJ]
-        _fuse_rows(parts, spec, pre + "attn.q_proj", out)
-        for n in ("k", "v"):
-            parts = [
-                _pop_linear(d, a + f"{n}_proj"),
-                _pop_linear(d, a + f"{n}_sconv.weight_proj"),
-            ]
-            _fuse_rows(parts, spec, pre + f"attn.{n}_proj", out)
-            out[pre + f"attn.{n}_static"] = d.pop(a + f"{n}_sconv.static_weight")
-        for n in ("q", "k", "v"):
-            out[pre + f"{n}_input_norm.weight"] = d.pop(f"{n}_input_layernorm.weight")
-    for suffix, value in _pop_linear(d, a + "o_proj").items():
-        out[pre + "attn.o_proj." + suffix] = value
-    out[pre + "attn.q_scale"] = d.pop(a + "q_l2_clip.scale")
-    out[pre + "attn.r_scale"] = d.pop(a + "rel_l2_clip.scale")
-    out[pre + "attn.rel_proj"] = d.pop(a + "rel_logits_proj.proj")
-    attn_conv = d.pop("post_attention_convolution.conv1d.weight")
-    out[pre + "attn_conv"] = attn_conv.reshape(hidden, k)
-    mlp_conv = d.pop("post_mlp_convolution.conv1d.weight")
-    out[pre + "mlp_conv"] = mlp_conv.reshape(hidden, k)
-    out[pre + "mlp_norm.weight"] = d.pop("post_attention_layernorm.weight")
-    out[pre + "mlp.router_weight"] = d.pop("mlp.gate.weight").astype(mx.float32)
-    out[pre + "mlp.router_bias"] = d.pop("mlp.gate.e_score_correction_bias").astype(
-        mx.float32
+    pre = _map_layer_shared(
+        d,
+        idx,
+        args,
+        lambda _sub: spec,
+        out,
+        conv_suffix="conv1d.weight",
+        q_scale_key="q_l2_clip.scale",
+        r_scale_key="rel_l2_clip.scale",
+        rel_proj_key="rel_logits_proj.proj",
+        attn_conv_key="post_attention_convolution.conv1d.weight",
+        mlp_conv_key="post_mlp_convolution.conv1d.weight",
+        router_bias_key="mlp.gate.e_score_correction_bias",
     )
-    for src, dst in (("attention_input", "attn_input"), ("mlp_input", "mlp_input")):
-        if f"{src}.query" in d:
-            out[pre + f"{dst}.query"] = (
-                d.pop(f"{src}.query").reshape(-1, hidden).astype(mx.float32)
-            )
     for src, dst in (("gate_up_proj", "w13"), ("down_proj", "w2")):
         for name in [n for n in d if n.startswith(f"mlp.experts.{src}.")]:
             out[f"{pre}mlp.experts.{dst}.{name.rsplit('.', 1)[1]}"] = d.pop(name)

@@ -18,11 +18,12 @@ Supports:
 import contextlib
 import json
 import logging
+import os
 import re
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from transformers.utils.chat_template_utils import render_jinja_template
 
@@ -462,7 +463,21 @@ class HfCacheEntry:
     source_repo_id: str
 
 
-def _is_unsupported_model(model_path: Path) -> bool:
+_MISSING = object()
+
+
+def _read_json_dict(path: Path) -> dict[str, Any] | None:
+    try:
+        with open(path, encoding="utf-8") as f:
+            loaded = json.load(f)
+        return loaded if isinstance(loaded, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _is_unsupported_model(
+    model_path: Path, *, config: Any = _MISSING
+) -> bool:
     """
     Check if model is an unsupported type that should be skipped during discovery.
 
@@ -473,14 +488,9 @@ def _is_unsupported_model(model_path: Path) -> bool:
     Only checks top-level config fields. Multimodal models with nested
     audio_config/tts_config (e.g., MiniCPM-o) are not affected.
     """
-    config_path = model_path / "config.json"
-    if not config_path.exists():
-        return False
-
-    try:
-        with open(config_path) as f:
-            config = json.load(f)
-    except (json.JSONDecodeError, IOError):
+    if config is _MISSING:
+        config = _read_json_dict(model_path / "config.json")
+    if not isinstance(config, dict):
         return False
 
     architectures = config.get("architectures", [])
@@ -718,7 +728,7 @@ def _architecture_indicates_causal_lm(architectures: list[str]) -> bool:
     return any("causallm" in arch.lower() for arch in architectures)
 
 
-def detect_model_type(model_path: Path) -> ModelType:
+def detect_model_type(model_path: Path, *, config: Any = _MISSING) -> ModelType:
     """
     Detect model type from config.json.
 
@@ -743,14 +753,9 @@ def detect_model_type(model_path: Path) -> ModelType:
         Model type: "llm", "vlm", "embedding", "reranker", "audio_stt",
         "audio_tts", "audio_sts", or "decision"
     """
-    config_path = model_path / "config.json"
-    if not config_path.exists():
-        return "llm"
-
-    try:
-        with open(config_path) as f:
-            config = json.load(f)
-    except (json.JSONDecodeError, IOError):
+    if config is _MISSING:
+        config = _read_json_dict(model_path / "config.json")
+    if not isinstance(config, dict):
         return "llm"
 
     if decision_kind(model_path, config) is not None:
@@ -931,27 +936,29 @@ def detect_model_type(model_path: Path) -> ModelType:
     return "llm"
 
 
-def _read_chat_template_text(model_path: Path) -> str | None:
+def _read_chat_template_text(
+    model_path: Path, *, tokenizer_config: Any = _MISSING
+) -> str | None:
     """Return the chat template from chat_template.jinja or tokenizer_config.json."""
     jinja_path = model_path / "chat_template.jinja"
     if jinja_path.exists():
         with contextlib.suppress(OSError):
             return jinja_path.read_text(encoding="utf-8")
 
-    tc_path = model_path / "tokenizer_config.json"
-    if tc_path.exists():
-        try:
-            with open(tc_path) as f:
-                template = json.load(f).get("chat_template")
-        except Exception:
-            return None
+    if tokenizer_config is _MISSING:
+        tokenizer_config = _read_json_dict(model_path / "tokenizer_config.json")
+    if isinstance(tokenizer_config, dict):
+        template = tokenizer_config.get("chat_template")
         if isinstance(template, str):
             return template
     return None
 
 
 def detect_thinking_default(
-    model_path: Path, template_text: str | None = None
+    model_path: Path,
+    template_text: Any = _MISSING,
+    *,
+    config: Any = _MISSING,
 ) -> bool | None:
     """Detect a model's effective thinking default from local metadata.
 
@@ -963,7 +970,7 @@ def detect_thinking_default(
     * **False** - model suppresses thinking by default (e.g. Gemma 4).
     * **None** - template has no thinking toggle, or the probe cannot decide.
     """
-    if template_text is None:
+    if template_text is _MISSING:
         template_text = _read_chat_template_text(model_path)
 
     if not template_text or "enable_thinking" not in template_text:
@@ -972,10 +979,11 @@ def detect_thinking_default(
     # Laguna's Jinja initializes the flag to false for direct tokenizer calls,
     # while Poolside's serving recipe explicitly sets the default to true. Keep
     # discovery, the admin "Auto" toggle, and API request policy consistent.
-    try:
-        with (model_path / "config.json").open(encoding="utf-8") as config_file:
-            model_config = json.load(config_file)
-    except (OSError, json.JSONDecodeError):
+    if config is _MISSING:
+        model_config = _read_json_dict(model_path / "config.json") or {}
+    elif isinstance(config, dict):
+        model_config = config
+    else:
         model_config = {}
     if model_config.get("model_type") == "laguna":
         return True
@@ -1025,7 +1033,12 @@ _CONTEXT_LENGTH_KEYS = (
 _TOKENIZER_MAX_LENGTH_SENTINEL = 10**18
 
 
-def _read_model_context_length(model_path: Path) -> int | None:
+def _read_model_context_length(
+    model_path: Path,
+    *,
+    config: Any = _MISSING,
+    tokenizer_config: Any = _MISSING,
+) -> int | None:
     """Discover the declared context length from a model's config files.
 
     Resolution order:
@@ -1043,15 +1056,14 @@ def _read_model_context_length(model_path: Path) -> int | None:
         Positive integer context length, or ``None`` when no usable
         value was found in any of the above.
     """
-    config_path = model_path / "config.json"
-    if config_path.exists():
-        try:
-            with open(config_path, encoding="utf-8") as f:
-                model_config = json.load(f)
-        except (OSError, json.JSONDecodeError) as e:
-            logger.debug(f"Failed to read config.json for {model_path}: {e}")
-            model_config = {}
+    if config is _MISSING:
+        model_config = _read_json_dict(model_path / "config.json") or {}
+    elif isinstance(config, dict):
+        model_config = config
+    else:
+        model_config = {}
 
+    if model_config:
         for key in _CONTEXT_LENGTH_KEYS:
             value = model_config.get(key)
             if isinstance(value, int) and value > 0:
@@ -1065,15 +1077,13 @@ def _read_model_context_length(model_path: Path) -> int | None:
                     if isinstance(value, int) and value > 0:
                         return value
 
-    tc_path = model_path / "tokenizer_config.json"
-    if tc_path.exists():
-        try:
-            with open(tc_path, encoding="utf-8") as f:
-                tc = json.load(f)
-        except (OSError, json.JSONDecodeError) as e:
-            logger.debug(f"Failed to read tokenizer_config.json for {model_path}: {e}")
-            tc = {}
-
+    if tokenizer_config is _MISSING:
+        tc = _read_json_dict(model_path / "tokenizer_config.json") or {}
+    elif isinstance(tokenizer_config, dict):
+        tc = tokenizer_config
+    else:
+        tc = {}
+    if tc:
         value = tc.get("model_max_length")
         if isinstance(value, int) and 0 < value < _TOKENIZER_MAX_LENGTH_SENTINEL:
             return value
@@ -1082,7 +1092,7 @@ def _read_model_context_length(model_path: Path) -> int | None:
 
 
 def detect_preserve_thinking(
-    model_path: Path, template_text: str | None = None
+    model_path: Path, template_text: Any = _MISSING
 ) -> bool | None:
     """Detect whether a model's chat template supports ``preserve_thinking``.
 
@@ -1095,7 +1105,7 @@ def detect_preserve_thinking(
         True if the template references ``preserve_thinking`` (should be
         enabled), None otherwise (template has no such flag).
     """
-    if template_text is None:
+    if template_text is _MISSING:
         template_text = _read_chat_template_text(model_path)
 
     if not template_text or "preserve_thinking" not in template_text:
@@ -1117,14 +1127,14 @@ _DICT_KEY = re.compile(r"['\"]([^'\"]+)['\"]\s*:")
 
 
 def detect_reasoning_effort(
-    model_path: Path, template_text: str | None = None
+    model_path: Path, template_text: Any = _MISSING
 ) -> list[str] | None:
     """Return the effort levels the chat template accepts.
 
     None means the template does not read ``reasoning_effort``. An empty list
     means it reads the value but names none of the standard levels.
     """
-    if template_text is None:
+    if template_text is _MISSING:
         template_text = _read_chat_template_text(model_path)
     if not template_text or "reasoning_effort" not in template_text:
         return None
@@ -1144,7 +1154,12 @@ def detect_reasoning_effort(
     return [level for level in REASONING_EFFORT_LEVELS if level in named]
 
 
-def estimate_model_size(model_path: Path) -> int:
+def estimate_model_size(
+    model_path: Path,
+    *,
+    safetensors_entries: Any = _MISSING,
+    bin_entries: Any = _MISSING,
+) -> int:
     """
     Estimate model memory usage from safetensors/bin file sizes.
 
@@ -1159,18 +1174,28 @@ def estimate_model_size(model_path: Path) -> int:
     total_size = 0
 
     # Primary: safetensors files
-    safetensors_files = list(model_path.glob("*.safetensors"))
-    for f in safetensors_files:
-        total_size += f.stat().st_size
+    if safetensors_entries is _MISSING:
+        for f in model_path.glob("*.safetensors"):
+            total_size += f.stat().st_size
+    else:
+        for entry in safetensors_entries:
+            total_size += entry.stat(follow_symlinks=True).st_size
 
     # Fallback: .bin files (older PyTorch format)
     if total_size == 0:
-        for f in model_path.glob("*.bin"):
+        entries = (
+            model_path.glob("*.bin") if bin_entries is _MISSING else bin_entries
+        )
+        for f in entries:
             # Filter out non-weight files
             name_lower = f.name.lower()
             if "optimizer" in name_lower or "training" in name_lower:
                 continue
-            total_size += f.stat().st_size
+            total_size += (
+                f.stat().st_size
+                if bin_entries is _MISSING
+                else f.stat(follow_symlinks=True).st_size
+            )
 
     # Also check in subdirectories (some models store weights in subfolders)
     if total_size == 0:
@@ -1209,7 +1234,9 @@ _SAFETENSORS_DTYPE_BYTES = {
 }
 
 
-def _vision_weight_bytes(model_path: Path) -> int:
+def _vision_weight_bytes(
+    model_path: Path, *, safetensors_paths: Any = _MISSING
+) -> int:
     """Sum tensor bytes under known vision prefixes from safetensors headers.
 
     Reads only each shard's JSON header (dtype x shape per tensor), never the
@@ -1218,7 +1245,12 @@ def _vision_weight_bytes(model_path: Path) -> int:
     import struct
 
     total = 0
-    for shard in model_path.glob("*.safetensors"):
+    shards = (
+        model_path.glob("*.safetensors")
+        if safetensors_paths is _MISSING
+        else safetensors_paths
+    )
+    for shard in shards:
         try:
             with open(shard, "rb") as f:
                 (header_len,) = struct.unpack("<Q", f.read(8))
@@ -1243,7 +1275,12 @@ def _vision_weight_bytes(model_path: Path) -> int:
     return total
 
 
-def estimate_text_only_model_size(model_path: Path) -> int:
+def estimate_text_only_model_size(
+    model_path: Path,
+    *,
+    full_size: int | None = None,
+    safetensors_paths: Any = _MISSING,
+) -> int:
     """
     Estimate memory usage when only the language part of a VLM-shaped
     checkpoint is loaded (force_lm / model_type_override): the text loaders
@@ -1255,10 +1292,16 @@ def estimate_text_only_model_size(model_path: Path) -> int:
     :func:`estimate_model_size`.
     """
     try:
-        vision_bytes = _vision_weight_bytes(model_path)
+        vision_bytes = _vision_weight_bytes(
+            model_path, safetensors_paths=safetensors_paths
+        )
         if vision_bytes <= 0:
             return 0
-        full = estimate_model_size(model_path)
+        full = (
+            full_size
+            if full_size is not None
+            else estimate_model_size(model_path)
+        )
     except (OSError, ValueError):
         return 0
     text_only = full - int(vision_bytes * 1.05)
@@ -1291,7 +1334,9 @@ def _is_model_dir(path: Path) -> bool:
 _SHARD_FILE_RE = re.compile(r"-(\d+)-of-(\d+)\.safetensors$")
 
 
-def _missing_weight_shards(model_dir: Path) -> tuple[int, list[str], str] | None:
+def _missing_weight_shards(
+    model_dir: Path, *, safetensors_names: list[str] | None = None
+) -> tuple[int, list[str], str] | None:
     """Detect weight shards missing from an incompletely downloaded checkpoint.
 
     An interrupted download leaves config.json (fetched first) plus a subset of
@@ -1306,6 +1351,9 @@ def _missing_weight_shards(model_dir: Path) -> tuple[int, list[str], str] | None
     """
     idx_path = model_dir / "model.safetensors.index.json"
     index_missing: tuple[int, list[str]] | None = None
+    safetensors_set = (
+        set(safetensors_names) if safetensors_names is not None else None
+    )
     if idx_path.is_file():
         try:
             index = json.loads(idx_path.read_text())
@@ -1331,13 +1379,25 @@ def _missing_weight_shards(model_dir: Path) -> tuple[int, list[str], str] | None
             if referenced_shards:
                 # Resolve shard values against the model dir (the HF index
                 # convention), so ./-prefixed or subpath entries are handled.
-                missing = sorted(
-                    {
-                        value
-                        for value in referenced_shards
-                        if not (model_dir / value).is_file()
-                    }
-                )
+                if safetensors_set is not None:
+                    missing = sorted(
+                        {
+                            value
+                            for value in referenced_shards
+                            if (
+                                value not in safetensors_set
+                                and not (model_dir / value).is_file()
+                            )
+                        }
+                    )
+                else:
+                    missing = sorted(
+                        {
+                            value
+                            for value in referenced_shards
+                            if not (model_dir / value).is_file()
+                        }
+                    )
                 if not missing:
                     return None
                 referenced_count = len(referenced_shards)
@@ -1353,14 +1413,17 @@ def _missing_weight_shards(model_dir: Path) -> tuple[int, list[str], str] | None
                 # actually present.
                 index_missing = (len(missing), missing[:3])
 
-    try:
-        shard_names = [
-            f.name
-            for f in model_dir.iterdir()
-            if f.is_file() and f.suffix == ".safetensors"
-        ]
-    except OSError:
-        return None
+    if safetensors_names is not None:
+        shard_names = safetensors_names
+    else:
+        try:
+            shard_names = [
+                f.name
+                for f in model_dir.iterdir()
+                if f.is_file() and f.suffix == ".safetensors"
+            ]
+        except OSError:
+            return None
     groups: dict[tuple[str, str], set[int]] = {}
     for name in shard_names:
         m = _SHARD_FILE_RE.search(name)
@@ -1782,11 +1845,32 @@ def _register_model(
         )
         return
     try:
-        if _is_unsupported_model(model_dir):
+        raw_config = _read_json_dict(model_dir / "config.json")
+        if _is_unsupported_model(model_dir, config=raw_config):
             logger.info(f"Skipping unsupported model: {model_id}")
             return
 
-        incomplete = _missing_weight_shards(model_dir)
+        safetensors_entries: list[os.DirEntry[str]] = []
+        bin_entries: list[os.DirEntry[str]] = []
+        has_tc_json = False
+        try:
+            with os.scandir(model_dir) as entries:
+                for entry in entries:
+                    name = entry.name
+                    if name.endswith(".safetensors") and entry.is_file():
+                        safetensors_entries.append(entry)
+                    elif name.endswith(".bin") and entry.is_file():
+                        bin_entries.append(entry)
+                    elif name == "tokenizer_config.json":
+                        has_tc_json = True
+        except OSError:
+            safetensors_entries = []
+            bin_entries = []
+
+        safetensors_names = [entry.name for entry in safetensors_entries]
+        incomplete = _missing_weight_shards(
+            model_dir, safetensors_names=safetensors_names
+        )
         if incomplete:
             n_missing, examples, manifest = incomplete
             logger.warning(
@@ -1798,7 +1882,7 @@ def _register_model(
             )
             return
 
-        model_type = detect_model_type(model_dir)
+        model_type = detect_model_type(model_dir, config=raw_config)
         if model_type == "embedding":
             engine_type: EngineType = "embedding"
         elif model_type == "reranker":
@@ -1815,27 +1899,26 @@ def _register_model(
             engine_type = "decision"
         else:
             engine_type = "batched"
-        estimated_size = estimate_model_size(model_dir)
+        estimated_size = estimate_model_size(
+            model_dir,
+            safetensors_entries=safetensors_entries,
+            bin_entries=bin_entries,
+        )
         text_only_size = (
-            estimate_text_only_model_size(model_dir) if model_type == "vlm" else 0
+            estimate_text_only_model_size(
+                model_dir,
+                full_size=estimated_size,
+                safetensors_paths=[Path(e.path) for e in safetensors_entries],
+            )
+            if model_type == "vlm"
+            else 0
         )
 
         # Read raw config model_type for sub-type detection (e.g., OCR models)
         # and flag speculative-decoding drafters (dFlash/Assistant/MTP).
-        config_model_type = ""
-        is_helper = False
-        # The routing below reads this even when config.json does not parse.
-        _config: dict = {}
-        try:
-            import json
-            with open(model_dir / "config.json") as f:
-                loaded = json.load(f)
-            if isinstance(loaded, dict):
-                _config = loaded
-            config_model_type = _config.get("model_type", "")
-            is_helper = is_helper_model_config(_config)
-        except Exception:
-            pass
+        _config: dict = raw_config if isinstance(raw_config, dict) else {}
+        config_model_type = _config.get("model_type", "")
+        is_helper = is_helper_model_config(_config) if _config else False
 
         # Keep text-only capability metadata when selecting the VLM MTP engine.
         if model_type == "llm" and _gemma4_text_only_wants_vlm_engine(_config):
@@ -1856,11 +1939,22 @@ def _register_model(
                 model_id,
             )
 
-        template_text = _read_chat_template_text(model_dir)
-        thinking_default = detect_thinking_default(model_dir, template_text)
+        tc_config = (
+            _read_json_dict(model_dir / "tokenizer_config.json")
+            if has_tc_json
+            else None
+        )
+        template_text = _read_chat_template_text(
+            model_dir, tokenizer_config=tc_config
+        )
+        thinking_default = detect_thinking_default(
+            model_dir, template_text, config=_config
+        )
         preserve_thinking_default = detect_preserve_thinking(model_dir, template_text)
         reasoning_efforts = detect_reasoning_effort(model_dir, template_text)
-        model_context_length = _read_model_context_length(model_dir)
+        model_context_length = _read_model_context_length(
+            model_dir, config=_config, tokenizer_config=tc_config
+        )
 
         models[model_id] = DiscoveredModel(
             model_id=model_id,

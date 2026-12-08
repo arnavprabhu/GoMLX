@@ -205,6 +205,34 @@ inline void nax_aff_decode8(const device uchar* p, thread bfloat16_t* out) {
     }
 }
 
+template <int BITS, int SUBS>
+__attribute__((always_inline)) inline void nax_aff_decode_sub(
+    const device uchar* p, thread bfloat16_t* out)
+{
+    if constexpr (SUBS == 0) {
+        nax_aff_decode8<BITS>(p, out);
+    } else if constexpr (BITS == 8) {
+        const device uchar4* p4 = (const device uchar4*)p;
+        OMLX_NAX_UNROLL
+        for (int j = 0; j < 4; ++j) {
+            const uchar4 u = p4[j];
+            for (int c = 0; c < 4; ++c) out[4 * j + c] = bfloat16_t(float(u[c]));
+        }
+    } else if constexpr (BITS == 4) {
+        const uint2 wv = *(const device uint2*)p;
+        OMLX_NAX_UNROLL
+        for (int j = 0; j < 4; ++j) {
+            const uint word = (j < 2) ? wv.x : wv.y;
+            const int sh0 = (j & 1) * 16;
+            OMLX_NAX_UNROLL
+            for (int c = 0; c < 4; ++c)
+                out[4 * j + c] = bfloat16_t(float((word >> (sh0 + 4 * c)) & 15u));
+        }
+    } else {
+        nax_aff_decode16<BITS>(p, out);
+    }
+}
+
 // Affine NAX accumulator: 32 output rows starting at n0, NB <= 16 input vectors,
 // K split across S simdgroups. Exact per-group scale * (A @ Q^T) + bias * sum(x) in FP32.
 template <int K, int BITS, int GS, int S, int NB, typename W_PTR, typename S_PTR, typename B_PTR>
@@ -218,37 +246,44 @@ __attribute__((always_inline)) inline void aff_nax_accum(
     static_assert(NB >= 1 && NB <= 16, "NB must fit in one 16-row NAX tile");
     constexpr int GROUPS = K / GS;
     constexpr int ROW_BYTES = K * BITS / 8;
+    constexpr int SUBS = GS == 32 ? 1 : GS / 64;
+    constexpr int JJ = GS == 32 ? 2 : 4;
+    constexpr int WQ_LEN = GS == 32 ? 8 : 16;
+    constexpr int X_STEP = GS == 32 ? 8 : 16;
+
+    const device uchar* wrow[2][2];
+    OMLX_NAX_UNROLL
+    for (int f = 0; f < 2; ++f)
+        for (int i = 0; i < 2; ++i)
+            wrow[f][i] = (const device uchar*)w + ulong(n0 + 16 * f + fm + 8 * i) * ROW_BYTES + (X_STEP / 8 * BITS) * q4;
+    const device bfloat16_t* xrow[2];
+    OMLX_NAX_UNROLL
+    for (int i = 0; i < 2; ++i)
+        xrow[i] = x + ulong(min(fm + 8 * i, NB - 1)) * K + X_STEP * q4;
 
     acc[0] = Frag::dtype_frag_t<float>(0);
     acc[1] = Frag::dtype_frag_t<float>(0);
 
-    if constexpr (GS == 32) {
-        const device uchar* wrow[2][2];
+    for (int g = sg; g < GROUPS; g += S) {
+        Frag::dtype_frag_t<float> part[2];
+        part[0] = Frag::dtype_frag_t<float>(0);
+        part[1] = Frag::dtype_frag_t<float>(0);
+        float xsum[2] = {0.0f, 0.0f};
         OMLX_NAX_UNROLL
-        for (int f = 0; f < 2; ++f)
-            for (int i = 0; i < 2; ++i)
-                wrow[f][i] = (const device uchar*)w + ulong(n0 + 16 * f + fm + 8 * i) * ROW_BYTES + BITS * q4;
-        const device bfloat16_t* xrow[2];
-        OMLX_NAX_UNROLL
-        for (int i = 0; i < 2; ++i)
-            xrow[i] = x + ulong(min(fm + 8 * i, NB - 1)) * K + 8 * q4;
-
-        for (int g = sg; g < GROUPS; g += S) {
-            bfloat16_t wq[2][2][8];
+        for (int sb = 0; sb < SUBS; ++sb) {
+            const int kbase = g * GS + sb * (4 * X_STEP);
+            const int woff = (g * SUBS + sb) * (4 * (X_STEP / 8) * BITS);
+            bfloat16_t wq[2][2][WQ_LEN];
             OMLX_NAX_UNROLL
             for (int f = 0; f < 2; ++f)
                 for (int i = 0; i < 2; ++i)
-                    nax_aff_decode8<BITS>(wrow[f][i] + g * (4 * BITS), wq[f][i]);
-            Frag::dtype_frag_t<float> part[2];
-            part[0] = Frag::dtype_frag_t<float>(0);
-            part[1] = Frag::dtype_frag_t<float>(0);
-            float xsum[2] = {0.0f, 0.0f};
+                    nax_aff_decode_sub<BITS, GS == 32 ? 0 : 1>(wrow[f][i] + woff, wq[f][i]);
             OMLX_NAX_UNROLL
-            for (int j = 0; j < 2; ++j) {
+            for (int j = 0; j < JJ; ++j) {
                 Frag::dtype_frag_t<bfloat16_t> A;
                 OMLX_NAX_UNROLL
                 for (int i = 0; i < 2; ++i) {
-                    const vec<bfloat16_t, 4> xv = *(const device vec<bfloat16_t, 4>*)(xrow[i] + 32 * g + 4 * j);
+                    const vec<bfloat16_t, 4> xv = *(const device vec<bfloat16_t, 4>*)(xrow[i] + kbase + 4 * j);
                     xsum[i] += (float(xv[0]) + float(xv[1])) + (float(xv[2]) + float(xv[3]));
                     OMLX_NAX_UNROLL
                     for (int c = 0; c < 4; ++c) A[4 * i + c] = xv[c];
@@ -260,151 +295,26 @@ __attribute__((always_inline)) inline void aff_nax_accum(
                         for (int c = 0; c < 4; ++c) B[f][4 * i + c] = wq[f][i][4 * j + c];
                 Frag::mma(part[0], part[1], A, metal::false_type{}, B[0], B[1], metal::true_type{});
             }
-            OMLX_NAX_UNROLL
-            for (int i = 0; i < 2; ++i) {
-                float xs = xsum[i];
-                xs += simd_shuffle_xor(xs, 1u);
-                xs += simd_shuffle_xor(xs, 8u);
-                xsum[i] = xs;
-            }
-            OMLX_NAX_UNROLL
-            for (int f = 0; f < 2; ++f) {
-                float sc4[4], bi4[4];
-                OMLX_NAX_UNROLL
-                for (int c = 0; c < 4; ++c) {
-                    const ulong gi = ulong(n0 + 16 * f + fn + c) * GROUPS + g;
-                    sc4[c] = float(sc[gi]); bi4[c] = float(bi[gi]);
-                }
-                OMLX_NAX_UNROLL
-                for (int i = 0; i < 2; ++i)
-                    for (int c = 0; c < 4; ++c)
-                        acc[f][4 * i + c] = fma(sc4[c], part[f][4 * i + c], fma(bi4[c], xsum[i], acc[f][4 * i + c]));
-            }
         }
-    } else { // GS == 64 or 128
-        constexpr int SUBS = GS / 64;
-        const device uchar* wrow[2][2];
         OMLX_NAX_UNROLL
-        for (int f = 0; f < 2; ++f)
+        for (int i = 0; i < 2; ++i) {
+            float xs = xsum[i];
+            xs += simd_shuffle_xor(xs, 1u);
+            xs += simd_shuffle_xor(xs, 8u);
+            xsum[i] = xs;
+        }
+        OMLX_NAX_UNROLL
+        for (int f = 0; f < 2; ++f) {
+            float sc4[4], bi4[4];
+            OMLX_NAX_UNROLL
+            for (int c = 0; c < 4; ++c) {
+                const ulong gi = ulong(n0 + 16 * f + fn + c) * GROUPS + g;
+                sc4[c] = float(sc[gi]); bi4[c] = float(bi[gi]);
+            }
+            OMLX_NAX_UNROLL
             for (int i = 0; i < 2; ++i)
-                wrow[f][i] = (const device uchar*)w + ulong(n0 + 16 * f + fm + 8 * i) * ROW_BYTES + (2 * BITS) * q4;
-        const device bfloat16_t* xrow[2];
-        OMLX_NAX_UNROLL
-        for (int i = 0; i < 2; ++i)
-            xrow[i] = x + ulong(min(fm + 8 * i, NB - 1)) * K + 16 * q4;
-
-        for (int g = sg; g < GROUPS; g += S) {
-            Frag::dtype_frag_t<float> part[2];
-            part[0] = Frag::dtype_frag_t<float>(0);
-            part[1] = Frag::dtype_frag_t<float>(0);
-            float xsum[2] = {0.0f, 0.0f};
-            OMLX_NAX_UNROLL
-            for (int sb = 0; sb < SUBS; ++sb) {
-                const int kbase = g * GS + sb * 64;
-                const int woff = (g * SUBS + sb) * (8 * BITS);
-                if constexpr (BITS == 8) {
-                    uchar4 wv[2][2][4];
-                    OMLX_NAX_UNROLL
-                    for (int f = 0; f < 2; ++f)
-                        for (int i = 0; i < 2; ++i) {
-                            const device uchar4* p4 = (const device uchar4*)(wrow[f][i] + woff);
-                            wv[f][i][0] = p4[0]; wv[f][i][1] = p4[1]; wv[f][i][2] = p4[2]; wv[f][i][3] = p4[3];
-                        }
-                    OMLX_NAX_UNROLL
-                    for (int j = 0; j < 4; ++j) {
-                        Frag::dtype_frag_t<bfloat16_t> A;
-                        OMLX_NAX_UNROLL
-                        for (int i = 0; i < 2; ++i) {
-                            const vec<bfloat16_t, 4> xv = *(const device vec<bfloat16_t, 4>*)(xrow[i] + kbase + 4 * j);
-                            xsum[i] += (float(xv[0]) + float(xv[1])) + (float(xv[2]) + float(xv[3]));
-                            OMLX_NAX_UNROLL
-                            for (int c = 0; c < 4; ++c) A[4 * i + c] = xv[c];
-                        }
-                        Frag::dtype_frag_t<bfloat16_t> B[2];
-                        OMLX_NAX_UNROLL
-                        for (int f = 0; f < 2; ++f)
-                            for (int i = 0; i < 2; ++i) {
-                                const uchar4 u = wv[f][i][j];
-                                B[f][4 * i + 0] = bfloat16_t(float(u[0]));
-                                B[f][4 * i + 1] = bfloat16_t(float(u[1]));
-                                B[f][4 * i + 2] = bfloat16_t(float(u[2]));
-                                B[f][4 * i + 3] = bfloat16_t(float(u[3]));
-                            }
-                        Frag::mma(part[0], part[1], A, metal::false_type{}, B[0], B[1], metal::true_type{});
-                    }
-                } else if constexpr (BITS == 4) {
-                    uint2 wv[2][2];
-                    OMLX_NAX_UNROLL
-                    for (int f = 0; f < 2; ++f)
-                        for (int i = 0; i < 2; ++i)
-                            wv[f][i] = *(const device uint2*)(wrow[f][i] + woff);
-                    OMLX_NAX_UNROLL
-                    for (int j = 0; j < 4; ++j) {
-                        Frag::dtype_frag_t<bfloat16_t> A;
-                        OMLX_NAX_UNROLL
-                        for (int i = 0; i < 2; ++i) {
-                            const vec<bfloat16_t, 4> xv = *(const device vec<bfloat16_t, 4>*)(xrow[i] + kbase + 4 * j);
-                            xsum[i] += (float(xv[0]) + float(xv[1])) + (float(xv[2]) + float(xv[3]));
-                            OMLX_NAX_UNROLL
-                            for (int c = 0; c < 4; ++c) A[4 * i + c] = xv[c];
-                        }
-                        Frag::dtype_frag_t<bfloat16_t> B[2];
-                        OMLX_NAX_UNROLL
-                        for (int f = 0; f < 2; ++f)
-                            for (int i = 0; i < 2; ++i) {
-                                const uint word = (j < 2) ? wv[f][i].x : wv[f][i].y;
-                                const int sh0 = (j & 1) * 16;
-                                OMLX_NAX_UNROLL
-                                for (int c = 0; c < 4; ++c)
-                                    B[f][4 * i + c] = bfloat16_t(float((word >> (sh0 + 4 * c)) & 15u));
-                            }
-                        Frag::mma(part[0], part[1], A, metal::false_type{}, B[0], B[1], metal::true_type{});
-                    }
-                } else {
-                    bfloat16_t wq[2][2][16];
-                    OMLX_NAX_UNROLL
-                    for (int f = 0; f < 2; ++f)
-                        for (int i = 0; i < 2; ++i)
-                            nax_aff_decode16<BITS>(wrow[f][i] + woff, wq[f][i]);
-                    OMLX_NAX_UNROLL
-                    for (int j = 0; j < 4; ++j) {
-                        Frag::dtype_frag_t<bfloat16_t> A;
-                        OMLX_NAX_UNROLL
-                        for (int i = 0; i < 2; ++i) {
-                            const vec<bfloat16_t, 4> xv = *(const device vec<bfloat16_t, 4>*)(xrow[i] + kbase + 4 * j);
-                            xsum[i] += (float(xv[0]) + float(xv[1])) + (float(xv[2]) + float(xv[3]));
-                            OMLX_NAX_UNROLL
-                            for (int c = 0; c < 4; ++c) A[4 * i + c] = xv[c];
-                        }
-                        Frag::dtype_frag_t<bfloat16_t> B[2];
-                        OMLX_NAX_UNROLL
-                        for (int f = 0; f < 2; ++f)
-                            for (int i = 0; i < 2; ++i)
-                                for (int c = 0; c < 4; ++c) B[f][4 * i + c] = wq[f][i][4 * j + c];
-                        Frag::mma(part[0], part[1], A, metal::false_type{}, B[0], B[1], metal::true_type{});
-                    }
-                }
-            }
-            OMLX_NAX_UNROLL
-            for (int i = 0; i < 2; ++i) {
-                float xs = xsum[i];
-                xs += simd_shuffle_xor(xs, 1u);
-                xs += simd_shuffle_xor(xs, 8u);
-                xsum[i] = xs;
-            }
-            OMLX_NAX_UNROLL
-            for (int f = 0; f < 2; ++f) {
-                float sc4[4], bi4[4];
-                OMLX_NAX_UNROLL
-                for (int c = 0; c < 4; ++c) {
-                    const ulong gi = ulong(n0 + 16 * f + fn + c) * GROUPS + g;
-                    sc4[c] = float(sc[gi]); bi4[c] = float(bi[gi]);
-                }
-                OMLX_NAX_UNROLL
-                for (int i = 0; i < 2; ++i)
-                    for (int c = 0; c < 4; ++c)
-                        acc[f][4 * i + c] = fma(sc4[c], part[f][4 * i + c], fma(bi4[c], xsum[i], acc[f][4 * i + c]));
-            }
+                for (int c = 0; c < 4; ++c)
+                    acc[f][4 * i + c] = fma(sc4[c], part[f][4 * i + c], fma(bi4[c], xsum[i], acc[f][4 * i + c]));
         }
     }
 }
@@ -560,7 +470,7 @@ _GEMV_PAIR_SOURCE = r"""
     }
 """
 
-_WQB_ROPE_SOURCE = r"""
+_NAX_PROLOGUE = r"""
     using namespace omlx_nax;
     using Frag = BaseNAXFrag;
     const int sg = int(simdgroup_index_in_threadgroup);
@@ -568,7 +478,9 @@ _WQB_ROPE_SOURCE = r"""
     const short2 coord = Frag::get_coord();
     const int fm = coord.y, fn = coord.x, q4 = fn >> 2;
     const int n0 = int(threadgroup_position_in_grid.x) * 32;
+"""
 
+_WQB_ROPE_SOURCE = _NAX_PROLOGUE + r"""
     Frag::dtype_frag_t<float> acc[2];
     W_NAX(K, S, NB, x, w, sc, bi, n0, sg, fm, fn, q4, acc);
 
@@ -600,14 +512,7 @@ _WQB_ROPE_SOURCE = r"""
     }
 """
 
-_WOA_SOURCE = r"""
-    using namespace omlx_nax;
-    using Frag = BaseNAXFrag;
-    const int sg = int(simdgroup_index_in_threadgroup);
-    const uint lane = thread_index_in_simdgroup;
-    const short2 coord = Frag::get_coord();
-    const int fm = coord.y, fn = coord.x, q4 = fn >> 2;
-    const int n0 = int(threadgroup_position_in_grid.x) * 32;
+_WOA_SOURCE = _NAX_PROLOGUE + r"""
     const int grp = n0 / R;
 
     Frag::dtype_frag_t<float> acc[2];
@@ -634,15 +539,7 @@ _WOA_SOURCE = r"""
     }
 """
 
-_SHARED_DOWN_SOURCE = r"""
-    using namespace omlx_nax;
-    using Frag = BaseNAXFrag;
-    const int sg = int(simdgroup_index_in_threadgroup);
-    const uint lane = thread_index_in_simdgroup;
-    const short2 coord = Frag::get_coord();
-    const int fm = coord.y, fn = coord.x, q4 = fn >> 2;
-    const int n0 = int(threadgroup_position_in_grid.x) * 32;
-
+_SHARED_DOWN_SOURCE = _NAX_PROLOGUE + r"""
     Frag::dtype_frag_t<float> acc[2];
     S2_NAX(INTER, S, NB, hqs, sw2, ss2, sb2, n0, sg, fm, fn, q4, acc);
 
@@ -677,16 +574,9 @@ _SWIGLU_AQ_SOURCE = r"""
     hqs[idx] = bfloat16_t(act_quant_value(y, s));
 """
 
-_HEAD_BF16_SOURCE = r"""
-    using namespace omlx_nax;
-    using Frag = BaseNAXFrag;
+_HEAD_BF16_SOURCE = _NAX_PROLOGUE + r"""
     static_assert(NB >= 1 && NB <= 16, "NB must fit in one 16-row NAX tile");
     constexpr int GROUPS = K / 64;
-    const int sg = int(simdgroup_index_in_threadgroup);
-    const uint lane = thread_index_in_simdgroup;
-    const short2 coord = Frag::get_coord();
-    const int fm = coord.y, fn = coord.x, q4 = fn >> 2;
-    const int n0 = int(threadgroup_position_in_grid.x) * 32;
 
     const device bfloat16_t* wrow[2][2];
     OMLX_NAX_UNROLL

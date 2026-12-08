@@ -43,6 +43,7 @@ import mlx.core as mx
 import numpy as np
 
 from omlx.custom_kernels.nax import is_nax_available
+from omlx.patches._shared_metal import read_quantized_primitives
 
 logger = logging.getLogger(__name__)
 
@@ -50,77 +51,15 @@ logger = logging.getLogger(__name__)
 # by tests and profilers to confirm the fused paths engage).
 STATS: Counter = Counter()
 
-_QMV_HEADER = r"""
-#include <metal_simdgroup>
-#include <metal_stdlib>
-using namespace metal;
-
+_QMV_HEADER = read_quantized_primitives() + r"""
 template <int bits>
-constexpr int glm_pack_factor() {
-  return (bits == 3 || bits == 5) ? 8 : (bits == 6 ? 4 : 32 / bits);
-}
-
+constexpr int glm_pack_factor() { return get_pack_factor<bits, 32>(); }
 template <int bits>
-constexpr int glm_bytes_per_pack() {
-  return ((bits & (bits - 1)) == 0) ? 4 : (bits == 5 ? 5 : 3);
-}
-
-// Verbatim copy of MLX quantized.h load_vector (U = float).
+constexpr int glm_bytes_per_pack() { return get_bytes_per_pack<bits, 32>(); }
 template <typename T, int values_per_thread, int bits>
 inline float glm_load_vector(const device T* x, thread float* x_thread) {
-  float sum = 0;
-  if (bits == 3) {
-    for (int i = 0; i < values_per_thread; i += 8) {
-      sum += float(x[i]) + float(x[i + 1]) + float(x[i + 2]) + float(x[i + 3]) +
-          float(x[i + 4]) + float(x[i + 5]) + float(x[i + 6]) + float(x[i + 7]);
-      x_thread[i] = x[i];
-      x_thread[i + 1] = x[i + 1] / 8.0f;
-      x_thread[i + 2] = x[i + 2] / 64.0f;
-      x_thread[i + 3] = x[i + 3] / 2.0f;
-      x_thread[i + 4] = x[i + 4] / 16.0f;
-      x_thread[i + 5] = x[i + 5] / 128.0f;
-      x_thread[i + 6] = x[i + 6] / 4.0f;
-      x_thread[i + 7] = x[i + 7] / 32.0f;
-    }
-  } else if (bits == 4) {
-    for (int i = 0; i < values_per_thread; i += 4) {
-      sum += float(x[i]) + float(x[i + 1]) + float(x[i + 2]) + float(x[i + 3]);
-      x_thread[i] = x[i];
-      x_thread[i + 1] = x[i + 1] / 16.0f;
-      x_thread[i + 2] = x[i + 2] / 256.0f;
-      x_thread[i + 3] = x[i + 3] / 4096.0f;
-    }
-  } else if (bits == 5) {
-    for (int i = 0; i < values_per_thread; i += 8) {
-      sum += float(x[i]) + float(x[i + 1]) + float(x[i + 2]) + float(x[i + 3]) +
-          float(x[i + 4]) + float(x[i + 5]) + float(x[i + 6]) + float(x[i + 7]);
-      x_thread[i] = x[i];
-      x_thread[i + 1] = x[i + 1] / 32.0f;
-      x_thread[i + 2] = x[i + 2] / 4.0f;
-      x_thread[i + 3] = x[i + 3] / 128.0f;
-      x_thread[i + 4] = x[i + 4] / 16.0f;
-      x_thread[i + 5] = x[i + 5] / 2.0f;
-      x_thread[i + 6] = x[i + 6] / 64.0f;
-      x_thread[i + 7] = x[i + 7] / 8.0f;
-    }
-  } else if (bits == 6) {
-    for (int i = 0; i < values_per_thread; i += 4) {
-      sum += float(x[i]) + float(x[i + 1]) + float(x[i + 2]) + float(x[i + 3]);
-      x_thread[i] = x[i];
-      x_thread[i + 1] = x[i + 1] / 64.0f;
-      x_thread[i + 2] = x[i + 2] / 16.0f;
-      x_thread[i + 3] = x[i + 3] / 4.0f;
-    }
-  } else if (bits == 8) {
-    for (int i = 0; i < values_per_thread; i++) {
-      sum += x[i];
-      x_thread[i] = x[i];
-    }
-  }
-  return sum;
+  return load_vector<T, float, values_per_thread, bits>(x, x_thread);
 }
-
-// Verbatim copy of MLX quantized.h qdot (U = float).
 template <int values_per_thread, int bits>
 inline float glm_qdot(
     const device uint8_t* w,
@@ -128,68 +67,12 @@ inline float glm_qdot(
     float scale,
     float bias,
     float sum) {
-  float accum = 0;
-  if (bits == 3) {
-    for (int i = 0; i < (values_per_thread / 8); i++) {
-      x_thread += 8 * i;
-      w += 3 * i;
-
-      accum += (w[0] & 0x07) * x_thread[0];
-      accum += (w[0] & 0x38) * x_thread[1];
-      accum += (w[0] & 0xc0) * x_thread[2];
-      accum += (w[1] & 0x01) * (x_thread[2] * 256.0f);
-
-      accum += (w[1] & 0x0e) * x_thread[3];
-      accum += (w[1] & 0x70) * x_thread[4];
-      accum += (w[1] & 0x80) * x_thread[5];
-      accum += (w[2] & 0x03) * (x_thread[5] * 256.0f);
-
-      accum += (w[2] & 0x1c) * x_thread[6];
-      accum += (w[2] & 0xe0) * x_thread[7];
-    }
-  } else if (bits == 4) {
-    const device uint16_t* ws = (const device uint16_t*)w;
-    for (int i = 0; i < (values_per_thread / 4); i++) {
-      accum +=
-          (x_thread[4 * i] * (ws[i] & 0x000f) +
-           x_thread[4 * i + 1] * (ws[i] & 0x00f0) +
-           x_thread[4 * i + 2] * (ws[i] & 0x0f00) +
-           x_thread[4 * i + 3] * (ws[i] & 0xf000));
-    }
-  } else if (bits == 5) {
-    for (int i = 0; i < (values_per_thread / 8); i++) {
-      x_thread += 8 * i;
-      w += 5 * i;
-      accum += (w[0] & 0x1f) * x_thread[0];
-      accum += (w[0] & 0xe0) * x_thread[1];
-      accum += (w[1] & 0x3) * (x_thread[1] * 256.0f);
-      accum += (w[1] & 0x7c) * x_thread[2];
-      accum += (w[1] & 0x80) * x_thread[3];
-      accum += (w[2] & 0xf) * (x_thread[3] * 256.0f);
-      accum += (w[2] & 0xf0) * x_thread[4];
-      accum += (w[3] & 0x1) * (x_thread[4] * 256.0f);
-      accum += (w[3] & 0x3e) * x_thread[5];
-      accum += (w[3] & 0xc0) * x_thread[6];
-      accum += (w[4] & 0x7) * (x_thread[6] * 256.0f);
-      accum += (w[4] & 0xf8) * x_thread[7];
-    }
-  } else if (bits == 6) {
-    for (int i = 0; i < (values_per_thread / 4); i++) {
-      x_thread += 4 * i;
-      w += 3 * i;
-      accum += (w[0] & 0x3f) * x_thread[0];
-      accum += (w[0] & 0xc0) * x_thread[1];
-      accum += (w[1] & 0x0f) * (x_thread[1] * 256.0f);
-      accum += (w[1] & 0xf0) * x_thread[2];
-      accum += (w[2] & 0x03) * (x_thread[2] * 256.0f);
-      accum += (w[2] & 0xfc) * x_thread[3];
-    }
-  } else if (bits == 8) {
-    for (int i = 0; i < values_per_thread; i++) {
-      accum += x_thread[i] * w[i];
-    }
-  }
-  return scale * accum + sum * bias;
+  return qdot<float, values_per_thread, bits>(w, x_thread, scale, bias, sum);
+}
+template <int N, int bits>
+inline void glm_dequantize(
+    const device uint8_t* w, float scale, float bias, thread float* w_local) {
+  dequantize<float, N, bits>(w, scale, bias, w_local);
 }
 
 // qmv_fast_impl for RPS consecutive rows of one [N, K] affine matrix
@@ -262,52 +145,6 @@ inline void glm_oqh_rows(
     }
     ws += block_size * bytes_per_pack / pack_factor;
     x += block_size;
-  }
-}
-
-// Verbatim copy of MLX quantized.h dequantize (U = float) for 4/5/6/8 bits.
-template <int N, int bits>
-inline void glm_dequantize(const device uint8_t* w, float scale, float bias, thread float* w_local) {
-  const float s = float(scale);
-  const float b = float(bias);
-  if (bits == 4) {
-    float sc[2] = {s, s / 16.0f};
-    for (int i = 0; i < (N / 2); i++) {
-      w_local[2 * i] = static_cast<float>(sc[0] * (w[i] & 0x0f) + b);
-      w_local[2 * i + 1] = static_cast<float>(sc[1] * (w[i] & 0xf0) + b);
-    }
-  } else if (bits == 5) {
-    for (int i = 0; i < (N / 8); i++) {
-      w_local += 8 * i;
-      w += 5 * i;
-      w_local[0] = static_cast<float>((w[0] & 0x1f) * s + b);
-      w_local[1] =
-          static_cast<float>((((w[0] & 0xe0) >> 5) + ((w[1] & 0x3) << 3)) * s + b);
-      w_local[2] = static_cast<float>(((w[1] & 0x7c) >> 2) * s + b);
-      w_local[3] =
-          static_cast<float>((((w[1] & 0x80) >> 7) + ((w[2] & 0xf) << 1)) * s + b);
-      w_local[4] =
-          static_cast<float>((((w[2] & 0xf0) >> 4) + ((w[3] & 0x1) << 4)) * s + b);
-      w_local[5] = static_cast<float>(((w[3] & 0x3e) >> 1) * s + b);
-      w_local[6] =
-          static_cast<float>((((w[3] & 0xc0) >> 6) + ((w[4] & 0x7) << 2)) * s + b);
-      w_local[7] = static_cast<float>(((w[4] & 0xf8) >> 3) * s + b);
-    }
-  } else if (bits == 6) {
-    for (int i = 0; i < (N / 4); i++) {
-      w_local += 4 * i;
-      w += 3 * i;
-      w_local[0] = static_cast<float>((w[0] & 0x3f) * s + b);
-      w_local[1] =
-          static_cast<float>((((w[0] >> 6) & 0x03) + ((w[1] & 0x0f) << 2)) * s + b);
-      w_local[2] =
-          static_cast<float>((((w[1] >> 4) & 0x0f) + ((w[2] & 0x03) << 4)) * s + b);
-      w_local[3] = static_cast<float>(((w[2] >> 2) & 0x3f) * s + b);
-    }
-  } else if (bits == 8) {
-    for (int i = 0; i < N; i++) {
-      w_local[i] = static_cast<float>(s * w[i] + b);
-    }
   }
 }
 
@@ -433,10 +270,21 @@ inline T glm_clamped_swiglu(T gate, T up, T limit, T neg_limit) {
 """
 
 
+_SWIGLU_STORE_TAIL = r"""
+  for (int row = 0; row < RPS; row++) {
+    float gv = simd_sum(g_res[row]);
+    float uv = simd_sum(u_res[row]);
+    if (simd_lid == 0) {
+      o[row] = glm_clamped_swiglu<T>(static_cast<T>(gv), static_cast<T>(uv), lim, neg_lim);
+    }
+  }
+"""
+
 # Fused routed-expert (+ optional shared-expert) gate/up projection with the
 # clamped SwiGLU epilogue.  One threadgroup z-slice per (token, route); route
 # TOPK (when HAS_SHARED) is the shared expert.
-_GATE_UP_SOURCE = r"""
+_GATE_UP_SOURCE = (
+    r"""
   const uint simd_lid = thread_index_in_simdgroup;
   const uint simd_gid = simdgroup_index_in_threadgroup;
 #if SLOT_MAJOR
@@ -565,21 +413,17 @@ _GATE_UP_SOURCE = r"""
 #endif
   }
   device T* o = out + size_t(z) * N + out_row;
-  for (int row = 0; row < RPS; row++) {
-    float gv = simd_sum(g_res[row]);
-    float uv = simd_sum(u_res[row]);
-    if (simd_lid == 0) {
-      o[row] = glm_clamped_swiglu<T>(static_cast<T>(gv), static_cast<T>(uv), lim, neg_lim);
-    }
-  }
 """
+    + _SWIGLU_STORE_TAIL
+)
 
 
 # One token's shared-expert gate/up with the clamped SwiGLU: the shared slot
 # of the fused gate/up kernel as its own dispatch. It does not depend on the
 # router, so it runs concurrently with the router logits kernel (no barrier
 # between them) and hides that kernel's latency under its weight stream.
-_SHARED_GATE_UP_SOURCE = r"""
+_SHARED_GATE_UP_SOURCE = (
+    r"""
   const uint simd_lid = thread_index_in_simdgroup;
   const uint simd_gid = simdgroup_index_in_threadgroup;
   const int tile = int(threadgroup_position_in_grid.y);
@@ -600,14 +444,9 @@ _SHARED_GATE_UP_SOURCE = r"""
         sh_up_b + row0 * G, x, simd_lid, u_res);
   }
   device T* o = out + out_row;
-  for (int row = 0; row < RPS; row++) {
-    float gv = simd_sum(g_res[row]);
-    float uv = simd_sum(u_res[row]);
-    if (simd_lid == 0) {
-      o[row] = glm_clamped_swiglu<T>(static_cast<T>(gv), static_cast<T>(uv), lim, neg_lim);
-    }
-  }
 """
+    + _SWIGLU_STORE_TAIL
+)
 
 
 @lru_cache(maxsize=None)
@@ -952,6 +791,22 @@ def prepare_moe_views(mlp) -> None:
         _cached_expert_views(proj, tuple(arrays))
 
 
+def _shared_expert_parts(mods, n: int, k: int, dtype, shared_wide: bool):
+    parts = [_affine_parts(m) for m in mods]
+    if any(p is None for p in parts):
+        return None
+    bits, gs = parts[0][3], parts[0][4]
+    for pw, ps, _, pbits, pgs in parts:
+        if (pbits, pgs) != (bits, gs) or pw.shape[0] != n or ps.dtype != dtype:
+            return None
+    if shared_wide:
+        if bits not in (4, 5, 6, 8) or gs % 8 or k % gs or (k // gs) < 1:
+            return None
+    elif not _qmv_fast_ok(bits, gs, n, k):
+        return None
+    return parts, bits, gs
+
+
 def moe_gate_up_swiglu(
     x: mx.array,
     indices: mx.array,
@@ -1037,14 +892,10 @@ def moe_gate_up_swiglu(
     else:
         routes = [indices]
     limits = [mx.array([limit], dtype=mx.float32)]
-    if oqh == "rows":
-        g_views = _cached_expert_views(routed_gate, (gw, gs))
-        u_views = g_views if fused_gu else _cached_expert_views(routed_up, (uw, us))
-        rows = g_views + u_views
-    else:
-        g_views = _cached_expert_views(routed_gate, (gw, gs, gb))
-        u_views = g_views if fused_gu else _cached_expert_views(routed_up, (uw, us, ub))
-        rows = g_views + u_views
+    view_args = ((gw, gs), (uw, us)) if oqh == "rows" else ((gw, gs, gb), (uw, us, ub))
+    g_views = _cached_expert_views(routed_gate, view_args[0])
+    u_views = g_views if fused_gu else _cached_expert_views(routed_up, view_args[1])
+    rows = g_views + u_views
     inputs = [x] + ([x_rot] if oqh else []) + routes + limits + rows
     template = [
         ("T", x.dtype), ("K", K), ("N", N), ("TOPK", topk), ("RBITS", rbits),
@@ -1055,20 +906,10 @@ def moe_gate_up_swiglu(
     if select is not None:
         template += [("NE", E_r), ("SEL_NORM", int(bool(sel_norm) and sel_topk > 1))]
     if has_shared:
-        sparts = [_affine_parts(m) for m in (shared_gate, shared_up)]
-        if any(p is None for p in sparts):
+        checked = _shared_expert_parts((shared_gate, shared_up), N, K, x.dtype, shared_wide)
+        if checked is None:
             return None
-        (sgw, sgs, sgb, sbits, sgsz), (suw, sus, sub, subits, susz) = sparts
-        if (sbits, sgsz) != (subits, susz) or sgw.shape[0] != N or suw.shape[0] != N:
-            return None
-        if sgs.dtype != x.dtype or sus.dtype != x.dtype:
-            return None
-        if shared_wide:
-            # qmv_wide: groups decoded in 8-value sub-chunks, 8 lanes per row.
-            if sbits not in (4, 5, 6, 8) or sgsz % 8 or K % sgsz or (K // sgsz) < 1:
-                return None
-        elif not _qmv_fast_ok(sbits, sgsz, N, K):
-            return None
+        ((sgw, sgs, sgb, _, _), (suw, sus, sub, _, _)), sbits, sgsz = checked
         inputs += [sgw, sgs, sgb, suw, sus, sub]
         template += [("SBITS", sbits), ("SGS", sgsz)]
     slot_major = _slot_major(T)
@@ -1177,18 +1018,11 @@ def moe_down_combine(
     if oqh != "rows":
         template.append(("RGS", rgs))
     if has_shared:
-        sp = _affine_parts(shared_down)
-        if sp is None:
+        checked = _shared_expert_parts((shared_down,), N, K, act.dtype, shared_wide)
+        if checked is None:
             return None
-        sdw, sds, sdb, sbits, sgsz = sp
-        if sdw.shape[0] != N or sds.dtype != act.dtype:
-            return None
-        if shared_wide:
-            if shared_act.shape != (T, K) or shared_act.dtype != act.dtype:
-                return None
-            if sbits not in (4, 5, 6, 8) or sgsz % 8 or K % sgsz or K in (64, 128):
-                return None
-        elif not _qmv_fast_ok(sbits, sgsz, N, K):
+        ((sdw, sds, sdb, _, _),), sbits, sgsz = checked
+        if shared_wide and (shared_act.shape != (T, K) or shared_act.dtype != act.dtype or K in (64, 128)):
             return None
         inputs += [sdw, sds, sdb] + ([shared_act] if shared_wide else [])
         template += [("SBITS", sbits), ("SGS", sgsz)]
@@ -2764,57 +2598,10 @@ _ROUTER_LOGITS_SOURCE = r"""
 _ROUTER_SELECT_SOURCE = r"""
   const uint lane = thread_index_in_simdgroup;
   const int tok = int(threadgroup_position_in_grid.x);
-  constexpr int PER = (E + 31) / 32;
   const device float* bz = biased + size_t(tok) * E;
   const device float* sz = sig + size_t(tok) * E;
-  float vals[PER];
-  bool taken[PER];
-  for (int j = 0; j < PER; j++) {
-    const int e = j * 32 + int(lane);
-    vals[j] = e < E ? bz[e] : -INFINITY;
-    taken[j] = e >= E;
-  }
   int picked[TOPK];
-  for (int r = 0; r < TOPK; r++) {
-    // Best remaining candidate of this lane: highest value, lowest index.
-    float best = -INFINITY;
-    int best_e = 0x7fffffff;
-    for (int j = 0; j < PER; j++) {
-      const int e = j * 32 + int(lane);
-      if (!taken[j] && !isnan(vals[j]) &&
-          (best_e == 0x7fffffff || vals[j] > best || (vals[j] == best && e < best_e))) {
-        best = vals[j];
-        best_e = e;
-      }
-    }
-    for (ushort off = 16; off >= 1; off >>= 1) {
-      float ob = simd_shuffle_xor(best, off);
-      int oe = simd_shuffle_xor(best_e, off);
-      const bool other_better = oe != 0x7fffffff &&
-          (best_e == 0x7fffffff || ob > best || (ob == best && oe < best_e));
-      if (other_better) {
-        best = ob;
-        best_e = oe;
-      }
-    }
-    if (best_e == 0x7fffffff) {
-      // Only NaNs remain (uniform branch): argpartition's sort places them
-      // after every number, lowest index first.
-      for (int j = 0; j < PER; j++) {
-        const int e = j * 32 + int(lane);
-        if (!taken[j] && e < best_e) {
-          best_e = e;
-        }
-      }
-      for (ushort off = 16; off >= 1; off >>= 1) {
-        best_e = min(best_e, simd_shuffle_xor(best_e, off));
-      }
-    }
-    picked[r] = best_e;
-    if ((best_e % 32) == int(lane)) {
-      taken[best_e / 32] = true;
-    }
-  }
+  glm_router_topk<E, TOPK>(bz, lane, picked);
   if (lane == 0) {
     float total = 0.0f;
     float gathered[TOPK];
@@ -2849,6 +2636,7 @@ def _router_select_kernel():
         name="glm5_router_select",
         input_names=["sig", "biased", "scaling"],
         output_names=["indices", "scores"],
+        header=_QMV_HEADER,
         source=_ROUTER_SELECT_SOURCE,
     )
 
@@ -2897,31 +2685,16 @@ def moe_router(
     the reference for rows that the reference computes with the one-token
     gemv, or None when not covered.
     """
-    if x.ndim != 2 or weight.ndim != 2 or bias.ndim != 1:
+    if weight.ndim < 1:
         return None
-    T, K = x.shape
     E = weight.shape[0]
-    if weight.shape[1] != K or bias.shape[0] != E:
+    if not 1 <= top_k <= min(32, E):
         return None
-    if weight.dtype not in (mx.float32, mx.bfloat16) or bias.dtype != mx.float32:
+    pair = moe_router_logits(x, weight, bias)
+    if pair is None:
         return None
-    if x.dtype not in (mx.bfloat16, mx.float16, mx.float32):
-        return None
-    # Config of the reference gemv (see gemv_axbpy): bm=4, bn=1 needs
-    # E < 4096 and K < 16 * E; full 128-wide blocks and whole 16-row tiles.
-    if E < 16 or E >= 4096 or K >= 16 * E or K <= 64 or K % 128 or E % 16:
-        return None
-    if not 1 <= top_k <= min(32, E) or E > 1024:
-        return None
-    rows_per_simd = 1
-    sig, biased = _router_logits_kernel()(
-        inputs=[x, weight, bias],
-        template=[("T", x.dtype), ("K", K), ("E", E), ("ROWS_PER_SIMD", rows_per_simd)],
-        grid=(128 * (E // (4 * rows_per_simd)), T, 1),
-        threadgroup=(128, 1, 1),
-        output_shapes=[(T, E), (T, E)],
-        output_dtypes=[mx.float32, mx.float32],
-    )
+    sig, biased = pair
+    T = x.shape[0]
     threads = 32  # one simdgroup per token (eight selection rounds)
     indices, scores = _router_select_kernel()(
         inputs=[sig, biased, mx.array([scaling], dtype=mx.float32)],
@@ -2931,7 +2704,6 @@ def moe_router(
         output_shapes=[(T, top_k), (T, top_k)],
         output_dtypes=[mx.uint32, mx.float32],
     )
-    STATS["router"] += 1
     return indices, scores
 
 
@@ -2953,17 +2725,14 @@ _NAX_HEADER = r"""
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
 using namespace mpp::tensor_ops;
-"""
 
-_HC_EXPAND1_SOURCE = r"""
-  const ushort lane = thread_index_in_simdgroup;
-  const int tile = int(threadgroup_position_in_grid.x) * SIMDS + int(simdgroup_index_in_threadgroup);
-  if (tile * 32 >= D) {
-    return;
-  }
+template <int HC, int D, typename CombPtr, typename T>
+inline void glm_hc_comb_nax_mma(
+    CombPtr comb, const device T* residual, int tile, ushort lane,
+    thread short& fm, thread short& fn, thread float (&mm)[2][8]) {
   const short qid = lane >> 2;
-  const short fm = ((qid & 4) | ((lane >> 1) & 3));
-  const short fn = ((qid & 2) | (lane & 1)) * 4;
+  fm = ((qid & 4) | ((lane >> 1) & 3));
+  fn = ((qid & 2) | (lane & 1)) * 4;
   constexpr auto desc = matmul2d_descriptor(
       16, 32, 16, false, false, true, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<desc, execution_simdgroup> op;
@@ -2976,7 +2745,6 @@ _HC_EXPAND1_SOURCE = r"""
   for (short i = 0; i < 8; i++) {
     const short r = fm + (i >> 2) * 8;
     const short c = fn + (i & 3);
-    // A = comb^T (rows: output stream, cols: source stream), zero padded.
     ct_a[i] = (r < HC && c < HC) ? comb[c * HC + r] : 0.0f;
     ct_b[i] = (r < HC) ? static_cast<float>(residual[r * D + tile * 32 + c]) : 0.0f;
     ct_b[8 + i] = (r < HC) ? static_cast<float>(residual[r * D + tile * 32 + 16 + c]) : 0.0f;
@@ -2984,17 +2752,31 @@ _HC_EXPAND1_SOURCE = r"""
     ct_c[8 + i] = 0.0f;
   }
   op.run(ct_a, ct_b, ct_c);
+  for (short hh = 0; hh < 2; hh++) {
+    for (short i = 0; i < 8; i++) {
+      mm[hh][i] = ct_c[hh * 8 + i];
+    }
+  }
+}
+"""
+
+_HC_EXPAND1_SOURCE = r"""
+  const ushort lane = thread_index_in_simdgroup;
+  const int tile = int(threadgroup_position_in_grid.x) * SIMDS + int(simdgroup_index_in_threadgroup);
+  if (tile * 32 >= D) {
+    return;
+  }
+  short fm, fn;
+  float mm[2][8];
+  glm_hc_comb_nax_mma<HC, D>(comb, residual, tile, lane, fm, fn, mm);
   for (short i = 0; i < 8; i++) {
     const short r = fm + (i >> 2) * 8;
     const short c = fn + (i & 3);
     if (r < HC) {
       for (short hh = 0; hh < 2; hh++) {
         const int col = tile * 32 + hh * 16 + c;
-        const float mm = ct_c[hh * 8 + i];
-        // Separate roundings, as in the compiled reference epilogue (the
-        // MPP headers enable FP contraction for the whole kernel).
         volatile float prod = post[r] * static_cast<float>(x[col]);
-        float sum = prod + mm;
+        float sum = prod + mm[hh][i];
         out[r * D + col] = static_cast<T>(sum);
       }
     }
@@ -3416,10 +3198,7 @@ inline void glm_hc_post_comb(
 
 """
 
-_HC_POST_HEADER = _HC_POST_COMB_HEADER + r"""
-#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
-using namespace mpp::tensor_ops;
-"""
+_HC_POST_HEADER = _HC_POST_COMB_HEADER + _NAX_HEADER
 
 _HC_POST_PROLOGUE = r"""
   const ushort lane = thread_index_in_simdgroup;
@@ -3447,36 +3226,15 @@ _HC_POST_PROLOGUE = r"""
 """
 
 _HC_POST_SOURCE = _HC_POST_PROLOGUE + r"""
-  const short qid = lane >> 2;
-  const short fm = ((qid & 4) | ((lane >> 1) & 3));
-  const short fn = ((qid & 2) | (lane & 1)) * 4;
-  constexpr auto desc = matmul2d_descriptor(
-      16, 32, 16, false, false, true, matmul2d_descriptor::mode::multiply_accumulate);
-  matmul2d<desc, execution_simdgroup> op;
-  auto ct_a = op.template get_left_input_cooperative_tensor<float, float, float>();
-  auto ct_b = op.template get_right_input_cooperative_tensor<float, float, float>();
-  auto ct_c = op.template get_destination_cooperative_tensor<
-      metal::remove_addrspace_t<decltype(ct_a)>,
-      metal::remove_addrspace_t<decltype(ct_b)>,
-      float>();
-  for (short i = 0; i < 8; i++) {
-    const short r = fm + (i >> 2) * 8;
-    const short c = fn + (i & 3);
-    // A = comb^T (rows: output stream, cols: source stream), zero padded.
-    ct_a[i] = (r < HC && c < HC) ? comb[c * HC + r] : 0.0f;
-    ct_b[i] = (r < HC) ? static_cast<float>(residual[r * D + tile * 32 + c]) : 0.0f;
-    ct_b[8 + i] = (r < HC) ? static_cast<float>(residual[r * D + tile * 32 + 16 + c]) : 0.0f;
-    ct_c[i] = 0.0f;
-    ct_c[8 + i] = 0.0f;
-  }
-  op.run(ct_a, ct_b, ct_c);
+  short fm, fn;
+  float vals[2][8];
+  glm_hc_comb_nax_mma<HC, D>(comb, residual, tile, lane, fm, fn, vals);
   for (short i = 0; i < 8; i++) {
     const short r = fm + (i >> 2) * 8;
     const short c = fn + (i & 3);
     if (r < HC) {
       for (short hh = 0; hh < 2; hh++) {
-        const int col = tile * 32 + hh * 16 + c;
-        mm[r * D + col] = ct_c[hh * 8 + i];
+        mm[r * D + tile * 32 + hh * 16 + c] = vals[hh][i];
       }
     }
   }
@@ -3875,18 +3633,17 @@ _ROWS_GEMV_SOURCE = r"""
       result[r][tm] = 0.0f;
     }
   }
-  int bn = (32 * sgN + int(lane)) * 4;
-  for (int i = 0; i < N_ITER; ++i) {
+  auto accum_step = [&](int k_idx, bool bounds) {
     T inter[4][4];
     for (int tm = 0; tm < 4; tm++) {
       for (int tn = 0; tn < 4; tn++) {
-        inter[tm][tn] = mat[tm * K + bn + tn];
+        inter[tm][tn] = (!bounds || k_idx + tn < K) ? mat[tm * K + k_idx + tn] : T(0);
       }
     }
     for (int r = 0; r < ROWS; r++) {
       float v_coeff[4];
       for (int tn = 0; tn < 4; tn++) {
-        v_coeff[tn] = static_cast<float>(x[r * K + bn + tn]);
+        v_coeff[tn] = (!bounds || k_idx + tn < K) ? static_cast<float>(x[r * K + k_idx + tn]) : 0.0f;
       }
       for (int tm = 0; tm < 4; tm++) {
         for (int tn = 0; tn < 4; tn++) {
@@ -3894,26 +3651,14 @@ _ROWS_GEMV_SOURCE = r"""
         }
       }
     }
+  };
+  int bn = (32 * sgN + int(lane)) * 4;
+  for (int i = 0; i < N_ITER; ++i) {
+    accum_step(bn, false);
     bn += BLOCK_N;
   }
   if (LEFTOVER > 0) {
-    T inter[4][4];
-    for (int tm = 0; tm < 4; tm++) {
-      for (int tn = 0; tn < 4; tn++) {
-        inter[tm][tn] = bn + tn < K ? mat[tm * K + bn + tn] : T(0);
-      }
-    }
-    for (int r = 0; r < ROWS; r++) {
-      float v_coeff[4];
-      for (int tn = 0; tn < 4; tn++) {
-        v_coeff[tn] = bn + tn < K ? static_cast<float>(x[r * K + bn + tn]) : 0.0f;
-      }
-      for (int tm = 0; tm < 4; tm++) {
-        for (int tn = 0; tn < 4; tn++) {
-          result[r][tm] += inter[tm][tn] * v_coeff[tn];
-        }
-      }
-    }
+    accum_step(bn, true);
   }
   for (int r = 0; r < ROWS; r++) {
     for (int tm = 0; tm < 4; tm++) {

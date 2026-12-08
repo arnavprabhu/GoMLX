@@ -5,6 +5,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import StrEnum
+import json
+import os
+from pathlib import Path
+import tempfile
+from contextlib import suppress
 from typing import Any
 
 CLUSTER_PROTOCOL_VERSION = "1.0"
@@ -149,3 +154,34 @@ class ClusterStatus:
             },
             "warnings": list(self.warnings),
         }
+
+
+def atomic_write_json(
+    path: Path,
+    payload: dict[str, Any],
+    *,
+    prefix: str | None = None,
+    compact: bool = False,
+) -> None:
+    """Atomically write a JSON object with 0600 permissions and fsync."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(
+        prefix=prefix or f".{path.stem}.",
+        suffix=".tmp",
+        dir=path.parent,
+    )
+    try:
+        os.fchmod(descriptor, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            if compact:
+                json.dump(payload, stream, sort_keys=True, separators=(",", ":"))
+            else:
+                json.dump(payload, stream, indent=2, sort_keys=True)
+                stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        os.chmod(path, 0o600)
+    finally:
+        with suppress(FileNotFoundError):
+            os.unlink(temporary)

@@ -32,6 +32,7 @@ from ..anthropic_utils import (
     create_message_start_event,
     create_message_stop_event,
     create_text_delta_event,
+    create_thinking_delta_event,
     map_finish_reason_to_stop_reason,
 )
 
@@ -43,6 +44,11 @@ class AnthropicAdapter(BaseAdapter):
     Handles conversion between Anthropic message requests/responses
     and the internal format used by the inference engine.
     """
+
+    def __init__(self) -> None:
+        self._block_index: int = 0
+        self._open_block_type: Optional[str] = None
+        self._seen_tool_use: bool = False
 
     @property
     def name(self) -> str:
@@ -130,33 +136,69 @@ class AnthropicAdapter(BaseAdapter):
         """
         events = []
 
-        # First chunk: send message_start and content_block_start
+        def _ensure_block(block_type: str, **start_kwargs: Any) -> None:
+            if self._open_block_type is not None and self._open_block_type != block_type:
+                events.append(create_content_block_stop_event(self._block_index))
+                self._block_index += 1
+                self._open_block_type = None
+            if self._open_block_type is None:
+                events.append(
+                    create_content_block_start_event(
+                        self._block_index, block_type, **start_kwargs
+                    )
+                )
+                self._open_block_type = block_type
+
         if chunk.is_first:
+            self._block_index = 0
+            self._open_block_type = None
+            self._seen_tool_use = False
             message_id = f"msg_{uuid.uuid4().hex[:24]}"
             events.append(create_message_start_event(message_id, request.model))
-            events.append(create_content_block_start_event(0, "text"))
 
-        # Text delta
+        if chunk.reasoning_content:
+            _ensure_block("thinking")
+            events.append(
+                create_thinking_delta_event(self._block_index, chunk.reasoning_content)
+            )
+
         if chunk.text:
-            events.append(create_text_delta_event(0, chunk.text))
+            _ensure_block("text")
+            events.append(create_text_delta_event(self._block_index, chunk.text))
 
-        # Tool call delta
         if chunk.tool_call_delta:
+            tc_fn = chunk.tool_call_delta.get("function")
+            tc_id = chunk.tool_call_delta.get("id", "")
+            tc_name = chunk.tool_call_delta.get(
+                "name",
+                tc_fn.get("name", "") if isinstance(tc_fn, dict) else "",
+            )
+            _ensure_block("tool_use", id=tc_id, name=tc_name)
+            self._seen_tool_use = True
             partial_json = json.dumps(chunk.tool_call_delta)
-            events.append(create_input_json_delta_event(0, partial_json))
+            events.append(
+                create_input_json_delta_event(self._block_index, partial_json)
+            )
 
-        # Last chunk: send content_block_stop, message_delta, message_stop
         if chunk.is_last:
-            events.append(create_content_block_stop_event(0))
+            if self._open_block_type is None and self._block_index == 0:
+                events.append(create_content_block_start_event(0, "text"))
+                self._open_block_type = "text"
+            if self._open_block_type is not None:
+                events.append(create_content_block_stop_event(self._block_index))
+                self._open_block_type = None
             events.append(
                 create_message_delta_event(
                     stop_reason=map_finish_reason_to_stop_reason(
-                        chunk.finish_reason, bool(chunk.tool_call_delta)
+                        chunk.finish_reason,
+                        self._seen_tool_use or bool(chunk.tool_call_delta),
                     ),
                     output_tokens=chunk.completion_tokens,
                 )
             )
             events.append(create_message_stop_event())
+            self._block_index = 0
+            self._seen_tool_use = False
 
         return "".join(events)
 

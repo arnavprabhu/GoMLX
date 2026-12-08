@@ -18,13 +18,14 @@ from __future__ import annotations
 
 import functools
 import logging
-import sys
 import time
 
 import mlx.core as mx
 
 from omlx.custom_kernels.attention import fast as _attention_fast
 from omlx.custom_kernels.nax import is_nax_available
+
+from ._shared_metal import install_sdpa_hook
 
 logger = logging.getLogger(__name__)
 
@@ -376,21 +377,17 @@ def apply_qwen35_fa256_attention_patch(min_kv_len: int | None = None) -> bool:
             dispatch_budget=dispatch_budget,
         )
 
-    patched_any = False
+    def _make_sdpa_wrapper(original_sdpa, is_vlm: bool):
+        tag = "vlm" if is_vlm else "lm"
 
-    try:
-        from mlx_lm.models import base as mlx_base
-
-        original_lm_sdpa = mlx_base.scaled_dot_product_attention
-
-        def patched_lm_sdpa(
+        def patched_sdpa(
             queries,
             keys,
             values,
             cache,
             scale: float,
-            mask: mx.array | None,
-            sinks: mx.array | None = None,
+            mask=None,
+            sinks=None,
         ) -> mx.array:
             m1_out = _m1_d512_attention(queries, keys, values, cache, scale, mask, sinks)
             if m1_out is not None:
@@ -400,71 +397,18 @@ def apply_qwen35_fa256_attention_patch(min_kv_len: int | None = None) -> bool:
                     return attend(queries, keys, values, scale)
                 except Exception:
                     logger.warning(
-                        "fa256 steel lm kernel failed; using bounded MLX SDPA",
+                        "fa256 steel %s kernel failed; using bounded MLX SDPA",
+                        tag,
                         exc_info=True,
                     )
                     return _bounded_sdpa_fallback(
                         queries, keys, values, scale, mask, sinks
                     )
-            return original_lm_sdpa(queries, keys, values, cache, scale, mask, sinks)
+            return original_sdpa(queries, keys, values, cache, scale, mask, sinks)
 
-        mlx_base.scaled_dot_product_attention = patched_lm_sdpa
-        for mod_name, mod in list(sys.modules.items()):
-            if mod is None or not mod_name.startswith("mlx_lm.models."):
-                continue
-            if getattr(mod, "scaled_dot_product_attention", None) is original_lm_sdpa:
-                mod.scaled_dot_product_attention = patched_lm_sdpa
-        patched_any = True
-    except ImportError:
-        pass
+        return patched_sdpa
 
-    try:
-        from mlx_vlm.models import base as vlm_base
-
-        original_vlm_sdpa = getattr(vlm_base, "scaled_dot_product_attention", None)
-        if original_vlm_sdpa is not None:
-
-            def patched_vlm_sdpa(
-                queries,
-                keys,
-                values,
-                cache,
-                scale: float,
-                mask=None,
-                sinks=None,
-            ):
-                m1_out = _m1_d512_attention(
-                    queries, keys, values, cache, scale, mask, sinks
-                )
-                if m1_out is not None:
-                    return m1_out
-                if _should_route(queries, keys, cache, mask, sinks, min_kv_len):
-                    try:
-                        return attend(queries, keys, values, scale)
-                    except Exception:
-                        logger.warning(
-                            "fa256 steel vlm kernel failed; using bounded MLX SDPA",
-                            exc_info=True,
-                        )
-                        return _bounded_sdpa_fallback(
-                            queries, keys, values, scale, mask, sinks
-                        )
-                return original_vlm_sdpa(
-                    queries, keys, values, cache, scale, mask, sinks
-                )
-
-            vlm_base.scaled_dot_product_attention = patched_vlm_sdpa
-            for mod_name, mod in list(sys.modules.items()):
-                if mod is None or not mod_name.startswith("mlx_vlm.models."):
-                    continue
-                if (
-                    getattr(mod, "scaled_dot_product_attention", None)
-                    is original_vlm_sdpa
-                ):
-                    mod.scaled_dot_product_attention = patched_vlm_sdpa
-            patched_any = True
-    except ImportError:
-        pass
+    patched_any = install_sdpa_hook(_make_sdpa_wrapper)
 
     if patched_any:
         try:

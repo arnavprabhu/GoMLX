@@ -13,6 +13,7 @@ from typing import Any
 import mlx.core as mx
 
 from ... import oqh
+from .._kernel_base import cached_kernel, rel_l2_error
 from ..qwen4_exp import kernels as expert_kernels
 from . import sources
 
@@ -45,19 +46,14 @@ def _on(name: str) -> bool:
 
 
 def _kernel(name: str, inputs: list[str], outputs: list[str], source: str, **kw):
-    kernel = _KERNELS.get(name)
-    if kernel is None:
-        kernel = mx.fast.cuda_kernel(
-            name=name, input_names=inputs, output_names=outputs, source=source, **kw
-        )
-        _KERNELS[name] = kernel
-    return kernel
+    return cached_kernel(
+        _KERNELS, name, name=name, input_names=inputs, output_names=outputs, source=source, **kw
+    )
 
 
 def _differs(got: mx.array, want: mx.array) -> float:
     """Relative L2 distance of ``got`` from ``want``."""
-    got, want = got.astype(mx.float32), want.astype(mx.float32)
-    return (mx.linalg.norm(got - want) / mx.maximum(mx.linalg.norm(want), 1e-30)).item()
+    return rel_l2_error(got, want)
 
 
 def reject(name: str, why: str) -> None:

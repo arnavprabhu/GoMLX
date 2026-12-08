@@ -9,28 +9,27 @@ state is the K/V rows the chunk appended and its four conv windows.
 
 from __future__ import annotations
 
-import time
 from pathlib import Path
 
 import mlx.core as mx
 import numpy as np
 
 from ... import checkpoint
-from ...tensors import from_host, load, peak_bytes, to_host, unpack
+from ...tensors import from_host, load, to_host, unpack
 from ...wire import HostArray
+from .._stage_base import BaseStage, device_name, two_pass_warm
 from . import is_source, kernels, local_name, owner, text_config
 from .layers import Cache, Config, Layer, source_layer, unit_rms
 
 Arrays = dict[str, HostArray]
 
 
-class Stage:
+class Stage(BaseStage):
     def __init__(self, model_dir: str | Path, first: int, last: int):
         config = checkpoint.load_config(model_dir)
         self.cfg = Config.from_text(text_config(config))
         self.first, self.last = first, last
-        info = mx.device_info()
-        self.device = str(info.get("device_name") or info.get("architecture") or "")
+        self.device = device_name()
         index = checkpoint.tensors(model_dir)
         source = is_source(index)
         names: dict[int | None, list[str]] = {}
@@ -78,28 +77,8 @@ class Stage:
             )
         return mx.fast.rms_norm(rows, self.embed_norm, self.cfg.eps)
 
-    def memory_bytes(self) -> int:
-        return mx.get_active_memory()
-
-    def peak_bytes(self) -> int:
-        return peak_bytes()
-
-    def drop_layer(self) -> None:
-        """Free the weights of the last layer held."""
-        self.layers.pop()
-        self.last -= 1
-        mx.clear_cache()
-
-    def add_layer(self) -> None:
-        """Load the layer after the last one held, as the stage loaded it."""
-        self.layers.append(self._load_layer(self.last))
-        self.last += 1
-
     def new_job(self, layers: int) -> list[Cache]:
         return [Cache() for _ in range(layers)]
-
-    def trim(self, job: list, layers: int) -> None:
-        del job[layers:]
 
     def load_prefix(self, job: list, state: Arrays) -> None:
         for j, cache in enumerate(job):
@@ -148,15 +127,9 @@ class Stage:
         else:
             h, entered = self._embed(ids)[None], {}
         mx.eval(h)
-        seconds = 0.0
-        # The first pass compiles kernels; the second one is the pace.
-        for _ in range(2):
-            began = time.perf_counter()
-            self._forward(self.new_job(len(self.layers)), h, dict(entered), None)
-            mx.synchronize()
-            seconds = time.perf_counter() - began
-        mx.clear_cache()
-        return seconds
+        return two_pass_warm(
+            lambda: self._forward(self.new_job(len(self.layers)), h, dict(entered), None)
+        )
 
     def run(
         self,

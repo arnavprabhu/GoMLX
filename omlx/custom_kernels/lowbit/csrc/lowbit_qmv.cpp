@@ -119,6 +119,9 @@ void dispatch_qmv_fast_t5(
     metal::Device& d,
     const Stream& s) {
 
+    if (M <= 0 || N <= 0) {
+        return;
+    }
     std::string kname = qmv_fast_t5_kname(type_str(x.dtype()), group_size);
 
     auto kernel = get_lowbit_kernel(d, kname);
@@ -150,6 +153,10 @@ void dispatch_qmv_t5(
     const Stream& s,
     bool wide) {
 
+    if (M <= 0 || N <= 0) {
+        return;
+    }
+
     bool batch23_lut = false;
     int k_lanes = 8;
     if ((M == 2 || M == 3) && x.dtype() == float16 && group_size == 128 &&
@@ -162,7 +169,8 @@ void dispatch_qmv_t5(
             batch23_lut = true;
         }
     }
-    if (!wide && !batch23_lut) {
+    // affine_qmv_wide_t5 is only instantiated for nv in {2,3,4,5}; M=1 uses qmv_fast.
+    if ((!wide || M == 1) && !batch23_lut) {
         dispatch_qmv_fast_t5(x, w, scales, out, M, N, K, group_size, d, s);
         return;
     }
@@ -240,6 +248,9 @@ class T5QmvPrimitive : public Primitive {
         int n_groups   = static_cast<int>(scales.shape(-1));
         int K          = n_groups * group_size;
         int M          = static_cast<int>(x.size()) / K;
+        if (M <= 0 || N <= 0) {
+            return;
+        }
 
         dispatch_qmv_t5(x, w, scales, out, M, N, K, group_size, d, s, wide_);
     }
@@ -317,6 +328,9 @@ class T5QmmPrimitive : public Primitive {
         int n_groups   = static_cast<int>(scales.shape(-1));
         int K          = n_groups * group_size;
         int M          = static_cast<int>(x.size()) / K;
+        if (M <= 0 || N <= 0) {
+            return;
+        }
 
         dispatch_qmm_t5(x, w, scales, out, M, N, K, group_size, d, s);
     }
@@ -336,20 +350,43 @@ static array ensure_dtype(const array& a, Dtype dt, const Stream& s) {
     return (a.dtype() == dt) ? a : astype(a, dt, s);
 }
 
+static void validate_t5_inputs(
+    const array& x,
+    const array& w,
+    const array& scales,
+    const char* op) {
+    if (x.ndim() < 1 || w.ndim() < 2 || scales.ndim() < 2) {
+        std::ostringstream msg;
+        msg << op << ": unexpected input ranks";
+        throw std::invalid_argument(msg.str());
+    }
+    int group_size = derive_t5_group_size(w, scales);
+    int64_t K = scales.shape(-1) * group_size;
+    if (x.shape(-1) != K || w.shape(-2) != scales.shape(-2)) {
+        std::ostringstream msg;
+        msg << op << ": shape mismatch (x.shape(-1)=" << x.shape(-1)
+            << ", K=" << K << ", w.N=" << w.shape(-2)
+            << ", scales.N=" << scales.shape(-2) << ")";
+        throw std::invalid_argument(msg.str());
+    }
+}
+
 array t5_qmv(
     const array& x,
     const array& w,
     const array& scales,
     StreamOrDevice s_) {
+    validate_t5_inputs(x, w, scales, "t5_qmv");
     auto s = to_stream(s_);
     auto x_c = ensure_row_contiguous(x, s);
-    auto sc  = ensure_dtype(scales, x_c.dtype(), s);
-    int N = static_cast<int>(w.shape(-2));
+    auto w_c = ensure_row_contiguous(w, s);
+    auto sc  = ensure_row_contiguous(ensure_dtype(scales, x_c.dtype(), s), s);
+    int N = static_cast<int>(w_c.shape(-2));
     auto out_shape = x_c.shape();
     out_shape.back() = N;
     return array(out_shape, x_c.dtype(),
         std::make_shared<T5QmvPrimitive>(s, /*wide=*/false),
-        {x_c, w, sc});
+        {x_c, w_c, sc});
 }
 
 array t5_qmv_wide(
@@ -357,15 +394,17 @@ array t5_qmv_wide(
     const array& w,
     const array& scales,
     StreamOrDevice s_) {
+    validate_t5_inputs(x, w, scales, "t5_qmv_wide");
     auto s = to_stream(s_);
     auto x_c = ensure_row_contiguous(x, s);
-    auto sc  = ensure_dtype(scales, x_c.dtype(), s);
-    int N = static_cast<int>(w.shape(-2));
+    auto w_c = ensure_row_contiguous(w, s);
+    auto sc  = ensure_row_contiguous(ensure_dtype(scales, x_c.dtype(), s), s);
+    int N = static_cast<int>(w_c.shape(-2));
     auto out_shape = x_c.shape();
     out_shape.back() = N;
     return array(out_shape, x_c.dtype(),
         std::make_shared<T5QmvPrimitive>(s, /*wide=*/true),
-        {x_c, w, sc});
+        {x_c, w_c, sc});
 }
 
 array t5_qmm(
@@ -373,16 +412,18 @@ array t5_qmm(
     const array& w,
     const array& scales,
     StreamOrDevice s_) {
+    validate_t5_inputs(x, w, scales, "t5_qmm");
     auto s   = to_stream(s_);
     auto x_c = ensure_row_contiguous(x, s);
-    auto sc  = ensure_dtype(scales, x_c.dtype(), s);
-    int N = static_cast<int>(w.shape(-2));
+    auto w_c = ensure_row_contiguous(w, s);
+    auto sc  = ensure_row_contiguous(ensure_dtype(scales, x_c.dtype(), s), s);
+    int N = static_cast<int>(w_c.shape(-2));
     // Output shape: same as x but last dim replaced with N
     auto out_shape = x_c.shape();
     out_shape.back() = N;
     return array(out_shape, x_c.dtype(),
         std::make_shared<T5QmmPrimitive>(s),
-        {x_c, w, sc});
+        {x_c, w_c, sc});
 }
 
 } // namespace omlx::lowbit

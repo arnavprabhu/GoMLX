@@ -1472,11 +1472,9 @@ class Affine4KVCache(TurboQuantKVCache):
             output = self.value_codec._rotate_inverse(
                 rotated_output.astype(mx.float32)
             ).astype(queries.dtype)
-            # Copy evaluated output into a graph leaf so later layers do not
-            # retain this layer's unpacked KV workspace.
-            mx.eval(output)
-            output = mx.array(output)
-            mx.eval(output)
+            # Detach large unpacked KV workspaces so later layers do not retain them.
+            if rotated_keys.nbytes + rotated_values.nbytes >= 4 * 1024 * 1024:
+                mx.eval(output)
             return output
         rotated_keys = self.key_codec.dequantize_rotated(keys_state)
         rotated_values = self.value_codec.dequantize_rotated(values_state)
@@ -1489,11 +1487,8 @@ class Affine4KVCache(TurboQuantKVCache):
             sinks,
         )
         output = self.value_codec._rotate_inverse(rotated_output).astype(queries.dtype)
-        # Copy evaluated output into a graph leaf so later layers do not
-        # retain this layer's unpacked KV workspace.
-        mx.eval(output)
-        output = mx.array(output)
-        mx.eval(output)
+        if rotated_keys.nbytes + rotated_values.nbytes >= 4 * 1024 * 1024:
+            mx.eval(output)
         return output
 
     decode_attention = attention
@@ -1512,6 +1507,8 @@ class Affine8KVCache(Affine4KVCache):
 class BatchAffine4KVCache(BatchTurboQuantKVCache, Affine4KVCache):
     """Signed-affine cache with oMLX continuous-batching operations."""
 
+    meta_state = Affine4KVCache.meta_state
+
     def __init__(self, left_padding, bits: float | None = None, seed: int = 0):
         if not left_padding:
             raise ValueError(
@@ -1519,14 +1516,24 @@ class BatchAffine4KVCache(BatchTurboQuantKVCache, Affine4KVCache):
             )
         bits = self.bits if bits is None else bits
         super().__init__(left_padding, bits=bits, seed=seed)
-        self.offset = -self.left_padding
+        self._set_offset(
+            -self.left_padding,
+            [-lp for lp in self._left_padding_host]
+            if self._left_padding_host is not None
+            else None,
+        )
 
     @BatchTurboQuantKVCache.state.setter
     def state(self, value):
         Affine4KVCache.state.fset(self, value)
         self._row_ends = None
         self._phys_end = self.offset
-        self.offset = self._phys_end - self.left_padding
+        self._set_offset(
+            self._phys_end - self.left_padding,
+            [int(self._phys_end) - lp for lp in self._left_padding_host]
+            if self._left_padding_host is not None
+            else None,
+        )
 
     @classmethod
     def _validate_dimensions(cls, caches):
@@ -1600,4 +1607,9 @@ class BatchAffine8KVCache(BatchAffine4KVCache, Affine8KVCache):
         Affine8KVCache.state.fset(self, value)
         self._row_ends = None
         self._phys_end = self.offset
-        self.offset = self._phys_end - self.left_padding
+        self._set_offset(
+            self._phys_end - self.left_padding,
+            [int(self._phys_end) - lp for lp in self._left_padding_host]
+            if self._left_padding_host is not None
+            else None,
+        )

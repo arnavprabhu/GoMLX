@@ -86,48 +86,6 @@ class ModelArgs(BaseModelArgs):
     share_expert_swiglu_limit_list: Optional[list] = None
 
 
-def recurrent_gla(
-    q: mx.array,
-    k: mx.array,
-    v: mx.array,
-    g: mx.array,
-    scale: float,
-    h: Optional[mx.array] = None,
-) -> Tuple[mx.array, mx.array]:
-    L = q.shape[2]
-    in_dtype = q.dtype
-    # Keep the recurrent state in float32; precision loss here compounds over
-    # long prompts through repeated multiplication by exp(g) < 1.
-    exp_g = mx.exp(g)[:, None, None].astype(mx.float32)
-    q = (q * scale).astype(mx.float32)
-    k = k.astype(mx.float32)
-    v = v.astype(mx.float32)
-    if h is not None:
-        h = h.astype(mx.float32)
-    outputs = []
-    for t in range(L):
-        q_t = q[:, :, t : t + 1]
-        k_t = k[:, :, t : t + 1]
-        v_t = v[:, :, t : t + 1]
-        h_up = k_t.transpose(0, 1, 3, 2) @ v_t
-        h = h_up if h is None else h * exp_g + h_up
-        outputs.append(q_t @ h)
-    return mx.concatenate(outputs, axis=2).astype(in_dtype), h
-
-
-class GroupRMSNorm(nn.Module):
-    def __init__(self, dims: int, eps: float = 1e-5, groups: int = 1):
-        super().__init__()
-        self.weight = mx.ones((dims,))
-        self.groups = groups
-        self.eps = eps
-
-    def __call__(self, x: mx.array) -> mx.array:
-        x = mx.unflatten(x, axis=-1, shape=(self.groups, -1))
-        x = mx.fast.rms_norm(x, weight=None, eps=self.eps)
-        return self.weight * mx.flatten(x, -2)
-
-
 # Marks this build as implementing Ling's SwiGLU clamp in-source, so
 # omlx.patches.bailing_hybrid.swiglu_clamp leaves it alone.
 _omlx_swiglu_clamp_native = True
@@ -295,13 +253,11 @@ class MultiLatentAttention(nn.Module):
         if cache is not None:
             kv_latent, k_pe = cache.update_and_fetch(kv_latent, k_pe)
 
-        pe_scores = (q_pe * self.scale) @ k_pe.swapaxes(-1, -2)
-        if mask is not None:
-            pe_scores = mx.where(
-                mask,
-                pe_scores,
-                mx.array(mx.finfo(pe_scores.dtype).min, pe_scores.dtype),
-            )
+        from omlx.patches._shared_layers import gather_sparse_mla_decode_kv
+
+        _, pe_scores, _ = gather_sparse_mla_decode_kv(
+            q_pe, k_pe, kv_latent, mask, None, self.scale
+        )
 
         absorbed = L <= _ABSORBED_MAX_L
         if absorbed:
@@ -579,30 +535,19 @@ def group_expert_select(
     norm_topk_prob: bool,
     score_function: str,
 ) -> Tuple[mx.array, mx.array]:
-    in_type = gates.dtype
-    if score_function == "sigmoid":
-        scores = mx.sigmoid(gates.astype(mx.float32))
-    else:
-        scores = mx.softmax(gates.astype(mx.float32), axis=-1)
-    orig_scores = scores
-    if e_score_correction_bias is not None:
-        scores = scores + e_score_correction_bias
-    if n_group > 1:
-        scores = mx.unflatten(scores, axis=-1, shape=(n_group, -1))
-        group_scores = mx.topk(scores, 2, axis=-1).sum(axis=-1, keepdims=True)
-        k = n_group - topk_group
-        group_idx = mx.argpartition(group_scores, kth=k - 1, axis=-2)[..., :k, :]
-        scores = mx.put_along_axis(
-            scores, mx.stop_gradient(group_idx), mx.array(0.0), axis=-2
-        )
-        scores = mx.flatten(scores, -2, -1)
+    from omlx.patches._shared_layers import grouped_topk_expert_select
 
-    inds = mx.argpartition(-scores, kth=top_k - 1, axis=-1)[..., :top_k]
-    scores = mx.take_along_axis(orig_scores, inds, axis=-1)
-    if top_k > 1 and norm_topk_prob:
-        scores = scores / (scores.sum(axis=-1, keepdims=True) + 1e-20)
-    scores = scores * routed_scaling_factor
-    return inds, scores.astype(in_type)
+    inds, scores = grouped_topk_expert_select(
+        gates,
+        e_score_correction_bias,
+        top_k,
+        n_group,
+        topk_group,
+        routed_scaling_factor,
+        norm_topk_prob,
+        score_function,
+    )
+    return inds, scores.astype(gates.dtype)
 
 
 class Gate(nn.Module):

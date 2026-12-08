@@ -601,6 +601,32 @@ def _operand_bits(pair: str, half: bool) -> str:
     return f"{pair} | 0x43004300u"
 
 
+_SG8_PREAMBLE = """
+    uint tid = thread_position_in_threadgroup.x;
+    uint sg = tid / 32;
+    uint lane = tid % 32;
+    uint qid = lane >> 2;
+    uint fm = (qid & 4) | ((lane >> 1) & 3);
+    uint fn = ((qid & 2) << 1) | ((lane & 1) << 1);
+    constexpr int GROUPS = K / GS;
+    constexpr int PER = GROUPS / NSG;"""
+
+
+def _sg8_common_setup() -> str:
+    return """
+    int g_begin = int(sg) * PER;
+    bool r0 = int(fn) < M;
+    bool r1 = int(fn) + 1 < M;
+    // Step j of a 32-wide k block: A columns 2i and 2i + 1 are values j and
+    // j + 4 of the lane's eight packed values i * 8 .. i * 8 + 7, so both
+    // operands come from one shift and mask. Its x values over j are adjacent.
+    uint kx = (fm >> 1) * 8 + (fm & 1u) * 4;
+    // Lanes past the last row read row M - 1 and never store, so the hot
+    // loop has no row branches.
+    const device T* x0 = x + min(int(fn), M - 1) * K + kx;
+    const device T* x1 = x + min(int(fn) + 1, M - 1) * K + kx;"""
+
+
 def _sg8_source(mats: int, half: bool = False) -> str:
     pair4 = _operand_bits("((wds[0] >> (4 * j)) & 0x000F000Fu)", half)
     pair_split = _operand_bits(
@@ -655,28 +681,11 @@ def _sg8_source(mats: int, half: bool = False) -> str:
             float2 u2 = float2(T(sum_parts(part, 1, c, lane).x), T(sum_parts(part, 1, c, lane).y));
             float2 v = g2 / (1.0f + exp(-g2)) * u2;"""
     return f"""
-    uint tid = thread_position_in_threadgroup.x;
-    uint sg = tid / 32;
-    uint lane = tid % 32;
-    uint qid = lane >> 2;
-    uint fm = (qid & 4) | ((lane >> 1) & 3);
-    uint fn = ((qid & 2) << 1) | ((lane & 1) << 1);
-    constexpr int GROUPS = K / GS;
-    constexpr int PER = GROUPS / NSG;
+{_SG8_PREAMBLE}
     constexpr int WB = GS * BITS / 8;
     constexpr long ROW_BYTES = long(K) * BITS / 8;
-    int g_begin = int(sg) * PER;
     int nbase = int(threadgroup_position_in_grid.y) * 8 * CT;
-    bool r0 = int(fn) < M;
-    bool r1 = int(fn) + 1 < M;
-    // Step j of a 32-wide k block: A columns 2i and 2i + 1 are values j and
-    // j + 4 of the lane's eight packed values i * 8 .. i * 8 + 7, so both
-    // operands come from one shift and mask. Its x values over j are adjacent.
-    uint kx = (fm >> 1) * 8 + (fm & 1u) * 4;
-    // Lanes past the last row read row M - 1 and never store, so the hot
-    // loop has no row branches.
-    const device T* x0 = x + min(int(fn), M - 1) * K + kx;
-    const device T* x1 = x + min(int(fn) + 1, M - 1) * K + kx;
+{_sg8_common_setup()}
     auto load_words = [&](const device uchar* wg, int qd, thread uint* wds) {{
         if (BITS == 4) {{
             wds[0] = ((const device uint*)(wg + qd * 16))[fn >> 1];
@@ -1101,14 +1110,7 @@ def _sg8_group_source(ns: tuple, bits: tuple, half: bool = False) -> str:
         )
     select.append("    }")
     return f"""
-    uint tid = thread_position_in_threadgroup.x;
-    uint sg = tid / 32;
-    uint lane = tid % 32;
-    uint qid = lane >> 2;
-    uint fm = (qid & 4) | ((lane >> 1) & 3);
-    uint fn = ((qid & 2) << 1) | ((lane & 1) << 1);
-    constexpr int GROUPS = K / GS;
-    constexpr int PER = GROUPS / NSG;
+{_SG8_PREAMBLE}
     int tile = int(threadgroup_position_in_grid.y);
     const device uchar* wbase;
     const device T* sp;
@@ -1120,15 +1122,7 @@ def _sg8_group_source(ns: tuple, bits: tuple, half: bool = False) -> str:
 {chr(10).join(select)}
     const int WB = GS * wbits / 8;
     const long ROW_BYTES = long(K) * wbits / 8;
-    int g_begin = int(sg) * PER;
-    bool r0 = int(fn) < M;
-    bool r1 = int(fn) + 1 < M;
-    // Same operand order as the single-matrix kernel.
-    uint kx = (fm >> 1) * 8 + (fm & 1u) * 4;
-    // Lanes past the last row read row M - 1 and never store, so the hot
-    // loop has no row branches.
-    const device T* x0 = x + min(int(fn), M - 1) * K + kx;
-    const device T* x1 = x + min(int(fn) + 1, M - 1) * K + kx;
+{_sg8_common_setup()}
     float2 out = float2(0.0f);
     for (int g = g_begin; g < g_begin + PER; ++g) {{
         simdgroup_matrix<float, 8, 8> acc = simdgroup_matrix<float, 8, 8>(0.0f);

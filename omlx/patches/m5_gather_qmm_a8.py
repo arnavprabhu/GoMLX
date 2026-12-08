@@ -446,34 +446,30 @@ METAL_FUNC void omlx_a8_gather_nax(
           ct_b[base + 3] = quad.w;
         }
 
-        STEEL_PRAGMA_UNROLL
-        for (int hf = 0; hf < 2; ++hf) {
-          STEEL_PRAGMA_UNROLL
-          for (int r = 0; r < 2; ++r) {
-            const int mt = mt_row[hf][r];
-            const char4 quad = as_type<char4>(
-                *reinterpret_cast<const device uint32_t*>(
-                    qa + size_t(mt) * size_t(K) + size_t(g) * kA8Group +
-                    size_t(h) * 32 + size_t(cx) * 8 + size_t(o) * 4));
-            ct_a[r * 4 + 0] = quad.x;
-            ct_a[r * 4 + 1] = quad.y;
-            ct_a[r * 4 + 2] = quad.z;
-            ct_a[r * 4 + 3] = quad.w;
-          }
-          if (o == 0) {
-            if (hf == 0) {
-              op_set.run(ct_a, ct_b, acc0);
-            } else {
-              op_set.run(ct_a, ct_b, acc1);
-            }
-          } else {
-            if (hf == 0) {
-              op.run(ct_a, ct_b, acc0);
-            } else {
-              op.run(ct_a, ct_b, acc1);
-            }
-          }
-        }
+#define OMLX_A8_STEP(K_BYTE_OFF, IS_ZERO_STEP)                                \
+  STEEL_PRAGMA_UNROLL                                                           \
+  for (int hf = 0; hf < 2; ++hf) {                                              \
+    STEEL_PRAGMA_UNROLL                                                         \
+    for (int r = 0; r < 2; ++r) {                                               \
+      const int mt = mt_row[hf][r];                                             \
+      const char4 quad = as_type<char4>(                                        \
+          *reinterpret_cast<const device uint32_t*>(                            \
+              qa + size_t(mt) * size_t(K) + size_t(g) * kA8Group +              \
+              size_t(K_BYTE_OFF)));                                             \
+      ct_a[r * 4 + 0] = quad.x;                                                 \
+      ct_a[r * 4 + 1] = quad.y;                                                 \
+      ct_a[r * 4 + 2] = quad.z;                                                 \
+      ct_a[r * 4 + 3] = quad.w;                                                 \
+    }                                                                           \
+    if (IS_ZERO_STEP) {                                                         \
+      if (hf == 0) { op_set.run(ct_a, ct_b, acc0); }                            \
+      else { op_set.run(ct_a, ct_b, acc1); }                                    \
+    } else {                                                                    \
+      if (hf == 0) { op.run(ct_a, ct_b, acc0); }                                \
+      else { op.run(ct_a, ct_b, acc1); }                                        \
+    }                                                                           \
+  }
+        OMLX_A8_STEP(size_t(h) * 32 + size_t(cx) * 8 + size_t(o) * 4, o == 0)
 
         if (o == 1) {
           const int sg32 = 2 * g + h;
@@ -581,34 +577,8 @@ METAL_FUNC void omlx_a8_gather_nax(
         }
       }
 
-      STEEL_PRAGMA_UNROLL
-      for (int hf = 0; hf < 2; ++hf) {
-        STEEL_PRAGMA_UNROLL
-        for (int r = 0; r < 2; ++r) {
-          const int mt = mt_row[hf][r];
-          const char4 quad = as_type<char4>(
-              *reinterpret_cast<const device uint32_t*>(
-                  qa + size_t(mt) * size_t(K) + size_t(g) * kA8Group +
-                  size_t(cx) * 16 + size_t(t) * 4));
-          ct_a[r * 4 + 0] = quad.x;
-          ct_a[r * 4 + 1] = quad.y;
-          ct_a[r * 4 + 2] = quad.z;
-          ct_a[r * 4 + 3] = quad.w;
-        }
-        if (t == 0) {
-          if (hf == 0) {
-            op_set.run(ct_a, ct_b, acc0);
-          } else {
-            op_set.run(ct_a, ct_b, acc1);
-          }
-        } else {
-          if (hf == 0) {
-            op.run(ct_a, ct_b, acc0);
-          } else {
-            op.run(ct_a, ct_b, acc1);
-          }
-        }
-      }
+      OMLX_A8_STEP(size_t(cx) * 16 + size_t(t) * 4, t == 0)
+#undef OMLX_A8_STEP
     }
 
     // GS64 scale / bias of this group for the lane's four columns, per
@@ -1065,56 +1035,42 @@ def sorted_gather_qmm_a8(
         return None
     if up is not None and not _supports_up(w, scales, biases, up, swiglu):
         return None
-    if not _supports_epilogue(
-        w, indices, swiglu, route_weights, swiglu_alpha, expert_scales
-    ):
-        return None
-    act = _ACT_G64 if group_scales else _ACT_ROW
     groups = int(x.shape[2]) // _GROUP
+    act = _ACT_G64 if group_scales else _ACT_ROW
     oai = swiglu_alpha is not None
     extended = (
-        bits != 4
-        or act != _ACT_ROW
-        or up is not None
-        or swiglu_limit is not None
-        or route_weights is not None
-        or oai
+        bits != 4 or act != _ACT_ROW or up is not None
+        or swiglu_limit is not None or route_weights is not None or oai
     )
-    # One canary verdict per kernel instantiation.
-    if extended:
-        key = (
-            "a8x",
-            x.dtype,
-            groups,
-            bits,
-            bool(swiglu),
-            up is not None,
-            swiglu_limit is not None,
-            route_weights is not None,
-            act,
-            oai,
-        )
-        if not _nax._checked(key, _self_test_extended):
-            return None
-    elif not _nax._checked(("a8", x.dtype, groups), _self_test):
+    key = (
+        ("a8x", x.dtype, groups, bits, bool(swiglu), up is not None, swiglu_limit is not None, route_weights is not None, act, oai)
+        if extended
+        else ("a8", x.dtype, groups)
+    )
+    return _check_and_launch(
+        x, w, scales, biases, indices, row_map,
+        bm=_BM_SPLIT_SWIGLU if up is not None else _BM,
+        swiglu=swiglu, init_value=init_value, up=up, swiglu_limit=swiglu_limit,
+        route_weights=route_weights, act=act, swiglu_alpha=swiglu_alpha,
+        swiglu_beta=swiglu_beta, expert_scales=expert_scales, check_key=key, bits=bits,
+    )
+
+
+def _check_and_launch(
+    x, w, scales, biases, indices, row_map,
+    *, bm, swiglu, init_value, up, swiglu_limit, route_weights, act,
+    swiglu_alpha, swiglu_beta, expert_scales, check_key, **launch_kw,
+):
+    if not _supports_epilogue(w, indices, swiglu, route_weights, swiglu_alpha, expert_scales):
+        return None
+    if not _nax._checked(check_key, _self_test_extended):
         return None
     return _launch(
-        x,
-        w,
-        scales,
-        biases,
-        indices,
-        row_map,
-        bm=_BM_SPLIT_SWIGLU if up is not None else _BM,
-        swiglu=swiglu,
-        init_value=init_value,
-        bits=bits,
-        up=up,
-        limit=swiglu_limit,
-        route_weights=route_weights,
-        act=act,
-        oai=(float(swiglu_alpha), float(swiglu_beta)) if oai else None,
-        expert_scales=expert_scales,
+        x, w, scales, biases, indices, row_map,
+        bm=bm, swiglu=swiglu, init_value=init_value, up=up, limit=swiglu_limit,
+        route_weights=route_weights, act=act,
+        oai=(float(swiglu_alpha), float(swiglu_beta)) if swiglu_alpha is not None else None,
+        expert_scales=expert_scales, **launch_kw,
     )
 
 
@@ -1204,45 +1160,20 @@ def sorted_gather_qmm_a8_mx(
         return None
     if not swiglu and (route_weights is not None or swiglu_limit is not None):
         return None
-    if not _supports_epilogue(
-        w, indices, swiglu, route_weights, swiglu_alpha, expert_scales
-    ):
-        return None
     act = _ACT_G64 if group_scales else _ACT_ROW
     bm = bm or (_BM_SPLIT_SWIGLU if up is not None else _BM)
-    oai = swiglu_alpha is not None
     key = (
-        "a8mx",
-        x.dtype,
-        int(x.shape[2]) // _GROUP,
-        fmt,
-        bool(swiglu),
-        up is not None,
-        swiglu_limit is not None,
-        route_weights is not None,
-        act,
-        bm,
-        oai,
+        "a8mx", x.dtype, int(x.shape[2]) // _GROUP, fmt, bool(swiglu),
+        up is not None, swiglu_limit is not None, route_weights is not None,
+        act, bm, swiglu_alpha is not None,
     )
-    if not _nax._checked(key, _self_test_extended):
-        return None
-    return _launch(
-        x,
-        w,
-        scales,
-        None,
-        indices,
-        row_map,
-        bm=bm,
-        swiglu=swiglu,
-        init_value=init_value,
+    return _check_and_launch(
+        x, w, scales, None, indices, row_map,
+        bm=bm, swiglu=swiglu, init_value=init_value,
         up=None if up is None else (up[0], up[1], None),
-        limit=swiglu_limit,
-        route_weights=route_weights,
-        act=act,
-        fmt=fmt,
-        oai=(float(swiglu_alpha), float(swiglu_beta)) if oai else None,
-        expert_scales=expert_scales,
+        swiglu_limit=swiglu_limit, route_weights=route_weights, act=act,
+        swiglu_alpha=swiglu_alpha, swiglu_beta=swiglu_beta,
+        expert_scales=expert_scales, check_key=key, fmt=fmt,
     )
 
 
@@ -1339,69 +1270,19 @@ _CANARY_TOKENS = 16
 _CANARY_TOLERANCE = 0.1  # of the reference's max, well above the A8 error (~2%)
 
 
-def _self_test(key: tuple):
-    """True when the fused kernel is within the A8 error of the A16 reference
-    on a canary; False when it raises or misbehaves; None when it cannot be
-    evaluated here (a function transformation is being traced)."""
-    _, dtype, groups = key
-    K = groups * _GROUP
-    try:
-        N = 2 * _BN
-        k_w, k_x = mx.random.split(mx.random.key(0xA8), 2)
-        wf = (mx.random.normal((len(_CANARY_COUNTS), N, K), key=k_w) * 0.05).astype(
-            dtype
-        )
-        wq, scales, biases = mx.quantize(wf, group_size=_GROUP, bits=4)
-        idx = mx.array(
-            [e for e, n in enumerate(_CANARY_COUNTS) for _ in range(n)],
-            dtype=mx.uint32,
-        )
-        rows = int(idx.shape[0])
-        x = (mx.random.normal((_CANARY_TOKENS, 1, K), key=k_x) * 0.6).astype(dtype)
-        row_map = ((mx.arange(rows, dtype=mx.uint32) * 7 + 3) % _CANARY_TOKENS).astype(
-            mx.uint32
-        )
-        out = _launch(x, wq, scales, biases, idx, row_map, bm=_BM, swiglu=True)
-        if out is None:
-            return False
-        gate_up = mx.gather_qmm(
-            x[row_map],
-            wq,
-            scales,
-            biases,
-            rhs_indices=idx,
-            transpose=True,
-            group_size=_GROUP,
-            bits=4,
-            sorted_indices=True,
-        )
-        gate, up = mx.split(gate_up, 2, axis=-1)
-        ref = _nax.reference_activation(up, gate).astype(mx.float32)
-        err = mx.abs(out.astype(mx.float32) - ref).max().item()
-        scale = mx.abs(ref).max().item()
-        ok = err <= _CANARY_TOLERANCE * scale
-    except Exception as e:  # noqa: BLE001
-        if "transformation" in str(e):
-            return None
-        logger.warning("routed A8 self-test raised for K=%d: %s", K, e)
-        return False
-    if not ok:
-        logger.warning(
-            "routed A8 disabled for K=%d: canary max error %.3g (reference max %.3g)",
-            K,
-            err,
-            scale,
-        )
-    return ok
-
-
 _CANARY_LIMIT = 1.0  # small enough that the canary's gate and up hit the clamp
 # SwiGLU-OAI constants of MiniMax M3; the kernel takes them at run time.
 _CANARY_OAI = (1.702, 1.0)
 
 
 def _self_test_extended(key: tuple):
-    if key[0] == "a8mx":
+    if key[0] == "a8":
+        _, dtype, groups = key
+        bits, swiglu, split, clamp, weighted, act, oai = (
+            4, True, False, False, False, _ACT_ROW, False
+        )
+        fmt, bm = _FMT_AFFINE, _BM
+    elif key[0] == "a8mx":
         _, dtype, groups, fmt, swiglu, split, clamp, weighted, act, bm, oai = key
         bits = 4 if fmt == _FMT_MXFP4 else 8
     else:

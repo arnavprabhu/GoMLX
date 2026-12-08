@@ -453,6 +453,30 @@ class HFUploader:
 
         return {"username": username, "orgs": orgs}
 
+    def _iter_model_subdirs(self) -> list[Path]:
+        found: list[Path] = []
+        seen: set[str] = set()
+        for model_dir in self._model_dirs:
+            if not model_dir.exists():
+                continue
+            for subdir in sorted(model_dir.iterdir()):
+                if not subdir.is_dir():
+                    continue
+                candidates = (
+                    [subdir]
+                    if (subdir / "config.json").exists()
+                    else [
+                        child
+                        for child in sorted(subdir.iterdir())
+                        if child.is_dir() and (child / "config.json").exists()
+                    ]
+                )
+                for path in candidates:
+                    if path.name not in seen:
+                        seen.add(path.name)
+                        found.append(path)
+        return found
+
     async def list_oq_models(self) -> list[dict]:
         """Scan model directories and return oQ-quantized models.
 
@@ -462,43 +486,21 @@ class HFUploader:
 
         def _scan() -> list[dict]:
             models = []
-            seen: set[str] = set()
-
-            for model_dir in self._model_dirs:
-                if not model_dir.exists():
+            for path in self._iter_model_subdirs():
+                if not _is_oq_model(path.name):
                     continue
-                for subdir in sorted(model_dir.iterdir()):
-                    if not subdir.is_dir():
+                try:
+                    size = sum(f.stat().st_size for f in path.glob("*.safetensors"))
+                    if size == 0:
                         continue
-                    candidates = []
-                    if (subdir / "config.json").exists():
-                        candidates.append(subdir)
-                    else:
-                        for child in sorted(subdir.iterdir()):
-                            if child.is_dir() and (child / "config.json").exists():
-                                candidates.append(child)
-
-                    for path in candidates:
-                        if path.name in seen:
-                            continue
-                        seen.add(path.name)
-                        if not _is_oq_model(path.name):
-                            continue
-                        try:
-                            size = sum(
-                                f.stat().st_size
-                                for f in path.glob("*.safetensors")
-                            )
-                            if size == 0:
-                                continue
-                            models.append({
-                                "name": path.name,
-                                "path": str(path),
-                                "size": size,
-                                "size_formatted": _format_size(size),
-                            })
-                        except Exception:
-                            continue
+                    models.append({
+                        "name": path.name,
+                        "path": str(path),
+                        "size": size,
+                        "size_formatted": _format_size(size),
+                    })
+                except Exception:
+                    continue
             return models
 
         return await asyncio.to_thread(_scan)
@@ -511,34 +513,14 @@ class HFUploader:
         """
 
         def _scan() -> list[dict]:
-            models = []
-            seen: set[str] = set()
-
-            for model_dir in self._model_dirs:
-                if not model_dir.exists():
-                    continue
-                for subdir in sorted(model_dir.iterdir()):
-                    if not subdir.is_dir():
-                        continue
-                    candidates = []
-                    if (subdir / "config.json").exists():
-                        candidates.append(subdir)
-                    else:
-                        for child in sorted(subdir.iterdir()):
-                            if child.is_dir() and (child / "config.json").exists():
-                                candidates.append(child)
-
-                    for path in candidates:
-                        if path.name in seen:
-                            continue
-                        seen.add(path.name)
-                        has_readme = _has_meaningful_readme(path)
-                        models.append({
-                            "name": path.name,
-                            "path": str(path),
-                            "has_readme": has_readme,
-                        })
-            return models
+            return [
+                {
+                    "name": path.name,
+                    "path": str(path),
+                    "has_readme": _has_meaningful_readme(path),
+                }
+                for path in self._iter_model_subdirs()
+            ]
 
         return await asyncio.to_thread(_scan)
 

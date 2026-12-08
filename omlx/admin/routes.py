@@ -37,6 +37,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    ValidationError,
     field_validator,
     model_validator,
 )
@@ -1045,15 +1046,6 @@ class HFValidateTokenRequest(BaseModel):
 # =============================================================================
 
 
-def _format_cache_size(size_bytes: int) -> str:
-    """Format cache size in bytes to human-readable string (e.g., '100GB')."""
-    gb = size_bytes / (1024**3)
-    if gb >= 1:
-        return f"{gb:.0f}GB"
-    mb = size_bytes / (1024**2)
-    return f"{mb:.0f}MB"
-
-
 def _parse_hot_cache_max_size(value: str) -> int:
     """Parse hot cache max size. Hot cache does not support an auto sentinel."""
     from ..config import parse_size
@@ -1177,141 +1169,86 @@ def _entry_is_diffusion_model(entry) -> bool:
     return model_type.replace("-", "_") == "diffusion_gemma"
 
 
-def _sanitize_diffusion_settings_dict(settings: dict) -> None:
-    """Clear unsupported diffusion-lane settings before ModelSettings parsing.
+_DIFFUSION_NONE_FIELDS = (
+    "top_p",
+    "top_k",
+    "min_p",
+    "repetition_penalty",
+    "presence_penalty",
+    "enable_thinking",
+    "preserve_thinking",
+    "thinking_budget_tokens",
+    "reasoning_parser",
+    "guided_grammar",
+    "index_cache_freq",
+    "specprefill_draft_model",
+    "specprefill_keep_pct",
+    "specprefill_threshold",
+    "dflash_draft_model",
+    "dflash_draft_quant_enabled",
+    "dflash_draft_quant_weight_bits",
+    "dflash_draft_quant_group_size",
+    "dflash_draft_window_size",
+    "dflash_block_size",
+    "dflash_verify_mode",
+    "vlm_mtp_draft_model",
+    "vlm_mtp_draft_block_size",
+)
+_DIFFUSION_DEFAULTS = {
+    "force_sampling": False,
+    "thinking_budget_enabled": False,
+    "guided_grammar_enabled": False,
+    "turboquant_kv_enabled": False,
+    "turboquant_kv_scheme": "turboquant",
+    "turboquant_kv_bits": 4,
+    "turboquant_skip_last": True,
+    "moe_expert_offload_enabled": False,
+    "moe_expert_offload_resident_fraction": 0.25,
+    "specprefill_enabled": False,
+    "dflash_enabled": False,
+    "mtp_enabled": False,
+    "vlm_mtp_enabled": False,
+}
+_DIFFUSION_UNSUPPORTED_CT_KWARGS = {
+    "enable_thinking",
+    "reasoning_effort",
+    "preserve_thinking",
+}
 
-    Tool-calling settings (``max_tool_result_tokens``) are intentionally NOT
-    cleared: tool calling is prompt-driven plus output parsing and works on
-    the diffusion lane when a tool parser matches the chat template.
-    """
-    unsupported_none_fields = (
-        "top_p",
-        "top_k",
-        "min_p",
-        "repetition_penalty",
-        "presence_penalty",
-        "enable_thinking",
-        "preserve_thinking",
-        "thinking_budget_tokens",
-        "reasoning_parser",
-        "guided_grammar",
-        "index_cache_freq",
-        "specprefill_draft_model",
-        "specprefill_keep_pct",
-        "specprefill_threshold",
-        "dflash_draft_model",
-        "dflash_draft_quant_enabled",
-        "dflash_draft_quant_weight_bits",
-        "dflash_draft_quant_group_size",
-        "dflash_draft_window_size",
-        "dflash_block_size",
-        "dflash_verify_mode",
-        "vlm_mtp_draft_model",
-        "vlm_mtp_draft_block_size",
-        "lora_adapter",
-    )
-    for key in unsupported_none_fields:
-        settings[key] = None
 
-    settings["force_sampling"] = False
-    settings["thinking_budget_enabled"] = False
-    settings["guided_grammar_enabled"] = False
-    settings["turboquant_kv_enabled"] = False
-    settings["turboquant_kv_scheme"] = "turboquant"
-    settings["turboquant_kv_bits"] = 4
-    settings["turboquant_skip_last"] = True
-    settings["moe_expert_offload_enabled"] = False
-    settings["moe_expert_offload_resident_fraction"] = 0.25
-    settings["specprefill_enabled"] = False
-    settings["external_engine"] = None
-    settings["dflash_enabled"] = False
-    settings["mtp_enabled"] = False
-    settings["vlm_mtp_enabled"] = False
-
-    unsupported_ct_kwargs = {
-        "enable_thinking",
-        "reasoning_effort",
-        "preserve_thinking",
-    }
-    kwargs = settings.get("chat_template_kwargs")
+def _sanitize_diffusion_target(target, *, is_dict: bool) -> None:
+    get_val = target.get if is_dict else lambda k: getattr(target, k, None)
+    set_val = target.__setitem__ if is_dict else lambda k, v: setattr(target, k, v)
+    for key in _DIFFUSION_NONE_FIELDS:
+        set_val(key, None)
+    for key, val in _DIFFUSION_DEFAULTS.items():
+        set_val(key, val)
+    if is_dict:
+        set_val("lora_adapter", None)
+        set_val("external_engine", None)
+    kwargs = get_val("chat_template_kwargs")
     if kwargs:
         filtered_kwargs = {
-            k: v for k, v in kwargs.items() if k not in unsupported_ct_kwargs
+            k: v for k, v in kwargs.items() if k not in _DIFFUSION_UNSUPPORTED_CT_KWARGS
         }
-        settings["chat_template_kwargs"] = filtered_kwargs or None
-    forced = settings.get("forced_ct_kwargs")
+        set_val("chat_template_kwargs", filtered_kwargs or None)
+    forced = get_val("forced_ct_kwargs")
     if forced:
-        allowed = set(settings.get("chat_template_kwargs") or {})
+        allowed = set(get_val("chat_template_kwargs") or {})
         filtered_forced = [
-            k for k in forced if k not in unsupported_ct_kwargs and k in allowed
+            k for k in forced if k not in _DIFFUSION_UNSUPPORTED_CT_KWARGS and k in allowed
         ]
-        settings["forced_ct_kwargs"] = filtered_forced or None
+        set_val("forced_ct_kwargs", filtered_forced or None)
+
+
+def _sanitize_diffusion_settings_dict(settings: dict) -> None:
+    """Clear unsupported diffusion-lane settings before ModelSettings parsing."""
+    _sanitize_diffusion_target(settings, is_dict=True)
 
 
 def _sanitize_diffusion_model_settings(settings) -> None:
-    """Clear settings that the serial diffusion lane does not implement.
-
-    ``max_tool_result_tokens`` is intentionally preserved — tool calling
-    works on the diffusion lane (prompt-driven + output parsing).
-    """
-    settings.top_p = None
-    settings.top_k = None
-    settings.min_p = None
-    settings.repetition_penalty = None
-    settings.presence_penalty = None
-    settings.force_sampling = False
-    settings.enable_thinking = None
-    settings.preserve_thinking = None
-    settings.thinking_budget_enabled = False
-    settings.thinking_budget_tokens = None
-    settings.reasoning_parser = None
-    settings.guided_grammar_enabled = False
-    settings.guided_grammar = None
-
-    unsupported_ct_kwargs = {
-        "enable_thinking",
-        "reasoning_effort",
-        "preserve_thinking",
-    }
-    if settings.chat_template_kwargs:
-        filtered_kwargs = {
-            k: v
-            for k, v in settings.chat_template_kwargs.items()
-            if k not in unsupported_ct_kwargs
-        }
-        settings.chat_template_kwargs = filtered_kwargs or None
-    if settings.forced_ct_kwargs:
-        allowed = set(settings.chat_template_kwargs or {})
-        filtered_forced = [
-            k
-            for k in settings.forced_ct_kwargs
-            if k not in unsupported_ct_kwargs and k in allowed
-        ]
-        settings.forced_ct_kwargs = filtered_forced or None
-
-    settings.index_cache_freq = None
-    settings.turboquant_kv_enabled = False
-    settings.turboquant_kv_scheme = "turboquant"
-    settings.turboquant_kv_bits = 4
-    settings.turboquant_skip_last = True
-    settings.moe_expert_offload_enabled = False
-    settings.moe_expert_offload_resident_fraction = 0.25
-    settings.specprefill_enabled = False
-    settings.specprefill_draft_model = None
-    settings.specprefill_keep_pct = None
-    settings.specprefill_threshold = None
-    settings.dflash_enabled = False
-    settings.dflash_draft_model = None
-    settings.dflash_draft_quant_enabled = None
-    settings.dflash_draft_quant_weight_bits = None
-    settings.dflash_draft_quant_group_size = None
-    settings.dflash_draft_window_size = None
-    settings.dflash_block_size = None
-    settings.dflash_verify_mode = None
-    settings.mtp_enabled = False
-    settings.vlm_mtp_enabled = False
-    settings.vlm_mtp_draft_model = None
-    settings.vlm_mtp_draft_block_size = None
+    """Clear settings that the serial diffusion lane does not implement."""
+    _sanitize_diffusion_target(settings, is_dict=False)
 
 
 _MTP_EXTERNAL_ENGINE_REASON = (
@@ -1511,7 +1448,7 @@ async def _apply_model_dirs_runtime(
             continue
         active_model_dirs.append(str(model_path))
 
-    pool = _server_state.engine_pool
+    pool = getattr(_server_state, "engine_pool", None)
 
     # Get pinned models from settings_manager
     pinned_models = []
@@ -1593,7 +1530,7 @@ async def _reload_models() -> tuple[bool, str]:
         return False, msg
 
     # Preload pinned models
-    pool = _server_state.engine_pool
+    pool = getattr(_server_state, "engine_pool", None)
     if pool is not None:
         await pool.preload_pinned_models()
 
@@ -1662,7 +1599,7 @@ async def _apply_cache_settings_runtime(
     if _server_state.engine_pool is None:
         return False, "Engine pool not initialized"
 
-    pool = _server_state.engine_pool
+    pool = getattr(_server_state, "engine_pool", None)
 
     # These settings all affect objects constructed with each scheduler. Keep
     # the pool template synchronized before unloading existing engines.
@@ -1754,34 +1691,23 @@ def _apply_sampling_settings_runtime(
     from ..server import _server_state
 
     changes = []
-
-    if max_context_window is not None:
-        _server_state.sampling.max_context_window = max_context_window
-        changes.append(f"max_context_window={max_context_window}")
-
-    if max_context_window_policy_set:
-        _server_state.sampling.max_context_window_policy = max_context_window_policy
-        changes.append(f"max_context_window_policy={max_context_window_policy}")
-
-    if max_tokens is not None:
-        _server_state.sampling.max_tokens = max_tokens
-        changes.append(f"max_tokens={max_tokens}")
-
-    if temperature is not None:
-        _server_state.sampling.temperature = temperature
-        changes.append(f"temperature={temperature}")
-
-    if top_p is not None:
-        _server_state.sampling.top_p = top_p
-        changes.append(f"top_p={top_p}")
-
-    if top_k is not None:
-        _server_state.sampling.top_k = top_k
-        changes.append(f"top_k={top_k}")
-
-    if repetition_penalty is not None:
-        _server_state.sampling.repetition_penalty = repetition_penalty
-        changes.append(f"repetition_penalty={repetition_penalty}")
+    updates = (
+        ("max_context_window", max_context_window, max_context_window is not None),
+        (
+            "max_context_window_policy",
+            max_context_window_policy,
+            max_context_window_policy_set,
+        ),
+        ("max_tokens", max_tokens, max_tokens is not None),
+        ("temperature", temperature, temperature is not None),
+        ("top_p", top_p, top_p is not None),
+        ("top_k", top_k, top_k is not None),
+        ("repetition_penalty", repetition_penalty, repetition_penalty is not None),
+    )
+    for attr, val, should_apply in updates:
+        if should_apply:
+            setattr(_server_state.sampling, attr, val)
+            changes.append(f"{attr}={val}")
 
     if changes:
         return True, f"Sampling defaults updated: {', '.join(changes)}"
@@ -2568,6 +2494,64 @@ def _model_dirs_for_display(global_settings: Any | None) -> list[Path]:
         return []
 
 
+def _inspect_offload_residency(
+    model_id: str,
+    model_path: str,
+    engine_pool,
+    settings,
+    residency_ceiling: int,
+    estimator,
+    pool_method: str,
+    label: str,
+) -> tuple[bool, bool, int, int]:
+    try:
+        estimate = estimator(model_path)
+        if getattr(settings, "moe_expert_offload_enabled", False):
+            entry = engine_pool.get_entry(model_id)
+            if entry is not None:
+                _, _, adjusted = getattr(engine_pool, pool_method)(
+                    entry, settings, ceiling=residency_ceiling
+                )
+                if adjusted is not None:
+                    estimate = adjusted
+        return (
+            estimate.supported,
+            estimate.force_ssd_offload(residency_ceiling),
+            estimate.resident_bytes,
+            estimate.mmap_bytes,
+        )
+    except (KeyError, OSError, TypeError, ValueError):
+        logger.debug("Could not inspect %s residency for %s", label, model_id, exc_info=True)
+        return False, False, 0, 0
+
+
+def _model_size_fields(model_info: dict) -> dict:
+    estimated = model_info.get("estimated_size", 0)
+    actual = model_info.get("actual_size")
+    return {
+        "estimated_size": estimated,
+        "estimated_size_formatted": format_size(estimated),
+        "actual_size": actual or 0,
+        "actual_size_formatted": format_size(actual) if actual else None,
+    }
+
+
+def _save_profile_template(
+    mgr, name: str, display_name: str, description: str | None, settings: dict
+) -> None:
+    from ..model_profiles import InvalidProfileNameError
+
+    try:
+        mgr.upsert_template(
+            name=name,
+            display_name=display_name,
+            description=description,
+            settings=filter_universal_fields(settings),
+        )
+    except InvalidProfileNameError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
 @router.get("/api/models")
 async def list_models(is_admin: bool = Depends(require_admin)):
     """
@@ -2654,36 +2638,26 @@ async def list_models(is_admin: bool = Depends(require_admin)):
         qwen4_resident_bytes = 0
         qwen4_mmap_bytes = 0
         if is_qwen4_exp_model_type(model_info.get("config_model_type")):
-            try:
-                from ..patches.mlx_vlm_qwen4_exp_compat.residency import (
-                    qwen4_exp_residency_estimate,
-                )
+            from ..patches.mlx_vlm_qwen4_exp_compat.residency import (
+                qwen4_exp_residency_estimate,
+            )
 
-                estimate = qwen4_exp_residency_estimate(
-                    model_info.get("model_path", "")
-                )
-                if getattr(settings, "moe_expert_offload_enabled", False):
-                    entry = engine_pool.get_entry(model_id)
-                    if entry is not None:
-                        _, _, adjusted = engine_pool._qwen4_ple_offload_status(
-                            entry, settings, ceiling=residency_ceiling
-                        )
-                        if adjusted is not None:
-                            estimate = adjusted
-                qwen4_ple_ssd_offload_supported = estimate.supported
-                qwen4_ple_ssd_offload_forced = estimate.force_ssd_offload(
-                    residency_ceiling
-                )
-                qwen4_resident_bytes = estimate.resident_bytes
-                qwen4_mmap_bytes = estimate.mmap_bytes
-            except (OSError, TypeError, ValueError):
-                logger.debug(
-                    "Could not inspect Qwen4-Exp PLE residency for %s",
-                    model_id,
-                    exc_info=True,
-                )
+            (
+                qwen4_ple_ssd_offload_supported,
+                qwen4_ple_ssd_offload_forced,
+                qwen4_resident_bytes,
+                qwen4_mmap_bytes,
+            ) = _inspect_offload_residency(
+                model_id,
+                model_info.get("model_path", ""),
+                engine_pool,
+                settings,
+                residency_ceiling,
+                qwen4_exp_residency_estimate,
+                "_qwen4_ple_offload_status",
+                "Qwen4-Exp PLE",
+            )
 
-        deepseek_v41_engram_ssd_offload_supported = False
         hy4_engram_ssd_offload_supported = False
         if model_info.get("config_model_type") == "hy_v4_flash":
             from ..patches.hy_v4.engram_ssd import plan_engram_ssd
@@ -2693,40 +2667,32 @@ async def list_models(is_admin: bool = Depends(require_admin)):
                 hy4_engram_ssd_offload_supported = True
             except (KeyError, OSError, TypeError, ValueError):
                 logger.debug("Could not inspect Hy4 Engram tables for %s", model_id)
+        deepseek_v41_engram_ssd_offload_supported = False
         deepseek_v41_engram_ssd_offload_forced = False
         v41_resident_bytes = 0
         v41_mmap_bytes = 0
         if (model_info.get("config_model_type") or "").replace(
             "-", "_"
         ).lower() == "deepseek_v41":
-            try:
-                from ..patches.deepseek_v41.residency import (
-                    deepseek_v41_residency_estimate,
-                )
+            from ..patches.deepseek_v41.residency import (
+                deepseek_v41_residency_estimate,
+            )
 
-                estimate = deepseek_v41_residency_estimate(
-                    model_info.get("model_path", "")
-                )
-                if getattr(settings, "moe_expert_offload_enabled", False):
-                    entry = engine_pool.get_entry(model_id)
-                    if entry is not None:
-                        _, _, adjusted = engine_pool._deepseek_v41_engram_offload_status(
-                            entry, settings, ceiling=residency_ceiling
-                        )
-                        if adjusted is not None:
-                            estimate = adjusted
-                deepseek_v41_engram_ssd_offload_supported = estimate.supported
-                deepseek_v41_engram_ssd_offload_forced = estimate.force_ssd_offload(
-                    residency_ceiling
-                )
-                v41_resident_bytes = estimate.resident_bytes
-                v41_mmap_bytes = estimate.mmap_bytes
-            except (KeyError, OSError, TypeError, ValueError):
-                logger.debug(
-                    "Could not inspect DeepSeek V4.1 Engram residency for %s",
-                    model_id,
-                    exc_info=True,
-                )
+            (
+                deepseek_v41_engram_ssd_offload_supported,
+                deepseek_v41_engram_ssd_offload_forced,
+                v41_resident_bytes,
+                v41_mmap_bytes,
+            ) = _inspect_offload_residency(
+                model_id,
+                model_info.get("model_path", ""),
+                engine_pool,
+                settings,
+                residency_ceiling,
+                deepseek_v41_residency_estimate,
+                "_deepseek_v41_engram_offload_status",
+                "DeepSeek V4.1 Engram",
+            )
 
         model_data = {
             "id": model_id,
@@ -2740,16 +2706,7 @@ async def list_models(is_admin: bool = Depends(require_admin)):
             ),
             "loaded": model_info.get("loaded", False),
             "is_loading": model_info.get("is_loading", False),
-            "estimated_size": model_info.get("estimated_size", 0),
-            "estimated_size_formatted": format_size(
-                model_info.get("estimated_size", 0)
-            ),
-            "actual_size": model_info.get("actual_size") or 0,
-            "actual_size_formatted": (
-                format_size(model_info.get("actual_size", 0))
-                if model_info.get("actual_size")
-                else None
-            ),
+            **_model_size_fields(model_info),
             "pinned": model_info.get("pinned", False),
             "is_default": (
                 server_state.default_model == model_id if server_state else False
@@ -3133,28 +3090,236 @@ def _release_unused_helper(
     asyncio.get_running_loop().run_in_executor(None, release_prefill_helper, node_id)
 
 
+_MODEL_PASSTHROUGH_FIELDS = (
+    "max_context_window",
+    "max_tokens",
+    "temperature",
+    "top_p",
+    "top_k",
+    "repetition_penalty",
+    "min_p",
+    "presence_penalty",
+    "force_sampling",
+    "enable_thinking",
+    "gpu_power_limit_w",
+    "preserve_thinking",
+    "cache_reasoning_output",
+    "chat_template_kwargs",
+    "forced_ct_kwargs",
+    "ttl_seconds",
+    "qwen35_ane_prefill_fraction",
+    "a8_prefill_enabled",
+    "dflash_verify_mode",
+    "vlm_mtp_draft_block_size",
+    "embedding_audio_max_seconds",
+)
+
+_MODEL_BOOL_FIELDS = (
+    "thinking_budget_enabled",
+    "activation_fp16_enabled",
+    "turboquant_kv_enabled",
+    "qwen35_ane_prefill_enabled",
+    "qwen35_ane_prefill_dual_ane",
+    "qwen35_ane_prefill_gdn",
+    "qwen35_ane_prefill_cpu_enabled",
+    "qwen35_ane_prefill_fused_down",
+    "qwen35_ane_prefill_cpu_shared_resource",
+    "moe_expert_offload_enabled",
+    "specprefill_enabled",
+    "loopcd_skip_thinking",
+    "guided_grammar_enabled",
+    "trust_remote_code",
+    "embedding_audio_enabled",
+)
+
+_MODEL_OR_NONE_FIELDS = (
+    "specprefill_draft_model",
+    "specprefill_keep_pct",
+    "specprefill_threshold",
+    "dflash_draft_model",
+    "vlm_mtp_draft_model",
+    "reasoning_parser",
+)
+
+_MODEL_POSITIVE_OR_NONE_FIELDS = (
+    "max_tool_result_tokens",
+    "thinking_budget_tokens",
+    "dflash_draft_window_size",
+    "dflash_block_size",
+)
+
+_MODEL_BOUNDED_FIELDS: tuple[tuple[str, float, float | None, Any, str, bool], ...] = (
+    (
+        "prefill_helper_layers",
+        1,
+        None,
+        int,
+        "prefill_helper_layers must be at least 1",
+        True,
+    ),
+    (
+        "mtp_adaptive_max_depth",
+        1,
+        MAX_LIGHTNING_MTP_DRAFT_TOKENS,
+        int,
+        f"mtp_adaptive_max_depth must be between 1 and {MAX_LIGHTNING_MTP_DRAFT_TOKENS} (or null).",
+        True,
+    ),
+    (
+        "mtp_fixed_depth",
+        1,
+        MAX_LIGHTNING_MTP_DRAFT_TOKENS,
+        int,
+        f"mtp_fixed_depth must be between 1 and {MAX_LIGHTNING_MTP_DRAFT_TOKENS} (or null).",
+        True,
+    ),
+    (
+        "qwen35_ane_prefill_max_layers",
+        1,
+        None,
+        int,
+        "ANE MLP layer limit must be positive.",
+        False,
+    ),
+    (
+        "qwen35_ane_prefill_gdn_fraction",
+        0.05,
+        0.90,
+        float,
+        "GDN ANE fraction must be between 0.05 and 0.90.",
+        False,
+    ),
+    (
+        "qwen35_ane_prefill_gdn_max_layers",
+        0,
+        None,
+        int,
+        "ANE GDN layer limit must be zero or greater.",
+        False,
+    ),
+    (
+        "qwen35_ane_prefill_cpu_fraction",
+        0.0,
+        0.25,
+        float,
+        "CPU MLP fraction must be between 0.0 and 0.25.",
+        False,
+    ),
+    (
+        "qwen35_ane_prefill_cpu_down_fraction",
+        0.0,
+        0.50,
+        float,
+        "CPU MLP down fraction must be between 0.0 and 0.50.",
+        False,
+    ),
+    (
+        "qwen35_ane_prefill_cpu_gdn_fraction",
+        0.0,
+        0.50,
+        float,
+        "CPU GDN fraction must be between 0.0 and 0.50",
+        False,
+    ),
+    (
+        "qwen35_ane_prefill_cpu_threads",
+        0,
+        64,
+        int,
+        "CPU worker count must be between 0 and 64.",
+        False,
+    ),
+    (
+        "a8_prefill_min_tokens",
+        1,
+        None,
+        int,
+        "A8 prefill min tokens must be at least 1.",
+        False,
+    ),
+)
+
+_MODEL_RELOAD_SENT_FIELDS = (
+    "index_cache_freq",
+    "dflash_enabled",
+    "dflash_draft_model",
+    "dflash_draft_quant_enabled",
+    "dflash_draft_quant_weight_bits",
+    "dflash_draft_quant_group_size",
+    "dflash_draft_window_size",
+    "dflash_block_size",
+    "dflash_verify_mode",
+    "trust_remote_code",
+)
+
+
+def _sync_active_profile(settings_manager, model_id: str, current_settings) -> None:
+    if not current_settings.active_profile_name:
+        return
+    profile = settings_manager.get_profile(model_id, current_settings.active_profile_name)
+    if profile is None:
+        current_settings.active_profile_name = None
+        return
+    profile_settings = profile.get("settings", {}) or {}
+    candidate = current_settings.to_dict()
+    if any(
+        expected is not None and (key not in candidate or candidate[key] != expected)
+        for key, expected in profile_settings.items()
+    ):
+        current_settings.active_profile_name = None
+        return
+    new_fields = {
+        k: v
+        for k, v in candidate.items()
+        if k not in profile_settings and k not in EXCLUDED_FROM_PROFILES
+    }
+    if new_fields:
+        profile_settings.update(new_fields)
+        profile["settings"] = profile_settings
+        settings_manager.update_profile(
+            model_id, current_settings.active_profile_name, settings=profile_settings
+        )
+
+
+def _check_vlm_mtp_exclusions(request, sent, current_settings) -> None:
+    drafter_after = (
+        request.vlm_mtp_draft_model
+        if "vlm_mtp_draft_model" in sent
+        else current_settings.vlm_mtp_draft_model
+    )
+    if not drafter_after:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "vlm_mtp_enabled requires vlm_mtp_draft_model "
+                "(path to a gemma4_assistant drafter, e.g. 'gemma-4-26B-A4B-it-assistant')."
+            ),
+        )
+    for other_field, other_label in (
+        ("dflash_enabled", "DFlash"),
+        ("specprefill_enabled", "SpecPrefill"),
+        ("mtp_enabled", "MTP"),
+        ("turboquant_kv_enabled", "KV cache compression"),
+    ):
+        other_after = (
+            bool(getattr(request, other_field))
+            if other_field in sent
+            else getattr(current_settings, other_field)
+        )
+        if other_after:
+            raise HTTPException(
+                status_code=400,
+                detail=f"vlm_mtp_enabled and {other_label} cannot both be enabled; choose one speculative-decoding path.",
+            )
+
+
 @router.put("/api/models/{model_id}/settings")
 async def update_model_settings(
     model_id: str,
     request: ModelSettingsRequest,
     is_admin: bool = Depends(require_admin),
 ):
-    """
-    Update settings for a specific model.
-
-    Updates are persisted to the settings file and applied immediately
-    to the engine pool where applicable (e.g., pinned status).
-
-    Args:
-        model_id: The model identifier.
-        request: ModelSettingsRequest with the new settings.
-
-    Returns:
-        JSON response with success status and updated settings.
-
-    Raises:
-        HTTPException: 401 if not authenticated, 404 if model not found.
-    """
+    """Update settings for a specific model."""
     engine_pool = _get_engine_pool()
     settings_manager = _get_settings_manager()
     server_state = _get_server_state()
@@ -3162,22 +3327,18 @@ async def update_model_settings(
     if engine_pool is None or settings_manager is None:
         raise HTTPException(status_code=503, detail="Server not initialized")
 
-    # Check if model exists
     entry = engine_pool.get_entry(model_id)
     if entry is None:
         raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
 
-    # Get current settings
     current_settings = settings_manager.get_settings(model_id)
-
-    # Apply updates — use model_fields_set to distinguish "sent as null"
-    # (clear to default) from "not sent" (don't touch).
     sent = request.model_fields_set
     kv_scheme = current_settings.turboquant_kv_scheme
     kv_bits = current_settings.turboquant_kv_bits
     if "turboquant_kv_scheme" in sent:
         kv_scheme = (
-            "turboquant" if request.turboquant_kv_scheme is None
+            "turboquant"
+            if request.turboquant_kv_scheme is None
             else request.turboquant_kv_scheme
         )
     if "turboquant_kv_bits" in sent:
@@ -3188,11 +3349,13 @@ async def update_model_settings(
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     kv_enabled = (
-        bool(request.turboquant_kv_enabled) if "turboquant_kv_enabled" in sent
+        bool(request.turboquant_kv_enabled)
+        if "turboquant_kv_enabled" in sent
         else current_settings.turboquant_kv_enabled
     )
     vlm_mtp_enabled = (
-        bool(request.vlm_mtp_enabled) if "vlm_mtp_enabled" in sent
+        bool(request.vlm_mtp_enabled)
+        if "vlm_mtp_enabled" in sent
         else current_settings.vlm_mtp_enabled
     )
     if not _entry_is_diffusion_model(entry) and kv_enabled and vlm_mtp_enabled:
@@ -3200,19 +3363,18 @@ async def update_model_settings(
             status_code=400,
             detail="vlm_mtp_enabled and KV cache compression cannot both be enabled.",
         )
-    prev_engine_type = entry.engine_type  # Track for requires_reload check
+
+    prev_engine_type = entry.engine_type
     prev_load_signature = engine_pool._engine_runtime_signature(
         model_id, current_settings
     )
     prev_specprefill_draft = specprefill_draft(current_settings)
     is_diffusion_model = _entry_is_diffusion_model(entry)
+
     if "model_alias" in sent:
-        alias_value = request.model_alias.strip() if request.model_alias else None
-        if alias_value == "":
-            alias_value = None
+        alias_value = (request.model_alias.strip() if request.model_alias else None) or None
         if alias_value is not None:
-            all_settings = settings_manager.get_all_settings()
-            for mid, ms in all_settings.items():
+            for mid, ms in settings_manager.get_all_settings().items():
                 if mid != model_id and ms.model_alias == alias_value:
                     raise HTTPException(
                         status_code=400,
@@ -3231,31 +3393,8 @@ async def update_model_settings(
                 engine_pool=engine_pool,
             )
         current_settings.model_alias = alias_value
+
     if "model_type_override" in sent:
-        valid_types = {
-            "llm",
-            "vlm",
-            "embedding",
-            "reranker",
-            "audio_stt",
-            "audio_tts",
-            "audio_sts",
-            "decision",
-        }
-        # Treat empty string as None (auto-detect)
-        override_value = request.model_type_override or None
-        if override_value is not None and entry.model_format == "gguf":
-            raise HTTPException(
-                status_code=400,
-                detail="A GGUF model's type comes from its file",
-            )
-        if override_value is not None and override_value not in valid_types:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Invalid model_type_override: {request.model_type_override}",
-            )
-        current_settings.model_type_override = override_value
-        # Update engine pool entry type immediately
         type_to_engine = {
             "llm": "batched",
             "vlm": "vlm",
@@ -3266,48 +3405,55 @@ async def update_model_settings(
             "audio_sts": "audio_sts",
             "decision": "decision",
         }
+        override_value = request.model_type_override or None
+        if override_value is not None and entry.model_format == "gguf":
+            raise HTTPException(
+                status_code=400, detail="A GGUF model's type comes from its file"
+            )
+        if override_value is not None and override_value not in type_to_engine:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid model_type_override: {request.model_type_override}",
+            )
+        current_settings.model_type_override = override_value
         if override_value:
             entry.model_type = override_value
             entry.engine_type = type_to_engine.get(override_value, "batched")
         else:
-            # Reset to auto-detected type
-            from pathlib import Path
-
             from ..model_discovery import detect_model_type
 
             detected_type = detect_model_type(Path(entry.model_path))
             entry.model_type = detected_type
             entry.engine_type = type_to_engine.get(detected_type, "batched")
-    if "max_context_window" in sent:
-        current_settings.max_context_window = request.max_context_window
-    if "max_tokens" in sent:
-        current_settings.max_tokens = request.max_tokens
-    if "temperature" in sent:
-        current_settings.temperature = request.temperature
-    if "top_p" in sent:
-        current_settings.top_p = request.top_p
-    if "top_k" in sent:
-        current_settings.top_k = request.top_k
-    if "repetition_penalty" in sent:
-        current_settings.repetition_penalty = request.repetition_penalty
-    if "min_p" in sent:
-        current_settings.min_p = request.min_p
-    if "presence_penalty" in sent:
-        current_settings.presence_penalty = request.presence_penalty
-    if "force_sampling" in sent:
-        current_settings.force_sampling = request.force_sampling
-    if "max_tool_result_tokens" in sent:
-        # 0 means disable (reset to None)
-        current_settings.max_tool_result_tokens = (
-            request.max_tool_result_tokens
-            if request.max_tool_result_tokens and request.max_tool_result_tokens > 0
-            else None
-        )
-    if "enable_thinking" in sent:
-        current_settings.enable_thinking = request.enable_thinking
+
+    for field in _MODEL_PASSTHROUGH_FIELDS:
+        if field in sent:
+            setattr(current_settings, field, getattr(request, field))
+    for field in _MODEL_BOOL_FIELDS:
+        if field in sent:
+            setattr(current_settings, field, bool(getattr(request, field)))
+    for field in _MODEL_OR_NONE_FIELDS:
+        if field in sent:
+            setattr(current_settings, field, getattr(request, field) or None)
+    for field in _MODEL_POSITIVE_OR_NONE_FIELDS:
+        if field in sent:
+            val = getattr(request, field)
+            setattr(current_settings, field, int(val) if val and val > 0 else None)
+    for field, lo, hi, caster, detail, allow_none in _MODEL_BOUNDED_FIELDS:
+        if field not in sent:
+            continue
+        val = getattr(request, field)
+        if val is None:
+            if not allow_none:
+                raise HTTPException(status_code=400, detail=detail)
+            setattr(current_settings, field, None)
+            continue
+        if val < lo or (hi is not None and val > hi):
+            raise HTTPException(status_code=400, detail=detail)
+        setattr(current_settings, field, caster(val))
+
+    is_v41 = (entry.config_model_type or "").replace("-", "_").lower() == "deepseek_v41"
     if "deepseek_v41_ced_prefill_enabled" in sent:
-        is_v41 = (entry.config_model_type or "").replace("-", "_").lower() == "deepseek_v41"
-        # Left unset elsewhere; unset means on for DeepSeek V4.1.
         current_settings.deepseek_v41_ced_prefill_enabled = (
             request.deepseek_v41_ced_prefill_enabled if is_v41 else None
         )
@@ -3320,107 +3466,34 @@ async def update_model_settings(
         current_settings.prefill_helper_node_id = (
             (request.prefill_helper_node_id or None) if supported else None
         )
-    if "prefill_helper_layers" in sent:
-        layers = request.prefill_helper_layers
-        if layers is not None and layers < 1:
-            raise HTTPException(
-                status_code=400, detail="prefill_helper_layers must be at least 1"
-            )
-        current_settings.prefill_helper_layers = layers
-    if "qwen4_ple_ssd_offload" in sent:
-        current_settings.qwen4_ple_ssd_offload = bool(
-            request.qwen4_ple_ssd_offload
-            and is_qwen4_exp_model_type(entry.config_model_type)
-        )
-    if "deepseek_v41_engram_ssd_offload" in sent:
-        is_deepseek_v41 = (entry.config_model_type or "").replace(
-            "-", "_"
-        ).lower() == "deepseek_v41"
-        current_settings.deepseek_v41_engram_ssd_offload = bool(
-            request.deepseek_v41_engram_ssd_offload and is_deepseek_v41
-        )
-    if "hy4_engram_ssd_offload" in sent:
-        current_settings.hy4_engram_ssd_offload = bool(
-            request.hy4_engram_ssd_offload
-            and entry.config_model_type == "hy_v4_flash"
-        )
-    if "thinking_budget_enabled" in sent:
-        current_settings.thinking_budget_enabled = (
-            request.thinking_budget_enabled or False
-        )
-    if "thinking_budget_tokens" in sent:
-        current_settings.thinking_budget_tokens = (
-            request.thinking_budget_tokens
-            if request.thinking_budget_tokens and request.thinking_budget_tokens > 0
-            else None
-        )
-    if "gpu_power_limit_w" in sent:
-        current_settings.gpu_power_limit_w = request.gpu_power_limit_w
-    for name in ("mtp_adaptive_max_depth", "mtp_fixed_depth"):
-        if name not in sent:
-            continue
-        value = getattr(request, name)
-        if value is not None and not 1 <= value <= MAX_LIGHTNING_MTP_DRAFT_TOKENS:
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    f"{name} must be between 1 and "
-                    f"{MAX_LIGHTNING_MTP_DRAFT_TOKENS} (or null)."
-                ),
-            )
-        setattr(current_settings, name, value)
-    if "preserve_thinking" in sent:
-        current_settings.preserve_thinking = request.preserve_thinking
-    if "cache_reasoning_output" in sent:
-        current_settings.cache_reasoning_output = request.cache_reasoning_output
-    if "chat_template_kwargs" in sent:
-        current_settings.chat_template_kwargs = request.chat_template_kwargs
-    if "forced_ct_kwargs" in sent:
-        current_settings.forced_ct_kwargs = request.forced_ct_kwargs
-    if "ttl_seconds" in sent:
-        current_settings.ttl_seconds = request.ttl_seconds
+    for field, allowed in (
+        ("qwen4_ple_ssd_offload", is_qwen4_exp_model_type(entry.config_model_type)),
+        ("deepseek_v41_engram_ssd_offload", is_v41),
+        ("hy4_engram_ssd_offload", entry.config_model_type == "hy_v4_flash"),
+        ("loopcd_enabled", entry.config_model_type == "inkling2_loop"),
+    ):
+        if field in sent:
+            setattr(current_settings, field, bool(getattr(request, field) and allowed))
     if "index_cache_freq" in sent:
-        # 0 means disable (reset to None)
         current_settings.index_cache_freq = (
             request.index_cache_freq
             if request.index_cache_freq and request.index_cache_freq >= 2
             else None
         )
-    # Load-time activation dtype recast
-    if "activation_fp16_enabled" in sent:
-        current_settings.activation_fp16_enabled = (
-            request.activation_fp16_enabled or False
-        )
-    # KV cache compression settings
-    if "turboquant_kv_enabled" in sent:
-        current_settings.turboquant_kv_enabled = request.turboquant_kv_enabled or False
     current_settings.turboquant_kv_scheme = kv_scheme
     current_settings.turboquant_kv_bits = kv_bits
     if "turboquant_skip_last" in sent:
-        # null = clear to the model default (True); bool(None) would flip it
-        # to False and silently disable the skip-last corruption guard.
         current_settings.turboquant_skip_last = (
-            True if request.turboquant_skip_last is None
+            True
+            if request.turboquant_skip_last is None
             else bool(request.turboquant_skip_last)
-        )
-    # Shared load-time ANE controls. Model metadata selects limits and backend.
-    if "qwen35_ane_prefill_enabled" in sent:
-        current_settings.qwen35_ane_prefill_enabled = bool(
-            request.qwen35_ane_prefill_enabled
         )
     if "qwen35_ane_prefill_sequence_length" in sent:
         value = request.qwen35_ane_prefill_sequence_length
         if value is None:
-            raise HTTPException(
-                status_code=400, detail="ANE prompt block cannot be null."
-            )
+            raise HTTPException(status_code=400, detail="ANE prompt block cannot be null.")
         current_settings.qwen35_ane_prefill_sequence_length = value
-        if (
-            current_settings.qwen35_ane_prefill_tail_padding_min_tokens
-            >= int(value)
-        ):
-            # A crossover is calibrated for one fixed program width. Changing
-            # that width invalidates it; disable padding until the next tune.
+        if current_settings.qwen35_ane_prefill_tail_padding_min_tokens >= int(value):
             current_settings.qwen35_ane_prefill_tail_padding_min_tokens = 0
     if "qwen35_ane_prefill_tail_padding_min_tokens" in sent:
         value = request.qwen35_ane_prefill_tail_padding_min_tokens
@@ -3428,137 +3501,28 @@ async def update_model_settings(
         if value is None or not 0 <= value < sequence_length:
             raise HTTPException(
                 status_code=400,
-                detail=(
-                    "ANE tail padding threshold must be zero or less than the "
-                    "ANE prompt block."
-                ),
+                detail="ANE tail padding threshold must be zero or less than the ANE prompt block.",
             )
         current_settings.qwen35_ane_prefill_tail_padding_min_tokens = int(value)
-    if "qwen35_ane_prefill_fraction" in sent:
-        current_settings.qwen35_ane_prefill_fraction = (
-            request.qwen35_ane_prefill_fraction
-        )
     if "qwen35_ane_prefill_shared_fraction" in sent:
         value = request.qwen35_ane_prefill_shared_fraction
         current_settings.qwen35_ane_prefill_shared_fraction = (
             1.0 if value is None else value
         )
-    if "qwen35_ane_prefill_max_layers" in sent:
-        value = request.qwen35_ane_prefill_max_layers
-        if value is None or value < 1:
-            raise HTTPException(
-                status_code=400, detail="ANE MLP layer limit must be positive."
-            )
-        current_settings.qwen35_ane_prefill_max_layers = int(value)
-    if "qwen35_ane_prefill_dual_ane" in sent:
-        current_settings.qwen35_ane_prefill_dual_ane = bool(
-            request.qwen35_ane_prefill_dual_ane
-        )
-    if "qwen35_ane_prefill_gdn" in sent:
-        current_settings.qwen35_ane_prefill_gdn = bool(request.qwen35_ane_prefill_gdn)
-    if "qwen35_ane_prefill_gdn_fraction" in sent:
-        value = request.qwen35_ane_prefill_gdn_fraction
-        if value is None or not 0.05 <= value <= 0.90:
-            raise HTTPException(
-                status_code=400,
-                detail="GDN ANE fraction must be between 0.05 and 0.90.",
-            )
-        current_settings.qwen35_ane_prefill_gdn_fraction = float(value)
-    if "qwen35_ane_prefill_gdn_max_layers" in sent:
-        value = request.qwen35_ane_prefill_gdn_max_layers
-        if value is None or value < 0:
-            raise HTTPException(
-                status_code=400,
-                detail="ANE GDN layer limit must be zero or greater.",
-            )
-        current_settings.qwen35_ane_prefill_gdn_max_layers = int(value)
-    if "qwen35_ane_prefill_cpu_enabled" in sent:
-        current_settings.qwen35_ane_prefill_cpu_enabled = bool(
-            request.qwen35_ane_prefill_cpu_enabled
-        )
-    if "qwen35_ane_prefill_fused_down" in sent:
-        current_settings.qwen35_ane_prefill_fused_down = bool(
-            request.qwen35_ane_prefill_fused_down
-        )
-    if "qwen35_ane_prefill_cpu_fraction" in sent:
-        value = request.qwen35_ane_prefill_cpu_fraction
-        if value is None or not 0.0 <= value <= 0.25:
-            raise HTTPException(
-                status_code=400,
-                detail="CPU MLP fraction must be between 0.0 and 0.25.",
-            )
-        current_settings.qwen35_ane_prefill_cpu_fraction = float(value)
-    if "qwen35_ane_prefill_cpu_down_fraction" in sent:
-        value = request.qwen35_ane_prefill_cpu_down_fraction
-        if value is None or not 0.0 <= value <= 0.50:
-            raise HTTPException(
-                status_code=400,
-                detail="CPU MLP down fraction must be between 0.0 and 0.50.",
-            )
-        current_settings.qwen35_ane_prefill_cpu_down_fraction = float(value)
-    if "qwen35_ane_prefill_cpu_gdn_fraction" in sent:
-        value = request.qwen35_ane_prefill_cpu_gdn_fraction
-        if value is None or not 0.0 <= value <= 0.50:
-            raise HTTPException(
-                status_code=400,
-                detail="CPU GDN fraction must be between 0.0 and 0.50",
-            )
-        current_settings.qwen35_ane_prefill_cpu_gdn_fraction = float(value)
-    if "qwen35_ane_prefill_cpu_threads" in sent:
-        value = request.qwen35_ane_prefill_cpu_threads
-        if value is None or not 0 <= value <= 64:
-            raise HTTPException(
-                status_code=400,
-                detail="CPU worker count must be between 0 and 64.",
-            )
-        current_settings.qwen35_ane_prefill_cpu_threads = int(value)
-    if "qwen35_ane_prefill_cpu_shared_resource" in sent:
-        current_settings.qwen35_ane_prefill_cpu_shared_resource = bool(
-            request.qwen35_ane_prefill_cpu_shared_resource
-        )
-    # INT8-activation (A8) prefill. Load-time like the ANE controls above: the
-    # runtime signature re-creates a loaded model when this changes.
-    if "a8_prefill_enabled" in sent:
-        current_settings.a8_prefill_enabled = request.a8_prefill_enabled
-    if "a8_prefill_min_tokens" in sent:
-        value = request.a8_prefill_min_tokens
-        if value is None or value < 1:
-            raise HTTPException(
-                status_code=400,
-                detail="A8 prefill min tokens must be at least 1.",
-            )
-        current_settings.a8_prefill_min_tokens = int(value)
     budget_error = _ane_prefill_budget_error(
         current_settings.to_dict(), entry.config_model_type
     )
     if budget_error:
         raise HTTPException(status_code=400, detail=budget_error)
-    # MoE expert offload settings
-    if "moe_expert_offload_enabled" in sent:
-        current_settings.moe_expert_offload_enabled = (
-            request.moe_expert_offload_enabled or False
-        )
     if "moe_expert_offload_resident_fraction" in sent:
         current_settings.moe_expert_offload_resident_fraction = (
             0.25
             if request.moe_expert_offload_resident_fraction is None
             else request.moe_expert_offload_resident_fraction
         )
-    # SpecPrefill settings
-    if "specprefill_enabled" in sent:
-        current_settings.specprefill_enabled = request.specprefill_enabled or False
-    if "specprefill_draft_model" in sent:
-        current_settings.specprefill_draft_model = (
-            request.specprefill_draft_model or None
-        )
-    if "specprefill_keep_pct" in sent:
-        current_settings.specprefill_keep_pct = request.specprefill_keep_pct or None
-    if "specprefill_threshold" in sent:
-        current_settings.specprefill_threshold = request.specprefill_threshold or None
+
     if "external_engine" in sent:
         engine_id = None if is_diffusion_model else request.external_engine or None
-        # Check only a change: a client may resend the stored value, and a
-        # launcher or draft removed later must not block other fields.
         if engine_id is not None and engine_id != current_settings.external_engine:
             if engine_id == TRANSFORMERS_ENGINE:
                 reason = transformers_engine_problem(
@@ -3579,73 +3543,34 @@ async def update_model_settings(
                 if target is None:
                     raise HTTPException(status_code=400, detail=reason)
         current_settings.external_engine = engine_id
-    # DFlash settings
+
+    model_info_stub = {
+        "model_path": entry.model_path,
+        "config_model_type": entry.config_model_type,
+        "engine_type": entry.engine_type,
+    }
     if "dflash_enabled" in sent:
-        new_dflash_enabled = (
-            False if is_diffusion_model else bool(request.dflash_enabled)
-        )
+        new_dflash_enabled = False if is_diffusion_model else bool(request.dflash_enabled)
         if new_dflash_enabled:
-            compat_ok, compat_reason = _dflash_compat_for_model(
-                {
-                    "model_path": entry.model_path,
-                    "config_model_type": entry.config_model_type,
-                    "engine_type": entry.engine_type,
-                }
-            )
+            compat_ok, compat_reason = _dflash_compat_for_model(model_info_stub)
             if not compat_ok:
                 raise HTTPException(status_code=400, detail=compat_reason)
         current_settings.dflash_enabled = new_dflash_enabled
-    if "dflash_draft_model" in sent:
-        current_settings.dflash_draft_model = request.dflash_draft_model or None
-    if "dflash_draft_quant_enabled" in sent:
-        current_settings.dflash_draft_quant_enabled = (
-            bool(request.dflash_draft_quant_enabled)
-            if request.dflash_draft_quant_enabled is not None
-            else None
-        )
-    if "dflash_draft_quant_weight_bits" in sent:
-        current_settings.dflash_draft_quant_weight_bits = (
-            int(request.dflash_draft_quant_weight_bits)
-            if request.dflash_draft_quant_weight_bits is not None
-            else None
-        )
-    if "dflash_draft_quant_group_size" in sent:
-        current_settings.dflash_draft_quant_group_size = (
-            int(request.dflash_draft_quant_group_size)
-            if request.dflash_draft_quant_group_size is not None
-            else None
-        )
-    if "dflash_draft_window_size" in sent:
-        # 0 / None / negative -> use the checkpoint's window.
-        value = request.dflash_draft_window_size
-        current_settings.dflash_draft_window_size = (
-            int(value) if value and value > 0 else None
-        )
-    if "dflash_block_size" in sent:
-        value = request.dflash_block_size
-        current_settings.dflash_block_size = (
-            int(value) if value is not None and value > 0 else None
-        )
-    if "dflash_verify_mode" in sent:
-        current_settings.dflash_verify_mode = request.dflash_verify_mode
+    for field, caster in (
+        ("dflash_draft_quant_enabled", bool),
+        ("dflash_draft_quant_weight_bits", int),
+        ("dflash_draft_quant_group_size", int),
+    ):
+        if field in sent:
+            val = getattr(request, field)
+            setattr(current_settings, field, caster(val) if val is not None else None)
 
-    # Native MTP (mlx-lm PR 990 / PR 15 monkey-patch)
     if "mtp_enabled" in sent:
         new_mtp_enabled = False if is_diffusion_model else bool(request.mtp_enabled)
         if new_mtp_enabled:
-            # Same gate as the toggle status in the model list, which also
-            # accepts MiniMax M3.1 through its bundled dspark/ draft.
-            compat_ok, compat_reason = _mtp_compat_for_model(
-                {
-                    "model_path": entry.model_path,
-                    "config_model_type": entry.config_model_type,
-                    "engine_type": entry.engine_type,
-                }
-            )
+            compat_ok, compat_reason = _mtp_compat_for_model(model_info_stub)
             if not compat_ok:
                 raise HTTPException(status_code=400, detail=compat_reason)
-            # Mutual exclusion with DFlash — ModelSettings.__post_init__
-            # also enforces this, but we surface a clearer error here.
             dflash_after = (
                 bool(request.dflash_enabled)
                 if "dflash_enabled" in sent
@@ -3658,89 +3583,30 @@ async def update_model_settings(
                 )
         current_settings.mtp_enabled = new_mtp_enabled
 
-    # VLM MTP (mlx-vlm f96138e+, gemma4_assistant drafter)
     if "vlm_mtp_enabled" in sent:
         new_vlm_mtp = False if is_diffusion_model else bool(request.vlm_mtp_enabled)
         if new_vlm_mtp:
-            drafter_after = (
-                request.vlm_mtp_draft_model
-                if "vlm_mtp_draft_model" in sent
-                else current_settings.vlm_mtp_draft_model
-            )
-            if not drafter_after:
-                raise HTTPException(
-                    status_code=400,
-                    detail=(
-                        "vlm_mtp_enabled requires vlm_mtp_draft_model "
-                        "(path to a gemma4_assistant drafter, "
-                        "e.g. 'gemma-4-26B-A4B-it-assistant')."
-                    ),
-                )
-            # Mutex enforced again at ModelSettings.__post_init__ for
-            # last-mile safety, but surface a clearer error here.
-            for other_field, other_label in (
-                ("dflash_enabled", "DFlash"),
-                ("specprefill_enabled", "SpecPrefill"),
-                ("mtp_enabled", "MTP"),
-                ("turboquant_kv_enabled", "KV cache compression"),
-            ):
-                other_after = (
-                    bool(getattr(request, other_field))
-                    if other_field in sent
-                    else getattr(current_settings, other_field)
-                )
-                if other_after:
-                    raise HTTPException(
-                        status_code=400,
-                        detail=(
-                            f"vlm_mtp_enabled and {other_label} cannot both be "
-                            "enabled; choose one speculative-decoding path."
-                        ),
-                    )
+            _check_vlm_mtp_exclusions(request, sent, current_settings)
         current_settings.vlm_mtp_enabled = new_vlm_mtp
-    if "vlm_mtp_draft_model" in sent:
-        current_settings.vlm_mtp_draft_model = request.vlm_mtp_draft_model or None
-    if "vlm_mtp_draft_block_size" in sent:
-        current_settings.vlm_mtp_draft_block_size = request.vlm_mtp_draft_block_size
-    if "loopcd_enabled" in sent:
-        current_settings.loopcd_enabled = bool(
-            request.loopcd_enabled and entry.config_model_type == "inkling2_loop"
-        )
-    if "loopcd_skip_thinking" in sent:
-        current_settings.loopcd_skip_thinking = bool(request.loopcd_skip_thinking)
     touched = set(sent)
     if "lora_adapter" in sent:
         new_adapter = None if is_diffusion_model else request.lora_adapter or None
         if new_adapter == current_settings.lora_adapter:
-            # Whole-payload saves resend it; only a change is checked (#4217).
             touched.discard("lora_adapter")
         current_settings.lora_adapter = new_adapter
 
-    # Draft usability is only enforced for a feature that is on: the admin UI
-    # re-sends the whole payload, so a draft directory deleted from disk (or a
-    # path imported from another machine) must not reject saves that never
-    # enable the feature. The parked value is kept verbatim, exactly as #4217
-    # settled for DFlash. The profile routes apply the same rule through
-    # _draft_usability_problem.
     draft_problem = _draft_usability_problem(
         current_settings.to_dict(), touched, entry
     )
     if draft_problem:
         raise HTTPException(status_code=422, detail=draft_problem)
 
-    if "reasoning_parser" in sent:
-        current_settings.reasoning_parser = request.reasoning_parser or None
-    if "guided_grammar_enabled" in sent:
-        current_settings.guided_grammar_enabled = (
-            request.guided_grammar_enabled or False
-        )
     if "guided_grammar" in sent:
         grammar = request.guided_grammar.strip() if request.guided_grammar else None
         current_settings.guided_grammar = grammar or None
     _validate_model_settings(entry, current_settings.to_dict())
     if request.is_pinned is not None:
         current_settings.is_pinned = request.is_pinned
-        # Also update the engine pool entry
         entry.is_pinned = request.is_pinned
     if request.is_default is not None:
         current_settings.is_default = request.is_default
@@ -3748,91 +3614,28 @@ async def update_model_settings(
             if request.is_default:
                 server_state.default_model = model_id
             elif server_state.default_model == model_id:
-                # Unsetting the model that IS the current default must clear
-                # the pointer, not just this model's own flag -- otherwise the
-                # server keeps treating an unpinned model as default until the
-                # next restart re-derives it from persisted settings.
                 server_state.default_model = None
-    if request.is_hidden is not None:
-        current_settings.is_hidden = request.is_hidden
-    if request.is_favorite is not None:
-        current_settings.is_favorite = request.is_favorite
-    if "trust_remote_code" in sent:
-        current_settings.trust_remote_code = bool(request.trust_remote_code)
-    if "embedding_audio_enabled" in sent:
-        current_settings.embedding_audio_enabled = bool(
-            request.embedding_audio_enabled
-        )
-    if "embedding_audio_max_seconds" in sent:
-        current_settings.embedding_audio_max_seconds = (
-            request.embedding_audio_max_seconds
-        )
+    for flag in ("is_hidden", "is_favorite"):
+        val = getattr(request, flag)
+        if val is not None:
+            setattr(current_settings, flag, val)
 
     if is_diffusion_model:
         _sanitize_diffusion_model_settings(current_settings)
 
-    # If an active profile was set, clear it when the user's save diverges
-    # from the profile's stored values.  Only compare fields present in
-    # both the profile and the current settings — new fields in the model
-    # settings that the profile doesn't have are silently merged in, and
-    # removed fields (no longer in the profile) are skipped.
-    if current_settings.active_profile_name:
-        profile = settings_manager.get_profile(
-            model_id, current_settings.active_profile_name
-        )
-        if profile is None:
-            current_settings.active_profile_name = None
-        else:
-            profile_settings = profile.get("settings", {}) or {}
-            candidate = current_settings.to_dict()
-            diverged = False
-            for key, expected in profile_settings.items():
-                # Profile None means "unconstrained" — candidate.to_dict()
-                # drops None, so treat profile None as no constraint to
-                # keep the comparison symmetric.
-                if expected is None:
-                    continue
-                if key not in candidate:
-                    diverged = True
-                    break
-                if candidate[key] != expected:
-                    diverged = True
-                    break
-            if diverged:
-                current_settings.active_profile_name = None
-            else:
-                new_fields = {
-                    k: v
-                    for k, v in candidate.items()
-                    if k not in profile_settings and k not in EXCLUDED_FROM_PROFILES
-                }
-                if new_fields:
-                    profile_settings.update(new_fields)
-                    profile["settings"] = profile_settings
-                    settings_manager.update_profile(
-                        model_id,
-                        current_settings.active_profile_name,
-                        settings=profile_settings,
-                    )
+    _sync_active_profile(settings_manager, model_id, current_settings)
 
-    # Persist settings
     settings_manager.set_settings(model_id, current_settings)
     _release_unused_helper(settings_manager, dropped_helper)
     helper_fields = {"prefill_helper_node_id", "prefill_helper_layers"}
     if not _oq_a8_kernels_available():
-        # A8 here reaches only the helper's layers.
         helper_fields |= {"a8_prefill_enabled", "a8_prefill_min_tokens"}
     if helper_fields & set(sent):
         if hasattr(entry.engine, "configure_prefill_helper"):
-            # Applied to the loaded model in place; no reload.
             entry.engine.configure_prefill_helper(current_settings)
         else:
             prepare_prefill_helper(entry, current_settings)
 
-    # A failed load is cached to prevent clients from retrying the same broken
-    # configuration on every request. Clear that cache only when the effective
-    # load-time configuration changed so the next request can try the new
-    # configuration without requiring a full model rescan.
     current_load_signature = engine_pool._engine_runtime_signature(
         model_id, current_settings
     )
@@ -3846,33 +3649,16 @@ async def update_model_settings(
             model_id,
         )
 
-    # Auto-unload (and re-load if pinned) when a setting that only takes
-    # effect at engine construction time is changed on a loaded model.
     requires_reload = entry.engine is not None and (
         ("model_type_override" in sent and entry.engine_type != prev_engine_type)
-        # Runtime-signature fields are engine-construction settings. This
-        # catches Qwen ANE controls (and future signature additions) without
-        # requiring a second hand-maintained field list here.
         or prev_load_signature != current_load_signature
-        # Only an unload releases a SpecPrefill draft that is no longer used.
         or (
             prev_specprefill_draft
             and prev_specprefill_draft != specprefill_draft(current_settings)
             and prev_specprefill_draft
             == getattr(entry.engine, "specprefill_draft_path", None)
         )
-        or "index_cache_freq" in sent
-        or "dflash_enabled" in sent
-        or "dflash_draft_model" in sent
-        or "dflash_draft_quant_enabled" in sent
-        or "dflash_draft_quant_weight_bits" in sent
-        or "dflash_draft_quant_group_size" in sent
-        or "dflash_draft_window_size" in sent
-        or "dflash_block_size" in sent
-        or "dflash_verify_mode" in sent
-        # trust_remote_code is plumbed at model load time; toggling it on
-        # an already-loaded engine has no effect until reload.
-        or "trust_remote_code" in sent
+        or any(field in sent for field in _MODEL_RELOAD_SENT_FIELDS)
     )
     auto_unloaded = False
     auto_reloaded = False
@@ -3883,7 +3669,6 @@ async def update_model_settings(
             logger.info(
                 f"Settings changed for loaded model {model_id}, auto-unloading."
             )
-            # Busy engines (requests, benchmark runs) unload after they drain.
             auto_unloaded = await engine_pool.request_unload(
                 model_id, reason="settings changed", abort_active=False
             )
@@ -4136,15 +3921,13 @@ async def create_model_profile(
         raise HTTPException(status_code=409, detail=str(e))
 
     if request.also_save_as_template:
-        try:
-            mgr.upsert_template(
-                name=request.name,
-                display_name=request.display_name,
-                description=request.description,
-                settings=filter_universal_fields(request.settings or {}),
-            )
-        except InvalidProfileNameError as e:
-            raise HTTPException(status_code=400, detail=str(e))
+        _save_profile_template(
+            mgr,
+            request.name,
+            request.display_name,
+            request.description,
+            request.settings or {},
+        )
     return {"profile": profile}
 
 
@@ -4198,15 +3981,13 @@ async def update_model_profile(
         raise HTTPException(status_code=404, detail=f"Profile not found: {name}")
 
     if request.also_save_as_template and request.settings is not None:
-        try:
-            mgr.upsert_template(
-                name=updated["name"],
-                display_name=updated["display_name"],
-                description=updated.get("description"),
-                settings=filter_universal_fields(request.settings),
-            )
-        except InvalidProfileNameError as e:
-            raise HTTPException(status_code=400, detail=str(e))
+        _save_profile_template(
+            mgr,
+            updated["name"],
+            updated["display_name"],
+            updated.get("description"),
+            request.settings,
+        )
     return {"profile": updated}
 
 
@@ -5164,63 +4945,72 @@ async def remove_latest_transformers(is_admin: bool = Depends(require_admin)):
     return _transformers_status(global_settings)
 
 
+def _copy_attrs(obj, attrs: tuple[str, ...], defaults: dict[str, Any] | None = None) -> dict[str, Any]:
+    out = {}
+    for attr in attrs:
+        if defaults and attr in defaults:
+            out[attr] = getattr(obj, attr, defaults[attr])
+        else:
+            out[attr] = getattr(obj, attr)
+    return out
+
+
 def _global_settings_response(global_settings):
     from ..settings import get_auto_ssd_cache_size
 
-    # Get system memory info for auto calculation
     memory_info = get_system_memory_info()
-
-    # Get SSD disk info for cache directory
     cache_dir = global_settings.cache.ssd_cache_dir or str(
         global_settings.cache.get_ssd_cache_dir(global_settings.base_path)
     )
     disk_info = get_ssd_disk_info(cache_dir)
     server_state = _get_server_state() if _get_server_state is not None else None
 
+    server_dict = _copy_attrs(
+        global_settings.server,
+        (
+            "host", "port", "log_level", "sse_keepalive_mode",
+            "auto_start_on_launch", "burst_decode_mode", "max_audio_upload_size",
+            "preserve_mid_system_cache", "gpu_keep_warm_interval",
+            "gpu_keep_warm_idle_window", "distributed_inference_enabled",
+        ),
+        defaults={
+            "preserve_mid_system_cache": True,
+            "gpu_keep_warm_interval": 0.5,
+            "gpu_keep_warm_idle_window": 300.0,
+            "distributed_inference_enabled": False,
+        },
+    )
+    server_dict["server_aliases"] = list(global_settings.server.server_aliases)
+    server_dict["distributed_inference_active"] = bool(
+        server_state is not None
+        and getattr(server_state, "distributed_inference_enabled", False)
+    )
+
+    cache_dict = _copy_attrs(
+        global_settings.cache,
+        (
+            "enabled", "ssd_cache_max_size", "hot_cache_only",
+            "hot_cache_write_through", "ane_compile_cache",
+            "gdn_ssd_pending_max_size", "hot_cache_max_size", "initial_cache_blocks",
+        ),
+    )
+    cache_dict.update(
+        {
+            "ssd_cache_dir": cache_dir,
+            "ssd_cache_unavailable": global_settings.cache.is_ssd_cache_dir_unavailable(),
+            "ssd_cache_auto_size_bytes": get_auto_ssd_cache_size(Path(cache_dir)),
+            "gdn_snapshot_storage": global_settings.cache.get_gdn_snapshot_storage(),
+            "gdn_ssd_split_enabled": global_settings.cache.get_gdn_ssd_split_enabled(),
+            "gdn_sidecar_precision": global_settings.cache.gdn_sidecar_state_dtype,
+        }
+    )
+
     return {
         "base_path": str(global_settings.base_path),
-        "server": {
-            "host": global_settings.server.host,
-            "port": global_settings.server.port,
-            "log_level": global_settings.server.log_level,
-            "server_aliases": list(global_settings.server.server_aliases),
-            "sse_keepalive_mode": global_settings.server.sse_keepalive_mode,
-            "auto_start_on_launch": global_settings.server.auto_start_on_launch,
-            "burst_decode_mode": global_settings.server.burst_decode_mode,
-            "preserve_mid_system_cache": getattr(
-                global_settings.server,
-                "preserve_mid_system_cache",
-                True,
-            ),
-            "gpu_keep_warm_interval": getattr(
-                global_settings.server,
-                "gpu_keep_warm_interval",
-                0.5,
-            ),
-            "gpu_keep_warm_idle_window": getattr(
-                global_settings.server,
-                "gpu_keep_warm_idle_window",
-                300.0,
-            ),
-            "distributed_inference_enabled": getattr(
-                global_settings.server,
-                "distributed_inference_enabled",
-                False,
-            ),
-            "distributed_inference_active": bool(
-                server_state is not None
-                and getattr(
-                    server_state,
-                    "distributed_inference_enabled",
-                    False,
-                )
-            ),
-            "max_audio_upload_size": global_settings.server.max_audio_upload_size,
-        },
+        "server": server_dict,
         "model": {
             "model_dirs": [
-                str(d)
-                for d in global_settings.model.get_model_dirs(global_settings.base_path)
+                str(d) for d in global_settings.model.get_model_dirs(global_settings.base_path)
             ],
             "model_dir": str(
                 global_settings.model.get_model_dir(global_settings.base_path)
@@ -5231,125 +5021,69 @@ def _global_settings_response(global_settings):
             "model_fallback": global_settings.model.model_fallback,
             "hide_helper_models": global_settings.model.hide_helper_models,
         },
-        "memory": {
-            "prefill_memory_guard": global_settings.memory.prefill_memory_guard,
-            "memory_guard_tier": global_settings.memory.memory_guard_tier,
-            "memory_guard_custom_ceiling_gb": global_settings.memory.memory_guard_custom_ceiling_gb,
-        },
-        "scheduler": {
-            "max_concurrent_requests": global_settings.scheduler.max_concurrent_requests,
-            "embedding_batch_size": global_settings.scheduler.embedding_batch_size,
-            "chunked_prefill": global_settings.scheduler.chunked_prefill,
-            "prefill_priority": global_settings.scheduler.prefill_priority,
-            "concurrent_priority": global_settings.scheduler.concurrent_priority,
-            "decode_fairness": global_settings.scheduler.decode_fairness,
-        },
-        "cache": {
-            "enabled": global_settings.cache.enabled,
-            "ssd_cache_dir": cache_dir,
-            "ssd_cache_unavailable": (
-                global_settings.cache.is_ssd_cache_dir_unavailable()
+        "memory": _copy_attrs(
+            global_settings.memory,
+            ("prefill_memory_guard", "memory_guard_tier", "memory_guard_custom_ceiling_gb"),
+        ),
+        "scheduler": _copy_attrs(
+            global_settings.scheduler,
+            (
+                "max_concurrent_requests", "embedding_batch_size", "chunked_prefill",
+                "prefill_priority", "concurrent_priority", "decode_fairness",
             ),
-            "ssd_cache_max_size": global_settings.cache.ssd_cache_max_size,
-            "ssd_cache_auto_size_bytes": get_auto_ssd_cache_size(Path(cache_dir)),
-            "hot_cache_only": global_settings.cache.hot_cache_only,
-            "hot_cache_write_through": global_settings.cache.hot_cache_write_through,
-            "ane_compile_cache": global_settings.cache.ane_compile_cache,
-            "gdn_snapshot_storage": global_settings.cache.get_gdn_snapshot_storage(),
-            "gdn_ssd_split_enabled": global_settings.cache.get_gdn_ssd_split_enabled(),
-            "gdn_ssd_pending_max_size": global_settings.cache.gdn_ssd_pending_max_size,
-            "gdn_sidecar_precision": global_settings.cache.gdn_sidecar_state_dtype,
-            "hot_cache_max_size": global_settings.cache.hot_cache_max_size,
-            "initial_cache_blocks": global_settings.cache.initial_cache_blocks,
-        },
-        "mcp": {
-            "config_path": global_settings.mcp.config_path,
-            "expose_tools": global_settings.mcp.expose_tools,
-        },
-        "usage": {
-            "usage_history": global_settings.usage.usage_history,
-        },
+        ),
+        "cache": cache_dict,
+        "mcp": _copy_attrs(global_settings.mcp, ("config_path", "expose_tools")),
+        "usage": {"usage_history": global_settings.usage.usage_history},
         "huggingface": {
             "endpoint": global_settings.huggingface.endpoint,
             "hf_cache_enabled": global_settings.huggingface.hf_cache_enabled,
             "token_set": bool(global_settings.huggingface.token),
             "hf_cache_path": str(global_settings.get_hf_cache_dir()),
         },
-        "modelscope": {
-            "endpoint": global_settings.modelscope.endpoint,
-        },
-        "network": {
-            "http_proxy": global_settings.network.http_proxy,
-            "https_proxy": global_settings.network.https_proxy,
-            "no_proxy": global_settings.network.no_proxy,
-            "ca_bundle": global_settings.network.ca_bundle,
-        },
-        "tls": {
-            "enabled": global_settings.tls.enabled,
-            "port": global_settings.tls.port,
-            "cert_file": global_settings.tls.cert_file,
-            "key_file": global_settings.tls.key_file,
-        },
-        "sampling": {
-            "max_context_window": global_settings.sampling.max_context_window,
-            "max_context_window_policy": (
-                global_settings.sampling.max_context_window_policy
+        "modelscope": {"endpoint": global_settings.modelscope.endpoint},
+        "network": _copy_attrs(
+            global_settings.network,
+            ("http_proxy", "https_proxy", "no_proxy", "ca_bundle"),
+        ),
+        "tls": _copy_attrs(
+            global_settings.tls, ("enabled", "port", "cert_file", "key_file")
+        ),
+        "sampling": _copy_attrs(
+            global_settings.sampling,
+            (
+                "max_context_window", "max_context_window_policy", "max_tokens",
+                "temperature", "top_p", "top_k", "repetition_penalty",
             ),
-            "max_tokens": global_settings.sampling.max_tokens,
-            "temperature": global_settings.sampling.temperature,
-            "top_p": global_settings.sampling.top_p,
-            "top_k": global_settings.sampling.top_k,
-            "repetition_penalty": global_settings.sampling.repetition_penalty,
-        },
+        ),
         "auth": {
             "api_key_set": bool(global_settings.auth.api_key),
             "skip_api_key_verification": global_settings.auth.skip_api_key_verification,
-            "allow_unauthenticated_inference": (
-                global_settings.auth.allow_unauthenticated_inference
-            ),
+            "allow_unauthenticated_inference": global_settings.auth.allow_unauthenticated_inference,
             "sub_keys": [sk.to_dict() for sk in global_settings.auth.sub_keys],
         },
-        "claude_code": {
-            "mode": global_settings.claude_code.mode,
-            "opus_model": global_settings.claude_code.opus_model,
-            "sonnet_model": global_settings.claude_code.sonnet_model,
-            "haiku_model": global_settings.claude_code.haiku_model,
-            "desktop_enabled": global_settings.claude_code.desktop_enabled,
-        },
-        "integrations": {
-            "codex_model": global_settings.integrations.codex_model,
-            "opencode_model": global_settings.integrations.opencode_model,
-            "openclaw_model": global_settings.integrations.openclaw_model,
-            "hermes_model": global_settings.integrations.hermes_model,
-            "pi_model": global_settings.integrations.pi_model,
-            "vibe_model": global_settings.integrations.vibe_model,
-            "copilot_model": global_settings.integrations.copilot_model,
-            "dsh_model": global_settings.integrations.dsh_model,
-            "openclaw_tools_profile": global_settings.integrations.openclaw_tools_profile,
-            "markitdown_enabled": global_settings.integrations.markitdown_enabled,
-            "markitdown_expose_model": global_settings.integrations.markitdown_expose_model,
-            "markitdown_max_file_size_mb": global_settings.integrations.markitdown_max_file_size_mb,
-            "markitdown_max_files_per_request": global_settings.integrations.markitdown_max_files_per_request,
-            "markitdown_pdf_processing_engine": global_settings.integrations.markitdown_pdf_processing_engine,
-            "macos_say_enabled": global_settings.integrations.macos_say_enabled,
-            "web_search_provider": global_settings.integrations.web_search_provider,
-            "web_search_brave_api_key": global_settings.integrations.web_search_brave_api_key,
-            "web_search_searxng_url": global_settings.integrations.web_search_searxng_url,
-            "web_search_ddgs_backends": global_settings.integrations.web_search_ddgs_backends,
-            "web_search_max_results": global_settings.integrations.web_search_max_results,
-            "web_search_content_mode": global_settings.integrations.web_search_content_mode,
-            "web_search_content_truncate": global_settings.integrations.web_search_content_truncate,
-            "web_search_content_max_chars": global_settings.integrations.web_search_content_max_chars,
-            "splash_path": global_settings.integrations.splash_path,
-            "splash_kv_format": global_settings.integrations.splash_kv_format,
-            "splash_activations": global_settings.integrations.splash_activations,
-            "splash_max_memory_gb": global_settings.integrations.splash_max_memory_gb,
-            "splash_ssd_cache_gb": global_settings.integrations.splash_ssd_cache_gb,
-            "splash_ane_prefill": global_settings.integrations.splash_ane_prefill,
-            "splash_max_concurrent_requests": global_settings.integrations.splash_max_concurrent_requests,
-            "transformers_engine_enabled": global_settings.integrations.transformers_engine_enabled,
-            "latest_transformers_enabled": global_settings.integrations.latest_transformers_enabled,
-        },
+        "claude_code": _copy_attrs(
+            global_settings.claude_code,
+            ("mode", "opus_model", "sonnet_model", "haiku_model", "desktop_enabled"),
+        ),
+        "integrations": _copy_attrs(
+            global_settings.integrations,
+            (
+                "codex_model", "opencode_model", "openclaw_model", "hermes_model",
+                "pi_model", "vibe_model", "copilot_model", "dsh_model",
+                "openclaw_tools_profile", "markitdown_enabled", "markitdown_expose_model",
+                "markitdown_max_file_size_mb", "markitdown_max_files_per_request",
+                "markitdown_pdf_processing_engine", "macos_say_enabled",
+                "web_search_provider", "web_search_brave_api_key",
+                "web_search_searxng_url", "web_search_ddgs_backends",
+                "web_search_max_results", "web_search_content_mode",
+                "web_search_content_truncate", "web_search_content_max_chars",
+                "splash_path", "splash_kv_format", "splash_activations",
+                "splash_max_memory_gb", "splash_ssd_cache_gb", "splash_ane_prefill",
+                "splash_max_concurrent_requests", "transformers_engine_enabled",
+                "latest_transformers_enabled",
+            ),
+        ),
         "external_engines": {
             "splash": _splash_status(global_settings),
             "transformers": _transformers_status(global_settings),
@@ -5358,28 +5092,242 @@ def _global_settings_response(global_settings):
             "total_memory_bytes": memory_info["total_bytes"],
             "total_memory": memory_info["total_formatted"],
             "auto_model_memory": memory_info["auto_limit_formatted"],
-            "available_memory_bytes": memory_info["available_bytes"],
-            "omlx_phys_footprint_bytes": memory_info["omlx_phys_footprint_bytes"],
-            "free_memory_bytes": memory_info["free_memory_bytes"],
-            "inactive_memory_bytes": memory_info["inactive_memory_bytes"],
-            "active_memory_bytes": memory_info["active_memory_bytes"],
-            "iogpu_wired_limit_bytes": memory_info["iogpu_wired_limit_bytes"],
-            "omlx_wired_limit_request_bytes": memory_info[
-                "omlx_wired_limit_request_bytes"
-            ],
-            "memory_guard_preview": memory_info["memory_guard_preview"],
+            **{
+                k: memory_info[k]
+                for k in (
+                    "available_bytes",
+                    "omlx_phys_footprint_bytes",
+                    "free_memory_bytes",
+                    "inactive_memory_bytes",
+                    "active_memory_bytes",
+                    "iogpu_wired_limit_bytes",
+                    "omlx_wired_limit_request_bytes",
+                    "memory_guard_preview",
+                )
+            },
             "ssd_total_bytes": disk_info["total_bytes"],
             "ssd_total": disk_info["total_formatted"],
         },
-        "ui": {
-            "language": global_settings.ui.language,
-            "dashboard_layout": global_settings.ui.dashboard_layout,
-            "custom_theme": global_settings.ui.custom_theme,
-        },
+        "ui": _copy_attrs(
+            global_settings.ui, ("language", "dashboard_layout", "custom_theme")
+        ),
         "idle_timeout": {
             "idle_timeout_seconds": global_settings.idle_timeout.idle_timeout_seconds,
         },
     }
+
+
+def _extract_engine_handles(engine) -> tuple[Any, Any]:
+    """Return (scheduler, core) for a pool entry's engine."""
+    async_core = getattr(engine, "_engine", None)
+    core = getattr(async_core, "engine", None) if async_core is not None else None
+    scheduler = getattr(core, "scheduler", None) if core is not None else None
+    if scheduler is None:
+        scheduler = getattr(engine, "scheduler", None)
+    return scheduler, core
+
+
+def _iter_pool_cores(pool):
+    if pool is None:
+        return
+    for entry in pool._entries.values():
+        if entry is None or entry.engine is None:
+            continue
+        scheduler, core = _extract_engine_handles(entry.engine)
+        if core is not None:
+            yield core, scheduler, getattr(core, "config", None)
+
+
+def _sync_env_vars(env_keys: tuple[str, ...], value: str) -> None:
+    for key in env_keys:
+        if value:
+            os.environ[key] = value
+        else:
+            os.environ.pop(key, None)
+
+
+_GLOBAL_SIMPLE_FIELDS: tuple[tuple[str, str, str, str | None, Any], ...] = (
+    ("host", "server", "host", None, None),
+    ("port", "server", "port", None, None),
+    ("auto_start_on_launch", "server", "auto_start_on_launch", "auto_start_on_launch", None),
+    (
+        "preserve_mid_system_cache",
+        "server",
+        "preserve_mid_system_cache",
+        "preserve_mid_system_cache",
+        None,
+    ),
+    (
+        "distributed_inference_enabled",
+        "server",
+        "distributed_inference_enabled",
+        None,
+        None,
+    ),
+    ("model_fallback", "model", "model_fallback", "model_fallback", None),
+    ("hide_helper_models", "model", "hide_helper_models", "hide_helper_models", None),
+    ("mcp_config", "mcp", "config_path", None, lambda v: v or None),
+    ("mcp_expose_tools", "mcp", "expose_tools", "mcp_expose_tools", None),
+    ("ui_language", "ui", "language", "ui_language", None),
+    (
+        "skip_api_key_verification",
+        "auth",
+        "skip_api_key_verification",
+        "skip_api_key_verification",
+        None,
+    ),
+    ("tls_enabled", "tls", "enabled", None, None),
+    ("tls_port", "tls", "port", None, None),
+    ("tls_cert_file", "tls", "cert_file", None, normalize_tls_path),
+    ("tls_key_file", "tls", "key_file", None, normalize_tls_path),
+)
+
+_GLOBAL_ENV_SPECS: tuple[tuple[str, str, str, tuple[str, ...], str | None], ...] = (
+    ("hf_endpoint", "huggingface", "endpoint", ("HF_ENDPOINT",), "hf_endpoint"),
+    ("hf_token", "huggingface", "token", ("HF_TOKEN",), "hf_token"),
+    ("ms_endpoint", "modelscope", "endpoint", ("MODELSCOPE_DOMAIN",), "ms_endpoint"),
+    ("network_http_proxy", "network", "http_proxy", ("HTTP_PROXY", "http_proxy"), None),
+    (
+        "network_https_proxy",
+        "network",
+        "https_proxy",
+        ("HTTPS_PROXY", "https_proxy"),
+        None,
+    ),
+    ("network_no_proxy", "network", "no_proxy", ("NO_PROXY", "no_proxy"), None),
+    (
+        "network_ca_bundle",
+        "network",
+        "ca_bundle",
+        ("REQUESTS_CA_BUNDLE", "SSL_CERT_FILE"),
+        None,
+    ),
+)
+
+_GLOBAL_SAMPLING_FIELDS: tuple[tuple[str, str, bool], ...] = (
+    ("sampling_max_context_window", "max_context_window", False),
+    ("sampling_max_context_window_policy", "max_context_window_policy", True),
+    ("sampling_max_tokens", "max_tokens", False),
+    ("sampling_temperature", "temperature", False),
+    ("sampling_top_p", "top_p", False),
+    ("sampling_top_k", "top_k", False),
+    ("sampling_repetition_penalty", "repetition_penalty", False),
+)
+
+_GLOBAL_CLAUDE_CODE_FIELDS: tuple[tuple[str, str, bool], ...] = (
+    ("claude_code_mode", "mode", False),
+    ("claude_code_opus_model", "opus_model", True),
+    ("claude_code_sonnet_model", "sonnet_model", True),
+    ("claude_code_haiku_model", "haiku_model", True),
+)
+
+_GLOBAL_INTEGRATION_PASSTHROUGH: tuple[tuple[str, str], ...] = (
+    ("integrations_copilot_model", "copilot_model"),
+    ("integrations_codex_model", "codex_model"),
+    ("integrations_opencode_model", "opencode_model"),
+    ("integrations_openclaw_model", "openclaw_model"),
+    ("integrations_hermes_model", "hermes_model"),
+    ("integrations_pi_model", "pi_model"),
+    ("integrations_vibe_model", "vibe_model"),
+    ("integrations_dsh_model", "dsh_model"),
+    ("integrations_openclaw_tools_profile", "openclaw_tools_profile"),
+)
+
+_GLOBAL_INTEGRATION_BOOLS: tuple[tuple[str, str], ...] = (
+    ("splash_ane_prefill", "splash_ane_prefill"),
+    ("markitdown_enabled", "markitdown_enabled"),
+    ("macos_say_enabled", "macos_say_enabled"),
+    ("markitdown_expose_model", "markitdown_expose_model"),
+    ("web_search_content_truncate", "web_search_content_truncate"),
+)
+
+_GLOBAL_CACHE_SIMPLE_FIELDS: tuple[tuple[str, str], ...] = (
+    ("cache_enabled", "enabled"),
+    ("ssd_cache_max_size", "ssd_cache_max_size"),
+    ("hot_cache_only", "hot_cache_only"),
+    ("hot_cache_write_through", "hot_cache_write_through"),
+    ("gdn_ssd_pending_max_size", "gdn_ssd_pending_max_size"),
+    ("hot_cache_max_size", "hot_cache_max_size"),
+    ("initial_cache_blocks", "initial_cache_blocks"),
+)
+
+
+def _normalize_web_search_url(value: str | None) -> str:
+    url = (value or "").strip().rstrip("/")
+    if url and not url.startswith(("http://", "https://")):
+        raise HTTPException(
+            status_code=400, detail="web_search_searxng_url must start with http:// or https://"
+        )
+    return url
+
+
+def _normalize_ddgs_backends(value: str | None) -> str:
+    requested = [b.strip().lower() for b in (value or "").split(",") if b.strip()]
+    unknown = [b for b in requested if b not in DDGS_TEXT_BACKENDS]
+    if unknown:
+        raise HTTPException(
+            status_code=400,
+            detail="web_search_ddgs_backends contains unknown engines: " + ", ".join(unknown),
+        )
+    return ",".join(dict.fromkeys(requested))
+
+
+def _normalize_nonempty(label: str):
+    def _fn(value: str | None) -> str:
+        text = (value or "").strip()
+        if not text:
+            raise HTTPException(status_code=400, detail=f"{label} must not be empty")
+        return text
+
+    return _fn
+
+
+def _normalize_choice(label: str, valid, *, ordered: bool = False):
+    def _fn(value: str | None) -> str:
+        norm = (value or "").strip().lower()
+        if norm not in valid:
+            choices = ", ".join(valid) if ordered else " or ".join(valid)
+            msg = (
+                f"{label} must be one of: {choices}"
+                if ordered
+                else f"{label} must be {choices}"
+            )
+            raise HTTPException(status_code=400, detail=msg)
+        return norm
+
+    return _fn
+
+
+_GLOBAL_INTEGRATION_CHOICES: tuple[tuple[str, Any, str], ...] = (
+    ("splash_kv_format", SPLASH_KV_FORMATS, "splash_kv_format"),
+    ("splash_activations", SPLASH_ACTIVATIONS, "splash_activations"),
+)
+
+_GLOBAL_INTEGRATION_RANGES: tuple[tuple[str, Any, str], ...] = (
+    ("splash_max_memory_gb", lambda v: v is not None and v <= 0, "splash_max_memory_gb must be > 0"),
+    ("splash_ssd_cache_gb", lambda v: v is not None and v < 0, "splash_ssd_cache_gb must be >= 0"),
+    (
+        "splash_max_concurrent_requests",
+        lambda v: v is not None and not (1 <= v <= SPLASH_MAX_CONCURRENT_REQUESTS),
+        f"splash_max_concurrent_requests must be between 1 and {SPLASH_MAX_CONCURRENT_REQUESTS}",
+    ),
+    ("markitdown_max_file_size_mb", lambda v: v is None or v <= 0, "markitdown_max_file_size_mb must be > 0"),
+    ("markitdown_max_files_per_request", lambda v: v is None or v <= 0, "markitdown_max_files_per_request must be > 0"),
+    ("web_search_max_results", lambda v: v is None or not 1 <= v <= 10, "web_search_max_results must be between 1 and 10"),
+    ("web_search_content_max_chars", lambda v: v is None or v <= 0, "web_search_content_max_chars must be > 0"),
+)
+
+_GLOBAL_INTEGRATION_TRANSFORMS: tuple[tuple[str, Any], ...] = (
+    ("markitdown_pdf_processing_engine", _normalize_nonempty("markitdown_pdf_processing_engine")),
+    (
+        "web_search_provider",
+        _normalize_choice("web_search_provider", SUPPORTED_WEB_SEARCH_PROVIDERS, ordered=True),
+    ),
+    ("web_search_brave_api_key", lambda v: (v or "").strip()),
+    ("web_search_searxng_url", _normalize_web_search_url),
+    ("web_search_ddgs_backends", _normalize_ddgs_backends),
+    ("web_search_content_mode", _normalize_choice("web_search_content_mode", ("snippet", "full"))),
+)
 
 
 @router.post("/api/global-settings")
@@ -5387,39 +5335,19 @@ async def update_global_settings(
     request: GlobalSettingsRequest,
     is_admin: bool = Depends(require_admin),
 ):
-    """
-    Update global server settings.
-
-    Updates are persisted to the global settings file. Some settings,
-    including the MCP exposure toggle, are applied immediately, while network
-    binding and MCP config path changes require a server restart.
-
-    Args:
-        request: GlobalSettingsRequest with the new settings.
-
-    Returns:
-        JSON response with success status, message, and list of runtime-applied settings.
-
-    Raises:
-        HTTPException: 401 if not authenticated, 503 if server not initialized,
-                      400 if validation fails.
-    """
+    """Update global server settings."""
     global_settings = _get_global_settings()
-
     if global_settings is None:
         raise HTTPException(status_code=503, detail="Server not initialized")
+
+    from ..server import _server_state
+    from ..utils.network import is_loopback_bind, is_valid_alias, is_valid_bind_host, network_auth_error
 
     # Infinity would persist and break JSON encoding of the settings response.
     for name in ("gpu_keep_warm_interval", "gpu_keep_warm_idle_window"):
         value = getattr(request, name)
         if value is not None and not math.isfinite(value):
             raise HTTPException(status_code=400, detail=f"{name} must be finite")
-
-    from ..utils.network import (
-        is_loopback_bind,
-        is_valid_bind_host,
-        network_auth_error,
-    )
 
     candidate_host = (
         request.host
@@ -5441,9 +5369,7 @@ async def update_global_settings(
         if not is_valid:
             raise HTTPException(status_code=400, detail=error_msg)
     candidate_api_key = (
-        request.api_key
-        if request.api_key is not None
-        else global_settings.auth.api_key
+        request.api_key if request.api_key is not None else global_settings.auth.api_key
     )
     candidate_skip_verification = (
         request.skip_api_key_verification
@@ -5451,9 +5377,7 @@ async def update_global_settings(
         else global_settings.auth.skip_api_key_verification
     )
     if auth_error := network_auth_error(
-        candidate_host,
-        candidate_api_key,
-        candidate_skip_verification,
+        candidate_host, candidate_api_key, candidate_skip_verification
     ):
         raise HTTPException(status_code=400, detail=auth_error)
     if (
@@ -5469,21 +5393,26 @@ async def update_global_settings(
             ),
         )
 
-    # Track which settings were applied at runtime
     runtime_applied: list[str] = []
+    sent = request.model_fields_set
     pending_embedding_batch_size: int | None = None
     previous_embedding_batch_size: int | None = None
     pending_max_concurrent_requests: int | None = None
     previous_max_concurrent_requests: int | None = None
 
-    # Apply server settings
-    if request.host is not None:
-        global_settings.server.host = request.host
-    if request.port is not None:
-        global_settings.server.port = request.port
+    for req_attr, section_name, section_attr, runtime_name, coerce in _GLOBAL_SIMPLE_FIELDS:
+        value = getattr(request, req_attr)
+        if value is not None:
+            setattr(
+                getattr(global_settings, section_name),
+                section_attr,
+                coerce(value) if coerce else value,
+            )
+            if runtime_name:
+                runtime_applied.append(runtime_name)
+
     if request.log_level is not None:
         global_settings.server.log_level = request.log_level
-        # Apply log level at runtime
         _apply_log_level_runtime(request.log_level)
         runtime_applied.append("log_level")
     if request.sse_keepalive_mode is not None:
@@ -5505,43 +5434,16 @@ async def update_global_settings(
             )
         mode = request.burst_decode_mode
         global_settings.server.burst_decode_mode = mode
-        # Seed env so models loaded later pick up the mode without a restart.
         for _key, _value in burst_decode_env(mode).items():
             os.environ[_key] = _value
-        # Hot-apply to every loaded engine. EngineConfig is a mutable dataclass
-        # and its burst fields are read fresh each decode burst
-        # (EngineCore._step_burst), so this takes effect on the next token.
         max_steps, single_s = BURST_DECODE_MODES[mode]
-        from ..server import _server_state
-
-        pool = _server_state.engine_pool
-        if pool is not None:
-            for _mid, entry in pool._entries.items():
-                if entry is None or entry.engine is None:
-                    continue
-                async_core = getattr(entry.engine, "_engine", None)
-                core = (
-                    getattr(async_core, "engine", None)
-                    if async_core is not None
-                    else None
-                )
-                cfg = getattr(core, "config", None) if core is not None else None
-                if cfg is not None and hasattr(cfg, "decode_burst_budget_single_s"):
-                    cfg.decode_burst_max_steps = max_steps
-                    cfg.decode_burst_budget_single_s = single_s
+        for _core, _sched, cfg in _iter_pool_cores(_server_state.engine_pool):
+            if cfg is not None and hasattr(cfg, "decode_burst_budget_single_s"):
+                cfg.decode_burst_max_steps = max_steps
+                cfg.decode_burst_budget_single_s = single_s
         runtime_applied.append("burst_decode_mode")
         logger.info(f"Burst Decode mode set to '{mode}'")
-    if request.auto_start_on_launch is not None:
-        global_settings.server.auto_start_on_launch = request.auto_start_on_launch
-        runtime_applied.append("auto_start_on_launch")
-    if request.preserve_mid_system_cache is not None:
-        global_settings.server.preserve_mid_system_cache = (
-            request.preserve_mid_system_cache
-        )
-        runtime_applied.append("preserve_mid_system_cache")
     if request.gpu_keep_warm_interval is not None:
-        from ..server import _server_state
-
         interval = max(0.0, float(request.gpu_keep_warm_interval))
         global_settings.server.gpu_keep_warm_interval = interval
         keep_warm_pool = _server_state.engine_pool
@@ -5550,8 +5452,6 @@ async def update_global_settings(
             keep_warm_pool._ensure_gpu_keep_warm_task()
         runtime_applied.append("gpu_keep_warm_interval")
     if request.gpu_keep_warm_idle_window is not None:
-        from ..server import _server_state
-
         window = max(0.0, float(request.gpu_keep_warm_idle_window))
         global_settings.server.gpu_keep_warm_idle_window = window
         window_pool = _server_state.engine_pool
@@ -5560,12 +5460,6 @@ async def update_global_settings(
                 global_settings.server.gpu_keep_warm_interval, window
             )
         runtime_applied.append("gpu_keep_warm_idle_window")
-    if request.distributed_inference_enabled is not None:
-        # Route exposure and Bonjour publication are fixed at process startup,
-        # so this intentionally takes effect after the normal settings restart.
-        global_settings.server.distributed_inference_enabled = (
-            request.distributed_inference_enabled
-        )
     if request.max_audio_upload_size is not None:
         from ..config import parse_size
 
@@ -5573,20 +5467,15 @@ async def update_global_settings(
             audio_upload_size = parse_size(request.max_audio_upload_size)
         except (AttributeError, TypeError, ValueError) as exc:
             raise HTTPException(
-                status_code=400,
-                detail=f"Invalid max_audio_upload_size: {exc}",
+                status_code=400, detail=f"Invalid max_audio_upload_size: {exc}"
             ) from exc
         if audio_upload_size <= 0:
             raise HTTPException(
-                status_code=400,
-                detail="max_audio_upload_size must be positive",
+                status_code=400, detail="max_audio_upload_size must be positive"
             )
         global_settings.server.max_audio_upload_size = request.max_audio_upload_size
         runtime_applied.append("max_audio_upload_size")
-
     if request.server_aliases is not None:
-        from ..utils.network import is_valid_alias
-
         cleaned: list[str] = []
         seen: set[str] = set()
         for alias in request.server_aliases:
@@ -5614,38 +5503,25 @@ async def update_global_settings(
         new_dirs = [d for d in request.model_dirs if d.strip()]
     elif request.model_dir is not None:
         new_dirs = [request.model_dir]
-
-    if new_dirs is not None:
-        old_dirs = global_settings.model.model_dirs
-        if new_dirs != old_dirs:
-            effective_dirs = [
-                str(d) for d in global_settings.get_effective_model_dirs(new_dirs)
-            ]
-            success, msg = await _apply_model_dirs_runtime(effective_dirs)
-            if success:
-                global_settings.model.model_dirs = new_dirs
-                global_settings.model.model_dir = new_dirs[0] if new_dirs else None
-                runtime_applied.append("model_dirs")
-                logger.info(msg)
-            else:
-                raise HTTPException(
-                    status_code=400, detail=f"Failed to change model directories: {msg}"
-                )
-
-    if request.model_fallback is not None:
-        global_settings.model.model_fallback = request.model_fallback
-        runtime_applied.append("model_fallback")
-    if request.hide_helper_models is not None:
-        global_settings.model.hide_helper_models = request.hide_helper_models
-        runtime_applied.append("hide_helper_models")
+    if new_dirs is not None and new_dirs != global_settings.model.model_dirs:
+        effective_dirs = [
+            str(d) for d in global_settings.get_effective_model_dirs(new_dirs)
+        ]
+        success, msg = await _apply_model_dirs_runtime(effective_dirs)
+        if not success:
+            raise HTTPException(
+                status_code=400, detail=f"Failed to change model directories: {msg}"
+            )
+        global_settings.model.model_dirs = new_dirs
+        global_settings.model.model_dir = new_dirs[0] if new_dirs else None
+        runtime_applied.append("model_dirs")
+        logger.info(msg)
 
     # Apply memory guard tier + custom ceiling change (Live)
     if (
         request.memory_guard_tier is not None
         or request.memory_guard_custom_ceiling_gb is not None
     ):
-        # Reject before touching live state: a custom tier without a ceiling
-        # would otherwise reach the enforcer before validate() runs below.
         next_tier = (
             str(request.memory_guard_tier or global_settings.memory.memory_guard_tier)
             .strip()
@@ -5683,13 +5559,8 @@ async def update_global_settings(
         except Exception as e:
             logger.warning(f"Error applying memory_guard_tier: {e}")
 
-    # Apply prefill memory guard setting (Live)
     if request.memory_prefill_memory_guard is not None:
-        global_settings.memory.prefill_memory_guard = (
-            request.memory_prefill_memory_guard
-        )
-        from ..server import _server_state
-
+        global_settings.memory.prefill_memory_guard = request.memory_prefill_memory_guard
         if _server_state.process_memory_enforcer is not None:
             _server_state.process_memory_enforcer.prefill_memory_guard = (
                 request.memory_prefill_memory_guard
@@ -5702,11 +5573,7 @@ async def update_global_settings(
 
     # Apply scheduler settings
     if request.max_concurrent_requests is not None:
-        if (
-            request.max_concurrent_requests
-            != global_settings.scheduler.max_concurrent_requests
-        ):
-            # Applied to engines only after validate() and save() succeed.
+        if request.max_concurrent_requests != global_settings.scheduler.max_concurrent_requests:
             previous_max_concurrent_requests = (
                 global_settings.scheduler.max_concurrent_requests
             )
@@ -5715,47 +5582,25 @@ async def update_global_settings(
             )
             pending_max_concurrent_requests = request.max_concurrent_requests
 
-    # Apply embedding batch size setting (Live for loaded embedding engines)
     if request.embedding_batch_size is not None:
         if request.embedding_batch_size <= 0:
             raise HTTPException(
-                status_code=400,
-                detail="Invalid embedding_batch_size: must be > 0",
+                status_code=400, detail="Invalid embedding_batch_size: must be > 0"
             )
         pending_embedding_batch_size = request.embedding_batch_size
 
-    # Apply chunked prefill setting (Live)
+    pool = getattr(_server_state, "engine_pool", None)
     if request.chunked_prefill is not None:
         global_settings.scheduler.chunked_prefill = request.chunked_prefill
-        from ..server import _server_state
-
-        pool = _server_state.engine_pool
         if pool is not None:
-            # Engines loaded from now on build their Scheduler from the
-            # pool's stored config (same gap as prefill_priority had).
             pool_config = getattr(pool, "_scheduler_config", None)
             if pool_config is not None:
                 pool_config.chunked_prefill = request.chunked_prefill
-            for mid, entry in pool._entries.items():
-                if entry is None or entry.engine is None:
-                    continue
-                async_core = getattr(entry.engine, "_engine", None)
-                core = (
-                    getattr(async_core, "engine", None)
-                    if async_core is not None
-                    else None
-                )
-                scheduler = (
-                    getattr(core, "scheduler", None) if core is not None else None
-                )
+            for _core, scheduler, _cfg in _iter_pool_cores(pool):
                 if scheduler is not None and hasattr(scheduler, "config"):
                     scheduler.config.chunked_prefill = request.chunked_prefill
         runtime_applied.append("chunked_prefill")
-        logger.info(
-            f"Chunked prefill {'enabled' if request.chunked_prefill else 'disabled'}"
-        )
 
-    # Apply prefill priority setting (Live)
     if request.prefill_priority is not None:
         value = request.prefill_priority.strip().lower()
         if value not in ("context", "speed"):
@@ -5767,36 +5612,17 @@ async def update_global_settings(
                 ),
             )
         global_settings.scheduler.prefill_priority = value
-        from ..server import _server_state
-
-        pool = _server_state.engine_pool
         if pool is not None:
-            # Engines loaded from now on build their Scheduler from the
-            # pool's stored config — without this, a bench/reload after the
-            # toggle would silently revert to the boot-time mode.
             pool_config = getattr(pool, "_scheduler_config", None)
             if pool_config is not None:
                 pool_config.prefill_speed_priority = value == "speed"
-            for mid, entry in pool._entries.items():
-                if entry is None or entry.engine is None:
-                    continue
-                async_core = getattr(entry.engine, "_engine", None)
-                core = (
-                    getattr(async_core, "engine", None)
-                    if async_core is not None
-                    else None
-                )
-                scheduler = (
-                    getattr(core, "scheduler", None) if core is not None else None
-                )
+            for _core, scheduler, _cfg in _iter_pool_cores(pool):
                 if scheduler is not None:
                     scheduler._prefill_speed_priority = value == "speed"
                     if hasattr(scheduler, "config"):
                         scheduler.config.prefill_speed_priority = value == "speed"
         runtime_applied.append("prefill_priority")
-        logger.info(f"Prefill priority set to '{value}'")
 
-    # Apply concurrent request priority setting (Live)
     concurrent_priority = request.concurrent_priority
     if concurrent_priority is None and request.decode_fairness is not None:
         current = global_settings.scheduler.concurrent_priority
@@ -5810,26 +5636,12 @@ async def update_global_settings(
         global_settings.scheduler.concurrent_priority = concurrent_priority
         enabled = concurrent_priority != "prefill"
         adaptive = concurrent_priority == "balanced"
-        from ..server import _server_state
-
-        pool = _server_state.engine_pool
         if pool is not None:
             pool_config = getattr(pool, "_scheduler_config", None)
             if pool_config is not None:
                 pool_config.decode_fairness = enabled
                 pool_config.adaptive_decode_share = adaptive
-            for mid, entry in pool._entries.items():
-                if entry is None or entry.engine is None:
-                    continue
-                async_core = getattr(entry.engine, "_engine", None)
-                core = (
-                    getattr(async_core, "engine", None)
-                    if async_core is not None
-                    else None
-                )
-                scheduler = (
-                    getattr(core, "scheduler", None) if core is not None else None
-                )
+            for _core, scheduler, _cfg in _iter_pool_cores(pool):
                 if scheduler is not None:
                     scheduler._decode_fairness = enabled
                     scheduler._adaptive_decode_share = adaptive
@@ -5838,7 +5650,6 @@ async def update_global_settings(
                         scheduler.config.decode_fairness = enabled
                         scheduler.config.adaptive_decode_share = adaptive
         runtime_applied.append("concurrent_priority")
-        logger.info(f"Concurrent request priority set to '{concurrent_priority}'")
 
     if request.hot_cache_max_size is not None:
         try:
@@ -5847,13 +5658,9 @@ async def update_global_settings(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
     if request.initial_cache_blocks is not None and request.initial_cache_blocks <= 0:
         raise HTTPException(
-            status_code=400,
-            detail="initial_cache_blocks must be positive",
+            status_code=400, detail="initial_cache_blocks must be positive"
         )
 
-    # GDN sidecar persistence requires the SSD tier. Validate the effective
-    # values before mutating the live settings object so an invalid admin
-    # update cannot leave an unsaved split/hot-only combination in memory.
     requested_storage = request.gdn_snapshot_storage
     if requested_storage is not None:
         requested_storage = requested_storage.strip().lower()
@@ -5863,28 +5670,18 @@ async def update_global_settings(
         if requested_storage not in {"auto", "ssd", "ssd_sidecar", "hot", "embedded"}:
             raise HTTPException(
                 status_code=400,
-                detail=(
-                    "gdn_snapshot_storage must be one of: "
-                    "auto, ssd_sidecar, embedded"
-                ),
+                detail="gdn_snapshot_storage must be one of: auto, ssd_sidecar, embedded",
             )
     if requested_storage is not None and request.gdn_ssd_split_enabled is not None:
         raise HTTPException(
             status_code=400,
-            detail=(
-                "gdn_snapshot_storage cannot be combined with the legacy "
-                "gdn_ssd_split_enabled field"
-            ),
+            detail="gdn_snapshot_storage cannot be combined with the legacy gdn_ssd_split_enabled field",
         )
 
-    current_gdn_raw = getattr(
-        global_settings.cache, "gdn_ssd_split_enabled", False
-    )
+    current_gdn_raw = getattr(global_settings.cache, "gdn_ssd_split_enabled", False)
     current_hot_only = getattr(global_settings.cache, "hot_cache_only", False)
     effective_hot_only = (
-        request.hot_cache_only
-        if request.hot_cache_only is not None
-        else current_hot_only is True
+        request.hot_cache_only if request.hot_cache_only is not None else current_hot_only is True
     )
     current_cache_enabled = getattr(global_settings.cache, "enabled", True)
     effective_cache_enabled = (
@@ -5916,13 +5713,11 @@ async def update_global_settings(
             pending_size = parse_size(request.gdn_ssd_pending_max_size)
         except (TypeError, ValueError) as exc:
             raise HTTPException(
-                status_code=400,
-                detail=f"Invalid gdn_ssd_pending_max_size: {exc}",
+                status_code=400, detail=f"Invalid gdn_ssd_pending_max_size: {exc}"
             ) from exc
         if pending_size <= 0:
             raise HTTPException(
-                status_code=400,
-                detail="gdn_ssd_pending_max_size must be positive",
+                status_code=400, detail="gdn_ssd_pending_max_size must be positive"
             )
     if (
         request.gdn_sidecar_precision is not None
@@ -5931,17 +5726,14 @@ async def update_global_settings(
     ):
         raise HTTPException(
             status_code=400,
-            detail=(
-                "gdn_sidecar_precision must be one of: "
-                "fp32, bf16, int8, rht_int8, rht_int16"
-            ),
+            detail="gdn_sidecar_precision must be one of: fp32, bf16, int8, rht_int8, rht_int16",
         )
-    # Apply cache settings
-    # The dashboard sends all cache fields. Unchanged values must not unload engines.
+
     cache_changed = False
-    if request.cache_enabled is not None:
-        if request.cache_enabled != global_settings.cache.enabled:
-            global_settings.cache.enabled = request.cache_enabled
+    for req_attr, cache_attr in _GLOBAL_CACHE_SIMPLE_FIELDS:
+        val = getattr(request, req_attr)
+        if val is not None and val != getattr(global_settings.cache, cache_attr):
+            setattr(global_settings.cache, cache_attr, val)
             cache_changed = True
     if request.ssd_cache_dir is not None:
         requested_cache_dir = (
@@ -5949,78 +5741,31 @@ async def update_global_settings(
             if request.ssd_cache_dir
             else (global_settings.base_path / "cache").resolve()
         )
-        if requested_cache_dir != global_settings.cache.get_ssd_cache_dir(
-            global_settings.base_path
-        ).resolve():
-            global_settings.cache.ssd_cache_dir = request.ssd_cache_dir
-            cache_changed = True
-    if request.ssd_cache_max_size is not None:
-        if request.ssd_cache_max_size != global_settings.cache.ssd_cache_max_size:
-            global_settings.cache.ssd_cache_max_size = request.ssd_cache_max_size
-            cache_changed = True
-    if request.hot_cache_only is not None:
-        if request.hot_cache_only != global_settings.cache.hot_cache_only:
-            global_settings.cache.hot_cache_only = request.hot_cache_only
-            cache_changed = True
-    if request.hot_cache_write_through is not None:
         if (
-            request.hot_cache_write_through
-            != global_settings.cache.hot_cache_write_through
+            requested_cache_dir
+            != global_settings.cache.get_ssd_cache_dir(global_settings.base_path).resolve()
         ):
-            global_settings.cache.hot_cache_write_through = (
-                request.hot_cache_write_through
-            )
+            global_settings.cache.ssd_cache_dir = request.ssd_cache_dir
             cache_changed = True
     if requested_storage is not None:
         if requested_storage != global_settings.cache.get_gdn_snapshot_storage():
             global_settings.cache.set_gdn_snapshot_storage(requested_storage)
             cache_changed = True
     elif request.gdn_ssd_split_enabled is not None:
-        if (
-            request.gdn_ssd_split_enabled
-            != global_settings.cache.gdn_ssd_split_enabled
-        ):
-            global_settings.cache.gdn_ssd_split_enabled = (
-                request.gdn_ssd_split_enabled
-            )
-            cache_changed = True
-    if request.gdn_ssd_pending_max_size is not None:
-        if (
-            request.gdn_ssd_pending_max_size
-            != global_settings.cache.gdn_ssd_pending_max_size
-        ):
-            global_settings.cache.gdn_ssd_pending_max_size = (
-                request.gdn_ssd_pending_max_size
-            )
+        if request.gdn_ssd_split_enabled != global_settings.cache.gdn_ssd_split_enabled:
+            global_settings.cache.gdn_ssd_split_enabled = request.gdn_ssd_split_enabled
             cache_changed = True
     if request.gdn_sidecar_precision is not None:
         new_sidecar_dtype = request.gdn_sidecar_precision.lower()
         if new_sidecar_dtype != global_settings.cache.gdn_sidecar_state_dtype:
             global_settings.cache.gdn_sidecar_state_dtype = new_sidecar_dtype
             cache_changed = True
-    if request.hot_cache_max_size is not None:
-        if request.hot_cache_max_size != global_settings.cache.hot_cache_max_size:
-            global_settings.cache.hot_cache_max_size = request.hot_cache_max_size
-            cache_changed = True
-    if request.initial_cache_blocks is not None:
-        if (
-            request.initial_cache_blocks
-            != global_settings.cache.initial_cache_blocks
-        ):
-            global_settings.cache.initial_cache_blocks = (
-                request.initial_cache_blocks
-            )
-            cache_changed = True
-    # No cache_changed: reloading models cannot re-arm the native gate, which
-    # reads the env var once at the first ANE compile of the process. The env
-    # update covers a process that has not compiled yet; otherwise restart.
     if request.ane_compile_cache is not None:
         global_settings.cache.ane_compile_cache = request.ane_compile_cache
-        if request.ane_compile_cache:
-            os.environ["OMLX_QWEN35_ANE_COMPILE_CACHE"] = "1"
-        else:
-            os.environ.pop("OMLX_QWEN35_ANE_COMPILE_CACHE", None)
-
+        _sync_env_vars(
+            ("OMLX_QWEN35_ANE_COMPILE_CACHE",),
+            "1" if request.ane_compile_cache else "",
+        )
     if cache_changed:
         success, msg = await _apply_cache_settings_runtime(
             request.cache_enabled,
@@ -6033,159 +5778,53 @@ async def update_global_settings(
         else:
             logger.warning(f"Failed to apply cache settings runtime: {msg}")
 
-    # MCP config path changes require restart; exposure changes are live.
-    if request.mcp_config is not None:
-        global_settings.mcp.config_path = (
-            request.mcp_config if request.mcp_config else None
-        )
-    # MCP expose toggle is applied at runtime (no restart needed)
-    if request.mcp_expose_tools is not None:
-        global_settings.mcp.expose_tools = request.mcp_expose_tools
-        runtime_applied.append("mcp_expose_tools")
-
-    # Usage history recording is applied at runtime (no restart needed).
-    # Disabling flushes pending aggregates and leaves usage.sqlite3 in place.
     if request.usage_history is not None:
         global_settings.usage.usage_history = request.usage_history
         from ..server_metrics import get_server_metrics
 
         history = get_server_metrics().usage_history
         if history is not None:
-            # Disabling flushes to SQLite; keep that off the event loop.
             await asyncio.to_thread(history.set_enabled, request.usage_history)
         runtime_applied.append("usage_history")
 
-    # Apply HuggingFace settings (Live - immediately applied via env var)
-    if request.hf_endpoint is not None:
-        global_settings.huggingface.endpoint = request.hf_endpoint
-        if request.hf_endpoint:
-            os.environ["HF_ENDPOINT"] = request.hf_endpoint
-        elif "HF_ENDPOINT" in os.environ:
-            del os.environ["HF_ENDPOINT"]
-        runtime_applied.append("hf_endpoint")
-        logger.info(
-            f"HuggingFace endpoint updated to: " f"{request.hf_endpoint or '(default)'}"
-        )
-    if request.hf_token is not None:
-        global_settings.huggingface.token = request.hf_token
-        if request.hf_token:
-            os.environ["HF_TOKEN"] = request.hf_token
-        elif "HF_TOKEN" in os.environ:
-            del os.environ["HF_TOKEN"]
-        runtime_applied.append("hf_token")
-        logger.info(
-            "HuggingFace token %s", "set" if request.hf_token else "cleared"
-        )
+    network_changed = False
+    for req_attr, section_name, section_attr, env_keys, runtime_tag in _GLOBAL_ENV_SPECS:
+        val = getattr(request, req_attr)
+        if val is None:
+            continue
+        setattr(getattr(global_settings, section_name), section_attr, val)
+        _sync_env_vars(env_keys, val)
+        if runtime_tag:
+            runtime_applied.append(runtime_tag)
+        else:
+            network_changed = True
+    if network_changed:
+        runtime_applied.append("network")
+        logger.info("Network settings updated")
+
     if request.hf_cache_enabled is not None:
         if global_settings.huggingface.hf_cache_enabled != request.hf_cache_enabled:
             global_settings.huggingface.hf_cache_enabled = request.hf_cache_enabled
-            effective_dirs = [
-                str(d) for d in global_settings.get_effective_model_dirs()
-            ]
-            success, msg = await _apply_model_dirs_runtime(
-                effective_dirs, writable=False
-            )
+            effective_dirs = [str(d) for d in global_settings.get_effective_model_dirs()]
+            success, msg = await _apply_model_dirs_runtime(effective_dirs, writable=False)
             if not success:
                 raise HTTPException(
                     status_code=400,
                     detail=f"Failed to change HuggingFace cache discovery: {msg}",
                 )
             runtime_applied.append("hf_cache_enabled")
-            logger.info(msg)
 
-    # Apply ModelScope settings (Live - immediately applied via env var)
-    if request.ms_endpoint is not None:
-        global_settings.modelscope.endpoint = request.ms_endpoint
-        if request.ms_endpoint:
-            os.environ["MODELSCOPE_DOMAIN"] = request.ms_endpoint
-        elif "MODELSCOPE_DOMAIN" in os.environ:
-            del os.environ["MODELSCOPE_DOMAIN"]
-        runtime_applied.append("ms_endpoint")
-        logger.info(
-            f"ModelScope endpoint updated to: " f"{request.ms_endpoint or '(default)'}"
-        )
-
-    # Apply network settings (Live - immediately applied via env vars)
-    network_changed = False
-    if request.network_http_proxy is not None:
-        global_settings.network.http_proxy = request.network_http_proxy
-        if request.network_http_proxy:
-            os.environ["HTTP_PROXY"] = request.network_http_proxy
-            os.environ["http_proxy"] = request.network_http_proxy
-        else:
-            os.environ.pop("HTTP_PROXY", None)
-            os.environ.pop("http_proxy", None)
-        network_changed = True
-
-    if request.network_https_proxy is not None:
-        global_settings.network.https_proxy = request.network_https_proxy
-        if request.network_https_proxy:
-            os.environ["HTTPS_PROXY"] = request.network_https_proxy
-            os.environ["https_proxy"] = request.network_https_proxy
-        else:
-            os.environ.pop("HTTPS_PROXY", None)
-            os.environ.pop("https_proxy", None)
-        network_changed = True
-
-    if request.network_no_proxy is not None:
-        global_settings.network.no_proxy = request.network_no_proxy
-        if request.network_no_proxy:
-            os.environ["NO_PROXY"] = request.network_no_proxy
-            os.environ["no_proxy"] = request.network_no_proxy
-        else:
-            os.environ.pop("NO_PROXY", None)
-            os.environ.pop("no_proxy", None)
-        network_changed = True
-
-    if request.network_ca_bundle is not None:
-        global_settings.network.ca_bundle = request.network_ca_bundle
-        if request.network_ca_bundle:
-            os.environ["REQUESTS_CA_BUNDLE"] = request.network_ca_bundle
-            os.environ["SSL_CERT_FILE"] = request.network_ca_bundle
-        else:
-            os.environ.pop("REQUESTS_CA_BUNDLE", None)
-            os.environ.pop("SSL_CERT_FILE", None)
-        network_changed = True
-
-    if network_changed:
-        runtime_applied.append("network")
-        logger.info("Network settings updated")
-
-    # Apply sampling settings (Live - immediately applied)
     sampling_changed = False
-    if request.sampling_max_context_window is not None:
-        global_settings.sampling.max_context_window = (
-            request.sampling_max_context_window
-        )
-        sampling_changed = True
-    if "sampling_max_context_window_policy" in request.model_fields_set:
-        global_settings.sampling.max_context_window_policy = (
-            request.sampling_max_context_window_policy
-        )
-        sampling_changed = True
-    if request.sampling_max_tokens is not None:
-        global_settings.sampling.max_tokens = request.sampling_max_tokens
-        sampling_changed = True
-    if request.sampling_temperature is not None:
-        global_settings.sampling.temperature = request.sampling_temperature
-        sampling_changed = True
-    if request.sampling_top_p is not None:
-        global_settings.sampling.top_p = request.sampling_top_p
-        sampling_changed = True
-    if request.sampling_top_k is not None:
-        global_settings.sampling.top_k = request.sampling_top_k
-        sampling_changed = True
-    if request.sampling_repetition_penalty is not None:
-        global_settings.sampling.repetition_penalty = (
-            request.sampling_repetition_penalty
-        )
-        sampling_changed = True
-
+    for req_attr, section_attr, use_set in _GLOBAL_SAMPLING_FIELDS:
+        val = getattr(request, req_attr)
+        if (req_attr in sent) if use_set else (val is not None):
+            setattr(global_settings.sampling, section_attr, val)
+            sampling_changed = True
     if sampling_changed:
         success, msg = _apply_sampling_settings_runtime(
             request.sampling_max_context_window,
             request.sampling_max_context_window_policy,
-            "sampling_max_context_window_policy" in request.model_fields_set,
+            "sampling_max_context_window_policy" in sent,
             request.sampling_max_tokens,
             request.sampling_temperature,
             request.sampling_top_p,
@@ -6196,25 +5835,13 @@ async def update_global_settings(
             runtime_applied.append("sampling")
             logger.info(msg)
 
-    # Apply Claude Code settings (Live - immediately applied)
     claude_code_changed = False
-    # mode: standard is-not-None check is correct — mode must never be null
-    if request.claude_code_mode is not None:
-        global_settings.claude_code.mode = request.claude_code_mode
-        claude_code_changed = True
-    # model fields: use model_fields_set to distinguish "field absent from POST body"
-    # from "field explicitly sent as null" — null must clear the field to None.
-    # DO NOT use `is not None` here: that would prevent clearing a model field to null.
-    if "claude_code_opus_model" in request.model_fields_set:
-        global_settings.claude_code.opus_model = request.claude_code_opus_model
-        claude_code_changed = True
-    if "claude_code_sonnet_model" in request.model_fields_set:
-        global_settings.claude_code.sonnet_model = request.claude_code_sonnet_model
-        claude_code_changed = True
-    if "claude_code_haiku_model" in request.model_fields_set:
-        global_settings.claude_code.haiku_model = request.claude_code_haiku_model
-        claude_code_changed = True
-    if "claude_code_desktop_enabled" in request.model_fields_set:
+    for req_attr, section_attr, use_set in _GLOBAL_CLAUDE_CODE_FIELDS:
+        val = getattr(request, req_attr)
+        if (req_attr in sent) if use_set else (val is not None):
+            setattr(global_settings.claude_code, section_attr, val)
+            claude_code_changed = True
+    if "claude_code_desktop_enabled" in sent:
         desktop_previously_enabled = bool(
             getattr(global_settings.claude_code, "desktop_enabled", False)
         )
@@ -6224,117 +5851,55 @@ async def update_global_settings(
         claude_code_changed = True
     else:
         desktop_previously_enabled = None
-
     if claude_code_changed:
         runtime_applied.append("claude_code")
-        logger.info(
-            f"Claude Code settings updated: "
-            f"mode={global_settings.claude_code.mode}, "
-            f"opus={global_settings.claude_code.opus_model}, "
-            f"sonnet={global_settings.claude_code.sonnet_model}, "
-            f"haiku={global_settings.claude_code.haiku_model}, "
-            f"desktop_enabled={global_settings.claude_code.desktop_enabled}"
-        )
 
-    # Apply integrations settings (Live - immediately applied)
     integrations_changed = False
-    if "integrations_copilot_model" in request.model_fields_set:
-        global_settings.integrations.copilot_model = request.integrations_copilot_model
-        integrations_changed = True
-    if "integrations_codex_model" in request.model_fields_set:
-        global_settings.integrations.codex_model = request.integrations_codex_model
-        integrations_changed = True
-    if "integrations_opencode_model" in request.model_fields_set:
-        global_settings.integrations.opencode_model = (
-            request.integrations_opencode_model
-        )
-        integrations_changed = True
-    if "integrations_openclaw_model" in request.model_fields_set:
-        global_settings.integrations.openclaw_model = (
-            request.integrations_openclaw_model
-        )
-        integrations_changed = True
-    if "integrations_hermes_model" in request.model_fields_set:
-        global_settings.integrations.hermes_model = request.integrations_hermes_model
-        integrations_changed = True
-    if "integrations_pi_model" in request.model_fields_set:
-        global_settings.integrations.pi_model = request.integrations_pi_model
-        integrations_changed = True
-    if "integrations_vibe_model" in request.model_fields_set:
-        global_settings.integrations.vibe_model = request.integrations_vibe_model
-        integrations_changed = True
-    if "integrations_dsh_model" in request.model_fields_set:
-        global_settings.integrations.dsh_model = request.integrations_dsh_model
-        integrations_changed = True
-    if "integrations_openclaw_tools_profile" in request.model_fields_set:
-        global_settings.integrations.openclaw_tools_profile = (
-            request.integrations_openclaw_tools_profile
-        )
-        integrations_changed = True
-    if "splash_path" in request.model_fields_set:
+    for req_attr, section_attr in _GLOBAL_INTEGRATION_PASSTHROUGH:
+        if req_attr in sent:
+            setattr(global_settings.integrations, section_attr, getattr(request, req_attr))
+            integrations_changed = True
+    for req_attr, section_attr in _GLOBAL_INTEGRATION_BOOLS:
+        if req_attr in sent:
+            setattr(
+                global_settings.integrations,
+                section_attr,
+                bool(getattr(request, req_attr)),
+            )
+            integrations_changed = True
+    if "splash_path" in sent:
         splash_path = (request.splash_path or "").strip() or None
-        # Check only a new path: the web UI resends every integration field,
-        # and a launcher removed later must not block unrelated saves.
         if splash_path and splash_path != global_settings.integrations.splash_path:
             binary, reason = await asyncio.to_thread(
-                inspect_splash_binary,
-                Path(splash_path).expanduser(),
-                auto_detected=False,
+                inspect_splash_binary, Path(splash_path).expanduser(), auto_detected=False
             )
             if binary is None:
                 raise HTTPException(status_code=400, detail=reason)
         global_settings.integrations.splash_path = splash_path
         integrations_changed = True
-    if "splash_kv_format" in request.model_fields_set:
-        if request.splash_kv_format not in SPLASH_KV_FORMATS:
-            raise HTTPException(
-                status_code=400,
-                detail=f"splash_kv_format must be one of {sorted(SPLASH_KV_FORMATS)}",
+    for req_attr, valid_set, label in _GLOBAL_INTEGRATION_CHOICES:
+        if req_attr in sent:
+            val = getattr(request, req_attr)
+            if val not in valid_set:
+                raise HTTPException(
+                    status_code=400, detail=f"{label} must be one of {sorted(valid_set)}"
+                )
+            setattr(global_settings.integrations, req_attr, val)
+            integrations_changed = True
+    for req_attr, check_fn, msg in _GLOBAL_INTEGRATION_RANGES:
+        if req_attr in sent:
+            val = getattr(request, req_attr)
+            if check_fn(val):
+                raise HTTPException(status_code=400, detail=msg)
+            setattr(global_settings.integrations, req_attr, val)
+            integrations_changed = True
+    for req_attr, transform in _GLOBAL_INTEGRATION_TRANSFORMS:
+        if req_attr in sent:
+            setattr(
+                global_settings.integrations, req_attr, transform(getattr(request, req_attr))
             )
-        global_settings.integrations.splash_kv_format = request.splash_kv_format
-        integrations_changed = True
-    if "splash_activations" in request.model_fields_set:
-        if request.splash_activations not in SPLASH_ACTIVATIONS:
-            raise HTTPException(
-                status_code=400,
-                detail=f"splash_activations must be one of {sorted(SPLASH_ACTIVATIONS)}",
-            )
-        global_settings.integrations.splash_activations = request.splash_activations
-        integrations_changed = True
-    if "splash_max_memory_gb" in request.model_fields_set:
-        memory = request.splash_max_memory_gb
-        if memory is not None and memory <= 0:
-            raise HTTPException(
-                status_code=400, detail="splash_max_memory_gb must be > 0"
-            )
-        global_settings.integrations.splash_max_memory_gb = memory
-        integrations_changed = True
-    if "splash_ssd_cache_gb" in request.model_fields_set:
-        ssd = request.splash_ssd_cache_gb
-        if ssd is not None and ssd < 0:
-            raise HTTPException(
-                status_code=400, detail="splash_ssd_cache_gb must be >= 0"
-            )
-        global_settings.integrations.splash_ssd_cache_gb = ssd
-        integrations_changed = True
-    if "splash_ane_prefill" in request.model_fields_set:
-        global_settings.integrations.splash_ane_prefill = bool(
-            request.splash_ane_prefill
-        )
-        integrations_changed = True
-    if "splash_max_concurrent_requests" in request.model_fields_set:
-        concurrent = request.splash_max_concurrent_requests
-        if concurrent is not None and not (
-            1 <= concurrent <= SPLASH_MAX_CONCURRENT_REQUESTS
-        ):
-            raise HTTPException(
-                status_code=400,
-                detail="splash_max_concurrent_requests must be between 1 and "
-                f"{SPLASH_MAX_CONCURRENT_REQUESTS}",
-            )
-        global_settings.integrations.splash_max_concurrent_requests = concurrent
-        integrations_changed = True
-    if "transformers_engine_enabled" in request.model_fields_set:
+            integrations_changed = True
+    if "transformers_engine_enabled" in sent:
         enabled = bool(request.transformers_engine_enabled)
         if (
             enabled
@@ -6344,222 +5909,42 @@ async def update_global_settings(
         ):
             raise HTTPException(
                 status_code=400,
-                detail="Download the PyTorch runtime before turning on the "
-                "Transformers engine",
+                detail="Download the PyTorch runtime before turning on the Transformers engine",
             )
         global_settings.integrations.transformers_engine_enabled = enabled
         integrations_changed = True
-    if "latest_transformers_enabled" in request.model_fields_set:
+    if "latest_transformers_enabled" in sent:
         enabled = bool(request.latest_transformers_enabled)
-        if (
-            enabled
-            and latest_transformers(global_settings.base_path).installed() is None
-        ):
+        if enabled and latest_transformers(global_settings.base_path).installed() is None:
             raise HTTPException(
                 status_code=400,
-                detail="Download a transformers release that passes the import "
-                "check before turning on latest transformers",
+                detail="Download a transformers release that passes the import check before turning on latest transformers",
             )
         global_settings.integrations.latest_transformers_enabled = enabled
         integrations_changed = True
-    if "markitdown_enabled" in request.model_fields_set:
-        global_settings.integrations.markitdown_enabled = bool(
-            request.markitdown_enabled
-        )
-        integrations_changed = True
-    if "macos_say_enabled" in request.model_fields_set:
-        global_settings.integrations.macos_say_enabled = bool(
-            request.macos_say_enabled
-        )
-        integrations_changed = True
-    if "markitdown_expose_model" in request.model_fields_set:
-        global_settings.integrations.markitdown_expose_model = bool(
-            request.markitdown_expose_model
-        )
-        integrations_changed = True
-    if "markitdown_max_file_size_mb" in request.model_fields_set:
-        if (
-            request.markitdown_max_file_size_mb is None
-            or request.markitdown_max_file_size_mb <= 0
-        ):
-            raise HTTPException(
-                status_code=400,
-                detail="markitdown_max_file_size_mb must be > 0",
-            )
-        global_settings.integrations.markitdown_max_file_size_mb = (
-            request.markitdown_max_file_size_mb
-        )
-        integrations_changed = True
-    if "markitdown_max_files_per_request" in request.model_fields_set:
-        if (
-            request.markitdown_max_files_per_request is None
-            or request.markitdown_max_files_per_request <= 0
-        ):
-            raise HTTPException(
-                status_code=400,
-                detail="markitdown_max_files_per_request must be > 0",
-            )
-        global_settings.integrations.markitdown_max_files_per_request = (
-            request.markitdown_max_files_per_request
-        )
-        integrations_changed = True
-    if "markitdown_pdf_processing_engine" in request.model_fields_set:
-        engine = (request.markitdown_pdf_processing_engine or "").strip()
-        if not engine:
-            raise HTTPException(
-                status_code=400,
-                detail="markitdown_pdf_processing_engine must not be empty",
-            )
-        global_settings.integrations.markitdown_pdf_processing_engine = engine
-        integrations_changed = True
-    if "web_search_provider" in request.model_fields_set:
-        provider = (request.web_search_provider or "").strip().lower()
-        if provider not in SUPPORTED_WEB_SEARCH_PROVIDERS:
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    "web_search_provider must be one of: "
-                    + ", ".join(SUPPORTED_WEB_SEARCH_PROVIDERS)
-                ),
-            )
-        global_settings.integrations.web_search_provider = provider
-        integrations_changed = True
-    if "web_search_brave_api_key" in request.model_fields_set:
-        global_settings.integrations.web_search_brave_api_key = (
-            request.web_search_brave_api_key or ""
-        ).strip()
-        integrations_changed = True
-    if "web_search_searxng_url" in request.model_fields_set:
-        searxng_url = (request.web_search_searxng_url or "").strip().rstrip("/")
-        if searxng_url and not searxng_url.startswith(("http://", "https://")):
-            raise HTTPException(
-                status_code=400,
-                detail="web_search_searxng_url must start with http:// or https://",
-            )
-        global_settings.integrations.web_search_searxng_url = searxng_url
-        integrations_changed = True
-    if "web_search_ddgs_backends" in request.model_fields_set:
-        raw_backends = request.web_search_ddgs_backends or ""
-        requested = [
-            b.strip().lower() for b in raw_backends.split(",") if b.strip()
-        ]
-        unknown = [b for b in requested if b not in DDGS_TEXT_BACKENDS]
-        if unknown:
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    "web_search_ddgs_backends contains unknown engines: "
-                    + ", ".join(unknown)
-                ),
-            )
-        global_settings.integrations.web_search_ddgs_backends = ",".join(
-            dict.fromkeys(requested)
-        )
-        integrations_changed = True
-    if "web_search_max_results" in request.model_fields_set:
-        if (
-            request.web_search_max_results is None
-            or not 1 <= request.web_search_max_results <= 10
-        ):
-            raise HTTPException(
-                status_code=400,
-                detail="web_search_max_results must be between 1 and 10",
-            )
-        global_settings.integrations.web_search_max_results = (
-            request.web_search_max_results
-        )
-        integrations_changed = True
-    if "web_search_content_mode" in request.model_fields_set:
-        content_mode = (request.web_search_content_mode or "").strip().lower()
-        if content_mode not in ("snippet", "full"):
-            raise HTTPException(
-                status_code=400,
-                detail="web_search_content_mode must be snippet or full",
-            )
-        global_settings.integrations.web_search_content_mode = content_mode
-        integrations_changed = True
-    if "web_search_content_truncate" in request.model_fields_set:
-        global_settings.integrations.web_search_content_truncate = bool(
-            request.web_search_content_truncate
-        )
-        integrations_changed = True
-    if "web_search_content_max_chars" in request.model_fields_set:
-        if (
-            request.web_search_content_max_chars is None
-            or request.web_search_content_max_chars <= 0
-        ):
-            raise HTTPException(
-                status_code=400,
-                detail="web_search_content_max_chars must be > 0",
-            )
-        global_settings.integrations.web_search_content_max_chars = (
-            request.web_search_content_max_chars
-        )
-        integrations_changed = True
-
     if integrations_changed:
         runtime_applied.append("integrations")
-        logger.info(
-            f"Integration settings updated: "
-            f"copilot={global_settings.integrations.copilot_model}, "
-            f"codex={global_settings.integrations.codex_model}, "
-            f"opencode={global_settings.integrations.opencode_model}, "
-            f"openclaw={global_settings.integrations.openclaw_model}, "
-            f"hermes={global_settings.integrations.hermes_model}, "
-            f"pi={global_settings.integrations.pi_model}, "
-            f"markitdown_enabled={global_settings.integrations.markitdown_enabled}, "
-            f"markitdown_expose_model={global_settings.integrations.markitdown_expose_model}, "
-            f"markitdown_pdf_processing_engine={global_settings.integrations.markitdown_pdf_processing_engine}, "
-            f"web_search_provider={global_settings.integrations.web_search_provider}"
-        )
 
-    # Apply UI settings
-    if request.ui_language is not None:
-        global_settings.ui.language = request.ui_language
-        runtime_applied.append("ui_language")
-        logger.info(f"UI language changed to: {request.ui_language}")
-
-    if "ui_dashboard_layout" in request.model_fields_set:
+    if "ui_dashboard_layout" in sent:
         layout = request.ui_dashboard_layout
         global_settings.ui.dashboard_layout = (
             layout.model_dump() if layout is not None else None
         )
         runtime_applied.append("ui_dashboard_layout")
-
-    if "ui_custom_theme" in request.model_fields_set:
+    if "ui_custom_theme" in sent:
         theme = request.ui_custom_theme
         global_settings.ui.custom_theme = (
-            theme.model_dump() if theme is not None and (theme.light or theme.dark)
-            else None
+            theme.model_dump() if theme is not None and (theme.light or theme.dark) else None
         )
         runtime_applied.append("ui_custom_theme")
-
-    # Apply idle timeout settings (Live)
-    # Use model_fields_set to distinguish "explicitly sent as null" (disable)
-    # from "not sent" (don't touch).
-    if "idle_timeout_seconds" in request.model_fields_set:
+    if "idle_timeout_seconds" in sent:
         global_settings.idle_timeout.idle_timeout_seconds = request.idle_timeout_seconds
         runtime_applied.append("idle_timeout_seconds")
-        if request.idle_timeout_seconds:
-            logger.info(f"Idle timeout set to: {request.idle_timeout_seconds}s")
-        else:
-            logger.info("Idle timeout disabled")
-
-    # Apply auth settings (API key change)
     if request.api_key is not None:
-        from ..server import _server_state
-
         global_settings.auth.api_key = request.api_key
         _server_state.api_key = request.api_key
         runtime_applied.append("api_key")
         logger.info("API key updated via admin settings")
-
-    if request.skip_api_key_verification is not None:
-        global_settings.auth.skip_api_key_verification = (
-            request.skip_api_key_verification
-        )
-        runtime_applied.append("skip_api_key_verification")
-
     if request.allow_unauthenticated_inference is not None:
         if (
             request.allow_unauthenticated_inference
@@ -6575,110 +5960,65 @@ async def update_global_settings(
         previous_embedding_batch_size = global_settings.scheduler.embedding_batch_size
         global_settings.scheduler.embedding_batch_size = pending_embedding_batch_size
 
-    if request.tls_enabled is not None:
-        global_settings.tls.enabled = request.tls_enabled
-    if request.tls_port is not None:
-        global_settings.tls.port = request.tls_port
-    if request.tls_cert_file is not None:
-        global_settings.tls.cert_file = normalize_tls_path(request.tls_cert_file)
-    if request.tls_key_file is not None:
-        global_settings.tls.key_file = normalize_tls_path(request.tls_key_file)
-
-    # Validate settings
-    errors = global_settings.validate()
-    if errors:
+    def _rollback_pending():
         if previous_embedding_batch_size is not None:
-            global_settings.scheduler.embedding_batch_size = (
-                previous_embedding_batch_size
-            )
+            global_settings.scheduler.embedding_batch_size = previous_embedding_batch_size
         if previous_max_concurrent_requests is not None:
             global_settings.scheduler.max_concurrent_requests = (
                 previous_max_concurrent_requests
             )
-        raise HTTPException(status_code=400, detail=errors)
 
-    # Persist to file
+    errors = global_settings.validate()
+    if errors:
+        _rollback_pending()
+        raise HTTPException(status_code=400, detail=errors)
     try:
         await _save_global_settings_async(global_settings)
     except Exception as e:
-        if previous_embedding_batch_size is not None:
-            global_settings.scheduler.embedding_batch_size = (
-                previous_embedding_batch_size
-            )
-        if previous_max_concurrent_requests is not None:
-            global_settings.scheduler.max_concurrent_requests = (
-                previous_max_concurrent_requests
-            )
+        _rollback_pending()
         raise HTTPException(status_code=500, detail=f"Failed to save settings: {e}")
 
     if pending_max_concurrent_requests is not None:
-        from ..server import _server_state
-
-        pool = _server_state.engine_pool
         if pool is not None:
             await pool.apply_max_concurrent_requests(pending_max_concurrent_requests)
         runtime_applied.append("max_concurrent_requests")
-        logger.info(
-            f"Max concurrent requests set to {pending_max_concurrent_requests} (live)"
-        )
-
     if pending_embedding_batch_size is not None:
-        from ..server import _server_state
-
-        pool = _server_state.engine_pool
         if pool is not None:
             await pool.apply_embedding_batch_size(pending_embedding_batch_size)
         runtime_applied.append("embedding_batch_size")
-        logger.info(f"Embedding batch size set to {pending_embedding_batch_size}")
 
-    # Claude Desktop auto-config side effect: enabling the toggle
-    # writes the user's Claude Desktop JSON configs to point at oMLX;
-    # disabling restores them. Best-effort — never fails the settings save.
-    # The route can also be invoked when only a restore is needed (toggle
-    # already off) via the dedicated /api/claude-desktop/* endpoints below.
     claude_desktop_result: dict[str, Any] = {"applied": False}
     if desktop_previously_enabled is not None:
         desktop_now_enabled = bool(
             getattr(global_settings.claude_code, "desktop_enabled", False)
         )
         try:
-            if desktop_now_enabled and not desktop_previously_enabled:
-                port, api_key = _resolve_claude_desktop_target(global_settings)
-                from ..integrations.claude_desktop import configure_omlx_gateway
+            if desktop_now_enabled != desktop_previously_enabled:
+                from ..integrations.claude_desktop import (
+                    configure_omlx_gateway,
+                    restart_claude_desktop,
+                    restore,
+                )
 
-                applied = configure_omlx_gateway(port, api_key)
-                claude_desktop_result = {"applied": applied, "action": "configure"}
+                if desktop_now_enabled:
+                    port, api_key = _resolve_claude_desktop_target(global_settings)
+                    applied = configure_omlx_gateway(port, api_key)
+                    action = "configure"
+                else:
+                    applied = restore()
+                    action = "restore"
+                claude_desktop_result = {"applied": applied, "action": action}
                 if applied:
                     runtime_applied.append("claude_desktop")
                     if request.restart_desktop:
-                        from ..integrations.claude_desktop import (
-                            restart_claude_desktop,
-                        )
-
-                        restart_claude_desktop()
-            elif not desktop_now_enabled and desktop_previously_enabled:
-                from ..integrations.claude_desktop import restore
-
-                applied = restore()
-                claude_desktop_result = {"applied": applied, "action": "restore"}
-                if applied:
-                    runtime_applied.append("claude_desktop")
-                    if request.restart_desktop:
-                        from ..integrations.claude_desktop import (
-                            restart_claude_desktop,
-                        )
-
                         restart_claude_desktop()
         except Exception as exc:
             logger.warning("Claude Desktop auto-config failed: %s", exc)
             claude_desktop_result = {"applied": False, "error": str(exc)}
 
-    # Build response message
-    message = "Settings saved successfully."
-
     return {
         "success": True,
-        "message": message,
+        "message": "Settings saved successfully.",
         "runtime_applied": runtime_applied,
         "claude_desktop": claude_desktop_result,
     }
@@ -7162,6 +6502,18 @@ def _scan_offline_gdn_sidecars(
     return count, total_bytes
 
 
+def _to_stats_dict(value) -> dict:
+    if is_dataclass(value):
+        return asdict(value)
+    if hasattr(value, "to_dict"):
+        return value.to_dict()
+    return value if isinstance(value, dict) else {}
+
+
+def _int_fields(src: dict, keys: tuple[str, ...]) -> dict[str, int]:
+    return {k: int(src.get(k, 0) or 0) for k in keys}
+
+
 def _build_runtime_cache_observability(
     global_settings,
     model_filter: str = "",
@@ -7235,11 +6587,7 @@ def _build_runtime_cache_observability(
         if entry is None or entry.engine is None:
             continue
 
-        async_core = getattr(entry.engine, "_engine", None)
-        core = getattr(async_core, "engine", None) if async_core is not None else None
-        scheduler = getattr(core, "scheduler", None) if core is not None else None
-        if scheduler is None:
-            scheduler = getattr(entry.engine, "scheduler", None)
+        scheduler, _core = _extract_engine_handles(entry.engine)
 
         runtime_stats = None
         if scheduler is not None and hasattr(scheduler, "get_ssd_cache_stats"):
@@ -7277,13 +6625,7 @@ def _build_runtime_cache_observability(
         block_size = runtime_stats.get("block_size")
         indexed_blocks = runtime_stats.get("indexed_blocks")
 
-        ssd_stats = runtime_stats.get("ssd_cache")
-        if is_dataclass(ssd_stats):
-            ssd_stats = asdict(ssd_stats)
-        elif hasattr(ssd_stats, "to_dict"):
-            ssd_stats = ssd_stats.to_dict()
-        elif not isinstance(ssd_stats, dict):
-            ssd_stats = {}
+        ssd_stats = _to_stats_dict(runtime_stats.get("ssd_cache"))
 
         ssd_manager = getattr(scheduler, "paged_ssd_cache_manager", None)
         scheduler_model_name = getattr(
@@ -7294,10 +6636,8 @@ def _build_runtime_cache_observability(
                 scoped_ssd_stats = ssd_manager.get_stats_for_model(
                     scheduler_model_name or model_id
                 )
-                if is_dataclass(scoped_ssd_stats):
-                    ssd_stats = asdict(scoped_ssd_stats)
-                elif isinstance(scoped_ssd_stats, dict):
-                    ssd_stats = scoped_ssd_stats
+                if is_dataclass(scoped_ssd_stats) or isinstance(scoped_ssd_stats, dict):
+                    ssd_stats = _to_stats_dict(scoped_ssd_stats)
             except Exception as exc:
                 logger.warning(
                     "Failed to collect model-scoped SSD cache stats for model '%s': %s",
@@ -7305,75 +6645,56 @@ def _build_runtime_cache_observability(
                     exc,
                 )
 
-        prefix_stats = runtime_stats.get("prefix_cache")
-        if is_dataclass(prefix_stats):
-            prefix_stats = asdict(prefix_stats)
-        elif hasattr(prefix_stats, "to_dict"):
-            prefix_stats = prefix_stats.to_dict()
-        elif not isinstance(prefix_stats, dict):
-            prefix_stats = {}
+        prefix_stats = _to_stats_dict(runtime_stats.get("prefix_cache"))
 
         indexed_blocks_value = indexed_blocks if isinstance(indexed_blocks, int) else 0
         if not isinstance(block_size, int) or block_size <= 0:
             block_size = int(prefix_stats.get("block_size", 0) or 0)
 
-        partial_block_skips = int(prefix_stats.get("partial_block_skips", 0) or 0)
-        partial_tokens_skipped = int(prefix_stats.get("partial_tokens_skipped", 0) or 0)
-        last_partial_tokens_skipped = int(
-            prefix_stats.get("last_partial_tokens_skipped", 0) or 0
+        prefix_ints = _int_fields(
+            prefix_stats,
+            (
+                "partial_block_skips",
+                "partial_tokens_skipped",
+                "last_partial_tokens_skipped",
+                "last_tokens_to_next_block",
+                "gdn_checkpoint_loads",
+                "gdn_checkpoint_walkbacks",
+            ),
         )
-        last_tokens_to_next_block = int(
-            prefix_stats.get("last_tokens_to_next_block", 0) or 0
-        )
-
         has_sub_block_cache = (
             indexed_blocks_value == 0
             and isinstance(block_size, int)
             and block_size > 0
-            and partial_block_skips > 0
+            and prefix_ints["partial_block_skips"] > 0
         )
 
         gdn_staging = runtime_stats.get("gdn_staging")
-        if not isinstance(gdn_staging, dict):
-            gdn_staging = {}
+        gdn_staging = gdn_staging if isinstance(gdn_staging, dict) else {}
         gdn_last_restore = prefix_stats.get("gdn_last_restore")
-        if not isinstance(gdn_last_restore, dict):
-            gdn_last_restore = None
+        gdn_last_restore = gdn_last_restore if isinstance(gdn_last_restore, dict) else None
         boundary_snapshots = runtime_stats.get("boundary_snapshots")
-        if not isinstance(boundary_snapshots, dict):
-            boundary_snapshots = None
+        boundary_snapshots = boundary_snapshots if isinstance(boundary_snapshots, dict) else None
         last_prefix_lookup = runtime_stats.get("last_prefix_lookup")
-        if not isinstance(last_prefix_lookup, dict):
-            last_prefix_lookup = None
+        last_prefix_lookup = last_prefix_lookup if isinstance(last_prefix_lookup, dict) else None
 
-        # Keep the cache fields at the model-row level so the dashboard and
-        # external admin clients can inspect them without knowing scheduler's
-        # internal nested stats shape.  These are all existing counters; this
-        # route only maps them and does not alter their accounting.
         gdn_staging_payload = {
-            "pending_bytes": int(gdn_staging.get("pending_bytes", 0) or 0),
-            "pending_peak_bytes": int(
-                gdn_staging.get("pending_peak_bytes", 0) or 0
+            **_int_fields(
+                gdn_staging,
+                (
+                    "pending_bytes",
+                    "pending_peak_bytes",
+                    "state_dequantizations",
+                    "encode_failures",
+                    "decode_failures",
+                    "capability_fallbacks",
+                    "legacy_fp32_fallbacks",
+                    "sidecar_count",
+                    "sidecar_size_bytes",
+                ),
             ),
             "backpressure_ms": float(gdn_staging.get("backpressure_ms", 0) or 0),
-            "state_dtype": str(
-                gdn_staging.get("state_dtype", "fp32") or "fp32"
-            ),
-            "state_dequantizations": int(
-                gdn_staging.get("state_dequantizations", 0) or 0
-            ),
-            "encode_failures": int(gdn_staging.get("encode_failures", 0) or 0),
-            "decode_failures": int(gdn_staging.get("decode_failures", 0) or 0),
-            "capability_fallbacks": int(
-                gdn_staging.get("capability_fallbacks", 0) or 0
-            ),
-            "legacy_fp32_fallbacks": int(
-                gdn_staging.get("legacy_fp32_fallbacks", 0) or 0
-            ),
-            "sidecar_count": int(gdn_staging.get("sidecar_count", 0) or 0),
-            "sidecar_size_bytes": int(
-                gdn_staging.get("sidecar_size_bytes", 0) or 0
-            ),
+            "state_dtype": str(gdn_staging.get("state_dtype", "fp32") or "fp32"),
         }
         ssd_counter_fields = (
             "hits",
@@ -7400,21 +6721,17 @@ def _build_runtime_cache_observability(
                 f"<{block_size}" if has_sub_block_cache else str(indexed_blocks_value)
             ),
             "has_sub_block_cache": has_sub_block_cache,
-            "partial_block_skips": partial_block_skips,
-            "partial_tokens_skipped": partial_tokens_skipped,
-            "last_partial_tokens_skipped": last_partial_tokens_skipped,
-            "last_tokens_to_next_block": last_tokens_to_next_block,
-            "num_files": int(ssd_stats.get("num_files", 0) or 0),
-            "total_size_bytes": int(ssd_stats.get("total_size_bytes", 0) or 0),
-            "max_size_bytes": int(ssd_stats.get("max_size_bytes", 0) or 0),
-            "hot_cache_max_bytes": int(ssd_stats.get("hot_cache_max_bytes", 0) or 0),
-            "hot_cache_size_bytes": int(ssd_stats.get("hot_cache_size_bytes", 0) or 0),
-            "hot_cache_entries": int(ssd_stats.get("hot_cache_entries", 0) or 0),
-            "gdn_checkpoint_loads": int(
-                prefix_stats.get("gdn_checkpoint_loads", 0) or 0
-            ),
-            "gdn_checkpoint_walkbacks": int(
-                prefix_stats.get("gdn_checkpoint_walkbacks", 0) or 0
+            **prefix_ints,
+            **_int_fields(
+                ssd_stats,
+                (
+                    "num_files",
+                    "total_size_bytes",
+                    "max_size_bytes",
+                    "hot_cache_max_bytes",
+                    "hot_cache_size_bytes",
+                    "hot_cache_entries",
+                ),
             ),
             "gdn_last_restore": gdn_last_restore,
             "gdn_staging": gdn_staging_payload,
@@ -7665,25 +6982,13 @@ def _build_active_models_data() -> dict:
         activity_requests = 0
         entry = engine_pool._entries.get(model_id)
         if entry and entry.engine is not None:
-            sched = None
-            async_core = getattr(entry.engine, "_engine", None)
-            if async_core is not None:
-                core = getattr(async_core, "engine", None)
-                if core is not None:
-                    collectors = getattr(core, "_output_collectors", {})
-                    try:
-                        collector_request_ids = set(collectors.keys())
-                    except RuntimeError:
-                        # Scheduler state is mutated from the engine executor;
-                        # keep the dashboard endpoint best-effort rather than
-                        # failing on a concurrent dict resize.
-                        collector_request_ids = set()
-
-                    sched = getattr(core, "scheduler", None)
-            else:
-                # Engines without an AsyncEngineCore may still expose a
-                # scheduler.
-                sched = getattr(entry.engine, "scheduler", None)
+            sched, core = _extract_engine_handles(entry.engine)
+            if core is not None:
+                collectors = getattr(core, "_output_collectors", {})
+                try:
+                    collector_request_ids = set(collectors.keys())
+                except RuntimeError:
+                    collector_request_ids = set()
             if sched is not None and hasattr(sched, "snapshot_for_admin"):
                 snap = sched.snapshot_for_admin()
                 has_scheduler_snapshot = True
@@ -7892,16 +7197,7 @@ def _build_active_models_data() -> dict:
         models.append(
             {
                 "id": model_id,
-                "estimated_size": model_info.get("estimated_size", 0),
-                "estimated_size_formatted": format_size(
-                    model_info.get("estimated_size", 0)
-                ),
-                "actual_size": model_info.get("actual_size") or 0,
-                "actual_size_formatted": (
-                    format_size(model_info.get("actual_size", 0))
-                    if model_info.get("actual_size")
-                    else None
-                ),
+                **_model_size_fields(model_info),
                 "pinned": model_info.get("pinned", False),
                 "is_loading": model_info.get("is_loading", False),
                 "loading_elapsed_seconds": loading_elapsed_seconds,
@@ -7931,9 +7227,10 @@ def _build_active_models_data() -> dict:
     # enforcer is running so the UI's usage bar matches the value used to
     # drive eviction. model_memory_max is the final_ceiling from
     # enforcer.get_final_ceiling().
-    if enforcer_status is not None and enforcer_status.get("enabled"):
-        memory_used = enforcer_status.get("current_bytes", 0)
-        memory_max = enforcer_status.get("ceiling_bytes", 0)
+    es = enforcer_status or {}
+    if es.get("enabled"):
+        memory_used = es.get("current_bytes", 0)
+        memory_max = es.get("ceiling_bytes", 0)
     else:
         memory_used = status.get("current_model_memory", 0)
         memory_max = status.get("final_ceiling", 0)
@@ -7942,42 +7239,14 @@ def _build_active_models_data() -> dict:
         "model_memory_used": memory_used,
         "model_memory_max": memory_max,
         "memory_pressure": {
-            "enabled": bool(enforcer_status and enforcer_status.get("enabled")),
-            "current_bytes": (
-                enforcer_status.get("current_bytes", 0)
-                if enforcer_status is not None
-                else 0
-            ),
-            "soft_bytes": (
-                enforcer_status.get("soft_bytes", 0)
-                if enforcer_status is not None
-                else 0
-            ),
-            "hard_bytes": (
-                enforcer_status.get("hard_bytes", 0)
-                if enforcer_status is not None
-                else 0
-            ),
-            "current_formatted": (
-                enforcer_status.get("current_formatted", "0.0GB")
-                if enforcer_status is not None
-                else "0.0GB"
-            ),
-            "soft_formatted": (
-                enforcer_status.get("soft_formatted", "0.0GB")
-                if enforcer_status is not None
-                else "0.0GB"
-            ),
-            "hard_formatted": (
-                enforcer_status.get("hard_formatted", "0.0GB")
-                if enforcer_status is not None
-                else "0.0GB"
-            ),
-            "pressure_level": (
-                enforcer_status.get("pressure_level", "ok")
-                if enforcer_status is not None
-                else "ok"
-            ),
+            "enabled": bool(es.get("enabled")),
+            "current_bytes": es.get("current_bytes", 0),
+            "soft_bytes": es.get("soft_bytes", 0),
+            "hard_bytes": es.get("hard_bytes", 0),
+            "current_formatted": es.get("current_formatted", "0.0GB"),
+            "soft_formatted": es.get("soft_formatted", "0.0GB"),
+            "hard_formatted": es.get("hard_formatted", "0.0GB"),
+            "pressure_level": es.get("pressure_level", "ok"),
         },
         "total_active_requests": total_active,
         "total_waiting_requests": total_waiting,
@@ -8044,23 +7313,40 @@ def _iter_loaded_scheduler_records():
             yield model_id, scheduler, core
 
 
-def _iter_loaded_schedulers():
-    """Yield (model_id, scheduler) for each loaded model.
-
-    Both ``clear_ssd_cache`` and ``clear_hot_cache`` share this traversal.
-    """
-    for model_id, scheduler, _core in _iter_loaded_scheduler_records():
-        yield model_id, scheduler
+async def _clear_distributed_prompt_caches(
+    *, ssd: bool = False, hot: bool = False
+) -> tuple[int, int, list[str], list[tuple[str, object, object]]]:
+    """Clear SSD or hot prompt caches across distributed engines."""
+    count = 0
+    ranks = 0
+    failures: list[str] = []
+    local_records: list[tuple[str, object, object]] = []
+    field = "ssd_deleted" if ssd else "hot_cleared"
+    kind = "SSD" if ssd else "hot"
+    kwargs = {"ssd": True} if ssd else {"hot": True}
+    for model_id, scheduler, core in _iter_loaded_engine_records():
+        distributed_clear = getattr(core, "clear_prompt_caches", None)
+        if callable(distributed_clear):
+            try:
+                report = await distributed_clear(**kwargs)
+                count += int(report.get(field, 0))
+                ranks += len(report.get("ranks", ()))
+            except Exception as exc:
+                logger.warning(
+                    "Failed to clear distributed %s cache for model '%s': %s",
+                    kind,
+                    model_id,
+                    exc,
+                )
+                failures.append(f"{model_id}: {exc}")
+        else:
+            local_records.append((model_id, scheduler, core))
+    return count, ranks, failures, local_records
 
 
 @router.post("/api/ssd-cache/clear")
 async def clear_ssd_cache(is_admin: bool = Depends(require_admin)):
-    """Clear all SSD cache files for all loaded models.
-
-    Uses loaded models' SSD cache managers when available.  Falls back to
-    direct filesystem deletion so caches can be wiped even when no model
-    is loaded.
-    """
+    """Clear all SSD cache files for all loaded models."""
     total_deleted = 0
     distributed_ranks = 0
     distributed_failures = []
@@ -8085,21 +7371,11 @@ async def clear_ssd_cache(is_admin: bool = Depends(require_admin)):
                 status_code=503, detail=f"Could not delete Splash SSD cache: {exc}"
             ) from exc
 
-    for model_id, scheduler, core in _iter_loaded_engine_records():
-        distributed_clear = getattr(core, "clear_prompt_caches", None)
-        if callable(distributed_clear):
-            try:
-                report = await distributed_clear(ssd=True)
-                total_deleted += int(report.get("ssd_deleted", 0))
-                distributed_ranks += len(report.get("ranks", ()))
-            except Exception as exc:
-                logger.warning(
-                    "Failed to clear distributed SSD cache for model '%s': %s",
-                    model_id,
-                    exc,
-                )
-                distributed_failures.append(f"{model_id}: {exc}")
-            continue
+    dist_deleted, distributed_ranks, distributed_failures, local_records = (
+        await _clear_distributed_prompt_caches(ssd=True)
+    )
+    total_deleted += dist_deleted
+    for model_id, scheduler, _core in local_records:
         ssd_manager = getattr(scheduler, "paged_ssd_cache_manager", None)
         if ssd_manager is not None:
             try:
@@ -8196,25 +7472,10 @@ async def clear_hot_cache(is_admin: bool = Depends(require_admin)):
     from ..utils.proc_memory import get_phys_footprint
 
     footprint_before = get_phys_footprint()
-    total_cleared = 0
-    distributed_ranks = 0
-    distributed_failures = []
     reclaim_targets = []
-    for model_id, scheduler, core in _iter_loaded_engine_records():
-        distributed_clear = getattr(core, "clear_prompt_caches", None)
-        if not callable(distributed_clear):
-            continue
-        try:
-            report = await distributed_clear(hot=True)
-            total_cleared += int(report.get("hot_cleared", 0))
-            distributed_ranks += len(report.get("ranks", ()))
-        except Exception as exc:
-            logger.warning(
-                "Failed to clear distributed hot cache for model '%s': %s",
-                model_id,
-                exc,
-            )
-            distributed_failures.append(f"{model_id}: {exc}")
+    total_cleared, distributed_ranks, distributed_failures, _ = (
+        await _clear_distributed_prompt_caches(hot=True)
+    )
     for model_id, scheduler, core in _iter_loaded_scheduler_records():
         ssd_manager = getattr(scheduler, "paged_ssd_cache_manager", None)
         if ssd_manager is not None and hasattr(ssd_manager, "clear_hot_cache"):
@@ -8562,78 +7823,120 @@ async def probe_cache(
 # =============================================================================
 
 
-@router.post("/api/hf/download")
-async def start_hf_download(
-    request: HFDownloadRequest,
-    is_admin: bool = Depends(require_admin),
-):
-    """Start downloading a model from HuggingFace."""
-    if _hf_downloader is None:
-        raise HTTPException(status_code=503, detail="Downloader not initialized")
+def _require_downloader(downloader, label: str):
+    if downloader is None:
+        raise HTTPException(status_code=503, detail=label)
+    return downloader
 
+
+async def _hub_call(provider_name: str, coro):
     try:
-        task = await _hf_downloader.start_download(
-            request.repo_id, request.hf_token, files=request.files
-        )
+        return await coro
+    except TimeoutError as e:
+        raise HTTPException(
+            status_code=504,
+            detail=f"{provider_name} API request timed out. The service may be temporarily unavailable.",
+        ) from e
+    except Exception as e:
+        if isinstance(e, HTTPException):
+            raise
+        raise HTTPException(status_code=502, detail=str(e)) from e
+
+
+async def _dl_start(downloader, label: str, *args, **kwargs):
+    dl = _require_downloader(downloader, label)
+    try:
+        task = await dl.start_download(*args, **kwargs)
         return {"success": True, "task": task.to_dict()}
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    except RuntimeError as e:
+        raise HTTPException(status_code=503, detail=str(e))
 
 
-@router.get("/api/hf/tasks")
-async def list_hf_tasks(is_admin: bool = Depends(require_admin)):
-    """List all download tasks."""
-    if _hf_downloader is None:
-        raise HTTPException(status_code=503, detail="Downloader not initialized")
-
-    return {"tasks": _hf_downloader.get_tasks()}
-
-
-@router.post("/api/hf/cancel/{task_id}")
-async def cancel_hf_download(
-    task_id: str,
-    is_admin: bool = Depends(require_admin),
-):
-    """Cancel an active download."""
-    if _hf_downloader is None:
-        raise HTTPException(status_code=503, detail="Downloader not initialized")
-
-    success = await _hf_downloader.cancel_download(task_id)
-    if not success:
+async def _dl_cancel(downloader, label: str, task_id: str):
+    if not await _require_downloader(downloader, label).cancel_download(task_id):
         raise HTTPException(status_code=404, detail="Task not found or not cancellable")
     return {"success": True}
 
 
-@router.post("/api/hf/retry/{task_id}")
-async def retry_hf_download(
-    task_id: str,
-    request: HFRetryRequest = HFRetryRequest(),
-    is_admin: bool = Depends(require_admin),
-):
-    """Retry a failed or cancelled download, resuming from existing files."""
-    if _hf_downloader is None:
-        raise HTTPException(status_code=503, detail="Downloader not initialized")
-
+async def _dl_retry(downloader, label: str, task_id: str, token: str):
     try:
-        task = await _hf_downloader.retry_download(task_id, request.hf_token)
+        task = await _require_downloader(downloader, label).retry_download(task_id, token)
         return {"success": True, "task": task.to_dict()}
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
 
-@router.delete("/api/hf/task/{task_id}")
-async def remove_hf_task(
-    task_id: str,
-    is_admin: bool = Depends(require_admin),
-):
-    """Remove a completed, failed, or cancelled task."""
-    if _hf_downloader is None:
-        raise HTTPException(status_code=503, detail="Downloader not initialized")
-
-    success = _hf_downloader.remove_task(task_id)
-    if not success:
+def _dl_remove(downloader, label: str, task_id: str):
+    if not _require_downloader(downloader, label).remove_task(task_id):
         raise HTTPException(status_code=404, detail="Task not found or still active")
     return {"success": True}
+
+
+def _register_downloader_queue_routes(
+    prefix: str,
+    dl_attr: str,
+    not_init: str,
+    start_model,
+    retry_model,
+    id_field: str,
+    token_field: str,
+    *,
+    pass_files: bool = False,
+) -> None:
+    def _dl():
+        return globals()[dl_attr]
+
+    async def _parse(http_request: Request, model_cls, *, optional: bool = False):
+        raw = await http_request.body()
+        if optional and not raw.strip():
+            return model_cls()
+        try:
+            payload = json.loads(raw) if raw.strip() else {}
+            return model_cls.model_validate(payload)
+        except (ValueError, ValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    async def _start(http_request: Request, is_admin: bool = Depends(require_admin)):
+        req = await _parse(http_request, start_model)
+        extra = {"files": req.files} if pass_files else {}
+        return await _dl_start(
+            _dl(), not_init, getattr(req, id_field), getattr(req, token_field), **extra
+        )
+
+    async def _tasks(is_admin: bool = Depends(require_admin)):
+        return {"tasks": _require_downloader(_dl(), not_init).get_tasks()}
+
+    async def _cancel(task_id: str, is_admin: bool = Depends(require_admin)):
+        return await _dl_cancel(_dl(), not_init, task_id)
+
+    async def _retry(
+        task_id: str,
+        http_request: Request,
+        is_admin: bool = Depends(require_admin),
+    ):
+        req = await _parse(http_request, retry_model, optional=True)
+        return await _dl_retry(_dl(), not_init, task_id, getattr(req, token_field))
+
+    async def _remove(task_id: str, is_admin: bool = Depends(require_admin)):
+        return _dl_remove(_dl(), not_init, task_id)
+
+    router.add_api_route(f"/api/{prefix}/download", _start, methods=["POST"])
+    router.add_api_route(f"/api/{prefix}/tasks", _tasks, methods=["GET"])
+    router.add_api_route(f"/api/{prefix}/cancel/{{task_id}}", _cancel, methods=["POST"])
+    router.add_api_route(f"/api/{prefix}/retry/{{task_id}}", _retry, methods=["POST"])
+    router.add_api_route(f"/api/{prefix}/task/{{task_id}}", _remove, methods=["DELETE"])
+
+
+_HF_NOT_INIT = "Downloader not initialized"
+_MS_NOT_INIT = "ModelScope downloader not initialized"
+_register_downloader_queue_routes(
+    "hf", "_hf_downloader", _HF_NOT_INIT, HFDownloadRequest, HFRetryRequest, "repo_id", "hf_token", pass_files=True
+)
+_register_downloader_queue_routes(
+    "ms", "_ms_downloader", _MS_NOT_INIT, MSDownloadRequest, MSRetryRequest, "model_id", "ms_token"
+)
 
 
 def _hf_model_format(model_format: str | None, mlx_only: bool) -> str:
@@ -8655,29 +7958,19 @@ async def get_recommended_models(
     is_admin: bool = Depends(require_admin),
 ):
     """Get recommended models filtered by system memory."""
-    if _hf_downloader is None:
-        raise HTTPException(status_code=503, detail="Downloader not initialized")
+    _require_downloader(_hf_downloader, "Downloader not initialized")
     resolved_format = _hf_model_format(model_format, mlx_only)
-
-    memory_info = get_system_memory_info()
-    max_memory = memory_info["total_bytes"] or 16 * 1024**3
-
+    max_memory = get_system_memory_info()["total_bytes"] or 16 * 1024**3
     from .hf_downloader import HFDownloader
 
-    try:
-        result = await HFDownloader.get_recommended_models(
+    return await _hub_call(
+        "HuggingFace",
+        HFDownloader.get_recommended_models(
             max_memory_bytes=max_memory,
             result_limit=50,
             model_format=resolved_format,
-        )
-        return result
-    except TimeoutError:
-        raise HTTPException(
-            status_code=504,
-            detail="HuggingFace API request timed out. The service may be temporarily unavailable.",
-        )
-    except Exception as e:
-        raise HTTPException(status_code=502, detail=str(e))
+        ),
+    )
 
 
 def _free_disk_bytes(path: str | Path) -> int:
@@ -8696,22 +7989,12 @@ async def get_model_recommendations(
     is_admin: bool = Depends(require_admin),
 ):
     """oQ models that fit this Mac, grouped for the downloader's Recommended tab."""
-    if _hf_downloader is None:
-        raise HTTPException(status_code=503, detail="Downloader not initialized")
-
+    _require_downloader(_hf_downloader, "Downloader not initialized")
     global_settings = _get_global_settings() if _get_global_settings else None
-    try:
-        result = await model_recommender.recommendations(
-            getattr(global_settings, "memory", None)
-        )
-    except TimeoutError as e:
-        raise HTTPException(
-            status_code=504,
-            detail="HuggingFace API request timed out. The service may be temporarily unavailable.",
-        ) from e
-    except Exception as e:
-        raise HTTPException(status_code=502, detail=str(e)) from e
-
+    result = await _hub_call(
+        "HuggingFace",
+        model_recommender.recommendations(getattr(global_settings, "memory", None)),
+    )
     model_dir = _hf_downloader.model_dir
     result["disk"] = {
         "model_dir": str(model_dir),
@@ -8727,39 +8010,23 @@ async def search_hf_models(
     limit: int = 100,
     mlx_only: bool = True,
     model_format: str | None = None,
-    # Filtering
     min_params: Optional[int] = None,
     max_params: Optional[int] = None,
-    min_size: Optional[int] = None,  # bytes
-    max_size: Optional[int] = None,  # bytes
-    # Sorting
+    min_size: Optional[int] = None,
+    max_size: Optional[int] = None,
     sort_by_size: bool = False,
     sort_ascending: bool = False,
     is_admin: bool = Depends(require_admin),
 ):
-    """Search HuggingFace models by query with filtering and sorting.
-
-    Query Parameters:
-        q: Search query string (required)
-        sort: Sort order - trending/downloads/created/updated/most_params/least_params/largest/smallest
-        limit: Maximum results (max 100)
-        mlx_only: Restrict to MLX library models (older spelling of model_format)
-        model_format: mlx, gguf or all
-        min_params: Minimum parameter count
-        max_params: Maximum parameter count
-        min_size: Minimum model size in bytes
-        max_size: Maximum model size in bytes
-        sort_by_size: Sort results by size instead of default sort
-        sort_ascending: Sort in ascending order
-    """
+    """Search HuggingFace models by query with filtering and sorting."""
     if not q.strip():
         raise HTTPException(status_code=400, detail="Query parameter 'q' is required")
     resolved_format = _hf_model_format(model_format, mlx_only)
-
     from .hf_downloader import HFDownloader
 
-    try:
-        result = await HFDownloader.search_models(
+    return await _hub_call(
+        "HuggingFace",
+        HFDownloader.search_models(
             query=q.strip(),
             sort=sort,
             limit=min(limit, 100),
@@ -8770,15 +8037,8 @@ async def search_hf_models(
             max_size=max_size,
             sort_by_size=sort_by_size,
             sort_ascending=sort_ascending,
-        )
-        return result
-    except TimeoutError:
-        raise HTTPException(
-            status_code=504,
-            detail="HuggingFace API request timed out. The service may be temporarily unavailable.",
-        )
-    except Exception as e:
-        raise HTTPException(status_code=502, detail=str(e))
+        ),
+    )
 
 
 @router.get("/api/hf/model-info")
@@ -8787,46 +8047,43 @@ async def get_hf_model_info(
     repo_id: str = "",
     is_admin: bool = Depends(require_admin),
 ):
-    """Get detailed model information from HuggingFace.
-
-    An ``X-HF-Token`` header carries a token for a gated or private repo.
-    """
+    """Get detailed model information from HuggingFace."""
     if not repo_id.strip():
         raise HTTPException(
             status_code=400, detail="Query parameter 'repo_id' is required"
         )
-
     from huggingface_hub.utils import RepositoryNotFoundError
-
     from .hf_downloader import HFDownloader
 
     repo_id = repo_id.strip()
-    local_dir = None
-    if _hf_downloader is not None and _is_repo_id(repo_id):
-        local_dir = _hf_downloader.model_dir / repo_id
+    local_dir = (
+        _hf_downloader.model_dir / repo_id
+        if _hf_downloader is not None and _is_repo_id(repo_id)
+        else None
+    )
     try:
         result = await HFDownloader.get_model_info(
             repo_id=repo_id,
             local_dir=local_dir,
             token=request.headers.get("x-hf-token") or None,
         )
-        if _hf_downloader is not None:
-            result["disk_free"] = await asyncio.to_thread(
-                _free_disk_bytes, _hf_downloader.model_dir
-            )
-            # An unfinished download resumes with Retry, not as an update.
-            if _hf_downloader.has_unfinished_download(repo_id):
-                result["update_files"] = []
-        return result
+    except RepositoryNotFoundError:
+        raise HTTPException(status_code=404, detail=f"Model '{repo_id}' not found")
     except TimeoutError:
         raise HTTPException(
             status_code=504,
             detail="HuggingFace API request timed out. The service may be temporarily unavailable.",
         )
-    except RepositoryNotFoundError:
-        raise HTTPException(status_code=404, detail=f"Model '{repo_id}' not found")
     except Exception as e:
         raise HTTPException(status_code=502, detail=str(e))
+    if _hf_downloader is not None:
+        result["disk_free"] = await asyncio.to_thread(
+            _free_disk_bytes, _hf_downloader.model_dir
+        )
+        # An unfinished download resumes with Retry, not as an update.
+        if _hf_downloader.has_unfinished_download(repo_id):
+            result["update_files"] = []
+    return result
 
 
 @router.post("/api/hf/updates")
@@ -9007,6 +8264,34 @@ def _is_listed_model_folder(path: Path) -> bool:
     )
 
 
+def _rmtree_ignore_apple_double(path: Path) -> None:
+    """Remove a directory tree while ignoring missing AppleDouble files."""
+
+    def _on_exc(_func, failed_path, exc):
+        if isinstance(exc, FileNotFoundError) and Path(failed_path).name.startswith("._"):
+            logger.debug(f"Ignoring missing resource fork file: {failed_path}")
+            return
+        raise exc
+
+    def _on_error(_func, failed_path, exc_info):
+        _on_exc(_func, failed_path, exc_info[1])
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_on_exc)
+    else:
+        shutil.rmtree(path, onerror=_on_error)
+
+
+def _is_compatible_hf_cache_snapshot(hf_resolved) -> bool:
+    return (
+        _is_hf_cache_mlx_compatible(
+            hf_resolved.snapshot_path, hf_resolved.source_repo_id
+        )
+        or gguf.is_gguf_folder(hf_resolved.snapshot_path)
+        or is_adapter_dir(hf_resolved.snapshot_path)
+    )
+
+
 @router.delete("/api/hf/models/{model_name}")
 async def delete_hf_model(
     model_name: str,
@@ -9045,13 +8330,7 @@ async def delete_hf_model(
             if hf_resolved is not None:
                 # The repo dir owns the snapshot symlinks and their blobs, so
                 # it is removed as one unit.
-                if hf_resolved.model_id == model_name and (
-                    _is_hf_cache_mlx_compatible(
-                        hf_resolved.snapshot_path, hf_resolved.source_repo_id
-                    )
-                    or gguf.is_gguf_folder(hf_resolved.snapshot_path)
-                    or is_adapter_dir(hf_resolved.snapshot_path)
-                ):
+                if hf_resolved.model_id == model_name and _is_compatible_hf_cache_snapshot(hf_resolved):
                     model_path = subdir
                     parent_model_dir = model_dir
                     break
@@ -9092,27 +8371,8 @@ async def delete_hf_model(
             except Exception as e:
                 logger.warning(f"Failed to unload model '{model_name}': {e}")
 
-    # Delete from disk
-    # Handle macOS resource fork files (._*) that may disappear on non-native
-    # filesystems (exFAT, NTFS). Use onexc (Python 3.12+) to avoid
-    # DeprecationWarning, with onerror fallback for older versions.
-    def _handle_onexc(func, path, exc):
-        if isinstance(exc, FileNotFoundError) and Path(path).name.startswith("._"):
-            logger.debug(f"Ignoring missing resource fork file: {path}")
-            return
-        raise exc
-
-    def _handle_onerror(func, path, exc_info):
-        if exc_info[0] == FileNotFoundError and Path(path).name.startswith("._"):
-            logger.debug(f"Ignoring missing resource fork file: {path}")
-            return
-        raise exc_info[1].with_traceback(exc_info[2])
-
     try:
-        if sys.version_info >= (3, 12):
-            shutil.rmtree(model_path, onexc=_handle_onexc)
-        else:
-            shutil.rmtree(model_path, onerror=_handle_onerror)
+        _rmtree_ignore_apple_double(model_path)
         logger.info(f"Deleted model directory: {model_path}")
     except Exception as e:
         logger.error(f"Failed to delete model directory {model_path}: {e}")
@@ -9252,94 +8512,13 @@ async def _delete_gguf_model(entry, model_dirs: list[Path], engine_pool) -> None
 # =============================================================================
 
 
+_MS_NOT_INIT = "ModelScope downloader not initialized"
+
+
 @router.get("/api/ms/status")
 async def ms_status(is_admin: bool = Depends(require_admin)):
     """Check if ModelScope downloader is available."""
     return {"available": _ms_downloader is not None}
-
-
-@router.post("/api/ms/download")
-async def start_ms_download(
-    request: MSDownloadRequest,
-    is_admin: bool = Depends(require_admin),
-):
-    """Start downloading a model from ModelScope."""
-    if _ms_downloader is None:
-        raise HTTPException(
-            status_code=503, detail="ModelScope downloader not initialized"
-        )
-
-    try:
-        task = await _ms_downloader.start_download(request.model_id, request.ms_token)
-        return {"success": True, "task": task.to_dict()}
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except RuntimeError as e:
-        raise HTTPException(status_code=503, detail=str(e))
-
-
-@router.get("/api/ms/tasks")
-async def list_ms_tasks(is_admin: bool = Depends(require_admin)):
-    """List all ModelScope download tasks."""
-    if _ms_downloader is None:
-        raise HTTPException(
-            status_code=503, detail="ModelScope downloader not initialized"
-        )
-
-    return {"tasks": _ms_downloader.get_tasks()}
-
-
-@router.post("/api/ms/cancel/{task_id}")
-async def cancel_ms_download(
-    task_id: str,
-    is_admin: bool = Depends(require_admin),
-):
-    """Cancel an active ModelScope download."""
-    if _ms_downloader is None:
-        raise HTTPException(
-            status_code=503, detail="ModelScope downloader not initialized"
-        )
-
-    success = await _ms_downloader.cancel_download(task_id)
-    if not success:
-        raise HTTPException(status_code=404, detail="Task not found or not cancellable")
-    return {"success": True}
-
-
-@router.post("/api/ms/retry/{task_id}")
-async def retry_ms_download(
-    task_id: str,
-    request: MSRetryRequest = MSRetryRequest(),
-    is_admin: bool = Depends(require_admin),
-):
-    """Retry a failed or cancelled ModelScope download."""
-    if _ms_downloader is None:
-        raise HTTPException(
-            status_code=503, detail="ModelScope downloader not initialized"
-        )
-
-    try:
-        task = await _ms_downloader.retry_download(task_id, request.ms_token)
-        return {"success": True, "task": task.to_dict()}
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-
-
-@router.delete("/api/ms/task/{task_id}")
-async def remove_ms_task(
-    task_id: str,
-    is_admin: bool = Depends(require_admin),
-):
-    """Remove a completed, failed, or cancelled ModelScope task."""
-    if _ms_downloader is None:
-        raise HTTPException(
-            status_code=503, detail="ModelScope downloader not initialized"
-        )
-
-    success = _ms_downloader.remove_task(task_id)
-    if not success:
-        raise HTTPException(status_code=404, detail="Task not found or still active")
-    return {"success": True}
 
 
 @router.get("/api/ms/recommended")
@@ -9348,28 +8527,16 @@ async def get_ms_recommended_models(
     is_admin: bool = Depends(require_admin),
 ):
     """Get recommended models from ModelScope filtered by system memory."""
-    if _ms_downloader is None:
-        raise HTTPException(
-            status_code=503, detail="ModelScope downloader not initialized"
-        )
-
-    memory_info = get_system_memory_info()
-    max_memory = memory_info["total_bytes"] or 16 * 1024**3
-
+    _require_downloader(_ms_downloader, _MS_NOT_INIT)
+    max_memory = get_system_memory_info()["total_bytes"] or 16 * 1024**3
     from .ms_downloader import MSDownloader
 
-    try:
-        result = await MSDownloader.get_recommended_models(
+    return await _hub_call(
+        "ModelScope",
+        MSDownloader.get_recommended_models(
             max_memory_bytes=max_memory, result_limit=50, mlx_only=mlx_only
-        )
-        return result
-    except TimeoutError:
-        raise HTTPException(
-            status_code=504,
-            detail="ModelScope API request timed out. The service may be temporarily unavailable.",
-        )
-    except Exception as e:
-        raise HTTPException(status_code=502, detail=str(e))
+        ),
+    )
 
 
 @router.get("/api/ms/search")
@@ -9383,24 +8550,14 @@ async def search_ms_models(
     """Search ModelScope models by query."""
     if not q.strip():
         raise HTTPException(status_code=400, detail="Query parameter 'q' is required")
-
     from .ms_downloader import MSDownloader
 
-    try:
-        result = await MSDownloader.search_models(
-            query=q.strip(),
-            sort=sort,
-            limit=min(limit, 100),
-            mlx_only=mlx_only,
-        )
-        return result
-    except TimeoutError:
-        raise HTTPException(
-            status_code=504,
-            detail="ModelScope API request timed out. The service may be temporarily unavailable.",
-        )
-    except Exception as e:
-        raise HTTPException(status_code=502, detail=str(e))
+    return await _hub_call(
+        "ModelScope",
+        MSDownloader.search_models(
+            query=q.strip(), sort=sort, limit=min(limit, 100), mlx_only=mlx_only
+        ),
+    )
 
 
 @router.get("/api/ms/model-info")
@@ -9413,12 +8570,10 @@ async def get_ms_model_info(
         raise HTTPException(
             status_code=400, detail="Query parameter 'model_id' is required"
         )
-
     from .ms_downloader import MSDownloader
 
     try:
-        result = await MSDownloader.get_model_info(model_id=model_id.strip())
-        return result
+        return await MSDownloader.get_model_info(model_id=model_id.strip())
     except TimeoutError:
         raise HTTPException(
             status_code=504,
@@ -9448,6 +8603,94 @@ def _drop_idle_gpu_power_cap() -> None:
         limiter.drop_idle_cap()
 
 
+def _ensure_benchmarks_idle(
+    *,
+    check_throughput: bool = False,
+    check_context: bool = True,
+    check_ane: bool = True,
+    check_accuracy: bool = False,
+) -> None:
+    from .accuracy_benchmark import get_queue_status
+    from .ane_tuning import get_active_run as get_active_ane_tuning
+    from .benchmark import get_active_run as get_active_throughput_run
+    from .context_benchmark import get_active_run as get_active_context_run
+
+    if check_ane:
+        tuning_active = get_active_ane_tuning()
+        if tuning_active is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"ANE tuning is already running "
+                    f"(tuning_id={tuning_active.tuning_id}, "
+                    f"model_id={tuning_active.request.model_id})."
+                ),
+            )
+    if check_context:
+        context_active = get_active_context_run()
+        if context_active is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"A context benchmark is already running "
+                    f"(bench_id={context_active.bench_id}, "
+                    f"model_id={context_active.request.model_id})."
+                ),
+            )
+    if check_throughput:
+        throughput_active = get_active_throughput_run()
+        if throughput_active is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"A throughput benchmark is already running "
+                    f"(bench_id={throughput_active.bench_id}, "
+                    f"model_id={throughput_active.request.model_id})."
+                ),
+            )
+        if get_throughput_queue():
+            raise HTTPException(
+                status_code=409, detail="Throughput benchmarks are waiting in the queue."
+            )
+    if check_accuracy:
+        accuracy_status = get_queue_status()
+        if accuracy_status.get("running"):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"An accuracy benchmark is already running "
+                    f"(model_id={accuracy_status.get('current_model')})."
+                ),
+            )
+
+
+def _require_bench_model(engine_pool, model_id: str, *, reject_distributed: bool = False):
+    entry = engine_pool.get_entry(model_id)
+    if entry is None:
+        raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
+    if entry.model_type not in ("llm", "vlm", None):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Model {model_id} is not a supported model (type: {entry.model_type})",
+        )
+    if reject_distributed and engine_pool._distributed_deployment_for_entry(entry) is not None:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Model {model_id} is a cluster deployment; the "
+                "throughput benchmark runs only on models served by this Mac."
+            ),
+        )
+    return entry
+
+
+def _require_bench_run(get_run, bench_id: str, label: str = "Benchmark"):
+    run = get_run(bench_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail=f"{label} not found: {bench_id}")
+    return run
+
+
 @router.post("/api/bench/accuracy/queue/add")
 async def add_to_accuracy_queue(
     request: Request,
@@ -9465,31 +8708,7 @@ async def add_to_accuracy_queue(
     if engine_pool is None:
         raise HTTPException(status_code=503, detail="Engine pool not initialized")
 
-    from .ane_tuning import get_active_run as get_active_ane_tuning
-
-    tuning_active = get_active_ane_tuning()
-    if tuning_active is not None:
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                f"ANE tuning is already running "
-                f"(tuning_id={tuning_active.tuning_id}, "
-                f"model_id={tuning_active.request.model_id})."
-            ),
-        )
-
-    from .context_benchmark import get_active_run as get_active_context_run
-
-    context_active = get_active_context_run()
-    if context_active is not None:
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                f"A context benchmark is already running "
-                f"(bench_id={context_active.bench_id}, "
-                f"model_id={context_active.request.model_id})."
-            ),
-        )
+    _ensure_benchmarks_idle()
 
     body = await request.json()
     try:
@@ -9497,30 +8716,16 @@ async def add_to_accuracy_queue(
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
-    # External runs target a remote model — nothing to validate locally.
     if bench_request.external is None:
-        entry = engine_pool.get_entry(bench_request.model_id)
-        if entry is None:
-            raise HTTPException(
-                status_code=404, detail=f"Model not found: {bench_request.model_id}"
-            )
-        if entry.model_type not in ("llm", "vlm", None):
-            raise HTTPException(
-                status_code=400,
-                detail=f"Model {bench_request.model_id} is not a supported model (type: {entry.model_type})",
-            )
+        _require_bench_model(engine_pool, bench_request.model_id)
 
     add_to_queue(bench_request)
-
     logger.info(
         f"Accuracy queue: added {bench_request.model_id} "
         f"benchmarks={list(bench_request.benchmarks.keys())}"
     )
-
-    # Start processing if not already running (synchronous — sets bench_id immediately)
     _drop_idle_gpu_power_cap()
     start_next_from_queue(engine_pool)
-
     return get_queue_status()
 
 
@@ -9586,29 +8791,17 @@ async def cancel_accuracy_queue(
     return {"status": "cancelled"}
 
 
-@router.get("/api/bench/accuracy/{bench_id}/stream")
-async def stream_accuracy_benchmark(
-    bench_id: str,
-    is_admin: bool = Depends(require_admin),
-):
-    """Stream accuracy benchmark progress via Server-Sent Events."""
+def _sse_benchmark_stream(get_run, bench_id: str, not_found_label: str):
     import json
-
     from fastapi.responses import StreamingResponse
-
-    from .accuracy_benchmark import get_run
 
     run = get_run(bench_id)
     if run is None:
         raise HTTPException(
-            status_code=404, detail=f"Accuracy benchmark not found: {bench_id}"
+            status_code=404, detail=f"{not_found_label} not found: {bench_id}"
         )
 
     async def event_generator():
-        # Replay-then-attach: every subscriber starts at offset 0 of the
-        # run's event log and follows along live. Lets the HTML dashboard
-        # recover its view on page refresh and lets multiple consumers
-        # (e.g. browser + Swift app) share the same run.
         seen = 0
         try:
             while True:
@@ -9645,6 +8838,17 @@ async def stream_accuracy_benchmark(
     )
 
 
+@router.get("/api/bench/accuracy/{bench_id}/stream")
+async def stream_accuracy_benchmark(
+    bench_id: str,
+    is_admin: bool = Depends(require_admin),
+):
+    """Stream accuracy benchmark progress via Server-Sent Events."""
+    from .accuracy_benchmark import get_run
+
+    return _sse_benchmark_stream(get_run, bench_id, "Accuracy benchmark")
+
+
 # =============================================================================
 # ANE Split Tuning API Routes (MUST be before throughput {bench_id} routes)
 # =============================================================================
@@ -9656,52 +8860,18 @@ async def start_ane_tuning(
     is_admin: bool = Depends(require_admin),
 ):
     """Tune the model’s ANE/GPU split without changing persisted settings."""
-    from .accuracy_benchmark import get_queue_status
     from .ane_tuning import (
         ANETuningRequest,
         cleanup_old_runs,
         create_run,
-        get_active_run,
         run_tuning,
     )
-    from .benchmark import get_active_run as get_active_throughput_run
-    from .context_benchmark import get_active_run as get_active_context_run
 
     engine_pool = _get_engine_pool()
     if engine_pool is None:
         raise HTTPException(status_code=503, detail="Engine pool not initialized")
 
-    active = get_active_run()
-    if active is not None:
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                f"ANE tuning is already running (tuning_id={active.tuning_id}, "
-                f"model_id={active.request.model_id})."
-            ),
-        )
-    throughput = get_active_throughput_run()
-    if throughput is not None:
-        raise HTTPException(
-            status_code=409,
-            detail=f"A throughput benchmark is already running ({throughput.bench_id}).",
-        )
-    if get_throughput_queue():
-        raise HTTPException(
-            status_code=409,
-            detail="Throughput benchmarks are waiting in the queue.",
-        )
-    context = get_active_context_run()
-    if context is not None:
-        raise HTTPException(
-            status_code=409,
-            detail=f"A context benchmark is already running ({context.bench_id}).",
-        )
-    accuracy = get_queue_status()
-    if accuracy.get("running"):
-        raise HTTPException(
-            status_code=409, detail="An accuracy benchmark is already running."
-        )
+    _ensure_benchmarks_idle(check_throughput=True, check_accuracy=True)
 
     body = await request.json()
     try:
@@ -9709,16 +8879,7 @@ async def start_ane_tuning(
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    entry = engine_pool.get_entry(tuning_request.model_id)
-    if entry is None:
-        raise HTTPException(
-            status_code=404, detail=f"Model not found: {tuning_request.model_id}"
-        )
-    if entry.model_type not in ("llm", "vlm", None):
-        raise HTTPException(
-            status_code=400,
-            detail=f"Model {tuning_request.model_id} is not a supported language model",
-        )
+    entry = _require_bench_model(engine_pool, tuning_request.model_id)
     manager = _get_settings_manager()
     if manager is not None and manager.get_settings(tuning_request.model_id).lora_adapter:
         raise HTTPException(
@@ -9741,10 +8902,7 @@ async def get_ane_tuning_results(
 ):
     from .ane_tuning import get_run, run_snapshot
 
-    run = get_run(tuning_id)
-    if run is None:
-        raise HTTPException(status_code=404, detail=f"ANE tuning not found: {tuning_id}")
-    return run_snapshot(run)
+    return run_snapshot(_require_bench_run(get_run, tuning_id, "ANE tuning"))
 
 
 @router.post("/api/bench/ane-tune/{tuning_id}/cancel")
@@ -9754,9 +8912,7 @@ async def cancel_ane_tuning(
 ):
     from .ane_tuning import get_run
 
-    run = get_run(tuning_id)
-    if run is None:
-        raise HTTPException(status_code=404, detail=f"ANE tuning not found: {tuning_id}")
+    run = _require_bench_run(get_run, tuning_id, "ANE tuning")
     if run.status != "running":
         raise HTTPException(
             status_code=400, detail=f"ANE tuning is not running ({run.status})"
@@ -9794,21 +8950,11 @@ async def start_context_benchmark(
     request: Request,
     is_admin: bool = Depends(require_admin),
 ):
-    """Start a context window benchmark run.
-
-    Rejects with 409 while any benchmark (context, throughput, accuracy)
-    is running — they all unload/load models and would corrupt each
-    other. Rejects with 400 when the memory guard is off: there is no
-    admission boundary to measure and an unguarded probe prefill can
-    genuinely exhaust the machine.
-    """
-    from .accuracy_benchmark import get_queue_status
-    from .benchmark import get_active_run as get_active_throughput_run
+    """Start a context window benchmark run."""
     from .context_benchmark import (
         ContextBenchmarkRequest,
         cleanup_old_runs,
         create_run,
-        get_active_run,
         run_context_benchmark,
     )
 
@@ -9816,51 +8962,7 @@ async def start_context_benchmark(
     if engine_pool is None:
         raise HTTPException(status_code=503, detail="Engine pool not initialized")
 
-    active = get_active_run()
-    if active is not None:
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                f"A context benchmark is already running "
-                f"(bench_id={active.bench_id}, "
-                f"model_id={active.request.model_id})."
-            ),
-        )
-    throughput_active = get_active_throughput_run()
-    if throughput_active is not None:
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                f"A throughput benchmark is already running "
-                f"(bench_id={throughput_active.bench_id}, "
-                f"model_id={throughput_active.request.model_id})."
-            ),
-        )
-    if get_throughput_queue():
-        raise HTTPException(
-            status_code=409,
-            detail="Throughput benchmarks are waiting in the queue.",
-        )
-    from .ane_tuning import get_active_run as get_active_ane_tuning
-
-    tuning_active = get_active_ane_tuning()
-    if tuning_active is not None:
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                f"ANE tuning is already running (tuning_id={tuning_active.tuning_id}, "
-                f"model_id={tuning_active.request.model_id})."
-            ),
-        )
-    accuracy_status = get_queue_status()
-    if accuracy_status.get("running"):
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                f"An accuracy benchmark is already running "
-                f"(model_id={accuracy_status.get('current_model')})."
-            ),
-        )
+    _ensure_benchmarks_idle(check_throughput=True, check_accuracy=True)
 
     from ..server import _server_state
 
@@ -9887,19 +8989,7 @@ async def start_context_benchmark(
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
-    entry = engine_pool.get_entry(bench_request.model_id)
-    if entry is None:
-        raise HTTPException(
-            status_code=404, detail=f"Model not found: {bench_request.model_id}"
-        )
-    if entry.model_type not in ("llm", "vlm", None):
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                f"Model {bench_request.model_id} is not a supported model "
-                f"(type: {entry.model_type})"
-            ),
-        )
+    _require_bench_model(engine_pool, bench_request.model_id)
 
     cleanup_old_runs()
     run = create_run(bench_request)
@@ -9924,55 +9014,9 @@ async def stream_context_benchmark(
     is_admin: bool = Depends(require_admin),
 ):
     """Stream context benchmark progress via Server-Sent Events."""
-    import json
-
-    from fastapi.responses import StreamingResponse
-
     from .context_benchmark import get_run
 
-    run = get_run(bench_id)
-    if run is None:
-        raise HTTPException(
-            status_code=404, detail=f"Benchmark not found: {bench_id}"
-        )
-
-    async def event_generator():
-        # Replay-then-attach, same shape as the throughput bench stream.
-        # Terminal events here are `done` and `error`.
-        seen = 0
-        try:
-            while True:
-                async with run.cond:
-                    while seen >= len(run.events) and not run.terminal:
-                        # Not wait_for: on 3.11 its child task can outlive a
-                        # client disconnect and leave run.cond unbalanced.
-                        try:
-                            async with asyncio.timeout(60.0):
-                                await run.cond.wait()
-                        except TimeoutError:
-                            break
-                    new = list(run.events[seen:])
-                    seen = len(run.events)
-                    done = run.terminal
-
-                for ev in new:
-                    yield f"data: {json.dumps(ev)}\n\n"
-                if not new and not done:
-                    yield ": keepalive\n\n"
-                if done:
-                    break
-        except asyncio.CancelledError:
-            pass
-
-    return StreamingResponse(
-        event_generator(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-        },
-    )
+    return _sse_benchmark_stream(get_run, bench_id, "Benchmark")
 
 
 @router.post("/api/bench/context/{bench_id}/cancel")
@@ -9983,21 +9027,14 @@ async def cancel_context_benchmark(
     """Cancel a running context benchmark."""
     from .context_benchmark import get_run
 
-    run = get_run(bench_id)
-    if run is None:
-        raise HTTPException(
-            status_code=404, detail=f"Benchmark not found: {bench_id}"
-        )
-
+    run = _require_bench_run(get_run, bench_id)
     if run.status != "running":
         raise HTTPException(
             status_code=400,
             detail=f"Benchmark is not running (status: {run.status})",
         )
-
     if run.task and not run.task.done():
         run.task.cancel()
-
     return {"status": "cancelled", "bench_id": bench_id}
 
 
@@ -10009,12 +9046,7 @@ async def get_context_benchmark_results(
     """Get status and result of a context benchmark (REST poll surface)."""
     from .context_benchmark import get_run
 
-    run = get_run(bench_id)
-    if run is None:
-        raise HTTPException(
-            status_code=404, detail=f"Benchmark not found: {bench_id}"
-        )
-
+    run = _require_bench_run(get_run, bench_id)
     return {
         "bench_id": run.bench_id,
         "status": run.status,
@@ -10093,30 +9125,7 @@ async def start_benchmark(
     if engine_pool is None:
         raise HTTPException(status_code=503, detail="Engine pool not initialized")
 
-    from .context_benchmark import get_active_run as get_active_context_run
-
-    context_active = get_active_context_run()
-    if context_active is not None:
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                f"A context benchmark is already running "
-                f"(bench_id={context_active.bench_id}, "
-                f"model_id={context_active.request.model_id})."
-            ),
-        )
-
-    from .ane_tuning import get_active_run as get_active_ane_tuning
-
-    tuning_active = get_active_ane_tuning()
-    if tuning_active is not None:
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                f"ANE tuning is already running (tuning_id={tuning_active.tuning_id}, "
-                f"model_id={tuning_active.request.model_id})."
-            ),
-        )
+    _ensure_benchmarks_idle()
 
     body = await request.json()
     try:
@@ -10124,27 +9133,8 @@ async def start_benchmark(
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
-    # Validate model exists and is an LLM. External runs target a remote
-    # model — nothing to validate locally.
     if bench_request.external is None:
-        entry = engine_pool.get_entry(bench_request.model_id)
-        if entry is None:
-            raise HTTPException(
-                status_code=404, detail=f"Model not found: {bench_request.model_id}"
-            )
-        if entry.model_type not in ("llm", "vlm", None):
-            raise HTTPException(
-                status_code=400,
-                detail=f"Model {bench_request.model_id} is not a supported model (type: {entry.model_type})",
-            )
-        if engine_pool._distributed_deployment_for_entry(entry) is not None:
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    f"Model {bench_request.model_id} is a cluster deployment; the "
-                    "throughput benchmark runs only on models served by this Mac."
-                ),
-            )
+        _require_bench_model(engine_pool, bench_request.model_id, reject_distributed=True)
 
     if queue_busy() or get_active_run() is not None:
         queue_id = add_to_queue(bench_request)
@@ -10199,55 +9189,9 @@ async def stream_benchmark(
     is_admin: bool = Depends(require_admin),
 ):
     """Stream benchmark progress via Server-Sent Events."""
-    import json
-
-    from fastapi.responses import StreamingResponse
-
     from .benchmark import get_run
 
-    run = get_run(bench_id)
-    if run is None:
-        raise HTTPException(status_code=404, detail=f"Benchmark not found: {bench_id}")
-
-    async def event_generator():
-        # Replay-then-attach: see /api/bench/accuracy/{id}/stream for the
-        # full rationale. The bench stream's terminal events are
-        # `upload_done` and `error` — `done` only marks the boundary
-        # between tests and upload.
-        seen = 0
-        try:
-            while True:
-                async with run.cond:
-                    while seen >= len(run.events) and not run.terminal:
-                        # Not wait_for: on 3.11 its child task can outlive a
-                        # client disconnect and leave run.cond unbalanced.
-                        try:
-                            async with asyncio.timeout(60.0):
-                                await run.cond.wait()
-                        except TimeoutError:
-                            break
-                    new = list(run.events[seen:])
-                    seen = len(run.events)
-                    done = run.terminal
-
-                for ev in new:
-                    yield f"data: {json.dumps(ev)}\n\n"
-                if not new and not done:
-                    yield ": keepalive\n\n"
-                if done:
-                    break
-        except asyncio.CancelledError:
-            pass
-
-    return StreamingResponse(
-        event_generator(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-        },
-    )
+    return _sse_benchmark_stream(get_run, bench_id, "Benchmark")
 
 
 @router.post("/api/bench/{bench_id}/cancel")
@@ -10256,14 +9200,12 @@ async def cancel_benchmark(
     is_admin: bool = Depends(require_admin),
 ):
     """Cancel a running benchmark and clear the queue behind it."""
-    from .benchmark import clear_queue, get_run
+    from .benchmark import clear_queue, get_active_run, get_run
 
-    run = get_run(bench_id)
-    if run is None:
-        raise HTTPException(status_code=404, detail=f"Benchmark not found: {bench_id}")
+    run = _require_bench_run(get_run, bench_id)
 
     uploading = run.task is not None and not run.task.done()
-    if run.status == "completed" and uploading and get_active_throughput_run() is None:
+    if run.status == "completed" and uploading and get_active_run() is None:
         clear_queue()
         return {"status": "cancelled", "bench_id": bench_id}
 
@@ -10288,9 +9230,7 @@ async def get_benchmark_results(
     """Get results from a completed benchmark."""
     from .benchmark import get_run
 
-    run = get_run(bench_id)
-    if run is None:
-        raise HTTPException(status_code=404, detail=f"Benchmark not found: {bench_id}")
+    run = _require_bench_run(get_run, bench_id)
 
     return {
         "bench_id": run.bench_id,
@@ -10548,21 +9488,28 @@ async def start_oq_quantization(
         raise HTTPException(status_code=400, detail=str(e))
 
 
+def _require_oq():
+    if _oq_manager is None:
+        raise HTTPException(status_code=503, detail="oQ quantizer not initialized")
+    return _oq_manager
+
+
+def _require_uploader():
+    if _hf_uploader is None:
+        raise HTTPException(status_code=503, detail="HF Uploader not initialized")
+    return _hf_uploader
+
+
 @router.get("/api/oq/tasks")
 async def list_oq_tasks(is_admin: bool = Depends(require_admin)):
     """List all quantization tasks."""
-    if _oq_manager is None:
-        raise HTTPException(status_code=503, detail="oQ quantizer not initialized")
-    return {"tasks": _oq_manager.get_tasks()}
+    return {"tasks": _require_oq().get_tasks()}
 
 
 @router.post("/api/oq/cancel/{task_id}")
 async def cancel_oq_task(task_id: str, is_admin: bool = Depends(require_admin)):
     """Cancel an active quantization task."""
-    if _oq_manager is None:
-        raise HTTPException(status_code=503, detail="oQ quantizer not initialized")
-    success = await _oq_manager.cancel_quantization(task_id)
-    if not success:
+    if not await _require_oq().cancel_quantization(task_id):
         raise HTTPException(status_code=404, detail="Task not found or not cancellable")
     return {"success": True}
 
@@ -10570,10 +9517,7 @@ async def cancel_oq_task(task_id: str, is_admin: bool = Depends(require_admin)):
 @router.delete("/api/oq/task/{task_id}")
 async def remove_oq_task(task_id: str, is_admin: bool = Depends(require_admin)):
     """Remove a completed/failed/cancelled task."""
-    if _oq_manager is None:
-        raise HTTPException(status_code=503, detail="oQ quantizer not initialized")
-    success = _oq_manager.remove_task(task_id)
-    if not success:
+    if not _require_oq().remove_task(task_id):
         raise HTTPException(status_code=404, detail="Task not found or still active")
     return {"success": True}
 
@@ -10589,11 +9533,8 @@ async def validate_upload_token(
     is_admin: bool = Depends(require_admin),
 ):
     """Validate a HuggingFace token and return user info."""
-    if _hf_uploader is None:
-        raise HTTPException(status_code=503, detail="HF Uploader not initialized")
     try:
-        result = await _hf_uploader.validate_token(request.hf_token or None)
-        return result
+        return await _require_uploader().validate_token(request.hf_token or None)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -10601,10 +9542,9 @@ async def validate_upload_token(
 @router.get("/api/upload/oq-models")
 async def list_upload_oq_models(is_admin: bool = Depends(require_admin)):
     """List local oQ models available for upload."""
-    if _hf_uploader is None:
-        raise HTTPException(status_code=503, detail="HF Uploader not initialized")
-    oq_models = await _hf_uploader.list_oq_models()
-    all_models = await _hf_uploader.list_all_models()
+    uploader = _require_uploader()
+    oq_models = await uploader.list_oq_models()
+    all_models = await uploader.list_all_models()
     return {"oq_models": oq_models, "all_models": all_models}
 
 
@@ -10614,10 +9554,8 @@ async def start_upload(
     is_admin: bool = Depends(require_admin),
 ):
     """Start an upload task to HuggingFace Hub."""
-    if _hf_uploader is None:
-        raise HTTPException(status_code=503, detail="HF Uploader not initialized")
     try:
-        task = await _hf_uploader.start_upload(
+        task = await _require_uploader().start_upload(
             model_path=request.model_path,
             repo_id=request.repo_id,
             token=request.hf_token or None,
@@ -10634,18 +9572,13 @@ async def start_upload(
 @router.get("/api/upload/tasks")
 async def list_upload_tasks(is_admin: bool = Depends(require_admin)):
     """List all upload tasks."""
-    if _hf_uploader is None:
-        raise HTTPException(status_code=503, detail="HF Uploader not initialized")
-    return {"tasks": _hf_uploader.get_tasks()}
+    return {"tasks": _require_uploader().get_tasks()}
 
 
 @router.post("/api/upload/cancel/{task_id}")
 async def cancel_upload_task(task_id: str, is_admin: bool = Depends(require_admin)):
     """Cancel an active or pending upload task."""
-    if _hf_uploader is None:
-        raise HTTPException(status_code=503, detail="HF Uploader not initialized")
-    success = await _hf_uploader.cancel_upload(task_id)
-    if not success:
+    if not await _require_uploader().cancel_upload(task_id):
         raise HTTPException(status_code=404, detail="Task not found or not cancellable")
     return {"success": True}
 
@@ -10653,9 +9586,6 @@ async def cancel_upload_task(task_id: str, is_admin: bool = Depends(require_admi
 @router.delete("/api/upload/task/{task_id}")
 async def remove_upload_task(task_id: str, is_admin: bool = Depends(require_admin)):
     """Remove a completed/failed/cancelled upload task."""
-    if _hf_uploader is None:
-        raise HTTPException(status_code=503, detail="HF Uploader not initialized")
-    success = _hf_uploader.remove_task(task_id)
-    if not success:
+    if not _require_uploader().remove_task(task_id):
         raise HTTPException(status_code=404, detail="Task not found or still active")
     return {"success": True}

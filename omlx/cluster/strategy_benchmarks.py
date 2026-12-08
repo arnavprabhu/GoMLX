@@ -5,15 +5,14 @@ from __future__ import annotations
 
 import json
 import math
-import os
 import statistics
-import tempfile
 import threading
-from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+from .models import atomic_write_json
 
 _CONTEXT_BUCKETS = (1024, 8192, 32768, 262144)
 _MAX_RECORDS = 256
@@ -144,32 +143,14 @@ class StrategyBenchmarkStore:
         ]
 
     def _save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        descriptor, temporary = tempfile.mkstemp(
+        atomic_write_json(
+            self.path,
+            {
+                "schema_version": 1,
+                "benchmarks": [item.to_dict() for item in self._records],
+            },
             prefix=".strategy-benchmarks.",
-            suffix=".tmp",
-            dir=self.path.parent,
         )
-        try:
-            os.fchmod(descriptor, 0o600)
-            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-                json.dump(
-                    {
-                        "schema_version": 1,
-                        "benchmarks": [item.to_dict() for item in self._records],
-                    },
-                    stream,
-                    indent=2,
-                    sort_keys=True,
-                )
-                stream.write("\n")
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temporary, self.path)
-            os.chmod(self.path, 0o600)
-        finally:
-            with suppress(FileNotFoundError):
-                os.unlink(temporary)
 
     def record(self, benchmark: StrategyBenchmark) -> None:
         with self._lock:

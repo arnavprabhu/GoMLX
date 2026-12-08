@@ -1648,15 +1648,8 @@
             async loadModels() {
                 this.loadingModels = true;
                 try {
-                    const response = await fetch('/admin/api/models');
-                    if (response.ok) {
-                        const data = await response.json();
-                        this.models = data.models || [];
-                    } else if (response.status === 401) {
-                        window.location.href = '/admin';
-                    }
-                } catch (err) {
-                    console.error('Failed to load models:', err);
+                    const res = await this._apiJson('/admin/api/models');
+                    if (res.ok) this.models = res.data.models || [];
                 } finally {
                     this.loadingModels = false;
                 }
@@ -1666,128 +1659,57 @@
                 if (this.reloading) return;
                 this.reloading = true;
                 try {
-                    const response = await fetch('/admin/api/reload', { method: 'POST' });
-                    if (response.ok) {
-                        await Promise.all([this.loadModels(), this.loadHFModels()]);
-                    } else if (response.status === 401) {
-                        window.location.href = '/admin';
-                    } else {
-                        const data = await response.json();
-                        alert(data.detail || window.t('js.error.reload_failed'));
-                    }
-                } catch (err) {
-                    console.error('Failed to reload models:', err);
-                    alert(window.t('js.error.reload_failed'));
+                    const res = await this._apiJson('/admin/api/reload', {
+                        method: 'POST', fallbackErrorKey: 'js.error.reload_failed', alertError: true,
+                    });
+                    if (res.ok) await Promise.all([this.loadModels(), this.loadHFModels()]);
                 } finally {
                     this.reloading = false;
                 }
             },
 
             async updateModelSetting(modelId, field, value) {
-                try {
-                    const response = await fetch(`/admin/api/models/${encodeURIComponent(modelId)}/settings`, {
-                        method: 'PUT',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ [field]: value }),
-                    });
-
-                    if (response.ok) {
-                        if (field === 'is_default') {
-                            if (value === true) {
-                                // Exactly this model is default now; every other
-                                // model's flag clears.
-                                this.models.forEach(m => { m.is_default = (m.id === modelId); });
-                            } else {
-                                const model = this.models.find(m => m.id === modelId);
-                                if (model) model.is_default = false;
-                            }
-                        } else if (field === 'is_pinned') {
-                            const model = this.models.find(m => m.id === modelId);
-                            if (model) model.pinned = value;
-                        } else if (field === 'is_hidden') {
-                            const model = this.models.find(m => m.id === modelId);
-                            if (model) model.is_hidden = value;
-                        } else if (field === 'is_favorite') {
-                            const model = this.models.find(m => m.id === modelId);
-                            if (model) model.is_favorite = value;
-                        }
-                    } else if (response.status === 401) {
-                        window.location.href = '/admin';
-                    } else {
-                        const data = await response.json();
-                        alert(this.formatApiError(data.detail) || window.t('js.error.update_model_setting_failed'));
-                        await this.loadModels();
-                    }
-                } catch (err) {
-                    console.error('Failed to update model setting:', err);
-                    alert(window.t('js.error.update_model_setting_failed'));
-                    await this.loadModels();
+                const res = await this._apiJson(`/admin/api/models/${encodeURIComponent(modelId)}/settings`, {
+                    method: 'PUT', body: { [field]: value }, fallbackErrorKey: 'js.error.update_model_setting_failed', formatError: true, alertError: true,
+                });
+                if (!res.ok) {
+                    if (!res.redirected) await this.loadModels();
+                    return;
+                }
+                const key = field === 'is_pinned' ? 'pinned' : field;
+                if (key === 'is_default' && value === true) {
+                    this.models.forEach(m => { m.is_default = (m.id === modelId); });
+                } else {
+                    const model = this.models.find(m => m.id === modelId);
+                    if (model) model[key] = value;
                 }
             },
 
             async loadModel(modelId) {
                 const model = this.models.find(m => m.id === modelId);
                 if (model) model.is_loading = true;
-                try {
-                    const response = await fetch(`/admin/api/models/${encodeURIComponent(modelId)}/load`, {
-                        method: 'POST',
-                    });
-                    if (response.ok) {
-                        await this.loadModels();
-                    } else if (response.status === 401) {
-                        window.location.href = '/admin';
-                    } else {
-                        const data = await response.json();
-                        alert(data.detail || window.t('js.error.load_model_failed'));
-                        await this.loadModels();
-                    }
-                } catch (err) {
-                    console.error('Failed to load model:', err);
-                    alert(window.t('js.error.load_model_failed'));
-                    await this.loadModels();
-                }
+                const res = await this._apiJson(`/admin/api/models/${encodeURIComponent(modelId)}/load`, {
+                    method: 'POST', fallbackErrorKey: 'js.error.load_model_failed', alertError: true,
+                });
+                if (!res.redirected) await this.loadModels();
             },
 
             async unloadModel(modelId) {
-                try {
-                    const response = await fetch(`/admin/api/models/${encodeURIComponent(modelId)}/unload`, {
-                        method: 'POST',
-                    });
-                    if (response.ok) {
-                        const data = await response.json();
-                        const model = this.models.find(m => m.id === modelId);
-                        if (model && data.status === 'ok') model.loaded = false;
-                    } else if (response.status === 401) {
-                        window.location.href = '/admin';
-                    } else {
-                        const data = await response.json();
-                        alert(data.detail || window.t('js.error.unload_model_failed'));
-                    }
-                    await this.loadModels();
-                } catch (err) {
-                    console.error('Failed to unload model:', err);
-                    alert(window.t('js.error.unload_model_failed'));
-                    await this.loadModels();
+                const res = await this._apiJson(`/admin/api/models/${encodeURIComponent(modelId)}/unload`, {
+                    method: 'POST', fallbackErrorKey: 'js.error.unload_model_failed', alertError: true,
+                });
+                if (res.ok) {
+                    const model = this.models.find(m => m.id === modelId);
+                    if (model && res.data.status === 'ok') model.loaded = false;
                 }
+                if (!res.redirected) await this.loadModels();
             },
 
             async abortRequest(modelId, requestId) {
-                try {
-                    const response = await fetch(
-                        `/admin/api/models/${encodeURIComponent(modelId)}/requests/${encodeURIComponent(requestId)}/abort`,
-                        { method: 'POST' },
-                    );
-                    if (response.status === 401) {
-                        window.location.href = '/admin';
-                    } else if (!response.ok && response.status !== 404) {
-                        // 404 means the request finished before the click landed.
-                        const data = await response.json();
-                        alert(data.detail || window.t('js.error.stop_request_failed'));
-                    }
-                } catch (err) {
-                    console.error('Failed to stop request:', err);
-                    alert(window.t('js.error.stop_request_failed'));
-                }
+                await this._apiJson(
+                    `/admin/api/models/${encodeURIComponent(modelId)}/requests/${encodeURIComponent(requestId)}/abort`,
+                    { method: 'POST', fallbackErrorKey: 'js.error.stop_request_failed', alertError: true, ignoreStatuses: [404] }
+                );
             },
 
             // ===== Profiles / Templates =====
@@ -1955,11 +1877,8 @@
             },
             async loadLoraAdapters(modelId) {
                 this.loraAdapters = [];
-                try {
-                    const r = await fetch(`/admin/api/models/${encodeURIComponent(modelId)}/lora-adapters`);
-                    if (r.ok) this.loraAdapters = (await r.json()).adapters || [];
-                    else if (r.status === 401) window.location.href = '/admin';
-                } catch (_) { /* network error */ }
+                const res = await this._apiJson(`/admin/api/models/${encodeURIComponent(modelId)}/lora-adapters`);
+                if (res.ok) this.loraAdapters = res.data.adapters || [];
             },
             loraAdapterOptions() {
                 const current = this.modelSettings.lora_adapter;
@@ -1991,45 +1910,20 @@
             async loadProfilesForModel(modelId) {
                 const seq = this._applySeq;
                 this.profiles = [];
-                try {
-                    const r = await fetch(`/admin/api/models/${encodeURIComponent(modelId)}/profiles`);
-                    if (r.ok) {
-                        const data = await r.json();
-                        if (seq === this._applySeq) this.profiles = data.profiles || [];
-                    } else if (r.status === 401) {
-                        window.location.href = '/admin';
-                    }
-                } catch (e) {
-                    console.error('Failed to load profiles:', e);
-                }
+                const res = await this._apiJson(`/admin/api/models/${encodeURIComponent(modelId)}/profiles`);
+                if (res.ok && seq === this._applySeq) this.profiles = res.data.profiles || [];
             },
             async loadTemplates() {
-                try {
-                    const r = await fetch('/admin/api/profile-templates');
-                    if (r.ok) {
-                        const data = await r.json();
-                        this.templates = data.templates || [];
-                    } else if (r.status === 401) {
-                        window.location.href = '/admin';
-                    }
-                } catch (e) {
-                    console.error('Failed to load templates:', e);
-                }
+                const res = await this._apiJson('/admin/api/profile-templates');
+                if (res.ok) this.templates = res.data.templates || [];
             },
             async loadProfileFields() {
-                try {
-                    const r = await fetch('/admin/api/profile-fields');
-                    if (r.ok) {
-                        const data = await r.json();
-                        this.profileFields = {
-                            universal: data.universal || [],
-                            model_specific: data.model_specific || [],
-                        };
-                    } else if (r.status === 401) {
-                        window.location.href = '/admin';
-                    }
-                } catch (e) {
-                    console.error('Failed to load profile field definitions:', e);
+                const res = await this._apiJson('/admin/api/profile-fields');
+                if (res.ok) {
+                    this.profileFields = {
+                        universal: res.data.universal || [],
+                        model_specific: res.data.model_specific || [],
+                    };
                 }
             },
 
@@ -2568,6 +2462,37 @@
                     .replace(/[-_]+$/g, '');
                 return slug || 'profile';
             },
+            async _apiJson(url, { method = 'GET', body, errorField, fallbackErrorKey, formatError = false, redirectOn401 = true, alertError = false, ignoreStatuses = [] } = {}) {
+                const init = method === 'GET' ? undefined : {
+                    method,
+                    ...(body !== undefined ? { headers: { 'Content-Type': 'application/json' }, body: typeof body === 'string' ? body : JSON.stringify(body) } : {}),
+                };
+                try {
+                    const r = await fetch(url, init);
+                    if (redirectOn401 && r.status === 401) {
+                        window.location.href = '/admin';
+                        return { ok: false, redirected: true, data: {} };
+                    }
+                    const data = await r.json().catch(() => ({}));
+                    if (!r.ok && !ignoreStatuses.includes(r.status)) {
+                        const raw = formatError ? this.formatApiError(data.detail) : data.detail;
+                        const msg = raw || (fallbackErrorKey ? window.t(fallbackErrorKey) : `HTTP ${r.status}`);
+                        if (errorField) this[errorField] = msg;
+                        if (alertError) alert(msg);
+                    }
+                    return { ok: r.ok, status: r.status, data };
+                } catch (e) {
+                    const msg = fallbackErrorKey ? window.t(fallbackErrorKey).replace('{message}', e.message || String(e)) : String(e);
+                    if (errorField) this[errorField] = msg;
+                    if (alertError) alert(window.t(fallbackErrorKey));
+                    return { ok: false, error: e, data: {} };
+                }
+            },
+
+            async _postGlobalSetting(body, opts = {}) {
+                return this._apiJson('/admin/api/global-settings', { method: 'POST', body, redirectOn401: false, ...opts });
+            },
+
             async createProfile() {
                 const modelId = this.selectedModel?.id;
                 const seq = this._applySeq;
@@ -2583,8 +2508,7 @@
                     this.profileError = window.t('modal.model_settings.profiles.invalid_name');
                     return;
                 }
-                const autoId = 'p-' + Date.now().toString(36) + '-' +
-                               Math.random().toString(36).slice(2, 6);
+                const autoId = 'p-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6);
                 const body = {
                     name: autoId,
                     display_name: displayName,
@@ -2594,73 +2518,47 @@
                     also_save_as_template: false,
                     expose_as_model: !!this.newProfile.expose_as_model,
                 };
-                try {
-                    const r = await fetch(
-                        `/admin/api/models/${encodeURIComponent(this.selectedModel.id)}/profiles`,
-                        { method: 'POST', headers: {'Content-Type': 'application/json'},
-                          body: JSON.stringify(body) }
-                    );
-                    if (r.ok) {
-                        const data = await r.json();
-                        if (this.selectedModel?.id !== modelId || seq !== this._applySeq) return;
-                        await this.applyProfileToForm(data.profile);
-                        await this.loadProfilesForModel(this.selectedModel.id);
-                        if (body.also_save_as_template) await this.loadTemplates();
-                        this.showNewProfileForm = false;
-                        this.newProfile = { display_name: '', api_name: '', api_name_touched: false, description: '', also_as_template: false };
-                    } else if (r.status === 401) {
-                        window.location.href = '/admin';
-                    } else {
-                        const data = await r.json().catch(() => ({}));
-                        this.profileError = this.formatApiError(data.detail) || window.t('js.error.save_profile_failed');
-                    }
-                } catch (e) {
-                    this.profileError = String(e);
-                }
+                const res = await this._apiJson(
+                    `/admin/api/models/${encodeURIComponent(this.selectedModel.id)}/profiles`,
+                    { method: 'POST', body, errorField: 'profileError', fallbackErrorKey: 'js.error.save_profile_failed', formatError: true }
+                );
+                if (!res.ok || this.selectedModel?.id !== modelId || seq !== this._applySeq) return;
+                await this.applyProfileToForm(res.data.profile);
+                await this.loadProfilesForModel(this.selectedModel.id);
+                if (body.also_save_as_template) await this.loadTemplates();
+                this.showNewProfileForm = false;
+                this.newProfile = { display_name: '', api_name: '', api_name_touched: false, description: '', also_as_template: false };
             },
             async applyProfileToForm(profile, fromTemplate = false) {
                 const modelId = this.selectedModel?.id;
                 if (!modelId) return;
                 const seq = ++this._applySeq;
                 this.profileError = '';
-                try {
-                    const r = await fetch(
-                        `/admin/api/models/${encodeURIComponent(modelId)}/${fromTemplate ? "profile-templates" : "profiles"}/${encodeURIComponent(profile.name)}/apply`,
-                        { method: 'POST' }
-                    );
-                    if (seq !== this._applySeq || this.selectedModel?.id !== modelId) return;  // superseded by a newer click
-                    if (r.ok) {
-                        const data = await r.json();
-                        if (seq !== this._applySeq || this.selectedModel?.id !== modelId) return;
-                        const activeName = data.settings?.active_profile_name || profile.name;
-                        const settings = {
-                            ...(data.settings || {}),
-                            active_profile_name: activeName,
-                        };
-                        this.modelSettings = this.buildModelSettingsState(
-                            this.selectedModel,
-                            settings,
-                        );
-                        if (this.selectedModel) {
-                            this.selectedModel.settings = { ...settings };
-                        }
-                        this.activeProfileName = activeName;
-                        this.profilesDrift = false;
-                        this._modelSettingsBaseline = JSON.stringify(this.modelSettings);
-                        // Update the models list so the profile badge reflects the change
-                        const m = this.models.find(m => m.id === modelId);
-                        if (m) m.settings = { ...settings };
-                        await this.loadProfilesForModel(modelId);
-                    } else if (r.status === 401) {
-                        window.location.href = '/admin';
-                    } else {
-                        const data = await r.json().catch(() => ({}));
-                        this.profileError = data.detail || window.t('js.error.apply_profile_failed');
-                    }
-                } catch (e) {
-                    this.profileError = String(e);
-                    console.error('Failed to apply profile:', e);
+                const res = await this._apiJson(
+                    `/admin/api/models/${encodeURIComponent(modelId)}/${fromTemplate ? "profile-templates" : "profiles"}/${encodeURIComponent(profile.name)}/apply`,
+                    { method: 'POST', errorField: 'profileError', fallbackErrorKey: 'js.error.apply_profile_failed' }
+                );
+                if (seq !== this._applySeq || this.selectedModel?.id !== modelId || !res.ok) return;
+                const data = res.data;
+                const activeName = data.settings?.active_profile_name || profile.name;
+                const settings = {
+                    ...(data.settings || {}),
+                    active_profile_name: activeName,
+                };
+                this.modelSettings = this.buildModelSettingsState(
+                    this.selectedModel,
+                    settings,
+                );
+                if (this.selectedModel) {
+                    this.selectedModel.settings = { ...settings };
                 }
+                this.activeProfileName = activeName;
+                this.profilesDrift = false;
+                this._modelSettingsBaseline = JSON.stringify(this.modelSettings);
+                // Update the models list so the profile badge reflects the change
+                const m = this.models.find(m => m.id === modelId);
+                if (m) m.settings = { ...settings };
+                await this.loadProfilesForModel(modelId);
             },
             async applyTemplateToForm(template) {
                 await this.applyProfileToForm(template, true);
@@ -2668,18 +2566,14 @@
             async deleteProfile(name) {
                 if (!this.selectedModel) return;
                 try {
-                    const r = await fetch(
+                    const res = await this._apiJson(
                         `/admin/api/models/${encodeURIComponent(this.selectedModel.id)}/profiles/${encodeURIComponent(name)}`,
                         { method: 'DELETE' }
                     );
-                    if (r.ok) {
+                    if (res.ok) {
                         if (this.activeProfileName === name) this.activeProfileName = null;
                         await this.loadProfilesForModel(this.selectedModel.id);
-                    } else if (r.status === 401) {
-                        window.location.href = '/admin';
                     }
-                } catch (e) {
-                    console.error('Delete profile failed:', e);
                 } finally {
                     this.profileDeleteConfirm = null;
                 }
@@ -2720,30 +2614,18 @@
                 // patch: { new_name?, display_name?, api_name?, description?, expose_as_model?, settings?, also_save_as_template? }
                 if (!this.selectedModel) return;
                 this.profileError = '';
-                try {
-                    const r = await fetch(
-                        `/admin/api/models/${encodeURIComponent(this.selectedModel.id)}/profiles/${encodeURIComponent(name)}`,
-                        { method: 'PUT', headers: {'Content-Type':'application/json'},
-                          body: JSON.stringify(patch) }
-                    );
-                    if (r.ok) {
-                        const data = await r.json();
-                        if (this.activeProfileName === name && patch.new_name) {
-                            this.activeProfileName = patch.new_name;
-                        }
-                        await this.loadProfilesForModel(this.selectedModel.id);
-                        if (patch.also_save_as_template) await this.loadTemplates();
-                        this.editingProfile = null;
-                        return data.profile;
-                    } else if (r.status === 401) {
-                        window.location.href = '/admin';
-                    } else {
-                        const data = await r.json().catch(() => ({}));
-                        this.profileError = this.formatApiError(data.detail) || window.t('js.error.update_profile_failed');
-                    }
-                } catch (e) {
-                    this.profileError = String(e);
+                const res = await this._apiJson(
+                    `/admin/api/models/${encodeURIComponent(this.selectedModel.id)}/profiles/${encodeURIComponent(name)}`,
+                    { method: 'PUT', body: patch, errorField: 'profileError', fallbackErrorKey: 'js.error.update_profile_failed', formatError: true }
+                );
+                if (!res.ok) return;
+                if (this.activeProfileName === name && patch.new_name) {
+                    this.activeProfileName = patch.new_name;
                 }
+                await this.loadProfilesForModel(this.selectedModel.id);
+                if (patch.also_save_as_template) await this.loadTemplates();
+                this.editingProfile = null;
+                return res.data.profile;
             },
             async createTemplate() {
                 const modelId = this.selectedModel?.id;
@@ -2754,78 +2636,48 @@
                     this.profileError = window.t('js.error.name_required');
                     return;
                 }
-                const autoId = 't-' + Date.now().toString(36) + '-' +
-                               Math.random().toString(36).slice(2, 6);
-                const body = {
-                    name: autoId,
-                    display_name: displayName,
-                    description: this.newTemplate.description.trim() || null,
-                    // Only universal fields — server will filter again defensively.
-                    settings: this.formValuesForTemplate(),
-                };
-                try {
-                    const r = await fetch('/admin/api/profile-templates', {
-                        method: 'POST',
-                        headers: {'Content-Type': 'application/json'},
-                        body: JSON.stringify(body),
-                    });
-                    if (r.ok) {
-                        const data = await r.json();
-                        if (this.selectedModel?.id !== modelId || seq !== this._applySeq) return;
-                        await this.loadTemplates();
-                        await this.applyTemplateToForm(data.template);
-                        this.showNewTemplateForm = false;
-                        this.newTemplate = { name: '', display_name: '', description: '' };
-                    } else if (r.status === 401) {
-                        window.location.href = '/admin';
-                    } else {
-                        const data = await r.json().catch(() => ({}));
-                        this.profileError = this.formatApiError(data.detail) || window.t('js.error.save_template_failed');
-                    }
-                } catch (e) {
-                    this.profileError = String(e);
-                }
+                const autoId = 't-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6);
+                const res = await this._apiJson('/admin/api/profile-templates', {
+                    method: 'POST',
+                    body: {
+                        name: autoId,
+                        display_name: displayName,
+                        description: this.newTemplate.description.trim() || null,
+                        // Only universal fields — server will filter again defensively.
+                        settings: this.formValuesForTemplate(),
+                    },
+                    errorField: 'profileError',
+                    fallbackErrorKey: 'js.error.save_template_failed',
+                    formatError: true,
+                });
+                if (!res.ok || this.selectedModel?.id !== modelId || seq !== this._applySeq) return;
+                await this.loadTemplates();
+                await this.applyTemplateToForm(res.data.template);
+                this.showNewTemplateForm = false;
+                this.newTemplate = { name: '', display_name: '', description: '' };
             },
             async updateTemplate(name, patch) {
                 this.profileError = '';
-                try {
-                    const r = await fetch(
-                        `/admin/api/profile-templates/${encodeURIComponent(name)}`,
-                        { method: 'PUT', headers: {'Content-Type':'application/json'},
-                          body: JSON.stringify(patch) }
-                    );
-                    if (r.ok) {
-                        await this.loadTemplates();
-                        const active = this.profiles.find(p => p.name === this.activeProfileName);
-                        if (patch.settings && active?.source_template === name) {
-                            const template = this.templates.find(t => t.name === name);
-                            if (template) await this.applyTemplateToForm(template);
-                        }
-                        this.editingTemplate = null;
-                    } else if (r.status === 401) {
-                        window.location.href = '/admin';
-                    } else {
-                        const data = await r.json().catch(() => ({}));
-                        this.profileError = this.formatApiError(data.detail) || window.t('js.error.update_template_failed');
-                    }
-                } catch (e) {
-                    this.profileError = String(e);
+                const res = await this._apiJson(
+                    `/admin/api/profile-templates/${encodeURIComponent(name)}`,
+                    { method: 'PUT', body: patch, errorField: 'profileError', fallbackErrorKey: 'js.error.update_template_failed', formatError: true }
+                );
+                if (!res.ok) return;
+                await this.loadTemplates();
+                const active = this.profiles.find(p => p.name === this.activeProfileName);
+                if (patch.settings && active?.source_template === name) {
+                    const template = this.templates.find(t => t.name === name);
+                    if (template) await this.applyTemplateToForm(template);
                 }
+                this.editingTemplate = null;
             },
             async deleteTemplate(name) {
                 try {
-                    const r = await fetch(
-                        `/admin/api/profile-templates/${encodeURIComponent(name)}`,
-                        { method: 'DELETE' }
-                    );
-                    if (r.ok) {
+                    const res = await this._apiJson(`/admin/api/profile-templates/${encodeURIComponent(name)}`, { method: 'DELETE' });
+                    if (res.ok) {
                         await this.loadTemplates();
                         if (this.selectedModel) await this.loadProfilesForModel(this.selectedModel.id);
-                    } else if (r.status === 401) {
-                        window.location.href = '/admin';
                     }
-                } catch (e) {
-                    console.error('Delete template failed:', e);
                 } finally {
                     this.templateDeleteConfirm = null;
                 }
@@ -2941,35 +2793,27 @@
                     error: '',
                 };
                 try {
-                    const response = await fetch('/admin/api/bench/ane-tune/start', {
+                    const { ok, data } = await this._apiJson('/admin/api/bench/ane-tune/start', {
                         method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({
+                        body: {
                             model_id: modelId,
                             sequence_length: parseInt(
                                 this.modelSettings.qwen35_ane_prefill_sequence_length
                             ) || 2048,
                             repeats: 2,
                             allow_cpu: this.aneTuningOverrides.allowCpu,
-                            allow_cpu_gate: this.aneTuningOverrides.allowCpu
-                                && this.aneTuningOverrides.allowCpuGate,
-                            allow_cpu_down: this.aneTuningOverrides.allowCpu
-                                && this.aneTuningOverrides.allowCpuDown,
+                            allow_cpu_gate: this.aneTuningOverrides.allowCpu && this.aneTuningOverrides.allowCpuGate,
+                            allow_cpu_down: this.aneTuningOverrides.allowCpu && this.aneTuningOverrides.allowCpuDown,
                             allow_ane_gdn: this.aneTuningOverrides.allowAneGdn,
-                            allow_cpu_gdn: this.aneTuningOverrides.allowCpu
-                                && this.aneTuningOverrides.allowAneGdn
-                                && this.aneTuningOverrides.allowCpuGdn,
-                            allow_cpu_shared_resource: this.aneTuningOverrides.allowCpu
-                                && this.aneTuningOverrides.allowCpuSharedResource,
-                        }),
+                            allow_cpu_gdn: this.aneTuningOverrides.allowCpu && this.aneTuningOverrides.allowAneGdn && this.aneTuningOverrides.allowCpuGdn,
+                            allow_cpu_shared_resource: this.aneTuningOverrides.allowCpu && this.aneTuningOverrides.allowCpuSharedResource,
+                        },
+                        fallbackErrorKey: 'js.error.start_ane_tuning_failed',
                     });
-                    const data = await response.json().catch(() => ({}));
-                    if (response.status === 401) {
-                        window.location.href = '/admin';
+                    if (!ok) {
+                        this.aneTuning.running = false;
+                        this.aneTuning.error = data.detail || window.t('js.error.start_ane_tuning_failed');
                         return;
-                    }
-                    if (!response.ok) {
-                        throw new Error(data.detail || window.t('js.error.start_ane_tuning_failed'));
                     }
                     this.aneTuning.tuningId = data.tuning_id;
                     this.aneTuning.total = Number(data.total || 0);
@@ -2983,61 +2827,46 @@
             async pollANETuning() {
                 const tuningId = this.aneTuning.tuningId;
                 if (!tuningId || !this.aneTuning.running) return;
-                try {
-                    const response = await fetch(
-                        `/admin/api/bench/ane-tune/${encodeURIComponent(tuningId)}/results`
-                    );
-                    const data = await response.json().catch(() => ({}));
-                    if (response.status === 401) {
-                        window.location.href = '/admin';
-                        return;
-                    }
-                    if (!response.ok) {
-                        throw new Error(data.detail || window.t('js.error.read_ane_tuning_progress_failed'));
-                    }
-                    if (this.aneTuning.tuningId !== tuningId) return;
-                    if (!data.termination_reason && data.status === 'error') {
-                        data.termination_reason = data.error || data.message || window.t('js.error.ane_tuning_failed');
-                    }
-                    this.aneTuning.status = data;
-                    this.aneTuning.total = Number(data.total || this.aneTuning.total || 0);
-                    this.aneTuning.running = data.status === 'running';
-                    this.aneTuning.cancelling = false;
-                    if (data.status === 'error' || data.status === 'cancelled') {
-                        // Early termination belongs beside the partial result
-                        // matrix. Keep this field for request/transport errors.
-                        this.aneTuning.error = '';
-                    }
-                    this._scheduleANETuningPoll();
-                } catch (error) {
+                const { ok, redirected, data, error } = await this._apiJson(
+                    `/admin/api/bench/ane-tune/${encodeURIComponent(tuningId)}/results`,
+                    { fallbackErrorKey: 'js.error.read_ane_tuning_progress_failed' },
+                );
+                if (redirected) return;
+                if (!ok) {
                     this.aneTuning.running = false;
                     this.aneTuning.cancelling = false;
-                    this.aneTuning.error = error.message || String(error);
+                    this.aneTuning.error = data.detail || error?.message || window.t('js.error.read_ane_tuning_progress_failed');
+                    return;
                 }
+                if (this.aneTuning.tuningId !== tuningId) return;
+                if (!data.termination_reason && data.status === 'error') {
+                    data.termination_reason = data.error || data.message || window.t('js.error.ane_tuning_failed');
+                }
+                this.aneTuning.status = data;
+                this.aneTuning.total = Number(data.total || this.aneTuning.total || 0);
+                this.aneTuning.running = data.status === 'running';
+                this.aneTuning.cancelling = false;
+                if (data.status === 'error' || data.status === 'cancelled') {
+                    this.aneTuning.error = '';
+                }
+                this._scheduleANETuningPoll();
             },
 
             async cancelANETuning() {
                 const tuningId = this.aneTuning.tuningId;
                 if (!tuningId || !this.aneTuning.running || this.aneTuning.cancelling) return;
                 this.aneTuning.cancelling = true;
-                try {
-                    const response = await fetch(
-                        `/admin/api/bench/ane-tune/${encodeURIComponent(tuningId)}/cancel`,
-                        { method: 'POST' },
-                    );
-                    const data = await response.json().catch(() => ({}));
-                    if (response.status === 401) {
-                        window.location.href = '/admin';
-                        return;
-                    }
-                    if (!response.ok) {
-                        throw new Error(data.detail || window.t('js.error.cancel_ane_tuning_failed'));
-                    }
-                    await this.pollANETuning();
-                } catch (error) {
+                const { ok, redirected, data, error } = await this._apiJson(
+                    `/admin/api/bench/ane-tune/${encodeURIComponent(tuningId)}/cancel`,
+                    { method: 'POST', fallbackErrorKey: 'js.error.cancel_ane_tuning_failed' },
+                );
+                if (redirected) return;
+                if (!ok) {
                     this.aneTuning.cancelling = false;
-                    this.aneTuning.error = error.message || String(error);
+                    this.aneTuning.error = data.detail || error?.message || window.t('js.error.cancel_ane_tuning_failed');
+                    return;
                 }
+                await this.pollANETuning();
             },
 
             async applyANETuningRecommendation() {
@@ -3163,11 +2992,9 @@
                         this.loadLoraAdapters(model.id),
                     ]);
                     if (this.reasoningParsers.length === 0) {
-                        try {
-                            const resp = await fetch('/admin/api/grammar/parsers');
-                            if (resp.ok) this.reasoningParsers = await resp.json();
-                            else if (resp.status === 401) window.location.href = '/admin';
-                        } catch (_) { /* network error */ }
+                        const { ok, redirected, data } = await this._apiJson('/admin/api/grammar/parsers');
+                        if (redirected) return;
+                        if (ok) this.reasoningParsers = data;
                     }
                 }
                 if (seq !== this._applySeq) return;
@@ -3197,13 +3024,8 @@
 
             async pollPrefillLending() {
                 if (this.globalSettings.server.distributed_inference_active && !document.hidden) {
-                    try {
-                        const resp = await fetch('/admin/api/prefill-helper/lending');
-                        if (resp.ok) {
-                            const data = await resp.json();
-                            this.prefillLending = data.active ? data : null;
-                        }
-                    } catch (_) { /* network error */ }
+                    const { ok, data } = await this._apiJson('/admin/api/prefill-helper/lending', { redirectOn401: false });
+                    if (ok) this.prefillLending = data.active ? data : null;
                 } else if (!this.globalSettings.server.distributed_inference_active) {
                     this.prefillLending = null;
                 }
@@ -3211,9 +3033,7 @@
             },
 
             async stopPrefillLending() {
-                try {
-                    await fetch('/admin/api/prefill-helper/lending/stop', { method: 'POST' });
-                } catch (_) { /* network error */ }
+                await this._apiJson('/admin/api/prefill-helper/lending/stop', { method: 'POST', redirectOn401: false });
                 this.prefillLending = null;
             },
 
@@ -3253,15 +3073,13 @@
             async loadPrefillHelperCandidates() {
                 const modelId = this.prefillHelper.modelId;
                 this.prefillHelper.loading = true;
-                try {
-                    const resp = await fetch(
-                        '/admin/api/prefill-helper/candidates?model_id=' + encodeURIComponent(modelId)
-                    );
-                    if (resp.ok && this.prefillHelper.modelId === modelId) {
-                        const data = await resp.json();
-                        this.prefillHelper.candidates = data.devices || [];
-                    }
-                } catch (_) { /* network error */ }
+                const { ok, data } = await this._apiJson(
+                    '/admin/api/prefill-helper/candidates?model_id=' + encodeURIComponent(modelId),
+                    { redirectOn401: false },
+                );
+                if (ok && this.prefillHelper.modelId === modelId) {
+                    this.prefillHelper.candidates = data.devices || [];
+                }
                 if (this.prefillHelper.modelId === modelId) this.prefillHelper.loading = false;
             },
 
@@ -3271,37 +3089,28 @@
                     this._prefillHelperPollTimer = null;
                     return;
                 }
-                try {
-                    const resp = await fetch(
-                        '/admin/api/prefill-helper/models/' + encodeURIComponent(modelId)
-                    );
-                    if (resp.ok && this.prefillHelper.modelId === modelId) {
-                        this.prefillHelper.status = await resp.json();
-                        // A saved helper of an unloaded model: see whether its
-                        // files are already there (nothing is copied).
-                        if (this.prefillHelper.status.state === 'unloaded'
-                            && this.selectedModel?.settings?.prefill_helper_node_id
-                            && !this.prefillHelper.checked) {
-                            this.prefillHelper.checked = true;
-                            this.prefillHelperAction('check');
-                        }
+                const { ok, data } = await this._apiJson(
+                    '/admin/api/prefill-helper/models/' + encodeURIComponent(modelId),
+                    { redirectOn401: false },
+                );
+                if (ok && this.prefillHelper.modelId === modelId) {
+                    this.prefillHelper.status = data;
+                    if (data.state === 'unloaded' && this.selectedModel?.settings?.prefill_helper_node_id && !this.prefillHelper.checked) {
+                        this.prefillHelper.checked = true;
+                        this.prefillHelperAction('check');
                     }
-                } catch (_) { /* network error */ }
+                }
                 this._prefillHelperPollTimer = setTimeout(() => this.pollPrefillHelper(), 2000);
             },
 
             async prefillHelperAction(action) {
                 const modelId = this.prefillHelper.modelId;
                 this.prefillHelper.busy = true;
-                try {
-                    const resp = await fetch(
-                        '/admin/api/prefill-helper/models/' + encodeURIComponent(modelId) + '/' + action,
-                        { method: 'POST' }
-                    );
-                    if (resp.ok && this.prefillHelper.modelId === modelId) {
-                        this.prefillHelper.status = await resp.json();
-                    }
-                } catch (_) { /* network error */ }
+                const { ok, data } = await this._apiJson(
+                    '/admin/api/prefill-helper/models/' + encodeURIComponent(modelId) + '/' + action,
+                    { method: 'POST', redirectOn401: false },
+                );
+                if (ok && this.prefillHelper.modelId === modelId) this.prefillHelper.status = data;
                 this.prefillHelper.busy = false;
             },
 
@@ -4380,16 +4189,10 @@
             },
 
             async fetchStoredApiKey() {
-                const response = await fetch('/admin/api/auth/api-key', { method: 'POST' });
-                if (response.status === 401) {
-                    window.location.href = '/admin';
-                    return '';
-                }
-                if (!response.ok) {
-                    throw new Error('Failed to fetch API key');
-                }
-                const data = await response.json();
-                return data.api_key;
+                const res = await this._apiJson('/admin/api/auth/api-key', { method: 'POST' });
+                if (res.redirected) return '';
+                if (!res.ok) throw new Error('Failed to fetch API key');
+                return res.data.api_key;
             },
 
             async toggleShowApiKey() {
@@ -4409,27 +4212,16 @@
             },
 
             async saveClaudeCodeSettings() {
-                try {
-                    const response = await fetch('/admin/api/global-settings', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({
-                            claude_code_mode: this.globalSettings.claude_code.mode,
-                            claude_code_opus_model: this.globalSettings.claude_code.opus_model,
-                            claude_code_sonnet_model: this.globalSettings.claude_code.sonnet_model,
-                            claude_code_haiku_model: this.globalSettings.claude_code.haiku_model,
-                            claude_code_desktop_enabled: this.globalSettings.claude_code.desktop_enabled,
-                        }),
-                    });
-                    if (!response.ok) {
-                        console.error('Failed to save Claude Code settings');
-                    }
-                    // The toggle writes/restores the Claude Desktop gateway
-                    // profile server-side; refresh the shown state.
-                    this.fetchClaudeDesktopStatus();
-                } catch (err) {
-                    console.error('Failed to save Claude Code settings:', err);
-                }
+                const res = await this._postGlobalSetting({
+                    claude_code_mode: this.globalSettings.claude_code.mode,
+                    claude_code_opus_model: this.globalSettings.claude_code.opus_model,
+                    claude_code_sonnet_model: this.globalSettings.claude_code.sonnet_model,
+                    claude_code_haiku_model: this.globalSettings.claude_code.haiku_model,
+                    claude_code_desktop_enabled: this.globalSettings.claude_code.desktop_enabled,
+                });
+                if (!res.ok) console.error('Failed to save Claude Code settings');
+                // The toggle writes/restores the Claude Desktop gateway profile server-side.
+                this.fetchClaudeDesktopStatus();
             },
 
             // ---- Dashboard block layout ----
@@ -4699,13 +4491,8 @@
                 const layout = this.collectDashboardLayout();
                 this.dashSaving = true;
                 this.dashSaveError = '';
-                try {
-                    const response = await fetch('/admin/api/global-settings', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ ui_dashboard_layout: layout }),
-                    });
-                    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+                const res = await this._postGlobalSetting({ ui_dashboard_layout: layout });
+                if (res.ok) {
                     this.dashLayout = layout;
                     this.globalSettings.ui.dashboard_layout = layout;
                     this.dashEditing = false;
@@ -4713,49 +4500,25 @@
                     this.dashTilePickerOpen = false;
                     dashGrid.disable();
                     this._dashAfterLayoutChange();
-                } catch (err) {
-                    console.error('Failed to save dashboard layout:', err);
+                } else {
                     this.dashSaveError = window.t('status.layout.save_failed');
-                } finally {
-                    this.dashSaving = false;
                 }
+                this.dashSaving = false;
             },
 
             async fetchClaudeDesktopStatus() {
-                try {
-                    const response = await fetch('/admin/api/claude-desktop/status');
-                    if (!response.ok) return;
-                    const data = await response.json();
-                    this.claudeDesktop.configured = !!data.configured;
-                } catch (err) {
-                    console.error('Failed to fetch Claude Desktop status:', err);
-                }
+                const { ok, data } = await this._apiJson('/admin/api/claude-desktop/status', { redirectOn401: false });
+                if (ok) this.claudeDesktop.configured = !!data.configured;
             },
 
             async reapplyClaudeDesktopConfig() {
                 this.claudeDesktop.working = true;
                 this.claudeDesktop.message = '';
-                try {
-                    const enabled = !!this.globalSettings.claude_code.desktop_enabled;
-                    const endpoint = enabled
-                        ? '/admin/api/claude-desktop/configure'
-                        : '/admin/api/claude-desktop/restore';
-                    const response = await fetch(endpoint, {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({}),
-                    });
-                    if (!response.ok) {
-                        console.error('Failed to apply Claude Desktop configuration');
-                        return;
-                    }
-                    const data = await response.json();
-                    this.claudeDesktop.configured = !!data.configured;
-                } catch (err) {
-                    console.error('Failed to apply Claude Desktop configuration:', err);
-                } finally {
-                    this.claudeDesktop.working = false;
-                }
+                const enabled = !!this.globalSettings.claude_code.desktop_enabled;
+                const endpoint = enabled ? '/admin/api/claude-desktop/configure' : '/admin/api/claude-desktop/restore';
+                const { ok, data } = await this._apiJson(endpoint, { method: 'POST', body: {}, redirectOn401: false });
+                if (ok) this.claudeDesktop.configured = !!data.configured;
+                this.claudeDesktop.working = false;
             },
 
             async restoreClaudeDesktopConfig() {
@@ -4763,24 +4526,18 @@
                 this.claudeDesktop.working = true;
                 this.claudeDesktop.message = '';
                 try {
-                    const response = await fetch('/admin/api/claude-desktop/restore', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({}),
+                    const { ok, data } = await this._apiJson('/admin/api/claude-desktop/restore', {
+                        method: 'POST', body: {}, errorField: null, redirectOn401: false,
                     });
-                    if (!response.ok) {
+                    if (!ok) {
                         this.claudeDesktop.message = window.t('status.claude_code.desktop_restore_error');
                         return;
                     }
-                    const data = await response.json();
                     this.claudeDesktop.configured = !!data.configured;
                     this.globalSettings.claude_code.desktop_enabled = false;
                     await this.saveClaudeCodeSettings();
                     this.claudeDesktop.configured = !!data.configured;
                     this.claudeDesktop.message = window.t('status.claude_code.desktop_restore_success');
-                } catch (err) {
-                    console.error('Failed to restore Claude Desktop configuration:', err);
-                    this.claudeDesktop.message = window.t('status.claude_code.desktop_restore_error');
                 } finally {
                     this.claudeDesktop.working = false;
                 }
@@ -5105,23 +4862,13 @@
 
             async toggleTransformersSetting(key) {
                 const enabled = !this.globalSettings.integrations[key];
-                let error = '';
-                try {
-                    const response = await fetch('/admin/api/global-settings', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ [key]: enabled }),
-                    });
-                    if (response.ok) {
-                        this.globalSettings.integrations[key] = enabled;
-                    } else {
-                        error = (await response.json().catch(() => ({}))).detail || window.t('settings.integrations.save_failed');
-                    }
-                } catch (err) {
-                    error = String(err);
-                }
+                this.transformersError = '';
+                const res = await this._postGlobalSetting({ [key]: enabled }, {
+                    errorField: 'transformersError',
+                    fallbackErrorKey: 'settings.integrations.save_failed',
+                });
+                if (res.ok) this.globalSettings.integrations[key] = enabled;
                 await this.transformersRuntimeRequest('GET', '');
-                this.transformersError = error;
                 this.loadModels();
             },
 
@@ -5178,20 +4925,9 @@
             },
 
             async saveLanguage(lang) {
-                try {
-                    const response = await fetch('/admin/api/global-settings', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ ui_language: lang })
-                    });
-                    if (response.ok) {
-                        location.reload();
-                    } else {
-                        console.error('Failed to save language');
-                    }
-                } catch (e) {
-                    console.error('Failed to save language:', e);
-                }
+                const res = await this._postGlobalSetting({ ui_language: lang });
+                if (res.ok) location.reload();
+                else console.error('Failed to save language');
             },
 
             async loadStats(includeAlltime = true) {
@@ -5250,54 +4986,28 @@
                 this.avgPrefillTps = avg('prefill');
             },
 
+            async _clearCache(url, confirmField, errKey) {
+                const res = await this._apiJson(url, {
+                    method: 'POST', redirectOn401: false, fallbackErrorKey: errKey, alertError: !!errKey,
+                });
+                this[confirmField] = false;
+                if (res.ok) await this.loadStats();
+            },
+
             async clearStats() {
-                try {
-                    await fetch('/admin/api/stats/clear', { method: 'POST' });
-                    this.showClearStatsConfirm = false;
-                    await this.loadStats();
-                } catch (err) {
-                    console.error('Failed to clear stats:', err);
-                    this.showClearStatsConfirm = false;
-                }
+                await this._clearCache('/admin/api/stats/clear', 'showClearStatsConfirm');
             },
 
             async clearAlltimeStats() {
-                try {
-                    await fetch('/admin/api/stats/clear-alltime', { method: 'POST' });
-                    this.showClearAlltimeConfirm = false;
-                    await this.loadStats();
-                } catch (err) {
-                    console.error('Failed to clear all-time stats:', err);
-                    this.showClearAlltimeConfirm = false;
-                }
+                await this._clearCache('/admin/api/stats/clear-alltime', 'showClearAlltimeConfirm');
             },
 
             async clearSsdCache() {
-                try {
-                    const resp = await fetch('/admin/api/ssd-cache/clear', { method: 'POST' });
-                    if (!resp.ok) {
-                        const data = await resp.json();
-                        throw new Error(data.detail || window.t('js.error.clear_ssd_cache_failed'));
-                    }
-                    this.showClearSsdCacheConfirm = false;
-                    await this.loadStats();
-                } catch (err) {
-                    console.error('Failed to clear SSD cache:', err);
-                    alert(err.message || window.t('js.error.clear_ssd_cache_failed'));
-                    this.showClearSsdCacheConfirm = false;
-                }
+                await this._clearCache('/admin/api/ssd-cache/clear', 'showClearSsdCacheConfirm', 'js.error.clear_ssd_cache_failed');
             },
 
             async clearHotCache() {
-                try {
-                    const resp = await fetch('/admin/api/hot-cache/clear', { method: 'POST' });
-                    if (!resp.ok) console.error('Hot cache clear failed:', resp.status);
-                    this.showClearHotCacheConfirm = false;
-                    await this.loadStats();
-                } catch (err) {
-                    console.error('Failed to clear hot cache:', err);
-                    this.showClearHotCacheConfirm = false;
-                }
+                await this._clearCache('/admin/api/hot-cache/clear', 'showClearHotCacheConfirm');
             },
 
             startStatsRefresh() {
@@ -5690,33 +5400,22 @@
                 });
 
                 if (this.benchRunning) {
-                    try {
-                        const response = await fetch('/admin/api/bench/start', {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body,
-                        });
-                        if (response.status === 401) {
-                            window.location.href = '/admin';
-                            return;
-                        }
-                        const data = await response.json();
-                        if (!response.ok) throw new Error(data.detail || window.t('js.error.start_benchmark_failed'));
-                        if (data.status === 'queued') {
-                            this.benchQueue = data.queue || [];
-                        } else {
-                            // Nothing was running any more, so the server started this one.
-                            this.benchOtherActive = {
-                                bench_id: data.bench_id,
-                                model_id: this.benchExternalEnabled ? this.externalModel.trim() : this.benchModelId,
-                                context_profile: this.benchContextProfile,
-                                force_lm_engine: this.benchExternalEnabled ? false : this.benchForceLmEngine,
-                                external: this.benchExternalEnabled,
-                            };
-                            this.acceptOtherBench(true);
-                        }
-                    } catch (err) {
-                        this.benchError = err.message;
+                    const res = await this._apiJson('/admin/api/bench/start', {
+                        method: 'POST', body, errorField: 'benchError', fallbackErrorKey: 'js.error.start_benchmark_failed',
+                    });
+                    if (!res.ok) return;
+                    if (res.data.status === 'queued') {
+                        this.benchQueue = res.data.queue || [];
+                    } else {
+                        // Nothing was running any more, so the server started this one.
+                        this.benchOtherActive = {
+                            bench_id: res.data.bench_id,
+                            model_id: this.benchExternalEnabled ? this.externalModel.trim() : this.benchModelId,
+                            context_profile: this.benchContextProfile,
+                            force_lm_engine: this.benchExternalEnabled ? false : this.benchForceLmEngine,
+                            external: this.benchExternalEnabled,
+                        };
+                        this.acceptOtherBench(true);
                     }
                     return;
                 }
@@ -5745,43 +5444,23 @@
                     context_profile: this.benchContextProfile,
                 };
 
-                try {
-                    const response = await fetch('/admin/api/bench/start', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body,
-                    });
-
-                    if (response.status === 401) {
-                        window.location.href = '/admin';
-                        return;
-                    }
-
-                    if (!response.ok) {
-                        const data = await response.json();
-                        this.benchError = data.detail || window.t('js.error.start_benchmark_failed');
-                        this.benchRunning = false;
-                        return;
-                    }
-
-                    const data = await response.json();
-                    if (data.status === 'queued') {
-                        // Another tab started a run first; attach to it.
-                        this.benchRunning = false;
-                        this.benchQueue = data.queue || [];
-                        await this.loadBenchState();
-                        // The previous run may still be uploading, so the
-                        // queued run has no SSE stream yet; follow it here.
-                        if (!this.benchRunning) this._benchFollowQueue();
-                        return;
-                    }
-                    this.benchBenchId = data.bench_id;
-                    this.connectBenchSSE(data.bench_id);
-                } catch (err) {
-                    console.error('Failed to start benchmark:', err);
-                    this.benchError = window.t('js.error.start_benchmark_error').replace('{message}', err.message);
+                const res = await this._apiJson('/admin/api/bench/start', {
+                    method: 'POST', body, errorField: 'benchError', fallbackErrorKey: 'js.error.start_benchmark_failed',
+                });
+                if (!res.ok) {
                     this.benchRunning = false;
+                    return;
                 }
+                if (res.data.status === 'queued') {
+                    // Another tab started a run first; attach to it.
+                    this.benchRunning = false;
+                    this.benchQueue = res.data.queue || [];
+                    await this.loadBenchState();
+                    if (!this.benchRunning) this._benchFollowQueue();
+                    return;
+                }
+                this.benchBenchId = res.data.bench_id;
+                this.connectBenchSSE(res.data.bench_id);
             },
 
             _benchArchive() {
@@ -5803,14 +5482,8 @@
                 try {
                     for (let i = 0; i < 240; i++) {
                         await new Promise(r => setTimeout(r, 500));
-                        let data;
-                        try {
-                            const resp = await fetch('/admin/api/bench/active');
-                            if (!resp.ok) return;
-                            data = await resp.json();
-                        } catch (err) {
-                            return;
-                        }
+                        const { ok, data } = await this._apiJson('/admin/api/bench/active', { redirectOn401: false });
+                        if (!ok) return;
                         this.benchQueue = data.queue || [];
                         if (data.running && data.bench_id && data.bench_id !== this.benchBenchId) {
                             this.benchOtherActive = data;
@@ -5826,29 +5499,39 @@
             },
 
             async removeFromBenchQueue(queueId) {
-                try {
-                    const resp = await fetch(
-                        `/admin/api/bench/queue/${encodeURIComponent(queueId)}`,
-                        { method: 'DELETE' }
-                    );
-                    if (resp.ok) this.benchQueue = (await resp.json()).queue || [];
-                } catch (err) {
-                    this.benchError = err.message;
+                const { ok, data } = await this._apiJson(`/admin/api/bench/queue/${encodeURIComponent(queueId)}`, { method: 'DELETE', errorField: 'benchError', redirectOn401: false });
+                if (ok) this.benchQueue = data.queue || [];
+            },
+
+            _connectSSE(prop, url, onEvent, onError) {
+                if (this[prop]) {
+                    this[prop].close();
                 }
+                const es = new EventSource(url);
+                this[prop] = es;
+                const close = () => {
+                    es.close();
+                    this[prop] = null;
+                };
+                es.onmessage = (event) => {
+                    try {
+                        onEvent(JSON.parse(event.data), close);
+                    } catch (err) {
+                        console.error('Failed to parse SSE event:', err);
+                    }
+                };
+                es.onerror = () => {
+                    if (onError) onError();
+                    close();
+                };
+                return es;
             },
 
             connectBenchSSE(benchId) {
-                if (this.benchEventSource) {
-                    this.benchEventSource.close();
-                }
-
-                const es = new EventSource(`/admin/api/bench/${benchId}/stream`);
-                this.benchEventSource = es;
-
-                es.onmessage = (event) => {
-                    try {
-                        const data = JSON.parse(event.data);
-
+                this._connectSSE(
+                    'benchEventSource',
+                    `/admin/api/bench/${benchId}/stream`,
+                    (data, close) => {
                         if (data.type === 'progress') {
                             this.benchProgress = {
                                 phase: data.phase,
@@ -5904,8 +5587,7 @@
                             this.benchUploading = false;
                             this.benchRunning = false;
                             this.benchProgress = null;
-                            es.close();
-                            this.benchEventSource = null;
+                            close();
                             this._benchFollowQueue();
                         } else if (data.type === 'upload_skipped') {
                             this.benchUploadSkipped = {
@@ -5915,34 +5597,26 @@
                             this.benchUploading = false;
                             this.benchRunning = false;
                             this.benchProgress = null;
-                            es.close();
-                            this.benchEventSource = null;
+                            close();
                             this.loadModels();
                             this._benchFollowQueue();
                         } else if (data.type === 'error') {
                             this.benchError = data.message;
                             this.benchRunning = false;
                             this.benchProgress = null;
-                            es.close();
-                            this.benchEventSource = null;
+                            close();
                             this.loadModels();
                             this._benchFollowQueue();
                         }
-
-                    } catch (err) {
-                        console.error('Failed to parse SSE event:', err);
-                    }
-                };
-
-                es.onerror = () => {
-                    if (this.benchRunning) {
-                        this.benchError = window.t('js.error.benchmark_connection_lost');
-                        this.benchRunning = false;
-                        this.benchProgress = null;
-                    }
-                    es.close();
-                    this.benchEventSource = null;
-                };
+                    },
+                    () => {
+                        if (this.benchRunning) {
+                            this.benchError = window.t('js.error.benchmark_connection_lost');
+                            this.benchRunning = false;
+                            this.benchProgress = null;
+                        }
+                    },
+                );
             },
 
             async cancelBenchmark() {
@@ -5959,57 +5633,30 @@
             // Context benchmark functions
             async startContextBenchmark() {
                 if (!this.ctxBenchModelId || this.ctxBenchRunning) return;
-
                 this.ctxBenchRunning = true;
                 this.ctxBenchProgress = null;
                 this.ctxBenchResult = null;
                 this.ctxBenchError = '';
                 this.ctxBenchBenchId = null;
-
-                try {
-                    const response = await fetch('/admin/api/bench/context/start', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({
-                            model_id: this.ctxBenchModelId,
-                            target_tokens: this.ctxBenchTarget,
-                        }),
-                    });
-
-                    if (response.status === 401) {
-                        window.location.href = '/admin';
-                        return;
-                    }
-
-                    if (!response.ok) {
-                        const data = await response.json();
-                        this.ctxBenchError = data.detail || window.t('js.error.start_context_bench_failed');
-                        this.ctxBenchRunning = false;
-                        return;
-                    }
-
-                    const data = await response.json();
-                    this.ctxBenchBenchId = data.bench_id;
-                    this.connectContextBenchSSE(data.bench_id);
-                } catch (err) {
-                    console.error('Failed to start context benchmark:', err);
-                    this.ctxBenchError = window.t('js.error.start_context_bench_failed');
+                const res = await this._apiJson('/admin/api/bench/context/start', {
+                    method: 'POST',
+                    body: { model_id: this.ctxBenchModelId, target_tokens: this.ctxBenchTarget },
+                    errorField: 'ctxBenchError',
+                    fallbackErrorKey: 'js.error.start_context_bench_failed',
+                });
+                if (!res.ok) {
                     this.ctxBenchRunning = false;
+                    return;
                 }
+                this.ctxBenchBenchId = res.data.bench_id;
+                this.connectContextBenchSSE(res.data.bench_id);
             },
 
             connectContextBenchSSE(benchId) {
-                if (this.ctxBenchEventSource) {
-                    this.ctxBenchEventSource.close();
-                }
-
-                const es = new EventSource(`/admin/api/bench/context/${benchId}/stream`);
-                this.ctxBenchEventSource = es;
-
-                es.onmessage = (event) => {
-                    try {
-                        const data = JSON.parse(event.data);
-
+                this._connectSSE(
+                    'ctxBenchEventSource',
+                    `/admin/api/bench/context/${benchId}/stream`,
+                    (data, close) => {
                         if (data.type === 'progress') {
                             this.ctxBenchProgress = {
                                 phase: data.phase,
@@ -6021,64 +5668,45 @@
                         } else if (data.type === 'done') {
                             this.ctxBenchRunning = false;
                             this.ctxBenchProgress = null;
-                            es.close();
-                            this.ctxBenchEventSource = null;
+                            close();
                             // The applied setting changed the model row.
                             this.loadModels();
                         } else if (data.type === 'error') {
                             this.ctxBenchError = data.message;
                             this.ctxBenchRunning = false;
                             this.ctxBenchProgress = null;
-                            es.close();
-                            this.ctxBenchEventSource = null;
+                            close();
                             this.loadModels();
                         }
-                    } catch (err) {
-                        console.error('Failed to parse SSE event:', err);
-                    }
-                };
-
-                es.onerror = () => {
-                    if (this.ctxBenchRunning) {
-                        this.ctxBenchError = window.t('js.error.benchmark_connection_lost');
-                        this.ctxBenchRunning = false;
-                        this.ctxBenchProgress = null;
-                    }
-                    es.close();
-                    this.ctxBenchEventSource = null;
-                };
+                    },
+                    () => {
+                        if (this.ctxBenchRunning) {
+                            this.ctxBenchError = window.t('js.error.benchmark_connection_lost');
+                            this.ctxBenchRunning = false;
+                            this.ctxBenchProgress = null;
+                        }
+                    },
+                );
             },
 
             async cancelContextBenchmark() {
                 if (!this.ctxBenchBenchId) return;
-                try {
-                    await fetch(`/admin/api/bench/context/${this.ctxBenchBenchId}/cancel`, { method: 'POST' });
-                } catch (err) {
-                    console.error('Failed to cancel context benchmark:', err);
-                }
+                await this._apiJson(`/admin/api/bench/context/${this.ctxBenchBenchId}/cancel`, { method: 'POST', redirectOn401: false });
                 // SSE handler will update state when the error event arrives
             },
 
             async loadCtxBenchState() {
                 // Attach to an in-flight context bench (page refresh, other tab).
-                try {
-                    const resp = await fetch('/admin/api/bench/context/active');
-                    if (!resp.ok) return;
-                    const data = await resp.json();
-                    if (!data.running || !data.bench_id) return;
-                    if (this.ctxBenchBenchId === data.bench_id && this.ctxBenchEventSource) {
-                        return;
-                    }
-                    this.ctxBenchBenchId = data.bench_id;
-                    this.ctxBenchModelId = data.model_id;
-                    if (data.target_tokens) this.ctxBenchTarget = data.target_tokens;
-                    this.ctxBenchRunning = true;
-                    this.ctxBenchResult = null;
-                    this.ctxBenchError = '';
-                    this.connectContextBenchSSE(data.bench_id);
-                } catch (err) {
-                    console.error('Failed to load context bench state:', err);
-                }
+                const { ok, data } = await this._apiJson('/admin/api/bench/context/active', { redirectOn401: false });
+                if (!ok || !data.running || !data.bench_id) return;
+                if (this.ctxBenchBenchId === data.bench_id && this.ctxBenchEventSource) return;
+                this.ctxBenchBenchId = data.bench_id;
+                this.ctxBenchModelId = data.model_id;
+                if (data.target_tokens) this.ctxBenchTarget = data.target_tokens;
+                this.ctxBenchRunning = true;
+                this.ctxBenchResult = null;
+                this.ctxBenchError = '';
+                this.connectContextBenchSSE(data.bench_id);
             },
 
             ctxBenchCappedByLabel() {
@@ -6126,15 +5754,8 @@
                 const prev = this.globalSettings.scheduler.prefill_priority;
                 if (prev === value) return;
                 this.globalSettings.scheduler.prefill_priority = value;
-                try {
-                    const resp = await fetch('/admin/api/global-settings', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ prefill_priority: value }),
-                    });
-                    if (!resp.ok) throw new Error('HTTP ' + resp.status);
-                } catch (err) {
-                    console.error('Failed to save prefill priority:', err);
+                const { ok } = await this._postGlobalSetting({ prefill_priority: value });
+                if (!ok) {
                     this.globalSettings.scheduler.prefill_priority = prev;
                     this.ctxBenchError = window.t('js.error.save_prefill_priority_failed');
                 }
@@ -6335,72 +5956,41 @@
             },
 
             async loadBenchDeviceInfo() {
-                try {
-                    const resp = await fetch('/admin/api/device-info');
-                    if (resp.ok) {
-                        this.benchDeviceInfo = await resp.json();
-                    }
-                } catch (err) {
-                    console.error('Failed to load device info:', err);
-                }
+                const { ok, data } = await this._apiJson('/admin/api/device-info', { redirectOn401: false });
+                if (ok) this.benchDeviceInfo = data;
             },
 
             async loadBenchState() {
-                // Discover an in-progress throughput run on tab/page load so
-                // a second tab (or a refresh) can attach to its SSE stream
-                // and replay the run's full event history.
-                //
-                // Three cases:
-                //   1. No active run → clear any stale banner state.
-                //   2. Active run, this tab is already attached → no-op.
-                //   3. Active run, this tab is fresh → auto-attach.
-                //   4. Active run, this tab is displaying a *different*
-                //      completed bench → show banner; let the user decide
-                //      whether to clobber their result view.
-                try {
-                    const resp = await fetch('/admin/api/bench/active');
-                    if (!resp.ok) return;
-                    const data = await resp.json();
-                    this.benchQueue = data.queue || [];
+                const { ok, data } = await this._apiJson('/admin/api/bench/active', { redirectOn401: false });
+                if (!ok) return;
+                this.benchQueue = data.queue || [];
 
-                    if (!data.running || !data.bench_id) {
-                        this.benchOtherActive = null;
-                        return;
-                    }
-
-                    // Already attached to this bench — nothing to do.
-                    if (this.benchBenchId === data.bench_id && this.benchEventSource) {
-                        return;
-                    }
-
-                    // We have completed results from a DIFFERENT bench on
-                    // screen — don't silently swap them out. Show a banner
-                    // so the user can explicitly accept the new bench.
-                    const hasStaleResults = !this.benchRunning
-                        && this.benchBenchId
-                        && this.benchBenchId !== data.bench_id
-                        && (this.benchSingleResults.length > 0
-                            || this.benchBatchResults.length > 0);
-                    if (hasStaleResults) {
-                        this.benchOtherActive = {
-                            bench_id: data.bench_id,
-                            model_id: data.model_id,
-                            context_profile: data.context_profile || 'code_python',
-                            force_lm_engine: !!data.force_lm_engine,
-                            external: !!data.external,
-                        };
-                        return;
-                    }
-
-                    // Fresh slate: attach.
-                    this.benchBenchId = data.bench_id;
-                    this._restoreBenchRunSource(data);
-                    this.benchRunning = true;
+                if (!data.running || !data.bench_id) {
                     this.benchOtherActive = null;
-                    this.connectBenchSSE(data.bench_id);
-                } catch (err) {
-                    console.error('Failed to load bench state:', err);
+                    return;
                 }
+                if (this.benchBenchId === data.bench_id && this.benchEventSource) return;
+
+                const hasStaleResults = !this.benchRunning
+                    && this.benchBenchId
+                    && this.benchBenchId !== data.bench_id
+                    && (this.benchSingleResults.length > 0 || this.benchBatchResults.length > 0);
+                if (hasStaleResults) {
+                    this.benchOtherActive = {
+                        bench_id: data.bench_id,
+                        model_id: data.model_id,
+                        context_profile: data.context_profile || 'code_python',
+                        force_lm_engine: !!data.force_lm_engine,
+                        external: !!data.external,
+                    };
+                    return;
+                }
+
+                this.benchBenchId = data.bench_id;
+                this._restoreBenchRunSource(data);
+                this.benchRunning = true;
+                this.benchOtherActive = null;
+                this.connectBenchSSE(data.bench_id);
             },
 
             // Restore the config UI from an active run discovered via
@@ -6508,44 +6098,27 @@
             // Accuracy benchmark functions
 
             async loadAccState() {
-                // Load accumulated results + queue status from server (page load / tab switch)
-                try {
-                    const resp = await fetch('/admin/api/bench/accuracy/results');
-                    if (resp.ok) {
-                        const data = await resp.json();
-                        this.accAllResults = (data.results || []).map(r => ({ ...r, _showCategories: false }));
-                        this.accRunning = data.running || false;
-                        this.accCurrentModel = data.current_model || '';
-                        if (data.current_bench_id && data.running) {
-                            this.accCurrentBenchId = data.current_bench_id;
-                            this.connectAccSSE(data.current_bench_id);
-                        }
+                const { ok, data } = await this._apiJson('/admin/api/bench/accuracy/results', { redirectOn401: false });
+                if (ok) {
+                    this.accAllResults = (data.results || []).map(r => ({ ...r, _showCategories: false }));
+                    this.accRunning = data.running || false;
+                    this.accCurrentModel = data.current_model || '';
+                    if (data.current_bench_id && data.running) {
+                        this.accCurrentBenchId = data.current_bench_id;
+                        this.connectAccSSE(data.current_bench_id);
                     }
-                } catch (err) {
-                    console.error('Failed to load accuracy state:', err);
                 }
                 await this.loadAccQueueStatus();
             },
 
             async loadAccQueueStatus() {
-                try {
-                    const resp = await fetch('/admin/api/bench/accuracy/queue/status');
-                    if (resp.ok) {
-                        const data = await resp.json();
-                        this.accQueue = data.queue || [];
-                        this.accRunning = data.running || false;
-                        this.accCurrentModel = data.current_model || '';
-                        if (data.current_bench_id) {
-                            this.accCurrentBenchId = data.current_bench_id;
-                        }
-                        // Restore last progress for reconnect
-                        if (data.last_progress && data.running) {
-                            this.accProgress = data.last_progress;
-                        }
-                    }
-                } catch (err) {
-                    console.error('Failed to load queue status:', err);
-                }
+                const { ok, data } = await this._apiJson('/admin/api/bench/accuracy/queue/status', { redirectOn401: false });
+                if (!ok) return;
+                this.accQueue = data.queue || [];
+                this.accRunning = data.running || false;
+                this.accCurrentModel = data.current_model || '';
+                if (data.current_bench_id) this.accCurrentBenchId = data.current_bench_id;
+                if (data.last_progress && data.running) this.accProgress = data.last_progress;
             },
 
             // The selection a preset stands for, over the whole catalogue.
@@ -6704,17 +6277,11 @@
             },
 
             connectAccSSE(benchId) {
-                if (this.accEventSource) {
-                    this.accEventSource.close();
-                }
                 this._stopAccPolling();
-
-                const es = new EventSource(`/admin/api/bench/accuracy/${benchId}/stream`);
-                this.accEventSource = es;
-
-                es.onmessage = (event) => {
-                    try {
-                        const data = JSON.parse(event.data);
+                this._connectSSE(
+                    'accEventSource',
+                    `/admin/api/bench/accuracy/${benchId}/stream`,
+                    (data, close) => {
                         switch (data.type) {
                             case 'progress':
                                 this.accProgress = data;
@@ -6752,30 +6319,20 @@
                                 break;
                             case 'done':
                                 this.accProgress = null;
-                                es.close();
-                                this.accEventSource = null;
+                                close();
                                 // Check for next in queue
                                 this._pollForNextRun();
                                 break;
                             case 'error':
                                 this.accError = data.message;
                                 this.accProgress = null;
-                                es.close();
-                                this.accEventSource = null;
+                                close();
                                 this.loadAccQueueStatus();
                                 break;
                         }
-                    } catch (err) {
-                        console.error('SSE parse error:', err);
-                    }
-                };
-
-                es.onerror = () => {
-                    es.close();
-                    this.accEventSource = null;
-                    // SSE disconnected — fall back to polling
-                    this._startAccPolling();
-                };
+                    },
+                    () => this._startAccPolling(),
+                );
             },
 
             _startAccPolling() {
@@ -6783,13 +6340,8 @@
                 this._accPollTimer = setInterval(async () => {
                     await this.loadAccQueueStatus();
                     // Load latest results too
-                    try {
-                        const resp = await fetch('/admin/api/bench/accuracy/results');
-                        if (resp.ok) {
-                            const data = await resp.json();
-                            this.accAllResults = (data.results || []).map(r => ({ ...r, _showCategories: false }));
-                        }
-                    } catch (e) {}
+                    const { ok, data } = await this._apiJson('/admin/api/bench/accuracy/results', { redirectOn401: false });
+                    if (ok) this.accAllResults = (data.results || []).map(r => ({ ...r, _showCategories: false }));
                     // Try to reconnect SSE if running
                     if (this.accRunning && this.accCurrentBenchId && !this.accEventSource) {
                         this._stopAccPolling();
@@ -6824,11 +6376,7 @@
             },
 
             async cancelAccuracyBenchmark() {
-                try {
-                    await fetch('/admin/api/bench/accuracy/cancel', { method: 'POST' });
-                } catch (err) {
-                    console.error('Cancel error:', err);
-                }
+                await this._apiJson('/admin/api/bench/accuracy/cancel', { method: 'POST', redirectOn401: false });
                 this.accRunning = false;
                 this.accProgress = null;
                 this.accQueue = [];
@@ -6840,12 +6388,8 @@
             },
 
             async resetAccResults() {
-                try {
-                    await fetch('/admin/api/bench/accuracy/results/reset', { method: 'POST' });
-                    this.accAllResults = [];
-                } catch (err) {
-                    console.error('Reset error:', err);
-                }
+                const { ok } = await this._apiJson('/admin/api/bench/accuracy/results/reset', { method: 'POST', redirectOn401: false });
+                if (ok) this.accAllResults = [];
             },
 
             accLocalTruncationLine(r) {
@@ -6856,6 +6400,21 @@
                     .replace('{accuracy}', r.finished_accuracy == null
                         ? '—' : (r.finished_accuracy * 100).toFixed(1) + '%')
                     .replace('{finished}', r.finished_count);
+            },
+
+            _formatAccExternalSummary(key, r) {
+                return window.t(key)
+                    .replace('{valid}', r.valid_response_count)
+                    .replace('{total}', r.total)
+                    .replace('{rate}', (r.valid_response_rate * 100).toFixed(1))
+                    .replace('{accuracy}', (r.valid_answer_accuracy * 100).toFixed(1))
+                    .replace('{empty}', r.empty_content_count)
+                    .replace('{truncated}', r.truncated_count)
+                    .replace('{timeout}', r.timeout_count)
+                    .replace('{http}', r.http_error_count)
+                    .replace('{connection}', r.connection_error_count)
+                    .replace('{invalid}', r.invalid_response_count)
+                    .replace('{parse}', r.parse_error_count);
             },
 
             accBuildText() {
@@ -6940,20 +6499,7 @@
                             pad(r.external ? '-' : (r.max_tokens || '-'), 9)
                         );
                         if (r.external) {
-                            lines.push(
-                                window.t('acc_bench.results.text_export.external_detail')
-                                    .replace('{valid}', r.valid_response_count)
-                                    .replace('{total}', r.total)
-                                    .replace('{rate}', (r.valid_response_rate * 100).toFixed(1))
-                                    .replace('{accuracy}', (r.valid_answer_accuracy * 100).toFixed(1))
-                                    .replace('{empty}', r.empty_content_count)
-                                    .replace('{truncated}', r.truncated_count)
-                                    .replace('{timeout}', r.timeout_count)
-                                    .replace('{http}', r.http_error_count)
-                                    .replace('{connection}', r.connection_error_count)
-                                    .replace('{invalid}', r.invalid_response_count)
-                                    .replace('{parse}', r.parse_error_count)
-                            );
+                            lines.push(this._formatAccExternalSummary('acc_bench.results.text_export.external_detail', r));
                         } else if (r.truncated_count > 0) {
                             lines.push('  ' + this.accLocalTruncationLine(r));
                         }
@@ -7066,14 +6612,7 @@
                                 .replace('{rate}', (r.valid_response_rate * 100).toFixed(1)),
                             window.t('acc_bench.results.text_export.valid_answer_accuracy_line')
                                 .replace('{accuracy}', (r.valid_answer_accuracy * 100).toFixed(1)),
-                            window.t('acc_bench.results.text_export.external_summary')
-                                .replace('{empty}', r.empty_content_count)
-                                .replace('{truncated}', r.truncated_count)
-                                .replace('{timeout}', r.timeout_count)
-                                .replace('{http}', r.http_error_count)
-                                .replace('{connection}', r.connection_error_count)
-                                .replace('{invalid}', r.invalid_response_count)
-                                .replace('{parse}', r.parse_error_count)
+                            this._formatAccExternalSummary('acc_bench.results.text_export.external_summary', r)
                         );
                     } else if (r.truncated_count > 0) {
                         lines.splice(4, 0, this.accLocalTruncationLine(r));
@@ -8381,45 +7920,39 @@
                 }
             },
 
-            async loadHFTasks() {
-                try {
-                    const response = await fetch('/admin/api/hf/tasks');
-                    if (response.ok) {
-                        const data = await response.json();
-                        this.hfTasks = data.tasks || [];
+            async loadHFTasks() { return this._loadHubTasks('hf'); },
 
-                        // Stop refresh if no active downloads
-                        const hasActive = this.hfTasks.some(t =>
-                            t.status === 'pending' || t.status === 'downloading');
-                        if (!hasActive) {
-                            this.stopHFRefresh();
-                            // Refresh model lists when all downloads finish
-                            if (this.hfTasks.some(t => t.status === 'completed')) {
-                                await this.loadHFModels();
-                                await this.loadModels();
-                            }
-                        }
-
-                    } else if (response.status === 401) {
-                        window.location.href = '/admin';
+            async _loadHubTasks(kind) {
+                const tasksKey = `${kind}Tasks`;
+                const stopFn = kind === 'hf' ? 'stopHFRefresh' : 'stopMSRefresh';
+                const { ok, data } = await this._apiJson(`/admin/api/${kind}/tasks`);
+                if (!ok) return;
+                this[tasksKey] = data.tasks || [];
+                const hasActive = this[tasksKey].some(t => t.status === 'pending' || t.status === 'downloading');
+                if (!hasActive) {
+                    this[stopFn]();
+                    if (this[tasksKey].some(t => t.status === 'completed')) {
+                        await this.loadHFModels();
+                        await this.loadModels();
                     }
-                } catch (err) {
-                    console.error('Failed to load HF tasks:', err);
+                }
+            },
+
+            async _hubTaskAction(kind, method, path, { refresh = false, retryError = false, body = null } = {}) {
+                const { ok, data } = await this._apiJson(`/admin/api/${kind}/${path}`, { method, ...(body !== null ? { body } : {}), redirectOn401: false });
+                if (ok) {
+                    await this._loadHubTasks(kind);
+                    if (refresh) this[kind === 'hf' ? 'startHFRefresh' : 'startMSRefresh']();
+                } else if (retryError) {
+                    this.setTimedError(`${kind}Error`, data.detail || window.t('js.error.retry_failed'));
                 }
             },
 
             async loadHFModels() {
-                try {
-                    const response = await fetch('/admin/api/hf/models');
-                    if (response.ok) {
-                        const data = await response.json();
-                        this.hfModels = data.models || [];
-                        this.hfModelsLoaded = true;
-                    } else if (response.status === 401) {
-                        window.location.href = '/admin';
-                    }
-                } catch (err) {
-                    console.error('Failed to load HF models:', err);
+                const { ok, data } = await this._apiJson('/admin/api/hf/models');
+                if (ok) {
+                    this.hfModels = data.models || [];
+                    this.hfModelsLoaded = true;
                 }
             },
 
@@ -8479,47 +8012,15 @@
             },
 
             async cancelHFDownload(taskId) {
-                try {
-                    const response = await fetch(`/admin/api/hf/cancel/${taskId}`, {
-                        method: 'POST',
-                    });
-                    if (response.ok) {
-                        await this.loadHFTasks();
-                    }
-                } catch (err) {
-                    console.error('Failed to cancel download:', err);
-                }
+                return this._hubTaskAction('hf', 'POST', `cancel/${taskId}`);
             },
 
             async retryHFDownload(taskId) {
-                try {
-                    const response = await fetch(`/admin/api/hf/retry/${taskId}`, {
-                        method: 'POST',
-                    });
-                    if (response.ok) {
-                        await this.loadHFTasks();
-                        this.startHFRefresh();
-                    } else {
-                        const data = await response.json().catch(() => ({}));
-                        this.hfError = data.detail || window.t('js.error.retry_failed');
-                        setTimeout(() => { this.hfError = ''; }, 5000);
-                    }
-                } catch (err) {
-                    console.error('Failed to retry download:', err);
-                }
+                return this._hubTaskAction('hf', 'POST', `retry/${taskId}`, { refresh: true, retryError: true });
             },
 
             async removeHFTask(taskId) {
-                try {
-                    const response = await fetch(`/admin/api/hf/task/${taskId}`, {
-                        method: 'DELETE',
-                    });
-                    if (response.ok) {
-                        await this.loadHFTasks();
-                    }
-                } catch (err) {
-                    console.error('Failed to remove task:', err);
-                }
+                return this._hubTaskAction('hf', 'DELETE', `task/${taskId}`);
             },
 
             async deleteHFModel(modelName) {
@@ -8593,16 +8094,11 @@
             // =================================================================
 
             async loadOQModels() {
-                try {
-                    const response = await fetch('/admin/api/oq/models');
-                    if (response.ok) {
-                        const data = await response.json();
-                        this.oqModels = data.models || [];
-                        this.oqAllModels = data.all_models || [];
-                        this.oqModelsLoaded = true;
-                    }
-                } catch (err) {
-                    console.error('Failed to load quantizable models:', err);
+                const { ok, data } = await this._apiJson('/admin/api/oq/models', { redirectOn401: false });
+                if (ok) {
+                    this.oqModels = data.models || [];
+                    this.oqAllModels = data.all_models || [];
+                    this.oqModelsLoaded = true;
                 }
             },
 
@@ -8637,67 +8133,46 @@
                         payload.imatrix_cache_path = this.oqeImatrixCachePath.trim();
                         payload.imatrix_strict = this.oqeStrictImatrix;
                     }
-                    const response = await fetch('/admin/api/oq/start', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify(payload),
+                    const { ok } = await this._apiJson('/admin/api/oq/start', {
+                        method: 'POST', body: payload, errorField: 'oqError',
+                        fallbackErrorKey: 'js.error.start_quantization_failed', redirectOn401: false,
                     });
-                    const data = await response.json().catch(() => ({}));
-                    if (response.ok) {
+                    if (ok) {
                         const model = this.oqModels.find(m => m.path === this.oqSelectedModelPath);
                         const name = model ? model.name : this.oqSelectedModelPath;
                         this.oqSuccess = window.t('models.oq.quantization_started').replace('{name}', name).replace('{model}', this.oqLevelLabel(this.oqLevel));
                         await this.loadOQTasks();
                         this.startOQRefresh();
                         setTimeout(() => { this.oqSuccess = ''; }, 5000);
-                    } else {
-                        this.oqError = data.detail || window.t('js.error.start_quantization_failed');
                     }
-                } catch (err) {
-                    this.oqError = window.t('js.error.connection_error');
                 } finally {
                     this.oqStarting = false;
                 }
             },
 
             async loadOQTasks() {
-                try {
-                    const response = await fetch('/admin/api/oq/tasks');
-                    if (response.ok) {
-                        const data = await response.json();
-                        this.oqTasks = data.tasks || [];
-                        const hasActive = this.oqTasks.some(t =>
-                            ['pending', 'loading', 'quantizing', 'saving'].includes(t.status));
-                        if (!hasActive) {
-                            this.stopOQRefresh();
-                            if (this.oqTasks.some(t => t.status === 'completed')) {
-                                await this.loadHFModels();
-                                await this.loadModels();
-                                await this.loadOQModels();
-                            }
-                        }
+                const { ok, data } = await this._apiJson('/admin/api/oq/tasks', { redirectOn401: false });
+                if (!ok) return;
+                this.oqTasks = data.tasks || [];
+                const hasActive = this.oqTasks.some(t => ['pending', 'loading', 'quantizing', 'saving'].includes(t.status));
+                if (!hasActive) {
+                    this.stopOQRefresh();
+                    if (this.oqTasks.some(t => t.status === 'completed')) {
+                        await this.loadHFModels();
+                        await this.loadModels();
+                        await this.loadOQModels();
                     }
-                } catch (err) {
-                    console.error('Failed to load oQ tasks:', err);
                 }
             },
 
             async cancelOQTask(taskId) {
-                try {
-                    await fetch(`/admin/api/oq/cancel/${taskId}`, { method: 'POST' });
-                    await this.loadOQTasks();
-                } catch (err) {
-                    console.error('Failed to cancel oQ task:', err);
-                }
+                await this._apiJson(`/admin/api/oq/cancel/${taskId}`, { method: 'POST', redirectOn401: false });
+                await this.loadOQTasks();
             },
 
             async removeOQTask(taskId) {
-                try {
-                    await fetch(`/admin/api/oq/task/${taskId}`, { method: 'DELETE' });
-                    await this.loadOQTasks();
-                } catch (err) {
-                    console.error('Failed to remove oQ task:', err);
-                }
+                await this._apiJson(`/admin/api/oq/task/${taskId}`, { method: 'DELETE', redirectOn401: false });
+                await this.loadOQTasks();
             },
 
             startOQRefresh() {
@@ -8912,16 +8387,11 @@
             },
 
             async loadUploadOqModels() {
-                try {
-                    const response = await fetch('/admin/api/upload/oq-models');
-                    if (response.ok) {
-                        const data = await response.json();
-                        this.uploadOqModels = data.oq_models || [];
-                        this.uploadAllModels = data.all_models || [];
-                        this.uploadOqModelsLoaded = true;
-                    }
-                } catch (err) {
-                    console.error('Failed to load oQ models for upload:', err);
+                const { ok, data } = await this._apiJson('/admin/api/upload/oq-models', { redirectOn401: false });
+                if (ok) {
+                    this.uploadOqModels = data.oq_models || [];
+                    this.uploadAllModels = data.all_models || [];
+                    this.uploadOqModelsLoaded = true;
                 }
             },
 
@@ -8942,68 +8412,49 @@
                 this.uploadStarting = true;
                 this.uploadError = '';
                 try {
-                    const response = await fetch('/admin/api/upload/start', {
+                    const { ok } = await this._apiJson('/admin/api/upload/start', {
                         method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({
+                        body: {
                             model_path: this.uploadModalModelPath,
                             repo_id: this.uploadModalRepoId,
                             readme_source_path: this.uploadReadmeSource,
                             auto_readme: this.uploadAutoReadme,
                             redownload_notice: this.uploadRedownloadNotice && this.uploadReadmeSource === '',
                             private: this.uploadPrivate,
-                        }),
+                        },
+                        errorField: 'uploadError',
+                        fallbackErrorKey: 'js.error.start_upload_failed',
+                        redirectOn401: false,
                     });
-                    const data = await response.json().catch(() => ({}));
-                    if (response.ok) {
+                    if (ok) {
                         this.uploadModalOpen = false;
                         this.uploadSuccess = window.t('models.uploader.upload_queued').replace('{name}', this.uploadModalModelName);
                         await this.loadUploadTasks();
                         this.startUploadRefresh();
                         setTimeout(() => { this.uploadSuccess = ''; }, 5000);
-                    } else {
-                        this.uploadError = data.detail || window.t('js.error.start_upload_failed');
                     }
-                } catch (err) {
-                    this.uploadError = window.t('js.error.connection_error');
                 } finally {
                     this.uploadStarting = false;
                 }
             },
 
             async loadUploadTasks() {
-                try {
-                    const response = await fetch('/admin/api/upload/tasks');
-                    if (response.ok) {
-                        const data = await response.json();
-                        this.uploadTasks = data.tasks || [];
-                        const hasActive = this.uploadTasks.some(t =>
-                            ['pending', 'uploading'].includes(t.status));
-                        if (!hasActive) {
-                            this.stopUploadRefresh();
-                        }
-                    }
-                } catch (err) {
-                    console.error('Failed to load upload tasks:', err);
+                const { ok, data } = await this._apiJson('/admin/api/upload/tasks', { redirectOn401: false });
+                if (!ok) return;
+                this.uploadTasks = data.tasks || [];
+                if (!this.uploadTasks.some(t => ['pending', 'uploading'].includes(t.status))) {
+                    this.stopUploadRefresh();
                 }
             },
 
             async cancelUploadTask(taskId) {
-                try {
-                    await fetch(`/admin/api/upload/cancel/${taskId}`, { method: 'POST' });
-                    await this.loadUploadTasks();
-                } catch (err) {
-                    console.error('Failed to cancel upload task:', err);
-                }
+                const { ok } = await this._apiJson(`/admin/api/upload/cancel/${taskId}`, { method: 'POST', redirectOn401: false });
+                if (ok) await this.loadUploadTasks();
             },
 
             async removeUploadTask(taskId) {
-                try {
-                    await fetch(`/admin/api/upload/task/${taskId}`, { method: 'DELETE' });
-                    await this.loadUploadTasks();
-                } catch (err) {
-                    console.error('Failed to remove upload task:', err);
-                }
+                const { ok } = await this._apiJson(`/admin/api/upload/task/${taskId}`, { method: 'DELETE', redirectOn401: false });
+                if (ok) await this.loadUploadTasks();
             },
 
             startUploadRefresh() {
@@ -9021,55 +8472,62 @@
             },
 
             formatUploadElapsed(task) {
-                if (!task.started_at) return '';
-                const now = task.completed_at || (Date.now() / 1000);
-                const elapsed = now - task.started_at;
-                const mins = Math.floor(elapsed / 60);
-                const secs = Math.floor(elapsed % 60);
-                return `${mins}:${String(secs).padStart(2, '0')}`;
+                return this.formatOQElapsed(task);
             },
 
             // =================================================================
             // Recommended Models Functions
             // =================================================================
 
-            async loadRecommendedModels() {
-                this.hfRecommendedLoading = true;
+            setTimedError(field, message) {
+                this[field] = message;
+                setTimeout(() => { this[field] = ''; }, 5000);
+            },
+
+            async _fetchHubJson(url, { timeoutMs = 20000, errorField = 'hfError', fallbackErrorKey, timeoutKey, connectKey, onError } = {}) {
                 const controller = new AbortController();
-                const timeoutId = setTimeout(() => controller.abort(), 15000);
+                const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+                const report = onError || ((msg) => this.setTimedError(errorField, msg));
                 try {
-                    const response = await fetch(`/admin/api/hf/recommended?model_format=${this.hfModelFormat}`, { signal: controller.signal });
-                    if (response.ok) {
-                        const data = await response.json();
-                        this.hfTokenInvalid = !!data.hf_token_invalid;
-                        // Attach original rank so the # column survives column-header re-sorts
-                        this.hfRecommended = {
-                            trending: (data.trending || []).map((m, i) => ({ ...m, rank: i + 1 })),
-                            popular: (data.popular || []).map((m, i) => ({ ...m, rank: i + 1 })),
-                        };
-                        this.hfRecommendedLoaded = true;
-                        this.hfPage.trending = 1;
-                        this.hfPage.popular = 1;
-                        // Default sort for trending/popular is original rank
-                        this.hfTableSort = 'rank';
-                        this.hfTableSortDir = 'asc';
-                    } else if (response.status === 401) {
+                    const response = await fetch(url, { signal: controller.signal });
+                    if (response.ok) return await response.json();
+                    if (response.status === 401) {
                         window.location.href = '/admin';
-                    } else {
-                        const data = await response.json().catch(() => ({}));
-                        this.hfError = data.detail || window.t('js.error.load_recommended_failed');
-                        setTimeout(() => { this.hfError = ''; }, 5000);
+                        return null;
                     }
+                    const data = await response.json().catch(() => ({}));
+                    report(data.detail || window.t(fallbackErrorKey));
                 } catch (err) {
-                    if (err.name === 'AbortError') {
-                        this.hfError = window.t('js.error.hf_timeout');
-                    } else {
-                        this.hfError = window.t('js.error.hf_connect_failed');
-                    }
-                    setTimeout(() => { this.hfError = ''; }, 5000);
-                    console.error('Failed to load recommended models:', err);
+                    report(err.name === 'AbortError' ? window.t(timeoutKey) : window.t(connectKey));
+                    console.error(`Request failed (${url}):`, err);
                 } finally {
                     clearTimeout(timeoutId);
+                }
+                return null;
+            },
+
+            async loadRecommendedModels() {
+                this.hfRecommendedLoading = true;
+                try {
+                    const data = await this._fetchHubJson(`/admin/api/hf/recommended?model_format=${this.hfModelFormat}`, {
+                        timeoutMs: 15000,
+                        errorField: 'hfError',
+                        fallbackErrorKey: 'js.error.load_recommended_failed',
+                        timeoutKey: 'js.error.hf_timeout',
+                        connectKey: 'js.error.hf_connect_failed',
+                    });
+                    if (!data) return;
+                    this.hfTokenInvalid = !!data.hf_token_invalid;
+                    this.hfRecommended = {
+                        trending: (data.trending || []).map((m, i) => ({ ...m, rank: i + 1 })),
+                        popular: (data.popular || []).map((m, i) => ({ ...m, rank: i + 1 })),
+                    };
+                    this.hfRecommendedLoaded = true;
+                    this.hfPage.trending = 1;
+                    this.hfPage.popular = 1;
+                    this.hfTableSort = 'rank';
+                    this.hfTableSortDir = 'asc';
+                } finally {
                     this.hfRecommendedLoading = false;
                 }
             },
@@ -9450,11 +8908,7 @@
                 this.hfSearchLoading = true;
                 this.hfRecommendedTab = 'search';
                 this.hfPage.search = 1;
-                // Sync table sort with dropdown choice so the frontend re-sort
-                // does not override what the backend returned
                 this.syncTableSortToDropdown();
-                const controller = new AbortController();
-                const timeoutId = setTimeout(() => controller.abort(), 15000);
                 try {
                     const params = new URLSearchParams({
                         q: this.hfSearchQuery,
@@ -9462,14 +8916,11 @@
                         limit: '100',
                         model_format: this.hfModelFormat,
                     });
-                    // Add filter parameters if set. Sizes use binary GiB to match
-                    // _format_model_size on the backend.
                     const GIB = 1024 * 1024 * 1024;
                     if (this.hfSearchMinParams) params.set('min_params', (parseFloat(this.hfSearchMinParams) * 1e9).toString());
                     if (this.hfSearchMaxParams) params.set('max_params', (parseFloat(this.hfSearchMaxParams) * 1e9).toString());
                     if (this.hfSearchMaxSize) params.set('max_size', (parseFloat(this.hfSearchMaxSize) * GIB).toString());
                     if (this.hfSearchMinSize) params.set('min_size', (parseFloat(this.hfSearchMinSize) * GIB).toString());
-                    // Wire largest/smallest sort params to backend
                     if (this.hfSearchSort === 'largest') {
                         params.set('sort_by_size', 'true');
                         params.set('sort_ascending', 'false');
@@ -9477,33 +8928,19 @@
                         params.set('sort_by_size', 'true');
                         params.set('sort_ascending', 'true');
                     }
-
-
-                    const response = await fetch(`/admin/api/hf/search?${params}`, { signal: controller.signal });
-                    if (response.ok) {
-                        const data = await response.json();
-                        this.hfTokenInvalid = !!data.hf_token_invalid;
-                        this.hfSearchResults = data.models || [];
-                        this.hfSearchLoaded = true;
-                        // Save to search history
-                        this.addSearchHistory(this.hfSearchQuery.trim());
-                    } else if (response.status === 401) {
-                        window.location.href = '/admin';
-                    } else {
-                        const data = await response.json().catch(() => ({}));
-                        this.hfError = data.detail || window.t('js.error.search_failed');
-                        setTimeout(() => { this.hfError = ''; }, 5000);
-                    }
-                } catch (err) {
-                    if (err.name === 'AbortError') {
-                        this.hfError = window.t('js.error.hf_timeout');
-                    } else {
-                        this.hfError = window.t('js.error.hf_connect_failed');
-                    }
-                    setTimeout(() => { this.hfError = ''; }, 5000);
-                    console.error('Search failed:', err);
+                    const data = await this._fetchHubJson(`/admin/api/hf/search?${params}`, {
+                        timeoutMs: 15000,
+                        errorField: 'hfError',
+                        fallbackErrorKey: 'js.error.search_failed',
+                        timeoutKey: 'js.error.hf_timeout',
+                        connectKey: 'js.error.hf_connect_failed',
+                    });
+                    if (!data) return;
+                    this.hfTokenInvalid = !!data.hf_token_invalid;
+                    this.hfSearchResults = data.models || [];
+                    this.hfSearchLoaded = true;
+                    this.addSearchHistory(this.hfSearchQuery.trim());
                 } finally {
-                    clearTimeout(timeoutId);
                     this.hfSearchLoading = false;
                 }
             },
@@ -9560,13 +8997,9 @@
                 this.hfModelDetail = null;
                 this.hfDetailTab = tab;
                 this.hfSelectedFiles = {};
-                const controller = new AbortController();
-                const timeoutId = setTimeout(() => controller.abort(), 15000);
-                // A download still starts when the file list does not load.
                 const unavailable = (message) => {
                     if (tab !== 'files') {
-                        this.hfError = message;
-                        setTimeout(() => { this.hfError = ''; }, 5000);
+                        this.setTimedError('hfError', message);
                         return;
                     }
                     this.hfModelDetail = { repo_id: repoId, files: [], tags: [], layout: 'other',
@@ -9575,22 +9008,18 @@
                 };
                 try {
                     const params = new URLSearchParams({ repo_id: repoId });
-                    const response = await fetch(`/admin/api/hf/model-info?${params}`, { signal: controller.signal });
-                    if (response.ok) {
-                        this.hfModelDetail = await response.json();
+                    const data = await this._fetchHubJson(`/admin/api/hf/model-info?${params}`, {
+                        timeoutMs: 15000,
+                        fallbackErrorKey: 'js.error.fetch_model_info_failed',
+                        timeoutKey: 'js.error.hf_timeout',
+                        connectKey: 'js.error.hf_connect_failed',
+                        onError: unavailable,
+                    });
+                    if (data) {
+                        this.hfModelDetail = data;
                         this.resetHfSelection();
-                    } else if (response.status === 401) {
-                        window.location.href = '/admin';
-                    } else {
-                        const data = await response.json().catch(() => ({}));
-                        unavailable(data.detail || window.t('js.error.fetch_model_info_failed'));
                     }
-                } catch (err) {
-                    unavailable(err.name === 'AbortError'
-                        ? window.t('js.error.hf_timeout') : window.t('js.error.hf_connect_failed'));
-                    console.error('Failed to fetch model info:', err);
                 } finally {
-                    clearTimeout(timeoutId);
                     this.hfModelDetailLoading = false;
                 }
             },
@@ -9761,75 +9190,22 @@
                 }
             },
 
-            async loadMSTasks() {
-                try {
-                    const response = await fetch('/admin/api/ms/tasks');
-                    if (response.ok) {
-                        const data = await response.json();
-                        this.msTasks = data.tasks || [];
-
-                        const hasActive = this.msTasks.some(t =>
-                            t.status === 'pending' || t.status === 'downloading');
-                        if (!hasActive) {
-                            this.stopMSRefresh();
-                            if (this.msTasks.some(t => t.status === 'completed')) {
-                                await this.loadHFModels();
-                                await this.loadModels();
-                            }
-                        }
-
-                    } else if (response.status === 401) {
-                        window.location.href = '/admin';
-                    }
-                } catch (err) {
-                    console.error('Failed to load MS tasks:', err);
-                }
-            },
+            async loadMSTasks() { return this._loadHubTasks('ms'); },
 
             async cancelMSDownload(taskId) {
-                try {
-                    const response = await fetch(`/admin/api/ms/cancel/${taskId}`, {
-                        method: 'POST',
-                    });
-                    if (response.ok) {
-                        await this.loadMSTasks();
-                    }
-                } catch (err) {
-                    console.error('Failed to cancel MS download:', err);
-                }
+                return this._hubTaskAction('ms', 'POST', `cancel/${taskId}`);
             },
 
             async retryMSDownload(taskId) {
-                try {
-                    const response = await fetch(`/admin/api/ms/retry/${taskId}`, {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ ms_token: this.msToken || null }),
-                    });
-                    if (response.ok) {
-                        await this.loadMSTasks();
-                        this.startMSRefresh();
-                    } else {
-                        const data = await response.json().catch(() => ({}));
-                        this.msError = data.detail || window.t('js.error.retry_failed');
-                        setTimeout(() => { this.msError = ''; }, 5000);
-                    }
-                } catch (err) {
-                    console.error('Failed to retry MS download:', err);
-                }
+                return this._hubTaskAction('ms', 'POST', `retry/${taskId}`, {
+                    refresh: true,
+                    retryError: true,
+                    body: { ms_token: this.msToken || null },
+                });
             },
 
             async removeMSTask(taskId) {
-                try {
-                    const response = await fetch(`/admin/api/ms/task/${taskId}`, {
-                        method: 'DELETE',
-                    });
-                    if (response.ok) {
-                        await this.loadMSTasks();
-                    }
-                } catch (err) {
-                    console.error('Failed to remove MS task:', err);
-                }
+                return this._hubTaskAction('ms', 'DELETE', `task/${taskId}`);
             },
 
             startMSRefresh() {
@@ -9854,33 +9230,19 @@
             // MS Recommended models
             async loadMsRecommendedModels() {
                 this.msRecommendedLoading = true;
-                const controller = new AbortController();
-                const timeoutId = setTimeout(() => controller.abort(), 20000);
                 try {
-                    const response = await fetch(`/admin/api/ms/recommended?mlx_only=${this.msMlxOnly}`, { signal: controller.signal });
-                    if (response.ok) {
-                        const data = await response.json();
-                        this.msRecommended = data;
-                        this.msRecommendedLoaded = true;
-                        this.msPage.trending = 1;
-                        this.msPage.popular = 1;
-                    } else if (response.status === 401) {
-                        window.location.href = '/admin';
-                    } else {
-                        const data = await response.json().catch(() => ({}));
-                        this.msError = data.detail || window.t('js.error.load_recommended_failed');
-                        setTimeout(() => { this.msError = ''; }, 5000);
-                    }
-                } catch (err) {
-                    if (err.name === 'AbortError') {
-                        this.msError = window.t('js.error.ms_timeout');
-                    } else {
-                        this.msError = window.t('js.error.ms_connect_failed');
-                    }
-                    setTimeout(() => { this.msError = ''; }, 5000);
-                    console.error('Failed to load MS recommended models:', err);
+                    const data = await this._fetchHubJson(`/admin/api/ms/recommended?mlx_only=${this.msMlxOnly}`, {
+                        errorField: 'msError',
+                        fallbackErrorKey: 'js.error.load_recommended_failed',
+                        timeoutKey: 'js.error.ms_timeout',
+                        connectKey: 'js.error.ms_connect_failed',
+                    });
+                    if (!data) return;
+                    this.msRecommended = data;
+                    this.msRecommendedLoaded = true;
+                    this.msPage.trending = 1;
+                    this.msPage.popular = 1;
                 } finally {
-                    clearTimeout(timeoutId);
                     this.msRecommendedLoading = false;
                 }
             },
@@ -9915,8 +9277,6 @@
                 this.msSearchLoading = true;
                 this.msRecommendedTab = 'search';
                 this.msPage.search = 1;
-                const controller = new AbortController();
-                const timeoutId = setTimeout(() => controller.abort(), 20000);
                 try {
                     const params = new URLSearchParams({
                         q: this.msSearchQuery,
@@ -9924,28 +9284,16 @@
                         limit: '50',
                         mlx_only: this.msMlxOnly,
                     });
-                    const response = await fetch(`/admin/api/ms/search?${params}`, { signal: controller.signal });
-                    if (response.ok) {
-                        const data = await response.json();
-                        this.msSearchResults = data.models || [];
-                        this.msSearchLoaded = true;
-                    } else if (response.status === 401) {
-                        window.location.href = '/admin';
-                    } else {
-                        const data = await response.json().catch(() => ({}));
-                        this.msError = data.detail || window.t('js.error.search_failed');
-                        setTimeout(() => { this.msError = ''; }, 5000);
-                    }
-                } catch (err) {
-                    if (err.name === 'AbortError') {
-                        this.msError = window.t('js.error.ms_timeout');
-                    } else {
-                        this.msError = window.t('js.error.ms_connect_failed');
-                    }
-                    setTimeout(() => { this.msError = ''; }, 5000);
-                    console.error('MS search failed:', err);
+                    const data = await this._fetchHubJson(`/admin/api/ms/search?${params}`, {
+                        errorField: 'msError',
+                        fallbackErrorKey: 'js.error.search_failed',
+                        timeoutKey: 'js.error.ms_timeout',
+                        connectKey: 'js.error.ms_connect_failed',
+                    });
+                    if (!data) return;
+                    this.msSearchResults = data.models || [];
+                    this.msSearchLoaded = true;
                 } finally {
-                    clearTimeout(timeoutId);
                     this.msSearchLoading = false;
                 }
             },
@@ -9984,30 +9332,16 @@
             async openMsModelDetail(repoId) {
                 this.msModelDetailLoading = true;
                 this.msModelDetail = null;
-                const controller = new AbortController();
-                const timeoutId = setTimeout(() => controller.abort(), 20000);
                 try {
                     const params = new URLSearchParams({ model_id: repoId });
-                    const response = await fetch(`/admin/api/ms/model-info?${params}`, { signal: controller.signal });
-                    if (response.ok) {
-                        this.msModelDetail = await response.json();
-                    } else if (response.status === 401) {
-                        window.location.href = '/admin';
-                    } else {
-                        const data = await response.json().catch(() => ({}));
-                        this.msError = data.detail || window.t('js.error.fetch_model_info_failed');
-                        setTimeout(() => { this.msError = ''; }, 5000);
-                    }
-                } catch (err) {
-                    if (err.name === 'AbortError') {
-                        this.msError = window.t('js.error.ms_timeout');
-                    } else {
-                        this.msError = window.t('js.error.ms_connect_failed');
-                    }
-                    setTimeout(() => { this.msError = ''; }, 5000);
-                    console.error('Failed to fetch MS model info:', err);
+                    const data = await this._fetchHubJson(`/admin/api/ms/model-info?${params}`, {
+                        errorField: 'msError',
+                        fallbackErrorKey: 'js.error.fetch_model_info_failed',
+                        timeoutKey: 'js.error.ms_timeout',
+                        connectKey: 'js.error.ms_connect_failed',
+                    });
+                    if (data) this.msModelDetail = data;
                 } finally {
-                    clearTimeout(timeoutId);
                     this.msModelDetailLoading = false;
                 }
             },

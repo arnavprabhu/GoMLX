@@ -337,24 +337,38 @@ class ClusterHostRequest(BaseModel):
     coordinator_ip: str | None = Field(default=None, max_length=64)
 
 
+def _host_from_request(host: ClusterHostRequest) -> ClusterHost:
+    return ClusterHost(
+        node_id=host.node_id.strip(),
+        ssh=host.ssh,
+        ips=tuple(host.ips),
+        rdma=tuple(host.rdma),
+        python_executable=host.python_executable,
+        coordinator_ip=host.coordinator_ip,
+    )
+
+
 def _validate_cluster_hosts(hosts: list[ClusterHostRequest]) -> None:
     """Validate a hostfile before any request can use its SSH destinations."""
 
     try:
         for host in hosts:
-            ClusterHost(
-                node_id=host.node_id.strip(),
-                ssh=host.ssh,
-                ips=tuple(host.ips),
-                rdma=tuple(host.rdma),
-                python_executable=host.python_executable,
-                coordinator_ip=host.coordinator_ip,
-            )
+            _host_from_request(host)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-class ClusterDeploymentRequest(BaseModel):
+class _ClusterRuntimeOptionsMixin(BaseModel):
+    sampling_rank_only: bool = True
+    async_overlap: bool = True
+    cache_affinity: bool = True
+    prompt_cache_ssd: bool = True
+    prompt_cache_ssd_max_bytes: int = Field(default=20 * 1024**3, gt=0)
+    max_kv_size: int | None = Field(default=None, gt=0)
+    ring_connections_per_ip: int | None = Field(default=None, ge=1, le=32)
+
+
+class ClusterDeploymentRequest(_ClusterRuntimeOptionsMixin):
     """User-approved activation request; the server recomputes the shard plan."""
 
     deployment_id: str | None = Field(default=None, max_length=128)
@@ -368,13 +382,6 @@ class ClusterDeploymentRequest(BaseModel):
     execution_profile: Literal["interactive", "balanced", "throughput"] = "balanced"
     allocation: Literal["balanced", "proportional"] = "balanced"
     auto_tune: bool = True
-    sampling_rank_only: bool = True
-    async_overlap: bool = True
-    cache_affinity: bool = True
-    prompt_cache_ssd: bool = True
-    prompt_cache_ssd_max_bytes: int = Field(default=20 * 1024**3, gt=0)
-    max_kv_size: int | None = Field(default=None, gt=0)
-    ring_connections_per_ip: int | None = Field(default=None, ge=1, le=32)
     tensor_parallel_size: int = Field(default=1, ge=1, le=64)
     # DeepSeek V4.1 shares per rank, {"attention": [...], "experts": [...]}.
     # None splits evenly when that fits, otherwise by each node's memory.
@@ -719,7 +726,7 @@ def _create_cluster_plan(request: ClusterPlanRequest):
     return plan
 
 
-class ClusterAutoconfigureRequest(BaseModel):
+class ClusterAutoconfigureRequest(_ClusterRuntimeOptionsMixin):
     """Everything one-click activation needs; the server decides the rest."""
 
     model_config = ConfigDict(extra="forbid")
@@ -744,13 +751,6 @@ class ClusterAutoconfigureRequest(BaseModel):
     # placement, instead of proposing a faster split after the wrong shards
     # have already been copied.
     measure_performance: bool = False
-    sampling_rank_only: bool = True
-    async_overlap: bool = True
-    cache_affinity: bool = True
-    prompt_cache_ssd: bool = True
-    prompt_cache_ssd_max_bytes: int = Field(default=20 * 1024**3, gt=0)
-    max_kv_size: int | None = Field(default=None, gt=0)
-    ring_connections_per_ip: int | None = Field(default=None, ge=1, le=32)
     target_context_tokens: int = Field(default=8192, ge=1, le=1_048_576)
     # None follows the checkpoint and the model's saved Lightning MTP setting.
     mtp: bool | None = None
@@ -1906,17 +1906,7 @@ def _create_deployment(
         ),
         model=str(model_path),
         backend=request.backend,
-        hosts=tuple(
-            ClusterHost(
-                node_id=host.node_id.strip(),
-                ssh=host.ssh,
-                ips=tuple(host.ips),
-                rdma=tuple(host.rdma),
-                python_executable=host.python_executable,
-                coordinator_ip=host.coordinator_ip,
-            )
-            for host in request.hosts
-        ),
+        hosts=tuple(_host_from_request(host) for host in request.hosts),
         assignments=plan.assignments,
         plan_hash=plan.plan_hash,
         execution=execution,
@@ -2547,23 +2537,17 @@ async def _activate_and_report(
                         "reason": str(exc)[:1000],
                     }
         pool = _engine_pool()
-        try:
-            model_id = pool.resolve_cluster_model_id(deployment.model)
-        except ModelNotFoundError:
-            register = getattr(pool, "register_cluster_model", None)
-            if not callable(register):
-                raise
-            estimated_size = int(
+        model_id = _resolve_or_register_cluster_model(
+            pool,
+            deployment,
+            estimated_size=int(
                 plan.get("model", {}).get("total_weight_bytes")
                 or sum(
                     assignment.planned_weight_bytes
                     for assignment in deployment.assignments
                 )
-            )
-            model_id, _ = register(
-                deployment.model,
-                estimated_size=estimated_size,
-            )
+            ),
+        )
         registry = get_cluster_registry()
         previous = await asyncio.to_thread(
             registry.get_for_model,
@@ -2692,7 +2676,7 @@ async def activate_cluster_deployment(request: ClusterDeploymentRequest):
     return await _activate_and_report(request)
 
 
-class ClusterReplanRequest(BaseModel):
+class ClusterReplanRequest(_ClusterRuntimeOptionsMixin):
     """One-action deactivate → re-plan → reload for a clustered model.
 
     With no ``approved_placement`` this is a dry run: it renders the plan the
@@ -2722,13 +2706,6 @@ class ClusterReplanRequest(BaseModel):
     )
     execution_profile: Literal["interactive", "balanced", "throughput"] = "balanced"
     auto_tune: bool = False
-    sampling_rank_only: bool = True
-    async_overlap: bool = True
-    cache_affinity: bool = True
-    prompt_cache_ssd: bool = True
-    prompt_cache_ssd_max_bytes: int = Field(default=20 * 1024**3, gt=0)
-    max_kv_size: int | None = Field(default=None, gt=0)
-    ring_connections_per_ip: int | None = Field(default=None, ge=1, le=32)
     tensor_parallel_size: int | None = Field(default=None, ge=1, le=64)
     target_context_tokens: int | None = Field(default=None, ge=1, le=1_048_576)
     path_map: dict[str, str] | None = Field(default=None, max_length=64)
@@ -2969,14 +2946,35 @@ async def forget_cluster(node_id: str | None = None):
     }
 
 
-@router.delete("/deployments/{deployment_id}")
-async def deactivate_cluster_deployment(deployment_id: str, local_only: bool = False):
-    """Stop the resident cluster, then disable future distributed loads."""
-
+async def _get_registered_deployment(deployment_id: str):
     registry = get_cluster_registry()
     deployment = await asyncio.to_thread(registry.get, deployment_id)
     if deployment is None:
         raise HTTPException(status_code=404, detail="cluster deployment not found")
+    return registry, deployment
+
+
+def _resolve_or_register_cluster_model(pool, deployment: ClusterDeployment, estimated_size: int | None = None) -> str:
+    try:
+        return pool.resolve_cluster_model_id(deployment.model)
+    except ModelNotFoundError:
+        register = getattr(pool, "register_cluster_model", None)
+        if not callable(register):
+            raise
+        if estimated_size is None:
+            estimated_size = sum(
+                assignment.planned_weight_bytes
+                for assignment in deployment.assignments
+            )
+        model_id, _ = register(deployment.model, estimated_size=estimated_size)
+        return model_id
+
+
+@router.delete("/deployments/{deployment_id}")
+async def deactivate_cluster_deployment(deployment_id: str, local_only: bool = False):
+    """Stop the resident cluster, then disable future distributed loads."""
+
+    registry, deployment = await _get_registered_deployment(deployment_id)
     try:
         pool = _engine_pool()
         try:
@@ -3020,10 +3018,7 @@ async def deactivate_cluster_deployment(deployment_id: str, local_only: bool = F
 async def unload_cluster_deployment(deployment_id: str):
     """Release resident ranks while keeping the signed deployment configured."""
 
-    registry = get_cluster_registry()
-    deployment = await asyncio.to_thread(registry.get, deployment_id)
-    if deployment is None:
-        raise HTTPException(status_code=404, detail="cluster deployment not found")
+    _, deployment = await _get_registered_deployment(deployment_id)
     model_id = None
     try:
         pool = _engine_pool()
@@ -3064,26 +3059,10 @@ async def unload_cluster_deployment(deployment_id: str):
 async def load_cluster_deployment(deployment_id: str):
     """Load a configured deployment and prove all ranks with a short canary."""
 
-    registry = get_cluster_registry()
-    deployment = await asyncio.to_thread(registry.get, deployment_id)
-    if deployment is None:
-        raise HTTPException(status_code=404, detail="cluster deployment not found")
+    _, deployment = await _get_registered_deployment(deployment_id)
     try:
         pool = _engine_pool()
-        try:
-            model_id = pool.resolve_cluster_model_id(deployment.model)
-        except ModelNotFoundError:
-            register = getattr(pool, "register_cluster_model", None)
-            if not callable(register):
-                raise
-            estimated_size = sum(
-                assignment.planned_weight_bytes
-                for assignment in deployment.assignments
-            )
-            model_id, _ = register(
-                deployment.model,
-                estimated_size=estimated_size,
-            )
+        model_id = _resolve_or_register_cluster_model(pool, deployment)
         entry = pool.get_entry(model_id)
         resident = getattr(entry, "engine", None) if entry is not None else None
         if resident is not None and (

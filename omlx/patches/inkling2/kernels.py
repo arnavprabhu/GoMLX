@@ -50,6 +50,32 @@ def _fits_threadgroup(key, launch) -> bool:
     return ok
 
 
+def _attn_res_weights_msl(tg_expr: str) -> str:
+    return f"""
+    threadgroup float red[NS * Q][{tg_expr} / 32];
+    for (uint i = 0; i < NS * Q; ++i) {{
+        float v = simd_sum(acc[i]);
+        if (lane == 0 && sg < {tg_expr} / 32) red[i][sg] = v;
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float w[NS * Q];
+    for (uint i = 0; i < NS * Q; ++i) {{
+        float t = 0.0f;
+        for (uint j = 0; j < {tg_expr} / 32; ++j) t += red[i][j];
+        w[i] = t * scale[0];
+    }}
+    for (uint qi = 0; qi < Q; ++qi) {{
+        float m = -INFINITY;
+        for (uint n = 0; n < NS; ++n) m = max(m, w[n * Q + qi]);
+        float z = 0.0f;
+        for (uint n = 0; n < NS; ++n) {{
+            w[n * Q + qi] = metal::exp(w[n * Q + qi] - m);
+            z += w[n * Q + qi];
+        }}
+        for (uint n = 0; n < NS; ++n) w[n * Q + qi] /= z;
+    }}"""
+
+
 def _attn_res_kernel(blocks: int, queries: int):
     """Fused depth mixing for ``blocks`` completed blocks plus the partial sum.
 
@@ -85,28 +111,7 @@ def _attn_res_kernel(blocks: int, queries: int):
 {dots}
         }}
     }}
-    threadgroup float red[NS * Q][TG / 32];
-    for (uint i = 0; i < NS * Q; ++i) {{
-        float v = simd_sum(acc[i]);
-        if (lane == 0) red[i][sg] = v;
-    }}
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float w[NS * Q];
-    for (uint i = 0; i < NS * Q; ++i) {{
-        float t = 0.0f;
-        for (uint j = 0; j < TG / 32; ++j) t += red[i][j];
-        w[i] = t * scale[0];
-    }}
-    for (uint qi = 0; qi < Q; ++qi) {{
-        float m = -INFINITY;
-        for (uint n = 0; n < NS; ++n) m = max(m, w[n * Q + qi]);
-        float z = 0.0f;
-        for (uint n = 0; n < NS; ++n) {{
-            w[n * Q + qi] = metal::exp(w[n * Q + qi] - m);
-            z += w[n * Q + qi];
-        }}
-        for (uint n = 0; n < NS; ++n) w[n * Q + qi] /= z;
-    }}
+{_attn_res_weights_msl("TG")}
     for (uint h = tid; h < H; h += TG) {{
 {loads}
         for (uint qi = 0; qi < Q; ++qi) {{
@@ -349,28 +354,7 @@ def _attn_res_fused_kernel(
             }}
         }}
     }}
-    threadgroup float red[NS * Q][TGM / 32];
-    for (uint i = 0; i < NS * Q; ++i) {{
-        float v = simd_sum(acc[i]);
-        if (lane == 0 && sg < TGM / 32) red[i][sg] = v;
-    }}
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float w[NS * Q];
-    for (uint i = 0; i < NS * Q; ++i) {{
-        float t = 0.0f;
-        for (uint j = 0; j < TGM / 32; ++j) t += red[i][j];
-        w[i] = t * scale[0];
-    }}
-    for (uint qi = 0; qi < Q; ++qi) {{
-        float m = -INFINITY;
-        for (uint n = 0; n < NS; ++n) m = max(m, w[n * Q + qi]);
-        float z = 0.0f;
-        for (uint n = 0; n < NS; ++n) {{
-            w[n * Q + qi] = metal::exp(w[n * Q + qi] - m);
-            z += w[n * Q + qi];
-        }}
-        for (uint n = 0; n < NS; ++n) w[n * Q + qi] /= z;
-    }}
+{_attn_res_weights_msl("TGM")}
 {output}
 """
     inputs = [*srcs, "partial", "query", "scale", "eps"]
@@ -889,241 +873,12 @@ def _decode_attention(q, k, v, rel, sink, scale, window):
 # in four simdgroups (8 rows each) over 16-key tiles staged in half. Scores
 # live in the log2 domain; each row's online softmax starts from its sink
 # logit, so the zero-value sink is exact without an extra key.
-_FLASH_SOURCE = """
-    constexpr int BQ = 32;
-    constexpr int BK = 16;
-    constexpr int NT = 128;
-    constexpr float LOG2E = 1.4426950408889634f;
-    // The fixed-trip loops over head-dim and key fragments are unrolled in
-    // full: left to the compiler, the simdgroup matrix arrays they index
-    // spill on M1 and the kernel runs 20-25% slower.
-    const uint tid = thread_position_in_threadgroup.x;
-    const uint sg = tid / 32;
-    const uint lane = tid % 32;
-    const int qt = threadgroup_position_in_grid.x;
-    const int h = threadgroup_position_in_grid.y;
-    const int b = threadgroup_position_in_grid.z;
-    const int L = dims[0];
-    const int S = dims[1];
-    const int lp = dims[2 + b];
-    const int hk = h / (HQ / HKV);
-    const int q0 = qt * BQ;
-    const short qid = lane / 4;
-    const short fm = (qid & 4) + ((lane / 2) % 4);
-    const short fn = (qid & 2) * 2 + (lane % 2) * 2;
-    const int row = q0 + int(sg) * 8 + fm;
-    const bool row_ok = row < L;
-    const int a_row = S - L + row;
-    const float qscale = scale[0] * LOG2E;
-
-    // Q, K and V are FP16, or BF16 values within half's range (L2-clipped
-    // q/k, unit-RMS v), so staging them in half is exact; scores accumulate
-    // in FP32 and the softmax scale is applied there. K is stored transposed
-    // and both tiles are padded by 16 bytes per row against bank conflicts.
-    constexpr int LDK = BK + 8;
-    constexpr int LDV = D + 8;
-    threadgroup half Ks[D * LDK];
-    threadgroup half Vs[BK * LDV];
-
-    simdgroup_half8x8 Qf[D / 8];
-    #pragma clang loop unroll(full)
-    for (int db = 0; db < D / 8; ++db) {
-        float2 qv = float2(0.0f);
-        if (row_ok) {
-            const device T* qp = q + b * q_strides[0] + h * q_strides[1]
-                + row * q_strides[2] + (db * 8 + fn) * q_strides[3];
-            qv = float2(float(qp[0]), float(qp[q_strides[3]]));
-        }
-        Qf[db].thread_elements()[0] = half(qv.x);
-        Qf[db].thread_elements()[1] = half(qv.y);
-    }
-    simdgroup_float8x8 Of[D / 8];
-    #pragma clang loop unroll(full)
-    for (int db = 0; db < D / 8; ++db) {
-        Of[db] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    }
-    float m = row_ok ? float(sink[(b * L + row) * HQ + h]) * LOG2E : 0.0f;
-    float l = 1.0f;
-    const device T* relp = rel + ((size_t)(b * L + (row_ok ? row : 0)) * HQ + h) * R;
-
-    const int a_first = S - L + q0;
-    const int a_last = S - L + min(q0 + BQ, L) - 1;
-    int lo = WINDOW > 0 ? max(0, a_first - WINDOW + 1) : 0;
-    lo = max(lo, lp);
-    const int k_begin = (lo / BK) * BK;
-    const device T* kb_ptr = k + b * k_strides[0] + hk * k_strides[1];
-    const device T* vb_ptr = v + b * v_strides[0] + hk * v_strides[1];
-    const bool vec_kv = k_strides[3] == 1 && v_strides[3] == 1;
-
-    for (int k0 = k_begin; k0 <= a_last; k0 += BK) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (vec_kv) {
-            // 8 BF16 or FP16 values (16 bytes) per load.
-            for (int c = tid; c < BK * D / 8; c += NT) {
-                const int r = c / (D / 8);
-                const int col = (c % (D / 8)) * 8;
-                const int key = k0 + r;
-                uint4 kw = uint4(0);
-                uint4 vw = uint4(0);
-                if (key < S) {
-                    kw = *(const device uint4*)(kb_ptr + key * k_strides[2] + col);
-                    vw = *(const device uint4*)(vb_ptr + key * v_strides[2] + col);
-                }
-                threadgroup half* kd = Ks + col * LDK + r;
-                threadgroup half* vd = Vs + r * LDV + col;
-                if (IS_BF16) {
-                    #pragma clang loop unroll(full)
-                    for (int j = 0; j < 4; ++j) {
-                        kd[(2 * j) * LDK] = half(as_type<float>(kw[j] << 16));
-                        kd[(2 * j + 1) * LDK] = half(as_type<float>(kw[j] & 0xFFFF0000u));
-                        vd[2 * j] = half(as_type<float>(vw[j] << 16));
-                        vd[2 * j + 1] = half(as_type<float>(vw[j] & 0xFFFF0000u));
-                    }
-                } else {
-                    // FP16 activations (M1/M2 recast): the words already hold halves.
-                    #pragma clang loop unroll(full)
-                    for (int j = 0; j < 4; ++j) {
-                        const half2 k2 = as_type<half2>(kw[j]);
-                        const half2 v2 = as_type<half2>(vw[j]);
-                        kd[(2 * j) * LDK] = k2.x;
-                        kd[(2 * j + 1) * LDK] = k2.y;
-                        vd[2 * j] = v2.x;
-                        vd[2 * j + 1] = v2.y;
-                    }
-                }
-            }
-        } else {
-            for (int c = tid; c < BK * D; c += NT) {
-                const int r = c / D;
-                const int col = c % D;
-                const int key = k0 + r;
-                float kv = 0.0f;
-                float vv = 0.0f;
-                if (key < S) {
-                    kv = float(kb_ptr[key * k_strides[2] + col * k_strides[3]]);
-                    vv = float(vb_ptr[key * v_strides[2] + col * v_strides[3]]);
-                }
-                Ks[col * LDK + r] = half(kv);
-                Vs[r * LDV + col] = half(vv);
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (q0 + int(sg) * 8 >= L) {
-            continue;
-        }
-
-        simdgroup_float8x8 Sf[BK / 8];
-        #pragma clang loop unroll(full)
-        for (int kb = 0; kb < BK / 8; ++kb) {
-            Sf[kb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-            #pragma clang loop unroll(full)
-            for (int db = 0; db < D / 8; ++db) {
-                simdgroup_half8x8 Kt;
-                simdgroup_load(Kt, Ks + db * 8 * LDK + kb * 8, LDK);
-                simdgroup_multiply_accumulate(Sf[kb], Qf[db], Kt, Sf[kb]);
-            }
-        }
-
-        float rmax = -INFINITY;
-        // Full-attention tiles that every row sees whole and past the bias
-        // band need neither the mask nor the band: only the scale applies.
-        const bool plain = WINDOW == 0 && q0 + BQ <= L && k0 >= lp
-            && k0 + BK <= S && a_first - (k0 + BK - 1) >= R;
-        if (plain) {
-            #pragma clang loop unroll(full)
-            for (int kb = 0; kb < BK / 8; ++kb) {
-                #pragma clang loop unroll(full)
-                for (int e = 0; e < 2; ++e) {
-                    const float s = Sf[kb].thread_elements()[e] * qscale;
-                    Sf[kb].thread_elements()[e] = s;
-                    rmax = max(rmax, s);
-                }
-            }
-        } else {
-            #pragma clang loop unroll(full)
-            for (int kb = 0; kb < BK / 8; ++kb) {
-                #pragma clang loop unroll(full)
-                for (int e = 0; e < 2; ++e) {
-                    const int key = k0 + kb * 8 + fn + e;
-                    const int d = a_row - key;
-                    const bool vis = row_ok && d >= 0 && key >= lp
-                        && (WINDOW == 0 || d < WINDOW);
-                    float s = Sf[kb].thread_elements()[e] * qscale;
-                    if (vis) {
-                        if (d < R) {
-                            s += float(relp[d]) * LOG2E;
-                        }
-                    } else {
-                        s = -INFINITY;
-                    }
-                    Sf[kb].thread_elements()[e] = s;
-                    rmax = max(rmax, s);
-                }
-            }
-        }
-        rmax = max(rmax, simd_shuffle_xor(rmax, 1));
-        rmax = max(rmax, simd_shuffle_xor(rmax, 8));
-        const float m_new = max(m, rmax);
-        const float factor = fast::exp2(m - m_new);
-        float rsum = 0.0f;
-        simdgroup_half8x8 Pf[BK / 8];
-        #pragma clang loop unroll(full)
-        for (int kb = 0; kb < BK / 8; ++kb) {
-            #pragma clang loop unroll(full)
-            for (int e = 0; e < 2; ++e) {
-                const float p = fast::exp2(Sf[kb].thread_elements()[e] - m_new);
-                Pf[kb].thread_elements()[e] = half(p);
-                rsum += p;
-            }
-        }
-        rsum += simd_shuffle_xor(rsum, 1);
-        rsum += simd_shuffle_xor(rsum, 8);
-        l = l * factor + rsum;
-        m = m_new;
-        #pragma clang loop unroll(full)
-        for (int db = 0; db < D / 8; ++db) {
-            Of[db].thread_elements()[0] *= factor;
-            Of[db].thread_elements()[1] *= factor;
-            #pragma clang loop unroll(full)
-            for (int kb = 0; kb < BK / 8; ++kb) {
-                simdgroup_half8x8 Vm;
-                simdgroup_load(Vm, Vs + kb * 8 * LDV + db * 8, LDV);
-                simdgroup_multiply_accumulate(Of[db], Pf[kb], Vm, Of[db]);
-            }
-        }
-    }
-
-    if (row_ok) {
-        const float inv = 1.0f / l;
-        device T* op = out + ((size_t)(b * L + row) * HQ + h) * D;
-        #pragma clang loop unroll(full)
-        for (int db = 0; db < D / 8; ++db) {
-            op[db * 8 + fn] = T(Of[db].thread_elements()[0] * inv);
-            op[db * 8 + fn + 1] = T(Of[db].thread_elements()[1] * inv);
-        }
-    }
-"""
-_flash_kernel = None
-# Shorter query blocks take the decode kernel when batched or left-padded,
-# else SDPA.
-_FLASH_MIN_QUERIES = 32
-
-
-# FlashDecoding for batched or left-padded decode-sized query blocks (decode
-# steps and verify): the bias band, the window and the sink are applied in the kernel,
-# so no mask is built and K/V are read in place. One threadgroup reduces one
-# chunk of CHUNK backward distances of one (row, position, KV head) to a
-# partial, and a second kernel folds the partials into the sink, nearest chunk
-# first. The tiling depends only on how many keys a query sees, so a batched
-# verify row has the bits of the same token's batched decode step.
-_DECODE_PART_SOURCE = """
-    constexpr int BK = 16;
-    constexpr int NT = NSG * 32;
-    constexpr float LOG2E = 1.4426950408889634f;
-    // Fixed-trip fragment loops are unrolled in full, as in _FLASH_SOURCE.
-    const uint tid = thread_position_in_threadgroup.x;
-    const uint sg = tid / 32;
-    const uint lane = tid % 32;
+def _build_attn_source(is_decode: bool) -> str:
+    """Build rel-bias + sink attention source for prefill flash and decode-part passes."""
+    if is_decode:
+        nt = "NSG * 32"
+        row_var = "pos"
+        setup = """
     const int chunk = threadgroup_position_in_grid.x;
     const int gy = threadgroup_position_in_grid.y;
     const int b = threadgroup_position_in_grid.z;
@@ -1140,10 +895,6 @@ _DECODE_PART_SOURCE = """
     const int g = int(sg) * 8 + fm;
     const bool row_ok = g < G;
     const int h = hk * G + (row_ok ? g : 0);
-    // Slots count back from utop. Full-attention rows put it a multiple of
-    // CHUNK above the newest real key, so tiles sit on absolute key positions
-    // and a verify row is tiled exactly as the decode step of its token.
-    // Windowed rows count from their own key: their cache drops old keys.
     const int a = S - L + pos;
     const int ua = a - lp;
     const int utop = WINDOW > 0 ? ua + 1 : ((max(S - 1 - lp, 0)) / CHUNK + 1) * CHUNK;
@@ -1154,113 +905,19 @@ _DECODE_PART_SOURCE = """
     const int d_begin = chunk * CHUNK;
     const int d_end = ua < 0 ? d_begin : min(d_begin + CHUNK, row_end);
     const int d_start = max(d_begin, max(e_lo, 0) / BK * BK);
-    const float qscale = scale[0] * LOG2E;
-
-    // As in the prefill kernel: tiles staged in half (exact for FP16 and for
-    // the BF16 values attention sees), K transposed, both padded.
-    constexpr int LDK = BK + 8;
-    constexpr int LDV = D + 8;
-    threadgroup half Ks[D * LDK];
-    threadgroup half Vs[BK * LDV];
-
-    simdgroup_half8x8 Qf[D / 8];
-    #pragma clang loop unroll(full)
-    for (int db = 0; db < D / 8; ++db) {
-        float2 qv = float2(0.0f);
-        if (row_ok) {
-            const device T* qp = q + b * q_strides[0] + h * q_strides[1]
-                + pos * q_strides[2] + (db * 8 + fn) * q_strides[3];
-            qv = float2(float(qp[0]), float(qp[q_strides[3]]));
-        }
-        Qf[db].thread_elements()[0] = half(qv.x);
-        Qf[db].thread_elements()[1] = half(qv.y);
-    }
-    simdgroup_float8x8 Of[D / 8];
-    #pragma clang loop unroll(full)
-    for (int db = 0; db < D / 8; ++db) {
-        Of[db] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    }
-    float m = 0.0f;
-    float l = 0.0f;
-    const device T* relp = rel + ((size_t)(b * L + pos) * HQ + h) * R;
-    const device T* kb_ptr = k + b * k_strides[0] + hk * k_strides[1];
-    const device T* vb_ptr = v + b * v_strides[0] + hk * v_strides[1];
-    // The vector load reads 16 bytes at a 16-byte address: a view whose rows
-    // or base sit elsewhere takes the scalar loop.
-    const bool vec_kv = k_strides[3] == 1 && v_strides[3] == 1
-        && (k_strides[2] & 7) == 0 && (v_strides[2] & 7) == 0
-        && (uintptr_t(kb_ptr) & 15) == 0 && (uintptr_t(vb_ptr) & 15) == 0;
-
-    // Slot r of a tile is the key at distance d0 + r.
-    for (int d0 = d_start; d0 < d_end; d0 += BK) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (vec_kv) {
-            for (int c = tid; c < BK * D / 8; c += NT) {
-                const int r = c / (D / 8);
-                const int col = (c % (D / 8)) * 8;
-                uint4 kw = uint4(0);
-                uint4 vw = uint4(0);
-                if (d0 + r < d_end && d0 + r >= e_lo) {
-                    const int key = lp + utop - 1 - d0 - r;
-                    kw = *(const device uint4*)(kb_ptr + key * k_strides[2] + col);
-                    vw = *(const device uint4*)(vb_ptr + key * v_strides[2] + col);
-                }
-                threadgroup half* kd = Ks + col * LDK + r;
-                threadgroup half* vd = Vs + r * LDV + col;
-                if (IS_BF16) {
-                    #pragma clang loop unroll(full)
-                    for (int j = 0; j < 4; ++j) {
-                        kd[(2 * j) * LDK] = half(as_type<float>(kw[j] << 16));
-                        kd[(2 * j + 1) * LDK] = half(as_type<float>(kw[j] & 0xFFFF0000u));
-                        vd[2 * j] = half(as_type<float>(vw[j] << 16));
-                        vd[2 * j + 1] = half(as_type<float>(vw[j] & 0xFFFF0000u));
-                    }
-                } else {
-                    #pragma clang loop unroll(full)
-                    for (int j = 0; j < 4; ++j) {
-                        const half2 k2 = as_type<half2>(kw[j]);
-                        const half2 v2 = as_type<half2>(vw[j]);
-                        kd[(2 * j) * LDK] = k2.x;
-                        kd[(2 * j + 1) * LDK] = k2.y;
-                        vd[2 * j] = v2.x;
-                        vd[2 * j + 1] = v2.y;
-                    }
-                }
-            }
-        } else {
-            for (int c = tid; c < BK * D; c += NT) {
-                const int r = c / D;
-                const int col = c % D;
-                float kv = 0.0f;
-                float vv = 0.0f;
-                if (d0 + r < d_end && d0 + r >= e_lo) {
-                    const int key = lp + utop - 1 - d0 - r;
-                    kv = float(kb_ptr[key * k_strides[2] + col * k_strides[3]]);
-                    vv = float(vb_ptr[key * v_strides[2] + col * v_strides[3]]);
-                }
-                Ks[col * LDK + r] = half(kv);
-                Vs[r * LDV + col] = half(vv);
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (int(sg) * 8 >= G) {
-            continue;
-        }
-
-        simdgroup_float8x8 Sf[BK / 8];
-        #pragma clang loop unroll(full)
-        for (int kb = 0; kb < BK / 8; ++kb) {
-            Sf[kb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-            #pragma clang loop unroll(full)
-            for (int db = 0; db < D / 8; ++db) {
-                simdgroup_half8x8 Kt;
-                simdgroup_load(Kt, Ks + db * 8 * LDK + kb * 8, LDK);
-                simdgroup_multiply_accumulate(Sf[kb], Qf[db], Kt, Sf[kb]);
-            }
-        }
-
-        // A tile may hold no key this row sees; rmax then stays -FLT_MAX and
-        // the tile leaves m, l and O unchanged.
+    const float qscale = scale[0] * LOG2E;"""
+        sink_init = "    float m = 0.0f;\n    float l = 0.0f;"
+        relp_expr = "rel + ((size_t)(b * L + pos) * HQ + h) * R"
+        vec_check = (
+            "const bool vec_kv = k_strides[3] == 1 && v_strides[3] == 1\n"
+            "        && (k_strides[2] & 7) == 0 && (v_strides[2] & 7) == 0\n"
+            "        && (uintptr_t(kb_ptr) & 15) == 0 && (uintptr_t(vb_ptr) & 15) == 0;"
+        )
+        loop_hdr = "    for (int d0 = d_start; d0 < d_end; d0 += BK) {"
+        kv_cond = "d0 + r < d_end && d0 + r >= e_lo"
+        kv_key = "lp + utop - 1 - d0 - r"
+        sg_skip = "        if (int(sg) * 8 >= G) {\n            continue;\n        }"
+        softmax_src = """
         float sc[BK / 4];
         float rmax = -FLT_MAX;
         #pragma clang loop unroll(full)
@@ -1270,13 +927,9 @@ _DECODE_PART_SOURCE = """
                 const int dd = d0 + kb * 8 + fn + e;
                 const int d = dd - shift;
                 float s = Sf[kb].thread_elements()[e] * qscale;
-                if (d >= 0 && d < R) {
-                    s += float(relp[d]) * LOG2E;
-                }
+                if (d >= 0 && d < R) s += float(relp[d]) * LOG2E;
                 sc[kb * 2 + e] = s;
-                if (dd < row_end && d >= 0 && (WINDOW == 0 || d < WINDOW)) {
-                    rmax = max(rmax, s);
-                }
+                if (dd < row_end && d >= 0 && (WINDOW == 0 || d < WINDOW)) rmax = max(rmax, s);
             }
         }
         rmax = max(rmax, simd_shuffle_xor(rmax, 1));
@@ -1297,39 +950,224 @@ _DECODE_PART_SOURCE = """
                 Pf[kb].thread_elements()[e] = half(p);
                 rsum += p;
             }
-        }
-        rsum += simd_shuffle_xor(rsum, 1);
-        rsum += simd_shuffle_xor(rsum, 8);
-        l = l * factor + rsum;
-        m = m_new;
-        #pragma clang loop unroll(full)
-        for (int db = 0; db < D / 8; ++db) {
-            Of[db].thread_elements()[0] *= factor;
-            Of[db].thread_elements()[1] *= factor;
-            #pragma clang loop unroll(full)
-            for (int kb = 0; kb < BK / 8; ++kb) {
-                simdgroup_half8x8 Vm;
-                simdgroup_load(Vm, Vs + kb * 8 * LDV + db * 8, LDV);
-                simdgroup_multiply_accumulate(Of[db], Pf[kb], Vm, Of[db]);
-            }
-        }
-    }
-
+        }"""
+        epilogue = """
     if (row_ok) {
-        // A chunk past the query's keys leaves l == 0 and is skipped.
         const size_t slot = (((size_t)b * HQ + h) * L + pos) * NS + chunk;
-        if (fn == 0) {
-            part_m[slot] = m;
-            part_l[slot] = l;
-        }
+        if (fn == 0) { part_m[slot] = m; part_l[slot] = l; }
         device float* op = part_o + slot * D;
         #pragma clang loop unroll(full)
         for (int db = 0; db < D / 8; ++db) {
             op[db * 8 + fn] = Of[db].thread_elements()[0];
             op[db * 8 + fn + 1] = Of[db].thread_elements()[1];
         }
-    }
+    }"""
+    else:
+        nt = "128"
+        row_var = "row"
+        setup = """
+    constexpr int BQ = 32;
+    const int qt = threadgroup_position_in_grid.x;
+    const int h = threadgroup_position_in_grid.y;
+    const int b = threadgroup_position_in_grid.z;
+    const int L = dims[0];
+    const int S = dims[1];
+    const int lp = dims[2 + b];
+    const int hk = h / (HQ / HKV);
+    const int q0 = qt * BQ;
+    const short qid = lane / 4;
+    const short fm = (qid & 4) + ((lane / 2) % 4);
+    const short fn = (qid & 2) * 2 + (lane % 2) * 2;
+    const int row = q0 + int(sg) * 8 + fm;
+    const bool row_ok = row < L;
+    const int a_row = S - L + row;
+    const float qscale = scale[0] * LOG2E;
+    const int a_first = S - L + q0;
+    const int a_last = S - L + min(q0 + BQ, L) - 1;
+    int lo = max(WINDOW > 0 ? max(0, a_first - WINDOW + 1) : 0, lp);
+    const int k_begin = (lo / BK) * BK;"""
+        sink_init = """
+    float m = row_ok ? float(sink[(b * L + row) * HQ + h]) * LOG2E : 0.0f;
+    float l = 1.0f;"""
+        relp_expr = "rel + ((size_t)(b * L + (row_ok ? row : 0)) * HQ + h) * R"
+        vec_check = "const bool vec_kv = k_strides[3] == 1 && v_strides[3] == 1;"
+        loop_hdr = "    for (int k0 = k_begin; k0 <= a_last; k0 += BK) {"
+        kv_cond = "k0 + r < S"
+        kv_key = "k0 + r"
+        sg_skip = "        if (q0 + int(sg) * 8 >= L) {\n            continue;\n        }"
+        softmax_src = """
+        float rmax = -INFINITY;
+        const bool plain = WINDOW == 0 && q0 + BQ <= L && k0 >= lp && k0 + BK <= S && a_first - (k0 + BK - 1) >= R;
+        if (plain) {
+            #pragma clang loop unroll(full)
+            for (int kb = 0; kb < BK / 8; ++kb) {
+                #pragma clang loop unroll(full)
+                for (int e = 0; e < 2; ++e) {
+                    const float s = Sf[kb].thread_elements()[e] * qscale;
+                    Sf[kb].thread_elements()[e] = s;
+                    rmax = max(rmax, s);
+                }
+            }
+        } else {
+            #pragma clang loop unroll(full)
+            for (int kb = 0; kb < BK / 8; ++kb) {
+                #pragma clang loop unroll(full)
+                for (int e = 0; e < 2; ++e) {
+                    const int key = k0 + kb * 8 + fn + e;
+                    const int d = a_row - key;
+                    const bool vis = row_ok && d >= 0 && key >= lp && (WINDOW == 0 || d < WINDOW);
+                    float s = Sf[kb].thread_elements()[e] * qscale;
+                    if (vis) { if (d < R) s += float(relp[d]) * LOG2E; } else { s = -INFINITY; }
+                    Sf[kb].thread_elements()[e] = s;
+                    rmax = max(rmax, s);
+                }
+            }
+        }
+        rmax = max(rmax, simd_shuffle_xor(rmax, 1));
+        rmax = max(rmax, simd_shuffle_xor(rmax, 8));
+        const float m_new = max(m, rmax);
+        const float factor = fast::exp2(m - m_new);
+        float rsum = 0.0f;
+        simdgroup_half8x8 Pf[BK / 8];
+        #pragma clang loop unroll(full)
+        for (int kb = 0; kb < BK / 8; ++kb) {
+            #pragma clang loop unroll(full)
+            for (int e = 0; e < 2; ++e) {
+                const float p = fast::exp2(Sf[kb].thread_elements()[e] - m_new);
+                Pf[kb].thread_elements()[e] = half(p);
+                rsum += p;
+            }
+        }"""
+        epilogue = """
+    if (row_ok) {
+        const float inv = 1.0f / l;
+        device T* op = out + ((size_t)(b * L + row) * HQ + h) * D;
+        #pragma clang loop unroll(full)
+        for (int db = 0; db < D / 8; ++db) {
+            op[db * 8 + fn] = T(Of[db].thread_elements()[0] * inv);
+            op[db * 8 + fn + 1] = T(Of[db].thread_elements()[1] * inv);
+        }
+    }"""
+
+    return f"""
+    constexpr int BK = 16;
+    constexpr int NT = {nt};
+    constexpr float LOG2E = 1.4426950408889634f;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint sg = tid / 32;
+    const uint lane = tid % 32;
+{setup}
+    constexpr int LDK = BK + 8;
+    constexpr int LDV = D + 8;
+    threadgroup half Ks[D * LDK];
+    threadgroup half Vs[BK * LDV];
+
+    simdgroup_half8x8 Qf[D / 8];
+    #pragma clang loop unroll(full)
+    for (int db = 0; db < D / 8; ++db) {{
+        float2 qv = float2(0.0f);
+        if (row_ok) {{
+            const device T* qp = q + b * q_strides[0] + h * q_strides[1]
+                + {row_var} * q_strides[2] + (db * 8 + fn) * q_strides[3];
+            qv = float2(float(qp[0]), float(qp[q_strides[3]]));
+        }}
+        Qf[db].thread_elements()[0] = half(qv.x);
+        Qf[db].thread_elements()[1] = half(qv.y);
+    }}
+    simdgroup_float8x8 Of[D / 8];
+    #pragma clang loop unroll(full)
+    for (int db = 0; db < D / 8; ++db) {{
+        Of[db] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }}
+{sink_init}
+    const device T* relp = {relp_expr};
+    const device T* kb_ptr = k + b * k_strides[0] + hk * k_strides[1];
+    const device T* vb_ptr = v + b * v_strides[0] + hk * v_strides[1];
+    {vec_check}
+
+{loop_hdr}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (vec_kv) {{
+            for (int c = tid; c < BK * D / 8; c += NT) {{
+                const int r = c / (D / 8);
+                const int col = (c % (D / 8)) * 8;
+                uint4 kw = uint4(0), vw = uint4(0);
+                if ({kv_cond}) {{
+                    const int key = {kv_key};
+                    kw = *(const device uint4*)(kb_ptr + key * k_strides[2] + col);
+                    vw = *(const device uint4*)(vb_ptr + key * v_strides[2] + col);
+                }}
+                threadgroup half* kd = Ks + col * LDK + r;
+                threadgroup half* vd = Vs + r * LDV + col;
+                if (IS_BF16) {{
+                    #pragma clang loop unroll(full)
+                    for (int j = 0; j < 4; ++j) {{
+                        kd[(2 * j) * LDK] = half(as_type<float>(kw[j] << 16));
+                        kd[(2 * j + 1) * LDK] = half(as_type<float>(kw[j] & 0xFFFF0000u));
+                        vd[2 * j] = half(as_type<float>(vw[j] << 16));
+                        vd[2 * j + 1] = half(as_type<float>(vw[j] & 0xFFFF0000u));
+                    }}
+                }} else {{
+                    #pragma clang loop unroll(full)
+                    for (int j = 0; j < 4; ++j) {{
+                        const half2 k2 = as_type<half2>(kw[j]), v2 = as_type<half2>(vw[j]);
+                        kd[(2 * j) * LDK] = k2.x; kd[(2 * j + 1) * LDK] = k2.y;
+                        vd[2 * j] = v2.x; vd[2 * j + 1] = v2.y;
+                    }}
+                }}
+            }}
+        }} else {{
+            for (int c = tid; c < BK * D; c += NT) {{
+                const int r = c / D, col = c % D;
+                float kv = 0.0f, vv = 0.0f;
+                if ({kv_cond}) {{
+                    const int key = {kv_key};
+                    kv = float(kb_ptr[key * k_strides[2] + col * k_strides[3]]);
+                    vv = float(vb_ptr[key * v_strides[2] + col * v_strides[3]]);
+                }}
+                Ks[col * LDK + r] = half(kv);
+                Vs[r * LDV + col] = half(vv);
+            }}
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+{sg_skip}
+
+        simdgroup_float8x8 Sf[BK / 8];
+        #pragma clang loop unroll(full)
+        for (int kb = 0; kb < BK / 8; ++kb) {{
+            Sf[kb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            #pragma clang loop unroll(full)
+            for (int db = 0; db < D / 8; ++db) {{
+                simdgroup_half8x8 Kt;
+                simdgroup_load(Kt, Ks + db * 8 * LDK + kb * 8, LDK);
+                simdgroup_multiply_accumulate(Sf[kb], Qf[db], Kt, Sf[kb]);
+            }}
+        }}
+{softmax_src}
+        rsum += simd_shuffle_xor(rsum, 1);
+        rsum += simd_shuffle_xor(rsum, 8);
+        l = l * factor + rsum;
+        m = m_new;
+        #pragma clang loop unroll(full)
+        for (int db = 0; db < D / 8; ++db) {{
+            Of[db].thread_elements()[0] *= factor;
+            Of[db].thread_elements()[1] *= factor;
+            #pragma clang loop unroll(full)
+            for (int kb = 0; kb < BK / 8; ++kb) {{
+                simdgroup_half8x8 Vm;
+                simdgroup_load(Vm, Vs + kb * 8 * LDV + db * 8, LDV);
+                simdgroup_multiply_accumulate(Of[db], Pf[kb], Vm, Of[db]);
+            }}
+        }}
+    }}
+{epilogue}
 """
+
+
+_FLASH_SOURCE = _build_attn_source(False)
+_flash_kernel = None
+_FLASH_MIN_QUERIES = 32
+_DECODE_PART_SOURCE = _build_attn_source(True)
 
 # One simdgroup per query: the online softmax over its chunk partials,
 # starting from the zero-value sink. L and NS are read at run time, so new
@@ -2593,7 +2431,7 @@ inline float omlx_inkling2_padded_moe_rows(
 # Rows below K - 1 only copy the state; the others also compute their token.
 # Each product and sum is its own statement, in the order and precision of
 # short_conv_reference: a fused multiply-add would change the bits.
-_SHORT_CONV_SOURCE = """
+_CONV_WINDOW_SETUP = """
     constexpr int P = K - 1;
     const int c = thread_position_in_grid.x;
     const int y = thread_position_in_grid.y;
@@ -2609,8 +2447,11 @@ _SHORT_CONV_SOURCE = """
     if (y < P) {
         return;
     }
-    const device W* wrow = w + c * w_strides[0];
     const int t = y - P;
+"""
+
+_SHORT_CONV_SOURCE = _CONV_WINDOW_SETUP + """
+    const device W* wrow = w + c * w_strides[0];
     float acc = float(wrow[0]) * omlx_inkling2_padded<T>(srow, ss, xrow, xs, P, t);
     for (int j = 1; j < K; ++j) {
         const float tap = float(wrow[j * w_strides[1]]);
@@ -2651,6 +2492,23 @@ def short_conv_reference(x, w, state, scale, residual=None, out_dtype=None, dtyp
     return out.astype(out_dtype or x.dtype), xp
 
 
+_SHORT_CONV_KERNELS: dict[str, Any] = {}
+
+
+def _get_short_conv_kernel(name: str, extra_inputs: list[str], source: str):
+    kernel = _SHORT_CONV_KERNELS.get(name)
+    if kernel is None:
+        kernel = _SHORT_CONV_KERNELS[name] = mx.fast.metal_kernel(
+            name=name,
+            input_names=["x", "w", "state", "residual", "scale", *extra_inputs],
+            output_names=["out", "xp"],
+            header=_SHORT_CONV_HEADER,
+            source=source,
+            ensure_row_contiguous=False,
+        )
+    return kernel
+
+
 def short_conv(
     x: mx.array,
     w: mx.array,
@@ -2671,26 +2529,17 @@ def short_conv(
     FP32 padded window ``[state, x]``, whose last K-1 rows are the next
     state. Strided inputs are read in place.
     """
-    global _short_conv_kernel
     dtype = dtype or x.dtype
     out_dtype = out_dtype or dtype
     if mx.default_device() != mx.gpu:
         return short_conv_reference(x, w, state, scale, residual, out_dtype, dtype)
-    if _short_conv_kernel is None:
-        _short_conv_kernel = mx.fast.metal_kernel(
-            name="omlx_inkling2_short_conv",
-            input_names=["x", "w", "state", "residual", "scale"],
-            output_names=["out", "xp"],
-            header=_SHORT_CONV_HEADER,
-            source=_SHORT_CONV_SOURCE,
-            ensure_row_contiguous=False,
-        )
+    kernel = _get_short_conv_kernel("omlx_inkling2_short_conv", [], _SHORT_CONV_SOURCE)
     b, length, channels = x.shape
     k = w.shape[-1]
     has_residual = residual is not None
     # Without a residual, x is bound in its place and never read.
     residual = residual if has_residual else x
-    out, xp = _short_conv_kernel(
+    out, xp = kernel(
         inputs=[x, w, state, residual, mx.array([scale], dtype=mx.float32)],
         template=[
             ("T", dtype),
@@ -2709,42 +2558,30 @@ def short_conv(
     return out, xp
 
 
-_SHORT_CONV_MOE_SOURCE = (
-    _SHORT_CONV_SOURCE.replace("const int C = x_shape[2];", "const int C = x_shape[3];")
-    .replace(
+def _short_conv_moe_source(*, rows: bool) -> str:
+    src = _SHORT_CONV_SOURCE.replace(
+        "const int C = x_shape[2];",
+        "const int C = residual_shape[2];" if rows else "const int C = x_shape[3];",
+    )
+    src = src.replace(
         "const device X* xrow = x + b * x_strides[0] + c * x_strides[2];",
-        "const device X* zcol = x + (size_t)b * L * KE * C + c;",
+        "const device X* zcol = x + c;"
+        if rows
+        else "const device X* zcol = x + (size_t)b * L * KE * C + c;",
     )
-    .replace(
-        "const int64_t xs = x_strides[1];",
-        "const auto wt = moe_w + (size_t)b * L * KE;",
+    xs_rep = "const auto wt = moe_w + (size_t)b * L * KE;"
+    if rows:
+        src = src.replace("const int L = x_shape[1];", "const int L = moe_w_shape[1];")
+        xs_rep += "\n    const device uint32_t* brows = rows + (size_t)b * L * KE;"
+    src = src.replace("const int64_t xs = x_strides[1];", xs_rep)
+    padded = (
+        "omlx_inkling2_padded_moe_rows<T, S, X, KE>(srow, ss, zcol, brows, wt, C, P,"
+        if rows
+        else "omlx_inkling2_padded_moe<T, S, X, KE>(srow, ss, zcol, wt, C, P,"
     )
-    .replace(
-        "omlx_inkling2_padded<T>(srow, ss, xrow, xs, P,",
-        "omlx_inkling2_padded_moe<T, S, X, KE>(srow, ss, zcol, wt, C, P,",
-    )
-)
-_SHORT_CONV_MOE_ROWS_SOURCE = (
-    _SHORT_CONV_SOURCE.replace(
-        "const int L = x_shape[1];", "const int L = moe_w_shape[1];"
-    )
-    .replace("const int C = x_shape[2];", "const int C = residual_shape[2];")
-    .replace(
-        "const device X* xrow = x + b * x_strides[0] + c * x_strides[2];",
-        "const device X* zcol = x + c;",
-    )
-    .replace(
-        "const int64_t xs = x_strides[1];",
-        "const auto wt = moe_w + (size_t)b * L * KE;\n"
-        "    const device uint32_t* brows = rows + (size_t)b * L * KE;",
-    )
-    .replace(
-        "omlx_inkling2_padded<T>(srow, ss, xrow, xs, P,",
-        "omlx_inkling2_padded_moe_rows<T, S, X, KE>(srow, ss, zcol, brows, wt, C, P,",
-    )
-)
-_short_conv_moe_kernel = None
-_short_conv_moe_rows_kernel = None
+    return src.replace("omlx_inkling2_padded<T>(srow, ss, xrow, xs, P,", padded)
+
+
 # The weighted sum is MLX's small column reduce only while one threadgroup row
 # holds each expert.
 _MOE_SUM_MAX_EXPERTS = 8
@@ -2764,7 +2601,6 @@ def moe_short_conv(
     in the kernel, or None when unsupported. With ``rows`` (uint32, the row of
     each route of ``weights`` [B, L, K]) ``z`` holds the expert outputs in
     another order, ``[routes, 1, C]``, read in place."""
-    global _short_conv_moe_kernel, _short_conv_moe_rows_kernel
     b, length, experts = weights.shape
     channels = z.shape[-1]
     if mx.default_device() != mx.gpu or experts > _MOE_SUM_MAX_EXPERTS:
@@ -2782,62 +2618,29 @@ def moe_short_conv(
         ("KE", experts),
         ("HAS_RESIDUAL", True),
     ]
-    launch = dict(
+    has_rows = rows is not None
+    kernel = _get_short_conv_kernel(
+        "omlx_inkling2_short_conv_moe_rows" if has_rows else "omlx_inkling2_short_conv_moe",
+        ["moe_w", "rows"] if has_rows else ["moe_w"],
+        _short_conv_moe_source(rows=has_rows),
+    )
+    inputs = [mx.contiguous(z), w, state, residual, mx.array([scale], dtype=mx.float32), mx.contiguous(weights)]
+    if has_rows:
+        inputs.append(rows)
+    return kernel(
+        inputs=inputs,
         template=template,
         grid=(channels, length + k - 1, b),
         threadgroup=(min(channels, 256), 1, 1),
         output_shapes=[(b, length, channels), (b, length + k - 1, channels)],
         output_dtypes=[dtype, mx.float32],
     )
-    scale = mx.array([scale], dtype=mx.float32)
-    if rows is not None:
-        if _short_conv_moe_rows_kernel is None:
-            _short_conv_moe_rows_kernel = mx.fast.metal_kernel(
-                name="omlx_inkling2_short_conv_moe_rows",
-                input_names=["x", "w", "state", "residual", "scale", "moe_w", "rows"],
-                output_names=["out", "xp"],
-                header=_SHORT_CONV_HEADER,
-                source=_SHORT_CONV_MOE_ROWS_SOURCE,
-                ensure_row_contiguous=False,
-            )
-        inputs = [mx.contiguous(z), w, state, residual, scale]
-        inputs += [mx.contiguous(weights), rows]
-        return _short_conv_moe_rows_kernel(inputs=inputs, **launch)
-    if _short_conv_moe_kernel is None:
-        _short_conv_moe_kernel = mx.fast.metal_kernel(
-            name="omlx_inkling2_short_conv_moe",
-            input_names=["x", "w", "state", "residual", "scale", "moe_w"],
-            output_names=["out", "xp"],
-            header=_SHORT_CONV_HEADER,
-            source=_SHORT_CONV_MOE_SOURCE,
-            ensure_row_contiguous=False,
-        )
-    return _short_conv_moe_kernel(
-        inputs=[mx.contiguous(z), w, state, residual, scale, mx.contiguous(weights)],
-        **launch,
-    )
 
 
 # The full-attention k/v conv: per-token taps static_w[lag] + dyn[head, lag],
 # laid out like _SHORT_CONV_SOURCE, with the sum over lags newest first and
 # no rounding before the residual add, as dynamic_conv_reference.
-_DYNAMIC_CONV_SOURCE = """
-    constexpr int P = K - 1;
-    const int c = thread_position_in_grid.x;
-    const int y = thread_position_in_grid.y;
-    const int b = thread_position_in_grid.z;
-    const int L = x_shape[1];
-    const int C = x_shape[2];
-    const device S* srow = state + b * state_strides[0] + c * state_strides[2];
-    const device T* xrow = x + b * x_strides[0] + c * x_strides[2];
-    const int64_t ss = state_strides[1];
-    const int64_t xs = x_strides[1];
-    const float own = omlx_inkling2_padded<T>(srow, ss, xrow, xs, P, y);
-    xp[((size_t)b * (P + L) + y) * C + c] = own;
-    if (y < P) {
-        return;
-    }
-    const int t = y - P;
+_DYNAMIC_CONV_SOURCE = _CONV_WINDOW_SETUP.replace("const device X*", "const device T*") + """
     const int head = c / (C / H);
     const auto drow = dyn + b * dyn_strides[0] + t * dyn_strides[1]
         + head * K * dyn_strides[2];

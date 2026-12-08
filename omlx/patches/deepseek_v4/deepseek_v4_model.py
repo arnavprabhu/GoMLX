@@ -1,7 +1,6 @@
 # Copyright © 2026 Apple Inc.
 
 import logging
-import math
 from dataclasses import dataclass, field
 from functools import lru_cache, partial
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -31,6 +30,8 @@ from omlx.patches.deepseek_v4.verify_attention import (
     steel_rowwise_available,
 )
 from omlx.patches.deepseek_v4.wsdpa_attention import wsdpa_prefill, wsdpa_topk_prefill
+
+from mlx_vlm.models.deepseek_v4.language import DeepseekV4RoPE
 
 from .base import BaseModelArgs, create_attention_mask, scaled_dot_product_attention
 from .cache import CacheList, PoolingCache, RotatingKVCache
@@ -101,16 +102,7 @@ def _batched_m1_attention(
     return exact_attention(queries, key_rows, scale, sinks)
 
 
-# Lightning MTP hosts (num_nextn_predict_layers > 0, MTP active at load) run their
-# one-row decode through the same decode-consistent attention paths as embedded
-# DSpark models, so the exact verify forward reproduces decode bitwise. Switch off
-# with set_lightning_decode_consistent(False) to keep stock decode kernels.
 _LIGHTNING_DECODE_CONSISTENT = True
-
-
-def set_lightning_decode_consistent(flag: bool) -> None:
-    global _LIGHTNING_DECODE_CONSISTENT
-    _LIGHTNING_DECODE_CONSISTENT = bool(flag)
 
 
 def _lightning_decode_consistent(config: Any) -> bool:
@@ -329,6 +321,19 @@ def _score_func(scores: mx.array, func: str) -> mx.array:
     raise ValueError(f"Unsupported DeepSeek-V4 scoring function: {func}")
 
 
+def _finalize_expert_weights(
+    scores: mx.array,
+    inds: mx.array,
+    routed_scaling_factor: float,
+    norm_topk_prob: bool,
+    scoring_func: str,
+) -> mx.array:
+    weights = mx.take_along_axis(scores, inds, axis=-1)
+    if scoring_func != "softmax" and norm_topk_prob:
+        weights = weights / (weights.sum(axis=-1, keepdims=True) + 1e-20)
+    return weights * routed_scaling_factor
+
+
 @mx.compile
 def _expert_select(
     logits: mx.array,
@@ -338,15 +343,12 @@ def _expert_select(
     norm_topk_prob: bool,
     scoring_func: str,
 ) -> Tuple[mx.array, mx.array]:
-    logits = logits.astype(mx.float32)
-    scores = _score_func(logits, scoring_func)
+    scores = _score_func(logits.astype(mx.float32), scoring_func)
     biased = scores + e_score_correction_bias
     inds = mx.argpartition(-biased, kth=top_k - 1, axis=-1)[..., :top_k]
-    weights = mx.take_along_axis(scores, inds, axis=-1)
-    if scoring_func != "softmax" and norm_topk_prob:
-        weights = weights / (weights.sum(axis=-1, keepdims=True) + 1e-20)
-    weights = weights * routed_scaling_factor
-    return inds, weights
+    return inds, _finalize_expert_weights(
+        scores, inds, routed_scaling_factor, norm_topk_prob, scoring_func
+    )
 
 
 @mx.compile
@@ -358,14 +360,11 @@ def _hash_expert_select(
     norm_topk_prob: bool,
     scoring_func: str,
 ) -> Tuple[mx.array, mx.array]:
-    logits = logits.astype(mx.float32)
-    scores = _score_func(logits, scoring_func)
+    scores = _score_func(logits.astype(mx.float32), scoring_func)
     inds = tid2eid[input_ids]
-    weights = mx.take_along_axis(scores, inds, axis=-1)
-    if scoring_func != "softmax" and norm_topk_prob:
-        weights = weights / (weights.sum(axis=-1, keepdims=True) + 1e-20)
-    weights = weights * routed_scaling_factor
-    return inds, weights
+    return inds, _finalize_expert_weights(
+        scores, inds, routed_scaling_factor, norm_topk_prob, scoring_func
+    )
 
 
 @mx.compile
@@ -393,88 +392,7 @@ class LimitedSwiGLU(nn.Module):
         ).astype(dtype)
 
 
-class DeepseekV4RoPE(nn.Module):
-    def __init__(
-        self,
-        dims: int,
-        base: float,
-        scaling_config: Optional[Dict] = None,
-        max_position_embeddings: int = 1048576,
-        freq_scale: int = 1,
-    ):
-        super().__init__()
-        self.dims = dims
-        self.freq_scale = freq_scale
-
-        inv_freq = 1.0 / (base ** (mx.arange(0, dims, 2, dtype=mx.float32) / dims))
-        rope_type = None
-        if scaling_config is not None:
-            rope_type = scaling_config.get("type") or scaling_config.get("rope_type")
-
-        if rope_type in ("yarn", "deepseek_yarn"):
-            factor = scaling_config["factor"]
-            original_max_position_embeddings = scaling_config[
-                "original_max_position_embeddings"
-            ]
-            beta_fast = scaling_config.get("beta_fast", 32)
-            beta_slow = scaling_config.get("beta_slow", 1)
-
-            def correction_dim(num_rotations):
-                return (
-                    dims
-                    * math.log(
-                        original_max_position_embeddings / (num_rotations * 2 * math.pi)
-                    )
-                    / (2 * math.log(base))
-                )
-
-            low = max(math.floor(correction_dim(beta_fast)), 0)
-            high = min(math.ceil(correction_dim(beta_slow)), dims - 1)
-            if low == high:
-                high += 0.001
-
-            ramp = (mx.arange(dims // 2, dtype=mx.float32) - low) / (high - low)
-            smooth = 1 - mx.clip(ramp, 0, 1)
-            inv_freq = inv_freq / factor * (1 - smooth) + inv_freq * smooth
-
-        elif rope_type not in (None, "default"):
-            raise ValueError(f"Unsupported DeepSeek-V4 RoPE type: {rope_type}")
-
-        self._freqs = 1.0 / inv_freq
-        self._freqs_cache = {}
-
-    def _get_freqs(self, head_dim: int, inverse: bool):
-        key = (head_dim, inverse)
-        if key not in self._freqs_cache:
-            f = self._freqs
-            if self.freq_scale != 1:
-                f = f / self.freq_scale
-            if inverse:
-                f = -f
-            nope_pairs = (head_dim - self.dims) // 2
-            if nope_pairs > 0:
-                f = mx.concatenate([mx.full((nope_pairs,), mx.inf), f])
-            self._freqs_cache[key] = f
-        return self._freqs_cache[key]
-
-    def __call__(
-        self,
-        x: mx.array,
-        offset: Any = 0,
-        inverse: bool = False,
-    ) -> mx.array:
-        head_dim = x.shape[-1]
-        freqs = self._get_freqs(head_dim, inverse)
-        offset = offset // self.freq_scale if self.freq_scale != 1 else offset
-        return mx.fast.rope(
-            x,
-            head_dim,
-            traditional=True,
-            base=None,
-            scale=1.0,
-            offset=offset,
-            freqs=freqs,
-        )
+# DeepseekV4RoPE imported from mlx_vlm.models.deepseek_v4.language
 
 
 def _apply_score_mask(scores: mx.array, mask: Optional[mx.array]) -> mx.array:
@@ -637,6 +555,23 @@ def _split_softmax(log_normalizer, logits_a, logits_b, sinks=None):
     return weights_a, weights_b
 
 
+def _dspark_combine_exact(
+    local_scores: mx.array,
+    pooled_scores: mx.array,
+    sinks: mx.array,
+) -> tuple[mx.array, mx.array]:
+    local_scores = local_scores.transpose(0, 2, 1, 3)
+    pooled_scores = pooled_scores.transpose(0, 2, 1, 3)
+    normalizer = mx.logaddexp(
+        mx.logsumexp(local_scores, -1, keepdims=True),
+        mx.logsumexp(pooled_scores, -1, keepdims=True),
+    )
+    local_weights, pooled_weights = _split_softmax(
+        normalizer, local_scores, pooled_scores, sinks[None, :, None, None]
+    )
+    return local_weights.transpose(0, 2, 1, 3), pooled_weights.transpose(0, 2, 1, 3)
+
+
 @mx.compile
 def _dspark_sparse_exact_attention(
     q_scaled: mx.array,
@@ -646,33 +581,13 @@ def _dspark_sparse_exact_attention(
 ) -> mx.array:
     """Fuse exact sparse-attention glue around M=1-equivalent GEMMs."""
     q_bl = q_scaled.transpose(0, 2, 1, 3)
-    local_scores = _dspark_rowwise_mm(q_bl, local_kv, True)
-    pooled_scores = _dspark_rowwise_mm(q_bl, pooled_kv, True)
-    local_scores = local_scores.transpose(0, 2, 1, 3)
-    pooled_scores = pooled_scores.transpose(0, 2, 1, 3)
-
-    normalizer = mx.logsumexp(local_scores, -1, keepdims=True)
-    normalizer = mx.logaddexp(
-        normalizer,
-        mx.logsumexp(pooled_scores, -1, keepdims=True),
+    local_w, pooled_w = _dspark_combine_exact(
+        _dspark_rowwise_mm(q_bl, local_kv, True),
+        _dspark_rowwise_mm(q_bl, pooled_kv, True),
+        sinks,
     )
-    local_weights, pooled_weights = _split_softmax(
-        normalizer,
-        local_scores,
-        pooled_scores,
-        sinks[None, :, None, None],
-    )
-
-    local_out = _dspark_rowwise_mm(
-        local_weights.transpose(0, 2, 1, 3),
-        local_kv,
-        False,
-    )
-    pooled_out = _dspark_rowwise_mm(
-        pooled_weights.transpose(0, 2, 1, 3),
-        pooled_kv,
-        False,
-    )
+    local_out = _dspark_rowwise_mm(local_w, local_kv, False)
+    pooled_out = _dspark_rowwise_mm(pooled_w, pooled_kv, False)
     return (local_out + pooled_out).transpose(0, 2, 1, 3)
 
 
@@ -686,34 +601,13 @@ def _dspark_ring_sparse_exact_attention(
 ) -> mx.array:
     """Apply exact sparse attention directly to physical-ring KV rows."""
     q_bl = q_scaled.transpose(0, 2, 1, 3)
-    local_scores = _dspark_ring_mm(q_bl, local_source, local_indices, True)
-    pooled_scores = _dspark_rowwise_mm(q_bl, pooled_kv, True)
-    local_scores = local_scores.transpose(0, 2, 1, 3)
-    pooled_scores = pooled_scores.transpose(0, 2, 1, 3)
-
-    normalizer = mx.logsumexp(local_scores, -1, keepdims=True)
-    normalizer = mx.logaddexp(
-        normalizer,
-        mx.logsumexp(pooled_scores, -1, keepdims=True),
+    local_w, pooled_w = _dspark_combine_exact(
+        _dspark_ring_mm(q_bl, local_source, local_indices, True),
+        _dspark_rowwise_mm(q_bl, pooled_kv, True),
+        sinks,
     )
-    local_weights, pooled_weights = _split_softmax(
-        normalizer,
-        local_scores,
-        pooled_scores,
-        sinks[None, :, None, None],
-    )
-
-    local_out = _dspark_ring_mm(
-        local_weights.transpose(0, 2, 1, 3),
-        local_source,
-        local_indices,
-        False,
-    )
-    pooled_out = _dspark_rowwise_mm(
-        pooled_weights.transpose(0, 2, 1, 3),
-        pooled_kv,
-        False,
-    )
+    local_out = _dspark_ring_mm(local_w, local_source, local_indices, False)
+    pooled_out = _dspark_rowwise_mm(pooled_w, pooled_kv, False)
     return (local_out + pooled_out).transpose(0, 2, 1, 3)
 
 
@@ -1549,6 +1443,46 @@ class Indexer(nn.Module):
         return _stable_topk_indices(scores, k)
 
 
+def _score_and_topk_indexer_batch(
+    indexer: Indexer,
+    query_batch: mx.array,
+    pooled_batch: mx.array,
+    weights_batch: mx.array,
+    k: int,
+    valid: Optional[mx.array] = None,
+) -> mx.array:
+    global _DEEPSEEK_V4_DSPARK_TOPK_NATIVE_DISABLED
+
+    scores = rowwise_gemm(
+        query_batch.astype(mx.float32),
+        pooled_batch.astype(mx.float32),
+        True,
+    )
+    scores = mx.maximum(scores, 0) * indexer.scale
+    weights = weights_batch.astype(mx.float32) * (indexer.n_heads**-0.5)
+    scores = (scores * weights[..., None]).sum(axis=1)
+    if valid is not None:
+        scores = mx.where(valid, scores, mx.finfo(scores.dtype).min)
+    indices = None
+    if not _DEEPSEEK_V4_DSPARK_TOPK_NATIVE_DISABLED and (valid is not None or k == 512):
+        try:
+            from omlx.custom_kernels.sparse_index import fast
+
+            if fast.has_symbol("fp32_topk_indices"):
+                indices = fast.fp32_topk_indices(scores, k)
+        except Exception as exc:
+            _DEEPSEEK_V4_DSPARK_TOPK_NATIVE_DISABLED = True
+            logging.getLogger(__name__).warning(
+                "DSV4 native DSpark top-k failed; stable-sort fallback "
+                "for the rest of this process: %s",
+                exc,
+                exc_info=True,
+            )
+    if indices is None:
+        indices = _stable_topk_indices(scores, k)
+    return indices[:, None]
+
+
 def _batch_indexer_rows(
     indexer: Indexer,
     pooled_rows: List[mx.array],
@@ -1556,8 +1490,6 @@ def _batch_indexer_rows(
     projected_weights: mx.array,
 ) -> List[Optional[mx.array]]:
     """Select each decode row's pooled indices with grouped FP32 GEMMs."""
-    global _DEEPSEEK_V4_DSPARK_TOPK_NATIVE_DISABLED
-
     lengths = [int(row.shape[1]) for row in pooled_rows]
     if len(lengths) > 1 and min(lengths) > indexer.index_topk:
         # A ratio-4 boundary makes adjacent verify rows differ by one pooled
@@ -1579,40 +1511,15 @@ def _batch_indexer_rows(
                     axis=1,
                 )
             padded_rows.append(row)
-        query_batch = projected_q[0].transpose(1, 0, 2)
-        pooled_batch = mx.concatenate(padded_rows, axis=0)
-        scores = rowwise_gemm(
-            query_batch.astype(mx.float32),
-            pooled_batch.astype(mx.float32),
-            True,
-        )
-        scores = mx.maximum(scores, 0) * indexer.scale
-        weights = projected_weights[0].astype(mx.float32)
-        weights = weights * (indexer.n_heads**-0.5)
-        scores = (scores * weights[..., None]).sum(axis=1)
         valid = mx.arange(max_length)[None] < mx.array(lengths)[:, None]
-        scores = mx.where(valid, scores, mx.finfo(scores.dtype).min)
-        indices = None
-        if not _DEEPSEEK_V4_DSPARK_TOPK_NATIVE_DISABLED:
-            try:
-                from omlx.custom_kernels.sparse_index import fast
-
-                if fast.has_symbol("fp32_topk_indices"):
-                    indices = fast.fp32_topk_indices(
-                        scores,
-                        indexer.index_topk,
-                    )
-            except Exception as exc:
-                _DEEPSEEK_V4_DSPARK_TOPK_NATIVE_DISABLED = True
-                logging.getLogger(__name__).warning(
-                    "DSV4 native DSpark top-k failed; stable-sort fallback "
-                    "for the rest of this process: %s",
-                    exc,
-                    exc_info=True,
-                )
-        if indices is None:
-            indices = _stable_topk_indices(scores, indexer.index_topk)
-        indices = indices[:, None]
+        indices = _score_and_topk_indexer_batch(
+            indexer,
+            projected_q[0].transpose(1, 0, 2),
+            mx.concatenate(padded_rows, axis=0),
+            projected_weights[0],
+            indexer.index_topk,
+            valid=valid,
+        )
         return [indices[idx : idx + 1] for idx in range(len(lengths))]
 
     results: List[Optional[mx.array]] = []
@@ -1640,86 +1547,135 @@ def _batch_indexer_rows(
             start = stop
             continue
 
-        query_batch = projected_q[0, :, start:stop].transpose(1, 0, 2)
-        pooled_batch = mx.concatenate(pooled_rows[start:stop], axis=0)
-        scores = rowwise_gemm(
-            query_batch.astype(mx.float32),
-            pooled_batch.astype(mx.float32),
-            True,
+        indices = _score_and_topk_indexer_batch(
+            indexer,
+            projected_q[0, :, start:stop].transpose(1, 0, 2),
+            mx.concatenate(pooled_rows[start:stop], axis=0),
+            projected_weights[0, start:stop],
+            min(indexer.index_topk, pooled_length),
         )
-        scores = mx.maximum(scores, 0) * indexer.scale
-        weights = projected_weights[0, start:stop].astype(mx.float32)
-        weights = weights * (indexer.n_heads**-0.5)
-        scores = (scores * weights[..., None]).sum(axis=1)
-        k = min(indexer.index_topk, pooled_length)
-        indices = None
-        if not _DEEPSEEK_V4_DSPARK_TOPK_NATIVE_DISABLED and k == 512:
-            try:
-                from omlx.custom_kernels.sparse_index import fast
-
-                if fast.has_symbol("fp32_topk_indices"):
-                    indices = fast.fp32_topk_indices(scores, k)
-            except Exception as exc:
-                _DEEPSEEK_V4_DSPARK_TOPK_NATIVE_DISABLED = True
-                logging.getLogger(__name__).warning(
-                    "DSV4 native DSpark top-k failed; stable-sort fallback "
-                    "for the rest of this process: %s",
-                    exc,
-                    exc_info=True,
-                )
-        if indices is None:
-            indices = _stable_topk_indices(scores, k)
-        indices = indices[:, None]
         results.extend(indices[idx : idx + 1] for idx in range(stop - start))
         start = stop
 
     return results
 
 
-class LocalAttention(nn.Module):
+class _DeepseekV4AttentionBase(nn.Module):
+    def _init_common(self, config: ModelArgs, layer_idx: int, *, compress_ratio: int, compressed_rope: bool):
+        self.config = config
+        self.dspark = _is_dspark_model(config)
+        self.decode_consistent = self.dspark or _lightning_decode_consistent(config)
+        self.layer_idx = layer_idx
+        self.compress_ratio = compress_ratio
+        self.hidden_size = config.hidden_size
+        self.n_heads = config.num_attention_heads
+        self.head_dim = config.head_dim
+        self.o_groups = config.o_groups
+        self.o_lora_rank = config.o_lora_rank
+        self.scale = self.head_dim**-0.5
+
+        self.wq_a = nn.Linear(config.hidden_size, config.q_lora_rank, bias=False)
+        self.q_norm = nn.RMSNorm(config.q_lora_rank, eps=config.rms_norm_eps)
+        self.wq_b = nn.Linear(config.q_lora_rank, self.n_heads * self.head_dim, bias=False)
+        self.wkv = nn.Linear(config.hidden_size, self.head_dim, bias=False)
+        self.kv_norm = nn.RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+        self.wo_a = MultiLinear(
+            self.n_heads * self.head_dim // config.o_groups,
+            config.o_lora_rank,
+            config.o_groups,
+        )
+        self.wo_b = nn.Linear(
+            config.o_groups * config.o_lora_rank,
+            config.hidden_size,
+            bias=config.attention_bias,
+        )
+        self.attn_sink = mx.zeros((self.n_heads,), dtype=mx.float32)
+        self.rope = DeepseekV4RoPE(
+            config.qk_rope_head_dim,
+            config.compress_rope_theta if compressed_rope else config.rope_theta,
+            config.rope_scaling if compressed_rope else None,
+            config.max_position_embeddings,
+        )
+        self.sharding_group = None
+
+    def _project_q_kv(self, x: mx.array, offset: Any, *, keep_q_residual: bool = False):
+        B, L, _ = x.shape
+        q_res = self.q_norm(self.wq_a(x))
+        q = self.wq_b(q_res).reshape(B, L, self.n_heads, self.head_dim)
+        q = mx.fast.rms_norm(q, None, self.config.rms_norm_eps).transpose(0, 2, 1, 3)
+        q = self.rope(q, offset)
+        kv = self.rope(self.kv_norm(self.wkv(x)).reshape(B, 1, L, self.head_dim), offset)
+        if keep_q_residual:
+            return q, kv, q_res
+        return q, kv
+
+    def _prepare_call(self, x, mask, local_cache, *, keep_q_residual: bool = False):
+        B, L, _ = x.shape
+        offset = local_cache.offset if local_cache is not None else 0
+        offset = mx.array(offset) if isinstance(offset, mx.array) else offset
+        q_kv = self._project_q_kv(x, offset, keep_q_residual=keep_q_residual)
+        q = q_kv[0]
+        sinks = self.attn_sink.astype(q.dtype)
+        mask = _single_row_decode_mask(mask, local_cache, B, L)
+        return B, L, offset, q_kv, sinks, mask
+
+    def _finish_attn(self, out: mx.array, offset: Any) -> mx.array:
+        out = _project_attention_output(self, out, offset)
+        if self.sharding_group is not None:
+            out = mx.distributed.all_sum(out, group=self.sharding_group)
+        return out
+
+    def _attend_dense_or_wsdpa(
+        self,
+        q: mx.array,
+        kv: mx.array,
+        pooled: Optional[mx.array],
+        pooled_mask: Optional[mx.array],
+        mask: Optional[mx.array],
+        local_cache: Optional[Any],
+        offset: Any,
+        *,
+        _standard_mask: bool,
+        ratio: int,
+    ) -> mx.array:
+        B, _, L, _ = q.shape
+        has_pooled = pooled is not None and pooled.shape[1] > 0
+        if (
+            self.decode_consistent
+            and B == 1
+            and L == 1
+            and _local_padding_free(local_cache)
+        ):
+            full_kv = mx.concatenate([kv, pooled[:, None]], axis=2) if has_pooled else kv
+            return exact_attention(q, [full_kv], self.scale, self.attn_sink.astype(q.dtype))
+        sinks = self.attn_sink.astype(q.dtype)
+        out = None
+        if _standard_mask and B == 1 and L > 1:
+            out = wsdpa_prefill(
+                q,
+                kv,
+                pooled if has_pooled else None,
+                sinks,
+                self.scale,
+                offset,
+                self.config.sliding_window,
+                ratio,
+            )
+        if out is None:
+            full_kv = mx.concatenate([kv, pooled[:, None]], axis=2) if has_pooled else kv
+            ext_mask = _extend_mask(mask, pooled_mask, full_kv.shape[2]) if has_pooled else mask
+            out = scaled_dot_product_attention(
+                q, full_kv, full_kv, cache=local_cache, scale=self.scale, mask=ext_mask, sinks=sinks
+            )
+        return out
+
+
+class LocalAttention(_DeepseekV4AttentionBase):
     """DeepSeek V4 attention with no KV compression."""
 
     def __init__(self, config: ModelArgs, layer_idx: int):
         super().__init__()
-        self.config = config
-        self.dspark = _is_dspark_model(config)
-        self.decode_consistent = self.dspark or _lightning_decode_consistent(config)
-        self.layer_idx = layer_idx
-        self.compress_ratio = 0
-        self.hidden_size = config.hidden_size
-        self.n_heads = config.num_attention_heads
-        self.head_dim = config.head_dim
-        self.o_groups = config.o_groups
-        self.o_lora_rank = config.o_lora_rank
-        self.scale = self.head_dim**-0.5
-
-        self.wq_a = nn.Linear(config.hidden_size, config.q_lora_rank, bias=False)
-        self.q_norm = nn.RMSNorm(config.q_lora_rank, eps=config.rms_norm_eps)
-        self.wq_b = nn.Linear(
-            config.q_lora_rank, self.n_heads * self.head_dim, bias=False
-        )
-        self.wkv = nn.Linear(config.hidden_size, self.head_dim, bias=False)
-        self.kv_norm = nn.RMSNorm(self.head_dim, eps=config.rms_norm_eps)
-        self.wo_a = MultiLinear(
-            self.n_heads * self.head_dim // config.o_groups,
-            config.o_lora_rank,
-            config.o_groups,
-        )
-        self.wo_b = nn.Linear(
-            config.o_groups * config.o_lora_rank,
-            config.hidden_size,
-            bias=config.attention_bias,
-        )
-        self.attn_sink = mx.zeros((self.n_heads,), dtype=mx.float32)
-
-        self.rope = DeepseekV4RoPE(
-            config.qk_rope_head_dim,
-            config.rope_theta,
-            None,
-            config.max_position_embeddings,
-        )
-
-        self.sharding_group = None
+        self._init_common(config, layer_idx, compress_ratio=0, compressed_rope=False)
 
     def __call__(
         self,
@@ -1729,109 +1685,32 @@ class LocalAttention(nn.Module):
         *,
         _standard_mask: bool = False,
     ) -> mx.array:
-        B, L, _ = x.shape
-        offset = cache.offset if cache is not None else 0
-        offset = mx.array(offset) if isinstance(offset, mx.array) else offset
-
-        q = self.wq_b(self.q_norm(self.wq_a(x)))
-        q = q.reshape(B, L, self.n_heads, self.head_dim)
-        q = mx.fast.rms_norm(q, None, self.config.rms_norm_eps)
-        q = q.transpose(0, 2, 1, 3)
-        q = self.rope(q, offset)
-
-        kv = self.kv_norm(self.wkv(x)).reshape(B, 1, L, self.head_dim)
-        kv = self.rope(kv, offset)
-        sinks = self.attn_sink.astype(q.dtype)
-        mask = _single_row_decode_mask(mask, cache, B, L)
+        B, L, offset, (q, kv), sinks, mask = self._prepare_call(x, mask, cache)
         if is_dspark_verify_armed() and B == 1 and 1 < L <= 6 and _local_padding_free(cache):
             key_rows = _consume_rotating_verify_rows(cache, kv)
             out = _batched_m1_attention(q, key_rows, self.scale, sinks)
-            out = _project_attention_output(self, out, offset)
-            if self.sharding_group is not None:
-                out = mx.distributed.all_sum(out, group=self.sharding_group)
-            return out
+            return self._finish_attn(out, offset)
         if cache is not None:
             kv, _ = cache.update_and_fetch(kv, mx.zeros((B, 1, L, 0)))
 
-        if self.decode_consistent and B == 1 and L == 1 and _local_padding_free(cache):
-            out = exact_attention(q, [kv], self.scale, sinks)
-        else:
-            out = None
-            if _standard_mask and B == 1 and L > 1:
-                out = wsdpa_prefill(
-                    q,
-                    kv,
-                    None,
-                    sinks,
-                    self.scale,
-                    offset,
-                    self.config.sliding_window,
-                    1,
-                )
-            if out is None:
-                out = scaled_dot_product_attention(
-                    q,
-                    kv,
-                    kv,
-                    cache=cache,
-                    scale=self.scale,
-                    mask=mask,
-                    sinks=sinks,
-                )
-        out = _project_attention_output(self, out, offset)
-
-        if self.sharding_group is not None:
-            out = mx.distributed.all_sum(out, group=self.sharding_group)
-
-        return out
+        out = self._attend_dense_or_wsdpa(
+            q, kv, None, None, mask, cache, offset, _standard_mask=_standard_mask, ratio=1
+        )
+        return self._finish_attn(out, offset)
 
 
-class CompressedAttention(nn.Module):
+class CompressedAttention(_DeepseekV4AttentionBase):
     """DeepSeek V4 attention with pooled KV compression."""
 
     def __init__(self, config: ModelArgs, layer_idx: int):
         super().__init__()
-        self.config = config
-        self.dspark = _is_dspark_model(config)
-        self.decode_consistent = self.dspark or _lightning_decode_consistent(config)
-        self.layer_idx = layer_idx
-        self.compress_ratio = config.compress_ratios[layer_idx]
-        self.hidden_size = config.hidden_size
-        self.n_heads = config.num_attention_heads
-        self.head_dim = config.head_dim
-        self.o_groups = config.o_groups
-        self.o_lora_rank = config.o_lora_rank
-        self.scale = self.head_dim**-0.5
-
-        self.wq_a = nn.Linear(config.hidden_size, config.q_lora_rank, bias=False)
-        self.q_norm = nn.RMSNorm(config.q_lora_rank, eps=config.rms_norm_eps)
-        self.wq_b = nn.Linear(
-            config.q_lora_rank, self.n_heads * self.head_dim, bias=False
-        )
-        self.wkv = nn.Linear(config.hidden_size, self.head_dim, bias=False)
-        self.kv_norm = nn.RMSNorm(self.head_dim, eps=config.rms_norm_eps)
-        self.wo_a = MultiLinear(
-            self.n_heads * self.head_dim // config.o_groups,
-            config.o_lora_rank,
-            config.o_groups,
-        )
-        self.wo_b = nn.Linear(
-            config.o_groups * config.o_lora_rank,
-            config.hidden_size,
-            bias=config.attention_bias,
-        )
-        self.attn_sink = mx.zeros((self.n_heads,), dtype=mx.float32)
-
-        # Compressed layers use Yarn-scaled RoPE
-        self.rope = DeepseekV4RoPE(
-            config.qk_rope_head_dim,
-            config.compress_rope_theta,
-            config.rope_scaling,
-            config.max_position_embeddings,
+        self._init_common(
+            config,
+            layer_idx,
+            compress_ratio=config.compress_ratios[layer_idx],
+            compressed_rope=True,
         )
         self.compressor = Compressor(config, self.compress_ratio, self.head_dim)
-
-        self.sharding_group = None
 
     def __call__(
         self,
@@ -1841,22 +1720,9 @@ class CompressedAttention(nn.Module):
         *,
         _standard_mask: bool = False,
     ) -> mx.array:
-        B, L, _ = x.shape
         local_cache = cache[0] if cache is not None else None
         pool_cache = cache[1] if cache is not None else None
-        offset = local_cache.offset if local_cache is not None else 0
-        offset = mx.array(offset) if isinstance(offset, mx.array) else offset
-
-        q = self.wq_b(self.q_norm(self.wq_a(x)))
-        q = q.reshape(B, L, self.n_heads, self.head_dim)
-        q = mx.fast.rms_norm(q, None, self.config.rms_norm_eps)
-        q = q.transpose(0, 2, 1, 3)
-        q = self.rope(q, offset)
-
-        kv = self.kv_norm(self.wkv(x)).reshape(B, 1, L, self.head_dim)
-        kv = self.rope(kv, offset)
-        sinks = self.attn_sink.astype(q.dtype)
-        mask = _single_row_decode_mask(mask, local_cache, B, L)
+        B, L, offset, (q, kv), sinks, mask = self._prepare_call(x, mask, local_cache)
         if is_dspark_verify_armed() and B == 1 and 1 < L <= 6 and _local_padding_free(local_cache):
             compressed_kv, compressed_gate = self.compressor.project(x)
             pooled_rows = _consume_verify_rows(
@@ -1876,10 +1742,7 @@ class CompressedAttention(nn.Module):
                 for row, pooled in zip(local_rows, pooled_rows)
             ]
             out = _batched_m1_attention(q, key_rows, self.scale, sinks)
-            out = _project_attention_output(self, out, offset)
-            if self.sharding_group is not None:
-                out = mx.distributed.all_sum(out, group=self.sharding_group)
-            return out
+            return self._finish_attn(out, offset)
         if local_cache is not None:
             kv, _ = local_cache.update_and_fetch(kv, mx.zeros((B, 1, L, 0)))
 
@@ -1934,75 +1797,26 @@ class CompressedAttention(nn.Module):
                 _standard_mask=_standard_mask,
             )
         if out is None:
-            if pooled.shape[1] > 0:
-                kv = mx.concatenate([kv, pooled[:, None]], axis=2)
-            mask = _extend_mask(mask, pooled_mask, kv.shape[2])
-            if self.decode_consistent and B == 1 and L == 1 and _local_padding_free(local_cache):
-                out = exact_attention(q, [kv], self.scale, sinks)
-            else:
-                out = scaled_dot_product_attention(
-                    q,
-                    kv,
-                    kv,
-                    cache=local_cache,
-                    scale=self.scale,
-                    mask=mask,
-                    sinks=sinks,
-                )
-        out = _project_attention_output(self, out, offset)
-
-        if self.sharding_group is not None:
-            out = mx.distributed.all_sum(out, group=self.sharding_group)
-
-        return out
+            out = self._attend_dense_or_wsdpa(
+                q, kv, pooled, pooled_mask, mask, local_cache, offset,
+                _standard_mask=_standard_mask, ratio=self.compress_ratio,
+            )
+        return self._finish_attn(out, offset)
 
 
-class SparseCompressedAttention(nn.Module):
+class SparseCompressedAttention(_DeepseekV4AttentionBase):
     """DeepSeek V4 attention with sparse indexed pooled KV compression."""
 
     def __init__(self, config: ModelArgs, layer_idx: int):
         super().__init__()
-        self.config = config
-        self.dspark = _is_dspark_model(config)
-        self.decode_consistent = self.dspark or _lightning_decode_consistent(config)
-        self.layer_idx = layer_idx
-        self.compress_ratio = config.compress_ratios[layer_idx]
-        self.hidden_size = config.hidden_size
-        self.n_heads = config.num_attention_heads
-        self.head_dim = config.head_dim
-        self.o_groups = config.o_groups
-        self.o_lora_rank = config.o_lora_rank
-        self.scale = self.head_dim**-0.5
-
-        self.wq_a = nn.Linear(config.hidden_size, config.q_lora_rank, bias=False)
-        self.q_norm = nn.RMSNorm(config.q_lora_rank, eps=config.rms_norm_eps)
-        self.wq_b = nn.Linear(
-            config.q_lora_rank, self.n_heads * self.head_dim, bias=False
-        )
-        self.wkv = nn.Linear(config.hidden_size, self.head_dim, bias=False)
-        self.kv_norm = nn.RMSNorm(self.head_dim, eps=config.rms_norm_eps)
-        self.wo_a = MultiLinear(
-            self.n_heads * self.head_dim // config.o_groups,
-            config.o_lora_rank,
-            config.o_groups,
-        )
-        self.wo_b = nn.Linear(
-            config.o_groups * config.o_lora_rank,
-            config.hidden_size,
-            bias=config.attention_bias,
-        )
-        self.attn_sink = mx.zeros((self.n_heads,), dtype=mx.float32)
-
-        self.rope = DeepseekV4RoPE(
-            config.qk_rope_head_dim,
-            config.compress_rope_theta,
-            config.rope_scaling,
-            config.max_position_embeddings,
+        self._init_common(
+            config,
+            layer_idx,
+            compress_ratio=config.compress_ratios[layer_idx],
+            compressed_rope=True,
         )
         self.compressor = Compressor(config, self.compress_ratio, self.head_dim)
         self.indexer = Indexer(config, self.compress_ratio)
-
-        self.sharding_group = None
 
     def __call__(
         self,
@@ -2012,23 +1826,12 @@ class SparseCompressedAttention(nn.Module):
         *,
         _standard_mask: bool = False,
     ) -> mx.array:
-        B, L, _ = x.shape
         local_cache = cache[0] if cache is not None else None
         comp_cache = cache[1] if cache is not None else None
         idx_cache = cache[2] if cache is not None else None
-        offset = local_cache.offset if local_cache is not None else 0
-        offset = mx.array(offset) if isinstance(offset, mx.array) else offset
-
-        q_residual = self.q_norm(self.wq_a(x))
-        q = self.wq_b(q_residual).reshape(B, L, self.n_heads, self.head_dim)
-        q = mx.fast.rms_norm(q, None, self.config.rms_norm_eps)
-        q = q.transpose(0, 2, 1, 3)
-        q = self.rope(q, offset)
-
-        kv = self.kv_norm(self.wkv(x)).reshape(B, 1, L, self.head_dim)
-        kv = self.rope(kv, offset)
-        sinks = self.attn_sink.astype(q.dtype)
-        mask = _single_row_decode_mask(mask, local_cache, B, L)
+        B, L, offset, (q, kv, q_residual), sinks, mask = self._prepare_call(
+            x, mask, local_cache, keep_q_residual=True
+        )
         if is_dspark_verify_armed() and B == 1 and L <= 6 and _local_padding_free(local_cache):
             compressed_kv, compressed_gate = self.compressor.project(x)
             index_kv, index_gate = self.indexer.compressor.project(x)
@@ -2145,10 +1948,7 @@ class SparseCompressedAttention(nn.Module):
                     set_dspark_verify_armed(True)
                 out = batch_out[:, :, 0].transpose(1, 0, 2)[None]
 
-            out = _project_attention_output(self, out, offset)
-            if self.sharding_group is not None:
-                out = mx.distributed.all_sum(out, group=self.sharding_group)
-            return out
+            return self._finish_attn(out, offset)
         if local_cache is not None:
             kv, _ = local_cache.update_and_fetch(kv, mx.zeros((B, 1, L, 0)))
 
@@ -2174,61 +1974,11 @@ class SparseCompressedAttention(nn.Module):
                 axis=2,
             )[:, None]
 
-        if pooled.shape[1] == 0:
-            if self.decode_consistent and B == 1 and L == 1 and _local_padding_free(local_cache):
-                out = exact_attention(q, [kv], self.scale, sinks)
-            else:
-                out = None
-                if _standard_mask and B == 1 and L > 1:
-                    out = wsdpa_prefill(
-                        q,
-                        kv,
-                        None,
-                        sinks,
-                        self.scale,
-                        offset,
-                        self.config.sliding_window,
-                        self.compress_ratio,
-                    )
-                if out is None:
-                    out = scaled_dot_product_attention(
-                        q,
-                        kv,
-                        kv,
-                        cache=local_cache,
-                        scale=self.scale,
-                        mask=mask,
-                        sinks=sinks,
-                    )
-        elif pooled.shape[1] <= self.indexer.index_topk:
-            if self.decode_consistent and B == 1 and L == 1 and _local_padding_free(local_cache):
-                full_kv = mx.concatenate([kv, pooled[:, None]], axis=2)
-                out = exact_attention(q, [full_kv], self.scale, sinks)
-            else:
-                out = None
-                if _standard_mask and B == 1 and L > 1:
-                    out = wsdpa_prefill(
-                        q,
-                        kv,
-                        pooled,
-                        sinks,
-                        self.scale,
-                        offset,
-                        self.config.sliding_window,
-                        self.compress_ratio,
-                    )
-                if out is None:
-                    full_kv = mx.concatenate([kv, pooled[:, None]], axis=2)
-                    mask = _extend_mask(mask, pmask, full_kv.shape[2])
-                    out = scaled_dot_product_attention(
-                        q,
-                        full_kv,
-                        full_kv,
-                        cache=local_cache,
-                        scale=self.scale,
-                        mask=mask,
-                        sinks=sinks,
-                    )
+        if pooled.shape[1] <= self.indexer.index_topk:
+            out = self._attend_dense_or_wsdpa(
+                q, kv, pooled, pmask, mask, local_cache, offset,
+                _standard_mask=_standard_mask, ratio=self.compress_ratio,
+            )
         else:
             out = _sparse_pooled_attention(
                 q,
@@ -2246,12 +1996,7 @@ class SparseCompressedAttention(nn.Module):
                 _standard_mask=_standard_mask,
             )
 
-        out = _project_attention_output(self, out, offset)
-
-        if self.sharding_group is not None:
-            out = mx.distributed.all_sum(out, group=self.sharding_group)
-
-        return out
+        return self._finish_attn(out, offset)
 
 
 def v4_attention_factory(config: ModelArgs, layer_idx: int) -> nn.Module:
@@ -2414,12 +2159,22 @@ class Model(nn.Module):
                 )
         return caches
 
-    def sanitize(self, weights: Dict[str, mx.array]) -> Dict[str, mx.array]:
-        n_layers = self.args.num_hidden_layers
+    @staticmethod
+    def _sanitize_weights(
+        weights: Dict[str, mx.array],
+        args: Any,
+        *,
+        has_mtp: bool = False,
+        is_dspark: bool = False,
+        mtp_count: int = 0,
+    ) -> Dict[str, mx.array]:
+        n_layers = args.num_hidden_layers
 
         new_weights = {}
         for k, v in weights.items():
             if k.startswith("mtp."):
+                if has_mtp:
+                    new_weights[k] = v
                 continue
             parts = k.split(".")
             if len(parts) >= 2 and parts[0] == "layers":
@@ -2475,8 +2230,27 @@ class Model(nn.Module):
 
         remapped = {}
         w_remap = {"w1": "gate_proj", "w2": "down_proj", "w3": "up_proj"}
+        mtp_block_subs = (
+            "attn.",
+            "ffn.",
+            "attn_norm.",
+            "ffn_norm.",
+            "hc_attn_",
+            "hc_ffn_",
+            "hc_attn.",
+            "hc_ffn.",
+        )
         for k, v in weights.items():
             nk = "model." + k if k.startswith("layers.") else k
+            if has_mtp and nk.startswith("mtp."):
+                parts = nk.split(".", 2)
+                if len(parts) == 3:
+                    rest = parts[2]
+                    if not is_dspark and any(rest.startswith(s) for s in mtp_block_subs):
+                        nk = f"mtp.{parts[1]}.block.{rest}"
+                    for param in ("fn", "base", "scale"):
+                        if rest == f"hc_head_{param}":
+                            nk = f"mtp.{parts[1]}.hc_head.{param}"
             nk = nk.replace(".ffn.gate.bias", ".ffn.gate.e_score_correction_bias")
             for sub in ("attn", "ffn"):
                 for param in ("fn", "base", "scale"):
@@ -2499,23 +2273,31 @@ class Model(nn.Module):
             remapped[nk] = v
         weights = remapped
 
-        for layer_idx in range(n_layers):
-            prefix = f"model.layers.{layer_idx}.ffn.experts"
-            for src, dst in (
-                ("w1", "gate_proj"),
-                ("w2", "down_proj"),
-                ("w3", "up_proj"),
-            ):
+        layer_prefixes = [f"model.layers.{idx}" for idx in range(n_layers)]
+        if has_mtp:
+            block_part = "" if is_dspark else ".block"
+            layer_prefixes.extend(
+                f"mtp.{idx}{block_part}" for idx in range(mtp_count)
+            )
+
+        for layer_prefix in layer_prefixes:
+            eprefix = f"{layer_prefix}.ffn.experts"
+            for src, dst in (("w1", "gate_proj"), ("w2", "down_proj"), ("w3", "up_proj")):
                 for suffix in ("weight", "scales", "biases"):
-                    key0 = f"{prefix}.0.{src}.{suffix}"
-                    if key0 in weights:
+                    if f"{eprefix}.0.{src}.{suffix}" in weights:
                         stacked = [
-                            weights.pop(f"{prefix}.{e}.{src}.{suffix}")
-                            for e in range(self.args.n_routed_experts)
+                            weights.pop(f"{eprefix}.{e}.{src}.{suffix}")
+                            for e in range(args.n_routed_experts)
                         ]
-                        weights[
-                            f"model.layers.{layer_idx}.ffn.switch_mlp.{dst}.{suffix}"
-                        ] = mx.stack(stacked)
+                        weights[f"{layer_prefix}.ffn.switch_mlp.{dst}.{suffix}"] = (
+                            mx.stack(stacked)
+                        )
+            wprefix = f"{layer_prefix}.attn.wo_a"
+            for key in (f"{wprefix}.weight", f"{wprefix}.scales", f"{wprefix}.biases"):
+                if key in weights and weights[key].ndim == 2:
+                    weights[key] = weights[key].reshape(
+                        args.o_groups, args.o_lora_rank, -1
+                    )
 
         for key, value in list(weights.items()):
             if (
@@ -2533,16 +2315,10 @@ class Model(nn.Module):
             ):
                 weights[key] = value.astype(mx.float16)
 
-        # Reshape wo_a from nn.Linear (2D) to MultiLinear (3D) for all layers
-        for layer_idx in range(n_layers):
-            prefix = f"model.layers.{layer_idx}.attn.wo_a"
-            for key in (f"{prefix}.weight", f"{prefix}.scales", f"{prefix}.biases"):
-                if key in weights and weights[key].ndim == 2:
-                    weights[key] = weights[key].reshape(
-                        self.args.o_groups, self.args.o_lora_rank, -1
-                    )
-
         return weights
+
+    def sanitize(self, weights: Dict[str, mx.array]) -> Dict[str, mx.array]:
+        return Model._sanitize_weights(weights, self.args)
 
     def shard(self, group: Optional[mx.distributed.Group] = None):
         group = group or mx.distributed.init()

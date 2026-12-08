@@ -354,6 +354,50 @@ def _shard_switch_mlp_uneven(
         fc2.biases = mx.contiguous(fc2.biases[..., lo:hi])
 
 
+def _shard_attn_projections(
+    attn: Any,
+    group: Any,
+    shard_linear: Any,
+    size: int,
+    *,
+    heads_attr: str = "num_attention_heads",
+) -> None:
+    _require_divisible(getattr(attn, heads_attr), size, "attention heads")
+    _require_divisible(attn.num_key_value_heads, size, "KV heads")
+    for proj in ("q_proj", "k_proj", "v_proj"):
+        setattr(attn, proj, shard_linear(getattr(attn, proj), "all-to-sharded", group=group))
+    attn.o_proj = shard_linear(attn.o_proj, "sharded-to-all", group=group)
+    setattr(attn, heads_attr, getattr(attn, heads_attr) // size)
+    attn.num_key_value_heads //= size
+
+
+def _shard_mlp_group(module: Any, shard_fn: Callable[..., Any], group: Any, *, inplace: bool) -> None:
+    for name, sharding in (
+        ("gate_proj", "all-to-sharded"),
+        ("down_proj", "sharded-to-all"),
+        ("up_proj", "all-to-sharded"),
+    ):
+        proj = getattr(module, name)
+        if inplace:
+            shard_fn(proj, sharding, group=group)
+        else:
+            setattr(module, name, shard_fn(proj, sharding, group=group))
+
+
+def _slice_proj_rows(proj: Any, indices: Any, mx: Any) -> None:
+    for attr in ("weight", "scales", "biases", "bias"):
+        val = getattr(proj, attr, None)
+        if val is not None:
+            setattr(proj, attr, mx.contiguous(val[indices]))
+
+
+def _slice_conv1d(conv1d: Any, indices: Any, groups: int, mx: Any) -> None:
+    conv1d.weight = mx.contiguous(conv1d.weight[indices])
+    if getattr(conv1d, "bias", None) is not None:
+        conv1d.bias = mx.contiguous(conv1d.bias[indices])
+    conv1d.groups = groups
+
+
 @_register(QWEN3_NEXT)
 def _shard_qwen3_next(
     model: Any,
@@ -364,12 +408,7 @@ def _shard_qwen3_next(
     from mlx.nn.layers.distributed import shard_inplace, shard_linear
     from mlx_lm.models.qwen3_next import Qwen3NextSparseMoeBlock
 
-    layers = list(model.layers)
-    size = int(group.size())
-    rank = int(group.rank())
-    total = len(layers)
-    for index, layer in enumerate(layers):
-        mx.eval(layer.parameters())
+    def _shard_layer(layer: Any, size: int, rank: int, group: Any) -> None:
         if layer.is_linear:
             attention = layer.linear_attn
             _require_divisible(attention.num_k_heads, size, "linear key heads")
@@ -407,10 +446,7 @@ def _shard_qwen3_next(
                     ),
                 ]
             )
-            attention.conv1d.weight = mx.contiguous(attention.conv1d.weight[indices])
-            if getattr(attention.conv1d, "bias", None) is not None:
-                attention.conv1d.bias = mx.contiguous(attention.conv1d.bias[indices])
-            attention.conv1d.groups = key_shard * 2 + value_shard
+            _slice_conv1d(attention.conv1d, indices, key_shard * 2 + value_shard, mx)
             heads = attention.num_v_heads // size
             attention.A_log = mx.contiguous(
                 attention.A_log[rank * heads : (rank + 1) * heads]
@@ -424,77 +460,17 @@ def _shard_qwen3_next(
             attention.value_dim //= size
             attention.conv_dim = attention.key_dim * 2 + attention.value_dim
         else:
-            attention = layer.self_attn
-            _require_divisible(
-                attention.num_attention_heads,
-                size,
-                "attention heads",
-            )
-            _require_divisible(
-                attention.num_key_value_heads,
-                size,
-                "KV heads",
-            )
-            attention.q_proj = shard_linear(
-                attention.q_proj,
-                "all-to-sharded",
-                group=group,
-            )
-            attention.k_proj = shard_linear(
-                attention.k_proj,
-                "all-to-sharded",
-                group=group,
-            )
-            attention.v_proj = shard_linear(
-                attention.v_proj,
-                "all-to-sharded",
-                group=group,
-            )
-            attention.o_proj = shard_linear(
-                attention.o_proj,
-                "sharded-to-all",
-                group=group,
-            )
-            attention.num_attention_heads //= size
-            attention.num_key_value_heads //= size
+            _shard_attn_projections(layer.self_attn, group, shard_linear, size)
 
         mlp = layer.mlp
         if isinstance(mlp, Qwen3NextSparseMoeBlock):
-            for name, sharding in (
-                ("gate_proj", "all-to-sharded"),
-                ("down_proj", "sharded-to-all"),
-                ("up_proj", "all-to-sharded"),
-            ):
-                shard_inplace(
-                    getattr(mlp.switch_mlp, name),
-                    sharding,
-                    group=group,
-                )
-                shard_inplace(
-                    getattr(mlp.shared_expert, name),
-                    sharding,
-                    group=group,
-                )
+            _shard_mlp_group(mlp.switch_mlp, shard_inplace, group, inplace=True)
+            _shard_mlp_group(mlp.shared_expert, shard_inplace, group, inplace=True)
             layer.mlp = _wrap_sharded_moe(mlp, group, mx)
         else:
-            mlp.gate_proj = shard_linear(
-                mlp.gate_proj, "all-to-sharded", group=group
-            )
-            mlp.down_proj = shard_linear(
-                mlp.down_proj, "sharded-to-all", group=group
-            )
-            mlp.up_proj = shard_linear(
-                mlp.up_proj, "all-to-sharded", group=group
-            )
-        mx.eval(layer.parameters())
-        mx.clear_cache()
-        _emit(
-            progress,
-            strategy=QWEN3_NEXT.name,
-            layer=index,
-            loaded=index + 1,
-            total=total,
-        )
+            _shard_mlp_group(mlp, shard_linear, group, inplace=False)
+
+    _shard_layer_list(model, group, mx, progress, QWEN3_NEXT, _shard_layer)
 
 
 @_register(NEMOTRON_H)
@@ -511,30 +487,12 @@ def _shard_nemotron_h(
         NemotronHMoE,
     )
 
-    layers = list(model.layers)
-    size = int(group.size())
-    rank = int(group.rank())
-    total = len(layers)
-    for index, layer in enumerate(layers):
-        mx.eval(layer.parameters())
+    def _shard_layer(layer: Any, size: int, rank: int, group: Any) -> None:
         mixer = layer.mixer
         if isinstance(mixer, NemotronHAttention):
-            _require_divisible(mixer.num_heads, size, "attention heads")
-            _require_divisible(mixer.num_key_value_heads, size, "KV heads")
-            mixer.q_proj = shard_linear(
-                mixer.q_proj, "all-to-sharded", group=group
+            _shard_attn_projections(
+                mixer, group, shard_linear, size, heads_attr="num_heads"
             )
-            mixer.k_proj = shard_linear(
-                mixer.k_proj, "all-to-sharded", group=group
-            )
-            mixer.v_proj = shard_linear(
-                mixer.v_proj, "all-to-sharded", group=group
-            )
-            mixer.o_proj = shard_linear(
-                mixer.o_proj, "sharded-to-all", group=group
-            )
-            mixer.num_heads //= size
-            mixer.num_key_value_heads //= size
         elif isinstance(mixer, NemotronHMamba2Mixer):
             _require_divisible(mixer.num_heads, size, "Mamba heads")
             _require_divisible(mixer.n_groups, size, "Mamba groups")
@@ -569,21 +527,7 @@ def _shard_nemotron_h(
                     ),
                 ]
             )
-            mixer.in_proj.weight = mx.contiguous(mixer.in_proj.weight[indices])
-            # ``in_proj`` is frequently quantized (per-tensor override in the
-            # checkpoint's quantization dict). Its scales/biases carry one row
-            # per weight row, so they must be gathered with the *same* row
-            # ``indices`` — otherwise the sharded module keeps full-height
-            # scales against a half-height weight and the first Mamba forward
-            # fails a shape check. Row slicing is group-safe because quant
-            # groups run along the input (column) axis, untouched here.
-            if hasattr(mixer.in_proj, "scales"):
-                mixer.in_proj.scales = mx.contiguous(mixer.in_proj.scales[indices])
-            if getattr(mixer.in_proj, "biases", None) is not None:
-                mixer.in_proj.biases = mx.contiguous(mixer.in_proj.biases[indices])
-            # The affine layer bias (mamba_proj_bias) is per output row too.
-            if getattr(mixer.in_proj, "bias", None) is not None:
-                mixer.in_proj.bias = mx.contiguous(mixer.in_proj.bias[indices])
+            _slice_proj_rows(mixer.in_proj, indices, mx)
             mixer.out_proj = shard_linear(
                 mixer.out_proj, "sharded-to-all", group=group
             )
@@ -600,10 +544,7 @@ def _shard_nemotron_h(
                     ),
                 ]
             )
-            mixer.conv1d.weight = mx.contiguous(mixer.conv1d.weight[conv_indices])
-            if getattr(mixer.conv1d, "bias", None) is not None:
-                mixer.conv1d.bias = mx.contiguous(mixer.conv1d.bias[conv_indices])
-            mixer.conv1d.groups = intermediate + 2 * bc
+            _slice_conv1d(mixer.conv1d, conv_indices, intermediate + 2 * bc, mx)
             start = rank * heads
             end = start + heads
             mixer.dt_bias = mx.contiguous(mixer.dt_bias[start:end])
@@ -620,8 +561,6 @@ def _shard_nemotron_h(
             mixer.conv_dim = intermediate + 2 * bc
             mixer.heads_per_group = heads // groups
         elif isinstance(mixer, NemotronHMoE):
-            # Routed experts: group-aligned split that tolerates a quant-group
-            # count not divisible by the world size (Nemotron-H has 29).
             _shard_switch_mlp_uneven(mixer.switch_mlp, group, mx, rank, size)
             if hasattr(mixer, "shared_experts"):
                 shard_inplace(
@@ -635,15 +574,8 @@ def _shard_nemotron_h(
                     group=group,
                 )
             layer.mixer = _wrap_sharded_moe(mixer, group, mx)
-        mx.eval(layer.parameters())
-        mx.clear_cache()
-        _emit(
-            progress,
-            strategy=NEMOTRON_H.name,
-            layer=index,
-            loaded=index + 1,
-            total=total,
-        )
+
+    _shard_layer_list(model, group, mx, progress, NEMOTRON_H, _shard_layer)
 
 
 def _glm5_rows(path: str, weight: Any) -> Any:
@@ -702,12 +634,7 @@ def _shard_glm5_next(
     # kernels on them directly, which would skip a sharded linear's all_sum.
     from mlx.nn.layers.distributed import shard_inplace
 
-    layers = list(model.layers)
-    size = int(group.size())
-    rank = int(group.rank())
-    total = len(layers)
-    for index, layer in enumerate(layers):
-        mx.eval(layer.parameters())
+    def _shard_layer(layer: Any, size: int, rank: int, group: Any) -> None:
         attention = layer.self_attn
         if "bias" in attention.o_proj:
             raise ValueError("GLM-5.3 tensor parallelism needs a bias-free o_proj")
@@ -726,7 +653,6 @@ def _shard_glm5_next(
             ):
                 shard_inplace(projection, _glm5_rows, group=group)
             shard_inplace(attention.o_proj, _glm5_columns, group=group)
-            # The short conv runs over q|k|v channels.
             channels = mx.concatenate(
                 [
                     mx.arange(start + rank * width, start + (rank + 1) * width)
@@ -747,7 +673,6 @@ def _shard_glm5_next(
             for projection in (attention.embed_q, attention.unembed_out):
                 projection.apply(lambda w: mx.contiguous(mx.split(w, size)[rank]))
             attention.num_heads = heads
-        # The latent projections, the indexer and the router stay replicated.
         _sum_outputs(attention, group, mx)
 
         mlp = layer.mlp
@@ -761,11 +686,30 @@ def _shard_glm5_next(
         else:
             _shard_glm5_mlp(mlp, group)
         _sum_outputs(mlp, group, mx)
+
+    _shard_layer_list(model, group, mx, progress, GLM5_NEXT, _shard_layer)
+
+
+def _shard_layer_list(
+    model: Any,
+    group: Any,
+    mx: Any,
+    progress: ProgressCallback | None,
+    strategy: TensorStrategy,
+    shard_fn: Callable[[Any, int, int, Any], None],
+) -> None:
+    layers = list(model.layers)
+    size = int(group.size())
+    rank = int(group.rank())
+    total = len(layers)
+    for index, layer in enumerate(layers):
+        mx.eval(layer.parameters())
+        shard_fn(layer, size, rank, group)
         mx.eval(layer.parameters())
         mx.clear_cache()
         _emit(
             progress,
-            strategy=GLM5_NEXT.name,
+            strategy=strategy.name,
             layer=index,
             loaded=index + 1,
             total=total,

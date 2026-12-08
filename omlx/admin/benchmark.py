@@ -33,6 +33,11 @@ from ..prefill_helper.manager import PrefillHelperManager
 from ..utils.model_loading import dflash_draft_for
 from ..utils.proc_memory import get_lifetime_max_phys_footprint
 from ..utils.system_sampler import SystemSampler
+from ._bench_shared import (
+    cleanup_old_runs_from,
+    emit_run_event,
+    get_active_run_from,
+)
 from .external_api import ExternalAPIClient, ExternalEndpointConfig
 
 try:
@@ -609,17 +614,8 @@ def get_run(bench_id: str) -> Optional[BenchmarkRun]:
 
 
 def get_active_run() -> Optional[BenchmarkRun]:
-    """Return the currently-running throughput benchmark, if any.
-
-    Discovery surface for clients that need to attach to an in-progress
-    run without knowing the bench_id upfront (page refresh, second tab).
-    Returns the first run with status == "running"; throughput benches
-    are 1-at-a-time so there's never more than one.
-    """
-    for run in _benchmark_runs.values():
-        if run.status == "running":
-            return run
-    return None
+    """Return the currently-running throughput benchmark, if any."""
+    return get_active_run_from(_benchmark_runs)
 
 
 def create_run(
@@ -634,14 +630,7 @@ def create_run(
 
 def cleanup_old_runs(max_runs: int = 10) -> None:
     """Remove old completed runs to prevent memory leaks."""
-    completed = [
-        (bid, r)
-        for bid, r in _benchmark_runs.items()
-        if r.status in ("completed", "cancelled", "error")
-    ]
-    if len(completed) > max_runs:
-        for bid, _ in completed[:-max_runs]:
-            del _benchmark_runs[bid]
+    cleanup_old_runs_from(_benchmark_runs, max_runs=max_runs)
 
 
 _queue: list[tuple[str, BenchmarkRequest]] = []
@@ -1005,16 +994,8 @@ def _get_batch_benchmark_core(engine: Any) -> Any | None:
 
 
 async def _send_event(run: BenchmarkRun, event: dict) -> None:
-    """Append an event to the run's log and wake any subscribers.
-
-    Sets `run.terminal` when the event ends the stream so subscribers
-    can return rather than wait for an event that will never come.
-    """
-    async with run.cond:
-        run.events.append(event)
-        if event.get("type") in _BENCH_TERMINAL_TYPES:
-            run.terminal = True
-        run.cond.notify_all()
+    """Append an event to the run's log and wake any subscribers."""
+    await emit_run_event(run, event, _BENCH_TERMINAL_TYPES)
 
 
 async def _run_single_test(
@@ -2480,15 +2461,12 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
 
         for pp_len in single_prompt_lengths:
             current_test += 1
-            await _send_event(
+            await _send_progress(
                 run,
-                {
-                    "type": "progress",
-                    "phase": "single",
-                    "message": f"Single: pp{pp_len}/tg{request.generation_length}",
-                    "current": current_test,
-                    "total": total_tests,
-                },
+                "single",
+                f"Single: pp{pp_len}/tg{request.generation_length}",
+                current_test,
+                total_tests,
             )
 
             # time.monotonic only — the test internals use perf_counter, and
@@ -2517,16 +2495,14 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
                 int(metrics.get("cached_tokens", 0) or 0),
             )
 
-            result = {
-                "test_type": "single",
-                "pp": metrics["prompt_tokens"] if chat is not None else pp_len,
-                **({"requested_pp": pp_len} if chat is not None else {}),
-                "tg": request.generation_length,
-                **metrics,
-            }
-            run.results.append(result)
-
-            await _send_event(run, {"type": "result", "data": result})
+            await _record_benchmark_result(
+                run,
+                "single",
+                metrics["prompt_tokens"] if chat is not None else pp_len,
+                request.generation_length,
+                metrics,
+                requested_pp=pp_len if chat is not None else None,
+            )
 
 
         # Phase 4: Batch tests
@@ -2557,15 +2533,12 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
             request.batch_sizes if (batch_core is not None or chat is not None) else []
         ):
             current_test += 1
-            await _send_event(
+            await _send_progress(
                 run,
-                {
-                    "type": "progress",
-                    "phase": "batch",
-                    "message": f"Batch {batch_size}x: pp1024/tg{request.generation_length}",
-                    "current": current_test,
-                    "total": total_tests,
-                },
+                "batch",
+                f"Batch {batch_size}x: pp1024/tg{request.generation_length}",
+                current_test,
+                total_tests,
             )
 
             window_start = time.monotonic()
@@ -2582,26 +2555,18 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
             )
             batch_metrics["system_metrics"] = _sample_window(run, window_start)
 
-            result = {
-                "test_type": "batch",
-                "pp": batch_metrics["prompt_tokens"] if chat is not None else 1024,
-                **({"requested_pp": 1024} if chat is not None else {}),
-                "tg": request.generation_length,
-                **batch_metrics,
-            }
-            run.results.append(result)
-            await _send_event(run, {"type": "result", "data": result})
+            await _record_benchmark_result(
+                run,
+                "batch",
+                batch_metrics["prompt_tokens"] if chat is not None else 1024,
+                request.generation_length,
+                batch_metrics,
+                requested_pp=1024 if chat is not None else None,
+            )
 
         # Phase 5: Unload benchmark model
-        await _send_event(
-            run,
-            {
-                "type": "progress",
-                "phase": "cleanup",
-                "message": f"Unloading {request.model_id}...",
-                "current": total_tests,
-                "total": total_tests,
-            },
+        await _send_progress(
+            run, "cleanup", f"Unloading {request.model_id}...", total_tests, total_tests
         )
         try:
             await engine_pool._unload_engine(request.model_id)
@@ -2610,81 +2575,17 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
             logger.warning(f"Benchmark: failed to unload {request.model_id}: {e}")
 
         # Done
-        overall_duration = time.perf_counter() - overall_start
-        run.status = "completed"
-        await _send_event(
-            run,
-            {
-                "type": "done",
-                "summary": {
-                    "model_id": request.model_id,
-                    "context_profile": request.context_profile.value,
-                    "total_time": round(overall_duration, 1),
-                    "total_tests": total_tests,
-                },
-            },
-        )
+        await _finish_benchmark_done(run, overall_start, total_tests)
 
-        # Aligned prompts intentionally use non-standard PP4097/8193/etc.
-        # Keep them local rather than mixing them into PP4096 leaderboard
-        # buckets or depending on the remote service accepting arbitrary PP.
-        if request.align_prompt_to_ane:
-            run.upload_state["phase"] = "skipped"
-            run.upload_state["skipped_reason"] = "ane_aligned_prompt"
-            await _send_event(
-                run,
-                {
-                    "type": "upload_skipped",
-                    "reason": "ane_aligned_prompt",
-                    "features": run.feature_flags,
-                },
-            )
-            return
-
-        if request.generation_length != DEFAULT_GENERATION_LENGTH:
-            # Non-default generation lengths are used to test different
-            # scenarios; keep them out of the omlx.ai community leaderboard.
-            run.upload_state["phase"] = "skipped"
-            run.upload_state["skipped_reason"] = "custom_generation_length"
-            await _send_event(
-                run,
-                {
-                    "type": "upload_skipped",
-                    "reason": "custom_generation_length",
-                    "features": run.feature_flags,
-                },
-            )
-            return
-
-        if lora_adapter:
-            # The leaderboard files results under the base checkpoint, which
-            # an adapter run does not measure.
-            run.upload_state["phase"] = "skipped"
-            run.upload_state["skipped_reason"] = "lora_adapter"
-            await _send_event(
-                run,
-                {
-                    "type": "upload_skipped",
-                    "reason": "lora_adapter",
-                    "features": run.feature_flags,
-                },
-            )
-            return
-
-        if chat is not None:
-            # Splash runs measure a different engine; keep them out of the
-            # oMLX community leaderboard.
-            run.upload_state["phase"] = "skipped"
-            run.upload_state["skipped_reason"] = "splash"
-            await _send_event(
-                run,
-                {
-                    "type": "upload_skipped",
-                    "reason": "splash",
-                    "features": run.feature_flags,
-                },
-            )
-            return
+        for cond, reason in (
+            (request.align_prompt_to_ane, "ane_aligned_prompt"),
+            (request.generation_length != DEFAULT_GENERATION_LENGTH, "custom_generation_length"),
+            (bool(lora_adapter), "lora_adapter"),
+            (chat is not None, "splash"),
+        ):
+            if cond:
+                await _emit_upload_skipped(run, reason, run.feature_flags)
+                return
 
         # Upload results to omlx.ai (failures don't affect benchmark status)
         try:
@@ -2756,6 +2657,74 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
         )
 
 
+async def _send_progress(
+    run: BenchmarkRun, phase: str, message: str, current: int, total: int
+) -> None:
+    await _send_event(
+        run,
+        {
+            "type": "progress",
+            "phase": phase,
+            "message": message,
+            "current": current,
+            "total": total,
+        },
+    )
+
+
+async def _record_benchmark_result(
+    run: BenchmarkRun,
+    test_type: str,
+    pp: int,
+    tg: int,
+    metrics: dict,
+    requested_pp: int | None = None,
+) -> None:
+    result = {
+        "test_type": test_type,
+        "pp": pp,
+        **({"requested_pp": requested_pp} if requested_pp is not None else {}),
+        "tg": tg,
+        **metrics,
+    }
+    run.results.append(result)
+    await _send_event(run, {"type": "result", "data": result})
+
+
+async def _finish_benchmark_done(
+    run: BenchmarkRun, overall_start: float, total_tests: int
+) -> None:
+    overall_duration = time.perf_counter() - overall_start
+    run.status = "completed"
+    await _send_event(
+        run,
+        {
+            "type": "done",
+            "summary": {
+                "model_id": run.request.model_id,
+                "context_profile": run.request.context_profile.value,
+                "total_time": round(overall_duration, 1),
+                "total_tests": total_tests,
+            },
+        },
+    )
+
+
+async def _emit_upload_skipped(
+    run: BenchmarkRun, reason: str, features: dict | list
+) -> None:
+    run.upload_state["phase"] = "skipped"
+    run.upload_state["skipped_reason"] = reason
+    await _send_event(
+        run,
+        {
+            "type": "upload_skipped",
+            "reason": reason,
+            "features": features,
+        },
+    )
+
+
 async def _run_external_benchmark(run: BenchmarkRun) -> None:
     """Execute a benchmark run against an external OpenAI-compatible endpoint.
 
@@ -2772,15 +2741,8 @@ async def _run_external_benchmark(run: BenchmarkRun) -> None:
         # Warmup doubles as preflight: fail fast on bad URL/key and on
         # endpoints that do not return streamed usage (hard requirement
         # for accurate token counts) before any long test runs.
-        await _send_event(
-            run,
-            {
-                "type": "progress",
-                "phase": "warmup",
-                "message": "Warming up external endpoint...",
-                "current": 0,
-                "total": total_tests,
-            },
+        await _send_progress(
+            run, "warmup", "Warming up external endpoint...", 0, total_tests
         )
         await client.stream_chat_completion(
             messages=[
@@ -2803,15 +2765,12 @@ async def _run_external_benchmark(run: BenchmarkRun) -> None:
         # Single request tests
         for pp_len in _single_prompt_lengths(request):
             current_test += 1
-            await _send_event(
+            await _send_progress(
                 run,
-                {
-                    "type": "progress",
-                    "phase": "single",
-                    "message": f"Single: pp{pp_len}/tg{request.generation_length}",
-                    "current": current_test,
-                    "total": total_tests,
-                },
+                "single",
+                f"Single: pp{pp_len}/tg{request.generation_length}",
+                current_test,
+                total_tests,
             )
 
             metrics = await _run_external_single_test(
@@ -2820,28 +2779,24 @@ async def _run_external_benchmark(run: BenchmarkRun) -> None:
                 max_tokens=request.generation_length,
             )
 
-            result = {
-                "test_type": "single",
-                "pp": metrics["prompt_tokens"],
-                "requested_pp": pp_len,
-                "tg": request.generation_length,
-                **metrics,
-            }
-            run.results.append(result)
-            await _send_event(run, {"type": "result", "data": result})
+            await _record_benchmark_result(
+                run,
+                "single",
+                metrics["prompt_tokens"],
+                request.generation_length,
+                metrics,
+                requested_pp=pp_len,
+            )
 
         # Batch tests: concurrent requests with unique pp1024 prompts
         for batch_size in request.batch_sizes:
             current_test += 1
-            await _send_event(
+            await _send_progress(
                 run,
-                {
-                    "type": "progress",
-                    "phase": "batch",
-                    "message": f"Batch {batch_size}x: pp1024/tg{request.generation_length}",
-                    "current": current_test,
-                    "total": total_tests,
-                },
+                "batch",
+                f"Batch {batch_size}x: pp1024/tg{request.generation_length}",
+                current_test,
+                total_tests,
             )
 
             batch_metrics = await _run_external_batch_test(
@@ -2854,45 +2809,22 @@ async def _run_external_benchmark(run: BenchmarkRun) -> None:
                 batch_size=batch_size,
             )
 
-            result = {
-                "test_type": "batch",
-                "pp": batch_metrics["prompt_tokens"],
-                "requested_pp": 1024,
-                "tg": request.generation_length,
-                **batch_metrics,
-            }
-            run.results.append(result)
-            await _send_event(run, {"type": "result", "data": result})
+            await _record_benchmark_result(
+                run,
+                "batch",
+                batch_metrics["prompt_tokens"],
+                request.generation_length,
+                batch_metrics,
+                requested_pp=1024,
+            )
 
         # Done
-        overall_duration = time.perf_counter() - overall_start
-        run.status = "completed"
-        await _send_event(
-            run,
-            {
-                "type": "done",
-                "summary": {
-                    "model_id": request.model_id,
-                    "context_profile": request.context_profile.value,
-                    "total_time": round(overall_duration, 1),
-                    "total_tests": total_tests,
-                },
-            },
-        )
+        await _finish_benchmark_done(run, overall_start, total_tests)
 
         # External results measure remote hardware — never upload them to
         # the omlx.ai community leaderboard. Mirrors the experimental-
         # features skip so REST pollers see the same upload_state shape.
-        run.upload_state["phase"] = "skipped"
-        run.upload_state["skipped_reason"] = "external_endpoint"
-        await _send_event(
-            run,
-            {
-                "type": "upload_skipped",
-                "reason": "external_endpoint",
-                "features": [],
-            },
-        )
+        await _emit_upload_skipped(run, "external_endpoint", [])
 
     except asyncio.CancelledError:
         run.status = "cancelled"

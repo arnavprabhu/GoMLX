@@ -1,0 +1,318 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Property-based tests for Subsystem 3: Memory Monitor & Process Enforcer (Families 3.1-3.2)."""
+
+from __future__ import annotations
+
+import asyncio
+import math
+from types import SimpleNamespace
+
+from unittest.mock import patch
+
+from hypothesis import assume, given, strategies as st
+from hypothesis.stateful import RuleBasedStateMachine, invariant, rule
+
+from omlx import process_memory_enforcer as pme
+from omlx import settings as omlx_settings
+from omlx.engine_pool import EnginePool
+from omlx.memory_monitor import (
+    MemoryMonitor,
+    _DeepSeekV41PrefillMemoryProfile,
+    _DeepSeekV4PrefillMemoryProfile,
+    _GLM5NextPrefillMemoryProfile,
+    _Qwen4ExpPrefillMemoryProfile,
+    estimate_unfused_sdpa_call_bytes,
+)
+from omlx.process_memory_enforcer import (
+    ProcessMemoryEnforcer,
+    get_effective_metal_cap_bytes,
+    preview_tier_ceilings,
+    tier_reserve_bytes,
+)
+
+
+# ---------------------------------------------------------------------------
+# Family 3.1: Memory Ceiling, Tier Thresholds & Emergency Abort/Reclaim
+# ---------------------------------------------------------------------------
+
+
+@given(
+    total_ram_gb=st.integers(min_value=16, max_value=512),
+    tier=st.sampled_from(["safe", "balanced", "aggressive", "custom"]),
+    custom_gb=st.floats(min_value=4.0, max_value=512.0, allow_nan=False, allow_infinity=False),
+    use_overrides=st.booleans(),
+    soft_frac=st.floats(min_value=0.1, max_value=0.9, allow_nan=False, allow_infinity=False),
+    hard_delta=st.floats(min_value=0.01, max_value=0.2, allow_nan=False, allow_infinity=False),
+)
+def test_tier_reserve_bytes_and_ceilings_monotonic_bounds(
+    total_ram_gb: int,
+    tier: str,
+    custom_gb: float,
+    use_overrides: bool,
+    soft_frac: float,
+    hard_delta: float,
+) -> None:
+    soft_override = soft_frac if use_overrides else None
+    hard_override = min(0.99, soft_frac + hard_delta) if use_overrides else None
+    total_ram = total_ram_gb * 1024**3
+    r_safe = tier_reserve_bytes("safe", total_ram)
+    r_bal = tier_reserve_bytes("balanced", total_ram)
+    r_agg = tier_reserve_bytes("aggressive", total_ram)
+    assert r_safe >= r_bal >= r_agg > 0
+    assert tier_reserve_bytes(tier, total_ram) > 0
+
+    pool = SimpleNamespace(
+        loaded_models={},
+        _lock=None,
+        get_total_resident_memory=lambda: 0,
+        _scheduler_config=None,
+    )
+    vm_stats = {
+        "free": total_ram // 2,
+        "inactive": total_ram // 4,
+        "active": total_ram // 8,
+        "external": total_ram // 8,
+    }
+    metal_cap_sim = int(total_ram * 0.75)
+    with (
+        patch.object(omlx_settings, "get_system_memory", return_value=total_ram),
+        patch.object(pme, "get_macos_vm_stats", return_value=vm_stats),
+        patch.object(pme, "get_phys_footprint", return_value=1024**3),
+        patch.object(pme, "get_graphics_footprint", return_value=512 * 1024**2),
+        patch.object(pme, "get_graphics_footprint_compressed", return_value=0),
+        patch.object(pme, "get_effective_metal_cap_bytes", return_value=metal_cap_sim),
+    ):
+        enforcer = ProcessMemoryEnforcer(
+            engine_pool=pool,
+            memory_guard_tier=tier,
+            memory_guard_custom_ceiling_gb=custom_gb,
+            soft_threshold=soft_override,
+            hard_threshold=hard_override,
+        )
+        soft_b = enforcer._soft_bytes()
+        hard_b = enforcer._hard_bytes()
+        final_c = enforcer.get_final_ceiling()
+        abort_b = enforcer._get_abort_limit_bytes()
+
+    assert final_c > 0
+    assert final_c <= metal_cap_sim + 512 * 1024**2
+    assert 0 < soft_b <= hard_b <= final_c
+    assert abort_b >= final_c
+
+
+def test_preview_tier_ceilings_ordering() -> None:
+    ceilings = preview_tier_ceilings()
+    assert set(ceilings.keys()) >= {"safe", "balanced", "aggressive", "custom"}
+    assert ceilings["safe"]["reserve_bytes"] >= ceilings["balanced"]["reserve_bytes"]
+    assert ceilings["balanced"]["reserve_bytes"] >= ceilings["aggressive"]["reserve_bytes"]
+    assert ceilings["safe"]["ceiling_bytes"] <= ceilings["balanced"]["ceiling_bytes"] <= ceilings["aggressive"]["ceiling_bytes"]
+
+
+class MemoryEnforcerPressureStateMachine(RuleBasedStateMachine):
+    def __init__(self) -> None:
+        super().__init__()
+        self.aborted = False
+        self.drained_hot = 0
+        self.reclaimed_sched = 0
+        self.usage_bytes = 10 * 1024**3
+        self.hot_bytes = 0
+        self.pool_bytes = 0
+
+        pool = EnginePool()
+        self.enforcer = ProcessMemoryEnforcer(
+            engine_pool=pool,
+            memory_guard_tier="balanced",
+        )
+        self.ceiling = self.enforcer.get_final_ceiling()
+        self.enforcer._current_usage_bytes = lambda: self.usage_bytes
+        self.enforcer._hot_cache_used_bytes = lambda: self.hot_bytes
+        self.enforcer._pool_bytes = lambda: self.pool_bytes
+        self.enforcer._has_active_requests = lambda: True
+
+        def _shrink_hot(bytes_to_free: int, protected_hashes=None) -> int:
+            freed = min(self.hot_bytes, max(0, bytes_to_free))
+            self.hot_bytes -= freed
+            self.usage_bytes = max(0, self.usage_bytes - freed)
+            self.drained_hot += freed
+            return freed
+
+        def _sched_reclaim(freed_hot: int, relieves: bool = False) -> int:
+            self.reclaimed_sched += max(0, freed_hot)
+            return 0
+
+        async def _abort() -> int:
+            self.aborted = True
+            return 1
+
+        self.enforcer._shrink_hot_cache_by = _shrink_hot
+        self.enforcer._request_scheduler_cache_reclaim = _sched_reclaim
+        self.enforcer._abort_loaded_requests_for_memory_emergency = _abort
+        self._loop = asyncio.new_event_loop()
+
+    def teardown(self) -> None:
+        self._loop.close()
+
+    @rule(
+        usage_ratio=st.floats(min_value=0.1, max_value=1.25, allow_nan=False, allow_infinity=False),
+        hot_ratio=st.floats(min_value=0.0, max_value=0.5, allow_nan=False, allow_infinity=False),
+        pool_ratio=st.floats(min_value=0.0, max_value=0.3, allow_nan=False, allow_infinity=False),
+    )
+    def step_pressure(self, usage_ratio: float, hot_ratio: float, pool_ratio: float) -> None:
+        self.aborted = False
+        self.usage_bytes = int(self.ceiling * usage_ratio)
+        self.hot_bytes = min(self.usage_bytes, int(self.ceiling * hot_ratio))
+        self.pool_bytes = min(self.usage_bytes - self.hot_bytes, int(self.ceiling * pool_ratio))
+        abort_limit = self.enforcer._get_abort_limit_bytes()
+        drainable = self.hot_bytes + self.pool_bytes
+        could_avoid_emergency = (self.usage_bytes - drainable) <= abort_limit
+
+        self._loop.run_until_complete(self.enforcer._check_and_enforce())
+        if could_avoid_emergency:
+            assert not self.aborted
+
+    @invariant()
+    def pressure_level_valid(self) -> None:
+        lvl = self.enforcer.get_pressure_level()
+        assert lvl in {"ok", "soft", "hard", "emergency"}
+
+
+TestMemoryEnforcerPressureStateMachine = MemoryEnforcerPressureStateMachine.TestCase
+
+
+# ---------------------------------------------------------------------------
+# Family 3.2: Prefill Memory Estimation, SDPA256 & Transient Headroom
+# ---------------------------------------------------------------------------
+
+
+@given(
+    q1=st.integers(min_value=1, max_value=2048),
+    q2=st.integers(min_value=1, max_value=2048),
+    kv1=st.integers(min_value=1, max_value=8192),
+    kv2=st.integers(min_value=1, max_value=8192),
+    gathered=st.booleans(),
+)
+def test_prefill_memory_profiles_monotonic_and_non_negative(
+    q1: int,
+    q2: int,
+    kv1: int,
+    kv2: int,
+    gathered: bool,
+) -> None:
+    q_lo, q_hi = min(q1, q2), max(q1, q2)
+    kv_lo, kv_hi = min(kv1, kv2), max(kv1, kv2)
+
+    profiles = [
+        _DeepSeekV4PrefillMemoryProfile(
+            local_layers=4,
+            ratio4_layers=2,
+            ratio128_layers=2,
+            num_attention_heads=16,
+            head_dim=128,
+            sliding_window=512,
+            index_n_heads=8,
+            index_head_dim=64,
+            index_topk=256,
+            dtype_size=2.0,
+        ),
+        _Qwen4ExpPrefillMemoryProfile(
+            qsa_layers=8,
+            num_attention_heads=16,
+            num_kv_heads=4,
+            head_dim=128,
+            indexer_n_heads=4,
+            indexer_head_dim=64,
+            indexer_budget=512,
+            compress_ratio=4,
+            dtype_size=2.0,
+            score_dtype_size=2.0,
+        ),
+        _GLM5NextPrefillMemoryProfile(
+            sparse_layers=4,
+            linear_layers=4,
+            num_attention_heads=16,
+            qk_nope_head_dim=64,
+            v_head_dim=64,
+            kv_lora_rank=128,
+            index_n_heads=8,
+            index_head_dim=64,
+            index_topk=256,
+            index_kpool=128,
+            linear_num_heads=8,
+            linear_head_dim=64,
+            moe_top_k=4,
+            hidden_size=2048,
+            dtype_size=2.0,
+            score_dtype_size=2.0,
+            fused_sparse_kernels=True,
+        ),
+        _DeepSeekV41PrefillMemoryProfile(
+            num_attention_heads=16,
+            head_dim=128,
+            dim=2048,
+            window_size=512,
+            index_topk=256,
+            index_n_heads=8,
+            index_head_dim=64,
+            n_activated_experts=4,
+            moe_inter_dim=1024,
+            hc_mult=2,
+            resident_kv_bytes_per_token=4096,
+            dtype_size=2.0,
+        ),
+    ]
+
+    for prof in profiles:
+        if isinstance(prof, _Qwen4ExpPrefillMemoryProfile):
+            t_lo = prof.estimate_prefill_transient_bytes(q_lo, kv_hi, gathered_core=gathered)
+            t_hi = prof.estimate_prefill_transient_bytes(q_hi, kv_hi, gathered_core=gathered)
+        else:
+            t_lo = prof.estimate_prefill_transient_bytes(q_lo, kv_hi)
+            t_hi = prof.estimate_prefill_transient_bytes(q_hi, kv_hi)
+        assert t_lo >= 0
+        assert t_hi >= t_lo
+
+        r_lo = prof.estimate_resident_kv_bytes(kv_lo, chunk_tokens=q_lo)
+        r_hi = prof.estimate_resident_kv_bytes(kv_hi, chunk_tokens=q_hi)
+        assert r_lo >= 0
+        assert r_hi >= r_lo
+
+    # Bounded sparse/sliding profiles stay strictly below naive full-context unfused SDPA on long contexts
+    dense_sdpa = estimate_unfused_sdpa_call_bytes(16, 1024, 16384, 128, 2.0)
+    assert profiles[3].estimate_prefill_transient_bytes(1024, 16384) < dense_sdpa
+
+
+@given(
+    num_layers=st.integers(min_value=1, max_value=64),
+    num_kv_heads=st.integers(min_value=1, max_value=16),
+    head_dim=st.sampled_from([64, 128, 256]),
+    seq_len=st.integers(min_value=1, max_value=8192),
+    cached_frac=st.floats(min_value=0.0, max_value=1.0, allow_nan=False, allow_infinity=False),
+    chunk_size=st.integers(min_value=1, max_value=2048),
+)
+def test_memory_monitor_prefill_peak_and_unfused_sdpa_bounds(
+    num_layers: int,
+    num_kv_heads: int,
+    head_dim: int,
+    seq_len: int,
+    cached_frac: float,
+    chunk_size: int,
+) -> None:
+    monitor = MemoryMonitor(max_kv_cache_memory=16 * 1024**3)
+    monitor.set_model_info(
+        num_layers=num_layers,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        dtype_size=2.0,
+    )
+    cached_tokens = int(seq_len * cached_frac)
+    new_tokens = max(0, seq_len - cached_tokens)
+    peak = monitor.estimate_prefill_peak_bytes(
+        new_tokens, min(chunk_size, max(1, new_tokens)), cached_tokens=cached_tokens
+    )
+    assert math.isfinite(peak) and peak >= 0.0
+    assert monitor.estimate_prompt_kv_bytes(0) == 0
+
+    sdpa_small = estimate_unfused_sdpa_call_bytes(num_kv_heads, 64, 512, head_dim)
+    sdpa_large = estimate_unfused_sdpa_call_bytes(num_kv_heads, 256, 2048, head_dim)
+    assert sdpa_small >= 0
+    assert sdpa_large >= sdpa_small

@@ -68,25 +68,33 @@ def remote_model_inventory(
             or estimated_size < 0
         ):
             continue
-        models.append(
-            {
-                "id": model_id,
-                "display_name": item.get("source_repo_id") or model_id,
-                "model_path": model_path,
-                "model_type": model_type,
-                "config_model_type": str(item.get("config_model_type") or ""),
-                "estimated_size": estimated_size,
-                "model_context_length": item.get("model_context_length"),
-                "source_type": str(item.get("source_type") or "local"),
-                "source_repo_id": item.get("source_repo_id"),
-                "is_helper": bool(item.get("is_helper", False)),
-                "loaded": False,
-                "is_loading": False,
-                "is_default": False,
-                "is_favorite": False,
-            }
-        )
+        models.append(_normalized_model_entry(model_id, item, estimated_size))
     return models
+
+
+def _normalized_model_entry(
+    model_id: str,
+    item: dict[str, Any],
+    estimated_size: int,
+    *,
+    from_pool: bool = False,
+) -> dict[str, Any]:
+    return {
+        "id": model_id,
+        "display_name": item.get("source_repo_id") or model_id,
+        "model_path": item["model_path"],
+        "model_type": item.get("model_type", "llm"),
+        "config_model_type": str(item.get("config_model_type") or ""),
+        "estimated_size": estimated_size,
+        "model_context_length": item.get("model_context_length"),
+        "source_type": str(item.get("source_type") or "local"),
+        "source_repo_id": item.get("source_repo_id"),
+        "is_helper": bool(item.get("is_helper", False)),
+        "loaded": bool(item.get("loaded", False)) if from_pool else False,
+        "is_loading": bool(item.get("is_loading", False)) if from_pool else False,
+        "is_default": bool(item.get("is_default", False)) if from_pool else False,
+        "is_favorite": bool(item.get("is_favorite", False)) if from_pool else False,
+    }
 
 
 def engine_pool_model_inventory(pool: Any) -> list[dict[str, Any]]:
@@ -113,24 +121,7 @@ def engine_pool_model_inventory(pool: Any) -> list[dict[str, Any]]:
         ):
             estimated_size = 0
         model_id = str(item.get("id") or model_path.rstrip("/").split("/")[-1])
-        models.append(
-            {
-                "id": model_id,
-                "display_name": item.get("source_repo_id") or model_id,
-                "model_path": model_path,
-                "model_type": model_type,
-                "config_model_type": str(item.get("config_model_type") or ""),
-                "estimated_size": estimated_size,
-                "model_context_length": item.get("model_context_length"),
-                "source_type": str(item.get("source_type") or "local"),
-                "source_repo_id": item.get("source_repo_id"),
-                "is_helper": bool(item.get("is_helper", False)),
-                "loaded": bool(item.get("loaded", False)),
-                "is_loading": bool(item.get("is_loading", False)),
-                "is_default": bool(item.get("is_default", False)),
-                "is_favorite": bool(item.get("is_favorite", False)),
-            }
-        )
+        models.append(_normalized_model_entry(model_id, item, estimated_size, from_pool=True))
     return models
 
 

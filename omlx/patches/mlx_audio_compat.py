@@ -42,12 +42,7 @@ def ensure_qwen3_asr_audio_quantization() -> bool:
 
 
 def ensure_mlx_audio_resample_export() -> bool:
-    """Ensure mlx-vlm's legacy resampler import path is available.
-
-    mlx-vlm@526c210 imports ``resample_audio`` from ``mlx_audio.utils`` inside
-    ``load_audio()``.  mlx-audio@5175326 moved that function to
-    ``mlx_audio.stt.utils`` without re-exporting it from the old location.
-    """
+    """Ensure mlx-vlm's legacy resampler import path is available."""
     global _RESAMPLE_EXPORT_CHECKED
 
     try:

@@ -18,7 +18,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from typing import Any
 
-from .ssh_policy import apply_cluster_ssh_policy, cluster_ssh_options
+from .ssh_policy import apply_cluster_ssh_policy, run_ssh_command
 
 # Link speed thresholds for distinguishing TB4 from TB5
 _TB4_MAX_SPEED_GTBS = 40  # TB4 is up to 40 Gb/s
@@ -92,18 +92,7 @@ def _mlx_config_ssh_policy(config: Any):
 def _run_ssh(ssh_hostname: str, command: str) -> str:
     """Run a command over SSH and return stdout."""
 
-    result = subprocess.run(
-        [
-            "ssh",
-            *cluster_ssh_options(connect_timeout=10),
-            ssh_hostname,
-            command,
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=30,
-    )
+    result = run_ssh_command(ssh_hostname, command, connect_timeout=10, timeout=30)
     if result.returncode != 0:
         raise RuntimeError(
             f"SSH command failed on {ssh_hostname}: {command}\n"
@@ -193,19 +182,15 @@ def _rdma_devices(ssh_hostname: str) -> list[str]:
     false negative observed on a machine with rdma_en1/en2/en6 present.
     """
 
-    if ssh_hostname in _LOCAL_HOSTS:
-        command = ["ibv_devices"]
-    else:
-        command = [
-            "ssh",
-            *cluster_ssh_options(connect_timeout=10),
-            ssh_hostname,
-            "ibv_devices",
-        ]
     try:
-        result = subprocess.run(
-            command, capture_output=True, text=True, check=False, timeout=30
-        )
+        if ssh_hostname in _LOCAL_HOSTS:
+            result = subprocess.run(
+                ["ibv_devices"], capture_output=True, text=True, check=False, timeout=30
+            )
+        else:
+            result = run_ssh_command(
+                ssh_hostname, "ibv_devices", connect_timeout=10, timeout=30
+            )
     except (OSError, subprocess.SubprocessError) as exc:
         raise RuntimeError(
             f"RDMA device probe failed for {ssh_hostname}: {exc}"
@@ -649,17 +634,15 @@ def parse_wifi_interfaces(output: str) -> frozenset[str]:
 def _read(ssh_hostname: str, command: list[str]) -> str:
     """Run one read-only command on a host, returning "" when it cannot run."""
 
-    if ssh_hostname not in _LOCAL_HOSTS:
-        command = [
-            "ssh",
-            *cluster_ssh_options(connect_timeout=10),
-            ssh_hostname,
-            *command,
-        ]
     try:
-        result = subprocess.run(
-            command, capture_output=True, text=True, check=False, timeout=30
-        )
+        if ssh_hostname in _LOCAL_HOSTS:
+            result = subprocess.run(
+                command, capture_output=True, text=True, check=False, timeout=30
+            )
+        else:
+            result = run_ssh_command(
+                ssh_hostname, *command, connect_timeout=10, timeout=30
+            )
     except (OSError, subprocess.SubprocessError):
         return ""
     return result.stdout
@@ -916,25 +899,24 @@ def _run_link_command(
 ) -> subprocess.CompletedProcess[str]:
     """Run one bounded link check locally or through the paired SSH identity."""
 
-    argv = list(command)
-    if ssh_hostname not in _LOCAL_HOSTS:
-        # ssh joins remote arguments into one string for the peer's shell.
-        argv = [
-            "ssh",
-            *cluster_ssh_options(connect_timeout=5),
-            ssh_hostname,
-            shlex.join(argv),
-        ]
     try:
-        return subprocess.run(
-            argv,
-            capture_output=True,
-            text=True,
-            check=False,
+        if ssh_hostname in _LOCAL_HOSTS:
+            return subprocess.run(
+                list(command),
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=8,
+            )
+        # ssh joins remote arguments into one string for the peer's shell.
+        return run_ssh_command(
+            ssh_hostname,
+            shlex.join(command),
+            connect_timeout=5,
             timeout=8,
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        return subprocess.CompletedProcess(argv, 255, "", str(exc))
+        return subprocess.CompletedProcess(list(command), 255, "", str(exc))
 
 
 def _route_interface(output: str) -> str:

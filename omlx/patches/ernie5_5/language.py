@@ -22,6 +22,7 @@ from mlx_vlm.models.deepseek_v4.language import (
     _align_local_mask,
     _extend_mask,
 )
+from mlx_vlm.models.ernie5_5_moe.language import MultiRouter
 from mlx_vlm.models.mla import MultiLinear
 from mlx_vlm.models.switch_layers import SwitchGLU
 
@@ -225,31 +226,6 @@ class MLP(nn.Module):
     def __call__(self, x):
         up, gate = _linear(self.up_proj, x), _linear(self.gate_proj, x)
         return _linear(self.down_proj, self.activation(up, gate))
-
-
-class MultiRouter(nn.Module):
-    def __init__(self, config):
-        super().__init__()
-        self.weight = mx.zeros((config.n_routed_experts, config.hidden_size))
-        self.weight_1 = mx.zeros_like(self.weight)
-        self.routed_scaling_factor_param = mx.full(
-            (config.n_routed_experts,), config.routed_scaling_factor
-        )
-        self.top_k = config.num_experts_per_tok
-        self.normalize = config.norm_topk_prob
-
-    def __call__(self, x, bias):
-        x = x.astype(mx.float32)
-        scores = mx.sigmoid(x @ self.weight.astype(mx.float32).T)
-        scores += mx.sigmoid(x @ self.weight_1.astype(mx.float32).T)
-        ids = mx.argpartition(-(scores + bias), kth=self.top_k - 1, axis=-1)[
-            ..., : self.top_k
-        ]
-        ids = mx.stop_gradient(ids)
-        weights = mx.take_along_axis(scores, ids, axis=-1)
-        if self.normalize:
-            weights /= mx.maximum(weights.sum(axis=-1, keepdims=True), 1e-20)
-        return ids, weights * self.routed_scaling_factor_param[ids]
 
 
 class LatentMoE(nn.Module):

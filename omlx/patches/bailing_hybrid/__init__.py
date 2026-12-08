@@ -14,11 +14,11 @@ same name, so the vendored Ling 3.0 module always replaces it.
 from __future__ import annotations
 
 import importlib
-import importlib.util
 import logging
 import sys
 from pathlib import Path
 
+from .._shared_layers import register_vendored_module
 from .swiglu_clamp import ensure_swiglu_clamp
 
 logger = logging.getLogger(__name__)
@@ -34,37 +34,9 @@ _APPLIED = False
 
 
 def _register_module() -> None:
-    file_path = Path(__file__).parent / "bailing_hybrid_model.py"
-    existing = sys.modules.get(_MODULE_NAME)
-    if existing is not None:
-        if getattr(existing, "__file__", None) == str(file_path):
-            return
-        logger.warning(
-            "Replacing %s (%s) with the vendored Ling 3.0 module",
-            _MODULE_NAME,
-            getattr(existing, "__file__", "?"),
-        )
-
-    spec = importlib.util.spec_from_file_location(_MODULE_NAME, str(file_path))
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Could not create spec for {_MODULE_NAME} from {file_path}")
-
-    module = importlib.util.module_from_spec(spec)
-    module.__package__ = "mlx_lm.models"
-    sys.modules[_MODULE_NAME] = module
-    try:
-        spec.loader.exec_module(module)
-        models_pkg = importlib.import_module("mlx_lm.models")
-        models_pkg.bailing_hybrid = module
-    except BaseException:
-        if sys.modules.get(_MODULE_NAME) is module:
-            if existing is None:
-                sys.modules.pop(_MODULE_NAME)
-            else:
-                sys.modules[_MODULE_NAME] = existing
-        raise
-
-    logger.info("Registered %s from %s", _MODULE_NAME, file_path.name)
+    register_vendored_module(
+        _MODULE_NAME, Path(__file__).parent / "bailing_hybrid_model.py", warn_replace=True
+    )
 
 
 def apply_bailing_hybrid_patch() -> bool:

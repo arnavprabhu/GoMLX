@@ -302,11 +302,11 @@ def _kernel(cfg: RecurrenceConfig):
     return kernel
 
 
-def _blocked(q, k, v, a, beta, a_log, dt_bias, lower_bound, state, cfg):
+def _launch_kda(kernel, q, k, v, a, beta, a_log, dt_bias, lower_bound, state, *, extra_template, grid, threadgroup):
     B, T, H, Dk = q.shape
     Dv = v.shape[-1]
     dtype = q.dtype
-    return _kernel(cfg)(
+    return kernel(
         inputs=[
             q,
             k,
@@ -319,11 +319,31 @@ def _blocked(q, k, v, a, beta, a_log, dt_bias, lower_bound, state, cfg):
             state.astype(mx.float32),
             T,
         ],
-        template=[("InT", dtype), ("Dk", Dk), ("Dv", Dv), ("H", H)],
-        grid=(cfg.threads * (Dv // cfg.db), H, B),
-        threadgroup=(cfg.threads, 1, 1),
+        template=[("InT", dtype), ("Dk", Dk), ("Dv", Dv), ("H", H), *extra_template],
+        grid=grid,
+        threadgroup=threadgroup,
         output_shapes=[(B, T, H, Dv), (B, H, Dv, Dk)],
         output_dtypes=[dtype, mx.float32],
+    )
+
+
+def _blocked(q, k, v, a, beta, a_log, dt_bias, lower_bound, state, cfg):
+    B, _, H, _ = q.shape
+    Dv = v.shape[-1]
+    return _launch_kda(
+        _kernel(cfg),
+        q,
+        k,
+        v,
+        a,
+        beta,
+        a_log,
+        dt_bias,
+        lower_bound,
+        state,
+        extra_template=(),
+        grid=(cfg.threads * (Dv // cfg.db), H, B),
+        threadgroup=(cfg.threads, 1, 1),
     )
 
 
@@ -691,24 +711,20 @@ def _percore(q, k, v, a, beta, a_log, dt_bias, lower_bound, state, cfg):
     dtype = q.dtype
     if not _percore_launchable(cfg.tb, max_rows, dtype, Dk, Dv, H, ntg):
         return None
-    return _percore_kernel(cfg.tb, max_rows)(
-        inputs=[
-            q,
-            k,
-            v,
-            a.astype(dtype),
-            beta.astype(dtype),
-            a_log.reshape(H).astype(mx.float32),
-            dt_bias.reshape(H, Dk).astype(mx.float32),
-            mx.array([lower_bound], dtype=mx.float32),
-            state.astype(mx.float32),
-            T,
-        ],
-        template=[("InT", dtype), ("Dk", Dk), ("Dv", Dv), ("H", H), ("NTG", ntg)],
+    return _launch_kda(
+        _percore_kernel(cfg.tb, max_rows),
+        q,
+        k,
+        v,
+        a,
+        beta,
+        a_log,
+        dt_bias,
+        lower_bound,
+        state,
+        extra_template=[("NTG", ntg)],
         grid=(max_rows * 8 * ntg, 1, B),
         threadgroup=(max_rows * 8, 1, 1),
-        output_shapes=[(B, T, H, Dv), (B, H, Dv, Dk)],
-        output_dtypes=[dtype, mx.float32],
     )
 
 

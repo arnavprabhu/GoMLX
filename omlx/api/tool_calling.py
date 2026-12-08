@@ -306,6 +306,8 @@ def _repair_json_value(val: str) -> Optional[Any]:
         else:
             out.append(ch)
     if in_string:
+        if escaped:
+            out.pop()
         out.append('"')
     while stack:
         out.append(stack.pop())
@@ -2809,6 +2811,43 @@ class ToolCallStreamFilter:
             *(pair[0] for pair in self._marker_pairs),
         ]
         self._marker_trigger_chars = frozenset(m[0] for m in markers if m)
+        envelope_patterns = [
+            *(re.escape(m) for m, _close in self._marker_pairs if m),
+            *(re.escape(c) for c in self._orphan_close_markers if c),
+            *(re.escape(sa) for sa in self._suppress_after_markers if sa),
+            *(re.escape(bp) for bp in self._bracket_prefixes if bp),
+            r"<[A-Za-z_][\w.-]*:tool_call>",
+        ]
+        if self._registered_tool_names:
+            open_re = (
+                _ATTR_ELEMENT_OPEN_RE if self._bare_invoke else _ATTR_FUNCTION_OPEN_RE
+            )
+            envelope_patterns.append(open_re.pattern)
+        self._any_envelope_re = re.compile("|".join(envelope_patterns), re.DOTALL)
+        skip_patterns = list(envelope_patterns)
+        for stray in self._stray_close_markers:
+            if stray:
+                skip_patterns.append(re.escape(stray))
+        self._fast_skip_re = re.compile("|".join(skip_patterns), re.DOTALL)
+
+        prefixes_by_last: Dict[str, List[Tuple[int, str]]] = {}
+        fixed_prefix_sources = [
+            *(m for m, _close in self._marker_pairs if m),
+            *self._bracket_prefixes,
+            *self._suppress_after_markers,
+            *self._orphan_close_markers,
+        ]
+        seen_prefixes: set[str] = set()
+        for source in fixed_prefix_sources:
+            for n in range(1, len(source)):
+                prefix = source[:n]
+                if prefix not in seen_prefixes:
+                    seen_prefixes.add(prefix)
+                    prefixes_by_last.setdefault(prefix[-1], []).append((n, prefix))
+        self._prefixes_by_last_char: Dict[str, Tuple[Tuple[int, str], ...]] = {
+            ch: tuple(sorted(items, key=lambda x: x[0], reverse=True))
+            for ch, items in prefixes_by_last.items()
+        }
         self._suppressing_until: Optional[str] = None
         self._suppressing = False
         self._pending_envelope_parts: List[str] = []
@@ -3239,6 +3278,9 @@ class ToolCallStreamFilter:
         passed is recomputed from ``start``. That keeps repeated calls linear
         overall instead of rescanning the tail once per envelope.
         """
+        if cache is None and not self._any_envelope_re.search(text, start):
+            return None
+
         miss = object()
 
         def lookup(key: Any, compute: Any) -> Optional[Tuple[int, int, Optional[str]]]:
@@ -3419,49 +3461,53 @@ class ToolCallStreamFilter:
 
     def _partial_suffix_len(self, text: str) -> int:
         """Length of trailing suffix that might be an opening-marker prefix."""
+        if not text:
+            return 0
         keep = 0
         cap = 128
-        for marker, _close in self._marker_pairs:
-            keep = max(keep, self._partial_prefix_len(text, marker))
 
-        last_lt = text.rfind("<")
-        if last_lt >= 0:
-            candidate = text[last_lt:]
-            if self._could_be_partial_namespaced_open(
-                candidate
-            ) or self._could_be_partial_attr_function_open(candidate):
-                # Open tags grow with the tool or namespace name, so widen the
-                # window to keep a long tag whole until it closes.
-                longest = max((len(n) for n in self._registered_tool_names), default=0)
-                cap = max(cap, 512, longest + 64)
-                keep = max(keep, min(len(candidate), cap))
+        entries = self._prefixes_by_last_char.get(text[-1])
+        if entries is not None:
+            for plen, prefix in entries:
+                if text.endswith(prefix):
+                    keep = plen
+                    break
 
-        # Partial prefix detection for bracket markers (e.g. "[", "[C",
-        # "[Cal" could be start of "[Calling tool:" or "[Tool call:").
-        for bp in self._bracket_prefixes:
-            keep = max(keep, self._partial_prefix_len(text, bp))
-        # Same for suppress-after markers (e.g. "[TOOL" for "[TOOL_CALLS]").
-        for sa_marker in self._suppress_after_markers:
-            keep = max(keep, self._partial_prefix_len(text, sa_marker))
-        # Hold partial prefix of a stray-close marker so it reassembles before
-        # the strip check — prevents the "hello<tool_call|" + ">" split leak.
-        for close_marker in self._orphan_close_markers:
-            keep = max(keep, self._partial_prefix_len(text, close_marker))
+        if "<" in text:
+            last_lt = text.rfind("<")
+            if text.find(">", last_lt) < 0:
+                if (
+                    len(text) - last_lt == 1
+                    or text[last_lt + 1].isalpha()
+                    or text[last_lt + 1] == "_"
+                ):
+                    candidate = text[last_lt:]
+                    if self._could_be_partial_namespaced_open(
+                        candidate
+                    ) or self._could_be_partial_attr_function_open(candidate):
+                        # Open tags grow with the tool or namespace name, so widen the
+                        # window to keep a long tag whole until it closes.
+                        longest = max(
+                            (len(n) for n in self._registered_tool_names), default=0
+                        )
+                        cap = max(cap, 512, longest + 64)
+                        keep = max(keep, min(len(candidate), cap))
 
-        bracket_idx = -1
-        for bp in self._bracket_prefixes:
-            idx = text.rfind(bp)
-            if idx > bracket_idx:
-                bracket_idx = idx
-        if bracket_idx >= 0:
-            bracket_candidate = text[bracket_idx:]
-            # Hold unresolved bracket prefix until we can classify parseable
-            # envelope vs literal prose.
-            if "]" not in bracket_candidate:
-                keep = max(keep, len(bracket_candidate))
-                # Do not cap unresolved bracket candidates: capping can leak
-                # raw control markup once the prefix grows past the cap.
-                return keep
+        if ":" in text:
+            bracket_idx = -1
+            for bp in self._bracket_prefixes:
+                idx = text.rfind(bp)
+                if idx > bracket_idx:
+                    bracket_idx = idx
+            if bracket_idx >= 0:
+                bracket_candidate = text[bracket_idx:]
+                # Hold unresolved bracket prefix until we can classify parseable
+                # envelope vs literal prose.
+                if "]" not in bracket_candidate:
+                    keep = max(keep, len(bracket_candidate))
+                    # Do not cap unresolved bracket candidates: capping can leak
+                    # raw control markup once the prefix grows past the cap.
+                    return keep
 
         # Cap retained suffix window to avoid unbounded buffering on malformed text.
         return min(keep, cap)
@@ -3633,13 +3679,12 @@ class ToolCallStreamFilter:
                     )
                 break
             pos = found[1]
+            self._record_completed_envelope(candidate[env_start:pos])
             if marker == _XML_FUNCTION_CLOSE:
                 # A complete naked call reaches EOF recovery when its value held
                 # an unclosed `<parameter=`, so the depth scan never closed it
-                # live. It is still a complete call: record it as the live path would, and
-                # swallow the orphan wrapper close it may carry, as the live
-                # path does via ``_after_naked_function``.
-                self._record_completed_envelope(candidate[env_start:pos])
+                # live. Swallow the orphan wrapper close it may carry, as the
+                # live path does via ``_after_naked_function``.
                 after = _skip_ws(candidate, pos)
                 if candidate.startswith("</tool_call>", after):
                     pos = after + len("</tool_call>")
@@ -3687,12 +3732,18 @@ class ToolCallStreamFilter:
             return text
 
         out: List[str] = []
-        # Prose fast path: no marker can begin, so skip the scan below.
+        # Prose/code fast path: skip buffer/envelope scan when no marker can start or trail.
         if (
             not self._buffer
             and not self._after_naked_function
             and self._suppressing_until is None
-            and self._marker_trigger_chars.isdisjoint(text)
+            and (
+                self._marker_trigger_chars.isdisjoint(text)
+                or (
+                    not self._fast_skip_re.search(text)
+                    and self._partial_suffix_len(text) == 0
+                )
+            )
         ):
             self._record_content(out, text)
             return text

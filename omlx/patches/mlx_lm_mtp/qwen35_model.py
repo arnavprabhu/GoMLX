@@ -54,6 +54,10 @@ from typing import Any, Optional
 
 from mlx_lm.models.base import gather_last_axis
 
+from ._model_patch import (
+    delegate_outer_mtp_wrapper,
+    wrap_args_from_dict,
+)
 from . import prompt_priming
 
 logger = logging.getLogger(__name__)
@@ -114,30 +118,12 @@ def apply() -> bool:
 # ---------------------------------------------------------------------------
 
 def _patch_text_model_args(q35: Any) -> None:
-    """Wrap ``TextModelArgs.from_dict`` to retain ``mtp_num_hidden_layers``.
-
-    We can't add a dataclass field at runtime without rebuilding the class,
-    so we read the raw value from the source dict and ``setattr`` on the
-    instance. Subsequent code reads ``args.mtp_num_hidden_layers`` and gets
-    the right thing. ``BaseModelArgs.from_dict`` ignores unknown keys, so
-    plain construction would discard the value otherwise.
-    """
-    args_cls = q35.TextModelArgs
-    if hasattr(args_cls, "_omlx_mtp_from_dict_patched"):
-        return
-
-    original_from_dict = args_cls.from_dict.__func__  # unwrap classmethod
-
-    def patched_from_dict(cls, params):
-        instance = original_from_dict(cls, params)
-        # Default to 0 when missing so the rest of the code can branch on it.
-        instance.mtp_num_hidden_layers = int(
-            params.get("mtp_num_hidden_layers", 0) or 0
-        )
-        return instance
-
-    args_cls.from_dict = classmethod(patched_from_dict)
-    args_cls._omlx_mtp_from_dict_patched = True
+    """Wrap ``TextModelArgs.from_dict`` to retain ``mtp_num_hidden_layers``."""
+    wrap_args_from_dict(
+        q35.TextModelArgs,
+        marker="_omlx_mtp_from_dict_patched",
+        attr_name="mtp_num_hidden_layers",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -146,82 +132,19 @@ def _patch_text_model_args(q35: Any) -> None:
 
 def _register_mtp_classes(q35: Any) -> None:
     """Attach ``MTPDecoderLayer`` / ``MTPModule`` to the qwen3_5 module."""
-    if hasattr(q35, "MTPModule"):
-        return
+    from ..mlx_vlm_mtp._qwen35_vlm_shared import register_mtp_classes
 
-    import mlx.core as mx
-    import mlx.nn as nn
-
-    # qwen3_5 imports these as module attributes via ``from .qwen3_next
-    # import ... as ...`` so we can read them from the module directly.
-    Attention = q35.Attention
-    SparseMoeBlock = q35.SparseMoeBlock
-    MLP = q35.MLP
-    create_attention_mask = q35.create_attention_mask
-
-    class MTPDecoderLayer(nn.Module):
-        """Full-attention transformer layer used inside the MTP head.
-
-        Unlike the standard ``DecoderLayer`` (which routes through
-        ``GatedDeltaNet`` for "linear" layers), the MTP head only uses
-        full attention. MoE config is honored when num_experts > 0.
-        """
-
-        def __init__(self, args):
-            super().__init__()
-            self.self_attn = Attention(args)
-            self.input_layernorm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
-            self.post_attention_layernorm = nn.RMSNorm(
-                args.hidden_size, eps=args.rms_norm_eps
-            )
-            if args.num_experts > 0:
-                self.mlp = SparseMoeBlock(args)
-            else:
-                self.mlp = MLP(args.hidden_size, args.intermediate_size)
-
-        def __call__(self, x, mask=None, cache=None):
-            r = self.self_attn(self.input_layernorm(x), mask, cache)
-            h = x + r
-            return h + self.mlp(self.post_attention_layernorm(h))
-
-    class MTPModule(nn.Module):
-        """Multi-Token Prediction head from PR #990.
-
-        Predicts token t+2 by fusing the backbone's pre-norm hidden state
-        at position t with the embedding of the sampled main token t+1.
-        """
-
-        def __init__(self, args):
-            super().__init__()
-            self.pre_fc_norm_hidden = nn.RMSNorm(
-                args.hidden_size, eps=args.rms_norm_eps
-            )
-            self.pre_fc_norm_embedding = nn.RMSNorm(
-                args.hidden_size, eps=args.rms_norm_eps
-            )
-            self.fc = nn.Linear(args.hidden_size * 2, args.hidden_size, bias=False)
-            self.layers = [
-                MTPDecoderLayer(args) for _ in range(args.mtp_num_hidden_layers)
-            ]
-            self.norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
-
-        def __call__(self, hidden_states, next_token_ids, embed_tokens, cache=None):
-            embeds = embed_tokens(next_token_ids)
-            e = self.pre_fc_norm_embedding(embeds)
-            h = self.pre_fc_norm_hidden(hidden_states)
-            fused = self.fc(mx.concatenate([e, h], axis=-1))
-
-            if cache is None:
-                cache = [None] * len(self.layers)
-
-            mask = create_attention_mask(fused, cache[0] if cache else None)
-            for layer, c in zip(self.layers, cache):
-                fused = layer(fused, mask, c)
-
-            return self.norm(fused)
-
-    q35.MTPDecoderLayer = MTPDecoderLayer
-    q35.MTPModule = MTPModule
+    register_mtp_classes(
+        q35,
+        attention_cls=q35.Attention,
+        mlp_factory=lambda args: (
+            q35.SparseMoeBlock(args)
+            if args.num_experts > 0
+            else q35.MLP(args.hidden_size, args.intermediate_size)
+        ),
+        create_attention_mask=q35.create_attention_mask,
+        position_ids_3d=False,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -535,19 +458,11 @@ def _patch_text_model(q35: Any) -> None:
         capture_layer_ids=None,
     ):
         drafter = getattr(self, "_omlx_drafter", None)
-        scope = getattr(drafter, "scope_uids", None)
-        # An ordinary decode step while a block drafter is attached keeps the
-        # committed token in the drafter context.
-        observe = bool(
-            capture_layer_ids is None
-            and not return_hidden
-            and scope
-            and inputs is not None
-            and inputs.ndim == 2
-            and tuple(inputs.shape) == (len(scope), 1)
+        from .drafter_target import drafter_observe_target
+
+        scope, observe, capture_layer_ids = drafter_observe_target(
+            drafter, inputs, return_hidden, capture_layer_ids
         )
-        if observe:
-            capture_layer_ids = list(drafter.target_layer_ids)
         captured = [] if capture_layer_ids else None
         hidden = self.model(
             inputs,
@@ -608,31 +523,12 @@ def _patch_text_model(q35: Any) -> None:
         return_hidden: bool = False,
         logits_keep: int = 0,
     ):
-        """MTP-head forward.
+        """MTP-head forward."""
+        from ..mlx_vlm_mtp._qwen35_vlm_shared import mtp_forward_impl
 
-        ``return_hidden`` returns the head's post-norm hidden alongside the
-        logits so depth-k drafting can chain the head on its own output.
-        ``logits_keep`` limits the lm_head projection to the last N positions
-        (0 = all): the depth-k history+draft fold only needs logits at the
-        final position, and the vocab is large enough (~250k) that skipping
-        the other rows matters.
-        """
-        mtp_out = self.mtp(
-            hidden_states,
-            next_token_ids,
-            self.model.embed_tokens,
-            mtp_cache,
+        return mtp_forward_impl(
+            self, hidden_states, next_token_ids, mtp_cache, return_hidden, logits_keep
         )
-        logits_source = mtp_out
-        if logits_keep and logits_source.shape[1] > logits_keep:
-            logits_source = logits_source[:, -logits_keep:, :]
-        if self.args.tie_word_embeddings:
-            logits = self.model.embed_tokens.as_linear(logits_source)
-        else:
-            logits = self.lm_head(logits_source)
-        if return_hidden:
-            return logits, mtp_out
-        return logits
 
     def make_mtp_cache(self):
         if hasattr(self, "mtp"):
@@ -790,57 +686,8 @@ def _patch_text_model(q35: Any) -> None:
 
 def _patch_outer_model(q35: Any) -> None:
     cls = q35.Model
-    if _is_our_method(cls, "__call__", "_omlx_mtp_call_marker"):
+    if not delegate_outer_mtp_wrapper(cls, include_input_embeddings=True):
         return
-
-    def __call__(
-        self,
-        inputs,
-        cache=None,
-        input_embeddings=None,
-        return_hidden: bool = False,
-        n_confirmed: int = 0,
-        capture_layer_ids=None,
-    ):
-        return self.language_model(
-            inputs,
-            cache=cache,
-            input_embeddings=input_embeddings,
-            return_hidden=return_hidden,
-            n_confirmed=n_confirmed,
-            capture_layer_ids=capture_layer_ids,
-        )
-
-    def mtp_forward(
-        self,
-        hidden_states,
-        next_token_ids,
-        mtp_cache,
-        return_hidden: bool = False,
-        logits_keep: int = 0,
-    ):
-        return self.language_model.mtp_forward(
-            hidden_states,
-            next_token_ids,
-            mtp_cache,
-            return_hidden=return_hidden,
-            logits_keep=logits_keep,
-        )
-
-    def make_mtp_cache(self):
-        return self.language_model.make_mtp_cache()
-
-    def mtp_partial_rollback(self, cache, accepted: int, num_drafts: int) -> bool:
-        return self.language_model.mtp_partial_rollback(cache, accepted, num_drafts)
-
-    __call__._omlx_mtp_call_marker = True
-    cls.__call__ = __call__
-    cls.mtp_forward = mtp_forward
-    cls.make_mtp_cache = make_mtp_cache
-    cls.mtp_partial_rollback = mtp_partial_rollback
-    # Informational marker for external code that just wants to know "is
-    # this class touched by the MTP patch". Idempotency itself uses the
-    # function-level _omlx_mtp_call_marker above.
     cls._omlx_mtp_patched = True
 
     if not getattr(cls, "_omlx_mtp_norm_repair_patched", False):
@@ -884,38 +731,10 @@ def _patch_qwen3_5_moe() -> None:
     if _is_our_method(cls, "sanitize", "_omlx_mtp_call_marker"):
         return
 
-    import mlx.core as mx
-
-    def _unfuse_experts(weights, prefix):
-        gate_up_key = f"{prefix}.experts.gate_up_proj"
-        if gate_up_key not in weights:
-            return
-        gate_up = weights.pop(gate_up_key)
-        mid = gate_up.shape[-2] // 2
-        weights[f"{prefix}.switch_mlp.gate_proj.weight"] = gate_up[..., :mid, :]
-        weights[f"{prefix}.switch_mlp.up_proj.weight"] = gate_up[..., mid:, :]
-        weights[f"{prefix}.switch_mlp.down_proj.weight"] = weights.pop(
-            f"{prefix}.experts.down_proj"
-        )
-
-    def _stack_per_expert(weights, prefix, num_experts):
-        if f"{prefix}.experts.0.gate_proj.weight" not in weights:
-            return
-        # Metal-knowledge: also stack quantization metadata (.scales, .biases)
-        # so oQ-quantized MoE MTP layers load correctly. Without this, only
-        # .weight gets stacked and the per-expert scales/biases remain as
-        # extra unwanted parameters — "Received N parameters not in model".
-        for n in ("gate_proj", "up_proj", "down_proj"):
-            for suffix in ("weight", "scales", "biases"):
-                first_key = f"{prefix}.experts.0.{n}.{suffix}"
-                if first_key not in weights:
-                    continue
-                weights[f"{prefix}.switch_mlp.{n}.{suffix}"] = mx.stack(
-                    [
-                        weights.pop(f"{prefix}.experts.{e}.{n}.{suffix}")
-                        for e in range(num_experts)
-                    ]
-                )
+    from ..mlx_vlm_mtp._qwen35_vlm_shared import (
+        _stack_per_expert,
+        _unfuse_layer_experts as _unfuse_experts,
+    )
 
     def sanitize(self, weights):
         new_weights = {}
@@ -932,63 +751,37 @@ def _patch_qwen3_5_moe() -> None:
             getattr(self.language_model.args, "num_experts", 0) or 0
         )
 
-        # Backbone MoE layers: fused gate_up_proj (Qwen3.6) or per-expert
-        # tensors (Ornith / raw Qwen3.5 MoE). Try fused first; fall back to
-        # per-expert stacking when fused keys are absent.
-        for l in range(self.language_model.args.num_hidden_layers):
-            prefix = f"language_model.model.layers.{l}.mlp"
+        def _unfuse_or_stack(prefix: str, *, fused_sentinel: str | None = None, stacked_sentinel: str | None = None) -> None:
             if f"{prefix}.switch_mlp.gate_proj.weight" in new_weights:
-                continue  # already in SwitchLinear form
-            _unfuse_experts(new_weights, prefix)
-            if (
-                f"{prefix}.switch_mlp.gate_proj.weight" not in new_weights
-                and num_experts > 0
-            ):
+                return
+            if fused_sentinel is not None and fused_sentinel in new_weights:
+                _unfuse_experts(new_weights, prefix)
+            elif stacked_sentinel is not None and stacked_sentinel in new_weights:
                 _stack_per_expert(new_weights, prefix, num_experts)
+            elif fused_sentinel is None and stacked_sentinel is None:
+                _unfuse_experts(new_weights, prefix)
+                if f"{prefix}.switch_mlp.gate_proj.weight" not in new_weights and num_experts > 0:
+                    _stack_per_expert(new_weights, prefix, num_experts)
 
-        # MTP layers: fused (Qwen3.6), per-expert (Qwen3.5), or dense (MTPLX).
-        mtp_num = int(
-            getattr(self.language_model.args, "mtp_num_hidden_layers", 0) or 0
-        )
+        for l in range(self.language_model.args.num_hidden_layers):
+            _unfuse_or_stack(f"language_model.model.layers.{l}.mlp")
+
+        mtp_num = int(getattr(self.language_model.args, "mtp_num_hidden_layers", 0) or 0)
         if mtp_num > 0:
-            has_any_mtp = any(
-                k.startswith("language_model.mtp.") for k in new_weights
-            )
-            if not has_any_mtp:
+            if not any(k.startswith("language_model.mtp.") for k in new_weights):
                 logger.debug(
-                    "mtp_num_hidden_layers=%d but no MTP weights found; "
-                    "model may have been quantized without preserve_mtp",
+                    "mtp_num_hidden_layers=%d but no MTP weights found; model may have been quantized without preserve_mtp",
                     mtp_num,
                 )
             else:
-                mtp_is_fused = (
-                    "language_model.mtp.layers.0.mlp.experts.gate_up_proj"
-                    in new_weights
-                )
+                mtp_is_fused = "language_model.mtp.layers.0.mlp.experts.gate_up_proj" in new_weights
                 for layer_idx in range(mtp_num):
                     prefix = f"language_model.mtp.layers.{layer_idx}.mlp"
-                    # Idempotent: oQ outputs already store experts in
-                    # switch_mlp form (mlx-vlm sanitize patch unfuses MTP
-                    # experts before quantization). Skip the load-time
-                    # unfuse/stack in that case.
-                    if f"{prefix}.switch_mlp.gate_proj.weight" in new_weights:
-                        continue
-                    # MTPLX (lightning-mlx convert) layout: MTP layer is dense
-                    # — no per-expert tensors to stack/unfuse. The router/gate
-                    # and shared_expert weights are passed through unchanged.
-                    # Probe by layout sentinel (O(1)) rather than scanning all
-                    # weight keys — matters on multi-thousand-tensor checkpoints.
-                    sentinel = (
-                        f"{prefix}.experts.gate_up_proj"
-                        if mtp_is_fused
-                        else f"{prefix}.experts.0.gate_proj.weight"
+                    _unfuse_or_stack(
+                        prefix,
+                        fused_sentinel=f"{prefix}.experts.gate_up_proj" if mtp_is_fused else None,
+                        stacked_sentinel=None if mtp_is_fused else f"{prefix}.experts.0.gate_proj.weight",
                     )
-                    if sentinel not in new_weights:
-                        continue
-                    if mtp_is_fused:
-                        _unfuse_experts(new_weights, prefix)
-                    else:
-                        _stack_per_expert(new_weights, prefix, num_experts)
 
         return self.language_model.sanitize(new_weights)
 

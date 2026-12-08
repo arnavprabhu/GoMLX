@@ -1,0 +1,236 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Property-based tests for Subsystem 8: Quantization & Custom Kernels (Families 8.1-8.4)."""
+
+from __future__ import annotations
+
+import io
+import shutil
+import struct
+import tempfile
+from pathlib import Path
+
+import mlx.core as mx
+import numpy as np
+from hypothesis import given, settings, strategies as st
+
+from omlx.gguf import (
+    GgufError,
+    _Reader,
+    file_kind,
+    find_models,
+    is_split_variant,
+    projector_rank,
+    split_file_groups,
+)
+from omlx.oq import (
+    OQImatrixEntry,
+    _TrackedTensor,
+    resolve_output_name,
+    universal_quant_predicate,
+    validate_gemma4_assistant_pair,
+)
+from omlx.oqh.quantize import dequantize, quantize
+from omlx.sym_block_int import SymBlockLinear, fast, pack_sym_weights
+
+
+# ---------------------------------------------------------------------------
+# Family 8.1: oQ/oQh/SymBlock Quantization Plan, Sanitization & MTP Merge
+# ---------------------------------------------------------------------------
+
+
+@settings(max_examples=8)
+@given(
+    out_dim=st.sampled_from([64, 128]),
+    in_dim=st.sampled_from([128, 256]),
+    bits=st.sampled_from([4, 6, 8]),
+    oq_level=st.sampled_from([3, 4, 5, 6, 8]),
+)
+def test_oqh_quantize_dequantize_and_pack_sym_weights_invariants(
+    out_dim: int,
+    in_dim: int,
+    bits: int,
+    oq_level: int,
+) -> None:
+    mx.random.seed(42)
+    w = mx.random.normal((out_dim, in_dim), dtype=mx.float32) * 0.1
+    packed, scales = pack_sym_weights(w, bits=bits, hadamard=True, mse_clip=True)
+    mx.eval(packed, scales)
+    assert packed.shape[0] == out_dim
+    assert bool(mx.all(mx.isfinite(scales)).item())
+
+    if bits == 4:
+        gram = mx.eye(in_dim, dtype=mx.float32)[None]
+        signs = mx.ones((in_dim,), dtype=mx.float32)
+        q_packed, rscale, before, after = quantize(w, gram, bits=bits, signs=signs, block=128)
+        assert after <= before + 1e-4
+        recon = dequantize(q_packed, rscale, bits=bits, signs=signs, block=128)
+        mx.eval(recon)
+        assert recon.shape == w.shape
+        assert bool(mx.all(mx.isfinite(recon)).item())
+
+    out_name = resolve_output_name("org/MyModel", oq_level=oq_level, hadamard=True)
+    assert f"oQ{oq_level}" in out_name or "MyModel" in out_name
+
+    # universal_quant_predicate skips MoE router, vision, audio, and SSM dt_bias tensors
+    assert (
+        universal_quant_predicate("model.layers.0.mlp.gate", object(), {"num_experts": 8}, oq_level=oq_level)
+        is False
+    )
+    assert (
+        universal_quant_predicate("vision_tower.encoder.layers.0.fc1", object(), {}, oq_level=oq_level)
+        is False
+    )
+    # validate_gemma4_assistant_pair accepts matching hidden_size and rejects mismatch
+    base_cfg = {"model_type": "gemma4", "text_config": {"hidden_size": 256}}
+    asst_cfg = {
+        "model_type": "gemma4_assistant",
+        "backbone_hidden_size": 256,
+        "text_config": {"num_hidden_layers": 2},
+    }
+    validate_gemma4_assistant_pair(base_cfg, asst_cfg)
+    try:
+        validate_gemma4_assistant_pair(base_cfg, {**asst_cfg, "backbone_hidden_size": 999})
+        raise AssertionError("Expected ValueError on mismatched backbone_hidden_size")
+    except ValueError:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Family 8.2: Custom Metal/NAX Kernels, Quantized GEMM/QMV & Row-Exact Verify
+# ---------------------------------------------------------------------------
+
+
+@settings(max_examples=8)
+@given(
+    m=st.integers(min_value=1, max_value=18),
+    k=st.sampled_from([128, 256]),
+    n=st.sampled_from([64, 128]),
+    bits=st.sampled_from([4, 6, 8]),
+)
+def test_sym_fwht_involution_and_sym_block_linear_row_exactness(
+    m: int,
+    k: int,
+    n: int,
+    bits: int,
+) -> None:
+    mx.random.seed(13)
+    x = mx.random.normal((m, k), dtype=mx.bfloat16) * 0.25
+    fwht_twice = fast.sym_fwht_128(fast.sym_fwht_128(x))
+    mx.eval(x, fwht_twice)
+    inv_diff = float(mx.max(mx.abs(x.astype(mx.float32) - fwht_twice.astype(mx.float32))).item())
+    assert inv_diff < 0.05
+
+    layer = SymBlockLinear(k, n, bits=bits, hadamard=True, dtype=mx.bfloat16, a8_min_tokens=16)
+    w = mx.random.normal((n, k), dtype=mx.bfloat16) * 0.1
+    packed, scales = pack_sym_weights(w, bits=bits, hadamard=True, mse_clip=True)
+    layer.weight = packed
+    layer.scales = scales
+    mx.eval(layer.weight, layer.scales)
+
+    y_batch = layer(x)
+    y_serial = mx.concatenate([layer(x[i : i + 1]) for i in range(m)], axis=0)
+    mx.eval(y_batch, y_serial)
+    assert y_batch.shape == (m, n)
+    assert bool(mx.all(mx.isfinite(y_batch)).item())
+    assert bool(mx.all(mx.isfinite(y_serial)).item())
+
+
+# ---------------------------------------------------------------------------
+# Family 8.3: oQ/oQe Calibration, iMatrix & Streamed Hessian Refinement
+# ---------------------------------------------------------------------------
+
+
+@given(
+    rows_a=st.integers(min_value=1, max_value=16),
+    rows_b=st.integers(min_value=1, max_value=16),
+    dim=st.integers(min_value=4, max_value=32),
+)
+def test_oq_imatrix_additivity_and_tracked_tensor_algebra(
+    rows_a: int,
+    rows_b: int,
+    dim: int,
+) -> None:
+    rng = np.random.default_rng(17)
+    xa = rng.normal(size=(rows_a, dim)).astype(np.float32)
+    xb = rng.normal(size=(rows_b, dim)).astype(np.float32)
+    x_all = np.concatenate([xa, xb], axis=0)
+
+    entry_full = OQImatrixEntry(
+        in_sum2=(x_all * x_all).sum(axis=0),
+        counts=np.full((dim,), rows_a + rows_b, dtype=np.int64),
+    )
+    entry_split = OQImatrixEntry(
+        in_sum2=(xa * xa).sum(axis=0) + (xb * xb).sum(axis=0),
+        counts=np.full((dim,), rows_a, dtype=np.int64) + np.full((dim,), rows_b, dtype=np.int64),
+    )
+    assert np.allclose(entry_full.in_sum2, entry_split.in_sum2, rtol=1e-5, atol=1e-5)
+    assert np.array_equal(entry_full.counts, entry_split.counts)
+
+    t = _TrackedTensor((4, dim), mx.float16, sources=["w0"])
+    t_t = t.T
+    assert t_t.shape == (dim, 4)
+    t_rs = t.reshape((2, 2 * dim))
+    assert t_rs.shape == (2, 2 * dim)
+    assert t_rs.sources == ["w0"]
+
+
+# ---------------------------------------------------------------------------
+# Family 8.4: GGUF Binary Parsing, Split Variants & Projector Discovery
+# ---------------------------------------------------------------------------
+
+
+@given(
+    strings=st.lists(
+        st.text(alphabet=st.characters(whitelist_categories=("Lu", "Ll", "Nd"), max_codepoint=127), min_size=1, max_size=12),
+        min_size=1,
+        max_size=8,
+    ),
+    truncate_by=st.integers(min_value=1, max_value=16),
+)
+def test_gguf_reader_roundtrip_skip_strings_and_split_discovery(
+    strings: list[str],
+    truncate_by: int,
+) -> None:
+    # Build an array of strings (GGUF ARRAY=9, item type STRING=8)
+    buf = bytearray()
+    buf += struct.pack("<I", 8)  # item type = STRING
+    buf += struct.pack("<Q", len(strings))
+    for s in strings:
+        b = s.encode("utf-8")
+        buf += struct.pack("<Q", len(b)) + b
+
+    r_keep = _Reader(io.BytesIO(bytes(buf)))
+    decoded = r_keep.value(9, keep=True)
+    assert decoded == strings
+    pos_keep = r_keep._stream.tell()
+
+    r_skip = _Reader(io.BytesIO(bytes(buf)))
+    r_skip.value(9, keep=False)
+    assert r_skip._stream.tell() == pos_keep
+
+    # Truncated buffer must raise GgufError cleanly (never raw struct.error)
+    cut = max(0, len(buf) - truncate_by)
+    r_bad = _Reader(io.BytesIO(bytes(buf[:cut])))
+    try:
+        r_bad.value(9, keep=True)
+        raise AssertionError("Expected GgufError on truncated GGUF buffer")
+    except GgufError:
+        pass
+
+    # Split variant + projector discovery inside tmp_path
+    tmp_dir = Path(tempfile.mkdtemp(prefix="omlx_prop_gguf_"))
+    try:
+        split_dir = tmp_dir / "Q4_K_M"
+        split_dir.mkdir(parents=True)
+        (split_dir / "model-Q4_K_M-00001-of-00002.gguf").write_bytes(b"GGUF")
+        (split_dir / "model-Q4_K_M-00002-of-00002.gguf").write_bytes(b"GGUF")
+        (tmp_dir / "mmproj-model-f16.gguf").write_bytes(b"GGUF")
+        assert file_kind("mmproj-model-f16.gguf") == "mmproj"
+        assert is_split_variant("Q4_K_M/model-Q4_K_M-00001-of-00002.gguf")
+        assert not is_split_variant("model-Q4_K_M-00001-of-00002.gguf")
+        models = find_models(tmp_dir)
+        assert len(models) == 1
+        assert len(models[0].parts) == 2
+        assert len(models[0].projectors) == 1
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)

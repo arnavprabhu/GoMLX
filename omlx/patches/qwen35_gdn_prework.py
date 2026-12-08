@@ -117,10 +117,7 @@ _L2_SUM_HEADER = """
     }
 """
 
-_SOURCE = """
-    uint lane = thread_position_in_threadgroup.x;
-    uint batch_idx = threadgroup_position_in_grid.y / uint(S);
-    uint row = threadgroup_position_in_grid.y % uint(S);
+_GDN_HEAD_ROUTING = """
     uint logical_head = threadgroup_position_in_grid.z;
     constexpr uint q_heads = uint(HK);
     constexpr uint k_head_base = uint(HK);
@@ -132,6 +129,13 @@ _SOURCE = """
     uint channel_base = is_q ? head * uint(DK)
                        : (is_k ? uint(HK) * uint(DK) + head * uint(DK)
                                : 2 * uint(HK) * uint(DK) + head * uint(DV));
+"""
+
+_SOURCE = """
+    uint lane = thread_position_in_threadgroup.x;
+    uint batch_idx = threadgroup_position_in_grid.y / uint(S);
+    uint row = threadgroup_position_in_grid.y % uint(S);
+""" + _GDN_HEAD_ROUTING + """
     T activated[4];
     float sumsq = 0.0f;
     T l2acc = T(0);
@@ -279,23 +283,40 @@ _QWEN4_DECODE_HEADER = """
             return T(float(positive) + float(log_term));
         }
     }
-""" + _L2_SUM_HEADER
+"""
+
+_QWEN4_GBETA_MACRO = """
+#define OMLX_QWEN4_GBETA(BV_EXPR, A_EXPR, BETA_DST, G_DST) \\
+    const T bv = (BV_EXPR); \\
+    const auto by = 1 / (1 + metal::precise::exp(metal::abs(bv))); \\
+    (BETA_DST) = T((bv < T(0)) ? by : 1 - by); \\
+    const T apd = T(float(A_EXPR) + float(dt_bias[head])); \\
+    const T sp = omlx_softplus(apd); \\
+    float ea = metal::precise::exp(float(A_log[head])); \\
+    (G_DST) = metal::precise::exp(-(ea * float(sp)));
+"""
+
+_QWEN4_NORM_GATE_MACRO = """
+#define OMLX_QWEN4_NORM_GATE_STORE(Y_EXPR, Z_EXPR, OUT_EXPR) \\
+    float xs[4], sumsq = 0.0f; \\
+    for (uint i = 0; i < 4; ++i) { xs[i] = float(Y_EXPR); sumsq += xs[i] * xs[i]; } \\
+    sumsq = simd_sum(sumsq); \\
+    float inv = metal::precise::rsqrt(sumsq / float(DV) + float(eps)); \\
+    for (uint i = 0; i < 4; ++i) { \\
+        const T normed = norm_w[lane * 4 + i] * T(xs[i] * inv); \\
+        float zv = float(Z_EXPR); \\
+        float sy = 1.0f / (1.0f + metal::precise::exp(metal::abs(zv))); \\
+        float sig = zv < 0.0f ? sy : 1.0f - sy; \\
+        (OUT_EXPR) = T(float(normed) * sig); \\
+    }
+"""
+
+_QWEN4_DECODE_HEADER += _L2_SUM_HEADER + _QWEN4_GBETA_MACRO + _QWEN4_NORM_GATE_MACRO
 
 
 _QWEN4_DECODE_SOURCE = """
     uint lane = thread_position_in_threadgroup.x;
-    uint logical_head = threadgroup_position_in_grid.z;
-    constexpr uint q_heads = uint(HK);
-    constexpr uint k_head_base = uint(HK);
-    constexpr uint v_head_base = 2 * uint(HK);
-    bool is_q = logical_head < q_heads;
-    bool is_k = logical_head >= k_head_base && logical_head < v_head_base;
-    uint head = is_q ? logical_head
-               : (is_k ? logical_head - k_head_base
-                       : logical_head - v_head_base);
-    uint channel_base = is_q ? head * uint(DK)
-                       : (is_k ? uint(HK) * uint(DK) + head * uint(DK)
-                               : 2 * uint(HK) * uint(DK) + head * uint(DV));
+""" + _GDN_HEAD_ROUTING + """
 
     T activated[4];
     T l2acc = T(0);
@@ -343,43 +364,16 @@ _QWEN4_DECODE_SOURCE = """
             v_out[out_base + i] = activated[i];
         }
         if (lane == 0) {
-            const T bv = b_in[head];
-            // MLX's Sigmoid functor, rounded to T once.
-            const auto by = 1 / (1 + metal::precise::exp(metal::abs(bv)));
-            beta_out[head] = T((bv < T(0)) ? by : 1 - by);
-
-            // compute_g casts A_log to FP32 but keeps softplus(a+dt_bias)
-            // in T before the FP32 multiply and outer exp.
-            const T apd = T(float(a_in[head]) + float(dt_bias[head]));
-            const T sp = omlx_softplus(apd);
-            float ea = metal::precise::exp(float(A_log[head]));
-            g_out[head] = metal::precise::exp(-(ea * float(sp)));
+            OMLX_QWEN4_GBETA(b_in[head], a_in[head], beta_out[head], g_out[head])
         }
     }
 """
 
-
-_QWEN4_NORM_GATE_SOURCE = """
+_QWEN4_NORM_GATE_SOURCE = _QWEN4_NORM_GATE_MACRO + """
     uint lane = thread_position_in_threadgroup.x;
     uint head = threadgroup_position_in_grid.z;
     uint base = head * uint(DV) + lane * 4;
-    float xs[4];
-    float sumsq = 0.0f;
-    for (uint i = 0; i < 4; ++i) {
-        xs[i] = float(y[base + i]);
-        sumsq += xs[i] * xs[i];
-    }
-    sumsq = simd_sum(sumsq);
-    float inv = metal::precise::rsqrt(sumsq / float(DV) + float(eps));
-    for (uint i = 0; i < 4; ++i) {
-        // mx.fast.rms_norm materializes T before Qwen4 casts it back to
-        // FP32 for the sigmoid product.
-        const T normed = norm_w[lane * 4 + i] * T(xs[i] * inv);
-        float zv = float(z[base + i]);
-        float sy = 1.0f / (1.0f + metal::precise::exp(metal::abs(zv)));
-        float sig = zv < 0.0f ? sy : 1.0f - sy;
-        out[base + i] = T(float(normed) * sig);
-    }
+    OMLX_QWEN4_NORM_GATE_STORE(y[base + i], z[base + i], out[base + i])
 """
 
 
@@ -400,363 +394,172 @@ _QWEN4_NORM_GATE_SOURCE = """
 # Every value takes the three-launch path's arithmetic in the same order;
 # only where the intermediates live changes (threadgroup memory instead of
 # q/k/v/g/beta/y device buffers).
-_QWEN4_DECODE_STEP_SOURCE = """
-    const uint lane = thread_index_in_simdgroup;
-    const uint sg = simdgroup_index_in_threadgroup;
-    const uint hv = threadgroup_position_in_grid.z;
-    const uint hk = hv / uint(HV / HK);
-    threadgroup T tq[DK];
-    threadgroup T tk[DK];
-    threadgroup T tv[DV];
-    threadgroup T ty[DV];
-    threadgroup float tg_g[1];
-    threadgroup T tg_beta[1];
-
-    // Recurrence geometry (packed kernel): four lanes per value row.
-    constexpr int lanes_per_row = 4;
-    constexpr int rows_per_simdgroup = 32 / lanes_per_row;
-    constexpr int values_per_lane = DK / lanes_per_row;
-    constexpr int partials_per_lane = values_per_lane / 4;
-    const int lane_in_row = int(lane) & (lanes_per_row - 1);
-    const int dv_idx = int(sg) * rows_per_simdgroup + int(lane) / lanes_per_row;
-    auto i_state = state_in + (int(hv) * DV + dv_idx) * DK + lane_in_row * values_per_lane;
-    auto o_state = state_out + (int(hv) * DV + dv_idx) * DK + lane_in_row * values_per_lane;
-
-    float state[values_per_lane];
-    for (int i = 0; i < values_per_lane; ++i) {
-      state[i] = static_cast<float>(i_state[i]);
-    }
-
-    if (sg < 3) {
-        const bool is_q = sg == 0;
-        const bool is_k = sg == 1;
-        const uint head = (is_q || is_k) ? hk : hv;
-        const uint channel_base = is_q ? head * uint(DK)
-                           : (is_k ? uint(HK) * uint(DK) + head * uint(DK)
-                                   : 2 * uint(HK) * uint(DK) + head * uint(DV));
-        const bool write_conv = !(is_q || is_k) || (hv % uint(HV / HK)) == 0;
-
-        T activated[4];
-        T l2acc = T(0);
-        for (uint i = 0; i < 4; ++i) {
-            uint channel = channel_base + lane * 4 + i;
-            float acc = 0.0f;
-            for (uint tap = 0; tap < 3; ++tap) {
-                acc += float(conv_state[tap * uint(C) + channel])
-                     * float(conv_w[channel * 4 + tap]);
-            }
-            acc += float(qkv[channel]) * float(conv_w[channel * 4 + 3]);
-            const T conv = T(acc);
-            const auto sy = 1 / (1 + metal::precise::exp(metal::abs(conv)));
-            const T act = conv * T((conv < T(0)) ? sy : 1 - sy);
-            activated[i] = act;
-            const T sqv = T(float(act) * float(act));
-            l2acc = T(float(l2acc) + float(sqv));
-            if (write_conv) {
-                conv_out[channel] = conv_state[uint(C) + channel];
-                conv_out[uint(C) + channel] = conv_state[2 * uint(C) + channel];
-                conv_out[2 * uint(C) + channel] = qkv[channel];
-            }
-        }
-
-        if (is_q || is_k) {
-            float tv_sum = omlx_l2_row_sum(l2acc);
-            const T eps_l2 = T(float(T(tv_sum)) + float(T(1e-6f)));
-            const T inv = T(metal::precise::rsqrt(float(eps_l2)));
-            for (uint i = 0; i < 4; ++i) {
-                const T l2 = T(float(activated[i]) * float(inv));
-                if (is_q) {
-                    tq[lane * 4 + i] = T(float(l2) * float(q_scale));
-                } else {
-                    tk[lane * 4 + i] = l2;
-                }
-            }
-        } else {
-            for (uint i = 0; i < 4; ++i) {
-                tv[lane * 4 + i] = activated[i];
-            }
-        }
-    } else if (sg == 3 && lane == 0) {
-        const uint head = hv;
-        const T bv = b_in[head];
-        // MLX's Sigmoid functor, rounded to T once.
-        const auto by = 1 / (1 + metal::precise::exp(metal::abs(bv)));
-        tg_beta[0] = T((bv < T(0)) ? by : 1 - by);
-
-        const T apd = T(float(a_in[head]) + float(dt_bias[head]));
-        const T sp = omlx_softplus(apd);
-        float ea = metal::precise::exp(float(A_log[head]));
-        tg_g[0] = metal::precise::exp(-(ea * float(sp)));
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    {
-        float gt = static_cast<float>(tg_g[0]);
-        const threadgroup T* q_ = tq + lane_in_row * values_per_lane;
-        const threadgroup T* k_ = tk + lane_in_row * values_per_lane;
-
-        float part[partials_per_lane];
-        for (int pb = 0; pb < partials_per_lane; ++pb) {
-          float acc = 0.0f;
-          for (int i = 0; i < 4; ++i) {
-            int e = pb * 4 + i;
-            state[e] = state[e] * gt;
-            acc += state[e] * static_cast<float>(k_[e]);
-          }
-          part[pb] = acc;
-        }
-        float kv_mem =
-            ((part[0] + part[1]) + (part[2] + part[3])) +
-            ((part[4] + part[5]) + (part[6] + part[7]));
-        kv_mem += simd_shuffle_xor(kv_mem, 1);
-        kv_mem += simd_shuffle_xor(kv_mem, 2);
-
-        auto delta =
-            (static_cast<float>(tv[dv_idx]) - kv_mem) *
-            static_cast<float>(tg_beta[0]);
-
-        for (int pb = 0; pb < partials_per_lane; ++pb) {
-          float acc = 0.0f;
-          for (int i = 0; i < 4; ++i) {
-            int e = pb * 4 + i;
-            state[e] = state[e] + static_cast<float>(k_[e]) * delta;
-            acc += state[e] * static_cast<float>(q_[e]);
-          }
-          part[pb] = acc;
-        }
-        float row_out =
-            ((part[0] + part[1]) + (part[2] + part[3])) +
-            ((part[4] + part[5]) + (part[6] + part[7]));
-        row_out += simd_shuffle_xor(row_out, 1);
-        row_out += simd_shuffle_xor(row_out, 2);
-        if (lane_in_row == 0) {
-          ty[dv_idx] = static_cast<T>(row_out);
-        }
-
-        for (int i = 0; i < values_per_lane; ++i) {
-          o_state[i] = static_cast<float>(state[i]);
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (sg == 0) {
-        uint base = hv * uint(DV) + lane * 4;
-        float xs[4];
-        float sumsq = 0.0f;
-        for (uint i = 0; i < 4; ++i) {
-            xs[i] = float(ty[lane * 4 + i]);
-            sumsq += xs[i] * xs[i];
-        }
-        sumsq = simd_sum(sumsq);
-        float inv = metal::precise::rsqrt(sumsq / float(DV) + float(eps));
-        for (uint i = 0; i < 4; ++i) {
-            const T normed = norm_w[lane * 4 + i] * T(xs[i] * inv);
-            float zv = float(z[base + i]);
-            float sy = 1.0f / (1.0f + metal::precise::exp(metal::abs(zv)));
-            float sig = zv < 0.0f ? sy : 1.0f - sy;
-            out[base + i] = T(float(normed) * sig);
-        }
-    }
-"""
-
-
-# The Qwen4 speculative verify of S rows between the projections in one
-# launch: the decode step above for t = 0..S-1 in order from the committed
-# state, one threadgroup per value head (16 simdgroups, 128 value rows).
-# ``proj`` holds each row's stacked in-projection [qkv (C) | z (HV*DV) |
-# b (HV) | a (HV)]; step t's convolution window is rows t..t+2 of
-# [conv_state; qkv rows] and its input qkv row t.
-#   1. The decode step's prework for every (step, q/k/v) pair, one simdgroup
-#      per pair (same channels per lane, same L2 butterfly), and one lane of
-#      the last simdgroup per step for g and beta; all S steps' q/k/v/g/beta go
-#      to threadgroup memory (they do not depend on the recurrence). The
-#      rollback window [conv_state; qkv rows] and the next conv state (its
-#      last three rows) are written once per channel.
-#   2. The decode step's recurrence for t = 0..S-1 on the state registers;
-#      the state after every step but the last goes to ``states`` (the
-#      per-step history the speculative cache records), the last to
-#      ``state_out``.
-#   3. The decode step's norm-gate of step t on simdgroup t.
-# Every value takes the t-th serial decode step's arithmetic in the same
-# order; only where the intermediates live and which simdgroup computes a
-# (step, q/k/v) pair change.
-_QWEN4_VERIFY_STEP_SOURCE = """
-    const uint lane = thread_index_in_simdgroup;
-    const uint sg = simdgroup_index_in_threadgroup;
-    const uint hv = threadgroup_position_in_grid.z;
-    const uint hk = hv / uint(HV / HK);
+def _build_qwen4_step_source(verify: bool) -> str:
+    """Build fused GDN prework+recurrence+normgate source for single-step or S-step verify."""
+    step_sz = "S" if verify else "1"
+    loop_hdr = "    for (uint t = 0; t < uint(S); ++t) {" if verify else ""
+    loop_ftr = ""
+    t_idx = "t" if verify else "0"
+    if verify:
+        extra_decls = """
     constexpr uint simdgroups = uint(DV) / 8;
     constexpr uint z_off = uint(C);
     constexpr uint b_off = z_off + uint(HV) * uint(DV);
     constexpr uint a_off = b_off + uint(HV);
     constexpr uint P = a_off + uint(HV);
-    threadgroup T tq[S * DK];
-    threadgroup T tk[S * DK];
-    threadgroup T tv[S * DV];
-    threadgroup T ty[S * DV];
-    threadgroup float tg_g[S];
-    threadgroup T tg_beta[S];
-
-    constexpr int lanes_per_row = 4;
-    constexpr int rows_per_simdgroup = 32 / lanes_per_row;
-    constexpr int values_per_lane = DK / lanes_per_row;
-    constexpr int partials_per_lane = values_per_lane / 4;
-    const int lane_in_row = int(lane) & (lanes_per_row - 1);
-    const int dv_idx = int(sg) * rows_per_simdgroup + int(lane) / lanes_per_row;
-    const int state_offset =
-        (int(hv) * DV + dv_idx) * DK + lane_in_row * values_per_lane;
-
+    const int state_offset = (int(hv) * DV + dv_idx) * DK + lane_in_row * values_per_lane;
     float state[values_per_lane];
-    for (int i = 0; i < values_per_lane; ++i) {
-      state[i] = static_cast<float>(state_in[state_offset + i]);
-    }
-
-    for (uint task = sg; task < 3 * uint(S); task += simdgroups) {
-        const uint t = task / 3;
-        const bool is_q = task % 3 == 0;
-        const bool is_k = task % 3 == 1;
-        const uint head = (is_q || is_k) ? hk : hv;
-        const uint channel_base = is_q ? head * uint(DK)
-                           : (is_k ? uint(HK) * uint(DK) + head * uint(DK)
-                                   : 2 * uint(HK) * uint(DK) + head * uint(DV));
-        const bool write_conv = !(is_q || is_k) || (hv % uint(HV / HK)) == 0;
-
-        T activated[4];
-        T l2acc = T(0);
-        for (uint i = 0; i < 4; ++i) {
-            uint channel = channel_base + lane * 4 + i;
-            float acc = 0.0f;
+    for (int i = 0; i < values_per_lane; ++i) state[i] = static_cast<float>(state_in[state_offset + i]);"""
+        pre_hdr = "    for (uint task = sg; task < 3 * uint(S); task += simdgroups) {\n        const uint t = task / 3;\n        const bool is_q = task % 3 == 0, is_k = task % 3 == 1;"
+        conv_loop = """
             for (uint tap = 0; tap < 3; ++tap) {
                 const uint src = t + tap;
-                const T xv = src < 3 ? conv_state[src * uint(C) + channel]
-                                     : proj[(src - 3) * P + channel];
+                const T xv = src < 3 ? conv_state[src * uint(C) + channel] : proj[(src - 3) * P + channel];
                 acc += float(xv) * float(conv_w[channel * 4 + tap]);
             }
             const T x_t = proj[t * P + channel];
-            acc += float(x_t) * float(conv_w[channel * 4 + 3]);
-            const T conv = T(acc);
-            const auto sy = 1 / (1 + metal::precise::exp(metal::abs(conv)));
-            const T act = conv * T((conv < T(0)) ? sy : 1 - sy);
-            activated[i] = act;
-            const T sqv = T(float(act) * float(act));
-            l2acc = T(float(l2acc) + float(sqv));
+            acc += float(x_t) * float(conv_w[channel * 4 + 3]);"""
+        conv_write = """
             if (write_conv) {
                 window[(3 + t) * uint(C) + channel] = x_t;
                 if (t == 0) {
                     for (uint row = 0; row < 3; ++row) {
                         window[row * uint(C) + channel] = conv_state[row * uint(C) + channel];
                         const uint src = uint(S) + row;
-                        conv_out[row * uint(C) + channel] = src < 3
-                            ? conv_state[src * uint(C) + channel]
-                            : proj[(src - 3) * P + channel];
+                        conv_out[row * uint(C) + channel] = src < 3 ? conv_state[src * uint(C) + channel] : proj[(src - 3) * P + channel];
                     }
                 }
-            }
-        }
-
-        if (is_q || is_k) {
-            float tv_sum = omlx_l2_row_sum(l2acc);
-            const T eps_l2 = T(float(T(tv_sum)) + float(T(1e-6f)));
-            const T inv = T(metal::precise::rsqrt(float(eps_l2)));
-            for (uint i = 0; i < 4; ++i) {
-                const T l2 = T(float(activated[i]) * float(inv));
-                if (is_q) {
-                    tq[t * DK + lane * 4 + i] = T(float(l2) * float(q_scale));
-                } else {
-                    tk[t * DK + lane * 4 + i] = l2;
-                }
-            }
-        } else {
-            for (uint i = 0; i < 4; ++i) {
-                tv[t * DV + lane * 4 + i] = activated[i];
-            }
-        }
+            }"""
+        gate_hdr = "    if (sg == simdgroups - 1 && lane < uint(S)) {\n        const uint t = lane;\n        const uint head = hv;\n        const T bv = proj[t * P + b_off + head];"
+        a_expr = "proj[t * P + a_off + head]"
+        state_store = """__STATES__
     }
-    if (sg == simdgroups - 1 && lane < uint(S)) {
-        const uint t = lane;
-        const uint head = hv;
-        const T bv = proj[t * P + b_off + head];
-        // MLX's Sigmoid functor, rounded to T once.
-        const auto by = 1 / (1 + metal::precise::exp(metal::abs(bv)));
-        tg_beta[t] = T((bv < T(0)) ? by : 1 - by);
-
-        const T apd = T(float(proj[t * P + a_off + head]) + float(dt_bias[head]));
-        const T sp = omlx_softplus(apd);
-        float ea = metal::precise::exp(float(A_log[head]));
-        tg_g[t] = metal::precise::exp(-(ea * float(sp)));
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    for (uint t = 0; t < uint(S); ++t) {
-        float gt = static_cast<float>(tg_g[t]);
-        const threadgroup T* q_ = tq + t * DK + lane_in_row * values_per_lane;
-        const threadgroup T* k_ = tk + t * DK + lane_in_row * values_per_lane;
-
-        float part[partials_per_lane];
-        for (int pb = 0; pb < partials_per_lane; ++pb) {
-          float acc = 0.0f;
-          for (int i = 0; i < 4; ++i) {
-            int e = pb * 4 + i;
-            state[e] = state[e] * gt;
-            acc += state[e] * static_cast<float>(k_[e]);
-          }
-          part[pb] = acc;
-        }
-        float kv_mem =
-            ((part[0] + part[1]) + (part[2] + part[3])) +
-            ((part[4] + part[5]) + (part[6] + part[7]));
-        kv_mem += simd_shuffle_xor(kv_mem, 1);
-        kv_mem += simd_shuffle_xor(kv_mem, 2);
-
-        auto delta =
-            (static_cast<float>(tv[t * DV + dv_idx]) - kv_mem) *
-            static_cast<float>(tg_beta[t]);
-
-        for (int pb = 0; pb < partials_per_lane; ++pb) {
-          float acc = 0.0f;
-          for (int i = 0; i < 4; ++i) {
-            int e = pb * 4 + i;
-            state[e] = state[e] + static_cast<float>(k_[e]) * delta;
-            acc += state[e] * static_cast<float>(q_[e]);
-          }
-          part[pb] = acc;
-        }
-        float row_out =
-            ((part[0] + part[1]) + (part[2] + part[3])) +
-            ((part[4] + part[5]) + (part[6] + part[7]));
-        row_out += simd_shuffle_xor(row_out, 1);
-        row_out += simd_shuffle_xor(row_out, 2);
-        if (lane_in_row == 0) {
-          ty[t * DV + dv_idx] = static_cast<T>(row_out);
-        }
-__STATES__
-    }
-    for (int i = 0; i < values_per_lane; ++i) {
-      state_out[state_offset + i] = static_cast<float>(state[i]);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
+    for (int i = 0; i < values_per_lane; ++i) state_out[state_offset + i] = static_cast<float>(state[i]);"""
+        out_hdr = """
     if (sg < uint(S)) {
         const uint t = sg;
         uint base = (t * uint(HV) + hv) * uint(DV) + lane * 4;
-        uint z_base = t * P + z_off + hv * uint(DV) + lane * 4;
-        float xs[4];
-        float sumsq = 0.0f;
-        for (uint i = 0; i < 4; ++i) {
-            xs[i] = float(ty[t * DV + lane * 4 + i]);
-            sumsq += xs[i] * xs[i];
-        }
-        sumsq = simd_sum(sumsq);
-        float inv = metal::precise::rsqrt(sumsq / float(DV) + float(eps));
-        for (uint i = 0; i < 4; ++i) {
-            const T normed = norm_w[lane * 4 + i] * T(xs[i] * inv);
-            float zv = float(proj[z_base + i]);
-            float sy = 1.0f / (1.0f + metal::precise::exp(metal::abs(zv)));
-            float sig = zv < 0.0f ? sy : 1.0f - sy;
-            out[base + i] = T(float(normed) * sig);
-        }
-    }
+        uint z_base = t * P + z_off + hv * uint(DV) + lane * 4;"""
+        z_expr = "proj[z_base + i]"
+    else:
+        extra_decls = """
+    auto i_state = state_in + (int(hv) * DV + dv_idx) * DK + lane_in_row * values_per_lane;
+    auto o_state = state_out + (int(hv) * DV + dv_idx) * DK + lane_in_row * values_per_lane;
+    float state[values_per_lane];
+    for (int i = 0; i < values_per_lane; ++i) state[i] = static_cast<float>(i_state[i]);"""
+        pre_hdr = "    if (sg < 3) {\n        const bool is_q = sg == 0, is_k = sg == 1;"
+        conv_loop = """
+            for (uint tap = 0; tap < 3; ++tap)
+                acc += float(conv_state[tap * uint(C) + channel]) * float(conv_w[channel * 4 + tap]);
+            acc += float(qkv[channel]) * float(conv_w[channel * 4 + 3]);"""
+        conv_write = """
+            if (write_conv) {
+                conv_out[channel] = conv_state[uint(C) + channel];
+                conv_out[uint(C) + channel] = conv_state[2 * uint(C) + channel];
+                conv_out[2 * uint(C) + channel] = qkv[channel];
+            }"""
+        gate_hdr = "    } else if (sg == 3 && lane == 0) {\n        const uint head = hv;\n        const T bv = b_in[head];"
+        a_expr = "a_in[head]"
+        state_store = "    for (int i = 0; i < values_per_lane; ++i) o_state[i] = static_cast<float>(state[i]);"
+        out_hdr = """
+    if (sg == 0) {
+        uint base = hv * uint(DV) + lane * 4;"""
+        z_expr = "z[base + i]"
+
+    return f"""
+    const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+    const uint hv = threadgroup_position_in_grid.z, hk = hv / uint(HV / HK);
+    threadgroup T tq[{step_sz} * DK], tk[{step_sz} * DK], tv[{step_sz} * DV], ty[{step_sz} * DV];
+    threadgroup float tg_g[{step_sz}];
+    threadgroup T tg_beta[{step_sz}];
+    constexpr int lanes_per_row = 4, rows_per_simdgroup = 32 / lanes_per_row;
+    constexpr int values_per_lane = DK / lanes_per_row, partials_per_lane = values_per_lane / 4;
+    const int lane_in_row = int(lane) & (lanes_per_row - 1);
+    const int dv_idx = int(sg) * rows_per_simdgroup + int(lane) / lanes_per_row;
+{extra_decls}
+{pre_hdr}
+        const uint head = (is_q || is_k) ? hk : hv;
+        const uint channel_base = is_q ? head * uint(DK)
+                           : (is_k ? uint(HK) * uint(DK) + head * uint(DK)
+                                   : 2 * uint(HK) * uint(DK) + head * uint(DV));
+        const bool write_conv = !(is_q || is_k) || (hv % uint(HV / HK)) == 0;
+        T activated[4];
+        T l2acc = T(0);
+        for (uint i = 0; i < 4; ++i) {{
+            uint channel = channel_base + lane * 4 + i;
+            float acc = 0.0f;
+{conv_loop}
+            const T conv = T(acc);
+            const auto sy = 1 / (1 + metal::precise::exp(metal::abs(conv)));
+            const T act = conv * T((conv < T(0)) ? sy : 1 - sy);
+            activated[i] = act;
+            const T sqv = T(float(act) * float(act));
+            l2acc = T(float(l2acc) + float(sqv));
+{conv_write}
+        }}
+        if (is_q || is_k) {{
+            float tv_sum = omlx_l2_row_sum(l2acc);
+            const T eps_l2 = T(float(T(tv_sum)) + float(T(1e-6f)));
+            const T inv = T(metal::precise::rsqrt(float(eps_l2)));
+            for (uint i = 0; i < 4; ++i) {{
+                const T l2 = T(float(activated[i]) * float(inv));
+                if (is_q) tq[{t_idx} * DK + lane * 4 + i] = T(float(l2) * float(q_scale));
+                else tk[{t_idx} * DK + lane * 4 + i] = l2;
+            }}
+        }} else {{
+            for (uint i = 0; i < 4; ++i) tv[{t_idx} * DV + lane * 4 + i] = activated[i];
+        }}
+    {'}' if verify else ''}
+{gate_hdr}
+        const auto by = 1 / (1 + metal::precise::exp(metal::abs(bv)));
+        tg_beta[{t_idx}] = T((bv < T(0)) ? by : 1 - by);
+        const T apd = T(float({a_expr}) + float(dt_bias[head]));
+        const T sp = omlx_softplus(apd);
+        float ea = metal::precise::exp(float(A_log[head]));
+        tg_g[{t_idx}] = metal::precise::exp(-(ea * float(sp)));
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+{loop_hdr}
+        float gt = static_cast<float>(tg_g[{t_idx}]);
+        const threadgroup T* q_ = tq + {t_idx} * DK + lane_in_row * values_per_lane;
+        const threadgroup T* k_ = tk + {t_idx} * DK + lane_in_row * values_per_lane;
+        float part[partials_per_lane];
+        for (int pb = 0; pb < partials_per_lane; ++pb) {{
+          float acc = 0.0f;
+          for (int i = 0; i < 4; ++i) {{
+            int e = pb * 4 + i;
+            state[e] = state[e] * gt;
+            acc += state[e] * static_cast<float>(k_[e]);
+          }}
+          part[pb] = acc;
+        }}
+        float kv_mem = ((part[0] + part[1]) + (part[2] + part[3])) + ((part[4] + part[5]) + (part[6] + part[7]));
+        kv_mem += simd_shuffle_xor(kv_mem, 1);
+        kv_mem += simd_shuffle_xor(kv_mem, 2);
+        auto delta = (static_cast<float>(tv[{t_idx} * DV + dv_idx]) - kv_mem) * static_cast<float>(tg_beta[{t_idx}]);
+        for (int pb = 0; pb < partials_per_lane; ++pb) {{
+          float acc = 0.0f;
+          for (int i = 0; i < 4; ++i) {{
+            int e = pb * 4 + i;
+            state[e] = state[e] + static_cast<float>(k_[e]) * delta;
+            acc += state[e] * static_cast<float>(q_[e]);
+          }}
+          part[pb] = acc;
+        }}
+        float row_out = ((part[0] + part[1]) + (part[2] + part[3])) + ((part[4] + part[5]) + (part[6] + part[7]));
+        row_out += simd_shuffle_xor(row_out, 1);
+        row_out += simd_shuffle_xor(row_out, 2);
+        if (lane_in_row == 0) ty[{t_idx} * DV + dv_idx] = static_cast<T>(row_out);
+{state_store}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+{out_hdr}
+        OMLX_QWEN4_NORM_GATE_STORE(ty[{t_idx} * DV + lane * 4 + i], {z_expr}, out[base + i])
+    }}
 """
+
+
+_QWEN4_DECODE_STEP_SOURCE = _build_qwen4_step_source(False)
+_QWEN4_VERIFY_STEP_SOURCE = _build_qwen4_step_source(True)
 
 # The state after step t < S - 1, [1, S - 1, HV, DV, DK] (S > 1 only).
 _QWEN4_VERIFY_STATES_WRITE = """
@@ -1147,6 +950,28 @@ def _qwen4_decode_step_kernel():
     return _QWEN4_DECODE_STEP_KERNEL
 
 
+def _launch_qwen4_decode_step(
+    kernel, batch, qkv, z, b, a, conv_state, conv_w, q_scale, A_log, dt_bias, state, norm_w, eps,
+    hk, hv, dk, dv,
+):
+    rows = dv // 8
+    return kernel(
+        inputs=[qkv, z, b, a, conv_state, conv_w, q_scale, A_log, dt_bias, state, norm_w, eps],
+        template=[
+            ("T", qkv.dtype),
+            ("HK", hk),
+            ("HV", hv),
+            ("DK", dk),
+            ("DV", dv),
+            ("C", int(qkv.shape[-1])),
+        ],
+        grid=(32, rows, hv * batch),
+        threadgroup=(32, rows, 1),
+        output_shapes=[conv_state.shape, state.shape, (batch, 1, hv * dv)],
+        output_dtypes=[qkv.dtype, state.dtype, qkv.dtype],
+    )
+
+
 def qwen4_decode_step_fused(
     qkv, z, b, a, conv_state, conv_w, q_scale, A_log, dt_bias, state, norm_w, eps,
     hk, hv, dk, dv,
@@ -1157,21 +982,9 @@ def qwen4_decode_step_fused(
     bit-identical to ``qwen4_decode_prework_fused`` -> ``gated_delta_kernel``
     -> ``_qwen4_norm_gate``. ``eps`` is the norm epsilon as a float32 array.
     """
-    rows = dv // 8
-    return _qwen4_decode_step_kernel()(
-        inputs=[qkv, z, b, a, conv_state, conv_w, q_scale, A_log, dt_bias, state, norm_w, eps],
-        template=[
-            ("T", qkv.dtype),
-            ("HK", hk),
-            ("HV", hv),
-            ("DK", dk),
-            ("DV", dv),
-            ("C", int(qkv.shape[-1])),
-        ],
-        grid=(32, rows, hv),
-        threadgroup=(32, rows, 1),
-        output_shapes=[conv_state.shape, state.shape, (1, 1, hv * dv)],
-        output_dtypes=[qkv.dtype, state.dtype, qkv.dtype],
+    return _launch_qwen4_decode_step(
+        _qwen4_decode_step_kernel(), 1, qkv, z, b, a, conv_state, conv_w, q_scale, A_log, dt_bias,
+        state, norm_w, eps, hk, hv, dk, dv,
     )
 
 
@@ -1229,22 +1042,9 @@ def qwen4_batch_decode_step_fused(
             header=_QWEN4_DECODE_HEADER,
             source=_QWEN4_BATCH_DECODE_STEP_SOURCE,
         )
-    batch = qkv.shape[0]
-    rows = dv // 8
-    return _QWEN4_BATCH_DECODE_STEP_KERNEL(
-        inputs=[qkv, z, b, a, conv_state, conv_w, q_scale, A_log, dt_bias, state, norm_w, eps],
-        template=[
-            ("T", qkv.dtype),
-            ("HK", hk),
-            ("HV", hv),
-            ("DK", dk),
-            ("DV", dv),
-            ("C", int(qkv.shape[-1])),
-        ],
-        grid=(32, rows, hv * batch),
-        threadgroup=(32, rows, 1),
-        output_shapes=[conv_state.shape, state.shape, (batch, 1, hv * dv)],
-        output_dtypes=[qkv.dtype, state.dtype, qkv.dtype],
+    return _launch_qwen4_decode_step(
+        _QWEN4_BATCH_DECODE_STEP_KERNEL, qkv.shape[0], qkv, z, b, a, conv_state, conv_w, q_scale,
+        A_log, dt_bias, state, norm_w, eps, hk, hv, dk, dv,
     )
 
 
@@ -1552,6 +1352,25 @@ def _dense_verify_proj(weight):
         return out if out is not None else mx.matmul(x, weight_t)
 
     return run
+
+
+def _qwen4_unfused_projections(projections, inputs):
+    if isinstance(projections[0], SymBlockLinear) and isinstance(
+        projections[1], SymBlockLinear
+    ):
+        mixed_qkv, z = sym_block_shared_call(inputs, (projections[0], projections[1]))
+        b, a = projections[2](inputs), projections[3](inputs)
+        return mixed_qkv, z, b, a
+    return tuple(linear(inputs) for linear in projections)
+
+
+def _advance_qwen4_cache(cache, conv_state, state) -> None:
+    cache[0], cache[1] = conv_state, state
+    if hasattr(cache, "advance"):
+        from mlx_vlm.models.qwen3_5 import language as q35
+
+        cache.advance(1)
+        q35._qwen3_5_advance_lengths_info(cache, 1)
 
 
 def _build_qwen4_decode_plan(module):
@@ -1917,15 +1736,7 @@ def _qwen4_batch_decode(module, plan, inputs, cache):
             )
         mixed_qkv, z, b, a = mx.split(proj, split, axis=-1)
     else:
-        if isinstance(projections[0], SymBlockLinear) and isinstance(
-            projections[1], SymBlockLinear
-        ):
-            mixed_qkv, z = sym_block_shared_call(
-                inputs, (projections[0], projections[1])
-            )
-            b, a = projections[2](inputs), projections[3](inputs)
-        else:
-            mixed_qkv, z, b, a = (linear(inputs) for linear in projections)
+        mixed_qkv, z, b, a = _qwen4_unfused_projections(projections, inputs)
     conv_state, state, gated = qwen4_batch_decode_step_fused(
         mixed_qkv, z, b, a, cache[0], conv_w, q_scale, A_log, dt_bias, cache[1], norm_w,
         eps, hk, hv, dk, dv,
@@ -1934,12 +1745,7 @@ def _qwen4_batch_decode(module, plan, inputs, cache):
         result = verify[1](gated.reshape(1, rows, -1)).reshape(rows, 1, -1)
     else:
         result = out_proj(gated)
-    cache[0], cache[1] = conv_state, state
-    if hasattr(cache, "advance"):
-        from mlx_vlm.models.qwen3_5 import language as q35
-
-        cache.advance(1)
-        q35._qwen3_5_advance_lengths_info(cache, 1)
+    _advance_qwen4_cache(cache, conv_state, state)
     return result
 
 
@@ -2095,15 +1901,7 @@ def apply_qwen35_gdn_prework_patch() -> bool:
             out_qmv,
         ) = plan
         if fused is None:
-            if isinstance(projections[0], SymBlockLinear) and isinstance(
-                projections[1], SymBlockLinear
-            ):
-                mixed_qkv, z = sym_block_shared_call(
-                    inputs, (projections[0], projections[1])
-                )
-                b, a = projections[2](inputs), projections[3](inputs)
-            else:
-                mixed_qkv, z, b, a = (linear(inputs) for linear in projections)
+            mixed_qkv, z, b, a = _qwen4_unfused_projections(projections, inputs)
         else:
             weights, w_scales, w_biases, split_indices, group_size, bits, mode = fused
             if mode == "dense":
@@ -2137,10 +1935,7 @@ def apply_qwen35_gdn_prework_patch() -> bool:
             result = out_qmv(gated)
         else:
             result = out_proj(gated)
-        cache[0], cache[1] = conv_state, state
-        if hasattr(cache, "advance"):
-            cache.advance(1)
-            q35._qwen3_5_advance_lengths_info(cache, 1)
+        _advance_qwen4_cache(cache, conv_state, state)
         global _QWEN4_DECODE_ENGAGED_LOGGED
         if not _QWEN4_DECODE_ENGAGED_LOGGED:
             _QWEN4_DECODE_ENGAGED_LOGGED = True
@@ -2242,10 +2037,7 @@ def apply_qwen35_gdn_prework_patch() -> bool:
             eps=self.norm.eps,
         )
         result = self.out_proj(flat)
-        cache[0], cache[1] = conv_state, state
-        if hasattr(cache, "advance"):
-            cache.advance(1)
-            q35._qwen3_5_advance_lengths_info(cache, 1)
+        _advance_qwen4_cache(cache, conv_state, state)
         global _QWEN4_DECODE_ENGAGED_LOGGED
         if not _QWEN4_DECODE_ENGAGED_LOGGED:
             _QWEN4_DECODE_ENGAGED_LOGGED = True
@@ -2302,56 +2094,36 @@ def apply_qwen35_gdn_prework_patch() -> bool:
         # Qwen4 one-row MTP steps take the fused prework too, so their q/k/v
         # match the fused B1/T1 decode kernel (same L2 arithmetic).
         min_length = 1 if l2_norm else 2
-        if not (
-            (compatible_norm or l2_norm)
-            and cache is not None
-            and cache.is_speculating
-            and min_length <= length <= _VERIFY_PREWORK_MAX_ROWS
-            and mask is None
-            and inputs.dtype in (mx.bfloat16, mx.float16)
-            and layer.conv_kernel_size == 4
-            and layer.head_k_dim == 128
-            and layer.head_v_dim == 128
-            and cache.lengths is None
-            and cache[0] is not None
-            and cache[0].shape[0] == inputs.shape[0]
-            and cache[0].dtype == inputs.dtype
-            and layer.conv1d.weight.dtype == inputs.dtype
-            and getattr(layer.conv1d, "bias", None) is None
-        ):
+        checks = (
+            ("norm", compatible_norm or l2_norm),
+            ("speculating", cache is not None and cache.is_speculating),
+            ("length", min_length <= length <= _VERIFY_PREWORK_MAX_ROWS),
+            ("mask", mask is None),
+            ("inputs_dtype", inputs.dtype in (mx.bfloat16, mx.float16)),
+            ("conv_kernel", layer.conv_kernel_size == 4),
+            ("dk128", layer.head_k_dim == 128),
+            ("dv128", layer.head_v_dim == 128),
+            ("lengths", cache is not None and cache.lengths is None),
+            (
+                "c0",
+                cache is not None
+                and cache[0] is not None
+                and cache[0].shape[0] == inputs.shape[0]
+                and cache[0].dtype == inputs.dtype,
+            ),
+            (
+                "conv_w",
+                layer.conv1d.weight.dtype == inputs.dtype
+                and getattr(layer.conv1d, "bias", None) is None,
+            ),
+        )
+        if not all(ok for _, ok in checks):
             global _VERIFY_REJECT_DIAG
-            # Only verify-width calls can engage; skip S=1 decode probes.
             if cache is not None and length >= min_length and _VERIFY_REJECT_DIAG < 3:
                 _VERIFY_REJECT_DIAG += 1
-                failed = [
-                    name
-                    for name, ok in (
-                        ("norm", compatible_norm or l2_norm),
-                        ("speculating", cache.is_speculating),
-                        ("length", min_length <= length <= _VERIFY_PREWORK_MAX_ROWS),
-                        ("mask", mask is None),
-                        ("inputs_dtype", inputs.dtype in (mx.bfloat16, mx.float16)),
-                        ("conv_kernel", layer.conv_kernel_size == 4),
-                        ("dk128", layer.head_k_dim == 128),
-                        ("dv128", layer.head_v_dim == 128),
-                        ("lengths", cache.lengths is None),
-                        (
-                            "c0",
-                            cache[0] is not None
-                            and cache[0].shape[0] == inputs.shape[0]
-                            and cache[0].dtype == inputs.dtype,
-                        ),
-                        (
-                            "conv_w",
-                            layer.conv1d.weight.dtype == inputs.dtype
-                            and getattr(layer.conv1d, "bias", None) is None,
-                        ),
-                    )
-                    if not ok
-                ]
                 logger.info(
                     "[gdn-prework] verify gate reject: %s (verifier=%s S=%d l2=%s)",
-                    failed,
+                    [name for name, ok in checks if not ok],
                     type(verifier).__name__,
                     length,
                     l2_norm,

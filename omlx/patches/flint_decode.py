@@ -38,6 +38,8 @@ from functools import cache
 
 import mlx.core as mx
 
+from omlx.patches._shared_metal import TOPK_ARGMAX_MSL
+
 logger = logging.getLogger(__name__)
 
 _ROUTER_THREADS = 256
@@ -45,69 +47,39 @@ _MAX_EXPERTS = 1024
 _MAX_TOP_K = 16
 _MAX_ROWS = 16
 
-_ROUTER_SOURCE = """
+_ROUTER_SOURCE = f"""
     const uint t = thread_position_in_threadgroup.x;
     const uint r = threadgroup_position_in_grid.y;
     const uint lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
     constexpr int NSG = TG / 32;
+    constexpr bool CLAMP_BI = false;
 
     threadgroup float score[E];
     threadgroup float choice[E];
     threadgroup float red_v[NSG];
     threadgroup int red_i[NSG];
     threadgroup int sel[K];
+    threadgroup float sel_v[K];
 
-    for (int e = int(t); e < E; e += TG) {
-        // MLX's Sigmoid op, in fp32 as the reference casts before it.
+    for (int e = int(t); e < E; e += TG) {{
         float x = float(logits[r * E + e]);
         float y = 1.0f / (1.0f + metal::exp(metal::abs(x)));
         float s = (x < 0.0f) ? y : 1.0f - y;
         score[e] = s;
         choice[e] = s + float(bias[e]);
-    }
+    }}
     threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    for (int k = 0; k < K; ++k) {
-        float bv = -INFINITY;
-        int bi = -1;
-        for (int e = int(t); e < E; e += TG) {
-            float v = choice[e];
-            // Not (v >= bv): a NaN row still picks in-range experts.
-            if (!(v < bv)) { bv = v; bi = e; }
-        }
-        for (ushort off = 16; off > 0; off >>= 1) {
-            float ov = simd_shuffle_xor(bv, off);
-            int oi = simd_shuffle_xor(bi, off);
-            if (ov > bv || (ov == bv && oi > bi)) { bv = ov; bi = oi; }
-        }
-        if (lane == 0) { red_v[sg] = bv; red_i[sg] = bi; }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 0) {
-            bv = lane < uint(NSG) ? red_v[lane] : -INFINITY;
-            bi = lane < uint(NSG) ? red_i[lane] : -1;
-            for (ushort off = 16; off > 0; off >>= 1) {
-                float ov = simd_shuffle_xor(bv, off);
-                int oi = simd_shuffle_xor(bi, off);
-                if (ov > bv || (ov == bv && oi > bi)) { bv = ov; bi = oi; }
-            }
-            if (lane == 0) {
-                sel[k] = bi;
-                choice[bi] = -INFINITY;
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    if (t == 0) {
+{TOPK_ARGMAX_MSL}
+    if (t == 0) {{
         float total = 0.0f;
         for (int k = 0; k < K; ++k) total += score[sel[k]];
         total += 1e-20f;
-        for (int k = 0; k < K; ++k) {
+        for (int k = 0; k < K; ++k) {{
             indices[r * K + k] = uint(sel[k]);
             weights[r * K + k] = score[sel[k]] / total;
-        }
-    }
+        }}
+    }}
 """
 
 _COMBINE_SOURCE = """

@@ -25,7 +25,6 @@ the three-launch kernels (norm, down/inject, up/mix); both produce the same bits
 
 from __future__ import annotations
 
-import functools
 import logging
 from itertools import chain
 from operator import is_
@@ -34,10 +33,13 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx_vlm.speculative.ops.linear import _target_verify_linear
 
+from omlx.patches._shared_metal import HC_TG_LOAD_HEADER as _TG_HEADER
+from omlx.patches._shared_metal import get_or_compile_kernel
+from omlx.patches._shared_metal import gpu_arch_class as _gpu_class
 from omlx.patches.module_cache import cached_per_module, stacked_weights
 
 from . import hc_prefill_nax
-from .hc_projection import _HEADER
+from .hc_projection import _HEADER as _PROJ_HEADER
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +56,66 @@ _WRITE_DISABLED = False
 # six, bit-identical.
 _NAX_DISABLED = False
 _NAX_AVAILABLE: bool | None = None
+_INJECT_DOT_HEADER = r"""
+template <typename T, int N, int bits>
+inline float _hc_inj_load(const device T* x, thread float* xt) {
+    return hc_load_vector<T, N, bits>(x, xt);
+}
+template <typename T, int N, int bits>
+inline float _hc_inj_load(const threadgroup T* x, thread float* xt) {
+    return hc_load_vector_tg<T, N, bits>(x, xt);
+}
+template <typename T, int BITS, int GS, int K, int PPT, int SLICE, int R_ROWS, typename XP>
+inline void hc_inject_dot_slice(
+    const int r0,
+    const int ks,
+    const uint lane,
+    const device void* w,
+    const device T* s,
+    const device T* b,
+    XP x_slice,
+    thread float* result) {
+    constexpr int PF = hc_pack_factor<BITS>();
+    constexpr int BP = hc_bytes_per_pack<BITS>();
+    constexpr int ROW_BYTES = K * BP / PF;
+    constexpr int VPT = PF * PPT;
+    constexpr int BLOCK = VPT * 32;
+    constexpr int GROUPS = K / GS;
+    constexpr int SCALE_STEP = GS / VPT;
+    const device uint8_t* wp = (const device uint8_t*)w
+        + r0 * ROW_BYTES + ks * (SLICE * BP / PF) + int(lane) * PPT * BP;
+    const device T* sp = s + r0 * GROUPS + ks * (SLICE / GS)
+        + int(lane) / SCALE_STEP;
+    const device T* bp = b + r0 * GROUPS + ks * (SLICE / GS)
+        + int(lane) / SCALE_STEP;
+    XP xp = x_slice + int(lane) * VPT;
+    float xv[VPT];
+    constexpr int TAIL = SLICE % BLOCK;
+    for (int k = 0; k < SLICE - TAIL; k += BLOCK) {
+        float sum = _hc_inj_load<T, VPT, BITS>(xp, xv);
+        for (int r = 0; r < R_ROWS; ++r) {
+            result[r] += hc_qdot<VPT, BITS>(
+                wp + r * ROW_BYTES, xv,
+                float(sp[r * GROUPS]), float(bp[r * GROUPS]), sum);
+        }
+        wp += BLOCK * BP / PF;
+        sp += BLOCK / GS;
+        bp += BLOCK / GS;
+        xp += BLOCK;
+    }
+    // Load only lanes inside the tail; all lanes must join simd_sum.
+    if (TAIL > 0 && int(lane) * VPT < TAIL) {
+        float sum = _hc_inj_load<T, VPT, BITS>(xp, xv);
+        for (int r = 0; r < R_ROWS; ++r) {
+            result[r] += hc_qdot<VPT, BITS>(
+                wp + r * ROW_BYTES, xv,
+                float(sp[r * GROUPS]), float(bp[r * GROUPS]), sum);
+        }
+    }
+}
+"""
+_HEADER = _PROJ_HEADER + _TG_HEADER + _INJECT_DOT_HEADER
+
 _NAX_BROKEN = False
 _DECODE_V2 = True
 _KERNELS: dict[str, object] = {}
@@ -61,14 +123,31 @@ _VALIDATED: set[tuple] = set()
 _FAILURE_LOGGED = False
 _INELIGIBLE_LOGGED = False
 
-_N_SOURCE = r"""
-    const uint row = threadgroup_position_in_grid.z;
-    const uint s = threadgroup_position_in_grid.y;
-    const uint t = thread_index_in_threadgroup;
-    const uint sg = simdgroup_index_in_threadgroup;
-    const uint lane = thread_index_in_simdgroup;
-    threadgroup float part[8];
-    constexpr int PER = (H + 255) / 256;
+
+def _build_norm_source(*, write: bool, precise: bool) -> str:
+    rsqrt_fn = "metal::precise::rsqrt" if precise else "metal::rsqrt"
+    if write:
+        decls = """
+    const size_t base = (size_t)row * K + (size_t)s * H;
+    const device T* bp = branch + (size_t)row * H;
+    const float g = float(gate[(size_t)row * HC + s]);
+    const device T* wp = w + (size_t)s * H;
+    float v[PER];
+    float ss = 0.0f;
+    for (int i = 0; i < PER; ++i) {
+        const int k = t + i * 256;
+        v[i] = 0.0f;
+        if (k < H) {
+            const T y = T(float(x[base + k]) + float(T(float(bp[k]) * g)));
+            y_out[base + k] = y;
+            v[i] = float(y);
+        }
+        ss += v[i] * v[i];
+    }"""
+        out_base = "base"
+        out_arr = "xn"
+    else:
+        decls = """
     const device T* xp = x + (size_t)row * K + (size_t)s * H;
     const device T* wp = w + (size_t)s * H;
     device T* op = xn + (size_t)row * K + (size_t)s * H;
@@ -78,18 +157,31 @@ _N_SOURCE = r"""
         const int k = t + i * 256;
         v[i] = (k < H) ? float(xp[k]) : 0.0f;
         ss += v[i] * v[i];
-    }
+    }"""
+        out_base = "0"
+        out_arr = "op"
+    return f"""
+    const uint row = threadgroup_position_in_grid.z;
+    const uint s = threadgroup_position_in_grid.y;
+    const uint t = thread_index_in_threadgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    threadgroup float part[8];
+    constexpr int PER = (H + 255) / 256;{decls}
     ss = simd_sum(ss);
     if (lane == 0) part[sg] = ss;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float tot = 0.0f;
     for (int i = 0; i < 8; ++i) tot += part[i];
-    const float inv = metal::rsqrt(tot / float(H) + eps[0]);
-    for (int i = 0; i < PER; ++i) {
+    const float inv = {rsqrt_fn}(tot / float(H) + eps[0]);
+    for (int i = 0; i < PER; ++i) {{
         const int k = t + i * 256;
-        if (k < H) op[k] = T(v[i] * inv * (1.0f + float(wp[k])));
-    }
+        if (k < H) {out_arr}[{out_base} + k] = T(v[i] * inv * (1.0f + float(wp[k])));
+    }}
 """
+
+
+_N_SOURCE = _build_norm_source(write=False, precise=False)
 
 _D_SOURCE = r"""
     const uint tg = threadgroup_position_in_grid.y;
@@ -104,45 +196,11 @@ _D_SOURCE = r"""
     const int rg = int(sg & 1);
     const int ks = int(sg >> 1);
     if (tg < R / 8) {
-        constexpr int PF = hc_pack_factor<BITS_D>();
-        constexpr int BP = hc_bytes_per_pack<BITS_D>();
-        constexpr int ROW_BYTES = K * BP / PF;
-        constexpr int PPT = 2;
-        constexpr int VPT = PF * PPT;
-        constexpr int BLOCK = VPT * 32;
-        constexpr int SCALE_STEP = GS_D / VPT;
         const int out_row = int(tg) * 8 + rg * 4;
-        const device uint8_t* wp = (const device uint8_t*)down_w
-            + out_row * ROW_BYTES + ks * (SLICE * BP / PF) + int(lane) * PPT * BP;
-        const device T* sp = down_s + out_row * GROUPS + ks * (SLICE / GS_D)
-            + int(lane) / SCALE_STEP;
-        const device T* bp = down_b + out_row * GROUPS + ks * (SLICE / GS_D)
-            + int(lane) / SCALE_STEP;
-        const device T* xp = x + ks * SLICE + int(lane) * VPT;
         float result[4] = {0.0f};
-        float xv[VPT];
-        constexpr int TAIL = SLICE % BLOCK;
-        for (int k = 0; k < SLICE - TAIL; k += BLOCK) {
-            float sum = hc_load_vector<T, VPT, BITS_D>(xp, xv);
-            for (int r = 0; r < 4; ++r) {
-                result[r] += hc_qdot<VPT, BITS_D>(
-                    wp + r * ROW_BYTES, xv,
-                    float(sp[r * GROUPS]), float(bp[r * GROUPS]), sum);
-            }
-            wp += BLOCK * BP / PF;
-            sp += BLOCK / GS_D;
-            bp += BLOCK / GS_D;
-            xp += BLOCK;
-        }
-        // Load only lanes inside the tail; all lanes must join simd_sum.
-        if (TAIL > 0 && int(lane) * VPT < TAIL) {
-            float sum = hc_load_vector<T, VPT, BITS_D>(xp, xv);
-            for (int r = 0; r < 4; ++r) {
-                result[r] += hc_qdot<VPT, BITS_D>(
-                    wp + r * ROW_BYTES, xv,
-                    float(sp[r * GROUPS]), float(bp[r * GROUPS]), sum);
-            }
-        }
+        hc_inject_dot_slice<T, BITS_D, GS_D, K, 2, SLICE, 4>(
+            out_row, ks, lane, down_w, down_s, down_b, x + ks * SLICE, result
+        );
         for (int r = 0; r < 4; ++r) {
             float v = simd_sum(result[r]);
             if (lane == 0) part[ks][rg * 4 + r] = v;
@@ -160,42 +218,10 @@ _D_SOURCE = r"""
     }
     if (INJ == 0 || rg != 0) return;
     {
-        constexpr int PF = hc_pack_factor<BITS_I>();
-        constexpr int BP = hc_bytes_per_pack<BITS_I>();
-        constexpr int ROW_BYTES = K * BP / PF;
-        constexpr int PPT = 1;
-        constexpr int VPT = PF;
-        constexpr int BLOCK = VPT * 32;
-        constexpr int GROUPS_I = K / GS_I;
-        constexpr int SCALE_STEP = GS_I / VPT;
-        const device uint8_t* wp = (const device uint8_t*)inject_w
-            + ks * (SLICE * BP / PF) + int(lane) * BP;
-        const device T* sp = inject_s + ks * (SLICE / GS_I) + int(lane) / SCALE_STEP;
-        const device T* bp = inject_b + ks * (SLICE / GS_I) + int(lane) / SCALE_STEP;
-        const device T* xp = x + ks * SLICE + int(lane) * VPT;
         float result[HC] = {0.0f};
-        float xv[VPT];
-        constexpr int TAIL = SLICE % BLOCK;
-        for (int k = 0; k < SLICE - TAIL; k += BLOCK) {
-            float sum = hc_load_vector<T, VPT, BITS_I>(xp, xv);
-            for (int r = 0; r < HC; ++r) {
-                result[r] += hc_qdot<VPT, BITS_I>(
-                    wp + r * ROW_BYTES, xv,
-                    float(sp[r * GROUPS_I]), float(bp[r * GROUPS_I]), sum);
-            }
-            wp += BLOCK * BP / PF;
-            sp += BLOCK / GS_I;
-            bp += BLOCK / GS_I;
-            xp += BLOCK;
-        }
-        if (TAIL > 0 && int(lane) * VPT < TAIL) {
-            float sum = hc_load_vector<T, VPT, BITS_I>(xp, xv);
-            for (int r = 0; r < HC; ++r) {
-                result[r] += hc_qdot<VPT, BITS_I>(
-                    wp + r * ROW_BYTES, xv,
-                    float(sp[r * GROUPS_I]), float(bp[r * GROUPS_I]), sum);
-            }
-        }
+        hc_inject_dot_slice<T, BITS_I, GS_I, K, 1, SLICE, HC>(
+            0, ks, lane, inject_w, inject_s, inject_b, x + ks * SLICE, result
+        );
         for (int r = 0; r < HC; ++r) {
             float v = simd_sum(result[r]);
             if (lane == 0) part[ks][r] = v;
@@ -313,80 +339,22 @@ _NDN_SOURCE_TEMPLATE = r"""
     const int ks = int(s);
     device float* pp = parts + ((size_t)row * KS + ks) * PR;
     if (down_tg) {
-        constexpr int PF = hc_pack_factor<BITS_D>();
-        constexpr int BP = hc_bytes_per_pack<BITS_D>();
-        constexpr int ROW_BYTES = K * BP / PF;
-        constexpr int PPT = 2;
-        constexpr int VPT = PF * PPT;
-        constexpr int BLOCK = VPT * 32;
-        constexpr int SCALE_STEP = GS_D / VPT;
         const int out_row = int(g) * ROWS_TG + int(sg) * RPS;
-        const device uint8_t* wq = (const device uint8_t*)down_w
-            + out_row * ROW_BYTES + ks * (SLICE * BP / PF) + int(lane) * PPT * BP;
-        const device T* sp = down_s + out_row * GROUPS + ks * (SLICE / GS_D)
-            + int(lane) / SCALE_STEP;
-        const device T* bp = down_b + out_row * GROUPS + ks * (SLICE / GS_D)
-            + int(lane) / SCALE_STEP;
-        const threadgroup T* xp = xs + int(lane) * VPT;
         float result[RPS] = {0.0f};
-        float xv[VPT];
-        constexpr int TAIL = SLICE % BLOCK;
-        for (int k = 0; k < SLICE - TAIL; k += BLOCK) {
-            float sum = hc_load_vector_tg<T, VPT, BITS_D>(xp, xv);
-            for (int r = 0; r < RPS; ++r) {
-                result[r] += hc_qdot<VPT, BITS_D>(
-                    wq + r * ROW_BYTES, xv,
-                    float(sp[r * GROUPS]), float(bp[r * GROUPS]), sum);
-            }
-            wq += BLOCK * BP / PF;
-            sp += BLOCK / GS_D;
-            bp += BLOCK / GS_D;
-            xp += BLOCK;
-        }
-        // Load only lanes inside the tail; all lanes must join simd_sum.
-        if (TAIL > 0 && int(lane) * VPT < TAIL) {
-            float sum = hc_load_vector_tg<T, VPT, BITS_D>(xp, xv);
-            for (int r = 0; r < RPS; ++r) {
-                result[r] += hc_qdot<VPT, BITS_D>(
-                    wq + r * ROW_BYTES, xv,
-                    float(sp[r * GROUPS]), float(bp[r * GROUPS]), sum);
-            }
-        }
+        hc_inject_dot_slice<T, BITS_D, GS_D, K, 2, SLICE, RPS>(
+            out_row, ks, lane, down_w, down_s, down_b, xs, result
+        );
         for (int r = 0; r < RPS; ++r) {
             float v = simd_sum(result[r]);
             if (lane == 0) pp[out_row + r] = v;
         }
     } else if (INJ != 0 && int(sg) < HC) {
-        constexpr int PF = hc_pack_factor<BITS_I>();
-        constexpr int BP = hc_bytes_per_pack<BITS_I>();
-        constexpr int ROW_BYTES = K * BP / PF;
-        constexpr int VPT = PF;
-        constexpr int BLOCK = VPT * 32;
-        constexpr int SCALE_STEP = GS_I / VPT;
         const int r = int(sg);
-        const device uint8_t* wq = (const device uint8_t*)inject_w
-            + r * ROW_BYTES + ks * (SLICE * BP / PF) + int(lane) * BP;
-        const device T* sp = inject_s + r * GROUPS_I + ks * (SLICE / GS_I)
-            + int(lane) / SCALE_STEP;
-        const device T* bp = inject_b + r * GROUPS_I + ks * (SLICE / GS_I)
-            + int(lane) / SCALE_STEP;
-        const threadgroup T* xp = xs + int(lane) * VPT;
-        float result = 0.0f;
-        float xv[VPT];
-        constexpr int TAIL = SLICE % BLOCK;
-        for (int k = 0; k < SLICE - TAIL; k += BLOCK) {
-            float sum = hc_load_vector_tg<T, VPT, BITS_I>(xp, xv);
-            result += hc_qdot<VPT, BITS_I>(wq, xv, float(sp[0]), float(bp[0]), sum);
-            wq += BLOCK * BP / PF;
-            sp += BLOCK / GS_I;
-            bp += BLOCK / GS_I;
-            xp += BLOCK;
-        }
-        if (TAIL > 0 && int(lane) * VPT < TAIL) {
-            float sum = hc_load_vector_tg<T, VPT, BITS_I>(xp, xv);
-            result += hc_qdot<VPT, BITS_I>(wq, xv, float(sp[0]), float(bp[0]), sum);
-        }
-        float v = simd_sum(result);
+        float result[1] = {0.0f};
+        hc_inject_dot_slice<T, BITS_I, GS_I, K, 1, SLICE, 1>(
+            r, ks, lane, inject_w, inject_s, inject_b, xs, result
+        );
+        float v = simd_sum(result[0]);
         if (lane == 0) pp[R + r] = v;
     }
     if (int(g) < PER && int(t) + int(g) * 256 < H) {
@@ -583,51 +551,8 @@ _TI_SOURCE = r"""
     }
 """
 
-# hc_load_vector for a threadgroup-staged vector; same arithmetic as the device form.
-_TG_HEADER = r"""
-template <typename T, int N, int bits>
-inline float hc_load_vector_tg(const threadgroup T* x, thread float* xt) {
-    float sum = 0.0f;
-    if (bits == 4) {
-        for (int i = 0; i < N; i += 4) {
-            sum += float(x[i]) + float(x[i + 1]) + float(x[i + 2]) + float(x[i + 3]);
-            xt[i] = x[i];
-            xt[i + 1] = x[i + 1] / 16.0f;
-            xt[i + 2] = x[i + 2] / 256.0f;
-            xt[i + 3] = x[i + 3] / 4096.0f;
-        }
-    } else if (bits == 5) {
-        for (int i = 0; i < N; i += 8) {
-            sum += float(x[i]) + float(x[i + 1]) + float(x[i + 2]) + float(x[i + 3])
-                + float(x[i + 4]) + float(x[i + 5]) + float(x[i + 6]) + float(x[i + 7]);
-            xt[i] = x[i];
-            xt[i + 1] = x[i + 1] / 32.0f;
-            xt[i + 2] = x[i + 2] / 4.0f;
-            xt[i + 3] = x[i + 3] / 128.0f;
-            xt[i + 4] = x[i + 4] / 16.0f;
-            xt[i + 5] = x[i + 5] / 2.0f;
-            xt[i + 6] = x[i + 6] / 64.0f;
-            xt[i + 7] = x[i + 7] / 8.0f;
-        }
-    } else if (bits == 6) {
-        for (int i = 0; i < N; i += 4) {
-            sum += float(x[i]) + float(x[i + 1]) + float(x[i + 2]) + float(x[i + 3]);
-            xt[i] = x[i];
-            xt[i + 1] = x[i + 1] / 64.0f;
-            xt[i + 2] = x[i + 2] / 16.0f;
-            xt[i + 3] = x[i + 3] / 4.0f;
-        }
-    } else if (bits == 8) {
-        for (int i = 0; i < N; ++i) {
-            sum += x[i];
-            xt[i] = x[i];
-        }
-    }
-    return sum;
-}
-"""
-
-_V2_HEADER = _HEADER + _TG_HEADER
+_V2_HEADER = _HEADER
+_DECODE_HEADER = _HEADER
 
 
 def _kernel(
@@ -637,18 +562,7 @@ def _kernel(
     source: str,
     header: str = "",
 ):
-    kernel = _KERNELS.get(name)
-    if kernel is None:
-        kernel = mx.fast.metal_kernel(
-            name=name,
-            input_names=input_names,
-            output_names=output_names,
-            header=header,
-            source=source,
-            ensure_row_contiguous=True,
-        )
-        _KERNELS[name] = kernel
-    return kernel
+    return get_or_compile_kernel(_KERNELS, name, input_names, output_names, source, header)
 
 
 def enabled() -> bool:
@@ -768,23 +682,15 @@ def _check_static_layout(module):
         and isinstance(hidden, int)
         and isinstance(lowrank, int)
         and hc_count == 4
-        # The up grid and quantization groups require 64-element alignment.
         and hidden % 64 == 0
         and lowrank % 64 == 0
     ):
         return _ineligible(
             f"geometry hidden_size={hidden} hc_lowrank={lowrank} hc_count={hc_count}"
         )
-    norm = getattr(module, "hc_norm", None)
-    if not (
-        norm is not None
-        and getattr(norm, "group_size", None) == hidden
-        and isinstance(getattr(norm, "weight", None), mx.array)
-        and norm.weight.dtype in _DTYPES
-        and norm.weight.shape == (hc_count * hidden,)
-    ):
+    dtype = _hc_norm_dtype(module, hc_count, hidden)
+    if not dtype:
         return _ineligible("hc_norm layout")
-    dtype = norm.weight.dtype
     if not (
         _quantized_ok(getattr(module, "input_mix_weight_down", None), dtype)
         and _quantized_ok(getattr(module, "input_mix_weight_up", None), dtype)
@@ -798,6 +704,58 @@ def _check_static_layout(module):
     ):
         return _ineligible("block_inject_weight quantisation")
     return dtype
+
+
+def _hc_norm_dtype(module, hc_count: int, hidden: int):
+    norm = getattr(module, "hc_norm", None)
+    if not (
+        norm is not None
+        and getattr(norm, "group_size", None) == hidden
+        and isinstance(getattr(norm, "weight", None), mx.array)
+        and norm.weight.dtype in _DTYPES
+        and norm.weight.shape == (hc_count * hidden,)
+    ):
+        return False
+    return norm.weight.dtype
+
+
+def _prepare_stream_norm(
+    module, flat, write, hyper_input, rows: int, hc: int, hidden: int, dtype, *, precise: bool
+):
+    if write is None:
+        return hyper_input, _kernel_norm(module, flat, rows, hc, hidden, dtype, precise=precise)
+    operands = _write_operands(hyper_input, write, hidden, hc)
+    if operands is None:
+        return None
+    written, normed = _kernel_write_norm(
+        module, flat, *operands, rows, hc, hidden, dtype, precise=precise
+    )
+    return written.reshape(hyper_input.shape), normed
+
+
+def _finish_hc_output(hyper_input, mixed, injection, write, signature, *, reshape_hidden: int | None = None):
+    if signature not in _VALIDATED:
+        mx.eval(mixed) if injection is None else mx.eval(mixed, injection)
+        _VALIDATED.add(signature)
+    if reshape_hidden is not None:
+        lead = hyper_input.shape[:-1]
+        mixed = mixed.reshape(*lead, reshape_hidden)
+        if injection is not None:
+            injection = injection.reshape(*lead, injection.shape[-1])
+    if injection is None:
+        return mixed if write is None else (mixed, hyper_input)
+    return mixed, hyper_input, injection
+
+
+def _log_hc_failure(exc):
+    global _FAILURE_LOGGED
+    if not _FAILURE_LOGGED:
+        _FAILURE_LOGGED = True
+        logger.warning(
+            "Qwen4 fused hyper-connection kernels failed closed; using the "
+            "canonical path: %s",
+            exc,
+        )
 
 
 def _eps_array(module) -> mx.array:
@@ -816,44 +774,8 @@ _NP_SOURCE = _N_SOURCE.replace("metal::rsqrt", "metal::precise::rsqrt")
 # - y = T(x + T(branch * gate[s])) rounds like the eager multiply and add.
 # - y is stored as the new residual stream and normalized as in _NP_SOURCE
 #   (prefill) or _N_SOURCE (decode, _WND_SOURCE below).
-_WN_SOURCE = r"""
-    const uint row = threadgroup_position_in_grid.z;
-    const uint s = threadgroup_position_in_grid.y;
-    const uint t = thread_index_in_threadgroup;
-    const uint sg = simdgroup_index_in_threadgroup;
-    const uint lane = thread_index_in_simdgroup;
-    threadgroup float part[8];
-    constexpr int PER = (H + 255) / 256;
-    const size_t base = (size_t)row * K + (size_t)s * H;
-    const device T* bp = branch + (size_t)row * H;
-    const float g = float(gate[(size_t)row * HC + s]);
-    const device T* wp = w + (size_t)s * H;
-    float v[PER];
-    float ss = 0.0f;
-    for (int i = 0; i < PER; ++i) {
-        const int k = t + i * 256;
-        v[i] = 0.0f;
-        if (k < H) {
-            const T y = T(float(x[base + k]) + float(T(float(bp[k]) * g)));
-            y_out[base + k] = y;
-            v[i] = float(y);
-        }
-        ss += v[i] * v[i];
-    }
-    ss = simd_sum(ss);
-    if (lane == 0) part[sg] = ss;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float tot = 0.0f;
-    for (int i = 0; i < 8; ++i) tot += part[i];
-    const float inv = metal::precise::rsqrt(tot / float(H) + eps[0]);
-    for (int i = 0; i < PER; ++i) {
-        const int k = t + i * 256;
-        if (k < H) xn[base + k] = T(v[i] * inv * (1.0f + float(wp[k])));
-    }
-"""
-
-# Decode keeps _N_SOURCE's fast rsqrt so rows match the unfused decode norm.
-_WND_SOURCE = _WN_SOURCE.replace("metal::precise::rsqrt", "metal::rsqrt")
+_WN_SOURCE = _build_norm_source(write=True, precise=True)
+_WND_SOURCE = _build_norm_source(write=True, precise=False)
 
 
 def _kernel_norm(module, flat, rows, hc, hidden, dtype, precise=False):
@@ -927,14 +849,6 @@ def _pack_factor(bits: int) -> int:
 _V2_MAX_ROWS = 6
 _V2_UP_THREADS = 320
 _TG_MEMORY_BYTES = 32768
-
-
-@functools.lru_cache(maxsize=None)
-def _gpu_class() -> str:
-    try:
-        return str(mx.device_info().get("architecture", ""))[-1:]
-    except Exception:
-        return ""
 
 
 def _up_chunks(bits: int, lowrank: int) -> int:
@@ -1293,7 +1207,6 @@ def prefill_forward(module, hyper_input, write=None, nax=True):
     ``nax`` the projections run in hc_prefill_nax's kernels where they
     reproduce this path bit for bit.
     """
-    global _FAILURE_LOGGED
     try:
         hc, hidden = module.hc_count, module.hidden_size
         width = hc * hidden
@@ -1307,16 +1220,12 @@ def prefill_forward(module, hyper_input, write=None, nax=True):
             )
             if fused is not None:
                 return fused
-        if write is None:
-            normed = _kernel_norm(module, flat, rows, hc, hidden, dtype, precise=True)
-        else:
-            operands = _write_operands(hyper_input, write, hidden, hc)
-            if operands is None:
-                return None
-            written, normed = _kernel_write_norm(
-                module, flat, *operands, rows, hc, hidden, dtype
-            )
-            hyper_input = written.reshape(hyper_input.shape)
+        prepared = _prepare_stream_norm(
+            module, flat, write, hyper_input, rows, hc, hidden, dtype, precise=True
+        )
+        if prepared is None:
+            return None
+        hyper_input, normed = prepared
         normed = normed.reshape(hyper_input.shape)
         mix = _act(hc)(module.input_mix_weight_down(normed))
         up = module.input_mix_weight_up(mix)
@@ -1330,7 +1239,7 @@ def prefill_forward(module, hyper_input, write=None, nax=True):
                 ["up", "xn", "inject_w", "inject_s", "inject_b"],
                 ["mixed", "inj"],
                 _TI_SOURCE,
-                header=_HEADER + _TG_HEADER,
+                header=_HEADER,
             )(
                 inputs=[
                     up.reshape(rows, width),
@@ -1365,20 +1274,9 @@ def prefill_forward(module, hyper_input, write=None, nax=True):
             inject.group_size if inject is not None else None,
             write is not None,
         )
-        if signature not in _VALIDATED:
-            mx.eval(mixed) if injection is None else mx.eval(mixed, injection)
-            _VALIDATED.add(signature)
-        if injection is None:
-            return mixed if write is None else (mixed, hyper_input)
-        return mixed, hyper_input, injection
+        return _finish_hc_output(hyper_input, mixed, injection, write, signature)
     except Exception as exc:  # noqa: BLE001 - optional native path
-        if not _FAILURE_LOGGED:
-            _FAILURE_LOGGED = True
-            logger.warning(
-                "Qwen4 fused hyper-connection kernels failed closed; using the "
-                "canonical path: %s",
-                exc,
-            )
+        _log_hc_failure(exc)
         return None
 
 
@@ -1390,7 +1288,6 @@ def fused_forward(module, hyper_input, write=None):
     stream is the passthrough, and a module without inject weights returns
     ``(mixed, written)``.
     """
-    global _FAILURE_LOGGED
     try:
         hc, hidden, lowrank = module.hc_count, module.hidden_size, module.hc_lowrank
         width = hc * hidden
@@ -1421,16 +1318,17 @@ def fused_forward(module, hyper_input, write=None):
                     module, flat, *operands, rows, hc, hidden, dtype, precise=False
                 )
             )
-            if inject is not None:
-                inject_tensors = (inject.weight, inject.scales, inject.biases)
-            else:
-                inject_tensors = (down.weight, down.scales, down.biases)
+            inject_tensors = (
+                (inject.weight, inject.scales, inject.biases)
+                if inject is not None
+                else (down.weight, down.scales, down.biases)
+            )
             act, injection = _kernel(
                 "omlx_qwen4_hc_fused_down",
                 ["xn", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b"],
                 ["act", "inj"],
                 _D_SOURCE,
-                header=_HEADER,
+                header=_DECODE_HEADER,
             )(
                 inputs=[normed, down.weight, down.scales, down.biases, *inject_tensors],
                 template=[
@@ -1488,26 +1386,16 @@ def fused_forward(module, hyper_input, write=None):
             write is not None,
             v2,
         )
-        if signature not in _VALIDATED:
-            # Metal compilation is lazy. Validate once, without synchronizing
-            # subsequent layers or decode steps using the same specialization.
-            if inject is None:
-                mx.eval(mixed)
-            else:
-                mx.eval(mixed, injection)
-            _VALIDATED.add(signature)
-        mixed = mixed.reshape(batch, seq, hidden)
-        if inject is None:
-            return mixed if write is None else (mixed, hyper_input)
-        return mixed, hyper_input, injection.reshape(batch, seq, hc)
+        return _finish_hc_output(
+            hyper_input,
+            mixed,
+            injection if inject is not None else None,
+            write,
+            signature,
+            reshape_hidden=hidden,
+        )
     except Exception as exc:  # noqa: BLE001 - optional native path
-        if not _FAILURE_LOGGED:
-            _FAILURE_LOGGED = True
-            logger.warning(
-                "Qwen4 fused hyper-connection kernels failed closed; using the "
-                "canonical path: %s",
-                exc,
-            )
+        _log_hc_failure(exc)
         return None
 
 
@@ -1535,16 +1423,9 @@ def _check_dense_static_layout(module):
         and lowrank % 64 == 0
     ):
         return False
-    norm = getattr(module, "hc_norm", None)
-    if not (
-        norm is not None
-        and getattr(norm, "group_size", None) == hidden
-        and isinstance(getattr(norm, "weight", None), mx.array)
-        and norm.weight.dtype in _DTYPES
-        and norm.weight.shape == (hc_count * hidden,)
-    ):
+    dtype = _hc_norm_dtype(module, hc_count, hidden)
+    if not dtype:
         return False
-    dtype = norm.weight.dtype
     if not (
         _dense_ok(getattr(module, "input_mix_weight_down", None), dtype)
         and _dense_ok(getattr(module, "input_mix_weight_up", None), dtype)
@@ -1839,7 +1720,6 @@ def _nax_dense_up_tail(mix, up, normed, rows: int, hc: int, hidden: int):
 
 
 def dense_forward(module, hyper_input, write=None, target_verify=False, nax=True):
-    global _FAILURE_LOGGED
     try:
         hc, hidden, lowrank = module.hc_count, module.hidden_size, module.hc_lowrank
         width = hc * hidden
@@ -1847,16 +1727,12 @@ def dense_forward(module, hyper_input, write=None, target_verify=False, nax=True
         rows = _rows_of(hyper_input)
         flat = hyper_input.reshape(rows, width)
         inject = module.block_inject_weight if "block_inject_weight" in module else None
-        if write is None:
-            normed = _kernel_norm(module, flat, rows, hc, hidden, dtype, precise=True)
-        else:
-            operands = _write_operands(hyper_input, write, hidden, hc)
-            if operands is None:
-                return None
-            written, normed = _kernel_write_norm(
-                module, flat, *operands, rows, hc, hidden, dtype, precise=True
-            )
-            hyper_input = written.reshape(hyper_input.shape)
+        prepared = _prepare_stream_norm(
+            module, flat, write, hyper_input, rows, hc, hidden, dtype, precise=True
+        )
+        if prepared is None:
+            return None
+        hyper_input, normed = prepared
         down, up = module.input_mix_weight_down, module.input_mix_weight_up
         if (rows == 1 or target_verify) and _dense_decode_v2(
             rows, hc, hidden, lowrank
@@ -1873,14 +1749,14 @@ def dense_forward(module, hyper_input, write=None, target_verify=False, nax=True
                 lowrank,
                 inject is not None,
             )
-            if signature not in _VALIDATED:
-                mx.eval(mixed) if inject is None else mx.eval(mixed, inj)
-                _VALIDATED.add(signature)
-            lead = hyper_input.shape[:-1]
-            mixed = mixed.reshape(*lead, hidden)
-            if inject is None:
-                return mixed if write is None else (mixed, hyper_input)
-            return mixed, hyper_input, inj.reshape(*lead, hc)
+            return _finish_hc_output(
+                hyper_input,
+                mixed,
+                inj if inject is not None else None,
+                write,
+                signature,
+                reshape_hidden=hidden,
+            )
         normed = normed.reshape(hyper_input.shape)
         if target_verify:
             down_out = _target_verify_linear(down, normed)
@@ -1909,13 +1785,7 @@ def dense_forward(module, hyper_input, write=None, target_verify=False, nax=True
         injection = _inj_act(hc)(inj_out)
         return mixed, hyper_input, injection
     except Exception as exc:  # noqa: BLE001
-        if not _FAILURE_LOGGED:
-            _FAILURE_LOGGED = True
-            logger.warning(
-                "Qwen4 fused hyper-connection kernels failed closed; using the "
-                "canonical path: %s",
-                exc,
-            )
+        _log_hc_failure(exc)
         return None
 
 

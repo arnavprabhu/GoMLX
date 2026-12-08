@@ -32,6 +32,8 @@ import mlx.core as mx
 
 from omlx.custom_kernels.nax import is_nax_available
 
+from ._shared_metal import install_sdpa_hook
+
 logger = logging.getLogger(__name__)
 
 _PATCHED = False
@@ -419,97 +421,28 @@ def apply_sdpa256_attention_patch(min_kv_len: int = _SDPA256_MIN_KV_LEN) -> bool
         return False
     _SDPA256_MIN_KV_LEN = min_kv_len
 
-    try:
-        from mlx_lm.models import base as mlx_base
-    except ImportError:
-        return False
-
-    original_sdpa = mlx_base.scaled_dot_product_attention
-
-    def patched_sdpa(
-        queries,
-        keys,
-        values,
-        cache,
-        scale: float,
-        mask: mx.array | None,
-        sinks: mx.array | None = None,
-    ) -> mx.array:
-        if _over_vector_thread_limit(queries, keys, mask):
-            return _split_query_rows(
-                original_sdpa, queries, keys, values, cache, scale, mask, sinks
-            )
-        if _should_route(queries, keys, cache, mask, sinks):
-            return _flash_sdpa256(queries, keys, values, scale, mask, sinks)
-        return original_sdpa(queries, keys, values, cache, scale, mask, sinks)
-
-    mlx_base.scaled_dot_product_attention = patched_sdpa
-
-    # Rebind already-imported model modules that did
-    # `from .base import scaled_dot_product_attention` at import time. Only
-    # rebind modules whose attribute IS the base function we wrapped — a model
-    # that defined its own SDPA keeps it untouched (don't silently redirect a
-    # model we never intended to patch).
-    import sys
-
-    for mod_name, mod in list(sys.modules.items()):
-        if mod is None or not mod_name.startswith("mlx_lm.models."):
-            continue
-        if getattr(mod, "scaled_dot_product_attention", None) is original_sdpa:
-            mod.scaled_dot_product_attention = patched_sdpa
-
-    # mlx-vlm carries its own base SDPA (a distinct function, TurboQuant-aware
-    # cache handling included), and model modules like qwen3_5.language copy
-    # the reference at import time. It needs its own capture + wrapper +
-    # submodule rebind, mirroring qwen35_fa256_attention: checking mlx-vlm
-    # modules against the mlx-lm original can never match, which left the VLM
-    # engine on the unfused O(L^2) path and — because this patch installs
-    # first — polluted the fa256 patch's "original" capture so its rebind
-    # missed the VLM submodules too.
-    try:
-        from mlx_vlm.models import base as vlm_base
-    except ImportError:
-        vlm_base = None
-
-    if vlm_base is not None:
-        original_vlm_sdpa = getattr(vlm_base, "scaled_dot_product_attention", None)
-        if original_vlm_sdpa is not None:
-
-            def patched_vlm_sdpa(
-                queries,
-                keys,
-                values,
-                cache,
-                scale: float,
-                mask=None,
-                sinks=None,
-            ) -> mx.array:
-                if _over_vector_thread_limit(queries, keys, mask):
-                    return _split_query_rows(
-                        original_vlm_sdpa,
-                        queries,
-                        keys,
-                        values,
-                        cache,
-                        scale,
-                        mask,
-                        sinks,
-                    )
-                if _should_route(queries, keys, cache, mask, sinks):
-                    return _flash_sdpa256(queries, keys, values, scale, mask, sinks)
-                return original_vlm_sdpa(
-                    queries, keys, values, cache, scale, mask, sinks
+    def _make_sdpa_wrapper(original_sdpa, _is_vlm: bool):
+        def patched_sdpa(
+            queries,
+            keys,
+            values,
+            cache,
+            scale: float,
+            mask: mx.array | None,
+            sinks: mx.array | None = None,
+        ) -> mx.array:
+            if _over_vector_thread_limit(queries, keys, mask):
+                return _split_query_rows(
+                    original_sdpa, queries, keys, values, cache, scale, mask, sinks
                 )
+            if _should_route(queries, keys, cache, mask, sinks):
+                return _flash_sdpa256(queries, keys, values, scale, mask, sinks)
+            return original_sdpa(queries, keys, values, cache, scale, mask, sinks)
 
-            vlm_base.scaled_dot_product_attention = patched_vlm_sdpa
-            for mod_name, mod in list(sys.modules.items()):
-                if mod is None or not mod_name.startswith("mlx_vlm.models."):
-                    continue
-                if (
-                    getattr(mod, "scaled_dot_product_attention", None)
-                    is original_vlm_sdpa
-                ):
-                    mod.scaled_dot_product_attention = patched_vlm_sdpa
+        return patched_sdpa
+
+    if not install_sdpa_hook(_make_sdpa_wrapper, require_lm=True):
+        return False
 
     # Keep the prefill memory guard in lockstep: tell the monitor head_dim 256
     # prefill is now O(L), so it stops charging the O(L^2) score matrix.

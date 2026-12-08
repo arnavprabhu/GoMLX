@@ -18,13 +18,6 @@ from typing import Any, Dict, Optional, get_args, get_type_hints
 import mlx.core as mx
 import numpy as np
 
-from ..engine_core import get_mlx_executor
-from ..patches.mlx_audio_compat import ensure_ming_post_load_skips_campplus_conversion
-from ..patches.mlx_audio_ming3 import (
-    apply_ming3_patches,
-    prepare_ming3_state,
-    release_ming3_state,
-)
 from .audio_utils import DEFAULT_SAMPLE_RATE as _DEFAULT_SAMPLE_RATE
 from .audio_utils import audio_to_wav_bytes as _audio_to_wav_bytes
 from .base import BaseNonStreamingEngine
@@ -221,6 +214,13 @@ class TTSEngine(BaseNonStreamingEngine):
                 'Install it with: pip install "omlx[audio]"'
             ) from exc
 
+        from ..engine_core import get_mlx_executor
+        from ..patches.mlx_audio_compat import ensure_ming_post_load_skips_campplus_conversion
+        from ..patches.mlx_audio_ming3 import (
+            apply_ming3_patches,
+            prepare_ming3_state,
+        )
+
         ensure_ming_post_load_skips_campplus_conversion()
         apply_ming3_patches()
 
@@ -261,6 +261,9 @@ class TTSEngine(BaseNonStreamingEngine):
         self._model = None
 
         loop = asyncio.get_running_loop()
+        from ..engine_core import get_mlx_executor
+        from ..patches.mlx_audio_ming3 import release_ming3_state
+
         # MLX compile caches are per thread; free them on the thread that ran them.
         await loop.run_in_executor(get_mlx_executor(), release_ming3_state, model)
         del model
@@ -269,6 +272,71 @@ class TTSEngine(BaseNonStreamingEngine):
             get_mlx_executor(), lambda: (mx.synchronize(), mx.clear_cache())
         )
         logger.info(f"TTS engine stopped: {self._model_name}")
+
+    def _build_generate_kwargs(
+        self,
+        model: Any,
+        text: str,
+        *,
+        voice: Optional[str] = None,
+        speed: float = 1.0,
+        instructions: Optional[str] = None,
+        ref_audio: Optional[str] = None,
+        ref_text: Optional[str] = None,
+        temperature: Optional[float] = None,
+        top_k: Optional[int] = None,
+        top_p: Optional[float] = None,
+        repetition_penalty: Optional[float] = None,
+        max_tokens: Optional[int] = None,
+        language: Optional[str] = None,
+        stream: bool = False,
+        streaming_interval: Optional[float] = None,
+        extra_kwargs: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        import inspect
+
+        gen_kwargs: Dict[str, Any] = {
+            "text": text,
+            "verbose": False,
+        }
+        if stream:
+            gen_kwargs["stream"] = True
+        gen_params = inspect.signature(model.generate).parameters
+        if streaming_interval is not None and "streaming_interval" in gen_params:
+            gen_kwargs["streaming_interval"] = streaming_interval
+        if voice is not None:
+            # Models with 'voice' param take a speaker name; others take 'instruct'.
+            if "voice" in gen_params:
+                if _accepts_preset_voice(model):
+                    gen_kwargs["voice"] = voice
+            elif "instruct" in gen_params:
+                gen_kwargs["instruct"] = voice
+        if instructions is not None and "instruct" in gen_params:
+            gen_kwargs["instruct"] = instructions
+        if "lang_code" in gen_params:
+            if language:
+                gen_kwargs["lang_code"] = language
+            elif "voice" in gen_params:
+                inferred = _infer_kokoro_lang_code(voice)
+                if inferred:
+                    gen_kwargs["lang_code"] = inferred
+        if speed != 1.0:
+            gen_kwargs["speed"] = speed
+        if ref_audio is not None and "ref_audio" in gen_params:
+            gen_kwargs["ref_audio"] = _resolve_ref_audio(model, ref_audio)
+            gen_kwargs["ref_text"] = ref_text
+        for key, value in (
+            ("temperature", temperature),
+            ("top_k", top_k),
+            ("top_p", top_p),
+            ("repetition_penalty", repetition_penalty),
+            ("max_tokens", max_tokens),
+        ):
+            if value is not None:
+                gen_kwargs[key] = value
+        if extra_kwargs:
+            gen_kwargs.update(extra_kwargs)
+        return gen_kwargs
 
     async def synthesize(
         self,
@@ -312,6 +380,8 @@ class TTSEngine(BaseNonStreamingEngine):
 
         import time
 
+        from ..engine_core import get_mlx_executor
+
         logger.info(
             "TTS synthesize: model=%s, text_len=%d, voice=%s, language=%s, speed=%.1f, ref_audio=%s",
             self._model_name,
@@ -325,56 +395,25 @@ class TTSEngine(BaseNonStreamingEngine):
         model = self._model
         t0 = time.monotonic()
 
-        def _build_generate_kwargs() -> Dict[str, Any]:
-            gen_kwargs: Dict[str, Any] = {
-                "text": text,
-                "verbose": False,
-            }
-            import inspect
-
-            gen_params = inspect.signature(model.generate).parameters
-            if voice is not None:
-                # Route voice to the correct generate() kwarg.
-                # Models with 'voice' param (CustomVoice, Kokoro) get it as
-                # a speaker name. Models with only 'instruct' (non-Qwen TTS)
-                # get it as a voice description fallback.
-                if "voice" in gen_params:
-                    if _accepts_preset_voice(model):
-                        gen_kwargs["voice"] = voice
-                elif "instruct" in gen_params:
-                    gen_kwargs["instruct"] = voice
-            if instructions is not None and "instruct" in gen_params:
-                gen_kwargs["instruct"] = instructions
-            if "lang_code" in gen_params:
-                if language:
-                    gen_kwargs["lang_code"] = language
-                elif "voice" in gen_params:
-                    inferred = _infer_kokoro_lang_code(voice)
-                    if inferred:
-                        gen_kwargs["lang_code"] = inferred
-            if speed != 1.0:
-                gen_kwargs["speed"] = speed
-            if ref_audio is not None and "ref_audio" in gen_params:
-                gen_kwargs["ref_audio"] = _resolve_ref_audio(model, ref_audio)
-                gen_kwargs["ref_text"] = ref_text
-            # Generation params (only add non-None values)
-            if temperature is not None:
-                gen_kwargs["temperature"] = temperature
-            if top_k is not None:
-                gen_kwargs["top_k"] = top_k
-            if top_p is not None:
-                gen_kwargs["top_p"] = top_p
-            if repetition_penalty is not None:
-                gen_kwargs["repetition_penalty"] = repetition_penalty
-            if max_tokens is not None:
-                gen_kwargs["max_tokens"] = max_tokens
-            gen_kwargs.update(kwargs)
-            return gen_kwargs
-
         def _synthesize_sync():
             # model.generate() returns an iterable of results,
             # each with .audio (array) and .sample_rate (int).
-            gen_kwargs = _build_generate_kwargs()
+            gen_kwargs = self._build_generate_kwargs(
+                model,
+                text,
+                voice=voice,
+                speed=speed,
+                instructions=instructions,
+                ref_audio=ref_audio,
+                ref_text=ref_text,
+                temperature=temperature,
+                top_k=top_k,
+                top_p=top_p,
+                repetition_penalty=repetition_penalty,
+                max_tokens=max_tokens,
+                language=language,
+                extra_kwargs=kwargs,
+            )
 
             results = model.generate(**gen_kwargs)
 
@@ -439,8 +478,9 @@ class TTSEngine(BaseNonStreamingEngine):
                 "Loaded TTS model does not expose native streaming"
             )
 
-        import inspect
         import time
+
+        from ..engine_core import get_mlx_executor
 
         logger.info(
             "TTS native stream start: model=%s, text_len=%d, voice=%s, language=%s, interval=%.2fs",
@@ -454,48 +494,6 @@ class TTSEngine(BaseNonStreamingEngine):
         model = self._model
         t0 = time.monotonic()
 
-        def _build_generate_kwargs() -> Dict[str, Any]:
-            gen_kwargs: Dict[str, Any] = {
-                "text": text,
-                "verbose": False,
-                "stream": True,
-            }
-            gen_params = inspect.signature(model.generate).parameters
-            if "streaming_interval" in gen_params:
-                gen_kwargs["streaming_interval"] = streaming_interval
-            if voice is not None:
-                if "voice" in gen_params:
-                    if _accepts_preset_voice(model):
-                        gen_kwargs["voice"] = voice
-                elif "instruct" in gen_params:
-                    gen_kwargs["instruct"] = voice
-            if instructions is not None and "instruct" in gen_params:
-                gen_kwargs["instruct"] = instructions
-            if "lang_code" in gen_params:
-                if language:
-                    gen_kwargs["lang_code"] = language
-                elif "voice" in gen_params:
-                    inferred = _infer_kokoro_lang_code(voice)
-                    if inferred:
-                        gen_kwargs["lang_code"] = inferred
-            if speed != 1.0:
-                gen_kwargs["speed"] = speed
-            if ref_audio is not None and "ref_audio" in gen_params:
-                gen_kwargs["ref_audio"] = _resolve_ref_audio(model, ref_audio)
-                gen_kwargs["ref_text"] = ref_text
-            if temperature is not None:
-                gen_kwargs["temperature"] = temperature
-            if top_k is not None:
-                gen_kwargs["top_k"] = top_k
-            if top_p is not None:
-                gen_kwargs["top_p"] = top_p
-            if repetition_penalty is not None:
-                gen_kwargs["repetition_penalty"] = repetition_penalty
-            if max_tokens is not None:
-                gen_kwargs["max_tokens"] = max_tokens
-            gen_kwargs.update(kwargs)
-            return gen_kwargs
-
         iterator: Any = None
         sentinel = object()
         chunk_count = 0
@@ -504,7 +502,25 @@ class TTSEngine(BaseNonStreamingEngine):
         def _next_pcm_chunk():
             nonlocal iterator
             if iterator is None:
-                iterator = iter(model.generate(**_build_generate_kwargs()))
+                gen_kwargs = self._build_generate_kwargs(
+                    model,
+                    text,
+                    voice=voice,
+                    speed=speed,
+                    instructions=instructions,
+                    ref_audio=ref_audio,
+                    ref_text=ref_text,
+                    temperature=temperature,
+                    top_k=top_k,
+                    top_p=top_p,
+                    repetition_penalty=repetition_penalty,
+                    max_tokens=max_tokens,
+                    language=language,
+                    stream=True,
+                    streaming_interval=streaming_interval,
+                    extra_kwargs=kwargs,
+                )
+                iterator = iter(model.generate(**gen_kwargs))
             try:
                 result = next(iterator)
             except StopIteration:

@@ -242,36 +242,16 @@ class GlmMoeDsaAttention(DeepseekV32Attention):
             topk_state = prev_topk_indices
 
         if L == 1:
-            topk_indices, _ = _parse_topk_state(topk_state)
-            if topk_indices is not None:
-                idx = topk_indices[:, :, 0, :, None]
-                kv_latent = mx.take_along_axis(
-                    kv_latent,
-                    mx.broadcast_to(idx, idx.shape[:-1] + (kv_latent.shape[-1],)),
-                    axis=2,
-                )
-                k_pe = mx.take_along_axis(
-                    k_pe,
-                    mx.broadcast_to(idx, idx.shape[:-1] + (k_pe.shape[-1],)),
-                    axis=2,
-                )
-                if mask is not None:
-                    mask = mx.take_along_axis(mask, topk_indices, axis=-1)
+            from omlx.patches._shared_layers import gather_sparse_mla_decode_kv
 
-            # Ensure the indexer cache is evaluated even if the topk_indices are unused
-            # to keep the graph from getting too large.
+            topk_indices, _ = _parse_topk_state(topk_state)
             if self.indexer is not None and cache is not None and cache[0] is not None:
                 cache[0].keys = mx.depends(
                     cache[0].keys, (cache[1].keys, cache[1].values)
                 )
-
-            pe_scores = (q_pe * self.scale) @ k_pe.swapaxes(-1, -2)
-            if mask is not None:
-                pe_scores = mx.where(
-                    mask,
-                    pe_scores,
-                    mx.array(mx.finfo(pe_scores.dtype).min, pe_scores.dtype),
-                )
+            kv_latent, pe_scores, mask = gather_sparse_mla_decode_kv(
+                q_pe, k_pe, kv_latent, mask, topk_indices, self.scale
+            )
             q_nope = self.embed_q(q_nope)
             output = scaled_dot_product_attention(
                 q_nope,
@@ -486,10 +466,13 @@ class GlmMoeDsaModel(DeepseekV32Model):
             for idx in range(config.num_hidden_layers)
         ]
 
+    _omlx_native_raw_hidden = True
+
     def __call__(
         self,
         x: mx.array,
         cache: Optional[Any] = None,
+        return_raw_hidden: bool = False,
     ) -> mx.array:
         h = self.embed_tokens(x)
 
@@ -522,7 +505,10 @@ class GlmMoeDsaModel(DeepseekV32Model):
         if pipeline_size > 1:
             h = mx.distributed.all_gather(h)[: h.shape[0]]
 
-        return self.norm(h)
+        out = self.norm(h)
+        if return_raw_hidden:
+            return out, h
+        return out
 
 
 class Model(DSV32Model):

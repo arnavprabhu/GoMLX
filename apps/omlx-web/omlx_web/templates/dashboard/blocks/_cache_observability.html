@@ -1,3 +1,39 @@
+{% macro cache_tier_gauge(tier_key, pct_expr, stats_text, count_expr, confirm_var, clear_fn, tooltip_attr, confirm_body, show_expr='', nowrap=false) %}
+<div{% if show_expr %} x-show="{{ show_expr }}"{% endif %} class="flex {{ 'items-center gap-2' if nowrap else 'flex-wrap items-center gap-2 min-w-0' }}">
+    <span class="text-xs text-neutral-400{% if not nowrap %} shrink-0{% endif %}">{{ t(tier_key) }}</span>
+    <div class="w-20 h-2 rounded-full overflow-hidden gauge-track{% if not nowrap %} shrink-0{% endif %}">
+        <div class="h-full bg-amber-400 rounded-full transition-all duration-500"
+             :style="'width: ' + {{ pct_expr }} + '%'"></div>
+    </div>
+    <span class="text-xs font-medium text-neutral-500 {{ 'whitespace-nowrap' if nowrap else 'min-w-0 break-words' }}"
+          x-text="{{ stats_text }}"></span>
+    <div class="flex items-center gap-1.5">
+        <button x-show="!{{ confirm_var }} && ({{ count_expr }}) > 0"
+                @click="{{ confirm_var }} = true"
+                class="p-1 text-neutral-400 hover:text-red-500 hover:bg-neutral-200 rounded-lg transition-all"
+                {{ tooltip_attr | safe }}>
+            <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
+        </button>
+        <div x-show="{{ confirm_var }}" x-cloak class="flex items-center gap-1.5">
+            {{ confirm_body | safe }}
+            <button @click="{{ clear_fn }}()"
+                    class="px-2.5 py-1 text-xs font-medium text-white bg-red-500 hover:bg-red-600 rounded-full transition-all">
+                {{ t('status.clear_yes') }}
+            </button>
+            <button @click="{{ confirm_var }} = false"
+                    class="px-2.5 py-1 text-xs font-medium text-neutral-600 hover:bg-neutral-100 rounded-full transition-all">
+                {{ t('status.clear_cancel') }}
+            </button>
+        </div>
+    </div>
+</div>
+{% endmacro %}
+{% set mem_stats = "formatSizeBytes(stats.runtime_cache.hot_cache_size_bytes) + ' / ' + formatSizeBytes(stats.runtime_cache.hot_cache_max_bytes) + ' · ' + (stats.runtime_cache.hot_cache_entries || 0) + ' entries'" %}
+{% set ssd_stats = "formatSizeBytes(stats.runtime_cache?.total_size_bytes || 0) + ' / ' + formatSizeBytes(stats.runtime_cache?.disk_max_bytes || 0) + ' · ' + formatNumber(stats.runtime_cache?.total_num_files || 0) + ' files'" %}
+{% set mem_tip = 'title="' ~ t('status.runtime_cache.clear_memory_tooltip') ~ '"' %}
+{% set ssd_tip = ':title="window.t(\'status.clear_ssd_cache_tooltip\')"' %}
+{% set mem_confirm = '<span class="text-xs text-red-600">' ~ t('status.runtime_cache.clear_memory_confirm') ~ '</span>' %}
+{% set ssd_confirm = '<span class="text-xs text-red-600" x-text="window.t(\'status.clear_ssd_cache_confirm\')"></span>' %}
 <!-- Runtime Cache Observability / 运行时缓存可观测性 -->
 <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden">
     <div class="lg:hidden flex flex-col gap-3 px-4 py-4 bg-neutral-100 border-b border-neutral-200">
@@ -6,62 +42,8 @@
             <span class="text-xs font-bold uppercase tracking-wider text-neutral-600 break-words">{{ t('status.runtime_cache.observability') }}</span>
         </div>
         <div class="flex flex-col gap-2 min-w-0">
-            <div x-show="stats.runtime_cache?.hot_cache_max_bytes > 0 && stats.runtime_cache?.models?.length > 0" class="flex flex-wrap items-center gap-2 min-w-0">
-                <span class="text-xs text-neutral-400 shrink-0">{{ t('status.runtime_cache.tier_memory') }}</span>
-                <div class="w-20 h-2 rounded-full overflow-hidden gauge-track shrink-0">
-                    <div class="h-full bg-amber-400 rounded-full transition-all duration-500"
-                         :style="'width: ' + runtimeHotCachePercent + '%'"></div>
-                </div>
-                <span class="text-xs font-medium text-neutral-500 min-w-0 break-words"
-                      x-text="formatSizeBytes(stats.runtime_cache.hot_cache_size_bytes) + ' / ' + formatSizeBytes(stats.runtime_cache.hot_cache_max_bytes) + ' · ' + (stats.runtime_cache.hot_cache_entries || 0) + ' entries'"></span>
-                <div class="flex items-center gap-1.5">
-                    <button x-show="!showClearHotCacheConfirm && (stats.runtime_cache?.hot_cache_entries || 0) > 0"
-                            @click="showClearHotCacheConfirm = true"
-                            class="p-1 text-neutral-400 hover:text-red-500 hover:bg-neutral-200 rounded-lg transition-all"
-                            title="{{ t('status.runtime_cache.clear_memory_tooltip') }}">
-                        <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
-                    </button>
-                    <div x-show="showClearHotCacheConfirm" x-cloak class="flex items-center gap-1.5">
-                        <span class="text-xs text-red-600">{{ t('status.runtime_cache.clear_memory_confirm') }}</span>
-                        <button @click="clearHotCache()"
-                                class="px-2.5 py-1 text-xs font-medium text-white bg-red-500 hover:bg-red-600 rounded-full transition-all">
-                            {{ t('status.clear_yes') }}
-                        </button>
-                        <button @click="showClearHotCacheConfirm = false"
-                                class="px-2.5 py-1 text-xs font-medium text-neutral-600 hover:bg-neutral-100 rounded-full transition-all">
-                            {{ t('status.clear_cancel') }}
-                        </button>
-                    </div>
-                </div>
-            </div>
-            <div class="flex flex-wrap items-center gap-2 min-w-0">
-                <span class="text-xs text-neutral-400 shrink-0">{{ t('status.runtime_cache.tier_ssd') }}</span>
-                <div class="w-20 h-2 rounded-full overflow-hidden gauge-track shrink-0">
-                    <div class="h-full bg-amber-400 rounded-full transition-all duration-500"
-                         :style="'width: ' + runtimeSsdCachePercent + '%'"></div>
-                </div>
-                <span class="text-xs font-medium text-neutral-500 min-w-0 break-words"
-                      x-text="formatSizeBytes(stats.runtime_cache?.total_size_bytes || 0) + ' / ' + formatSizeBytes(stats.runtime_cache?.disk_max_bytes || 0) + ' · ' + formatNumber(stats.runtime_cache?.total_num_files || 0) + ' files'"></span>
-                <div class="flex items-center gap-1.5">
-                    <button x-show="!showClearSsdCacheConfirm && (stats.runtime_cache?.total_num_files || 0) > 0"
-                            @click="showClearSsdCacheConfirm = true"
-                            class="p-1 text-neutral-400 hover:text-red-500 hover:bg-neutral-200 rounded-lg transition-all"
-                            :title="window.t('status.clear_ssd_cache_tooltip')">
-                        <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
-                    </button>
-                    <div x-show="showClearSsdCacheConfirm" x-cloak class="flex items-center gap-1.5">
-                        <span class="text-xs text-red-600" x-text="window.t('status.clear_ssd_cache_confirm')"></span>
-                        <button @click="clearSsdCache()"
-                                class="px-2.5 py-1 text-xs font-medium text-white bg-red-500 hover:bg-red-600 rounded-full transition-all">
-                            {{ t('status.clear_yes') }}
-                        </button>
-                        <button @click="showClearSsdCacheConfirm = false"
-                                class="px-2.5 py-1 text-xs font-medium text-neutral-600 hover:bg-neutral-100 rounded-full transition-all">
-                            {{ t('status.clear_cancel') }}
-                        </button>
-                    </div>
-                </div>
-            </div>
+            {{ cache_tier_gauge('status.runtime_cache.tier_memory', 'runtimeHotCachePercent', mem_stats, 'stats.runtime_cache?.hot_cache_entries || 0', 'showClearHotCacheConfirm', 'clearHotCache', mem_tip, mem_confirm, show_expr='stats.runtime_cache?.hot_cache_max_bytes > 0 && stats.runtime_cache?.models?.length > 0') }}
+            {{ cache_tier_gauge('status.runtime_cache.tier_ssd', 'runtimeSsdCachePercent', ssd_stats, 'stats.runtime_cache?.total_num_files || 0', 'showClearSsdCacheConfirm', 'clearSsdCache', ssd_tip, ssd_confirm) }}
         </div>
     </div>
     <div class="hidden lg:flex items-center justify-between px-6 py-4 bg-neutral-100 border-b border-neutral-200">
@@ -70,66 +52,9 @@
             <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('status.runtime_cache.observability') }}</span>
         </div>
         <div class="flex items-center gap-2">
-            <!-- Memory gauge (only when hot cache is enabled AND models are loaded) -->
-            <div x-show="stats.runtime_cache?.hot_cache_max_bytes > 0 && stats.runtime_cache?.models?.length > 0" class="flex items-center gap-2">
-                <span class="text-xs text-neutral-400">{{ t('status.runtime_cache.tier_memory') }}</span>
-                <div class="w-20 h-2 rounded-full overflow-hidden gauge-track">
-                    <div class="h-full bg-amber-400 rounded-full transition-all duration-500"
-                         :style="'width: ' + runtimeHotCachePercent + '%'"></div>
-                </div>
-                <span class="text-xs font-medium text-neutral-500 whitespace-nowrap"
-                      x-text="formatSizeBytes(stats.runtime_cache.hot_cache_size_bytes) + ' / ' + formatSizeBytes(stats.runtime_cache.hot_cache_max_bytes) + ' · ' + (stats.runtime_cache.hot_cache_entries || 0) + ' entries'"></span>
-                <div class="flex items-center gap-1.5">
-                    <button x-show="!showClearHotCacheConfirm && (stats.runtime_cache?.hot_cache_entries || 0) > 0"
-                            @click="showClearHotCacheConfirm = true"
-                            class="p-1 text-neutral-400 hover:text-red-500 hover:bg-neutral-200 rounded-lg transition-all"
-                            title="{{ t('status.runtime_cache.clear_memory_tooltip') }}">
-                        <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
-                    </button>
-                    <div x-show="showClearHotCacheConfirm" x-cloak class="flex items-center gap-1.5">
-                        <span class="text-xs text-red-600">{{ t('status.runtime_cache.clear_memory_confirm') }}</span>
-                        <button @click="clearHotCache()"
-                                class="px-2.5 py-1 text-xs font-medium text-white bg-red-500 hover:bg-red-600 rounded-full transition-all">
-                            {{ t('status.clear_yes') }}
-                        </button>
-                        <button @click="showClearHotCacheConfirm = false"
-                                class="px-2.5 py-1 text-xs font-medium text-neutral-600 hover:bg-neutral-100 rounded-full transition-all">
-                            {{ t('status.clear_cancel') }}
-                        </button>
-                    </div>
-                </div>
-            </div>
-            <!-- Separator (only when both tiers visible) -->
+            {{ cache_tier_gauge('status.runtime_cache.tier_memory', 'runtimeHotCachePercent', mem_stats, 'stats.runtime_cache?.hot_cache_entries || 0', 'showClearHotCacheConfirm', 'clearHotCache', mem_tip, mem_confirm, show_expr='stats.runtime_cache?.hot_cache_max_bytes > 0 && stats.runtime_cache?.models?.length > 0', nowrap=true) }}
             <span x-show="stats.runtime_cache?.hot_cache_max_bytes > 0 && stats.runtime_cache?.models?.length > 0" class="text-neutral-300 text-xs select-none">|</span>
-            <!-- SSD gauge (always visible) -->
-            <div class="flex items-center gap-2">
-                <span class="text-xs text-neutral-400">{{ t('status.runtime_cache.tier_ssd') }}</span>
-                <div class="w-20 h-2 rounded-full overflow-hidden gauge-track">
-                    <div class="h-full bg-amber-400 rounded-full transition-all duration-500"
-                         :style="'width: ' + runtimeSsdCachePercent + '%'"></div>
-                </div>
-                <span class="text-xs font-medium text-neutral-500 whitespace-nowrap"
-                      x-text="formatSizeBytes(stats.runtime_cache?.total_size_bytes || 0) + ' / ' + formatSizeBytes(stats.runtime_cache?.disk_max_bytes || 0) + ' · ' + formatNumber(stats.runtime_cache?.total_num_files || 0) + ' files'"></span>
-            </div>
-            <div class="flex items-center gap-1.5">
-                <button x-show="!showClearSsdCacheConfirm && (stats.runtime_cache?.total_num_files || 0) > 0"
-                        @click="showClearSsdCacheConfirm = true"
-                        class="p-1 text-neutral-400 hover:text-red-500 hover:bg-neutral-200 rounded-lg transition-all"
-                        :title="window.t('status.clear_ssd_cache_tooltip')">
-                    <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
-                </button>
-                <div x-show="showClearSsdCacheConfirm" x-cloak class="flex items-center gap-1.5">
-                    <span class="text-xs text-red-600" x-text="window.t('status.clear_ssd_cache_confirm')"></span>
-                    <button @click="clearSsdCache()"
-                            class="px-2.5 py-1 text-xs font-medium text-white bg-red-500 hover:bg-red-600 rounded-full transition-all">
-                        {{ t('status.clear_yes') }}
-                    </button>
-                    <button @click="showClearSsdCacheConfirm = false"
-                            class="px-2.5 py-1 text-xs font-medium text-neutral-600 hover:bg-neutral-100 rounded-full transition-all">
-                        {{ t('status.clear_cancel') }}
-                    </button>
-                </div>
-            </div>
+            {{ cache_tier_gauge('status.runtime_cache.tier_ssd', 'runtimeSsdCachePercent', ssd_stats, 'stats.runtime_cache?.total_num_files || 0', 'showClearSsdCacheConfirm', 'clearSsdCache', ssd_tip, ssd_confirm, nowrap=true) }}
         </div>
     </div>
     <div class="px-6 py-4 space-y-3">

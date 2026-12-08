@@ -716,12 +716,21 @@ class Glm5NextLinearAttention(nn.Module):
         inputs: mx.array,
         mask: Optional[mx.array] = None,
         cache: Optional[Any] = None,
+        gdn_sink: Optional[Any] = None,
     ) -> mx.array:
-        fused = self._decode_step(inputs, mask, cache)
-        if fused is not None:
-            return fused
+        if (
+            gdn_sink is None
+            or getattr(self, "_fused_ready", False)
+            or _row_exact_armed()
+            or not verify_qmm_routed(inputs.shape[0] * inputs.shape[1])
+        ):
+            fused = self._decode_step(inputs, mask, cache, capture=gdn_sink)
+            if fused is not None:
+                return fused
         B, S, _ = inputs.shape
-        if glm53_kda_prework.glm53_kda_prefill_eligible(self, inputs, mask, cache):
+        if gdn_sink is None and glm53_kda_prework.glm53_kda_prefill_eligible(
+            self, inputs, mask, cache
+        ):
             return glm53_kda_prework.glm53_kda_prefill(self, inputs, cache)
         has_right_padding = cache is not None and cache.lengths is not None
         if has_right_padding:
@@ -776,17 +785,28 @@ class Glm5NextLinearAttention(nn.Module):
         k = _l2norm(k.astype(mx.float32)).astype(in_dtype)
 
         state = cache[1] if cache is not None else None
+        A_log = fg.A_log.reshape(self.num_heads, 1)
+        dt_bias = fg.dt_bias.reshape(self.num_heads, self.head_dim)
+        lower_bound = fg.safe_gate_lower_bound
+        gate_mask = mask if mask is not None and mask.dtype == mx.bool_ else None
+        if gdn_sink is not None:
+            gdn_sink.append(
+                (
+                    q, k, v, a, b_o, A_log, dt_bias, state,
+                    conv_input, self.conv_kernel_size, lower_bound, gate_mask,
+                )
+            )
         out, state = gated_delta_update(
             q,
             k,
             v,
             a,
             b_o,
-            fg.A_log.reshape(self.num_heads, 1),
-            fg.dt_bias.reshape(self.num_heads, self.head_dim),
+            A_log,
+            dt_bias,
             state=state,
-            mask=mask if mask is not None and mask.dtype == mx.bool_ else None,
-            lower_bound=fg.safe_gate_lower_bound,
+            mask=gate_mask,
+            lower_bound=lower_bound,
         )
         if cache is not None:
             cache[1] = state
@@ -1074,35 +1094,7 @@ class Glm5NextIndexer(nn.Module):
                 return scores
         return x @ gate.swapaxes(-1, -2)
 
-    def small_windows(self, x, qr, cache, projected=None):
-        """Advance the pool and select top-k windows for one sequence.
-        Returns (windows [S, 512], tokens before, pooled windows), or None
-        for the dense bypass."""
-        batch_size, query_rows, _ = x.shape
-        q_raw, k_raw, w_raw = projected if projected is not None else (None, None, None)
-        if q_raw is None:
-            q_raw = linear_forward(self.wq_b, qr)
-        if k_raw is None:
-            k_raw = linear_forward(self.wk, x)
-        q = q_raw.reshape(batch_size, query_rows, self.n_heads, self.head_dim)
-        k = self.k_norm(k_raw).reshape(batch_size, query_rows, self.head_dim)
-        gate_scores = self._gate_scores(x)
-        before = self._processed(cache)
-        ready_k, ready_gate, _ = cache.accumulate_windows(k, gate_scores, before)
-        pool_keys = cache.update_and_fetch(self._compress_windows(ready_k, ready_gate))
-        after = self._processed(cache)
-        if getattr(self, "bypass_short", True) and after <= self.index_topk:
-            return None
-        weights = w_raw if w_raw is not None else linear_forward(self.weights_proj, x)
-        weights = (weights * self.weight_scale).astype(q.dtype)
-        scores = small_scores(q, pool_keys, weights, before, self.index_kpool)
-        select_k = min(self.index_topk // self.index_kpool, pool_keys.shape[1])
-        selected = native_topk_required(self._native_topk, scores, select_k)
-        return selected[0], before, pool_keys.shape[1]
-
-    def small_windows_batched(self, x, qr, cache, kv_cache, projected=None):
-        """Batched small_windows. Returns (windows [B, S, 512], rows [B, 3]
-        of (pooled windows, tokens before, KV left padding)), or None."""
+    def _prepare_small_windows(self, x, qr, cache, projected, batched: bool):
         batch_size, query_rows, _ = x.shape
         q_raw, k_raw, w_raw = projected if projected is not None else (None, None, None)
         if q_raw is None:
@@ -1114,11 +1106,41 @@ class Glm5NextIndexer(nn.Module):
         gate_scores = self._gate_scores(x)
         before = self._processed(cache)
         offset = (
-            mx.array(before, dtype=mx.int32) if isinstance(before, list) else before
+            mx.array(before, dtype=mx.int32)
+            if batched and isinstance(before, list)
+            else before
         )
         ready_k, ready_gate, _ = cache.accumulate_windows(k, gate_scores, offset)
         pool_keys = cache.update_and_fetch(self._compress_windows(ready_k, ready_gate))
         after = self._processed(cache)
+        return q, pool_keys, before, after, w_raw
+
+    def _window_weights(self, x, q, w_raw):
+        weights = w_raw if w_raw is not None else linear_forward(self.weights_proj, x)
+        return (weights * self.weight_scale).astype(q.dtype)
+
+    def small_windows(self, x, qr, cache, projected=None):
+        """Advance the pool and select top-k windows for one sequence.
+        Returns (windows [S, 512], tokens before, pooled windows), or None
+        for the dense bypass."""
+        q, pool_keys, before, after, w_raw = self._prepare_small_windows(
+            x, qr, cache, projected, batched=False
+        )
+        if getattr(self, "bypass_short", True) and after <= self.index_topk:
+            return None
+        weights = self._window_weights(x, q, w_raw)
+        scores = small_scores(q, pool_keys, weights, before, self.index_kpool)
+        select_k = min(self.index_topk // self.index_kpool, pool_keys.shape[1])
+        selected = native_topk_required(self._native_topk, scores, select_k)
+        return selected[0], before, pool_keys.shape[1]
+
+    def small_windows_batched(self, x, qr, cache, kv_cache, projected=None):
+        """Batched small_windows. Returns (windows [B, S, 512], rows [B, 3]
+        of (pooled windows, tokens before, KV left padding)), or None."""
+        batch_size, query_rows, _ = x.shape
+        q, pool_keys, before, after, w_raw = self._prepare_small_windows(
+            x, qr, cache, projected, batched=True
+        )
         total_max = max(after) if isinstance(after, list) else after
         if getattr(self, "bypass_short", True) and total_max <= self.index_topk:
             return None
@@ -1129,8 +1151,7 @@ class Glm5NextIndexer(nn.Module):
             # _batched_fused_ok admits only states where every row advances S.
             raise RuntimeError("GLM-5.3 batched DSA: a row did not advance by S tokens")
         before, plen = rows
-        weights = w_raw if w_raw is not None else linear_forward(self.weights_proj, x)
-        weights = (weights * self.weight_scale).astype(q.dtype)
+        weights = self._window_weights(x, q, w_raw)
         selected, _ = batched_windows(
             self, q, pool_keys, weights, before, plen, self._native_topk, cache
         )
@@ -1475,42 +1496,14 @@ class Glm5NextSparseAttention(nn.Module):
             out = mx.concatenate(outs, axis=2)
         return out.transpose(0, 2, 1, 3).reshape(q.shape[0], rows, -1)
 
-    def _decode_fused_ok(self, batch_size, query_rows, dense_rows, cache, q) -> bool:
-        idx_cache = cache[1] if cache is not None else None
+    def _fused_indexer_shape_ok(self, batch_size, query_rows, dense_rows, cache, q) -> bool:
         return bool(
-            _SMALL_QUERY_INDEXER
-            and batch_size == 1
-            and 1 <= query_rows <= _SMALL_QUERY_VERIFY_ROWS
-            and not dense_rows
-            and idx_cache is not None
-            and cache[0] is not None
-            and q.shape[:3] == (batch_size, self.num_heads, query_rows)
-            and q.shape[-1] == self.q_head_dim
-            and not isinstance(self.indexer._processed(idx_cache), list)
-            and getattr(cache[0], "left_padding", None) is None
-            and q.dtype in (mx.float16, mx.bfloat16)
-            and self.indexer.index_kpool == 4
-            and self.indexer.index_kpool_always_select_tail
-            and self.indexer.head_dim % 4 == 0
-            and self.kv_lora_rank % 128 == 0
-            and self.num_heads % 16 == 0
-            and self.num_heads <= 64
-            and _small_selector_ok(self.indexer, idx_cache, batch_size, query_rows)
-            and nax_sparse_mla_available()
-        )
-
-    def _batched_fused_ok(self, batch_size, query_rows, dense_rows, cache, q) -> bool:
-        """Batched / left-padded counterpart of _decode_fused_ok."""
-        if not (
             _SMALL_QUERY_INDEXER
             and 1 <= query_rows <= _SMALL_QUERY_VERIFY_ROWS
             and not dense_rows
             and cache is not None
             and cache[0] is not None
             and cache[1] is not None
-            and getattr(cache[0], "keys", None) is not None
-            and cache[0].keys.shape[:2] == (batch_size, 1)
-            and cache[0].keys.shape[-1] == self.kv_lora_rank
             and q.shape[:3] == (batch_size, self.num_heads, query_rows)
             and q.shape[-1] == self.q_head_dim
             and q.dtype in (mx.float16, mx.bfloat16)
@@ -1520,6 +1513,25 @@ class Glm5NextSparseAttention(nn.Module):
             and self.num_heads % 16 == 0
             and self.num_heads <= 64
             and self.kv_lora_rank % 128 == 0
+        )
+
+    def _decode_fused_ok(self, batch_size, query_rows, dense_rows, cache, q) -> bool:
+        return bool(
+            batch_size == 1
+            and self._fused_indexer_shape_ok(batch_size, query_rows, dense_rows, cache, q)
+            and not isinstance(self.indexer._processed(cache[1]), list)
+            and getattr(cache[0], "left_padding", None) is None
+            and _small_selector_ok(self.indexer, cache[1], batch_size, query_rows)
+            and nax_sparse_mla_available()
+        )
+
+    def _batched_fused_ok(self, batch_size, query_rows, dense_rows, cache, q) -> bool:
+        """Batched / left-padded counterpart of _decode_fused_ok."""
+        if not (
+            self._fused_indexer_shape_ok(batch_size, query_rows, dense_rows, cache, q)
+            and getattr(cache[0], "keys", None) is not None
+            and cache[0].keys.shape[:2] == (batch_size, 1)
+            and cache[0].keys.shape[-1] == self.kv_lora_rank
         ):
             return False
         if _batched_rows(cache[1], cache[0], batch_size, query_rows) is None:
@@ -1527,6 +1539,24 @@ class Glm5NextSparseAttention(nn.Module):
         return (
             _small_selector_ok(self.indexer, cache[1], batch_size, query_rows)
             and nax_sparse_mla_available()
+        )
+
+    def _bind_pool_deps(self, cache):
+        if (
+            cache is not None
+            and cache[0] is not None
+            and cache[1] is not None
+            and cache[1].pooled is not None
+        ):
+            deps = tuple(v for v in cache[1].state if isinstance(v, mx.array))
+            if deps:
+                cache[0].keys = mx.depends(cache[0].keys, deps)
+
+    def _finish_latent_decode(self, out, cache, batch_size: int, query_rows: int):
+        self._bind_pool_deps(cache)
+        out = self.unembed_out(out)
+        return self._finish(
+            out.transpose(0, 2, 1, 3).reshape(batch_size, query_rows, -1), None
         )
 
     def _decode_fused(
@@ -1545,14 +1575,7 @@ class Glm5NextSparseAttention(nn.Module):
             self.scale,
             mask=mask,
         )
-        if cache[1].pooled is not None:
-            deps = tuple(v for v in cache[1].state if isinstance(v, mx.array))
-            if deps:
-                cache[0].keys = mx.depends(cache[0].keys, deps)
-        out = self.unembed_out(out)
-        return self._finish(
-            out.transpose(0, 2, 1, 3).reshape(batch_size, query_rows, -1), None
-        )
+        return self._finish_latent_decode(out, cache, batch_size, query_rows)
 
     def _decode_fused_batched(
         self, q, kv_latent, cache, windows, rows, q_latent=None, mask=None
@@ -1580,14 +1603,7 @@ class Glm5NextSparseAttention(nn.Module):
             self.scale,
             mask=mask,
         )
-        if cache[1].pooled is not None:
-            deps = tuple(v for v in cache[1].state if isinstance(v, mx.array))
-            if deps:
-                cache[0].keys = mx.depends(cache[0].keys, deps)
-        out = self.unembed_out(out)
-        return self._finish(
-            out.transpose(0, 2, 1, 3).reshape(batch_size, query_rows, -1), None
-        )
+        return self._finish_latent_decode(out, cache, batch_size, query_rows)
 
     def _finish(self, flat, out_dense):
         if out_dense is not None:
@@ -1875,15 +1891,7 @@ class Glm5NextSparseAttention(nn.Module):
                     sparse_mask = sparse_mask & mask
                 attn_mask = sparse_mask
 
-        if (
-            cache is not None
-            and cache[0] is not None
-            and cache[1] is not None
-            and cache[1].pooled is not None
-        ):
-            deps = tuple(v for v in cache[1].state if isinstance(v, mx.array))
-            if deps:
-                cache[0].keys = mx.depends(cache[0].keys, deps)
+        self._bind_pool_deps(cache)
 
         # Short verification blocks use the same latent-space attention as
         # decode. Expanding every cached key and value into all heads makes
@@ -1919,15 +1927,7 @@ class Glm5NextSparseAttention(nn.Module):
         )
         if out is None:
             return None
-        if (
-            cache is not None
-            and cache[0] is not None
-            and cache[1] is not None
-            and cache[1].pooled is not None
-        ):
-            deps = tuple(v for v in cache[1].state if isinstance(v, mx.array))
-            if deps:
-                cache[0].keys = mx.depends(cache[0].keys, deps)
+        self._bind_pool_deps(cache)
         out = _mla_head_proj(self.unembed_out, out)
         return out.transpose(0, 2, 1, 3).reshape(q.shape[0], 1, -1)
 
@@ -2479,16 +2479,17 @@ class Glm5NextDecoderLayer(nn.Module):
         mask: Optional[mx.array] = None,
         cache: Optional[Any] = None,
         defer: bool = False,
+        gdn_sink: Optional[Any] = None,
     ) -> mx.array:
         # One-token decode can leave this layer's last HC expand to the next
         # layer's fused HC pre (``defer``: returns an _HCDeferred); an
         # _HCDeferred input is always accepted.
-        if defer or isinstance(x, _HCDeferred):
+        if gdn_sink is None and (defer or isinstance(x, _HCDeferred)):
             out = self._decode_deferred(x, mask, cache)
             if out is not None:
                 return out if defer else out.materialize()
-            if isinstance(x, _HCDeferred):
-                x = x.materialize()
+        if isinstance(x, _HCDeferred):
+            x = x.materialize()
         residual = x
         fused = _decode_hc_pre(self.attn_hc, self.input_layernorm, x)
         if fused is None:
@@ -2496,7 +2497,10 @@ class Glm5NextDecoderLayer(nn.Module):
             xn = self.input_layernorm(xc)
         else:
             xn, post, comb = fused
-        r = self.self_attn(xn, mask, cache)
+        if gdn_sink is not None and self.is_linear:
+            r = self.self_attn(xn, mask, cache, gdn_sink=gdn_sink)
+        else:
+            r = self.self_attn(xn, mask, cache)
         x = _decode_hc_expand(r, residual, post, comb)
         return self._ffn_half(x)
 
@@ -2598,7 +2602,12 @@ class Glm5NextModel(nn.Module):
         inputs: mx.array,
         cache: Optional[Any] = None,
         inputs_embeds: Optional[mx.array] = None,
-    ) -> mx.array:
+        return_raw_hidden: bool = False,
+        gdn_sink: Optional[Any] = None,
+        hidden_sink: Optional[Any] = None,
+        capture_layer_ids: Optional[Any] = None,
+        capture_sink: Optional[Any] = None,
+    ):
         h = self.embed_tokens(inputs) if inputs_embeds is None else inputs_embeds
 
         if cache is None:
@@ -2615,47 +2624,58 @@ class Glm5NextModel(nn.Module):
         )
         h = mx.contiguous(h)
 
-        # Evaluate layer by layer to bound prefill memory, but pipelined: the
-        # GPU runs layer i while the host builds layer i + 1 (at most two
-        # layers in flight). Decode and verify blocks only start evaluation
-        # early. The MTP replacement loop must use the same policy.
         prefill = h.shape[1] >= 256
-        # Each completed layer is waited for and the allocator cache is
-        # released (layer-specific buffer sizes would otherwise accumulate).
-        # The last layer stays lazy: a prefill chunk only needs its cache update.
         pipeline = (
             LayerPipeline(on_evaluated=mx.clear_cache, lazy_last=True)
             if prefill
             else None
         )
-        # Decode/verify: start encoding the step every few layers while the
-        # rest of the graph is still being built (scheduling only, see
-        # _DECODE_EVAL_EVERY).
         eval_every = (
             _DECODE_EVAL_EVERY
-            if h.shape[0] == 1 and h.shape[1] <= _DECODE_BLOCK
+            if h.shape[1] <= _DECODE_BLOCK
+            and (
+                h.shape[0] == 1
+                or gdn_sink is not None
+                or return_raw_hidden
+                or hidden_sink is not None
+                or capture_layer_ids is not None
+            )
             else 0
         )
         n_layers = len(self.layers)
-        # One token: each layer's last HC expand runs inside the next layer's
-        # first HC pre (see _decode_hc_pre_deferred); the last one here.
-        defer = h.shape[:2] == (1, 1)
+        defer = gdn_sink is None and h.shape[:2] == (1, 1)
+        wanted = set(capture_layer_ids or ())
+        captured = {}
 
         for i, (layer, c) in enumerate(zip(self.layers, cache)):
             mask = ssm_mask if layer.is_linear else fa_mask
-            if defer:
+            if gdn_sink is not None:
+                h = layer(h, mask=mask, cache=c, gdn_sink=gdn_sink)
+            elif defer:
                 h = layer(h, mask=mask, cache=c, defer=i + 1 < n_layers)
             else:
                 h = layer(h, mask=mask, cache=c)
-            if pipeline is not None:
+            if i in wanted:
+                full = h.materialize() if isinstance(h, _HCDeferred) else h
+                captured[i] = full.mean(axis=2)
+            if pipeline is not None and i in wanted:
+                pipeline.push(h, captured[i])
+            elif pipeline is not None:
                 pipeline.push(h)
             elif eval_every and (i + 1) % eval_every == 0 and i + 1 < n_layers:
-                mx.async_eval(h.arrays() if isinstance(h, _HCDeferred) else h)
+                mx.async_eval(h.arrays() if defer and isinstance(h, _HCDeferred) else h)
         if pipeline is not None:
             pipeline.drain()
+        if capture_sink is not None:
+            capture_sink.extend(captured[i] for i in capture_layer_ids or ())
 
         h = h.mean(axis=2)
-        return self.norm(h)
+        if hidden_sink is not None:
+            hidden_sink.append(h)
+        out = self.norm(h)
+        if return_raw_hidden:
+            return out, h
+        return out
 
 
 def _dequantize_router_gates(weights, hidden_size):

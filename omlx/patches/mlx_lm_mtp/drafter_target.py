@@ -63,6 +63,27 @@ def _wrap_layer(layer_cls: Any) -> None:
     layer_cls._omlx_drafter_capture_wrapped = True
 
 
+def drafter_observe_target(
+    drafter: Any,
+    inputs: Any,
+    return_hidden: bool,
+    capture_layer_ids: Any,
+) -> tuple[Any, Any, Any]:
+    """Return ``(scope, observe, capture_layer_ids)`` for block-drafter decode."""
+    scope = getattr(drafter, "scope_uids", None)
+    observe = bool(
+        capture_layer_ids is None
+        and not return_hidden
+        and scope
+        and inputs is not None
+        and inputs.ndim == 2
+        and tuple(inputs.shape) == (len(scope), 1)
+    )
+    if observe:
+        capture_layer_ids = list(drafter.target_layer_ids)
+    return scope, observe, capture_layer_ids
+
+
 def _patch_model(model_cls: Any) -> None:
     if getattr(model_cls, "_omlx_drafter_target", False):
         return
@@ -79,19 +100,9 @@ def _patch_model(model_cls: Any) -> None:
         **kwargs,
     ):
         drafter = getattr(self, "_omlx_drafter", None)
-        scope = getattr(drafter, "scope_uids", None)
-        # An ordinary decode step keeps the committed token in the drafter
-        # context.
-        observe = bool(
-            capture_layer_ids is None
-            and not return_hidden
-            and scope
-            and inputs is not None
-            and inputs.ndim == 2
-            and tuple(inputs.shape) == (len(scope), 1)
+        scope, observe, capture_layer_ids = drafter_observe_target(
+            drafter, inputs, return_hidden, capture_layer_ids
         )
-        if observe:
-            capture_layer_ids = list(drafter.target_layer_ids)
         if not capture_layer_ids and not return_hidden:
             return original_call(self, inputs, cache, *args, **kwargs)
         last = len(self.model.layers) - 1

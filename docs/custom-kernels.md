@@ -46,7 +46,7 @@ Each package has:
 
 ANE offload is off by default. See [Qwen ANE/GPU prefill](experimental/qwen35_ane_prefill.md).
 
-Some kernels are not in this directory. Small JIT kernels (`mx.fast.metal_kernel`) live next to the model code in `omlx/patches`. They compile at runtime and need no build.
+Some kernels are not in this directory. Small JIT kernels (`mx.fast.metal_kernel`) live next to the model code in `omlx/patches`. They compile at runtime and need no build. Common Metal header expansion, kernel compilation caching, NAX/SDPA hooks, and shared attention/top-k MSL builders (`read_mlx_headers`, `read_quantized_primitives`, `get_or_compile_kernel`, `build_nax_sparse_mla_512`, `build_nax_dsplit_attention`, `build_sdpa_pass2_source`, `TOPK_ARGMAX_MSL`, `install_sdpa_hook`) are consolidated in `omlx/patches/_shared_metal.py`. In `omlx/patches/m5_gather_qmm.py`, `_nax_rows_ok` sets the sorted-RHS NAX gather crossover to `rows > 128` (with `rows // E >= 4`), keeping `M=16..128` on MLX's single-kernel path for up to `2.9x` faster execution on M5 Pro.
 
 ## Build
 
@@ -105,6 +105,15 @@ else:
 ## Testing
 
 CI does not build the kernels, so kernel tests skip there. Run them on a Mac after `make kernels`. Test NAX paths on an M5.
+
+## Verified invariants and fixes
+
+Formal Z3 SMT proofs and live conformance checks in `tests/formal/test_formal_math_api_invariants.py` and `tests/formal/test_formal_live_conformance.py` verify the following kernel fixes and bounds:
+
+- `omlx/custom_kernels/lowbit/csrc/t5_quantized.h` (`t5_qmv` / `qmv_fast_t5_impl`): templated `T5Vec4Load<T>` activation loads (`half`, `bfloat16_t`, `float`) fix `bfloat16`/`float32` corruption from the prior unconditional `packed_half4` bitcast (which misread `bfloat16` `1.0` `0x3F80` as FP16 `1.875`; `BUG-Q4`, `INV-Q13`).
+- `omlx/custom_kernels/lowbit/csrc/lowbit_qmv.cpp` (`t5_qmv_wide` / `dispatch_qmv_t5`): `M <= 0 || N <= 0` guards prevent `M == 0` division-by-zero / empty-batch dispatch, and `M == 1` routes to `dispatch_qmv_fast_t5` so `t5_qmv_wide` only selects valid `nv in {2, 3, 4, 5}` kernels (`BUG-Q5`, `INV-Q14`), alongside `validate_t5_inputs` and row-contiguous weight/scale enforcement.
+- `omlx/custom_kernels/quant_matmul/csrc/sym_int.cpp` (`sym_dequant`): enforces `N > 0 && K > 0` and row-contiguity via `contiguous(..., allow_col_major=false, stream)` for strided slices such as `pw[::2]`, matching the `sym_row_contiguous` checks on `sym_fwht_128`, `sym_a8_stage_a`, `sym_qmm_t_nax`, and `sym_qmv` (`BUG-Q1`, `INV-Q4`).
+- `omlx/custom_kernels/quant_matmul/csrc/oq_a8.cpp` (`oq_a8_qmm_t`): enforces exact `[K/64, M]` (`[G, M]`) 2D shape checks for `Ra` (and `Sa` when `act_mode != 0`), rejecting `layout=0` `[M, G]` metadata when `M != G` (`BUG-Q3`, `INV-Q11`).
 
 ## Troubleshooting
 

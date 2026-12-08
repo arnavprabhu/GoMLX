@@ -44,6 +44,10 @@ import sys
 from typing import Any, Dict
 
 from . import prompt_priming
+from ._model_patch import (
+    mtp_partial_rollback as _shared_partial_rollback,
+    wrap_args_from_dict,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -187,30 +191,13 @@ def _infer_mtp_quant_overrides(model: Any, weights: dict[str, Any]) -> None:
 
 
 def _patch_model_args(glm: Any) -> None:
-    """Wrap ``ModelArgs.from_dict`` so MTP layers are constructible.
-
-    ``num_nextn_predict_layers`` isn't a declared field (BaseModelArgs
-    filters unknown keys), and ``indexer_types`` only spans the backbone,
-    so ``GlmMoeDsaAttention(config, n_main + i)`` would IndexError. The
-    wrapper stashes the count and appends indexer types for the MTP
-    layers using the same freq/offset formula as ``__post_init__``.
-    """
-    args_cls = glm.ModelArgs
-    if "_omlx_mtp_args_patched" in args_cls.__dict__:
-        return
-
-    original_from_dict = args_cls.from_dict.__func__
-
-    def patched_from_dict(cls, params):
-        args = original_from_dict(cls, params)
-        n_mtp = int(params.get("num_nextn_predict_layers", 0) or 0)
-        args.num_nextn_predict_layers = n_mtp
+    """Wrap ``ModelArgs.from_dict`` so MTP layers are constructible."""
+    def _extend_indexer_types(args, params):
+        n_mtp = args.num_nextn_predict_layers
         if n_mtp > 0 and isinstance(args.indexer_types, list):
             n_main = int(args.num_hidden_layers)
             freq = max(int(getattr(args, "index_topk_freq", 1) or 1), 1)
             offset = int(getattr(args, "index_skip_topk_offset", 2) or 0)
-            # Copy before extending — the list is shared with the caller's
-            # config dict and must not grow in place.
             types = list(args.indexer_types)
             while len(types) < n_main + n_mtp:
                 i = len(types)
@@ -220,10 +207,8 @@ def _patch_model_args(glm: Any) -> None:
             args.indexer_types = types
         if n_mtp > 0:
             _remap_mtp_quant_overrides(params, int(args.num_hidden_layers), n_mtp)
-        return args
 
-    args_cls.from_dict = classmethod(patched_from_dict)
-    args_cls._omlx_mtp_args_patched = True
+    wrap_args_from_dict(glm.ModelArgs, _extend_indexer_types)
 
 
 # ---------------------------------------------------------------------------
@@ -270,50 +255,14 @@ def _register_mtp_block(glm: Any) -> None:
 # ---------------------------------------------------------------------------
 
 def _patch_glm_model_call(glm: Any) -> None:
-    """Replace ``GlmMoeDsaModel.__call__`` to optionally return the raw hidden."""
+    """Ensure ``GlmMoeDsaModel.__call__`` accepts ``return_raw_hidden``."""
     cls = glm.GlmMoeDsaModel
     if _is_our_method(cls, "__call__", "_omlx_mtp_call_marker"):
         return
-
-    import mlx.core as mx
-    from mlx_lm.models.base import create_attention_mask
-
-    def __call__(self, x, cache=None, return_raw_hidden: bool = False):
-        h = self.embed_tokens(x)
-
-        pipeline_rank = self.pipeline_rank
-        pipeline_size = self.pipeline_size
-
-        if cache is None:
-            cache = [None] * self.num_layers
-        mask = create_attention_mask(
-            h, cache[0][0] if cache[0] else None, return_array=True
-        )
-
-        if pipeline_rank < pipeline_size - 1:
-            h = mx.distributed.recv_like(h, (pipeline_rank + 1))
-
-        prev_topk_indices = None
-        for i in range(self.num_layers):
-            h, prev_topk_indices = self.layers[self.start_idx + i](
-                h, mask, cache[i], prev_topk_indices
-            )
-
-        if pipeline_rank != 0:
-            h = mx.distributed.send(h, (pipeline_rank - 1) % pipeline_size)
-            if cache[-1] is not None:
-                cache[-1][0].keys = mx.depends(cache[-1][0].keys, h)
-
-        if pipeline_size > 1:
-            h = mx.distributed.all_gather(h)[: h.shape[0]]
-
-        out = self.norm(h)
-        if return_raw_hidden:
-            return out, h
-        return out
-
-    __call__._omlx_mtp_call_marker = True
-    cls.__call__ = __call__
+    if getattr(cls, "_omlx_native_raw_hidden", False):
+        cls.__call__._omlx_mtp_call_marker = True
+        return
+    cls._omlx_mtp_call_marker = True
 
 
 # ---------------------------------------------------------------------------
@@ -443,23 +392,8 @@ def _patch_model(glm: Any) -> None:
         return logits
 
     def mtp_partial_rollback(self, cache, accepted: int, num_drafts: int) -> bool:
-        """Trim the verify window back to ``accepted`` drafts on every layer.
-
-        Every GLM cache is a CacheList of plain KVCaches (latent KV +
-        indexer KV), so a straight trim covers any partial accept.
-        """
-        n = num_drafts - accepted
-        if n <= 0:
-            return True
-        if not all(c.is_trimmable() for c in cache):
-            return False
-        for c in cache:
-            if c.trim(n) != n:
-                logger.warning(
-                    "GLM MTP rollback trim shortfall on %s", type(c).__name__
-                )
-                return False
-        return True
+        """Trim the verify window back to ``accepted`` drafts on every layer."""
+        return _shared_partial_rollback(cache, accepted, num_drafts, "GLM", logger)
 
     def sanitize(self, weights: Dict[str, Any]) -> Dict[str, Any]:
         """Keep + remap the checkpoint's extra MTP layer.

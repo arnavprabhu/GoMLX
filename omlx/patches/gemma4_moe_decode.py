@@ -26,6 +26,8 @@ from functools import cache
 
 import mlx.core as mx
 
+from omlx.patches._shared_metal import TOPK_ARGMAX_MSL
+
 logger = logging.getLogger(__name__)
 
 _ROUTER_THREADS = 128
@@ -35,78 +37,42 @@ _MAX_EXPERTS = 1024
 _MAX_TOP_K = 8
 _MAX_ROWS = 16
 
-_ROUTER_SOURCE = """
+_ROUTER_SOURCE = f"""
     const uint t = thread_position_in_threadgroup.x;
     const uint r = threadgroup_position_in_grid.y;
     const uint lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
     constexpr int NSG = TG / 32;
+    constexpr bool CLAMP_BI = true;
 
-    threadgroup float logit[E];
+    threadgroup float choice[E];
     threadgroup float red_v[NSG];
     threadgroup int red_i[NSG];
     threadgroup int sel[K];
     threadgroup float sel_v[K];
 
-    for (int e = int(t); e < E; e += TG) logit[e] = float(scores[r * E + e]);
+    for (int e = int(t); e < E; e += TG) choice[e] = float(scores[r * E + e]);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    for (int k = 0; k < K; ++k) {
-        float bv = -INFINITY;
-        int bi = -1;
-        for (int e = int(t); e < E; e += TG) {
-            float v = logit[e];
-            if (v >= bv) { bv = v; bi = e; }
-        }
-        for (ushort off = 16; off > 0; off >>= 1) {
-            float ov = simd_shuffle_xor(bv, off);
-            int oi = simd_shuffle_xor(bi, off);
-            if (ov > bv || (ov == bv && oi > bi)) { bv = ov; bi = oi; }
-        }
-        if (lane == 0) { red_v[sg] = bv; red_i[sg] = bi; }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 0) {
-            bv = lane < uint(NSG) ? red_v[lane] : -INFINITY;
-            bi = lane < uint(NSG) ? red_i[lane] : -1;
-            for (ushort off = 16; off > 0; off >>= 1) {
-                float ov = simd_shuffle_xor(bv, off);
-                int oi = simd_shuffle_xor(bi, off);
-                if (ov > bv || (ov == bv && oi > bi)) { bv = ov; bi = oi; }
-            }
-            if (lane == 0) {
-                // NaN logits never win a comparison: stay in bounds.
-                bi = bi < 0 ? 0 : bi;
-                sel[k] = bi;
-                sel_v[k] = bv;
-                logit[bi] = -INFINITY;
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    if (t == 0) {
-        // Stock order: ascending in (logit, index), i.e. selection reversed.
-        // Stock softmax: x - max and exp rounded to T, four-wide partial sums
-        // accumulated in T, lanes added, reciprocal rounded to T, then scaled
-        // by per_expert_scale and rounded again.
+{TOPK_ARGMAX_MSL}
+    if (t == 0) {{
         const float m = sel_v[0];
         T ex[K];
-        for (int j = 0; j < K; ++j) {
+        for (int j = 0; j < K; ++j) {{
             T diff = static_cast<T>(sel_v[K - 1 - j] - m);
             ex[j] = static_cast<T>(metal::fast::exp(float(diff)));
-        }
-        T lane_sum[2] = {static_cast<T>(0.0f), static_cast<T>(0.0f)};
+        }}
+        T lane_sum[2] = {{static_cast<T>(0.0f), static_cast<T>(0.0f)}};
         for (int j = 0; j < K; ++j)
             lane_sum[j / 4] = static_cast<T>(float(lane_sum[j / 4]) + float(ex[j]));
         T total = static_cast<T>(float(lane_sum[0]) + float(lane_sum[1]));
         T inv = static_cast<T>(1.0f / float(total));
-        for (int j = 0; j < K; ++j) {
+        for (int j = 0; j < K; ++j) {{
             const int e = sel[K - 1 - j];
             T p = static_cast<T>(float(ex[j]) * float(inv));
             indices[r * K + j] = uint(e);
             weights[r * K + j] = static_cast<T>(float(p) * float(expert_scale[e]));
-        }
-    }
+        }}
+    }}
 """
 
 _COMBINE_SOURCE = """

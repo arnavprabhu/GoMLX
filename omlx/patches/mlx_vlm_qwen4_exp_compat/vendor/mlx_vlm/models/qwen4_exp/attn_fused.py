@@ -36,6 +36,9 @@ import logging
 
 import mlx.core as mx
 
+from omlx.patches._shared_metal import build_sdpa_pass2_source
+from omlx.patches._shared_metal import gpu_arch_class as _gpu_class
+
 logger = logging.getLogger(__name__)
 
 _DISABLED = False
@@ -353,67 +356,7 @@ _TWO_PASS_CHAINS = r"""
     }
 """
 
-# sdpa_vector_2pass_2 for one (head, row), then the gate.
-_TWO_PASS_COMBINE = r"""
-    constexpr int BN = 32;
-    constexpr int BD = 32;
-    constexpr int elem_per_thread = D / BD;
-    typedef float U;
-
-    thread U o[elem_per_thread] = {0};
-    threadgroup U outputs[BN * BD];
-
-    const uint simd_gid = simdgroup_index_in_threadgroup;
-    const uint simd_lid = thread_index_in_simdgroup;
-    const int head = threadgroup_position_in_grid.x;
-    const int row = threadgroup_position_in_grid.y;
-    const int H = threadgroups_per_grid.x;
-    const size_t q_offset = (size_t)row * H + head;
-    const device T* pp = partials + q_offset * BLOCKS * D + simd_gid * D
-        + simd_lid * elem_per_thread;
-    const device float* sp = sums + q_offset * BLOCKS;
-    const device float* mp = maxs + q_offset * BLOCKS;
-
-    U sum_exp_score = 0.0;
-    U max_score = Limits<U>::finite_min;
-
-    for (int b = 0; b < BLOCKS / BN; ++b) {
-        max_score = max(max_score, mp[simd_lid + BN * b]);
-    }
-    max_score = simd_max(max_score);
-
-    for (int b = 0; b < BLOCKS / BN; ++b) {
-        U factor = fast::exp(mp[simd_lid + BN * b] - max_score);
-        sum_exp_score += factor * sp[simd_lid + BN * b];
-    }
-    sum_exp_score = simd_sum(sum_exp_score);
-
-    for (int b = 0; b < BLOCKS / BN; ++b) {
-        U factor = fast::exp(mp[simd_gid] - max_score);
-        for (int i = 0; i < elem_per_thread; i++) {
-            o[i] += factor * static_cast<U>(pp[i]);
-        }
-        mp += BN;
-        sp += BN;
-        pp += BN * D;
-    }
-
-    for (int i = 0; i < elem_per_thread; i++) {
-        outputs[simd_lid * BD + simd_gid] = o[i];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        o[i] = simd_sum(outputs[simd_gid * BD + simd_lid]);
-        o[i] = sum_exp_score == 0 ? o[i] : (o[i] / sum_exp_score);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    if (simd_lid == 0) {
-        // MLX's multiply by the gate's sigmoid, both in the activation dtype.
-        const size_t base = (size_t)row * (H * D) + head * D + simd_gid * elem_per_thread;
-        for (int i = 0; i < elem_per_thread; i++) {
-            out[base + i] = static_cast<T>(o[i]) * gate[base + i];
-        }
-    }
-"""
+_TWO_PASS_COMBINE = build_sdpa_pass2_source(gated=True, rows_indexed=True)
 
 
 def _kernel(name: str):
@@ -482,14 +425,6 @@ def _scalar(value, dtype) -> mx.array:
         mx.eval(array)
         _SCALARS[key] = array
     return array
-
-
-@functools.lru_cache(maxsize=None)
-def _gpu_class() -> str:
-    try:
-        return str(mx.device_info().get("architecture", ""))[-1:]
-    except Exception:
-        return ""
 
 
 @functools.lru_cache(maxsize=None)

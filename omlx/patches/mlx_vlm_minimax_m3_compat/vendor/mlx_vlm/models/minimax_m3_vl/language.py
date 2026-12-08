@@ -1,14 +1,16 @@
 from functools import partial
+import importlib.util
+from pathlib import Path
+import sys
 from typing import Any, List, Optional
 
 import mlx.core as mx
 import mlx.nn as nn
+import mlx_vlm.models as _mlx_vlm_models
 from mlx.nn.layers.distributed import shard_inplace, shard_linear, sum_gradients
-from mlx_lm.models.cache import BatchKVCache, dynamic_roll
-from mlx_lm.models.rope_utils import initialize_rope
+from mlx_lm.models.cache import BatchKVCache
 from mlx_lm.models.switch_layers import (
     SwitchGLU,
-    SwitchLinear,
     _gather_sort,
     _scatter_unsort,
 )
@@ -38,6 +40,26 @@ from .msa import (
     small_l_sparse_attention,
 )
 from .qmv_rows import mxfp8_rows_matmul, row_exact_linears, rows_linear
+
+
+def _load_upstream_language():
+    up_path = (
+        Path(_mlx_vlm_models.__file__).resolve().parent / "minimax_m3_vl" / "language.py"
+    )
+    name = "mlx_vlm.models.minimax_m3_vl._upstream_language"
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, up_path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_up = _load_upstream_language()
+_is_bool_mask = _up._is_bool_mask
+_is_integer_mask = _up._is_integer_mask
+_is_empty_kv_state = _up._is_empty_kv_state
 
 _MSA_SPARSE_DECODE_DEFAULT_MAX_DENSITY = 0.5
 _MSA_PREFILL_BLOCKWISE_TOPK_MIN_KV_LEN = 32768
@@ -376,34 +398,24 @@ def _scaled_swiglu_oai(
     return (x_glu * mx.sigmoid(alpha * x_glu) * (x_linear + beta)).astype(dtype)
 
 
-class MiniMaxSwiGLUOAI(nn.Module):
-    def __init__(
-        self,
-        alpha: float = 1.702,
-        limit: float = 7.0,
-        beta: float = 1.0,
-    ):
-        super().__init__()
-        self.alpha = alpha
-        self.limit = limit
-        self.beta = beta
+_base_kv_cache = _up.MiniMaxM3KVCache
+_base_batch_kv_cache = _up.MiniMaxM3BatchKVCache
 
+
+class MiniMaxSwiGLUOAI(_up.MiniMaxSwiGLUOAI):
     def __call__(self, x, gate):
         return _scaled_swiglu_oai(x, gate, 1.0, 1.0, self.alpha, self.limit, self.beta)
 
 
-class MiniMaxRMSNorm(nn.Module):
+_up.MiniMaxSwiGLUOAI = MiniMaxSwiGLUOAI
+
+
+class MiniMaxRMSNorm(_up.MiniMaxRMSNorm):
     def __init__(self, dims: int, eps: float = 1e-6, gemma: bool = True):
-        super().__init__()
-        self.weight = mx.zeros((dims,)) if gemma else mx.ones((dims,))
-        self.eps = eps
-        self.gemma = gemma
-        # Plain attribute, not a parameter: (weight the scale was built from, scale).
+        super().__init__(dims, eps=eps, gemma=gemma)
         self._cached_scale = None
 
     def _scale(self) -> mx.array:
-        # Form 1 + w in float32: adding 1 to a bf16 weight rounds every channel.
-        # Built once per weight array; a reloaded weight is a new array.
         weight = self.weight
         cached = self._cached_scale
         if cached is None or cached[0] is not weight:
@@ -420,49 +432,24 @@ class MiniMaxRMSNorm(nn.Module):
         output = decode_kernels.rms_norm(x, weight, self.eps, dtype)
         if output is not None:
             return output
-        output = mx.fast.rms_norm(x, weight, self.eps)
-        return output.astype(dtype)
+        return mx.fast.rms_norm(x, weight, self.eps).astype(dtype)
 
 
-class MiniMaxM3KVCache:
-    step = KVCache.step
-
-    def __init__(self):
-        self.kv_cache = KVCache()
-        self.index_keys = None
-        self.index_offset = 0
-
-    @property
-    def offset(self):
-        return self.kv_cache.offset
-
-    @offset.setter
-    def offset(self, value):
-        self.kv_cache.offset = int(value)
-        self.index_offset = int(value)
-
-    def update_and_fetch(self, keys: mx.array, values: mx.array):
-        return self.kv_cache.update_and_fetch(keys, values)
-
+class MiniMaxM3KVCache(_up.MiniMaxM3KVCache):
     def _keys_and_values(self):
-        # kv_cache is the mlx_vlm KVCache, or the mlx_lm KVCache returned by
-        # BatchKVCache.extract(). Only the mlx_lm class has keys_and_values().
         kv = self.kv_cache
         return kv.keys[..., : kv.offset, :], kv.values[..., : kv.offset, :]
 
     def to_batch(self, left_padding):
         batch_cache = MiniMaxM3BatchKVCache(left_padding)
         left_padding = mx.array(left_padding)
-
         if self.kv_cache.empty() and self.index_keys is None:
             return batch_cache
-
         if left_padding.size != 1:
             raise ValueError(
                 "Cannot convert a warm MiniMax M3 cache to a multi-row batch "
                 f"cache with left padding {left_padding.tolist()}."
             )
-
         pad = int(left_padding.item())
         keys, values = self._keys_and_values()
         if pad:
@@ -475,55 +462,13 @@ class MiniMaxM3KVCache:
             left_padding.astype(mx.int32),
             keys.shape[2],
         )
-
         if self.index_keys is not None:
             index_keys = self.index_keys[..., : self.index_offset, :]
             if pad:
                 index_keys = mx.pad(index_keys, [(0, 0), (0, 0), (pad, 0), (0, 0)])
             batch_cache.index_keys = index_keys
             batch_cache.index_offset = index_keys.shape[2]
-
         return batch_cache
-
-    def update_index_and_fetch(self, keys: mx.array):
-        prev = self.index_offset
-        incoming = keys.shape[2]
-        if self.index_keys is None or (prev + incoming) > self.index_keys.shape[2]:
-            B, n_heads, _, head_dim = keys.shape
-            n_steps = (self.step + incoming - 1) // self.step
-            new_shape = (B, n_heads, n_steps * self.step, head_dim)
-            new_keys = mx.zeros(new_shape, keys.dtype)
-            if self.index_keys is not None:
-                if prev % self.step != 0:
-                    self.index_keys = self.index_keys[..., :prev, :]
-                self.index_keys = mx.concatenate([self.index_keys, new_keys], axis=2)
-            else:
-                self.index_keys = new_keys
-
-        self.index_offset += incoming
-        self.index_keys[..., prev : self.index_offset, :] = keys
-        return self.index_keys[..., : self.index_offset, :]
-
-    def make_mask(self, *args, **kwargs):
-        return self.kv_cache.make_mask(*args, **kwargs)
-
-    def size(self):
-        return self.kv_cache.size()
-
-    def empty(self):
-        return self.kv_cache.empty()
-
-    def is_trimmable(self):
-        return True
-
-    def trim(self, n):
-        trimmed = self.kv_cache.trim(n)
-        self.index_offset = max(0, self.index_offset - trimmed)
-        return trimmed
-
-    @classmethod
-    def merge(cls, caches, prefix_lens=None):
-        return MiniMaxM3BatchKVCache.merge(caches, prefix_lens=prefix_lens)
 
     @property
     def state(self):
@@ -545,64 +490,14 @@ class MiniMaxM3KVCache:
         self.index_keys = index_state
         self.index_offset = 0 if index_state is None else index_state.shape[2]
 
-    @property
-    def meta_state(self):
-        return str(self.index_offset)
 
-    @meta_state.setter
-    def meta_state(self, value):
-        self.index_offset = int(value) if value else 0
-
-    @property
-    def nbytes(self):
-        index_nbytes = 0 if self.index_keys is None else self.index_keys.nbytes
-        return self.kv_cache.nbytes + index_nbytes
-
-
-class MiniMaxM3BatchKVCache:
-    # LanguageModel.rollback_speculative_cache keeps each row's accepted
-    # prefix in place, so a batch verify needs no per-row cache copies.
+class MiniMaxM3BatchKVCache(_up.MiniMaxM3BatchKVCache):
     _omlx_mtp_batch_rollback_cache = True
-    step = BatchKVCache.step
 
     def __init__(self, left_padding):
         self.kv_cache = BatchKVCache(left_padding)
         self.index_keys = None
         self.index_offset = 0
-
-    @property
-    def offset(self):
-        return self.kv_cache.offset
-
-    @property
-    def left_padding(self):
-        return self.kv_cache.left_padding
-
-    @property
-    def _idx(self):
-        return self.kv_cache._idx
-
-    def update_and_fetch(self, keys: mx.array, values: mx.array):
-        return self.kv_cache.update_and_fetch(keys, values)
-
-    def update_index_and_fetch(self, keys: mx.array):
-        prev = self.index_offset
-        incoming = keys.shape[2]
-        if self.index_keys is None or (prev + incoming) > self.index_keys.shape[2]:
-            B, n_heads, _, head_dim = keys.shape
-            n_steps = (self.step + incoming - 1) // self.step
-            new_shape = (B, n_heads, n_steps * self.step, head_dim)
-            new_keys = mx.zeros(new_shape, keys.dtype)
-            if self.index_keys is not None:
-                if prev % self.step != 0:
-                    self.index_keys = self.index_keys[..., :prev, :]
-                self.index_keys = mx.concatenate([self.index_keys, new_keys], axis=2)
-            else:
-                self.index_keys = new_keys
-
-        self.index_offset += incoming
-        self.index_keys[..., prev : self.index_offset, :] = keys
-        return self.index_keys[..., : self.index_offset, :]
 
     def prepare(self, **kwargs):
         self.kv_cache.prepare(**kwargs)
@@ -611,7 +506,7 @@ class MiniMaxM3BatchKVCache:
         right_padding = getattr(self.kv_cache, "_right_padding", None)
         self.kv_cache.finalize()
         if right_padding is not None and self.index_keys is not None:
-            self.index_keys = dynamic_roll(
+            self.index_keys = _up.dynamic_roll(
                 self.index_keys, right_padding[:, None], axis=2
             )
 
@@ -633,122 +528,17 @@ class MiniMaxM3BatchKVCache:
         self.kv_cache.extend(other.kv_cache)
         self._extend_index_keys(other)
 
-    def _extend_index_keys(self, other):
-        if self.index_keys is None and other.index_keys is None:
-            return
-
-        max_idx = max(self.index_offset, other.index_offset)
-        self_len = 0 if self.index_keys is None else self.index_keys.shape[2]
-        other_len = 0 if other.index_keys is None else other.index_keys.shape[2]
-        max_size = max(self_len, other_len)
-        ref = self.index_keys if self.index_keys is not None else other.index_keys
-        _, heads, _, dims = ref.shape
-
-        def pad(cache):
-            keys = cache.index_keys
-            if keys is None:
-                batch = cache.offset.shape[0]
-                keys = mx.zeros((batch, heads, 0, dims), dtype=ref.dtype)
-            left = max_idx - cache.index_offset
-            right = max_size - keys.shape[2] - left
-            if right < 0:
-                keys = keys[..., :right, :]
-                right = 0
-            if left != 0 or right != 0:
-                keys = mx.pad(keys, [(0, 0), (0, 0), (left, right), (0, 0)])
-            return keys
-
-        self.index_keys = mx.concatenate([pad(self), pad(other)], axis=0)
-        self.index_offset = max_idx
-
-    def extract(self, idx):
-        cache = MiniMaxM3KVCache()
-        cache.kv_cache = self.kv_cache.extract(idx)
-        padding = self.left_padding[idx].item()
-        if self.index_keys is not None:
-            cache.index_keys = mx.contiguous(
-                self.index_keys[idx : idx + 1, :, padding : self.index_offset]
-            )
-            cache.index_offset = cache.index_keys.shape[2]
-        return cache
-
     @classmethod
     def merge(cls, caches, prefix_lens=None):
         caches = list(caches)
-        out = cls([0] * len(caches))
-        if not caches:
-            return out
-
-        out.kv_cache = BatchKVCache.merge([cache.kv_cache for cache in caches])
-        index_states = [
-            (
-                None
-                if cache.index_keys is None
-                or int(getattr(cache, "index_offset", 0) or 0) <= 0
-                else cache.index_keys[..., : int(cache.index_offset), :]
-            )
-            for cache in caches
-        ]
-        sample = next((state for state in index_states if state is not None), None)
-        if sample is None:
-            return out
-
-        max_idx = max(
-            [int(getattr(out.kv_cache, "_idx", 0) or 0)]
-            + [int(v) for v in (prefix_lens or [])]
-            + [int(getattr(cache, "index_offset", 0) or 0) for cache in caches]
-        )
-        _, heads, _, dims = sample.shape
-        rows = []
-        for cache, state in zip(caches, index_states):
-            index_len = int(getattr(cache, "index_offset", 0) or 0)
-            if state is None:
-                state = mx.zeros((1, heads, 0, dims), dtype=sample.dtype)
-                index_len = 0
-            left = max_idx - index_len
-            right = max_idx - state.shape[2] - left
-            if right < 0:
-                state = state[..., :right, :]
-                right = 0
-            if left != 0 or right != 0:
-                state = mx.pad(state, [(0, 0), (0, 0), (left, right), (0, 0)])
-            rows.append(state)
-
-        out.index_keys = mx.concatenate(rows, axis=0)
-        out.index_offset = max_idx
+        out = super().merge(caches, prefix_lens=prefix_lens)
+        if caches:
+            out.kv_cache = BatchKVCache.merge([cache.kv_cache for cache in caches])
         return out
-
-    def size(self):
-        return self.kv_cache.size()
-
-    def empty(self):
-        return self.kv_cache.empty()
-
-    def is_trimmable(self):
-        return self.kv_cache.is_trimmable()
-
-    def trim(self, n):
-        trimmed = self.kv_cache.trim(n)
-        self.index_offset = max(0, self.index_offset - trimmed)
-        return trimmed
 
     @property
     def state(self):
-        kv_state = (
-            (None, None, self.kv_cache.offset, self.kv_cache.left_padding)
-            if self.kv_cache.empty()
-            else (
-                *self.kv_cache.keys_and_values(),
-                self.kv_cache.offset,
-                self.kv_cache.left_padding,
-            )
-        )
-        index_state = (
-            None
-            if self.index_keys is None
-            else self.index_keys[..., : self.index_offset, :]
-        )
-        return kv_state, index_state
+        return _base_batch_kv_cache.state.fget(self)
 
     @state.setter
     def state(self, value):
@@ -763,61 +553,21 @@ class MiniMaxM3BatchKVCache:
         self.index_keys = index_state
         self.index_offset = 0 if index_state is None else index_state.shape[2]
 
-    @property
-    def meta_state(self):
-        return str(self.index_offset)
 
-    @meta_state.setter
-    def meta_state(self, value):
-        self.index_offset = int(value) if value else 0
-
-    @property
-    def nbytes(self):
-        index_nbytes = 0 if self.index_keys is None else self.index_keys.nbytes
-        return self.kv_cache.nbytes + index_nbytes
+_up.MiniMaxM3KVCache = MiniMaxM3KVCache
+_up.MiniMaxM3BatchKVCache = MiniMaxM3BatchKVCache
 
 
-class MiniMaxMLP(nn.Module):
-    def __init__(
-        self,
-        hidden_size: int,
-        intermediate_size: int,
-        alpha: float = 1.702,
-        limit: float = 7.0,
-        beta: float = 1.0,
-        bias: bool = False,
-    ):
-        super().__init__()
-        self.gate_proj = nn.Linear(hidden_size, intermediate_size, bias=bias)
-        self.up_proj = nn.Linear(hidden_size, intermediate_size, bias=bias)
-        self.down_proj = nn.Linear(intermediate_size, hidden_size, bias=bias)
-        self.act_fn = MiniMaxSwiGLUOAI(alpha, limit, beta)
-
+class MiniMaxMLP(_up.MiniMaxMLP):
     def __call__(self, x):
         projected = _project(self, ("gate_proj", "up_proj"), x, rows_linear)
         act = self.act_fn(projected["up_proj"], projected["gate_proj"])
         return rows_linear(self.down_proj, act)
 
 
-class MiniMaxPackedSwitchGLU(nn.Module):
-    def __init__(
-        self,
-        input_dims: int,
-        hidden_dims: int,
-        num_experts: int,
-        activation: MiniMaxSwiGLUOAI,
-        bias: bool = False,
-    ):
-        super().__init__()
-        self.gate_up_proj = SwitchLinear(
-            input_dims, 2 * hidden_dims, num_experts, bias=bias
-        )
-        self.down_proj = SwitchLinear(hidden_dims, input_dims, num_experts, bias=bias)
-        self.activation = activation
-
+class MiniMaxPackedSwitchGLU(_up.MiniMaxPackedSwitchGLU):
     def __call__(self, x: mx.array, indices: mx.array) -> mx.array:
         x = mx.expand_dims(x, (-2, -3))
-
         do_sort = indices.size >= 64
         idx = indices
         inv_order = None
@@ -825,7 +575,6 @@ class MiniMaxPackedSwitchGLU(nn.Module):
             x, idx, inv_order = _gather_sort(x, indices)
         if self.training:
             idx = mx.stop_gradient(idx)
-
         gate_up = self.gate_up_proj(x, idx, sorted_indices=do_sort)
         gate, up = mx.split(gate_up, 2, axis=-1)
         x = self.down_proj(
@@ -833,10 +582,8 @@ class MiniMaxPackedSwitchGLU(nn.Module):
             idx,
             sorted_indices=do_sort,
         )
-
         if do_sort:
             x = _scatter_unsort(x, inv_order, indices.shape)
-
         return x.squeeze(-2)
 
 
@@ -1051,29 +798,9 @@ def _project(module, names, x: mx.array, unfused=None) -> dict:
     return out
 
 
-class MiniMaxAttention(nn.Module):
+class MiniMaxAttention(_up.MiniMaxAttention):
     def __init__(self, args: TextConfig, layer_idx: int):
-        super().__init__()
-        self.hidden_dim = args.hidden_size
-        self.num_attention_heads = args.num_attention_heads
-        self.num_key_value_heads = args.num_key_value_heads
-        self.head_dim = args.head_dim or args.hidden_size // args.num_attention_heads
-        self.scale = self.head_dim**-0.5
-        self.use_qk_norm = args.use_qk_norm
-
-        self.q_proj = nn.Linear(
-            args.hidden_size, self.num_attention_heads * self.head_dim, bias=False
-        )
-        self.k_proj = nn.Linear(
-            args.hidden_size, self.num_key_value_heads * self.head_dim, bias=False
-        )
-        self.v_proj = nn.Linear(
-            args.hidden_size, self.num_key_value_heads * self.head_dim, bias=False
-        )
-        self.o_proj = nn.Linear(
-            self.num_attention_heads * self.head_dim, args.hidden_size, bias=False
-        )
-
+        super().__init__(args, layer_idx)
         if self.use_qk_norm:
             self.q_norm = MiniMaxRMSNorm(
                 self.head_dim, eps=args.rms_norm_eps, gemma=args.use_gemma_norm
@@ -1081,119 +808,15 @@ class MiniMaxAttention(nn.Module):
             self.k_norm = MiniMaxRMSNorm(
                 self.head_dim, eps=args.rms_norm_eps, gemma=args.use_gemma_norm
             )
-
-        self.has_sparse_index = args.has_sparse_index(layer_idx)
         if self.has_sparse_index:
-            sparse_config = args.sparse_attention_config
-            self.sparse_block_size = sparse_config.get("sparse_block_size", 128)
-            self.sparse_topk_blocks = sparse_config.get("sparse_topk_blocks", 16)
-            self.sparse_init_blocks = sparse_config.get("sparse_init_block", 0)
-            self.sparse_local_blocks = sparse_config.get("sparse_local_block", 1)
-            self.sparse_score_type = sparse_config.get("sparse_score_type", "max")
-            self.index_dim = sparse_config.get("sparse_index_dim", self.head_dim)
-            self.index_heads = sparse_config.get("sparse_num_index_heads", 4)
-            self.index_q_proj = nn.Linear(
-                args.hidden_size, self.index_heads * self.index_dim, bias=False
-            )
-            self.index_k_proj = nn.Linear(args.hidden_size, self.index_dim, bias=False)
             self.index_q_norm = MiniMaxRMSNorm(
                 self.index_dim, eps=args.rms_norm_eps, gemma=args.use_gemma_norm
             )
             self.index_k_norm = MiniMaxRMSNorm(
                 self.index_dim, eps=args.rms_norm_eps, gemma=args.use_gemma_norm
             )
-
-        self.rope = initialize_rope(
-            args.rotary_dim,
-            args.rope_theta,
-            traditional=False,
-            scaling_config=args.rope_scaling,
-            max_position_embeddings=args.max_position_embeddings,
-        )
-
-    @staticmethod
-    def _sparse_query_positions(
-        B: int,
-        L: int,
-        q_start: int,
-        q_positions: Optional[mx.array] = None,
-    ):
-        if q_positions is None:
-            positions = mx.arange(q_start, q_start + L)
-            return mx.broadcast_to(positions[None, :], (B, L))
-
-        positions = q_positions
-        if positions.ndim == 0:
-            positions = positions.reshape(1, 1)
-        elif positions.ndim == 1:
-            if positions.shape[0] == B and L == 1:
-                positions = positions[:, None]
-            else:
-                positions = positions[None, :]
-        elif positions.ndim == 3:
-            positions = positions[0]
-
-        if positions.shape[-1] != L:
-            positions = positions[..., -L:]
-        if positions.shape[0] == 1 and B != 1:
-            positions = mx.broadcast_to(positions, (B, L))
-        elif positions.shape[0] != B:
-            positions = positions.reshape(B, L)
-        return positions
-
-    @staticmethod
-    def _expand_2d_mask(mask: mx.array, B: int, L: int, total_len: int):
-        if mask.shape[-1] != total_len:
-            mask = mask[..., :total_len]
-
-        if mask.shape[0] == B:
-            return mask[:, None, None, :]
-        if mask.shape[0] == L:
-            return mask[None, None, :, :]
-        return mask[None, None, :, :]
-
-    @staticmethod
-    def _normalize_attention_mask(
-        mask: Optional[mx.array],
-        B: int,
-        L: int,
-        total_len: int,
-        *,
-        causal: bool = False,
-    ):
-        if mask is None or isinstance(mask, str):
-            return mask
-        if _is_integer_mask(mask):
-            mask = mask.astype(mx.bool_)
-        if mask.ndim == 2:
-            mask = MiniMaxAttention._expand_2d_mask(mask, B, L, total_len)
-        elif mask.ndim == 3:
-            if mask.shape[-1] != total_len:
-                mask = mask[..., :total_len]
-            if mask.shape[0] == B:
-                mask = mask[:, None, :, :]
-            else:
-                mask = mask[None, :, :, :]
-        elif mask.shape[-1] != total_len:
-            mask = mask[..., :total_len]
-        if causal:
-            mask = MiniMaxAttention._merge_causal_mask(mask, L, total_len)
-        return mask
-
-    @staticmethod
-    def _merge_causal_mask(mask: mx.array, L: int, total_len: int):
-        qpos = mx.arange(total_len - L, total_len)
-        kpos = mx.arange(total_len)
-        causal_mask = kpos[None, :] <= qpos[:, None]
-        causal_mask = causal_mask[None, None, :, :]
-        if _is_bool_mask(mask):
-            return mask & causal_mask
-        causal_bias = mx.where(
-            causal_mask,
-            mx.array(0.0, dtype=mask.dtype),
-            mx.array(-float("inf"), dtype=mask.dtype),
-        )
-        return mask + causal_bias
+        if hasattr(self, "indexer"):
+            del self.indexer
 
     def _can_use_msa_prefill_attention(
         self,
@@ -1665,9 +1288,9 @@ class MiniMaxSparseMoeBlock(nn.Module):
         return y
 
 
-class MiniMaxDecoderLayer(nn.Module):
+class MiniMaxDecoderLayer(_up.MiniMaxDecoderLayer):
     def __init__(self, args: TextConfig, layer_idx: int):
-        super().__init__()
+        nn.Module.__init__(self)
         self.self_attn = MiniMaxAttention(args, layer_idx)
         self.input_layernorm = MiniMaxRMSNorm(
             args.hidden_size, eps=args.rms_norm_eps, gemma=args.use_gemma_norm
@@ -1687,19 +1310,6 @@ class MiniMaxDecoderLayer(nn.Module):
                 args.swiglu_beta,
                 bias=False,
             )
-
-    def __call__(
-        self,
-        x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[KVCache] = None,
-        position_ids: Optional[mx.array] = None,
-    ) -> mx.array:
-        h = x + self.self_attn(
-            self.input_layernorm(x), mask, cache, position_ids=position_ids
-        )
-        mlp = self.block_sparse_moe if self.is_moe_layer else self.mlp
-        return h + mlp(self.post_attention_layernorm(h))
 
 
 class MiniMaxM3Model(nn.Module):
@@ -1770,97 +1380,15 @@ def cast_predicate(key: str) -> bool:
     return not keep_fp32
 
 
-class LanguageModel(nn.Module):
-    # Single-row verify forwards reproduce one-token decode arithmetic, so
-    # greedy speculative output equals plain decode output.
+class LanguageModel(_up.LanguageModel):
     _omlx_mtp_row_exact_verify = True
 
     def __init__(self, args: TextConfig, config: Optional[ModelConfig] = None):
-        super().__init__()
-        self.args = args
-        self.config = config
-        self.model_type = args.model_type
+        super().__init__(args, config)
         self.model = MiniMaxM3Model(args)
-        self._position_ids = None
-        self._rope_deltas = None
-        if not args.tie_word_embeddings:
-            self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
-
-    def get_rope_index(
-        self,
-        input_ids: mx.array,
-        image_grid_thw: Optional[mx.array] = None,
-        video_grid_thw: Optional[mx.array] = None,
-        attention_mask: Optional[mx.array] = None,
-    ):
-        del image_grid_thw, video_grid_thw
-        batch_size, seq_length = input_ids.shape
-        positions = mx.arange(seq_length, dtype=mx.int32)
-        positions = mx.broadcast_to(positions[None, :], (batch_size, seq_length))
-
-        if attention_mask is not None:
-            seen_token = mx.cumsum(attention_mask.astype(mx.int32), axis=-1) > 0
-            left_padding = seq_length - mx.sum(
-                seen_token.astype(mx.int32), axis=-1
-            )
-            positions = positions - left_padding.astype(positions.dtype)[:, None]
-
-        rope_deltas = mx.zeros((batch_size, 1), dtype=positions.dtype)
-        return positions, rope_deltas
-
-    @staticmethod
-    def _first_cache(cache):
-        if not cache:
-            return None
-        for entry in cache:
-            if entry is not None:
-                return entry
-        return None
-
-    @staticmethod
-    def _position_ids_from_cache_offsets(
-        offsets: mx.array,
-        seq_length: int,
-    ) -> mx.array:
-        offsets = mx.maximum(offsets, 0).astype(mx.int32)
-        positions = mx.arange(seq_length, dtype=mx.int32)
-        return offsets[:, None] + positions[None, :]
-
-    @staticmethod
-    def _scalar_cache_offset(cache_offset) -> int:
-        if isinstance(cache_offset, mx.array):
-            if cache_offset.ndim == 0:
-                return int(cache_offset.item())
-            return 0
-        return int(cache_offset)
-
-    def _slice_cached_position_ids(
-        self,
-        batch_size: int,
-        seq_length: int,
-        cache_offset: int,
-    ):
-        cached = self._position_ids
-        if (
-            cached is not None
-            and cached.ndim == 2
-            and cached.shape[0] == batch_size
-            and cached.shape[-1] >= cache_offset + seq_length
-        ):
-            return cached[:, cache_offset : cache_offset + seq_length]
-        return None
-
-    @staticmethod
-    def _offset_position_ids(cache_offset, batch_size: int, seq_length: int):
-        if isinstance(cache_offset, mx.array):
-            if cache_offset.ndim > 0:
-                return LanguageModel._position_ids_from_cache_offsets(
-                    cache_offset[:batch_size], seq_length
-                )
-            cache_offset = int(cache_offset.item())
-        cache_offset = int(cache_offset)
-        base = mx.arange(cache_offset, cache_offset + seq_length, dtype=mx.int32)
-        return mx.broadcast_to(base[None, :], (batch_size, seq_length))
+        for attr in ("_sharding_group", "_sharded_lm_head"):
+            if hasattr(self, attr):
+                delattr(self, attr)
 
     @staticmethod
     def _restates_cache_offset(position_ids: mx.array, cache) -> bool:
@@ -2084,35 +1612,8 @@ class LanguageModel(nn.Module):
         return max_kept - 1
 
     @property
-    def layers(self):
-        return self.model.layers
-
-    @property
-    def head_dim(self):
-        return self.args.head_dim
-
-    @property
-    def n_kv_heads(self):
-        return self.args.num_key_value_heads
-
-    def make_cache(self):
-        return [
-            MiniMaxM3KVCache() if layer.self_attn.has_sparse_index else KVCache()
-            for layer in self.layers
-        ]
-
-    @property
     def cast_predicate(self):
         return cast_predicate
-
-    @property
-    def quant_predicate(self):
-        def predicate(path, _):
-            if path.endswith("block_sparse_moe.gate"):
-                return {"group_size": 64, "bits": 8, "mode": "affine"}
-            return True
-
-        return predicate
 
     def shard(self, group: Optional[mx.distributed.Group] = None):
         group = group or mx.distributed.init()

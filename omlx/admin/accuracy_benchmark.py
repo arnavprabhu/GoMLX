@@ -18,6 +18,7 @@ from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from ._bench_shared import cleanup_old_runs_from, emit_run_event
 from .accuracy_upload import build_upload_context, upload_intelligence_result
 from .external_api import (
     ExternalAPIClient,
@@ -172,12 +173,7 @@ def create_run(request: AccuracyBenchmarkRequest) -> AccuracyBenchmarkRun:
 
 def cleanup_old_runs() -> None:
     """Remove completed/errored runs to prevent memory leaks."""
-    to_remove = []
-    for bid, run in _accuracy_runs.items():
-        if run.status in ("completed", "cancelled", "error"):
-            to_remove.append(bid)
-    for bid in to_remove:
-        del _accuracy_runs[bid]
+    cleanup_old_runs_from(_accuracy_runs, max_runs=0)
 
 
 # --- Accumulated results ---
@@ -354,18 +350,10 @@ async def cancel_queue() -> None:
 
 
 async def _send_event(run: AccuracyBenchmarkRun, event: dict) -> None:
-    """Append an event to the run's log and wake subscribers.
-
-    Updates `last_progress` (used by the REST `queue/status` endpoint
-    for reconnect hints) and sets `run.terminal` on the final event.
-    """
+    """Append an event to the run's log and wake subscribers."""
     if event.get("type") == "progress":
         run.last_progress = event
-    async with run.cond:
-        run.events.append(event)
-        if event.get("type") in _ACCURACY_TERMINAL_TYPES:
-            run.terminal = True
-        run.cond.notify_all()
+    await emit_run_event(run, event, _ACCURACY_TERMINAL_TYPES)
 
 
 # --- Benchmark execution ---

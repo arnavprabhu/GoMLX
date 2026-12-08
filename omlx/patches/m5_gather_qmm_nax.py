@@ -108,6 +108,8 @@ from typing import NamedTuple, Optional
 import mlx.core as mx
 import mlx.nn as nn
 
+from ._shared_metal import MLX_UTILS_HEADERS, read_mlx_headers
+
 logger = logging.getLogger(__name__)
 
 # Output tile width and column simdgroups (fixed; the Metal source assumes
@@ -126,16 +128,6 @@ _GX = 32
 # Scale group of the FP4 formats (E8M0 and E4M3 scales).
 _FP4_GROUP = {"mxfp4": 32, "nvfp4": 16}
 
-_MLX_UTILS_HEADERS = (
-    "mlx/backend/metal/kernels/utils.h",
-    "mlx/backend/metal/kernels/bf16.h",
-    "mlx/backend/metal/kernels/bf16_math.h",
-    "mlx/backend/metal/kernels/complex.h",
-    "mlx/backend/metal/kernels/defines.h",
-    "mlx/backend/metal/kernels/logging.h",
-)
-
-
 # mlx headers the matmul kernels build on: the NAX tile primitives and the
 # fp4/fp8 element types.
 _MLX_MM_HEADERS = (
@@ -146,35 +138,7 @@ _MLX_MM_HEADERS = (
 
 
 def _read_mlx_headers(paths: tuple[str, ...]) -> Optional[str]:
-    """Flatten mlx kernel headers from the installed package.
-
-    ``mx.fast.metal_kernel`` already prepends mlx's ``utils.h`` preamble, so
-    it (and what it includes) is skipped; quoted mlx includes are inlined
-    once and ``#pragma once`` dropped, system includes are kept.
-    """
-    root = Path(mx.__file__).parent / "include"
-    if not root.is_dir():
-        return None
-    seen = {root / p for p in _MLX_UTILS_HEADERS}
-
-    def expand(rel: str) -> str:
-        path = root / rel
-        if path in seen:
-            return ""
-        seen.add(path)
-        lines = []
-        for line in path.read_text().splitlines():
-            stripped = line.strip()
-            if stripped.startswith('#include "mlx/') and stripped.endswith('"'):
-                lines.append(expand(stripped[len('#include "') : -1]))
-            elif stripped != "#pragma once":
-                lines.append(line)
-        return "\n".join(lines)
-
-    try:
-        return "\n".join(expand(p) for p in paths)
-    except OSError:
-        return None
+    return read_mlx_headers(paths, skip=MLX_UTILS_HEADERS)
 
 
 # ---------------------------------------------------------------------------
@@ -632,67 +596,17 @@ struct TileLoader {
 // One 32-deep sub-step of a simdgroup's 32 x 32 block: full row blocks run
 // tile_matmad_nax; partial ones skip the 16-row fragments without rows
 // (the tensor ops of the others are the ones tile_matmad_nax issues).
-template <typename T, typename WT, int BKP, bool FULL>
-METAL_FUNC void sub_step(
-    thread NAXTile<float, kTM, kTN>& Dtile,
-    const device T* xn,
-    const threadgroup WT* ws,
-    const int K,
-    const short sgp_sm) {
-  NAXTile<WT, kTN, kTK> Btile;
-  if constexpr (FULL) {
-    NAXTile<T, kTM, kTK> Atile;
-
-    volatile int compiler_barrier;
-
-    Atile.load(xn, K);
-    Btile.template load<WT, BKP, 1>(ws);
-
-    tile_matmad_nax(
-        Dtile,
-        Atile,
-        metal::bool_constant<false>{},
-        Btile,
-        metal::bool_constant<true>{});
-
-    (void)compiler_barrier;
-  } else {
-    Btile.template load<WT, BKP, 1>(ws);
-    STEEL_PRAGMA_UNROLL
-    for (short mm = 0; mm < kTM; mm++) {
-      if (mm * 16 < sgp_sm) {
-        NAXTile<T, 1, kTK> Arow;
-        Arow.load_safe(xn + mm * 16 * K, K, short2(kSK, sgp_sm - mm * 16));
-        STEEL_PRAGMA_UNROLL
-        for (short nn = 0; nn < kTN; nn += 2) {
-          STEEL_PRAGMA_UNROLL
-          for (short kk = 0; kk < kTK; kk++) {
-            BaseNAXFrag::mma(
-                Dtile.frag_at(mm, nn),
-                Dtile.frag_at(mm, nn + 1),
-                Arow.frag_at(0, kk),
-                metal::bool_constant<false>{},
-                Btile.frag_at(nn, kk),
-                Btile.frag_at(nn + 1, kk),
-                metal::bool_constant<true>{});
-          }
-        }
-      }
-    }
-  }
-}
-
 // Row-mapped activations (MAP): sorted row r of the product is token row
 // rmap[r] of x, read in place instead of from a replicated copy. a_off[i][h]
 // is this lane's element offset of activation row i * 16 + h * 8 + sc.y of
 // its simdgroup block (rmap[row] * K + sc.x; rows past the block point at
 // its last row), so lane values are exactly those NAXTile::load reads from
 // the copy.
-template <typename T, short R>
+template <typename T, short R, typename Off = uint>
 METAL_FUNC void load_a_map(
     thread NAXTile<T, R, kTK>& A,
     const device T* xk,
-    const thread uint (&a_off)[kTM][2],
+    const thread Off (&a_off)[kTM][2],
     const short i0) {
   STEEL_PRAGMA_UNROLL
   for (short r = 0; r < R; r++) {
@@ -711,24 +625,25 @@ METAL_FUNC void load_a_map(
   }
 }
 
-// sub_step with row-mapped activations (xk: the token rows advanced to this
-// sub-step's K offset): the same fragment values (rows past sgp_sm of a
-// partial block zero as load_safe makes them) and the same tensor ops in the
-// same order.
-template <typename T, typename WT, int BKP, bool FULL>
-METAL_FUNC void sub_step_map(
+template <typename T, typename WT, int BKP, bool FULL, bool MAP = false, typename Off = uint>
+METAL_FUNC void sub_step(
     thread NAXTile<float, kTM, kTN>& Dtile,
     const device T* xk,
-    const thread uint (&a_off)[kTM][2],
     const threadgroup WT* ws,
-    const short sgp_sm) {
+    const int K,
+    const short sgp_sm,
+    const thread Off (&a_off)[kTM][2]) {
   NAXTile<WT, kTN, kTK> Btile;
   if constexpr (FULL) {
     NAXTile<T, kTM, kTK> Atile;
 
     volatile int compiler_barrier;
 
-    load_a_map<T, kTM>(Atile, xk, a_off, 0);
+    if constexpr (MAP) {
+      load_a_map<T, kTM>(Atile, xk, a_off, 0);
+    } else {
+      Atile.load(xk, K);
+    }
     Btile.template load<WT, BKP, 1>(ws);
 
     tile_matmad_nax(
@@ -746,18 +661,22 @@ METAL_FUNC void sub_step_map(
     for (short mm = 0; mm < kTM; mm++) {
       if (mm * 16 < sgp_sm) {
         NAXTile<T, 1, kTK> Arow;
-        load_a_map<T, 1>(Arow, xk, a_off, mm);
-        STEEL_PRAGMA_UNROLL
-        for (short h = 0; h < 2; h++) {
-          if (mm * 16 + h * 8 + sc.y >= sgp_sm) {
-            STEEL_PRAGMA_UNROLL
-            for (short kk = 0; kk < kTK; kk++) {
+        if constexpr (MAP) {
+          load_a_map<T, 1>(Arow, xk, a_off, mm);
+          STEEL_PRAGMA_UNROLL
+          for (short h = 0; h < 2; h++) {
+            if (mm * 16 + h * 8 + sc.y >= sgp_sm) {
               STEEL_PRAGMA_UNROLL
-              for (short c = 0; c < 4; c++) {
-                Arow.frag_at(0, kk)[h * 4 + c] = T(0);
+              for (short kk = 0; kk < kTK; kk++) {
+                STEEL_PRAGMA_UNROLL
+                for (short c = 0; c < 4; c++) {
+                  Arow.frag_at(0, kk)[h * 4 + c] = T(0);
+                }
               }
             }
           }
+        } else {
+          Arow.load_safe(xk + mm * 16 * K, K, short2(kSK, sgp_sm - mm * 16));
         }
         STEEL_PRAGMA_UNROLL
         for (short nn = 0; nn < kTN; nn += 2) {
@@ -898,13 +817,8 @@ METAL_FUNC void gather_seg(
       STEEL_PRAGMA_NO_UNROLL
       for (int kk1 = 0; kk1 < G::kBK; kk1 += kSK) {
         if (sg_active) {
-          if constexpr (MAP) {
-            sub_step_map<T, WT, BKP, kAlignedM.value>(
-                Dtile, xn + kk1, a_off, ws + kk1, sgp_sm);
-          } else {
-            sub_step<T, WT, BKP, kAlignedM.value>(
-                Dtile, xn + kk1, ws + kk1, K, sgp_sm);
-          }
+          sub_step<T, WT, BKP, kAlignedM.value, MAP>(
+              Dtile, xn + kk1, ws + kk1, K, sgp_sm, a_off);
         }
       }
       xn += G::kBK;
@@ -925,13 +839,8 @@ METAL_FUNC void gather_seg(
       STEEL_PRAGMA_NO_UNROLL
       for (int kk1 = 0; kk1 < k_remain; kk1 += kSK) {
         if (sg_active) {
-          if constexpr (MAP) {
-            sub_step_map<T, WT, BKP, kAlignedM.value>(
-                Dtile, xn + kk1, a_off, ws + kk1, sgp_sm);
-          } else {
-            sub_step<T, WT, BKP, kAlignedM.value>(
-                Dtile, xn + kk1, ws + kk1, K, sgp_sm);
-          }
+          sub_step<T, WT, BKP, kAlignedM.value, MAP>(
+              Dtile, xn + kk1, ws + kk1, K, sgp_sm, a_off);
         }
       }
     }
@@ -1047,17 +956,7 @@ METAL_FUNC void gather_db(
       for (short i = 0; i < kTM; i++) {
         if (i < m_frags) {
           NAXTile<T, 1, 2> Atile;
-          STEEL_PRAGMA_UNROLL
-          for (short h = 0; h < 2; h++) {
-            const device T* xp = xs + x_off[i][h] + k;
-            const vec<T, 4> a0 = *(const device vec<T, 4>*)(xp);
-            const vec<T, 4> a1 = *(const device vec<T, 4>*)(xp + 16);
-            STEEL_PRAGMA_UNROLL
-            for (short c = 0; c < 4; c++) {
-              Atile.frag_at(0, 0)[h * 4 + c] = a0[c];
-              Atile.frag_at(0, 1)[h * 4 + c] = a1[c];
-            }
-          }
+          load_a_map<T, 1>(Atile, xs + k, x_off, i);
           STEEL_PRAGMA_UNROLL
           for (short kk = 0; kk < 2; kk++) {
             STEEL_PRAGMA_UNROLL
@@ -1133,7 +1032,7 @@ METAL_FUNC bool tile_of(
 } // namespace omlx_gqmm
 """
 
-_MM_SOURCE_TMPL = """
+_GATHER_SOURCE_TMPL = """
     {q_type}
     using G = omlx_gqmm::Geo<BM, BK>;
     using WT = typename Q::WT;
@@ -1147,27 +1046,33 @@ _MM_SOURCE_TMPL = """
             desc, y_col)) {{
         return;
     }}
-    {q_init}
+    {q_init}{extra_decl}
     if constexpr (SCHED == 1) {{
-        omlx_gqmm::gather_db<T, Q, G, 0, {mapped}>(
-            x, {rmap}, (const device uint8_t*)w, q, desc, y_col, y, params[0],
+        omlx_gqmm::gather_db<T, Q, G, {epi}, {mapped}{extra_tpl}>(
+            x, {rmap}, {w}, q, desc, y_col, y, params[0],
             params[1], Ws, simdgroup_index_in_threadgroup,
-            thread_index_in_simdgroup);
+            thread_index_in_simdgroup{extra_args});
     }} else {{
-        omlx_gqmm::gather_seg<T, Q, G, ALIGN_N, ALIGN_K, 0, {mapped}>(
-            x, {rmap}, (const device uint8_t*)w, q, desc, y_col, y, params[0],
+        omlx_gqmm::gather_seg<T, Q, G, {align_n}, ALIGN_K, {epi}, {mapped}{extra_tpl}>(
+            x, {rmap}, {w}, q, desc, y_col, y, params[0],
             params[1], Ws, simdgroup_index_in_threadgroup,
-            thread_index_in_simdgroup);
+            thread_index_in_simdgroup{extra_args});
     }}
 """
 
 
 def _mm_source(q_type: str, q_init: str, mapped: bool) -> str:
-    return _MM_SOURCE_TMPL.format(
+    return _GATHER_SOURCE_TMPL.format(
         q_type=q_type,
         q_init=q_init,
+        extra_decl="",
+        epi="0",
+        extra_tpl="",
+        align_n="ALIGN_N",
         mapped="true" if mapped else "false",
         rmap="rmap" if mapped else "tiles",
+        w="(const device uint8_t*)w",
+        extra_args="",
     )
 
 
@@ -1265,87 +1170,51 @@ METAL_FUNC void store_act(
 } // namespace omlx_gqmm
 """
 
-_ACT_SOURCE_TMPL = """
-    {q_type}
-    using G = omlx_gqmm::Geo<BM, BK>;
-    using WT = typename Q::WT;
-    constexpr int BKP = BK + 16 / sizeof(WT);
-    threadgroup WT Ws[(SCHED == 1 ? 2 : 1) * omlx_gqmm::kBN * BKP +
-                      PAD / sizeof(WT)];
-    uint4 desc;
-    int y_col;
-    if (!omlx_gqmm::tile_of<GX>(
-            tiles, tile_count[0], threadgroup_position_in_grid, params[0],
-            desc, y_col)) {{
-        return;
-    }}
-    {q_init}
-    const omlx_gqmm::ActArgs<T> args{{{args}}};
-    if constexpr (SCHED == 1) {{
-        omlx_gqmm::gather_db<T, Q, G, EPI, {mapped}, {split}>(
-            x, {rmap}, {w}, q, desc, y_col, y, params[0],
-            params[1], Ws, simdgroup_index_in_threadgroup,
-            thread_index_in_simdgroup, args);
-    }} else {{
-        omlx_gqmm::gather_seg<T, Q, G, true, ALIGN_K, EPI, {mapped}, {split}>(
-            x, {rmap}, {w}, q, desc, y_col, y, params[0],
-            params[1], Ws, simdgroup_index_in_threadgroup,
-            thread_index_in_simdgroup, args);
-    }}
-"""
-
-# Split FP4 gate/up: each loader thread reads the operand of its weight row.
 _FP_SPLIT_INIT = """const bool up_row = omlx_gqmm::loads_up<G>(
         simdgroup_index_in_threadgroup * 32 + thread_index_in_simdgroup);
     Q q{up_row ? su : scales};
     const device uint8_t* w_sel = (const device uint8_t*)(up_row ? wu : w);"""
+_AFFINE_SPLIT_INIT = _FP_SPLIT_INIT.replace(
+    "Q q{up_row ? su : scales};", "Q q{up_row ? su : scales, up_row ? bu : biases};"
+)
 
 
-def _act_source(q_type: str, q_init: str, mapped: bool, oai: bool = False) -> str:
+def _act_source(
+    q_type: str,
+    q_init: str,
+    mapped: bool,
+    oai: bool = False,
+    split: bool = False,
+) -> str:
     # Mapped kernels read the sorted rows through the ``rmap`` input; the
     # others pass ``tiles`` as the (unread) row map.
     # ``oai`` selects the split gate/up and SwiGLU-OAI operands.
-    return _ACT_SOURCE_TMPL.format(
+    split_mode = oai or split
+    args = "T(0), oai[0], oai[1], oai[2], gsc[desc.y], usc[desc.y]" if oai else "lim[0]"
+    init = (_FP_SPLIT_INIT if oai else _AFFINE_SPLIT_INIT) if split_mode else q_init
+    return _GATHER_SOURCE_TMPL.format(
         q_type=q_type,
-        q_init=_FP_SPLIT_INIT if oai else q_init,
-        args=(
-            "T(0), oai[0], oai[1], oai[2], gsc[desc.y], usc[desc.y]"
-            if oai
-            else "lim[0]"
-        ),
+        q_init=init,
+        extra_decl=f"\n    const omlx_gqmm::ActArgs<T> args{{{args}}};",
+        epi="EPI",
+        extra_tpl=f", {'true' if split_mode else 'false'}",
+        align_n="true",
         mapped="true" if mapped else "false",
-        split="true" if oai else "false",
         rmap="rmap" if mapped else "tiles",
-        w="w_sel" if oai else "(const device uint8_t*)w",
+        w="w_sel" if split_mode else "(const device uint8_t*)w",
+        extra_args=", args",
     )
 
 
-_AFFINE_Q = (
-    "using Q = omlx_gqmm::AffineQ<T, GS, BITS>;",
-    "Q q{scales, biases};",
-)
-_FP_Q = ("using Q = omlx_gqmm::Fp4Q<GS>;", "Q q{scales};")
-_AFFINE_ACT_SOURCE = _act_source(*_AFFINE_Q, mapped=False)
-_FP_ACT_SOURCE = _act_source(*_FP_Q, mapped=False)
+_AFFINE_ACT_SOURCE = _act_source(*_AFFINE_MM_Q, mapped=False)
+_FP_ACT_SOURCE = _act_source(*_FP_MM_Q, mapped=False)
 _FP8_ACT_SOURCE = _act_source(*_FP8_MM_Q, mapped=False)
-_AFFINE_ACT_MAP_SOURCE = _act_source(*_AFFINE_Q, mapped=True)
-_FP_ACT_MAP_SOURCE = _act_source(*_FP_Q, mapped=True)
+_AFFINE_ACT_MAP_SOURCE = _act_source(*_AFFINE_MM_Q, mapped=True)
+_FP_ACT_MAP_SOURCE = _act_source(*_FP_MM_Q, mapped=True)
 _FP8_ACT_MAP_SOURCE = _act_source(*_FP8_MM_Q, mapped=True)
-_FP_OAI_SOURCE = _act_source(*_FP_Q, mapped=False, oai=True)
-_FP_OAI_MAP_SOURCE = _act_source(*_FP_Q, mapped=True, oai=True)
-
-_AFFINE_SPLIT_ACT = _ACT_SOURCE_TMPL.format(
-    q_type=_AFFINE_Q[0],
-    q_init="""const bool up_row = omlx_gqmm::loads_up<G>(
-        simdgroup_index_in_threadgroup * 32 + thread_index_in_simdgroup);
-    Q q{up_row ? su : scales, up_row ? bu : biases};
-    const device uint8_t* w_sel = (const device uint8_t*)(up_row ? wu : w);""",
-    args="lim[0]",
-    mapped="true",
-    split="true",
-    rmap="rmap",
-    w="w_sel",
-)
+_FP_OAI_SOURCE = _act_source(*_FP_MM_Q, mapped=False, oai=True)
+_FP_OAI_MAP_SOURCE = _act_source(*_FP_MM_Q, mapped=True, oai=True)
+_AFFINE_SPLIT_ACT = _act_source(*_AFFINE_MM_Q, mapped=True, split=True)
 
 # Epilogue kinds (the kernel's EPI): silu(gate) * up, and the clamped form.
 # _EPI_OAI is the scaled SwiGLU-OAI of split gate/up operands.
@@ -1391,74 +1260,11 @@ _act_header_failed = False
 _verified: dict[tuple, bool] = {}
 
 
-def _get_act_kernel(kind: str):
-    """Build (once) the ``affine_act``, ``fp_act`` or ``fp_oai`` kernel object,
-    or its row-mapped variant (``*_map``: sorted rows read through ``rmap``)."""
-    global _act_header_failed
-    kernel = _kernels.get(kind)
-    if kernel is not None or _act_header_failed:
-        return kernel
-    with _lock:
-        kernel = _kernels.get(kind)
-        if kernel is not None:
-            return kernel
-        mlx_src = _read_mlx_headers(_MLX_MM_HEADERS + _MLX_OPS_HEADERS)
-        if mlx_src is None:
-            _act_header_failed = True
-            logger.warning(
-                "mlx kernel headers not found under %s; NAX gate/up "
-                "activation epilogue disabled",
-                Path(mx.__file__).parent / "include",
-            )
-            return None
-        header = mlx_src + _MM_HEADER + _ACT_HEADER
-        mapped = kind.endswith("_map")
-        family = kind.removesuffix("_map")
-        inputs = ["x", "w", "scales"]
-        inputs += {
-            "affine_act": ["biases"],
-            "affine_split_act": ["biases", "wu", "su", "bu"],
-            "fp_oai": ["wu", "su"],
-        }.get(family, [])
-        inputs += ["tiles", "tile_count", "params"]
-        inputs += ["oai", "gsc", "usc"] if family == "fp_oai" else ["lim"]
-        if mapped:
-            inputs.append("rmap")
-        source = {
-            "affine_act": _AFFINE_ACT_SOURCE,
-            "fp_act": _FP_ACT_SOURCE,
-            "fp8_act": _FP8_ACT_SOURCE,
-            "fp_oai": _FP_OAI_SOURCE,
-            "affine_act_map": _AFFINE_ACT_MAP_SOURCE,
-            "affine_split_act_map": _AFFINE_SPLIT_ACT,
-            "fp_act_map": _FP_ACT_MAP_SOURCE,
-            "fp8_act_map": _FP8_ACT_MAP_SOURCE,
-            "fp_oai_map": _FP_OAI_MAP_SOURCE,
-        }[kind]
-        name = {
-            "affine_act": "omlx_gqmm_affine_swiglu",
-            "affine_split_act": "omlx_gqmm_affine_split_swiglu",
-            "fp_act": "omlx_gqmm_mxfp4_swiglu",
-            "fp8_act": "omlx_gqmm_mxfp8_swiglu",
-            "fp_oai": "omlx_gqmm_fp4_swiglu_oai",
-        }[family]
-        kernel = mx.fast.metal_kernel(
-            name=name + ("_map" if mapped else ""),
-            input_names=inputs,
-            output_names=["y"],
-            header=header,
-            source=source,
-        )
-        _kernels[kind] = kernel
-        return kernel
-
-
 def _get_kernel(kind: str):
-    global _header_failed
-    if kind.removesuffix("_map").endswith(("_act", "_oai")):
-        return _get_act_kernel(kind)
+    global _act_header_failed, _header_failed
     kernel = _kernels.get(kind)
-    if kernel is not None or _header_failed:
+    is_act = kind.removesuffix("_map").endswith(("_act", "_oai"))
+    if kernel is not None or (_act_header_failed if is_act else _header_failed):
         return kernel
     with _lock:
         kernel = _kernels.get(kind)
@@ -1472,22 +1278,58 @@ def _get_kernel(kind: str):
                 header=_SCAN_HEADER,
                 source=_SCAN_SOURCE,
             )
-        else:
-            mlx_src = _read_mlx_headers(_MLX_MM_HEADERS)
-            if mlx_src is None:
+            _kernels[kind] = kernel
+            return kernel
+        headers = _MLX_MM_HEADERS + (_MLX_OPS_HEADERS if is_act else ())
+        mlx_src = _read_mlx_headers(headers)
+        if mlx_src is None:
+            if is_act:
+                _act_header_failed = True
+                logger.warning(
+                    "mlx kernel headers not found under %s; NAX gate/up "
+                    "activation epilogue disabled",
+                    Path(mx.__file__).parent / "include",
+                )
+            else:
                 _header_failed = True
                 logger.warning(
                     "mlx kernel headers not found under %s; NAX sorted "
                     "gather_qmm disabled",
                     Path(mx.__file__).parent / "include",
                 )
-                return None
-            mapped = kind.endswith("_map")
-            affine = kind.removesuffix("_map") == "affine"
-            inputs = ["x", "w", "scales"] + (["biases"] if affine else [])
+            return None
+        mapped = kind.endswith("_map")
+        family = kind.removesuffix("_map")
+        header = mlx_src + _MM_HEADER + (_ACT_HEADER if is_act else "")
+        if is_act:
+            inputs = ["x", "w", "scales"] + {
+                "affine_act": ["biases"],
+                "affine_split_act": ["biases", "wu", "su", "bu"],
+                "fp_oai": ["wu", "su"],
+            }.get(family, [])
             inputs += ["tiles", "tile_count", "params"]
-            if mapped:
-                inputs.append("rmap")
+            inputs += ["oai", "gsc", "usc"] if family == "fp_oai" else ["lim"]
+            name = {
+                "affine_act": "omlx_gqmm_affine_swiglu",
+                "affine_split_act": "omlx_gqmm_affine_split_swiglu",
+                "fp_act": "omlx_gqmm_mxfp4_swiglu",
+                "fp8_act": "omlx_gqmm_mxfp8_swiglu",
+                "fp_oai": "omlx_gqmm_fp4_swiglu_oai",
+            }[family] + ("_map" if mapped else "")
+            source = {
+                "affine_act": _AFFINE_ACT_SOURCE,
+                "fp_act": _FP_ACT_SOURCE,
+                "fp8_act": _FP8_ACT_SOURCE,
+                "fp_oai": _FP_OAI_SOURCE,
+                "affine_act_map": _AFFINE_ACT_MAP_SOURCE,
+                "affine_split_act_map": _AFFINE_SPLIT_ACT,
+                "fp_act_map": _FP_ACT_MAP_SOURCE,
+                "fp8_act_map": _FP8_ACT_MAP_SOURCE,
+                "fp_oai_map": _FP_OAI_MAP_SOURCE,
+            }[kind]
+        else:
+            inputs = ["x", "w", "scales"] + (["biases"] if family == "affine" else [])
+            inputs += ["tiles", "tile_count", "params"]
             name, source = {
                 "affine": ("omlx_gqmm_affine_v2", _AFFINE_SOURCE),
                 "affine_map": ("omlx_gqmm_affine_v2_map", _AFFINE_MAP_SOURCE),
@@ -1497,15 +1339,20 @@ def _get_kernel(kind: str):
                 "fp8_map": ("omlx_gqmm_mxfp8_map", _FP8_MAP_SOURCE),
                 "row": ("omlx_gqmm_oqh_row", _ROW_SOURCE),
             }[kind]
-            kernel = mx.fast.metal_kernel(
-                name=name,
-                input_names=inputs,
-                output_names=["y"],
-                header=mlx_src + _MM_HEADER,
-                source=source,
-            )
+        if mapped:
+            inputs.append("rmap")
+        kernel = mx.fast.metal_kernel(
+            name=name,
+            input_names=inputs,
+            output_names=["y"],
+            header=header,
+            source=source,
+        )
         _kernels[kind] = kernel
         return kernel
+
+
+_get_act_kernel = _get_kernel
 
 
 def _plan(rows: int, experts: int, K: int, N: int) -> Plan:
@@ -1952,82 +1799,57 @@ def _self_test_act(key: tuple) -> Optional[bool]:
     return ok
 
 
-def _self_test_act_map(key: tuple) -> Optional[bool]:
-    """Run one row-mapped activation-epilogue instantiation on a canary: a
-    scrambled, repeating row map over a smaller token array must reproduce
-    the unmapped epilogue on the materialised rows ``x[row_map]`` bitwise
-    (the same configuration's unmapped instantiation is itself checked
-    against the unfused path). None: could not be evaluated here."""
-    dtype, mode, bits, group_size, plan, _, align_k, epi, limit, _ = key
-    K = _canary_k(plan, align_k)
-    try:
-        M = sum(_CANARY_COUNTS)
-        T = M // 3
-        tok_scale = mx.power(10.0, mx.linspace(-1.0, 1.2, T)).reshape(T, 1, 1)
-        wq, scales, biases, _, _, idx = _canary_problem(
-            dtype, mode, bits, group_size, 2 * _BN, K
-        )
-        x_tok = (
-            mx.random.normal((T, 1, K), key=mx.random.key(0x70C)) * tok_scale
-        ).astype(dtype)
-        row_map = ((mx.arange(M, dtype=mx.uint32) * 7 + 3) % T).astype(mx.uint32)
-        ops, kw = _canary_epilogue(wq, scales, biases, epi, limit)
-        tail = (idx, group_size, bits, mode, plan, None)
-        out = _launch(x_tok, *ops, *tail, row_map=row_map, **kw)
-        ref = _launch(x_tok[row_map], *ops, *tail, **kw)
-        if out is None or ref is None:
-            return False
-        ok = _bits_equal(out, ref)
-    except Exception as e:  # noqa: BLE001
-        if "transformation" in str(e):
-            return None
-        logger.warning(
-            "NAX gate/up row-map self-test raised for %s: %s", _describe(key), e
-        )
-        return False
-    if ok:
-        logger.debug("NAX gate/up activation epilogue armed for %s", _describe(key))
-    else:
-        logger.warning(
-            "NAX gate/up row map disabled for %s: canary not bit-identical to "
-            "the materialised rows",
-            _describe(key),
-        )
-    return ok
-
-
-def _self_test_map(key: tuple) -> bool | None:
+def _self_test_row_map(key: tuple, *, with_act: bool) -> Optional[bool]:
     dtype, mode, bits, group_size, plan, align_n, align_k = key[:7]
-    n = 128 if align_n else 96
+    n = 2 * _BN if with_act else (128 if align_n else 96)
     k = _canary_k(plan, align_k)
+    label = "NAX gate/up activation epilogue" if with_act else "NAX sorted row map"
     try:
         m = sum(_CANARY_COUNTS)
         t = m // 3
         wq, scales, biases, _, _, idx = _canary_problem(
             dtype, mode, bits, group_size, n, k
         )
-        x_tok = (mx.random.normal((t, 1, k), key=mx.random.key(0x70D))).astype(dtype)
+        x_tok = mx.random.normal(
+            (t, 1, k), key=mx.random.key(0x70C if with_act else 0x70D)
+        )
+        if with_act:
+            tok_scale = mx.power(10.0, mx.linspace(-1.0, 1.2, t)).reshape(t, 1, 1)
+            x_tok = x_tok * tok_scale
+        x_tok = x_tok.astype(dtype)
         row_map = ((mx.arange(m, dtype=mx.uint32) * 7 + 3) % t).astype(mx.uint32)
+        if with_act:
+            epi, limit = key[7], key[8]
+            ops, kw = _canary_epilogue(wq, scales, biases, epi, limit)
+        else:
+            ops, kw = (wq, scales, biases), {}
         tail = (idx, group_size, bits, mode, plan, None)
-        out = _launch(x_tok, wq, scales, biases, *tail, row_map=row_map)
-        ref = _launch(x_tok[row_map], wq, scales, biases, *tail)
+        out = _launch(x_tok, *ops, *tail, row_map=row_map, **kw)
+        ref = _launch(x_tok[row_map], *ops, *tail, **kw)
         if out is None or ref is None:
             return False
         ok = _bits_equal(out, ref)
     except Exception as e:
         if "transformation" in str(e):
             return None
-        logger.warning(
-            "NAX sorted row-map self-test raised for %s: %s", _describe(key[:7]), e
-        )
+        ctx = "NAX gate/up row-map self-test" if with_act else "NAX sorted row-map self-test"
+        logger.warning("%s raised for %s: %s", ctx, _describe(key[: 9 if with_act else 7]), e)
         return False
-    if not ok:
-        logger.warning(
-            "NAX sorted row map disabled for %s: canary not bit-identical to "
-            "the materialised rows",
-            _describe(key[:7]),
-        )
+    desc = _describe(key[: 9 if with_act else 7])
+    if ok and with_act:
+        logger.debug("%s armed for %s", label, desc)
+    elif not ok:
+        ctx = "NAX gate/up row map" if with_act else label
+        logger.warning("%s disabled for %s: canary not bit-identical to the materialised rows", ctx, desc)
     return ok
+
+
+def _self_test_act_map(key: tuple) -> Optional[bool]:
+    return _self_test_row_map(key, with_act=True)
+
+
+def _self_test_map(key: tuple) -> bool | None:
+    return _self_test_row_map(key, with_act=False)
 
 
 def _checked(key: tuple, test) -> bool:
@@ -2099,6 +1921,37 @@ def sorted_gather_qmm(
     )
 
 
+def _verify_and_launch_act(
+    x, w, scales, biases, indices, group_size, bits, mode, row_map,
+    n_check, n_plan, epi, canary_const, limit, stream, plan, verify,
+    up=None, expert_scales=None,
+):
+    if not supports(x, w, scales, biases, indices, group_size, bits, mode, row_map):
+        return None
+    M, K = int(indices.shape[0]), int(x.shape[2])
+    E = int(w.shape[0])
+    if n_check % _BN:
+        return None
+    if plan is None:
+        plan = _plan(M, E, K, n_plan)
+    if plan.sched == _SCHED_DB and (K % 64 or plan.bk != 64):
+        plan = plan._replace(sched=_SCHED_SEG)
+    if verify:
+        key = (x.dtype, mode, bits, group_size, plan, True, K % plan.bk == 0)
+        if not _checked(key, _self_test) or not _checked(
+            key + (epi, canary_const), _self_test_act
+        ):
+            return None
+        if row_map is not None and not _checked(
+            key + (epi, canary_const, "map"), _self_test_act_map
+        ):
+            return None
+    return _launch(
+        x, w, scales, biases, indices, group_size, bits, mode, plan, stream,
+        epi=epi, limit=limit, row_map=row_map, up=up, expert_scales=expert_scales,
+    )
+
+
 def sorted_gather_qmm_swiglu(
     x: mx.array,
     w: mx.array,
@@ -2140,38 +1993,17 @@ def sorted_gather_qmm_swiglu(
     not verified; the caller then
     keeps the unfused path (materialising ``x[row_map]``).
     """
-    if not supports(
-        x, w, scales, biases, indices, group_size, bits, mode, row_map
-    ):
-        return None
-    M, K = int(indices.shape[0]), int(x.shape[2])
-    E, N = int(w.shape[0]), int(w.shape[1])
-    if N % _BN:
-        # Every 64-column tile pairs 32 gate with 32 up columns.
+    if w.ndim < 2:
         return None
     if limit is not None:
         limit = float(limit)
         if not math.isfinite(limit):
             return None
-    if plan is None:
-        plan = _plan(M, E, K, N)
-    if plan.sched == _SCHED_DB and (K % 64 or plan.bk != 64):
-        plan = plan._replace(sched=_SCHED_SEG)
+    N = int(w.shape[1])
     epi = _EPI_SWIGLU if limit is None else _EPI_CLAMPED
-    if verify:
-        key = (x.dtype, mode, bits, group_size, plan, True, K % plan.bk == 0)
-        # The plain instantiation (the unfused path's kernel) must hold too.
-        if not _checked(key, _self_test) or not _checked(
-            key + (epi, limit), _self_test_act
-        ):
-            return None
-        if row_map is not None and not _checked(
-            key + (epi, limit, "map"), _self_test_act_map
-        ):
-            return None
-    return _launch(
-        x, w, scales, biases, indices, group_size, bits, mode, plan, stream,
-        epi=epi, limit=limit, row_map=row_map,
+    return _verify_and_launch_act(
+        x, w, scales, biases, indices, group_size, bits, mode, row_map,
+        N, N, epi, limit, limit, stream, plan, verify,
     )
 
 
@@ -2210,35 +2042,16 @@ def sorted_gather_qmm_swiglu_oai(
     (w, scales), (wu, su) = gate, up
     if mode not in _FP4_GROUP or wu.shape != w.shape or wu.dtype != w.dtype:
         return None
-    if su.shape != scales.shape or su.dtype != scales.dtype:
+    if su.shape != scales.shape or su.dtype != scales.dtype or w.ndim < 2:
         return None
-    if not supports(x, w, scales, None, indices, group_size, bits, mode, row_map):
-        return None
-    M, K = int(indices.shape[0]), int(x.shape[2])
     E, n = int(w.shape[0]), int(w.shape[1])
     consts = (float(alpha), float(limit), float(beta))
-    if (2 * n) % _BN or not all(math.isfinite(c) for c in consts):
+    if not all(math.isfinite(c) for c in consts) or any(s.shape != (E,) for s in expert_scales):
         return None
-    if any(scale.shape != (E,) for scale in expert_scales):
-        return None
-    if plan is None:
-        plan = _plan(M, E, K, 2 * n)
-    if plan.sched == _SCHED_DB and (K % 64 or plan.bk != 64):
-        plan = plan._replace(sched=_SCHED_SEG)
-    if verify:
-        key = (x.dtype, mode, bits, group_size, plan, True, K % plan.bk == 0)
-        if not _checked(key, _self_test) or not _checked(
-            key + (_EPI_OAI, consts), _self_test_act
-        ):
-            return None
-        if row_map is not None and not _checked(
-            key + (_EPI_OAI, consts, "map"), _self_test_act_map
-        ):
-            return None
-    return _launch(
-        x, w, scales, None, indices, group_size, bits, mode, plan, stream,
-        epi=_EPI_OAI, limit=consts, row_map=row_map, up=(wu, su),
-        expert_scales=expert_scales,
+    return _verify_and_launch_act(
+        x, w, scales, None, indices, group_size, bits, mode, row_map,
+        2 * n, 2 * n, _EPI_OAI, consts, consts, stream, plan, verify,
+        up=(wu, su), expert_scales=expert_scales,
     )
 
 

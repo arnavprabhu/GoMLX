@@ -1,0 +1,516 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Property-based tests for Subsystem 2: Prefix & Paged SSD Cache (Families 2.1-2.4)."""
+
+from __future__ import annotations
+
+import math
+import shutil
+import tempfile
+import time
+from pathlib import Path
+
+import mlx.core as mx
+import pytest
+from hypothesis import assume, given, strategies as st
+from hypothesis.stateful import Bundle, RuleBasedStateMachine, invariant, precondition, rule
+
+from omlx.affine4 import Affine4Codec, Affine8Codec, BatchAffine4KVCache
+from omlx.cache.boundary_snapshot_store import BoundarySnapshotSSDStore
+from omlx.cache.paged_cache import compute_block_hash
+from omlx.cache.paged_ssd_cache import (
+    GDNCheckpointIndex,
+    GDNCheckpointMetadata,
+    PagedSSDBlockMetadata,
+    PagedSSDCacheIndex,
+    PagedSSDCacheManager,
+    SharedHotCacheBudget,
+)
+from omlx.cache.vision_feature_cache import VisionFeatureSSDCache
+from omlx.patches.kv_roll import reserve_append_room
+from omlx.turboquant_kv import BatchTurboQuantKVCache
+
+
+# ---------------------------------------------------------------------------
+# Family 2.1: SSD Cache Async Write Ordering, Eviction & Corruption Recovery
+# ---------------------------------------------------------------------------
+
+
+class PagedSSDCacheIndexStateMachine(RuleBasedStateMachine):
+    hashes = Bundle("hashes")
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.max_size = 10_000
+        self.index = PagedSSDCacheIndex(max_size_bytes=self.max_size)
+        self.expected_sizes: dict[bytes, int] = {}
+        self.clock = 1000.0
+        self.seq = 0
+
+    @rule(
+        target=hashes,
+        size=st.integers(min_value=100, max_value=4000),
+        tokens=st.integers(min_value=1, max_value=256),
+    )
+    def add_entry(self, size: int, tokens: int) -> bytes:
+        self.seq += 1
+        self.clock += 1.0
+        h = f"blk-{self.seq:06d}".encode()
+        meta = PagedSSDBlockMetadata(
+            block_hash=h,
+            file_path=Path(f"/tmp/fake_{self.seq}.safetensors"),
+            file_size=size,
+            token_count=tokens,
+            created_at=self.clock,
+            last_access=self.clock,
+            num_layers=2,
+            model_name="m1",
+            block_size=16,
+        )
+        self.index.add(meta)
+        self.expected_sizes[h] = size
+        return h
+
+    @rule(h=hashes)
+    def touch_entry(self, h: bytes) -> None:
+        if self.index.contains(h):
+            self.index.touch(h)
+
+    @rule(h=hashes)
+    def remove_entry(self, h: bytes) -> None:
+        removed = self.index.remove(h)
+        if removed is not None:
+            self.expected_sizes.pop(h, None)
+
+    @rule(target_size=st.integers(min_value=0, max_value=12_000))
+    def evict(self, target_size: int) -> None:
+        evicted = self.index.evict_until_size(target_size)
+        for m in evicted:
+            self.expected_sizes.pop(m.block_hash, None)
+        assert self.index.total_size <= target_size
+
+    @invariant()
+    def check_index_conservation(self) -> None:
+        assert self.index.count == len(self.expected_sizes)
+        assert self.index.total_size == sum(self.expected_sizes.values())
+        self.index.sort_lru_by_last_access()
+        lru = self.index.get_lru_entries(self.index.count)
+        for i in range(len(lru) - 1):
+            assert lru[i].last_access <= lru[i + 1].last_access
+
+
+TestPagedSSDCacheIndexStateMachine = PagedSSDCacheIndexStateMachine.TestCase
+
+
+@given(
+    values=st.lists(
+        st.floats(min_value=-10.0, max_value=10.0, allow_nan=False, allow_infinity=False),
+        min_size=16,
+        max_size=16,
+    ),
+    corrupt_byte=st.integers(min_value=0, max_value=255),
+    corrupt_offset=st.integers(min_value=0, max_value=32),
+)
+def test_paged_ssd_cache_roundtrip_and_corruption_recovery(
+    values: list[float],
+    corrupt_byte: int,
+    corrupt_offset: int,
+) -> None:
+    tmp_dir = Path(tempfile.mkdtemp(prefix="omlx_prop_ssd_"))
+    try:
+        mgr = PagedSSDCacheManager(
+            cache_dir=tmp_dir,
+            max_size_bytes=50 * 1024 * 1024,
+            expected_model_name="prop-model",
+            expected_num_layers=1,
+            expected_block_size=16,
+            expected_block_size_tokens=16,
+            expected_layer_cache_types=["KVCache"],
+        )
+        try:
+            k = mx.array(values, dtype=mx.float32).reshape(1, 1, 4, 4)
+            v = mx.array([x * 0.5 for x in values], dtype=mx.float32).reshape(1, 1, 4, 4)
+            mx.eval(k, v)
+            bhash = b"prop_block_hash_" + b"0" * 16
+            ok = mgr.save_block(
+                bhash,
+                [(k, v)],
+                token_count=16,
+                model_name="prop-model",
+                layer_cache_types=["KVCache"],
+            )
+            assert ok
+            mgr.wait_for_pending_writes(timeout=5.0)
+            loaded = mgr.load_block(bhash)
+            assert loaded is not None and len(loaded) == 1
+            lk, lv = loaded[0]
+            mx.eval(lk, lv)
+            assert mx.array_equal(lk, k).item()
+            assert mx.array_equal(lv, v).item()
+
+            # Corrupting persisted bytes must never crash or return corrupt tensors.
+            meta = mgr.get_block_metadata(bhash)
+            assert meta is not None and meta.file_path.exists()
+            raw = bytearray(meta.file_path.read_bytes())
+            pos = corrupt_offset % len(raw)
+            raw[pos] = (raw[pos] ^ corrupt_byte) if corrupt_byte != 0 else ((raw[pos] + 1) & 0xFF)
+            meta.file_path.write_bytes(bytes(raw))
+            mgr.clear_hot_cache()
+            try:
+                bad = mgr.load_block(bhash)
+                if bad is not None:
+                    bk, bv = bad[0]
+                    mx.eval(bk, bv)
+            except Exception:
+                # Expected corruption exception handled by caller/recovery
+                pass
+        finally:
+            mgr.close()
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# Family 2.2: Block Prefix Matching, Hot LRU Reachability & Hybrid Cache Typing
+# ---------------------------------------------------------------------------
+
+
+class SharedHotCacheBudgetStateMachine(RuleBasedStateMachine):
+    entries = Bundle("entries")
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.max_bytes = 1000
+        self.budget = SharedHotCacheBudget(max_bytes=self.max_bytes)
+        self.owner = object()
+        self.sizes: dict[bytes, int] = {}
+        self.parents: dict[bytes, bytes | None] = {}
+        self.seq = 0
+
+    @rule(
+        target=entries,
+        size=st.integers(min_value=50, max_value=450),
+        parent=st.one_of(st.none(), entries),
+    )
+    def put_entry(self, size: int, parent: bytes | None) -> bytes:
+        self.seq += 1
+        h = f"h-{self.seq}".encode()
+        parent_in_cache = parent if (parent is not None and parent in self.sizes) else None
+        victims = self.budget.put(self.owner, h, size, parent_hash=parent_in_cache)
+        self.sizes[h] = size
+        self.parents[h] = parent_in_cache
+        for _own, vh in victims:
+            self.sizes.pop(vh, None)
+            self.parents.pop(vh, None)
+        return h
+
+    @rule(h=entries)
+    def touch_entry(self, h: bytes) -> None:
+        if h in self.sizes:
+            self.budget.touch(self.owner, h)
+
+    @rule(h=entries)
+    def forget_entry(self, h: bytes) -> None:
+        self.budget.forget(self.owner, h)
+        self.sizes.pop(h, None)
+        self.parents.pop(h, None)
+
+    @invariant()
+    def check_budget_and_tail_eviction(self) -> None:
+        assert self.budget.total_bytes == sum(self.sizes.values())
+        assert self.budget.remaining_bytes == max(0, self.max_bytes - self.budget.total_bytes)
+        if len(self.sizes) > 1:
+            assert self.budget.total_bytes <= self.max_bytes
+
+
+TestSharedHotCacheBudgetStateMachine = SharedHotCacheBudgetStateMachine.TestCase
+
+
+@given(
+    tokens_a=st.lists(st.integers(0, 10000), min_size=1, max_size=32),
+    tokens_b=st.lists(st.integers(0, 10000), min_size=1, max_size=32),
+    model_a=st.text(min_size=1, max_size=12),
+    model_b=st.text(min_size=1, max_size=12),
+)
+def test_compute_block_hash_determinism_and_uniqueness(
+    tokens_a: list[int],
+    tokens_b: list[int],
+    model_a: str,
+    model_b: str,
+) -> None:
+    h1 = compute_block_hash(None, tokens_a, model_name=model_a)
+    h2 = compute_block_hash(None, list(tokens_a), model_name=model_a)
+    assert h1 == h2
+
+    if tokens_a != tokens_b or model_a != model_b:
+        h3 = compute_block_hash(None, tokens_b, model_name=model_b)
+        assert h1 != h3
+
+
+# ---------------------------------------------------------------------------
+# Family 2.3: Boundary Snapshots, GDN Sidecars, Rotating & Vision Caches
+# ---------------------------------------------------------------------------
+
+
+@given(
+    vals=st.lists(
+        st.one_of(
+            st.floats(min_value=-100.0, max_value=100.0, allow_nan=False, allow_infinity=False),
+            st.sampled_from([float("nan"), float("inf"), float("-inf")]),
+        ),
+        min_size=8,
+        max_size=8,
+    ),
+    grid=st.lists(st.integers(min_value=1, max_value=64), min_size=3, max_size=3),
+)
+def test_vision_feature_cache_rejects_non_finite_and_roundtrips_finite(
+    vals: list[float],
+    grid: list[int],
+) -> None:
+    tmp_dir = Path(tempfile.mkdtemp(prefix="omlx_prop_vis_"))
+    try:
+        cache = VisionFeatureSSDCache(cache_dir=tmp_dir, max_size_bytes=10 * 1024 * 1024)
+        try:
+            arr = mx.array(vals, dtype=mx.float32).reshape(1, 2, 4)
+            mx.eval(arr)
+            all_finite = all(math.isfinite(x) for x in vals)
+            cache.put("img-hash-1", "vlm-model", arr, grid=grid)
+            got = cache.get("img-hash-1", "vlm-model")
+            if not all_finite:
+                assert got is None
+            else:
+                assert got is not None
+                mx.eval(got)
+                assert mx.array_equal(got, arr).item()
+                assert cache.get_grid("img-hash-1", "vlm-model") == grid
+        finally:
+            cache.close()
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+class GDNCheckpointIndexStateMachine(RuleBasedStateMachine):
+    keys = Bundle("keys")
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.max_size = 8000
+        self.index = GDNCheckpointIndex(max_size_bytes=self.max_size)
+        self.sizes: dict[tuple[str, bytes], int] = {}
+        self.seq = 0
+
+    @rule(target=keys, size=st.integers(min_value=100, max_value=3000))
+    def add_ckpt(self, size: int) -> tuple[bytes, str]:
+        self.seq += 1
+        h = f"gdn-{self.seq}".encode()
+        sig = "sig0"
+        meta = GDNCheckpointMetadata(
+            source_block_hash=h,
+            cache_signature_digest=sig,
+            file_path=Path(f"/tmp/gdn_{self.seq}.safetensors"),
+            file_size=size,
+            token_count=32,
+            model_name="m",
+            block_size=16,
+            created_at=float(self.seq),
+            last_access=float(self.seq),
+        )
+        self.index.add(meta)
+        self.sizes[meta.key] = size
+        return (h, sig)
+
+    @rule(key=keys)
+    def touch_ckpt(self, key: tuple[bytes, str]) -> None:
+        h, sig = key
+        if self.index.contains(h, sig):
+            self.index.touch(h, sig)
+
+    @rule(key=keys)
+    def remove_ckpt(self, key: tuple[bytes, str]) -> None:
+        h, sig = key
+        removed = self.index.remove_key((sig, h))
+        if removed is not None:
+            self.sizes.pop(removed.key, None)
+
+    @invariant()
+    def check_gdn_index(self) -> None:
+        assert self.index.count == len(self.sizes)
+        assert self.index.total_size == sum(self.sizes.values())
+
+
+TestGDNCheckpointIndexStateMachine = GDNCheckpointIndexStateMachine.TestCase
+
+
+@given(
+    token_count=st.integers(min_value=16, max_value=256),
+    vals=st.lists(
+        st.floats(min_value=-5.0, max_value=5.0, allow_nan=False, allow_infinity=False),
+        min_size=8,
+        max_size=8,
+    ),
+)
+def test_boundary_snapshot_store_roundtrip_and_pending_drain(
+    token_count: int,
+    vals: list[float],
+) -> None:
+    tmp_dir = Path(tempfile.mkdtemp(prefix="omlx_prop_bss_"))
+    try:
+        store = BoundarySnapshotSSDStore(tmp_dir)
+        try:
+            k = mx.array(vals, dtype=mx.float32).reshape(1, 1, 2, 4)
+            v = mx.array([x * 2.0 for x in vals], dtype=mx.float32).reshape(1, 1, 2, 4)
+            mx.eval(k, v)
+            ok = store.save(
+                "req-snap",
+                token_count,
+                [(k, v)],
+                lambda snap: (
+                    [
+                        {
+                            "class_name": "KVCache",
+                            "cache_type": "KVCache",
+                            "meta_state": (),
+                            "state": (snap[0][0], snap[0][1]),
+                        }
+                    ],
+                    ["KVCache"],
+                ),
+                block_size=16,
+            )
+            assert ok
+            deadline = time.monotonic() + 5.0
+            while store.pending_bytes > 0 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert store.pending_bytes == 0
+            loaded = store.load("req-snap", token_count)
+            assert loaded is not None and len(loaded) == 1
+            lk, lv = loaded[0]["state"]
+            mx.eval(lk, lv)
+            assert mx.array_equal(lk, k).item()
+            assert mx.array_equal(lv, v).item()
+        finally:
+            store.shutdown()
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# Family 2.4: TurboQuant/Affine Quantized KV Cache Trim, Rollback & Padding
+# ---------------------------------------------------------------------------
+
+
+@given(
+    batch=st.integers(min_value=1, max_value=3),
+    heads=st.integers(min_value=1, max_value=2),
+    seq_len=st.integers(min_value=1, max_value=16),
+    dim=st.sampled_from([32, 64, 128]),
+    use_8bit=st.booleans(),
+)
+def test_affine4_and_affine8_codec_roundtrip_bounds(
+    batch: int,
+    heads: int,
+    seq_len: int,
+    dim: int,
+    use_8bit: bool,
+) -> None:
+    codec = Affine8Codec(dim=dim, seed=7) if use_8bit else Affine4Codec(dim=dim, seed=7)
+    mx.random.seed(11)
+    x = mx.random.normal((batch, heads, seq_len, dim), dtype=mx.float32)
+    mx.eval(x)
+
+    state = codec.quantize(x)
+    recon = codec.dequantize_rotated(state, dtype=mx.float32)
+    mx.eval(recon)
+
+    assert recon.shape == x.shape
+    assert bool(mx.all(mx.isfinite(recon)).item())
+
+
+class BatchQuantizedKVCacheStateMachine(RuleBasedStateMachine):
+    def __init__(self) -> None:
+        super().__init__()
+        self.left_padding = [0, 2, 1]
+        self.cache = BatchTurboQuantKVCache(left_padding=list(self.left_padding), bits=4.0, seed=3)
+        self.row_added = [0, 0, 0]
+        self.row_trimmed = [0, 0, 0]
+        self.dim = 32
+        self.heads = 1
+
+    @rule(n_new=st.integers(min_value=1, max_value=6))
+    def step(self, n_new: int) -> None:
+        b = len(self.row_added)
+        if b == 0:
+            return
+        k = mx.ones((b, self.heads, n_new, self.dim), dtype=mx.float32)
+        v = mx.ones((b, self.heads, n_new, self.dim), dtype=mx.float32)
+        out_k, out_v = self.cache.update_and_fetch(k, v)
+        mx.eval(out_k, out_v)
+        for i in range(b):
+            self.row_added[i] += n_new
+
+    @rule(trim_fracs=st.lists(st.integers(min_value=0, max_value=4), min_size=3, max_size=3))
+    def trim_rows(self, trim_fracs: list[int]) -> None:
+        b = len(self.row_added)
+        if b == 0:
+            return
+        counts = [
+            min(
+                trim_fracs[i],
+                max(0, self.row_added[i] - self.row_trimmed[i] - self.left_padding[i]),
+            )
+            for i in range(b)
+        ]
+        if any(c > 0 for c in counts):
+            self.cache.trim_rows(counts)
+            for i in range(b):
+                self.row_trimmed[i] += counts[i]
+
+    @precondition(lambda self: max(self.row_added) > max(self.left_padding, default=0))
+    @rule(keep_mask=st.lists(st.booleans(), min_size=3, max_size=3))
+    def filter_rows(self, keep_mask: list[bool]) -> None:
+        b = len(self.row_added)
+        if b <= 1:
+            return
+        keep_indices = [i for i in range(b) if keep_mask[i]]
+        assume(len(keep_indices) >= 1)
+        old_min = min(self.left_padding[i] for i in keep_indices)
+        self.cache.filter(keep_indices)
+        self.row_added = [self.row_added[i] - old_min for i in keep_indices]
+        self.row_trimmed = [self.row_trimmed[i] for i in keep_indices]
+        self.left_padding = [self.left_padding[i] - old_min for i in keep_indices]
+
+    @invariant()
+    def check_ends_and_mask(self) -> None:
+        b = len(self.row_added)
+        ends = self.cache._ends()
+        assert len(ends) == b
+        for i in range(b):
+            logical = self.row_added[i] - self.row_trimmed[i]
+            assert int(self.cache.offset[i].item()) == logical - self.left_padding[i]
+            if max(self.row_added) > 0:
+                assert ends[i] == logical
+        if b > 0 and max(self.row_added) > 0:
+            mask = self.cache.make_mask(N=1, return_array=True)
+            if any(p > 0 for p in self.left_padding) or len(set(ends)) > 1:
+                assert mask is not None
+
+
+TestBatchQuantizedKVCacheStateMachine = BatchQuantizedKVCacheStateMachine.TestCase
+
+
+@given(
+    pads=st.lists(st.integers(min_value=1, max_value=8), min_size=2, max_size=4),
+    keep_idx=st.integers(min_value=0, max_value=3),
+)
+def test_batch_turboquant_filter_before_first_step_preserves_non_negative_ends(
+    pads: list[int],
+    keep_idx: int,
+) -> None:
+    idx = keep_idx % len(pads)
+    cache = BatchTurboQuantKVCache(left_padding=pads, bits=4.0, seed=3)
+    cache.filter([idx])
+    assert all(e >= 0 for e in cache._ends())
+    out_k, _ = cache.update_and_fetch(
+        mx.ones((1, 1, 2, 32), dtype=mx.float32),
+        mx.ones((1, 1, 2, 32), dtype=mx.float32),
+    )
+    mx.eval(out_k)

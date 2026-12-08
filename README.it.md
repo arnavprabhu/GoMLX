@@ -44,6 +44,35 @@
 >
 > *oMLX rende persistente la cache KV su un livello hot in memoria e un livello cold su SSD: anche quando il contesto cambia a metà conversazione, tutto il contesto precedente resta in cache ed è riutilizzabile da una richiesta all'altra, il che rende gli LLM locali adatti al vero lavoro di programmazione con strumenti come Claude Code. Per questo l'ho creato.*
 
+---
+
+## Ottimizzazioni, snellimento e verifica di GoMLX
+
+### Ottimizzazioni per Apple M5 Pro
+
+- **Scansione LRU della cache SSD fino a 1.222x più veloce** (`85.56 ms -> 0.070 ms`)
+- **`BatchTurboQuantKVCache` accelerata**: **143x** su `make_mask` e **56.5x** su `extract`
+- **Import a freddo 13x–53x più veloci** (`turboquant_kv`, `tts`, `scheduler`)
+- **Indice dei prefissi e cold miss 26x–27x più veloci**
+- **Filtro streaming per le chiamate ai tool su codice 22.3x più veloce**
+- **Fallback di attention `Affine4KVCache` 11x più veloce**
+- **Prenotazione della capacità di prefill 9x più veloce**
+- **Codifica SSE per token 4.5x–6.1x più veloce**
+
+### Snellimento della codebase
+
+- **-27.572 righe nette di codice di produzione** rimosse (**-52.600 righe lorde** su **254 file**) grazie ad astrazioni condivise per Metal, layer, engine, eval e web, senza compromettere i test.
+
+### Verifica formale (`tests/formal/`)
+
+- **70 invarianti Z3 SMT** dimostrati formalmente tra runtime, cache, quantizzazione, kernel Metal e parser streaming, con **18 bug risolti e verificati dal vivo** (incluse 4 correzioni su kernel C++/Metal ricompilati: `t5_qmv` bf16/f32, `t5_qmv_wide` M=0/1, contiguità `sym_dequant`, `oq_a8` layout-0).
+
+### Test basati sulle proprietà (`tests/property/`)
+
+- **80 test basati sulle proprietà e macchine a stati Hypothesis** che coprono il **100% dei 2.732 commit storici di bug-fix** su **13 sottosistemi / 59 famiglie** (verificati tramite `tests/property/bug_catalog_manifest.json`), oltre a **3** nuovi bug individuati e risolti.
+
+---
+
 ## Installazione
 
 ### App macOS

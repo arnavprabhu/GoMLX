@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import re
-import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -14,6 +13,7 @@ import numpy as np
 
 from ... import checkpoint, tensors
 from ...wire import HostArray
+from .._stage_base import BaseStage, device_name, two_pass_warm
 from . import checks, kernels, root
 from .model import Config, Layer
 
@@ -76,7 +76,7 @@ class _Embedding:
         return tensors.unpack(self.weight[ids], self.scales[ids], biases, self.quant)
 
 
-class Stage:
+class Stage(BaseStage):
     def __init__(
         self,
         config: Config,
@@ -88,7 +88,7 @@ class Stage:
         self.config, self.layers, self.embedding = config, layers, embedding
         self.first, self.last = first, first + len(layers)
         self._load_layer = load_layer
-        self.device = mx.device_info().get("device_name", "GPU")
+        self.device = device_name()
         # A later stage makes its own input for the warm run in this dtype.
         self.dtype = layers[0].attn_norm.weight.dtype
         self._checked: set[str] = set()
@@ -101,11 +101,8 @@ class Stage:
             h = mx.random.normal(shape).astype(self.dtype)
             boundary = {"h": tensors.to_host(h)}
         ids = np.arange(tokens, dtype=np.int32) % 1000
-        seconds = 0.0
-        # The first run compiles the kernels; the second is the speed.
-        for _ in range(2):
-            began = time.perf_counter()
-            self.run(
+        return two_pass_warm(
+            lambda: self.run(
                 self.new_job(len(self.layers)),
                 start=0,
                 tokens=ids,
@@ -113,10 +110,9 @@ class Stage:
                 inputs={},
                 following=0,
                 capture=None,
-            )
-            seconds = time.perf_counter() - began
-        mx.clear_cache()
-        return seconds
+            ),
+            synchronize=False,
+        )
 
     def check_kernels(self) -> None:
         """Compare each kernel with its op chain, once per layer kind."""
@@ -127,29 +123,8 @@ class Stage:
                     checks.layer(layer)
                     self._checked.update(kinds)
 
-    def memory_bytes(self) -> int:
-        return mx.get_active_memory()
-
-    def peak_bytes(self) -> int:
-        return tensors.peak_bytes()
-
-    def drop_layer(self) -> None:
-        """Free the weights of the last layer held."""
-        self.layers.pop()
-        self.last -= 1
-        mx.clear_cache()
-
-    def add_layer(self) -> None:
-        """Load the layer after the last one held. The kernel checks of the
-        first load hold for every layer of a kind."""
-        self.layers.append(self._load_layer(self.last))
-        self.last += 1
-
     def new_job(self, layers: int) -> list[Any]:
         return [layer.attn.new_state() for layer in self.layers[:layers]]
-
-    def trim(self, job: list[Any], layers: int) -> None:
-        del job[layers:]
 
     def load_prefix(self, job: list[Any], state: dict[str, HostArray]) -> None:
         slots: dict[int, dict[str, mx.array]] = {}

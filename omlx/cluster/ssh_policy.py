@@ -15,7 +15,8 @@ second implicit IP check behind it.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import subprocess
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 _MANAGED_IDENTITY = "~/.ssh/omlx_cluster"
@@ -81,3 +82,33 @@ def apply_cluster_ssh_policy(
         ),
         *argv[1:],
     ]
+
+
+def run_ssh_command(
+    ssh_target: str,
+    *remote_args: str,
+    connect_timeout: float | None = 10,
+    keepalive: bool = False,
+    extra_options: Sequence[str] = (),
+    timeout: float | None = 30,
+    text: bool = True,
+    runner: Callable[..., subprocess.CompletedProcess] | None = None,
+) -> subprocess.CompletedProcess:
+    """Run one non-interactive SSH command using the shared cluster policy."""
+
+    return (runner or subprocess.run)(
+        [
+            "ssh",
+            *extra_options,
+            *cluster_ssh_options(
+                connect_timeout=connect_timeout,
+                keepalive=keepalive,
+            ),
+            ssh_target,
+            *remote_args,
+        ],
+        capture_output=True,
+        text=text,
+        check=False,
+        timeout=timeout,
+    )

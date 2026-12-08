@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from ..model_discovery import _VISION_WEIGHT_PREFIXES
-from .ssh_policy import cluster_ssh_options
+from .ssh_policy import cluster_ssh_options, run_ssh_command
 from .worker_shim import CLUSTER_PYTHON_SHIM
 
 _LAYER = re.compile(r"(?:^|\.)(?:layers|h|blocks|block)\.(\d+)(?:\.|$)")
@@ -646,13 +646,7 @@ def _finish_remote_staged_file(
             str(expected_size if expected_size is not None else -1),
         )
     )
-    result = subprocess.run(
-        ["ssh", *cluster_ssh_options(connect_timeout=10), host, command],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=120,
-    )
+    result = run_ssh_command(host, command, connect_timeout=10, timeout=120)
     if result.returncode != 0:
         raise RuntimeError(
             f"could not install staged file on {host}: {result.stderr.strip()[:200]}"
@@ -662,25 +656,15 @@ def _finish_remote_staged_file(
 def _discard_remote_staged_file(host: str, temporary_path: str) -> None:
     """Best-effort cleanup of one exact hidden staging file."""
 
-    subprocess.run(
-        [
-            "ssh",
-            *cluster_ssh_options(connect_timeout=10),
-            host,
-            " ".join(
-                (
-                    "/usr/bin/python3",
-                    "-c",
-                    shlex.quote(_REMOTE_DISCARD_SNIPPET),
-                    shlex.quote(temporary_path),
-                )
-            ),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=30,
+    command = " ".join(
+        (
+            "/usr/bin/python3",
+            "-c",
+            shlex.quote(_REMOTE_DISCARD_SNIPPET),
+            shlex.quote(temporary_path),
+        )
     )
+    run_ssh_command(host, command, connect_timeout=10, timeout=30)
 
 
 @dataclass
@@ -749,17 +733,11 @@ def fabric_transfer_address(ssh_target: str, addresses: Sequence[str]) -> str | 
             continue
         target, route_options = _fabric_route(ssh_target, address)
         try:
-            probe = subprocess.run(
-                [
-                    "ssh",
-                    *route_options,
-                    *cluster_ssh_options(connect_timeout=3),
-                    target,
-                    "true",
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
+            probe = run_ssh_command(
+                target,
+                "true",
+                connect_timeout=3,
+                extra_options=route_options,
                 timeout=15,
             )
         except (OSError, subprocess.SubprocessError):
@@ -767,6 +745,45 @@ def fabric_transfer_address(ssh_target: str, addresses: Sequence[str]) -> str | 
         if probe.returncode == 0:
             return address
     return None
+
+
+def _ensure_remote_dir(host: str, directory: str) -> None:
+    mkdir = run_ssh_command(
+        host, f"mkdir -p {shlex.quote(directory)}", connect_timeout=10, timeout=120
+    )
+    if mkdir.returncode != 0:
+        raise RuntimeError(
+            f"could not create model directory on {host}: "
+            f"{mkdir.stderr.strip()[:200]}"
+        )
+
+
+def _run_scp(
+    source: str,
+    destination: str,
+    *,
+    cipher: str,
+    timeout: float,
+    route_options: Sequence[str] = (),
+    relay: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    flags = ["-s", "-3", "-q"] if relay else ["-s", "-q"]
+    return subprocess.run(
+        [
+            "scp",
+            *flags,
+            *route_options,
+            *cluster_ssh_options(connect_timeout=10),
+            "-c",
+            cipher,
+            source,
+            destination,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=timeout,
+    )
 
 
 def scp_push(
@@ -789,48 +806,19 @@ def scp_push(
     source = Path(source_dir).expanduser() / filename
     if not source.is_file():
         raise RuntimeError(f"source model file is missing: {source}")
-    remote_dir = shlex.quote(str(Path(destination_dir).expanduser()))
-    mkdir = subprocess.run(
-        [
-            "ssh",
-            *cluster_ssh_options(connect_timeout=10),
-            destination_host,
-            f"mkdir -p {remote_dir}",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=120,
-    )
-    if mkdir.returncode != 0:
-        raise RuntimeError(
-            f"could not create model directory on {destination_host}: "
-            f"{mkdir.stderr.strip()[:200]}"
-        )
-    temporary_path = (
-        f"{str(Path(destination_dir).expanduser()).rstrip('/')}/"
-        f"{_staging_partial_name()}"
-    )
-    final_path = f"{str(Path(destination_dir).expanduser()).rstrip('/')}/{filename}"
+    dest_root = str(Path(destination_dir).expanduser())
+    _ensure_remote_dir(destination_host, dest_root)
+    temporary_path = f"{dest_root.rstrip('/')}/{_staging_partial_name()}"
+    final_path = f"{dest_root.rstrip('/')}/{filename}"
     installed = False
     scp_host, route_options = _fabric_route(destination_host, transfer_address)
     try:
-        result = subprocess.run(
-            [
-                "scp",
-                "-s",
-                "-q",
-                *route_options,
-                *cluster_ssh_options(connect_timeout=10),
-                "-c",
-                cipher,
-                str(source),
-                f"{scp_host}:{temporary_path}",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
+        result = _run_scp(
+            str(source),
+            f"{scp_host}:{temporary_path}",
+            cipher=cipher,
             timeout=timeout,
+            route_options=route_options,
         )
         if result.returncode != 0:
             raise RuntimeError(
@@ -911,22 +899,12 @@ def scp_copy(
         temporary = destination / _staging_partial_name()
         scp_host, route_options = _fabric_route(source_host, source_address)
         try:
-            result = subprocess.run(
-                [
-                    "scp",
-                    "-s",
-                    "-q",
-                    *route_options,
-                    *cluster_ssh_options(connect_timeout=10),
-                    "-c",
-                    cipher,
-                    f"{scp_host}:{remote_source}",
-                    str(temporary),
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
+            result = _run_scp(
+                f"{scp_host}:{remote_source}",
+                str(temporary),
+                cipher=cipher,
                 timeout=timeout,
+                route_options=route_options,
             )
             if result.returncode == 0:
                 os.replace(temporary, destination / filename)
@@ -934,46 +912,19 @@ def scp_copy(
             if temporary.exists():
                 temporary.unlink()
     else:
-        remote_destination = shlex.quote(destination_dir)
-        mkdir = subprocess.run(
-            [
-                "ssh",
-                *cluster_ssh_options(connect_timeout=10),
-                destination_host,
-                f"mkdir -p {remote_destination}",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=120,
-        )
-        if mkdir.returncode != 0:
-            raise RuntimeError(
-                f"could not create model directory on {destination_host}: "
-                f"{mkdir.stderr.strip()[:200]}"
-            )
+        _ensure_remote_dir(destination_host, destination_dir)
         temporary_path = f"{destination_dir.rstrip('/')}/{_staging_partial_name()}"
         final_path = f"{destination_dir.rstrip('/')}/{filename}"
         installed = False
         try:
             # -3 routes peer-to-peer copies through the coordinator so neither
             # peer needs SSH credentials for the other.
-            result = subprocess.run(
-                [
-                    "scp",
-                    "-s",
-                    "-3",
-                    "-q",
-                    *cluster_ssh_options(connect_timeout=10),
-                    "-c",
-                    cipher,
-                    f"{source_host}:{remote_source}",
-                    f"{destination_host}:{temporary_path}",
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
+            result = _run_scp(
+                f"{source_host}:{remote_source}",
+                f"{destination_host}:{temporary_path}",
+                cipher=cipher,
                 timeout=timeout,
+                relay=True,
             )
             if result.returncode == 0:
                 _finish_remote_staged_file(
@@ -990,6 +941,55 @@ def scp_copy(
             f"scp of {filename} from {source_host} to {destination_host} failed: "
             f"{result.stderr.strip()[:200]}"
         )
+
+
+def _execute_and_verify_staging(
+    plan: StagingPlan,
+    *,
+    missing: tuple[str, ...],
+    expected: dict[str, int],
+    parallel: int,
+    copy_fn: Callable[[str], tuple[str, str | None]],
+    read_landed: Callable[[], dict[str, int]],
+    progress: Callable[[str, str, int], None] | None,
+    clock: Any,
+) -> StagingResult:
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    clock = clock or time.perf_counter
+    started = clock()
+    transferred: list[str] = []
+    failed: list[str] = []
+
+    with ThreadPoolExecutor(max_workers=max(1, parallel)) as pool:
+        for name, error in pool.map(copy_fn, missing):
+            if error:
+                failed.append(name)
+                if progress is not None:
+                    progress(name, "failed", 0)
+            else:
+                transferred.append(name)
+                if progress is not None:
+                    progress(name, "copied", expected[name])
+
+    landed = read_landed()
+    verified: list[str] = []
+    for name in transferred:
+        if landed.get(name) != expected[name]:
+            failed.append(name)
+            if progress is not None:
+                progress(name, "failed", 0)
+        else:
+            verified.append(name)
+
+    return StagingResult(
+        node_id=plan.node_id,
+        copied=tuple(verified),
+        failed=tuple(sorted(set(failed))),
+        bytes_copied=sum(expected[name] for name in verified),
+        seconds=clock() - started,
+    )
 
 
 def stage_files_from_source(
@@ -1057,11 +1057,14 @@ def stage_files_from_source(
             clock=clock,
         )
 
-    present = (
-        _local_file_sizes(destination_dir)
-        if is_local_host(destination_host)
-        else remote_file_sizes(destination_host, destination_dir)
-    )
+    def read_dest() -> dict[str, int]:
+        return (
+            _local_file_sizes(destination_dir)
+            if is_local_host(destination_host)
+            else remote_file_sizes(destination_host, destination_dir)
+        )
+
+    present = read_dest()
     missing = tuple(
         name for name, size in expected.items() if present.get(name) != size
     )
@@ -1080,10 +1083,6 @@ def stage_files_from_source(
             "its required files do not match the source inventory"
         )
 
-    clock = clock or time.perf_counter
-    started = clock()
-    transferred: list[str] = []
-    failed: list[str] = []
     routes = {
         key: value
         for key, value in (
@@ -1109,37 +1108,15 @@ def stage_files_from_source(
         except Exception as exc:  # noqa: BLE001 - reported per file
             return name, str(exc)
 
-    with ThreadPoolExecutor(max_workers=max(1, parallel)) as pool:
-        for name, error in pool.map(copy, missing):
-            if error:
-                failed.append(name)
-                if progress is not None:
-                    progress(name, "failed", 0)
-            else:
-                transferred.append(name)
-                if progress is not None:
-                    progress(name, "copied", expected[name])
-
-    landed = (
-        _local_file_sizes(destination_dir)
-        if is_local_host(destination_host)
-        else remote_file_sizes(destination_host, destination_dir)
-    )
-    verified: list[str] = []
-    for name in transferred:
-        if landed.get(name) != expected[name]:
-            failed.append(name)
-            if progress is not None:
-                progress(name, "failed", 0)
-        else:
-            verified.append(name)
-
-    return StagingResult(
-        node_id=plan.node_id,
-        copied=tuple(verified),
-        failed=tuple(sorted(set(failed))),
-        bytes_copied=sum(expected[name] for name in verified),
-        seconds=clock() - started,
+    return _execute_and_verify_staging(
+        plan,
+        missing=missing,
+        expected=expected,
+        parallel=parallel,
+        copy_fn=copy,
+        read_landed=read_dest,
+        progress=progress,
+        clock=clock,
     )
 
 
@@ -1152,37 +1129,20 @@ def run_remote_python(
     python_executable: str = DEFAULT_REMOTE_PYTHON,
     timeout: float = 600.0,
 ) -> Any:
-    """Run one line of oMLX on a peer and return the JSON it printed.
-
-    The peer answers questions only it can answer — which files it holds, how
-    the model it holds is shaped — by running the same code this node would
-    run. Both the snippet and its argument are shell-quoted: ``model_dir``
-    reaches here from an API request, and an unquoted one is a command the
-    peer's shell would happily run. Paths keep their ``~`` because the oMLX
-    side expands it in Python.
-    """
+    """Run one line of oMLX on a peer and return the JSON it printed."""
 
     executable = str(python_executable).strip()
     if executable == DEFAULT_REMOTE_PYTHON:
-        # This one fixed internal default intentionally keeps ``~`` for the
-        # peer shell. All discovered/user-carried paths must be absolute and
-        # are quoted as a single word below.
         executable_word = executable
     else:
         path = Path(executable)
         if not path.is_absolute() or "\x00" in executable or len(executable) > 4096:
             raise ValueError("remote Python executable must be an absolute path")
         executable_word = shlex.quote(executable)
-    result = subprocess.run(
-        [
-            "ssh",
-            *cluster_ssh_options(connect_timeout=10),
-            ssh_target,
-            f"{executable_word} -c {shlex.quote(snippet)} {shlex.quote(argument)}",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
+    result = run_ssh_command(
+        ssh_target,
+        f"{executable_word} -c {shlex.quote(snippet)} {shlex.quote(argument)}",
+        connect_timeout=10,
         timeout=timeout,
     )
     if result.returncode != 0:
@@ -1337,11 +1297,6 @@ def stage_remote_files(
     if not missing:
         return StagingResult(node_id=plan.node_id)
 
-    clock = clock or time.perf_counter
-    started = clock()
-    transferred: list[str] = []
-    failed: list[str] = []
-
     def push(name: str) -> tuple[str, str | None]:
         if progress is not None:
             progress(name, "copying", 0)
@@ -1356,33 +1311,15 @@ def stage_remote_files(
         except Exception as exc:  # noqa: BLE001 - reported per file
             return name, str(exc)
 
-    with ThreadPoolExecutor(max_workers=max(1, parallel)) as pool:
-        for name, error in pool.map(push, missing):
-            if error:
-                failed.append(name)
-                if progress is not None:
-                    progress(name, "failed", 0)
-            else:
-                transferred.append(name)
-                if progress is not None:
-                    progress(name, "copied", expected[name])
-
-    landed = present_reader(destination_host, destination_dir)
-    verified: list[str] = []
-    for name in transferred:
-        if landed.get(name) != expected[name]:
-            failed.append(name)
-            if progress is not None:
-                progress(name, "failed", 0)
-        else:
-            verified.append(name)
-
-    return StagingResult(
-        node_id=plan.node_id,
-        copied=tuple(verified),
-        failed=tuple(sorted(set(failed))),
-        bytes_copied=sum(expected[name] for name in verified),
-        seconds=clock() - started,
+    return _execute_and_verify_staging(
+        plan,
+        missing=missing,
+        expected=expected,
+        parallel=parallel,
+        copy_fn=push,
+        read_landed=lambda: present_reader(destination_host, destination_dir),
+        progress=progress,
+        clock=clock,
     )
 
 
@@ -1412,13 +1349,7 @@ def free_disk_bytes(path: str | Path, *, ssh_target: str | None = None) -> int:
             'while [ ! -e "$p" ] && [ "$p" != "/" ]; do p=$(dirname "$p"); done; '
             'df -k "$p" | tail -1'
         )
-        result = subprocess.run(
-            ["ssh", *cluster_ssh_options(connect_timeout=10), ssh_target, command],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=60,
-        )
+        result = run_ssh_command(ssh_target, command, connect_timeout=10, timeout=60)
         fields = result.stdout.split()
         # df -k: Filesystem 1K-blocks Used Avail ...
         for index in (3, 2):

@@ -100,6 +100,13 @@ import logging
 import sys
 from typing import Any
 
+from ._model_patch import (
+    delegate_outer_mtp_wrapper,
+    mtp_clamp_accept as _shared_clamp_accept,
+    mtp_partial_rollback as _shared_partial_rollback,
+    wrap_args_from_dict,
+)
+
 logger = logging.getLogger(__name__)
 
 
@@ -143,46 +150,8 @@ def apply() -> bool:
 
 
 def _patch_model_args(step3p5: Any) -> None:
-    """Carry ``num_nextn_predict_layers`` onto the constructed ModelArgs.
-
-    ``step3p5.ModelArgs`` is a dataclass and ``BaseModelArgs.from_dict``
-    keeps only keys that are declared fields. ``num_nextn_predict_layers``
-    is not one of them (upstream Step-3.5/3.7 support ships without MTP),
-    so it is silently dropped -- ``getattr(args, "num_nextn_predict_layers",
-    0)`` in the patched ``__init__`` then reads 0, ``self.mtp`` is never
-    attached, and the model loads and generates perfectly while MTP never
-    engages. That failure is completely silent: no error, correct output,
-    and (measured) zero speedup, which is exactly how it presented before
-    this was found.
-
-    Same fix shape as ``deepseek_v4_model._patch_model_args`` /
-    ``glm_moe_dsa_model``'s equivalent: wrap ``from_dict``, let the original
-    build the args, then set the attribute the dataclass discarded.
-
-    step3p7's own ``ModelArgs.__post_init__`` builds its ``text_config`` via
-    ``TextConfig.from_dict(...)`` where ``TextConfig is step3p5.ModelArgs``,
-    so patching here catches the nested VLM-wrapper path too -- that nested
-    text_config object is exactly what ``Step3p5Model``/``Model.__init__``
-    receive as ``args``.
-    """
-    args_cls = step3p5.ModelArgs
-    if "_omlx_mtp_args_patched" in args_cls.__dict__:
-        return
-
-    original_from_dict = args_cls.from_dict.__func__
-
-    def patched_from_dict(cls, params):
-        args = original_from_dict(cls, params)
-        try:
-            n_mtp = int(params.get("num_nextn_predict_layers", 0) or 0)
-        except (AttributeError, TypeError, ValueError):
-            n_mtp = 0
-        if not hasattr(args, "num_nextn_predict_layers"):
-            args.num_nextn_predict_layers = n_mtp
-        return args
-
-    args_cls.from_dict = classmethod(patched_from_dict)
-    args_cls._omlx_mtp_args_patched = True
+    """Carry ``num_nextn_predict_layers`` onto the constructed ModelArgs."""
+    wrap_args_from_dict(step3p5.ModelArgs, preserve_existing=True)
 
 
 # ---------------------------------------------------------------------------
@@ -339,31 +308,13 @@ def _patch_step3p5_model(step3p5: Any) -> None:
             return logits, out
         return logits
 
-    def _cache_can_trim(c) -> bool:
-        is_trimmable = getattr(c, "is_trimmable", None)
-        if callable(is_trimmable):
-            return is_trimmable()
-        return False
-
     def mtp_clamp_accept(self, cache, accepted: int, num_drafts: int) -> int:
-        for m in range(accepted, -1, -1):
-            n = num_drafts - m
-            if n <= 0 or all(_cache_can_trim(c) for c in cache):
-                return m
-        return 0
+        return _shared_clamp_accept(cache, accepted, num_drafts)
 
     def mtp_partial_rollback(self, cache, accepted: int, num_drafts: int) -> bool:
-        n = num_drafts - accepted
-        if n <= 0:
-            return True
-        for c in cache:
-            if c.trim(n) != n:
-                logger.warning(
-                    "Step-3.7 MTP rollback trim shortfall on %s",
-                    type(c).__name__,
-                )
-                return False
-        return True
+        return _shared_partial_rollback(
+            cache, accepted, num_drafts, "Step-3.7", logger, check_can_trim=False
+        )
 
     original_sanitize = cls.sanitize
 
@@ -485,57 +436,8 @@ def _patch_step3p5_model(step3p5: Any) -> None:
 
 
 def _patch_step3p7_wrapper(step3p7: Any) -> None:
-    cls = step3p7.Model
-    if _is_our_method(cls, "__call__", "_omlx_mtp_call_marker"):
-        return
-
-    def patched_call(
-        self,
-        inputs,
-        cache=None,
-        return_hidden: bool = False,
-        n_confirmed: int = 0,
-    ):
-        return self.language_model(
-            inputs,
-            cache,
-            return_hidden=return_hidden,
-            n_confirmed=n_confirmed,
-        )
-
-    def make_mtp_cache(self):
-        return self.language_model.make_mtp_cache()
-
-    def mtp_forward(
-        self,
-        h,
-        input_ids,
-        cache=None,
-        return_hidden: bool = False,
-        logits_keep: int = 0,
-    ):
-        return self.language_model.mtp_forward(
-            h,
-            input_ids,
-            cache=cache,
-            return_hidden=return_hidden,
-            logits_keep=logits_keep,
-        )
-
-    def mtp_clamp_accept(self, cache, accepted: int, num_drafts: int) -> int:
-        return self.language_model.mtp_clamp_accept(cache, accepted, num_drafts)
-
-    def mtp_partial_rollback(self, cache, accepted: int, num_drafts: int) -> bool:
-        return self.language_model.mtp_partial_rollback(cache, accepted, num_drafts)
-
-    @property
-    def _omlx_mtp_decode_enabled(self):
-        return getattr(self.language_model, "_omlx_mtp_decode_enabled", False)
-
-    patched_call._omlx_mtp_call_marker = True
-    cls.__call__ = patched_call
-    cls.make_mtp_cache = make_mtp_cache
-    cls.mtp_forward = mtp_forward
-    cls.mtp_clamp_accept = mtp_clamp_accept
-    cls.mtp_partial_rollback = mtp_partial_rollback
-    cls._omlx_mtp_decode_enabled = _omlx_mtp_decode_enabled
+    delegate_outer_mtp_wrapper(
+        step3p7.Model,
+        include_clamp=True,
+        include_decode_flag=True,
+    )

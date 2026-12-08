@@ -44,7 +44,6 @@ IMAGE_PLACEHOLDER = "<｜deepseek_image｜>"
 # (pasted logs, transcripts, quotes). Real images always arrive as image content
 # blocks, which this never touches.
 IMAGE_SANITIZE_REPLACEMENT = "[image]"
-IMAGE_TAG_PATTERN = re.compile(r"<image>(.*?)</image>", re.DOTALL)
 
 # Task special tokens for internal classification tasks
 DS_TASK_SP_TOKENS = {
@@ -272,33 +271,6 @@ def sort_tool_results_by_call_order(messages: List[Dict[str, Any]]) -> List[Dict
 # ============================================================
 # Vision Message Preprocessing
 # ============================================================
-
-def parse_tagged_text(text: str) -> Union[str, List[Dict[str, Any]]]:
-    """Convert ``<image>path</image>`` text into standard content blocks."""
-    matches = list(IMAGE_TAG_PATTERN.finditer(text))
-    remaining = IMAGE_TAG_PATTERN.sub("", text)
-    if "<image>" in remaining or "</image>" in remaining:
-        raise ValueError("Malformed <image>path</image> tag")
-    if not matches:
-        return text
-
-    blocks: List[Dict[str, Any]] = []
-    cursor = 0
-    for match in matches:
-        if match.start() > cursor:
-            blocks.append({"type": "text", "text": text[cursor:match.start()]})
-        path = match.group(1)
-        if not path:
-            raise ValueError("Image path must not be empty")
-        blocks.append({
-            "type": "image_url",
-            "image_url": {"url": path},
-        })
-        cursor = match.end()
-    if cursor < len(text):
-        blocks.append({"type": "text", "text": text[cursor:]})
-    return blocks
-
 
 def _is_image_block(block: Dict[str, Any]) -> bool:
     """Return whether a content block is an OpenAI/Anthropic/internal image."""
@@ -834,45 +806,6 @@ def encode_messages(
     if return_multi_modal_data:
         return prompt, {"images": images}
     return prompt
-
-
-def load_cases(input_file: str) -> List[Dict[str, Any]]:
-    """Load one or more OpenAI-format conversation cases from JSON."""
-    with open(input_file) as file:
-        data = json.load(file)
-    if isinstance(data, dict):
-        data = [data]
-    elif data and isinstance(data[0], dict) and "role" in data[0]:
-        data = [{"messages": data}]
-
-    cases = []
-    for case in data:
-        messages = copy.deepcopy(case["messages"])
-        if "tools" in case:
-            if not messages:
-                raise ValueError("A case with tools must contain at least one message")
-            messages[0]["tools"] = case["tools"]
-        cases.append({
-            "messages": messages,
-            "context": case.get("context"),
-            "thinking_mode": case.get("thinking_mode"),
-            "reasoning_effort": case.get("reasoning_effort"),
-        })
-    return cases
-
-
-def encode_case(
-    case: Dict[str, Any], thinking_mode: str
-) -> Tuple[str, List[Dict[str, Any]]]:
-    """Encode one JSON case and return its current-turn image records."""
-    prompt, media_data = encode_messages(
-        case["messages"],
-        thinking_mode=case.get("thinking_mode") or thinking_mode,
-        context=case.get("context"),
-        reasoning_effort=case.get("reasoning_effort"),
-        return_multi_modal_data=True,
-    )
-    return prompt, media_data["images"]
 
 
 # ============================================================

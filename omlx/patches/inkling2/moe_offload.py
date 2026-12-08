@@ -17,7 +17,6 @@ from pathlib import Path
 
 import mlx.core as mx
 import mlx.nn as nn
-import numpy as np
 
 from ...scheduler import _sync_and_clear_cache
 from ..moe_expert_offload import (
@@ -25,7 +24,7 @@ from ..moe_expert_offload import (
     _GLUStoreView,
     _minimum_experts,
 )
-from ..moe_slot_cache import SlotCache
+from ..moe_slot_cache import SlotCache, run_slot_routed
 from .model import _NVFP4_DENOMINATOR, Inkling2Layer
 
 logger = logging.getLogger(__name__)
@@ -57,34 +56,16 @@ class OffloadedInkling2Experts(nn.Module):
         c = self.cache
         n_tok, k = inds.shape
         call = (inds.size, n_tok, c.n_experts)
-        ids = None
-        fits = n_tok * k <= c.capacity or n_tok == 1
+        z, fits = run_slot_routed(
+            c,
+            x,
+            inds,
+            lambda slots: c.glu.routes(x, slots, call),
+            lambda xe, slots: c.glu.routes(xe, slots[:, None], call)[:, 0],
+            resident_first=True,
+        )
         if not fits:
-            ids = inds.reshape(-1).tolist()
-            fits = len(set(ids)) <= c.capacity
-        if fits:
-            c.ensure(inds)
-            z = c.glu.routes(x, mx.take(c.map, inds), call)
-            return self._weighted(z, inds, weights, sorted_rows)
-
-        ids_np = np.asarray(ids, dtype=np.int64)
-        resident = np.zeros(c.n_experts, dtype=bool)
-        resident[list(c.slot_of)] = True
-        order = np.argsort(ids_np + c.n_experts * ~resident[ids_np], kind="stable")
-        sorted_ids = ids_np[order]
-        run_starts = np.concatenate(([0], np.flatnonzero(np.diff(sorted_ids)) + 1))
-        cuts = run_starts[:: c.capacity].tolist() + [len(ids)]
-        outs = []
-        for start, end in zip(cuts[:-1], cuts[1:]):
-            chunk = sorted_ids[start:end]
-            c.ensure_ids(np.unique(chunk).tolist())
-            slots = mx.take(c.map, mx.array(chunk, dtype=mx.int32))
-            xe = mx.take(x, mx.array(order[start:end] // k, dtype=mx.int32), axis=0)
-            o = c.glu.routes(xe, slots[:, None], call)[:, 0]
-            mx.eval(o)
-            outs.append(o)
-        inverse = mx.array(np.argsort(order, kind="stable"), dtype=mx.int32)
-        z = mx.take(mx.concatenate(outs), inverse, axis=0).reshape(n_tok, k, -1)
+            z = z.reshape(n_tok, k, -1)
         return self._weighted(z, inds, weights, sorted_rows)
 
 

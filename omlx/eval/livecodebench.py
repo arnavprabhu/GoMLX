@@ -12,16 +12,13 @@ module, temp file cleanup. Users are warned in the UI before running.
 
 import json
 import logging
-import os
 import re
-import subprocess
 import tempfile
-import time
 from pathlib import Path
 
 from .base import BaseBenchmark
 from .datasets import deterministic_sample, load_jsonl
-from .sandbox import limited_python_command
+from .sandbox import extract_python_code, run_sandboxed_python
 
 logger = logging.getLogger(__name__)
 
@@ -31,37 +28,7 @@ DATA_DIR = Path(__file__).parent / "data"
 EXEC_TIMEOUT_SECONDS = 30
 EXEC_MEMORY_LIMIT_BYTES = 256 * 1024 * 1024  # 256 MB
 
-
-def _extract_code(response: str) -> str:
-    """Extract Python code from model response.
-
-    Looks for ```python...``` blocks first, then ```...``` blocks,
-    then falls back to the entire response.
-    """
-    match = re.search(r"```python\s*\n(.*?)```", response, re.DOTALL)
-    if match:
-        return match.group(1).strip()
-
-    match = re.search(r"```\s*\n(.*?)```", response, re.DOTALL)
-    if match:
-        return match.group(1).strip()
-
-    lines = response.strip().split("\n")
-    code_lines = []
-    in_code = False
-    for line in lines:
-        if not in_code and (
-            line.startswith("def ")
-            or line.startswith("class ")
-            or line.startswith("import ")
-            or line.startswith("from ")
-            or line.startswith("#")
-        ):
-            in_code = True
-        if in_code:
-            code_lines.append(line)
-
-    return "\n".join(code_lines) if code_lines else response.strip()
+_extract_code = extract_python_code
 
 
 # Starter signatures use typing names such as `List`.
@@ -89,45 +56,13 @@ def _functional_script(code: str, item: dict) -> str:
 
 
 def _execute_code(code: str, stdin_input: str = "") -> tuple[str, bool, str]:
-    """Execute Python code in a subprocess with safety limits.
-
-    Returns:
-        (stdout, success, error_message)
-    """
-    with tempfile.NamedTemporaryFile(
-        mode="w", suffix=".py", delete=False
-    ) as f:
-        f.write(code)
-        tmp_path = f.name
-
-    try:
-        result = subprocess.run(
-            limited_python_command(
-                tmp_path, EXEC_MEMORY_LIMIT_BYTES, EXEC_TIMEOUT_SECONDS + 5
-            ),
-            input=stdin_input,
-            capture_output=True,
-            text=True,
-            timeout=EXEC_TIMEOUT_SECONDS,
-            env={
-                "PATH": os.environ.get("PATH", "/usr/bin:/usr/local/bin"),
-                "HOME": os.environ.get("HOME", "/tmp"),
-                "LANG": "en_US.UTF-8",
-            },
-        )
-        if result.returncode == 0:
-            return result.stdout, True, ""
-        else:
-            return result.stdout, False, result.stderr[:500]
-    except subprocess.TimeoutExpired:
-        return "", False, "Execution timed out"
-    except Exception as e:
-        return "", False, str(e)[:500]
-    finally:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
+    """Execute Python code in a subprocess with safety limits."""
+    return run_sandboxed_python(
+        code,
+        timeout=EXEC_TIMEOUT_SECONDS,
+        memory_limit_bytes=EXEC_MEMORY_LIMIT_BYTES,
+        stdin_input=stdin_input,
+    )
 
 
 class LiveCodeBenchBenchmark(BaseBenchmark):

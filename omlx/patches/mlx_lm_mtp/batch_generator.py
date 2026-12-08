@@ -448,6 +448,14 @@ def _cluster_shared_token(gen_batch: Any, tok: Any) -> Tuple[Any, Optional[int]]
     return mx.array(ids, dtype=mx.uint32), seed
 
 
+def _iter_model_wrappers(model: Any):
+    yield model
+    for attr in ("language_model", "_language_model"):
+        inner = getattr(model, attr, None)
+        if inner is not None and inner is not model:
+            yield inner
+
+
 def _drafter_for(model: Any) -> Optional[Any]:
     """Return the external block drafter attached to the model, if any.
 
@@ -456,12 +464,7 @@ def _drafter_for(model: Any) -> Optional[Any]:
     exposes ``depth``, ``target_layer_ids``, ``draft``, ``observe``,
     ``release`` and ``decode_scope`` (see omlx.speculative.dflash).
     """
-    candidates = [model]
-    for attr in ("language_model", "_language_model"):
-        inner = getattr(model, attr, None)
-        if inner is not None and inner is not model:
-            candidates.append(inner)
-    for candidate in candidates:
+    for candidate in _iter_model_wrappers(model):
         # Only an attribute attach_drafter actually set counts; a dynamic
         # __getattr__ (mocks, adapters) must not look like a drafter.
         drafter = inspect.getattr_static(candidate, "_omlx_drafter", None)
@@ -507,14 +510,9 @@ def _model_mtp_decode_enabled(model: Any) -> bool:
     attach MTP heads, but decode-time eligibility must not read that global:
     a later non-MTP load would otherwise disable already-loaded MTP models.
     """
-    candidates = [model]
-    for attr in ("language_model", "_language_model"):
-        inner = getattr(model, attr, None)
-        if inner is not None and inner is not model:
-            candidates.append(inner)
     return any(
         bool(getattr(candidate, "_omlx_mtp_decode_enabled", False))
-        for candidate in candidates
+        for candidate in _iter_model_wrappers(model)
     )
 
 
@@ -2469,12 +2467,7 @@ def _resolve_mtp_chain_depth(model: Any) -> Tuple[bool, int, bool]:
     draft steps on a per-cycle clone and keeps the persistent head cache
     committed-only, instead of trimming speculative entries afterwards.
     """
-    candidates = [model]
-    for attr in ("language_model", "_language_model"):
-        inner = getattr(model, attr, None)
-        if inner is not None and inner is not model:
-            candidates.append(inner)
-    for candidate in candidates:
+    for candidate in _iter_model_wrappers(model):
         if getattr(candidate, "_omlx_mtp_chain", False):
             depth = int(getattr(candidate, "_omlx_mtp_depth", 1) or 1)
             head_clone = bool(getattr(candidate, "_omlx_mtp_head_clone", False))
@@ -2491,15 +2484,10 @@ def _mtp_depth_fixed(model: Any) -> bool:
     drafter = _drafter_for(model)
     if drafter is not None:
         return not getattr(drafter, "adaptive", False)
-    candidates = [model]
-    for attr in ("language_model", "_language_model"):
-        inner = getattr(model, attr, None)
-        if inner is not None and inner is not model:
-            candidates.append(inner)
     return any(
         getattr(candidate, "_omlx_mtp_chain", False)
         and bool(getattr(candidate, "_omlx_mtp_depth_fixed", False))
-        for candidate in candidates
+        for candidate in _iter_model_wrappers(model)
     )
 
 
@@ -3710,13 +3698,16 @@ def _post_init_mtp(gen_batch: Any, *, verify_result=None, priming_offset=None) -
         state.chain = True
         state.depth = depth
         state.head_clone = head_clone
-        if sync is not None and not sync.is_leader:
-            # Rank zero sends the drafts at each cycle.
+        def _queue_seed():
             state.next_main = _ensure_uint32(next_main_tok)
             state.queue.append((int(main_tok.tolist()[0]), main_lp, "init"))
             state.queue.append(
                 (int(next_main_tok.tolist()[0]), next_main_lp.squeeze(0), "init")
             )
+
+        if sync is not None and not sync.is_leader:
+            # Rank zero sends the drafts at each cycle.
+            _queue_seed()
             gen_batch._omlx_mtp_state = state
             mx.random.seed(seed)
             return
@@ -3746,11 +3737,7 @@ def _post_init_mtp(gen_batch: Any, *, verify_result=None, priming_offset=None) -
             # verified part. The captured hidden of main_tok is the newest
             # context entry; next_main is the anchor.
             state.mtp_cache = []
-            state.next_main = _ensure_uint32(next_main_tok)
-            state.queue.append((int(main_tok.tolist()[0]), main_lp, "init"))
-            state.queue.append(
-                (int(next_main_tok.tolist()[0]), next_main_lp.squeeze(0), "init")
-            )
+            _queue_seed()
             drafter.draft([(gen_batch, state, captured, state.next_main, prev_buf)])
             gen_batch._omlx_mtp_state = state
             return
@@ -3766,11 +3753,7 @@ def _post_init_mtp(gen_batch: Any, *, verify_result=None, priming_offset=None) -
             state.head_history_primed = True
         else:
             state.mtp_cache = gen_batch.model.make_mtp_cache()
-        state.next_main = _ensure_uint32(next_main_tok)
-        state.queue.append((int(main_tok.tolist()[0]), main_lp, "init"))
-        state.queue.append(
-            (int(next_main_tok.tolist()[0]), next_main_lp.squeeze(0), "init")
-        )
+        _queue_seed()
         _chain_next_drafts(
             gen_batch,
             state,
@@ -3967,11 +3950,54 @@ def _mtp_batch_next(gen_batch: Any, batch_state: _MtpBatchState) -> Any:
     return _run_verify_cycle_batched(gen_batch, batch_state)
 
 
+def _emit_token_response(
+    gen_batch: Any,
+    idx: int,
+    uid: Any,
+    token_id: int,
+    logprobs_1d: Any,
+    stats: Optional["_MtpStats"] = None,
+) -> tuple[Any, Optional[str]]:
+    """Append ``token_id``, update stop/length state, and build a Response."""
+    Response = type(gen_batch).Response
+    finish_reason: Optional[str] = None
+    gen_batch.tokens[idx].append(token_id)
+    gen_batch._num_tokens[idx] += 1
+    if gen_batch._num_tokens[idx] >= gen_batch.max_tokens[idx]:
+        finish_reason = "length"
+    if gen_batch._matchers[idx].advance(token_id):
+        finish_reason = "stop"
+    if finish_reason is not None:
+        if stats is not None:
+            _log_mtp_stats(uid, stats, finish_reason)
+        return (
+            Response(
+                uid=uid,
+                token=token_id,
+                logprobs=logprobs_1d,
+                finish_reason=finish_reason,
+                prompt_cache=gen_batch.extract_cache(idx),
+                all_tokens=gen_batch.tokens[idx],
+            ),
+            finish_reason,
+        )
+    return (
+        Response(
+            uid=uid,
+            token=token_id,
+            logprobs=logprobs_1d,
+            finish_reason=None,
+            prompt_cache=None,
+            all_tokens=None,
+        ),
+        None,
+    )
+
+
 def _emit_ragged_responses(
     gen_batch: Any, batch_state: _MtpBatchState, per_row: dict[Any, list]
 ) -> list[Any]:
     """Emit ordered runs, stopping each UID at its first terminal token."""
-    Response = type(gen_batch).Response
     keep: list[int] = []
     responses: list[Any] = []
     finished_uids: list[Any] = []
@@ -3985,39 +4011,19 @@ def _emit_ragged_responses(
         for token_id, logprobs_1d, source in toks:
             if state is not None:
                 _bump_emit_stat(state, source)
-            finish_reason: Optional[str] = None
-            gen_batch.tokens[idx].append(token_id)
-            gen_batch._num_tokens[idx] += 1
-            if gen_batch._num_tokens[idx] >= gen_batch.max_tokens[idx]:
-                finish_reason = "length"
-            if gen_batch._matchers[idx].advance(token_id):
-                finish_reason = "stop"
+            response, finish_reason = _emit_token_response(
+                gen_batch,
+                idx,
+                uid,
+                token_id,
+                logprobs_1d,
+                None if state is None else state.stats,
+            )
+            responses.append(response)
             if finish_reason is not None:
-                responses.append(
-                    Response(
-                        uid=uid,
-                        token=token_id,
-                        logprobs=logprobs_1d,
-                        finish_reason=finish_reason,
-                        prompt_cache=gen_batch.extract_cache(idx),
-                        all_tokens=gen_batch.tokens[idx],
-                    )
-                )
-                if state is not None:
-                    _log_mtp_stats(uid, state.stats, finish_reason)
                 finished_uids.append(uid)
                 row_finished = True
                 break
-            responses.append(
-                Response(
-                    uid=uid,
-                    token=token_id,
-                    logprobs=logprobs_1d,
-                    finish_reason=None,
-                    prompt_cache=None,
-                    all_tokens=None,
-                )
-            )
         if not row_finished:
             keep.append(idx)
 
@@ -4873,6 +4879,17 @@ def _run_verify_cycle_chain(
         dspark = _dspark_host(gen_batch.model)
         prepare_block = getattr(dspark, "dspark_prepare_block", None)
 
+    def _predraft_or_prepare(packet, m_arr, anchor, *, greedy: bool):
+        nonlocal predrafted, prepared_block
+        if can_predraft:
+            predrafted = _predraft(
+                gen_batch, state, drafter, captured, packet, m_arr, anchor
+            )
+        elif prepare_block is not None:
+            prepared_block = _queue_dspark_block(
+                dspark, prepare_block, gen_batch, state, hidden, packet, k, greedy=greedy
+            )
+
     if k == 0:
         # Depth-0 cycle (controller escape hatch): the forward above was a
         # plain 1-token step at [next_main]; sample its next token and emit
@@ -4894,27 +4911,7 @@ def _run_verify_cycle_chain(
             matches = (targets[:k] == state.drafts.astype(mx.int32)).astype(mx.int32)
             m_arr = mx.cumprod(matches).sum().reshape(1)
             host_arr = mx.concatenate([m_arr, targets, state.drafts.astype(mx.int32)])
-            if can_predraft:
-                predrafted = _predraft(
-                    gen_batch,
-                    state,
-                    drafter,
-                    captured,
-                    host_arr,
-                    m_arr,
-                    mx.take(targets, m_arr),
-                )
-            elif prepare_block is not None:
-                prepared_block = _queue_dspark_block(
-                    dspark,
-                    prepare_block,
-                    gen_batch,
-                    state,
-                    hidden,
-                    host_arr,
-                    k,
-                    greedy=True,
-                )
+            _predraft_or_prepare(host_arr, m_arr, mx.take(targets, m_arr), greedy=True)
             host = host_arr.tolist()
         else:
             host = greedy_result
@@ -4951,27 +4948,13 @@ def _run_verify_cycle_chain(
                     state.drafts,
                     state.draft_accept_lps,
                 )
-            if can_predraft:
-                m_arr = result[:1]
-                anchor = mx.where(
-                    m_arr < k,
-                    mx.take(result[k + 1 : 2 * k + 1], mx.minimum(m_arr, k - 1)),
-                    result[2 * k + 1 : 2 * k + 2],
-                )
-                predrafted = _predraft(
-                    gen_batch, state, drafter, captured, result, m_arr, anchor
-                )
-            elif prepare_block is not None:
-                prepared_block = _queue_dspark_block(
-                    dspark,
-                    prepare_block,
-                    gen_batch,
-                    state,
-                    hidden,
-                    result,
-                    k,
-                    greedy=False,
-                )
+            m_arr = result[:1]
+            anchor = mx.where(
+                m_arr < k,
+                mx.take(result[k + 1 : 2 * k + 1], mx.minimum(m_arr, k - 1)),
+                result[2 * k + 1 : 2 * k + 2],
+            )
+            _predraft_or_prepare(result, m_arr, anchor, greedy=False)
             verify_packet = result.tolist()
             if not verify_packet[-1]:
                 # The dense redraw can choose a different row or correction.
@@ -5006,26 +4989,25 @@ def _run_verify_cycle_chain(
     # token is a fair emit for the correction slot.
     m_gpu = m
     clamp = getattr(gen_batch.model, "mtp_clamp_accept", None)
-    if m < k:
-        if callable(clamp):
-            clamped = int(clamp(gen_batch.prompt_cache, m, k))
-            if clamped < m:
-                m = clamped
-                emit_last_id = draft_ids[m]
-                emit_last_lp = combined_lp[m]
+
+    def _cap_m(new_m: int, *, re_clamp: bool = False) -> None:
+        nonlocal m, emit_last_id, emit_last_lp
+        if new_m >= m:
+            return
+        m = int(clamp(gen_batch.prompt_cache, new_m, k)) if (re_clamp and callable(clamp)) else new_m
+        m = min(m, new_m)
+        emit_last_id = draft_ids[m]
+        emit_last_lp = combined_lp[m]
+
+    if m < k and callable(clamp):
+        _cap_m(int(clamp(gen_batch.prompt_cache, m, k)))
 
     # Apply boundary alignment after the rollback clamp so its final accepted
     # count remains authoritative. If alignment itself requires more rollback,
     # re-run the model clamp against the shorter accepted prefix.
     to_boundary = _tokens_to_commit_boundary(gen_batch)
     if 0 < to_boundary < m:
-        m = to_boundary
-        if callable(clamp):
-            clamped = int(clamp(gen_batch.prompt_cache, m, k))
-            if clamped < m:
-                m = clamped
-        emit_last_id = draft_ids[m]
-        emit_last_lp = combined_lp[m]
+        _cap_m(to_boundary, re_clamp=True)
 
     remaining = gen_batch.max_tokens[0] - gen_batch._num_tokens[0]
     limit = max(0, remaining - 1)
@@ -5036,10 +5018,7 @@ def _run_verify_cycle_chain(
         if matcher.advance(token):
             limit = min(limit, j)
             break
-    if limit < m:
-        m = limit
-        emit_last_id = draft_ids[m]
-        emit_last_lp = combined_lp[m]
+    _cap_m(limit)
 
     if sync is not None:
         m, emit_last_id, seed = sync.share_cycle_result(m, emit_last_id)
@@ -5626,31 +5605,10 @@ def _emit_response(
     callers (BatchGenerator, scheduler, response stream) see the same
     contract as the unmodified next().
     """
-    Response = type(gen_batch).Response
-
-    finish_reason: Optional[str] = None
-
-    gen_batch.tokens[0].append(token_id)
-    gen_batch._num_tokens[0] += 1
-    if gen_batch._num_tokens[0] >= gen_batch.max_tokens[0]:
-        finish_reason = "length"
-
-    if gen_batch._matchers[0].advance(token_id):
-        finish_reason = "stop"
-
+    response, finish_reason = _emit_token_response(
+        gen_batch, 0, gen_batch.uids[0], token_id, logprobs_1d, stats
+    )
     if finish_reason is not None:
-        prompt_cache = gen_batch.extract_cache(0)
-        all_tokens = gen_batch.tokens[0]
-        response = Response(
-            uid=gen_batch.uids[0],
-            token=token_id,
-            logprobs=logprobs_1d,
-            finish_reason=finish_reason,
-            prompt_cache=prompt_cache,
-            all_tokens=all_tokens,
-        )
-        if stats is not None:
-            _log_mtp_stats(gen_batch.uids[0], stats, finish_reason)
         # Drop state *before* filter([]) so the patched_filter epilogue
         # doesn't double-log when the standard finish path already logged.
         if hasattr(gen_batch, "_omlx_mtp_state"):
@@ -5659,15 +5617,4 @@ def _emit_response(
             except AttributeError:
                 pass
         gen_batch.filter([])
-        return [response]
-
-    return [
-        Response(
-            uid=gen_batch.uids[0],
-            token=token_id,
-            logprobs=logprobs_1d,
-            finish_reason=None,
-            prompt_cache=None,
-            all_tokens=None,
-        )
-    ]
+    return [response]

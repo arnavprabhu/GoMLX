@@ -9,6 +9,8 @@ import mlx.core as mx
 
 from ... import checkpoint
 from ...tensors import unpack
+from .._stage_base import BaseWeights
+from .._stage_base import depthwise_conv as _shared_depthwise_conv
 
 
 class Linear:
@@ -28,23 +30,8 @@ class Linear:
         return x @ self.weight.T
 
 
-class Weights:
+class Weights(BaseWeights):
     """Lazy checkpoint tensors under one name prefix, with their quantization."""
-
-    def __init__(self, arrays: dict[str, mx.array], config: dict[str, Any], root: str):
-        self.arrays, self.config, self.root = arrays, config, root
-
-    def at(self, path: str) -> Weights:
-        return Weights(self.arrays, self.config, f"{self.root}{path}.")
-
-    def __contains__(self, name: str) -> bool:
-        return self.root + name in self.arrays
-
-    def __getitem__(self, name: str) -> mx.array:
-        return self.arrays[self.root + name]
-
-    def quantization(self, name: str) -> dict[str, Any] | None:
-        return checkpoint.quantization(self.config, self.root + name)
 
     def float32(self, name: str) -> mx.array:
         """A linear weight in float32; a quantized one is not rounded."""
@@ -139,13 +126,5 @@ def stacked_sum(x: mx.array) -> mx.array:
 
 
 def depthwise_conv(x: mx.array, taps: mx.array, dilation: int) -> mx.array:
-    """Causal depthwise conv of [1, rows, C] with float32 ``taps`` [C, K].
-
-    The taps add up in float32 in order and round once, like the host conv.
-    """
-    rows = x.shape[1] - (taps.shape[1] - 1) * dilation
-    acc = x[:, :rows].astype(mx.float32) * taps[:, 0]
-    for i in range(1, taps.shape[1]):
-        lo = i * dilation
-        acc = acc + x[:, lo : lo + rows].astype(mx.float32) * taps[:, i]
-    return acc.astype(x.dtype)
+    """Causal depthwise conv of [1, rows, C] with float32 ``taps`` [C, K]."""
+    return _shared_depthwise_conv(x, taps, dilation)

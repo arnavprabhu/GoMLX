@@ -35,6 +35,32 @@ inline float read_kv(W window, P pooled,
     const size_t base = size_t(row) * (dim + dim / 32);
     return ldexp(rounded_fp8(window[base + d]), reuse ? window_exp : int(window[base + dim + d / 32]) - 127);
 }
+#define _KV_DECODE_SETUP \
+    constexpr bool REUSE = D == 32 || D == 64 || D == 128 || D == 256 || D == 512; \
+    const int first = lane * (D / 32); \
+    const size_t row_base = size_t(row) * (compressed ? (D / 2 + D / 16) : (D + D / 32)); \
+    const float pooled_scale = REUSE && compressed ? rounded_fp8(pooled[row_base + D / 2 + first / 16]) : 0.0f; \
+    const int window_exp = REUSE && !compressed ? int(window[row_base + D + first / 32]) - 127 : 0
+#define _KV_SOFTMAX_ACCUM(CHUNK_N, SCORES_IDX, PROB_OFF, PROB_ARR) \
+    float denominator = 0.0f; \
+    for (uint j = lane; j < uint(CHUNK_N); j += 32) { \
+        const float p = exp(scores[(SCORES_IDX) + j] - maximum); \
+        denominator += p; \
+        (PROB_ARR)[(PROB_OFF) + j] = float(bfloat16_t(p)); \
+    } \
+    denominator = simd_sum(denominator); \
+    simdgroup_barrier(mem_flags::mem_threadgroup); \
+    float acc[D / 32]; \
+    for (int v = 0; v < D / 32; ++v) acc[v] = 0.0f; \
+    for (int j = 0; j < int(CHUNK_N); ++j) { \
+        const int slot = int(block) * int(CHUNK_N) + j; \
+        const bool compressed = slot >= W; \
+        const int row = slot >= W + C ? -1 : compressed ? ci[query * C + slot - W] : wi[query * W + slot]; \
+        if (row < 0 || row >= (compressed ? NC : NW)) continue; \
+        _KV_DECODE_SETUP; \
+        const float p = (PROB_ARR)[(PROB_OFF) + j]; \
+        for (int v = 0; v < D / 32; ++v) acc[v] = fma(p, read_kv(window, pooled, row, first + v, D, compressed, pooled_scale, window_exp, REUSE), acc[v]); \
+    }
 """
 
 _FUSED = r"""
@@ -51,11 +77,7 @@ _FUSED = r"""
         const int row = slot >= W + C ? -1 : compressed ? ci[query * C + slot - W] : wi[query * W + slot];
         float score = -INFINITY;
         if (row >= 0 && row < (compressed ? NC : NW)) {
-            constexpr bool REUSE = D == 32 || D == 64 || D == 128 || D == 256 || D == 512;
-            const int first = lane * (D / 32);
-            const size_t row_base = size_t(row) * (compressed ? (D / 2 + D / 16) : (D + D / 32));
-            const float pooled_scale = REUSE && compressed ? rounded_fp8(pooled[row_base + D / 2 + first / 16]) : 0.0f;
-            const int window_exp = REUSE && !compressed ? int(window[row_base + D + first / 32]) - 127 : 0;
+            _KV_DECODE_SETUP;
             float dot = 0.0f;
             for (int v = 0; v < D / 32; ++v) dot = fma(qv[v], read_kv(window, pooled, row, first + v, D, compressed, pooled_scale, window_exp, REUSE), dot);
             score = simd_sum(dot) * scalep[0];
@@ -68,29 +90,7 @@ _FUSED = r"""
     maximum = -1e30f;
     for (uint b = lane; b <= min(block | uint(64 / CHUNK - 1), uint(NB - 1)); b += 32) maximum = max(maximum, maxima[b]);
     maximum = simd_max(maximum);
-    float denominator = 0.0f;
-    for (uint j = lane; j < CHUNK; j += 32) {
-        const float p = exp(scores[block * CHUNK + j] - maximum);
-        denominator += p;
-        probabilities[block * CHUNK + j] = float(bfloat16_t(p));
-    }
-    denominator = simd_sum(denominator);
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    float acc[D / 32];
-    for (int v = 0; v < D / 32; ++v) acc[v] = 0.0f;
-    for (int j = 0; j < CHUNK; ++j) {
-        const int slot = int(block) * CHUNK + j;
-        const bool compressed = slot >= W;
-        const int row = slot >= W + C ? -1 : compressed ? ci[query * C + slot - W] : wi[query * W + slot];
-        if (row < 0 || row >= (compressed ? NC : NW)) continue;
-        constexpr bool REUSE = D == 32 || D == 64 || D == 128 || D == 256 || D == 512;
-        const int first = lane * (D / 32);
-        const size_t row_base = size_t(row) * (compressed ? (D / 2 + D / 16) : (D + D / 32));
-        const float pooled_scale = REUSE && compressed ? rounded_fp8(pooled[row_base + D / 2 + first / 16]) : 0.0f;
-        const int window_exp = REUSE && !compressed ? int(window[row_base + D + first / 32]) - 127 : 0;
-        const float p = probabilities[block * CHUNK + j];
-        for (int v = 0; v < D / 32; ++v) acc[v] = fma(p, read_kv(window, pooled, row, first + v, D, compressed, pooled_scale, window_exp, REUSE), acc[v]);
-    }
+    _KV_SOFTMAX_ACCUM(CHUNK, block * CHUNK, block * CHUNK, probabilities)
     const size_t out_base = ((size_t(query) * H + head) * NB + block) * (D + 2);
     for (int v = 0; v < D / 32; ++v) partial[out_base + lane * (D / 32) + v] = acc[v];
     if (lane == 0) { partial[out_base + D] = maximum; partial[out_base + D + 1] = denominator; }
@@ -114,12 +114,7 @@ _SCORES = r"""
             ? ci[query * C + slot - W] : wi[query * W + slot];
         float score = -INFINITY;
         if (row >= 0 && row < (compressed ? NC : NW)) {
-
-            constexpr bool REUSE = D == 32 || D == 64 || D == 128 || D == 256 || D == 512;
-            const int first = lane * (D / 32);
-            const size_t row_base = size_t(row) * (compressed ? (D / 2 + D / 16) : (D + D / 32));
-            const float pooled_scale = REUSE && compressed ? rounded_fp8(pooled[row_base + D / 2 + first / 16]) : 0.0f;
-            const int window_exp = REUSE && !compressed ? int(window[row_base + D + first / 32]) - 127 : 0;
+            _KV_DECODE_SETUP;
             float dot = 0.0f;
             for (int v = 0; v < D / 32; ++v) {
                 const int d = lane * (D / 32) + v;
@@ -146,34 +141,7 @@ _VALUES = r"""
     for (uint b = lane; b <= min(block | 3u, uint(NB - 1)); b += 32) maximum = max(maximum, maxima[base + b]);
     maximum = simd_max(maximum);
     threadgroup float probabilities[4 * 16];
-    float denominator = 0.0f;
-    for (uint j = lane; j < 16; j += 32) {
-        const float p = exp(scores[(base + block) * 16 + j] - maximum);
-        denominator += p;
-        probabilities[sg * 16 + j] = float(bfloat16_t(p));
-    }
-    denominator = simd_sum(denominator);
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    float acc[D / 32];
-    for (int v = 0; v < D / 32; ++v) acc[v] = 0.0f;
-    for (int j = 0; j < 16; ++j) {
-        const int slot = int(block) * 16 + j;
-        const bool compressed = slot >= W;
-        const int row = slot >= W + C ? -1 : compressed
-            ? ci[query * C + slot - W] : wi[query * W + slot];
-        if (row < 0 || row >= (compressed ? NC : NW)) continue;
-
-            constexpr bool REUSE = D == 32 || D == 64 || D == 128 || D == 256 || D == 512;
-            const int first = lane * (D / 32);
-            const size_t row_base = size_t(row) * (compressed ? (D / 2 + D / 16) : (D + D / 32));
-            const float pooled_scale = REUSE && compressed ? rounded_fp8(pooled[row_base + D / 2 + first / 16]) : 0.0f;
-            const int window_exp = REUSE && !compressed ? int(window[row_base + D + first / 32]) - 127 : 0;
-        const float p = probabilities[sg * 16 + j];
-        for (int v = 0; v < D / 32; ++v) {
-            const int d = lane * (D / 32) + v;
-            acc[v] = fma(p, read_kv(window, pooled, row, d, D, compressed, pooled_scale, window_exp, REUSE), acc[v]);
-        }
-    }
+    _KV_SOFTMAX_ACCUM(16, (base + block) * 16, sg * 16, probabilities)
     const size_t out = (base + block) * (D + 2);
     for (int v = 0; v < D / 32; ++v) partial[out + lane * (D / 32) + v] = acc[v];
     if (lane == 0) {
@@ -202,7 +170,6 @@ _MERGE = r"""
     denominator += exp(float(sink[head]) - maximum);
     out[(query * H + head) * D + d] = T(acc / denominator);
 """
-
 
 # The tensor-unit path saves about 2.4 us per query over the native kernel on
 # M5 Max and decoding a pooled row costs about 3 ns, so it needs at least one
@@ -313,6 +280,16 @@ def _kernel(stage):
     )
 
 
+def _normalize_packed_inputs(window, pooled, wi, ci, scale=None):
+    w_arr = window if window.size else mx.zeros((1,), mx.uint8)
+    p_arr = pooled if pooled.size else mx.zeros((1,), mx.uint8)
+    wi_arr = wi.astype(mx.int32) if wi.size else mx.zeros((1,), mx.int32)
+    ci_arr = ci.astype(mx.int32) if ci.size else mx.zeros((1,), mx.int32)
+    if scale is None:
+        return w_arr, p_arr, wi_arr, ci_arr
+    return w_arr, p_arr, wi_arr, ci_arr, mx.array([scale])
+
+
 def rounded_packed_attention(q, window, pooled, wi, ci, sink, scale):
     """Read packed KV directly with the official 64-key BF16 PV boundary.
 
@@ -335,11 +312,7 @@ def rounded_packed_attention(q, window, pooled, wi, ci, sink, scale):
         [heads, wi.shape[-1], ci.shape[-1], window.shape[1], pooled.shape[1], blocks],
         mx.int32,
     )
-    window = window if window.size else mx.zeros((1,), mx.uint8)
-    pooled = pooled if pooled.size else mx.zeros((1,), mx.uint8)
-    wi = wi.astype(mx.int32) if wi.size else mx.zeros((1,), mx.int32)
-    ci = ci.astype(mx.int32) if ci.size else mx.zeros((1,), mx.int32)
-    scale = mx.array([scale])
+    window, pooled, wi, ci, scale = _normalize_packed_inputs(window, pooled, wi, ci, scale)
     merge_meta = mx.array([heads, blocks], mx.int32)
     # Share a single contiguous input between the score and value stages.
     window, pooled = mx.contiguous(window), mx.contiguous(pooled)
@@ -382,11 +355,7 @@ def _fused_attention(q, window, pooled, wi, ci, sink, scale):
     meta = mx.array(
         [heads, window_slots, pooled_slots, window.shape[1], pooled.shape[1]], mx.int32
     )
-    window = window if window.size else mx.zeros((1,), mx.uint8)
-    pooled = pooled if pooled.size else mx.zeros((1,), mx.uint8)
-    wi = wi.astype(mx.int32) if wi.size else mx.zeros((1,), mx.int32)
-    ci = ci.astype(mx.int32) if ci.size else mx.zeros((1,), mx.int32)
-    scale = mx.array([scale])
+    window, pooled, wi, ci, scale = _normalize_packed_inputs(window, pooled, wi, ci, scale)
     merge_meta = mx.array([heads, blocks], mx.int32)
     partial = _kernel("fused")(
         inputs=[q, window, pooled, wi, ci, meta, scale],

@@ -43,6 +43,35 @@
 >
 > *oMLX 将 KV 缓存持久化在热内存层和冷 SSD 层之间。即使对话中途上下文发生变化，所有历史上下文仍然保留在缓存中，可跨请求复用，让本地 LLM 在配合 Claude Code 等工具做实际编码时真正变得可用。这就是我做 oMLX 的原因。*
 
+---
+
+## GoMLX 性能优化、代码精简与工程验证
+
+### Apple M5 Pro 性能优化
+
+- **SSD 缓存 LRU 扫描提速高达 1,222 倍**：`85.56 ms -> 0.070 ms`
+- **`BatchTurboQuantKVCache` 核心操作提速**：`make_mask` 提速 **143x**，`extract` 提速 **56.5x**
+- **冷启动导入提速 13x–53x**：显著加快 `turboquant_kv`、`tts`、`scheduler` 模块导入
+- **前缀索引与冷未命中（cold miss）提速 26x–27x**
+- **代码流式工具调用过滤提速 22.3x**
+- **`Affine4KVCache` 注意力回退路径提速 11x**
+- **Prefill 容量预留提速 9x**
+- **逐 Token SSE 编码提速 4.5x–6.1x**
+
+### 代码库精简
+
+- 通过共享 Metal、层（layer）、引擎（engine）、评估（eval）与 Web 抽象，净删减 **-27,572** 行生产代码（跨越 **254** 个文件累计删减 **-52,600** 行），同时保持全部测试通过。
+
+### 形式化验证（`tests/formal/`）
+
+- 使用 Z3 SMT 求解器在运行时、缓存、量化、Metal 内核及流式解析器中形式化证明了 **70 条 Z3 SMT 不变量**，并完成 **18 项经实测验证的 Bug 修复**（包括 4 项已重新编译的 C++/Metal 内核修复：`t5_qmv` bf16/f32、`t5_qmv_wide` M=0/1、`sym_dequant` 内存连续性、`oq_a8` layout-0）。
+
+### 基于属性的测试（`tests/property/`）
+
+- 构建了 **80 个 Hypothesis 属性测试与状态机**，覆盖 **13 个子系统 / 59 个缺陷家族**下的全部 **2,732 个历史 Bug 修复提交（100% 覆盖率）**（通过 `tests/property/bug_catalog_manifest.json` 强制校验），并额外发现及修复了 **3** 个新缺陷。
+
+---
+
 ## 安装
 
 ### macOS 应用

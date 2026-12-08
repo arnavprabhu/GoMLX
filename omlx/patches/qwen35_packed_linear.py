@@ -29,8 +29,6 @@ directly skips it and calls the module instead.
 from __future__ import annotations
 
 import logging
-import os
-import re
 import time
 from typing import Any
 
@@ -38,6 +36,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from ..custom_kernels import nax_skinny_qmm
+from ._shared_metal import MLX_UTILS_HEADERS, read_mlx_headers
 from .qwen35_verify_qmm import _is_armed as _verify_armed
 
 logger = logging.getLogger(__name__)
@@ -310,22 +309,11 @@ _GEMM_SOURCE = """
 """
 
 
+_STEEL_HEADERS = ("mlx/backend/metal/kernels/steel/gemm/nax.h",)
+
+
 def _steel_header() -> str:
-    """MLX's steel NAX tile headers, inlined for a JIT kernel."""
-    root = os.path.join(
-        os.path.dirname(mx.__file__), "include", "mlx", "backend", "metal", "kernels"
-    )
-    parts = []
-    for rel in (
-        "steel/defines.h",
-        "steel/utils/type_traits.h",
-        "steel/utils/integral_constant.h",
-        "steel/gemm/nax.h",
-    ):
-        with open(os.path.join(root, rel)) as f:
-            text = f.read().replace("#pragma once", "")
-        parts.append(re.sub(r'#include\s+"mlx/[^"]+"', "", text))
-    return "\n".join(parts)
+    return read_mlx_headers(_STEEL_HEADERS, skip=MLX_UTILS_HEADERS) or ""
 
 
 def _kernels():

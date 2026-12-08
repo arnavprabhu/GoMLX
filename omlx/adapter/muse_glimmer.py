@@ -29,10 +29,10 @@ import logging
 import re
 from typing import Any
 
-from ..utils.tokenizer import create_streaming_detokenizer
 from .output_parser import (
+    BaseChannelOutputParserSession,
+    ChannelProtocolSplitter,
     OutputParserFinalizeResult,
-    OutputParserTokenResult,
 )
 
 logger = logging.getLogger(__name__)
@@ -69,56 +69,19 @@ _PARAM_RE = re.compile(
 )
 
 
-class _MuseChannelSplitter:
+class _MuseChannelSplitter(ChannelProtocolSplitter):
     """Streaming splitter for the ``<|start|>``/``<|message|>`` protocol."""
 
-    def __init__(self) -> None:
-        self._buffer = ""
-        self._channel: str | None = None  # None = reading a header
-        self._head = ""
-        self._think_open = False
-        self.stopped = False
-
-    def _partial_suffix_len(self, text: str) -> int:
-        max_len = min(len(text), max(len(m) for m in _MUSE_MARKERS) - 1)
-        for size in range(max_len, 0, -1):
-            suffix = text[-size:]
-            if any(m.startswith(suffix) for m in _MUSE_MARKERS):
-                return size
-        return 0
-
-    def _emit_body(self, text: str) -> tuple[str, str]:
-        if not text:
-            return "", ""
-        if self._channel in ("text", "thinking"):
-            # Thinking flows to BOTH channels wrapped in <think> markers
-            # (minimax pattern): the scheduler accumulates only
-            # visible_text into request.output_text, and the API layer
-            # extracts reasoning_content from the <think> block there.
-            return text, text
-        if self._channel == "tool":
-            return "", ""
-        # Header: buffer until <|message|> classifies it — but bail out to
-        # the text channel if it grows implausibly long (off-protocol).
-        self._head += text
-        if len(self._head) > _HEAD_FLUSH_LIMIT:
-            head, self._head = self._head, ""
-            self._channel = "text"
-            return head, head
-        return "", ""
+    _markers = _MUSE_MARKERS
+    _head_flush_limit = _HEAD_FLUSH_LIMIT
 
     def _close_channel(self) -> tuple[str, str]:
-        stream = visible = ""
-        if self._think_open:
-            stream += "</think>"
-            visible += "</think>"
-            self._think_open = False
+        stream, visible = self._close_think()
         self._channel = None
         self._head = ""
         return stream, visible
 
     def _handle_marker(self, marker: str) -> tuple[str, str]:
-        stream = visible = ""
         if marker == _MUSE_MESSAGE:
             head, self._head = self._head, ""
             match = _RECIPIENT_RE.search(head)
@@ -126,86 +89,20 @@ class _MuseChannelSplitter:
             if recipient == "self":
                 self._channel = "thinking"
                 if not self._think_open:
-                    stream += "<think>"
-                    visible += "<think>"
                     self._think_open = True
-            elif recipient is None or recipient == "user":
-                if self._think_open:
-                    # A text message after an unterminated thinking message
-                    # still closes the visible thinking span.
-                    stream += "</think>"
-                    visible += "</think>"
-                    self._think_open = False
-                self._channel = "text"
-            else:
-                if self._think_open:
-                    stream += "</think>"
-                    visible += "</think>"
-                    self._think_open = False
-                self._channel = "tool"
-        elif marker == _MUSE_EOM:
-            s, v = self._close_channel()
-            stream += s
-            visible += v
-        elif marker in (_MUSE_EOT, _MUSE_END_OF_TEXT):
-            s, v = self._close_channel()
-            stream += s
-            visible += v
+                    return "<think>", "<think>"
+                return "", ""
+            stream, visible = self._close_think()
+            self._channel = (
+                "text" if recipient is None or recipient == "user" else "tool"
+            )
+            return stream, visible
+        if marker in (_MUSE_EOT, _MUSE_END_OF_TEXT):
             self.stopped = True
-        elif marker == _MUSE_START:
-            # Start of the next message header. Reaching this from inside a
-            # body (no <|eom|>) is off-protocol; close the channel anyway.
-            s, v = self._close_channel()
-            stream += s
-            visible += v
-        return stream, visible
-
-    def feed(self, text: str) -> tuple[str, str]:
-        if not text:
-            return "", ""
-        self._buffer += text
-        stream = visible = ""
-        while True:
-            first_idx = -1
-            first_marker = None
-            for marker in _MUSE_MARKERS:
-                idx = self._buffer.find(marker)
-                if idx >= 0 and (first_idx < 0 or idx < first_idx):
-                    first_idx = idx
-                    first_marker = marker
-            if first_marker is None:
-                break
-            s, v = self._emit_body(self._buffer[:first_idx])
-            stream += s
-            visible += v
-            m_s, m_v = self._handle_marker(first_marker)
-            stream += m_s
-            visible += m_v
-            self._buffer = self._buffer[first_idx + len(first_marker) :]
-
-        keep = self._partial_suffix_len(self._buffer)
-        ready = self._buffer[: len(self._buffer) - keep]
-        self._buffer = self._buffer[len(self._buffer) - keep :]
-        s, v = self._emit_body(ready)
-        return stream + s, visible + v
-
-    def finish(self) -> tuple[str, str]:
-        stream = visible = ""
-        s, v = self._emit_body(self._buffer)
-        stream += s
-        visible += v
-        self._buffer = ""
-        # An unclassified header at end-of-generation is flushed as text so
-        # nothing the model produced is ever dropped.
-        head, self._head = self._head, ""
-        if head:
-            stream += head
-            visible += head
-        if self._think_open:
-            stream += "</think>"
-            visible += "</think>"
-            self._think_open = False
-        return stream, visible
+            return self._close_channel()
+        if marker in (_MUSE_EOM, _MUSE_START):
+            return self._close_channel()
+        return "", ""
 
 
 def _tool_param_schemas(tools: list[dict] | None) -> dict[str, dict[str, Any]]:
@@ -313,7 +210,7 @@ def _extract_tool_calls(
     return tool_calls
 
 
-class MuseGlimmerOutputParserSession:
+class MuseGlimmerOutputParserSession(BaseChannelOutputParserSession):
     """Parser session for Muse Glimmer channel output (thinking / text / tool)."""
 
     def __init__(
@@ -322,51 +219,11 @@ class MuseGlimmerOutputParserSession:
         model_path: str | None = None,
         tools: list[dict] | None = None,
     ):
-        self._tokenizer = tokenizer
+        super().__init__(tokenizer, _MuseChannelSplitter(), model_path=model_path)
         self._tools = tools
-        self._raw_text = ""
-        self._splitter = _MuseChannelSplitter()
-        self._detokenizer = create_streaming_detokenizer(tokenizer, model_path)
-        if self._detokenizer is not None:
-            self._detokenizer.reset()
-
-    def _decode_token(self, token_id: int) -> str:
-        if self._detokenizer is not None:
-            self._detokenizer.add_token(token_id)
-            return self._detokenizer.last_segment
-        try:
-            return self._tokenizer.decode([token_id], skip_special_tokens=False)
-        except TypeError:
-            return self._tokenizer.decode([token_id])
-
-    def process_token(self, token_id: int) -> OutputParserTokenResult:
-        if self._splitter.stopped:
-            return OutputParserTokenResult(is_stop=True, record_token=False)
-        decoded_text = self._decode_token(token_id)
-        self._raw_text += decoded_text
-        stream_text, visible_text = self._splitter.feed(decoded_text)
-        is_stop = self._splitter.stopped
-        return OutputParserTokenResult(
-            stream_text=stream_text,
-            visible_text=visible_text,
-            is_stop=is_stop,
-            record_token=not is_stop,
-        )
 
     def finalize(self) -> OutputParserFinalizeResult:
-        stream_text = ""
-        visible_text = ""
-        if self._detokenizer is not None and not self._splitter.stopped:
-            self._detokenizer.finalize()
-            final_text = self._detokenizer.last_segment
-            if final_text:
-                self._raw_text += final_text
-                s, v = self._splitter.feed(final_text)
-                stream_text += s
-                visible_text += v
-        s, v = self._splitter.finish()
-        stream_text += s
-        visible_text += v
+        stream_text, visible_text = self._finalize_channel_stream()
 
         tool_calls = _extract_tool_calls(self._raw_text, self._tools)
         return OutputParserFinalizeResult(

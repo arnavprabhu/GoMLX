@@ -12,17 +12,27 @@ Provides multiple engine implementations:
 Also re-exports core engine components for backwards compatibility.
 """
 
-# Re-export from parent engine.py for backwards compatibility
-from ..engine_core import AsyncEngineCore, EngineConfig, EngineCore
-from .base import BaseEngine, BaseNonStreamingEngine, GenerationOutput
-from .batched import BatchedEngine
-from .decision import DecisionEngine
-from .embedding import EmbeddingEngine
-from .reranker import RerankerEngine
-from .stt import STTEngine
-from .sts import STSEngine
-from .tts import TTSEngine
-from .vlm import VLMBatchedEngine
+from __future__ import annotations
+
+import importlib
+from typing import Any
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "EngineCore": ("omlx.engine_core", "EngineCore"),
+    "AsyncEngineCore": ("omlx.engine_core", "AsyncEngineCore"),
+    "EngineConfig": ("omlx.engine_core", "EngineConfig"),
+    "BaseEngine": ("omlx.engine.base", "BaseEngine"),
+    "BaseNonStreamingEngine": ("omlx.engine.base", "BaseNonStreamingEngine"),
+    "GenerationOutput": ("omlx.engine.base", "GenerationOutput"),
+    "BatchedEngine": ("omlx.engine.batched", "BatchedEngine"),
+    "DecisionEngine": ("omlx.engine.decision", "DecisionEngine"),
+    "EmbeddingEngine": ("omlx.engine.embedding", "EmbeddingEngine"),
+    "RerankerEngine": ("omlx.engine.reranker", "RerankerEngine"),
+    "STTEngine": ("omlx.engine.stt", "STTEngine"),
+    "STSEngine": ("omlx.engine.sts", "STSEngine"),
+    "TTSEngine": ("omlx.engine.tts", "TTSEngine"),
+    "VLMBatchedEngine": ("omlx.engine.vlm", "VLMBatchedEngine"),
+}
 
 __all__ = [
     "BaseEngine",
@@ -41,3 +51,17 @@ __all__ = [
     "AsyncEngineCore",
     "EngineConfig",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    target = _LAZY_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = target
+    value = getattr(importlib.import_module(module_name), attr_name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

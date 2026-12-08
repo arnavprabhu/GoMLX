@@ -24,10 +24,10 @@ All hooks are upstream-first: once mlx-lm merges #1211 they become no-ops.
 from __future__ import annotations
 
 import importlib
-import importlib.util
 import logging
-import sys
 from pathlib import Path
+
+from .._shared_layers import register_vendored_module
 
 logger = logging.getLogger(__name__)
 
@@ -50,22 +50,13 @@ _VENDORED_MODULES = (
 
 
 def _register_module(qualname: str, filename: str, package: str) -> None:
-    if qualname in sys.modules:
-        return
-
-    file_path = Path(__file__).parent / filename
-    spec = importlib.util.spec_from_file_location(qualname, str(file_path))
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Could not create spec for {qualname} from {file_path}")
-
-    module = importlib.util.module_from_spec(spec)
-    module.__package__ = package
-    sys.modules[qualname] = module
-    spec.loader.exec_module(module)
-
-    parent = importlib.import_module(package)
-    setattr(parent, qualname.rsplit(".", 1)[1], module)
-    logger.info("Registered %s from %s", qualname, filename)
+    register_vendored_module(
+        qualname,
+        Path(__file__).parent / filename,
+        package=package,
+        skip_if_present=True,
+        rollback_on_error=False,
+    )
 
 
 def _patch_infer_tool_parser() -> None:

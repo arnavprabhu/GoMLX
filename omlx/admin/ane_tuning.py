@@ -959,6 +959,35 @@ def _time_mlp_state(
             _restore_attr(mlp, name, previous[name], missing)
 
 
+def _timed_attr_swap(
+    target: Any,
+    attrs: dict[str, Any],
+    fn: Any,
+    repeats: int | None = None,
+    error_msg: str = "",
+) -> float:
+    missing = object()
+    previous = {name: getattr(target, name, missing) for name in attrs}
+    for name, value in attrs.items():
+        setattr(target, name, value)
+    try:
+        if repeats is not None:
+            return _time_native(fn, repeats)
+        import mlx.core as mx
+
+        started = time.perf_counter()
+        output = fn()
+        if output is None:
+            raise RuntimeError(error_msg)
+        values = output if isinstance(output, (tuple, list)) else (output,)
+        mx.eval(*values)
+        mx.synchronize()
+        return (time.perf_counter() - started) * 1000.0
+    finally:
+        for name in attrs:
+            _restore_attr(target, name, previous[name], missing)
+
+
 def _time_fused_mlp_state(
     patch: Any,
     mlp: Any,
@@ -967,21 +996,16 @@ def _time_fused_mlp_state(
     state: Any,
     repeats: int,
 ) -> float:
-    missing = object()
-    names = (
-        "_omlx_ane_prefill_config",
-        "_omlx_ane_fused_down_state",
-        "_omlx_ane_prefill_failed",
+    return _timed_attr_swap(
+        mlp,
+        {
+            "_omlx_ane_prefill_config": config,
+            "_omlx_ane_fused_down_state": state,
+            "_omlx_ane_prefill_failed": False,
+        },
+        lambda: patch._backend(mlp, x),
+        repeats=repeats,
     )
-    previous = {name: getattr(mlp, name, missing) for name in names}
-    mlp._omlx_ane_prefill_config = config
-    mlp._omlx_ane_fused_down_state = state
-    mlp._omlx_ane_prefill_failed = False
-    try:
-        return _time_native(lambda: patch._backend(mlp, x), repeats)
-    finally:
-        for name in names:
-            _restore_attr(mlp, name, previous[name], missing)
 
 
 def _time_fused_mlp_state_once(
@@ -992,30 +1016,16 @@ def _time_fused_mlp_state_once(
     state: Any,
 ) -> float:
     """Time one already-warmed native fused dispatch."""
-    import mlx.core as mx
-
-    missing = object()
-    names = (
-        "_omlx_ane_prefill_config",
-        "_omlx_ane_fused_down_state",
-        "_omlx_ane_prefill_failed",
+    return _timed_attr_swap(
+        mlp,
+        {
+            "_omlx_ane_prefill_config": config,
+            "_omlx_ane_fused_down_state": state,
+            "_omlx_ane_prefill_failed": False,
+        },
+        lambda: patch._backend(mlp, x),
+        error_msg="Representative fused Qwen dispatch failed",
     )
-    previous = {name: getattr(mlp, name, missing) for name in names}
-    mlp._omlx_ane_prefill_config = config
-    mlp._omlx_ane_fused_down_state = state
-    mlp._omlx_ane_prefill_failed = False
-    try:
-        started = time.perf_counter()
-        output = patch._backend(mlp, x)
-        if output is None:
-            raise RuntimeError("Representative fused Qwen dispatch failed")
-        values = output if isinstance(output, (tuple, list)) else (output,)
-        mx.eval(*values)
-        mx.synchronize()
-        return (time.perf_counter() - started) * 1000.0
-    finally:
-        for name in names:
-            _restore_attr(mlp, name, previous[name], missing)
 
 
 def _time_gdn_state(
@@ -1026,21 +1036,16 @@ def _time_gdn_state(
     state: Any,
     repeats: int,
 ) -> float:
-    missing = object()
-    names = (
-        "_omlx_ane_gdn_config",
-        "_omlx_ane_gdn_state",
-        "_omlx_ane_gdn_failed",
+    return _timed_attr_swap(
+        gdn,
+        {
+            "_omlx_ane_gdn_config": config,
+            "_omlx_ane_gdn_state": state,
+            "_omlx_ane_gdn_failed": False,
+        },
+        lambda: patch._gdn_backend(gdn, x),
+        repeats=repeats,
     )
-    previous = {name: getattr(gdn, name, missing) for name in names}
-    gdn._omlx_ane_gdn_config = config
-    gdn._omlx_ane_gdn_state = state
-    gdn._omlx_ane_gdn_failed = False
-    try:
-        return _time_native(lambda: patch._gdn_backend(gdn, x), repeats)
-    finally:
-        for name in names:
-            _restore_attr(gdn, name, previous[name], missing)
 
 
 def _time_gdn_state_once(
@@ -1051,30 +1056,97 @@ def _time_gdn_state_once(
     state: Any,
 ) -> float:
     """Time one already-warmed representative GDN dispatch."""
+    return _timed_attr_swap(
+        gdn,
+        {
+            "_omlx_ane_gdn_config": config,
+            "_omlx_ane_gdn_state": state,
+            "_omlx_ane_gdn_failed": False,
+        },
+        lambda: patch._gdn_backend(gdn, x),
+        error_msg="Representative Qwen GDN dispatch failed",
+    )
+
+
+def _select_tied_result(ranked: list[tuple], *, key_fn):
+    fastest_ms = ranked[0][0]
+    tied = [result for result in ranked if result[0] <= fastest_ms * 1.005]
+    return min(tied, key=key_fn)
+
+
+def _interleave_samples(contenders: list[tuple], time_once, repeats: int):
+    samples = {item[0]: [] for item in contenders}
+    for item in contenders:
+        time_once(item)
+    for sample_index in range(repeats):
+        offset = sample_index % len(contenders)
+        for item in contenders[offset:] + contenders[:offset]:
+            samples[item[0]].append(time_once(item))
+    return samples
+
+
+def _sweep_gdn_coarse(
+    run: ANETuningRun,
+    patch: Any,
+    gdn: Any,
+    gdn_models: dict[float, tuple[Any, Any]],
+    gdn_cpu_fractions: list[float],
+    *,
+    dual_ane: bool,
+    cpu_threads: int,
+    cpu_shared: bool,
+    repeats: int,
+    phase_msg: str,
+    fused_down: bool,
+    filter_sum: bool,
+) -> tuple[Any, list[tuple[float, float, float]]]:
     import mlx.core as mx
 
-    missing = object()
-    names = (
-        "_omlx_ane_gdn_config",
-        "_omlx_ane_gdn_state",
-        "_omlx_ane_gdn_failed",
-    )
-    previous = {name: getattr(gdn, name, missing) for name in names}
-    gdn._omlx_ane_gdn_config = config
-    gdn._omlx_ane_gdn_state = state
-    gdn._omlx_ane_gdn_failed = False
-    try:
-        started = time.perf_counter()
-        output = patch._gdn_backend(gdn, x)
-        if output is None:
-            raise RuntimeError("Representative Qwen GDN dispatch failed")
-        values = output if isinstance(output, (tuple, list)) else (output,)
-        mx.eval(*values)
-        mx.synchronize()
-        return (time.perf_counter() - started) * 1000.0
-    finally:
-        for name in names:
-            _restore_attr(gdn, name, previous[name], missing)
+    _set_phase_running(run, _GDN_SLOT, phase_msg)
+    qkv = patch._gdn_linears(gdn)[0]
+    gdn_input_dim = int(qkv.weight.shape[1]) * 32 // int(qkv.bits)
+    gdn_x = mx.zeros((1, run.request.sequence_length, gdn_input_dim), dtype=qkv.scales.dtype)
+    mx.eval(gdn_x)
+    gdn_results: list[tuple[float, float, float]] = []
+    for fraction, (model0, model1) in gdn_models.items():
+        for cpu_fraction in gdn_cpu_fractions:
+            if filter_sum and fraction + cpu_fraction >= 1.0:
+                continue
+            config = patch._AneGDNConfig(
+                run.request.sequence_length,
+                fraction,
+                8,
+                dual_ane,
+                cpu_fraction=cpu_fraction,
+                cpu_threads=cpu_threads,
+                cpu_shared_resource=cpu_shared,
+            )
+            state = patch._prepare_gdn_runtime_state(gdn, config, model0, model1)
+            if state is None:
+                continue
+            latency = _time_gdn_state(patch, gdn, gdn_x, config, state, repeats)
+            gdn_results.append((latency, fraction, cpu_fraction))
+            preview_ms, preview_ane, preview_cpu = min(gdn_results)
+            _preview_phase(
+                run,
+                _GDN_SLOT,
+                detail=(
+                    f"{'Coarse best' if fused_down else 'Current best'} · "
+                    f"ANE {preview_ane:.1%} · CPU {preview_cpu:.1%} · "
+                    f"GPU {1.0 - preview_ane - preview_cpu:.1%}"
+                ),
+                latency_ms=preview_ms,
+                gdn_enabled=True,
+                gdn_fraction=preview_ane,
+                cpu_enabled=preview_cpu > 0,
+                cpu_gdn_fraction=preview_cpu,
+                **({"fused_down": True} if fused_down else {}),
+            )
+            run.current += 1
+            run.message = f"GDN: ANE {fraction:.1%}, CPU {cpu_fraction:.1%}…"
+    if not gdn_results:
+        raise RuntimeError("Every representative GDN candidate failed")
+    return gdn_x, gdn_results
 
 
 def _calibrate_fused_components_sync(
@@ -1322,20 +1394,11 @@ def _calibrate_fused_components_sync(
                 del _weights
             if not contender_states:
                 continue
-            samples_by_thread = {
-                threads: [] for threads, _config, _state in contender_states
-            }
-            # One untimed dispatch per configuration establishes the same
-            # cache/kernel state before the interleaved samples.
-            for _threads, config, state in contender_states:
-                _time_fused_mlp_state_once(patch, mlp, x, config, state)
-            for sample_index in range(_FINALIST_SAMPLES):
-                offset = sample_index % len(contender_states)
-                ordered = contender_states[offset:] + contender_states[:offset]
-                for threads, config, state in ordered:
-                    samples_by_thread[threads].append(
-                        _time_fused_mlp_state_once(patch, mlp, x, config, state)
-                    )
+            samples_by_thread = _interleave_samples(
+                contender_states,
+                lambda item: _time_fused_mlp_state_once(patch, mlp, x, item[1], item[2]),
+                _FINALIST_SAMPLES,
+            )
             for threads, _config, _state in contender_states:
                 samples_ms = samples_by_thread[threads]
                 latency = statistics.median(samples_ms)
@@ -1377,17 +1440,9 @@ def _calibrate_fused_components_sync(
                 mx.clear_cache()
         if thread_results:
             ranked_threads = sorted(thread_results)
-            fastest_ms = ranked_threads[0][0]
-            tied_threads = [
-                result
-                for result in ranked_threads
-                if result[0] <= fastest_ms * 1.005
-            ]
-            # Resolve a sub-0.5% tie without consulting saved settings: prefer
-            # the least dispersed result, then the lower resource count.
-            selected = min(
-                tied_threads,
-                key=lambda result: (
+            selected = _select_tied_result(
+                ranked_threads,
+                key_fn=lambda result: (
                     _median_absolute_deviation(result[4]),
                     result[3],
                     result[2],
@@ -1445,60 +1500,23 @@ def _calibrate_fused_components_sync(
     gdn_cpu_alternate: float | None = None
     gdn_uncertainty = float("inf")
     if gdn_models:
-        _set_phase_running(run, _GDN_SLOT, "Balancing GDN across ANE, CPU and GPU…")
-        qkv = patch._gdn_linears(gdn)[0]
-        qkv_bits = int(qkv.bits)
-        gdn_input_dim = int(qkv.weight.shape[1]) * 32 // qkv_bits
-        gdn_x = mx.zeros(
-            (1, run.request.sequence_length, gdn_input_dim), dtype=qkv.scales.dtype
+        gdn_x, gdn_results = _sweep_gdn_coarse(
+            run,
+            patch,
+            gdn,
+            gdn_models,
+            gdn_cpu_fractions,
+            dual_ane=True,
+            cpu_threads=best_threads,
+            cpu_shared=cpu_shared,
+            repeats=coarse_repeats,
+            phase_msg="Balancing GDN across ANE, CPU and GPU…",
+            fused_down=True,
+            filter_sum=True,
         )
-        mx.eval(gdn_x)
-        gdn_results: list[tuple[float, float, float]] = []
-        for fraction, (model0, model1) in gdn_models.items():
-            for cpu_fraction in gdn_cpu_fractions:
-                if fraction + cpu_fraction >= 1.0:
-                    continue
-                config = patch._AneGDNConfig(
-                    run.request.sequence_length,
-                    fraction,
-                    8,
-                    True,
-                    cpu_fraction=cpu_fraction,
-                    cpu_threads=best_threads,
-                    cpu_shared_resource=cpu_shared,
-                )
-                state = patch._prepare_gdn_runtime_state(gdn, config, model0, model1)
-                if state is None:
-                    continue
-                latency = _time_gdn_state(
-                    patch, gdn, gdn_x, config, state, coarse_repeats
-                )
-                gdn_results.append((latency, fraction, cpu_fraction))
-                preview_ms, preview_ane, preview_cpu = min(gdn_results)
-                _preview_phase(
-                    run,
-                    _GDN_SLOT,
-                    detail=(
-                        f"Coarse best · ANE {preview_ane:.1%} · "
-                        f"CPU {preview_cpu:.1%} · "
-                        f"GPU {1.0 - preview_ane - preview_cpu:.1%}"
-                    ),
-                    latency_ms=preview_ms,
-                    gdn_enabled=True,
-                    gdn_fraction=preview_ane,
-                    cpu_enabled=preview_cpu > 0,
-                    cpu_gdn_fraction=preview_cpu,
-                    fused_down=True,
-                )
-                run.current += 1
-                run.message = f"GDN: ANE {fraction:.1%}, CPU {cpu_fraction:.1%}…"
-        if not gdn_results:
-            raise RuntimeError("Every representative GDN candidate failed")
 
-        # Coarse timings identify a shortlist cheaply. Retest that shortlist
-        # interleaved so a warm ANE, host load, or traversal order cannot flip
-        # the chosen GDN topology between otherwise identical tuner runs.
-        gdn_contenders: list[tuple[float, float, Any, Any]] = []
+        # Retest coarse shortlist interleaved so a warm ANE or load drift cannot flip choice.
+        gdn_contenders: list[tuple[tuple[float, float], float, float, Any, Any]] = []
         for _coarse_ms, fraction, cpu_fraction in sorted(gdn_results)[:3]:
             model0, model1 = gdn_models[fraction]
             config = patch._AneGDNConfig(
@@ -1510,31 +1528,21 @@ def _calibrate_fused_components_sync(
                 cpu_threads=best_threads,
                 cpu_shared_resource=cpu_shared,
             )
-            state = patch._prepare_gdn_runtime_state(
-                gdn, config, model0, model1
-            )
+            state = patch._prepare_gdn_runtime_state(gdn, config, model0, model1)
             if state is not None:
-                gdn_contenders.append((fraction, cpu_fraction, config, state))
+                gdn_contenders.append(((fraction, cpu_fraction), fraction, cpu_fraction, config, state))
         if not gdn_contenders:
             raise RuntimeError("No shortlisted GDN candidate could be prepared")
 
-        gdn_samples = {
-            (fraction, cpu_fraction): []
-            for fraction, cpu_fraction, _config, _state in gdn_contenders
-        }
-        for _fraction, _cpu_fraction, config, state in gdn_contenders:
-            _time_gdn_state_once(patch, gdn, gdn_x, config, state)
-        for sample_index in range(_FINALIST_SAMPLES):
-            offset = sample_index % len(gdn_contenders)
-            ordered = gdn_contenders[offset:] + gdn_contenders[:offset]
-            for fraction, cpu_fraction, config, state in ordered:
-                gdn_samples[(fraction, cpu_fraction)].append(
-                    _time_gdn_state_once(patch, gdn, gdn_x, config, state)
-                )
+        gdn_samples = _interleave_samples(
+            gdn_contenders,
+            lambda item: _time_gdn_state_once(patch, gdn, gdn_x, item[3], item[4]),
+            _FINALIST_SAMPLES,
+        )
 
         ranked_gdn: list[tuple[float, float, float, list[float]]] = []
-        for fraction, cpu_fraction, _config, _state in gdn_contenders:
-            samples_ms = gdn_samples[(fraction, cpu_fraction)]
+        for key, fraction, cpu_fraction, _config, _state in gdn_contenders:
+            samples_ms = gdn_samples[key]
             latency = statistics.median(samples_ms)
             ranked_gdn.append((latency, fraction, cpu_fraction, samples_ms))
             preview = min(ranked_gdn)
@@ -1562,15 +1570,9 @@ def _calibrate_fused_components_sync(
                 ",".join(f"{sample:.3f}" for sample in samples_ms),
             )
         ranked_gdn.sort()
-        fastest_gdn_ms = ranked_gdn[0][0]
-        tied_gdn = [
-            result
-            for result in ranked_gdn
-            if result[0] <= fastest_gdn_ms * 1.005
-        ]
-        selected_gdn = min(
-            tied_gdn,
-            key=lambda result: (
+        selected_gdn = _select_tied_result(
+            ranked_gdn,
+            key_fn=lambda result: (
                 _median_absolute_deviation(result[3]),
                 result[2],
                 result[1],
@@ -2008,57 +2010,24 @@ def _calibrate_components_sync(
     best_gdn: float | None = None
     best_gdn_cpu = 0.0
     if gdn is not None and valid_gdn_fractions:
-        _set_phase_running(run, _GDN_SLOT, "Balancing GDN across ANE and GPU…")
-        qkv = patch._gdn_linears(gdn)[0]
-        qkv_bits = int(qkv.bits)
-        gdn_input_dim = int(qkv.weight.shape[1]) * 32 // qkv_bits
-        gdn_x = mx.zeros(
-            (1, run.request.sequence_length, gdn_input_dim), dtype=qkv.scales.dtype
+        gdn_model_map = {
+            fraction: (ane_models[("gdn", fraction)][0], ane_models[("gdn", fraction)][1])
+            for fraction in valid_gdn_fractions
+        }
+        _gdn_x, gdn_results = _sweep_gdn_coarse(
+            run,
+            patch,
+            gdn,
+            gdn_model_map,
+            gdn_cpu_fractions,
+            dual_ane=dual_ane,
+            cpu_threads=cpu_threads,
+            cpu_shared=cpu_shared,
+            repeats=calibration_repeats,
+            phase_msg="Balancing GDN across ANE and GPU…",
+            fused_down=False,
+            filter_sum=False,
         )
-        mx.eval(gdn_x)
-        gdn_results: list[tuple[float, float, float]] = []
-        for fraction in valid_gdn_fractions:
-            model0, model1, _ = ane_models[("gdn", fraction)]
-            for cpu_fraction in gdn_cpu_fractions:
-                config = patch._AneGDNConfig(
-                    run.request.sequence_length,
-                    fraction,
-                    8,
-                    dual_ane,
-                    cpu_fraction=cpu_fraction,
-                    cpu_threads=cpu_threads,
-                    cpu_shared_resource=cpu_shared,
-                )
-                state = patch._prepare_gdn_runtime_state(
-                    gdn, config, model0, model1
-                )
-                if state is None:
-                    continue
-                latency = _time_gdn_state(
-                    patch, gdn, gdn_x, config, state, calibration_repeats
-                )
-                gdn_results.append((latency, fraction, cpu_fraction))
-                preview = min(gdn_results)
-                _preview_phase(
-                    run,
-                    _GDN_SLOT,
-                    detail=(
-                        f"Current best · ANE {preview[1]:.1%} · "
-                        f"CPU {preview[2]:.1%} · "
-                        f"GPU {1.0 - preview[1] - preview[2]:.1%}"
-                    ),
-                    latency_ms=preview[0],
-                    gdn_enabled=True,
-                    gdn_fraction=preview[1],
-                    cpu_enabled=preview[2] > 0,
-                    cpu_gdn_fraction=preview[2],
-                )
-                run.current += 1
-                run.message = (
-                    f"GDN: ANE {fraction:.1%}, CPU {cpu_fraction:.1%}…"
-                )
-        if not gdn_results:
-            raise RuntimeError("Every representative GDN candidate failed")
         gdn_ms, best_gdn, best_gdn_cpu = min(gdn_results)
         _complete_phase(
             run,

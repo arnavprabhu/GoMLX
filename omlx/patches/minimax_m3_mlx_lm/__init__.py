@@ -24,11 +24,11 @@ contract, so the vendored module replaces it even when it was imported first.
 
 from __future__ import annotations
 
-import importlib
-import importlib.util
 import logging
 import sys
 from pathlib import Path
+
+from .._shared_layers import register_vendored_module
 
 logger = logging.getLogger(__name__)
 
@@ -39,45 +39,8 @@ _ALIASES = ("mlx_lm.models.minimax_m3",)
 
 
 def _register_module(qualname: str, file_name: str) -> None:
-    """Load a local file as if it were ``qualname``. Idempotent.
-
-    ``__package__`` is set to ``mlx_lm.models`` so any relative import inside
-    the loaded file resolves through the real mlx-lm package, not through omlx.
-    """
-
-    file_path = Path(__file__).parent / file_name
-    existing = sys.modules.get(qualname)
-    if existing is not None:
-        if getattr(existing, "__file__", None) == str(file_path):
-            return
-        logger.warning(
-            "Replacing %s (%s) with the vendored module",
-            qualname,
-            getattr(existing, "__file__", "?"),
-        )
-
-    spec = importlib.util.spec_from_file_location(qualname, str(file_path))
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Could not create spec for {qualname} from {file_path}")
-    module = importlib.util.module_from_spec(spec)
-    module.__package__ = "mlx_lm.models"
-    # Registered before execution so relative imports inside resolve, but a
-    # failure must not leave the husk behind: mlx-lm would then find a module
-    # with no ``Model`` and fail far away with a confusing AttributeError
-    # instead of the real cause. Seen on a peer lacking mlx_vlm.
-    sys.modules[qualname] = module
-    try:
-        spec.loader.exec_module(module)
-    except BaseException:
-        if existing is None:
-            sys.modules.pop(qualname, None)
-        else:
-            sys.modules[qualname] = existing
-        raise
-    # ``from mlx_lm.models import x`` reads the package attribute first.
-    models_pkg = importlib.import_module("mlx_lm.models")
-    setattr(models_pkg, qualname.rsplit(".", 1)[1], module)
-    logger.info("Registered %s from %s", qualname, file_path.name)
+    """Load a local file as if it were ``qualname``. Idempotent."""
+    register_vendored_module(qualname, Path(__file__).parent / file_name, warn_replace=True)
 
 
 def apply_minimax_m3_mlx_lm_patch() -> bool:

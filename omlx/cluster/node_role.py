@@ -47,7 +47,7 @@ import subprocess
 from dataclasses import dataclass
 from typing import Any
 
-from .ssh_policy import cluster_ssh_options
+from .ssh_policy import run_ssh_command
 
 GiB = 1024**3
 
@@ -229,50 +229,57 @@ def _parse_wired_limit_mb(text: str) -> int:
     return int(match.group(1)) if match else 0
 
 
-def metal_cap_bytes(*, ssh_target: str | None = None, runner: Any = None) -> int:
-    """What the GPU can actually address on a Mac. 0 when unreadable.
-
-    ``iogpu.wired_limit_mb`` is the real ceiling for model weights; installed
-    RAM is not. Returns 0 rather than guessing, so callers can fall back to
-    installed RAM explicitly instead of silently planning against a number
-    nobody checked.
-    """
-
+def _read_sysctl_int(
+    key: str,
+    *,
+    ssh_target: str | None = None,
+    runner: Any = None,
+    require_zero_rc: bool = False,
+) -> int:
     runner = runner or subprocess.run
-    command = ["sysctl", "-n", "iogpu.wired_limit_mb"]
-    if ssh_target and ssh_target not in {"127.0.0.1", "localhost", "::1"}:
-        command = [
-            "ssh",
-            *cluster_ssh_options(connect_timeout=10),
-            ssh_target,
-            "sysctl -n iogpu.wired_limit_mb",
-        ]
     try:
-        result = runner(command, capture_output=True, text=True, timeout=15, check=False)
+        if ssh_target and ssh_target not in {"127.0.0.1", "localhost", "::1"}:
+            result = run_ssh_command(
+                ssh_target,
+                f"sysctl -n {key}",
+                connect_timeout=10,
+                timeout=15,
+                runner=runner,
+            )
+        else:
+            result = runner(
+                ["sysctl", "-n", key],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
     except (OSError, subprocess.SubprocessError):
         return 0
-    if getattr(result, "returncode", 1) != 0:
+    if require_zero_rc and getattr(result, "returncode", 1) != 0:
         return 0
-    return _parse_wired_limit_mb(getattr(result, "stdout", "")) * 1024 * 1024
+    return _parse_wired_limit_mb(getattr(result, "stdout", ""))
+
+
+def metal_cap_bytes(*, ssh_target: str | None = None, runner: Any = None) -> int:
+    """What the GPU can actually address on a Mac. 0 when unreadable."""
+
+    return (
+        _read_sysctl_int(
+            "iogpu.wired_limit_mb",
+            ssh_target=ssh_target,
+            runner=runner,
+            require_zero_rc=True,
+        )
+        * 1024
+        * 1024
+    )
 
 
 def installed_memory_bytes(*, ssh_target: str | None = None, runner: Any = None) -> int:
     """Total RAM, used only when the GPU cap cannot be read."""
 
-    runner = runner or subprocess.run
-    command = ["sysctl", "-n", "hw.memsize"]
-    if ssh_target and ssh_target not in {"127.0.0.1", "localhost", "::1"}:
-        command = [
-            "ssh",
-            *cluster_ssh_options(connect_timeout=10),
-            ssh_target,
-            "sysctl -n hw.memsize",
-        ]
-    try:
-        result = runner(command, capture_output=True, text=True, timeout=15, check=False)
-    except (OSError, subprocess.SubprocessError):
-        return 0
-    return _parse_wired_limit_mb(getattr(result, "stdout", ""))
+    return _read_sysctl_int("hw.memsize", ssh_target=ssh_target, runner=runner)
 
 
 @dataclass(frozen=True)

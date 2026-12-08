@@ -12,23 +12,19 @@ import importlib
 import logging
 import os
 import time
-from dataclasses import dataclass
 from typing import Any
 
 import mlx.core as mx
 
 from ...utils.metal_sync import _sync_and_clear_cache
+from .._shared_layers import (
+    AdaptivePrefillConfig as _AdaptivePrefillConfig,
+    prefill_step_size_for_progress as _prefill_step_size_for_progress,
+)
 
 logger = logging.getLogger(__name__)
 
 _APPLIED = False
-
-
-@dataclass(frozen=True)
-class _AdaptivePrefillConfig:
-    step_size: int
-    after: int
-    min_remaining: int
 
 
 def _glm_dsa_adaptive_prefill_config(
@@ -53,21 +49,6 @@ def _glm_dsa_adaptive_prefill_config(
             os.environ.get("MLX_LM_GLM_DSA_ADAPTIVE_PREFILL_MIN_REMAINING", "0")
         ),
     )
-
-
-def _prefill_step_size_for_progress(
-    prefill_step_size: int,
-    processed_tokens: int,
-    remaining_tokens: int,
-    adaptive_prefill: _AdaptivePrefillConfig | None,
-) -> int:
-    if (
-        adaptive_prefill is not None
-        and processed_tokens >= adaptive_prefill.after
-        and remaining_tokens >= adaptive_prefill.min_remaining
-    ):
-        return adaptive_prefill.step_size
-    return prefill_step_size
 
 
 def apply_glm_moe_dsa_generate_patch() -> bool:

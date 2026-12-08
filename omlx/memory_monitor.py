@@ -401,21 +401,6 @@ class MemoryMonitor:
         # All KV cache data is on paged SSD
         return 0
 
-    def _get_process_rss(self) -> int:
-        """
-        Get process RSS memory (fallback method).
-
-        Returns:
-            Process resident set size in bytes.
-        """
-        try:
-            import psutil
-
-            process = psutil.Process()
-            return process.memory_info().rss
-        except Exception:
-            return 0
-
     def get_memory_info(self) -> MemoryInfo:
         """
         Get current memory state.
@@ -1024,13 +1009,14 @@ class MemoryMonitor:
                 "estimate_blocks_to_free called on a MemoryMonitor "
                 "constructed with eviction_enabled=False"
             )
+        if bytes_to_free <= 0:
+            return 0
         block_mem = self.estimate_block_memory(block_size)
         if block_mem <= 0:
             return 0
 
         # Round up to ensure we free enough
-        num_blocks = int((bytes_to_free + block_mem - 1) // block_mem)
-        return max(1, num_blocks)
+        return int((bytes_to_free + block_mem - 1) // block_mem)
 
     @property
     def max_memory(self) -> int:

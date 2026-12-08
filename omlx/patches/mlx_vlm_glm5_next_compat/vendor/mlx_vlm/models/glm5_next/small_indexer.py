@@ -7,31 +7,43 @@ the query dtype; incomplete or future windows get -1e30 like the general path.
 
 import mlx.core as mx
 
+_SCORE_BODY = """
+    float out = -1e30f;  // same fill as the general path mx.where(valid, scores, -1e30)
+    if ((int)p < P && ((int)p + 1) * KPOOL - 1 <= qpos) {
+        const device T* kp = k + __K_OFF__p * HD;
+        float v = 0.0f;
+        for (uint h = lane; h < (uint)NH; h += 32) {
+            const device T* qh = q + ((__R__ * NH + h) * HD);
+            float acc = 0.0f;
+            for (int d = 0; d < HD; d += 4) {
+                acc += float(qh[d]) * float(kp[d]) + float(qh[d + 1]) * float(kp[d + 1])
+                     + float(qh[d + 2]) * float(kp[d + 2]) + float(qh[d + 3]) * float(kp[d + 3]);
+            }
+            v += metal::max(acc, 0.0f) * float(w[__R__ * NH + h]);
+        }
+        out = simd_sum(v);
+    }
+    if (lane == 0) {
+        scores[__R__ * (uint)__P_STRIDE__ + p] = static_cast<T>(out);
+    }
+"""
+
+
+def _score_body(k_off: str, r: str, p_stride: str) -> str:
+    return (
+        _SCORE_BODY.replace("__K_OFF__", k_off)
+        .replace("__R__", r)
+        .replace("__P_STRIDE__", p_stride)
+    )
+
+
 _SRC = """
     uint p = threadgroup_position_in_grid.x;
     uint s = threadgroup_position_in_grid.y;
     uint lane = thread_position_in_threadgroup.x;   // heads lane, lane+32, ...
     int P = pool_len[0];
     int qpos = before[0] + (int)s;
-    float out = -1e30f;  // same fill as the general path mx.where(valid, scores, -1e30)
-    if ((int)p < P && ((int)p + 1) * KPOOL - 1 <= qpos) {
-        const device T* kp = k + p * HD;
-        float v = 0.0f;
-        for (uint h = lane; h < (uint)NH; h += 32) {
-            const device T* qh = q + ((s * NH + h) * HD);
-            float acc = 0.0f;
-            for (int d = 0; d < HD; d += 4) {
-                acc += float(qh[d]) * float(kp[d]) + float(qh[d + 1]) * float(kp[d + 1])
-                     + float(qh[d + 2]) * float(kp[d + 2]) + float(qh[d + 3]) * float(kp[d + 3]);
-            }
-            v += metal::max(acc, 0.0f) * float(w[s * NH + h]);
-        }
-        out = simd_sum(v);
-    }
-    if (lane == 0) {
-        scores[s * (uint)P + p] = static_cast<T>(out);
-    }
-"""
+""" + _score_body("", "s", "P")
 
 _SCORE_SIMDGROUP_LANES = 32
 _SCORE_DOT_VECTOR_ELEMENTS = 4
@@ -111,25 +123,7 @@ _BATCHED_SRC = """
     int P = rows[b * 2];             // this row's valid pooled windows
     int qpos = rows[b * 2 + 1] + (int)s;
     uint r = b * (uint)S + s;
-    float out = -1e30f;  // same fill as the general path mx.where(valid, scores, -1e30)
-    if ((int)p < P && ((int)p + 1) * KPOOL - 1 <= qpos) {
-        const device T* kp = k + (size_t)b * (size_t)dims[2] + p * HD;
-        float v = 0.0f;
-        for (uint h = lane; h < (uint)NH; h += 32) {
-            const device T* qh = q + ((r * NH + h) * HD);
-            float acc = 0.0f;
-            for (int d = 0; d < HD; d += 4) {
-                acc += float(qh[d]) * float(kp[d]) + float(qh[d + 1]) * float(kp[d + 1])
-                     + float(qh[d + 2]) * float(kp[d + 2]) + float(qh[d + 3]) * float(kp[d + 3]);
-            }
-            v += metal::max(acc, 0.0f) * float(w[r * NH + h]);
-        }
-        out = simd_sum(v);
-    }
-    if (lane == 0) {
-        scores[r * (uint)PX + p] = static_cast<T>(out);
-    }
-"""
+""" + _score_body("(size_t)b * (size_t)dims[2] + ", "r", "PX")
 
 _batched_kernel = None
 

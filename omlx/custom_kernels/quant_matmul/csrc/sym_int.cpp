@@ -11,6 +11,7 @@
 #include "mlx/backend/gpu/copy.h"
 #include "mlx/backend/metal/device.h"
 #include "mlx/backend/metal/utils.h"
+#include "mlx/ops.h"
 #include "mlx/primitives.h"
 
 #include "affine_qmm.h"
@@ -553,16 +554,22 @@ array sym_dequant(
   const int N = weight.shape(0);
   const int groups = scales.shape(1);
   const int K = groups * kSymGroup;
+  if (N <= 0 || K <= 0) {
+    throw std::invalid_argument(
+        "[quant_matmul.sym_dequant] require N>0 and K>0.");
+  }
   if (scales.shape(0) != N || weight.shape(1) != sym_packed_cols(K, bits)) {
     throw std::invalid_argument(
         "[quant_matmul.sym_dequant] mismatched weight/scales shapes.");
   }
   auto stream = to_stream(s);
+  const array w = contiguous(weight, /*allow_col_major=*/false, stream);
+  const array sc = contiguous(scales, /*allow_col_major=*/false, stream);
   return array(
       Shape{N, K},
-      scales.dtype(),
+      sc.dtype(),
       std::make_shared<SymDequantPrimitive>(stream, bits, K),
-      {weight, scales});
+      {w, sc});
 }
 
 } // namespace omlx::quant_matmul

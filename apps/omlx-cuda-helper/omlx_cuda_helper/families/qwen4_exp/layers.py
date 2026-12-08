@@ -19,6 +19,7 @@ import mlx.nn as nn
 from ... import checkpoint, oqh
 from ...tensors import from_host, unpack
 from ...wire import HostArray
+from .._stage_base import BaseGatedDeltaNet
 from . import kernels
 from .attention import Attention, QSACache
 from .ops import (
@@ -163,35 +164,17 @@ def _norm_gate(activation):
 _sigmoid_gate, _silu_gate = _norm_gate(mx.sigmoid), _norm_gate(nn.silu)
 
 
-class GatedDeltaNet:
+class GatedDeltaNet(BaseGatedDeltaNet):
     """Linear attention: a causal conv and the gated delta recurrence."""
 
     def __init__(self, w: Weights, text: dict[str, Any]):
-        self.key_heads = text["linear_num_key_heads"]
-        self.value_heads = text["linear_num_value_heads"]
-        self.key_dim = text["linear_key_head_dim"]
-        self.value_dim = text["linear_value_head_dim"]
-        self.eps = text["rms_norm_eps"]
+        super().__init__(w, text)
         self.sigmoid_gate = (
             text.get("output_gate_type") or text.get("hidden_act") or "sigmoid"
         ) == "sigmoid"
-        self.qkv = w.linear("in_proj_qkv")
-        self.z = w.linear("in_proj_z")
-        self.b = w.linear("in_proj_b")
-        self.a = w.linear("in_proj_a")
-        self.out = w.linear("out_proj")
-        self.taps = w["conv1d.weight"][..., 0].astype(mx.float32)
         self.conv = depthwise_conv
         self.recurrence = mx.fast.gated_delta_update
         self.fused = False
-        self.decay = mx.exp(w["A_log"].astype(mx.float32))
-        self.dt_bias = w["dt_bias"]
-        self.norm_weight = w["norm.weight"]
-
-    def parameters(self) -> list[mx.array]:
-        linears = (self.qkv, self.z, self.b, self.a, self.out)
-        own = [self.taps, self.decay, self.dt_bias, self.norm_weight]
-        return own + [a for layer in linears for a in layer.parameters()]
 
     def enable_kernels(self) -> None:
         """Take the conv and recurrence kernels that match their references."""
@@ -254,10 +237,6 @@ class GatedDeltaNet:
         q = q * mx.rsqrt(row_sum(mx.square(q)) + 1e-6)
         k = k * mx.rsqrt(row_sum(mx.square(k)) + 1e-6)
         return q * self.key_dim**-0.5, k, v, mx.contiguous(conv_in[:, rows:])
-
-    def gates(self, a: mx.array, b: mx.array) -> tuple[mx.array, mx.array]:
-        """(decay in float32, update rate) of each step and value head."""
-        return mx.exp(-self.decay * nn.softplus(a + self.dt_bias)), mx.sigmoid(b)
 
     def finish(self, y: mx.array, z: mx.array) -> mx.array:
         """The recurrence output normalized and gated, [1, rows, value width]."""

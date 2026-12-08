@@ -1465,26 +1465,49 @@
                                             class="user-message-action-btn" title="{{ t('chat.more_actions_tooltip') }}">
                                             <i data-lucide="more-vertical" class="w-4 h-4"></i>
                                         </button>
+{% macro msg_menu_common() -%}
+<button x-show="!isTemporaryChat()" @click="branchChat(index); contextOpen = false"
+    class="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-left hover:bg-surface-muted"
+    style="color: var(--text-primary);">
+    <i data-lucide="git-branch" class="w-3.5 h-3.5"></i>
+    {{ t('chat.branch_here') }}
+</button>
+<button @click="deleteMessage(index); contextOpen = false"
+    class="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-danger hover:bg-danger-bg">
+    <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
+    {{ t('chat.delete_message') }}
+</button>
+<button @click="copyMarkdown(msg); contextOpen = false"
+    class="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-left hover:bg-surface-muted"
+    style="color: var(--text-primary);">
+    <i data-lucide="file-text" class="w-3.5 h-3.5"></i>
+    {{ t('chat.copy_markdown') }}
+</button>
+{%- endmacro %}
+{% macro thinking_bubble() -%}
+<template x-if="hasVisibleThinking(msg._thinking)">
+    <div class="thinking-container mt-2">
+        <div class="thinking-header" @click="msg._thinkingOpen = !msg._thinkingOpen">
+            <svg class="thinking-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <circle cx="12" cy="12" r="10" /><path d="M12 8v4M12 16h.01" />
+            </svg>
+            <span class="thinking-text">{{ t('chat.thinking_label') }}</span>
+            <svg class="thinking-toggle" :class="{ collapsed: !msg._thinkingOpen }"
+                viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <polyline points="18 15 12 9 6 15" />
+            </svg>
+        </div>
+        <div class="thinking-content markdown-content thinking-markdown"
+            :class="{ collapsed: !msg._thinkingOpen }" data-math-pending="true"
+            :data-math-version="msg._thinking ? String(msg._thinking.length) : '0'"
+            x-html="renderMarkdown(msg._thinking)"></div>
+    </div>
+</template>
+{%- endmacro %}
                                         <div x-show="contextOpen" x-transition
                                             class="absolute right-0 top-full mt-1 z-50 bg-surface border border-line rounded-lg shadow-lg py-1 min-w-[150px]"
                                             style="min-width: 160px; border-color: var(--border-normal);">
-                                            <button x-show="!isTemporaryChat()" @click="branchChat(index); contextOpen = false"
-                                                class="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-left hover:bg-surface-muted"
-                                                style="color: var(--text-primary);">
-                                                <i data-lucide="git-branch" class="w-3.5 h-3.5"></i>
-                                                {{ t('chat.branch_here') }}
-                                            </button>
-                                            <button @click="deleteMessage(index); contextOpen = false"
-                                                class="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-danger hover:bg-danger-bg">
-                                                <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
-                                                {{ t('chat.delete_message') }}
-                                            </button>
-                                            <button @click="copyMarkdown(msg); contextOpen = false"
-                                                class="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-left hover:bg-surface-muted"
-                                                style="color: var(--text-primary);">
-                                                <i data-lucide="file-text" class="w-3.5 h-3.5"></i>
-                                                {{ t('chat.copy_markdown') }}
-                                            </button>
+                                            {{ msg_menu_common() }}
                                         </div>
                                     </div>
                                 </div>
@@ -1595,26 +1618,7 @@
 
                         <!-- Intermediate tool-round turn: keeps per-round reasoning/content in the transcript -->
                         <div x-show="msg.role === 'assistant' && msg._toolRound" class="assistant-message">
-                            <template x-if="hasVisibleThinking(msg._thinking)">
-                                <div class="thinking-container mt-2">
-                                    <div class="thinking-header" @click="msg._thinkingOpen = !msg._thinkingOpen">
-                                        <svg class="thinking-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-                                            stroke-width="2">
-                                            <circle cx="12" cy="12" r="10" />
-                                            <path d="M12 8v4M12 16h.01" />
-                                        </svg>
-                                        <span class="thinking-text">{{ t('chat.thinking_label') }}</span>
-                                        <svg class="thinking-toggle" :class="{ collapsed: !msg._thinkingOpen }"
-                                            viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                                            <polyline points="18 15 12 9 6 15" />
-                                        </svg>
-                                    </div>
-                                    <div class="thinking-content markdown-content thinking-markdown"
-                                        :class="{ collapsed: !msg._thinkingOpen }" data-math-pending="true"
-                                        :data-math-version="msg._thinking ? String(msg._thinking.length) : '0'"
-                                        x-html="renderMarkdown(msg._thinking)"></div>
-                                </div>
-                            </template>
+                            {{ thinking_bubble() }}
                             <div x-show="msg.content" class="message-body markdown-content" data-math-pending="true"
                                 :data-math-version="typeof msg.content === 'string' ? String(msg.content.length) : '0'"
                                 x-html="renderMarkdown(msg.content)"></div>
@@ -1743,23 +1747,7 @@
                                         <div x-show="contextOpen" x-transition
                                             class="absolute right-0 top-full mt-1 z-50 bg-surface border border-line rounded-lg shadow-lg py-1 min-w-[150px]"
                                             style="min-width: 160px; border-color: var(--border-normal);">
-                                            <button x-show="!isTemporaryChat()" @click="branchChat(index); contextOpen = false"
-                                                class="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-left hover:bg-surface-muted"
-                                                style="color: var(--text-primary);">
-                                                <i data-lucide="git-branch" class="w-3.5 h-3.5"></i>
-                                                {{ t('chat.branch_here') }}
-                                            </button>
-                                            <button @click="deleteMessage(index); contextOpen = false"
-                                                class="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-danger hover:bg-danger-bg">
-                                                <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
-                                                {{ t('chat.delete_message') }}
-                                            </button>
-                                            <button @click="copyMarkdown(msg); contextOpen = false"
-                                                class="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-left hover:bg-surface-muted"
-                                                style="color: var(--text-primary);">
-                                                <i data-lucide="file-text" class="w-3.5 h-3.5"></i>
-                                                {{ t('chat.copy_markdown') }}
-                                            </button>
+                                            {{ msg_menu_common() }}
                                             <div class="my-1 border-t" style="border-color: var(--border-normal);"></div>
                                             <button @click="regenerateMessage(index, { creative: true }); contextOpen = false"
                                                 class="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-left hover:bg-surface-muted"
@@ -1809,26 +1797,7 @@
                                     x-text="msg._perfTotal"></p>
                             </div>
                             <!-- Thinking bubble (collapsed by default) -->
-                            <template x-if="hasVisibleThinking(msg._thinking)">
-                                <div class="thinking-container mt-2">
-                                    <div class="thinking-header" @click="msg._thinkingOpen = !msg._thinkingOpen">
-                                        <svg class="thinking-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-                                            stroke-width="2">
-                                            <circle cx="12" cy="12" r="10" />
-                                            <path d="M12 8v4M12 16h.01" />
-                                        </svg>
-                                        <span class="thinking-text">{{ t('chat.thinking_label') }}</span>
-                                        <svg class="thinking-toggle" :class="{ collapsed: !msg._thinkingOpen }"
-                                            viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                                            <polyline points="18 15 12 9 6 15" />
-                                        </svg>
-                                    </div>
-                                    <div class="thinking-content markdown-content thinking-markdown"
-                                        :class="{ collapsed: !msg._thinkingOpen }" data-math-pending="true"
-                                        :data-math-version="msg._thinking ? String(msg._thinking.length) : '0'"
-                                        x-html="renderMarkdown(msg._thinking)"></div>
-                                </div>
-                            </template>
+                            {{ thinking_bubble() }}
                             <div class="message-body markdown-content" data-math-pending="true"
                                 :data-math-version="typeof msg.content === 'string' ? String(msg.content.length) : '0'"
                                 x-html="renderMarkdown(msg.content)"></div>
@@ -6697,6 +6666,41 @@
         return `${m}:${String(s).padStart(2, '0')}`;
     },
 
+            _pushAssistantMessage(context, chatSession, requestModel, stream, msgOrContent) {
+                const assistantId = stream.targetMessageId || this.newMessageId();
+                const assistantMsg = typeof msgOrContent === 'object' ? msgOrContent : {
+                    id: assistantId,
+                    role: 'assistant',
+                    content: msgOrContent,
+                    reasoning_content: this.hasVisibleThinking(stream.streamingThinking)
+                        ? stream.streamingThinking : null,
+                    model: requestModel,
+                    meta: this.captureGenerationContext(
+                        requestModel,
+                        context.systemPrompt,
+                        context._profile,
+                        context._generationOverride
+                    ),
+                    _perfVisible: false,
+                    _thinkingOpen: false,
+                };
+                if (!assistantMsg._thinking && stream.streamingThinking) {
+                    this.attachThinkingToAssistantMessage(assistantMsg, stream.streamingThinking);
+                }
+                this.attachProfileToAssistantMessage(assistantMsg, context._profile);
+                chatSession.messages.push(assistantMsg);
+                this._setActiveVariant(chatSession, assistantMsg.id, context._variantUserIndex);
+                this.saveCurrentChat(
+                    context.chatId,
+                    chatSession.messages,
+                    chatSession.model,
+                    context.systemPrompt
+                );
+                if (this.currentChatId === context.chatId) {
+                    this.scheduleEnhanceMessages();
+                }
+            },
+
             async streamResponse(streamContext = null, depth = 0) {
         const context = {
             chatId: streamContext?.chatId || this.currentChatId,
@@ -6888,13 +6892,7 @@
                                 }
                                 // Log thinking duration to timeline when content starts
                                 if (stream.thinkingState.isInThinking) {
-                                    const thinkSecs = ((Date.now() - stream.thinkingState.thinkingStartTime) / 1000).toFixed(1);
-                                    this.setEngineStatus(context.chatId, {
-                                        text: window.t('chat.status.thought_for_seconds').replace('{seconds}', thinkSecs)
-                                    });
-                                    stream.thinkingState.isInThinking = false;
-                                    stream.thinkingState.thinkingStartTime = null;
-                                    stream._thinkSecs = thinkSecs;
+                                    this._finishThinkingState(context.chatId, stream);
                                 }
                                 // Only set finalContent on non-whitespace content
                                 if (!stream.finalContent && delta.content.trim()) {
@@ -6915,14 +6913,7 @@
 
             // If model ended while still thinking (tool-call turn or manual stop), log elapsed and reset
             if (stream.thinkingState.isInThinking) {
-                const thinkSecs = ((Date.now() - stream.thinkingState.thinkingStartTime) / 1000).toFixed(1);
-                this.setEngineStatus(context.chatId, {
-                    text: window.t('chat.status.thought_for_seconds').replace('{seconds}', thinkSecs)
-                });
-                stream.thinkingState.isInThinking = false;
-                stream.thinkingState.thinkingStartTime = null;
-                stream._thinkSecs = thinkSecs;
-                stream._thinkTokens = this.recentStats?.thinking_tokens || 0;
+                this._finishThinkingState(context.chatId, stream, true);
             }
 
             // Log usage metrics as a single compact entry
@@ -6952,37 +6943,10 @@
             if (toolCalls.length > 0) {
                 const maxToolRounds = this.normalizeMaxToolRounds(this.chatSettings.maxToolRounds);
                 if (depth >= maxToolRounds) {
-                    const assistantId = stream.targetMessageId || this.newMessageId();
-                    const errorMsg = {
-                        id: assistantId,
-                        role: 'assistant',
-                        content: window.t('chat.error.max_tool_rounds')
-                            .replace('{max}', maxToolRounds),
-                        reasoning_content: this.hasVisibleThinking(stream.streamingThinking)
-                            ? stream.streamingThinking : null,
-                        model: requestModel,
-                        meta: this.captureGenerationContext(
-                            requestModel,
-                            context.systemPrompt,
-                            context._profile,
-                            context._generationOverride
-                        ),
-                        _perfVisible: false,
-                        _thinkingOpen: false,
-                    };
-                    this.attachThinkingToAssistantMessage(errorMsg, stream.streamingThinking);
-                    this.attachProfileToAssistantMessage(errorMsg, context._profile);
-                    chatSession.messages.push(errorMsg);
-                    this._setActiveVariant(chatSession, assistantId, context._variantUserIndex);
-                    this.saveCurrentChat(
-                        context.chatId,
-                        chatSession.messages,
-                        chatSession.model,
-                        context.systemPrompt
+                    this._pushAssistantMessage(
+                        context, chatSession, requestModel, stream,
+                        window.t('chat.error.max_tool_rounds').replace('{max}', maxToolRounds)
                     );
-                    if (this.currentChatId === context.chatId) {
-                        this.scheduleEnhanceMessages();
-                    }
                     return;
                 }
 
@@ -7110,31 +7074,9 @@
             // Always push the completed assistant message — even if content is empty.
             // This prevents the streaming box from disappearing with no replacement
             // when the model emits only whitespace, only reasoning tokens, or nothing at all.
-            const assistantId = stream.targetMessageId || this.newMessageId();
-            const assistantMsg = {
-                id: assistantId,
-                role: 'assistant',
-                content: stream.streamingContent || '',
-                reasoning_content: this.hasVisibleThinking(stream.streamingThinking)
-                    ? stream.streamingThinking : null,
-                model: requestModel,
-                meta: this.captureGenerationContext(
-                    requestModel,
-                    context.systemPrompt,
-                    context._profile,
-                    context._generationOverride
-                ),
-                _perfVisible: false,
-                _thinkingOpen: false,
-            };
-            this.attachThinkingToAssistantMessage(assistantMsg, stream.streamingThinking);
-            this.attachProfileToAssistantMessage(assistantMsg, context._profile);
-            chatSession.messages.push(assistantMsg);
-            this._setActiveVariant(chatSession, assistantId, context._variantUserIndex);
-            this.saveCurrentChat(context.chatId, chatSession.messages, chatSession.model, context.systemPrompt);
-            if (this.currentChatId === context.chatId) {
-                this.scheduleEnhanceMessages();
-            }
+            this._pushAssistantMessage(
+                context, chatSession, requestModel, stream, stream.streamingContent || ''
+            );
 
         } catch (error) {
             console.log('[streamResponse] catch error:', error.name, error.message);
@@ -7148,31 +7090,10 @@
                 // Stream was stopped by user — push whatever was accumulated,
                 // including response text set aside when tool calls began.
                 if (stream._toolRoundContent || stream.streamingContent || stream.streamingThinking) {
-                    const assistantId = stream.targetMessageId || this.newMessageId();
-                    const assistantMsg = {
-                        id: assistantId,
-                        role: 'assistant',
-                        content: (stream._toolRoundContent || '') + (stream.streamingContent || ''),
-                        reasoning_content: this.hasVisibleThinking(stream.streamingThinking)
-                            ? stream.streamingThinking : null,
-                        model: requestModel,
-                        meta: this.captureGenerationContext(
-                            requestModel,
-                            context.systemPrompt,
-                            context._profile,
-                            context._generationOverride
-                        ),
-                        _perfVisible: false,
-                        _thinkingOpen: false,
-                    };
-                    this.attachThinkingToAssistantMessage(assistantMsg, stream.streamingThinking);
-                    this.attachProfileToAssistantMessage(assistantMsg, context._profile);
-                    chatSession.messages.push(assistantMsg);
-                    this._setActiveVariant(chatSession, assistantId, context._variantUserIndex);
-                    this.saveCurrentChat(context.chatId, chatSession.messages, chatSession.model, context.systemPrompt);
-                    if (this.currentChatId === context.chatId) {
-                        this.scheduleEnhanceMessages();
-                    }
+                    this._pushAssistantMessage(
+                        context, chatSession, requestModel, stream,
+                        (stream._toolRoundContent || '') + (stream.streamingContent || '')
+                    );
                 }
             } else {
                 console.error('Streaming error:', error);
@@ -7180,34 +7101,19 @@
                 // WebKit tab kills the fetch ("TypeError: Load failed"). Keep that
                 // text, as the Stop path does, instead of replacing it with the
                 // error line alone. Appending the error keeps the failure visible.
-                const assistantId = stream.targetMessageId || this.newMessageId();
                 const partialContent = (stream._toolRoundContent || '') + (stream.streamingContent || '');
-                const assistantMsg = {
-                    id: assistantId,
+                const errMsg = {
+                    id: stream.targetMessageId || this.newMessageId(),
                     role: 'assistant',
-                    content: partialContent
-                        ? `${partialContent}\n\nError: ${error.message}`
-                        : `Error: ${error.message}`,
-                    reasoning_content: this.hasVisibleThinking(stream.streamingThinking)
-                        ? stream.streamingThinking : null,
+                    content: partialContent ? `${partialContent}\n\nError: ${error.message}` : `Error: ${error.message}`,
+                    reasoning_content: this.hasVisibleThinking(stream.streamingThinking) ? stream.streamingThinking : null,
                     model: requestModel,
-                    meta: this.captureGenerationContext(
-                        requestModel,
-                        context.systemPrompt,
-                        context._profile,
-                        context._generationOverride
-                    ),
+                    meta: this.captureGenerationContext(requestModel, context.systemPrompt, context._profile, context._generationOverride),
                     _perfVisible: false,
                     _thinkingOpen: false,
                 };
-                this.attachThinkingToAssistantMessage(assistantMsg, stream.streamingThinking);
-                this.attachProfileToAssistantMessage(assistantMsg, context._profile);
-                chatSession.messages.push(assistantMsg);
-                this._setActiveVariant(chatSession, assistantId, context._variantUserIndex);
-                this.saveCurrentChat(context.chatId, chatSession.messages, chatSession.model, context.systemPrompt);
-                if (this.currentChatId === context.chatId) {
-                    this.scheduleEnhanceMessages();
-                }
+                this.attachThinkingToAssistantMessage(errMsg, stream.streamingThinking);
+                this._pushAssistantMessage(context, chatSession, requestModel, stream, errMsg);
             }
         } finally {
             // Attach performance timeline and thinking to the final assistant message, once per prompt
@@ -8456,6 +8362,27 @@
         this._updateCheckTimer = setInterval(() => this.checkForUpdate(), 3600000);
     },
 
+    _finishThinkingState(chatId, stream, includeTokens = false) {
+        const thinkSecs = ((Date.now() - stream.thinkingState.thinkingStartTime) / 1000).toFixed(1);
+        this.setEngineStatus(chatId, {
+            text: window.t('chat.status.thought_for_seconds').replace('{seconds}', thinkSecs)
+        });
+        stream.thinkingState.isInThinking = false;
+        stream.thinkingState.thinkingStartTime = null;
+        stream._thinkSecs = thinkSecs;
+        if (includeTokens) stream._thinkTokens = this.recentStats?.thinking_tokens || 0;
+    },
+
+    _applyActiveThemeDom() {
+        document.documentElement.setAttribute('data-theme', this.activeTheme);
+        const lightTheme = document.getElementById('hljs-light-theme');
+        const darkTheme = document.getElementById('hljs-dark-theme');
+        if (lightTheme && darkTheme) {
+            lightTheme.disabled = this.activeTheme === 'dark';
+            darkTheme.disabled = this.activeTheme === 'light';
+        }
+    },
+
     applyTheme() {
         // Clean up existing listener
         if (this.systemThemeListener) {
@@ -8471,14 +8398,7 @@
             // Add listener for system theme changes
             this.systemThemeListener = (e) => {
                 this.activeTheme = e.matches ? 'dark' : 'light';
-                document.documentElement.setAttribute('data-theme', this.activeTheme);
-
-                const lightTheme = document.getElementById('hljs-light-theme');
-                const darkTheme = document.getElementById('hljs-dark-theme');
-                if (lightTheme && darkTheme) {
-                    lightTheme.disabled = this.activeTheme === 'dark';
-                    darkTheme.disabled = this.activeTheme === 'light';
-                }
+                this._applyActiveThemeDom();
             };
             window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', this.systemThemeListener);
         } else {
@@ -8486,14 +8406,7 @@
             this.activeTheme = this.theme;
         }
 
-        document.documentElement.setAttribute('data-theme', this.activeTheme);
-
-        const lightTheme = document.getElementById('hljs-light-theme');
-        const darkTheme = document.getElementById('hljs-dark-theme');
-        if (lightTheme && darkTheme) {
-            lightTheme.disabled = this.activeTheme === 'dark';
-            darkTheme.disabled = this.activeTheme === 'light';
-        }
+        this._applyActiveThemeDom();
     }
         };
     }

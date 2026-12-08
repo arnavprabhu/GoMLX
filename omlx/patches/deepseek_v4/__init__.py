@@ -33,10 +33,11 @@ single delete (along with the conditional dispatch in
 
 from __future__ import annotations
 
-import importlib.util
 import logging
 import sys
 from pathlib import Path
+
+from .._shared_layers import register_vendored_module
 
 logger = logging.getLogger(__name__)
 
@@ -77,28 +78,13 @@ def _inject_cache_extras() -> None:
 
 
 def _register_module(qualname: str, file_name: str) -> None:
-    """Load a local file as if it were ``qualname`` (e.g. mlx_lm.models.deepseek_v4).
-
-    Sets ``__package__`` to ``mlx_lm.models`` so relative imports inside
-    the loaded file (``from .cache import PoolingCache``,
-    ``from .hyper_connection import HyperConnection``) resolve through
-    the real mlx_lm package — *not* through omlx.
-
-    Idempotent.
-    """
-    if qualname in sys.modules:
-        return
-
-    here = Path(__file__).parent
-    file_path = here / file_name
-    spec = importlib.util.spec_from_file_location(qualname, str(file_path))
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Could not create spec for {qualname} from {file_path}")
-    module = importlib.util.module_from_spec(spec)
-    module.__package__ = "mlx_lm.models"
-    sys.modules[qualname] = module
-    spec.loader.exec_module(module)
-    logger.info("Registered %s from %s", qualname, file_path.name)
+    """Load a local file as if it were ``qualname`` (e.g. mlx_lm.models.deepseek_v4)."""
+    register_vendored_module(
+        qualname,
+        Path(__file__).parent / file_name,
+        skip_if_present=True,
+        rollback_on_error=False,
+    )
 
 
 def _register_cache_handlers() -> None:

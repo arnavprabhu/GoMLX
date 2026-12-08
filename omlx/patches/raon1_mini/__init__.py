@@ -12,11 +12,11 @@ module as ``mlx_lm.models.raon1_mini`` and, for the matching file name, drops
 from __future__ import annotations
 
 import importlib
-import importlib.util
 import logging
-import sys
 from pathlib import Path
 from typing import Any
+
+from .._shared_layers import register_vendored_module
 
 logger = logging.getLogger(__name__)
 
@@ -41,31 +41,9 @@ def normalize_raon1_mini_model_file(config: dict[str, Any]) -> dict[str, Any]:
 
 
 def _register_module() -> None:
-    file_path = Path(__file__).parent / "raon1_mini_model.py"
-    existing = sys.modules.get(_MODULE_NAME)
-    if existing is not None and getattr(existing, "__file__", None) == str(file_path):
-        return
-
-    spec = importlib.util.spec_from_file_location(_MODULE_NAME, str(file_path))
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Could not create spec for {_MODULE_NAME} from {file_path}")
-
-    module = importlib.util.module_from_spec(spec)
-    module.__package__ = "mlx_lm.models"
-    sys.modules[_MODULE_NAME] = module
-    try:
-        spec.loader.exec_module(module)
-        models_pkg = importlib.import_module("mlx_lm.models")
-        setattr(models_pkg, MODEL_TYPE, module)
-    except BaseException:
-        if sys.modules.get(_MODULE_NAME) is module:
-            if existing is None:
-                sys.modules.pop(_MODULE_NAME)
-            else:
-                sys.modules[_MODULE_NAME] = existing
-        raise
-
-    logger.info("Registered %s from %s", _MODULE_NAME, file_path.name)
+    register_vendored_module(
+        _MODULE_NAME, Path(__file__).parent / "raon1_mini_model.py"
+    )
 
 
 def apply_raon1_mini_patch() -> bool:

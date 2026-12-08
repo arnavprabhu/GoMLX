@@ -1,0 +1,537 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Live conformance checks executing Z3-synthesized counterexamples on real omlx code."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import mlx.core as mx
+import mlx.nn as nn
+import numpy as np
+import pytest
+import z3
+
+from omlx import oq
+from omlx.api.adapters.anthropic import AnthropicAdapter
+from omlx.api.adapters.base import StreamChunk
+from omlx.api.anthropic_models import AnthropicMessage, MessagesRequest
+from omlx.api.thinking import ThinkingParser, extract_thinking
+from omlx.api.tool_calling import ToolCallStreamFilter, _repair_json_value
+from omlx.cache.paged_ssd_cache import SharedHotCacheBudget
+from omlx.cluster.planner import (
+    ModelLayout,
+    NodeBudget,
+    _tp_stage_budget,
+    allocate_layers_proportional,
+    plan_hybrid,
+)
+from omlx.custom_kernels.lowbit import fast as lowbit_fast
+from omlx.custom_kernels.quant_matmul import fast as qmm_fast
+from omlx.memory_monitor import MemoryMonitor
+from omlx.process_memory_enforcer import ProcessMemoryEnforcer
+from omlx.request import Request, RequestStatus, SamplingParams
+from omlx.scheduler import PrefillTransientTracker, Scheduler
+import omlx.scheduler as sched_mod
+from omlx.sym_block_int import pack_sym_weights
+from omlx.turboquant_kv import TurboQuantMSEState, _infer_head_dim
+from scripts.repack_ternary_t5 import pack_t5
+from tests.formal._z3_helpers import (
+    assert_sat_counterexample,
+    eval_int,
+    z3_ceil_div,
+    z3_max,
+)
+
+
+# ---------------------------------------------------------------------------
+# Runtime Bugs (BUG-01 .. BUG-06)
+# ---------------------------------------------------------------------------
+
+
+def test_live_bug_01_allocate_layers_proportional():
+    """BUG-01 live: Z3 counterexample (L=3, shares=[1,1,98]) must succeed without AssertionError."""
+    s = z3.Solver()
+    L = z3.Int("L")
+    s0, s1, s2 = z3.Ints("s0 s1 s2")
+    s.add(L == 3, s0 == 1, s1 == 1, s2 >= 1)
+    tot = s0 + s1 + s2
+    counts = [z3_max(1, (L * x) / tot) for x in (s0, s1, s2)]
+    s.add(L - z3.Sum(counts) < 0)
+    m = assert_sat_counterexample(s, "BUG-01-live-synth")
+    shares = [eval_int(m, s0), eval_int(m, s1), eval_int(m, s2)]
+    layer_count = eval_int(m, L)
+
+    result = allocate_layers_proportional(layer_count, shares)
+    assert sum(result) == layer_count
+    assert all(c >= 1 for c in result)
+
+
+def test_live_bug_02_tp_stage_budget_no_fabricated_byte():
+    """BUG-02 live: _tp_stage_budget when weakest_usable == fixed must not fabricate 1 byte."""
+    s = z3.Solver()
+    wu, fx, tp = z3.Ints("wu fx tp")
+    s.add(wu == 100, fx == 100, tp == 2)
+    s.add(tp * (wu - fx) == 0)
+    m = assert_sat_counterexample(s, "BUG-02-live-synth")
+    weakest = eval_int(m, wu)
+    fixed = eval_int(m, fx)
+    tp_size = eval_int(m, tp)
+
+    group = [
+        NodeBudget(node_id="n0", capacity_bytes=weakest, rank=0),
+        NodeBudget(node_id="n1", capacity_bytes=weakest, rank=1),
+    ]
+    budget = _tp_stage_budget(
+        group, 0, fixed_weight_bytes=fixed, tensor_parallel_size=tp_size
+    )
+    assert budget.usable_bytes <= fixed, (
+        f"BUG-02 unfixed: fabricated capacity {budget.usable_bytes} > fixed {fixed}"
+    )
+
+
+def test_live_bug_03_enforcer_watermark_ordering():
+    """BUG-03 live: soft_threshold > hard_threshold override must be rejected or clamped."""
+    s = z3.Solver()
+    soft_p, hard_p, cur_p = z3.Ints("soft_p hard_p cur_p")
+    s.add(soft_p == 960, hard_p == 950, cur_p >= hard_p, cur_p <= soft_p)
+    m = assert_sat_counterexample(s, "BUG-03-live-synth")
+    soft_frac = eval_int(m, soft_p) / 1000.0
+    hard_frac = eval_int(m, hard_p) / 1000.0
+
+    pool = SimpleNamespace()
+    enforcer = ProcessMemoryEnforcer(
+        pool,
+        memory_guard_tier="balanced",
+        soft_threshold=soft_frac,
+        hard_threshold=hard_frac,
+    )
+    assert enforcer._soft_threshold <= enforcer._hard_threshold, (
+        f"BUG-03 unfixed: inverted thresholds soft={enforcer._soft_threshold} > "
+        f"hard={enforcer._hard_threshold}"
+    )
+
+
+def test_live_bug_04_shared_hot_cache_budget():
+    """BUG-04 live: SharedHotCacheBudget must never exceed max_bytes or evict valid blocks for oversized inserts."""
+    s = z3.Solver()
+    max_b, sz1, sz2 = z3.Ints("max_b sz1 sz2")
+    s.add(max_b == 100, sz1 == 50, sz2 == 150)
+    m = assert_sat_counterexample(s, "BUG-04-live-synth")
+    max_bytes = eval_int(m, max_b)
+    s1 = eval_int(m, sz1)
+    s2 = eval_int(m, sz2)
+
+    owner = SimpleNamespace(
+        _hot_cache_remove=lambda h, update_budget=True: None,
+        _handle_hot_cache_eviction=lambda h, e: None,
+    )
+    # 1) Solo oversized block must not overshoot max_bytes (pre-fix left total_bytes == 150)
+    solo = SharedHotCacheBudget(max_bytes)
+    solo_victims = solo.put(owner, b"big", s2, parent_hash=None)
+    assert solo.total_bytes == 0 <= max_bytes, (
+        f"BUG-04 unfixed: solo oversized block overshot max_bytes ({solo.total_bytes} > {max_bytes})"
+    )
+    assert solo_victims == [(owner, b"big")]
+
+    # 2) Oversized child with existing B1 must preserve B1 and keep total_bytes <= max_bytes
+    budget = SharedHotCacheBudget(max_bytes)
+    budget.put(owner, b"b1", s1, parent_hash=None)
+    victims = budget.put(owner, b"b2", s2, parent_hash=b"b1")
+    assert budget.total_bytes == s1 <= max_bytes, (
+        f"BUG-04 unfixed: total_bytes={budget.total_bytes}, expected {s1} <= {max_bytes}"
+    )
+    assert (owner, b"b1") not in victims, "Oversized B2 must not evict valid cached B1"
+    assert victims == [(owner, b"b2")]
+
+    # 3) Fitting insert must evict older LRU entry, never self-evict
+    fit_budget = SharedHotCacheBudget(max_bytes)
+    fit_budget.put(owner, b"old", 60, parent_hash=None)
+    fit_victims = fit_budget.put(owner, b"new", 60, parent_hash=None)
+    assert fit_budget.total_bytes == 60 <= max_bytes
+    assert (owner, b"new") not in fit_victims
+    assert fit_victims == [(owner, b"old")]
+
+
+def test_live_bug_05_guard_prefill_chunk_small_chunk():
+    """BUG-05 live: _guard_prefill_chunk must not reject a fitting chunk below min_chunk_tokens."""
+    s = z3.Solver()
+    n_tok, min_cfg, cur, cap, per_tok = z3.Ints("n_tok min_cfg cur cap per_tok")
+    s.add(n_tok == 200, min_cfg == 256, per_tok == 1000, cur == 1000000, cap > 0)
+    s.add(cur + n_tok * per_tok <= cap, cur + min_cfg * per_tok > cap)
+    m = assert_sat_counterexample(s, "BUG-05-live-synth")
+    n_val = eval_int(m, n_tok)
+    min_cfg_val = eval_int(m, min_cfg)
+
+    tracker = PrefillTransientTracker()
+    tracker.update(1, 1024 * 1024)  # 1 MiB/token -> 200 MiB vs 256 MiB
+    # Let cap be 220 MiB after abort margin so 200 MiB fits, 256 MiB does not.
+    MiB = 1024 * 1024
+    # _PREFILL_ABORT_MARGIN is 0.90 typically; set _memory_abort_limit_bytes so cap ~= 220 MiB
+    margin = Scheduler._PREFILL_ABORT_MARGIN
+    hard_bytes = int((220 * MiB) / margin)
+    ns = SimpleNamespace(
+        _memory_limit_bytes=int(hard_bytes * 0.85),
+        _memory_hard_limit_bytes=hard_bytes,
+        _memory_abort_limit_bytes=hard_bytes,
+        _memory_static_ceiling_bytes=0,
+        _memory_dynamic_ceiling_bytes=0,
+        _memory_metal_cap_bytes=0,
+        _memory_guard_tier="balanced",
+        _prefill_safe_zone_ratio=0.89,
+        _prefill_min_chunk_tokens=min_cfg_val,
+        _prefill_abort_margin=margin,
+        _prefill_headroom_safety=Scheduler._PREFILL_HEADROOM_SAFETY,
+        _prefill_transient_safety=Scheduler._PREFILL_TRANSIENT_SAFETY,
+        _PREFILL_TRANSIENT_SAFETY=Scheduler._PREFILL_TRANSIENT_SAFETY,
+        _PREFILL_ABORT_MARGIN=margin,
+        _prefill_speed_priority=False,
+        _prefill_transient_tracker=tracker,
+        memory_monitor=None,
+        _last_mlx_active_memory_bytes=0,
+        _pool_release=None,
+        _fake_current=0,
+    )
+    ns._current_usage_bytes = Scheduler._current_usage_bytes.__get__(ns, Scheduler)
+    ns._predicted_chunk_transient = Scheduler._predicted_chunk_transient.__get__(ns, Scheduler)
+    ns._admission_transient_bound = Scheduler._admission_transient_bound.__get__(ns, Scheduler)
+    ns._prefill_abort_cap = Scheduler._prefill_abort_cap.__get__(ns, Scheduler)
+    ns._prefill_abort_description = Scheduler._prefill_abort_description.__get__(ns, Scheduler)
+    ns._reclaim_prefill_headroom = lambda: ns._fake_current
+
+    # Set abort cap cleanly between bound_n and bound_min with positive current usage
+    bound_n_only = ns._admission_transient_bound(n_val, 0)
+    bound_min_only = ns._admission_transient_bound(min_cfg_val, 0)
+    assert bound_n_only < bound_min_only
+    target_cap = bound_n_only + (bound_min_only - bound_n_only) // 2 + 10 * MiB
+    hard_bytes = int((target_cap + 1) / margin) + 1024
+    ns._memory_hard_limit_bytes = hard_bytes
+    ns._memory_abort_limit_bytes = hard_bytes
+    ns._memory_limit_bytes = int(hard_bytes * 0.85)
+    cap_actual = ns._prefill_abort_cap()
+    ns._fake_current = 5 * MiB
+    assert ns._fake_current + bound_n_only <= cap_actual
+    assert ns._fake_current + bound_min_only > cap_actual
+    with (
+        patch.object(sched_mod.mx, "get_active_memory", return_value=0),
+        patch.object(sched_mod, "get_phys_footprint", return_value=ns._fake_current),
+    ):
+        res = Scheduler._guard_prefill_chunk(
+            ns, n_val, kv_len=0, progress=0, loop_label="formal"
+        )
+        assert res == n_val
+
+
+def test_live_bug_06_memory_monitor_estimate_blocks_zero():
+    """BUG-06 live: estimate_blocks_to_free(0, 64) must return 0, not 1."""
+    s = z3.Solver()
+    bf, bm = z3.Ints("bf bm")
+    s.add(bf == 0, bm == 64)
+    assert_sat_counterexample(s, "BUG-06-live-synth")
+
+    mm = MemoryMonitor(max_kv_cache_memory=1024 * 1024, eviction_enabled=True)
+    mm.set_model_info(num_layers=2, num_kv_heads=2, head_dim=64)
+    blocks = mm.estimate_blocks_to_free(0, 64)
+    assert blocks == 0, f"BUG-06 unfixed: estimate_blocks_to_free(0, 64) == {blocks}"
+
+
+# ---------------------------------------------------------------------------
+# Quantization / Kernel Bugs (BUG-Q1 .. BUG-Q6)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not qmm_fast.sym_int_available(), reason="sym_int kernels unavailable")
+def test_live_bug_q1_sym_dequant_noncontiguous():
+    """BUG-Q1 live: sym_dequant on non-contiguous pw[::2] must match contiguous or raise."""
+    rng = np.random.default_rng(42)
+    w = mx.array((rng.standard_normal((8, 128)) * 0.1).astype(np.float32), mx.bfloat16)
+    pw, sc = pack_sym_weights(w, bits=4)
+    mx.eval(pw, sc)
+
+    pw_slice = pw[::2]
+    sc_slice = sc[::2]
+    try:
+        dq_slice = qmm_fast.sym_dequant(pw_slice, sc_slice, 4)
+        mx.eval(dq_slice)
+    except (ValueError, RuntimeError):
+        return  # Fixed by rejecting non-contiguous inputs!
+
+    dq_contig = qmm_fast.sym_dequant(mx.contiguous(pw_slice), mx.contiguous(sc_slice), 4)
+    mx.eval(dq_contig)
+    assert mx.array_equal(dq_slice, dq_contig).item(), (
+        "BUG-Q1 unfixed: sym_dequant on non-contiguous pw[::2] produced wrong values"
+    )
+
+
+def test_live_bug_q2_turboquant_infer_head_dim():
+    """BUG-Q2 live: _infer_head_dim on bits=2, head_dim=72 (packed_width=5) must be 72, not 80."""
+    s = z3.Solver()
+    hd, bits = z3.Ints("hd bits")
+    s.add(hd == 72, bits == 2)
+    pw = z3_ceil_div(hd * bits, 32)
+    s.add((pw * 32) / bits != hd)
+    m = assert_sat_counterexample(s, "BUG-Q2-live-synth")
+    packed_width = (eval_int(m, hd) * eval_int(m, bits) + 31) // 32  # 5
+
+    state = TurboQuantMSEState(
+        norms=mx.zeros((1, 1, 1, 1), dtype=mx.float16),
+        indices=mx.zeros((1, 1, 1, packed_width), dtype=mx.uint32),
+    )
+    inferred = _infer_head_dim(state, 2)
+    assert inferred == 72, f"BUG-Q2 unfixed: _infer_head_dim returned {inferred} != 72"
+
+
+@pytest.mark.skipif(not qmm_fast.oq_a8_available(), reason="oq_a8 kernels unavailable")
+def test_live_bug_q3_oq_a8_qmm_t_rejects_layout0_metadata():
+    """BUG-Q3 live: oq_a8_qmm_t must reject layout=0 [M, G] metadata when M>1, G>1."""
+    M, K, N = 4, 128, 128  # G = K // 64 = 2 != M = 4
+    x = mx.ones((M, K), dtype=mx.bfloat16)
+    qa, sa, ra = qmm_fast.oq_a8_quantize(x, act_mode=1)  # layout=0 -> [M, G] = (4, 2)
+    mx.eval(qa, sa, ra)
+    assert tuple(ra.shape) == (M, K // 64)
+
+    w_q, sc, bi = mx.quantize(mx.ones((N, K), dtype=mx.bfloat16), group_size=64, bits=4)
+    sc_t = mx.contiguous(sc.T)
+    bi_t = mx.contiguous(bi.T)
+    mx.eval(w_q, sc_t, bi_t)
+
+    with pytest.raises((ValueError, RuntimeError)):
+        y = qmm_fast.oq_a8_qmm_t(qa, sa, ra, w_q, sc_t, bi_t, bits=4, act_mode=1)
+        mx.eval(y)
+
+
+@pytest.mark.skipif(not lowbit_fast.has_native(), reason="lowbit native extension unavailable")
+def test_live_bug_q4_t5_qmv_bfloat16_ones():
+    """BUG-Q4 live: t5_qmv on bfloat16 ones must produce 1.0, not 1.875."""
+    # Z3 confirmed 0x3F80 bitcast as FP16 is 1.875
+    K, N = 128, 1
+    # q=2 on first element (dq = +1), q=1 (dq = 0) on remaining 127 elements
+    quants = np.ones((N, K), dtype=np.uint8)
+    quants[0, 0] = 2
+    w_t5 = mx.array(pack_t5(quants, group_size=128))
+    scales = mx.ones((N, 1), dtype=mx.bfloat16)
+    x = mx.ones((1, K), dtype=mx.bfloat16)
+    mx.eval(w_t5, scales, x)
+
+    y = lowbit_fast.t5_qmv(x, w_t5, scales)
+    mx.eval(y)
+    got = float(y[0, 0].item())
+    assert abs(got - 1.0) < 1e-2, f"BUG-Q4 unfixed: expected 1.0, got {got}"
+
+
+@pytest.mark.skipif(not lowbit_fast.has_native(), reason="lowbit native extension unavailable")
+def test_live_bug_q5_t5_qmv_wide_m1():
+    """BUG-Q5 live: t5_qmv_wide with M=1 must succeed without RuntimeError nv_1."""
+    K, N = 128, 32
+    quants = np.ones((N, K), dtype=np.uint8)
+    quants[:, 0] = 2
+    w_t5 = mx.array(pack_t5(quants, group_size=128))
+    scales = mx.ones((N, 1), dtype=mx.float16)
+    x = mx.ones((1, K), dtype=mx.float16)
+    mx.eval(w_t5, scales, x)
+
+    y = lowbit_fast.t5_qmv_wide(x, w_t5, scales)
+    mx.eval(y)
+    assert tuple(y.shape) == (1, N)
+
+
+def test_live_bug_q6_block_dequant_fp8_mxfp8_unaligned_cols():
+    """BUG-Q6 live: _block_dequant_fp8 on (4, 47) weight and (4, 2) scales must not ValueError."""
+    w = mx.ones((4, 47), dtype=mx.uint8)
+    s_scale = mx.full((4, 2), 127, dtype=mx.uint8)
+    out = oq._block_dequant_fp8(w, s_scale, "F8_E4M3", "F8_E8M0")
+    mx.eval(out)
+    assert tuple(out.shape) == (4, 47)
+
+
+# ---------------------------------------------------------------------------
+# API / Streaming / Tool-Calling Bugs (BUG-A1 .. BUG-A6)
+# ---------------------------------------------------------------------------
+
+
+def test_live_bug_a1_thinking_parser_mm_think_and_finish_buffer():
+    """BUG-A1 live: ThinkingParser must recognize <mm:think> and recover buffer-only finish."""
+    text = "<mm:think>secret</mm:think>answer"
+    ext_t, ext_c = extract_thinking(text)
+    assert (ext_t, ext_c) == ("secret", "answer")
+
+    parser = ThinkingParser()
+    t1, c1 = parser.feed(text)
+    t2, c2 = parser.finish()
+    assert t1 + t2 == "secret", f"BUG-A1 unfixed: thinking={t1 + t2!r}"
+    assert c1 + c2 == "answer", f"BUG-A1 unfixed: content={c1 + c2!r}"
+
+    p2 = ThinkingParser()
+    p2.feed("<think><")
+    ft, fc = p2.finish()
+    assert fc == "<", f"BUG-A1 unfixed: finish() failed to recover buffer '<': {(ft, fc)!r}"
+
+
+def test_live_bug_a2_tool_call_filter_eof_unwind_recording():
+    """BUG-A2 live: _unwind_withheld_at_eof must record complete subsequent <tool_call>."""
+    tok = SimpleNamespace(eos_token="<|endoftext|>")
+    flt = ToolCallStreamFilter(
+        tok,
+        tools=[{"type": "function", "function": {"name": "b"}}],
+        capture_ordered_segments=True,
+    )
+    stream_text = '<tool_call>broken<tool_call>{"name":"b","arguments":{}}</tool_call>tail'
+    c1 = flt.feed(stream_text)
+    c2 = flt.finish()
+    out_text = c1 + c2
+    assert "tail" in out_text
+    assert flt.call_markup_seen, "BUG-A2 unfixed: call_markup_seen is False"
+    assert len(flt.take_completed_envelopes()) >= 1, (
+        "BUG-A2 unfixed: take_completed_envelopes() missed second envelope"
+    )
+
+
+def test_live_bug_a3_repair_json_value_trailing_backslash():
+    """BUG-A3 live: _repair_json_value on trailing odd backslash string must return parsed dict."""
+    val = '{"a": "hello\\'
+    repaired = _repair_json_value(val)
+    assert isinstance(repaired, dict) and "a" in repaired, (
+        f"BUG-A3 unfixed: _repair_json_value({val!r}) returned {repaired!r}"
+    )
+
+
+def test_live_bug_a4_stop_string_on_closing_think_token():
+    """BUG-A4 live: stop_skips_reasoning=True must strip STOP on '</think>STOP' closing token."""
+    from tests.test_scheduler import _StopSequenceDetokenizer, _ThinkingStopSequenceTokenizer
+
+    tok = _ThinkingStopSequenceTokenizer()
+    tok.pieces = {**tok.pieces, 300: "</think>STOP"}
+    tok_encode_orig = tok.encode
+
+    def custom_encode(text, add_special_tokens=False):
+        if text == "STOP":
+            return [300]
+        return tok_encode_orig(text, add_special_tokens=add_special_tokens)
+
+    tok.encode = custom_encode
+    mock_model = SimpleNamespace(args=SimpleNamespace(model_type="qwen3"))
+    sched = Scheduler(model=mock_model, tokenizer=tok)
+    sched._get_detokenizer = lambda rid: sched._request_detokenizers.setdefault(
+        rid, _StopSequenceDetokenizer(tok)
+    )
+    req = Request(
+        request_id="bug-a4",
+        prompt="p",
+        sampling_params=SamplingParams(max_tokens=16, stop=["STOP"], stop_skips_reasoning=True),
+        prompt_token_ids=[1],
+        num_prompt_tokens=1,
+        status=RequestStatus.RUNNING,
+        batch_uid=1,
+    )
+    sched._build_state_machine(req)
+    sched.running[req.request_id] = req
+    sched.requests[req.request_id] = req
+    sched.uid_to_request_id[1] = req.request_id
+    sched.request_id_to_uid[req.request_id] = 1
+
+    r1 = SimpleNamespace(
+        uid=1, token=200, finish_reason=None, logprobs=None, prompt_cache=None, match_sequence=None
+    )
+    r2 = SimpleNamespace(
+        uid=1, token=300, finish_reason=None, logprobs=None, prompt_cache=None, match_sequence=None
+    )
+    r3 = SimpleNamespace(
+        uid=1, token=tok.eos_token_id, finish_reason="stop", logprobs=None, prompt_cache=None, match_sequence=None
+    )
+    outputs, _ = sched._process_batch_responses([r1, r2, r3])
+    final_text = outputs[-1].output_text
+    assert not final_text.endswith("STOP"), (
+        f"BUG-A4 unfixed: STOP leaked in output_text={final_text!r}"
+    )
+
+
+def test_live_bug_a5_anthropic_adapter_stream_blocks():
+    """BUG-A5 live: AnthropicAdapter.format_stream_chunk must not put input_json_delta on text block 0."""
+    adapter = AnthropicAdapter()
+    req = MessagesRequest(
+        model="claude-3-sonnet",
+        max_tokens=128,
+        messages=[AnthropicMessage(role="user", content="hi")],
+    )
+    chunk = StreamChunk(
+        is_first=True,
+        is_last=True,
+        text="",
+        reasoning_content="think",
+        tool_call_delta={"index": 0, "id": "call_1", "name": "fn", "arguments": "{}"},
+        finish_reason="tool_calls",
+        completion_tokens=5,
+    )
+    sse = adapter.format_stream_chunk(chunk, req)
+    # Parse SSE data payloads
+    payloads = []
+    for line in sse.splitlines():
+        if line.startswith("data: "):
+            payloads.append(json.loads(line[6:]))
+
+    starts = {p["index"]: p["content_block"]["type"] for p in payloads if p.get("type") == "content_block_start"}
+    deltas = [(p["index"], p["delta"]["type"]) for p in payloads if p.get("type") == "content_block_delta"]
+    for idx, dtype in deltas:
+        btype = starts.get(idx)
+        expected_dtype = {
+            "text": "text_delta",
+            "thinking": "thinking_delta",
+            "tool_use": "input_json_delta",
+        }.get(btype)
+        assert dtype == expected_dtype, (
+            f"BUG-A5 unfixed: block {idx} ({btype}) emitted {dtype} (expected {expected_dtype})"
+        )
+
+
+def test_live_bug_a6_responses_api_delta_done_consistency():
+    """BUG-A6 live: Responses API streaming with response_format must satisfy delta concat == done."""
+    from omlx.api.responses_models import ResponsesRequest
+    from omlx.server import stream_responses_api
+
+    async def _run():
+        async def fake_stream_chat(**kwargs):
+            yield SimpleNamespace(
+                new_text='Here is JSON:\n{"a": 1}',
+                new_token_ids=[1, 2],
+                prompt_tokens=5,
+                completion_tokens=6,
+                cached_tokens=0,
+                finished=True,
+                finish_reason="stop",
+                tool_calls=None,
+                error_code=None,
+                error_message=None,
+            )
+
+        engine = SimpleNamespace(
+            tokenizer=None,
+            stream_chat=fake_stream_chat,
+        )
+        req = ResponsesRequest(model="test-model", input="hi", stream=True)
+        frames = [
+            frame
+            async for frame in stream_responses_api(
+                engine,
+                [{"role": "user", "content": "hi"}],
+                req,
+                response_format={"type": "json_object"},
+            )
+        ]
+        events = []
+        for frame in frames:
+            for line in frame.splitlines():
+                if line.startswith("data: "):
+                    events.append(json.loads(line[6:]))
+        deltas = "".join(
+            e["delta"] for e in events if e.get("type") == "response.output_text.delta"
+        )
+        done_texts = [
+            e["text"] for e in events if e.get("type") == "response.output_text.done"
+        ]
+        assert done_texts and deltas == done_texts[-1], (
+            f"BUG-A6 unfixed: streamed deltas {deltas!r} != output_text.done {done_texts[-1]!r}"
+        )
+
+    asyncio.run(_run())

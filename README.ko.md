@@ -43,6 +43,35 @@
 >
 > *oMLX는 Hot Cache-메모리와 Cold Cache-SSD의 두 계층에 걸쳐 KV캐시를 유지합니다. 대화 중간에 컨텍스트가 바뀌어도 모든 과거 컨텍스트가 캐시에 남습니다. Claude Code 같은 도구로 실제 코딩 작업을 해보셨나요? oMLX와 함께라면 가능합니다.*
 
+---
+
+## GoMLX 성능 최적화, 코드베이스 슬림화 및 검증
+
+### Apple M5 Pro 최적화
+
+- **SSD 캐시 LRU 스캔 최대 1,222배 고속화** (`85.56 ms -> 0.070 ms`)
+- **`BatchTurboQuantKVCache` 고속화**: `make_mask` **143x**, `extract` **56.5x** 향상
+- **콜드 임포트(Cold import) 13x–53x 고속화** (`turboquant_kv`, `tts`, `scheduler`)
+- **프리픽스 인덱스 및 콜드 미스(cold miss) 26x–27x 고속화**
+- **코드 스트리밍 중 tool-call 필터 22.3x 고속화**
+- **`Affine4KVCache` 어텐션 폴백 11x 고속화**
+- **Prefill 용량 예약 9x 고속화**
+- **토큰당 SSE 인코딩 4.5x–6.1x 고속화**
+
+### 코드베이스 슬림화
+
+- 공통 Metal·레이어·엔진·평가(eval)·웹 추상화를 통해 기존 테스트를 깨뜨리지 않고 프로덕션 코드 순감 **-27,572줄** (**254개 파일**에서 총 **-52,600줄** 제거)를 달성했습니다.
+
+### 정형 검증 (`tests/formal/`)
+
+- 런타임, 캐시, 양자화, Metal 커널 및 스트리밍 파서 전반에 걸쳐 **70개의 Z3 SMT 불변식(invariant)**을 정형 증명하고, **18건의 실기 검증 버그 수정**(재빌드된 C++/Metal 커널 수정 4건 포함: `t5_qmv` bf16/f32, `t5_qmv_wide` M=0/1, `sym_dequant` 연속성, `oq_a8` layout-0)을 완료했습니다.
+
+### 속성 기반 테스트 (`tests/property/`)
+
+- **80개의 Hypothesis 속성 테스트 및 상태 머신**으로 **13개 서브시스템 / 59개 패밀리**에 걸친 **2,732개 과거 버그 수정 커밋의 100%**를 커버하며(`tests/property/bug_catalog_manifest.json`으로 강제), 새롭게 발견된 **3건**의 버그도 추가로 수정했습니다.
+
+---
+
 ## 설치
 
 ### macOS 앱

@@ -5,13 +5,18 @@
 
 from __future__ import annotations
 
-import math
 from functools import lru_cache
 
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.models.activations import swiglu
+from mlx_lm.models.switch_layers import (
+    QuantizedSwitchLinear as _BaseQuantizedSwitchLinear,
+    SwitchLinear as _BaseSwitchLinear,
+    SwitchMLP as _BaseSwitchMLP,
+    SwiGLU as _BaseSwiGLU,
+    _scatter_unsort,
+)
 from omlx.custom_kernels.quant_matmul import fast as quant_fast
 from omlx.custom_kernels.nax import is_nax_available
 from omlx.patches.m5_gather_qmm import fused_gate_up_activation
@@ -73,13 +78,6 @@ def has_native_block_kernels(projection) -> bool:
 def _gather_sort(x, indices):
     x, row_map, indices, inv_order = sort_routes(x, indices)
     return x[row_map], indices, inv_order
-
-
-def _scatter_unsort(x, inv_order, shape=None):
-    x = x[inv_order]
-    if shape is not None:
-        x = mx.unflatten(x, 0, shape)
-    return x
 
 
 @lru_cache(maxsize=None)
@@ -192,53 +190,7 @@ def _unpack_mxfp4_block_plan(block_plan):
     return block_meta, block_count, _DEEPSEEK_MXFP4_SMALL_BLOCK_VARIANT
 
 
-class QuantizedSwitchLinear(nn.Module):
-    def __init__(
-        self,
-        input_dims: int,
-        output_dims: int,
-        num_experts: int,
-        bias: bool = True,
-        group_size: int = 64,
-        bits: int = 4,
-        mode: str = "affine",
-    ):
-        super().__init__()
-
-        scale = math.sqrt(1 / input_dims)
-        self.weight, self.scales, *biases = mx.quantize(
-            mx.random.uniform(
-                low=-scale,
-                high=scale,
-                shape=(num_experts, output_dims, input_dims),
-            ),
-            group_size=group_size,
-            bits=bits,
-            mode=mode,
-        )
-        self.biases = biases[0] if biases else None
-
-        if bias:
-            self.bias = mx.zeros((num_experts, output_dims))
-
-        self.group_size = group_size
-        self.bits = bits
-        self.mode = mode
-
-        self.freeze()
-
-    @property
-    def input_dims(self):
-        return self.scales.shape[2] * self.group_size
-
-    @property
-    def output_dims(self):
-        return self.weight.shape[1]
-
-    @property
-    def num_experts(self):
-        return self.weight.shape[0]
-
+class QuantizedSwitchLinear(_BaseQuantizedSwitchLinear):
     def _can_use_mxfp4_blocks(self, x, sorted_indices: bool) -> bool:
         return (
             sorted_indices
@@ -388,44 +340,10 @@ def install_nvfp4_global_scales(model: nn.Module, weights: dict) -> dict:
     return out
 
 
-class SwitchLinear(nn.Module):
-    def __init__(
-        self, input_dims: int, output_dims: int, num_experts: int, bias: bool = True
-    ):
-        super().__init__()
-        scale = math.sqrt(1 / input_dims)
-        self.weight = mx.random.uniform(
-            low=-scale,
-            high=scale,
-            shape=(num_experts, output_dims, input_dims),
-        )
-
-        if bias:
-            self.bias = mx.zeros((num_experts, output_dims))
-
-    @property
-    def input_dims(self):
-        return self.weight.shape[2]
-
-    @property
-    def output_dims(self):
-        return self.weight.shape[1]
-
-    @property
-    def num_experts(self):
-        return self.weight.shape[0]
-
+class SwitchLinear(_BaseSwitchLinear):
     def __call__(self, x, indices, sorted_indices=False, block_plan=None):
         del block_plan
-        x = mx.gather_mm(
-            x,
-            self["weight"].swapaxes(-1, -2),
-            rhs_indices=indices,
-            sorted_indices=sorted_indices,
-        )
-        if "bias" in self:
-            x = x + mx.expand_dims(self["bias"][indices], -2)
-        return x
+        return super().__call__(x, indices, sorted_indices=sorted_indices)
 
     def to_quantized(self, group_size: int = 64, bits: int = 4, mode: str = "affine"):
         num_experts, output_dims, input_dims = self.weight.shape
@@ -444,18 +362,13 @@ class SwitchLinear(nn.Module):
         ql.biases = biases[0] if biases else None
         if "global_scale" in self:
             ql.global_scale = self.global_scale
-
         if "bias" in self:
             ql.bias = self.bias
         return ql
 
 
-class SwiGLU(nn.Module):
-    def __init__(self):
-        super().__init__()
-
-    def __call__(self, x, gate):
-        return swiglu(gate, x)
+class SwiGLU(_BaseSwiGLU):
+    pass
 
 
 class SwitchGLU(nn.Module):
@@ -719,7 +632,7 @@ class SwitchGLU(nn.Module):
         return x
 
 
-class SwitchMLP(nn.Module):
+class SwitchMLP(_BaseSwitchMLP):
     def __init__(
         self,
         input_dims: int,
@@ -728,8 +641,7 @@ class SwitchMLP(nn.Module):
         activation=nn.GELU(approx="precise"),
         bias: bool = False,
     ):
-        super().__init__()
-
+        nn.Module.__init__(self)
         self.fc1 = SwitchLinear(input_dims, hidden_dims, num_experts, bias=bias)
         self.fc2 = SwitchLinear(hidden_dims, input_dims, num_experts, bias=bias)
         self.activation = activation

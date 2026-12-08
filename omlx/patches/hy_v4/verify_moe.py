@@ -118,21 +118,30 @@ def _gate_up_pair_kernel(bits, group):
     )
 
 
-def _gate_up(x, gate, up, rhs, order, top, limit):
+def _launch_gate_up(
+    kernel,
+    x,
+    gate,
+    up,
+    scale_keys,
+    rhs,
+    order,
+    top: int,
+    output_cols: int,
+    extra_inputs: tuple = (),
+):
     cols, groups = 2, 2
-
-    def operands(proj):
-        return [proj["weight"], proj["scales"], proj["biases"]]
-
     n = gate.output_dims
-    return _gate_up_kernel(gate.bits, gate.group_size)(
+    return kernel(
         inputs=[
             x,
-            *operands(gate),
-            *operands(up),
+            gate["weight"],
+            *[gate[k] for k in scale_keys],
+            up["weight"],
+            *[up[k] for k in scale_keys],
             rhs,
             order,
-            mx.array([limit], dtype=x.dtype),
+            *extra_inputs,
         ],
         template=[
             ("T", x.dtype),
@@ -144,39 +153,38 @@ def _gate_up(x, gate, up, rhs, order, top, limit):
         ],
         grid=(32 * groups, rhs.size, n // (cols * groups)),
         threadgroup=(32 * groups, 1, 1),
-        output_shapes=[(rhs.size, n)],
+        output_shapes=[(rhs.size, output_cols)],
         output_dtypes=[x.dtype],
     )[0]
+
+
+def _gate_up(x, gate, up, rhs, order, top, limit):
+    return _launch_gate_up(
+        _gate_up_kernel(gate.bits, gate.group_size),
+        x,
+        gate,
+        up,
+        ("scales", "biases"),
+        rhs,
+        order,
+        top,
+        gate.output_dims,
+        (mx.array([limit], dtype=x.dtype),),
+    )
 
 
 def _gate_up_pair(x, gate, up, rhs, order, top):
-    cols, groups = 2, 2
-
-    def operands(proj):
-        return [proj["weight"], proj["oqh_scales"], proj["oqh_biases"]]
-
-    n = gate.output_dims
-    return _gate_up_pair_kernel(gate.bits, gate.group_size)(
-        inputs=[
-            x,
-            *operands(gate),
-            *operands(up),
-            rhs,
-            order,
-        ],
-        template=[
-            ("T", x.dtype),
-            ("K", x.shape[-1]),
-            ("N", n),
-            ("TOP", top),
-            ("COLS", cols),
-            ("GROUPS", groups),
-        ],
-        grid=(32 * groups, rhs.size, n // (cols * groups)),
-        threadgroup=(32 * groups, 1, 1),
-        output_shapes=[(rhs.size, 2 * n)],
-        output_dtypes=[x.dtype],
-    )[0]
+    return _launch_gate_up(
+        _gate_up_pair_kernel(gate.bits, gate.group_size),
+        x,
+        gate,
+        up,
+        ("oqh_scales", "oqh_biases"),
+        rhs,
+        order,
+        top,
+        2 * gate.output_dims,
+    )
 
 
 def _routed_oqh_experts(switch, routed, indices, limit):

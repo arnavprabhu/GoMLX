@@ -5,18 +5,15 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .._shared_layers import (
+    AdaptivePrefillConfig as _AdaptivePrefillConfig,
+    prefill_step_size_for_progress as _prefill_step_size_for_progress,
+)
+
 _MINIMAX_M3_MODEL_TYPES = {"minimax_m3", "minimax_m3_vl"}
-
-
-@dataclass(frozen=True)
-class _AdaptivePrefillConfig:
-    step_size: int
-    after: int
-    min_remaining: int
 
 
 def _get_attr_or_key(obj: Any, name: str) -> Any:
@@ -106,21 +103,6 @@ def _minimax_m3_adaptive_prefill_config(
             os.environ.get("MLX_MINIMAX_M3_ADAPTIVE_PREFILL_MIN_REMAINING", "4096")
         ),
     )
-
-
-def _prefill_step_size_for_progress(
-    prefill_step_size: int,
-    processed_tokens: int,
-    remaining_tokens: int,
-    adaptive_prefill: _AdaptivePrefillConfig | None,
-) -> int:
-    if (
-        adaptive_prefill is not None
-        and processed_tokens >= adaptive_prefill.after
-        and remaining_tokens >= adaptive_prefill.min_remaining
-    ):
-        return adaptive_prefill.step_size
-    return prefill_step_size
 
 
 __all__ = [

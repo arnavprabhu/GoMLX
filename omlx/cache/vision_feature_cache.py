@@ -31,7 +31,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import mlx.core as mx
 
 from .paged_ssd_cache import (
-    _extract_tensor_bytes,
+    _extract_tensors_bytes_batch,
     _fsync_parent_dir,
     _unique_tmp_path,
     _write_safetensors_no_mx,
@@ -335,16 +335,16 @@ class VisionFeatureSSDCache:
                 return
 
         try:
-            # Extract raw bytes on the Metal-safe thread
-            tensors_raw: Dict[str, Tuple[bytes, str, List[int]]] = {}
-            num_tensors = 1
-
+            # Extract raw bytes in one batched mx.eval pass
             if isinstance(features, list):
                 num_tensors = len(features)
-                for i, feat in enumerate(features):
-                    tensors_raw[f"feature_{i}"] = _extract_tensor_bytes(feat)
+                feature_arrays = {
+                    f"feature_{i}": feat for i, feat in enumerate(features)
+                }
             else:
-                tensors_raw["feature"] = _extract_tensor_bytes(features)
+                num_tensors = 1
+                feature_arrays = {"feature": features}
+            tensors_raw = _extract_tensors_bytes_batch(feature_arrays)
 
             metadata = {
                 "image_hash": image_hash,

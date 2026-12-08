@@ -111,7 +111,25 @@ _RMS_TAIL = r"""
   threadgroup_barrier(mem_flags::mem_threadgroup);
 """
 
-_ADD_RMS_SOURCE = r"""
+def _build_rms_source(*, combine: bool) -> str:
+    extra_ptrs = (
+        "\n  size_t ybase = size_t(gid) * TOPK * axis_size + lid * N_READS;" if combine else ""
+    )
+    if combine:
+        step = """      float total = 0;
+      for (int k = 0; k < TOPK; k++) {
+        float p = static_cast<float>(y[ybase + size_t(k) * axis_size + i]) *
+            scores[gid * TOPK + k];
+        total = p + total;
+      }
+      T hv = h[base + i] + static_cast<T>(total);"""
+        out_store = "n_out[base + i] = w[lid * N_READS + i] * static_cast<T>(thread_x[i] * local_inv_mean[0]);"
+    else:
+        step = "      T hv = x[base + i] + y[base + i];"
+        out_store = """T nv = w[lid * N_READS + i] * static_cast<T>(thread_x[i] * local_inv_mean[0]);
+      n_out[base + i] = nv;
+      F32_STORE"""
+    return f"""
   constexpr int N_READS = 4;
   threadgroup float local_inv_mean[1];
   threadgroup float local_sums[32];
@@ -121,75 +139,37 @@ _ADD_RMS_SOURCE = r"""
   uint simd_group_id = simdgroup_index_in_threadgroup;
   const uint axis_size = AXIS;
   const float eps = static_cast<float>(eps_in[0]);
-  size_t base = size_t(gid) * axis_size + lid * N_READS;
+  size_t base = size_t(gid) * axis_size + lid * N_READS;{extra_ptrs}
 
   float acc = 0;
   float thread_x[N_READS];
-  for (int i = 0; i < N_READS; i++) {
-    if (lid * N_READS + i < axis_size) {
-      T hv = x[base + i] + y[base + i];
+  for (int i = 0; i < N_READS; i++) {{
+    if (lid * N_READS + i < axis_size) {{
+{step}
       h_out[base + i] = hv;
       thread_x[i] = hv;
-    } else {
+    }} else {{
       thread_x[i] = 0;
-    }
+    }}
     acc += thread_x[i] * thread_x[i];
-  }
-""" + _RMS_TAIL + r"""
-  for (int i = 0; i < N_READS; i++) {
-    if (lid * N_READS + i < axis_size) {
-      T nv = w[lid * N_READS + i] * static_cast<T>(thread_x[i] * local_inv_mean[0]);
-      n_out[base + i] = nv;
-      F32_STORE
-    }
-  }
+  }}
+""" + _RMS_TAIL + f"""
+  for (int i = 0; i < N_READS; i++) {{
+    if (lid * N_READS + i < axis_size) {{
+      {out_store}
+    }}
+  }}
 """
+
+
+_ADD_RMS_SOURCE = _build_rms_source(combine=False)
 
 # Expert combine + residual + RMSNorm.  The reference is
 #   y = (y * scores[..., None]).sum(axis=-2).astype(T); h = h + y
 # i.e. float32 products (each rounded) summed k = 0, 1, ... (MLX
 # col_reduce_small keeps one partial per expert row and folds them in row
 # order), rounded to T once, then a T add.
-_COMBINE_RMS_SOURCE = r"""
-  constexpr int N_READS = 4;
-  threadgroup float local_inv_mean[1];
-  threadgroup float local_sums[32];
-  uint gid = threadgroup_position_in_grid.x;
-  uint lid = thread_position_in_threadgroup.x;
-  uint simd_lane_id = thread_index_in_simdgroup;
-  uint simd_group_id = simdgroup_index_in_threadgroup;
-  const uint axis_size = AXIS;
-  const float eps = static_cast<float>(eps_in[0]);
-  size_t base = size_t(gid) * axis_size + lid * N_READS;
-  size_t ybase = size_t(gid) * TOPK * axis_size + lid * N_READS;
-
-  float acc = 0;
-  float thread_x[N_READS];
-  for (int i = 0; i < N_READS; i++) {
-    if (lid * N_READS + i < axis_size) {
-      float total = 0;
-      for (int k = 0; k < TOPK; k++) {
-        float p = static_cast<float>(y[ybase + size_t(k) * axis_size + i]) *
-            scores[gid * TOPK + k];
-        total = p + total;
-      }
-      T yv = static_cast<T>(total);
-      T hv = h[base + i] + yv;
-      h_out[base + i] = hv;
-      thread_x[i] = hv;
-    } else {
-      thread_x[i] = 0;
-    }
-    acc += thread_x[i] * thread_x[i];
-  }
-""" + _RMS_TAIL + r"""
-  for (int i = 0; i < N_READS; i++) {
-    if (lid * N_READS + i < axis_size) {
-      n_out[base + i] =
-          w[lid * N_READS + i] * static_cast<T>(thread_x[i] * local_inv_mean[0]);
-    }
-  }
-"""
+_COMBINE_RMS_SOURCE = _build_rms_source(combine=True)
 
 # Router: sigmoid, + correction bias, top-k by biased score (descending,
 # lower expert id first on exact ties, like MLX's stable sort behind

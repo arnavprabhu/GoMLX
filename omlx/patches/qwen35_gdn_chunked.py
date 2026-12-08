@@ -121,8 +121,3 @@ def apply_qwen35_gdn_prefill_patch() -> bool:
         _MIN_T,
     )
     return True
-
-
-def apply_qwen35_gdn_chunked_patch() -> bool:
-    """Backward-compatible name for older callers/configuration."""
-    return apply_qwen35_gdn_prefill_patch()

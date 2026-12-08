@@ -181,6 +181,96 @@ def _build_message_from_parts(
     return None
 
 
+def _parse_anthropic_tool_use_block(block_dict: dict[str, Any]) -> dict[str, Any]:
+    tool_input = block_dict.get("input", {})
+    if isinstance(tool_input, str):
+        try:
+            tool_input = json.loads(tool_input)
+        except (json.JSONDecodeError, ValueError):
+            pass
+    return {
+        "id": block_dict.get("id", f"call_{uuid.uuid4().hex[:8]}"),
+        "function": {
+            "name": block_dict.get("name", ""),
+            "arguments": tool_input,
+        },
+    }
+
+
+def _append_common_anthropic_block(
+    block_dict: dict[str, Any],
+    block_type: str,
+    text_parts: list[str],
+    image_parts: list[dict],
+    audio_parts: list[dict],
+    *,
+    preserve_images: bool,
+) -> bool:
+    if block_type == "text":
+        text_parts.append(block_dict.get("text", ""))
+    elif block_type == "image" and preserve_images:
+        _append_anthropic_image_part(image_parts, block_dict)
+    elif block_type == "input_audio" and preserve_images:
+        _append_anthropic_audio_part(audio_parts, block_dict)
+    elif block_type == "document":
+        text_parts.append(_decode_document_block(block_dict))
+    else:
+        return False
+    return True
+
+
+def _strip_inline_system_budget_markers(messages: list[dict[str, Any]]) -> None:
+    # With consolidation off, inline system blocks bypass _extract_system_text.
+    for msg in messages:
+        if msg.get("role") in ("system", "developer") and isinstance(
+            msg.get("content"), str
+        ):
+            msg["content"] = _strip_client_budget_markers(msg["content"])
+
+
+def _parse_harmony_tool_result(
+    raw_content: Any,
+    max_tool_result_tokens: int | None,
+    tokenizer: Any | None,
+) -> Any:
+    if isinstance(raw_content, str):
+        parsed_json = None
+        try:
+            parsed_json = json.loads(raw_content)
+        except (json.JSONDecodeError, ValueError):
+            pass
+        if parsed_json is not None and max_tool_result_tokens and tokenizer:
+            pretty = json.dumps(parsed_json, indent=2, ensure_ascii=False)
+            truncated = truncate_tool_result(pretty, max_tool_result_tokens, tokenizer)
+            if "<truncated " in truncated:
+                from .utils import _wrap_truncated_for_harmony
+
+                return _wrap_truncated_for_harmony(truncated)
+            return parsed_json
+        if parsed_json is not None:
+            return parsed_json
+        return _extract_tool_result_content(
+            raw_content, max_tokens=max_tool_result_tokens, tokenizer=tokenizer
+        )
+    if isinstance(raw_content, list):
+        extracted = _extract_tool_result_content(
+            raw_content, max_tokens=max_tool_result_tokens, tokenizer=tokenizer
+        )
+        if isinstance(extracted, str) and "<truncated " not in extracted:
+            try:
+                return json.loads(extracted)
+            except (json.JSONDecodeError, ValueError):
+                return extracted
+        if isinstance(extracted, str) and "<truncated " in extracted:
+            content_part = extracted.split("\n\n<truncated")[0].strip()
+            if content_part and content_part[0] in "{[":
+                from .utils import _wrap_truncated_for_harmony
+
+                return _wrap_truncated_for_harmony(extracted)
+        return extracted
+    return raw_content
+
+
 # =============================================================================
 # Message Conversion: Anthropic -> Internal
 # =============================================================================
@@ -238,225 +328,117 @@ def convert_anthropic_to_internal(
     if system_text:
         processed_messages.append({"role": "system", "content": system_text})
 
-    # Process messages
     for msg in normalized_messages:
         role = msg.role
         content = msg.content
 
         if isinstance(content, str):
-            # Simple text message
             processed_messages.append({"role": role, "content": content})
-        elif isinstance(content, list):
-            if native_tool_calling:
-                if role == "assistant":
-                    text_parts: list[str] = []
-                    image_parts: list[dict] = []
-                    audio_parts: list[dict] = []
-                    tool_calls: list[dict] = []
-                    thinking_parts: list[str] = []
-                    for block in content:
-                        block_dict = _content_block_to_dict(block)
-                        if block_dict is None:
-                            continue
-                        block_type = block_dict.get("type", "")
-                        if block_type == "text":
-                            text_parts.append(block_dict.get("text", ""))
-                        elif block_type == "image" and preserve_images:
-                            _append_anthropic_image_part(image_parts, block_dict)
-                        elif block_type == "input_audio" and preserve_images:
-                            _append_anthropic_audio_part(audio_parts, block_dict)
-                        elif block_type == "tool_use":
-                            tool_input = block_dict.get("input", {})
-                            if isinstance(tool_input, str):
-                                try:
-                                    tool_input = json.loads(tool_input)
-                                except (json.JSONDecodeError, ValueError):
-                                    pass
-                            tool_calls.append(
-                                {
-                                    "id": block_dict.get(
-                                        "id", f"call_{uuid.uuid4().hex[:8]}"
-                                    ),
-                                    "function": {
-                                        "name": block_dict.get("name", ""),
-                                        "arguments": tool_input,
-                                    },
-                                }
-                            )
-                        elif block_type == "thinking":
-                            # Native mode: collect for reasoning_content field.
-                            # Fallback: inline as <think>...</think> in source
-                            # order (Anthropic emits thinking first, so appending
-                            # preserves the natural ordering).
-                            thinking_text = block_dict.get("thinking", "")
-                            if thinking_text:
-                                if native_reasoning_content:
-                                    thinking_parts.append(thinking_text)
-                                else:
-                                    text_parts.append(
-                                        f"<think>\n{thinking_text}\n</think>"
-                                    )
-                        elif block_type == "document":
-                            text_parts.append(_decode_document_block(block_dict))
-                    msg_dict = _build_message_from_parts(
-                        role, text_parts, image_parts, audio_parts
-                    ) or {
-                        "role": role,
-                        "content": "",
-                    }
-                    if thinking_parts:
-                        msg_dict["reasoning_content"] = "\n".join(thinking_parts)
-                    if tool_calls:
-                        msg_dict["tool_calls"] = tool_calls
-                        msg_dict[_PRESERVE_ROLE_BOUNDARY] = True
-                    processed_messages.append(msg_dict)
-                    continue
+            continue
+        if not isinstance(content, list):
+            processed_messages.append({"role": role, "content": str(content)})
+            continue
 
-                if role == "user":
-                    text_parts = []
-                    image_parts = []
-                    audio_parts = []
-                    saw_tool_result = False
-                    for block in content:
-                        block_dict = _content_block_to_dict(block)
-                        if block_dict is None:
-                            continue
-                        block_type = block_dict.get("type", "")
-                        if block_type == "text":
-                            text_parts.append(block_dict.get("text", ""))
-                        elif block_type == "image" and preserve_images:
-                            _append_anthropic_image_part(image_parts, block_dict)
-                        elif block_type == "input_audio" and preserve_images:
-                            _append_anthropic_audio_part(audio_parts, block_dict)
-                        elif block_type == "tool_result":
-                            msg_dict = _build_message_from_parts(
-                                role, text_parts, image_parts, audio_parts
-                            )
-                            if msg_dict:
-                                processed_messages.append(msg_dict)
-                            text_parts = []
-                            image_parts = []
-                            audio_parts = []
-                            saw_tool_result = True
-                            processed_messages.append(
-                                {
-                                    "role": "tool",
-                                    "tool_call_id": block_dict.get("tool_use_id", ""),
-                                    "content": _extract_tool_result_content(
-                                        block_dict.get("content", ""),
-                                        max_tokens=max_tool_result_tokens,
-                                        tokenizer=tokenizer,
-                                    ),
-                                }
-                            )
-                            if preserve_images:
-                                _extract_images_from_tool_result_content(
-                                    block_dict.get("content", ""), image_parts
-                                )
-                        elif block_type == "thinking":
-                            # User messages don't carry reasoning_content in the
-                            # Qwen 3.6 template, so native mode simply drops these
-                            # blocks.  Fallback keeps the legacy <think> inline
-                            # behaviour in source order.
-                            thinking_text = block_dict.get("thinking", "")
-                            if thinking_text and not native_reasoning_content:
-                                text_parts.append(f"<think>\n{thinking_text}\n</think>")
-                        elif block_type == "document":
-                            text_parts.append(_decode_document_block(block_dict))
-                    msg_dict = _build_message_from_parts(
-                        role, text_parts, image_parts, audio_parts
-                    )
-                    if msg_dict:
-                        processed_messages.append(msg_dict)
-                    elif not saw_tool_result:
-                        processed_messages.append({"role": role, "content": ""})
-                    continue
+        text_parts: list[str] = []
+        image_parts: list[dict] = []
+        audio_parts: list[dict] = []
+        tool_calls: list[dict] = []
+        thinking_parts: list[str] = []
+        saw_tool_result = False
+        saw_tool_markup = False
+        native_role = native_tool_calling and role in ("assistant", "user")
 
-            # Content blocks list
-            text_parts: list[str] = []
-            image_parts: list[dict] = []
-            audio_parts: list[dict] = []
-            thinking_parts: list[str] = []
-            saw_tool_markup = False
-            for block in content:
-                block_dict = _content_block_to_dict(block)
-                if block_dict is None:
-                    continue
+        for block in content:
+            block_dict = _content_block_to_dict(block)
+            if block_dict is None:
+                continue
+            block_type = block_dict.get("type", "")
+            if _append_common_anthropic_block(
+                block_dict,
+                block_type,
+                text_parts,
+                image_parts,
+                audio_parts,
+                preserve_images=preserve_images,
+            ):
+                continue
 
-                block_type = block_dict.get("type", "")
-
-                if block_type == "text":
-                    text_parts.append(block_dict.get("text", ""))
-
-                elif block_type == "image" and preserve_images:
-                    _append_anthropic_image_part(image_parts, block_dict)
-
-                elif block_type == "input_audio" and preserve_images:
-                    _append_anthropic_audio_part(audio_parts, block_dict)
-
-                elif block_type == "tool_use":
-                    # Tool use in assistant message (model called a tool)
+            if block_type == "tool_use":
+                if native_role and role == "assistant":
+                    tool_calls.append(_parse_anthropic_tool_use_block(block_dict))
+                else:
                     tool_name = block_dict.get("name", "")
                     tool_input = block_dict.get("input", {})
                     text_parts.append(
                         f"[Calling tool: {tool_name}({json.dumps(tool_input)})]"
                     )
                     saw_tool_markup = True
-
-                elif block_type == "tool_result":
-                    # Tool result in user message (user providing tool output)
+            elif block_type == "tool_result":
+                if native_role and role == "user":
+                    msg_dict = _build_message_from_parts(
+                        role, text_parts, image_parts, audio_parts
+                    )
+                    if msg_dict:
+                        processed_messages.append(msg_dict)
+                    text_parts, image_parts, audio_parts = [], [], []
+                    saw_tool_result = True
+                    processed_messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": block_dict.get("tool_use_id", ""),
+                            "content": _extract_tool_result_content(
+                                block_dict.get("content", ""),
+                                max_tokens=max_tool_result_tokens,
+                                tokenizer=tokenizer,
+                            ),
+                        }
+                    )
+                else:
                     tool_use_id = block_dict.get("tool_use_id", "")
                     result_content = _extract_tool_result_content(
                         block_dict.get("content", ""),
                         max_tokens=max_tool_result_tokens,
                         tokenizer=tokenizer,
                     )
-                    is_error = block_dict.get("is_error", False)
-                    prefix = "[Tool Error" if is_error else "[Tool Result"
+                    prefix = (
+                        "[Tool Error"
+                        if block_dict.get("is_error", False)
+                        else "[Tool Result"
+                    )
                     text_parts.append(f"{prefix} ({tool_use_id})]: {result_content}")
                     saw_tool_markup = True
-                    if preserve_images:
-                        _extract_images_from_tool_result_content(
-                            block_dict.get("content", ""), image_parts
-                        )
+                if preserve_images:
+                    _extract_images_from_tool_result_content(
+                        block_dict.get("content", ""), image_parts
+                    )
+            elif block_type == "thinking":
+                thinking_text = block_dict.get("thinking", "")
+                if thinking_text:
+                    if native_reasoning_content and role == "assistant":
+                        thinking_parts.append(thinking_text)
+                    elif not native_reasoning_content:
+                        text_parts.append(f"<think>\n{thinking_text}\n</think>")
 
-                elif block_type == "thinking":
-                    # Native mode: collect for reasoning_content (assistant only).
-                    # Fallback: inline as <think>...</think> in source order.
-                    thinking_text = block_dict.get("thinking", "")
-                    if thinking_text:
-                        if native_reasoning_content and role == "assistant":
-                            thinking_parts.append(thinking_text)
-                        elif not native_reasoning_content:
-                            text_parts.append(f"<think>\n{thinking_text}\n</think>")
+        msg_dict = _build_message_from_parts(role, text_parts, image_parts, audio_parts)
+        if native_role and role == "user":
+            if msg_dict:
+                processed_messages.append(msg_dict)
+            elif not saw_tool_result:
+                processed_messages.append({"role": role, "content": ""})
+            continue
 
-                elif block_type == "document":
-                    text_parts.append(_decode_document_block(block_dict))
+        if msg_dict is None:
+            msg_dict = {"role": role, "content": ""}
+        if thinking_parts:
+            msg_dict["reasoning_content"] = "\n".join(thinking_parts)
+        if tool_calls:
+            msg_dict["tool_calls"] = tool_calls
+            msg_dict[_PRESERVE_ROLE_BOUNDARY] = True
+        elif saw_tool_markup:
+            msg_dict[_PRESERVE_ROLE_BOUNDARY] = True
+        processed_messages.append(msg_dict)
 
-            msg_dict = _build_message_from_parts(
-                role, text_parts, image_parts, audio_parts
-            ) or {
-                "role": role,
-                "content": "",
-            }
-            if thinking_parts:
-                msg_dict["reasoning_content"] = "\n".join(thinking_parts)
-            if saw_tool_markup:
-                msg_dict[_PRESERVE_ROLE_BOUNDARY] = True
-            processed_messages.append(msg_dict)
-        else:
-            # Unknown format
-            processed_messages.append({"role": role, "content": str(content)})
-
-    # Claude Code 2.1.154+ may carry system content inline in messages[]
-    # (see _normalize_in_messages_system); with consolidation off those
-    # blocks bypass _extract_system_text, so the budget markers are
-    # stripped here too before role merging.
-    for msg in processed_messages:
-        if msg.get("role") in ("system", "developer") and isinstance(
-            msg.get("content"), str
-        ):
-            msg["content"] = _strip_client_budget_markers(msg["content"])
+    _strip_inline_system_budget_markers(processed_messages)
 
     from .utils import _merge_consecutive_roles, _sort_tool_messages_by_call_order
 
@@ -497,9 +479,6 @@ def convert_anthropic_to_internal_harmony(
     """
     processed_messages: list[dict[str, Any]] = []
 
-    # Normalize: extract any role="system" entries from messages[] and merge
-    # with the canonical request.system field (claude-code 2.1.154+ sends
-    # system content inline instead of using the separate field).
     system_text, normalized_messages = _normalize_in_messages_system(
         request,
         consolidate_system_messages=consolidate_system_messages,
@@ -507,188 +486,74 @@ def convert_anthropic_to_internal_harmony(
     if system_text:
         processed_messages.append({"role": "system", "content": system_text})
 
-    # Process messages
     for msg in normalized_messages:
         role = msg.role
         content = msg.content
 
         if isinstance(content, str):
-            # Simple text message
             processed_messages.append({"role": role, "content": content})
-        elif isinstance(content, list):
-            # Content blocks list - need to separate tool_use, tool_result, and text
-            text_parts: list[str] = []
-            tool_calls: list[dict] = []
-            tool_results: list[dict] = []
+            continue
+        if not isinstance(content, list):
+            processed_messages.append({"role": role, "content": str(content)})
+            continue
 
-            for block in content:
-                # Handle both Pydantic models and dicts
-                if hasattr(block, "model_dump"):
-                    block_dict = block.model_dump()
-                elif isinstance(block, dict):
-                    block_dict = block
-                else:
-                    continue
+        text_parts: list[str] = []
+        tool_calls: list[dict] = []
+        tool_results: list[dict] = []
 
-                block_type = block_dict.get("type", "")
+        for block in content:
+            block_dict = _content_block_to_dict(block)
+            if block_dict is None:
+                continue
+            block_type = block_dict.get("type", "")
+            if block_type == "text":
+                text_parts.append(block_dict.get("text", ""))
+            elif block_type == "tool_use":
+                tool_calls.append(_parse_anthropic_tool_use_block(block_dict))
+            elif block_type == "tool_result":
+                tool_results.append(
+                    {
+                        "tool_use_id": block_dict.get("tool_use_id", ""),
+                        "content": _parse_harmony_tool_result(
+                            block_dict.get("content", ""),
+                            max_tool_result_tokens,
+                            tokenizer,
+                        ),
+                    }
+                )
+            elif block_type == "document":
+                text_parts.append(_decode_document_block(block_dict))
 
-                if block_type == "text":
-                    text_parts.append(block_dict.get("text", ""))
-
-                elif block_type == "tool_use":
-                    # Tool use in assistant message - preserve as tool_calls
-                    tool_id = block_dict.get("id", f"call_{uuid.uuid4().hex[:8]}")
-                    tool_name = block_dict.get("name", "")
-                    tool_input = block_dict.get("input", {})
-                    # input should be dict for chat_template |tojson
-                    if isinstance(tool_input, str):
-                        try:
-                            tool_input = json.loads(tool_input)
-                        except (json.JSONDecodeError, ValueError):
-                            pass
-                    tool_calls.append(
-                        {
-                            "id": tool_id,
-                            "function": {
-                                "name": tool_name,
-                                "arguments": tool_input,  # dict, not string
-                            },
-                        }
-                    )
-
-                elif block_type == "tool_result":
-                    # Tool result - will be converted to role="tool" message
-                    tool_use_id = block_dict.get("tool_use_id", "")
-                    result_content = block_dict.get("content", "")
-
-                    if isinstance(result_content, str):
-                        # Try JSON parse BEFORE truncation so we can pretty-print
-                        parsed_json = None
-                        try:
-                            parsed_json = json.loads(result_content)
-                        except (json.JSONDecodeError, ValueError):
-                            pass
-
-                        if (
-                            parsed_json is not None
-                            and max_tool_result_tokens
-                            and tokenizer
-                        ):
-                            # Valid JSON - pretty-print for better line-based truncation
-                            pretty = json.dumps(
-                                parsed_json, indent=2, ensure_ascii=False
-                            )
-                            truncated = truncate_tool_result(
-                                pretty, max_tool_result_tokens, tokenizer
-                            )
-                            if "<truncated " in truncated:
-                                # Truncation broke JSON - wrap in dict for
-                                # Harmony |tojson compatibility
-                                from .utils import _wrap_truncated_for_harmony
-
-                                result_content = _wrap_truncated_for_harmony(truncated)
-                            else:
-                                # Not truncated - pass as parsed object
-                                result_content = parsed_json
-                        elif parsed_json is not None:
-                            # Valid JSON, no truncation configured - pass as parsed object
-                            result_content = parsed_json
-                        else:
-                            # Not JSON - apply truncation to raw text
-                            result_content = _extract_tool_result_content(
-                                result_content,
-                                max_tokens=max_tool_result_tokens,
-                                tokenizer=tokenizer,
-                            )
-                    elif isinstance(result_content, list):
-                        # Extract text from content blocks
-                        extracted = _extract_tool_result_content(
-                            result_content,
-                            max_tokens=max_tool_result_tokens,
-                            tokenizer=tokenizer,
-                        )
-                        # Only try json.loads if content was NOT truncated
-                        if (
-                            isinstance(extracted, str)
-                            and "<truncated " not in extracted
-                        ):
-                            try:
-                                result_content = json.loads(extracted)
-                            except (json.JSONDecodeError, ValueError):
-                                result_content = extracted
-                        elif isinstance(extracted, str) and "<truncated " in extracted:
-                            # Check if pre-truncation content was JSON-like
-                            content_part = extracted.split("\n\n<truncated")[0].strip()
-                            if content_part and content_part[0] in "{[":
-                                from .utils import _wrap_truncated_for_harmony
-
-                                result_content = _wrap_truncated_for_harmony(extracted)
-                            else:
-                                result_content = extracted
-                        else:
-                            result_content = extracted
-                    tool_results.append(
-                        {
-                            "tool_use_id": tool_use_id,
-                            "content": result_content,
-                        }
-                    )
-
-                elif block_type == "thinking":
-                    # Thinking blocks are ignored (reasoning content is not passed to model)
-                    continue
-
-                elif block_type == "document":
-                    text_parts.append(_decode_document_block(block_dict))
-
-            # Build message(s) based on what we found
-            if role == "assistant":
-                # Assistant message with potential tool_calls
-                msg_dict = {
-                    "role": "assistant",
-                    "content": "\n".join(text_parts) if text_parts else "",
-                }
-                if tool_calls:
-                    msg_dict["tool_calls"] = tool_calls
-                processed_messages.append(msg_dict)
-            elif role == "user":
-                # User message - may contain tool_results
-                # First add any text content
-                if text_parts:
-                    processed_messages.append(
-                        {"role": "user", "content": "\n".join(text_parts)}
-                    )
-
-                # Add each tool_result as a separate role="tool" message
-                for tr in tool_results:
-                    processed_messages.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": tr["tool_use_id"],
-                            "content": tr["content"],  # dict or string
-                        }
-                    )
-            else:
-                # Other roles
+        if role == "assistant":
+            msg_dict: dict[str, Any] = {
+                "role": "assistant",
+                "content": "\n".join(text_parts) if text_parts else "",
+            }
+            if tool_calls:
+                msg_dict["tool_calls"] = tool_calls
+            processed_messages.append(msg_dict)
+        elif role == "user":
+            if text_parts:
+                processed_messages.append(
+                    {"role": "user", "content": "\n".join(text_parts)}
+                )
+            for tr in tool_results:
                 processed_messages.append(
                     {
-                        "role": role,
-                        "content": "\n".join(text_parts) if text_parts else "",
+                        "role": "tool",
+                        "tool_call_id": tr["tool_use_id"],
+                        "content": tr["content"],
                     }
                 )
         else:
-            # Unknown format
-            processed_messages.append({"role": role, "content": str(content)})
+            processed_messages.append(
+                {
+                    "role": role,
+                    "content": "\n".join(text_parts) if text_parts else "",
+                }
+            )
 
-    # Claude Code 2.1.154+ may carry system content inline in messages[]
-    # (see _normalize_in_messages_system); with consolidation off those
-    # blocks bypass _extract_system_text, so the budget markers are
-    # stripped here too before role merging.
-    for msg in processed_messages:
-        if msg.get("role") in ("system", "developer") and isinstance(
-            msg.get("content"), str
-        ):
-            msg["content"] = _strip_client_budget_markers(msg["content"])
+    _strip_inline_system_budget_markers(processed_messages)
 
     from .utils import _merge_consecutive_roles
 

@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from ..exceptions import PrefillMemoryExceededError
+from .models import atomic_write_json
 from .performance import ExecutionSettings
 from .planner import PipelineAssignment
 
@@ -1814,17 +1815,8 @@ def install_server_telemetry(
             "hot_cleared": cleared,
         }
 
-    def write_maintenance_ack(path: Path, payload: dict[str, Any]) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_name(path.name + ".tmp")
-        descriptor = os.open(
-            temporary,
-            os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
-            0o600,
-        )
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            json.dump(payload, stream, separators=(",", ":"), sort_keys=True)
-        os.replace(temporary, path)
+    def write_maintenance_ack(path: Path, payload: dict[str, object]) -> None:
+        atomic_write_json(path, payload, compact=True)
 
     maintenance_epoch_floor = time.time_ns()
     maintenance_last_epoch = maintenance_epoch_floor

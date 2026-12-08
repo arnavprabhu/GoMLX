@@ -145,29 +145,6 @@ def request_has_file_parts(messages: list[Message]) -> bool:
     return any(_iter_file_part_dicts(msg.content) for msg in messages)
 
 
-def convert_messages_to_markdown(
-    messages: list[Message],
-    *,
-    global_settings: Any | None = None,
-    latest_user_only: bool = False,
-) -> str:
-    """Render request messages into Markdown, converting file parts."""
-    if latest_user_only:
-        messages = _latest_user_turn(messages)
-
-    converted_messages = preprocess_markitdown_file_parts(
-        messages,
-        global_settings=global_settings,
-        fail_when_disabled=True,
-    )
-    sections: list[str] = []
-    for msg in converted_messages:
-        text = _content_text(msg.content).strip()
-        if text:
-            sections.append(text)
-    return "\n\n".join(sections).strip()
-
-
 async def convert_messages_to_markdown_async(
     messages: list[Message],
     *,
@@ -288,16 +265,16 @@ def _latest_user_turn(messages: list[Message]) -> list[Message]:
     return messages[-1:] if messages else []
 
 
-def preprocess_markitdown_file_parts(
+def _plan_markitdown_file_parts(
     messages: list[Message],
     *,
-    global_settings: Any | None = None,
-    fail_when_disabled: bool = True,
-    allow_missing_historical_files: bool = False,
-) -> list[Message]:
-    """Replace file content parts with Markdown text parts."""
+    global_settings: Any | None,
+    fail_when_disabled: bool,
+    allow_missing_historical_files: bool,
+) -> tuple[list[Message], list[tuple[int, int, MarkItDownFile]], bool]:
+    """Validate and collect file parts that require Markdown conversion."""
     if not request_has_file_parts(messages):
-        return messages
+        return messages, [], False
 
     if not markitdown_enabled(global_settings):
         if fail_when_disabled:
@@ -305,18 +282,18 @@ def preprocess_markitdown_file_parts(
                 "MarkItDown integration is disabled.",
                 status_code=400,
             )
-        return messages
+        return messages, [], False
 
     max_file_size_mb, max_files = markitdown_limits(global_settings)
     files_seen = 0
-    processed: list[Message] = []
-
     latest_user_index = _latest_user_index(messages)
+    staged: list[Any] = []
+    pending: list[tuple[int, int, MarkItDownFile]] = []
 
     for msg_index, msg in enumerate(messages):
         content = msg.content
         if not isinstance(content, list):
-            processed.append(msg)
+            staged.append((msg, None, False))
             continue
 
         new_parts: list[ContentPart] = []
@@ -350,23 +327,57 @@ def preprocess_markitdown_file_parts(
                 )
 
             parsed = parse_file_part(part_dict, max_file_size_mb=max_file_size_mb)
-            markdown = convert_attachment_to_markdown(
-                parsed,
-                global_settings=global_settings,
-            )
-            new_parts.append(
-                ContentPart(
-                    type="text",
-                    text=_format_attachment_markdown(parsed.filename, markdown),
-                )
-            )
+            pending.append((msg_index, len(new_parts), parsed))
+            new_parts.append(ContentPart(type="text", text=""))
             changed = True
 
-        processed.append(
-            msg.model_copy(update={"content": new_parts}) if changed else msg
-        )
+        staged.append((msg, new_parts, changed))
 
-    return processed
+    return staged, pending, True
+
+
+def _apply_markitdown_conversions(
+    staged: list[Any],
+    conversions: list[tuple[int, int, str, str]],
+) -> list[Message]:
+    for msg_index, part_index, filename, markdown in conversions:
+        _, new_parts, _ = staged[msg_index]
+        new_parts[part_index] = ContentPart(
+            type="text",
+            text=_format_attachment_markdown(filename, markdown),
+        )
+    return [
+        msg.model_copy(update={"content": new_parts}) if changed else msg
+        for msg, new_parts, changed in staged
+    ]
+
+
+def preprocess_markitdown_file_parts(
+    messages: list[Message],
+    *,
+    global_settings: Any | None = None,
+    fail_when_disabled: bool = True,
+    allow_missing_historical_files: bool = False,
+) -> list[Message]:
+    """Replace file content parts with Markdown text parts."""
+    staged, pending, should_run = _plan_markitdown_file_parts(
+        messages,
+        global_settings=global_settings,
+        fail_when_disabled=fail_when_disabled,
+        allow_missing_historical_files=allow_missing_historical_files,
+    )
+    if not should_run:
+        return staged
+    conversions = [
+        (
+            msg_index,
+            part_index,
+            parsed.filename,
+            convert_attachment_to_markdown(parsed, global_settings=global_settings),
+        )
+        for msg_index, part_index, parsed in pending
+    ]
+    return _apply_markitdown_conversions(staged, conversions)
 
 
 async def preprocess_markitdown_file_parts_async(
@@ -380,80 +391,25 @@ async def preprocess_markitdown_file_parts_async(
     allow_missing_historical_files: bool = False,
 ) -> list[Message]:
     """Replace file content parts with Markdown text parts asynchronously."""
-    if not request_has_file_parts(messages):
-        return messages
-
-    if not markitdown_enabled(global_settings):
-        if fail_when_disabled:
-            raise MarkItDownRequestError(
-                "MarkItDown integration is disabled.",
-                status_code=400,
-            )
-        return messages
-
-    max_file_size_mb, max_files = markitdown_limits(global_settings)
-    files_seen = 0
-    processed: list[Message] = []
-
-    latest_user_index = _latest_user_index(messages)
-
-    for msg_index, msg in enumerate(messages):
-        content = msg.content
-        if not isinstance(content, list):
-            processed.append(msg)
-            continue
-
-        new_parts: list[ContentPart] = []
-        changed = False
-        for part in content:
-            part_dict = _part_to_dict(part)
-            if part_dict.get("type") != "file":
-                new_parts.append(ContentPart.model_validate(part_dict))
-                continue
-
-            if allow_missing_historical_files and _is_missing_historical_file_part(
-                part_dict,
-                msg=msg,
-                msg_index=msg_index,
-                latest_user_index=latest_user_index,
-            ):
-                new_parts.append(
-                    ContentPart(
-                        type="text",
-                        text=_format_missing_attachment(part_dict),
-                    )
-                )
-                changed = True
-                continue
-
-            files_seen += 1
-            if files_seen > max_files:
-                raise MarkItDownRequestError(
-                    f"Too many attached files. Maximum is {max_files} per request.",
-                    status_code=400,
-                )
-
-            parsed = parse_file_part(part_dict, max_file_size_mb=max_file_size_mb)
-            markdown = await convert_attachment_to_markdown_async(
-                parsed,
-                global_settings=global_settings,
-                engine_pool=engine_pool,
-                settings_manager=settings_manager,
-                get_sampling_params=get_sampling_params,
-            )
-            new_parts.append(
-                ContentPart(
-                    type="text",
-                    text=_format_attachment_markdown(parsed.filename, markdown),
-                )
-            )
-            changed = True
-
-        processed.append(
-            msg.model_copy(update={"content": new_parts}) if changed else msg
+    staged, pending, should_run = _plan_markitdown_file_parts(
+        messages,
+        global_settings=global_settings,
+        fail_when_disabled=fail_when_disabled,
+        allow_missing_historical_files=allow_missing_historical_files,
+    )
+    if not should_run:
+        return staged
+    conversions = []
+    for msg_index, part_index, parsed in pending:
+        markdown = await convert_attachment_to_markdown_async(
+            parsed,
+            global_settings=global_settings,
+            engine_pool=engine_pool,
+            settings_manager=settings_manager,
+            get_sampling_params=get_sampling_params,
         )
-
-    return processed
+        conversions.append((msg_index, part_index, parsed.filename, markdown))
+    return _apply_markitdown_conversions(staged, conversions)
 
 
 def parse_file_part(part: dict[str, Any], *, max_file_size_mb: int) -> MarkItDownFile:

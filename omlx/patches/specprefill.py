@@ -499,9 +499,6 @@ def _prefill_draft(model, tokens, cache, step_size=2048, progress_callback=None)
     while n - processed > 1:
         chunk = min(step_size, n - processed - 1)
         if progress_callback is not None:
-            # Mark the chunk as active before the MLX eval without advancing
-            # completed-token progress. Advancing here makes tok/s math lie
-            # because the expensive work has not finished yet.
             progress_callback(processed, n)
         model(prompt[processed : processed + chunk][None], cache=cache)
         mx.eval([c.state for c in cache])
@@ -1063,29 +1060,13 @@ def sparse_prefill(
             )
 
     try:
-        prompt = selected_tokens
-        n = int(N)
-        processed = 0
-
-        while n - processed > 1:
-            chunk = min(step_size, n - processed - 1)
-            if progress_callback is not None:
-                # Surface that work is active before the potentially long
-                # target-model eval returns, but don't advance completed-token
-                # progress until the eval has actually finished.
-                progress_callback(processed, n)
-            model(prompt[processed : processed + chunk][None], cache=cache)
-            mx.eval([c.state for c in cache])
-            processed += chunk
-            if progress_callback is not None:
-                progress_callback(processed, n)
-            mx.clear_cache()
-
-        # Last token -> logits
-        logits = model(prompt[processed:][None], cache=cache)
-        mx.eval(logits)
-        if progress_callback is not None:
-            progress_callback(n, n)
+        logits = _prefill_draft(
+            model,
+            selected_tokens,
+            cache,
+            step_size=step_size,
+            progress_callback=progress_callback,
+        )
 
     finally:
         # Replace position-mapped RoPE with offset-adjusted RoPE for decode

@@ -7,10 +7,11 @@ The vendored model extends mlx-lm PR 1219. Both model aliases must resolve to it
 from __future__ import annotations
 
 import importlib
-import importlib.util
 import logging
 import sys
 from pathlib import Path
+
+from .._shared_layers import register_vendored_module
 
 logger = logging.getLogger(__name__)
 
@@ -23,34 +24,12 @@ _APPLIED = False
 
 
 def _register_module() -> None:
-    file_path = Path(__file__).parent / "mimo_v2_model.py"
-    spec = importlib.util.spec_from_file_location(_MODULE_NAME, str(file_path))
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Could not create spec for {_MODULE_NAME} from {file_path}")
-
-    previous = {
-        name: sys.modules.get(name) for name in (_MODULE_NAME, _FLASH_MODULE_NAME)
-    }
-    module = importlib.util.module_from_spec(spec)
-    module.__package__ = "mlx_lm.models"
-    sys.modules[_MODULE_NAME] = module
-    sys.modules[_FLASH_MODULE_NAME] = module
-    try:
-        spec.loader.exec_module(module)
-        models_pkg = importlib.import_module("mlx_lm.models")
-        models_pkg.mimo_v2 = module
-        models_pkg.mimo_v2_flash = module
-    except BaseException:
-        for name, old_module in previous.items():
-            if sys.modules.get(name) is not module:
-                continue
-            if old_module is None:
-                sys.modules.pop(name)
-            else:
-                sys.modules[name] = old_module
-        raise
-
-    logger.info("Registered %s from %s", _MODULE_NAME, file_path.name)
+    register_vendored_module(
+        _MODULE_NAME,
+        Path(__file__).parent / "mimo_v2_model.py",
+        aliases=(_FLASH_MODULE_NAME,),
+        skip_if_same_file=False,
+    )
 
 
 def apply_mimo_v2_patch() -> bool:

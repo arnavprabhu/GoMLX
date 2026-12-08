@@ -30,6 +30,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import math
 import subprocess
 import time
 from collections import deque
@@ -466,12 +467,10 @@ class ProcessMemoryEnforcer:
         self._soft_threshold_override = self._normalize_threshold_override(
             soft_threshold, _LEGACY_SOFT_THRESHOLD
         )
-        self._soft_threshold = self._get_soft_threshold()
         self._hard_threshold_override = self._normalize_threshold_override(
             hard_threshold, _LEGACY_HARD_THRESHOLD
         )
-        self._hard_threshold = self._get_hard_threshold()
-        self._prefill_headroom_safety = self._get_prefill_headroom_safety()
+        self._refresh_tier_thresholds()
         self._prefill_safe_zone_ratio = prefill_safe_zone_ratio
         self._prefill_min_chunk_tokens = prefill_min_chunk_tokens
         self._task: asyncio.Task | None = None
@@ -523,15 +522,19 @@ class ProcessMemoryEnforcer:
         if value is None:
             return None
         threshold = float(value)
-        if threshold <= 0:
+        if not math.isfinite(threshold) or threshold <= 0:
             return None
         if abs(threshold - legacy_default) < 1e-9:
             return None
-        return threshold
+        return min(1.0, threshold)
 
     def _refresh_tier_thresholds(self) -> None:
-        self._soft_threshold = self._get_soft_threshold()
-        self._hard_threshold = self._get_hard_threshold()
+        hard = min(1.0, self._get_hard_threshold())
+        soft = self._get_soft_threshold()
+        if soft > hard:
+            soft = max(1e-6, hard - 0.01)
+        self._hard_threshold = hard
+        self._soft_threshold = soft
         self._prefill_headroom_safety = self._get_prefill_headroom_safety()
 
     def _get_soft_threshold(self) -> float:
@@ -928,11 +931,21 @@ class ProcessMemoryEnforcer:
         """
         if not self._prefill_memory_guard:
             return 0
+        metal_cap_raw = self._get_effective_metal_cap_bytes()
+        metal_cap = (
+            metal_cap_raw + self._cpu_footprint_bytes() if metal_cap_raw > 0 else 0
+        )
+        custom_ceiling = (
+            max(0, self._memory_guard_custom_ceiling_bytes)
+            if self._memory_guard_tier == "custom"
+            else 0
+        )
         candidates = [
             value
             for value in (
                 self._get_static_ceiling(),
-                self._get_effective_metal_cap_bytes(),
+                custom_ceiling,
+                metal_cap,
             )
             if value > 0
         ]

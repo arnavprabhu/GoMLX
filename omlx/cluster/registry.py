@@ -6,13 +6,13 @@ from __future__ import annotations
 import json
 import os
 import re
-import tempfile
 import threading
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
 from .deployment import ClusterDeployment
+from .models import atomic_write_json
 
 SSH_USER_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,63}")
 
@@ -84,7 +84,6 @@ class ClusterRegistry:
                     self._save()
 
     def _save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "schema_version": REGISTRY_SCHEMA_VERSION,
             "deployments": [
@@ -92,23 +91,7 @@ class ClusterRegistry:
                 for _, deployment in sorted(self._deployments.items())
             ],
         }
-        descriptor, temporary = tempfile.mkstemp(
-            prefix=".deployments.",
-            suffix=".tmp",
-            dir=self.path.parent,
-        )
-        try:
-            os.fchmod(descriptor, 0o600)
-            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-                json.dump(payload, stream, indent=2, sort_keys=True)
-                stream.write("\n")
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temporary, self.path)
-            os.chmod(self.path, 0o600)
-        finally:
-            with suppress(FileNotFoundError):
-                os.unlink(temporary)
+        atomic_write_json(self.path, payload, prefix=".deployments.")
 
     def list(self) -> tuple[ClusterDeployment, ...]:
         with self._lock:
@@ -307,26 +290,11 @@ class DeviceRegistry:
         return device
 
     def _save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "schema_version": 1,
             "devices": [self._paired[key] for key in sorted(self._paired)],
         }
-        descriptor, temporary = tempfile.mkstemp(
-            prefix=".devices.", suffix=".tmp", dir=self.path.parent
-        )
-        try:
-            os.fchmod(descriptor, 0o600)
-            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-                json.dump(payload, stream, indent=2, sort_keys=True)
-                stream.write("\n")
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temporary, self.path)
-            os.chmod(self.path, 0o600)
-        finally:
-            with suppress(FileNotFoundError):
-                os.unlink(temporary)
+        atomic_write_json(self.path, payload, prefix=".devices.")
 
     # -- merge API (discovery + pairing) ------------------------------------
 
@@ -394,31 +362,8 @@ class DeviceRegistry:
         record = self._coerce(device)
         node_id = record["node_id"]
         with self._lock:
-            if node_id in self._paired:
-                merged = self._paired[node_id]
-                if record.get("friendly_name"):
-                    merged["friendly_name"] = record["friendly_name"]
-                if record.get("caps"):
-                    merged["caps"] = self._merge_caps(
-                        dict(merged.get("caps") or {}), record["caps"]
-                    )
-                if record.get("last_addrs"):
-                    merged["last_addrs"] = self._merge_addrs(
-                        list(merged.get("last_addrs") or []), record["last_addrs"]
-                    )
-                if record.get("http_port"):
-                    merged["http_port"] = record["http_port"]
-                if paired_at is not None:
-                    merged["paired_at"] = float(paired_at)
-                previous = dict(self._paired)
-                try:
-                    self._save()
-                except Exception:
-                    self._paired = previous
-                    raise
-                self.load_error = None
-                return dict(merged)
-            merged = self._discovered.get(node_id, {"node_id": node_id})
+            is_paired = node_id in self._paired
+            merged = self._paired[node_id] if is_paired else self._discovered.get(node_id, {"node_id": node_id})
             if record.get("friendly_name"):
                 merged["friendly_name"] = record["friendly_name"]
             if record.get("caps"):
@@ -431,7 +376,18 @@ class DeviceRegistry:
                 )
             if record.get("http_port"):
                 merged["http_port"] = record["http_port"]
-            self._discovered[node_id] = merged
+            if not is_paired:
+                self._discovered[node_id] = merged
+                return dict(merged)
+            if paired_at is not None:
+                merged["paired_at"] = float(paired_at)
+            previous = dict(self._paired)
+            try:
+                self._save()
+            except Exception:
+                self._paired = previous
+                raise
+            self.load_error = None
             return dict(merged)
 
     @staticmethod

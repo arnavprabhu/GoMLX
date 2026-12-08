@@ -10,15 +10,15 @@ from __future__ import annotations
 import functools
 import logging
 import math
-import time
 from typing import Any
 
 import mlx.core as mx
 import numpy as np
 
 from ... import checkpoint
-from ...tensors import Linear, from_host, load, peak_bytes, to_host
+from ...tensors import Linear, from_host, load, to_host
 from ...wire import HostArray
+from .._stage_base import BaseStage, two_pass_warm
 from . import ROOT, Config, kernels, read_config, sparse
 
 logger = logging.getLogger("omlx_cuda_helper.minimax_m3_vl")
@@ -498,7 +498,7 @@ class _Layer:
         return h, rows
 
 
-class MiniMaxStage:
+class MiniMaxStage(BaseStage):
     def __init__(self, model_dir: str, first: int, last: int):
         self.first, self.last = first, last
         self.device = mx.device_info().get("device_name", "GPU")
@@ -593,15 +593,12 @@ class MiniMaxStage:
         mx.clear_cache()
 
     def warm(self, tokens: int) -> float:
-        seconds = 0.0
-        # The first pass compiles the kernels; the second one is timed.
-        for _ in range(2):
+        def _step() -> None:
             boundary = None
             if self.first:
                 h = mx.random.normal((1, tokens, self.hidden)).astype(self.dtype)
                 boundary = {"h": to_host(h)}
             ids = np.arange(tokens, dtype=np.int32) % max(1, min(1000, self.vocab - 3))
-            began = time.perf_counter()
             self.run(
                 self.new_job(self.last - self.first),
                 start=0,
@@ -611,36 +608,15 @@ class MiniMaxStage:
                 following=0,
                 capture=None,
             )
-            seconds = time.perf_counter() - began
-        mx.clear_cache()
-        return seconds
 
-    def memory_bytes(self) -> int:
-        return mx.get_active_memory()
+        return two_pass_warm(_step, synchronize=False)
 
-    def peak_bytes(self) -> int:
-        return peak_bytes()
-
-    def drop_layer(self) -> None:
-        """Free the weights of the last layer held."""
-        self.layers.pop()
-        self.last -= 1
-        mx.clear_cache()
-
-    def add_layer(self) -> None:
-        """Load the layer after the last one held, with the kernels the stage
-        took at load."""
-        layer = self._load_layer(self.last)
+    def _after_add_layer(self, layer: _Layer) -> None:
         if kernels.available():
             self._take_kernels(layer)
-        self.layers.append(layer)
-        self.last += 1
 
     def new_job(self, layers: int) -> list[_Cache]:
         return [_Cache() for _ in range(layers)]
-
-    def trim(self, job: list[_Cache], layers: int) -> None:
-        del job[layers:]
 
     def load_prefix(self, job: list[_Cache], state: Arrays) -> None:
         for layer, cache in zip(self.layers, job):

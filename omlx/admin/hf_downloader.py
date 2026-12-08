@@ -527,6 +527,26 @@ _BLOB_SIZE_CACHE_MAX = 512
 _blob_size_cache: dict[str, tuple[int, float]] = {}
 
 
+def _format_model_entry(
+    model,
+    name: str,
+    size: int,
+    params: int | None,
+) -> dict:
+    return {
+        "repo_id": model.id,
+        "name": name,
+        "architecture": _gguf_architecture(model),
+        "downloads": model.downloads or 0,
+        "likes": model.likes or 0,
+        "trending_score": model.trending_score or 0,
+        "size": size,
+        "size_formatted": _format_model_size(size) if size > 0 else "",
+        "params": params,
+        "params_formatted": _format_param_count(params) if params else None,
+    }
+
+
 def _stale_local_files(local_dir: Path, dry_result) -> dict[str, tuple[int, int]]:
     """Map local files snapshot_download will refetch to (inode, size).
 
@@ -1230,8 +1250,236 @@ def _scanned_paths(path: Path, only: list[str] | None):
         yield from staging_dir.rglob("*")
 
 
-class _QueuePersistenceMixin:
-    """Restart-surviving task queue shared by the HF and MS downloaders."""
+class _BaseDownloader:
+    """Shared task queue, persistence, and lifecycle for HF and MS downloaders."""
+
+    _log_prefix: str = ""
+    _cancel_error: str | None = None
+    _mark_cancelled_on_shutdown: bool = False
+
+    @staticmethod
+    def _strip_yaml_front_matter(text: str) -> str:
+        if text.startswith("---"):
+            end = text.find("---", 3)
+            if end != -1:
+                return text[end + 3 :].strip()
+        return text
+
+    def __init__(
+        self,
+        model_dir: str,
+        on_complete: Optional[Callable] = None,
+        tasks_file: str | Path | None = None,
+    ):
+        self._model_dir = Path(model_dir)
+        self._tasks: dict[str, DownloadTask] = {}
+        self._active_tasks: dict[str, asyncio.Task] = {}
+        self._progress_tasks: dict[str, asyncio.Task] = {}
+        self._on_complete = on_complete
+        self._cancelled: set[str] = set()
+        self._init_queue(tasks_file)
+        self._download_sem = asyncio.Semaphore(1)
+
+    @property
+    def model_dir(self) -> Path:
+        return self._model_dir
+
+    def update_model_dir(self, new_dir: str) -> None:
+        """Update the model directory path."""
+        self._model_dir = Path(new_dir)
+
+    def _on_cancel_active(self) -> None:
+        pass
+
+    def _on_shutdown(self) -> None:
+        pass
+
+    def _stop_progress_task(self, task_id: str) -> None:
+        progress_task = self._progress_tasks.pop(task_id, None)
+        if progress_task and not progress_task.done():
+            progress_task.cancel()
+
+    async def _complete_download(
+        self, task: DownloadTask, target_dir: Path, downloaded_size: int
+    ) -> None:
+        task.status = DownloadStatus.COMPLETED
+        task.progress = 100.0
+        task.speed_bps = 0.0
+        task.downloaded_size = downloaded_size
+        task.completed_at = time.time()
+        prefix = f"{self._log_prefix} " if self._log_prefix else ""
+        logger.info(
+            f"{prefix}Download completed: {task.repo_id} -> {target_dir} "
+            f"({time.time() - task.started_at:.1f}s)"
+        )
+        if self._on_complete:
+            try:
+                await self._on_complete()
+            except Exception as e:
+                logger.error(f"Error in download completion callback: {e}")
+
+    @staticmethod
+    def _update_task_progress(
+        task: DownloadTask,
+        reported: int,
+        speed_bps: float,
+        eta_started_at: float | None,
+        eta_meter: _WireSpeedMeter,
+        eta_warmup: float | None = None,
+    ) -> float | None:
+        if task.total_size > 0:
+            task.progress = min((reported / task.total_size) * 100, 99.0)
+        task.downloaded_size = reported
+        task.speed_bps = speed_bps
+        if eta_started_at is None and task.speed_bps > 0:
+            eta_started_at = time.monotonic()
+        if eta_started_at is not None:
+            eta_bps = eta_meter.add(task.downloaded_size)
+            warmup = _ETA_WARMUP if eta_warmup is None else eta_warmup
+            if time.monotonic() - eta_started_at >= warmup:
+                task.eta_speed_bps = eta_bps
+        return eta_started_at
+
+    def _finish_run_finally(self, task_id: str) -> None:
+        self._stop_progress_task(task_id)
+        self._active_tasks.pop(task_id, None)
+        self._persist()
+
+    def _enqueue_download(
+        self,
+        repo_id: str,
+        token: str,
+        *,
+        files: list[str] | None = None,
+        case_insensitive: bool = False,
+    ) -> DownloadTask:
+        target_key = repo_id.lower() if case_insensitive else repo_id
+        for task in self._tasks.values():
+            existing_key = task.repo_id.lower() if case_insensitive else task.repo_id
+            if existing_key == target_key and task.status in (
+                DownloadStatus.PENDING,
+                DownloadStatus.DOWNLOADING,
+            ):
+                raise ValueError(
+                    f"Download for '{repo_id}' is already in progress"
+                )
+        task_id = str(uuid.uuid4())
+        task = DownloadTask(task_id=task_id, repo_id=repo_id, files=files)
+        task.token = token or ""
+        self._tasks[task_id] = task
+        self._active_tasks[task_id] = asyncio.create_task(
+            self._run_download(task_id, token)
+        )
+        self._persist()
+        prefix = f"{self._log_prefix} " if self._log_prefix else ""
+        logger.info(f"{prefix}Download queued: {repo_id} (task_id={task_id})")
+        return task
+
+    async def cancel_download(self, task_id: str) -> bool:
+        """Cancel an active download."""
+        task = self._tasks.get(task_id)
+        if task is None or task.status not in (
+            DownloadStatus.PENDING,
+            DownloadStatus.DOWNLOADING,
+        ):
+            return False
+        was_downloading = task.status == DownloadStatus.DOWNLOADING
+        self._cancelled.add(task_id)
+        task.status = DownloadStatus.CANCELLED
+        if self._cancel_error is not None:
+            task.error = self._cancel_error
+        self._persist()
+        if was_downloading:
+            self._on_cancel_active()
+        self._stop_progress_task(task_id)
+        # The task stays in _active_tasks until its worker stops writing.
+        active_task = self._active_tasks.get(task_id)
+        if active_task and not active_task.done():
+            active_task.cancel()
+        prefix = f"{self._log_prefix} " if self._log_prefix else ""
+        logger.info(f"{prefix}Download cancelled: {task.repo_id} (task_id={task_id})")
+        return True
+
+    def remove_task(self, task_id: str) -> bool:
+        """Remove a completed, failed, or cancelled task from the list."""
+        task = self._tasks.get(task_id)
+        if task is None or task.status in (
+            DownloadStatus.PENDING,
+            DownloadStatus.DOWNLOADING,
+        ):
+            return False
+        del self._tasks[task_id]
+        self._cancelled.discard(task_id)
+        self._persist()
+        return True
+
+    async def _retry_task(
+        self, task_id: str, token: str = "", *, pass_files: bool = False
+    ) -> DownloadTask:
+        old_task = self._tasks.get(task_id)
+        if old_task is None:
+            raise ValueError(f"Task not found: {task_id}")
+        if old_task.status not in (DownloadStatus.FAILED, DownloadStatus.CANCELLED):
+            raise ValueError(
+                f"Task {task_id} is not retryable (status: {old_task.status.value})"
+            )
+        old_retry_count = old_task.retry_count
+        kwargs = {"files": old_task.files} if pass_files else {}
+        new_task = await self.start_download(
+            old_task.repo_id, token or old_task.token, **kwargs
+        )
+        del self._tasks[task_id]
+        self._cancelled.discard(task_id)
+        new_task.retry_count = old_retry_count + 1
+        self._persist()
+        return new_task
+
+    def get_tasks(self) -> list[dict]:
+        """Return all tasks as serializable dicts, ordered by creation time."""
+        return [
+            task.to_dict()
+            for task in sorted(self._tasks.values(), key=lambda t: t.created_at)
+        ]
+
+    async def shutdown(self) -> None:
+        """Cancel all active downloads and clean up."""
+        self._shutting_down = True
+        for progress_task in list(self._progress_tasks.values()):
+            if not progress_task.done():
+                progress_task.cancel()
+        self._progress_tasks.clear()
+        for task_id, active_task in list(self._active_tasks.items()):
+            if self._mark_cancelled_on_shutdown:
+                self._cancelled.add(task_id)
+            if not active_task.done():
+                active_task.cancel()
+                task = self._tasks.get(task_id)
+                if task and task.status == DownloadStatus.DOWNLOADING:
+                    task.status = DownloadStatus.CANCELLED
+        self._active_tasks.clear()
+        self._on_shutdown()
+        prefix = f"{self._log_prefix} " if self._log_prefix else ""
+        logger.info(f"{prefix}Downloader shut down")
+
+    @staticmethod
+    def _get_dir_size(path: Path, only: list[str] | None = None) -> int:
+        """Total size of the files in a directory, or of its ``only`` paths."""
+        if not path.exists():
+            return 0
+        if only is not None:
+            files = (path / name for name in only)
+            return sum(f.stat().st_size for f in files if f.is_file())
+        total = 0
+        try:
+            for f in path.rglob("*"):
+                if f.is_file():
+                    try:
+                        total += f.stat().st_size
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        return total
 
     @staticmethod
     def _get_download_activity(
@@ -1331,7 +1579,7 @@ class _QueuePersistenceMixin:
         self._persist()
 
 
-class HFDownloader(_QueuePersistenceMixin):
+class HFDownloader(_BaseDownloader):
     """Manages HuggingFace model downloads with progress tracking.
 
     Uses huggingface_hub.snapshot_download() for actual downloads and polls
@@ -1341,6 +1589,9 @@ class HFDownloader(_QueuePersistenceMixin):
         model_dir: Directory where downloaded models are stored.
         on_complete: Async callback invoked when a download completes successfully.
     """
+
+    _log_prefix: str = "HF"
+    _mark_cancelled_on_shutdown: bool = True
 
     @staticmethod
     async def get_recommended_models(
@@ -1434,22 +1685,12 @@ class HFDownloader(_QueuePersistenceMixin):
                     if params is None:
                         continue
                 results.append(
-                    {
-                        "repo_id": model.id,
-                        "name": model.id.split("/")[-1],
-                        "architecture": _gguf_architecture(model),
-                        "downloads": model.downloads or 0,
-                        "likes": model.likes or 0,
-                        "trending_score": model.trending_score or 0,
-                        "size": size,
-                        "size_formatted": (
-                            _format_model_size(size) if size > 0 else ""
-                        ),
-                        "params": params if params else None,
-                        "params_formatted": (
-                            _format_param_count(params) if params else None
-                        ),
-                    }
+                    _format_model_entry(
+                        model,
+                        model.id.split("/")[-1],
+                        size,
+                        params if params else None,
+                    )
                 )
             return results
 
@@ -1540,12 +1781,7 @@ class HFDownloader(_QueuePersistenceMixin):
 
         results = []
         for m, params, st_params in pending:
-            size = 0
-            params_formatted = (
-                _format_param_count(params) if params and params > 0 else None
-            )
-            if st_params:
-                size = _list_disk_size(m, blob_sizes)
+            size = _list_disk_size(m, blob_sizes) if st_params else 0
 
             if min_size is not None and size < min_size:
                 continue
@@ -1553,18 +1789,7 @@ class HFDownloader(_QueuePersistenceMixin):
                 continue
 
             results.append(
-                {
-                    "repo_id": m.id,
-                    "name": m.id,
-                    "architecture": _gguf_architecture(m),
-                    "downloads": m.downloads or 0,
-                    "likes": m.likes or 0,
-                    "trending_score": m.trending_score or 0,
-                    "size": size,
-                    "size_formatted": _format_model_size(size) if size > 0 else "",
-                    "params": params,
-                    "params_formatted": params_formatted,
-                }
+                _format_model_entry(m, m.id, size, params)
             )
 
         # Apply Python-side sorting
@@ -1658,13 +1883,9 @@ class HFDownloader(_QueuePersistenceMixin):
                 timeout=_HF_API_TIMEOUT,
             )
             if card_path:
-                card_text = Path(card_path).read_text(encoding="utf-8")
-                # Strip YAML front matter (between --- markers)
-                if card_text.startswith("---"):
-                    end = card_text.find("---", 3)
-                    if end != -1:
-                        card_text = card_text[end + 3:].strip()
-                model_card = card_text
+                model_card = HFDownloader._strip_yaml_front_matter(
+                    Path(card_path).read_text(encoding="utf-8")
+                )
         except Exception:
             pass  # README not available
 
@@ -1699,24 +1920,15 @@ class HFDownloader(_QueuePersistenceMixin):
         on_complete: Optional[Callable] = None,
         tasks_file: str | Path | None = None,
     ):
-        self._model_dir = Path(model_dir)
-        self._tasks: dict[str, DownloadTask] = {}
-        self._active_tasks: dict[str, asyncio.Task] = {}
-        self._progress_tasks: dict[str, asyncio.Task] = {}
-        self._on_complete = on_complete
-        self._cancelled: set[str] = set()
-        self._init_queue(tasks_file)
+        super().__init__(model_dir, on_complete=on_complete, tasks_file=tasks_file)
         self._stalled: dict[str, _DownloadStalledError] = {}
         self._fallback_processes: dict[str, asyncio.subprocess.Process] = {}
-        self._download_sem = asyncio.Semaphore(1)
 
-    @property
-    def model_dir(self) -> Path:
-        return self._model_dir
+    def _on_cancel_active(self) -> None:
+        abort_xet_session()
 
-    def update_model_dir(self, new_dir: str) -> None:
-        """Update the model directory path."""
-        self._model_dir = Path(new_dir)
+    def _on_shutdown(self) -> None:
+        abort_xet_session()
 
     def has_unfinished_download(self, repo_id: str) -> bool:
         """True when the latest download of ``repo_id`` has not completed."""
@@ -1808,71 +2020,9 @@ class HFDownloader(_QueuePersistenceMixin):
                 "Expected format: 'owner/model' (e.g., 'mlx-community/Llama-3-8B-4bit')"
             )
         files = _normalize_files(files)
-
-        # One download per repo folder; Hub resolves repo IDs case-insensitively.
-        for task in self._tasks.values():
-            if task.repo_id.lower() == repo_id.lower() and task.status in (
-                DownloadStatus.PENDING,
-                DownloadStatus.DOWNLOADING,
-            ):
-                raise ValueError(
-                    f"Download for '{repo_id}' is already in progress"
-                )
-
-        task_id = str(uuid.uuid4())
-        task = DownloadTask(task_id=task_id, repo_id=repo_id, files=files)
-        task.token = hf_token or ""
-        self._tasks[task_id] = task
-
-        # Start download in background
-        self._active_tasks[task_id] = asyncio.create_task(
-            self._run_download(task_id, hf_token)
+        return self._enqueue_download(
+            repo_id, hf_token, files=files, case_insensitive=True
         )
-        self._persist()
-
-        logger.info(f"Download queued: {repo_id} (task_id={task_id})")
-        return task
-
-    async def cancel_download(self, task_id: str) -> bool:
-        """Cancel an active download.
-
-        Args:
-            task_id: The task ID to cancel.
-
-        Returns:
-            True if the task was found and cancelled.
-        """
-        task = self._tasks.get(task_id)
-        if task is None:
-            return False
-
-        if task.status not in (DownloadStatus.PENDING, DownloadStatus.DOWNLOADING):
-            return False
-
-        was_downloading = task.status == DownloadStatus.DOWNLOADING
-
-        # Mark as cancelled
-        self._cancelled.add(task_id)
-        task.status = DownloadStatus.CANCELLED
-        self._persist()
-
-        # Only the DOWNLOADING task owns the semaphore and the xet transfer.
-        # A pending cancel must not abort another task's transfer.
-        if was_downloading:
-            abort_xet_session()
-
-        # Stop progress polling
-        progress_task = self._progress_tasks.pop(task_id, None)
-        if progress_task and not progress_task.done():
-            progress_task.cancel()
-
-        # The task stays in _active_tasks until its worker stops writing.
-        active_task = self._active_tasks.get(task_id)
-        if active_task and not active_task.done():
-            active_task.cancel()
-
-        logger.info(f"Download cancelled: {task.repo_id} (task_id={task_id})")
-        return True
 
     async def cancel_download_for_dir(
         self, target_dir: Path, files: list[str] | None = None
@@ -1892,103 +2042,11 @@ class HFDownloader(_QueuePersistenceMixin):
             await self.cancel_download(task_id)
             await asyncio.gather(active, return_exceptions=True)
 
-    def remove_task(self, task_id: str) -> bool:
-        """Remove a completed, failed, or cancelled task from the list.
-
-        Args:
-            task_id: The task ID to remove.
-
-        Returns:
-            True if the task was found and removed.
-        """
-        task = self._tasks.get(task_id)
-        if task is None:
-            return False
-
-        if task.status in (DownloadStatus.PENDING, DownloadStatus.DOWNLOADING):
-            return False
-
-        del self._tasks[task_id]
-        self._cancelled.discard(task_id)
-        self._persist()
-        return True
-
     async def retry_download(
         self, task_id: str, hf_token: str = ""
     ) -> DownloadTask:
-        """Retry a failed or cancelled download, resuming from existing files.
-
-        Finalized shards are preserved on disk so snapshot_download will
-        automatically skip already-completed files.
-
-        Args:
-            task_id: The task ID of the failed/cancelled download.
-            hf_token: Optional HuggingFace token for gated models.
-
-        Returns:
-            The new DownloadTask.
-
-        Raises:
-            ValueError: If task not found or not in retryable state.
-        """
-        old_task = self._tasks.get(task_id)
-        if old_task is None:
-            raise ValueError(f"Task not found: {task_id}")
-
-        if old_task.status not in (DownloadStatus.FAILED, DownloadStatus.CANCELLED):
-            raise ValueError(
-                f"Task {task_id} is not retryable (status: {old_task.status.value})"
-            )
-
-        repo_id = old_task.repo_id
-        old_retry_count = old_task.retry_count
-
-        # Start fresh download (snapshot_download resumes from existing files).
-        # An empty retry token keeps the stored one. If it raises, the old
-        # row stays so the user can retry later.
-        new_task = await self.start_download(
-            repo_id, hf_token or old_task.token, files=old_task.files
-        )
-        del self._tasks[task_id]
-        self._cancelled.discard(task_id)
-        new_task.retry_count = old_retry_count + 1
-        self._persist()
-        return new_task
-
-    def get_tasks(self) -> list[dict]:
-        """Return all tasks as serializable dicts, ordered by creation time."""
-        return [
-            task.to_dict()
-            for task in sorted(self._tasks.values(), key=lambda t: t.created_at)
-        ]
-
-    async def shutdown(self) -> None:
-        """Cancel all active downloads and clean up."""
-        # Keep persisted rows as pending/downloading so the next boot
-        # resumes them.
-        self._shutting_down = True
-        # Cancel all progress polling tasks
-        for task_id, progress_task in list(self._progress_tasks.items()):
-            if not progress_task.done():
-                progress_task.cancel()
-        self._progress_tasks.clear()
-
-        # Cancel all active download tasks. Mark cancelled first so an
-        # in-flight snapshot_download thread aborts via its progress callback;
-        # active_task.cancel() only unblocks tasks still waiting on the semaphore.
-        for task_id, active_task in list(self._active_tasks.items()):
-            self._cancelled.add(task_id)
-            if not active_task.done():
-                active_task.cancel()
-                task = self._tasks.get(task_id)
-                if task and task.status == DownloadStatus.DOWNLOADING:
-                    task.status = DownloadStatus.CANCELLED
-        self._active_tasks.clear()
-
-        # Reap any in-flight xet transfer thread (no-op without a session).
-        abort_xet_session()
-
-        logger.info("HF Downloader shut down")
+        """Retry a failed or cancelled download, resuming from existing files."""
+        return await self._retry_task(task_id, hf_token, pass_files=True)
 
     async def _reap_payload(self, payload: asyncio.Future) -> None:
         """Abort xet until the cancelled download call returns.
@@ -2223,31 +2281,12 @@ class HFDownloader(_QueuePersistenceMixin):
                             f"Could not remove old files for {task.repo_id}: {e}"
                         )
 
-                # Success
-                task.status = DownloadStatus.COMPLETED
-                task.progress = 100.0
-                task.speed_bps = 0.0
-                if size_estimated or not task.total_size:
-                    # The estimate was only a progress denominator; report
-                    # the measured on-disk size once the download is done.
-                    task.downloaded_size = self._get_dir_size(target_dir, task.files)
-                else:
-                    task.downloaded_size = task.total_size
-                task.completed_at = time.time()
-
-                logger.info(
-                    f"Download completed: {task.repo_id} -> {target_dir} "
-                    f"({time.time() - task.started_at:.1f}s)"
+                downloaded = (
+                    self._get_dir_size(target_dir, task.files)
+                    if size_estimated or not task.total_size
+                    else task.total_size
                 )
-
-                # Trigger model pool refresh
-                if self._on_complete:
-                    try:
-                        await self._on_complete()
-                    except Exception as e:
-                        logger.error(
-                            f"Error in download completion callback: {e}"
-                        )
+                await self._complete_download(task, target_dir, downloaded)
 
         except (_DownloadCancelled, asyncio.CancelledError):
             if task.status not in (
@@ -2294,16 +2333,8 @@ class HFDownloader(_QueuePersistenceMixin):
                         f"{cleanup_error}"
                     )
         finally:
-            # Stop progress polling
-            progress_task = self._progress_tasks.pop(task_id, None)
-            if progress_task and not progress_task.done():
-                progress_task.cancel()
             self._stalled.pop(task_id, None)
-
-            # Remove from active tasks
-            self._active_tasks.pop(task_id, None)
-
-            self._persist()
+            self._finish_run_finally(task_id)
 
     async def _run_http_fallback(
         self,
@@ -2439,24 +2470,18 @@ class HFDownloader(_QueuePersistenceMixin):
                 reported = logical + max(0, wire_now - disk_growth)
                 if task.total_size > 0:
                     reported = min(reported, task.total_size)
-                    # Cap at 99% until snapshot_download confirms completion
-                    task.progress = min(
-                        (reported / task.total_size) * 100,
-                        99.0,
-                    )
-                task.downloaded_size = reported
 
                 disk_bps = speed_meter.add(activity.files)
                 wire_bps = wire_meter.add(wire_now)
-                reported_bps = reported_meter.add(task.downloaded_size)
+                reported_bps = reported_meter.add(reported)
                 # Both meters see the same payload, so never sum them.
-                task.speed_bps = min(max(disk_bps, wire_bps), reported_bps)
-                if eta_started_at is None and task.speed_bps > 0:
-                    eta_started_at = time.monotonic()
-                if eta_started_at is not None:
-                    eta_bps = eta_meter.add(task.downloaded_size)
-                    if time.monotonic() - eta_started_at >= _ETA_WARMUP:
-                        task.eta_speed_bps = eta_bps
+                eta_started_at = self._update_task_progress(
+                    task,
+                    reported,
+                    min(max(disk_bps, wire_bps), reported_bps),
+                    eta_started_at,
+                    eta_meter,
+                )
 
                 wire_moved = wire_now > last_wire
                 last_wire = wire_now
@@ -2508,26 +2533,6 @@ class HFDownloader(_QueuePersistenceMixin):
         finally:
             task.speed_bps = 0.0
             task.eta_speed_bps = 0.0
-
-    @staticmethod
-    def _get_dir_size(path: Path, only: list[str] | None = None) -> int:
-        """Total size of the files in a directory, or of its ``only`` paths."""
-        if not path.exists():
-            return 0
-        if only is not None:
-            files = (path / name for name in only)
-            return sum(f.stat().st_size for f in files if f.is_file())
-        total = 0
-        try:
-            for f in path.rglob("*"):
-                if f.is_file():
-                    try:
-                        total += f.stat().st_size
-                    except OSError:
-                        pass
-        except OSError:
-            pass
-        return total
 
     def _cleanup_partial(
         self, task: DownloadTask, *, orphans_only: bool = False

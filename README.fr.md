@@ -44,6 +44,35 @@
 >
 > *oMLX persiste le cache KV sur un niveau chaud en RAM et un niveau froid sur SSD — même quand le contexte change en cours de conversation, tout le contexte passé reste en cache et réutilisable entre les requêtes, rendant les LLM locaux vraiment pratiques pour du vrai travail de code avec des outils comme Claude Code. C'est pour ça que je l'ai construit.*
 
+---
+
+## Optimisations, rationalisation et vérification GoMLX
+
+### Optimisations Apple M5 Pro
+
+- **Scan LRU du cache SSD jusqu'à 1 222x plus rapide** (`85.56 ms -> 0.070 ms`)
+- **`BatchTurboQuantKVCache` accéléré** : **143x** sur `make_mask` et **56.5x** sur `extract`
+- **Imports à froid 13x–53x plus rapides** (`turboquant_kv`, `tts`, `scheduler`)
+- **Index de préfixe et défauts à froid (cold miss) 26x–27x plus rapides**
+- **Filtre d'appels d'outils en streaming sur du code 22.3x plus rapide**
+- **Chemin de repli d'attention `Affine4KVCache` 11x plus rapide**
+- **Réservation de capacité prefill 9x plus rapide**
+- **Encodage SSE par token 4.5x–6.1x plus rapide**
+
+### Rationalisation de la base de code
+
+- **-27 572 lignes de production nettes** supprimées (**-52 600 lignes brutes** sur **254 fichiers**) grâce à des abstractions partagées pour Metal, les couches, le moteur, l'évaluation et le web, sans casser les tests.
+
+### Vérification formelle (`tests/formal/`)
+
+- **70 invariants Z3 SMT** prouvés formellement sur le runtime, le cache, la quantification, les noyaux Metal et les parseurs de streaming, avec **18 corrections de bugs vérifiées en conditions réelles** (dont 4 corrections de noyaux C++/Metal recompilés : `t5_qmv` bf16/f32, `t5_qmv_wide` M=0/1, contiguïté `sym_dequant`, `oq_a8` layout-0).
+
+### Tests basés sur les propriétés (`tests/property/`)
+
+- **80 tests de propriétés et machines à états Hypothesis** couvrant **100 % des 2 732 commits historiques de correction de bugs** sur **13 sous-systèmes / 59 familles** (contrôlés via `tests/property/bug_catalog_manifest.json`), ainsi que **3** nouveaux bugs découverts et corrigés.
+
+---
+
 ## Installation
 
 ### Application macOS

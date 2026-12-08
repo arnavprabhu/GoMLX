@@ -13,9 +13,11 @@ import contextlib
 import importlib
 import inspect
 import logging
+from functools import wraps
 from pathlib import Path
 from typing import Any
 
+from .._shared_layers import patch_prompt_utils_get_message_json
 from .virtual_nvfp4 import has_nvfp4_routed_experts
 
 logger = logging.getLogger(__name__)
@@ -80,9 +82,136 @@ def _append_package_path(package: Any, path: Path) -> None:
         package_path.insert(0, path_str)
 
 
+def _patch_upstream_minimax_modules() -> None:
+    import mlx.core as mx
+    from .virtual_nvfp4 import MLX_NVFP4_GLOBAL_SCALE
+
+    cfg_mod = importlib.import_module("mlx_vlm.models.minimax_m3_vl.config")
+    text_cfg_cls = cfg_mod.TextConfig
+    if not getattr(text_cfg_cls, "_omlx_routed_scales", False):
+        orig_init = text_cfg_cls.__init__
+        orig_from_dict = text_cfg_cls.from_dict
+
+        @wraps(orig_init)
+        def patched_init(self, *args, routed_expert_scales: bool = False, **kwargs):
+            orig_init(self, *args, **kwargs)
+            self.routed_expert_scales = bool(routed_expert_scales)
+
+        @classmethod
+        def patched_from_dict(cls, params):
+            raw = dict(params) if isinstance(params, dict) else {}
+            routed_scales = bool(raw.pop("routed_expert_scales", False))
+            inst = orig_from_dict.__func__(cls, raw)
+            inst.routed_expert_scales = routed_scales
+            return inst
+
+        text_cfg_cls.routed_expert_scales = False
+        text_cfg_cls.__init__ = patched_init
+        text_cfg_cls.from_dict = patched_from_dict
+        text_cfg_cls._omlx_routed_scales = True
+
+    proc_mod = importlib.import_module(
+        "mlx_vlm.models.minimax_m3_vl.processing_minimax_m3_vl"
+    )
+    proc_cls = proc_mod.MiniMaxM3VLProcessor
+    if not getattr(proc_cls, "_omlx_thinking_template", False):
+        orig_from_pretrained = proc_cls.from_pretrained.__func__
+
+        @classmethod
+        def patched_from_pretrained(cls, pretrained_model_name_or_path, **kwargs):
+            proc = orig_from_pretrained(cls, pretrained_model_name_or_path, **kwargs)
+            tok = getattr(proc, "tokenizer", None)
+            if tok is not None:
+                tok.chat_template = minimax_thinking_mode_template(
+                    getattr(tok, "chat_template", None)
+                )
+            if hasattr(proc, "chat_template"):
+                proc.chat_template = minimax_thinking_mode_template(
+                    getattr(proc, "chat_template", None)
+                )
+            return proc
+
+        proc_cls.from_pretrained = patched_from_pretrained
+        proc_cls._omlx_thinking_template = True
+
+    vl_mod = importlib.import_module("mlx_vlm.models.minimax_m3_vl.minimax_m3_vl")
+    if not getattr(vl_mod, "_omlx_minimax_vl_patched", False):
+        def _pack_uint8_weight(weight: mx.array) -> mx.array:
+            if weight.dtype != mx.uint8 or weight.shape[-1] % 4 != 0:
+                return weight
+            shape = (*weight.shape[:-1], weight.shape[-1] // 4, 4)
+            weight = weight.reshape(shape).astype(mx.uint32)
+            shifts = mx.array([0, 8, 16, 24], dtype=mx.uint32)
+            return mx.sum(weight << shifts, axis=-1)
+
+        def _convert_nvfp4_experts(weights: dict, prefix: str, num_experts: int) -> bool:
+            if f"{prefix}.experts.0.w1.weight_packed" not in weights:
+                return False
+            for hf_name, mlx_name in (("w1", "gate"), ("w2", "down"), ("w3", "up")):
+                inverse_scales = []
+                for expert in range(num_experts):
+                    base = f"{prefix}.experts.{expert}.{hf_name}"
+                    packed = weights.pop(f"{base}.weight_packed")
+                    weights[f"{base}.weight"] = packed.view(mx.uint32)
+                    weights[f"{base}.scales"] = weights.pop(f"{base}.weight_scale")
+                    global_scale = weights.pop(f"{base}.weight_global_scale")
+                    inverse_scales.append(
+                        mx.reciprocal(global_scale.astype(mx.float32).reshape(()))
+                    )
+                    weights.pop(f"{base}.input_global_scale", None)
+                weights[f"{prefix}.switch_mlp.{mlx_name}_scale"] = mx.stack(inverse_scales)
+            return True
+
+        def _inverse_scales_from_global_scales(
+            weights: dict, prefix: str, num_experts: int
+        ) -> None:
+            switch = f"{prefix}.switch_mlp"
+            if f"{switch}.gate_proj.scales" not in weights:
+                return
+            for name in ("gate", "up", "down"):
+                global_scale = weights.pop(f"{switch}.{name}_proj.global_scale", None)
+                if global_scale is not None:
+                    weights[f"{switch}.{name}_scale"] = (
+                        global_scale.astype(mx.float32) / MLX_NVFP4_GLOBAL_SCALE
+                    )
+                elif f"{switch}.{name}_scale" not in weights:
+                    weights[f"{switch}.{name}_scale"] = mx.ones(
+                        (num_experts,), dtype=mx.float32
+                    )
+
+        orig_sanitize_moe = vl_mod._sanitize_moe_weights
+
+        def _sanitize_moe_weights(weights: dict, args):
+            num_experts = args.num_local_experts
+            pack_shared = args.pack_shared_expert
+            if pack_shared is None:
+                pack_shared = (
+                    args.n_shared_experts > 0
+                    and args.shared_intermediate_size == args.intermediate_size
+                )
+            for layer_idx in range(args.num_hidden_layers):
+                prefix = f"language_model.model.layers.{layer_idx}.block_sparse_moe"
+                if _convert_nvfp4_experts(weights, prefix, num_experts) and pack_shared:
+                    raise ValueError(
+                        "MiniMax NVFP4 routed experts cannot be packed with the shared "
+                        "expert; set pack_shared_expert to false."
+                    )
+            orig_sanitize_moe(weights, args)
+            if getattr(args, "routed_expert_scales", False):
+                for layer_idx in range(args.num_hidden_layers):
+                    prefix = f"language_model.model.layers.{layer_idx}.block_sparse_moe"
+                    _inverse_scales_from_global_scales(weights, prefix, num_experts)
+
+        vl_mod._pack_uint8_weight = _pack_uint8_weight
+        vl_mod._sanitize_moe_weights = _sanitize_moe_weights
+        vl_mod._omlx_minimax_vl_patched = True
+
+    m3_mod = importlib.import_module("mlx_vlm.models.minimax_m3.minimax_m3")
+    m3_mod.Model._is_text_model = True
+
+
 def _import_vendor_modules() -> None:
-    # Importing the processor module installs mlx-vlm's AutoProcessor hook for
-    # minimax_m3_vl via install_auto_processor_patch().
+    _patch_upstream_minimax_modules()
     for module_name in (
         "mlx_vlm.models.minimax_m3_vl.processing_minimax_m3_vl",
         "mlx_vlm.models.minimax_m3_vl",
@@ -399,47 +528,27 @@ def _ignored_layers_context(ignored_layers: tuple[str, ...]):
         _IGNORED_LAYER_STACK.pop()
 
 
+def _build_minimax_message(
+    prompt_utils: Any,
+    model_name: str,
+    prompt: Any,
+    role: str,
+    skip_image_token: bool,
+    num_images: int,
+):
+    if not _is_minimax_model_type(model_name):
+        return None
+    if isinstance(prompt, list):
+        prompt = prompt_utils.extract_text_from_content(prompt)
+    return _format_minimax_message(
+        prompt, role, skip_image_token=skip_image_token, num_images=num_images
+    )
+
+
 def _patch_prompt_utils(prompt_utils: Any) -> None:
-    original_get_message_json = getattr(prompt_utils, "get_message_json", None)
-    if original_get_message_json is not None and not getattr(
-        original_get_message_json, "_omlx_minimax_m3_compat", False
-    ):
-
-        def patched_get_message_json(
-            model_name: str,
-            prompt: str,
-            role: str = "user",
-            skip_image_token: bool = False,
-            skip_audio_token: bool = False,
-            num_images: int = 0,
-            num_audios: int = 0,
-            **kwargs,
-        ):
-            if _is_minimax_model_type(model_name):
-                if isinstance(prompt, list):
-                    # The MiniMax template takes a string, so flatten ordered
-                    # text/image parts the way the formatter used to.
-                    prompt = prompt_utils.extract_text_from_content(prompt)
-                return _format_minimax_message(
-                    prompt,
-                    role,
-                    skip_image_token=skip_image_token,
-                    num_images=num_images,
-                )
-            return original_get_message_json(
-                model_name,
-                prompt,
-                role=role,
-                skip_image_token=skip_image_token,
-                skip_audio_token=skip_audio_token,
-                num_images=num_images,
-                num_audios=num_audios,
-                **kwargs,
-            )
-
-        patched_get_message_json._omlx_minimax_m3_compat = True
-        patched_get_message_json._omlx_original = original_get_message_json
-        prompt_utils.get_message_json = patched_get_message_json
+    patch_prompt_utils_get_message_json(
+        prompt_utils, "_omlx_minimax_m3_compat", _build_minimax_message
+    )
 
     original_apply_chat_template = getattr(prompt_utils, "apply_chat_template", None)
     if original_apply_chat_template is None or getattr(

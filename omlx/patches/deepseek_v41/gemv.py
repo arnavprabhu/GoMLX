@@ -37,7 +37,7 @@ inline float v41_qdot8(
 # fp_qmv_fast with one output row per SIMD group instead of four, so thin
 # projections run four times as many SIMD groups. Each lane keeps its 8-value
 # slice of every 256-value block and the same accumulation order.
-_ONE_ROW_SOURCE = r"""
+_ONE_ROW_SETUP = r"""
     const uint3 tid = threadgroup_position_in_grid;
     const uint simd_gid = simdgroup_index_in_threadgroup;
     const uint simd_lid = thread_index_in_simdgroup;
@@ -46,7 +46,9 @@ _ONE_ROW_SOURCE = r"""
     const device uint8_t* ws =
         (const device uint8_t*)w + size_t(out_row) * K + simd_lid * 8;
     const device uint8_t* sl = scales + size_t(out_row) * G + simd_lid / 4;
-    const device T* xp = x + simd_lid * 8;
+    const device T* xp = x + simd_lid * 8;"""
+
+_ONE_ROW_SOURCE = _ONE_ROW_SETUP + r"""
     float result = 0;
     for (int k = 0; k < K; k += 256) {
         float x_thread[8];
@@ -63,16 +65,7 @@ _ONE_ROW_SOURCE = r"""
 
 # _ONE_ROW_SOURCE for M vectors: each lane's 8-byte weight slice and its scale serve every
 # vector, and each vector keeps the one-row arithmetic, so row v equals a one-row GEMV of it.
-_ONE_ROW_EACH_SOURCE = r"""
-    const uint3 tid = threadgroup_position_in_grid;
-    const uint simd_gid = simdgroup_index_in_threadgroup;
-    const uint simd_lid = thread_index_in_simdgroup;
-    constexpr int G = K / 32;
-    const int out_row = tid.y * 2 + simd_gid;
-    const device uint8_t* ws =
-        (const device uint8_t*)w + size_t(out_row) * K + simd_lid * 8;
-    const device uint8_t* sl = scales + size_t(out_row) * G + simd_lid / 4;
-    const device T* xp = x + simd_lid * 8;
+_ONE_ROW_EACH_SOURCE = _ONE_ROW_SETUP + r"""
     float result[M];
     for (int v = 0; v < M; v++) result[v] = 0;
     for (int k = 0; k < K; k += 256) {

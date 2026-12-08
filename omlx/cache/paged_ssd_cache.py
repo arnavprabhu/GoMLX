@@ -19,6 +19,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import hashlib
+import itertools
 import json
 import logging
 import os
@@ -977,6 +978,33 @@ _ST_DTYPE_TO_NP = {
 }
 
 
+_TQ_STATE_TYPES: dict[str, Any] | None = None
+_TQ_MSE_STATE_CLS: Any = None
+_UNPARSED_META = object()
+
+
+def _get_tq_state_types() -> tuple[dict[str, Any], Any]:
+    global _TQ_STATE_TYPES, _TQ_MSE_STATE_CLS
+    if _TQ_STATE_TYPES is None:
+        from ..turboquant_kv import (
+            TurboQuantMSEState,
+            TurboQuantPolarProdState,
+            TurboQuantPolarState,
+            TurboQuantProdState,
+            TurboQuantSplitState,
+        )
+
+        _TQ_MSE_STATE_CLS = TurboQuantMSEState
+        _TQ_STATE_TYPES = {
+            "TurboQuantMSEState": TurboQuantMSEState,
+            "TurboQuantProdState": TurboQuantProdState,
+            "TurboQuantPolarState": TurboQuantPolarState,
+            "TurboQuantPolarProdState": TurboQuantPolarProdState,
+            "TurboQuantSplitState": TurboQuantSplitState,
+        }
+    return _TQ_STATE_TYPES, _TQ_MSE_STATE_CLS
+
+
 def _extract_tensor_bytes(arr: mx.array) -> tuple[bytes, str, list[int]]:
     """Extract raw bytes from an mx.array.
 
@@ -996,16 +1024,33 @@ def _extract_tensor_bytes(arr: mx.array) -> tuple[bytes, str, list[int]]:
     Returns:
         Tuple of (raw_bytes, safetensors_dtype_string, shape_list).
     """
-    mx.eval(arr)
     dtype_str = _MX_TO_ST_DTYPE[arr.dtype]
     shape = list(arr.shape)
-    if arr.dtype == mx.bfloat16:
-        u16 = arr.view(mx.uint16)
-        mx.eval(u16)
-        raw = bytes(memoryview(u16))
-    else:
-        raw = bytes(memoryview(arr))
+    buf_arr = arr.view(mx.uint16) if arr.dtype == mx.bfloat16 else arr
+    mx.eval(buf_arr)
+    raw = bytes(memoryview(buf_arr))
     return raw, dtype_str, shape
+
+
+def _extract_tensors_bytes_batch(
+    arrays: dict[str, Any],
+) -> dict[str, tuple[bytes, str, list[int]]]:
+    """Batch-materialize all arrays in one mx.eval call and extract raw bytes."""
+    if not arrays:
+        return {}
+    prepared: list[tuple[str, Any, str, list[int]]] = []
+    to_eval: list[Any] = []
+    for name, arr in arrays.items():
+        dtype_str = _MX_TO_ST_DTYPE[arr.dtype]
+        shape = list(arr.shape)
+        buf_arr = arr.view(mx.uint16) if arr.dtype == mx.bfloat16 else arr
+        prepared.append((name, buf_arr, dtype_str, shape))
+        to_eval.append(buf_arr)
+    mx.eval(*to_eval)
+    return {
+        name: (bytes(memoryview(buf_arr)), dtype_str, shape)
+        for name, buf_arr, dtype_str, shape in prepared
+    }
 
 
 def _restore_tensor_from_bytes(
@@ -1382,11 +1427,14 @@ class PagedSSDCacheIndex:
         Returns:
             List of LRU metadata entries.
         """
+        if count <= 0:
+            return []
         with self._lock:
             result = []
-            for block_hash in list(self._lru.keys())[:count]:
-                if block_hash in self._index:
-                    result.append(self._index[block_hash])
+            for block_hash in itertools.islice(self._lru, count):
+                meta = self._index.get(block_hash)
+                if meta is not None:
+                    result.append(meta)
             return result
 
     def evict_until_size(
@@ -1801,6 +1849,8 @@ class SharedHotCacheBudget:
         with self._lock:
             key = self._key(owner, block_hash)
             self._pop(key)
+            if size_bytes > self.max_bytes:
+                return [(owner, block_hash)]
             self._entries[key] = _HotCacheBudgetEntry(
                 owner=owner,
                 block_hash=block_hash,
@@ -1814,7 +1864,7 @@ class SharedHotCacheBudget:
 
             while self._total_bytes > self.max_bytes:
                 victim_key = self._oldest(set())
-                if victim_key == key and len(self._entries) == 1:
+                if victim_key is None:
                     break
                 victim = self._pop(victim_key)
                 victims.append((victim.owner, victim.block_hash))
@@ -2317,9 +2367,7 @@ class PagedSSDCacheManager(CacheManager):
         Returns True when the entry was retained, False on failure.
         """
         try:
-            promoted_raw = {}
-            for name, arr in arrays.items():
-                promoted_raw[name] = _extract_tensor_bytes(arr)
+            promoted_raw = _extract_tensors_bytes_batch(arrays)
             entry = {
                 "tensors_raw": promoted_raw,
                 "file_metadata": (
@@ -3935,9 +3983,7 @@ class PagedSSDCacheManager(CacheManager):
             # derived arrays before memoryview() so the buffer protocol never
             # becomes the first MLX eval site on the store-cache worker thread.
             # Race history: #978/#1040/#1106/#1437/#1558.
-            tensors_raw = {}
-            for name, arr in arrays.items():
-                tensors_raw[name] = _extract_tensor_bytes(arr)
+            tensors_raw = _extract_tensors_bytes_batch(arrays)
 
             # Estimate file size: raw tensor bytes + safetensors header.
             # The header is JSON-encoded per tensor (name + dtype + shape +
@@ -4138,6 +4184,28 @@ class PagedSSDCacheManager(CacheManager):
         def _load_nstate(prefix: str, fallback_class: str | None) -> tuple | None:
             return _load_nstate_flat(arrays, file_metadata, prefix, fallback_class)
 
+        parsed_layer_meta_states: Any = _UNPARSED_META
+        parsed_layer_meta_err: Exception | None = None
+
+        def _get_layer_meta_states(default_json: str) -> Any:
+            nonlocal parsed_layer_meta_states, parsed_layer_meta_err
+            if parsed_layer_meta_states is _UNPARSED_META and parsed_layer_meta_err is None:
+                raw_meta = (
+                    file_metadata.get("layer_meta_states", default_json)
+                    if file_metadata
+                    else default_json
+                )
+                try:
+                    parsed_layer_meta_states = json.loads(raw_meta)
+                except (TypeError, ValueError) as exc:
+                    parsed_layer_meta_err = exc
+            if parsed_layer_meta_err is not None:
+                raise parsed_layer_meta_err
+            return parsed_layer_meta_states
+
+        tq_type_map: dict[str, Any] | None = None
+        tq_mse_cls: Any = None
+
         for i in range(num_layers):
             cache_type = (
                 layer_cache_types[i]
@@ -4168,7 +4236,7 @@ class PagedSSDCacheManager(CacheManager):
                 return None
             if affine_scheme:
                 try:
-                    metas = json.loads(file_metadata.get("layer_meta_states", "null"))
+                    metas = _get_layer_meta_states("null")
                     _validate_affine_meta(metas[i], affine_scheme)
                 except (TypeError, ValueError, IndexError, KeyError):
                     logger.warning("Affine layer %d: invalid metadata", i)
@@ -4218,14 +4286,8 @@ class PagedSSDCacheManager(CacheManager):
             elif affine_scheme or (
                 file_metadata and f"layer_{i}_turboquant_v2" in file_metadata
             ):
-                # TurboQuant v2: reconstruct NamedTuple states from flattened tensors
-                from ..turboquant_kv import (
-                    TurboQuantMSEState,
-                    TurboQuantPolarProdState,
-                    TurboQuantPolarState,
-                    TurboQuantProdState,
-                    TurboQuantSplitState,
-                )
+                if tq_type_map is None:
+                    tq_type_map, tq_mse_cls = _get_tq_state_types()
 
                 key_type = file_metadata.get(f"layer_{i}_tq_key_type", "")
                 value_type = file_metadata.get(f"layer_{i}_tq_value_type", "")
@@ -4235,16 +4297,9 @@ class PagedSSDCacheManager(CacheManager):
                 value_fields = file_metadata.get(
                     f"layer_{i}_tq_value_fields", ""
                 ).split(",")
-                _type_map = {
-                    "TurboQuantMSEState": TurboQuantMSEState,
-                    "TurboQuantProdState": TurboQuantProdState,
-                    "TurboQuantPolarState": TurboQuantPolarState,
-                    "TurboQuantPolarProdState": TurboQuantPolarProdState,
-                    "TurboQuantSplitState": TurboQuantSplitState,
-                }
                 try:
                     if not affine_scheme:
-                        metas = json.loads(file_metadata.get("layer_meta_states", "[]"))
+                        metas = _get_layer_meta_states("[]")
                         meta = (
                             metas[i] if isinstance(metas, list) and i < len(metas) else ()
                         )
@@ -4254,11 +4309,11 @@ class PagedSSDCacheManager(CacheManager):
                             and meta[3] in _AFFINE_SCHEMES
                         ):
                             raise TypeError("Affine metadata on a TurboQuant payload")
-                    k_cls = _type_map[key_type]
-                    v_cls = _type_map[value_type]
+                    k_cls = tq_type_map[key_type]
+                    v_cls = tq_type_map[value_type]
                     if affine_scheme and (
-                        k_cls is not TurboQuantMSEState
-                        or v_cls is not TurboQuantMSEState
+                        k_cls is not tq_mse_cls
+                        or v_cls is not tq_mse_cls
                         or key_fields != list(k_cls._fields)
                         or value_fields != list(v_cls._fields)
                     ):
@@ -4309,201 +4364,51 @@ class PagedSSDCacheManager(CacheManager):
             arrays[name] = _restore_tensor_from_bytes(raw, dtype_str, shape)
         return arrays
 
-    def load_block(self, block_hash: bytes) -> list[Any] | None:
-        """
-        Load a KV cache block from SSD storage.
-
-        Checks pending writes first (in-memory, no I/O), then falls back to disk
-        read with a timeout to prevent inference deadlocks.
-
-        Args:
-            block_hash: Content hash for the block.
-
-        Returns:
-            List of per-layer data, or None if not found/timed out.
-            Each element is either:
-            - (keys, values) tuple for standard caches
-            - List[Tuple[keys, values]] for CacheList layers
-        """
-        if not HAS_MLX:
-            logger.error("MLX not available, cannot load block")
-            return None
-
-        # Check hot cache first (in-memory, no I/O)
-        entry = self._hot_cache_get(block_hash)
-        if entry is not None:
-            # Entries from _promote_to_hot_cache() store mx.array objects directly
-            # (safe — they come from SSD loads, not active inference).
-            # Entries from save_block() use tensors_raw (raw bytes).
-            arrays = entry.get("arrays") or self._arrays_from_tensors_raw(
-                entry["tensors_raw"]
-            )
-            cache_data = self._reconstruct_cache_data(
-                arrays,
-                entry["file_metadata"],
-                entry["num_layers"],
-                entry["layer_cache_types"],
-            )
-            if cache_data is not None:
-                self._index.touch(block_hash)
-                self._stats["loads"] += 1
-                self._stats["hits"] += 1
-                self._stats["hot_cache_hits"] += 1
-                logger.debug(f"Loaded block from hot cache: {block_hash.hex()[:16]}...")
-            return cache_data
-
-        # Check pending-write buffer (evicted from hot cache, SSD write in progress)
-        entry = self._pending_write_buffer_get(block_hash)
-        if entry is not None:
-            arrays = entry.get("arrays") or self._arrays_from_tensors_raw(
-                entry["tensors_raw"]
-            )
-            cache_data = self._reconstruct_cache_data(
-                arrays,
-                entry["file_metadata"],
-                entry["num_layers"],
-                entry["layer_cache_types"],
-            )
-            if cache_data is not None:
-                self._index.touch(block_hash)
-                self._stats["loads"] += 1
-                self._stats["hits"] += 1
-                self._stats["hot_cache_hits"] += 1
-                self._promote_pending_write_to_hot_cache(block_hash, entry)
-                logger.debug(
-                    f"Loaded block from pending write buffer: "
-                    f"{block_hash.hex()[:16]}..."
-                )
-            return cache_data
-
-        # Check index
-        metadata = self._index.get(block_hash)
-        if metadata is None:
-            self._stats["misses"] += 1
-            return None
-
-        file_path = metadata.file_path
-
-        if not file_path.exists():
-            logger.warning(f"SSD cache file missing: {file_path}")
-            self._index.remove(block_hash)
-            self._stats["misses"] += 1
-            return None
-
-        try:
-            # Load directly on the inference thread (Metal-safe).
-            # SSD read for a ~10MB block takes ~2ms @ 5GB/s — negligible.
-            # Previous executor-based approach caused deadlocks when
-            # mx.load() in a worker thread contested Metal GPU resources
-            # with the main inference thread.
-            try:
-                arrays, file_metadata = mx.load(str(file_path), return_metadata=True)
-            except FileNotFoundError:
-                # Concurrent evictor unlinked the file between the
-                # exists() check above and this load. Treat as a miss
-                # and prune the stale index entry.
-                self._index.remove(block_hash)
-                self._stats["misses"] += 1
-                return None
-
-            # Defensive: even if the index is stale (e.g. from a previous
-            # run that pre-dates the format version field), reject blocks
-            # without a readable version marker before they can poison
-            # the hot cache or downstream merge logic.
-            if (
-                file_metadata
-                and file_metadata.get("omlx_cache_format_version")
-                not in _READABLE_CACHE_FORMAT_VERSIONS
-            ):
-                self._index.remove(block_hash)
-                self._stats["misses"] += 1
-                return None
-
-            # Get layer_cache_types for CacheList detection
-            layer_cache_types = metadata.layer_cache_types
-            if (
-                not layer_cache_types
-                and file_metadata
-                and "layer_cache_types" in file_metadata
-            ):
+    def _build_loaded_metadata_dict(
+        self,
+        block_metadata: PagedSSDBlockMetadata,
+        layer_cache_types: list[str] | None,
+        file_metadata: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        metadata_dict = {
+            "num_layers": block_metadata.num_layers,
+            "token_count": block_metadata.token_count,
+            "model_name": block_metadata.model_name,
+            "block_size": block_metadata.block_size,
+            "cache_signature": block_metadata.cache_signature,
+            "parent_hash": block_metadata.parent_hash,
+            "layer_cache_types": layer_cache_types,
+            "layer_meta_states": block_metadata.layer_meta_states,
+        }
+        if not metadata_dict["layer_meta_states"] and file_metadata:
+            raw_meta = file_metadata.get("layer_meta_states")
+            if raw_meta is not None:
                 try:
-                    layer_cache_types = json.loads(file_metadata["layer_cache_types"])
+                    raw = json.loads(raw_meta)
+                    metadata_dict["layer_meta_states"] = [
+                        tuple(m) if m else () for m in raw
+                    ]
                 except (json.JSONDecodeError, TypeError):
-                    layer_cache_types = None
+                    pass
+        return metadata_dict
 
-            cache_data = self._reconstruct_cache_data(
-                arrays,
-                file_metadata,
-                metadata.num_layers,
-                layer_cache_types,
-            )
-            if cache_data is None:
-                return None
-
-            # Update access time
-            self._index.touch(block_hash)
-            self._stats["loads"] += 1
-            self._stats["hits"] += 1
-
-            # Promote to hot cache for faster access next time
-            if self._hot_cache_enabled:
-                self._promote_to_hot_cache(block_hash, arrays, file_metadata, metadata)
-
-            logger.debug(f"Loaded block from SSD cache: {block_hash.hex()[:16]}...")
-            return cache_data
-
-        except Exception as e:
-            logger.error(f"Failed to load block from SSD cache: {e}")
-            self._stats["errors"] += 1
-            # Remove corrupted entry
-            self._index.remove(block_hash)
-            try:
-                file_path.unlink()
-            except Exception as e:
-                logger.warning(
-                    "Failed to remove corrupted SSD cache file %s: %s",
-                    file_path,
-                    e,
-                )
-            return None
-
-    def load_block_with_metadata(
+    def _load_block_impl(
         self,
         block_hash: bytes,
-        promote_to_hot_cache: bool = True,
+        *,
+        promote_to_hot_cache: bool,
+        with_metadata: bool,
     ) -> tuple[list[Any] | None, dict[str, Any] | None]:
-        """
-        Load a KV cache block with its metadata from SSD storage.
-
-        Checks pending writes first (zero I/O), then falls back to disk
-        read with a timeout to prevent inference deadlocks.
-
-        Args:
-            block_hash: Content hash for the block.
-            promote_to_hot_cache: When False, do not retain SSD-loaded data in
-                the hot cache after reconstructing it for the active request.
-
-        Returns:
-            Tuple of (cache_data, metadata_dict) where:
-            - cache_data: List of per-layer data, or None.
-              Each element is either (keys, values) or List[Tuple[keys, values]]
-              for CacheList layers.
-            - metadata_dict: Dictionary with cache type info, or None
-              {
-                  "layer_cache_types": List[str],  # per-layer type names
-                  "layer_meta_states": List[Tuple],  # per-layer meta states
-                  "num_layers": int,
-                  "token_count": int,
-              }
-        """
         if not HAS_MLX:
             logger.error("MLX not available, cannot load block")
             return None, None
 
-        # Check hot cache first (in-memory, no I/O)
-        entry = self._hot_cache_get(block_hash)
-        if entry is not None:
-            blk_meta = entry["block_metadata"]
+        for from_pending, entry in (
+            (False, self._hot_cache_get(block_hash)),
+            (True, self._pending_write_buffer_get(block_hash)),
+        ):
+            if entry is None:
+                continue
             arrays = entry.get("arrays") or self._arrays_from_tensors_raw(
                 entry["tensors_raw"]
             )
@@ -4514,76 +4419,32 @@ class PagedSSDCacheManager(CacheManager):
                 entry["layer_cache_types"],
             )
             if cache_data is None:
+                if with_metadata:
+                    return None, None
+                if from_pending:
+                    return None, None
                 return None, None
-
-            metadata_dict = {
-                "num_layers": entry["num_layers"],
-                "token_count": blk_meta.token_count,
-                "model_name": blk_meta.model_name,
-                "block_size": blk_meta.block_size,
-                "cache_signature": blk_meta.cache_signature,
-                "parent_hash": blk_meta.parent_hash,
-                "layer_cache_types": entry["layer_cache_types"],
-                "layer_meta_states": blk_meta.layer_meta_states,
-            }
-
             self._index.touch(block_hash)
             self._stats["loads"] += 1
             self._stats["hits"] += 1
             self._stats["hot_cache_hits"] += 1
-            logger.debug(
-                f"Loaded block with metadata from hot cache: "
-                f"{block_hash.hex()[:16]}..."
-            )
-            return cache_data, metadata_dict
-
-        # Check pending-write buffer (evicted from hot cache, SSD write in progress)
-        entry = self._pending_write_buffer_get(block_hash)
-        if entry is not None:
-            blk_meta = entry["block_metadata"]
-            arrays = entry.get("arrays") or self._arrays_from_tensors_raw(
-                entry["tensors_raw"]
-            )
-            cache_data = self._reconstruct_cache_data(
-                arrays,
-                entry["file_metadata"],
-                entry["num_layers"],
-                entry["layer_cache_types"],
-            )
-            if cache_data is None:
-                return None, None
-
-            metadata_dict = {
-                "num_layers": entry["num_layers"],
-                "token_count": blk_meta.token_count,
-                "model_name": blk_meta.model_name,
-                "block_size": blk_meta.block_size,
-                "cache_signature": blk_meta.cache_signature,
-                "parent_hash": blk_meta.parent_hash,
-                "layer_cache_types": entry["layer_cache_types"],
-                "layer_meta_states": blk_meta.layer_meta_states,
-            }
-
-            self._index.touch(block_hash)
-            self._stats["loads"] += 1
-            self._stats["hits"] += 1
-            self._stats["hot_cache_hits"] += 1
-            if promote_to_hot_cache:
+            if from_pending and promote_to_hot_cache:
                 self._promote_pending_write_to_hot_cache(block_hash, entry)
-            logger.debug(
-                f"Loaded block with metadata from pending write buffer: "
-                f"{block_hash.hex()[:16]}..."
+            metadata_dict = (
+                self._build_loaded_metadata_dict(
+                    entry["block_metadata"], entry["layer_cache_types"]
+                )
+                if with_metadata
+                else None
             )
             return cache_data, metadata_dict
 
-        # Check index
         block_metadata = self._index.get(block_hash)
         if block_metadata is None:
             self._stats["misses"] += 1
             return None, None
 
         file_path = block_metadata.file_path
-
         if not file_path.exists():
             logger.warning(f"SSD cache file missing: {file_path}")
             self._index.remove(block_hash)
@@ -4591,11 +4452,13 @@ class PagedSSDCacheManager(CacheManager):
             return None, None
 
         try:
-            # Load directly on the inference thread (Metal-safe).
-            # See load_block() for rationale on removing the executor.
-            arrays, file_metadata = mx.load(str(file_path), return_metadata=True)
+            try:
+                arrays, file_metadata = mx.load(str(file_path), return_metadata=True)
+            except FileNotFoundError:
+                self._index.remove(block_hash)
+                self._stats["misses"] += 1
+                return None, None
 
-            # Defensive version check, mirrors load_block().
             if (
                 file_metadata
                 and file_metadata.get("omlx_cache_format_version")
@@ -4605,7 +4468,6 @@ class PagedSSDCacheManager(CacheManager):
                 self._stats["misses"] += 1
                 return None, None
 
-            # Parse layer_cache_types early for CacheList detection
             layer_cache_types = block_metadata.layer_cache_types
             if (
                 not layer_cache_types
@@ -4626,58 +4488,60 @@ class PagedSSDCacheManager(CacheManager):
             if cache_data is None:
                 return None, None
 
-            # Build metadata dict for reconstruction
-            metadata_dict = {
-                "num_layers": block_metadata.num_layers,
-                "token_count": block_metadata.token_count,
-                "model_name": block_metadata.model_name,
-                "block_size": block_metadata.block_size,
-                "cache_signature": block_metadata.cache_signature,
-                "parent_hash": block_metadata.parent_hash,
-                "layer_cache_types": layer_cache_types,
-                "layer_meta_states": block_metadata.layer_meta_states,
-            }
+            metadata_dict = (
+                self._build_loaded_metadata_dict(
+                    block_metadata, layer_cache_types, file_metadata
+                )
+                if with_metadata
+                else None
+            )
 
-            if not metadata_dict["layer_meta_states"] and file_metadata:
-                if "layer_meta_states" in file_metadata:
-                    try:
-                        raw = json.loads(file_metadata["layer_meta_states"])
-                        metadata_dict["layer_meta_states"] = [
-                            tuple(m) if m else () for m in raw
-                        ]
-                    except (json.JSONDecodeError, TypeError):
-                        pass
-
-            # Update access time
             self._index.touch(block_hash)
             self._stats["loads"] += 1
             self._stats["hits"] += 1
 
-            # Promote to hot cache for faster access next time
             if self._hot_cache_enabled and promote_to_hot_cache:
                 self._promote_to_hot_cache(
                     block_hash, arrays, file_metadata, block_metadata
                 )
 
             logger.debug(
-                f"Loaded block with metadata from SSD cache: {block_hash.hex()[:16]}..."
+                f"Loaded block from SSD cache: {block_hash.hex()[:16]}..."
             )
             return cache_data, metadata_dict
 
         except Exception as e:
             logger.error(f"Failed to load block from SSD cache: {e}")
             self._stats["errors"] += 1
-            # Remove corrupted entry
             self._index.remove(block_hash)
             try:
                 file_path.unlink()
-            except Exception as e:
+            except Exception as unlink_err:
                 logger.warning(
                     "Failed to remove corrupted SSD cache file %s: %s",
                     file_path,
-                    e,
+                    unlink_err,
                 )
             return None, None
+
+    def load_block(self, block_hash: bytes) -> list[Any] | None:
+        """Load a KV cache block from SSD storage."""
+        cache_data, _ = self._load_block_impl(
+            block_hash, promote_to_hot_cache=True, with_metadata=False
+        )
+        return cache_data
+
+    def load_block_with_metadata(
+        self,
+        block_hash: bytes,
+        promote_to_hot_cache: bool = True,
+    ) -> tuple[list[Any] | None, dict[str, Any] | None]:
+        """Load a KV cache block with its metadata from SSD storage."""
+        return self._load_block_impl(
+            block_hash,
+            promote_to_hot_cache=promote_to_hot_cache,
+            with_metadata=True,
+        )
 
     def prefetch_candidates(self, block_hashes: list[bytes]) -> list[tuple[Path, int]]:
         """Return (file, size) for the leading blocks that only the SSD holds.

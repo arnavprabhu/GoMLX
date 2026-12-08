@@ -1,10 +1,9 @@
 from __future__ import annotations
 
 import logging
-from pathlib import Path
-from typing import Optional
-
 import mlx.core as mx
+
+from omlx.patches._shared_metal import read_mlx_headers
 
 from . import msa_nax
 
@@ -23,35 +22,8 @@ def _has_minimax_fast_symbol(name: str) -> bool:
     return hasattr(_index_fast, name)
 
 
-def _load_mlx_steel_attn_header() -> Optional[str]:
-    include_root = Path(mx.__file__).parent / "include"
-    if not include_root.exists():
-        return None
-
-    seen: set[Path] = set()
-
-    def expand(include_path: str) -> str:
-        path = include_root / include_path
-        if path in seen:
-            return ""
-        seen.add(path)
-        lines = []
-        for line in path.read_text().splitlines():
-            stripped = line.strip()
-            if stripped.startswith('#include "mlx/') and stripped.endswith('"'):
-                lines.append(expand(stripped[len('#include "') : -1]))
-            elif stripped != "#pragma once":
-                lines.append(line)
-        return "\n".join(lines)
-
-    try:
-        return expand("mlx/backend/metal/kernels/steel/attn/attn.h")
-    except OSError:
-        return None
-
-
 def _make_msa_csr_k1_steel_mma_kernel():
-    header = _load_mlx_steel_attn_header()
+    header = read_mlx_headers(("mlx/backend/metal/kernels/steel/attn/attn.h",))
     if header is None:
         return None
 

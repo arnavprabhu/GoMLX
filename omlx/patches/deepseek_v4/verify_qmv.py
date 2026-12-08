@@ -66,6 +66,22 @@ inline float omlx_mxfp8_dot(
     }
     return scale * accum;
 }
+
+template <typename T, int M, int RPS>
+inline void omlx_store_simdsum(
+    const thread float (&accum)[M][RPS],
+    device T* output_ptr,
+    int n_stride,
+    uint lane) {
+    for (int row = 0; row < M; ++row) {
+        for (int result = 0; result < RPS; ++result) {
+            const float value = simd_sum(accum[row][result]);
+            if (lane == 0) {
+                output_ptr[row * n_stride + result] = T(value);
+            }
+        }
+    }
+}
 """
 
 _SOURCE = r"""
@@ -180,14 +196,7 @@ _SOURCE = r"""
         }
     }
 
-    for (int row = 0; row < M; ++row) {
-        for (int result = 0; result < RESULTS_PER_SIMDGROUP; ++result) {
-            const float value = simd_sum(accum[row][result]);
-            if (lane == 0) {
-                output_ptr[row * N + result] = T(value);
-            }
-        }
-    }
+    omlx_store_simdsum<T, M, RESULTS_PER_SIMDGROUP>(accum, output_ptr, N, lane);
 """
 
 _MULTI_SOURCE = r"""
@@ -240,14 +249,7 @@ _MULTI_SOURCE = r"""
         input_ptr += BLOCK_SIZE;
     }
 
-    for (int row = 0; row < M; ++row) {
-        for (int result = 0; result < RESULTS_PER_SIMDGROUP; ++result) {
-            const float value = simd_sum(accum[row][result]);
-            if (lane == 0) {
-                output_ptr[row * N + result] = T(value);
-            }
-        }
-    }
+    omlx_store_simdsum<T, M, RESULTS_PER_SIMDGROUP>(accum, output_ptr, N, lane);
 """
 
 _DENSE_SOURCE = r"""
@@ -545,7 +547,7 @@ def exact_verify_multi_qmv(module, inputs: mx.array) -> mx.array:
     return output
 
 
-def dense_eligible(module, inputs: mx.array, max_rows: int = 6) -> bool:
+def dense_eligible(module, inputs: mx.array, max_rows: int = 6, min_rows: int = 2) -> bool:
     """Return whether a dense linear has MLX's large-output GEMV geometry."""
     if inputs.ndim < 2 or module.weight.ndim != 2:
         return False
@@ -553,7 +555,7 @@ def dense_eligible(module, inputs: mx.array, max_rows: int = 6) -> bool:
     rows = int(inputs.size) // input_dims
     output_dims = int(module.weight.shape[0])
     return (
-        2 <= rows <= max_rows
+        min_rows <= rows <= max_rows
         and inputs.dtype in (mx.bfloat16, mx.float16)
         and module.weight.dtype == inputs.dtype
         and input_dims % 128 == 0
@@ -562,16 +564,13 @@ def dense_eligible(module, inputs: mx.array, max_rows: int = 6) -> bool:
     )
 
 
-def exact_verify_gemv(module, inputs: mx.array) -> mx.array:
-    """Apply a dense linear with MLX M=1 GEMV's exact reduction order."""
+def _launch_dense_gemv(module, inputs: mx.array, *, fp32_out: bool) -> mx.array:
     input_dims = int(inputs.shape[-1])
     rows = int(inputs.size) // input_dims
     output_dims = int(module.weight.shape[0])
-    flat = inputs.reshape(rows, input_dims)
-    has_bias = "bias" in module
-    kernel = _dense_fp32_kernel() if has_bias else _dense_kernel()
+    kernel = _dense_fp32_kernel() if fp32_out else _dense_kernel()
     (output,) = kernel(
-        inputs=[flat, module.weight],
+        inputs=[inputs.reshape(rows, input_dims), module.weight],
         template=[
             ("T", inputs.dtype),
             ("M", rows),
@@ -581,9 +580,15 @@ def exact_verify_gemv(module, inputs: mx.array) -> mx.array:
         grid=((output_dims // 32) * 256, 1, 1),
         threadgroup=(256, 1, 1),
         output_shapes=[(rows, output_dims)],
-        output_dtypes=[mx.float32 if has_bias else inputs.dtype],
+        output_dtypes=[mx.float32 if fp32_out else inputs.dtype],
     )
-    output = output.reshape((*inputs.shape[:-1], output_dims))
+    return output.reshape((*inputs.shape[:-1], output_dims))
+
+
+def exact_verify_gemv(module, inputs: mx.array) -> mx.array:
+    """Apply a dense linear with MLX M=1 GEMV's exact reduction order."""
+    has_bias = "bias" in module
+    output = _launch_dense_gemv(module, inputs, fp32_out=has_bias)
     if has_bias:
         output = (output + module.bias).astype(inputs.dtype)
     return output
@@ -591,34 +596,9 @@ def exact_verify_gemv(module, inputs: mx.array) -> mx.array:
 
 def dspark_head_gemv(module, inputs: mx.array) -> mx.array:
     """Project a DSpark head with BF16 storage and FP32 arithmetic/output."""
-    input_dims = int(inputs.shape[-1])
-    rows = int(inputs.size) // input_dims
-    output_dims = int(module.weight.shape[0])
-    if not (
-        1 <= rows <= 6
-        and inputs.dtype in (mx.bfloat16, mx.float16)
-        and module.weight.dtype == inputs.dtype
-        and input_dims % 128 == 0
-        and output_dims >= 4096
-        and output_dims % 32 == 0
-    ):
+    if not dense_eligible(module, inputs, max_rows=6, min_rows=1):
         return module(inputs.astype(mx.float32))
-
-    flat = inputs.reshape(rows, input_dims)
-    (output,) = _dense_fp32_kernel()(
-        inputs=[flat, module.weight],
-        template=[
-            ("T", inputs.dtype),
-            ("M", rows),
-            ("K", input_dims),
-            ("N", output_dims),
-        ],
-        grid=((output_dims // 32) * 256, 1, 1),
-        threadgroup=(256, 1, 1),
-        output_shapes=[(rows, output_dims)],
-        output_dtypes=[mx.float32],
-    )
-    output = output.reshape((*inputs.shape[:-1], output_dims))
+    output = _launch_dense_gemv(module, inputs, fp32_out=True)
     if "bias" in module:
         output = output + module.bias.astype(mx.float32)
     return output

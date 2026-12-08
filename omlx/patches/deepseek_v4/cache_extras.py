@@ -22,7 +22,59 @@ from mlx_lm.models.cache import _BaseCache
 POOLING_UNDO_MAX_TOKENS = 16
 
 
-class PoolingCache(_BaseCache):
+def _is_decode_consistent(length: int) -> bool:
+    try:
+        from omlx.patches.mlx_lm_mtp import cache_rollback
+
+        return cache_rollback._is_undo_armed() and (
+            length == 1 or cache_rollback._is_decode_consistent_armed()
+        )
+    except Exception:
+        return False
+
+
+class _BasePoolingCache(_BaseCache):
+    """Shared append-in-place pool storage and capacity growth for pooling caches."""
+
+    _pool_buf: mx.array | None = None
+    _pool_extent: int = 0
+
+    @property
+    def pooled(self):
+        """Logical pooled tensor view of the backing buffer's active columns."""
+        if self._pool_buf is None:
+            return None
+        return self._pool_buf[:, : self._pool_extent]
+
+    @pooled.setter
+    def pooled(self, v):
+        if v is None:
+            self._pool_buf = None
+            self._pool_extent = 0
+        else:
+            self._pool_buf = v
+            self._pool_extent = v.shape[1]
+
+    def _grow_pool(self, needed: int, *, exact: bool = False) -> None:
+        old = self._pool_buf
+        capacity = needed if exact else max(needed, 2 * old.shape[1])
+        new = mx.zeros((old.shape[0], capacity, old.shape[2]), dtype=old.dtype)
+        new[:, : self._pool_extent] = old[:, : self._pool_extent]
+        self._pool_buf = new
+
+    def size(self):
+        return 0 if self._pool_buf is None else self._pool_extent
+
+    def _base_nbytes(self) -> int:
+        total = 0
+        if self.buf_kv is not None:
+            total += self.buf_kv.nbytes + self.buf_gate.nbytes
+        if self._pool_buf is not None:
+            total += self._pool_buf.nbytes
+        return total
+
+
+class PoolingCache(_BasePoolingCache):
     """Cache for pooled (compressed) KV tokens with a remainder buffer.
 
     Stores two things:
@@ -39,77 +91,27 @@ class PoolingCache(_BaseCache):
         self.buf_gate = None
         self.remainder = 0
 
-        # Append-in-place pooled storage. ``_pool_buf`` is the backing
-        # allocation (capacity >= logical length); ``_pool_len`` is the
-        # logical row count that the old step-allocated ``pooled`` tensor
-        # reported as ``pooled.shape[1]``. Appends only ever write rows at
-        # [old_len, new_len), so a view captured before an append keeps
-        # reading the same bytes afterwards; regrowth allocates a fresh
-        # buffer and leaves any outstanding views on the old one intact.
         self._pool_buf = None
-        self._pool_len = 0
+        self._pool_extent = 0
         self._undo = None
         self._undo_chain = False
 
-        # Previous completed window's raw (pre-compression) KV/gate. Only
-        # used by overlap (ratio==4) compressors: decode hands a single
-        # window to _overlap_compress_kv, whose `kv_a[:, :-1]` lane-A shift
-        # collapses to zero-padding and drops the cross-window overlap that
-        # native DS4 keeps via a rolling double buffer (ds4.c
-        # compressor_decode_one). Carrying the last window here lets the
-        # Compressor prepend it so decode preserves the overlap. Simple
-        # (ratio==128) layers leave these None.
         self.prev_win_kv = None
         self.prev_win_gate = None
 
-        # A verify-sized update keeps both its raw inputs and the resulting
-        # pooled rows, so trim() can retain an accepted prefix even when that
-        # prefix crosses a compression boundary.
         self._mtp_cross_boundary_rollback = True
 
     @property
-    def pooled(self):
-        """Logical pooled tensor: a view of the backing buffer's first
-        ``_pool_len`` rows, with exactly the shape/contents the old
-        step-allocated ``self.pooled`` array had.
+    def _pool_len(self) -> int:
+        return self._pool_extent
 
-        Long-lived consumers that must survive later appends must copy
-        (see ``state`` and ``BatchPoolingCache.extract``); rows below the
-        current logical length are never rewritten, so views used within
-        the current chunk/step graph stay correct.
-        """
-        if self._pool_buf is None:
-            return None
-        return self._pool_buf[:, : self._pool_len]
-
-    @pooled.setter
-    def pooled(self, v):
-        # Full-tensor rebinding (state restore, merge/extract targets,
-        # trim restore). Capacity collapses to the logical length; the next
-        # append regrows geometrically.
-        if v is None:
-            self._pool_buf = None
-            self._pool_len = 0
-        else:
-            self._pool_buf = v
-            self._pool_len = v.shape[1]
+    @_pool_len.setter
+    def _pool_len(self, v: int) -> None:
+        self._pool_extent = v
 
     @property
     def offset(self):
         return self._pool_len
-
-    def _grow_pool(self, needed: int, *, exact: bool = False) -> None:
-        """Ensure backing capacity for ``needed`` rows (geometric growth).
-
-        Copies only the logical region; rows outside it were never visible
-        through ``pooled``. Outstanding views keep referencing the old
-        buffer, whose committed bytes stay valid.
-        """
-        old = self._pool_buf
-        capacity = needed if exact else max(needed, 2 * old.shape[1])
-        new = mx.zeros((old.shape[0], capacity, old.shape[2]), dtype=old.dtype)
-        new[:, : self._pool_len] = old[:, : self._pool_len]
-        self._pool_buf = new
 
     def prefill_capacity_bytes(self, tokens: int) -> int:
         """Bytes ``reserve_prefill_capacity(tokens)`` would add."""
@@ -155,14 +157,7 @@ class PoolingCache(_BaseCache):
         # projections. Buffer slices are taken before any mutation, so they
         # reference the pre-update array node.
         if L <= POOLING_UNDO_MAX_TOKENS:
-            try:
-                from omlx.patches.mlx_lm_mtp import cache_rollback
-
-                decode_consistent = cache_rollback._is_undo_armed() and (
-                    L == 1 or cache_rollback._is_decode_consistent_armed()
-                )
-            except Exception:
-                decode_consistent = False
+            decode_consistent = _is_decode_consistent(L)
             if decode_consistent and getattr(self, "_undo_chain", False):
                 undo = self._undo
                 self._undo = (
@@ -405,20 +400,12 @@ class PoolingCache(_BaseCache):
         self.prev_win_kv = kv[:, -1:]
         self.prev_win_gate = gate[:, -1:]
 
-    def size(self):
-        return self._pool_len
-
     def empty(self):
         return self._pool_buf is None and self.remainder == 0
 
     @property
     def nbytes(self):
-        total = 0
-        if self.buf_kv is not None:
-            total += self.buf_kv.nbytes + self.buf_gate.nbytes
-        if self._pool_buf is not None:
-            # Resident allocation (capacity), not just the logical view.
-            total += self._pool_buf.nbytes
+        total = self._base_nbytes()
         if self.prev_win_kv is not None:
             total += self.prev_win_kv.nbytes + self.prev_win_gate.nbytes
         return total
@@ -428,7 +415,7 @@ class PoolingCache(_BaseCache):
         return BatchPoolingCache.merge(caches)
 
 
-class BatchPoolingCache(_BaseCache):
+class BatchPoolingCache(_BasePoolingCache):
     """Batched pooling cache with per-element variable-length tracking."""
 
     _omlx_mtp_batch_rollback_cache = True
@@ -475,31 +462,6 @@ class BatchPoolingCache(_BaseCache):
         self._last_usable = [0] * batch_size
 
     @property
-    def pooled(self):
-        """Logical pooled tensor: view of the backing buffer's first
-        ``_pool_extent`` columns, matching the old physical tensor's
-        shape/contents exactly (per-row validity lives in
-        ``_pool_lengths`` and is applied via ``make_mask``).
-
-        Rows/columns below the current extent are never rewritten, so
-        views used inside the current chunk/step graph stay correct;
-        long-lived consumers must copy.
-        """
-        if self._pool_buf is None:
-            return None
-        return self._pool_buf[:, : self._pool_extent]
-
-    @pooled.setter
-    def pooled(self, v):
-        # Full-tensor rebinding (state restore, filter/extend/merge).
-        if v is None:
-            self._pool_buf = None
-            self._pool_extent = 0
-        else:
-            self._pool_buf = v
-            self._pool_extent = v.shape[1]
-
-    @property
     def offset(self):
         return mx.array(self._pool_lengths, dtype=mx.int32)
 
@@ -529,14 +491,7 @@ class BatchPoolingCache(_BaseCache):
         # old _pool_lengths.  trim() drops that speculative physical tail
         # after restoring the logical lengths.
         if L <= 8:
-            try:
-                from omlx.patches.mlx_lm_mtp import cache_rollback
-
-                decode_consistent = cache_rollback._is_undo_armed() and (
-                    L == 1 or cache_rollback._is_decode_consistent_armed()
-                )
-            except Exception:
-                decode_consistent = False
+            decode_consistent = _is_decode_consistent(L)
             if decode_consistent and getattr(self, "_undo_chain", False):
                 undo = self._undo
                 self._undo = (
@@ -671,12 +626,7 @@ class BatchPoolingCache(_BaseCache):
         if self._pool_buf is None:
             self._pool_buf = mx.zeros((B, max_pool, D), dtype=px.dtype)
         elif self._pool_buf.shape[1] < max_pool:
-            # Geometric regrowth; copy only the visible region so columns
-            # beyond the extent stay zero-filled like the old pad path.
-            capacity = max(max_pool, 2 * self._pool_buf.shape[1])
-            new_buf = mx.zeros((B, capacity, D), dtype=px.dtype)
-            new_buf[:, : self._pool_extent] = self._pool_buf[:, : self._pool_extent]
-            self._pool_buf = new_buf
+            self._grow_pool(max_pool)
         self._pool_extent = max(self._pool_extent, max_pool)
 
         # Append in place. The old singleton path rebound
@@ -971,21 +921,12 @@ class BatchPoolingCache(_BaseCache):
         self.prev_win_gate = mx.take_along_axis(gate, take, axis=1)
         self._prev_valid = [v or n > 0 for v, n in zip(self._prev_valid, n_new)]
 
-    def size(self):
-        return 0 if self._pool_buf is None else self._pool_extent
-
     def empty(self):
         return self._pool_buf is None and all(r == 0 for r in self.remainder)
 
     @property
     def nbytes(self):
-        total = 0
-        if self.buf_kv is not None:
-            total += self.buf_kv.nbytes + self.buf_gate.nbytes
-        if self._pool_buf is not None:
-            # Resident allocation (capacity), not just the logical view.
-            total += self._pool_buf.nbytes
-        return total
+        return self._base_nbytes()
 
     def filter(self, batch_indices):
         if isinstance(batch_indices, mx.array):
@@ -1015,107 +956,58 @@ class BatchPoolingCache(_BaseCache):
             self._pool_extent = min(self._pool_extent, max(self._pool_lengths, default=0))
 
     def extend(self, other):
-        # Merge the remainder buffers
-        if self.buf_kv is None and other.buf_kv is None:
-            pass
-        elif self.buf_kv is not None and other.buf_kv is not None:
-            self.buf_kv = mx.concatenate([self.buf_kv, other.buf_kv], axis=0)
-            self.buf_gate = mx.concatenate([self.buf_gate, other.buf_gate], axis=0)
-        elif self.buf_kv is None:
-            B = len(self.remainder)
-            D1 = other.buf_kv.shape[2]
-            D2 = other.buf_gate.shape[2]
-            self.buf_kv = mx.concatenate(
-                [mx.zeros((B, self.ratio, D1), dtype=other.buf_kv.dtype), other.buf_kv],
-                axis=0,
-            )
-            self.buf_gate = mx.concatenate(
-                [
-                    mx.zeros((B, self.ratio, D2), dtype=other.buf_gate.dtype),
-                    other.buf_gate,
-                ],
-                axis=0,
-            )
-        else:
-            B2 = len(other.remainder)
-            D1 = self.buf_kv.shape[2]
-            D2 = self.buf_gate.shape[2]
-            self.buf_kv = mx.concatenate(
-                [self.buf_kv, mx.zeros((B2, self.ratio, D1), dtype=self.buf_kv.dtype)],
-                axis=0,
-            )
-            self.buf_gate = mx.concatenate(
-                [
-                    self.buf_gate,
-                    mx.zeros((B2, self.ratio, D2), dtype=self.buf_gate.dtype),
-                ],
-                axis=0,
-            )
+        B1 = len(self.remainder)
+        B2 = len(other.remainder)
+
+        def concat_padded(a, b, make_zeros):
+            if a is None and b is None:
+                return None
+            ref = a if a is not None else b
+            left = make_zeros(B1, ref) if a is None else a
+            right = make_zeros(B2, ref) if b is None else b
+            return mx.concatenate([left, right], axis=0)
+
+        self.buf_kv = concat_padded(
+            self.buf_kv,
+            other.buf_kv,
+            lambda b, ref: mx.zeros((b, self.ratio, ref.shape[2]), dtype=ref.dtype),
+        )
+        self.buf_gate = concat_padded(
+            self.buf_gate,
+            other.buf_gate,
+            lambda b, ref: mx.zeros((b, self.ratio, ref.shape[2]), dtype=ref.dtype),
+        )
 
         # Merge the pooled buffers
-        if self.pooled is None and other.pooled is None:
-            pass
-        else:
-            B1 = len(self.remainder)
-            B2 = len(other.remainder)
-            P1 = 0 if self.pooled is None else self.pooled.shape[1]
-            P2 = 0 if other.pooled is None else other.pooled.shape[1]
-            max_P = max(P1, P2)
+        P1 = 0 if self.pooled is None else self.pooled.shape[1]
+        P2 = 0 if other.pooled is None else other.pooled.shape[1]
+        max_P = max(P1, P2)
+        if max_P > 0:
+            ref = self.pooled if self.pooled is not None else other.pooled
+            D, dt = ref.shape[2], ref.dtype
 
-            if max_P > 0:
-                if self.pooled is not None:
-                    D = self.pooled.shape[2]
-                else:
-                    D = other.pooled.shape[2]
-                dt = (self.pooled if self.pooled is not None else other.pooled).dtype
+            def pad_pool(pooled, b, p):
+                if pooled is None:
+                    return mx.zeros((b, max_P, D), dtype=dt)
+                if p < max_P:
+                    return mx.concatenate(
+                        [pooled, mx.zeros((pooled.shape[0], max_P - p, D), dtype=dt)],
+                        axis=1,
+                    )
+                return pooled
 
-                def pad_pool(pooled, B, P):
-                    if pooled is None:
-                        return mx.zeros((B, max_P, D), dtype=dt)
-                    if P < max_P:
-                        pad = mx.zeros((pooled.shape[0], max_P - P, D), dtype=dt)
-                        return mx.concatenate([pooled, pad], axis=1)
-                    return pooled
-
-                self.pooled = mx.concatenate(
-                    [pad_pool(self.pooled, B1, P1), pad_pool(other.pooled, B2, P2)],
-                    axis=0,
-                )
+            self.pooled = mx.concatenate(
+                [pad_pool(self.pooled, B1, P1), pad_pool(other.pooled, B2, P2)],
+                axis=0,
+            )
 
         # Merge the prev-window carries; rows on a side without one stay
         # invalid and get -inf masked at prepend time.
         if self.prev_win_kv is not None or other.prev_win_kv is not None:
-            B1 = len(self.remainder)
-            B2 = len(other.remainder)
-            ref_kv = (
-                self.prev_win_kv
-                if self.prev_win_kv is not None
-                else other.prev_win_kv
-            )
-            ref_gate = (
-                self.prev_win_gate
-                if self.prev_win_gate is not None
-                else other.prev_win_gate
-            )
-
-            def pad_prev(arr, ref, B):
-                if arr is None:
-                    return mx.zeros((B,) + ref.shape[1:], dtype=ref.dtype)
-                return arr
-
-            self.prev_win_kv = mx.concatenate(
-                [
-                    pad_prev(self.prev_win_kv, ref_kv, B1),
-                    pad_prev(other.prev_win_kv, ref_kv, B2),
-                ],
-                axis=0,
-            )
-            self.prev_win_gate = mx.concatenate(
-                [
-                    pad_prev(self.prev_win_gate, ref_gate, B1),
-                    pad_prev(other.prev_win_gate, ref_gate, B2),
-                ],
-                axis=0,
+            pad_prev = lambda b, ref: mx.zeros((b,) + ref.shape[1:], dtype=ref.dtype)
+            self.prev_win_kv = concat_padded(self.prev_win_kv, other.prev_win_kv, pad_prev)
+            self.prev_win_gate = concat_padded(
+                self.prev_win_gate, other.prev_win_gate, pad_prev
             )
 
         self.remainder = self.remainder + other.remainder

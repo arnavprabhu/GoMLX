@@ -34,7 +34,7 @@ from .deepseek_v41_delta import compact_snapshot as compact_deepseek_v41_snapsho
 from .paged_ssd_cache import (
     HAS_MLX,
     _encode_shape,
-    _extract_tensor_bytes,
+    _extract_tensors_bytes_batch,
     _fsync_parent_dir,
     _has_zero_dim,
     _restore_tensor_from_bytes,
@@ -1331,14 +1331,8 @@ class BoundarySnapshotSSDStore:
         # would have been written into.
         self._verify_gdn_encode_checks(gdn_checks)
 
-        # Materialize lazy tensors on inference thread.
-        if arrays:
-            mx.eval(*arrays.values())
-
-        # Extract raw bytes (Metal-safe memoryview copy).
-        tensors_raw = {}
-        for name, arr in arrays.items():
-            tensors_raw[name] = _extract_tensor_bytes(arr)
+        # Extract raw bytes in one batched mx.eval pass (Metal-safe memoryview copy).
+        tensors_raw = _extract_tensors_bytes_batch(arrays)
 
         metadata = {
             "request_id": request_id,
@@ -1606,21 +1600,20 @@ class BoundarySnapshotSSDStore:
             logger.warning("Rejected GDN sidecar (codec=%s): %s", codec, exc)
             raise
 
-    def _decode_gdn_state_raw(
+    def _decode_gdn_state(
         self,
-        tensors_raw: dict[str, tuple[bytes, str, list[int]]],
+        source: dict[str, Any],
         info: dict[str, str],
         layer_idx: int,
         state_idx: int,
         tensor: Any,
+        *,
+        from_raw: bool,
     ) -> Any:
         codec = info.get(f"state_{state_idx}_storage_codec")
         if not codec:
             return tensor
         with self._gdn_decode_guard(codec):
-            # Reject an unknown codec before reading any of its metadata: a
-            # future or foreign codec says nothing about what the accompanying
-            # keys mean, so it is the more fundamental rejection.
             if codec not in _GDN_REDUCED_CODECS:
                 raise ValueError(f"unsupported GDN storage codec: {codec}")
             self._validate_gdn_codec_metadata(info, state_idx, codec)
@@ -1629,57 +1622,17 @@ class BoundarySnapshotSSDStore:
                 return tensor.astype(mx.float32)
             if codec in _GDN_INTEGER_CODECS:
                 scale_key = f"layer_{layer_idx}_state_{state_idx}__scale"
-                scale_raw = tensors_raw.get(scale_key)
-                if scale_raw is None:
+                scale_entry = source.get(scale_key)
+                if scale_entry is None:
                     kind = "int16" if codec in _GDN_INT16_CODECS else "int8"
                     raise ValueError(
                         f"missing GDN {kind} scale tensor: {scale_key}"
                     )
-                raw, dtype_str, shape = scale_raw
-                scale = _restore_tensor_from_bytes(raw, dtype_str, shape)
-                payload_dtype = (
-                    mx.int16 if codec in _GDN_INT16_CODECS else mx.int8
-                )
-                self._validate_gdn_scale(
-                    tensor, scale, scale_key, payload_dtype=payload_dtype
-                )
-                restored = tensor.astype(mx.float32) * scale
-                if codec in {_GDN_RHT_INT8_CODEC, _GDN_RHT_INT16_CODEC}:
-                    seed, _dim = self._gdn_rht_metadata(info, state_idx, tensor)
-                    restored = self._gdn_rht_inverse(restored, seed)
-                self._note_gdn_dequantization()
-                return restored
-            raise ValueError(f"unsupported GDN storage codec: {codec}")
-
-    def _decode_gdn_state_array(
-        self,
-        arrays: dict[str, Any],
-        info: dict[str, str],
-        layer_idx: int,
-        state_idx: int,
-        tensor: Any,
-    ) -> Any:
-        codec = info.get(f"state_{state_idx}_storage_codec")
-        if not codec:
-            return tensor
-        with self._gdn_decode_guard(codec):
-            # Reject an unknown codec before reading any of its metadata: a
-            # future or foreign codec says nothing about what the accompanying
-            # keys mean, so it is the more fundamental rejection.
-            if codec not in _GDN_REDUCED_CODECS:
-                raise ValueError(f"unsupported GDN storage codec: {codec}")
-            self._validate_gdn_codec_metadata(info, state_idx, codec)
-            if codec == _GDN_BF16_CODEC:
-                self._note_gdn_dequantization()
-                return tensor.astype(mx.float32)
-            if codec in _GDN_INTEGER_CODECS:
-                scale_key = f"layer_{layer_idx}_state_{state_idx}__scale"
-                scale = arrays.get(scale_key)
-                if scale is None:
-                    kind = "int16" if codec in _GDN_INT16_CODECS else "int8"
-                    raise ValueError(
-                        f"missing GDN {kind} scale tensor: {scale_key}"
-                    )
+                if from_raw:
+                    raw, dtype_str, shape = scale_entry
+                    scale = _restore_tensor_from_bytes(raw, dtype_str, shape)
+                else:
+                    scale = scale_entry
                 payload_dtype = (
                     mx.int16 if codec in _GDN_INT16_CODECS else mx.int8
                 )
@@ -1730,165 +1683,7 @@ class BoundarySnapshotSSDStore:
         metadata: dict[str, str],
     ) -> list[dict[str, Any]] | None:
         """Reconstruct extracted cache states from raw bytes + metadata."""
-        try:
-            num_layers = int(metadata["num_layers"])
-            layer_info = json.loads(metadata["layer_info"])
-        except (KeyError, ValueError, json.JSONDecodeError):
-            return None
-        if metadata.get("gdn_sidecar_format_version", "1") not in {"1", "2"}:
-            return None
-
-        result: list[dict[str, Any]] = []
-        for i in range(num_layers):
-            info = layer_info[i] if i < len(layer_info) else {}
-            class_name = info.get("class_name", "KVCache")
-            cache_type = info.get("cache_type", "KVCache")
-            meta_state_json = info.get("meta_state", "[]")
-            try:
-                meta_state = tuple(json.loads(meta_state_json))
-            except (ValueError, json.JSONDecodeError):
-                meta_state = ()
-
-            if info.get("has_state") == "true":
-                # V3 path: state_count meta + layer_{i}_state_{k} keys.
-                # V2 fallback: legacy layer_{i}_0/1 + zero_dim_0/1 keys
-                # for snapshots written before the N-tuple migration.
-                state = self._read_state_tuple_raw(tensors_raw, info, i)
-                result.append(
-                    {
-                        "state": state,
-                        "meta_state": meta_state,
-                        "class_name": class_name,
-                        "cache_type": cache_type,
-                    }
-                )
-            else:
-                # Placeholder for skipped sliceable layers.
-                result.append(
-                    {
-                        "state": (),
-                        "meta_state": meta_state,
-                        "class_name": class_name,
-                        "cache_type": cache_type,
-                    }
-                )
-
-            if "pooling_delta_ranges" in info:
-                try:
-                    result[-1]["pooling_delta_ranges"] = json.loads(
-                        info["pooling_delta_ranges"]
-                    )
-                except (TypeError, json.JSONDecodeError):
-                    return None
-
-        return result
-
-    def _read_state_tuple_raw(
-        self,
-        tensors_raw: dict[str, tuple[bytes, str, list[int]]],
-        info: dict[str, str],
-        layer_idx: int,
-    ) -> Any:
-        """Read state for one layer from raw tensor bytes.
-
-        Returns:
-            - ``list`` of nested sub-state tuples for CacheList layers
-              (``sub_count`` in info), or
-            - ``tuple`` of N elements for flat layers (``state_count`` in
-              info, V3 layout), or
-            - 2-tuple from V2 polyfill (``layer_{i}_0`` / ``layer_{i}_1``).
-
-        Missing elements come back as ``None``.
-        """
-        if "sub_count" in info:
-            try:
-                sub_count = int(info["sub_count"])
-            except (ValueError, TypeError):
-                return []
-            sub_states: list[tuple[Any, ...]] = []
-            for j in range(sub_count):
-                count_key = f"sub_{j}_count"
-                try:
-                    count = int(info.get(count_key, "0"))
-                except (ValueError, TypeError):
-                    count = 0
-                sub_elements: list[Any] = []
-                for k in range(count):
-                    if info.get(f"sub_{j}_missing_{k}") == "1":
-                        sub_elements.append(None)
-                        continue
-                    key = f"layer_{layer_idx}_sub_{j}_state_{k}"
-                    if key not in tensors_raw:
-                        sub_elements.append(None)
-                        continue
-                    raw, dtype_str, shape = tensors_raw[key]
-                    zd_marker = f"sub_{j}_zero_dim_{k}"
-                    if zd_marker in info:
-                        zd_shape = tuple(int(d) for d in info[zd_marker].split(","))
-                        restored = _restore_tensor_from_bytes(raw, dtype_str, [1])
-                        sub_elements.append(mx.zeros(zd_shape, dtype=restored.dtype))
-                    else:
-                        sub_elements.append(
-                            _restore_tensor_from_bytes(raw, dtype_str, shape)
-                        )
-                sub_states.append(tuple(sub_elements))
-            return sub_states
-
-        if "state_count" in info:
-            try:
-                count = int(info["state_count"])
-            except (ValueError, TypeError):
-                return ()
-            elements: list[Any] = []
-            for k in range(count):
-                if info.get(f"missing_{k}") == "1":
-                    elements.append(None)
-                    continue
-                key = f"layer_{layer_idx}_state_{k}"
-                if key not in tensors_raw:
-                    elements.append(None)
-                    continue
-                raw, dtype_str, shape = tensors_raw[key]
-                zd_marker = f"zero_dim_{k}"
-                if zd_marker in info:
-                    zd_shape = tuple(int(d) for d in info[zd_marker].split(","))
-                    restored = _restore_tensor_from_bytes(raw, dtype_str, [1])
-                    elements.append(mx.zeros(zd_shape, dtype=restored.dtype))
-                else:
-                    restored = _restore_tensor_from_bytes(raw, dtype_str, shape)
-                    elements.append(
-                        self._decode_gdn_state_raw(
-                            tensors_raw,
-                            info,
-                            layer_idx,
-                            k,
-                            restored,
-                        )
-                    )
-            return tuple(elements)
-
-        # V2 polyfill — legacy 2-tuple snapshot.
-        first = None
-        second = None
-        key_0 = f"layer_{layer_idx}_0"
-        key_1 = f"layer_{layer_idx}_1"
-        if key_0 in tensors_raw:
-            raw, dtype_str, shape = tensors_raw[key_0]
-            if "zero_dim_0" in info:
-                zd_shape = tuple(int(d) for d in info["zero_dim_0"].split(","))
-                first = _restore_tensor_from_bytes(raw, dtype_str, [1])
-                first = mx.zeros(zd_shape, dtype=first.dtype)
-            else:
-                first = _restore_tensor_from_bytes(raw, dtype_str, shape)
-        if key_1 in tensors_raw:
-            raw, dtype_str, shape = tensors_raw[key_1]
-            if "zero_dim_1" in info:
-                zd_shape = tuple(int(d) for d in info["zero_dim_1"].split(","))
-                second = _restore_tensor_from_bytes(raw, dtype_str, [1])
-                second = mx.zeros(zd_shape, dtype=second.dtype)
-            else:
-                second = _restore_tensor_from_bytes(raw, dtype_str, shape)
-        return (first, second) if first is not None else ()
+        return self._reconstruct_layers(tensors_raw, metadata, from_raw=True)
 
     def _reconstruct_from_safetensors(
         self,
@@ -1896,6 +1691,15 @@ class BoundarySnapshotSSDStore:
         metadata: dict[str, str],
     ) -> list[dict[str, Any]] | None:
         """Reconstruct from mx.load() result (arrays dict + metadata)."""
+        return self._reconstruct_layers(arrays, metadata, from_raw=False)
+
+    def _reconstruct_layers(
+        self,
+        source: dict[str, Any],
+        metadata: dict[str, str],
+        *,
+        from_raw: bool,
+    ) -> list[dict[str, Any]] | None:
         try:
             num_layers = int(metadata["num_layers"])
             layer_info = json.loads(metadata["layer_info"])
@@ -1915,25 +1719,19 @@ class BoundarySnapshotSSDStore:
             except (ValueError, json.JSONDecodeError):
                 meta_state = ()
 
-            if info.get("has_state") == "true":
-                state = self._read_state_tuple_arrays(arrays, info, i)
-                result.append(
-                    {
-                        "state": state,
-                        "meta_state": meta_state,
-                        "class_name": class_name,
-                        "cache_type": cache_type,
-                    }
-                )
-            else:
-                result.append(
-                    {
-                        "state": (),
-                        "meta_state": meta_state,
-                        "class_name": class_name,
-                        "cache_type": cache_type,
-                    }
-                )
+            state = (
+                self._read_state_tuple(source, info, i, from_raw=from_raw)
+                if info.get("has_state") == "true"
+                else ()
+            )
+            result.append(
+                {
+                    "state": state,
+                    "meta_state": meta_state,
+                    "class_name": class_name,
+                    "cache_type": cache_type,
+                }
+            )
 
             if "pooling_delta_ranges" in info:
                 try:
@@ -1945,18 +1743,39 @@ class BoundarySnapshotSSDStore:
 
         return result
 
-    def _read_state_tuple_arrays(
+    @staticmethod
+    def _load_tensor_from_source(
+        source: dict[str, Any],
+        key: str,
+        zd_marker: str | None,
+        info: dict[str, str],
+        *,
+        from_raw: bool,
+    ) -> Any:
+        entry = source.get(key)
+        if entry is None:
+            return None
+        if from_raw:
+            raw, dtype_str, shape = entry
+            if zd_marker and zd_marker in info:
+                zd_shape = tuple(int(d) for d in info[zd_marker].split(","))
+                restored = _restore_tensor_from_bytes(raw, dtype_str, [1])
+                return mx.zeros(zd_shape, dtype=restored.dtype)
+            return _restore_tensor_from_bytes(raw, dtype_str, shape)
+        if zd_marker and zd_marker in info:
+            zd_shape = tuple(int(d) for d in info[zd_marker].split(","))
+            return mx.zeros(zd_shape, dtype=entry.dtype)
+        return entry
+
+    def _read_state_tuple(
         self,
-        arrays: dict[str, Any],
+        source: dict[str, Any],
         info: dict[str, str],
         layer_idx: int,
+        *,
+        from_raw: bool,
     ) -> Any:
-        """N-tuple aware safetensors-loaded variant of
-        ``_read_state_tuple_raw`` — sources tensors from a pre-decoded
-        ``mx.array`` dict instead of raw bytes. Returns a list of nested
-        tuples for CacheList layers (``sub_count`` in info) or a flat
-        tuple otherwise.
-        """
+        """Read N-tuple or CacheList state for one layer from raw bytes or arrays."""
         if "sub_count" in info:
             try:
                 sub_count = int(info["sub_count"])
@@ -1964,9 +1783,8 @@ class BoundarySnapshotSSDStore:
                 return []
             sub_states: list[tuple[Any, ...]] = []
             for j in range(sub_count):
-                count_key = f"sub_{j}_count"
                 try:
-                    count = int(info.get(count_key, "0"))
+                    count = int(info.get(f"sub_{j}_count", "0"))
                 except (ValueError, TypeError):
                     count = 0
                 sub_elements: list[Any] = []
@@ -1974,17 +1792,15 @@ class BoundarySnapshotSSDStore:
                     if info.get(f"sub_{j}_missing_{k}") == "1":
                         sub_elements.append(None)
                         continue
-                    key = f"layer_{layer_idx}_sub_{j}_state_{k}"
-                    tensor = arrays.get(key)
-                    if tensor is None:
-                        sub_elements.append(None)
-                        continue
-                    zd_marker = f"sub_{j}_zero_dim_{k}"
-                    if zd_marker in info:
-                        zd_shape = tuple(int(d) for d in info[zd_marker].split(","))
-                        sub_elements.append(mx.zeros(zd_shape, dtype=tensor.dtype))
-                    else:
-                        sub_elements.append(tensor)
+                    sub_elements.append(
+                        self._load_tensor_from_source(
+                            source,
+                            f"layer_{layer_idx}_sub_{j}_state_{k}",
+                            f"sub_{j}_zero_dim_{k}",
+                            info,
+                            from_raw=from_raw,
+                        )
+                    )
                 sub_states.append(tuple(sub_elements))
             return sub_states
 
@@ -1998,34 +1814,31 @@ class BoundarySnapshotSSDStore:
                 if info.get(f"missing_{k}") == "1":
                     elements.append(None)
                     continue
-                key = f"layer_{layer_idx}_state_{k}"
-                tensor = arrays.get(key)
+                zd_marker = f"zero_dim_{k}"
+                tensor = self._load_tensor_from_source(
+                    source,
+                    f"layer_{layer_idx}_state_{k}",
+                    zd_marker,
+                    info,
+                    from_raw=from_raw,
+                )
                 if tensor is None:
                     elements.append(None)
-                    continue
-                zd_marker = f"zero_dim_{k}"
-                if zd_marker in info:
-                    zd_shape = tuple(int(d) for d in info[zd_marker].split(","))
-                    elements.append(mx.zeros(zd_shape, dtype=tensor.dtype))
+                elif zd_marker in info:
+                    elements.append(tensor)
                 else:
                     elements.append(
-                        self._decode_gdn_state_array(
-                            arrays,
-                            info,
-                            layer_idx,
-                            k,
-                            tensor,
+                        self._decode_gdn_state(
+                            source, info, layer_idx, k, tensor, from_raw=from_raw
                         )
                     )
             return tuple(elements)
 
         # V2 polyfill.
-        first = arrays.get(f"layer_{layer_idx}_0")
-        second = arrays.get(f"layer_{layer_idx}_1")
-        if "zero_dim_0" in info and first is not None:
-            zd_shape = tuple(int(d) for d in info["zero_dim_0"].split(","))
-            first = mx.zeros(zd_shape, dtype=first.dtype)
-        if "zero_dim_1" in info and second is not None:
-            zd_shape = tuple(int(d) for d in info["zero_dim_1"].split(","))
-            second = mx.zeros(zd_shape, dtype=second.dtype)
+        first = self._load_tensor_from_source(
+            source, f"layer_{layer_idx}_0", "zero_dim_0", info, from_raw=from_raw
+        )
+        second = self._load_tensor_from_source(
+            source, f"layer_{layer_idx}_1", "zero_dim_1", info, from_raw=from_raw
+        )
         return (first, second) if first is not None else ()

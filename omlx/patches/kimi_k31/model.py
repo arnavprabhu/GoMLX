@@ -134,19 +134,11 @@ class KimiK31MLAAttention(kimi_k3.KimiK3MLAAttention):
         if topk is not None:
             topk = mx.stop_gradient(topk)
             if length == 1:
-                idx = topk[:, :, 0, :, None]
-                kv_latent = mx.take_along_axis(
-                    kv_latent,
-                    mx.broadcast_to(idx, idx.shape[:-1] + (kv_latent.shape[-1],)),
-                    axis=2,
+                from omlx.patches._shared_layers import gather_sparse_mla_decode_kv
+
+                kv_latent, pe_scores, mask = gather_sparse_mla_decode_kv(
+                    q_pe, k_pe, kv_latent, mask, topk, self.scale
                 )
-                k_pe = mx.take_along_axis(
-                    k_pe,
-                    mx.broadcast_to(idx, idx.shape[:-1] + (k_pe.shape[-1],)),
-                    axis=2,
-                )
-                if mask is not None:
-                    mask = mx.take_along_axis(mask, topk, axis=-1)
             else:
                 shape = list(topk.shape)
                 shape[-1] = kv_latent.shape[2]
@@ -154,14 +146,14 @@ class KimiK31MLAAttention(kimi_k3.KimiK3MLAAttention):
                     mx.zeros(shape, dtype=mx.bool_), topk, mx.array(True), axis=-1
                 )
                 mask = selected if mask is None else selected & mask
-
-        pe_scores = (q_pe * self.scale) @ k_pe.swapaxes(-1, -2)
-        if mask is not None:
-            pe_scores = mx.where(
-                mask,
-                pe_scores,
-                mx.array(mx.finfo(pe_scores.dtype).min, pe_scores.dtype),
-            )
+        if length != 1 or topk is None:
+            pe_scores = (q_pe * self.scale) @ k_pe.swapaxes(-1, -2)
+            if mask is not None:
+                pe_scores = mx.where(
+                    mask,
+                    pe_scores,
+                    mx.array(mx.finfo(pe_scores.dtype).min, pe_scores.dtype),
+                )
 
         if length == 1:
             q_nope = self.embed_q(q_nope)

@@ -239,25 +239,17 @@ def group_expert_select(
     routed_scaling_factor,
     norm_topk_prob,
 ):
-    scores = mx.sigmoid(gates.astype(mx.float32))
-    orig_scores = scores
-    scores = scores + e_score_correction_bias
-    if n_group > 1:
-        scores = mx.unflatten(scores, axis=-1, shape=(n_group, -1))
-        group_scores = mx.topk(scores, 2, axis=-1).sum(axis=-1, keepdims=True)
-        k = n_group - topk_group
-        group_idx = mx.argpartition(group_scores, kth=k - 1, axis=-2)[..., :k, :]
-        scores = mx.put_along_axis(
-            scores, mx.stop_gradient(group_idx), mx.array(0.0), axis=-2
-        )
-        scores = mx.flatten(scores, -2, -1)
+    from omlx.patches._shared_layers import grouped_topk_expert_select
 
-    inds = mx.argpartition(-scores, kth=top_k - 1, axis=-1)[..., :top_k]
-    scores = mx.take_along_axis(orig_scores, inds, axis=-1)
-    if top_k > 1 and norm_topk_prob:
-        scores = scores / (scores.sum(axis=-1, keepdims=True) + 1e-20)
-    scores = scores * routed_scaling_factor
-    return inds, scores
+    return grouped_topk_expert_select(
+        gates,
+        e_score_correction_bias,
+        top_k,
+        n_group,
+        topk_group,
+        routed_scaling_factor,
+        norm_topk_prob,
+    )
 
 
 class MoEGate(nn.Module):
@@ -646,17 +638,11 @@ class Model(nn.Module):
             )
             return weight[:m, :n].astype(bf16)
 
-        for layer_idx in range(self.args.num_hidden_layers):
-            prefix, qkv_key, scale_key = fused_qkv_keys(layer_idx)
-            if qkv_key not in weights or scale_key not in weights:
-                continue
-
-            n_h, n_kv, hd, vhd = layer_head_geometry(self.args, layer_idx)
-
+        def split_into_qkv(qkv_key, scale_key, prefix, tp, n_h, n_kv, hd, vhd):
             q, k, v = split_fused_qkv(
                 weights.pop(qkv_key),
                 weights.pop(scale_key),
-                tp=TP,
+                tp=tp,
                 n_h=n_h,
                 n_kv=n_kv,
                 hd=hd,
@@ -666,24 +652,33 @@ class Model(nn.Module):
             weights[f"{prefix}.k_proj.weight"] = k
             weights[f"{prefix}.v_proj.weight"] = v
 
+        for layer_idx in range(self.args.num_hidden_layers):
+            prefix, qkv_key, scale_key = fused_qkv_keys(layer_idx)
+            if qkv_key in weights and scale_key in weights:
+                split_into_qkv(
+                    qkv_key,
+                    scale_key,
+                    prefix,
+                    TP,
+                    *layer_head_geometry(self.args, layer_idx),
+                )
+
         for layer_idx in range(n_mtp):
             prefix = f"model.mtp.layers.{layer_idx}.self_attn"
             qkv_prefix = f"{prefix}.qkv_proj"
             qkv_key = f"{qkv_prefix}.weight"
             scale_key = f"{qkv_key}_scale_inv"
             if qkv_key in weights and scale_key in weights:
-                q, k, v = split_fused_qkv(
-                    weights.pop(qkv_key),
-                    weights.pop(scale_key),
-                    tp=mtp_tp,
-                    n_h=self.args.swa_num_attention_heads,
-                    n_kv=self.args.swa_num_key_value_heads,
-                    hd=self.args.swa_head_dim,
-                    vhd=self.args.swa_v_head_dim,
+                split_into_qkv(
+                    qkv_key,
+                    scale_key,
+                    prefix,
+                    mtp_tp,
+                    self.args.swa_num_attention_heads,
+                    self.args.swa_num_key_value_heads,
+                    self.args.swa_head_dim,
+                    self.args.swa_v_head_dim,
                 )
-                weights[f"{prefix}.q_proj.weight"] = q
-                weights[f"{prefix}.k_proj.weight"] = k
-                weights[f"{prefix}.v_proj.weight"] = v
                 continue
 
             # Packed MLX weights, scales, and biases share the output-row axis.

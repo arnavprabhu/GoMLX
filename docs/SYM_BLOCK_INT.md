@@ -60,6 +60,14 @@ omlx quantize /path/to/bf16-model /path/to/out-w6s --preset w6s
 omlx serve --model-dir /path/to/models
 ```
 
+## Formal Verification
+
+`tests/formal/test_formal_math_api_invariants.py` and `tests/formal/test_formal_live_conformance.py` verify the symmetric block-integer format and kernel contracts with Z3:
+
+- **BitVec32 pack/unpack bijectivity (`INV-Q1`):** Proves exact 32-bit `BitVec` `pack_sym_weights <-> sym_decode_quad` (`sym_int.metal`) bijectivity across 16-element blocks for `W4S` (`[-8, 7]` in `(w0, w1)`) and `W6S` (`[-32, 31]` split 4+2 in `(w0, w1, w2)`), alongside `W8S`'s direct `int8` byte layout (`as_type<char4>`).
+- **128-variable Real `FWHT-128` involution and isometry (`INV-Q3`):** Models all 7 butterfly stages of `sym_fwht_128_in_reg` (3 intra-lane register stages plus 4 `simd_shuffle_xor` stages across `lane16` with masks `1, 2, 4, 8`) over 128 Z3 `Real` variables, proving `fwht(fwht(x)) == 128 * x` and `dot(fwht(x), fwht(w)) == 128 * dot(x, w)`.
+- **`sym_dequant` strided-input contiguity (`BUG-Q1`, `INV-Q4`):** Exhibits the pre-fix counterexample on non-contiguous slices (`pw[::2]`) and proves that enforcing `contiguous(..., allow_col_major=false, stream)` in `sym_dequant` (`sym_int.cpp`) together with `sym_row_contiguous` and `N % 64 == 0, K % 128 == 0` keeps weight indexing and NAX `float4` `sa` loads strictly in bounds.
+
 ## Implementation Files
 
 - Metal kernels: `omlx/custom_kernels/quant_matmul/csrc/sym_int.metal`, `omlx/custom_kernels/quant_matmul/csrc/sym_int_nax.metal`
@@ -67,3 +75,4 @@ omlx serve --model-dir /path/to/models
 - Python runtime, packer, checkpoint saver/loader: `omlx/sym_block_int.py`
 - Loader & CLI integration: `omlx/utils/model_loading.py`, `omlx/cli.py`
 - Tests: `tests/test_sym_block_int.py`
+- Formal verification: `tests/formal/test_formal_math_api_invariants.py`, `tests/formal/test_formal_live_conformance.py`

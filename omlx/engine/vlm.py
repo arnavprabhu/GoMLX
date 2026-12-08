@@ -43,14 +43,12 @@ import numpy as np
 
 from ..api.tool_calling import convert_tools_for_template
 from ..api.utils import (
-    clean_special_tokens,
     detect_and_strip_partial,
     remove_special_tokens_preserve_whitespace,
 )
 from ..cache.paged_ssd_cache import numerics_revision_for_model
 from ..cache.vision_feature_cache import VisionFeatureSSDCache
 from ..exceptions import InvalidRequestError
-from ..lora_adapters import apply_adapter
 from ..model_settings import (
     QWEN4_EXP_MODEL_TYPES,
     a8_prefill_on,
@@ -103,11 +101,10 @@ from ..utils.video import (
     write_video_data_uri,
 )
 from .base import (
-    BaseEngine,
     GenerationOutput,
+    _BatchedEngineBase,
     _clear_teardown_references,
     _close_engine_core,
-    _run_scheduler_preflight_with_cleanup_retry,
     _warn_scheduler_unreachable_once,
 )
 from .lfm3_realtime import LFM3VoiceBackend
@@ -1122,17 +1119,51 @@ def _model_shard_matcher(model_dir: Path):
     return matches
 
 
+class _SafeOpenMetadataWrapper:
+    def __init__(self, inner):
+        self._inner = inner
+
+    def __enter__(self):
+        self._inner.__enter__()
+        return self
+
+    def __exit__(self, *args):
+        return self._inner.__exit__(*args)
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    def metadata(self):
+        metadata = self._inner.metadata()
+        if isinstance(metadata, dict) and metadata.get("format") == "mlx":
+            metadata = dict(metadata)
+            metadata.pop("format", None)
+        return metadata
+
+
+@contextlib.contextmanager
+def _hide_mlx_format_metadata(model_dir: Path):
+    import safetensors
+
+    original_safe_open = safetensors.safe_open
+    is_target_shard = _model_shard_matcher(model_dir)
+
+    def _patched_safe_open(filename, *args, **kwargs):
+        handle = original_safe_open(filename, *args, **kwargs)
+        if is_target_shard(filename):
+            return _SafeOpenMetadataWrapper(handle)
+        return handle
+
+    safetensors.safe_open = _patched_safe_open
+    try:
+        yield
+    finally:
+        safetensors.safe_open = original_safe_open
+
+
 @contextlib.contextmanager
 def _force_minimax_m3_moe_sanitize_on_load(model_dir: Path):
-    """Force mlx-vlm's MiniMax M3 MoE sanitize path for MLX-format checkpoints.
-
-    mlx-vlm's MiniMax M3 loader can pack ``shared_experts`` into the routed
-    ``switch_mlp`` when ``Model.sanitize`` runs. MLX-format checkpoints skip
-    sanitize upstream, while MiniMax checkpoints can carry either packed or
-    explicitly unpacked mixed-bit MoE weights. Hide only the safetensors
-    ``format=mlx`` metadata during this load so the configured sanitize path
-    runs before quantization and load_weights.
-    """
+    """Force mlx-vlm's MiniMax M3 MoE sanitize path for MLX-format checkpoints."""
     if _read_config_model_type(model_dir) != MINIMAX_M3_VL_MODEL_TYPE:
         yield
         return
@@ -1143,39 +1174,9 @@ def _force_minimax_m3_moe_sanitize_on_load(model_dir: Path):
 
     apply_mlx_vlm_minimax_m3_compat_patch()
 
-    import safetensors
     from mlx_vlm.models.minimax_m3_vl import minimax_m3_vl as _minimax_m3_vl
 
-    original_safe_open = safetensors.safe_open
     original_sanitize_moe_weights = _minimax_m3_vl._sanitize_moe_weights
-    is_target_shard = _model_shard_matcher(model_dir)
-
-    class _SafeOpenMetadataWrapper:
-        def __init__(self, inner):
-            self._inner = inner
-
-        def __enter__(self):
-            self._inner.__enter__()
-            return self
-
-        def __exit__(self, *args):
-            return self._inner.__exit__(*args)
-
-        def __getattr__(self, name):
-            return getattr(self._inner, name)
-
-        def metadata(self):
-            metadata = self._inner.metadata()
-            if isinstance(metadata, dict) and metadata.get("format") == "mlx":
-                metadata = dict(metadata)
-                metadata.pop("format", None)
-            return metadata
-
-    def _patched_safe_open(filename, *args, **kwargs):
-        handle = original_safe_open(filename, *args, **kwargs)
-        if is_target_shard(filename):
-            return _SafeOpenMetadataWrapper(handle)
-        return handle
 
     def _pack_mlx_unpacked_moe_weights(weights: dict, args: Any) -> int:
         if not _should_pack_minimax_m3_shared_expert(args):
@@ -1232,44 +1233,33 @@ def _force_minimax_m3_moe_sanitize_on_load(model_dir: Path):
                 packed,
             )
 
-    safetensors.safe_open = _patched_safe_open
     _minimax_m3_vl._sanitize_moe_weights = _patched_sanitize_moe_weights
     try:
-        logger.info(
-            "MiniMax M3 MLX-format MoE sanitize patch active for %s",
-            model_dir.name,
-        )
-        yield
+        with _hide_mlx_format_metadata(model_dir):
+            logger.info(
+                "MiniMax M3 MLX-format MoE sanitize patch active for %s",
+                model_dir.name,
+            )
+            yield
     finally:
-        safetensors.safe_open = original_safe_open
         _minimax_m3_vl._sanitize_moe_weights = original_sanitize_moe_weights
 
 
 @contextlib.contextmanager
 def _force_qwen4_exp_sanitize_on_load(model_dir: Path):
-    """Run vendored-model key sanitization before quantization selection.
-
-    Converted MLX checkpoints legitimately declare ``format=mlx``, but the
-    published Qwen4 layout still uses ``model.language_model.*`` and
-    ``model.visual.*`` names.  mlx-vlm normally skips ``Model.sanitize`` for
-    MLX-format files, which makes its quantization predicate inspect the wrong
-    names and leaves every ``scales``/``biases`` tensor unmatched.  Hide only
-    the format marker for this model and this load so sanitization happens at
-    the point expected by the upstream loader: before ``nn.quantize``.
-    """
+    """Run vendored-model key sanitization before quantization selection."""
     model_type = _read_config_model_type(model_dir)
     if not (is_qwen4_exp_model_type(model_type) or model_type == "glm5_next"):
         yield
         return
 
     import safetensors
-
     from ..patches.mlx_vlm_qwen4_exp_compat.ple_load_resources import ple_load_resources
 
     original_safe_open = safetensors.safe_open
     is_target_shard = _model_shard_matcher(model_dir)
 
-    class _SafeOpenMetadataWrapper:
+    class _HideMlxFormatHandle:
         def __init__(self, inner):
             self._inner = inner
 
@@ -1277,8 +1267,8 @@ def _force_qwen4_exp_sanitize_on_load(model_dir: Path):
             self._inner.__enter__()
             return self
 
-        def __exit__(self, *args):
-            return self._inner.__exit__(*args)
+        def __exit__(self, exc_type, exc, tb):
+            return self._inner.__exit__(exc_type, exc, tb)
 
         def __getattr__(self, name):
             return getattr(self._inner, name)
@@ -1293,7 +1283,7 @@ def _force_qwen4_exp_sanitize_on_load(model_dir: Path):
     def _patched_safe_open(filename, *args, **kwargs):
         handle = original_safe_open(filename, *args, **kwargs)
         if is_target_shard(filename):
-            return _SafeOpenMetadataWrapper(handle)
+            return _HideMlxFormatHandle(handle)
         return handle
 
     safetensors.safe_open = _patched_safe_open
@@ -1530,31 +1520,6 @@ def _derive_image_token_upper_bound(processor: Any) -> int:
         # not weaken the guard.
         return max(derived, _IMAGE_TOKEN_UPPER_BOUND_FALLBACK)
     return _IMAGE_TOKEN_UPPER_BOUND_FALLBACK
-
-
-def _count_image_tokens(
-    messages: list[dict[str, Any]],
-    per_image_upper_bound: int = _IMAGE_TOKEN_UPPER_BOUND_FALLBACK,
-) -> int:
-    """Count image-bearing content parts in OpenAI-style messages and
-    return the conservative token-budget contribution.
-
-    Supports both the OpenAI ``image_url`` / ``image`` part types and the
-    Anthropic ``image`` block shape that gets adapted into the same
-    message-list before reaching the engine layer.
-    """
-    image_parts = 0
-    for msg in messages:
-        content = msg.get("content")
-        if not isinstance(content, list):
-            continue
-        for part in content:
-            if not isinstance(part, dict):
-                continue
-            ptype = part.get("type")
-            if ptype in ("image_url", "image", "input_image"):
-                image_parts += 1
-    return image_parts * per_image_upper_bound
 
 
 def _smart_resize_tokens(
@@ -1798,7 +1763,7 @@ def wire_moe_offload_slot_hooks(scheduler, model) -> bool:
     return True
 
 
-class VLMBatchedEngine(BaseEngine):
+class VLMBatchedEngine(_BatchedEngineBase):
     """
     VLM engine with continuous batching, tiered KV cache, and boundary snapshots.
 
@@ -1817,90 +1782,40 @@ class VLMBatchedEngine(BaseEngine):
         model_settings: Any | None = None,
         prefill_eviction_callback: Any | None = None,
     ):
-        self._model_name = model_name
-        self._trust_remote_code = trust_remote_code
-        self._scheduler_config = scheduler_config
-        self._stream_interval = stream_interval
-        self._enable_thinking = enable_thinking
-        self._model_settings = model_settings
-        self._prefill_eviction_callback = prefill_eviction_callback
-
+        self._init_batched_state(
+            model_name=model_name,
+            trust_remote_code=trust_remote_code,
+            scheduler_config=scheduler_config,
+            stream_interval=stream_interval,
+            enable_thinking=enable_thinking,
+            model_settings=model_settings,
+            prefill_eviction_callback=prefill_eviction_callback,
+        )
         self._vlm_model = None
         self._processor = None
         self._prefill_helper: PrefillHelperManager | None = None
-        # Set after load for checkpoints that take native video input.
         self._native_video = False
-        self._tokenizer = None
-        self._prefix_tokens = None
         self._adapter = None
-        self._engine = None
-        self._loaded = False
-        self._grammar_compiler = None
-        self._grammar_compiler_init_attempted = False
         self._vision_cache = None
         self._vision_cache_enabled = True
-        # Holds the loaded gemma4_assistant drafter when vlm_mtp_enabled.
-        # Phase 2A: attached but not yet wired into the decode path.
         self._vlm_mtp_drafter: Any | None = None
-        # Holds the DFlash block drafter attached to Lightning MTP when
-        # dflash_enabled.
-        self._dflash_drafter: Any | None = None
-        self.specprefill_draft_path: str | None = None
-        self.specprefill_failed_draft: str | None = None
         self._diffusion_family: str | None = None
         self._diffusion_lock = asyncio.Lock()
         self._diffusion_active_requests = 0
         self._diffusion_cancel_events: set[threading.Event] = set()
-        # LFM3 speech requests run outside the scheduler's output collectors.
         self._speech_active = 0
         self._realtime_session: RealtimeVoiceSession | None = None
         self._realtime_opening = False
 
-    async def _preflight_or_raise_with_eviction(
-        self,
-        scheduler: Any,
-        *,
-        num_prompt_tokens: int,
-        request_id: str | None,
-    ) -> None:
-        await _run_scheduler_preflight_with_cleanup_retry(
-            scheduler,
-            num_prompt_tokens=num_prompt_tokens,
-            request_id=request_id,
-            eviction_callback=self._prefill_eviction_callback,
-            executor=getattr(
-                getattr(getattr(self, "_engine", None), "engine", None),
-                "_mlx_executor",
-                None,
-            ),
-        )
+    def _loaded_model(self) -> Any:
+        return getattr(self, "_vlm_model", None)
 
-    @property
-    def model_name(self) -> str:
-        return self._model_name
-
-    @property
-    def tokenizer(self) -> Any:
-        return self._tokenizer
+    def _model_config_for_extractor(self) -> dict[str, Any] | None:
+        return {"model_type": self.model_type} if self.model_type else None
 
     @property
     def supports_logprobs(self) -> bool:
         return not self.is_diffusion_model
-
-    @property
-    def supports_early_tool_call_streaming(self) -> bool:
-        """Opt in only when the local scheduler has no structured parser."""
-
-        scheduler = getattr(
-            getattr(getattr(self, "_engine", None), "engine", None),
-            "scheduler",
-            None,
-        )
-        return bool(
-            scheduler is not None
-            and hasattr(scheduler, "_output_parser_factory")
-            and scheduler._output_parser_factory is None
-        )
 
     @property
     def model_type(self) -> str | None:
@@ -1953,17 +1868,6 @@ class VLMBatchedEngine(BaseEngine):
         return LFM3Speech(self)
 
     @property
-    def message_extractor(self):
-        """Return the model-specific message extractor function, or ``None``."""
-        try:
-            from ..adapter.output_parser import detect_message_extractor
-
-            model_config = {"model_type": self.model_type} if self.model_type else None
-            return detect_message_extractor(self._model_name, model_config)
-        except Exception:
-            return None
-
-    @property
     def is_ocr_model(self) -> bool:
         return (self.model_type or "") in OCR_MODEL_TYPES
 
@@ -1973,73 +1877,15 @@ class VLMBatchedEngine(BaseEngine):
 
     @property
     def supports_tool_calling(self) -> bool:
-        """True when a tool parser was injected into the tokenizer.
-
-        Tool calling is prompt-driven plus output parsing — it does not
-        require grammar-constrained decoding, so it works on any lane
-        (autoregressive or diffusion) whose chat template matched a
-        parser in ``_inject_tool_calling``.
-        """
+        """True when a tool parser was injected into the tokenizer."""
         return bool(getattr(self._tokenizer, "has_tool_calling", False))
 
     @property
     def grammar_compiler(self):
         """Lazily create and return a GrammarCompiler for this VLM model."""
         if self.is_diffusion_model:
-            # The diffusion lane denoises canvas positions in parallel —
-            # there is no sequential logit stream to mask, so compiled
-            # grammars cannot be enforced. Returning None routes
-            # response_format through the existing prompt-injection
-            # fallback (with the #1241 Warning header) instead of
-            # compiling a grammar that the lane would have to reject.
             return None
-        if self._grammar_compiler is not None:
-            return self._grammar_compiler
-        if self._grammar_compiler_init_attempted:
-            return None
-        self._grammar_compiler_init_attempted = True
-        try:
-            from ..api.grammar import create_grammar_compiler
-
-            self._grammar_compiler = create_grammar_compiler(
-                self._tokenizer,
-                self._vlm_model,
-                stop_token_ids=self._engine.engine.scheduler._get_stop_tokens(),
-            )
-            logger.info("GrammarCompiler initialized for %s", self._model_name)
-        except Exception:
-            from ..utils.install import get_install_method
-
-            method = get_install_method()
-            if method == "dmg":
-                logger.warning(
-                    "GrammarCompiler initialization failed for %s on the "
-                    "DMG build. The bundle ships xgrammar against a torch "
-                    "stub; this usually means the bundled xgrammar / tvm-"
-                    "ffi version drifted past what the stub covers.",
-                    self._model_name,
-                )
-            elif method == "homebrew":
-                logger.info(
-                    "Structured output requires xgrammar. "
-                    "Reinstall with: brew reinstall omlx --with-grammar"
-                )
-            else:
-                logger.info(
-                    "Structured output requires xgrammar. "
-                    "Install with: pip install 'omlx[grammar]'"
-                )
-        return self._grammar_compiler
-
-    @property
-    def prefix_cache_enabled(self) -> bool:
-        """True when the scheduler has a BlockAwarePrefixCache wired up."""
-        if self._engine is None:
-            return False
-        try:
-            return self._engine.engine.scheduler.block_aware_cache is not None
-        except AttributeError:
-            return False
+        return super().grammar_compiler
 
     def _detect_diffusion_family(self) -> str | None:
         """Route canvas diffusion models to the serial generation lane."""
@@ -2282,143 +2128,22 @@ class VLMBatchedEngine(BaseEngine):
                     self._model_name,
                 )
 
-        # MoE expert offload for the VLM path: Gemma 4 checkpoints are
-        # detected as VLMs, so this — not BatchedEngine — is their default
-        # engine. Same sequence as batched.py: wrap on the MLX executor
-        # BEFORE materialize so non-resident experts never load.
-        moe_offload_wrapped = 0
-        offload_stats = offload_release = offload_restore = None
-        offload_releasable = None
-        if getattr(self._model_settings, "moe_expert_offload_enabled", False):
-            from ..patches.moe_expert_offload import (
-                apply_moe_expert_offload,
-                materialize_offload_state,
-                moe_offload_caches,
-                moe_offload_stats,
-                releasable_moe_offload_bytes,
-                release_moe_offload_slots,
-                restore_moe_offload_slots,
-            )
-
-            fraction = float(
-                getattr(
-                    self._model_settings,
-                    "moe_expert_offload_resident_fraction",
-                    0.25,
-                )
-            )
-            # glm5_next Lightning MTP: the draft head's experts stay resident
-            # while the backbone streams (run_in_executor takes no kwargs,
-            # so bind with partial).
-            moe_offload_wrapped = await loop.run_in_executor(
-                get_mlx_executor(),
-                functools.partial(
-                    apply_moe_expert_offload,
-                    mtp_resident=bool(
-                        getattr(self._model_settings, "mtp_enabled", False)
-                    ),
-                ),
-                self._vlm_model,
-                self._model_name,
-                fraction,
-            )
-            if moe_offload_wrapped:
-                # The caches' slot maps and resident slots live on plain
-                # attributes outside the module tree, so the lazy-state
-                # materialization below never reaches them; left lazy they
-                # stay bound to the loader stream and the first request from
-                # an inference thread dies with "There is no Stream(gpu, N)
-                # in current thread". Same executor as the apply, so the
-                # arrays realize on the stream that created them.
-                await loop.run_in_executor(
-                    get_mlx_executor(),
-                    materialize_offload_state,
-                    self._vlm_model,
-                )
-                caches = moe_offload_caches(self._vlm_model)
-                offload_stats = functools.partial(moe_offload_stats, caches=caches)
-                offload_release = functools.partial(release_moe_offload_slots, caches)
-                offload_restore = functools.partial(restore_moe_offload_slots, caches)
-                offload_releasable = functools.partial(
-                    releasable_moe_offload_bytes, caches
-                )
+        offload_hooks = await self._apply_moe_expert_offload(self._vlm_model, loop)
+        moe_offload_wrapped = offload_hooks[0]
+        offload_rest = offload_hooks[1:]
         self._moe_offload_wrapped = moe_offload_wrapped
 
-        # Materialize lazy buffers (RoPE freqs, vision/audio towers) on the
-        # loader thread so per-engine inference threads can read them (#1304).
-        from ..utils.model_loading import (
-            apply_activation_fp16,
-            materialize_lazy_state,
-        )
-
-        await loop.run_in_executor(
-            get_mlx_executor(), materialize_lazy_state, self._vlm_model
-        )
-
-        await loop.run_in_executor(
-            get_mlx_executor(),
-            apply_activation_fp16,
+        await self._apply_post_offload_weight_transforms(
             self._vlm_model,
-            self._model_settings,
+            loop,
+            moe_offload_wrapped,
+            free_t5=True,
         )
-
-        # t5 ternary: free unused bias tensors to recover ~420 MB RAM.
-        # The repacked safetensors carries 2-bit biases for format compat;
-        # the t5 symmetric kernel (scale*(q-1)) never reads them.
-        try:
-            from ..patches.bonsai_t5_load import free_t5_biases
-
-            freed = await loop.run_in_executor(
-                get_mlx_executor(), free_t5_biases, self._vlm_model
-            )
-            if freed > 0:
-                logger.info(
-                    "t5 bias tensors freed: %.0f MB recovered", freed / 1e6
-                )
-        except Exception:
-            logger.debug("t5 bias free skipped", exc_info=True)
-
-        # After the fp16 recast so the adapter takes the activation dtype, and
-        # before the fusions and packers that replace the projections.
-        lora_path = getattr(self._model_settings, "lora_adapter", None)
-        if lora_path:
-            wrapped = await loop.run_in_executor(
-                get_mlx_executor(), apply_adapter, self._vlm_model, lora_path
-            )
-            logger.info("LoRA adapter %s: %d projections", lora_path, wrapped)
-
-        # Supported MoE gate+up regroup: concatenate the routed experts'
-        # gate and up projections so decode runs 2 gather_qmm launches per
-        # MoE layer instead of 3 (issue #2238). Bit-exact; also swaps the
-        # mlx-vlm target-verify helper for a fused-aware version. Runs on
-        # the MLX executor because it rewrites weights in place.
-        if getattr(self, "_moe_offload_wrapped", 0):
-            logger.info(
-                "moe expert offload active (%d layers): skipping gate/up "
-                "fusion on the VLM path",
-                self._moe_offload_wrapped,
-            )
-        elif (
-            getattr(self._model_settings, "moe_gate_up_fusion_enabled", True)
-            is not False
-        ):
-            try:
-                from ..patches.moe_gate_up_fusion import apply_moe_gate_up_fusion
-
-                await loop.run_in_executor(
-                    get_mlx_executor(),
-                    apply_moe_gate_up_fusion,
-                    self._vlm_model,
-                )
-            except Exception:
-                logger.debug("MoE gate+up fusion not applied", exc_info=True)
 
         # Qwen ANE prefill compiles its slices from the stock QuantizedLinear
-        # layout, so build them before the packed projections replace it. The
-        # class hooks are installed later, outside the other Qwen class patches.
+        # layout, so build them before the packed projections replace it.
         ane_count = 0
         requested_ane_sequence_length = 2048
-        # A8 and ANE prefill read affine weights; oQh linears have none.
         oqh = is_oqh_checkpoint(self._model_name)
         ane_on = getattr(self._model_settings, "qwen35_ane_prefill_enabled", False)
         if ane_on and oqh:
@@ -2437,111 +2162,15 @@ class VLMBatchedEngine(BaseEngine):
                         2048,
                     )
                 )
-
-                def _enable_ane_prefill():
-                    return enable_qwen35_ane_prefill(
-                        self._vlm_model,
-                        sequence_length=requested_ane_sequence_length,
-                        tail_padding_min_tokens=int(
-                            getattr(
-                                self._model_settings,
-                                "qwen35_ane_prefill_tail_padding_min_tokens",
-                                0,
-                            )
-                            or 0
-                        ),
-                        fraction=ane_fraction,
-                        max_layers=getattr(
-                            self._model_settings,
-                            "qwen35_ane_prefill_max_layers",
-                            64,
-                        ),
-                        gdn=getattr(
-                            self._model_settings,
-                            "qwen35_ane_prefill_gdn",
-                            True,
-                        ),
-                        gdn_fraction=getattr(
-                            self._model_settings,
-                            "qwen35_ane_prefill_gdn_fraction",
-                            0.50,
-                        ),
-                        gdn_max_layers=getattr(
-                            self._model_settings,
-                            "qwen35_ane_prefill_gdn_max_layers",
-                            48,
-                        ),
-                        dual_ane=getattr(
-                            self._model_settings,
-                            "qwen35_ane_prefill_dual_ane",
-                            True,
-                        ),
-                        ane_down_fraction=(
-                            ane_fraction
-                            if getattr(
-                                self._model_settings,
-                                "qwen35_ane_prefill_fused_down",
-                                False,
-                            )
-                            else 0.0
-                        ),
-                        fused_down=getattr(
-                            self._model_settings,
-                            "qwen35_ane_prefill_fused_down",
-                            False,
-                        ),
-                        cpu_fraction=getattr(
-                            self._model_settings,
-                            "qwen35_ane_prefill_cpu_fraction",
-                            0.135,
-                        )
-                        if getattr(
-                            self._model_settings,
-                            "qwen35_ane_prefill_cpu_enabled",
-                            False,
-                        )
-                        else 0.0,
-                        cpu_down_fraction=getattr(
-                            self._model_settings,
-                            "qwen35_ane_prefill_cpu_down_fraction",
-                            0.0,
-                        )
-                        if getattr(
-                            self._model_settings,
-                            "qwen35_ane_prefill_cpu_enabled",
-                            False,
-                        )
-                        else 0.0,
-                        cpu_gdn_fraction=getattr(
-                            self._model_settings,
-                            "qwen35_ane_prefill_cpu_gdn_fraction",
-                            0.0,
-                        )
-                        if getattr(
-                            self._model_settings,
-                            "qwen35_ane_prefill_cpu_enabled",
-                            False,
-                        )
-                        else 0.0,
-                        cpu_threads=getattr(
-                            self._model_settings,
-                            "qwen35_ane_prefill_cpu_threads",
-                            8,
-                        ),
-                        cpu_shared_resource=getattr(
-                            self._model_settings,
-                            "qwen35_ane_prefill_cpu_shared_resource",
-                            True,
-                        ),
-                        install_dispatch=False,
-                        packed_projections=qwen35_packed_linear.enabled(
-                            self._vlm_model
-                        ),
-                    )
-
+                ane_kwargs = self._qwen_ane_prefill_kwargs(
+                    ane_fraction,
+                    requested_ane_sequence_length,
+                    install_dispatch=False,
+                    packed_projections=qwen35_packed_linear.enabled(self._vlm_model),
+                )
                 ane_count = await loop.run_in_executor(
                     get_mlx_executor(),
-                    _enable_ane_prefill,
+                    lambda: enable_qwen35_ane_prefill(self._vlm_model, **ane_kwargs),
                 )
             except Exception:
                 logger.warning("Qwen ANE prefill not enabled", exc_info=True)
@@ -2675,98 +2304,46 @@ class VLMBatchedEngine(BaseEngine):
             scheduler._prefill_helper_retry = self._prefill_helper.retry_if_offline
             self.configure_prefill_helper(self._model_settings)
 
-        # TurboQuant KV cache
-        scheduler.moe_offload_stats = offload_stats
-        scheduler.moe_offload_release = offload_release
-        scheduler.moe_offload_restore = offload_restore
-        scheduler.moe_offload_releasable = offload_releasable
+        self._wire_scheduler_offload_and_tq(
+            scheduler,
+            offload_rest,
+            tq_warn_glm5=True,
+            tq_log_label="KV cache compression enabled for VLM",
+        )
         # DeepSeek V4.1 keeps its expert banks outside ExpertCache; give them
         # the same sized release/restore hooks so a long prefill can borrow
         # their slots and the next decode step grows them back.
         wire_moe_offload_slot_hooks(scheduler, self._vlm_model)
-        if self._model_settings is not None:
-            tq_enabled = getattr(self._model_settings, "turboquant_kv_enabled", False)
-            if tq_enabled and self.model_type == "glm5_next":
-                logger.warning(
-                    "TurboQuant KV cache is not supported for GLM-5.3-Flash's "
-                    "composite latent/indexer cache; using the native cache layout"
-                )
-                tq_enabled = False
-            if tq_enabled:
-                from ..patches.turboquant_attention import (
-                    apply_turboquant_attention_patch,
-                )
+        self._apply_common_attention_and_moe_patches()
 
-                apply_turboquant_attention_patch()
-                tq_bits = float(getattr(self._model_settings, "turboquant_kv_bits", 4))
-                scheduler._turboquant_kv_bits = tq_bits
-                scheduler._turboquant_kv_scheme = getattr(
-                    self._model_settings, "turboquant_kv_scheme", "turboquant"
-                )
-                scheduler._turboquant_skip_last = getattr(
-                    self._model_settings, "turboquant_skip_last", True
-                )
-                scheduler._set_model_info_for_monitor()
-                logger.info(
-                    "KV cache compression enabled for VLM: %s, %s bits",
-                    scheduler._turboquant_kv_scheme,
-                    tq_bits,
-                )
-
-        # head_dim=256 long-context prefill -> O(L) tiled SDPA kernel. See
-        # batched.py for rationale. Passthrough-safe; strictly gated route.
-        if getattr(self._model_settings, "sdpa256_prefill_enabled", True) is not False:
-            try:
-                from ..patches.sdpa256_attention import (
-                    apply_sdpa256_attention_patch,
-                )
-
-                apply_sdpa256_attention_patch()
-            except Exception:
-                logger.debug("sdpa256 attention patch not applied", exc_info=True)
-
-        # Qwen3.5/3.6 head_dim=256 causal prefill -> native steel FA kernel.
-        # Installed after sdpa256 so matched Qwen dense attention takes the
-        # simdgroup-MMA path, while unsupported cases fall through unchanged.
-        if (
-            getattr(self._model_settings, "fa256_steel_prefill_enabled", True)
-            is not False
+        for mod_path, fn_name, label in (
+            (
+                "..patches.qwen35_gdn_prework",
+                "apply_qwen35_gdn_prework_patch",
+                "Qwen GDN prework",
+            ),
+            (
+                "..patches.qwen35_verify_sdpa_split",
+                "apply_qwen35_verify_sdpa_split_patch",
+                "Qwen verify-split attention",
+            ),
+            (
+                "..patches.qwen35_moe_routed_decode",
+                "apply_qwen35_moe_routed_decode_patch",
+                "Qwen MoE routed decode",
+            ),
+            (
+                "..patches.qwen35_padded_row_attention",
+                "apply_qwen35_padded_row_attention_patch",
+                "qwen3_5 padded-row attention",
+            ),
         ):
             try:
-                from ..patches.qwen35_fa256_attention import (
-                    apply_qwen35_fa256_attention_patch,
-                )
-
-                apply_qwen35_fa256_attention_patch()
+                mod = importlib.import_module(mod_path, package=__package__)
+                getattr(mod, fn_name)()
             except Exception:
-                logger.debug("Qwen FA-256 steel patch not applied", exc_info=True)
+                logger.debug("%s patch not applied", label, exc_info=True)
 
-        # Qwen3.5/3.6 verify-width GDN prework -> one fused Metal launch
-        # (conv+SiLU+split+RMS+scale+conv-state), bit-exact to the chain.
-        try:
-            from ..patches.qwen35_gdn_prework import (
-                apply_qwen35_gdn_prework_patch,
-            )
-
-            apply_qwen35_gdn_prework_patch()
-        except Exception:
-            logger.debug("Qwen GDN prework patch not applied", exc_info=True)
-
-        # Qwen3.5/3.6 verify-width (MTP target-verify) attention -> chunked
-        # causal vector-kernel calls instead of the per-row SDPA loop.
-        try:
-            from ..patches.qwen35_verify_sdpa_split import (
-                apply_qwen35_verify_sdpa_split_patch,
-            )
-
-            apply_qwen35_verify_sdpa_split_patch()
-        except Exception:
-            logger.debug(
-                "Qwen verify-split attention patch not applied", exc_info=True
-            )
-
-        # Qwen3.5/3.6 Gated DeltaNet prefill -> optimized Metal kernel.
-        # Decode and masked paths keep the original mlx-vlm kernel.
         gdn_prefill_enabled = getattr(
             self._model_settings,
             "gdn_prefill_enabled",
@@ -2774,16 +2351,12 @@ class VLMBatchedEngine(BaseEngine):
         )
         if gdn_prefill_enabled is not False:
             try:
-                from ..patches.qwen35_gdn_chunked import (
-                    apply_qwen35_gdn_prefill_patch,
-                )
+                from ..patches.qwen35_gdn_chunked import apply_qwen35_gdn_prefill_patch
 
                 apply_qwen35_gdn_prefill_patch()
             except Exception:
                 logger.debug("GDN prefill patch not applied", exc_info=True)
 
-        # Qwen3.5/3.6 q4 MLP prefill -> native qmm tile tuned for long batches.
-        # Decode and target-verify paths keep the original QuantizedLinear.
         if (
             getattr(self._model_settings, "qwen35_q4_mlp_prefill_enabled", True)
             is not False
@@ -2797,69 +2370,27 @@ class VLMBatchedEngine(BaseEngine):
 
                 apply_qwen35_q4_mlp_patch()
                 apply_qwen35_q4_prefill_linear_patch(self._vlm_model)
-                # Muse Glimmer rides the same native qmm tile (MLP plus the
-                # q/gate/o attention projections); no-op unless the muse
-                # compat patch installed the vendored module.
                 apply_muse_glimmer_q4_prefill_patch()
             except Exception:
                 logger.debug("Qwen q4 MLP prefill patch not applied", exc_info=True)
 
-        # Flint MoE decode: sigmoid top-k routing and the weighted combine
-        # (plus shared expert and residual) in one launch each per layer.
-        if self.model_type == "flint":
-            try:
-                from ..patches.flint_decode import apply_flint_decode_patch
+        for model_types, mod_path, fn_name, label in (
+            (("flint",), "..patches.flint_decode", "apply_flint_decode_patch", "Flint decode"),
+            (("gemma4",), "..patches.gemma4_moe_decode", "apply_gemma4_moe_decode_patch", "Gemma 4 MoE decode"),
+            (
+                ("lfm3", "lfm3_vl", "lfm3_audio", "lfm3_omni"),
+                "..patches.lfm3_rope",
+                "apply_lfm3_rope_patch",
+                "LFM3 fast RoPE",
+            ),
+        ):
+            if self.model_type in model_types:
+                try:
+                    mod = importlib.import_module(mod_path, package=__package__)
+                    getattr(mod, fn_name)()
+                except Exception:
+                    logger.debug("%s patch not applied", label, exc_info=True)
 
-                apply_flint_decode_patch()
-            except Exception:
-                logger.debug("Flint decode patch not applied", exc_info=True)
-
-        # Gemma 4 MoE (26B-A4B): top-k routing and the weighted combine in one
-        # launch each per layer, for decode and speculative verify rows.
-        if self.model_type == "gemma4":
-            try:
-                from ..patches.gemma4_moe_decode import apply_gemma4_moe_decode_patch
-
-                apply_gemma4_moe_decode_patch()
-            except Exception:
-                logger.debug("Gemma 4 MoE decode patch not applied", exc_info=True)
-
-        # LFM3 text tower (shared by LFM3, -VL, -Audio and -Omni): one-launch
-        # RoPE instead of about fifteen array ops per q/k call.
-        if self.model_type in ("lfm3", "lfm3_vl", "lfm3_audio", "lfm3_omni"):
-            try:
-                from ..patches.lfm3_rope import apply_lfm3_rope_patch
-
-                apply_lfm3_rope_patch()
-            except Exception:
-                logger.debug("LFM3 fast RoPE patch not applied", exc_info=True)
-
-        # Qwen MoE decode router: fuse the top-k select + renormalize chain
-        # into one launch for short rows (decode + MTP verify widths).
-        try:
-            from ..patches.qwen35_moe_router import (
-                apply_qwen35_moe_router_patch,
-            )
-
-            apply_qwen35_moe_router_patch()
-        except Exception:
-            logger.debug("Qwen MoE router patch not applied", exc_info=True)
-
-        # One-token routed experts: gate+up/SwiGLU and down/weighted-sum in
-        # two launches instead of five (bit-identical; needs the router patch).
-        try:
-            from ..patches.qwen35_moe_routed_decode import (
-                apply_qwen35_moe_routed_decode_patch,
-            )
-
-            apply_qwen35_moe_routed_decode_patch()
-        except Exception:
-            logger.debug("Qwen MoE routed decode patch not applied", exc_info=True)
-
-        # oQ mixed-bit QxA8 prefill kernels. Gated on the per-model setting
-        # because it quantizes activations to INT8, which changes numerics;
-        # the patch itself falls through for anything it cannot route.
-        # DeepSeek V4.1 applies the setting in its own loader.
         a8_on = a8_prefill_on(self._model_settings)
         if a8_on and oqh:
             logger.warning("A8 prefill does not read oQh weights; it stays off")
@@ -2875,9 +2406,6 @@ class VLMBatchedEngine(BaseEngine):
             try:
                 from ..patches.qwen35_oq_a8 import apply_qwen35_oq_a8_patch
 
-                # The model itself is what gets opted in: the patch tags its
-                # modules, so a model loaded with the setting off is never
-                # routed even though the class wrapper is process-wide.
                 apply_qwen35_oq_a8_patch(
                     self._vlm_model,
                     min_tokens=int(
@@ -2900,8 +2428,6 @@ class VLMBatchedEngine(BaseEngine):
                         scheduler,
                         requested_ane_sequence_length,
                     )
-                    # Price the compiled program weights off the full model
-                    # so admission charges them while the banks are resident.
                     monitor = getattr(scheduler, "memory_monitor", None)
                     if monitor is not None:
                         monitor.set_ane_prefill_transient_bytes(
@@ -2909,47 +2435,6 @@ class VLMBatchedEngine(BaseEngine):
                         )
             except Exception:
                 logger.warning("Qwen ANE prefill not enabled", exc_info=True)
-
-        # Qwen3.5/3.6 sparse MoE prefill -> native weighted-sum after sorted
-        # SwitchGLU. Decode and target-verify keep the original path.
-        if (
-            getattr(self._model_settings, "qwen35_moe_weighted_sum_enabled", True)
-            is not False
-        ):
-            try:
-                from ..patches.qwen35_moe_weighted_sum import (
-                    apply_qwen35_moe_weighted_sum_patch,
-                )
-
-                apply_qwen35_moe_weighted_sum_patch()
-            except Exception:
-                logger.debug(
-                    "Qwen MoE weighted-sum patch not applied", exc_info=True
-                )
-
-        if (
-            getattr(self._model_settings, "qwen35_ragged_decode_fallback_enabled", True)
-            is not False
-        ):
-            try:
-                from ..patches.qwen35_ragged_decode import (
-                    apply_qwen35_ragged_decode_patch,
-                )
-
-                apply_qwen35_ragged_decode_patch()
-            except Exception:
-                logger.debug("qwen3_5 ragged decode patch not applied", exc_info=True)
-
-        # Padded batches the ragged/verify kernels refuse -> batch-1 attention
-        # per row. Applied after the patches above so it wraps them.
-        try:
-            from ..patches.qwen35_padded_row_attention import (
-                apply_qwen35_padded_row_attention_patch,
-            )
-
-            apply_qwen35_padded_row_attention_patch()
-        except Exception:
-            logger.debug("qwen3_5 padded-row attention patch not applied", exc_info=True)
         scheduler.refresh_ssd_layer_signature()
 
         draft_path = specprefill_draft(self._model_settings)
@@ -3021,10 +2506,6 @@ class VLMBatchedEngine(BaseEngine):
             drafter.block_size,
             drafter.target_layer_ids,
         )
-
-    @property
-    def dflash_drafter(self) -> Any | None:
-        return self._dflash_drafter
 
     def configure_prefill_helper(self, settings: Any) -> None:
         """Apply the model's Prefill Accelerator choice without a reload."""
@@ -4933,110 +4414,39 @@ class VLMBatchedEngine(BaseEngine):
             # Text-only (no images in this message)
             return token_ids, None, None, None, 0, []
 
-    def _apply_chat_template(
+    def _prepare_template_kwargs_hook(
         self,
+        template_kwargs: dict[str, Any],
         messages: list[dict[str, Any]],
-        tools: list[dict] | None = None,
-        chat_template_kwargs: dict[str, Any] | None = None,
-        is_partial: bool | None = None,
-        add_generation_prompt: bool | None = None,
+        tools: list[dict] | None,
+        is_partial: bool,
+    ) -> None:
+        _apply_template_thinking_mode(self.model_type, template_kwargs)
+
+    def _on_missing_chat_template(
+        self,
+        exc: ValueError,
+        messages: list[dict[str, Any]],
+        is_partial: bool,
+        add_generation_prompt: bool,
     ) -> str:
-        """Apply chat template for text-only messages (no images).
+        if not _is_missing_chat_template_error(exc):
+            raise exc
+        from mlx_vlm.prompt_utils import get_chat_template
 
-        Args:
-            is_partial: Explicit partial-mode signal from the API server.
-                ``True``/``False`` — the server has already decided; the
-                ``partial`` key is cleaned from message dicts but no detection
-                is performed.  ``None`` (default) — auto-detect from messages
-                for direct engine callers.
-            add_generation_prompt: Overrides the partial-derived default, used
-                to render the same messages without the generation prompt.
-        """
-        if hasattr(self._tokenizer, "apply_chat_template"):
-            if is_partial is None:
-                is_partial = detect_and_strip_partial(messages)
-            else:
-                # Server already resolved partial; just clean residual keys
-                # so the chat template never sees the non-standard field.
-                for msg in messages:
-                    msg.pop("partial", None)
-            if add_generation_prompt is None:
-                add_generation_prompt = not is_partial
-            template_kwargs = {
-                "tokenize": False,
-                "add_generation_prompt": add_generation_prompt,
-            }
-            if is_partial:
-                template_kwargs["continue_final_message"] = True
-            if tools:
-                template_kwargs["tools"] = tools
-            if self._enable_thinking is not None:
-                template_kwargs["enable_thinking"] = self._enable_thinking
-            if chat_template_kwargs:
-                template_kwargs.update(chat_template_kwargs)
-            _apply_template_thinking_mode(self.model_type, template_kwargs)
-
-            try:
-                return apply_chat_template_with_reasoning_effort_fallback(
-                    self._tokenizer,
-                    messages,
-                    template_kwargs,
-                    is_harmony=self.model_type == "gpt_oss",
-                )
-            except TypeError:
-                if chat_template_kwargs:
-                    for key in chat_template_kwargs:
-                        template_kwargs.pop(key, None)
-                template_kwargs.pop("tools", None)
-                template_kwargs.pop("enable_thinking", None)
-                return self._tokenizer.apply_chat_template(messages, **template_kwargs)
-            except ValueError as exc:
-                if not _is_missing_chat_template_error(exc):
-                    raise
-                # Tokenizer exposes apply_chat_template but has no chat_template
-                # set (e.g. raw baidu/Unlimited-OCR ships none). Fall back to
-                # mlx-vlm's plain-message rendering, matching the vision path.
-                from mlx_vlm.prompt_utils import get_chat_template
-
-                if is_partial:
-                    logger.warning(
-                        "Partial mode requested but %s exposes no chat "
-                        "template; mlx-vlm plain rendering always starts a "
-                        "new assistant turn, so the final message will not "
-                        "be continued.",
-                        self._model_name,
-                    )
-                return get_chat_template(
-                    self._processor,
-                    messages,
-                    add_generation_prompt=add_generation_prompt,
-                )
-        else:
-            prompt = "\n".join(f"{m['role']}: {m['content']}" for m in messages)
-            return prompt + "\nassistant:"
-
-    @staticmethod
-    def _pop_specprefill_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
-        """Pop SpecPrefill per-request overrides out of ``kwargs``.
-
-        The engine's ``add_request`` accepts these as dedicated arguments, so
-        they must be forwarded explicitly rather than left in ``**kwargs``.
-        Shared by ``generate`` and ``stream_generate`` so both request paths
-        honour SpecPrefill overrides identically.
-        """
-        specprefill_kwargs: dict[str, Any] = {}
-        for key in (
-            "specprefill",
-            "specprefill_keep_pct",
-            "specprefill_threshold",
-            "specprefill_system_end",
-            "generation_prompt_text",
-            "generation_prompt_persists",
-            "system_prefix_ids",
-        ):
-            if kwargs.get(key) is not None:
-                specprefill_kwargs[key] = kwargs.pop(key)
-        return specprefill_kwargs
+        if is_partial:
+            logger.warning(
+                "Partial mode requested but %s exposes no chat "
+                "template; mlx-vlm plain rendering always starts a "
+                "new assistant turn, so the final message will not "
+                "be continued.",
+                self._model_name,
+            )
+        return get_chat_template(
+            self._processor,
+            messages,
+            add_generation_prompt=add_generation_prompt,
+        )
 
     def _inject_specprefill_system_end(
         self,
@@ -5080,6 +4490,80 @@ class VLMBatchedEngine(BaseEngine):
             except Exception as e:
                 logger.debug(f"SpecPrefill: system_end calc failed: {e}")
 
+    @staticmethod
+    async def _collect_diffusion_stream(
+        stream: AsyncIterator[GenerationOutput],
+    ) -> GenerationOutput:
+        full_text = ""
+        last_output: GenerationOutput | None = None
+        async for output in stream:
+            full_text += output.new_text
+            last_output = output
+        if last_output is None:
+            return GenerationOutput(text="", prompt_tokens=0, completion_tokens=0)
+        return GenerationOutput(
+            text=full_text,
+            prompt_tokens=last_output.prompt_tokens,
+            completion_tokens=last_output.completion_tokens,
+            finish_reason=last_output.finish_reason,
+            cached_tokens=0,
+        )
+
+    def _build_vlm_sampling_params(
+        self,
+        *,
+        max_tokens: int,
+        temperature: float,
+        top_p: float,
+        top_k: int,
+        min_p: float,
+        repetition_penalty: float,
+        presence_penalty: float,
+        stop: list[str] | None,
+        kwargs: dict[str, Any],
+    ) -> Any:
+        extra_stop_ids: list[int] = []
+        if self.is_ocr_model:
+            extra_stop_ids = self._resolve_ocr_stop_token_ids()
+        return self._build_sampling_params(
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            min_p=min_p,
+            repetition_penalty=repetition_penalty,
+            presence_penalty=presence_penalty,
+            stop=stop,
+            kwargs=kwargs,
+            stop_token_ids=extra_stop_ids or None,
+        )
+
+    async def _prepare_vlm_chat_inputs(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict] | None,
+        kwargs: dict[str, Any],
+    ) -> tuple[Any, Any, Any, Any, int, list[tuple[int, str]]]:
+        loop = asyncio.get_running_loop()
+        ct_kwargs = kwargs.get("chat_template_kwargs")
+        partial = kwargs.get("is_partial")
+        result = await loop.run_in_executor(
+            self._engine._mlx_executor,
+            self._process_chat_messages,
+            messages,
+            tools,
+            kwargs,
+        )
+        self._inject_specprefill_system_end(messages, result[0], kwargs)
+        self._populate_chat_prompt_metadata(
+            messages,
+            convert_tools_for_template(tools) if tools else None,
+            ct_kwargs,
+            partial,
+            kwargs,
+        )
+        return result
+
     async def generate(
         self,
         prompt: str | list[int],
@@ -5103,70 +4587,32 @@ class VLMBatchedEngine(BaseEngine):
             await self.start()
 
         if self.is_diffusion_model:
-            full_text = ""
-            last_output: GenerationOutput | None = None
-            async for output in self.stream_generate(
-                prompt,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                top_p=top_p,
-                top_k=top_k,
-                min_p=min_p,
-                repetition_penalty=repetition_penalty,
-                presence_penalty=presence_penalty,
-                stop=stop,
-                **kwargs,
-            ):
-                full_text += output.new_text
-                last_output = output
-            if last_output is None:
-                return GenerationOutput(text="", prompt_tokens=0, completion_tokens=0)
-            return GenerationOutput(
-                text=full_text,
-                prompt_tokens=last_output.prompt_tokens,
-                completion_tokens=last_output.completion_tokens,
-                finish_reason=last_output.finish_reason,
-                cached_tokens=0,
+            return await self._collect_diffusion_stream(
+                self.stream_generate(
+                    prompt,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    top_p=top_p,
+                    top_k=top_k,
+                    min_p=min_p,
+                    repetition_penalty=repetition_penalty,
+                    presence_penalty=presence_penalty,
+                    stop=stop,
+                    **kwargs,
+                )
             )
 
-        # OCR models: add extra stop token IDs to prevent degeneration.
-        # Sampling params (temperature, repetition_penalty, max_tokens) are
-        # resolved by get_sampling_params() with OCR defaults as a fallback
-        # layer, so admin/API overrides are respected.
-        extra_stop_ids: list[int] = []
-        if self.is_ocr_model:
-            extra_stop_ids = self._resolve_ocr_stop_token_ids()
-
-        from ..request import SamplingParams
-
-        sampling_params = SamplingParams(
+        sampling_params = self._build_vlm_sampling_params(
             max_tokens=max_tokens,
             temperature=temperature,
             top_p=top_p,
             top_k=top_k,
             min_p=min_p,
-            xtc_probability=kwargs.get("xtc_probability", 0.0),
-            xtc_threshold=kwargs.get("xtc_threshold", 0.1),
             repetition_penalty=repetition_penalty,
-            repetition_context_size=kwargs.get("repetition_context_size"),
-            no_repeat_ngram_size=kwargs.get("no_repeat_ngram_size", 0),
-            ngram_window=kwargs.get("ngram_window", 0),
             presence_penalty=presence_penalty,
-            frequency_penalty=kwargs.get("frequency_penalty", 0.0),
-            stop=stop or [],
-            ignore_eos=bool(kwargs.get("ignore_eos", False)),
-            stop_token_ids=extra_stop_ids or None,
-            thinking_budget=kwargs.get("thinking_budget", None),
-            compiled_grammar=kwargs.get("compiled_grammar", None),
-            seed=kwargs.get("seed", None),
-            stop_skips_reasoning=kwargs.get("stop_skips_reasoning", False),
-            logits_observer=kwargs.get("logits_observer"),
-            logprobs=bool(kwargs.get("logprobs", False)),
-            top_logprobs=kwargs.get("top_logprobs"),
+            stop=stop,
+            kwargs=kwargs,
         )
-
-        # SpecPrefill: forward per-request overrides to the engine, mirroring
-        # stream_generate so the non-streaming path is not silently ignored.
         specprefill_kwargs = self._pop_specprefill_kwargs(kwargs)
         tools = kwargs.pop("tools", None)
 
@@ -5184,19 +4630,7 @@ class VLMBatchedEngine(BaseEngine):
             preserve_reasoning=bool(kwargs.get("preserve_reasoning", False)),
             **specprefill_kwargs,
         )
-
-        text = clean_special_tokens(output.output_text)
-
-        return GenerationOutput(
-            text=text,
-            prompt_tokens=output.prompt_tokens,
-            completion_tokens=output.completion_tokens,
-            finish_reason=output.finish_reason,
-            tool_calls=output.tool_calls,
-            logprobs=output.logprobs,
-            cached_tokens=output.cached_tokens,
-            first_token_at=output.first_token_at,
-        )
+        return self._to_generation_output(output)
 
     async def stream_generate(
         self,
@@ -5253,110 +4687,39 @@ class VLMBatchedEngine(BaseEngine):
                 yield output
             return
 
-        # OCR models: add extra stop token IDs to prevent degeneration.
-        # Sampling params (temperature, repetition_penalty, max_tokens) are
-        # resolved by get_sampling_params() with OCR defaults as a fallback
-        # layer, so admin/API overrides are respected.
-        extra_stop_ids: list[int] = []
-        if self.is_ocr_model:
-            extra_stop_ids = self._resolve_ocr_stop_token_ids()
-
-        from ..request import SamplingParams
-
-        sampling_params = SamplingParams(
+        sampling_params = self._build_vlm_sampling_params(
             max_tokens=max_tokens,
             temperature=temperature,
             top_p=top_p,
             top_k=top_k,
             min_p=min_p,
-            xtc_probability=kwargs.get("xtc_probability", 0.0),
-            xtc_threshold=kwargs.get("xtc_threshold", 0.1),
             repetition_penalty=repetition_penalty,
-            repetition_context_size=kwargs.get("repetition_context_size"),
-            no_repeat_ngram_size=kwargs.get("no_repeat_ngram_size", 0),
-            ngram_window=kwargs.get("ngram_window", 0),
             presence_penalty=presence_penalty,
-            frequency_penalty=kwargs.get("frequency_penalty", 0.0),
-            stop=stop or [],
-            ignore_eos=bool(kwargs.get("ignore_eos", False)),
-            stop_token_ids=extra_stop_ids or None,
-            thinking_budget=kwargs.get("thinking_budget", None),
-            compiled_grammar=kwargs.get("compiled_grammar", None),
-            seed=kwargs.get("seed", None),
-            stop_skips_reasoning=kwargs.get("stop_skips_reasoning", False),
-            logits_observer=kwargs.get("logits_observer"),
-            logprobs=bool(kwargs.get("logprobs", False)),
-            top_logprobs=kwargs.get("top_logprobs"),
+            stop=stop,
+            kwargs=kwargs,
         )
-
-        # SpecPrefill: pass per-request overrides
         specprefill_kwargs = self._pop_specprefill_kwargs(kwargs)
         tools = kwargs.pop("tools", None)
 
-        engine = self._engine
-        request_id = await engine.add_request(
-            prompt=prompt,
-            sampling_params=sampling_params,
-            request_id=kwargs.pop("_request_id", None),
-            vlm_inputs_embeds=vlm_inputs_embeds,
-            vlm_extra_kwargs=vlm_extra_kwargs,
-            vlm_image_hash=vlm_image_hash,
-            vlm_cache_key_start=vlm_cache_key_start,
-            vlm_cache_key_ranges=vlm_cache_key_ranges,
-            skip_cache_store=bool(kwargs.get("skip_cache_store", False)),
-            preserve_reasoning=bool(kwargs.get("preserve_reasoning", False)),
-            benchmark_trace=bool(kwargs.get("benchmark_trace", False)),
-            benchmark_ane_sequence_length=int(
-                kwargs.get("benchmark_ane_sequence_length", 0) or 0
-            ),
-            tools=tools,
-            **specprefill_kwargs,
-        )
-
-        finished_normally = False
-        try:
-            async for output in engine.stream_outputs(request_id):
-                text = clean_special_tokens(output.output_text)
-
-                if output.finished:
-                    finished_normally = True
-
-                yield GenerationOutput(
-                    text=text,
-                    new_text=output.new_text,
-                    prompt_tokens=output.prompt_tokens,
-                    completion_tokens=output.completion_tokens,
-                    finished=output.finished,
-                    finish_reason=output.finish_reason,
-                    tool_calls=output.tool_calls,
-                    logprobs=output.logprobs,
-                    cached_tokens=output.cached_tokens,
-                    generated_at=getattr(output, "generated_at", None),
-                    generated_until=getattr(output, "generated_until", None),
-                    first_token_at=getattr(output, "first_token_at", None),
-                    benchmark_prefill_chunks=(
-                        list(chunks)
-                        if (chunks := getattr(output, "benchmark_prefill_chunks", []))
-                        else []
-                    ),
-                    benchmark_requested_steps=(
-                        list(steps)
-                        if (steps := getattr(output, "benchmark_requested_steps", []))
-                        else []
-                    ),
-                    benchmark_boundary_enabled=bool(
-                        getattr(output, "benchmark_boundary_enabled", False)
-                    ),
-                    benchmark_cache_block_size=int(
-                        getattr(output, "benchmark_cache_block_size", 0) or 0
-                    ),
-                )
-        except GeneratorExit:
-            logger.info(f"[vlm_stream_generate] GeneratorExit for request {request_id}")
-        finally:
-            if not finished_normally:
-                logger.info(f"[vlm_stream_generate] Aborting request {request_id}")
-                await engine.abort_request(request_id)
+        async with contextlib.aclosing(
+            self._stream_core_outputs(
+                prompt=prompt,
+                sampling_params=sampling_params,
+                tools=tools,
+                specprefill_kwargs=specprefill_kwargs,
+                kwargs=kwargs,
+                log_tag="vlm_stream_generate",
+                extra_add_request_kwargs={
+                    "vlm_inputs_embeds": vlm_inputs_embeds,
+                    "vlm_extra_kwargs": vlm_extra_kwargs,
+                    "vlm_image_hash": vlm_image_hash,
+                    "vlm_cache_key_start": vlm_cache_key_start,
+                    "vlm_cache_key_ranges": vlm_cache_key_ranges,
+                },
+            )
+        ) as core_outputs:
+            async for output in core_outputs:
+                yield output
 
     async def chat(
         self,
@@ -5376,36 +4739,21 @@ class VLMBatchedEngine(BaseEngine):
             await self.start()
 
         if self.is_diffusion_model:
-            full_text = ""
-            last_output: GenerationOutput | None = None
-            async for output in self.stream_chat(
-                messages,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                top_p=top_p,
-                top_k=top_k,
-                min_p=min_p,
-                repetition_penalty=repetition_penalty,
-                presence_penalty=presence_penalty,
-                tools=tools,
-                **kwargs,
-            ):
-                full_text += output.new_text
-                last_output = output
-            if last_output is None:
-                return GenerationOutput(text="", prompt_tokens=0, completion_tokens=0)
-            return GenerationOutput(
-                text=full_text,
-                prompt_tokens=last_output.prompt_tokens,
-                completion_tokens=last_output.completion_tokens,
-                finish_reason=last_output.finish_reason,
-                cached_tokens=0,
+            return await self._collect_diffusion_stream(
+                self.stream_chat(
+                    messages,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    top_p=top_p,
+                    top_k=top_k,
+                    min_p=min_p,
+                    repetition_penalty=repetition_penalty,
+                    presence_penalty=presence_penalty,
+                    tools=tools,
+                    **kwargs,
+                )
             )
 
-        loop = asyncio.get_running_loop()
-        # _process_chat_messages pops these; the tail marker needs them too.
-        ct_kwargs = kwargs.get("chat_template_kwargs")
-        partial = kwargs.get("is_partial")
         (
             prompt,
             vlm_embeds,
@@ -5413,25 +4761,7 @@ class VLMBatchedEngine(BaseEngine):
             image_hash,
             image_cache_key_start,
             image_cache_key_ranges,
-        ) = await loop.run_in_executor(
-            self._engine._mlx_executor,
-            self._process_chat_messages,
-            messages,
-            tools,
-            kwargs,
-        )
-
-        # SpecPrefill: protect the system-prompt region, mirroring stream_chat.
-        self._inject_specprefill_system_end(messages, prompt, kwargs)
-        generation_prompt, persists = self._generation_prompt_text(ct_kwargs, partial)
-        if generation_prompt:
-            kwargs["generation_prompt_text"] = generation_prompt
-            kwargs["generation_prompt_persists"] = persists
-        system_prefix = self._system_prefix_ids(
-            messages, convert_tools_for_template(tools) if tools else None, ct_kwargs
-        )
-        if system_prefix:
-            kwargs["system_prefix_ids"] = system_prefix
+        ) = await self._prepare_vlm_chat_inputs(messages, tools, kwargs)
 
         return await self.generate(
             prompt=prompt,
@@ -5594,25 +4924,7 @@ class VLMBatchedEngine(BaseEngine):
                 kwargs=kwargs,
             )
             return
-        try:
-            num_tokens = len(self._tokenizer.encode(prompt))
-        except Exception as e:
-            logger.warning(
-                "VLMBatchedEngine.preflight_completion: tokenizer.encode "
-                "raised %s; skipping prefill memory check, real completion "
-                "path will surface the error",
-                type(e).__name__,
-            )
-            return
-        scheduler = getattr(getattr(self._engine, "engine", None), "scheduler", None)
-        if scheduler is None:
-            _warn_scheduler_unreachable_once(self, "preflight_completion")
-            return
-        await self._preflight_or_raise_with_eviction(
-            scheduler,
-            num_prompt_tokens=num_tokens,
-            request_id=request_id,
-        )
+        await super().preflight_completion(prompt, request_id=request_id, **kwargs)
 
     async def stream_chat(
         self,
@@ -5656,14 +4968,6 @@ class VLMBatchedEngine(BaseEngine):
                 yield output
             return
 
-        # Run vision encoding on the MLX executor thread to avoid blocking
-        # the event loop.  Blocking here (synchronous mx.eval) prevents
-        # uvicorn from managing HTTP keep-alive connections, causing
-        # TransferEncodingError on the next request (issue #80).
-        loop = asyncio.get_running_loop()
-        # _process_chat_messages pops these; the tail marker needs them too.
-        ct_kwargs = kwargs.get("chat_template_kwargs")
-        partial = kwargs.get("is_partial")
         (
             prompt,
             vlm_embeds,
@@ -5671,25 +4975,7 @@ class VLMBatchedEngine(BaseEngine):
             image_hash,
             image_cache_key_start,
             image_cache_key_ranges,
-        ) = await loop.run_in_executor(
-            self._engine._mlx_executor,
-            self._process_chat_messages,
-            messages,
-            tools,
-            kwargs,
-        )
-
-        # SpecPrefill: protect the system-prompt region from token dropping.
-        self._inject_specprefill_system_end(messages, prompt, kwargs)
-        generation_prompt, persists = self._generation_prompt_text(ct_kwargs, partial)
-        if generation_prompt:
-            kwargs["generation_prompt_text"] = generation_prompt
-            kwargs["generation_prompt_persists"] = persists
-        system_prefix = self._system_prefix_ids(
-            messages, convert_tools_for_template(tools) if tools else None, ct_kwargs
-        )
-        if system_prefix:
-            kwargs["system_prefix_ids"] = system_prefix
+        ) = await self._prepare_vlm_chat_inputs(messages, tools, kwargs)
 
         async for output in self.stream_generate(
             prompt=prompt,
@@ -6398,16 +5684,7 @@ class VLMBatchedEngine(BaseEngine):
             return int(self._speech_active)
         if self.is_diffusion_model:
             return int(getattr(self, "_diffusion_active_requests", 0))
-        engine_core = getattr(self, "_engine", None)
-        if engine_core is not None:
-            inner = getattr(engine_core, "engine", None)
-            if inner is not None:
-                return len(getattr(inner, "_output_collectors", {}))
-        return 0
-
-    def has_active_requests(self) -> bool:
-        """Check if the engine has active in-flight requests."""
-        return self.active_request_count() > 0
+        return super().active_request_count()
 
     def get_stats(self) -> dict[str, Any]:
         """Get engine statistics."""
@@ -6424,31 +5701,6 @@ class VLMBatchedEngine(BaseEngine):
             stats.update(self._engine.get_stats())
         return stats
 
-    def get_cache_stats(self) -> dict[str, Any] | None:
-        """Get cache statistics."""
-        if self._engine:
-            return self._engine.get_cache_stats()
-        return None
-
-    async def abort_request(
-        self,
-        request_id: str,
-        *,
-        reason: str | None = None,
-        error_code: str | None = None,
-    ) -> bool:
-        """Abort one live request; False when it is unknown or already finished."""
-        core = self._engine.engine if self._engine else None
-        if (
-            core is None
-            or request_id not in core._output_collectors
-            or request_id in core._finished_at
-        ):
-            return False
-        return await core.abort_request(
-            request_id, reason=reason, error_code=error_code
-        )
-
     async def abort_all_requests(
         self,
         *,
@@ -6461,9 +5713,4 @@ class VLMBatchedEngine(BaseEngine):
             for cancel_event in cancel_events:
                 cancel_event.set()
             return len(cancel_events)
-        if self._engine and self._engine.engine:
-            return await self._engine.engine.abort_all_requests(
-                reason=reason,
-                error_code=error_code,
-            )
-        return 0
+        return await super().abort_all_requests(reason=reason, error_code=error_code)

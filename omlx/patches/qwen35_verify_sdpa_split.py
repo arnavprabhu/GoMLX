@@ -311,27 +311,47 @@ _WIDE_PARTIAL = """
     }
 """
 
-_WIDE_COMBINE = """
+def _build_split_combine_source(mode: str) -> str:
+    if mode == "wide":
+        grid = "    int r = int(threadgroup_position_in_grid.x);\n    int qh = int(threadgroup_position_in_grid.y);"
+        n_splits = "    int n = int(params[3]);"
+        base_fn = "(s * H + qh) * 8 + r"
+        out_expr = "out[(qh * L + r) * D + d] = T_(acc / total);"
+        head = "    int L = int(params[1]);\n"
+    elif mode == "gqa":
+        grid = "    int f = int(threadgroup_position_in_grid.y);\n    int h = int(threadgroup_position_in_grid.z);"
+        n_splits = "    int n = int(params[3]);"
+        base_fn = "(s * KVH + h) * M + f"
+        out_expr = "out[((h * G + f % G) * L + r) * D + d] = T_(acc / total);"
+        head = "    constexpr int M = 8 * G;\n    int L = int(params[1]);\n    int r = f / G;\n    if (r >= L) return;\n"
+    else:
+        grid = "    int qh = int(threadgroup_position_in_grid.y);"
+        n_splits = "    int n = int(params[3]) + 1;"
+        base_fn = "s * H + qh"
+        out_expr = "out[qh * D + d] = T_(acc / total);"
+        head = ""
+    return f"""
     constexpr int D = 256;
     uint d = thread_position_in_threadgroup.x;
-    int r = int(threadgroup_position_in_grid.x);
-    int qh = int(threadgroup_position_in_grid.y);
-    int L = int(params[1]);
-    int n_splits = int(params[3]);
+{grid}
+{head}{n_splits}
     float M = -INFINITY;
-    for (int s = 0; s < n_splits; ++s)
-        M = max(M, ml_part[((s * H + qh) * 8 + r) * 2]);
+    for (int s = 0; s < n; ++s)
+        M = max(M, ml_part[({base_fn}) * 2]);
     float total = 0.0f, acc = 0.0f;
-    for (int s = 0; s < n_splits; ++s) {
-        int idx = (s * H + qh) * 8 + r;
+    for (int s = 0; s < n; ++s) {{
+        int idx = {base_fn};
         float m = ml_part[idx * 2];
         if (m == -INFINITY) continue;
         float w = exp(m - M);
         total += w * ml_part[idx * 2 + 1];
         acc += w * o_part[idx * D + d];
-    }
-    out[(qh * L + r) * D + d] = T_(acc / total);
+    }}
+    {out_expr}
 """
+
+
+_WIDE_COMBINE = _build_split_combine_source("wide")
 
 _WIDE_KERNELS: dict = {}
 _WIDE_MAX_ROWS = 8
@@ -524,32 +544,7 @@ _GQA_PARTIAL = """
     }
 """
 
-_GQA_COMBINE = """
-    constexpr int D = 256;
-    constexpr int M = 8 * G;
-    uint d = thread_position_in_threadgroup.x;
-    int f = int(threadgroup_position_in_grid.y);
-    int h = int(threadgroup_position_in_grid.z);
-    int L = int(params[1]);
-    int n = int(params[3]);
-    int r = f / G;
-    if (r >= L)
-        return;
-    float Mx = -INFINITY;
-    for (int s = 0; s < n; ++s)
-        Mx = max(Mx, ml_part[((s * KVH + h) * M + f) * 2]);
-    float total = 0.0f, acc = 0.0f;
-    for (int s = 0; s < n; ++s) {
-        int idx = (s * KVH + h) * M + f;
-        float m = ml_part[idx * 2];
-        if (m == -INFINITY)
-            continue;
-        float w = exp(m - Mx);
-        total += w * ml_part[idx * 2 + 1];
-        acc += w * o_part[idx * D + d];
-    }
-    out[((h * G + f % G) * L + r) * D + d] = T_(acc / total);
-"""
+_GQA_COMBINE = _build_split_combine_source("gqa")
 
 _GQA_KERNELS: dict = {}
 _GQA_MAX_GROUP = 8
@@ -779,25 +774,7 @@ _DECODE_PARTIAL = """
     }
 """
 
-_DECODE_COMBINE = """
-    constexpr int D = 256;
-    uint d = thread_position_in_threadgroup.x;
-    int qh = int(threadgroup_position_in_grid.y);
-    int n = int(params[3]) + 1;
-    float M = -INFINITY;
-    for (int s = 0; s < n; ++s)
-        M = max(M, ml_part[(s * H + qh) * 2]);
-    float total = 0.0f, acc = 0.0f;
-    for (int s = 0; s < n; ++s) {
-        int idx = s * H + qh;
-        float m = ml_part[idx * 2];
-        if (m == -INFINITY) continue;
-        float w = exp(m - M);
-        total += w * ml_part[idx * 2 + 1];
-        acc += w * o_part[idx * D + d];
-    }
-    out[qh * D + d] = T_(acc / total);
-"""
+_DECODE_COMBINE = _build_split_combine_source("decode")
 
 # Keys per split; measured best on M3 Ultra from 2k to 64k keys.
 _DECODE_CHUNK = 512

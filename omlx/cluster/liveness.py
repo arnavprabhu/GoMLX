@@ -36,7 +36,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .ssh_policy import cluster_ssh_options
+from .ssh_policy import run_ssh_command
 
 logger = logging.getLogger(__name__)
 
@@ -139,16 +139,13 @@ def probe_peer(
     if ssh_target in _LOOPBACK_TARGETS:
         return True
     try:
-        result = runner(
-            [
-                "ssh",
-                *cluster_ssh_options(connect_timeout=timeout),
-                ssh_target,
-                "true",
-            ],
-            capture_output=True,
+        result = run_ssh_command(
+            ssh_target,
+            "true",
+            connect_timeout=timeout,
             timeout=timeout + 2,
-            check=False,
+            text=False,
+            runner=runner,
         )
     except (OSError, subprocess.SubprocessError):
         return False
@@ -214,16 +211,13 @@ def read_remote_marker(
         )
     )
     try:
-        result = runner(
-            [
-                "ssh",
-                *cluster_ssh_options(connect_timeout=timeout),
-                ssh_target,
-                command,
-            ],
-            capture_output=True,
+        result = run_ssh_command(
+            ssh_target,
+            command,
+            connect_timeout=timeout,
             timeout=timeout + 2,
-            check=False,
+            text=False,
+            runner=runner,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return None, None, None, str(exc)

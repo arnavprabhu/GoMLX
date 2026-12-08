@@ -1,0 +1,528 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Property-based tests for Subsystem 10: Discovery, Settings, Admin & Auth (Families 10.1-10.7)."""
+
+from __future__ import annotations
+
+import json
+import math
+import shutil
+import sys
+import tempfile
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from hypothesis import given, settings, strategies as st
+from hypothesis.stateful import RuleBasedStateMachine, invariant, rule
+
+from omlx import cli
+from omlx.admin import auth, benchmark
+from omlx.admin.auth import (
+    KEY_FAILURES_PER_LOCKOUT,
+    KEY_FIRST_LOCKOUT_SECONDS,
+    KeyLockout,
+    check_api_key,
+    compare_keys,
+    create_session_token,
+    fingerprint_key,
+    validate_api_key,
+    verify_any_api_key,
+    verify_session_token,
+)
+from omlx.admin.benchmark import (
+    VALID_BATCH_SIZES,
+    VALID_PROMPT_LENGTHS,
+    BenchmarkRequest,
+    add_to_queue,
+    cleanup_old_runs,
+    clear_queue,
+    create_run,
+    get_queue,
+)
+from omlx.admin.hf_downloader import DownloadStatus, DownloadTask, _SpeedMeter
+from omlx.admin.routes import _normalize_profile_settings
+from omlx.model_discovery import (
+    detect_model_type,
+    detect_thinking_default,
+    discover_models_from_dirs,
+    estimate_model_size,
+    is_ernie5_5_release_config,
+)
+from omlx.model_settings import (
+    resolve_lora_conflicts,
+    resolve_qwen35_prefill_conflicts,
+    resolve_vlm_mtp_conflicts,
+    validate_kv_compression_settings,
+)
+from omlx.settings import GlobalSettings, ModelSettings, ServerSettings, SubKeyEntry
+from omlx.usage_history import UsageHistory
+
+
+# ---------------------------------------------------------------------------
+# Family 10.1: Admin Routes, Model Profiles, Recipes & Usage Metrics
+# ---------------------------------------------------------------------------
+
+
+@settings(max_examples=20)
+@given(
+    temperature=st.floats(min_value=0.0, max_value=2.0, allow_nan=False, allow_infinity=False),
+    top_p=st.floats(min_value=0.01, max_value=1.0, allow_nan=False, allow_infinity=False),
+    max_tokens=st.integers(min_value=1, max_value=65536),
+    prompt_tokens=st.integers(min_value=0, max_value=10000),
+    completion_tokens=st.integers(min_value=0, max_value=10000),
+    cached_tokens=st.integers(min_value=0, max_value=10000),
+)
+def test_admin_profile_normalization_idempotence_and_usage_history_invariants(
+    temperature: float,
+    top_p: float,
+    max_tokens: int,
+    prompt_tokens: int,
+    completion_tokens: int,
+    cached_tokens: int,
+) -> None:
+    raw = {
+        "temperature": temperature,
+        "top_p": top_p,
+        "max_tokens": max_tokens,
+        "unknown_extra_field_ignored": "drop-me",
+    }
+    norm1 = _normalize_profile_settings(raw)
+    assert norm1 is not None
+    assert "unknown_extra_field_ignored" not in norm1
+    norm2 = _normalize_profile_settings(norm1)
+    assert norm1 == norm2
+
+    # UsageHistory records validate counters and flush cleanly without negative totals
+    tmp_dir = Path(tempfile.mkdtemp(prefix="omlx_prop_usage_"))
+    uh = UsageHistory(tmp_dir / "usage.db", enabled=True)
+    try:
+        now = time.time()
+        uh.record(
+            model_id="test-model",
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            cached_tokens=min(cached_tokens, prompt_tokens),
+            prefill_duration=0.05,
+            generation_duration=0.10,
+            timestamp=now,
+        )
+        uh.flush()
+        summary = uh.query("today", now=now)
+        totals = summary["totals"]
+        assert totals["requests"] >= 1
+        assert totals["prompt_tokens"] == prompt_tokens
+        assert totals["completion_tokens"] == completion_tokens
+        assert totals["total_tokens"] == prompt_tokens + completion_tokens
+    finally:
+        uh.close()
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# Family 10.2: Settings Persistence, Validation & Conflict Resolution
+# ---------------------------------------------------------------------------
+
+
+@settings(max_examples=25)
+@given(
+    port=st.integers(min_value=1, max_value=65535),
+    host=st.sampled_from(["127.0.0.1", "0.0.0.0", "127.0.0.1, 10.0.0.2"]),
+    lora_adapter=st.one_of(st.none(), st.just("/nonexistent/lora/dir")),
+    dflash=st.booleans(),
+    vlm_mtp=st.booleans(),
+    ane_prefill=st.booleans(),
+    a8_prefill=st.booleans(),
+    moe_offload=st.booleans(),
+    json_schema=st.booleans(),
+    scheme=st.sampled_from(["invalid", "affine4", "affine8", "turboquant"]),
+    bits=st.sampled_from([2.0, 3.5, 4.0, 8.0, 99.0]),
+)
+def test_settings_persistence_and_conflict_resolution_idempotence(
+    port: int,
+    host: str,
+    lora_adapter: str | None,
+    dflash: bool,
+    vlm_mtp: bool,
+    ane_prefill: bool,
+    a8_prefill: bool,
+    moe_offload: bool,
+    json_schema: bool,
+    scheme: str,
+    bits: float,
+) -> None:
+    # Unavailable paths and host bindings roundtrip losslessly via ServerSettings
+    srv = ServerSettings(host=host, port=port)
+    srv2 = ServerSettings.from_dict(srv.to_dict())
+    assert srv2.host == srv.host
+    assert srv2.port == srv.port
+
+    # ModelSettings retains nonexistent model_dirs without dropping them on from_dict
+    ms = ModelSettings(model_dirs=["/nonexistent/a", "/nonexistent/b"])
+    ms_rt = ModelSettings.from_dict(ms.to_dict())
+    assert ms_rt.model_dir == "/nonexistent/a"
+    assert ms_rt.model_dirs == ["/nonexistent/a", "/nonexistent/b"]
+    ms_single = ModelSettings.from_dict(ModelSettings(model_dir="/nonexistent/root").to_dict())
+    assert ms_single.model_dir == "/nonexistent/root"
+
+    payload: dict = {
+        "lora_adapter": lora_adapter,
+        "dflash_enabled": dflash,
+        "vlm_mtp_enabled": vlm_mtp,
+        "qwen35_ane_prefill_enabled": ane_prefill,
+        "a8_prefill_enabled": a8_prefill,
+        "moe_expert_offload_enabled": moe_offload,
+        "response_format": {"type": "json_schema"} if json_schema else None,
+    }
+    # Conflict resolvers are idempotent and clear mutually exclusive flags
+    r_lora, _ = resolve_lora_conflicts(payload)
+    r_lora2, c_lora2 = resolve_lora_conflicts(r_lora)
+    assert r_lora2 == r_lora and c_lora2 == []
+    if lora_adapter:
+        assert not r_lora["dflash_enabled"]
+        assert not r_lora["vlm_mtp_enabled"]
+        assert not r_lora["qwen35_ane_prefill_enabled"]
+        assert not r_lora["moe_expert_offload_enabled"]
+
+    r_vlm, _ = resolve_vlm_mtp_conflicts(payload)
+    r_vlm2, c_vlm2 = resolve_vlm_mtp_conflicts(r_vlm)
+    assert r_vlm2 == r_vlm and c_vlm2 == []
+
+    r_qwen, _ = resolve_qwen35_prefill_conflicts(payload)
+    r_qwen2, c_qwen2 = resolve_qwen35_prefill_conflicts(r_qwen)
+    assert r_qwen2 == r_qwen and c_qwen2 == []
+    assert not (r_qwen.get("a8_prefill_enabled") and r_qwen.get("qwen35_ane_prefill_enabled"))
+
+    # KV compression validator enforces valid schemes and bit widths
+    valid_combo = (
+        (scheme == "affine4" and bits == 4.0)
+        or (scheme == "affine8" and bits == 8.0)
+        or (scheme == "turboquant" and bits in (2.0, 2.5, 3.0, 3.5, 4.0, 6.0, 8.0))
+    )
+    if valid_combo:
+        validate_kv_compression_settings(scheme, bits)
+    else:
+        with pytest.raises(ValueError):
+            validate_kv_compression_settings(scheme, bits)
+
+
+# ---------------------------------------------------------------------------
+# Family 10.3: HF/ModelScope Download Resume, Stall Detection & Cancellation
+# ---------------------------------------------------------------------------
+
+
+class DownloadMeterStateMachine(RuleBasedStateMachine):
+    """Stateful model of _SpeedMeter + DownloadTask ETA and serialization."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.meter = _SpeedMeter(window=2.0)
+        self.now = 100.0
+        self.files: dict[str, int] = {"model.safetensors": 0}
+        self.total_size = 10_000_000
+        self.task = DownloadTask(
+            task_id="t-1",
+            repo_id="org/repo",
+            status=DownloadStatus.DOWNLOADING,
+            total_size=self.total_size,
+            downloaded_size=0,
+        )
+
+    @rule(
+        delta=st.integers(min_value=0, max_value=500_000),
+        dt=st.floats(min_value=0.05, max_value=1.0, allow_nan=False, allow_infinity=False),
+    )
+    def advance_chunk(self, delta: int, dt: float) -> None:
+        if self.task.status != DownloadStatus.DOWNLOADING:
+            return
+        self.now += dt
+        self.files["model.safetensors"] = min(
+            self.total_size, self.files["model.safetensors"] + delta
+        )
+        rate = self.meter.add(self.files, now=self.now)
+        assert math.isfinite(rate) and rate >= 0.0
+        self.task.downloaded_size = self.files["model.safetensors"]
+        self.task.speed_bps = rate
+        self.task.eta_speed_bps = rate
+        self.task.progress = 100.0 * self.task.downloaded_size / self.total_size
+
+    @rule()
+    def cancel_or_retry(self) -> None:
+        if self.task.status == DownloadStatus.DOWNLOADING:
+            self.task.status = DownloadStatus.CANCELLED
+        elif self.task.status == DownloadStatus.CANCELLED:
+            self.task.status = DownloadStatus.DOWNLOADING
+            self.task.retry_count += 1
+
+    @invariant()
+    def check_eta_and_roundtrip(self) -> None:
+        eta = self.task.eta_seconds()
+        assert eta is None or (isinstance(eta, int) and eta >= 0)
+        rebuilt = DownloadTask.from_dict(self.task.to_dict())
+        assert rebuilt.task_id == self.task.task_id
+        assert rebuilt.repo_id == self.task.repo_id
+        assert rebuilt.status == self.task.status
+        assert rebuilt.downloaded_size == self.task.downloaded_size
+
+
+TestDownloadMeterStateMachine = DownloadMeterStateMachine.TestCase
+
+
+# ---------------------------------------------------------------------------
+# Family 10.4: Benchmark Queueing, Metrics Aggregation & SSE Replay
+# ---------------------------------------------------------------------------
+
+
+@settings(max_examples=20)
+@given(
+    prompt_lengths=st.lists(
+        st.sampled_from(list(VALID_PROMPT_LENGTHS)), min_size=1, max_size=4
+    ),
+    gen_len=st.integers(min_value=-10, max_value=512),
+    batch_sizes=st.lists(st.sampled_from(list(VALID_BATCH_SIZES)), max_size=3),
+    max_keep=st.integers(min_value=1, max_value=5),
+)
+def test_benchmark_request_validation_queue_and_cleanup_invariants(
+    prompt_lengths: list[int],
+    gen_len: int,
+    batch_sizes: list[int],
+    max_keep: int,
+) -> None:
+    if gen_len <= 0:
+        with pytest.raises(ValueError):
+            BenchmarkRequest(
+                model_id="m",
+                prompt_lengths=prompt_lengths,
+                generation_length=gen_len,
+                batch_sizes=batch_sizes,
+            )
+        return
+
+    req = BenchmarkRequest(
+        model_id="m",
+        prompt_lengths=prompt_lengths,
+        generation_length=gen_len,
+        batch_sizes=batch_sizes,
+    )
+    assert req.prompt_lengths == sorted(prompt_lengths)
+    assert req.batch_sizes == sorted(batch_sizes)
+
+    saved_runs = dict(benchmark._benchmark_runs)
+    saved_queue = list(benchmark._queue)
+    try:
+        benchmark._benchmark_runs.clear()
+        clear_queue()
+        qids = [add_to_queue(req) for _ in range(3)]
+        assert [item["queue_id"] for item in get_queue()] == qids
+
+        runs = []
+        for i in range(max_keep + 3):
+            r = create_run(req)
+            r.status = "completed"
+            runs.append(r)
+        cleanup_old_runs(max_runs=max_keep)
+        assert len(benchmark._benchmark_runs) == max_keep
+    finally:
+        benchmark._benchmark_runs.clear()
+        benchmark._benchmark_runs.update(saved_runs)
+        benchmark._queue.clear()
+        benchmark._queue.extend(saved_queue)
+
+
+# ---------------------------------------------------------------------------
+# Family 10.5: Model Directory Scanning, Config Detection & Size Estimation
+# ---------------------------------------------------------------------------
+
+
+@settings(max_examples=20)
+@given(
+    model_type=st.sampled_from(["llama", "qwen3_5", "gemma4", "ernie5_5_moe"]),
+    shard_sizes=st.lists(st.integers(min_value=1024, max_value=65536), min_size=1, max_size=4),
+    bad_ref_bytes=st.binary(min_size=1, max_size=32),
+    thinking_default=st.booleans(),
+)
+def test_model_discovery_corrupt_refs_size_and_type_invariants(
+    model_type: str,
+    shard_sizes: list[int],
+    bad_ref_bytes: bytes,
+    thinking_default: bool,
+) -> None:
+    tmp_dir = Path(tempfile.mkdtemp(prefix="omlx_prop_disc_"))
+    try:
+        model_dir = tmp_dir / "org" / "sample-model"
+        refs_dir = model_dir / "refs"
+        refs_dir.mkdir(parents=True)
+        # Non-UTF8 bytes in refs/ must never crash discovery
+        (refs_dir / "main").write_bytes(b"\xff\xfe\x00" + bad_ref_bytes)
+
+        cfg: dict = {
+            "model_type": model_type,
+            "architectures": ["LlamaForCausalLM"],
+            "hidden_size": 128,
+            "num_hidden_layers": 2,
+        }
+        if model_type == "ernie5_5_moe":
+            cfg["architectures"] = ["Ernie4_5_MoeForCausalLM"]
+            cfg["quantization_config"] = {"quant_method": "fp8", "weight_block_size": [128, 128]}
+            assert is_ernie5_5_release_config(cfg) is True
+
+        (model_dir / "config.json").write_text(json.dumps(cfg))
+        for i, sz in enumerate(shard_sizes):
+            (model_dir / f"model-{i:05d}.safetensors").write_bytes(b"0" * sz)
+
+        if thinking_default:
+            (model_dir / "chat_template.jinja").write_text("{% if enable_thinking is defined %}{% endif %}")
+
+        detected = detect_model_type(model_dir, config=cfg)
+        assert detected == ("vlm" if model_type == "ernie5_5_moe" else "llm")
+        est_size = estimate_model_size(model_dir)
+        assert est_size == int(sum(shard_sizes) * 1.05)
+
+        # Nested top-level directory discovery tolerates non-UTF8 refs
+        top_model = tmp_dir / "flat-model"
+        top_model.mkdir()
+        (top_model / "config.json").write_text(json.dumps(cfg))
+        (top_model / "model.safetensors").write_bytes(b"1" * shard_sizes[0])
+        discovered = discover_models_from_dirs([tmp_dir])
+        assert "flat-model" in discovered
+
+        # detect_thinking_default handles arbitrary templates cleanly
+        td = detect_thinking_default(model_dir, template_text=None, config=cfg)
+        assert td in (None, True, False)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# Family 10.6: CLI Argument Parsing, Pidfiles & Server Startup/Shutdown
+# ---------------------------------------------------------------------------
+
+
+@settings(max_examples=15)
+@given(
+    port=st.integers(min_value=1024, max_value=65535),
+    host=st.sampled_from(["127.0.0.1", "0.0.0.0"]),
+    memory_guard=st.sampled_from(["off", "safe", "balanced", "aggressive"]),
+    log_level=st.sampled_from(["debug", "info", "warning", "error"]),
+)
+def test_cli_serve_flags_propagate_without_noops(
+    port: int,
+    host: str,
+    memory_guard: str,
+    log_level: str,
+) -> None:
+    captured: list = []
+    orig_serve = cli.serve_command
+    orig_argv = list(sys.argv)
+    try:
+        setattr(cli, "serve_command", captured.append)
+        sys.argv = [
+            "omlx",
+            "serve",
+            "--port",
+            str(port),
+            "--host",
+            host,
+            "--memory-guard",
+            memory_guard,
+            "--log-level",
+            log_level,
+        ]
+        cli.main()
+        assert len(captured) == 1
+        args = captured[0]
+        gs = GlobalSettings()
+        gs._apply_cli_overrides(args)
+        assert gs.server.port == port
+        assert gs.server.host == host
+        assert gs.server.log_level == log_level
+        assert gs.memory.prefill_memory_guard is (memory_guard != "off")
+        if memory_guard != "off":
+            assert gs.memory.memory_guard_tier == memory_guard
+    finally:
+        setattr(cli, "serve_command", orig_serve)
+        sys.argv = orig_argv
+
+
+# ---------------------------------------------------------------------------
+# Family 10.7: Auth Lockout, Session Signing, Sub-Keys & Bind Security
+# ---------------------------------------------------------------------------
+
+
+@settings(max_examples=25)
+@given(
+    api_key=st.text(min_size=0, max_size=24),
+    sub_key=st.text(
+        alphabet=st.characters(min_codepoint=33, max_codepoint=126),
+        min_size=6,
+        max_size=16,
+    ),
+    remember=st.booleans(),
+    tamper_pos=st.integers(min_value=0, max_value=10),
+    remote_ip=st.sampled_from(["192.168.1.50", "10.0.0.99", "203.0.113.7"]),
+)
+def test_auth_key_validation_session_signing_and_remote_lockout_invariants(
+    api_key: str,
+    sub_key: str,
+    remember: bool,
+    tamper_pos: int,
+    remote_ip: str,
+) -> None:
+    ok, _msg = validate_api_key(api_key)
+    expected_ok = (
+        len(api_key) >= 4
+        and not any(c.isspace() for c in api_key)
+        and api_key.isprintable()
+        and api_key.isascii()
+    )
+    assert ok is expected_ok
+
+    # Fingerprints are fixed 8-char hex and never leak the raw key
+    fp = fingerprint_key(sub_key)
+    assert len(fp) == 8
+    assert all(ch in "0123456789abcdef" for ch in fp)
+    assert fp != sub_key
+
+    # Sub-key verification matches main key or sub-key entries cleanly
+    sub_entries = [SubKeyEntry(key=sub_key, name="ci-sub")]
+    assert verify_any_api_key(sub_key, "main-master-key", sub_entries) is True
+    assert verify_any_api_key("main-master-key", "main-master-key", sub_entries) is True
+    assert verify_any_api_key("wrong-" + sub_key, "main-master-key", sub_entries) is False
+    assert compare_keys(sub_key, sub_key) is True
+
+    # Session tokens verify when intact and reject bit-flipped tokens
+    token = create_session_token(remember=remember)
+    assert verify_session_token(token) is True
+    idx = tamper_pos % len(token)
+    flipped_char = "A" if token[idx] != "A" else "B"
+    tampered = token[:idx] + flipped_char + token[idx + 1 :]
+    if tampered != token:
+        assert verify_session_token(tampered) is False
+
+    # Remote IP locks out strictly after KEY_FAILURES_PER_LOCKOUT wrong attempts;
+    # loopback is never locked out.
+    remote_conn = SimpleNamespace(
+        client=SimpleNamespace(host=remote_ip),
+        scope={"server": ("10.0.0.1", 8000)},
+    )
+    loopback_conn = SimpleNamespace(
+        client=SimpleNamespace(host="127.0.0.1"),
+        scope={"server": ("127.0.0.1", 8000)},
+    )
+    with auth._key_failures_lock:
+        auth._key_failures.pop(remote_ip, None)
+    try:
+        for _ in range(KEY_FAILURES_PER_LOCKOUT):
+            assert check_api_key(remote_conn, lambda: False) is False
+        with pytest.raises(KeyLockout) as exc_info:
+            check_api_key(remote_conn, lambda: True)
+        assert exc_info.value.status_code == 429
+        assert int(exc_info.value.headers["Retry-After"]) <= KEY_FIRST_LOCKOUT_SECONDS
+
+        # Loopback remains unaffected
+        for _ in range(KEY_FAILURES_PER_LOCKOUT + 2):
+            assert check_api_key(loopback_conn, lambda: False) is False
+        assert check_api_key(loopback_conn, lambda: True) is True
+    finally:
+        with auth._key_failures_lock:
+            auth._key_failures.pop(remote_ip, None)

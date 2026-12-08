@@ -665,11 +665,18 @@ class RealtimeTranscriptionSession:
         self._backend = backend
         self._activity_id = activity_id
         self._closed = False
+        self._pcm_remainder = b""
 
     def feed_pcm16(self, data: bytes) -> None:
         if self._closed or not data:
             return
-        samples = np.frombuffer(data, dtype="<i2").astype(np.float32) / 32768.0
+        if self._pcm_remainder:
+            data = self._pcm_remainder + data
+        usable = len(data) & ~1
+        self._pcm_remainder = data[usable:]
+        if not usable:
+            return
+        samples = np.frombuffer(data[:usable], dtype="<i2").astype(np.float32) / 32768.0
         self._backend.feed(samples)
 
     async def poll(self) -> list[str]:

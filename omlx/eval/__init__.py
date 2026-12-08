@@ -6,23 +6,25 @@ coding, safety, and bias categories with deterministic sampling
 for fair model comparison.
 """
 
-from .arc import ARCChallengeBenchmark
 from .base import BaseBenchmark, BenchmarkResult, QuestionResult
-from .bbq import BBQBenchmark
-from .cmmlu import CMMLUBenchmark
 from .gsm8k import GSM8KBenchmark
-from .hellaswag import HellaSwagBenchmark
 from .humaneval import HumanEvalBenchmark
-from .jmmlu import JMMLUBenchmark
-from .kmmlu import KMMLUBenchmark
 from .livecodebench import LiveCodeBenchBenchmark
-from .mathqa import MathQABenchmark
 from .mbpp import MBPPBenchmark
-from .mmlu import MMLUBenchmark
-from .mmlu_pro import MMLUProBenchmark
-from .safetybench import SafetyBenchBenchmark
-from .truthfulqa import TruthfulQABenchmark
-from .winogrande import WinograndeBenchmark
+from .mc import (
+    ARCChallengeBenchmark,
+    BBQBenchmark,
+    CMMLUBenchmark,
+    HellaSwagBenchmark,
+    JMMLUBenchmark,
+    KMMLUBenchmark,
+    MathQABenchmark,
+    MMLUBenchmark,
+    MMLUProBenchmark,
+    SafetyBenchBenchmark,
+    TruthfulQABenchmark,
+    WinograndeBenchmark,
+)
 
 BENCHMARKS: dict[str, type[BaseBenchmark]] = {
     "mmlu": MMLUBenchmark,

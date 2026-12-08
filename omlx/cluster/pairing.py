@@ -228,23 +228,7 @@ def coordinator_identity_tag(
 # --- Small persisted stores (same conventions as registry.py) ---------------
 
 
-def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary = tempfile.mkstemp(
-        prefix=f".{path.stem}.", suffix=".tmp", dir=path.parent
-    )
-    try:
-        os.fchmod(descriptor, 0o600)
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            json.dump(payload, stream, indent=2, sort_keys=True)
-            stream.write("\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-        os.chmod(path, 0o600)
-    finally:
-        with suppress(FileNotFoundError):
-            os.unlink(temporary)
+from .models import atomic_write_json as _atomic_write_json
 
 
 def _read_json_object(path: Path, schema_version: int, what: str) -> dict[str, Any]:
@@ -288,162 +272,137 @@ class PairingAuditLog:
         return entry
 
 
-class PairingKeyStore:
-    """Per-peer cluster keys at ``<base>/cluster/pairing-keys.json`` (0600).
+class _JsonRecordStore:
+    """Thread-safe JSON file store mapping node_id to record dicts."""
 
-    Written on both sides: the coordinator records the key it issued, the
-    joiner records the key it unwrapped.  Also retains the peer's SSH public
-    key and addresses so ``unpair`` can revoke exactly what ``approve``
-    installed.
-    """
-
-    def __init__(self, base_path: Path, *, clock: Callable[[], float] = time.time):
-        self.base_path = Path(base_path)
-        self.path = self.base_path / "cluster" / "pairing-keys.json"
-        self._clock = clock
-        self._lock = threading.RLock()
-        self._records: dict[str, dict[str, Any]] = {}
-        self.load_error: str | None = None
-        try:
-            self._load()
-        except PairingError as exc:
-            # Fail closed, like ClusterRegistry: trust nothing from a corrupt file.
-            self._records = {}
-            self.load_error = str(exc)
-
-    def _load(self) -> None:
-        if not self.path.exists():
-            return
-        payload = _read_json_object(self.path, KEY_SCHEMA_VERSION, "pairing-key store")
-        records = payload.get("keys")
-        if not isinstance(records, dict):
-            raise PairingError("pairing-key store is malformed")
-        self._records = {str(k): dict(v) for k, v in records.items()}
-
-    def _save(self) -> None:
-        _atomic_write_json(
-            self.path,
-            {"schema_version": KEY_SCHEMA_VERSION, "keys": self._records},
-        )
-
-    def set(self, node_id: str, record: dict[str, Any]) -> None:
-        with self._lock:
-            previous = dict(self._records)
-            self._records[node_id] = dict(record)
-            try:
-                self._save()
-            except Exception:
-                self._records = previous
-                raise
-            self.load_error = None
-
-    def get(self, node_id: str) -> dict[str, Any] | None:
-        with self._lock:
-            record = self._records.get(node_id)
-            return dict(record) if record is not None else None
-
-    def remove(self, node_id: str) -> dict[str, Any] | None:
-        with self._lock:
-            record = self._records.pop(node_id, None)
-            if record is None:
-                return None
-            try:
-                self._save()
-            except Exception:
-                self._records[node_id] = record
-                raise
-            return dict(record)
-
-    def list(self) -> dict[str, dict[str, Any]]:
-        with self._lock:
-            return {key: dict(value) for key, value in sorted(self._records.items())}
-
-
-class JsonDeviceStore:
-    """Fallback paired-device store, schema-compatible with Module A.
-
-    Persists to ``<base>/cluster/devices.json`` — the exact file Module A's
-    ``DeviceRegistry`` owns — using the documented shape: paired devices as
-    ``{node_id, friendly_name, caps, paired_at, last_addrs, state}`` under
-    ``schema_version: 1``.  Used only when no Module A registry is injected;
-    when Module A lands, the integrator passes its ``DeviceRegistry`` and this
-    class is unused (``DeviceRegistryBridge`` adapts it instead).
-
-    Pending (``awaiting_approval``) requests are deliberately NOT written
-    here: they are memory-only so a restart invalidates half-finished
-    pairings.
-    """
+    _file_name: str
+    _schema_version: int
+    _label: str
+    _container_key: str
 
     def __init__(self, base_path: Path) -> None:
         self.base_path = Path(base_path)
-        self.path = self.base_path / "cluster" / "devices.json"
+        self.path = self.base_path / "cluster" / self._file_name
         self._lock = threading.RLock()
-        self._devices: dict[str, dict[str, Any]] = {}
+        self._entries: dict[str, dict[str, object]] = {}
         self.load_error: str | None = None
         try:
             self._load()
         except PairingError as exc:
-            self._devices = {}
+            self._entries = {}
             self.load_error = str(exc)
 
     def _load(self) -> None:
         if not self.path.exists():
             return
-        payload = _read_json_object(self.path, DEVICE_SCHEMA_VERSION, "device registry")
-        devices = payload.get("devices")
-        if not isinstance(devices, list):
-            raise PairingError("device registry is malformed")
-        self._devices = {
-            str(item["node_id"]): dict(item)
-            for item in devices
-            if isinstance(item, dict) and "node_id" in item
-        }
+        payload = _read_json_object(self.path, self._schema_version, self._label)
+        self._entries = self._parse_payload(payload.get(self._container_key))
 
     def _save(self) -> None:
         _atomic_write_json(
             self.path,
             {
-                "schema_version": DEVICE_SCHEMA_VERSION,
-                "devices": [self._devices[key] for key in sorted(self._devices)],
+                "schema_version": self._schema_version,
+                self._container_key: self._serialize_payload(),
             },
         )
 
-    # PairingManager device-store protocol ---------------------------------
-
-    def put_paired(self, record: dict[str, Any]) -> None:
+    def get(self, node_id: str) -> dict[str, object] | None:
         with self._lock:
-            previous = dict(self._devices)
-            merged = dict(previous.get(record["node_id"], {}))
-            merged.update(record)
-            merged["state"] = "paired"
-            self._devices[record["node_id"]] = merged
+            record = self._entries.get(node_id)
+            return dict(record) if record is not None else None
+
+    def _mutate(self, updater: Callable[[], object]) -> object:
+        with self._lock:
+            previous = dict(self._entries)
+            result = updater()
             try:
                 self._save()
             except Exception:
-                self._devices = previous
+                self._entries = previous
                 raise
             self.load_error = None
+            return result
 
-    def get(self, node_id: str) -> dict[str, Any] | None:
+
+class PairingKeyStore(_JsonRecordStore):
+    """Per-peer cluster keys at ``<base>/cluster/pairing-keys.json`` (0600)."""
+
+    _file_name = "pairing-keys.json"
+    _schema_version = KEY_SCHEMA_VERSION
+    _label = "pairing-key store"
+    _container_key = "keys"
+
+    def __init__(self, base_path: Path, *, clock: Callable[[], float] = time.time):
+        super().__init__(base_path)
+        self._clock = clock
+        self._records = self._entries
+
+    def _parse_payload(self, raw: object) -> dict[str, dict[str, object]]:
+        if not isinstance(raw, dict):
+            raise PairingError("pairing-key store is malformed")
+        return {str(k): dict(v) for k, v in raw.items()}
+
+    def _serialize_payload(self) -> dict[str, dict[str, object]]:
+        return self._entries
+
+    def set(self, node_id: str, record: dict[str, Any]) -> None:
+        self._mutate(lambda: self._entries.__setitem__(node_id, dict(record)))
+
+    def remove(self, node_id: str) -> dict[str, Any] | None:
         with self._lock:
-            record = self._devices.get(node_id)
-            return dict(record) if record is not None else None
+            record = self._entries.get(node_id)
+            if record is None:
+                return None
+            return dict(self._mutate(lambda: self._entries.pop(node_id)))
+
+    def list(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            return {key: dict(value) for key, value in sorted(self._entries.items())}
+
+
+class JsonDeviceStore(_JsonRecordStore):
+    """Fallback paired-device store, schema-compatible with Module A."""
+
+    _file_name = "devices.json"
+    _schema_version = DEVICE_SCHEMA_VERSION
+    _label = "device registry"
+    _container_key = "devices"
+
+    @property
+    def _devices(self) -> dict[str, dict[str, object]]:
+        return self._entries
+
+    def _parse_payload(self, raw: object) -> dict[str, dict[str, object]]:
+        if not isinstance(raw, list):
+            raise PairingError("device registry is malformed")
+        return {
+            str(item["node_id"]): dict(item)
+            for item in raw
+            if isinstance(item, dict) and "node_id" in item
+        }
+
+    def _serialize_payload(self) -> list[dict[str, object]]:
+        return [self._entries[key] for key in sorted(self._entries)]
+
+    def put_paired(self, record: dict[str, Any]) -> None:
+        def _put() -> None:
+            merged = dict(self._entries.get(record["node_id"], {}))
+            merged.update(record)
+            merged["state"] = "paired"
+            self._entries[record["node_id"]] = merged
+
+        self._mutate(_put)
 
     def list_paired(self) -> list[dict[str, Any]]:
         with self._lock:
-            return [dict(self._devices[key]) for key in sorted(self._devices)]
+            return [dict(self._entries[key]) for key in sorted(self._entries)]
 
     def remove(self, node_id: str) -> bool:
         with self._lock:
-            if node_id not in self._devices:
+            if node_id not in self._entries:
                 return False
-            previous = dict(self._devices)
-            del self._devices[node_id]
-            try:
-                self._save()
-            except Exception:
-                self._devices = previous
-                raise
+            self._mutate(lambda: self._entries.pop(node_id))
             return True
 
 

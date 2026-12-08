@@ -153,17 +153,7 @@ def rowwise_gemm(lhs: mx.array, rhs: mx.array, transpose_rhs: bool) -> mx.array:
             )
         except Exception:
             pass
-    return mx.concatenate(
-        [
-            lhs[idx : idx + 1]
-            @ (
-                rhs[idx : idx + 1].swapaxes(-1, -2)
-                if transpose_rhs
-                else rhs[idx : idx + 1]
-            )
-            for idx in range(lhs.shape[0])
-        ]
-    )
+    return _rowwise_fallback(lhs, rhs, transpose_rhs)
 
 
 def exact_attention(

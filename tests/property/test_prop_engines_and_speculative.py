@@ -1,0 +1,576 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Property-based tests for Subsystems 6 & 7: Engines & Speculative Decoding (Families 6.1-6.5, 7.1-7.3)."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import io
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import numpy as np
+import pytest
+from hypothesis import assume, given, settings, strategies as st
+from hypothesis.stateful import Bundle, RuleBasedStateMachine, invariant, rule
+from PIL import Image
+
+from omlx.engine.forward_fairness import ForwardFairnessGate
+from omlx.engine.splash import (
+    SPLASH_FAMILIES,
+    SplashBinary,
+    resolve_splash_target,
+    splash_family,
+)
+from omlx.engine.stt import RealtimeTranscriptionSession, STTEngine, _WhisperRealtimeBackend
+from omlx.engine_core import _EngineTeardown
+from omlx.engine_pool import EngineEntry, EnginePool, build_claude_tier_aliases
+from omlx.exceptions import InvalidRequestError
+from omlx.model_settings import ModelSettings
+from omlx.patches.mlx_lm_mtp.batch_generator import (
+    _MTP_REENTRY_INITIAL_COOLDOWN_TOKENS,
+    _MTP_REENTRY_MAX_COOLDOWN_TOKENS,
+    _DepthController,
+    _MtpParkState,
+)
+from omlx.specprefill.draft import _last_reachable_boundary
+from omlx.specprefill.planning import plan_specprefill_target
+from omlx.specprefill.policy import plan_specprefill_scoring
+from omlx.speculative.dflash.depth import (
+    AcceptanceRates,
+    CostTable,
+    DepthStats,
+    DraftDepthController,
+)
+from omlx.utils import image as image_utils
+from omlx.utils.image import (
+    clear_image_decode_cache,
+    compute_image_hash,
+    compute_per_image_hashes,
+    extract_images_from_messages,
+    image_hash_prefixes,
+    validate_image_data_uri,
+)
+
+
+def _make_png_data_uri(width: int, height: int, rgb: tuple[int, int, int], mode: str = "RGB") -> str:
+    img = Image.new(mode, (width, height), rgb if mode == "RGB" else (*rgb, 255) if mode == "RGBA" else rgb[0])
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    return f"data:image/png;base64,{b64}"
+
+
+# ---------------------------------------------------------------------------
+# Family 6.1: VLM Image/Video Preprocessing, Cache & Multimodal Routing
+# ---------------------------------------------------------------------------
+
+
+@settings(max_examples=20)
+@given(
+    specs=st.lists(
+        st.tuples(
+            st.integers(min_value=1, max_value=16),
+            st.integers(min_value=1, max_value=16),
+            st.tuples(
+                st.integers(0, 255),
+                st.integers(0, 255),
+                st.integers(0, 255),
+            ),
+            st.sampled_from(["RGB", "RGBA", "L"]),
+        ),
+        min_size=1,
+        max_size=4,
+    ),
+    bad_uri=st.sampled_from([
+        "https://example.com/a.png",
+        "/etc/passwd",
+        "data:text/plain;base64,AAAA",
+        "data:image/png;base64,!!!not-b64!!!",
+    ]),
+)
+def test_vlm_image_data_uri_validation_and_per_image_hashes(
+    specs: list[tuple[int, int, tuple[int, int, int], str]],
+    bad_uri: str,
+) -> None:
+    clear_image_decode_cache()
+    uris = [_make_png_data_uri(w, h, rgb, mode) for w, h, rgb, mode in specs]
+    for uri in uris:
+        assert validate_image_data_uri(uri) == uri
+
+    try:
+        validate_image_data_uri(bad_uri)
+        raise AssertionError(f"Expected InvalidRequestError for {bad_uri!r}")
+    except InvalidRequestError:
+        pass
+
+    messages = [
+        {
+            "role": "user",
+            "content": [{"type": "text", "text": "look"}]
+            + [{"type": "image_url", "image_url": {"url": u}} for u in uris],
+            "tool_call_id": "tc-1",
+        }
+    ]
+    text_msgs, images, _audios = extract_images_from_messages(messages)
+    assert len(images) == len(uris)
+    assert text_msgs[0]["content"] == "look"
+    assert text_msgs[0]["tool_call_id"] == "tc-1"
+
+    per_hashes = compute_per_image_hashes(images)
+    assert len(per_hashes) == len(images)
+    assert per_hashes == compute_per_image_hashes(images)
+
+    prefixes = image_hash_prefixes(images)
+    assert len(prefixes) == len(images)
+    for k in range(len(images)):
+        assert prefixes[k] == compute_image_hash(images[: k + 1])
+
+    clear_image_decode_cache()
+    assert image_utils._image_decode_cache_bytes == 0
+
+
+# ---------------------------------------------------------------------------
+# Family 6.2: EnginePool Residency, Eviction, Load/Unload & Keep-Warm
+# ---------------------------------------------------------------------------
+
+
+class EnginePoolResidencyStateMachine(RuleBasedStateMachine):
+    models = Bundle("models")
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.pool = EnginePool()
+        self.seq = 0
+        self.resident: dict[str, int] = {}
+        self.in_use: dict[str, int] = {}
+        self.pinned: set[str] = set()
+
+    @rule(
+        target=models,
+        size=st.integers(min_value=100, max_value=5000),
+        pin=st.booleans(),
+    )
+    def load_model(self, size: int, pin: bool) -> str:
+        self.seq += 1
+        mid = f"model-{self.seq}"
+        entry = EngineEntry(
+            model_id=mid,
+            model_path=f"/tmp/fake/{mid}",
+            model_type="llm",
+            engine_type="batched",
+            estimated_size=size,
+            engine=SimpleNamespace(unload=lambda: None),
+            is_pinned=pin,
+            last_access=float(self.seq),
+        )
+        self.pool._entries[mid] = entry
+        self.pool._current_model_memory += size
+        self.resident[mid] = size
+        self.in_use[mid] = 0
+        if pin:
+            self.pinned.add(mid)
+        return mid
+
+    @rule(mid=models)
+    def begin_request(self, mid: str) -> None:
+        entry = self.pool._entries.get(mid)
+        if entry is not None and entry.engine is not None:
+            entry.in_use += 1
+            self.in_use[mid] += 1
+
+    @rule(mid=models)
+    def end_request(self, mid: str) -> None:
+        entry = self.pool._entries.get(mid)
+        if entry is not None and entry.in_use > 0:
+            entry.in_use -= 1
+            self.in_use[mid] -= 1
+
+    @rule(mid=models)
+    def unload_idle_model(self, mid: str) -> None:
+        entry = self.pool._entries.get(mid)
+        if entry is not None and entry.in_use == 0 and not entry.is_pinned:
+            self.pool._current_model_memory -= self.resident.pop(mid, 0)
+            self.in_use.pop(mid, None)
+            self.pool._entries.pop(mid, None)
+
+    @invariant()
+    def check_residency_and_leases(self) -> None:
+        assert self.pool._current_model_memory == sum(self.resident.values())
+        for mid, entry in self.pool._entries.items():
+            assert entry.in_use == self.in_use.get(mid, 0)
+            assert entry.in_use >= 0
+            if mid in self.pinned:
+                assert entry.is_pinned
+
+
+TestEnginePoolResidencyStateMachine = EnginePoolResidencyStateMachine.TestCase
+
+
+@given(
+    desktop_enabled=st.booleans(),
+    opus=st.one_of(st.none(), st.just(""), st.from_regex(r"model-[a-z0-9]{2,6}", fullmatch=True)),
+    sonnet=st.one_of(st.none(), st.just(""), st.from_regex(r"model-[a-z0-9]{2,6}", fullmatch=True)),
+    mtp_enabled=st.booleans(),
+    mtp_depth=st.integers(min_value=1, max_value=8),
+    tq_enabled=st.booleans(),
+    tq_bits=st.sampled_from([2, 4, 8]),
+)
+def test_claude_tier_aliases_and_runtime_signature_invariants(
+    desktop_enabled: bool,
+    opus: str | None,
+    sonnet: str | None,
+    mtp_enabled: bool,
+    mtp_depth: int,
+    tq_enabled: bool,
+    tq_bits: int,
+) -> None:
+    cfg = SimpleNamespace(
+        desktop_enabled=desktop_enabled,
+        opus_model=opus,
+        sonnet_model=sonnet,
+        haiku_model=None,
+    )
+    aliases = build_claude_tier_aliases(cfg)
+    if not desktop_enabled:
+        assert aliases == {}
+    else:
+        assert set(aliases.keys()) <= {"claude-opus", "claude-sonnet", "claude-haiku"}
+        if opus:
+            assert aliases["claude-opus"] == opus
+        if sonnet:
+            assert aliases["claude-sonnet"] == sonnet
+
+    pool = EnginePool()
+    s1 = ModelSettings(
+        mtp_enabled=mtp_enabled,
+        mtp_fixed_depth=1,
+        turboquant_kv_enabled=tq_enabled,
+        turboquant_kv_bits=tq_bits,
+    )
+    s2 = ModelSettings(
+        mtp_enabled=mtp_enabled,
+        mtp_fixed_depth=mtp_depth,
+        turboquant_kv_enabled=tq_enabled,
+        turboquant_kv_bits=tq_bits,
+    )
+    sig1 = pool._engine_runtime_signature("m", s1)
+    sig2 = pool._engine_runtime_signature("m", s2)
+    assert sig1 is not None and sig2 is not None
+    if not mtp_enabled:
+        # Inactive mtp_fixed_depth must not force reload when MTP is disabled.
+        assert sig1 == sig2
+    elif mtp_depth != 1:
+        assert sig1 != sig2
+
+
+# ---------------------------------------------------------------------------
+# Family 6.3: Embedding/Reranker/Splash Batching & Numerical Stability
+# ---------------------------------------------------------------------------
+
+
+@given(
+    maj_a=st.integers(0, 4),
+    min_a=st.integers(0, 9),
+    pat_a=st.integers(0, 20),
+    maj_b=st.integers(0, 4),
+    min_b=st.integers(0, 9),
+    pat_b=st.integers(0, 20),
+    suffix=st.sampled_from(["", "-rc1", "-m1", "+dev"]),
+    bad_ver=st.sampled_from(["", "unknown", "v1.2", "abc"]),
+    family_name=st.sampled_from(list(SPLASH_FAMILIES.keys())),
+)
+def test_splash_binary_version_monotonicity_and_family_detection(
+    maj_a: int,
+    min_a: int,
+    pat_a: int,
+    maj_b: int,
+    min_b: int,
+    pat_b: int,
+    suffix: str,
+    bad_ver: str,
+    family_name: str,
+) -> None:
+    va = SplashBinary(Path("/usr/local/bin/splash"), f"{maj_a}.{min_a}.{pat_a}{suffix}", True)
+    vb = SplashBinary(Path("/usr/local/bin/splash"), f"{maj_b}.{min_b}.{pat_b}", True)
+    assert va.version_tuple == (maj_a, min_a, pat_a)
+    assert vb.version_tuple == (maj_b, min_b, pat_b)
+
+    if va.version_tuple <= vb.version_tuple:
+        if va.loads_mixed_quantization:
+            assert vb.loads_mixed_quantization
+        if va.accepts_thinking_budget:
+            assert vb.accepts_thinking_budget
+        if va.loads_nvidia_quantization:
+            assert vb.loads_nvidia_quantization
+        if va.accepts_activations:
+            assert vb.accepts_activations
+        if va.accepts_max_concurrent_requests:
+            assert vb.accepts_max_concurrent_requests
+
+    v_bad = SplashBinary(Path("/usr/local/bin/splash"), bad_ver, False)
+    assert v_bad.version_tuple == (0, 0, 0)
+
+    sig = dict(SPLASH_FAMILIES[family_name])
+    normalized_sig = {
+        k: (next(iter(v)) if isinstance(v, frozenset) else v) for k, v in sig.items()
+    }
+    detected = splash_family({"text_config": normalized_sig})
+    assert detected == family_name
+
+    target, reason = resolve_splash_target("/nonexistent/model/dir", None, [])
+    assert target is None
+    assert isinstance(reason, str) and len(reason) > 0
+
+
+# ---------------------------------------------------------------------------
+# Family 6.4: EngineCore Loop, Teardown, Fairness & Batched Execution
+# ---------------------------------------------------------------------------
+
+
+@given(
+    timeout=st.floats(min_value=1.0, max_value=120.0, allow_nan=False, allow_infinity=False),
+    elapsed=st.floats(min_value=0.0, max_value=300.0, allow_nan=False, allow_infinity=False),
+    recent_write_age=st.floats(min_value=0.0, max_value=120.0, allow_nan=False, allow_infinity=False),
+    forward_s=st.floats(min_value=0.001, max_value=2.0, allow_nan=False, allow_infinity=False),
+    items=st.integers(min_value=1, max_value=32),
+    soft_limit=st.integers(min_value=-100, max_value=10**9),
+)
+def test_engine_teardown_and_forward_fairness_gate_invariants(
+    timeout: float,
+    elapsed: float,
+    recent_write_age: float,
+    forward_s: float,
+    items: int,
+    soft_limit: int,
+) -> None:
+    td = _EngineTeardown("eng-1", timeout=timeout)
+    rem_full = td.remaining(mlx=False)
+    rem_mlx = td.remaining(mlx=True)
+    assert 0.0 <= rem_mlx <= timeout + 1e-6
+    assert 0.0 <= rem_full <= 2.0 * timeout + 1e-6
+
+    now = td.started + elapsed
+    last_write = now - recent_write_age
+    if last_write >= td.started and recent_write_age <= timeout / 2.0:
+        td.set_phase("ssd", progress=lambda: last_write)
+    else:
+        td.set_phase("ssd", progress=None)
+
+    reason = td.check(now)
+    if elapsed < timeout:
+        assert reason is None
+    elif elapsed >= 2.0 * timeout:
+        assert reason is not None
+    elif last_write >= td.started and recent_write_age <= timeout / 2.0:
+        assert reason is None
+        assert td.extended is True
+
+    gate = ForwardFairnessGate("emb-key", scheduler_config=None)
+    gate.set_memory_soft_limit(soft_limit)
+    assert gate._memory_soft_limit_bytes == max(0, soft_limit)
+    gate.settle(forward_s, items, contended=False)
+    assert gate._per_item_s_ema is not None and gate._per_item_s_ema > 0.0
+
+
+# ---------------------------------------------------------------------------
+# Family 6.5: Audio/Speech Engine Buffers, Voice Routing & Realtime Loop
+# ---------------------------------------------------------------------------
+
+
+class RealtimeTranscriptionStateMachine(RuleBasedStateMachine):
+    def __init__(self) -> None:
+        super().__init__()
+        self.backend = _WhisperRealtimeBackend(model=None)
+        self.engine = MagicMock(spec=STTEngine)
+
+        async def _release(_aid: str) -> None:
+            return None
+
+        self.engine._release_realtime_session = _release
+        self.session = RealtimeTranscriptionSession(self.engine, self.backend, "act-1")
+        self.loop = asyncio.new_event_loop()
+        self.fed_samples = 0
+
+    def teardown(self) -> None:
+        self.loop.close()
+
+    @rule(n_samples=st.integers(min_value=0, max_value=4096))
+    def feed_even_pcm16(self, n_samples: int) -> None:
+        pcm = np.zeros(n_samples, dtype="<i2").tobytes()
+        self.session.feed_pcm16(pcm)
+        if not self.session._closed:
+            self.fed_samples += n_samples
+
+    @rule(take_count=st.integers(min_value=1, max_value=4096))
+    def take_chunk(self, take_count: int) -> None:
+        out = self.backend._take(take_count)
+        if out is not None:
+            assert len(out) == self.fed_samples
+            self.fed_samples = 0
+
+    @rule()
+    def close_and_release(self) -> None:
+        self.loop.run_until_complete(self.session.release())
+        assert self.session._closed is True
+
+    @invariant()
+    def buffer_samples_conserved(self) -> None:
+        buffered = sum(len(x) for x in self.backend._buffer)
+        assert buffered == self.fed_samples
+
+
+TestRealtimeTranscriptionStateMachine = RealtimeTranscriptionStateMachine.TestCase
+
+
+@given(n_bytes=st.integers(min_value=1, max_value=63).filter(lambda n: n % 2 == 1))
+def test_realtime_feed_pcm16_odd_byte_chunk_does_not_crash(n_bytes: int) -> None:
+    backend = _WhisperRealtimeBackend(model=None)
+    session = RealtimeTranscriptionSession(MagicMock(spec=STTEngine), backend, "act-odd")
+    session.feed_pcm16(b"\x01" * n_bytes)
+
+
+# ---------------------------------------------------------------------------
+# Family 7.1: MTP Batched Draft/Verify Rollback, Padding & Cache Sync
+# ---------------------------------------------------------------------------
+
+
+class MtpParkAndDepthStateMachine(RuleBasedStateMachine):
+    def __init__(self) -> None:
+        super().__init__()
+        self.park = _MtpParkState(uid="req-1")
+        self.ctrl = _DepthController(max_depth=4)
+
+    @rule(steps=st.integers(min_value=1, max_value=200))
+    def standard_steps(self, steps: int) -> None:
+        for _ in range(steps):
+            self.park.observe_standard()
+
+    @rule()
+    def failed_probe(self) -> None:
+        self.park.restart_after_failed_probe()
+
+    @rule()
+    def defer(self) -> None:
+        self.park.defer_probe()
+
+    @rule(
+        accepted=st.integers(min_value=0, max_value=4),
+        cycle_ms=st.floats(min_value=0.5, max_value=80.0, allow_nan=False, allow_infinity=False),
+        time_sample=st.booleans(),
+    )
+    def observe_depth(self, accepted: int, cycle_ms: float, time_sample: bool) -> None:
+        used = self.ctrl.cur
+        self.ctrl.observe(used, min(accepted, used), cycle_ms, time_sample=time_sample)
+
+    @invariant()
+    def check_park_and_depth_bounds(self) -> None:
+        assert _MTP_REENTRY_INITIAL_COOLDOWN_TOKENS <= self.park.cooldown_tokens <= _MTP_REENTRY_MAX_COOLDOWN_TOKENS
+        assert 0 <= self.park.tokens_remaining <= self.park.cooldown_tokens
+        assert 0 <= self.ctrl.cur <= self.ctrl.max_depth
+
+
+TestMtpParkAndDepthStateMachine = MtpParkAndDepthStateMachine.TestCase
+
+
+# ---------------------------------------------------------------------------
+# Family 7.2: DFlash Tree Verification, Compaction & Depth Control
+# ---------------------------------------------------------------------------
+
+
+@given(
+    max_depth=st.integers(min_value=1, max_value=4),
+    observations=st.lists(
+        st.tuples(
+            st.integers(min_value=0, max_value=4),
+            st.floats(min_value=0.5, max_value=60.0, allow_nan=False, allow_infinity=False),
+            st.booleans(),
+        ),
+        min_size=1,
+        max_size=24,
+    ),
+)
+def test_dflash_acceptance_rates_cost_table_and_depth_controller(
+    max_depth: int,
+    observations: list[tuple[int, float, bool]],
+) -> None:
+    stats = DepthStats(positions=4)
+    ctrl = DraftDepthController(stats, max_depth=max_depth)
+    rates = AcceptanceRates(4, *DepthStats.RATES)
+    table = CostTable()
+
+    for accepted, ms, full in observations:
+        used = ctrl.cur
+        acc = min(accepted, used)
+        for pos in range(4):
+            rates.add(pos, full, pos < acc)
+            r = rates.rate(pos, full)
+            assert 0.0 <= r <= 1.0
+        table.clean[used] = ms
+        table.counts[(used, False)] = table.counts.get((used, False), 0) + 1
+        ctrl.observe(used, acc, ms)
+        assert 0 <= ctrl.cur <= ctrl.max_depth
+
+    costs = table.costs
+    assert all(v >= 0.0 for v in costs.values())
+
+
+# ---------------------------------------------------------------------------
+# Family 7.3: SpecPrefill Token Selection, Draft Planning & Prefix Alignment
+# ---------------------------------------------------------------------------
+
+
+@given(
+    system_len=st.integers(min_value=0, max_value=512),
+    conv_len=st.integers(min_value=1, max_value=2048),
+    keep_rate=st.floats(min_value=0.05, max_value=1.0, allow_nan=False, allow_infinity=False),
+    cached_tokens=st.integers(min_value=0, max_value=512),
+    threshold=st.integers(min_value=16, max_value=512),
+    step=st.integers(min_value=16, max_value=256),
+    block_size=st.sampled_from([16, 32, 64, 128]),
+)
+def test_specprefill_target_and_scoring_plan_invariants(
+    system_len: int,
+    conv_len: int,
+    keep_rate: float,
+    cached_tokens: int,
+    threshold: int,
+    step: int,
+    block_size: int,
+) -> None:
+    all_tokens = list(range(system_len + conv_len))
+    n_keep = max(1, min(conv_len, int(conv_len * keep_rate)))
+    selected = list(range(n_keep))
+    plan = plan_specprefill_target(
+        all_tokens=all_tokens,
+        system_token_count=system_len,
+        selected_indices=selected,
+        position_offset=system_len,
+    )
+    assert plan.conversation_token_count == conv_len
+    assert plan.generation_kickoff_index == conv_len - 1
+    assert plan.total_tracker_prefill_count == system_len + plan.sparse_selected_token_count
+    assert plan.sparse_selected_token_count in (len(selected), len(selected) - 1)
+
+    scoring = plan_specprefill_scoring(
+        remaining_tokens=all_tokens,
+        system_prompt_end=system_len,
+        cached_tokens=cached_tokens,
+        requested_threshold=threshold,
+        requested_keep_pct=keep_rate,
+        default_threshold=threshold,
+        default_keep_pct=keep_rate,
+    )
+    if len(all_tokens) <= threshold:
+        assert scoring is None
+    elif scoring is not None:
+        assert scoring.effective_system == max(0, system_len - cached_tokens)
+        assert scoring.n_to_score == len(all_tokens) - scoring.effective_system
+        assert scoring.n_to_score > threshold
+
+    cached_len = min(cached_tokens, max(0, len(all_tokens) - 1))
+    boundary = _last_reachable_boundary(cached_len, len(all_tokens), step, block_size)
+    if boundary is not None:
+        assert cached_len < boundary < len(all_tokens)
+        assert boundary % block_size == 0

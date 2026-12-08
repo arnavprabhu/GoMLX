@@ -1082,6 +1082,159 @@ def _apply_reasoning_reconstruction(
     return f"<think>\n{reasoning}\n</think>\n\n{text}", None
 
 
+def _extract_message_content(
+    messages: List[Message],
+    *,
+    preserve_multimodal: bool,
+    max_tool_result_tokens: int | None = None,
+    tokenizer: Any | None = None,
+    native_reasoning_content: bool = False,
+    consolidate_system_messages: bool = True,
+) -> List[dict]:
+    processed_messages = []
+    multimodal_types = {"image_url", "video_url", "input_audio"}
+
+    for msg in messages:
+        role = msg.role
+        content = msg.content
+
+        reasoning = getattr(msg, "reasoning_content", None)
+        content, reasoning_out = _apply_reasoning_reconstruction(
+            role, content, reasoning, native_reasoning_content
+        )
+
+        if role == "developer":
+            role = "system"
+
+        if role == "tool":
+            tool_call_id = getattr(msg, "tool_call_id", None) or ""
+            tool_content = (
+                _extract_text_from_content_list(content)
+                if isinstance(content, list)
+                else (content if content else "")
+            )
+            if max_tool_result_tokens and tokenizer and tool_content:
+                from .anthropic_utils import truncate_tool_result
+
+                tool_content = truncate_tool_result(
+                    tool_content, max_tool_result_tokens, tokenizer
+                )
+            if _chat_template_supports_tool_role(tokenizer):
+                processed_messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tool_call_id,
+                        "content": tool_content,
+                    }
+                )
+            else:
+                processed_messages.append(
+                    {
+                        "role": "user",
+                        "content": f"[Tool Result ({tool_call_id})]: {tool_content}",
+                        _PRESERVE_BOUNDARY_KEY: True,
+                    }
+                )
+            continue
+
+        if role == "assistant" and hasattr(msg, "tool_calls") and msg.tool_calls:
+            if isinstance(content, list):
+                content = _extract_text_from_content_list(content)
+            msg_dict = {"role": role, "content": content if content else ""}
+            if reasoning_out is not None:
+                msg_dict["reasoning_content"] = reasoning_out
+            if getattr(msg, "name", None):
+                msg_dict["name"] = msg.name
+            if getattr(msg, "partial", False):
+                msg_dict["partial"] = True
+
+            if _chat_template_supports_tool_role(tokenizer):
+                tool_calls_list = []
+                for tc in msg.tool_calls:
+                    if isinstance(tc, dict):
+                        func = tc.get("function", {})
+                        tool_calls_list.append(
+                            {
+                                "id": tc.get("id", ""),
+                                "function": {
+                                    "name": func.get("name", ""),
+                                    "arguments": _try_parse_json(
+                                        func.get("arguments", "{}")
+                                    ),
+                                },
+                            }
+                        )
+                    else:
+                        args_str = (
+                            getattr(tc.function, "arguments", "{}")
+                            if hasattr(tc, "function")
+                            else "{}"
+                        )
+                        tool_calls_list.append(
+                            {
+                                "id": getattr(tc, "id", ""),
+                                "function": {
+                                    "name": (
+                                        getattr(tc.function, "name", "")
+                                        if hasattr(tc, "function")
+                                        else ""
+                                    ),
+                                    "arguments": _try_parse_json(args_str),
+                                },
+                            }
+                        )
+                msg_dict["tool_calls"] = tool_calls_list
+            else:
+                tool_calls_text = []
+                for tc in msg.tool_calls:
+                    if isinstance(tc, dict):
+                        func = tc.get("function", {})
+                        name = func.get("name", "unknown")
+                        args = func.get("arguments", "{}")
+                        tool_calls_text.append(f"[Calling tool: {name}({args})]")
+                text = msg_dict["content"]
+                if tool_calls_text:
+                    text = (text + "\n" if text else "") + "\n".join(tool_calls_text)
+                msg_dict["content"] = text
+            msg_dict[_PRESERVE_BOUNDARY_KEY] = True
+
+            processed_messages.append(msg_dict)
+            continue
+
+        _extra: dict = {}
+        if getattr(msg, "name", None):
+            _extra["name"] = msg.name
+        if getattr(msg, "partial", False):
+            _extra["partial"] = True
+        if reasoning_out is not None:
+            _extra["reasoning_content"] = reasoning_out
+
+        if content is None:
+            processed_messages.append({"role": role, "content": "", **_extra})
+        elif isinstance(content, str):
+            processed_messages.append({"role": role, "content": content, **_extra})
+        elif isinstance(content, list):
+            if preserve_multimodal:
+                multimodal_parts = _extract_multimodal_content_list(content)
+                if any(p.get("type") in multimodal_types for p in multimodal_parts):
+                    processed_messages.append(
+                        {"role": role, "content": multimodal_parts, **_extra}
+                    )
+                    continue
+            combined_text = _extract_text_from_content_list(content)
+            processed_messages.append(
+                {"role": role, "content": combined_text, **_extra}
+            )
+        else:
+            processed_messages.append({"role": role, "content": str(content), **_extra})
+
+    processed_messages = _drop_void_assistant_messages(processed_messages)
+    if consolidate_system_messages:
+        processed_messages = _consolidate_system_messages(processed_messages)
+    processed_messages = _sort_tool_messages_by_call_order(processed_messages)
+    return _merge_consecutive_roles(processed_messages)
+
+
 def extract_text_content(
     messages: List[Message],
     max_tool_result_tokens: int | None = None,
@@ -1113,161 +1266,14 @@ def extract_text_content(
     Returns:
         List of {"role": str, "content": str}
     """
-    processed_messages = []
-
-    for msg in messages:
-        role = msg.role
-        content = msg.content
-
-        # Reconstruct reasoning for historical assistant messages.  Native
-        # mode passes reasoning as a separate field; fallback inlines it as
-        # <think>...</think> in content.
-        reasoning = getattr(msg, "reasoning_content", None)
-        content, reasoning_out = _apply_reasoning_reconstruction(
-            role, content, reasoning, native_reasoning_content
-        )
-
-        # Normalize "developer" role to "system" (OpenAI API compatibility)
-        if role == "developer":
-            role = "system"
-
-        # Handle tool response messages (role="tool")
-        if role == "tool":
-            tool_call_id = getattr(msg, "tool_call_id", None) or ""
-            # Convert list content to string if needed
-            if isinstance(content, list):
-                tool_content = _extract_text_from_content_list(content)
-            else:
-                tool_content = content if content else ""
-            # Apply truncation if configured
-            if max_tool_result_tokens and tokenizer and tool_content:
-                from .anthropic_utils import truncate_tool_result
-
-                tool_content = truncate_tool_result(
-                    tool_content, max_tool_result_tokens, tokenizer
-                )
-            # Preserve structured format for models with native tool calling
-            # so the chat template renders tool results in the model's native format
-            if _chat_template_supports_tool_role(tokenizer):
-                processed_messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tool_call_id,
-                        "content": tool_content,
-                    }
-                )
-            else:
-                processed_messages.append(
-                    {
-                        "role": "user",  # mlx-lm expects user/assistant roles
-                        "content": f"[Tool Result ({tool_call_id})]: {tool_content}",
-                        _PRESERVE_BOUNDARY_KEY: True,
-                    }
-                )
-            continue
-
-        # Handle assistant messages with tool_calls
-        if role == "assistant" and hasattr(msg, "tool_calls") and msg.tool_calls:
-            if isinstance(content, list):
-                content = _extract_text_from_content_list(content)
-            msg_dict = {"role": role, "content": content if content else ""}
-            if reasoning_out is not None:
-                msg_dict["reasoning_content"] = reasoning_out
-            if getattr(msg, "name", None):
-                msg_dict["name"] = msg.name
-            if getattr(msg, "partial", False):
-                msg_dict["partial"] = True
-
-            # Preserve structured tool_calls for models with native tool calling
-            # so the chat template renders them in the model's native format.
-            # Without this, models mimic text-formatted tool calls from history
-            # instead of generating their native parseable format.
-            if _chat_template_supports_tool_role(tokenizer):
-                tool_calls_list = []
-                for tc in msg.tool_calls:
-                    if isinstance(tc, dict):
-                        func = tc.get("function", {})
-                        tool_calls_list.append(
-                            {
-                                "id": tc.get("id", ""),
-                                "function": {
-                                    "name": func.get("name", ""),
-                                    "arguments": _try_parse_json(
-                                        func.get("arguments", "{}")
-                                    ),
-                                },
-                            }
-                        )
-                    else:
-                        args_str = (
-                            getattr(tc.function, "arguments", "{}")
-                            if hasattr(tc, "function")
-                            else "{}"
-                        )
-                        tool_calls_list.append(
-                            {
-                                "id": getattr(tc, "id", ""),
-                                "function": {
-                                    "name": (
-                                        getattr(tc.function, "name", "")
-                                        if hasattr(tc, "function")
-                                        else ""
-                                    ),
-                                    "arguments": _try_parse_json(args_str),
-                                },
-                            }
-                        )
-                msg_dict["tool_calls"] = tool_calls_list
-            else:
-                # Text fallback for models without native tool calling
-                tool_calls_text = []
-                for tc in msg.tool_calls:
-                    if isinstance(tc, dict):
-                        func = tc.get("function", {})
-                        name = func.get("name", "unknown")
-                        args = func.get("arguments", "{}")
-                        tool_calls_text.append(f"[Calling tool: {name}({args})]")
-                text = msg_dict["content"]
-                if tool_calls_text:
-                    text = (text + "\n" if text else "") + "\n".join(tool_calls_text)
-                msg_dict["content"] = text
-            msg_dict[_PRESERVE_BOUNDARY_KEY] = True
-
-            processed_messages.append(msg_dict)
-            continue
-
-        # Build optional extra fields from the source message
-        _extra: dict = {}
-        if getattr(msg, "name", None):
-            _extra["name"] = msg.name
-        if getattr(msg, "partial", False):
-            _extra["partial"] = True
-        if reasoning_out is not None:
-            _extra["reasoning_content"] = reasoning_out
-
-        # Handle None content
-        if content is None:
-            processed_messages.append({"role": role, "content": "", **_extra})
-            continue
-
-        if isinstance(content, str):
-            # Simple text message
-            processed_messages.append({"role": role, "content": content, **_extra})
-        elif isinstance(content, list):
-            # Content array - extract text parts only
-            combined_text = _extract_text_from_content_list(content)
-            processed_messages.append(
-                {"role": role, "content": combined_text, **_extra}
-            )
-        else:
-            # Unknown format, try to convert
-            processed_messages.append({"role": role, "content": str(content), **_extra})
-
-    processed_messages = _drop_void_assistant_messages(processed_messages)
-    if consolidate_system_messages:
-        processed_messages = _consolidate_system_messages(processed_messages)
-    processed_messages = _sort_tool_messages_by_call_order(processed_messages)
-    return _merge_consecutive_roles(processed_messages)
+    return _extract_message_content(
+        messages,
+        preserve_multimodal=False,
+        max_tool_result_tokens=max_tool_result_tokens,
+        tokenizer=tokenizer,
+        native_reasoning_content=native_reasoning_content,
+        consolidate_system_messages=consolidate_system_messages,
+    )
 
 
 def extract_multimodal_content(
@@ -1294,159 +1300,14 @@ def extract_multimodal_content(
     Returns:
         List of message dicts. Messages with images have content as list.
     """
-    processed_messages = []
-
-    for msg in messages:
-        role = msg.role
-        content = msg.content
-
-        # Reconstruct reasoning (see extract_text_content).
-        reasoning = getattr(msg, "reasoning_content", None)
-        content, reasoning_out = _apply_reasoning_reconstruction(
-            role, content, reasoning, native_reasoning_content
-        )
-
-        if role == "developer":
-            role = "system"
-
-        # Tool response messages - same as extract_text_content
-        if role == "tool":
-            tool_call_id = getattr(msg, "tool_call_id", None) or ""
-            # Convert list content to string if needed
-            if isinstance(content, list):
-                tool_content = _extract_text_from_content_list(content)
-            else:
-                tool_content = content if content else ""
-            if max_tool_result_tokens and tokenizer and tool_content:
-                from .anthropic_utils import truncate_tool_result
-
-                tool_content = truncate_tool_result(
-                    tool_content, max_tool_result_tokens, tokenizer
-                )
-            if _chat_template_supports_tool_role(tokenizer):
-                processed_messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tool_call_id,
-                        "content": tool_content,
-                    }
-                )
-            else:
-                processed_messages.append(
-                    {
-                        "role": "user",
-                        "content": f"[Tool Result ({tool_call_id})]: {tool_content}",
-                        _PRESERVE_BOUNDARY_KEY: True,
-                    }
-                )
-            continue
-
-        # Assistant with tool_calls - same as extract_text_content
-        if role == "assistant" and hasattr(msg, "tool_calls") and msg.tool_calls:
-            if isinstance(content, list):
-                content = _extract_text_from_content_list(content)
-            msg_dict = {"role": role, "content": content if content else ""}
-            if reasoning_out is not None:
-                msg_dict["reasoning_content"] = reasoning_out
-            if getattr(msg, "name", None):
-                msg_dict["name"] = msg.name
-            if getattr(msg, "partial", False):
-                msg_dict["partial"] = True
-
-            if _chat_template_supports_tool_role(tokenizer):
-                tool_calls_list = []
-                for tc in msg.tool_calls:
-                    if isinstance(tc, dict):
-                        func = tc.get("function", {})
-                        tool_calls_list.append(
-                            {
-                                "id": tc.get("id", ""),
-                                "function": {
-                                    "name": func.get("name", ""),
-                                    "arguments": _try_parse_json(
-                                        func.get("arguments", "{}")
-                                    ),
-                                },
-                            }
-                        )
-                    else:
-                        args_str = (
-                            getattr(tc.function, "arguments", "{}")
-                            if hasattr(tc, "function")
-                            else "{}"
-                        )
-                        tool_calls_list.append(
-                            {
-                                "id": getattr(tc, "id", ""),
-                                "function": {
-                                    "name": (
-                                        getattr(tc.function, "name", "")
-                                        if hasattr(tc, "function")
-                                        else ""
-                                    ),
-                                    "arguments": _try_parse_json(args_str),
-                                },
-                            }
-                        )
-                msg_dict["tool_calls"] = tool_calls_list
-            else:
-                tool_calls_text = []
-                for tc in msg.tool_calls:
-                    if isinstance(tc, dict):
-                        func = tc.get("function", {})
-                        name = func.get("name", "unknown")
-                        args = func.get("arguments", "{}")
-                        tool_calls_text.append(f"[Calling tool: {name}({args})]")
-                text = msg_dict["content"]
-                if tool_calls_text:
-                    text = (text + "\n" if text else "") + "\n".join(tool_calls_text)
-                msg_dict["content"] = text
-            msg_dict[_PRESERVE_BOUNDARY_KEY] = True
-
-            processed_messages.append(msg_dict)
-            continue
-
-        # Build optional extra fields from the source message
-        _extra: dict = {}
-        if getattr(msg, "name", None):
-            _extra["name"] = msg.name
-        if getattr(msg, "partial", False):
-            _extra["partial"] = True
-        if reasoning_out is not None:
-            _extra["reasoning_content"] = reasoning_out
-
-        if content is None:
-            processed_messages.append({"role": role, "content": "", **_extra})
-            continue
-
-        if isinstance(content, str):
-            processed_messages.append({"role": role, "content": content, **_extra})
-        elif isinstance(content, list):
-            # Preserve image, video, and audio parts for VLM processing.
-            multimodal_parts = _extract_multimodal_content_list(content)
-            multimodal_types = {"image_url", "video_url", "input_audio"}
-            has_multimodal = any(
-                p.get("type") in multimodal_types for p in multimodal_parts
-            )
-            if has_multimodal:
-                # Keep as content list for VLM engine
-                processed_messages.append(
-                    {"role": role, "content": multimodal_parts, **_extra}
-                )
-            else:
-                # Text-only, flatten to string
-                combined_text = _extract_text_from_content_list(content)
-                processed_messages.append(
-                    {"role": role, "content": combined_text, **_extra}
-                )
-        else:
-            processed_messages.append({"role": role, "content": str(content), **_extra})
-
-    processed_messages = _drop_void_assistant_messages(processed_messages)
-    if consolidate_system_messages:
-        processed_messages = _consolidate_system_messages(processed_messages)
-    processed_messages = _sort_tool_messages_by_call_order(processed_messages)
-    return _merge_consecutive_roles(processed_messages)
+    return _extract_message_content(
+        messages,
+        preserve_multimodal=True,
+        max_tool_result_tokens=max_tool_result_tokens,
+        tokenizer=tokenizer,
+        native_reasoning_content=native_reasoning_content,
+        consolidate_system_messages=consolidate_system_messages,
+    )
 
 
 # =============================================================================

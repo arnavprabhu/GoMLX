@@ -121,6 +121,16 @@ def requantize_projection(
     return result, spec
 
 
+def _read_safetensors_header(path: Path) -> tuple[int, dict]:
+    with path.open("rb") as f:
+        size = struct.unpack("<Q", f.read(8))[0]
+        return size, json.loads(f.read(size))
+
+
+def _write_json(path: Path, data: dict) -> None:
+    path.write_text(json.dumps(data, indent=2) + "\n")
+
+
 def source_budget(
     source, config, mapping, *, preserve_mtp, text_only=False, engram_bits=4
 ):
@@ -128,11 +138,10 @@ def source_budget(
 
     ``engram_bits=None`` prices Engram at its stored source bytes.
     """
-    headers = {}
-    for filename in dict.fromkeys(mapping.values()):
-        with (source / filename).open("rb") as f:
-            size = struct.unpack("<Q", f.read(8))[0]
-            headers[filename] = json.loads(f.read(size))
+    headers = {
+        filename: _read_safetensors_header(source / filename)[1]
+        for filename in dict.fromkeys(mapping.values())
+    }
     params = output_bytes = draft_tensors = 0
     engram_params = engram_bytes = 0
     for name, filename in mapping.items():
@@ -193,6 +202,12 @@ def source_budget(
     }
 
 
+def _encode_safetensors_header(header: dict) -> bytes:
+    header["__metadata__"] = {"format": "mlx"}
+    encoded = json.dumps(header, separators=(",", ":")).encode()
+    return encoded + b" " * (-len(encoded) % 8)
+
+
 def quantize_engram(
     source,
     destination,
@@ -235,14 +250,7 @@ def quantize_engram(
         }
         offset += length
     names = {key: f"{module_name}.{key}" if module_name else key for key in shapes}
-    encoded = json.dumps(
-        {
-            **{names[key]: value for key, value in header.items()},
-            "__metadata__": {"format": "mlx"},
-        },
-        separators=(",", ":"),
-    ).encode()
-    encoded += b" " * (-len(encoded) % 8)
+    encoded = _encode_safetensors_header({names[key]: value for key, value in header.items()})
     data_start = 8 + len(encoded)
     partial = destination.with_suffix(destination.suffix + ".partial")
     with partial.open("xb") as out:
@@ -301,9 +309,8 @@ def quantize_engram(
 
 
 def _tensor_location(path, key):
-    with path.open("rb") as f:
-        size = struct.unpack("<Q", f.read(8))[0]
-        entry = json.loads(f.read(size))[key]
+    size, header = _read_safetensors_header(path)
+    entry = header[key]
     start, end = entry["data_offsets"]
     return entry, 8 + size + start, end - start
 
@@ -345,9 +352,7 @@ def copy_engram(
             "data_offsets": [offset, offset + length],
         }
         offset += length
-    header["__metadata__"] = {"format": "mlx"}
-    encoded = json.dumps(header, separators=(",", ":")).encode()
-    encoded += b" " * (-len(encoded) % 8)
+    encoded = _encode_safetensors_header(header)
     partial = destination.with_suffix(destination.suffix + ".partial")
     done = 0
     with partial.open("xb") as out:
@@ -552,9 +557,7 @@ def quantize(
         report.update(
             allocation="measured_layer_sensitivity_affine", calibration=preparation
         )
-    (destination / "conversion.inprogress.json").write_text(
-        json.dumps(report, indent=2) + "\n"
-    )
+    _write_json(destination / "conversion.inprogress.json", report)
     logger.info(
         "V4.1 planned non-Engram weights: %.4f bpw; total %.2f GiB",
         budget["remaining_weights"]["effective_bpw"],
@@ -758,13 +761,9 @@ def quantize(
     ):
         if (source / name).is_file():
             shutil.copyfile(source / name, destination / name)
-    (destination / "model.safetensors.index.json").write_text(
-        json.dumps({"weight_map": output_map}, indent=2) + "\n"
-    )
-    (destination / "config.json").write_text(json.dumps(config, indent=2) + "\n")
-    (destination / "conversion.inprogress.json").write_text(
-        json.dumps(report, indent=2) + "\n"
-    )
+    _write_json(destination / "model.safetensors.index.json", {"weight_map": output_map})
+    _write_json(destination / "config.json", config)
+    _write_json(destination / "conversion.inprogress.json", report)
     (destination / "conversion.inprogress.json").rename(
         destination / "quantization_report.json"
     )

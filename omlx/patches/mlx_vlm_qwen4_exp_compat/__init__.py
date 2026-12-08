@@ -5,11 +5,12 @@ from __future__ import annotations
 
 import importlib
 import logging
+from functools import wraps
 from pathlib import Path
-from typing import Any
 
 import mlx.core as mx
 
+from .._shared_layers import prepend_vendor_paths
 from ..._torch_stub import install as install_torch_stub
 from ...model_settings import QWEN4_EXP_MODEL_TYPES, is_qwen4_exp_model_type
 
@@ -17,15 +18,6 @@ logger = logging.getLogger(__name__)
 
 _VENDOR_MLX_VLM = Path(__file__).resolve().parent / "vendor" / "mlx_vlm"
 _APPLIED = False
-
-
-def _append_package_path(package: Any, path: Path) -> None:
-    package_path = getattr(package, "__path__", None)
-    if package_path is None:
-        return
-    path_string = str(path)
-    if path_string not in package_path:
-        package_path.insert(0, path_string)
 
 
 def apply_mlx_vlm_qwen4_exp_compat_patch() -> bool:
@@ -40,9 +32,9 @@ def apply_mlx_vlm_qwen4_exp_compat_patch() -> bool:
         import mlx_vlm
         import mlx_vlm.models
 
-        _append_package_path(mlx_vlm, _VENDOR_MLX_VLM)
-        _append_package_path(mlx_vlm.models, _VENDOR_MLX_VLM / "models")
+        prepend_vendor_paths(mlx_vlm, mlx_vlm.models, _VENDOR_MLX_VLM)
         importlib.import_module("mlx_vlm.models.qwen4_exp")
+        _patch_qwen4_exp_config()
         for model_type in QWEN4_EXP_MODEL_TYPES:
             mlx_vlm.utils.MODEL_REMAPPING.setdefault(model_type, "qwen4_exp")
         from mlx_vlm.models.qwen3_5 import language as qwen35_language
@@ -65,6 +57,44 @@ def apply_mlx_vlm_qwen4_exp_compat_patch() -> bool:
     _APPLIED = True
     logger.info("Qwen4-Exp mlx-vlm compatibility patch applied")
     return True
+
+
+def _patch_qwen4_exp_config() -> None:
+    from mlx_vlm.models.qwen4_exp.config import TextConfig
+
+    if getattr(TextConfig, "_omlx_mtp_experts_patched", False):
+        return
+
+    orig_init = TextConfig.__init__
+    orig_from_dict = TextConfig.from_dict.__func__
+
+    @wraps(orig_init)
+    def patched_init(
+        self,
+        *args,
+        mtp_num_experts=None,
+        mtp_num_experts_per_tok=None,
+        **kwargs,
+    ):
+        orig_init(self, *args, **kwargs)
+        self.mtp_num_experts = mtp_num_experts
+        self.mtp_num_experts_per_tok = mtp_num_experts_per_tok
+
+    @classmethod
+    def patched_from_dict(cls, params):
+        raw = dict(params) if isinstance(params, dict) else {}
+        mtp_num_experts = raw.pop("mtp_num_experts", None)
+        mtp_num_experts_per_tok = raw.pop("mtp_num_experts_per_tok", None)
+        inst = orig_from_dict(cls, raw)
+        inst.mtp_num_experts = mtp_num_experts
+        inst.mtp_num_experts_per_tok = mtp_num_experts_per_tok
+        return inst
+
+    TextConfig.mtp_num_experts = None
+    TextConfig.mtp_num_experts_per_tok = None
+    TextConfig.__init__ = patched_init
+    TextConfig.from_dict = patched_from_dict
+    TextConfig._omlx_mtp_experts_patched = True
 
 
 def _patch_model_file_bypass() -> None:

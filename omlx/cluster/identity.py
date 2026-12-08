@@ -22,10 +22,11 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable
-from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from .models import atomic_write_json
 
 logger = logging.getLogger(__name__)
 
@@ -136,23 +137,8 @@ class NodeIdentity:
             _atomic_save(self._path, self.to_dict())
 
 
-def _atomic_save(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary = tempfile.mkstemp(
-        prefix=".identity.", suffix=".tmp", dir=path.parent
-    )
-    try:
-        os.fchmod(descriptor, 0o600)
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            json.dump(payload, stream, indent=2, sort_keys=True)
-            stream.write("\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-        os.chmod(path, 0o600)
-    finally:
-        with suppress(FileNotFoundError):
-            os.unlink(temporary)
+def _atomic_save(path: Path, payload: dict[str, object]) -> None:
+    atomic_write_json(path, payload, prefix=".identity.")
 
 
 def load_or_create(

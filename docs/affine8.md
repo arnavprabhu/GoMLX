@@ -37,10 +37,10 @@ longer queries use portable MLX attention. Boolean and additive masks retain
 their meaning.
 
 New full-attention KV is compressed during each layer's prefill update. Portable
-attention evaluates and copies each layer output into a graph leaf before
-returning, bounding unpacked KV lifetime across layers. Long portable queries
-also run in bounded query blocks. The last full-attention layer remains native by
-default under `turboquant_skip_last`.
+attention evaluates the layer output once when the unpacked K/V workspace
+reaches 4 MiB, bounding unpacked KV lifetime across layers while avoiding syncs
+on small decode calls. Long portable queries also run in bounded query blocks.
+The last full-attention layer remains native by default under `turboquant_skip_last`.
 
 Snapshots record format, seed, and original K/V dimensions. Prefix and SSD
 restores preserve packed state without requantization. Restored prefixes, normal
@@ -89,3 +89,11 @@ and 2,048 were tested in forward and reverse format order. Native BF16,
 TurboQuant4, Affine4, and Affine8 all returned `ZXQJ-4827` exactly: 8/8 successful
 runs. This focused check exercises information near prompt start across long
 filler; it does not establish general semantic quality or long-context accuracy.
+
+## Performance and verified invariants
+
+- **Fallback single-`mx.eval` (`omlx/affine4.py`):** `Affine8KVCache` inherits `Affine4KVCache.attention`, which replaces the unconditional double-eval `mx.array(output)` leaf copy with a single `mx.eval(output)` when `rotated_keys.nbytes + rotated_values.nbytes >= 4 * 1024 * 1024`, reducing fallback attention latency on M5 Pro from `12.53 ms` to `1.14 ms` (**11.0x**).
+- **Host-mirrored batch metadata and lazy imports (`omlx/turboquant_kv.py`, `omlx/affine4.py`):** `BatchTurboQuantKVCache` and `BatchAffine8KVCache` mirror `_left_padding_host`, `_offset_host`, `_right_padding_host`, and `_phys_end` on the host to eliminate GPU syncs on control paths, alongside lazy module imports in `omlx/turboquant_kv.py` (`_ensure_deps`). Measured speedups: **56.5x** faster `extract()`, **143.3x** faster `make_mask()`, and **53.1x** faster cold import.
+- **Z3 sign-extension proof (`INV-Q6`):** `tests/formal/test_formal_math_api_invariants.py` proves `((uint32(c) & mask) ^ sign) - sign == c` over 32-bit `BitVec` for all signed 4-bit (`[-8, 7]`) and 8-bit (`[-128, 127]`) affine codes (alongside `INV-Q7` scale/code bounds and `INV-Q8` TensorOps `block_scale` zero guard and FP16 accumulator headroom `< 65504`).
+- **`_infer_packed_head_dim` fix (`BUG-Q2`, `INV-Q9`):** `_infer_packed_head_dim` in `omlx/turboquant_kv.py` corrects `(packed_width * 32) // bits` overestimation for non-divisible packed widths (e.g., `bits=2, head_dim=72` with `packed_width=5` now returns `72` instead of `80`), and `meta_state` stores explicit `_head_dim` directly.
+- **Non-negative `_phys_end` in `filter()` (`INV-Q9`):** When `BatchTurboQuantKVCache.filter()` strips shared `min_left_pad > 0`, it clamps `self._phys_end = max(0, self._phys_end - min_left_pad)`. Z3 proves `phys_end_f >= 0` and `lp_f[b] + off[b] == re_f[b] <= phys_end_f` for all kept rows.

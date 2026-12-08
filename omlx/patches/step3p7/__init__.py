@@ -9,10 +9,10 @@ text-only wrapper around the existing Step 3.5 language model.
 from __future__ import annotations
 
 import importlib
-import importlib.util
 import logging
-import sys
 from pathlib import Path
+
+from .._shared_layers import register_vendored_module
 
 logger = logging.getLogger(__name__)
 
@@ -23,25 +23,12 @@ _APPLIED = False
 
 
 def _register_module() -> None:
-    qualname = "mlx_lm.models.step3p7"
-    if qualname in sys.modules:
-        return
-
-    here = Path(__file__).parent
-    file_path = here / "step3p7_model.py"
-    spec = importlib.util.spec_from_file_location(qualname, str(file_path))
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Could not create spec for {qualname} from {file_path}")
-
-    module = importlib.util.module_from_spec(spec)
-    module.__package__ = "mlx_lm.models"
-    sys.modules[qualname] = module
-    spec.loader.exec_module(module)
-
-    import mlx_lm.models as models_pkg
-
-    models_pkg.step3p7 = module
-    logger.info("Registered %s from %s", qualname, file_path.name)
+    register_vendored_module(
+        "mlx_lm.models.step3p7",
+        Path(__file__).parent / "step3p7_model.py",
+        skip_if_present=True,
+        rollback_on_error=False,
+    )
 
 
 def apply_step3p7_patch() -> bool:
