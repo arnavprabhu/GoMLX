@@ -122,11 +122,16 @@ constexpr int kQ8TileN = 64;
 
 class OqA8QuantizePrimitive : public Primitive {
  public:
-  OqA8QuantizePrimitive(Stream stream, int act_mode)
-      : Primitive(stream), act_mode_(act_mode) {
+  OqA8QuantizePrimitive(Stream stream, int act_mode, int layout)
+      : Primitive(stream), act_mode_(act_mode), layout_(layout) {
     if (act_mode_ != 0 && act_mode_ != 1) {
       std::ostringstream msg;
       msg << "Unsupported oQ A8 activation mode " << act_mode_ << ".";
+      throw std::invalid_argument(msg.str());
+    }
+    if (layout_ < 0 || layout_ > 2) {
+      std::ostringstream msg;
+      msg << "Unsupported oQ A8 Stage-A layout " << layout_ << ".";
       throw std::invalid_argument(msg.str());
     }
   }
@@ -152,6 +157,7 @@ class OqA8QuantizePrimitive : public Primitive {
 
     const int K = x.shape(-1);
     const int M = x.size() / K;
+    const int groups = K / kGroupSize;
 
     std::string kname;
     concatenate(
@@ -159,7 +165,9 @@ class OqA8QuantizePrimitive : public Primitive {
         "oq_a8_quantize_",
         oq_type_name(x.dtype()),
         "_am",
-        act_mode_);
+        act_mode_,
+        "_l",
+        layout_);
 
     auto lib = d.get_library(kOqClassicMetallib, binary_dir());
     auto kernel = d.get_kernel(kname, lib);
@@ -171,34 +179,48 @@ class OqA8QuantizePrimitive : public Primitive {
     compute_encoder.set_output_array(sa, 2);
     compute_encoder.set_output_array(ra, 3);
     compute_encoder.set_bytes(K, 4);
+    compute_encoder.set_bytes(M, 5);
 
-    // One threadgroup per row: the row-wide max reduction for mode 0 and the
-    // group sums for both modes stay inside a single threadgroup.
-    MTL::Size grid_dims(M, 1, 1);
-    MTL::Size group_dims(32 * kQuantSimdgroups, 1, 1);
-    compute_encoder.dispatch_threadgroups(grid_dims, group_dims);
+    if (act_mode_ == 1) {
+      const int sg = groups <= 16 ? (groups + 3) / 4 : 4;
+      const int g_blocks = groups <= 16 ? 1 : (groups + 15) / 16;
+      MTL::Size grid_dims(g_blocks, M, 1);
+      MTL::Size group_dims(32 * sg, 1, 1);
+      compute_encoder.dispatch_threadgroups(grid_dims, group_dims);
+    } else {
+      MTL::Size grid_dims(M, 1, 1);
+      MTL::Size group_dims(32 * kQuantSimdgroups, 1, 1);
+      compute_encoder.dispatch_threadgroups(grid_dims, group_dims);
+    }
   }
 
   DEFINE_NAME(OqA8QuantizePrimitive)
   std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
     auto qa_shape = inputs[0].shape();
-    auto ra_shape = qa_shape;
-    ra_shape.back() = qa_shape.back() / kGroupSize;
-    Shape sa_shape = act_mode_ == 0
-        ? Shape{static_cast<ShapeElem>(inputs[0].size() / qa_shape.back())}
-        : ra_shape;
+    const int k = qa_shape.back();
+    const int m = static_cast<int>(inputs[0].size() / k);
+    const int groups = k / kGroupSize;
+    Shape ra_shape;
+    if (layout_ == 0) {
+      ra_shape = qa_shape;
+      ra_shape.back() = groups;
+    } else {
+      ra_shape = Shape{groups, m};
+    }
+    Shape sa_shape = act_mode_ == 0 ? Shape{m} : ra_shape;
     return {std::move(qa_shape), std::move(sa_shape), std::move(ra_shape)};
   }
   bool is_equivalent(const Primitive& other) const override {
     const auto& rhs = static_cast<const OqA8QuantizePrimitive&>(other);
-    return act_mode_ == rhs.act_mode_;
+    return act_mode_ == rhs.act_mode_ && layout_ == rhs.layout_;
   }
   auto state() const {
-    return act_mode_;
+    return std::make_pair(act_mode_, layout_);
   }
 
  private:
   int act_mode_;
+  int layout_;
 };
 
 // ---------------------------------------------------------------------------
@@ -285,6 +307,10 @@ class OqA8QmmTPrimitive : public Primitive {
     compute_encoder.set_bytes(K, 7);
     compute_encoder.set_bytes(N, 8);
     compute_encoder.set_bytes(M, 9);
+    if (bits_ == 8) {
+      const int meta_shift = scales.shape(1) == K / kGroupSize ? 0 : 1;
+      compute_encoder.set_bytes(meta_shift, 10);
+    }
 
     MTL::Size grid_dims(N / cfg.bn, (M + cfg.bm - 1) / cfg.bm, 1);
     MTL::Size group_dims(32, cfg.wm, cfg.wn);
@@ -396,6 +422,7 @@ bool oq_a8_kernels_available() {
 std::vector<array> oq_a8_quantize(
     const array& x,
     int act_mode,
+    int layout,
     StreamOrDevice s) {
   if (x.ndim() < 2) {
     throw std::invalid_argument(
@@ -420,20 +447,31 @@ std::vector<array> oq_a8_quantize(
         << " must be a positive multiple of " << kGroupSize << ".";
     throw std::invalid_argument(msg.str());
   }
+  if (layout < 0 || layout > 2) {
+    std::ostringstream msg;
+    msg << "[quant_matmul.oq_a8_quantize] layout=" << layout
+        << " must be 0, 1 or 2.";
+    throw std::invalid_argument(msg.str());
+  }
   const int M = x.size() / K;
   const int groups = K / kGroupSize;
 
   auto stream = to_stream(s);
 
   Shape qa_shape = x.shape();
-  Shape ra_shape = x.shape();
-  ra_shape.back() = groups;
+  Shape ra_shape;
+  if (layout == 0) {
+    ra_shape = x.shape();
+    ra_shape.back() = groups;
+  } else {
+    ra_shape = Shape{groups, M};
+  }
   Shape sa_shape = act_mode == 0 ? Shape{M} : ra_shape;
 
   return array::make_arrays(
       {std::move(qa_shape), std::move(sa_shape), std::move(ra_shape)},
       {int8, float32, int16},
-      std::make_shared<OqA8QuantizePrimitive>(stream, act_mode),
+      std::make_shared<OqA8QuantizePrimitive>(stream, act_mode, layout),
       {x});
 }
 
@@ -531,9 +569,12 @@ array oq_a8_qmm_t(
     }
   }
   const size_t sc_size = static_cast<size_t>(N) * static_cast<size_t>(groups);
+  const bool q8_meta_ok = scales.shape(0) == N &&
+      (scales.shape(1) == groups ||
+       (groups % 2 == 0 && scales.shape(1) == groups / 2));
   const bool sc_ok = packed
       ? scales.size() == sc_size && biases.size() == sc_size
-      : (bits == 8 ? scales.shape(0) == N && scales.shape(1) == groups
+      : (bits == 8 ? q8_meta_ok
                    : scales.shape(0) == groups && scales.shape(1) == N) &&
           biases.shape() == scales.shape();
   if (!sc_ok) {

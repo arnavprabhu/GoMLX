@@ -59,12 +59,13 @@ template <typename T, int ACT_MODE, int WM, int WN>
     const device float* sa [[buffer(1)]],
     const device short* ra [[buffer(2)]],
     const device uint32_t* w [[buffer(3)]],
-    const device T* scales [[buffer(4)]], // [N, K/64]
-    const device T* biases [[buffer(5)]], // [N, K/64]
+    const device T* scales [[buffer(4)]], // [N, K/(64 << meta_shift)]
+    const device T* biases [[buffer(5)]], // [N, K/(64 << meta_shift)]
     device T* out [[buffer(6)]],
     const constant int& K [[buffer(7)]],
     const constant int& N [[buffer(8)]],
     const constant int& M [[buffer(9)]],
+    const constant int& meta_shift [[buffer(10)]],
     uint3 tid [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]]) {
   constexpr int BM = kFragN * WM; // tokens per threadgroup
@@ -135,14 +136,23 @@ template <typename T, int ACT_MODE, int WM, int WN>
   const int w_stride16 = kFragM * w_row;
 
   // Scale and bias of the lane's four weight rows n_lane + 8 r + 16 i.
-  const device T* srow = scales + size_t(n_lane) * size_t(groups);
-  const device T* brow = biases + size_t(n_lane) * size_t(groups);
-  const size_t meta_stride8 = size_t(8) * size_t(groups);
-  const size_t meta_stride16 = size_t(16) * size_t(groups);
+  const int meta_groups = groups >> meta_shift;
+  const device T* srow = scales + size_t(n_lane) * size_t(meta_groups);
+  const device T* brow = biases + size_t(n_lane) * size_t(meta_groups);
+  const size_t meta_stride8 = size_t(8) * size_t(meta_groups);
+  const size_t meta_stride16 = size_t(16) * size_t(meta_groups);
 
   // Ra and Sa are [K/64, M]. Four adjacent tokens per lane are one vector load
   // when M is a multiple of 4; otherwise they fall back to clamped scalars.
   const bool vec_ok = (M & 3) == 0;
+
+  // Hoist the 4 token-row pointers out of the K-group loop.
+  const device int8_t* qa_rows[4];
+  STEEL_PRAGMA_UNROLL
+  for (int q = 0; q < 4; ++q) {
+    const int m = min(tok_base + y + (q & 1) * 8 + (q >> 1) * 16, M - 1);
+    qa_rows[q] = qa + size_t(m) * size_t(K) + size_t(cx) * 16;
+  }
 
   for (int g = 0; g < groups; ++g) {
     uint4 wg[4];
@@ -153,6 +163,7 @@ template <typename T, int ACT_MODE, int WM, int WN>
       wg[q] = reinterpret_cast<const device uint4*>(wr)[cx];
     }
 
+    const size_t g_off = size_t(g) * kGroupSize;
     STEEL_PRAGMA_UNROLL
     for (int t = 0; t < kStepsPerGroup; ++t) {
       // Right operand: 32 tokens, rows past M read row M-1 and are never
@@ -160,11 +171,9 @@ template <typename T, int ACT_MODE, int WM, int WN>
       STEEL_PRAGMA_UNROLL
       for (int q = 0; q < 4; ++q) {
         const int base = (q >> 1) * kElemsPerFrag + (q & 1) * 4;
-        const int m = min(tok_base + y + (q & 1) * 8 + (q >> 1) * 16, M - 1);
         const char4 quad = as_type<char4>(
             *reinterpret_cast<const device uint32_t*>(
-                qa + size_t(m) * size_t(K) + size_t(g) * kGroupSize +
-                size_t(cx) * 16 + size_t(t) * 4));
+                qa_rows[q] + g_off + size_t(t) * 4));
         ct_b[base + 0] = quad.x;
         ct_b[base + 1] = quad.y;
         ct_b[base + 2] = quad.z;
@@ -199,7 +208,6 @@ template <typename T, int ACT_MODE, int WM, int WN>
     // Token-side group sums: tokens tok_base + 16 h + x + c.
     const device short* rrow = ra + size_t(g) * size_t(M);
     float r_g[2][4];
-    float r_c[2][4];
     STEEL_PRAGMA_UNROLL
     for (int h = 0; h < 2; ++h) {
       const int t0 = tok_base + h * kFragM + x;
@@ -216,22 +224,20 @@ template <typename T, int ACT_MODE, int WM, int WN>
           r_g[h][c] = float(rrow[min(t0 + c, M - 1)]);
         }
       }
-      STEEL_PRAGMA_UNROLL
-      for (int c = 0; c < 4; ++c) {
-        r_c[h][c] = 128.0f * r_g[h][c];
-      }
     }
 
-    // Weight-side group metadata of the lane's four rows.
+    // Weight-side group metadata of the lane's four rows: fold 128*s + b once.
+    const int gm = g >> meta_shift;
     float swv[2][2];
-    float bwv[2][2];
+    float cbv[2][2];
     STEEL_PRAGMA_UNROLL
     for (int i = 0; i < 2; ++i) {
       STEEL_PRAGMA_UNROLL
       for (int r = 0; r < 2; ++r) {
         const size_t off = size_t(r) * meta_stride8 + size_t(i) * meta_stride16;
-        swv[i][r] = float(srow[off + g]);
-        bwv[i][r] = float(brow[off + g]);
+        const float sw = float(srow[off + gm]);
+        swv[i][r] = sw;
+        cbv[i][r] = metal::fma(128.0f, sw, float(brow[off + gm]));
       }
     }
 
@@ -243,12 +249,12 @@ template <typename T, int ACT_MODE, int WM, int WN>
         const int c = e & 3;
         Cf[0][e] = metal::fma(
             swv[0][r],
-            float(acc0[e]) + r_c[h][c],
-            metal::fma(bwv[0][r], r_g[h][c], Cf[0][e]));
+            float(acc0[e]),
+            metal::fma(cbv[0][r], r_g[h][c], Cf[0][e]));
         Cf[1][e] = metal::fma(
             swv[1][r],
-            float(acc1[e]) + r_c[h][c],
-            metal::fma(bwv[1][r], r_g[h][c], Cf[1][e]));
+            float(acc1[e]),
+            metal::fma(cbv[1][r], r_g[h][c], Cf[1][e]));
       }
     } else {
       const device float* arow = sa + size_t(g) * size_t(M);
@@ -277,13 +283,11 @@ template <typename T, int ACT_MODE, int WM, int WN>
         const int c = e & 3;
         Cf[0][e] = metal::fma(
             s_g[h][c],
-            metal::fma(
-                swv[0][r], float(acc0[e]) + r_c[h][c], bwv[0][r] * r_g[h][c]),
+            metal::fma(swv[0][r], float(acc0[e]), cbv[0][r] * r_g[h][c]),
             Cf[0][e]);
         Cf[1][e] = metal::fma(
             s_g[h][c],
-            metal::fma(
-                swv[1][r], float(acc1[e]) + r_c[h][c], bwv[1][r] * r_g[h][c]),
+            metal::fma(swv[1][r], float(acc1[e]), cbv[1][r] * r_g[h][c]),
             Cf[1][e]);
       }
     }
@@ -315,8 +319,8 @@ template <typename T, int ACT_MODE, int WM, int WN>
       wm,                                                                     \
       wn)
 
-// Two tiles, both BN = 64 weight rows: (1,2) for long prompts and (2,2) for
-// up to 1024 rows, where the wider token tile wins. The host picks by M.
+// Two tiles, both BN = 64 weight rows: (2,2) for shorter prompts and (1,2)
+// above 1024 rows where occupancy wins on real attention/MLP shapes.
 #define instantiate_oq_q8_a8_qmm_t_nax_tiles(act_mode, type)                  \
   instantiate_oq_q8_a8_qmm_t_nax(act_mode, type, 1, 2);                       \
   instantiate_oq_q8_a8_qmm_t_nax(act_mode, type, 2, 2)

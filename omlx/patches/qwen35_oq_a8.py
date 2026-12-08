@@ -21,9 +21,10 @@ from .qwen35_packed_linear import PackedLinear
 
 logger = logging.getLogger(__name__)
 
-# Only Q4, Q5 and Q8 GS64 affine are routed; everything else is fallback.
+# Q4/Q5 support GS64 affine; Q8 supports GS64 and GS128 affine.
 _SUPPORTED_BITS = frozenset((4, 5, 8))
 _GROUP_SIZE = 64
+_Q8_GROUP_SIZES = frozenset((64, 128))
 
 _PLAN_ATTR = "_omlx_oq_a8_plan"
 _PREPARED_ATTR = "_omlx_oq_a8_prepared"
@@ -173,7 +174,12 @@ def _classify_uncached(linear: Any) -> OqA8Plan | None:
         return None
     bits = getattr(linear, "bits", None)
     group_size = getattr(linear, "group_size", None)
-    if bits not in _SUPPORTED_BITS or group_size != _GROUP_SIZE:
+    if bits not in _SUPPORTED_BITS:
+        return None
+    if bits == 8:
+        if group_size not in _Q8_GROUP_SIZES:
+            return None
+    elif group_size != _GROUP_SIZE:
         return None
     if "bias" in linear:
         return None
@@ -194,16 +200,18 @@ def _classify_uncached(linear: Any) -> OqA8Plan | None:
 
     # The packed layout is the one MLX already stores and oMLX already
     # validates; no checkpoint conversion is required.
-    input_dim = scales.shape[1] * _GROUP_SIZE
+    input_dim = scales.shape[1] * int(group_size)
     if weight.shape[1] * 32 != input_dim * int(bits):
         return None
-    return _plan_for(int(bits), weight.shape[0])
+    return _plan_for(int(bits), weight.shape[0], group_size=int(group_size))
 
 
-def _plan_for(bits: int, n: int, packed: bool = False) -> OqA8Plan | None:
+def _plan_for(
+    bits: int, n: int, packed: bool = False, group_size: int = _GROUP_SIZE
+) -> OqA8Plan | None:
     plan = OqA8Plan(
         bits=bits,
-        group_size=_GROUP_SIZE,
+        group_size=group_size,
         act_mode=_act_mode_for_bits(bits),
         variant=_variant_for_bits(bits),
         packed=packed,
@@ -396,6 +404,25 @@ def oq_a8_mlp(mlp: Any, x: mx.array, activation) -> mx.array | None:
     if not _shape_eligible(h, config):
         return down(h)
     return apply_plan(down, stage_a(h, down_plan.act_mode, down_plan.layout), down_plan)
+
+
+def oq_a8_shared_linears(
+    parent: Any, x: mx.array, linears: tuple[Any, ...]
+) -> tuple[mx.array, ...] | None:
+    """Run several projections of one input sharing a single Stage A."""
+    config = _config_for(parent)
+    if config is None or not _shape_eligible(x, config):
+        return None
+    plans = [classify_linear(linear) for linear in linears]
+    if any(plan is None for plan in plans):
+        return None
+    policies = {(plan.act_mode, plan.layout) for plan in plans}
+    if len(policies) != 1:
+        return None
+    shared = stage_a(x, *policies.pop())
+    return tuple(
+        apply_plan(linear, shared, plan) for linear, plan in zip(linears, plans)
+    )
 
 
 def oq_a8_gdn_projections(

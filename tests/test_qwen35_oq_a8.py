@@ -499,11 +499,11 @@ def test_output_width_that_does_not_tile_has_no_a8_plan(bits):
     assert dispatch.classify_linear(_quantized_linear(256, 64, bits)) is not None
 
 
-@pytest.mark.parametrize("bits", [4, 8])
-def test_group_size_128_is_not_claimed(bits):
+@pytest.mark.parametrize("bits, group_size", [(4, 128), (5, 128), (8, 32)])
+def test_unsupported_group_size_is_not_claimed(bits, group_size):
     from omlx.patches import qwen35_oq_a8 as dispatch
 
-    linear = _quantized_linear(256, 128, bits, group_size=128)
+    linear = _quantized_linear(256, 128, bits, group_size=group_size)
     assert dispatch.classify_linear(linear) is None
 
 
@@ -1311,3 +1311,118 @@ def test_q8_mtp_head_not_tagged(head_bits, tagged):
 
     assert dispatch._config_for(model.proj) is not None
     assert (dispatch._config_for(model.head.proj) is not None) is tagged
+
+
+@requires_kernels
+@pytest.mark.parametrize("act_mode", [0, 1])
+@pytest.mark.parametrize("K", [512, 2048, 4224])
+def test_fused_stage_a_matches_reference_layouts(act_mode, K):
+    fast = _kernels()
+    rng = np.random.default_rng(100 + act_mode * 10 + K)
+    x = mx.array(
+        (rng.standard_normal((2, 19, K)) * 0.6).astype(np.float32), mx.bfloat16
+    )
+    mx.eval(x)
+
+    ref_qa, ref_sa, ref_ra = fast.oq_a8_quantize(x, act_mode)
+    m = x.size // K
+    exp_ra = mx.contiguous(ref_ra.reshape(m, -1).T)
+    exp_sa = ref_sa if act_mode == 0 else mx.contiguous(ref_sa.reshape(m, -1).T)
+    exp_v8 = mx.contiguous(
+        ref_qa.reshape(m, K // 64, 4, 2, 4, 2)
+        .transpose(0, 1, 2, 3, 5, 4)
+        .reshape(x.shape)
+    )
+
+    nat_qa, nat_sa, nat_ra = fast.oq_a8_stage_a_natural(x, act_mode)
+    v8_qa, v8_sa, v8_ra = fast.oq_a8_stage_a_v8(x, act_mode)
+    mx.eval(ref_qa, exp_sa, exp_ra, exp_v8, nat_qa, nat_sa, nat_ra, v8_qa, v8_sa, v8_ra)
+
+    np.testing.assert_array_equal(np.array(nat_qa), np.array(ref_qa))
+    np.testing.assert_array_equal(np.array(nat_sa), np.array(exp_sa))
+    np.testing.assert_array_equal(np.array(nat_ra), np.array(exp_ra))
+    np.testing.assert_array_equal(np.array(v8_qa), np.array(exp_v8))
+    np.testing.assert_array_equal(np.array(v8_sa), np.array(exp_sa))
+    np.testing.assert_array_equal(np.array(v8_ra), np.array(exp_ra))
+
+
+@requires_kernels
+def test_q8_group_size_128_kernel_and_mlp_routing(monkeypatch):
+    import mlx.nn as nn
+
+    from omlx.patches import qwen35_oq_a8 as dispatch
+
+    fast = _kernels()
+    rng = np.random.default_rng(77)
+    x = mx.array((rng.standard_normal((1, 256, 512)) * 0.5).astype(np.float32), mx.bfloat16)
+    w_f = mx.array((rng.standard_normal((256, 512)) * 0.05).astype(np.float32), mx.bfloat16)
+    wq, sc, bi = mx.quantize(w_f, group_size=128, bits=8, mode="affine")
+    qa, sa, ra = fast.oq_a8_stage_a_natural(x, 1)
+    y_gs128 = fast.oq_a8_qmm_t(qa, sa, ra, wq, sc, bi, 8, 1, 800, packed=False)
+    y_rep = fast.oq_a8_qmm_t(
+        qa, sa, ra, wq, mx.repeat(sc, 2, axis=1), mx.repeat(bi, 2, axis=1), 8, 1, 800, packed=False
+    )
+    mx.eval(y_gs128, y_rep)
+    np.testing.assert_array_equal(
+        np.array(y_gs128.astype(mx.float32)), np.array(y_rep.astype(mx.float32))
+    )
+
+    def q8_gs128_linear(in_dims, out_dims):
+        lin = nn.Linear(in_dims, out_dims, bias=False)
+        lin.weight = mx.array(
+            (rng.standard_normal((out_dims, in_dims)) * 0.05).astype(np.float32),
+            mx.bfloat16,
+        )
+        return nn.QuantizedLinear.from_linear(lin, group_size=128, bits=8)
+
+    class SharedMLP(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_proj = q8_gs128_linear(512, 256)
+            self.up_proj = q8_gs128_linear(512, 256)
+            self.down_proj = q8_gs128_linear(256, 512)
+
+    mlp = _opt_in(SharedMLP(), min_tokens=128)
+    assert dispatch.classify_linear(mlp.gate_proj).group_size == 128
+    calls = _stage_a_counter(monkeypatch, dispatch)
+    got = dispatch.oq_a8_mlp(mlp, x, lambda g, u: nn.silu(g) * u)
+    ref = mlp.down_proj(nn.silu(mlp.gate_proj(x)) * mlp.up_proj(x))
+    mx.eval(got, ref)
+    assert calls == [dispatch._LAYOUT_NATURAL, dispatch._LAYOUT_NATURAL]
+    rel = (
+        np.abs(np.array(got.astype(mx.float32)) - np.array(ref.astype(mx.float32))).max()
+        / np.abs(np.array(ref.astype(mx.float32))).max()
+    )
+    assert 0.0 < rel < 0.06
+
+
+@requires_kernels
+def test_shared_linears_reuses_single_stage_a(monkeypatch):
+    import mlx.nn as nn
+
+    from omlx.patches import qwen35_oq_a8 as dispatch
+
+    class Block(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.p0 = _quantized_linear(256, 128, 8)
+            self.p1 = _quantized_linear(256, 256, 8)
+
+    block = _opt_in(Block(), min_tokens=128)
+    x = mx.array(
+        (np.random.default_rng(19).standard_normal((1, 192, 256)) * 0.5).astype(np.float32),
+        mx.bfloat16,
+    )
+    calls = _stage_a_counter(monkeypatch, dispatch)
+    got = dispatch.oq_a8_shared_linears(block, x, (block.p0, block.p1))
+    assert got is not None and len(got) == 2
+    assert calls == [dispatch._LAYOUT_NATURAL]
+    ref0 = dispatch.oq_a8_linear(block.p0, x)
+    ref1 = dispatch.oq_a8_linear(block.p1, x)
+    mx.eval(got[0], got[1], ref0, ref1)
+    np.testing.assert_array_equal(
+        np.array(got[0].astype(mx.float32)), np.array(ref0.astype(mx.float32))
+    )
+    np.testing.assert_array_equal(
+        np.array(got[1].astype(mx.float32)), np.array(ref1.astype(mx.float32))
+    )

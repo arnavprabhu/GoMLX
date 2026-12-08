@@ -16,114 +16,220 @@
 using namespace metal;
 using namespace omlx::oq_a8;
 
-// Simdgroups per Stage-A threadgroup. One threadgroup handles one row; each
-// simdgroup owns whole affine groups, so the group sums Ra never straddle a
-// simdgroup and reduce with a single simd_sum.
-// The host launches 32 * kQuantSimdgroups threads per group; see
+// Simdgroups per Stage-A threadgroup for ACT_MODE 0 (one threadgroup per row).
+// Each simdgroup handles 4 GS64 groups (8 lanes per group, 8 elements per lane).
+// The host launches 32 * kQuantSimdgroups threads per group for ACT_MODE 0; see
 // kQuantSimdgroups in oq_a8.cpp.
 constant constexpr int kQuantSimdgroups = 8;
 
-// ACT_MODE 0: one scale per row. ACT_MODE 1: one scale per
-// group of 64, aligned with the weight groups.
-//
-// Both modes emit the same Qa/Ra so the GEMM shares its integer path; only
-// the shape of Sa and the point at which it is applied differ.
-template <typename T, int ACT_MODE>
+template <typename T, int LAYOUT>
+METAL_FUNC void oq_a8_store_group(
+    float f0,
+    float f1,
+    float f2,
+    float f3,
+    float f4,
+    float f5,
+    float f6,
+    float f7,
+    float inv_scale,
+    device int8_t* dst,
+    int lane8,
+    device short* ra,
+    size_t meta_idx) {
+  const int q0 = int(clamp(rint(f0 * inv_scale), -127.0f, 127.0f));
+  const int q1 = int(clamp(rint(f1 * inv_scale), -127.0f, 127.0f));
+  const int q2 = int(clamp(rint(f2 * inv_scale), -127.0f, 127.0f));
+  const int q3 = int(clamp(rint(f3 * inv_scale), -127.0f, 127.0f));
+  const int q4 = int(clamp(rint(f4 * inv_scale), -127.0f, 127.0f));
+  const int q5 = int(clamp(rint(f5 * inv_scale), -127.0f, 127.0f));
+  const int q6 = int(clamp(rint(f6 * inv_scale), -127.0f, 127.0f));
+  const int q7 = int(clamp(rint(f7 * inv_scale), -127.0f, 127.0f));
+
+  device char4* qr4 = reinterpret_cast<device char4*>(dst);
+  if (LAYOUT == 2) {
+    qr4[0] = char4(q0, q2, q4, q6);
+    qr4[1] = char4(q1, q3, q5, q7);
+  } else {
+    qr4[0] = char4(q0, q1, q2, q3);
+    qr4[1] = char4(q4, q5, q6, q7);
+  }
+
+  int gsum = q0 + q1 + q2 + q3 + q4 + q5 + q6 + q7;
+  gsum += simd_shuffle_xor(gsum, 1);
+  gsum += simd_shuffle_xor(gsum, 2);
+  gsum += simd_shuffle_xor(gsum, 4);
+  if (lane8 == 0) {
+    ra[meta_idx] = short(gsum);
+  }
+}
+
+// ACT_MODE 0: one scale per row. ACT_MODE 1: one scale per group of 64.
+// LAYOUT 0: natural Qa, row-major [M, G] Ra/Sa.
+// LAYOUT 1: natural Qa, group-major [G, M] Ra/Sa (Q8 Stage A).
+// LAYOUT 2: v8-permuted Qa, group-major [G, M] Ra/Sa (Q4-Q6 Stage A).
+template <typename T, int ACT_MODE, int LAYOUT>
 [[kernel]] void oq_a8_quantize(
     const device T* x [[buffer(0)]],
     device int8_t* qa [[buffer(1)]],
     device float* sa [[buffer(2)]],
     device short* ra [[buffer(3)]],
     const constant int& K [[buffer(4)]],
-    uint tgid [[threadgroup_position_in_grid]],
+    const constant int& M [[buffer(5)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
-  const int row = int(tgid);
   const int groups = K / kGroupSize;
+  const int sub = int(simd_lid >> 3);
+  const int lane8 = int(simd_lid & 7);
 
+  if (ACT_MODE == 1) {
+    const int g = int(tgid.x) * 16 + int(simd_gid) * 4 + sub;
+    const int row = int(tgid.y);
+    if (g >= groups) {
+      return;
+    }
+    const size_t elem_off = size_t(row) * size_t(K) + size_t(g) * kGroupSize +
+        size_t(lane8) * 8;
+    const device vec<T, 4>* xr4 =
+        reinterpret_cast<const device vec<T, 4>*>(x + elem_off);
+    const vec<T, 4> a0 = xr4[0];
+    const vec<T, 4> a1 = xr4[1];
+    const float f0 = float(a0[0]);
+    const float f1 = float(a0[1]);
+    const float f2 = float(a0[2]);
+    const float f3 = float(a0[3]);
+    const float f4 = float(a1[0]);
+    const float f5 = float(a1[1]);
+    const float f6 = float(a1[2]);
+    const float f7 = float(a1[3]);
+
+    float amax = max(
+        max(max(abs(f0), abs(f1)), max(abs(f2), abs(f3))),
+        max(max(abs(f4), abs(f5)), max(abs(f6), abs(f7))));
+    amax = max(amax, simd_shuffle_xor(amax, 1));
+    amax = max(amax, simd_shuffle_xor(amax, 2));
+    amax = max(amax, simd_shuffle_xor(amax, 4));
+    const float inv_scale = amax > 0.0f ? (127.0f / amax) : 0.0f;
+    const size_t meta_idx = LAYOUT == 0
+        ? size_t(row) * size_t(groups) + size_t(g)
+        : size_t(g) * size_t(M) + size_t(row);
+    if (lane8 == 0) {
+      sa[meta_idx] = amax > 0.0f ? (amax / 127.0f) : 0.0f;
+    }
+    oq_a8_store_group<T, LAYOUT>(
+        f0, f1, f2, f3, f4, f5, f6, f7, inv_scale, qa + elem_off, lane8, ra,
+        meta_idx);
+    return;
+  }
+
+  const int row = int(tgid.x);
+  const int sg_sub = int(simd_gid) * 4 + sub;
   const device T* xr = x + size_t(row) * size_t(K);
   device int8_t* qr = qa + size_t(row) * size_t(K);
-  device short* rr = ra + size_t(row) * size_t(groups);
 
   threadgroup float partial_amax[kQuantSimdgroups];
-  float row_inv_scale = 0.0f;
+  float amax = 0.0f;
+  float f0 = 0.0f, f1 = 0.0f, f2 = 0.0f, f3 = 0.0f;
+  float f4 = 0.0f, f5 = 0.0f, f6 = 0.0f, f7 = 0.0f;
 
-  if (ACT_MODE == 0) {
-    // Pass 1: row-wide max(|x|). Each simdgroup folds its own groups, then
-    // the threadgroup folds the per-simdgroup results.
-    float amax = 0.0f;
-    for (int g = int(simd_gid); g < groups; g += kQuantSimdgroups) {
-      const int base = g * kGroupSize + int(simd_lid);
-      amax = max(amax, abs(float(xr[base])));
-      amax = max(amax, abs(float(xr[base + 32])));
+  if (groups <= 32) {
+    if (sg_sub < groups) {
+      const size_t off = size_t(sg_sub) * kGroupSize + size_t(lane8) * 8;
+      const device vec<T, 4>* xr4 =
+          reinterpret_cast<const device vec<T, 4>*>(xr + off);
+      const vec<T, 4> a0 = xr4[0];
+      const vec<T, 4> a1 = xr4[1];
+      f0 = float(a0[0]);
+      f1 = float(a0[1]);
+      f2 = float(a0[2]);
+      f3 = float(a0[3]);
+      f4 = float(a1[0]);
+      f5 = float(a1[1]);
+      f6 = float(a1[2]);
+      f7 = float(a1[3]);
+      amax = max(
+          max(max(abs(f0), abs(f1)), max(abs(f2), abs(f3))),
+          max(max(abs(f4), abs(f5)), max(abs(f6), abs(f7))));
     }
-    amax = simd_max(amax);
-    if (simd_lid == 0) {
-      partial_amax[simd_gid] = amax;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    float row_amax = 0.0f;
-#pragma clang loop unroll(full)
-    for (int i = 0; i < kQuantSimdgroups; ++i) {
-      row_amax = max(row_amax, partial_amax[i]);
-    }
-    // An all-zero row has no representable scale; emit zeros rather than a
-    // NaN and let the affine bias term carry the output.
-    row_inv_scale = row_amax > 0.0f ? (127.0f / row_amax) : 0.0f;
-    if (simd_gid == 0 && simd_lid == 0) {
-      sa[row] = row_amax > 0.0f ? (row_amax / 127.0f) : 0.0f;
+  } else {
+    for (int g = sg_sub; g < groups; g += 32) {
+      const size_t off = size_t(g) * kGroupSize + size_t(lane8) * 8;
+      const device vec<T, 4>* xr4 =
+          reinterpret_cast<const device vec<T, 4>*>(xr + off);
+      const vec<T, 4> a0 = xr4[0];
+      const vec<T, 4> a1 = xr4[1];
+      const float m0 = max(
+          max(abs(float(a0[0])), abs(float(a0[1]))),
+          max(abs(float(a0[2])), abs(float(a0[3]))));
+      const float m1 = max(
+          max(abs(float(a1[0])), abs(float(a1[1]))),
+          max(abs(float(a1[2])), abs(float(a1[3]))));
+      amax = max(amax, max(m0, m1));
     }
   }
 
-  // Pass 2: quantize and accumulate the group sums Ra. Ra must be built from
-  // the rounded codes, not from x, or the affine bias correction stops being
-  // exact.
-  for (int g = int(simd_gid); g < groups; g += kQuantSimdgroups) {
-    const int base = g * kGroupSize + int(simd_lid);
-    const float x0 = float(xr[base]);
-    const float x1 = float(xr[base + 32]);
+  amax = simd_max(amax);
+  if (simd_lid == 0) {
+    partial_amax[simd_gid] = amax;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float inv_scale;
-    if (ACT_MODE == 0) {
-      inv_scale = row_inv_scale;
-    } else {
-      float amax = max(abs(x0), abs(x1));
-      amax = simd_max(amax);
-      inv_scale = amax > 0.0f ? (127.0f / amax) : 0.0f;
-      if (simd_lid == 0) {
-        sa[size_t(row) * size_t(groups) + g] =
-            amax > 0.0f ? (amax / 127.0f) : 0.0f;
-      }
+  float row_amax = 0.0f;
+#pragma clang loop unroll(full)
+  for (int i = 0; i < kQuantSimdgroups; ++i) {
+    row_amax = max(row_amax, partial_amax[i]);
+  }
+  const float row_inv_scale = row_amax > 0.0f ? (127.0f / row_amax) : 0.0f;
+  if (simd_gid == 0 && simd_lid == 0) {
+    sa[row] = row_amax > 0.0f ? (row_amax / 127.0f) : 0.0f;
+  }
+
+  if (groups <= 32) {
+    if (sg_sub < groups) {
+      const size_t off = size_t(sg_sub) * kGroupSize + size_t(lane8) * 8;
+      const size_t meta_idx = LAYOUT == 0
+          ? size_t(row) * size_t(groups) + size_t(sg_sub)
+          : size_t(sg_sub) * size_t(M) + size_t(row);
+      oq_a8_store_group<T, LAYOUT>(
+          f0, f1, f2, f3, f4, f5, f6, f7, row_inv_scale, qr + off, lane8, ra,
+          meta_idx);
     }
-
-    // rint() is roundTiesToEven, which numpy's rint reproduces exactly, so
-    // the correctness tests can compare codes rather than tolerances.
-    const int q0 = int(clamp(rint(x0 * inv_scale), -127.0f, 127.0f));
-    const int q1 = int(clamp(rint(x1 * inv_scale), -127.0f, 127.0f));
-
-    qr[base] = int8_t(q0);
-    qr[base + 32] = int8_t(q1);
-
-    // |Ra| <= 64 * 127 = 8128, so INT16 is sufficient.
-    const int group_sum = simd_sum(q0 + q1);
-    if (simd_lid == 0) {
-      rr[g] = short(group_sum);
+  } else {
+    for (int g = sg_sub; g < groups; g += 32) {
+      const size_t off = size_t(g) * kGroupSize + size_t(lane8) * 8;
+      const device vec<T, 4>* xr4 =
+          reinterpret_cast<const device vec<T, 4>*>(xr + off);
+      const vec<T, 4> a0 = xr4[0];
+      const vec<T, 4> a1 = xr4[1];
+      const size_t meta_idx = LAYOUT == 0
+          ? size_t(row) * size_t(groups) + size_t(g)
+          : size_t(g) * size_t(M) + size_t(row);
+      oq_a8_store_group<T, LAYOUT>(
+          float(a0[0]), float(a0[1]), float(a0[2]), float(a0[3]),
+          float(a1[0]), float(a1[1]), float(a1[2]), float(a1[3]),
+          row_inv_scale, qr + off, lane8, ra, meta_idx);
     }
   }
 }
 
-#define instantiate_oq_a8_quantize(type, act_mode)                            \
+#define instantiate_oq_a8_quantize(type, act_mode, layout)                    \
   instantiate_kernel(                                                         \
-      "oq_a8_quantize_" #type "_am" #act_mode,                                \
+      "oq_a8_quantize_" #type "_am" #act_mode "_l" #layout,                   \
       oq_a8_quantize,                                                         \
       type,                                                                   \
-      act_mode)
+      act_mode,                                                               \
+      layout)
 
-instantiate_oq_a8_quantize(float16_t, 0);
-instantiate_oq_a8_quantize(float16_t, 1);
-instantiate_oq_a8_quantize(bfloat16_t, 0);
-instantiate_oq_a8_quantize(bfloat16_t, 1);
+#define instantiate_oq_a8_quantize_layouts(type, act_mode)                    \
+  instantiate_oq_a8_quantize(type, act_mode, 0);                              \
+  instantiate_oq_a8_quantize(type, act_mode, 1);                              \
+  instantiate_oq_a8_quantize(type, act_mode, 2)
+
+instantiate_oq_a8_quantize_layouts(float16_t, 0);
+instantiate_oq_a8_quantize_layouts(float16_t, 1);
+instantiate_oq_a8_quantize_layouts(bfloat16_t, 0);
+instantiate_oq_a8_quantize_layouts(bfloat16_t, 1);
 
 // Weight-decode reference kernel.
 //

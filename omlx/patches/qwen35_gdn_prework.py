@@ -44,6 +44,7 @@ from mlx_vlm.speculative.ops import linear as vlm_linear
 
 from . import qwen35_gdn_verify_fused, row_exact_gemv
 from .module_cache import cached_per_module, stacked_weights
+from .qwen35_oq_a8 import oq_a8_shared_linears
 from .qwen35_verify_qmm import is_row_exact_armed
 from .row_exact_qmv import one_row_qmv, rows_qmv
 
@@ -995,8 +996,14 @@ def _qwen4_prefill(module, inputs, cache):
     from mlx_vlm.models.qwen3_5 import language as q35
 
     length = inputs.shape[1]
-    mixed_qkv = module.in_proj_qkv(inputs)
-    z = module.in_proj_z(inputs)
+    shared = oq_a8_shared_linears(
+        module, inputs, (module.in_proj_qkv, module.in_proj_z)
+    )
+    if shared is not None:
+        mixed_qkv, z = shared
+    else:
+        mixed_qkv = module.in_proj_qkv(inputs)
+        z = module.in_proj_z(inputs)
     b, a = module._project_gates(inputs)
     conv_state = cache[0]
     if conv_state is None:

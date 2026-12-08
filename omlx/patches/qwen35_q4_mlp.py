@@ -510,6 +510,7 @@ def apply_qwen35_q4_prefill_linear_patch(model) -> bool:
         "k_proj",
         "v_proj",
         "o_proj",
+        "index_qk_proj",
         "in_proj_qkv",
         "in_proj_z",
         "in_proj_a",

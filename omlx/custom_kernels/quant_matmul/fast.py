@@ -458,30 +458,15 @@ def oq_a8_stage_a_v8(
     *,
     stream=None,
 ) -> tuple[mx.array, mx.array, mx.array]:
-    """Reorder activations for the native GEMM and transpose group metadata.
-
-    Within each GS64 group, slot ``16c + 4t + j`` holds
-    ``k = 16c + 8*(t>>1) + 2j + (t&1)``. This permutation preserves the
-    group sum and requires a temporary contiguous INT8 activation copy.
-    """
-    qa, sa, ra = oq_a8_quantize(x, act_mode, stream=stream)
-    shape = qa.shape
-    k = shape[-1]
-    m = qa.size // k
-    # Reshaped back to the input's own rank, not to [M, K]: the op derives the
-    # output shape from Qa, so flattening a [B, S, K] activation here would
-    # hand the caller a [B*S, N] result. With B == 1 that broadcasts against
-    # the residual and hides; with B > 1 it is silently wrong.
-    qa = mx.contiguous(
-        qa.reshape(m, k // 64, 4, 2, 4, 2).transpose(0, 1, 2, 3, 5, 4).reshape(shape)
+    """Quantize activations directly into v8-permuted K order with [G, M] metadata."""
+    if _ext is None or not hasattr(_ext, "oq_a8_quantize"):
+        raise RuntimeError("oq_a8_quantize native kernel is unavailable")
+    qa, sa, ra = _ext.oq_a8_quantize(
+        x,
+        act_mode,
+        2,
+        **_native_stream_kwargs(stream),
     )
-    # Flattened to [M, groups] before transposing, not transposed in place:
-    # mx.transpose reverses *every* axis, so a [B, S, groups] Ra would come
-    # back as [groups, S, B] -- which is the layout the kernel wants only when
-    # B == 1, and silently interleaves the sequences when it is not.
-    ra = mx.contiguous(ra.reshape(m, -1).T)
-    if act_mode != 0:
-        sa = mx.contiguous(sa.reshape(m, -1).T)
     return qa, sa, ra
 
 
@@ -491,15 +476,15 @@ def oq_a8_stage_a_natural(
     *,
     stream=None,
 ) -> tuple[mx.array, mx.array, mx.array]:
-    """Stage A for the Q8 kernel: activations stay in checkpoint K order.
-
-    Q4-Q6 use :func:`oq_a8_stage_a_v8`. Only the group metadata is
-    transposed here, so there is no INT8 activation copy.
-    """
-    qa, sa, ra = oq_a8_quantize(x, act_mode, stream=stream)
-    ra = mx.contiguous(ra.reshape(qa.size // qa.shape[-1], -1).T)
-    if act_mode != 0:
-        sa = mx.contiguous(sa.reshape(qa.size // qa.shape[-1], -1).T)
+    """Quantize activations in checkpoint K order with [G, M] metadata."""
+    if _ext is None or not hasattr(_ext, "oq_a8_quantize"):
+        raise RuntimeError("oq_a8_quantize native kernel is unavailable")
+    qa, sa, ra = _ext.oq_a8_quantize(
+        x,
+        act_mode,
+        1,
+        **_native_stream_kwargs(stream),
+    )
     return qa, sa, ra
 
 

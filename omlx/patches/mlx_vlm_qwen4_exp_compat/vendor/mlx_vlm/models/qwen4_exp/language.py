@@ -34,6 +34,7 @@ from omlx.patches.kv_roll import _roll_logical_prefix
 from omlx.patches.vlm_batch_kv_capacity import _ladder_capacity
 from omlx.patches import row_exact_gemv, row_exact_qmv
 from omlx.patches.module_cache import stacked_weights
+from omlx.patches.qwen35_oq_a8 import oq_a8_shared_linears
 from omlx.patches.qwen35_verify_qmm import _is_armed as is_verify_armed
 from omlx.patches.qwen35_verify_qmm import is_row_exact_armed
 
@@ -2066,13 +2067,24 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         """Project once, append both caches, and attend only to selected K/V."""
 
         batch, length, _ = x.shape
-        q_proj_output, keys, values = (
-            _target_verify_linears((self.q_proj, self.k_proj, self.v_proj), x)
-            if target_verify
-            else tuple(
-                projection(x) for projection in (self.q_proj, self.k_proj, self.v_proj)
+        projected = None
+        if target_verify:
+            q_proj_output, keys, values = _target_verify_linears(
+                (self.q_proj, self.k_proj, self.v_proj), x
             )
-        )
+        else:
+            shared = oq_a8_shared_linears(
+                self,
+                x,
+                (self.q_proj, self.k_proj, self.v_proj, self.indexer.index_qk_proj),
+            )
+            if shared is not None:
+                q_proj_output, keys, values, projected = shared
+            else:
+                q_proj_output, keys, values = tuple(
+                    projection(x)
+                    for projection in (self.q_proj, self.k_proj, self.v_proj)
+                )
         past_len = cache.offset
         text_position_ids, rotary_position_ids = _split_text_mrope_positions(
             position_ids, batch, length, past_len
@@ -2081,11 +2093,13 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             q_proj_output, keys, values, cache, rotary_position_ids, None, None
         )
 
-        projected = (
-            _target_verify_linear(self.indexer.index_qk_proj, x)
-            if target_verify
-            else self.indexer.index_qk_proj(x)
-        ).reshape(
+        if projected is None:
+            projected = (
+                _target_verify_linear(self.indexer.index_qk_proj, x)
+                if target_verify
+                else self.indexer.index_qk_proj(x)
+            )
+        projected = projected.reshape(
             batch,
             length,
             self.indexer.n_heads + self.indexer.kv_heads,
