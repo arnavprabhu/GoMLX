@@ -424,3 +424,204 @@ instantiate_sym_dequant(float16_t, 8);
 instantiate_sym_dequant(bfloat16_t, 4);
 instantiate_sym_dequant(bfloat16_t, 6);
 instantiate_sym_dequant(bfloat16_t, 8);
+
+// Fused RMSNorm + orthonormal FWHT-128: computes plain = rmsnorm(x, weight, eps)
+// and rot = fwht_128(plain) in a single launch with zero extra DRAM pass for
+// the Hadamard rotation.
+// Grid: (1, M, 1), threadgroup: (128, 1, 1) (4 simdgroups = 8 x 16-lane sub-groups).
+template <typename T>
+[[kernel]] void sym_rmsnorm_fwht_128(
+    const device T* x [[buffer(0)]],
+    const device T* weight [[buffer(1)]],
+    device T* rot [[buffer(2)]],
+    device T* plain [[buffer(3)]],
+    const constant int& K [[buffer(4)]],
+    const constant float& eps [[buffer(5)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  threadgroup float sg_sums[4];
+  const int row = int(tgid.y);
+  const int groups = K / kSymGroup;
+  const int sub = int(simd_lid >> 4);
+  const int lane16 = int(simd_lid & 15);
+  const int sub_id = int(simd_gid) * 2 + sub;
+  const size_t row_off = size_t(row) * size_t(K);
+
+  float sum_sq = 0.0f;
+  for (int g = sub_id; g < groups; g += 8) {
+    const size_t col = size_t(g) * kSymGroup + size_t(lane16) * 8;
+    const device vec<T, 4>* xr4 =
+        reinterpret_cast<const device vec<T, 4>*>(x + row_off + col);
+    const float4 a0 = float4(xr4[0]);
+    const float4 a1 = float4(xr4[1]);
+    sum_sq += metal::dot(a0, a0) + metal::dot(a1, a1);
+  }
+  const float sg_total = simd_sum(sum_sq);
+  if (simd_lid == 0) {
+    sg_sums[simd_gid] = sg_total;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const float row_sum_sq =
+      sg_sums[0] + sg_sums[1] + sg_sums[2] + sg_sums[3];
+  const float inv_rms = metal::rsqrt(row_sum_sq / float(K) + eps);
+
+  for (int g = sub_id; g < groups; g += 8) {
+    const size_t col = size_t(g) * kSymGroup + size_t(lane16) * 8;
+    const device vec<T, 4>* xr4 =
+        reinterpret_cast<const device vec<T, 4>*>(x + row_off + col);
+    const device vec<T, 4>* wr4 =
+        reinterpret_cast<const device vec<T, 4>*>(weight + col);
+    const float4 x0 = float4(xr4[0]) * inv_rms;
+    const float4 x1 = float4(xr4[1]) * inv_rms;
+    const float4 w0 = float4(wr4[0]);
+    const float4 w1 = float4(wr4[1]);
+    const vec<T, 4> p0 = vec<T, 4>(T(x0.x * w0.x), T(x0.y * w0.y), T(x0.z * w0.z), T(x0.w * w0.w));
+    const vec<T, 4> p1 = vec<T, 4>(T(x1.x * w1.x), T(x1.y * w1.y), T(x1.z * w1.z), T(x1.w * w1.w));
+
+    device vec<T, 4>* pr4 =
+        reinterpret_cast<device vec<T, 4>*>(plain + row_off + col);
+    pr4[0] = p0;
+    pr4[1] = p1;
+
+    float f[8] = {
+        float(p0[0]), float(p0[1]), float(p0[2]), float(p0[3]),
+        float(p1[0]), float(p1[1]), float(p1[2]), float(p1[3]),
+    };
+    sym_fwht_128_in_reg(f, lane16);
+    device vec<T, 4>* rr4 =
+        reinterpret_cast<device vec<T, 4>*>(rot + row_off + col);
+    rr4[0] = vec<T, 4>(T(f[0]), T(f[1]), T(f[2]), T(f[3]));
+    rr4[1] = vec<T, 4>(T(f[4]), T(f[5]), T(f[6]), T(f[7]));
+  }
+}
+
+#define instantiate_sym_rmsnorm_fwht_128(type)                                \
+  instantiate_kernel(                                                         \
+      "sym_rmsnorm_fwht_128_" #type, sym_rmsnorm_fwht_128, type)
+
+instantiate_sym_rmsnorm_fwht_128(float16_t);
+instantiate_sym_rmsnorm_fwht_128(bfloat16_t);
+
+// Gathered symmetric A16 GEMV for routed MoE experts (SymSwitchLinear).
+// Grid: (ceil(N / 8), total_routes, 1), threadgroup: (32, 2, 1).
+template <typename T, int BITS, int HADAMARD>
+[[kernel]] void sym_gather_qmv(
+    const device T* x [[buffer(0)]],
+    const device uint32_t* w [[buffer(1)]],
+    const device T* scales [[buffer(2)]],
+    const device uint32_t* rhs_indices [[buffer(3)]],
+    device T* out [[buffer(4)]],
+    const constant int& K [[buffer(5)]],
+    const constant int& N [[buffer(6)]],
+    const constant int& E [[buffer(7)]],
+    const constant int& total_routes [[buffer(8)]],
+    const constant int& routes_per_x [[buffer(9)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  constexpr int kRunWords = (BITS == 8) ? 4 : (BITS == 6) ? 3 : 2;
+  constexpr int kRps = 4;
+
+  const int route = int(tgid.y);
+  const int n_base = int(tgid.x) * (2 * kRps) + int(simd_gid) * kRps;
+  if (n_base >= N || route >= total_routes) {
+    return;
+  }
+  const int n_rows = min(kRps, N - n_base);
+  const uint32_t expert = rhs_indices[route];
+  if (expert >= uint32_t(E)) {
+    if (simd_lid == 0) {
+      for (int r = 0; r < n_rows; ++r) {
+        out[size_t(route) * size_t(N) + size_t(n_base + r)] = T(0.0f);
+      }
+    }
+    return;
+  }
+
+  const int runs = K / 16;
+  const int groups = K / kSymGroup;
+  const size_t w_stride = size_t(runs) * size_t(kRunWords);
+  const size_t w_expert_off = (size_t(expert) * size_t(N) + size_t(n_base)) * w_stride;
+  const size_t s_expert_off = (size_t(expert) * size_t(N) + size_t(n_base)) * size_t(groups);
+  const device uint32_t* wbase = w + w_expert_off;
+  const device T* sbase = scales + s_expert_off;
+  const int x_row = route / routes_per_x;
+  const size_t x_row_off = size_t(x_row) * size_t(K);
+
+  float acc[kRps] = {0.0f, 0.0f, 0.0f, 0.0f};
+  const int lane = int(simd_lid);
+  const int hi_half = lane & 1;
+  const int lane16 = lane & 15;
+
+  for (int k = 0; k < K; k += 256) {
+    const int k_elem = k + lane * 8;
+    if (k_elem >= K) {
+      break;
+    }
+    const int run = k_elem >> 4;
+    const int g = k_elem >> 7;
+    const size_t w_off = size_t(run) * size_t(kRunWords);
+
+    const device vec<T, 4>* xr4 =
+        reinterpret_cast<const device vec<T, 4>*>(x + x_row_off + size_t(k_elem));
+    const vec<T, 4> a0 = xr4[0];
+    const vec<T, 4> a1 = xr4[1];
+    float4 xs0, xs1;
+    if (HADAMARD) {
+      float xf[8] = {
+          float(a0[0]), float(a0[1]), float(a0[2]), float(a0[3]),
+          float(a1[0]), float(a1[1]), float(a1[2]), float(a1[3]),
+      };
+      sym_fwht_128_in_reg(xf, lane16);
+      xs0 = float4(xf[0], xf[1], xf[2], xf[3]);
+      xs1 = float4(xf[4], xf[5], xf[6], xf[7]);
+    } else {
+      xs0 = float4(float(a0[0]), float(a0[1]), float(a0[2]), float(a0[3]));
+      xs1 = float4(float(a1[0]), float(a1[1]), float(a1[2]), float(a1[3]));
+    }
+
+    #pragma clang loop unroll(full)
+    for (int r = 0; r < kRps; ++r) {
+      if (r < n_rows) {
+        float4 q0, q1;
+        sym_decode_oct<BITS>(wbase + size_t(r) * w_stride + w_off, hi_half, q0, q1);
+        const float sw = float(sbase[size_t(r) * size_t(groups) + size_t(g)]);
+        const float dot = metal::dot(xs0, q0) + metal::dot(xs1, q1);
+        acc[r] = metal::fma(sw, dot, acc[r]);
+      }
+    }
+  }
+
+  #pragma clang loop unroll(full)
+  for (int r = 0; r < kRps; ++r) {
+    if (r < n_rows) {
+      const float sum = simd_sum(acc[r]);
+      if (simd_lid == 0) {
+        out[size_t(route) * size_t(N) + size_t(n_base + r)] = T(sum);
+      }
+    }
+  }
+}
+
+#define instantiate_sym_gather_qmv(type, bits, hadamard)                      \
+  instantiate_kernel(                                                         \
+      "sym_gather_qmv_q" #bits "_" #type "_h" #hadamard,                      \
+      sym_gather_qmv,                                                         \
+      type,                                                                   \
+      bits,                                                                   \
+      hadamard)
+
+instantiate_sym_gather_qmv(float16_t, 4, 0);
+instantiate_sym_gather_qmv(float16_t, 6, 0);
+instantiate_sym_gather_qmv(float16_t, 8, 0);
+instantiate_sym_gather_qmv(bfloat16_t, 4, 0);
+instantiate_sym_gather_qmv(bfloat16_t, 6, 0);
+instantiate_sym_gather_qmv(bfloat16_t, 8, 0);
+instantiate_sym_gather_qmv(float16_t, 4, 1);
+instantiate_sym_gather_qmv(float16_t, 6, 1);
+instantiate_sym_gather_qmv(float16_t, 8, 1);
+instantiate_sym_gather_qmv(bfloat16_t, 4, 1);
+instantiate_sym_gather_qmv(bfloat16_t, 6, 1);
+instantiate_sym_gather_qmv(bfloat16_t, 8, 1);

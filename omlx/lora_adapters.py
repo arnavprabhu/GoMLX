@@ -552,7 +552,10 @@ def apply_adapter(model: nn.Module, path: str | Path) -> int:
         if name != "lm_head":
             object.__setattr__(wrapped, "_omlx_lora_signature", signature)
         layer.update_modules(tree_unflatten([(name, wrapped)]))
-    # oQh fused MLPs call matmul_rotated on their projections, which a wrapper lacks.
+    # oQh fused MLPs and GoMLX SymBlock fused norms read unwrapped projections.
     oqh_runtime.release_wrapped(model)
+    from . import sym_block_int
+
+    sym_block_int.release_wrapped(model)
     mx.eval([(entry[3], entry[4]) for entry in plan + sidecars])
     return len(plan) + len(sidecars)

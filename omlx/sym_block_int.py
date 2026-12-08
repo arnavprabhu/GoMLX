@@ -17,8 +17,11 @@ from __future__ import annotations
 import json
 import logging
 import shutil
+import struct
+import threading
+import weakref
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -32,6 +35,7 @@ SYM_QUANT_METHOD = "gomlx_sym_block_int"
 SYM_GROUP_SIZE = 128
 SYM_SUPPORTED_BITS = (4, 6, 8)
 _DEFAULT_A8_MIN_TOKENS = 16
+_SYM_MEMO_SIZE = 8
 
 # Sensitivity-matched presets: (dense_bits, mlp_bits)
 PRESETS: dict[str, tuple[int, int]] = {
@@ -40,10 +44,43 @@ PRESETS: dict[str, tuple[int, int]] = {
     "w4s": (4, 4),
     "hybrid_w6_w4": (6, 4),
     "hybrid_w8_w4": (8, 4),
+    "moe_w6_w4": (6, 4),
+    "moe_w8_w4": (8, 4),
     "dense_w6s": (6, 6),
     "dense_w8s": (8, 8),
 }
 _DENSE_ONLY_PRESETS = frozenset(("dense_w6s", "dense_w8s"))
+_MOE_EXPERT_PRESETS = frozenset(("moe_w6_w4", "moe_w8_w4"))
+
+
+class _SymRotMemo(threading.local):
+    def __init__(self) -> None:
+        self.entries: list[tuple[weakref.ref, mx.array]] = []
+
+
+_SYM_ROT_MEMO = _SymRotMemo()
+
+
+def _remember_sym_rot(plain: mx.array, rotated: mx.array) -> None:
+    entries = _SYM_ROT_MEMO.entries
+
+    def _drop(ref: weakref.ref) -> None:
+        entries[:] = [e for e in entries if e[0] is not ref]
+
+    entries.append((weakref.ref(plain, _drop), rotated))
+    if len(entries) > _SYM_MEMO_SIZE:
+        del entries[0]
+
+
+def _lookup_sym_rot(x: mx.array) -> mx.array | None:
+    for ref, rotated in reversed(_SYM_ROT_MEMO.entries):
+        if ref() is x:
+            return rotated
+    return None
+
+
+def _clear_sym_rot_memo() -> None:
+    _SYM_ROT_MEMO.entries.clear()
 _DENSE_SKIP_MARKERS = (
     "hyper_connection",
     "shared_expert_gate",
@@ -90,16 +127,102 @@ def _is_mlp_body_path(path: str, total_layers: int) -> bool:
     return True
 
 
+def compute_block_hessian(
+    x: mx.array,
+    *,
+    hadamard: bool = True,
+    damp: float = 1e-4,
+) -> mx.array:
+    """Compute per-128-block damped Gram matrix ``[K/128, 128, 128]`` in float32."""
+    if x.ndim < 2:
+        raise ValueError(f"Expected >=2D activations, got shape {x.shape}")
+    K = int(x.shape[-1])
+    if K <= 0 or K % SYM_GROUP_SIZE != 0:
+        raise ValueError(f"K={K} must be a positive multiple of {SYM_GROUP_SIZE}")
+    x_2d = mx.contiguous(x.reshape(-1, K))
+    if hadamard:
+        if x_2d.dtype not in (mx.float16, mx.bfloat16):
+            x_2d = x_2d.astype(mx.bfloat16)
+        x_2d = fast.sym_fwht_128(x_2d)
+    M = int(x_2d.shape[0])
+    G = K // SYM_GROUP_SIZE
+    xg = x_2d.astype(mx.float32).reshape(M, G, SYM_GROUP_SIZE).transpose(1, 0, 2)
+    # H[g] = (X_g^T X_g) / M
+    gram = mx.matmul(xg.transpose(0, 2, 1), xg) / float(max(1, M))
+    if damp > 0.0:
+        diag = mx.diagonal(gram, axis1=-2, axis2=-1)
+        mean_diag = mx.maximum(mx.mean(diag, axis=-1, keepdims=True), 1e-8)
+        eye = mx.eye(SYM_GROUP_SIZE, dtype=mx.float32)[None, :, :]
+        gram = gram + (damp * mean_diag)[..., None] * eye
+    return gram
+
+
+def _hessian_refine_codes(
+    wf: mx.array,
+    scales_f: mx.array,
+    q: mx.array,
+    hessian: mx.array,
+    qmax: float,
+    *,
+    sweeps: int = 2,
+) -> mx.array:
+    """Vectorized coordinate-descent rounding minimizing ``Tr((W - Wq) H (W - Wq)^T)``."""
+    N, G, B = int(wf.shape[0]), int(wf.shape[1]), int(wf.shape[2])
+    if hessian.shape != (G, B, B):
+        raise ValueError(
+            f"Expected hessian shape ({G}, {B}, {B}), got {hessian.shape}"
+        )
+    H = hessian.astype(mx.float32)
+    # Transpose to [G, N, 128] so batched matmul over G is contiguous.
+    w_gn = wf.transpose(1, 0, 2)
+    s_gn = scales_f.transpose(1, 0)[..., None]
+    q_gn = q.astype(mx.float32).transpose(1, 0, 2)
+    err = w_gn - q_gn * s_gn
+    h_diag = mx.maximum(mx.diagonal(H, axis1=-2, axis2=-1), 1e-12)  # [G, 128]
+
+    for _ in range(sweeps):
+        # Update each coordinate j across all G blocks and N output rows at once.
+        # Compute full gradient E @ H once per sweep and maintain it via rank-1 updates.
+        grad = mx.matmul(err, H)  # [G, N, 128]
+        for j in range(B):
+            g_j = grad[:, :, j]  # [G, N]
+            hd_j = h_diag[:, j : j + 1]  # [G, 1]
+            s_j = s_gn[:, :, 0]  # [G, N]
+            denom = mx.maximum(s_j * hd_j, 1e-12)
+            raw_step = mx.clip(mx.round(g_j / denom), -1.0, 1.0)
+            old_q = q_gn[:, :, j]
+            new_q = mx.clip(old_q + raw_step, -qmax, qmax)
+            step = new_q - old_q
+            dw = step * s_j
+            # Exact quadratic objective change: dw * (H_jj * dw - 2 * grad_j)
+            d_obj = dw * (hd_j * dw - 2.0 * g_j)
+            accept = (s_j > 0.0) & (step != 0.0) & (d_obj < 0.0)
+            eff_step = mx.where(accept, step, 0.0)
+            eff_dw = eff_step * s_j
+            q_gn = q_gn.at[:, :, j].add(eff_step)
+            err = err.at[:, :, j].add(-eff_dw)
+            # Rank-1 update of grad = err @ H: grad -= eff_dw[:, :, None] * H[:, j:j+1, :]
+            grad = grad - eff_dw[:, :, None] * H[:, j : j + 1, :]
+
+    return mx.round(q_gn).astype(mx.int32).transpose(1, 0, 2)
+
+
 def pack_sym_weights(
     weight: mx.array,
     bits: int,
     *,
     hadamard: bool = True,
     mse_clip: bool = True,
+    imatrix: mx.array | None = None,
+    hessian: mx.array | None = None,
 ) -> tuple[mx.array, mx.array]:
     """Quantize a 2D [N, K] float16/bfloat16 weight into packed W{4,6,8}S.
 
     Returns ``(packed_weight uint32 [N, K*bits/32], scales [N, K/128])``.
+    Optional ``imatrix`` (``[K]`` diagonal importance) and ``hessian``
+    (``[K/128, 128, 128]`` per-block rotated Gram matrix) improve scale
+    selection and perform monotonically non-increasing Hessian rounding
+    refinement.
     """
     if bits not in SYM_SUPPORTED_BITS:
         raise ValueError(f"Unsupported bits={bits}; expected one of {SYM_SUPPORTED_BITS}")
@@ -111,13 +234,33 @@ def pack_sym_weights(
     if weight.dtype not in (mx.float16, mx.bfloat16):
         weight = weight.astype(mx.bfloat16)
 
+    G = K // SYM_GROUP_SIZE
     w_rot = fast.sym_fwht_128(mx.contiguous(weight)) if hadamard else weight
-    wf = w_rot.astype(mx.float32).reshape(N, K // SYM_GROUP_SIZE, SYM_GROUP_SIZE)
+    wf = w_rot.astype(mx.float32).reshape(N, G, SYM_GROUP_SIZE)
     qmax = float((1 << (bits - 1)) - 1)
     amax = mx.max(mx.abs(wf), axis=-1)
 
+    chan_weights: mx.array | None = None
+    if hessian is not None:
+        if hessian.shape != (G, SYM_GROUP_SIZE, SYM_GROUP_SIZE):
+            raise ValueError(
+                f"Expected hessian shape ({G}, {SYM_GROUP_SIZE}, {SYM_GROUP_SIZE}), "
+                f"got {hessian.shape}"
+            )
+        chan_weights = mx.maximum(
+            mx.diagonal(hessian.astype(mx.float32), axis1=-2, axis2=-1), 1e-12
+        )[None, :, :]
+    elif imatrix is not None:
+        imp = mx.maximum(imatrix.astype(mx.float32).reshape(G, SYM_GROUP_SIZE), 1e-12)
+        if hadamard:
+            # Diagonal of H diag(imp) H^T is the per-block mean of imp.
+            imp = mx.broadcast_to(
+                mx.mean(imp, axis=-1, keepdims=True), (G, SYM_GROUP_SIZE)
+            )
+        chan_weights = imp[None, :, :]
+
     if mse_clip and bits < 8:
-        # Per-block grid search for MSE-optimal clipping threshold.
+        # Per-block grid search for (importance/Hessian-weighted) MSE-optimal clip.
         best_err = mx.full(amax.shape, float("inf"), dtype=mx.float32)
         best_amax = amax
         alphas = (0.78, 0.84, 0.90, 0.95, 1.00) if bits == 4 else (0.86, 0.92, 0.96, 1.00)
@@ -126,7 +269,11 @@ def pack_sym_weights(
             sc_f = mx.where(cand > 0, cand / qmax, 0.0)
             inv = mx.where(sc_f > 0, 1.0 / sc_f, 0.0)
             q_c = mx.clip(mx.round(wf * inv[..., None]), -qmax, qmax)
-            err = mx.mean((wf - q_c * sc_f[..., None]) ** 2, axis=-1)
+            sq_err = (wf - q_c * sc_f[..., None]) ** 2
+            if chan_weights is not None:
+                err = mx.sum(sq_err * chan_weights, axis=-1)
+            else:
+                err = mx.mean(sq_err, axis=-1)
             better = err < best_err
             best_err = mx.where(better, err, best_err)
             best_amax = mx.where(better, cand, best_amax)
@@ -135,11 +282,10 @@ def pack_sym_weights(
     scales = mx.where(amax > 0, amax / qmax, 0.0).astype(weight.dtype)
     scales_f = scales.astype(mx.float32)
     inv = mx.where(scales_f > 0, 1.0 / scales_f, 0.0)
-    q = (
-        mx.clip(mx.round(wf * inv[..., None]), -qmax, qmax)
-        .astype(mx.int32)
-        .reshape(N, K // 16, 4, 4)
-    )
+    q_blk = mx.clip(mx.round(wf * inv[..., None]), -qmax, qmax).astype(mx.int32)
+    if hessian is not None:
+        q_blk = _hessian_refine_codes(wf, scales_f, q_blk, hessian, qmax)
+    q = q_blk.reshape(N, K // 16, 4, 4)
 
     if bits == 8:
         packed = q.astype(mx.int8).reshape(N, K).view(mx.uint32).reshape(N, K // 4)
@@ -209,7 +355,9 @@ class SymBlockLinear(nn.Module):
             self.bias = mx.zeros((self.output_dims,), dtype=dtype)
 
     def __call__(self, x: mx.array) -> mx.array:
-        x_in = mx.contiguous(x)
+        pre_rot = _lookup_sym_rot(x) if self.hadamard else None
+        effective_hadamard = self.hadamard and pre_rot is None
+        x_in = mx.contiguous(pre_rot if pre_rot is not None else x)
         if x_in.dtype != self.scales.dtype:
             x_in = x_in.astype(self.scales.dtype)
         m = x_in.size // int(x_in.shape[-1])
@@ -218,17 +366,21 @@ class SymBlockLinear(nn.Module):
             and self.output_dims % 64 == 0
             and fast.sym_int_nax_available()
         ):
-            qa, sa = fast.sym_a8_stage_a(x_in, hadamard=self.hadamard)
+            qa, sa = fast.sym_a8_stage_a(x_in, hadamard=effective_hadamard)
             out = fast.sym_qmm_t_nax(qa, sa, self.weight, self.scales, self.bits)
         else:
-            if self.hadamard and m > 1:
+            if effective_hadamard and m > 1:
                 x_in = fast.sym_fwht_128(x_in)
                 out = fast.sym_qmv(
                     x_in, self.weight, self.scales, self.bits, hadamard=False
                 )
             else:
                 out = fast.sym_qmv(
-                    x_in, self.weight, self.scales, self.bits, hadamard=self.hadamard
+                    x_in,
+                    self.weight,
+                    self.scales,
+                    self.bits,
+                    hadamard=effective_hadamard,
                 )
         if "bias" in self:
             out = out + self.bias
@@ -242,6 +394,8 @@ class SymBlockLinear(nn.Module):
         bits: int = 6,
         hadamard: bool = True,
         mse_clip: bool = True,
+        imatrix: mx.array | None = None,
+        hessian: mx.array | None = None,
         a8_min_tokens: int = _DEFAULT_A8_MIN_TOKENS,
     ) -> "SymBlockLinear":
         """Convert an ``nn.Linear`` or ``nn.QuantizedLinear`` to ``SymBlockLinear``."""
@@ -273,7 +427,12 @@ class SymBlockLinear(nn.Module):
             a8_min_tokens=a8_min_tokens,
         )
         packed, scales = pack_sym_weights(
-            w.astype(dtype), bits, hadamard=hadamard, mse_clip=mse_clip
+            w.astype(dtype),
+            bits,
+            hadamard=hadamard,
+            mse_clip=mse_clip,
+            imatrix=imatrix,
+            hessian=hessian,
         )
         layer.weight = packed
         layer.scales = scales
@@ -281,6 +440,288 @@ class SymBlockLinear(nn.Module):
             layer.bias = linear.bias.astype(dtype)
         mx.eval(layer.weight, layer.scales)
         return layer
+
+
+class SymSwitchLinear(nn.Module):
+    """Routed MoE symmetric block-integer (W8S/W6S/W4S, GS=128) switch linear."""
+
+    def __init__(
+        self,
+        input_dims: int,
+        output_dims: int,
+        num_experts: int,
+        bits: int = 4,
+        *,
+        hadamard: bool = True,
+        bias: bool = False,
+        dtype: mx.Dtype = mx.bfloat16,
+    ) -> None:
+        super().__init__()
+        if bits not in SYM_SUPPORTED_BITS:
+            raise ValueError(f"Unsupported bits={bits}")
+        if input_dims % SYM_GROUP_SIZE != 0:
+            raise ValueError(
+                f"input_dims={input_dims} must be divisible by {SYM_GROUP_SIZE}"
+            )
+        self.input_dims = int(input_dims)
+        self.output_dims = int(output_dims)
+        self.num_experts = int(num_experts)
+        self.bits = int(bits)
+        self.group_size = SYM_GROUP_SIZE
+        self.hadamard = bool(hadamard)
+        self.weight = mx.zeros(
+            (self.num_experts, self.output_dims, (self.input_dims * self.bits) // 32),
+            dtype=mx.uint32,
+        )
+        self.scales = mx.zeros(
+            (self.num_experts, self.output_dims, self.input_dims // SYM_GROUP_SIZE),
+            dtype=dtype,
+        )
+        if bias:
+            self.bias = mx.zeros((self.num_experts, self.output_dims), dtype=dtype)
+
+    def __call__(
+        self, x: mx.array, indices: mx.array, sorted_indices: bool = False
+    ) -> mx.array:
+        del sorted_indices
+        pre_rot = _lookup_sym_rot(x) if self.hadamard else None
+        effective_hadamard = self.hadamard and pre_rot is None
+        x_src = pre_rot if pre_rot is not None else x
+        if x_src.dtype != self.scales.dtype:
+            x_src = x_src.astype(self.scales.dtype)
+
+        K = self.input_dims
+        x_rows = x_src.size // K
+        total_routes = int(indices.size)
+        if total_routes == 0:
+            out = mx.zeros((*indices.shape, 1, self.output_dims), dtype=x_src.dtype)
+            return out
+
+        # Match MLX SwitchLinear broadcasting when x has trailing [..., 1, K].
+        if x_src.ndim >= 2 and x_src.shape[-2] == 1 and total_routes % x_rows == 0:
+            x_2d = mx.contiguous(x_src.reshape(x_rows, K))
+            if effective_hadamard and total_routes > x_rows:
+                # Share one FWHT-128 across all top_k experts per token.
+                x_2d = fast.sym_fwht_128(x_2d)
+                effective_hadamard = False
+            out = fast.sym_gather_qmv(
+                x_2d,
+                self.weight,
+                self.scales,
+                indices,
+                self.bits,
+                hadamard=effective_hadamard,
+            )
+            out = mx.expand_dims(out, -2)
+        else:
+            # General broadcast fallback: expand x and indices to a common batch shape.
+            x_batch = x_src.shape[:-2]
+            idx_batch = indices.shape
+            b_shape = mx.broadcast_shapes(x_batch, idx_batch)
+            m_inner = int(x_src.shape[-2])
+            x_exp = mx.contiguous(
+                mx.broadcast_to(x_src, (*b_shape, m_inner, K)).reshape(-1, K)
+            )
+            idx_exp = mx.contiguous(
+                mx.broadcast_to(
+                    mx.expand_dims(indices, -1), (*b_shape, m_inner)
+                ).reshape(-1)
+            )
+            if effective_hadamard:
+                x_exp = fast.sym_fwht_128(x_exp)
+                effective_hadamard = False
+            out = fast.sym_gather_qmv(
+                x_exp,
+                self.weight,
+                self.scales,
+                idx_exp,
+                self.bits,
+                hadamard=effective_hadamard,
+            ).reshape(*b_shape, m_inner, self.output_dims)
+
+        if "bias" in self:
+            out = out + mx.expand_dims(self["bias"][indices], -2)
+        return out
+
+    @classmethod
+    def from_switch_linear(
+        cls,
+        switch_mod: nn.Module,
+        *,
+        bits: int = 4,
+        hadamard: bool = True,
+        mse_clip: bool = True,
+        imatrix: mx.array | None = None,
+        hessian: mx.array | None = None,
+    ) -> "SymSwitchLinear":
+        """Convert a ``SwitchLinear`` or ``QuantizedSwitchLinear`` to ``SymSwitchLinear``."""
+        if hasattr(switch_mod, "scales") and hasattr(switch_mod, "group_size"):
+            w = mx.dequantize(
+                switch_mod.weight,
+                switch_mod.scales,
+                switch_mod.get("biases"),
+                group_size=switch_mod.group_size,
+                bits=switch_mod.bits,
+                mode=getattr(switch_mod, "mode", "affine"),
+            )
+            dtype = switch_mod.scales.dtype
+        elif hasattr(switch_mod, "weight") and switch_mod.weight.ndim == 3:
+            w = switch_mod.weight
+            dtype = w.dtype if w.dtype in (mx.float16, mx.bfloat16) else mx.bfloat16
+        else:
+            raise TypeError(f"Unsupported switch linear type: {type(switch_mod)}")
+
+        num_experts, out_dims, in_dims = (
+            int(w.shape[0]),
+            int(w.shape[1]),
+            int(w.shape[2]),
+        )
+        has_bias = "bias" in switch_mod and switch_mod.bias is not None
+        layer = cls(
+            in_dims,
+            out_dims,
+            num_experts,
+            bits=bits,
+            hadamard=hadamard,
+            bias=has_bias,
+            dtype=dtype,
+        )
+        w_typed = w.astype(dtype)
+        packed_list: list[mx.array] = []
+        scales_list: list[mx.array] = []
+        for e in range(num_experts):
+            pw, sc = pack_sym_weights(
+                w_typed[e],
+                bits,
+                hadamard=hadamard,
+                mse_clip=mse_clip,
+                imatrix=imatrix,
+                hessian=hessian,
+            )
+            packed_list.append(pw)
+            scales_list.append(sc)
+        layer.weight = mx.contiguous(mx.stack(packed_list, axis=0))
+        layer.scales = mx.contiguous(mx.stack(scales_list, axis=0))
+        if has_bias:
+            layer.bias = switch_mod.bias.astype(dtype)
+        mx.eval(layer.weight, layer.scales)
+        return layer
+
+
+_SYM_NORM_SUBCLASSES: dict[type, type] = {}
+
+
+class _SymDualNorm:
+    """RMSNorm mixin emitting both plain and FWHT-128 rotated outputs in one kernel."""
+
+    def __call__(self, x: mx.array) -> mx.array:
+        weight = self.get("weight") if hasattr(self, "get") else getattr(self, "weight", None)
+        eps = float(getattr(self, "eps", 1e-6))
+        if (
+            isinstance(weight, mx.array)
+            and x.dtype in (mx.float16, mx.bfloat16)
+            and weight.dtype == x.dtype
+            and x.ndim >= 1
+            and x.shape[-1] == weight.shape[0]
+            and x.shape[-1] % SYM_GROUP_SIZE == 0
+            and fast.sym_int_available()
+        ):
+            rot, plain = fast.sym_rmsnorm_fwht_128(x, weight, eps)
+            _remember_sym_rot(plain, rot)
+            return plain
+        return super().__call__(x)
+
+
+def _rebase_sym_norm(norm: nn.Module, readers: list[tuple[nn.Module, str]]) -> bool:
+    base = type(norm)
+    if issubclass(base, _SymDualNorm):
+        object.__setattr__(norm, "_sym_norm_readers", tuple(readers))
+        return False
+    cls = _SYM_NORM_SUBCLASSES.get(base)
+    if cls is None:
+        cls = type(f"Sym{base.__name__}", (_SymDualNorm, base), {})
+        _SYM_NORM_SUBCLASSES[base] = cls
+    object.__setattr__(norm, "_sym_orig_cls", base)
+    object.__setattr__(norm, "_sym_norm_readers", tuple(readers))
+    norm.__class__ = cls
+    return True
+
+
+def _collect_sym_readers(container: Any, names: tuple[str, ...]) -> list[tuple[nn.Module, str]]:
+    if container is None:
+        return []
+    found: list[tuple[nn.Module, str]] = []
+    for name in names:
+        mod = getattr(container, name, None)
+        if isinstance(mod, (SymBlockLinear, SymSwitchLinear)) and mod.hadamard:
+            found.append((container, name))
+    return found
+
+
+def install_sym_runtime(model: nn.Module) -> int:
+    """Install fused RMSNorm+FWHT-128 producer fusion on eligible decoder norms."""
+    if not fast.sym_int_available():
+        return 0
+    owner = getattr(model, "language_model", None) or model
+    layers = getattr(owner, "layers", None)
+    if not isinstance(layers, (list, tuple)):
+        inner = getattr(owner, "model", None)
+        layers = getattr(inner, "layers", None) if inner is not None else None
+    if not isinstance(layers, (list, tuple)):
+        return 0
+
+    fused = 0
+    for layer in layers:
+        attn_norm = getattr(layer, "input_layernorm", None) or getattr(layer, "operator_norm", None)
+        if isinstance(attn_norm, nn.RMSNorm):
+            attn_readers = _collect_sym_readers(
+                getattr(layer, "self_attn", None) or getattr(layer, "attn", None),
+                ("q_proj", "k_proj", "v_proj", "qkv_proj"),
+            ) + _collect_sym_readers(
+                getattr(layer, "linear_attn", None) or getattr(layer, "conv", None),
+                ("in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b", "in_proj"),
+            )
+            if attn_readers and _rebase_sym_norm(attn_norm, attn_readers):
+                fused += 1
+
+        mlp_norm = getattr(layer, "post_attention_layernorm", None) or getattr(layer, "ffn_norm", None)
+        if isinstance(mlp_norm, nn.RMSNorm):
+            mlp = getattr(layer, "mlp", None) or getattr(layer, "feed_forward", None)
+            mlp_readers = _collect_sym_readers(
+                mlp, ("gate_proj", "up_proj", "w1", "w3")
+            )
+            if mlp is not None:
+                mlp_readers += _collect_sym_readers(
+                    getattr(mlp, "switch_mlp", None), ("gate_proj", "up_proj")
+                ) + _collect_sym_readers(
+                    getattr(mlp, "shared_expert", None), ("gate_proj", "up_proj")
+                )
+            if mlp_readers and _rebase_sym_norm(mlp_norm, mlp_readers):
+                fused += 1
+    return fused
+
+
+def release_wrapped(model: nn.Module) -> int:
+    """Restore any fused RMSNorm whose downstream SymBlockLinear was wrapped (e.g. LoRA)."""
+    released = 0
+    for _, mod in model.named_modules():
+        if not isinstance(mod, _SymDualNorm):
+            continue
+        readers = getattr(mod, "_sym_norm_readers", ())
+        still_sym = any(
+            isinstance(getattr(parent, attr, None), (SymBlockLinear, SymSwitchLinear))
+            for parent, attr in readers
+        )
+        all_sym = all(
+            isinstance(getattr(parent, attr, None), (SymBlockLinear, SymSwitchLinear))
+            for parent, attr in readers
+        )
+        if not still_sym or not all_sym:
+            orig = getattr(mod, "_sym_orig_cls", None)
+            if orig is not None:
+                mod.__class__ = orig
+                released += 1
+    return released
 
 
 def _sym_stacked_weights(
@@ -334,11 +775,12 @@ def sym_block_stacked_call(
         return None
     first = linears[0]
     weights, scales, splits = stacked
-    x_in = mx.contiguous(x)
+    pre_rot = _lookup_sym_rot(x) if first.hadamard else None
+    hadamard = first.hadamard and pre_rot is None
+    x_in = mx.contiguous(pre_rot if pre_rot is not None else x)
     if x_in.dtype != first.scales.dtype:
         x_in = x_in.astype(first.scales.dtype)
     m = x_in.size // int(x_in.shape[-1])
-    hadamard = first.hadamard
     if (
         m >= first.a8_min_tokens
         and int(weights.shape[0]) % 64 == 0
@@ -369,16 +811,24 @@ def sym_block_shared_call(
         return tuple(mx.split(out, splits, axis=-1))
 
     first = linears[0]
-    x_in = mx.contiguous(x)
-    if x_in.dtype != first.scales.dtype:
-        x_in = x_in.astype(first.scales.dtype)
+    pre_rot = _lookup_sym_rot(x) if first.hadamard else None
+    all_had = all(lin.hadamard for lin in linears)
+    x_plain = mx.contiguous(x)
+    if x_plain.dtype != first.scales.dtype:
+        x_plain = x_plain.astype(first.scales.dtype)
+    x_in = (
+        mx.contiguous(pre_rot.astype(first.scales.dtype))
+        if pre_rot is not None and all_had
+        else x_plain
+    )
     m = x_in.size // int(x_in.shape[-1])
-    hadamard = first.hadamard
+    hadamard = first.hadamard and not (pre_rot is not None and all_had)
     use_nax = (
         m >= first.a8_min_tokens
         and fast.sym_int_nax_available()
         and all(
-            lin.output_dims % 64 == 0 and lin.hadamard == hadamard for lin in linears
+            lin.output_dims % 64 == 0 and lin.hadamard == first.hadamard
+            for lin in linears
         )
     )
     if use_nax:
@@ -392,21 +842,33 @@ def sym_block_shared_call(
         return tuple(outs)
 
     shared_x = (
-        fast.sym_fwht_128(x_in)
-        if m > 1 and hadamard and all(lin.hadamard for lin in linears)
-        else None
+        x_in
+        if pre_rot is not None and all_had
+        else (
+            fast.sym_fwht_128(x_plain)
+            if m > 1 and all_had
+            else None
+        )
     )
     outs = []
     for lin in linears:
         if shared_x is not None:
             y = fast.sym_qmv(shared_x, lin.weight, lin.scales, lin.bits, hadamard=False)
+        elif lin.hadamard and pre_rot is not None:
+            y = fast.sym_qmv(
+                mx.contiguous(pre_rot.astype(lin.scales.dtype)),
+                lin.weight,
+                lin.scales,
+                lin.bits,
+                hadamard=False,
+            )
         elif m > 1 and lin.hadamard:
             y = fast.sym_qmv(
-                fast.sym_fwht_128(x_in), lin.weight, lin.scales, lin.bits, hadamard=False
+                fast.sym_fwht_128(x_plain), lin.weight, lin.scales, lin.bits, hadamard=False
             )
         else:
             y = fast.sym_qmv(
-                x_in, lin.weight, lin.scales, lin.bits, hadamard=lin.hadamard
+                x_plain, lin.weight, lin.scales, lin.bits, hadamard=lin.hadamard
             )
         if "bias" in lin:
             y = y + lin.bias
@@ -437,6 +899,11 @@ def _infer_layer_count(model: nn.Module) -> int:
     return max_idx + 1
 
 
+def _is_switch_linear_module(mod: nn.Module) -> bool:
+    name = type(mod).__name__
+    return name in ("SwitchLinear", "QuantizedSwitchLinear")
+
+
 def convert_model_to_sym_block_int(
     model: nn.Module,
     preset: str = "w6s",
@@ -445,9 +912,12 @@ def convert_model_to_sym_block_int(
     mse_clip: bool = True,
     min_output_dims: int = 64,
     include_quantized: bool = False,
+    quantize_experts: bool = False,
+    imatrices: dict[str, mx.array] | None = None,
+    hessians: dict[str, mx.array] | None = None,
     a8_min_tokens: int = _DEFAULT_A8_MIN_TOKENS,
 ) -> dict[str, Any]:
-    """Replace eligible linear modules in ``model`` with ``SymBlockLinear``.
+    """Replace eligible linear and optional MoE switch modules with symmetric block-int.
 
     Returns the ``quantization_config`` metadata dict describing every converted
     module.
@@ -456,10 +926,12 @@ def convert_model_to_sym_block_int(
         raise ValueError(f"Unknown preset {preset!r}; choose from {sorted(PRESETS)}")
     dense_bits, mlp_bits = PRESETS[preset]
     dense_only = preset in _DENSE_ONLY_PRESETS
+    do_experts = (quantize_experts or preset in _MOE_EXPERT_PRESETS) and not dense_only
     total_layers = _infer_layer_count(model)
 
     layer_specs: dict[str, dict[str, Any]] = {}
-    targets: list[tuple[str, nn.Module, int]] = []
+    switch_specs: dict[str, dict[str, Any]] = {}
+    targets: list[tuple[str, nn.Module, int, bool]] = []
     for path, mod in model.named_modules():
         if not path:
             continue
@@ -467,11 +939,24 @@ def convert_model_to_sym_block_int(
             if dense_only:
                 continue
             out_dims, in_dims = int(mod.weight.shape[0]), int(mod.weight.shape[1])
+            is_switch = False
         elif (include_quantized or dense_only) and isinstance(mod, nn.QuantizedLinear):
             if dense_only and (mod.bits != 8 or any(m in path for m in _DENSE_SKIP_MARKERS)):
                 continue
             out_dims = int(mod.weight.shape[0])
             in_dims = int(mod.scales.shape[1]) * int(mod.group_size)
+            is_switch = False
+        elif do_experts and _is_switch_linear_module(mod):
+            if hasattr(mod, "scales") and hasattr(mod, "group_size"):
+                if not include_quantized:
+                    continue
+                out_dims = int(mod.weight.shape[1])
+                in_dims = int(mod.scales.shape[2]) * int(mod.group_size)
+            elif hasattr(mod, "weight") and mod.weight.ndim == 3:
+                out_dims, in_dims = int(mod.weight.shape[1]), int(mod.weight.shape[2])
+            else:
+                continue
+            is_switch = True
         else:
             continue
         if in_dims % SYM_GROUP_SIZE != 0 or out_dims < min_output_dims:
@@ -481,27 +966,55 @@ def convert_model_to_sym_block_int(
         bits = (
             dense_bits
             if dense_only
-            else (mlp_bits if _is_mlp_body_path(path, total_layers) else dense_bits)
+            else (
+                mlp_bits
+                if (is_switch or _is_mlp_body_path(path, total_layers))
+                else dense_bits
+            )
         )
-        targets.append((path, mod, bits))
+        targets.append((path, mod, bits, is_switch))
 
-    for path, mod, bits in targets:
-        sym = SymBlockLinear.from_linear(
-            mod,
-            bits=bits,
-            hadamard=hadamard,
-            mse_clip=mse_clip,
-            a8_min_tokens=a8_min_tokens,
-        )
-        _set_submodule(model, path, sym)
-        layer_specs[path] = {
-            "bits": bits,
-            "hadamard": hadamard,
-            "in_dims": sym.input_dims,
-            "out_dims": sym.output_dims,
-            "bias": "bias" in sym,
-            "dtype": "float16" if sym.scales.dtype == mx.float16 else "bfloat16",
-        }
+    for path, mod, bits, is_switch in targets:
+        im = imatrices.get(path) if imatrices else None
+        hs = hessians.get(path) if hessians else None
+        if is_switch:
+            sw = SymSwitchLinear.from_switch_linear(
+                mod,
+                bits=bits,
+                hadamard=hadamard,
+                mse_clip=mse_clip,
+                imatrix=im,
+                hessian=hs,
+            )
+            _set_submodule(model, path, sw)
+            switch_specs[path] = {
+                "bits": bits,
+                "hadamard": hadamard,
+                "in_dims": sw.input_dims,
+                "out_dims": sw.output_dims,
+                "num_experts": sw.num_experts,
+                "bias": "bias" in sw,
+                "dtype": "float16" if sw.scales.dtype == mx.float16 else "bfloat16",
+            }
+        else:
+            sym = SymBlockLinear.from_linear(
+                mod,
+                bits=bits,
+                hadamard=hadamard,
+                mse_clip=mse_clip,
+                imatrix=im,
+                hessian=hs,
+                a8_min_tokens=a8_min_tokens,
+            )
+            _set_submodule(model, path, sym)
+            layer_specs[path] = {
+                "bits": bits,
+                "hadamard": hadamard,
+                "in_dims": sym.input_dims,
+                "out_dims": sym.output_dims,
+                "bias": "bias" in sym,
+                "dtype": "float16" if sym.scales.dtype == mx.float16 else "bfloat16",
+            }
 
     result: dict[str, Any] = {
         "quant_method": SYM_QUANT_METHOD,
@@ -512,6 +1025,8 @@ def convert_model_to_sym_block_int(
         "a8_min_tokens": a8_min_tokens,
         "layers": layer_specs,
     }
+    if switch_specs:
+        result["switch_layers"] = switch_specs
     if dense_only:
         result["preserve_mlx_quantization"] = True
     return result
@@ -543,7 +1058,9 @@ def save_sym_block_int_checkpoint(
     _copy_non_weight_files(src_path, out_path)
 
     config = json.loads((src_path / "config.json").read_text())
-    sym_layers = set((quant_config.get("layers") or {}).keys())
+    sym_layers = set((quant_config.get("layers") or {}).keys()) | set(
+        (quant_config.get("switch_layers") or {}).keys()
+    )
     if quant_config.get("preserve_mlx_quantization") and isinstance(
         config.get("quantization"), dict
     ):
@@ -595,8 +1112,9 @@ def save_sym_block_int_checkpoint(
 def install_sym_block_int_shells(
     model: nn.Module, quant_config: dict[str, Any]
 ) -> int:
-    """Replace modules listed in ``quant_config['layers']`` with empty shells."""
+    """Replace modules listed in ``layers`` and ``switch_layers`` with empty shells."""
     layers = quant_config.get("layers") or {}
+    switch_layers = quant_config.get("switch_layers") or {}
     a8_min = int(quant_config.get("a8_min_tokens", _DEFAULT_A8_MIN_TOKENS))
     installed = 0
     for path, spec in layers.items():
@@ -612,7 +1130,50 @@ def install_sym_block_int_shells(
         )
         _set_submodule(model, path, shell)
         installed += 1
+    for path, spec in switch_layers.items():
+        dtype = mx.float16 if spec.get("dtype") == "float16" else mx.bfloat16
+        shell = SymSwitchLinear(
+            int(spec["in_dims"]),
+            int(spec["out_dims"]),
+            int(spec["num_experts"]),
+            bits=int(spec["bits"]),
+            hadamard=bool(spec.get("hadamard", True)),
+            bias=bool(spec.get("bias", False)),
+            dtype=dtype,
+        )
+        _set_submodule(model, path, shell)
+        installed += 1
     return installed
+
+
+def _filter_strict_weights(
+    model: nn.Module, weights: dict[str, mx.array]
+) -> list[tuple[str, mx.array]]:
+    """Verify every expected parameter is present and drop only known optional prefixes."""
+    expected = set(dict(tree_flatten(model.parameters())).keys())
+    missing = expected - weights.keys()
+    if missing:
+        sample = ", ".join(sorted(missing)[:6])
+        raise ValueError(
+            f"{SYM_QUANT_METHOD}: missing {len(missing)} parameter(s): {sample}"
+        )
+    optional_prefixes = (
+        "vision_tower.",
+        "model.visual.",
+        "visual.",
+        "mtp.",
+        "language_model.mtp.",
+    )
+    extra = weights.keys() - expected
+    unexpected = [
+        k for k in extra if not any(k.startswith(pfx) for pfx in optional_prefixes)
+    ]
+    if unexpected:
+        sample = ", ".join(sorted(unexpected)[:6])
+        raise ValueError(
+            f"{SYM_QUANT_METHOD}: received {len(unexpected)} unexpected parameter(s): {sample}"
+        )
+    return [(k, weights[k]) for k in expected]
 
 
 def load_sym_block_int_model(
@@ -625,7 +1186,9 @@ def load_sym_block_int_model(
     if quant_config.get("quant_method") != SYM_QUANT_METHOD:
         raise ValueError(f"{model_path} is not a {SYM_QUANT_METHOD} checkpoint")
 
-    sym_layers = set((quant_config.get("layers") or {}).keys())
+    sym_layers = set((quant_config.get("layers") or {}).keys()) | set(
+        (quant_config.get("switch_layers") or {}).keys()
+    )
     mlx_quant = config.get("quantization") if isinstance(config.get("quantization"), dict) else None
     raw_config = dict(config)
     raw_config.pop("quantization_config", None)
@@ -725,19 +1288,598 @@ def load_sym_block_int_model(
         sym_keys = set(dict(tree_flatten(model.parameters())).keys())
         if not sym_keys.issubset(weights.keys()):
             weights = model.sanitize(weights)
-    model.load_weights(list(weights.items()), strict=False)
+    strict_items = _filter_strict_weights(model, weights)
+    model.load_weights(strict_items, strict=True)
     mx.eval(model.parameters())
+    fused_norms = install_sym_runtime(model)
     model.model_path = model_path
     model.eval()
     logger.info(
-        "Loaded %s checkpoint (%s, %d SymBlockLinear layers, hybrid=%s, hadamard=%s)",
+        "Loaded %s checkpoint (%s, %d sym modules, %d fused norms, hybrid=%s, hadamard=%s)",
         SYM_QUANT_METHOD,
         quant_config.get("preset", "custom"),
         installed,
+        fused_norms,
         mlx_quant is not None,
         quant_config.get("hadamard", True),
     )
     return model, processor
+
+
+_SAFETENSORS_DTYPE_BYTES = {
+    "F64": 8,
+    "I64": 8,
+    "U64": 8,
+    "F32": 4,
+    "I32": 4,
+    "U32": 4,
+    "F16": 2,
+    "BF16": 2,
+    "I16": 2,
+    "U16": 2,
+    "F8_E4M3": 1,
+    "F8_E5M2": 1,
+    "I8": 1,
+    "U8": 1,
+    "BOOL": 1,
+}
+
+
+def _read_safetensors_headers(
+    model_path: Path,
+) -> tuple[list[Path], dict[str, tuple[Path, str, list[int]]]]:
+    """Read shard headers only; returns ``(shards, {key: (shard, dtype, shape)})``."""
+    index_file = model_path / "model.safetensors.index.json"
+    if index_file.exists():
+        weight_map = json.loads(index_file.read_text()).get("weight_map", {})
+        shards = [
+            model_path / s for s in sorted(set(weight_map.values())) if (model_path / s).exists()
+        ]
+    else:
+        shards = sorted(model_path.glob("*.safetensors"))
+    tensors: dict[str, tuple[Path, str, list[int]]] = {}
+    for shard in shards:
+        with open(shard, "rb") as f:
+            (header_len,) = struct.unpack("<Q", f.read(8))
+            header = json.loads(f.read(header_len))
+        header.pop("__metadata__", None)
+        for key, meta in header.items():
+            tensors[key] = (shard, str(meta["dtype"]), [int(d) for d in meta["shape"]])
+    return shards, tensors
+
+
+def _infer_layers_from_keys(keys: Any, config: dict[str, Any]) -> int:
+    tc = config.get("text_config") if isinstance(config.get("text_config"), dict) else {}
+    declared = int(config.get("num_hidden_layers") or tc.get("num_hidden_layers") or 0)
+    if declared > 0:
+        return declared
+    max_idx = -1
+    for key in keys:
+        if ".layers." in key:
+            tail = key.split(".layers.", 1)[1].split(".", 1)[0]
+            if tail.isdigit():
+                max_idx = max(max_idx, int(tail))
+    return max_idx + 1
+
+
+def _plan_streaming_tensors(
+    config: dict[str, Any],
+    headers: dict[str, tuple[Path, str, list[int]]],
+    *,
+    preset: str,
+    min_output_dims: int = 64,
+    include_quantized: bool = False,
+    quantize_experts: bool = False,
+) -> dict[str, dict[str, Any]]:
+    """Classify safetensors module prefixes into SymBlockLinear / SymSwitchLinear plans."""
+    if preset not in PRESETS:
+        raise ValueError(f"Unknown preset {preset!r}; choose from {sorted(PRESETS)}")
+    dense_bits, mlp_bits = PRESETS[preset]
+    dense_only = preset in _DENSE_ONLY_PRESETS
+    do_experts = (quantize_experts or preset in _MOE_EXPERT_PRESETS) and not dense_only
+    total_layers = _infer_layers_from_keys(headers.keys(), config)
+    mlx_quant = config.get("quantization") if isinstance(config.get("quantization"), dict) else None
+    default_bits = int(mlx_quant.get("bits", 4)) if mlx_quant else 0
+    default_gs = int(mlx_quant.get("group_size", 64)) if mlx_quant else 0
+    default_mode = str(mlx_quant.get("mode", "affine")) if mlx_quant else "affine"
+
+    plans: dict[str, dict[str, Any]] = {}
+    for key, (_shard, dt_name, shape) in headers.items():
+        if not key.endswith(".weight"):
+            continue
+        mod_path = key[: -len(".weight")]
+        if "embed" in mod_path or mod_path.endswith("lm_head") or "norm" in mod_path:
+            continue
+        scales_key = f"{mod_path}.scales"
+        is_mlx_q = scales_key in headers and dt_name == "U32"
+        if is_mlx_q:
+            if not (include_quantized or dense_only):
+                continue
+            mod_q = (
+                mlx_quant.get(mod_path)
+                if mlx_quant and isinstance(mlx_quant.get(mod_path), dict)
+                else None
+            )
+            src_bits = int(mod_q.get("bits", default_bits)) if mod_q else default_bits
+            src_gs = int(mod_q.get("group_size", default_gs)) if mod_q else default_gs
+            src_mode = str(mod_q.get("mode", default_mode)) if mod_q else default_mode
+            _, s_dt, s_shape = headers[scales_key]
+            if len(shape) == 2:
+                if dense_only and (
+                    src_bits != 8 or any(m in mod_path for m in _DENSE_SKIP_MARKERS)
+                ):
+                    continue
+                out_dims, in_dims = shape[0], s_shape[1] * src_gs
+                is_switch, num_experts = False, 0
+            elif len(shape) == 3 and do_experts:
+                num_experts, out_dims, in_dims = shape[0], shape[1], s_shape[2] * src_gs
+                is_switch = True
+            else:
+                continue
+            out_dtype = "float16" if s_dt == "F16" else "bfloat16"
+        else:
+            if dense_only or dt_name not in ("F16", "BF16", "F32"):
+                continue
+            src_bits, src_gs, src_mode = 0, 0, ""
+            if len(shape) == 2:
+                out_dims, in_dims = shape[0], shape[1]
+                is_switch, num_experts = False, 0
+            elif len(shape) == 3 and do_experts and (
+                "switch_mlp" in mod_path or "experts" in mod_path
+            ):
+                num_experts, out_dims, in_dims = shape[0], shape[1], shape[2]
+                is_switch = True
+            else:
+                continue
+            out_dtype = "float16" if dt_name == "F16" else "bfloat16"
+
+        if in_dims <= 0 or in_dims % SYM_GROUP_SIZE != 0 or out_dims < min_output_dims:
+            continue
+        bits = (
+            dense_bits
+            if dense_only
+            else (
+                mlp_bits
+                if (is_switch or _is_mlp_body_path(mod_path, total_layers))
+                else dense_bits
+            )
+        )
+        plans[mod_path] = {
+            "bits": bits,
+            "in_dims": in_dims,
+            "out_dims": out_dims,
+            "num_experts": num_experts,
+            "is_switch": is_switch,
+            "is_mlx_q": is_mlx_q,
+            "src_bits": src_bits,
+            "src_gs": src_gs,
+            "src_mode": src_mode,
+            "bias": f"{mod_path}.bias" in headers,
+            "dtype": out_dtype,
+        }
+    return plans
+
+
+def estimate_sym_block_int(
+    model_path: str | Path,
+    preset: str = "w6s",
+    *,
+    quantize_experts: bool = False,
+    include_quantized: bool = False,
+) -> dict[str, Any]:
+    """Estimate output size and effective BPW from safetensors headers without loading weights."""
+    src_path = Path(model_path)
+    config = json.loads((src_path / "config.json").read_text())
+    shards, headers = _read_safetensors_headers(src_path)
+    if not headers:
+        raise ValueError(f"No safetensors weights found in {src_path}")
+    plans = _plan_streaming_tensors(
+        config,
+        headers,
+        preset=preset,
+        include_quantized=include_quantized,
+        quantize_experts=quantize_experts,
+    )
+    source_bytes = sum(s.stat().st_size for s in shards)
+    est_bytes = 0
+    total_params = 0
+    converted_prefixes = set(plans.keys())
+
+    for key, (_shard, dt_name, shape) in headers.items():
+        if key.endswith(".scales") or key.endswith(".biases"):
+            pfx = key.rsplit(".", 1)[0]
+            if pfx in converted_prefixes:
+                continue
+        if key.endswith(".weight"):
+            pfx = key[: -len(".weight")]
+            spec = plans.get(pfx)
+            if spec is not None:
+                mult = max(1, int(spec["num_experts"])) if spec["is_switch"] else 1
+                elems = mult * int(spec["out_dims"]) * int(spec["in_dims"])
+                packed_bytes = (
+                    mult
+                    * int(spec["out_dims"])
+                    * ((int(spec["in_dims"]) * int(spec["bits"])) // 32)
+                    * 4
+                )
+                scale_bytes = (
+                    mult
+                    * int(spec["out_dims"])
+                    * (int(spec["in_dims"]) // SYM_GROUP_SIZE)
+                    * 2
+                )
+                est_bytes += packed_bytes + scale_bytes
+                total_params += elems
+                continue
+        elem_size = _SAFETENSORS_DTYPE_BYTES.get(dt_name, 2)
+        n = 1
+        for d in shape:
+            n *= d
+        est_bytes += n * elem_size
+        if not key.endswith(".scales") and not key.endswith(".biases"):
+            total_params += n
+
+    effective_bpw = round((est_bytes * 8.0) / max(1, total_params), 2)
+    return {
+        "preset": preset,
+        "effective_bpw": effective_bpw,
+        "estimated_size_bytes": est_bytes,
+        "source_size_bytes": source_bytes,
+        "converted_tensors": len(plans),
+        "total_tensors": len(headers),
+        "memory_streaming": max(256 * 1024 * 1024, int(est_bytes * 0.15)),
+    }
+
+
+def collect_sym_layer_hessians(
+    model: nn.Module,
+    tokenizer: Any,
+    *,
+    hadamard: bool = True,
+    num_samples: int = 8,
+    seq_length: int = 256,
+    progress_cb: Callable[..., None] | None = None,
+) -> dict[str, mx.array]:
+    """Collect per-module rotated block Hessians ``[K/128, 128, 128]`` via calibration forwards."""
+    calib_file = Path(__file__).parent / "oqe_calibration_data.json"
+    texts: list[str] = []
+    if calib_file.is_file():
+        raw = json.loads(calib_file.read_text())
+        if isinstance(raw, list):
+            texts = [
+                str(item.get("text", item)) if isinstance(item, dict) else str(item)
+                for item in raw
+            ]
+    if not texts:
+        texts = [
+            "The quick brown fox jumps over the lazy dog. " * 16,
+            "def fibonacci(n):\n    return n if n < 2 else fibonacci(n-1) + fibonacci(n-2)\n" * 8,
+        ]
+    texts = texts[: max(1, num_samples)]
+
+    captured: dict[str, list[mx.array]] = {}
+    originals: list[nn.Module] = []
+    for path, mod in model.named_modules():
+        if not isinstance(mod, nn.Linear):
+            continue
+        if "embed" in path or path.endswith("lm_head"):
+            continue
+        in_dims = int(mod.weight.shape[1])
+        if in_dims % SYM_GROUP_SIZE != 0:
+            continue
+        orig_call = mod.__call__
+
+        def _make_hook(p: str, fn: Any):
+            def _hook(x: mx.array):
+                if p not in captured:
+                    captured[p] = []
+                if len(captured[p]) < num_samples:
+                    captured[p].append(mx.stop_gradient(x.reshape(-1, x.shape[-1])))
+                return fn(x)
+
+            return _hook
+
+        originals.append(mod)
+        object.__setattr__(mod, "__call__", _make_hook(path, orig_call))
+
+    try:
+        for idx, text in enumerate(texts):
+            if progress_cb is not None:
+                progress_cb(
+                    "calibrating",
+                    10.0 + 30.0 * (idx / len(texts)),
+                    f"Calibration sample {idx + 1}/{len(texts)}",
+                )
+            ids = tokenizer.encode(text)[:seq_length]
+            if len(ids) < 2:
+                continue
+            out = model(mx.array([ids], dtype=mx.int32))
+            mx.eval(out)
+    finally:
+        for mod in originals:
+            object.__delattr__(mod, "__call__")
+
+    hessians: dict[str, mx.array] = {}
+    for path, xs in captured.items():
+        x_cat = mx.concatenate(xs, axis=0)
+        hessians[path] = compute_block_hessian(x_cat, hadamard=hadamard)
+        mx.eval(hessians[path])
+    mx.clear_cache()
+    return hessians
+
+
+def _pack_float_tensor(
+    pfx: str,
+    w: mx.array,
+    spec: dict[str, Any],
+    hadamard: bool,
+    mse_clip: bool,
+    emit: Callable[[str, mx.array], None],
+) -> None:
+    if spec["is_switch"]:
+        pw_list: list[mx.array] = []
+        sc_list: list[mx.array] = []
+        for e in range(int(w.shape[0])):
+            pw, sc = pack_sym_weights(
+                w[e], spec["bits"], hadamard=hadamard, mse_clip=mse_clip
+            )
+            pw_list.append(pw)
+            sc_list.append(sc)
+        emit(f"{pfx}.weight", mx.contiguous(mx.stack(pw_list, axis=0)))
+        emit(f"{pfx}.scales", mx.contiguous(mx.stack(sc_list, axis=0)))
+    else:
+        pw, sc = pack_sym_weights(w, spec["bits"], hadamard=hadamard, mse_clip=mse_clip)
+        emit(f"{pfx}.weight", pw)
+        emit(f"{pfx}.scales", sc)
+
+
+def _pack_mlx_deferred(
+    pfx: str,
+    spec: dict[str, Any],
+    buf: dict[str, mx.array],
+    hadamard: bool,
+    mse_clip: bool,
+    emit: Callable[[str, mx.array], None],
+) -> None:
+    w = mx.dequantize(
+        buf["weight"],
+        buf["scales"],
+        buf.get("biases"),
+        group_size=spec["src_gs"],
+        bits=spec["src_bits"],
+        mode=spec["src_mode"],
+    )
+    dt = mx.float16 if spec["dtype"] == "float16" else mx.bfloat16
+    _pack_float_tensor(pfx, w.astype(dt), spec, hadamard, mse_clip, emit)
+
+
+def quantize_checkpoint_streaming(
+    src_dir: str | Path,
+    out_dir: str | Path,
+    *,
+    preset: str = "w6s",
+    hadamard: bool = True,
+    mse_clip: bool = True,
+    quantize_experts: bool = False,
+    hessian_refine: bool = False,
+    include_quantized: bool = False,
+    is_vlm: bool | None = None,
+    progress_cb: Callable[..., None] | None = None,
+    max_shard_bytes: int = 4_500_000_000,
+) -> dict[str, Any]:
+    """Stream safetensors shards into a ``gomlx_sym_block_int`` checkpoint without full-model RAM."""
+    if hessian_refine:
+        return quantize_checkpoint(
+            src_dir,
+            out_dir,
+            preset=preset,
+            hadamard=hadamard,
+            mse_clip=mse_clip,
+            is_vlm=is_vlm,
+            include_quantized=include_quantized,
+            quantize_experts=quantize_experts,
+            hessian_refine=True,
+            progress_cb=progress_cb,
+            max_shard_bytes=max_shard_bytes,
+        )
+
+    src_path = Path(src_dir)
+    out_path = Path(out_dir)
+    config = json.loads((src_path / "config.json").read_text())
+    has_src_mlx_quant = isinstance(config.get("quantization"), dict)
+    shards, headers = _read_safetensors_headers(src_path)
+    if not headers:
+        raise ValueError(f"No safetensors weights found in {src_path}")
+
+    plans = _plan_streaming_tensors(
+        config,
+        headers,
+        preset=preset,
+        include_quantized=include_quantized,
+        quantize_experts=quantize_experts,
+    )
+    _copy_non_weight_files(src_path, out_path)
+
+    layer_specs: dict[str, dict[str, Any]] = {}
+    switch_specs: dict[str, dict[str, Any]] = {}
+    for mod_path, spec in plans.items():
+        entry: dict[str, Any] = {
+            "bits": spec["bits"],
+            "hadamard": hadamard,
+            "in_dims": spec["in_dims"],
+            "out_dims": spec["out_dims"],
+            "bias": spec["bias"],
+            "dtype": spec["dtype"],
+        }
+        if spec["is_switch"]:
+            entry["num_experts"] = spec["num_experts"]
+            switch_specs[mod_path] = entry
+        else:
+            layer_specs[mod_path] = entry
+
+    keys_by_shard: dict[Path, list[str]] = {s: [] for s in shards}
+    for key, (shard, _, _) in headers.items():
+        keys_by_shard[shard].append(key)
+
+    total_keys = max(1, len(headers))
+    processed = 0
+    out_shards: list[str] = []
+    cur_shard: dict[str, mx.array] = {}
+    cur_bytes = 0
+    weight_map: dict[str, str] = {}
+    total_size = 0
+
+    def _flush_shard(force_single: bool = False) -> None:
+        nonlocal cur_shard, cur_bytes, total_size
+        if not cur_shard:
+            return
+        idx = len(out_shards) + 1
+        fname = (
+            "model.safetensors"
+            if (force_single and idx == 1)
+            else f"model-{idx:05d}.tmp.safetensors"
+        )
+        mx.eval(*cur_shard.values())
+        mx.save_safetensors(str(out_path / fname), cur_shard)
+        out_shards.append(fname)
+        for k, arr in cur_shard.items():
+            weight_map[k] = fname
+            total_size += arr.nbytes
+        cur_shard = {}
+        cur_bytes = 0
+        mx.clear_cache()
+
+    def _add_tensor(key: str, arr: mx.array) -> None:
+        nonlocal cur_bytes
+        if cur_bytes > 0 and cur_bytes + arr.nbytes > max_shard_bytes:
+            _flush_shard(force_single=False)
+        cur_shard[key] = arr
+        cur_bytes += arr.nbytes
+
+    converted_set = set(plans.keys())
+    deferred_mlx: dict[str, dict[str, mx.array]] = {}
+
+    for shard in shards:
+        shard_data = mx.load(str(shard))
+        for key in keys_by_shard[shard]:
+            processed += 1
+            if progress_cb is not None and (
+                processed == 1 or processed % 8 == 0 or processed == total_keys
+            ):
+                pct = 5.0 + 88.0 * (processed / total_keys)
+                progress_cb("quantizing", pct, f"Tensor {processed}/{total_keys}: {key}")
+
+            if key.endswith((".scales", ".biases")):
+                pfx, suffix = key.rsplit(".", 1)
+                if pfx in converted_set and plans[pfx]["is_mlx_q"]:
+                    deferred_mlx.setdefault(pfx, {})[suffix] = shard_data[key]
+                    if "weight" in deferred_mlx[pfx] and "scales" in deferred_mlx[pfx]:
+                        spec = plans[pfx]
+                        if (
+                            spec["src_mode"] != "affine"
+                            or "biases" in deferred_mlx[pfx]
+                            or f"{pfx}.biases" not in headers
+                        ):
+                            _pack_mlx_deferred(
+                                pfx,
+                                spec,
+                                deferred_mlx.pop(pfx),
+                                hadamard,
+                                mse_clip,
+                                _add_tensor,
+                            )
+                    continue
+
+            if key.endswith(".weight"):
+                pfx = key[: -len(".weight")]
+                spec = plans.get(pfx)
+                if spec is not None:
+                    if spec["is_mlx_q"]:
+                        buf = deferred_mlx.setdefault(pfx, {})
+                        buf["weight"] = shard_data[key]
+                        if f"{pfx}.scales" in shard_data:
+                            buf["scales"] = shard_data[f"{pfx}.scales"]
+                        if f"{pfx}.biases" in shard_data:
+                            buf["biases"] = shard_data[f"{pfx}.biases"]
+                        if "scales" in buf and (
+                            spec["src_mode"] != "affine"
+                            or "biases" in buf
+                            or f"{pfx}.biases" not in headers
+                        ):
+                            _pack_mlx_deferred(
+                                pfx,
+                                spec,
+                                deferred_mlx.pop(pfx),
+                                hadamard,
+                                mse_clip,
+                                _add_tensor,
+                            )
+                    else:
+                        w = shard_data[key]
+                        dt = mx.float16 if spec["dtype"] == "float16" else mx.bfloat16
+                        _pack_float_tensor(
+                            pfx, w.astype(dt), spec, hadamard, mse_clip, _add_tensor
+                        )
+                    continue
+
+            _add_tensor(key, shard_data[key])
+        del shard_data
+        mx.clear_cache()
+
+    for pfx, buf in list(deferred_mlx.items()):
+        _pack_mlx_deferred(pfx, plans[pfx], buf, hadamard, mse_clip, _add_tensor)
+
+    if progress_cb is not None:
+        progress_cb("saving", 95.0, "Finalizing checkpoint shards...")
+    _flush_shard(force_single=(len(out_shards) == 0))
+
+    if len(out_shards) > 1:
+        final_map: dict[str, str] = {}
+        rename_map: dict[str, str] = {}
+        for idx, tmp_name in enumerate(out_shards, start=1):
+            final_name = f"model-{idx:05d}-of-{len(out_shards):05d}.safetensors"
+            (out_path / tmp_name).rename(out_path / final_name)
+            rename_map[tmp_name] = final_name
+        for k, tmp_name in weight_map.items():
+            final_map[k] = rename_map[tmp_name]
+        (out_path / "model.safetensors.index.json").write_text(
+            json.dumps(
+                {"metadata": {"total_size": total_size}, "weight_map": final_map},
+                indent=2,
+            )
+            + "\n"
+        )
+
+    preserve_mlx = has_src_mlx_quant and (
+        preset in _DENSE_ONLY_PRESETS or include_quantized
+    )
+    quant_config: dict[str, Any] = {
+        "quant_method": SYM_QUANT_METHOD,
+        "group_size": SYM_GROUP_SIZE,
+        "preset": preset,
+        "hadamard": hadamard,
+        "mse_clip": mse_clip,
+        "a8_min_tokens": _DEFAULT_A8_MIN_TOKENS,
+        "layers": layer_specs,
+        "is_vlm": bool(is_vlm)
+        if is_vlm is not None
+        else any(
+            isinstance(config.get(k), dict)
+            for k in ("vision_config", "vit_config", "mm_vision_tower")
+        ),
+        "preserve_mlx_quantization": preserve_mlx,
+    }
+    if switch_specs:
+        quant_config["switch_layers"] = switch_specs
+    if preserve_mlx and isinstance(config.get("quantization"), dict):
+        config["quantization"] = {
+            k: v for k, v in config["quantization"].items() if k not in converted_set
+        }
+    else:
+        config.pop("quantization", None)
+    config["quantization_config"] = quant_config
+    (out_path / "config.json").write_text(json.dumps(config, indent=2) + "\n")
+    return quant_config
 
 
 def quantize_checkpoint(
@@ -749,8 +1891,27 @@ def quantize_checkpoint(
     mse_clip: bool = True,
     is_vlm: bool | None = None,
     include_quantized: bool = False,
+    quantize_experts: bool = False,
+    hessian_refine: bool = False,
+    streaming: bool = False,
+    progress_cb: Callable[..., None] | None = None,
+    max_shard_bytes: int = 4_500_000_000,
 ) -> dict[str, Any]:
-    """Load a local checkpoint, convert to ``SymBlockLinear``, and save it."""
+    """Convert a local checkpoint to ``gomlx_sym_block_int`` and save it."""
+    if streaming and not hessian_refine:
+        return quantize_checkpoint_streaming(
+            src_dir,
+            out_dir,
+            preset=preset,
+            hadamard=hadamard,
+            mse_clip=mse_clip,
+            quantize_experts=quantize_experts,
+            include_quantized=include_quantized,
+            is_vlm=is_vlm,
+            progress_cb=progress_cb,
+            max_shard_bytes=max_shard_bytes,
+        )
+
     src_path = Path(src_dir)
     src_cfg = json.loads((src_path / "config.json").read_text())
     has_src_mlx_quant = isinstance(src_cfg.get("quantization"), dict)
@@ -762,38 +1923,55 @@ def quantize_checkpoint(
     except Exception:
         pass
 
+    if progress_cb is not None:
+        progress_cb("loading", 5.0, "Loading source model...")
     if is_vlm is None:
         try:
             import mlx_vlm
 
-            model, _ = mlx_vlm.load(str(src_path), lazy=False)
+            model, tokenizer = mlx_vlm.load(str(src_path), lazy=False)
             resolved_vlm = True
         except Exception:
             import mlx_lm
 
-            model, _ = mlx_lm.load(str(src_path))
+            model, tokenizer = mlx_lm.load(str(src_path))
             resolved_vlm = False
     elif is_vlm:
         import mlx_vlm
 
-        model, _ = mlx_vlm.load(str(src_path), lazy=False)
+        model, tokenizer = mlx_vlm.load(str(src_path), lazy=False)
         resolved_vlm = True
     else:
         import mlx_lm
 
-        model, _ = mlx_lm.load(str(src_path))
+        model, tokenizer = mlx_lm.load(str(src_path))
         resolved_vlm = False
 
+    hessians: dict[str, mx.array] | None = None
+    if hessian_refine:
+        tok = getattr(tokenizer, "tokenizer", tokenizer)
+        hessians = collect_sym_layer_hessians(
+            model, tok, hadamard=hadamard, progress_cb=progress_cb
+        )
+
+    if progress_cb is not None:
+        progress_cb("quantizing", 50.0, f"Packing {preset} weights...")
     quant_config = convert_model_to_sym_block_int(
         model,
         preset=preset,
         hadamard=hadamard,
         mse_clip=mse_clip,
         include_quantized=include_quantized,
+        quantize_experts=quantize_experts,
+        hessians=hessians,
     )
     quant_config["is_vlm"] = resolved_vlm
     quant_config["preserve_mlx_quantization"] = has_src_mlx_quant and (
         preset in _DENSE_ONLY_PRESETS or include_quantized
     )
-    save_sym_block_int_checkpoint(model, src_path, out_dir, quant_config)
+    if progress_cb is not None:
+        progress_cb("saving", 90.0, "Writing checkpoint shards...")
+    save_sym_block_int_checkpoint(
+        model, src_path, out_dir, quant_config, max_shard_bytes=max_shard_bytes
+    )
     return quant_config

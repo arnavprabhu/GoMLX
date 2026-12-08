@@ -52,13 +52,29 @@ omlx quantize /path/to/bf16-model /path/to/out-w6s --preset w6s
 #   w6s          - Uniform W6S (GS=128, FWHT-128 + MSE clip): beats FP8 on quality, prefill, decode & RAM
 #   hybrid_w8_w4 - W8S attention/dense/first+last + W4S MLP body
 #   hybrid_w6_w4 - W6S attention/dense/first+last + W4S MLP body
+#   moe_w8_w4    - W8S dense + W4S routed MoE experts (SymSwitchLinear + sym_gather_qmv)
+#   moe_w6_w4    - W6S dense + W4S routed MoE experts (SymSwitchLinear + sym_gather_qmv)
 #   w4s          - Uniform W4S (GS=128, FWHT-128 + MSE clip)
 #   dense_w8s    - Hybrid MoE: convert dense Q8 layers to W8S, preserve Q4 routed MoE/PLE/vision
 #   dense_w6s    - Hybrid MoE: convert dense Q8 layers to W6S, preserve Q4 routed MoE/PLE/vision
 
+# Optional flags:
+#   --streaming         Stream safetensors shards directly without full-model RAM
+#   --quantize-experts  Convert 3D SwitchLinear MoE experts to SymSwitchLinear
+#   --hessian-refine    Collect per-block rotated Hessians and run coordinate-descent rounding refinement
+
+# Also available in the Admin Web UI under Models > Quantizer -> "GoMLX SymBlock (M5/M6 NAX)".
+
 # Serve transparently with omlx (auto-detected via quantization_config.quant_method == "gomlx_sym_block_int")
 omlx serve --model-dir /path/to/models
 ```
+
+## Runtime Capabilities
+
+- **Routed MoE (`SymSwitchLinear` + `sym_gather_qmv`):** Converts 3D `SwitchLinear` / `QuantizedSwitchLinear` experts into packed `W4S`/`W6S`/`W8S` with a dedicated Metal gathered GEMV kernel, sharing a single `FWHT-128` rotation across all `top_k` routed experts per token and guarding out-of-bounds expert indices.
+- **Producer Norm Fusion (`sym_rmsnorm_fwht_128` + `install_sym_runtime`):** Automatically rebases eligible decoder `nn.RMSNorm` instances to emit both `plain` and `FWHT-128`-rotated activations in a single Metal pass, skipping redundant `sym_fwht_128` launches on downstream `SymBlockLinear` / `SymSwitchLinear` readers while preserving `plain` for routers and residual paths.
+- **Imatrix & Hessian Coordinate-Descent Refinement (`compute_block_hessian` + `pack_sym_weights`):** Supports diagonal imatrix weighting and per-128-block rotated Gram matrix coordinate descent (`_hessian_refine_codes`), monotonically lowering quadratic output error `Tr((W - Wq) H (W - Wq)^T)`.
+- **Streaming Conversion, Strict Loading & LoRA:** `quantize_checkpoint_streaming` converts BF16/FP16 and MLX-quantized checkpoints shard-by-shard with live progress and cooperative cancellation; `load_sym_block_int_model` validates parameter keys strictly (`strict=True`); `lora_adapters.apply_adapter` attaches PEFT/MLX LoRA adapters directly to `SymBlockLinear` (automatically releasing producer norm fusion via `release_wrapped`) and cleanly refuses `SymSwitchLinear`.
 
 ## Formal Verification
 
@@ -67,6 +83,8 @@ omlx serve --model-dir /path/to/models
 - **BitVec32 pack/unpack bijectivity (`INV-Q1`):** Proves exact 32-bit `BitVec` `pack_sym_weights <-> sym_decode_quad` (`sym_int.metal`) bijectivity across 16-element blocks for `W4S` (`[-8, 7]` in `(w0, w1)`) and `W6S` (`[-32, 31]` split 4+2 in `(w0, w1, w2)`), alongside `W8S`'s direct `int8` byte layout (`as_type<char4>`).
 - **128-variable Real `FWHT-128` involution and isometry (`INV-Q3`):** Models all 7 butterfly stages of `sym_fwht_128_in_reg` (3 intra-lane register stages plus 4 `simd_shuffle_xor` stages across `lane16` with masks `1, 2, 4, 8`) over 128 Z3 `Real` variables, proving `fwht(fwht(x)) == 128 * x` and `dot(fwht(x), fwht(w)) == 128 * dot(x, w)`.
 - **`sym_dequant` strided-input contiguity (`BUG-Q1`, `INV-Q4`):** Exhibits the pre-fix counterexample on non-contiguous slices (`pw[::2]`) and proves that enforcing `contiguous(..., allow_col_major=false, stream)` in `sym_dequant` (`sym_int.cpp`) together with `sym_row_contiguous` and `N % 64 == 0, K % 128 == 0` keeps weight indexing and NAX `float4` `sa` loads strictly in bounds.
+- **`sym_gather_qmv` & `sym_rmsnorm_fwht_128` bounds (`INV-Q19`):** Proves in-bounds expert/route/output indexing across all `bits in {4, 6, 8}`, safe OOB expert zeroing, and unique full coverage of every 128-element block in `sym_rmsnorm_fwht_128`.
+- **Hessian coordinate-descent monotonicity (`INV-Q20`):** Proves every accepted code step `dw * (H_jj * dw - 2 * grad_j) < 0` with `H_jj > 0` strictly lowers the quadratic output objective.
 
 ## Implementation Files
 

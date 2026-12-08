@@ -383,6 +383,147 @@ class SymDequantPrimitive : public Primitive {
   int k_;
 };
 
+class SymRmsnormFwht128Primitive : public Primitive {
+ public:
+  SymRmsnormFwht128Primitive(Stream stream, float eps)
+      : Primitive(stream), eps_(eps) {}
+
+  void eval_cpu(
+      const std::vector<array>& /* inputs */,
+      std::vector<array>& /* outputs */) override {
+    throw std::runtime_error("SymRmsnormFwht128Primitive has no CPU path.");
+  }
+
+  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs)
+      override {
+    auto& s = stream();
+    auto& d = metal::device(s.device);
+    const auto& x = inputs[0];
+    const auto& weight = inputs[1];
+    auto& rot = outputs[0];
+    auto& plain = outputs[1];
+    rot.set_data(allocator::malloc(rot.nbytes()));
+    plain.set_data(allocator::malloc(plain.nbytes()));
+
+    const int K = x.shape(-1);
+    const int M = static_cast<int>(x.size() / K);
+    if (M <= 0) {
+      return;
+    }
+
+    std::string kname;
+    concatenate(kname, "sym_rmsnorm_fwht_128_", sym_type_name(x.dtype()));
+    auto lib = d.get_library(kSymClassicMetallib, binary_dir());
+    auto kernel = d.get_kernel(kname, lib);
+
+    auto& enc = metal::get_command_encoder(s);
+    enc.set_compute_pipeline_state(kernel);
+    enc.set_input_array(x, 0);
+    enc.set_input_array(weight, 1);
+    enc.set_output_array(rot, 2);
+    enc.set_output_array(plain, 3);
+    enc.set_bytes(K, 4);
+    enc.set_bytes(eps_, 5);
+
+    enc.dispatch_threadgroups(MTL::Size(1, M, 1), MTL::Size(128, 1, 1));
+  }
+
+  DEFINE_NAME(SymRmsnormFwht128Primitive)
+  std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
+    return {inputs[0].shape(), inputs[0].shape()};
+  }
+  bool is_equivalent(const Primitive& other) const override {
+    const auto& rhs = static_cast<const SymRmsnormFwht128Primitive&>(other);
+    return eps_ == rhs.eps_;
+  }
+  auto state() const {
+    return eps_;
+  }
+
+ private:
+  float eps_;
+};
+
+class SymGatherQmvPrimitive : public Primitive {
+ public:
+  SymGatherQmvPrimitive(Stream stream, int bits, bool hadamard)
+      : Primitive(stream), bits_(bits), hadamard_(hadamard) {}
+
+  void eval_cpu(
+      const std::vector<array>& /* inputs */,
+      std::vector<array>& /* outputs */) override {
+    throw std::runtime_error("SymGatherQmvPrimitive has no CPU path.");
+  }
+
+  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs)
+      override {
+    auto& s = stream();
+    auto& d = metal::device(s.device);
+    const auto& x = inputs[0];
+    const auto& weight = inputs[1];
+    const auto& scales = inputs[2];
+    const auto& rhs_indices = inputs[3];
+    auto& out = outputs[0];
+    out.set_data(allocator::malloc(out.nbytes()));
+
+    const int K = x.shape(-1);
+    const int E = weight.shape(0);
+    const int N = weight.shape(1);
+    const int total_routes = static_cast<int>(rhs_indices.size());
+    const int x_rows = static_cast<int>(x.size() / K);
+    if (total_routes <= 0 || x_rows <= 0) {
+      return;
+    }
+    const int routes_per_x = total_routes / x_rows;
+
+    std::string kname;
+    concatenate(
+        kname,
+        "sym_gather_qmv_q",
+        bits_,
+        "_",
+        sym_type_name(x.dtype()),
+        "_h",
+        hadamard_ ? 1 : 0);
+    auto lib = d.get_library(kSymClassicMetallib, binary_dir());
+    auto kernel = d.get_kernel(kname, lib);
+
+    auto& enc = metal::get_command_encoder(s);
+    enc.set_compute_pipeline_state(kernel);
+    enc.set_input_array(x, 0);
+    enc.set_input_array(weight, 1);
+    enc.set_input_array(scales, 2);
+    enc.set_input_array(rhs_indices, 3);
+    enc.set_output_array(out, 4);
+    enc.set_bytes(K, 5);
+    enc.set_bytes(N, 6);
+    enc.set_bytes(E, 7);
+    enc.set_bytes(total_routes, 8);
+    enc.set_bytes(routes_per_x, 9);
+
+    enc.dispatch_threadgroups(
+        MTL::Size((N + 7) / 8, total_routes, 1), MTL::Size(32, 2, 1));
+  }
+
+  DEFINE_NAME(SymGatherQmvPrimitive)
+  std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
+    Shape out_shape = inputs[3].shape();
+    out_shape.push_back(inputs[1].shape(1));
+    return {std::move(out_shape)};
+  }
+  bool is_equivalent(const Primitive& other) const override {
+    const auto& rhs = static_cast<const SymGatherQmvPrimitive&>(other);
+    return bits_ == rhs.bits_ && hadamard_ == rhs.hadamard_;
+  }
+  auto state() const {
+    return std::make_pair(bits_, hadamard_);
+  }
+
+ private:
+  int bits_;
+  bool hadamard_;
+};
+
 } // namespace
 
 array sym_fwht_128(const array& x, StreamOrDevice s) {
@@ -570,6 +711,102 @@ array sym_dequant(
       sc.dtype(),
       std::make_shared<SymDequantPrimitive>(stream, bits, K),
       {w, sc});
+}
+
+std::vector<array> sym_rmsnorm_fwht_128(
+    const array& x,
+    const array& weight,
+    float eps,
+    StreamOrDevice s) {
+  if ((x.dtype() != float16 && x.dtype() != bfloat16) ||
+      weight.dtype() != x.dtype()) {
+    throw std::invalid_argument(
+        "[quant_matmul.sym_rmsnorm_fwht_128] expected matching float16 or bfloat16 x and weight.");
+  }
+  if (x.ndim() < 1 || weight.ndim() != 1) {
+    throw std::invalid_argument(
+        "[quant_matmul.sym_rmsnorm_fwht_128] expected x.ndim >= 1 and 1D weight.");
+  }
+  const int K = x.shape(-1);
+  if (K <= 0 || K % kSymGroup != 0 || weight.shape(0) != K) {
+    throw std::invalid_argument(
+        "[quant_matmul.sym_rmsnorm_fwht_128] K must be a positive multiple of 128 matching weight.");
+  }
+  if (eps < 0.0f) {
+    throw std::invalid_argument(
+        "[quant_matmul.sym_rmsnorm_fwht_128] eps must be non-negative.");
+  }
+  auto stream = to_stream(s);
+  const array xc = contiguous(x, /*allow_col_major=*/false, stream);
+  const array wc = contiguous(weight, /*allow_col_major=*/false, stream);
+  return array::make_arrays(
+      {xc.shape(), xc.shape()},
+      {xc.dtype(), xc.dtype()},
+      std::make_shared<SymRmsnormFwht128Primitive>(stream, eps),
+      {xc, wc});
+}
+
+array sym_gather_qmv(
+    const array& x,
+    const array& weight,
+    const array& scales,
+    const array& rhs_indices,
+    int bits,
+    bool hadamard,
+    StreamOrDevice s) {
+  if (!sym_bits_supported(bits)) {
+    throw std::invalid_argument(
+        "[quant_matmul.sym_gather_qmv] bits must be 4, 6 or 8.");
+  }
+  if ((x.dtype() != float16 && x.dtype() != bfloat16) ||
+      weight.dtype() != uint32 || scales.dtype() != x.dtype()) {
+    throw std::invalid_argument(
+        "[quant_matmul.sym_gather_qmv] expected matching float16/bfloat16 x and scales, uint32 weight.");
+  }
+  if (rhs_indices.dtype() != uint32 && rhs_indices.dtype() != int32) {
+    throw std::invalid_argument(
+        "[quant_matmul.sym_gather_qmv] rhs_indices must be uint32 or int32.");
+  }
+  if (x.ndim() < 2 || weight.ndim() != 3 || scales.ndim() != 3 ||
+      rhs_indices.ndim() < 1) {
+    throw std::invalid_argument(
+        "[quant_matmul.sym_gather_qmv] unexpected input ranks.");
+  }
+  const int K = x.shape(-1);
+  const int E = weight.shape(0);
+  const int N = weight.shape(1);
+  const int groups = K / kSymGroup;
+  if (K <= 0 || K % kSymGroup != 0 || N <= 0 || E <= 0) {
+    throw std::invalid_argument(
+        "[quant_matmul.sym_gather_qmv] require K%128==0, N>0, E>0.");
+  }
+  if (weight.shape(2) != sym_packed_cols(K, bits) ||
+      scales.shape(0) != E || scales.shape(1) != N || scales.shape(2) != groups) {
+    throw std::invalid_argument(
+        "[quant_matmul.sym_gather_qmv] mismatched weight/scales shapes.");
+  }
+  const int x_rows = static_cast<int>(x.size() / K);
+  const int total_routes = static_cast<int>(rhs_indices.size());
+  if (total_routes > 0 && (x_rows <= 0 || total_routes % x_rows != 0)) {
+    throw std::invalid_argument(
+        "[quant_matmul.sym_gather_qmv] rhs_indices.size must be a multiple of x_rows.");
+  }
+  auto stream = to_stream(s);
+  const array xc = contiguous(x, /*allow_col_major=*/false, stream);
+  const array wc = contiguous(weight, /*allow_col_major=*/false, stream);
+  const array sc = contiguous(scales, /*allow_col_major=*/false, stream);
+  array ic = rhs_indices.dtype() == uint32
+      ? rhs_indices
+      : astype(rhs_indices, uint32, stream);
+  ic = contiguous(ic, /*allow_col_major=*/false, stream);
+
+  Shape out_shape = ic.shape();
+  out_shape.push_back(N);
+  return array(
+      std::move(out_shape),
+      xc.dtype(),
+      std::make_shared<SymGatherQmvPrimitive>(stream, bits, hadamard),
+      {xc, wc, sc, ic});
 }
 
 } // namespace omlx::quant_matmul

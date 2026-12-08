@@ -1740,7 +1740,17 @@ Example directory structure:
     )
     quantize_parser.add_argument(
         "--preset",
-        choices=("w8s", "w6s", "w4s", "hybrid_w6_w4", "hybrid_w8_w4", "dense_w6s", "dense_w8s"),
+        choices=(
+            "w8s",
+            "w6s",
+            "w4s",
+            "hybrid_w6_w4",
+            "hybrid_w8_w4",
+            "moe_w6_w4",
+            "moe_w8_w4",
+            "dense_w6s",
+            "dense_w8s",
+        ),
         default="w6s",
         help="Quantization preset (default: w6s)",
     )
@@ -1758,6 +1768,21 @@ Example directory structure:
         "--include-quantized",
         action="store_true",
         help="Also re-pack existing QuantizedLinear layers into SymBlockLinear",
+    )
+    quantize_parser.add_argument(
+        "--quantize-experts",
+        action="store_true",
+        help="Also convert routed MoE SwitchLinear layers into SymSwitchLinear",
+    )
+    quantize_parser.add_argument(
+        "--hessian-refine",
+        action="store_true",
+        help="Run calibration Hessian collection and coordinate-descent rounding refinement",
+    )
+    quantize_parser.add_argument(
+        "--streaming",
+        action="store_true",
+        help="Stream safetensors shards directly without loading the full model into RAM",
     )
 
     # Split launch's forwarding separator before argparse. parse_known_args()
@@ -1802,11 +1827,15 @@ Example directory structure:
                 hadamard=not args.no_hadamard,
                 mse_clip=not args.no_mse_clip,
                 include_quantized=args.include_quantized,
+                quantize_experts=args.quantize_experts,
+                hessian_refine=args.hessian_refine,
+                streaming=args.streaming,
             )
+            sw_count = len(qcfg.get("switch_layers") or {})
             print(
-                f"Quantized {len(qcfg['layers'])} layers ({args.preset}, "
-                f"hadamard={qcfg['hadamard']}, mse_clip={qcfg['mse_clip']}) -> "
-                f"{args.output_dir}"
+                f"Quantized {len(qcfg['layers'])} linear + {sw_count} switch layers "
+                f"({args.preset}, hadamard={qcfg['hadamard']}, mse_clip={qcfg['mse_clip']}) "
+                f"-> {args.output_dir}"
             )
         else:
             parser.print_help()

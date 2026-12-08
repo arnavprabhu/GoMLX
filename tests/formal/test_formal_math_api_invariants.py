@@ -242,6 +242,79 @@ def test_inv_q5_sym_stacked_weights_homogeneity():
     assert_unsat(s, "INV-Q5")
 
 
+def test_inv_q19_sym_gather_qmv_and_rmsnorm_fwht_bounds():
+    """INV-Q19: sym_gather_qmv expert/route indexing and sym_rmsnorm_fwht_128 group coverage stay in bounds."""
+    # (a) sym_gather_qmv bounds across all valid E, N, K, x_rows, routes_per_x
+    for bits, run_words in ((4, 2), (6, 3), (8, 4)):
+        s = z3.Solver()
+        E, N, K, x_rows, routes_per_x = z3.Ints("E N K x_rows routes_per_x")
+        route, n_base, r, k_step, lane = z3.Ints("route n_base r k_step lane")
+        expert = z3.Int("expert")
+        s.add(E >= 1, N >= 1, K >= 128, K % 128 == 0)
+        s.add(x_rows >= 1, routes_per_x >= 1)
+        total_routes = x_rows * routes_per_x
+        s.add(route >= 0, route < total_routes)
+        s.add(n_base >= 0, n_base < N, r >= 0, r < 4, n_base + r < N)
+        s.add(k_step >= 0, k_step < K, k_step % 256 == 0)
+        s.add(lane >= 0, lane < 32)
+        k_elem = k_step + lane * 8
+        s.add(k_elem < K)
+        # Guard: only in-bounds experts proceed to weight/scale loads
+        s.add(expert >= 0, expert < E)
+
+        runs = K / 16
+        groups = K / 128
+        w_stride = runs * run_words
+        run = k_elem / 16
+        g = k_elem / 128
+        x_row = route / routes_per_x
+
+        w_idx = (expert * N + n_base + r) * w_stride + run * run_words
+        s_idx = (expert * N + n_base + r) * groups + g
+        x_idx = x_row * K + k_elem
+        out_idx = route * N + n_base + r
+
+        violation = z3.Or(
+            x_row < 0,
+            x_row >= x_rows,
+            w_idx < 0,
+            w_idx + run_words > E * N * w_stride,
+            s_idx < 0,
+            s_idx >= E * N * groups,
+            x_idx < 0,
+            x_idx + 8 > x_rows * K,
+            out_idx < 0,
+            out_idx >= total_routes * N,
+        )
+        s.add(violation)
+        assert_unsat(s, f"INV-Q19-gather-b{bits}")
+
+    # (b) sym_rmsnorm_fwht_128 strided 8-subgroup loop covers every block g in [0, groups) uniquely
+    s2 = z3.Solver()
+    groups, g, sub1, t1, sub2, t2 = z3.Ints("groups g sub1 t1 sub2 t2")
+    s2.add(groups >= 1, g >= 0, g < groups)
+    s2.add(sub1 >= 0, sub1 < 8, t1 >= 0, sub1 + 8 * t1 == g)
+    s2.add(sub2 >= 0, sub2 < 8, t2 >= 0, sub2 + 8 * t2 == g)
+    # Uniqueness: (sub1, t1) must equal (sub2, t2), and every g has a valid (g % 8, g / 8).
+    s2.add(z3.Or(sub1 != sub2, t1 != t2))
+    assert_unsat(s2, "INV-Q19-rmsnorm-unique")
+
+
+def test_inv_q20_hessian_coordinate_descent_monotonicity():
+    """INV-Q20: Accepting a step iff dw*(H_jj*dw - 2*grad_j) < 0 strictly reduces quadratic error."""
+    s = z3.Solver()
+    # Model E' H E'^T - E H E^T where E' = E - dw * e_j and H is symmetric with H_jj > 0.
+    # Expanding: (E - dw*e_j) H (E - dw*e_j)^T - E H E^T = dw^2 * H_jj - 2 * dw * (E H)_j.
+    dw, h_jj, grad_j, old_obj = z3.Reals("dw h_jj grad_j old_obj")
+    s.add(h_jj > 0, old_obj >= 0)
+    d_obj = dw * (h_jj * dw - 2 * grad_j)
+    new_obj = old_obj + d_obj
+    # Accepted iff d_obj < 0; prove new_obj >= old_obj is impossible whenever accepted!
+    s.add(d_obj < 0)
+    s.add(new_obj >= old_obj)
+    assert_unsat(s, "INV-Q20-hessian-mono")
+
+
 def test_inv_q6_affine_twos_complement_sign_extension_bijectivity():
     """INV-Q6: ((uint32(c) & mask) ^ sign) - sign == c for 4-bit and 8-bit affine codes."""
     for bits in (4, 8):

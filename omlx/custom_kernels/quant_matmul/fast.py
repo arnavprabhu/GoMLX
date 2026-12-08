@@ -565,6 +565,46 @@ def sym_dequant(
     return _ext.sym_dequant(weight, scales, bits, **_native_stream_kwargs(stream))
 
 
+def sym_rmsnorm_fwht_128(
+    x: mx.array,
+    weight: mx.array,
+    eps: float = 1e-6,
+    *,
+    stream=None,
+) -> tuple[mx.array, mx.array]:
+    """Fused RMSNorm + orthonormal FWHT-128 returning ``(rot, plain)``."""
+    if _ext is None or not hasattr(_ext, "sym_rmsnorm_fwht_128"):
+        raise RuntimeError("sym_rmsnorm_fwht_128 native kernel is unavailable")
+    rot, plain = _ext.sym_rmsnorm_fwht_128(
+        x, weight, eps, **_native_stream_kwargs(stream)
+    )
+    return rot, plain
+
+
+def sym_gather_qmv(
+    x: mx.array,
+    weight: mx.array,
+    scales: mx.array,
+    rhs_indices: mx.array,
+    bits: int,
+    hadamard: bool = False,
+    *,
+    stream=None,
+) -> mx.array:
+    """Gathered symmetric A16 GEMV for routed MoE experts (SymSwitchLinear)."""
+    if _ext is None or not hasattr(_ext, "sym_gather_qmv"):
+        raise RuntimeError("sym_gather_qmv native kernel is unavailable")
+    return _ext.sym_gather_qmv(
+        x,
+        weight,
+        scales,
+        rhs_indices,
+        bits,
+        hadamard,
+        **_native_stream_kwargs(stream),
+    )
+
+
 def oq_a8_decode_weights(
     weight: mx.array,
     bits: int,

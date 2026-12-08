@@ -622,6 +622,23 @@ NB_MODULE(_ext, m) {
       "bits"_a,
       "stream"_a = nb::none());
   m.def(
+      "sym_rmsnorm_fwht_128",
+      &omlx::quant_matmul::sym_rmsnorm_fwht_128,
+      "x"_a,
+      "weight"_a,
+      "eps"_a = 1e-6f,
+      "stream"_a = nb::none());
+  m.def(
+      "sym_gather_qmv",
+      &omlx::quant_matmul::sym_gather_qmv,
+      "x"_a,
+      "weight"_a,
+      "scales"_a,
+      "rhs_indices"_a,
+      "bits"_a,
+      "hadamard"_a = false,
+      "stream"_a = nb::none());
+  m.def(
       "moe_weighted_sum",
       &omlx::quant_matmul::moe_weighted_sum,
       "x_sorted"_a,

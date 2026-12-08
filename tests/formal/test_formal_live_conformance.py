@@ -565,3 +565,40 @@ def test_live_inv_auth_01_local_origin_and_cross_site_lockout():
     assert auth._client_key(cross_origin) == "cross-site"
     assert auth.is_local_origin(dns_rebound) is False
     assert auth._client_key(dns_rebound) == "cross-site"
+
+
+def test_live_inv_q19_q20_sym_gather_rmsnorm_and_hessian():
+    """Live conformance for INV-Q19 (sym_gather_qmv + sym_rmsnorm_fwht_128) and INV-Q20 (Hessian monotonicity)."""
+    from omlx.custom_kernels.quant_matmul import fast
+    from omlx.sym_block_int import compute_block_hessian, pack_sym_weights
+
+    if not fast.sym_int_available():
+        pytest.skip("sym_int native kernels unavailable")
+
+    mx.random.seed(99)
+    # INV-Q19: OOB expert index returns exact zeros without faulting; RMSNorm+FWHT matches ref.
+    w = mx.random.normal((64, 128)).astype(mx.bfloat16) * 0.05
+    pw, sc = pack_sym_weights(w, 6, hadamard=True)
+    W = mx.stack([pw, pw], axis=0)
+    S = mx.stack([sc, sc], axis=0)
+    x = mx.random.normal((2, 128)).astype(mx.bfloat16)
+    out = fast.sym_gather_qmv(x, W, S, mx.array([[0, 77], [1, 0]], dtype=mx.uint32), 6, hadamard=True)
+    mx.eval(out)
+    assert float(mx.max(mx.abs(out[0, 1]))) == 0.0
+
+    nw = mx.ones((128,), dtype=mx.bfloat16)
+    rot, plain = fast.sym_rmsnorm_fwht_128(x, nw, 1e-6)
+    ref_rot = fast.sym_fwht_128(mx.fast.rms_norm(x, nw, 1e-6))
+    mx.eval(rot, plain, ref_rot)
+    assert float(mx.max(mx.abs(rot.astype(mx.float32) - ref_rot.astype(mx.float32)))) < 0.03
+
+    # INV-Q20: Hessian coordinate-descent refinement never increases quadratic error.
+    H = compute_block_hessian(mx.random.normal((32, 128)).astype(mx.bfloat16), hadamard=True)
+    pw0, sc0 = pack_sym_weights(w, 4, hadamard=True, mse_clip=False)
+    pw1, sc1 = pack_sym_weights(w, 4, hadamard=True, mse_clip=False, hessian=H)
+    w_rot = fast.sym_fwht_128(w).astype(mx.float32)
+    e0 = w_rot - fast.sym_dequant(pw0, sc0, 4).astype(mx.float32)
+    e1 = w_rot - fast.sym_dequant(pw1, sc1, 4).astype(mx.float32)
+    obj0 = float(mx.sum(e0 * (e0 @ H[0])))
+    obj1 = float(mx.sum(e1 * (e1 @ H[0])))
+    assert obj1 <= obj0 + 1e-5

@@ -1747,6 +1747,12 @@ def is_inkling2_release_config(config: dict) -> bool:
     )
 
 
+def is_gomlx_sym_block_int_config(config: dict) -> bool:
+    """True for GoMLX symmetric block-integer (W8S/W6S/W4S) checkpoints."""
+    qcfg = config.get("quantization_config")
+    return isinstance(qcfg, dict) and str(qcfg.get("quant_method") or "").lower() == "gomlx_sym_block_int"
+
+
 def _is_hf_cache_mlx_compatible(model_dir: Path, source_repo_id: str) -> bool:
     """Heuristic for HF cache entries that can be loaded without conversion."""
     if not _is_model_dir(model_dir):
@@ -1795,10 +1801,12 @@ def _is_hf_cache_mlx_compatible(model_dir: Path, source_repo_id: str) -> bool:
         return True
 
     if isinstance(config, dict) and (
-        is_ernie5_5_release_config(config) or is_inkling2_release_config(config)
+        is_ernie5_5_release_config(config)
+        or is_inkling2_release_config(config)
+        or is_gomlx_sym_block_int_config(config)
     ):
         logger.info(
-            f"Treating HF cache model as repacked by an oMLX loader: {source_repo_id}"
+            f"Treating HF cache model as loadable by an oMLX/GoMLX loader: {source_repo_id}"
         )
         return True
 

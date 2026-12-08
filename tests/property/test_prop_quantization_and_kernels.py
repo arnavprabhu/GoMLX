@@ -30,7 +30,13 @@ from omlx.oq import (
     validate_gemma4_assistant_pair,
 )
 from omlx.oqh.quantize import dequantize, quantize
-from omlx.sym_block_int import SymBlockLinear, fast, pack_sym_weights
+from omlx.sym_block_int import (
+    SymBlockLinear,
+    SymSwitchLinear,
+    compute_block_hessian,
+    fast,
+    pack_sym_weights,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -133,6 +139,64 @@ def test_sym_fwht_involution_and_sym_block_linear_row_exactness(
     assert y_batch.shape == (m, n)
     assert bool(mx.all(mx.isfinite(y_batch)).item())
     assert bool(mx.all(mx.isfinite(y_serial)).item())
+
+
+@settings(max_examples=12)
+@given(
+    n_experts=st.integers(min_value=2, max_value=4),
+    top_k=st.integers(min_value=1, max_value=2),
+    batch=st.integers(min_value=1, max_value=4),
+    k=st.sampled_from([128, 256]),
+    n=st.sampled_from([64, 128]),
+    bits=st.sampled_from([4, 6, 8]),
+)
+def test_sym_switch_linear_rmsnorm_and_hessian_monotonicity(
+    n_experts: int,
+    top_k: int,
+    batch: int,
+    k: int,
+    n: int,
+    bits: int,
+) -> None:
+    mx.random.seed(19)
+    sw = SymSwitchLinear(k, n, n_experts, bits=bits, hadamard=True, dtype=mx.bfloat16)
+    pw_list, sc_list = [], []
+    for _ in range(n_experts):
+        wf = mx.random.normal((n, k), dtype=mx.bfloat16) * 0.05
+        pw, sc = pack_sym_weights(wf, bits=bits, hadamard=True, mse_clip=False)
+        pw_list.append(pw)
+        sc_list.append(sc)
+    sw.weight = mx.stack(pw_list, axis=0)
+    sw.scales = mx.stack(sc_list, axis=0)
+    x = mx.random.normal((batch, 1, 1, k), dtype=mx.bfloat16) * 0.3
+    idx = mx.array(
+        [[(b + t) % n_experts for t in range(top_k)] for b in range(batch)],
+        dtype=mx.uint32,
+    )
+    out = sw(x, idx)
+    mx.eval(out)
+    assert out.shape == (batch, top_k, 1, n)
+    assert bool(mx.all(mx.isfinite(out)).item())
+
+    # RMSNorm + FWHT-128 fusion matches unfused rms_norm + sym_fwht_128
+    nw = mx.ones((k,), dtype=mx.bfloat16)
+    x2d = x.reshape(batch, k)
+    rot, plain = fast.sym_rmsnorm_fwht_128(x2d, nw, 1e-6)
+    ref_rot = fast.sym_fwht_128(mx.fast.rms_norm(x2d, nw, 1e-6))
+    mx.eval(rot, plain, ref_rot)
+    assert float(mx.max(mx.abs(rot.astype(mx.float32) - ref_rot.astype(mx.float32)))) < 0.04
+
+    # Hessian coordinate descent never worsens quadratic error
+    w0 = mx.random.normal((n, k), dtype=mx.bfloat16) * 0.05
+    H = compute_block_hessian(mx.random.normal((16, k), dtype=mx.bfloat16), hadamard=True)
+    p0, s0 = pack_sym_weights(w0, bits=bits, hadamard=True, mse_clip=False)
+    p1, s1 = pack_sym_weights(w0, bits=bits, hadamard=True, mse_clip=False, hessian=H)
+    w_rot = fast.sym_fwht_128(w0).astype(mx.float32).reshape(n, k // 128, 128)
+    e0 = w_rot - fast.sym_dequant(p0, s0, bits).astype(mx.float32).reshape(n, k // 128, 128)
+    e1 = w_rot - fast.sym_dequant(p1, s1, bits).astype(mx.float32).reshape(n, k // 128, 128)
+    obj0 = sum(float(mx.sum(e0[:, g] * (e0[:, g] @ H[g]))) for g in range(k // 128))
+    obj1 = sum(float(mx.sum(e1[:, g] * (e1[:, g] @ H[g]))) for g in range(k // 128))
+    assert obj1 <= obj0 + 1e-4
 
 
 # ---------------------------------------------------------------------------

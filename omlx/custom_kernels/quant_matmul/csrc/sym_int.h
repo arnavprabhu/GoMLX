@@ -52,4 +52,21 @@ mx::array sym_dequant(
     int bits,
     mx::StreamOrDevice s = {});
 
+// Fused RMSNorm + FWHT-128: returns {rot [..., K], plain [..., K]}.
+std::vector<mx::array> sym_rmsnorm_fwht_128(
+    const mx::array& x,
+    const mx::array& weight,
+    float eps = 1e-6f,
+    mx::StreamOrDevice s = {});
+
+// Gathered symmetric A16 GEMV for routed MoE experts (SymSwitchLinear).
+mx::array sym_gather_qmv(
+    const mx::array& x,
+    const mx::array& weight,
+    const mx::array& scales,
+    const mx::array& rhs_indices,
+    int bits,
+    bool hadamard = false,
+    mx::StreamOrDevice s = {});
+
 } // namespace omlx::quant_matmul
