@@ -160,6 +160,17 @@ def test_scheduler_reserves_kv_once_and_decode_grows_in_steps():
     assert mx.array_equal(cache.state[1].reshape(-1), expected).item()
 
 
+def test_short_prompt_with_large_step_skips_redundant_reservation():
+    cache = language.QSAKVCache()
+    values = mx.arange(30, dtype=mx.float32).reshape(1, 1, 30, 1)
+    cache.update_and_fetch(values, values)
+    assert cache.keys.shape[2] == 8192
+    assert cache.prefill_capacity_bytes(30) == 0
+    assert cache.prefill_capacity_bytes(4096) == 0
+    # Once slack drops below 2048 tokens, reserve one more step for decode.
+    assert cache.prefill_capacity_bytes(7000) == 8192 * 2 * 4
+
+
 def test_scheduler_reservation_skips_non_qsa_caches():
     class _Plain:
         pass

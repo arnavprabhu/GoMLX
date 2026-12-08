@@ -24,6 +24,14 @@ _KEPT_QUANT_BITS = 4
 _KEPT_QUANT_GROUP_SIZE = 64
 # Released rows waiting for the scheduler to name their tokens.
 _RELEASED_ROWS = 32
+# Prune large quantized draft lm_head matrices to the high-frequency BPE prefix
+# when a candidate selector is active (SparseDraftQ keeps verification lossless).
+# Qwen4's ASCII/code BPE block ends cleanly at 98,304 (96 * 1024).
+_PRUNED_HEAD_MIN_VOCAB = 131072
+_PRUNED_HEAD_VOCAB = 98304
+_PRUNED_HEAD_SPECIAL_ID_FLOOR = 248000
+_PRUNED_HEAD_SAMPLE_TOKENS = 256
+_PRUNED_HEAD_OOV_RATIO = 0.05
 
 
 @dataclass
@@ -54,6 +62,7 @@ class _RowContext:
     history: list[mx.array] = field(default_factory=list)
     history_len: int = 0
     history_end: int | None = None
+    needs_full_vocab: bool = False
 
 
 @dataclass
@@ -155,8 +164,20 @@ class DFlashDrafter:
         self._request_seeds: dict[str, list[mx.array]] = {}
         self._request_starts: dict[str, int] = {}
         self._request_restored: dict[str, tuple[mx.array, int]] = {}
+        self._request_needs_full_vocab: dict[str, bool] = {}
         self._request_uids: dict[str, Any] = {}
         self._uid_requests: dict[Any, str] = {}
+        self._full_vocab_size: int | None = None
+        self._pruned_head_vocab: int | None = None
+        head = getattr(model, "lm_head", None)
+        if (
+            self.valid_vocab_size is None
+            and getattr(model, "candidate_selector", None) is not None
+            and isinstance(head, nn.QuantizedLinear)
+            and int(head.weight.shape[0]) >= _PRUNED_HEAD_MIN_VOCAB
+        ):
+            self._full_vocab_size = int(head.weight.shape[0])
+            self._pruned_head_vocab = _PRUNED_HEAD_VOCAB
         # Contexts of rows the batch released, until the scheduler names
         # their tokens, and of finished requests kept for prefix hits.
         self._released: OrderedDict[Any, tuple[list[mx.array], int]] = OrderedDict()
@@ -362,12 +383,29 @@ class DFlashDrafter:
             return take
         return 0
 
+    def observe_prompt_tokens(
+        self, request_id: str, prompt_tokens: Sequence[int]
+    ) -> None:
+        """Widen the draft lm_head to the full vocab when prompt tokens exceed the prefix."""
+        if self._pruned_head_vocab is None or not prompt_tokens:
+            return
+        tail = prompt_tokens[-_PRUNED_HEAD_SAMPLE_TOKENS:]
+        non_special = [t for t in tail if t < _PRUNED_HEAD_SPECIAL_ID_FLOOR]
+        if not non_special:
+            return
+        oov = sum(1 for t in non_special if t >= _PRUNED_HEAD_VOCAB)
+        if oov / len(non_special) > _PRUNED_HEAD_OOV_RATIO:
+            self._request_needs_full_vocab[request_id] = True
+
     def bind_uid(self, request_id: str, uid: Any) -> None:
         self._request_uids[request_id] = uid
         self._uid_requests[uid] = request_id
+        needs_full = self._request_needs_full_vocab.pop(request_id, False)
         restored = self._request_restored.pop(request_id, None)
         start = self._request_starts.pop(request_id, None)
         seeds = self._request_seeds.pop(request_id, None)
+        if needs_full:
+            self._row(uid).needs_full_vocab = True
         if restored is None and not seeds and start is None:
             return
         row = self._row(uid)
@@ -472,6 +510,7 @@ class DFlashDrafter:
         self._request_seeds.clear()
         self._request_starts.clear()
         self._request_restored.clear()
+        self._request_needs_full_vocab.clear()
         self._kept.clear()
 
     def _remember(self, row: _RowContext, context: mx.array) -> None:
@@ -957,14 +996,39 @@ class DFlashDrafter:
         draft_hidden = model.norm(h) if anchor_slot else model.norm(h)[:, 1:]
         if wide:
             draft_hidden = draft_hidden.astype(dtype)
-        if self.post_softcap:
+        samplers = [sampler for *_, sampler in rows]
+        selector = getattr(model, "candidate_selector", None)
+        v_cut = self._pruned_head_vocab
+        use_pruned = (
+            v_cut is not None
+            and selector is not None
+            and markov is None
+            and not any(row.needs_full_vocab for _, row, *_ in rows)
+        )
+        full_vocab = None
+        if use_pruned:
+            head = model.lm_head
+            logits = mx.quantized_matmul(
+                draft_hidden,
+                head.weight[:v_cut],
+                scales=head.scales[:v_cut],
+                biases=head.biases[:v_cut] if head.biases is not None else None,
+                transpose=True,
+                group_size=head.group_size,
+                bits=head.bits,
+                mode=head.mode,
+            ) * float(getattr(model.config, "output_multiplier", 1.0))
+            if not self.post_softcap:
+                softcap = getattr(model.config, "final_logit_softcapping", None)
+                if softcap is not None:
+                    logits = mx.tanh(logits / softcap) * softcap
+            full_vocab = self._full_vocab_size
+        elif self.post_softcap:
             logits = model.lm_head(draft_hidden) * float(
                 getattr(model.config, "output_multiplier", 1.0)
             )
         else:
             logits = model._logits(draft_hidden)
-        samplers = [sampler for *_, sampler in rows]
-        selector = getattr(model, "candidate_selector", None)
         if markov is not None:
             prepare = getattr(markov, "prepare_block", None)
             if prepare is not None:
@@ -990,6 +1054,7 @@ class DFlashDrafter:
                 samplers,
                 post_softcap=self.post_softcap,
                 valid_vocab_size=self.valid_vocab_size,
+                full_vocab_size=full_vocab,
             )
         elif all(sampler is None for sampler in samplers):
             if selector is not None:
@@ -1013,6 +1078,7 @@ class DFlashDrafter:
                 samplers,
                 post_softcap=self.post_softcap,
                 valid_vocab_size=self.valid_vocab_size,
+                full_vocab_size=full_vocab,
             )
         else:
             proposals = selection.sample_positions(logits, samplers)

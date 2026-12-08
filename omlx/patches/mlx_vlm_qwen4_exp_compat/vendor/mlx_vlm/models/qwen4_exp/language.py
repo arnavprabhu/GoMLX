@@ -616,9 +616,13 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
         return (self.keys.nbytes + self.values.nbytes) // max(1, self.keys.shape[2])
 
     def _reserved_capacity(self, tokens: int) -> int:
-        # One spare step keeps a short reply from copying the K/V buffers
-        # right after prefill.
-        return (-(-int(tokens) // self.step) + 1) * self.step
+        # Keep decode headroom so a short reply does not immediately copy K/V,
+        # without adding another 8192-token step when >=2048 slack remains.
+        tokens = int(tokens)
+        base = -(-tokens // self.step) * self.step
+        if base - tokens < min(self.step, 2048):
+            base += self.step
+        return base
 
     def prefill_capacity_bytes(self, tokens: int) -> int:
         """Bytes ``reserve_prefill_capacity(tokens)`` would add."""

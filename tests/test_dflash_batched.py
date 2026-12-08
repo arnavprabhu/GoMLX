@@ -1435,3 +1435,56 @@ def test_load_inkling2_casts_only_the_drafter_weights(tmp_path, monkeypatch):
     assert drafter.post_softcap == 30.0
     assert drafter.model.lm_head is head
     assert head.weight.dtype == mx.bfloat16
+
+
+def test_pruned_draft_head_preserves_full_vocab_and_widens_on_high_ids(monkeypatch):
+    from omlx.speculative.dflash import drafter as drafter_mod
+    from omlx.speculative.dflash import selection
+
+    monkeypatch.setattr(drafter_mod, "_PRUNED_HEAD_MIN_VOCAB", 64)
+    monkeypatch.setattr(drafter_mod, "_PRUNED_HEAD_VOCAB", 32)
+    monkeypatch.setattr(drafter_mod, "_PRUNED_HEAD_SPECIAL_ID_FLOOR", 60)
+
+    head = nn.QuantizedLinear.from_linear(
+        nn.Linear(64, 64, bias=False), group_size=32, bits=4
+    )
+    selector = SimpleNamespace(
+        top_k=4,
+        predecessor_codebook=nn.Embedding(64, 8),
+        successor_codebook=nn.Embedding(64, 8),
+        hidden_projection=nn.Linear(64, 8, bias=False),
+    )
+    dummy_model = SimpleNamespace(
+        config=SimpleNamespace(target_layer_ids=[0], is_causal=True, sliding_window=64),
+        layers=[SimpleNamespace(self_attn=SimpleNamespace(causal=True))],
+        lm_head=head,
+        candidate_selector=selector,
+    )
+    d = drafter_mod.DFlashDrafter(dummy_model, block_size=4, source_path="test")
+    assert d._pruned_head_vocab == 32
+    assert d._full_vocab_size == 64
+
+    # Low-ID prompt + special token stays on pruned prefix.
+    d.observe_prompt_tokens("req-en", [1, 5, 12, 20, 62])
+    d.bind_uid("req-en", 1)
+    assert d._row(1).needs_full_vocab is False
+
+    # High-ID (non-ASCII / CJK) prompt widens automatically to full vocab.
+    d.observe_prompt_tokens("req-cjk", [40, 41, 42, 43, 44])
+    d.bind_uid("req-cjk", 2)
+    assert d._row(2).needs_full_vocab is True
+
+    # Sampled selection with pruned logits keeps full target vocab width in q.
+    hidden = mx.zeros((1, 2, 64), dtype=mx.float32)
+    pruned_logits = mx.zeros((1, 2, 32), dtype=mx.float32)
+    anchors = mx.array([[3]], dtype=mx.int32)
+    sampler = SimpleNamespace(temp=0.8, top_p=0.95, top_k=0, min_p=0.0)
+    proposals = selection.select_sampled(
+        selector, hidden, pruned_logits, anchors, [sampler], full_vocab_size=64
+    )
+    tokens, accept_lps = proposals[0]
+    mx.eval(tokens, accept_lps)
+    assert tokens.shape == (1, 2)
+    assert all(0 <= int(t) < 32 for t in tokens.reshape(-1).tolist())
+    assert len(accept_lps) == 2
+    assert accept_lps[0].shape == (64,)
