@@ -11,6 +11,7 @@
                     <h4 id="settings-apply-modal-title" tabindex="-1" autofocus class="text-lg font-bold tracking-tight text-neutral-900 focus:outline-none" x-text="settingsApplyTitle()"></h4>
                     <button type="button" @click="closeSettingsApply()"
                             :disabled="settingsApply.phase === 'loading'"
+                            aria-label="{{ t('modal.model_settings.actions.close') }}"
                             class="p-2 text-neutral-400 hover:text-neutral-600 hover:bg-neutral-100 rounded-lg transition-all disabled:opacity-50">
                         <i data-lucide="x" class="w-5 h-5"></i>
                     </button>

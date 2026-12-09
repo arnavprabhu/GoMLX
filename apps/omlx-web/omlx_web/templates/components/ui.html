@@ -123,9 +123,9 @@
 </div>
 {%- endmacro %}
 
-{% macro setting_switch(label_key, expr, hint_key='', click_expr='', row_cls='px-4 sm:px-6 py-4', gap='gap-2', extra_cls='', disabled_expr='') -%}
+{% macro setting_switch(label_key, expr, hint_key='', click_expr='', row_cls='px-4 sm:px-6 py-4', gap='gap-2', extra_cls='', disabled_expr='', aria_label='') -%}
 {% call setting_row(label_key, hint_key, row_cls=row_cls, gap=gap) %}
-    {{ switch(expr, click_expr or (expr ~ ' = !' ~ expr), disabled_expr=disabled_expr, extra_cls=extra_cls) }}
+    {{ switch(expr, click_expr or (expr ~ ' = !' ~ expr), disabled_expr=disabled_expr, extra_cls=extra_cls, aria_label=aria_label or t(label_key)) }}
 {% endcall %}
 {%- endmacro %}
 
@@ -135,6 +135,6 @@
         <span class="text-sm font-medium text-neutral-700">{{ t(title_key) }}</span>
         <p class="text-xs text-neutral-500 mt-0.5">{{ t(hint_key) }}</p>
     </div>
-    {{ switch(expr, click_expr or (expr ~ ' = !' ~ expr), disabled_expr=disabled_expr, extra_cls=extra_cls, title_expr=title_expr, aria_label=aria_label) }}
+    {{ switch(expr, click_expr or (expr ~ ' = !' ~ expr), disabled_expr=disabled_expr, extra_cls=extra_cls, title_expr=title_expr, aria_label=aria_label or t(title_key)) }}
 </div>
 {%- endmacro %}

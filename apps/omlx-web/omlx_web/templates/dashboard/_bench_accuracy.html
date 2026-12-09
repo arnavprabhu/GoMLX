@@ -45,6 +45,7 @@
                                             :disabled="accExternalEnabled"
                                             :class="[accEnableThinking ? 'bg-black' : 'bg-neutral-200', accExternalEnabled ? 'opacity-40 cursor-not-allowed' : '']"
                                             role="switch"
+                                            aria-label="{{ t('acc_bench.config.thinking') }}"
                                             :aria-checked="accEnableThinking ? 'true' : 'false'"
                                             class="relative w-11 h-6 rounded-full transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-black">
                                         <span :class="accEnableThinking ? 'translate-x-5' : 'translate-x-0'"
@@ -92,6 +93,7 @@
                                                     @click="accSamplingProfile = accSamplingProfile === 'model_settings' ? 'deterministic' : 'model_settings'"
                                                     :class="accSamplingProfile === 'model_settings' ? 'bg-black' : 'bg-neutral-200'"
                                                     role="switch"
+                                                    aria-label="{{ t('acc_bench.config.sampling') }}"
                                                     :aria-checked="accSamplingProfile === 'model_settings' ? 'true' : 'false'"
                                                     class="relative w-11 h-6 rounded-full transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-black">
                                                 <span :class="accSamplingProfile === 'model_settings' ? 'translate-x-5' : 'translate-x-0'"
@@ -266,6 +268,7 @@
                                     <span x-text="q.model_id"></span>
                                     <span class="text-neutral-400 text-xs" x-text="'(' + q.benchmarks.join(', ') + ')'"></span>
                                     <button @click="removeFromAccQueue(idx)"
+                                            aria-label="{{ t('models.queue.remove_tooltip') }}"
                                             class="ml-1 text-neutral-500 hover:text-red-500 transition-colors">
                                         <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
                                     </button>

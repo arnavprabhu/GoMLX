@@ -270,21 +270,52 @@
                 if (el.parentNode) el.parentNode.replaceChild(svg, el);
             }
 
+            var processing = false;
+
+            function processSubtree(root) {
+                if (!root || root.nodeType !== 1) return;
+                if (root.matches('i[data-lucide]')) {
+                    replaceIcon(root);
+                    return;
+                }
+                root.querySelectorAll('i[data-lucide]').forEach(replaceIcon);
+            }
+
             function processAll() {
-                document.querySelectorAll('i[data-lucide]').forEach(replaceIcon);
+                if (processing) return;
+                processing = true;
+                try {
+                    document.querySelectorAll('i[data-lucide]').forEach(replaceIcon);
+                } finally {
+                    processing = false;
+                }
             }
 
-            // Initial pass
-            if (document.readyState === 'loading') {
-                document.addEventListener('DOMContentLoaded', processAll);
-            } else {
+            function startObserver() {
                 processAll();
+                if (!document.body || typeof MutationObserver === 'undefined') return;
+                var observer = new MutationObserver(function(mutations) {
+                    if (processing) return;
+                    processing = true;
+                    try {
+                        for (var i = 0; i < mutations.length; i++) {
+                            var added = mutations[i].addedNodes;
+                            for (var j = 0; j < added.length; j++) {
+                                processSubtree(added[j]);
+                            }
+                        }
+                    } finally {
+                        processing = false;
+                    }
+                });
+                observer.observe(document.body, { childList: true, subtree: true });
             }
 
-            // Poll for dynamically added icons (Alpine x-for, x-if, modals).
-            setInterval(function() {
-                if (document.querySelector('i[data-lucide]')) processAll();
-            }, 300);
+            if (document.readyState === 'loading') {
+                document.addEventListener('DOMContentLoaded', startObserver);
+            } else {
+                startObserver();
+            }
         })();
     </script>
 

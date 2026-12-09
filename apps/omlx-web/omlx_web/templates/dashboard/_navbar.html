@@ -26,6 +26,8 @@
 
             <!-- Mobile hamburger button -->
             <button @click="mobileMenuOpen = !mobileMenuOpen"
+                    :aria-label="mobileMenuOpen ? window.t('cluster.common.close') : window.t('navbar.tablist_label')"
+                    :aria-expanded="mobileMenuOpen ? 'true' : 'false'"
                     class="lg:hidden ml-auto p-2 rounded-lg text-neutral-600 hover:text-neutral-900 hover:bg-neutral-100 transition-all">
                 <i x-show="!mobileMenuOpen" data-lucide="menu" class="w-5 h-5"></i>
                 <i x-show="mobileMenuOpen" data-lucide="x" class="w-5 h-5" x-cloak></i>

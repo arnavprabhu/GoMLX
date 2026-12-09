@@ -130,3 +130,130 @@ def test_toggle_controls_expose_their_state():
             f"{page.relative_to(ROOT)} {' '.join(tag.split())}" for tag in tags
         ]
     assert not unexposed, "state is not exposed for:\n" + "\n".join(unexposed)
+
+
+TEMPLATES = sorted((ROOT / "omlx_web/templates").rglob("*.html"))
+BUTTON_BLOCK = re.compile(r"<button\b([^>]*)>(.*?)</button>", re.DOTALL)
+HTML_TAG = re.compile(r"<[^>]+>", re.DOTALL)
+JINJA_COMMENT = re.compile(r"\{#.*?#\}", re.DOTALL)
+ACCESSIBLE_NAME_ATTR = re.compile(
+    r"(?<![A-Za-z0-9_-])(?::?aria-label|aria-labelledby|:?title)\s*="
+)
+ARIA_NAME_ATTR = re.compile(r"(?<![A-Za-z0-9_-])(?::?aria-label|aria-labelledby)\s*=")
+UI_SWITCH_CALL = re.compile(r"ui\.switch\s*\((.*?)\)\s*\}\}", re.DOTALL)
+
+
+def test_icon_buttons_and_switches_have_accessible_names():
+    missing_buttons = []
+    missing_switches = []
+    missing_ui_switches = []
+    for page in TEMPLATES:
+        source = page.read_text(encoding="utf-8")
+        rel = page.relative_to(ROOT)
+        for match in BUTTON_BLOCK.finditer(source):
+            attrs, body = match.group(1), match.group(2)
+            line = source[: match.start()].count("\n") + 1
+            if (
+                'role="switch"' in attrs
+                and rel.name != "ui.html"
+                and not ARIA_NAME_ATTR.search(attrs)
+            ):
+                missing_switches.append(f"{rel}:{line}")
+            has_name = bool(ACCESSIBLE_NAME_ATTR.search(attrs))
+            has_text = (
+                "x-text=" in body
+                or "x-text=" in attrs
+                or bool(HTML_TAG.sub("", JINJA_COMMENT.sub("", body)).strip())
+            )
+            if not has_name and not has_text:
+                missing_buttons.append(f"{rel}:{line}")
+        for match in UI_SWITCH_CALL.finditer(source):
+            if "aria_label" not in match.group(1):
+                line = source[: match.start()].count("\n") + 1
+                missing_ui_switches.append(f"{rel}:{line}")
+    assert not missing_buttons, "buttons missing accessible name:\n" + "\n".join(
+        missing_buttons
+    )
+    assert not missing_switches, "switches missing aria-label:\n" + "\n".join(
+        missing_switches
+    )
+    assert not missing_ui_switches, "ui.switch calls missing aria_label:\n" + "\n".join(
+        missing_ui_switches
+    )
+
+    ui_macros = (ROOT / "omlx_web/templates/components/ui.html").read_text(
+        encoding="utf-8"
+    )
+    assert "aria_label=aria_label or t(label_key)" in ui_macros
+    assert "aria_label=aria_label or t(title_key)" in ui_macros
+
+
+def test_chat_modals_use_native_dialog_semantics_and_focus_trap():
+    chat = (ROOT / "omlx_web/templates/chat.html").read_text(encoding="utf-8")
+    dialogs = re.findall(r"<dialog\b[^>]*>", chat, re.DOTALL)
+    for title_id in (
+        "api-key-modal-title",
+        "image-modal-title",
+        "chat-settings-modal-title",
+        "shortcuts-help-modal-title",
+    ):
+        matched = [tag for tag in dialogs if f'aria-labelledby="{title_id}"' in tag]
+        assert len(matched) == 1, f"expected native <dialog> for {title_id}"
+        tag = matched[0]
+        assert "dashboard-dialog" in tag
+        assert 'role="dialog"' in tag
+        assert 'aria-modal="true"' in tag
+        assert '@keydown.tab="trapDialogFocus($event)"' in tag
+        assert "$el.open" in tag
+        assert f'id="{title_id}"' in chat
+
+
+def test_chat_interactive_rows_and_macos_edit_shortcut():
+    chat = (ROOT / "omlx_web/templates/chat.html").read_text(encoding="utf-8")
+    assert (
+        '@keydown.enter.ctrl="if (!$event.isComposing && $event.keyCode !== 229) saveEdit(index)"'
+        in chat
+    )
+    assert (
+        '@keydown.enter.meta="if (!$event.isComposing && $event.keyCode !== 229) saveEdit(index)"'
+        in chat
+    )
+    for snippet in (
+        '@click="if (renamingChatId !== chat.id) loadChat(chat.id)"',
+        'class="thinking-header"',
+        '@click="scrollToMessage(dot.index)"',
+        '@click="selectPromptProfile(p.name)"',
+        "@click=\"selectProfileOption('__custom__')\"",
+    ):
+        start = chat.find(snippet)
+        assert start != -1, f"missing expected interactive element: {snippet}"
+        tag_start = chat.rfind("<div", 0, start + 1)
+        tag_end = chat.find(">", start)
+        tag = chat[tag_start : tag_end + 1]
+        assert 'tabindex="0"' in tag, f"missing tabindex=0 on {snippet}"
+        assert 'role="button"' in tag, f"missing role=button on {snippet}"
+        assert "@keydown.enter" in tag, f"missing Enter handler on {snippet}"
+        assert "@keydown.space" in tag, f"missing Space handler on {snippet}"
+
+
+def test_login_form_error_alerts_and_password_toggle():
+    login = (ROOT / "omlx_web/templates/login.html").read_text(encoding="utf-8")
+    alerts = re.findall(r'<div\b[^>]*role="alert"[^>]*>', login, re.DOTALL)
+    assert len(alerts) == 2
+    for alert in alerts:
+        assert "bg-red-50" in alert
+        assert "border-red-200" in alert
+    assert login.count("text-red-700") >= 2
+    assert "showLoginKey" in login
+    assert ":type=\"showLoginKey ? 'text' : 'password'\"" in login
+    assert '@click="showLoginKey = !showLoginKey"' in login
+    assert "aria-label=\"{{ t('settings.auth.toggle_visibility_tooltip') }}\"" in login
+
+
+def test_base_uses_mutation_observer_for_lucide_icons():
+    script_match = re.search(r"function replaceIcon\(el\).*?</script>", BASE, re.DOTALL)
+    assert script_match is not None
+    script = script_match.group(0)
+    assert "MutationObserver" in script
+    assert "document.body" in script
+    assert "setInterval" not in script

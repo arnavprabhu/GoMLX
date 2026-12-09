@@ -64,6 +64,7 @@
                                 <button type="button" @click="logAutoScroll = !logAutoScroll"
                                         :class="logAutoScroll ? 'bg-black' : 'bg-neutral-200'"
                                         role="switch"
+                                        aria-label="{{ t('logs.auto_scroll') }}"
                                         :aria-checked="logAutoScroll ? 'true' : 'false'"
                                         class="relative w-11 h-6 flex-shrink-0 rounded-full transition-colors duration-300 focus:outline-none">
                                     <span :class="logAutoScroll ? 'translate-x-5' : 'translate-x-0'"

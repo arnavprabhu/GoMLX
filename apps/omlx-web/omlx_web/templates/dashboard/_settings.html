@@ -124,7 +124,7 @@
                                         <label class="text-sm text-neutral-700">{{ t('chat.enhanced_readability') }}</label>
                                         <p class="text-xs text-neutral-400 mt-0.5">{{ t('chat.enhanced_readability_desc') }}</p>
                                     </div>
-                                    {{ ui.switch('enhancedReadability', 'setEnhancedReadability(!enhancedReadability)', extra_cls='flex-shrink-0') }}
+                                    {{ ui.switch('enhancedReadability', 'setEnhancedReadability(!enhancedReadability)', extra_cls='flex-shrink-0', aria_label=t('chat.enhanced_readability')) }}
                                 </div>
                             </div>
                         </div>
@@ -176,14 +176,14 @@
                                         <p class="text-xs text-red-500 mt-0.5"
                                            x-show="!isLoopbackBindHost(globalSettings.server.host)" x-cloak>{{ t('settings.auth.skip_verification_warning') }}</p>
                                     </div>
-                                    {{ ui.switch('isLoopbackBindHost(globalSettings.server.host) && globalSettings.auth.skip_api_key_verification', 'if (isLoopbackBindHost(globalSettings.server.host)) globalSettings.auth.skip_api_key_verification = !globalSettings.auth.skip_api_key_verification', disabled_expr='!isLoopbackBindHost(globalSettings.server.host)', active_class='bg-red-600', focus_ring='focus:ring-red-500') }}
+                                    {{ ui.switch('isLoopbackBindHost(globalSettings.server.host) && globalSettings.auth.skip_api_key_verification', 'if (isLoopbackBindHost(globalSettings.server.host)) globalSettings.auth.skip_api_key_verification = !globalSettings.auth.skip_api_key_verification', disabled_expr='!isLoopbackBindHost(globalSettings.server.host)', active_class='bg-red-600', focus_ring='focus:ring-red-500', aria_label=t('settings.auth.skip_verification')) }}
                                 </div>
                                 <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
                                     <div>
                                         <label class="text-sm font-medium text-red-700">{{ t('settings.auth.keyless_inference') }}</label>
                                         <p class="text-xs text-red-600 mt-0.5">{{ t('settings.auth.keyless_inference_hint') }}</p>
                                     </div>
-                                    {{ ui.switch('globalSettings.auth.allow_unauthenticated_inference', 'toggleUnauthenticatedInference()', active_class='bg-red-600', focus_ring='focus:ring-red-500') }}
+                                    {{ ui.switch('globalSettings.auth.allow_unauthenticated_inference', 'toggleUnauthenticatedInference()', active_class='bg-red-600', focus_ring='focus:ring-red-500', aria_label=t('settings.auth.keyless_inference')) }}
                                 </div>
                                 <!-- Sub Keys Section -->
                                 <div class="px-6 py-4">
@@ -242,6 +242,7 @@
                                                     <div class="flex items-center gap-2 mt-1">
                                                         <code class="text-xs text-neutral-400 font-mono" x-text="showSubKeys[sk.key] ? sk.key : sk.key.substring(0, 4) + '••••••••'"></code>
                                                         <button type="button" @click="showSubKeys[sk.key] = !showSubKeys[sk.key]"
+                                                                aria-label="{{ t('settings.auth.toggle_visibility_tooltip') }}"
                                                                 class="text-neutral-400 hover:text-neutral-600 transition-colors">
                                                             <svg class="w-3.5 h-3.5" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/></svg>
                                                         </button>
@@ -386,7 +387,7 @@
                                            x-show="globalSettings.huggingface.hf_cache_path"
                                            x-text="globalSettings.huggingface.hf_cache_path"></p>
                                     </div>
-                                    {{ ui.switch('globalSettings.huggingface.hf_cache_enabled', 'globalSettings.huggingface.hf_cache_enabled = !globalSettings.huggingface.hf_cache_enabled') }}
+                                    {{ ui.switch('globalSettings.huggingface.hf_cache_enabled', 'globalSettings.huggingface.hf_cache_enabled = !globalSettings.huggingface.hf_cache_enabled', aria_label=t('settings.model.hf_cache')) }}
                                 </div>
                                 <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 px-4 sm:px-6 py-4">
                                     <div>
@@ -465,7 +466,7 @@
                                                    class="w-20 px-2 py-1 text-xs border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent bg-white">
                                             <span class="text-xs text-neutral-500">GB</span>
                                         </div>
-                                        {{ ui.switch('globalSettings.memory.prefill_memory_guard', 'globalSettings.memory.prefill_memory_guard = !globalSettings.memory.prefill_memory_guard') }}
+                                        {{ ui.switch('globalSettings.memory.prefill_memory_guard', 'globalSettings.memory.prefill_memory_guard = !globalSettings.memory.prefill_memory_guard', aria_label=t('settings.resource.prefill_memory_guard')) }}
                                     </div>
                                 </div>
                                 <!-- Memory Limit (In-Memory Hot Cache) -->
@@ -626,7 +627,7 @@
                                         </div>
                                         <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.cache.hot_cache_only_hint') }}</p>
                                     </div>
-                                    {{ ui.switch('globalSettings.cache.hot_cache_only', 'globalSettings.cache.hot_cache_only = !globalSettings.cache.hot_cache_only') }}
+                                    {{ ui.switch('globalSettings.cache.hot_cache_only', 'globalSettings.cache.hot_cache_only = !globalSettings.cache.hot_cache_only', aria_label=t('settings.cache.hot_cache_only')) }}
                                 </div>
                                 <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
                                     <div>
@@ -753,7 +754,7 @@
                                                 <label class="text-sm text-neutral-700">{{ t('settings.advanced.distributed_inference_enabled') }}</label>
                                                 <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.advanced.distributed_inference_hint') }}</p>
                                             </div>
-                                            {{ ui.switch('globalSettings.server.distributed_inference_enabled', 'globalSettings.server.distributed_inference_enabled = !globalSettings.server.distributed_inference_enabled', extra_cls='flex-shrink-0') }}
+                                            {{ ui.switch('globalSettings.server.distributed_inference_enabled', 'globalSettings.server.distributed_inference_enabled = !globalSettings.server.distributed_inference_enabled', extra_cls='flex-shrink-0', aria_label=t('settings.advanced.distributed_inference_enabled')) }}
                                         </div>
                                     </div>
 
@@ -1134,7 +1135,7 @@
                                     </select>
                                 {% endcall %}
                                 {% call ui.setting_row('settings.integrations.splash.ane_prefill', 'settings.integrations.splash.ane_prefill_hint') %}
-                                    {{ ui.switch('globalSettings.integrations.splash_ane_prefill', 'globalSettings.integrations.splash_ane_prefill = !globalSettings.integrations.splash_ane_prefill; saveIntegrationSettings()') }}
+                                    {{ ui.switch('globalSettings.integrations.splash_ane_prefill', 'globalSettings.integrations.splash_ane_prefill = !globalSettings.integrations.splash_ane_prefill; saveIntegrationSettings()', aria_label=t('settings.integrations.splash.ane_prefill')) }}
                                 {% endcall %}
                                 <p x-show="splashOptionsError" x-cloak class="px-4 sm:px-6 py-3 text-xs text-red-500 break-words" x-text="splashOptionsError"></p>
                                 <div x-show="globalSettings.external_engines.splash.models.length" x-cloak class="px-4 sm:px-6 py-4">
@@ -1187,7 +1188,7 @@
                                             <p class="text-xs text-neutral-400 mt-0.5"
                                                x-text="globalSettings.integrations.transformers_engine_enabled || transformersStatus.runtime.state === 'installed' || transformersStatus.torch_version ? window.t('settings.integrations.transformers.enabled_hint') : window.t('settings.integrations.transformers.needs_runtime')"></p>
                                         </div>
-                                        {{ ui.switch('globalSettings.integrations.transformers_engine_enabled', "toggleTransformersSetting('transformers_engine_enabled')", "!globalSettings.integrations.transformers_engine_enabled && transformersStatus.runtime.state !== 'installed' && !transformersStatus.torch_version") }}
+                                        {{ ui.switch('globalSettings.integrations.transformers_engine_enabled', "toggleTransformersSetting('transformers_engine_enabled')", "!globalSettings.integrations.transformers_engine_enabled && transformersStatus.runtime.state !== 'installed' && !transformersStatus.torch_version", aria_label=t('settings.integrations.transformers.enabled')) }}
                                     </div>
                                     <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 px-4 sm:px-6 py-4"
                                          x-effect="mainTab === 'settings' && activeTab === 'integrations' && loadLatestTransformersPypi()">
@@ -1223,7 +1224,7 @@
                                             <p x-show="globalSettings.integrations.latest_transformers_enabled || latestTransformers.state === 'installed'" class="text-xs text-amber-700 mt-0.5">{{ t('settings.integrations.transformers.latest_warning') }}</p>
                                             <p x-show="!globalSettings.integrations.latest_transformers_enabled && latestTransformers.state !== 'installed'" class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.transformers.latest_needs_download') }}</p>
                                         </div>
-                                        {{ ui.switch('globalSettings.integrations.latest_transformers_enabled', "toggleTransformersSetting('latest_transformers_enabled')", "!globalSettings.integrations.latest_transformers_enabled && latestTransformers.state !== 'installed'") }}
+                                        {{ ui.switch('globalSettings.integrations.latest_transformers_enabled', "toggleTransformersSetting('latest_transformers_enabled')", "!globalSettings.integrations.latest_transformers_enabled && latestTransformers.state !== 'installed'", aria_label=t('settings.integrations.transformers.latest_enabled')) }}
                                     </div>
                                     <div x-show="transformersStatus.restart_required || latestTransformers.restart_required" x-cloak class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 px-4 sm:px-6 py-4 bg-amber-50">
                                         <div>
@@ -1248,10 +1249,10 @@
                             </div>
                             <div class="divide-y divide-neutral-100">
                                 {% call ui.setting_row('settings.integrations.markitdown.enabled', 'settings.integrations.markitdown.enabled_hint') %}
-                                    {{ ui.switch('globalSettings.integrations.markitdown_enabled', 'globalSettings.integrations.markitdown_enabled = !globalSettings.integrations.markitdown_enabled; saveIntegrationSettings().then(() => loadModels())') }}
+                                    {{ ui.switch('globalSettings.integrations.markitdown_enabled', 'globalSettings.integrations.markitdown_enabled = !globalSettings.integrations.markitdown_enabled; saveIntegrationSettings().then(() => loadModels())', aria_label=t('settings.integrations.markitdown.enabled')) }}
                                 {% endcall %}
                                 {% call ui.setting_row('settings.integrations.markitdown.expose_model', 'settings.integrations.markitdown.expose_model_hint') %}
-                                    {{ ui.switch('globalSettings.integrations.markitdown_expose_model && globalSettings.integrations.markitdown_enabled', 'globalSettings.integrations.markitdown_expose_model = !globalSettings.integrations.markitdown_expose_model; saveIntegrationSettings().then(() => loadModels())', '!globalSettings.integrations.markitdown_enabled') }}
+                                    {{ ui.switch('globalSettings.integrations.markitdown_expose_model && globalSettings.integrations.markitdown_enabled', 'globalSettings.integrations.markitdown_expose_model = !globalSettings.integrations.markitdown_expose_model; saveIntegrationSettings().then(() => loadModels())', '!globalSettings.integrations.markitdown_enabled', aria_label=t('settings.integrations.markitdown.expose_model')) }}
                                 {% endcall %}
                                 {% call ui.setting_row('settings.integrations.markitdown.max_file_size', 'settings.integrations.markitdown.max_file_size_hint') %}
                                     <div class="flex items-center gap-2">
@@ -1312,7 +1313,7 @@
                                         <label class="text-sm text-neutral-700">{{ t('settings.integrations.macos_say.enabled') }}</label>
                                         <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.macos_say.enabled_hint') }}</p>
                                     </div>
-                                    {{ ui.switch('globalSettings.integrations.macos_say_enabled', 'globalSettings.integrations.macos_say_enabled = !globalSettings.integrations.macos_say_enabled; saveIntegrationSettings()') }}
+                                    {{ ui.switch('globalSettings.integrations.macos_say_enabled', 'globalSettings.integrations.macos_say_enabled = !globalSettings.integrations.macos_say_enabled; saveIntegrationSettings()', aria_label=t('settings.integrations.macos_say.enabled')) }}
                                 </div>
                             </div>
                         </div>
@@ -1411,7 +1412,7 @@
                                         <label class="text-sm text-neutral-700">{{ t('settings.integrations.websearch.content_truncate') }}</label>
                                         <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.websearch.content_truncate_hint') }}</p>
                                     </div>
-                                    {{ ui.switch('globalSettings.integrations.web_search_content_truncate', 'globalSettings.integrations.web_search_content_truncate = !globalSettings.integrations.web_search_content_truncate; saveIntegrationSettings()') }}
+                                    {{ ui.switch('globalSettings.integrations.web_search_content_truncate', 'globalSettings.integrations.web_search_content_truncate = !globalSettings.integrations.web_search_content_truncate; saveIntegrationSettings()', aria_label=t('settings.integrations.websearch.content_truncate')) }}
                                 </div>
                                 <div x-show="globalSettings.integrations.web_search_content_mode === 'full' && globalSettings.integrations.web_search_content_truncate"
                                      class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 px-4 sm:px-6 py-4">
@@ -1478,6 +1479,7 @@
                                    :placeholder="window.t('settings.models.search_placeholder')"
                                    class="w-full pl-9 pr-9 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
                             <button x-show="modelSearch" @click="modelSearch = ''"
+                                    aria-label="{{ t('models.search.filter.clear') }}"
                                     class="absolute right-2.5 top-1/2 -translate-y-1/2 p-0.5 rounded-lg text-neutral-400 hover:text-neutral-700 hover:bg-neutral-100 transition-all">
                                 <i data-lucide="x" class="w-3.5 h-3.5"></i>
                             </button>
@@ -1542,6 +1544,7 @@
                                             <template x-if="!model.virtual">
                                                 <button
                                                     @click="updateModelSetting(model.id, 'is_favorite', !model.is_favorite)"
+                                                    :aria-label="model.is_favorite ? window.t('settings.models.table.favorite_on_tooltip') : window.t('settings.models.table.favorite_off_tooltip')"
                                                     @mouseenter="showTip($event.currentTarget, model.is_favorite ? window.t('settings.models.table.favorite_on_tooltip') : window.t('settings.models.table.favorite_off_tooltip'))"
                                                     @mouseleave="hideTip()"
                                                     @focus="showTip($event.currentTarget, model.is_favorite ? window.t('settings.models.table.favorite_on_tooltip') : window.t('settings.models.table.favorite_off_tooltip'))"
@@ -1652,6 +1655,7 @@
                                             <template x-if="!model.virtual">
                                                 <button
                                                     @click="updateModelSetting(model.id, 'is_pinned', !model.pinned)"
+                                                    :aria-label="model.pinned ? window.t('settings.models.table.pin_on_tooltip') : window.t('settings.models.table.pin_off_tooltip')"
                                                     @mouseenter="showTip($event.currentTarget, model.pinned ? window.t('settings.models.table.pin_on_tooltip') : window.t('settings.models.table.pin_off_tooltip'))"
                                                     @mouseleave="hideTip()"
                                                     @focus="showTip($event.currentTarget, model.pinned ? window.t('settings.models.table.pin_on_tooltip') : window.t('settings.models.table.pin_off_tooltip'))"
@@ -1677,6 +1681,7 @@
                                             <template x-if="!model.virtual">
                                                 <button
                                                     @click="updateModelSetting(model.id, 'is_hidden', !model.is_hidden)"
+                                                    :aria-label="!model.is_hidden ? window.t('settings.models.table.visible_on_tooltip') : window.t('settings.models.table.visible_off_tooltip')"
                                                     @mouseenter="showTip($event.currentTarget, !model.is_hidden ? window.t('settings.models.table.visible_on_tooltip') : window.t('settings.models.table.visible_off_tooltip'))"
                                                     @mouseleave="hideTip()"
                                                     @focus="showTip($event.currentTarget, !model.is_hidden ? window.t('settings.models.table.visible_on_tooltip') : window.t('settings.models.table.visible_off_tooltip'))"
@@ -1702,6 +1707,7 @@
                                             <template x-if="!model.virtual && (model.model_type === 'llm' || model.model_type === 'vlm' || !model.model_type)">
                                                 <button
                                                     @click="updateModelSetting(model.id, 'is_default', true)"
+                                                    :aria-label="model.is_default ? window.t('settings.models.table.default_on_tooltip') : window.t('settings.models.table.default_off_tooltip')"
                                                     @mouseenter="showTip($event.currentTarget, model.is_default ? window.t('settings.models.table.default_on_tooltip') : window.t('settings.models.table.default_off_tooltip'))"
                                                     @mouseleave="hideTip()"
                                                     @focus="showTip($event.currentTarget, model.is_default ? window.t('settings.models.table.default_on_tooltip') : window.t('settings.models.table.default_off_tooltip'))"

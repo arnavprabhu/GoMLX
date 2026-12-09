@@ -33,6 +33,7 @@
                                     class="px-3 py-1.5 text-xs font-medium text-neutral-700 bg-neutral-100 hover:bg-neutral-200 rounded-full border border-neutral-200 transition-all disabled:opacity-50 disabled:cursor-not-allowed">{{ t('modal.model_settings.actions.recipe') }}</button>
                         </div>
                         <button @click="closeModelSettings()"
+                                aria-label="{{ t('modal.model_settings.actions.close') }}"
                                 class="p-2 max-sm:absolute max-sm:right-2 max-sm:top-1.5 max-sm:z-10 text-neutral-400 hover:text-neutral-600 hover:bg-neutral-100 rounded-lg transition-all">
                             <i data-lucide="x" class="w-5 h-5"></i>
                         </button>
@@ -94,6 +95,7 @@
                             <button type="button" x-show="profileScope === 'preset'"
                                     @click="refreshPresets()"
                                     :disabled="refreshingPresets"
+                                    aria-label="{{ t('modal.model_settings.profiles.refresh_tooltip') }}"
                                     @mouseenter="showTip($event.currentTarget, 'Fetch latest presets from omlx.ai')"
                                     @mouseleave="hideTip()"
                                     class="p-1 rounded-lg text-neutral-400 hover:text-neutral-700 hover:bg-neutral-100 transition-all disabled:opacity-50">
@@ -219,10 +221,12 @@
                                     </button>
                                     <button type="button"
                                             @click="editingProfile = p.name; p._editDisplayName = p.display_name || p.name; p._editApiName = p.api_name || p.name; p._editDescription = p.description || ''; p._editExposeAsModel = !!p.expose_as_model; profileError = ''"
+                                            aria-label="{{ t('chat.composer.edit_profile') }}"
                                             class="p-0.5 text-neutral-400 hover:text-neutral-700 hover:bg-neutral-200 rounded-lg transition-colors">
                                         <svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-3 h-3"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/><path d="m15 5 4 4"/></svg>
                                     </button>
                                     <button type="button" @click="profileDeleteConfirm = p.name"
+                                            aria-label="{{ t('modal.model_settings.profiles.delete') }}"
                                             class="p-0.5 text-neutral-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition-colors">
                                         <svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-3 h-3"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/></svg>
                                     </button>
@@ -406,7 +410,7 @@
                                     <span class="text-sm font-medium text-neutral-700">{{ t('modal.model_settings.enable_thinking') }}</span>
                                     <p class="text-xs text-neutral-500 mt-0.5" x-text="selectedModel?.thinking_forced ? window.t('modal.model_settings.k2_thinking_hint') : window.t('modal.model_settings.enable_thinking_hint')"></p>
                                 </div>
-                                {{ ui.switch("modelSettings.enable_thinking != null ? modelSettings.enable_thinking : (modelSettings.thinking_default || false)", "const effective = modelSettings.enable_thinking != null ? modelSettings.enable_thinking : (modelSettings.thinking_default || false); modelSettings.enable_thinking = !effective;", disabled_expr="selectedModel?.thinking_forced", extra_cls="flex-shrink-0 mt-0.5") }}
+                                {{ ui.switch("modelSettings.enable_thinking != null ? modelSettings.enable_thinking : (modelSettings.thinking_default || false)", "const effective = modelSettings.enable_thinking != null ? modelSettings.enable_thinking : (modelSettings.thinking_default || false); modelSettings.enable_thinking = !effective;", disabled_expr="selectedModel?.thinking_forced", extra_cls="flex-shrink-0 mt-0.5", aria_label=t('modal.model_settings.enable_thinking')) }}
                             </div>
                             <p x-show="modelSettings.enable_thinking == null && modelSettings.thinking_default != null"
                                class="text-xs text-neutral-400" x-text="'{{ t('modal.model_settings.enable_thinking_default')|replace('\\', '\\\\')|replace("'", "\\'") }}'"></p>
@@ -494,7 +498,7 @@
                                        class="text-xs text-amber-700 mt-1">{{ t('modal.model_settings.mtp_conflict_dflash') }}</p>
                                 </div>
                                 {% set _mtp_dis = "(modelSettings.moe_expert_offload_enabled && !modelSettings.moe_offload_allows_mtp) || (!modelSettings.mtp_compatible && !modelSettings.mtp_enabled) || modelSettings.dflash_enabled || modelSettings.vlm_mtp_enabled" %}
-                                {{ ui.switch("modelSettings.mtp_enabled", "if ((!modelSettings.moe_expert_offload_enabled || modelSettings.moe_offload_allows_mtp) && ((modelSettings.mtp_compatible || modelSettings.mtp_enabled) && !modelSettings.dflash_enabled && !modelSettings.vlm_mtp_enabled)) modelSettings.mtp_enabled = !modelSettings.mtp_enabled", disabled_expr=_mtp_dis, extra_cls="flex-shrink-0 mt-0.5", title_expr="(!modelSettings.mtp_compatible && !modelSettings.mtp_enabled) ? (modelSettings.mtp_compatibility_reason || 'Unsupported model') : (modelSettings.dflash_enabled ? '" ~ (t('modal.model_settings.mtp_conflict_dflash')|replace('\\', '\\\\')|replace("'", "\\'")) ~ "' : (modelSettings.vlm_mtp_enabled ? '" ~ (t('modal.model_settings.vlm_mtp_conflict')|replace('\\', '\\\\')|replace("'", "\\'")) ~ "' : ''))") }}
+                                {{ ui.switch("modelSettings.mtp_enabled", "if ((!modelSettings.moe_expert_offload_enabled || modelSettings.moe_offload_allows_mtp) && ((modelSettings.mtp_compatible || modelSettings.mtp_enabled) && !modelSettings.dflash_enabled && !modelSettings.vlm_mtp_enabled)) modelSettings.mtp_enabled = !modelSettings.mtp_enabled", disabled_expr=_mtp_dis, extra_cls="flex-shrink-0 mt-0.5", title_expr="(!modelSettings.mtp_compatible && !modelSettings.mtp_enabled) ? (modelSettings.mtp_compatibility_reason || 'Unsupported model') : (modelSettings.dflash_enabled ? '" ~ (t('modal.model_settings.mtp_conflict_dflash')|replace('\\', '\\\\')|replace("'", "\\'")) ~ "' : (modelSettings.vlm_mtp_enabled ? '" ~ (t('modal.model_settings.vlm_mtp_conflict')|replace('\\', '\\\\')|replace("'", "\\'")) ~ "' : ''))", aria_label=t('modal.model_settings.lightning_mtp')) }}
                             </div>
                             <div x-show="modelSettings.mtp_enabled" x-transition
                                  class="flex items-center justify-between gap-3 pt-1">
@@ -522,7 +526,7 @@
                                        class="text-xs text-amber-700 mt-1"
                                        x-text="modelSettings.dflash_compatibility_reason"></p>
                                 </div>
-                                {{ ui.switch("modelSettings.dflash_enabled", "if (!modelSettings.moe_expert_offload_enabled && (modelSettings.dflash_compatible && !modelSettings.mtp_enabled && !modelSettings.vlm_mtp_enabled)) modelSettings.dflash_enabled = !modelSettings.dflash_enabled", disabled_expr="modelSettings.moe_expert_offload_enabled || !modelSettings.dflash_compatible || modelSettings.mtp_enabled || modelSettings.vlm_mtp_enabled", extra_cls="flex-shrink-0 mt-0.5", title_expr="modelSettings.dflash_compatible ? (modelSettings.mtp_enabled ? '" ~ (t('modal.model_settings.mtp_conflict_dflash')|replace('\\', '\\\\')|replace("'", "\\'")) ~ "' : (modelSettings.vlm_mtp_enabled ? '" ~ (t('modal.model_settings.vlm_mtp_conflict')|replace('\\', '\\\\')|replace("'", "\\'")) ~ "' : '')) : (modelSettings.dflash_compatibility_reason || 'Unsupported model')") }}
+                                {{ ui.switch("modelSettings.dflash_enabled", "if (!modelSettings.moe_expert_offload_enabled && (modelSettings.dflash_compatible && !modelSettings.mtp_enabled && !modelSettings.vlm_mtp_enabled)) modelSettings.dflash_enabled = !modelSettings.dflash_enabled", disabled_expr="modelSettings.moe_expert_offload_enabled || !modelSettings.dflash_compatible || modelSettings.mtp_enabled || modelSettings.vlm_mtp_enabled", extra_cls="flex-shrink-0 mt-0.5", title_expr="modelSettings.dflash_compatible ? (modelSettings.mtp_enabled ? '" ~ (t('modal.model_settings.mtp_conflict_dflash')|replace('\\', '\\\\')|replace("'", "\\'")) ~ "' : (modelSettings.vlm_mtp_enabled ? '" ~ (t('modal.model_settings.vlm_mtp_conflict')|replace('\\', '\\\\')|replace("'", "\\'")) ~ "' : '')) : (modelSettings.dflash_compatibility_reason || 'Unsupported model')", aria_label=t('modal.model_settings.dflash')) }}
                             </div>
                             <div x-show="modelSettings.dflash_enabled" x-transition class="space-y-3 pt-1">
                                 <div>
@@ -542,7 +546,7 @@
                                             <span class="text-sm font-medium text-neutral-700">{{ t('modal.model_settings.dflash_quantization') }}</span>
                                             <p class="text-xs text-neutral-500 mt-0.5">{{ t('modal.model_settings.dflash_draft_quant_hint') }}</p>
                                         </div>
-                                        {{ ui.switch("modelSettings.dflash_draft_quant_enabled", "modelSettings.dflash_draft_quant_enabled = !modelSettings.dflash_draft_quant_enabled", extra_cls="flex-shrink-0 mt-0.5") }}
+                                        {{ ui.switch("modelSettings.dflash_draft_quant_enabled", "modelSettings.dflash_draft_quant_enabled = !modelSettings.dflash_draft_quant_enabled", extra_cls="flex-shrink-0 mt-0.5", aria_label=t('modal.model_settings.dflash_quantization')) }}
                                     </div>
                                 </div>
                                 <div class="grid grid-cols-2 gap-3 pl-4" x-show="modelSettings.dflash_draft_quant_enabled" x-transition>
@@ -605,7 +609,7 @@
                                        class="text-xs text-amber-700 mt-1">{{ t('modal.model_settings.vlm_mtp_processor_conflict') }}</p>
                                 </div>
                                 {% set _vlm_dis = "modelSettings.moe_expert_offload_enabled || modelSettings.is_paroquant || modelSettings.dflash_enabled || modelSettings.specprefill_enabled || modelSettings.mtp_enabled || modelSettings.turboquant_kv_enabled || vlmMtpProcessorConflict()" %}
-                                {{ ui.switch("modelSettings.vlm_mtp_enabled", "if (!(" ~ _vlm_dis ~ ")) modelSettings.vlm_mtp_enabled = !modelSettings.vlm_mtp_enabled", disabled_expr=_vlm_dis, extra_cls="flex-shrink-0 mt-0.5", title_expr="modelSettings.is_paroquant ? modelSettings.paroquant_reason : ''") }}
+                                {{ ui.switch("modelSettings.vlm_mtp_enabled", "if (!(" ~ _vlm_dis ~ ")) modelSettings.vlm_mtp_enabled = !modelSettings.vlm_mtp_enabled", disabled_expr=_vlm_dis, extra_cls="flex-shrink-0 mt-0.5", title_expr="modelSettings.is_paroquant ? modelSettings.paroquant_reason : ''", aria_label=t('modal.model_settings.vlm_mtp')) }}
                             </div>
                             <div x-show="modelSettings.vlm_mtp_enabled" class="space-y-2">
                                 <label class="block text-xs font-medium text-neutral-600">{{ t('modal.model_settings.vlm_mtp_draft_model') }}</label>
@@ -650,7 +654,7 @@
                                         <p class="text-xs text-neutral-500 mt-0.5">{{ t('modal.model_settings.qwen_oq_a8_hint') }}</p>
                                         <p x-show="selectedModel?.a8_prefill_supported !== true && modelSettings.prefill_helper_node_id" class="text-xs text-neutral-500 mt-0.5">{{ t('modal.model_settings.qwen_oq_a8_helper_only') }}</p>
                                     </div>
-                                    {{ ui.switch("modelSettings.a8_prefill_enabled", "modelSettings.a8_prefill_enabled = !modelSettings.a8_prefill_enabled", extra_cls="flex-shrink-0 mt-0.5") }}
+                                    {{ ui.switch("modelSettings.a8_prefill_enabled", "modelSettings.a8_prefill_enabled = !modelSettings.a8_prefill_enabled", extra_cls="flex-shrink-0 mt-0.5", aria_label=t('modal.model_settings.qwen_oq_a8')) }}
                                 </div>
 
                                 <div x-show="modelSettings.a8_prefill_enabled" x-transition class="space-y-4 pt-1">
@@ -781,6 +785,7 @@
                                             :disabled="(modelSettings.mtp_enabled && !selectedModel?.moe_offload_allows_mtp) || modelSettings.vlm_mtp_enabled || modelSettings.dflash_enabled || modelSettings.activation_fp16_enabled"
                                             :class="[modelSettings.moe_expert_offload_enabled ? 'bg-black' : 'bg-neutral-200', ((modelSettings.mtp_enabled && !selectedModel?.moe_offload_allows_mtp) || modelSettings.vlm_mtp_enabled || modelSettings.dflash_enabled || modelSettings.activation_fp16_enabled) ? 'opacity-50 cursor-not-allowed' : '']"
                                             role="switch"
+                                            aria-label="{{ t('modal.model_settings.moe_expert_offload') }}"
                                             :aria-checked="modelSettings.moe_expert_offload_enabled ? 'true' : 'false'"
                                             class="relative flex-shrink-0 w-11 h-6 mt-0.5 rounded-full transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-black">
                                         <span :class="modelSettings.moe_expert_offload_enabled ? 'translate-x-5' : 'translate-x-0'"
@@ -815,7 +820,7 @@
                                     <span class="text-sm font-medium text-neutral-700">{{ t('modal.model_settings.kv_compression') }}</span>
                                     <p class="text-xs text-neutral-500 mt-0.5">{{ t('modal.model_settings.kv_compression_hint') }}</p>
                                 </div>
-                                {{ ui.switch("modelSettings.turboquant_kv_enabled", "if (!modelSettings.is_paroquant && !modelSettings.vlm_mtp_enabled) modelSettings.turboquant_kv_enabled = !modelSettings.turboquant_kv_enabled", disabled_expr="modelSettings.is_paroquant || modelSettings.vlm_mtp_enabled", extra_cls="flex-shrink-0 mt-0.5", title_expr="modelSettings.is_paroquant ? modelSettings.paroquant_reason : (modelSettings.vlm_mtp_enabled ? '" ~ (t('modal.model_settings.vlm_mtp_compression_conflict')|replace('\\', '\\\\')|replace("'", "\\'")) ~ "' : '')") }}
+                                {{ ui.switch("modelSettings.turboquant_kv_enabled", "if (!modelSettings.is_paroquant && !modelSettings.vlm_mtp_enabled) modelSettings.turboquant_kv_enabled = !modelSettings.turboquant_kv_enabled", disabled_expr="modelSettings.is_paroquant || modelSettings.vlm_mtp_enabled", extra_cls="flex-shrink-0 mt-0.5", title_expr="modelSettings.is_paroquant ? modelSettings.paroquant_reason : (modelSettings.vlm_mtp_enabled ? '" ~ (t('modal.model_settings.vlm_mtp_compression_conflict')|replace('\\', '\\\\')|replace("'", "\\'")) ~ "' : '')", aria_label=t('modal.model_settings.kv_compression')) }}
                             </div>
                             <div x-show="modelSettings.turboquant_kv_enabled" x-transition class="pt-1 space-y-3">
                                 <div>
@@ -870,7 +875,7 @@
                                         <span x-text="window.t('modal.model_settings.external_engine_get_draft').replace('{repo_id}', externalEngineDraftRepo())"></span>
                                     </button>
                                 </div>
-                                {{ ui.switch("effectiveExternalEngine()", "modelSettings.external_engine = modelSettings.external_engine ? '' : firstUsableExternalEngine()", disabled_expr="isGgufModel() || (!modelSettings.external_engine && !firstUsableExternalEngine())", extra_cls="flex-shrink-0 mt-0.5") }}
+                                {{ ui.switch("effectiveExternalEngine()", "modelSettings.external_engine = modelSettings.external_engine ? '' : firstUsableExternalEngine()", disabled_expr="isGgufModel() || (!modelSettings.external_engine && !firstUsableExternalEngine())", extra_cls="flex-shrink-0 mt-0.5", aria_label=t('modal.model_settings.external_engine')) }}
                             </div>
                             <div x-show="modelSettings.external_engine" x-transition>
                                 <label class="block text-xs font-bold uppercase tracking-wider text-neutral-500 mb-2">{{ t('modal.model_settings.external_engine_select') }}</label>
@@ -894,7 +899,7 @@
                                     <span class="text-sm font-medium text-red-700">{{ t('modal.model_settings.trust_remote_code') }}</span>
                                     <p class="text-xs text-red-700 mt-0.5">{{ t('modal.model_settings.trust_remote_code_hint') }}</p>
                                 </div>
-                                {{ ui.switch("modelSettings.trust_remote_code", "modelSettings.trust_remote_code = !modelSettings.trust_remote_code", active_class="bg-red-600", focus_ring="focus:ring-red-500", extra_cls="flex-shrink-0 mt-0.5") }}
+                                {{ ui.switch("modelSettings.trust_remote_code", "modelSettings.trust_remote_code = !modelSettings.trust_remote_code", active_class="bg-red-600", focus_ring="focus:ring-red-500", extra_cls="flex-shrink-0 mt-0.5", aria_label=t('modal.model_settings.trust_remote_code')) }}
                             </div>
                         </div>
 
@@ -906,7 +911,7 @@
                                     <span class="text-sm font-medium text-neutral-700">{{ t('modal.model_settings.thinking_budget') }}</span>
                                     <p class="text-xs text-neutral-500 mt-0.5" x-text="window.t('modal.model_settings.thinking_budget_hint')"></p>
                                 </div>
-                                {{ ui.switch("modelSettings.enableThinkingBudget", "modelSettings.enableThinkingBudget = !modelSettings.enableThinkingBudget; if (!modelSettings.enableThinkingBudget) modelSettings.thinking_budget_tokens = null;", extra_cls="flex-shrink-0 mt-0.5") }}
+                                {{ ui.switch("modelSettings.enableThinkingBudget", "modelSettings.enableThinkingBudget = !modelSettings.enableThinkingBudget; if (!modelSettings.enableThinkingBudget) modelSettings.thinking_budget_tokens = null;", extra_cls="flex-shrink-0 mt-0.5", aria_label=t('modal.model_settings.thinking_budget')) }}
                             </div>
                             <div x-show="modelSettings.enableThinkingBudget" x-transition class="pt-1">
                                 <input type="number" x-model.number="modelSettings.thinking_budget_tokens" placeholder="{{ t('modal.model_settings.thinking_budget_placeholder') }}" min="1" step="100"
@@ -928,6 +933,7 @@
                                         :disabled="!modelSettings.gpu_power_limit_supported && !modelSettings.enableGpuPowerLimit"
                                         :class="[modelSettings.enableGpuPowerLimit ? 'bg-black' : 'bg-neutral-200', (!modelSettings.gpu_power_limit_supported && !modelSettings.enableGpuPowerLimit) ? 'opacity-40 cursor-not-allowed' : '']"
                                         role="switch"
+                                        aria-label="{{ t('modal.model_settings.gpu_power_limit') }}"
                                         :aria-checked="modelSettings.enableGpuPowerLimit ? 'true' : 'false'"
                                         class="relative flex-shrink-0 w-11 h-6 mt-0.5 rounded-full transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-black">
                                     <span :class="modelSettings.enableGpuPowerLimit ? 'translate-x-5' : 'translate-x-0'"
@@ -984,7 +990,7 @@
                                     <span class="text-sm font-medium text-neutral-700">{{ t('modal.model_settings.limit_tool_result') }}</span>
                                     <p class="text-xs text-neutral-500 mt-0.5">{{ t('modal.model_settings.limit_tool_result_hint') }}</p>
                                 </div>
-                                {{ ui.switch("modelSettings.enableToolResultLimit", "modelSettings.enableToolResultLimit = !modelSettings.enableToolResultLimit; if (!modelSettings.enableToolResultLimit) modelSettings.max_tool_result_tokens = null;", extra_cls="flex-shrink-0 mt-0.5") }}
+                                {{ ui.switch("modelSettings.enableToolResultLimit", "modelSettings.enableToolResultLimit = !modelSettings.enableToolResultLimit; if (!modelSettings.enableToolResultLimit) modelSettings.max_tool_result_tokens = null;", extra_cls="flex-shrink-0 mt-0.5", aria_label=t('modal.model_settings.limit_tool_result')) }}
                             </div>
                             <div x-show="modelSettings.enableToolResultLimit" x-transition class="pt-1">
                                 <input type="number" x-model.number="modelSettings.max_tool_result_tokens" placeholder="{{ t('modal.model_settings.limit_tool_placeholder') }}" min="100" step="100"
@@ -1002,7 +1008,7 @@
                                     <p x-show="modelSettings.vlm_mtp_enabled"
                                        class="text-xs text-amber-700 mt-1">{{ t('modal.model_settings.vlm_mtp_processor_locked') }}</p>
                                 </div>
-                                {{ ui.switch("modelSettings.guided_grammar_enabled", "if (!modelSettings.vlm_mtp_enabled) { modelSettings.guided_grammar_enabled = !modelSettings.guided_grammar_enabled; if (!modelSettings.guided_grammar_enabled) modelSettings.guided_grammar = ''; }", disabled_expr="modelSettings.vlm_mtp_enabled", extra_cls="flex-shrink-0 mt-0.5") }}
+                                {{ ui.switch("modelSettings.guided_grammar_enabled", "if (!modelSettings.vlm_mtp_enabled) { modelSettings.guided_grammar_enabled = !modelSettings.guided_grammar_enabled; if (!modelSettings.guided_grammar_enabled) modelSettings.guided_grammar = ''; }", disabled_expr="modelSettings.vlm_mtp_enabled", extra_cls="flex-shrink-0 mt-0.5", aria_label=t('modal.model_settings.guided_grammar')) }}
                             </div>
                             <div x-show="modelSettings.guided_grammar_enabled" x-transition class="pt-1">
                                 <textarea x-model="modelSettings.guided_grammar"
@@ -1070,6 +1076,7 @@
                                             <span class="text-xs font-bold uppercase tracking-wider text-neutral-500">{{ t('modal.model_settings.kwarg_custom') }}</span>
                                         </template>
                                         <button type="button" @click="modelSettings.ctKwargEntries.splice(idx, 1)"
+                                                aria-label="{{ t('models.queue.remove_tooltip') }}"
                                                 class="p-1 text-neutral-400 hover:text-red-500 transition-colors">
                                             <svg xmlns="http://www.w3.org/2000/svg" class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
                                         </button>
@@ -1174,7 +1181,7 @@
                                 <p class="text-xs text-neutral-500 mt-0.5">{{ t('modal.model_settings.transformers_engine_hint') }}</p>
                                 <p x-show="externalEngineReason()" class="text-xs text-amber-700 mt-1 break-words" x-text="externalEngineReason()"></p>
                             </div>
-                            {{ ui.switch("modelSettings.external_engine", "modelSettings.external_engine = modelSettings.external_engine ? '' : firstUsableExternalEngine()", disabled_expr="!modelSettings.external_engine && !firstUsableExternalEngine()", extra_cls="flex-shrink-0 mt-0.5") }}
+                            {{ ui.switch("modelSettings.external_engine", "modelSettings.external_engine = modelSettings.external_engine ? '' : firstUsableExternalEngine()", disabled_expr="!modelSettings.external_engine && !firstUsableExternalEngine()", extra_cls="flex-shrink-0 mt-0.5", aria_label=t('modal.model_settings.external_engine')) }}
                         </div>
                     </div>
 
@@ -1186,7 +1193,7 @@
                                     <span class="text-sm font-medium text-neutral-700">{{ t('modal.model_settings.embedding_audio') }}</span>
                                     <p class="text-xs text-neutral-500 mt-0.5">{{ t('modal.model_settings.embedding_audio_hint') }}</p>
                                 </div>
-                                {{ ui.switch("modelSettings.embedding_audio_enabled", "modelSettings.embedding_audio_enabled = !modelSettings.embedding_audio_enabled", extra_cls="flex-shrink-0 mt-0.5") }}
+                                {{ ui.switch("modelSettings.embedding_audio_enabled", "modelSettings.embedding_audio_enabled = !modelSettings.embedding_audio_enabled", extra_cls="flex-shrink-0 mt-0.5", aria_label=t('modal.model_settings.embedding_audio')) }}
                             </div>
                             <div x-show="modelSettings.embedding_audio_enabled" x-transition class="pt-1">
                                 <label class="block text-xs font-bold uppercase tracking-wider text-neutral-500 mb-2">{{ t('modal.model_settings.embedding_audio_max_seconds') }}</label>
@@ -1425,7 +1432,7 @@
                                         <span class="text-sm font-medium text-neutral-700">{{ t('modal.model_settings.index_cache') }}</span>
                                         <p class="text-xs text-neutral-500 mt-0.5">{{ t('modal.model_settings.index_cache_hint') }} (<a href="https://github.com/THUDM/IndexCache" target="_blank" rel="noopener" class="text-neutral-700 hover:text-neutral-900 underline">{{ t('modal.model_settings.github') }}</a>)</p>
                                     </div>
-                                    {{ ui.switch("modelSettings.enableIndexCache", "if (!modelSettings.is_paroquant) { modelSettings.enableIndexCache = !modelSettings.enableIndexCache; if (!modelSettings.enableIndexCache) modelSettings.index_cache_freq = null; }", disabled_expr="modelSettings.is_paroquant", extra_cls="flex-shrink-0 mt-0.5", title_expr="modelSettings.is_paroquant ? modelSettings.paroquant_reason : ''") }}
+                                    {{ ui.switch("modelSettings.enableIndexCache", "if (!modelSettings.is_paroquant) { modelSettings.enableIndexCache = !modelSettings.enableIndexCache; if (!modelSettings.enableIndexCache) modelSettings.index_cache_freq = null; }", disabled_expr="modelSettings.is_paroquant", extra_cls="flex-shrink-0 mt-0.5", title_expr="modelSettings.is_paroquant ? modelSettings.paroquant_reason : ''", aria_label=t('modal.model_settings.index_cache')) }}
                                 </div>
                                 <div x-show="modelSettings.enableIndexCache" x-transition class="pt-1">
                                     <label class="block text-xs font-bold uppercase tracking-wider text-neutral-500 mb-2">{{ t('modal.model_settings.index_cache_freq') }}</label>
@@ -1442,14 +1449,14 @@
                                         <span class="text-sm font-medium text-neutral-700">{{ t('modal.model_settings.loopcd') }}</span>
                                         <p class="text-xs text-neutral-500 mt-0.5">{{ t('modal.model_settings.loopcd_hint') }} (<a href="https://arxiv.org/abs/2610.02185" target="_blank" rel="noopener" class="text-neutral-700 hover:text-neutral-900 underline">arXiv</a>)</p>
                                     </div>
-                                    {{ ui.switch("modelSettings.loopcd_enabled", "modelSettings.loopcd_enabled = !modelSettings.loopcd_enabled", extra_cls="flex-shrink-0 mt-0.5") }}
+                                    {{ ui.switch("modelSettings.loopcd_enabled", "modelSettings.loopcd_enabled = !modelSettings.loopcd_enabled", extra_cls="flex-shrink-0 mt-0.5", aria_label=t('modal.model_settings.loopcd')) }}
                                 </div>
                                 <div x-show="modelSettings.loopcd_enabled" x-transition class="flex items-start justify-between gap-3 pt-1">
                                     <div class="min-w-0">
                                         <span class="text-sm font-medium text-neutral-700">{{ t('modal.model_settings.loopcd_skip_thinking') }}</span>
                                         <p class="text-xs text-neutral-500 mt-0.5">{{ t('modal.model_settings.loopcd_skip_thinking_hint') }}</p>
                                     </div>
-                                    {{ ui.switch("modelSettings.loopcd_skip_thinking", "modelSettings.loopcd_skip_thinking = !modelSettings.loopcd_skip_thinking", extra_cls="flex-shrink-0 mt-0.5") }}
+                                    {{ ui.switch("modelSettings.loopcd_skip_thinking", "modelSettings.loopcd_skip_thinking = !modelSettings.loopcd_skip_thinking", extra_cls="flex-shrink-0 mt-0.5", aria_label=t('modal.model_settings.loopcd_skip_thinking')) }}
                                 </div>
                             </div>
                         </template>
@@ -1461,7 +1468,7 @@
                                     <span class="text-sm font-medium text-neutral-700">{{ t('modal.model_settings.specprefill') }}</span>
                                     <p class="text-xs text-neutral-500 mt-0.5">{{ t('modal.model_settings.specprefill_hint') }} (<a href="https://arxiv.org/abs/2502.02789" target="_blank" rel="noopener" class="text-neutral-700 hover:text-neutral-900 underline">{{ t('modal.model_settings.specprefill_paper') }}</a>) (<a href="https://huggingface.co/spaces/Thump604/specprefill-paper" target="_blank" rel="noopener" class="text-neutral-700 hover:text-neutral-900 underline">{{ t('modal.model_settings.huggingface') }}</a>)</p>
                                 </div>
-                                {{ ui.switch("modelSettings.specprefill_enabled", "if (!modelSettings.is_paroquant && !modelSettings.vlm_mtp_enabled) modelSettings.specprefill_enabled = !modelSettings.specprefill_enabled", disabled_expr="modelSettings.is_paroquant || modelSettings.vlm_mtp_enabled", extra_cls="flex-shrink-0 mt-0.5", title_expr="modelSettings.is_paroquant ? modelSettings.paroquant_reason : (modelSettings.vlm_mtp_enabled ? '" ~ (t('modal.model_settings.vlm_mtp_conflict')|replace('\\', '\\\\')|replace("'", "\\'")) ~ "' : '')") }}
+                                {{ ui.switch("modelSettings.specprefill_enabled", "if (!modelSettings.is_paroquant && !modelSettings.vlm_mtp_enabled) modelSettings.specprefill_enabled = !modelSettings.specprefill_enabled", disabled_expr="modelSettings.is_paroquant || modelSettings.vlm_mtp_enabled", extra_cls="flex-shrink-0 mt-0.5", title_expr="modelSettings.is_paroquant ? modelSettings.paroquant_reason : (modelSettings.vlm_mtp_enabled ? '" ~ (t('modal.model_settings.vlm_mtp_conflict')|replace('\\', '\\\\')|replace("'", "\\'")) ~ "' : '')", aria_label=t('modal.model_settings.specprefill')) }}
                             </div>
                             <div x-show="modelSettings.specprefill_enabled" x-transition class="space-y-3 pt-1">
                                 <div>

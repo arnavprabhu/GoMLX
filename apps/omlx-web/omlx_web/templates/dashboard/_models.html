@@ -60,6 +60,7 @@
                                            :placeholder="window.t('models.manager.search_placeholder')"
                                            class="w-full pl-9 pr-9 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
                                     <button x-show="managerSearch" @click="managerSearch = ''"
+                                            aria-label="{{ t('models.search.filter.clear') }}"
                                             class="absolute right-2.5 top-1/2 -translate-y-1/2 p-0.5 rounded-lg text-neutral-400 hover:text-neutral-700 hover:bg-neutral-100 transition-all">
                                         <i data-lucide="x" class="w-3.5 h-3.5"></i>
                                     </button>
@@ -109,6 +110,7 @@
                                                 <template x-if="managerModelInfo(model.name)">
                                                     <button
                                                         @click.stop="updateModelSetting(model.name, 'is_favorite', !managerModelInfo(model.name)?.is_favorite)"
+                                                        :aria-label="managerModelInfo(model.name)?.is_favorite ? window.t('settings.models.table.favorite_on_tooltip') : window.t('settings.models.table.favorite_off_tooltip')"
                                                         @mouseenter="showTip($event.currentTarget, managerModelInfo(model.name)?.is_favorite ? window.t('settings.models.table.favorite_on_tooltip') : window.t('settings.models.table.favorite_off_tooltip'))"
                                                         @mouseleave="hideTip()"
                                                         @focus="showTip($event.currentTarget, managerModelInfo(model.name)?.is_favorite ? window.t('settings.models.table.favorite_on_tooltip') : window.t('settings.models.table.favorite_off_tooltip'))"
@@ -213,6 +215,7 @@
                                 <h3 class="text-2xl font-bold tracking-tight text-neutral-900">{{ t('models.downloader.heading') }}</h3>
                                 <div class="relative group">
                                     <button @click="openHfMirrorModal()"
+                                            aria-label="{{ t('models.downloader.mirror_settings') }}"
                                             class="p-1.5 rounded-lg text-neutral-400 hover:text-neutral-700 hover:bg-neutral-100 transition-all">
                                         <i data-lucide="settings" class="w-4 h-4"></i>
                                     </button>
@@ -1155,28 +1158,28 @@
                                             <span class="text-sm text-neutral-600">{{ t('models.oq.sym_hadamard_label') }}</span>
                                             <p class="text-xs text-neutral-400 mt-0.5 leading-relaxed">{{ t('models.oq.sym_hadamard_help') }}</p>
                                         </div>
-                                        {{ ui.switch('symHadamard', 'symHadamard = !symHadamard', extra_cls='flex-shrink-0') }}
+                                        {{ ui.switch('symHadamard', 'symHadamard = !symHadamard', extra_cls='flex-shrink-0', aria_label=t('models.oq.sym_hadamard_label')) }}
                                     </div>
                                     <div class="flex items-center justify-between">
                                         <div class="flex-1 min-w-0 pr-3">
                                             <span class="text-sm text-neutral-600">{{ t('models.oq.sym_mse_clip_label') }}</span>
                                             <p class="text-xs text-neutral-400 mt-0.5 leading-relaxed">{{ t('models.oq.sym_mse_clip_help') }}</p>
                                         </div>
-                                        {{ ui.switch('symMseClip', 'symMseClip = !symMseClip', extra_cls='flex-shrink-0') }}
+                                        {{ ui.switch('symMseClip', 'symMseClip = !symMseClip', extra_cls='flex-shrink-0', aria_label=t('models.oq.sym_mse_clip_label')) }}
                                     </div>
                                     <div x-show="symPreset !== 'dense_w6s' && symPreset !== 'dense_w8s'" class="flex items-center justify-between">
                                         <div class="flex-1 min-w-0 pr-3">
                                             <span class="text-sm text-neutral-600">{{ t('models.oq.sym_experts_label') }}</span>
                                             <p class="text-xs text-neutral-400 mt-0.5 leading-relaxed">{{ t('models.oq.sym_experts_help') }}</p>
                                         </div>
-                                        {{ ui.switch('symQuantizeExperts', 'symQuantizeExperts = !symQuantizeExperts', extra_cls='flex-shrink-0') }}
+                                        {{ ui.switch('symQuantizeExperts', 'symQuantizeExperts = !symQuantizeExperts', extra_cls='flex-shrink-0', aria_label=t('models.oq.sym_experts_label')) }}
                                     </div>
                                     <div class="flex items-center justify-between">
                                         <div class="flex-1 min-w-0 pr-3">
                                             <span class="text-sm text-neutral-600">{{ t('models.oq.sym_hessian_label') }}</span>
                                             <p class="text-xs text-neutral-400 mt-0.5 leading-relaxed">{{ t('models.oq.sym_hessian_help') }}</p>
                                         </div>
-                                        {{ ui.switch('symHessianRefine', 'symHessianRefine = !symHessianRefine', extra_cls='flex-shrink-0') }}
+                                        {{ ui.switch('symHessianRefine', 'symHessianRefine = !symHessianRefine', extra_cls='flex-shrink-0', aria_label=t('models.oq.sym_hessian_label')) }}
                                     </div>
                                 </div>
                                 <!-- Enhanced quantization (oQe) -->
@@ -1186,7 +1189,7 @@
                                             <span class="text-sm text-neutral-600">{{ t('models.oq.enhanced_label') }}</span>
                                             <p class="text-xs text-neutral-400 mt-0.5 leading-relaxed">{{ t('models.oq.enhanced_help') }}</p>
                                         </div>
-                                        {{ ui.switch('oqEnhanced', 'oqEnhanced = !oqEnhanced', extra_cls='flex-shrink-0') }}
+                                        {{ ui.switch('oqEnhanced', 'oqEnhanced = !oqEnhanced', extra_cls='flex-shrink-0', aria_label=t('models.oq.enhanced_label')) }}
                                     </div>
                                     <div x-show="oqEnhanced" x-cloak x-transition class="pl-4 border-l border-neutral-200 space-y-3">
                                         <div x-show="oqSelectedModelSupportsOqh()" class="flex items-center justify-between">
@@ -1194,14 +1197,14 @@
                                                 <span class="text-sm text-neutral-600">{{ t('models.oq.hadamard_label') }}</span>
                                                 <p class="text-xs text-neutral-400 mt-0.5 leading-relaxed">{{ t('models.oq.hadamard_help') }}</p>
                                             </div>
-                                            {{ ui.switch('oqHadamard', 'oqHadamard = !oqHadamard', extra_cls='flex-shrink-0') }}
+                                            {{ ui.switch('oqHadamard', 'oqHadamard = !oqHadamard', extra_cls='flex-shrink-0', aria_label=t('models.oq.hadamard_label')) }}
                                         </div>
                                         <div class="flex items-center justify-between">
                                             <div class="flex-1 min-w-0 pr-3">
                                                 <span class="text-sm text-neutral-600">{{ t('models.oq.imatrix_reuse_cache') }}</span>
                                                 <p class="text-xs text-neutral-400 mt-0.5 leading-relaxed">{{ t('models.oq.imatrix_reuse_cache_help') }}</p>
                                             </div>
-                                            {{ ui.switch('oqeReuseImatrixCache', 'oqeReuseImatrixCache = !oqeReuseImatrixCache', extra_cls='flex-shrink-0') }}
+                                            {{ ui.switch('oqeReuseImatrixCache', 'oqeReuseImatrixCache = !oqeReuseImatrixCache', extra_cls='flex-shrink-0', aria_label=t('models.oq.imatrix_reuse_cache')) }}
                                         </div>
                                         <div>
                                             <label class="block text-xs font-medium text-neutral-500 uppercase tracking-wider mb-1.5">{{ t('models.oq.imatrix_cache_path') }}</label>
@@ -1215,7 +1218,7 @@
                                                 <span class="text-sm text-neutral-600">{{ t('models.oq.imatrix_strict') }}</span>
                                                 <p class="text-xs text-neutral-400 mt-0.5 leading-relaxed">{{ t('models.oq.imatrix_strict_help') }}</p>
                                             </div>
-                                            {{ ui.switch('oqeStrictImatrix', 'oqeStrictImatrix = !oqeStrictImatrix', extra_cls='flex-shrink-0') }}
+                                            {{ ui.switch('oqeStrictImatrix', 'oqeStrictImatrix = !oqeStrictImatrix', extra_cls='flex-shrink-0', aria_label=t('models.oq.imatrix_strict')) }}
                                         </div>
                                     </div>
                                 </div>
@@ -1230,7 +1233,7 @@
                                         <!-- Text Only (VLM only) -->
                                         <div x-show="oqSelectedModelIsVLM() && oqSelectedModelType() !== 'deepseek_v41'" x-cloak class="flex items-center justify-between">
                                             <span class="text-sm text-neutral-600">{{ t('models.oq.text_only') }}</span>
-                                            {{ ui.switch('oqTextOnly', 'oqTextOnly = !oqTextOnly') }}
+                                            {{ ui.switch('oqTextOnly', 'oqTextOnly = !oqTextOnly', aria_label=t('models.oq.text_only')) }}
                                         </div>
                                         <p x-show="oqTextOnly && oqSelectedModelIsVLM()" x-cloak class="text-xs text-amber-700 leading-relaxed">{{ t('models.oq.text_only_hint') }}</p>
                                         <div x-show="oqSelectedModelHasBundledDspark()" x-cloak>
@@ -1246,7 +1249,7 @@
                                                    x-cloak
                                                    class="text-xs text-amber-700 mt-1 leading-relaxed">{{ t('models.oq.preserve_mtp_unavailable') }}</p>
                                             </div>
-                                            {{ ui.switch('oqPreserveMtp', 'if (oqSelectedModelHasMtp()) oqPreserveMtp = !oqPreserveMtp', disabled_expr='!oqSelectedModelHasMtp()', extra_cls='flex-shrink-0') }}
+                                            {{ ui.switch('oqPreserveMtp', 'if (oqSelectedModelHasMtp()) oqPreserveMtp = !oqPreserveMtp', disabled_expr='!oqSelectedModelHasMtp()', extra_cls='flex-shrink-0', aria_label=t('models.oq.preserve_mtp')) }}
                                         </div>
                                         <!-- Keep the original DeepSeek V4.1 Engram tables (-ngram) -->
                                         <div x-show="oqSelectedModelType() === 'deepseek_v41'" x-cloak class="flex items-center justify-between">
@@ -1254,7 +1257,7 @@
                                                 <span class="text-sm text-neutral-600">{{ t('models.oq.preserve_ngram') }}</span>
                                                 <p class="text-xs text-neutral-400 mt-0.5 leading-relaxed">{{ t('models.oq.preserve_ngram_help') }}</p>
                                             </div>
-                                            {{ ui.switch('oqPreserveNgram', 'oqPreserveNgram = !oqPreserveNgram', extra_cls='flex-shrink-0') }}
+                                            {{ ui.switch('oqPreserveNgram', 'oqPreserveNgram = !oqPreserveNgram', extra_cls='flex-shrink-0', aria_label=t('models.oq.preserve_ngram')) }}
                                         </div>
                                         <!-- Combine an MTP head: gemma4 assistant checkpoint, or a
                                              same-geometry donor's native mtp.* head for qwen3.5/3.6 -->
@@ -1562,6 +1565,7 @@
                                         <span class="text-xs font-normal text-neutral-400" x-text="'(' + uploadOqModels.length + ')'"></span>
                                     </h4>
                                     <button @click="loadUploadOqModels()"
+                                            aria-label="{{ t('models.manager.refresh') }}"
                                             class="px-3 py-1.5 text-xs font-medium text-neutral-500 hover:text-neutral-700
                                                    hover:bg-neutral-100 rounded-lg transition-all flex items-center gap-1.5">
                                         <i data-lucide="rotate-cw" class="w-3.5 h-3.5"></i>
@@ -1710,13 +1714,13 @@
                                                     <label class="text-xs font-medium text-neutral-500" x-text="window.t('models.uploader.modal_redownload_label')"></label>
                                                     <p class="text-caption text-neutral-400 mt-0.5" x-text="window.t('models.uploader.modal_redownload_hint')"></p>
                                                 </div>
-                                                {{ ui.switch('uploadRedownloadNotice', 'uploadRedownloadNotice = !uploadRedownloadNotice', extra_cls='flex-shrink-0 ml-3') }}
+                                                {{ ui.switch('uploadRedownloadNotice', 'uploadRedownloadNotice = !uploadRedownloadNotice', extra_cls='flex-shrink-0 ml-3', aria_label=t('models.uploader.modal_redownload_label')) }}
                                             </div>
                                         </template>
                                         <!-- Private toggle -->
                                         <div class="flex items-center justify-between">
                                             <label class="text-xs font-medium text-neutral-500" x-text="window.t('models.uploader.modal_private_label')"></label>
-                                            {{ ui.switch('uploadPrivate', 'uploadPrivate = !uploadPrivate', extra_cls='flex-shrink-0') }}
+                                            {{ ui.switch('uploadPrivate', 'uploadPrivate = !uploadPrivate', extra_cls='flex-shrink-0', aria_label=t('models.uploader.modal_private_label')) }}
                                         </div>
                                     </div>
                                     <!-- Modal footer -->
@@ -1778,7 +1782,7 @@
                                                       x-text="hfModelDetail.pipeline_tag"></span>
                                             </div>
                                         </div>
-                                        <button @click="closeModelDetail()" class="p-1.5 text-neutral-400 hover:text-neutral-600 hover:bg-neutral-100 rounded-lg transition-all shrink-0">
+                                        <button @click="closeModelDetail()" aria-label="{{ t('models.detail.close') }}" class="p-1.5 text-neutral-400 hover:text-neutral-600 hover:bg-neutral-100 rounded-lg transition-all shrink-0">
                                             <i data-lucide="x" class="w-5 h-5"></i>
                                         </button>
                                     </div>
@@ -1950,7 +1954,7 @@
                                                 <span class="text-xs text-neutral-500" x-text="'&#9829; ' + msModelDetail.likes"></span>
                                             </div>
                                         </div>
-                                        <button @click="closeModelDetail()" class="p-1.5 text-neutral-400 hover:text-neutral-600 hover:bg-neutral-100 rounded-lg transition-all shrink-0">
+                                        <button @click="closeModelDetail()" aria-label="{{ t('models.detail.close') }}" class="p-1.5 text-neutral-400 hover:text-neutral-600 hover:bg-neutral-100 rounded-lg transition-all shrink-0">
                                             <i data-lucide="x" class="w-5 h-5"></i>
                                         </button>
                                     </div>

@@ -1212,22 +1212,29 @@
 <div class="chat-shell flex overflow-hidden" x-data="chatApp()"
     @keydown.window="handleGlobalKeydown($event)">
     <!-- API Key Modal -->
-    <div class="api-key-modal fixed inset-0 bg-black/50 flex items-center justify-center z-[1000]"
-        :class="{ 'hidden': apiKeySet }" x-cloak>
-        <div class="bg-surface rounded-2xl p-8 max-w-[400px] w-[90%] shadow-2xl">
-            <h2 class="text-xl font-bold mb-2">{{ t('login.login.label_api_key') }}</h2>
-            <p class="text-sm text-fg-tertiary mb-4">{{ t('chat.api_key_prompt') }}</p>
-            <input type="password" x-model="apiKeyInput" @keydown.enter="saveApiKey"
-                placeholder="{{ t('chat.api_key_placeholder') }}"
-                class="w-full px-4 py-3 border border-line rounded-xl mb-4 focus:outline-none focus:border-line-strong"
-                style="background: var(--bg-primary); color: var(--text-primary);">
-            <button @click="saveApiKey"
-                class="w-full bg-accent text-accent-fg px-6 py-3 rounded-xl font-medium transition-all hover:bg-accent-hover disabled:opacity-50 disabled:cursor-not-allowed"
-                :disabled="!apiKeyInput.trim()">
-                {{ t('chat.api_key_continue') }}
-            </button>
+    <dialog class="dashboard-dialog fixed inset-0 z-[1000] overflow-y-auto"
+        x-effect="if (!apiKeySet) { if (!$el.open) $el.showModal(); } else if ($el.open) { $el.close(); }"
+        x-cloak
+        role="dialog" aria-modal="true" aria-labelledby="api-key-modal-title"
+        @keydown.tab="trapDialogFocus($event)"
+        @cancel.prevent>
+        <div class="fixed inset-0 bg-black/50"></div>
+        <div class="flex min-h-full items-center justify-center p-4">
+            <div class="relative bg-surface rounded-2xl p-8 max-w-[400px] w-[90%] shadow-2xl" @click.stop>
+                <h2 id="api-key-modal-title" class="text-xl font-bold mb-2">{{ t('login.login.label_api_key') }}</h2>
+                <p class="text-sm text-fg-tertiary mb-4">{{ t('chat.api_key_prompt') }}</p>
+                <input type="password" x-model="apiKeyInput" @keydown.enter="saveApiKey"
+                    placeholder="{{ t('chat.api_key_placeholder') }}"
+                    class="w-full px-4 py-3 border border-line rounded-xl mb-4 focus:outline-none focus:border-line-strong"
+                    style="background: var(--bg-primary); color: var(--text-primary);">
+                <button @click="saveApiKey"
+                    class="w-full bg-accent text-accent-fg px-6 py-3 rounded-xl font-medium transition-all hover:bg-accent-hover disabled:opacity-50 disabled:cursor-not-allowed"
+                    :disabled="!apiKeyInput.trim()">
+                    {{ t('chat.api_key_continue') }}
+                </button>
+            </div>
         </div>
-    </div>
+    </dialog>
 
     <!-- Sidebar Overlay (mobile) -->
     <div class="sidebar-overlay" :class="{ 'hidden': !sidebarOpen }" @click="sidebarOpen = false" x-cloak></div>
@@ -1302,6 +1309,9 @@
             </div>
             <template x-for="chat in filteredChatHistory()" :key="chat.id">
                 <div @click="if (renamingChatId !== chat.id) loadChat(chat.id)"
+                    tabindex="0" role="button"
+                    @keydown.enter.self.prevent="if (renamingChatId !== chat.id) loadChat(chat.id)"
+                    @keydown.space.self.prevent="if (renamingChatId !== chat.id) loadChat(chat.id)"
                     class="group flex items-center gap-2 px-3 py-1.5 rounded-lg cursor-pointer hover:bg-surface-muted mb-0.5"
                     :class="{ 'bg-surface-muted': currentChatId === chat.id }">
                     <button type="button" x-show="isChatStreaming(chat.id)" @click.stop="stopChatStreaming(chat.id)"
@@ -1387,6 +1397,7 @@
     <div class="flex-1 flex flex-col bg-surface overflow-hidden min-w-0 relative">
         <!-- Floating Sidebar Toggles -->
         <button @click="sidebarOpen = true"
+            aria-label="Open sidebar"
             class="absolute p-1.5 bg-surface hover:bg-surface-muted rounded-lg border border-line z-[100] shadow-sm"
             style="top: 1rem; left: 1rem; color: var(--text-primary);"
             x-show="showLeftToggle">
@@ -1487,7 +1498,11 @@
 {% macro thinking_bubble() -%}
 <template x-if="hasVisibleThinking(msg._thinking)">
     <div class="thinking-container mt-2">
-        <div class="thinking-header" @click="msg._thinkingOpen = !msg._thinkingOpen">
+        <div class="thinking-header" tabindex="0" role="button"
+            :aria-expanded="msg._thinkingOpen ? 'true' : 'false'"
+            @click="msg._thinkingOpen = !msg._thinkingOpen"
+            @keydown.enter.prevent="msg._thinkingOpen = !msg._thinkingOpen"
+            @keydown.space.prevent="msg._thinkingOpen = !msg._thinkingOpen">
             <svg class="thinking-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                 <circle cx="12" cy="12" r="10" /><path d="M12 8v4M12 16h.01" />
             </svg>
@@ -1574,6 +1589,7 @@
                                         </div>
                                         <textarea x-model="editContent"
                                             @keydown.enter.ctrl="if (!$event.isComposing && $event.keyCode !== 229) saveEdit(index)"
+                                            @keydown.enter.meta="if (!$event.isComposing && $event.keyCode !== 229) saveEdit(index)"
                                             @keydown.escape="cancelEdit" class="inline-edit-textarea"
                                             x-init="$nextTick(() => { $el.focus(); $el.setSelectionRange($el.value.length, $el.value.length); })"></textarea>
                                         <div class="inline-edit-actions">
@@ -1890,7 +1906,11 @@
                         <!-- Live thinking bubble — shown while reasoning_content is arriving -->
                         <div x-show="hasVisibleThinking(currentStream()?.streamingThinking)"
                             class="thinking-container mb-2">
-                            <div class="thinking-header" @click="toggleCurrentStreamThinking()">
+                            <div class="thinking-header" tabindex="0" role="button"
+                                :aria-expanded="currentStream()?.streamingThinkingOpen ? 'true' : 'false'"
+                                @click="toggleCurrentStreamThinking()"
+                                @keydown.enter.prevent="toggleCurrentStreamThinking()"
+                                @keydown.space.prevent="toggleCurrentStreamThinking()">
                                 <svg class="thinking-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor"
                                     stroke-width="2">
                                     <circle cx="12" cy="12" r="10" />
@@ -1923,10 +1943,16 @@
             <div class="timeline-rail-line"></div>
             <template x-for="dot in timelineDots" :key="dot.index">
                 <div class="absolute left-1/2 -translate-x-1/2 -translate-y-1/2 pointer-events-auto cursor-pointer"
+                    tabindex="0" role="button"
+                    :aria-label="(messages[dot.index]?.role || '') + ' ' + (dot.index + 1)"
                     :style="'top:' + dot.topPx + 'px;width:9px;height:9px;display:flex;align-items:center;justify-content:center;border-radius:50%;'"
                     @mouseenter="showDotTooltip($event, messages[dot.index], dot.index)"
                     @mouseleave="hideDotTooltip()"
-                    @click="scrollToMessage(dot.index)">
+                    @focus="showDotTooltip($event, messages[dot.index], dot.index)"
+                    @blur="hideDotTooltip()"
+                    @click="scrollToMessage(dot.index)"
+                    @keydown.enter.prevent="scrollToMessage(dot.index)"
+                    @keydown.space.prevent="scrollToMessage(dot.index)">
                     <span class="timeline-dot"
                         :class="timelineActive === dot.index ? 'timeline-dot-active' : ''"></span>
                 </div>
@@ -2270,11 +2296,13 @@
 
                         <div class="relative flex-shrink-0">
                             <button x-show="!isCurrentChatStreaming()" @click="sendMessage()"
+                                :aria-label="window.t('chat.shortcut_send')"
                                 :disabled="(hasAsrSupport() ? (!uploadAudio || micActive()) : (!inputMessage.trim() && uploadImages.length === 0 && uploadDocuments.length === 0)) || hasPendingUploads() || !apiKeySet || !currentModel"
                                 class="w-9 h-9 ml-1 bg-accent hover:bg-accent-hover disabled:bg-surface-muted rounded-full transition-colors flex items-center justify-center">
                                 <i data-lucide="arrow-up" class="w-4 h-4 text-accent-fg"></i>
                             </button>
                             <button x-show="isCurrentChatStreaming()" @click="stopStreaming()"
+                                :aria-label="window.t('chat.stop_generating_tooltip')"
                                 class="w-9 h-9 ml-1 bg-surface-muted hover:bg-surface rounded-full border border-line transition-colors flex items-center justify-center">
                                 <div class="w-3 h-3 rounded-[2px]" style="background-color: var(--text-danger);"></div>
                             </button>
@@ -2383,6 +2411,9 @@
                             <!-- Normal row -->
                             <template x-if="!(editingPromptProfileName && activePromptProfile === p.name)">
                                 <div @click="selectPromptProfile(p.name)"
+                                    tabindex="0" role="button"
+                                    @keydown.enter.self.prevent="selectPromptProfile(p.name)"
+                                    @keydown.space.self.prevent="selectPromptProfile(p.name)"
                                     class="flex items-center gap-2 px-3 py-2 rounded-lg cursor-pointer group transition-colors"
                                     :class="activePromptProfile === p.name ? 'bg-surface-muted' : 'hover:bg-surface-muted'">
                                     <span class="w-2 h-2 rounded-full flex-shrink-0"
@@ -2404,10 +2435,12 @@
                                         <template x-if="profileDeleteConfirm === p.name">
                                             <span class="flex items-center gap-0.5">
                                                 <button @click.stop="deletePromptProfile(p.name)"
+                                                    aria-label="{{ t('chat.profile_delete_tooltip') }}"
                                                     class="p-1 text-green-600 hover:bg-surface-muted rounded">
                                                     <i data-lucide="check" class="w-3 h-3"></i>
                                                 </button>
                                                 <button @click.stop="profileDeleteConfirm = null"
+                                                    aria-label="{{ t('chat.edit_cancel') }}"
                                                     class="p-1 text-red-500 hover:bg-surface-muted rounded">
                                                     <i data-lucide="x" class="w-3 h-3"></i>
                                                 </button>
@@ -2428,10 +2461,12 @@
                                         placeholder="{{ t('chat.profile_name_placeholder') }}"
                                         autofocus>
                                     <button @click.stop="commitRenamingPromptProfile()"
+                                        aria-label="{{ t('chat.system_prompt.save') }}"
                                         class="p-1 text-green-600 hover:bg-surface-muted rounded">
                                         <i data-lucide="check" class="w-3 h-3"></i>
                                     </button>
                                     <button @click.stop="cancelRenamingPromptProfile()"
+                                        aria-label="{{ t('chat.edit_cancel') }}"
                                         class="p-1 text-red-500 hover:bg-surface-muted rounded">
                                         <i data-lucide="x" class="w-3 h-3"></i>
                                     </button>
@@ -2442,6 +2477,9 @@
                 </div>
                 <!-- Custom Parameters: per-chat values with no saved profile -->
                 <div @click="selectProfileOption('__custom__')"
+                    tabindex="0" role="button"
+                    @keydown.enter.prevent="selectProfileOption('__custom__')"
+                    @keydown.space.prevent="selectProfileOption('__custom__')"
                     class="flex items-center gap-2 px-3 py-2 rounded-lg cursor-pointer transition-colors"
                     :class="!activePromptProfile ? 'bg-surface-muted' : 'hover:bg-surface-muted'">
                     <span class="w-2 h-2 rounded-full flex-shrink-0"
@@ -2661,32 +2699,33 @@
     </div>
 
     <!-- Image Modal -->
-    <div x-show="imageModal.show" x-cloak class="image-modal" @click="closeImageModal()"
-        @keydown.escape.window="closeImageModal()">
-        <button class="image-modal-close" @click="closeImageModal()">
-            <i data-lucide="x" class="w-5 h-5"></i>
-        </button>
-        <img :src="imageModal.src" @click.stop :alt="window.t('chat.image_preview')" x-show="imageModal.src">
-    </div>
+    <dialog x-effect="if (imageModal.show) { if (!$el.open) $el.showModal(); } else if ($el.open) { $el.close(); }"
+        x-cloak class="dashboard-dialog fixed inset-0 z-[9999]"
+        role="dialog" aria-modal="true" aria-labelledby="image-modal-title"
+        @keydown.tab="trapDialogFocus($event)"
+        @cancel.prevent="closeImageModal()">
+        <div class="image-modal" @click="closeImageModal()">
+            <span id="image-modal-title" class="sr-only">{{ t('chat.image_preview') }}</span>
+            <button type="button" class="image-modal-close" aria-label="{{ t('cluster.common.close') }}" @click="closeImageModal()">
+                <i data-lucide="x" class="w-5 h-5"></i>
+            </button>
+            <img :src="imageModal.src" @click.stop :alt="window.t('chat.image_preview')" x-show="imageModal.src">
+        </div>
+    </dialog>
 
     <!-- Chat Settings Modal -->
-    <div x-show="showChatSettingsModal" x-cloak
-        class="fixed inset-0 z-50 overflow-y-auto"
-        @keydown.escape.window="showChatSettingsModal = false"
-        x-transition:enter="transition ease-out duration-200"
-        x-transition:enter-start="opacity-0" x-transition:enter-end="opacity-100"
-        x-transition:leave="transition ease-in duration-150"
-        x-transition:leave-start="opacity-100" x-transition:leave-end="opacity-0">
+    <dialog x-effect="if (showChatSettingsModal) { if (!$el.open) $el.showModal(); } else if ($el.open) { $el.close(); }"
+        x-cloak class="dashboard-dialog fixed inset-0 z-50 overflow-y-auto"
+        role="dialog" aria-modal="true" aria-labelledby="chat-settings-modal-title"
+        @keydown.tab="trapDialogFocus($event)"
+        @cancel.prevent="showChatSettingsModal = false">
         <div class="fixed inset-0 bg-black/50" @click="showChatSettingsModal = false"></div>
         <div class="flex min-h-full items-center justify-center p-4">
-            <div class="relative bg-surface rounded-2xl shadow-2xl w-full max-w-md p-6" @click.stop
-                x-transition:enter="transition ease-out duration-200"
-                x-transition:enter-start="opacity-0 scale-95" x-transition:enter-end="opacity-100 scale-100"
-                x-transition:leave="transition ease-in duration-150"
-                x-transition:leave-start="opacity-100 scale-100" x-transition:leave-end="opacity-0 scale-95">
+            <div class="relative bg-surface rounded-2xl shadow-2xl w-full max-w-md p-6" @click.stop>
                 <div class="flex items-center justify-between mb-6">
-                    <h3 class="text-lg font-bold" style="color: var(--text-primary);">{{ t('chat.chat_settings') }}</h3>
-                    <button @click="showChatSettingsModal = false"
+                    <h3 id="chat-settings-modal-title" class="text-lg font-bold" style="color: var(--text-primary);">{{ t('chat.chat_settings') }}</h3>
+                    <button type="button" @click="showChatSettingsModal = false"
+                        aria-label="{{ t('cluster.common.close') }}"
                         class="p-2 hover:bg-surface-muted rounded-full transition-colors">
                         <i data-lucide="x" class="w-5 h-5" style="color: var(--text-tertiary);"></i>
                     </button>
@@ -2727,39 +2766,44 @@
                 </div>
             </div>
         </div>
-    </div>
+    </dialog>
 
     <!-- Keyboard Shortcuts Help -->
-    <div x-show="showShortcutsHelp" x-cloak x-transition.opacity
-        class="fixed inset-0 z-[200] flex items-center justify-center px-4"
-        style="background-color: rgb(var(--palette-black) / 0.6);" @click="showShortcutsHelp = false">
-        <div class="w-full max-w-sm rounded-2xl border border-line bg-surface shadow-2xl overflow-hidden" @click.stop>
-            <div class="flex items-center justify-between px-5 py-3.5 border-b border-line">
-                <h3 class="text-sm font-bold" style="color: var(--text-primary);">{{ t('chat.keyboard_shortcuts') }}</h3>
-                <button @click="showShortcutsHelp = false" class="p-1.5 -mr-1.5 hover:bg-surface-muted rounded-lg transition-colors">
-                    <i data-lucide="x" class="w-4 h-4" style="color: var(--text-tertiary);"></i>
-                </button>
-            </div>
-            <div class="px-5 py-4 space-y-3 text-sm" style="color: var(--text-primary);">
-                <div class="flex items-center justify-between gap-4">
-                    <span>{{ t('chat.shortcut_send') }}</span>
-                    <kbd class="text-xs px-2 py-1 rounded-md border border-line bg-surface-muted flex-shrink-0">{{ t('chat.shortcut_key_enter') }}</kbd>
+    <dialog x-effect="if (showShortcutsHelp) { if (!$el.open) $el.showModal(); } else if ($el.open) { $el.close(); }"
+        x-cloak class="dashboard-dialog fixed inset-0 z-[200] overflow-y-auto"
+        role="dialog" aria-modal="true" aria-labelledby="shortcuts-help-modal-title"
+        @keydown.tab="trapDialogFocus($event)"
+        @cancel.prevent="showShortcutsHelp = false">
+        <div class="fixed inset-0" style="background-color: rgb(var(--palette-black) / 0.6);" @click="showShortcutsHelp = false"></div>
+        <div class="flex min-h-full items-center justify-center px-4">
+            <div class="relative w-full max-w-sm rounded-2xl border border-line bg-surface shadow-2xl overflow-hidden" @click.stop>
+                <div class="flex items-center justify-between px-5 py-3.5 border-b border-line">
+                    <h3 id="shortcuts-help-modal-title" class="text-sm font-bold" style="color: var(--text-primary);">{{ t('chat.keyboard_shortcuts') }}</h3>
+                    <button type="button" @click="showShortcutsHelp = false" aria-label="{{ t('cluster.common.close') }}" class="p-1.5 -mr-1.5 hover:bg-surface-muted rounded-lg transition-colors">
+                        <i data-lucide="x" class="w-4 h-4" style="color: var(--text-tertiary);"></i>
+                    </button>
                 </div>
-                <div class="flex items-center justify-between gap-4">
-                    <span>{{ t('chat.shortcut_newline') }}</span>
-                    <kbd class="text-xs px-2 py-1 rounded-md border border-line bg-surface-muted flex-shrink-0">{{ t('chat.shortcut_shift_enter') }}</kbd>
-                </div>
-                <div class="flex items-center justify-between gap-4">
-                    <span>{{ t('chat.shortcut_stop') }}</span>
-                    <kbd class="text-xs px-2 py-1 rounded-md border border-line bg-surface-muted flex-shrink-0">{{ t('chat.shortcut_key_esc') }}</kbd>
-                </div>
-                <div class="flex items-center justify-between gap-4">
-                    <span>{{ t('chat.shortcut_help') }}</span>
-                    <kbd class="text-xs px-2 py-1 rounded-md border border-line bg-surface-muted flex-shrink-0">?</kbd>
+                <div class="px-5 py-4 space-y-3 text-sm" style="color: var(--text-primary);">
+                    <div class="flex items-center justify-between gap-4">
+                        <span>{{ t('chat.shortcut_send') }}</span>
+                        <kbd class="text-xs px-2 py-1 rounded-md border border-line bg-surface-muted flex-shrink-0">{{ t('chat.shortcut_key_enter') }}</kbd>
+                    </div>
+                    <div class="flex items-center justify-between gap-4">
+                        <span>{{ t('chat.shortcut_newline') }}</span>
+                        <kbd class="text-xs px-2 py-1 rounded-md border border-line bg-surface-muted flex-shrink-0">{{ t('chat.shortcut_shift_enter') }}</kbd>
+                    </div>
+                    <div class="flex items-center justify-between gap-4">
+                        <span>{{ t('chat.shortcut_stop') }}</span>
+                        <kbd class="text-xs px-2 py-1 rounded-md border border-line bg-surface-muted flex-shrink-0">{{ t('chat.shortcut_key_esc') }}</kbd>
+                    </div>
+                    <div class="flex items-center justify-between gap-4">
+                        <span>{{ t('chat.shortcut_help') }}</span>
+                        <kbd class="text-xs px-2 py-1 rounded-md border border-line bg-surface-muted flex-shrink-0">?</kbd>
+                    </div>
                 </div>
             </div>
         </div>
-    </div>
+    </dialog>
 
 </div>
 {% endblock %}
