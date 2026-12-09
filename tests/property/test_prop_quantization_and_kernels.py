@@ -12,7 +12,8 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 import pytest
-from hypothesis import given, settings, strategies as st
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from omlx.gguf import (
     GgufError,
@@ -38,7 +39,6 @@ from omlx.sym_block_int import (
     fast,
     pack_sym_weights,
 )
-
 
 # ---------------------------------------------------------------------------
 # Family 8.1: oQ/oQh/SymBlock Quantization Plan, Sanitization & MTP Merge
