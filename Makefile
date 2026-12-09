@@ -4,6 +4,10 @@ PYTHON ?= python3
 KERNEL_BUILD_DEPS = $(shell $(PYTHON) -c "import tomllib; \
 	reqs = tomllib.load(open('pyproject.toml', 'rb'))['build-system']['requires']; \
 	print(' '.join(repr(r) for r in reqs if r.startswith(('setuptools', 'cmake', 'nanobind'))))")
+# Grammar pins from [project.optional-dependencies].grammar; installed --no-deps to avoid pulling torch.
+GRAMMAR_DEPS = $(shell $(PYTHON) -c "import tomllib; \
+	reqs = tomllib.load(open('pyproject.toml', 'rb'))['project']['optional-dependencies']['grammar']; \
+	print(' '.join(repr(r) for r in reqs))")
 
 .PHONY: install install-no-kernels mcp dev dev-no-kernels kernels clean-kernels web app
 
@@ -26,6 +30,7 @@ dev: dev-no-kernels
 
 dev-no-kernels:
 	$(PYTHON) -m pip install -e . --group dev
+	$(PYTHON) -m pip install --no-deps $(GRAMMAR_DEPS)
 
 # Rebuild every native custom kernel in place from scratch, then check that each one loads.
 # Needs full Xcode for the Metal compiler.
