@@ -903,3 +903,124 @@ class TestClientBudgetMarkerStripping:
         messages = convert_anthropic_to_internal(request)
 
         assert "<total_tokens>7 tokens left</total_tokens>" in messages[-1]["content"]
+
+
+class TestAnthropicStreamLifecycleAndErrors:
+    """Tests for empty-stream safety and error framing in stream_anthropic_messages."""
+
+    @staticmethod
+    def _parse_anthropic_sse(frames: list[str]) -> list[tuple[str, dict]]:
+        parsed = []
+        for frame in frames:
+            lines = [line for line in frame.strip().splitlines() if line]
+            event_name = lines[0].removeprefix("event: ").strip()
+            data = json.loads(lines[1].removeprefix("data: ").strip())
+            parsed.append((event_name, data))
+        return parsed
+
+    @pytest.mark.asyncio
+    async def test_empty_stream_completes_without_unbound_local_error(self):
+        from types import SimpleNamespace
+        from omlx import server
+
+        async def empty_stream_chat(**kwargs):
+            if False:
+                yield None
+
+        engine = SimpleNamespace(
+            tokenizer=None,
+            model_type="llama",
+            stream_chat=empty_stream_chat,
+        )
+        request = MessagesRequest(
+            model="test-model",
+            max_tokens=32,
+            stream=True,
+            messages=[AnthropicMessage(role="user", content="Hi")],
+        )
+
+        frames = [
+            frame
+            async for frame in server.stream_anthropic_messages(
+                engine, [{"role": "user", "content": "Hi"}], request
+            )
+        ]
+        assert not any("[DONE]" in frame for frame in frames)
+        events = self._parse_anthropic_sse(frames)
+        event_names = [name for name, _ in events]
+        assert event_names == [
+            "message_start",
+            "content_block_start",
+            "content_block_stop",
+            "message_delta",
+            "message_stop",
+        ]
+        delta_data = events[3][1]
+        assert delta_data["delta"]["stop_reason"] == "end_turn"
+        assert delta_data["usage"]["output_tokens"] == 0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("phase", ["setup", "streaming", "finalization"])
+    async def test_errors_across_phases_emit_native_anthropic_error_and_stop(
+        self, monkeypatch, phase
+    ):
+        from types import SimpleNamespace
+        from omlx import server
+        from omlx.engine.base import GenerationOutput
+
+        async def stream_chat(**kwargs):
+            if phase == "setup":
+                raise AssertionError("stream_chat should not iterate on setup failure")
+            if phase == "streaming":
+                raise RuntimeError("streaming failure")
+                yield None
+            yield GenerationOutput(
+                text="hello", new_text="hello", prompt_tokens=5, completion_tokens=1, finished=True
+            )
+
+        engine = SimpleNamespace(
+            tokenizer=None,
+            model_type="llama",
+            stream_chat=stream_chat,
+        )
+        if phase == "setup":
+            monkeypatch.setattr(
+                server,
+                "_create_stream_tool_filters",
+                lambda *args, **kwargs: (_ for _ in ()).throw(
+                    RuntimeError("setup failure")
+                ),
+            )
+        elif phase == "finalization":
+            monkeypatch.setattr(
+                server,
+                "_flush_stream_text_filters",
+                lambda *args, **kwargs: (_ for _ in ()).throw(
+                    RuntimeError("finalization failure")
+                ),
+            )
+
+        request = MessagesRequest(
+            model="test-model",
+            max_tokens=32,
+            stream=True,
+            messages=[AnthropicMessage(role="user", content="Hi")],
+        )
+
+        frames = [
+            frame
+            async for frame in server.stream_anthropic_messages(
+                engine, [{"role": "user", "content": "Hi"}], request
+            )
+        ]
+        assert not any("[DONE]" in frame for frame in frames)
+        events = self._parse_anthropic_sse(frames)
+        assert events[-2][0] == "error"
+        assert events[-2][1] == {
+            "type": "error",
+            "error": {
+                "type": "api_error",
+                "message": f"{phase} failure",
+            },
+        }
+        assert events[-1] == ("message_stop", {"type": "message_stop"})

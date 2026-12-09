@@ -898,3 +898,160 @@ async def test_no_empty_response_snapshot_after_output_starts(responses_route):
             with pytest.raises(asyncio.CancelledError):
                 await pending
         await stream.aclose()
+
+
+class TestStreamLifecycleProtocolFraming:
+    """Protocol-aware SSE and JSON error framing via omlx.api.stream_lifecycle."""
+
+    @pytest.mark.asyncio
+    async def test_sse_keepalive_anthropic_emits_native_error_without_done(self):
+        from omlx.api.stream_lifecycle import StreamProtocol
+
+        async def failing_gen():
+            yield 'event: message_start\ndata: {"type":"message_start"}\n\n'
+            raise RuntimeError("anthropic backend failure")
+
+        chunks = await _collect(
+            _with_sse_keepalive(
+                failing_gen(),
+                keepalive_chunk=None,
+                protocol=StreamProtocol.ANTHROPIC,
+            )
+        )
+        assert not any("[DONE]" in chunk for chunk in chunks)
+        assert chunks[-2].startswith("event: error\n")
+        error_payload = json.loads(chunks[-2].split("data: ", 1)[1])
+        assert error_payload == {
+            "type": "error",
+            "error": {
+                "type": "api_error",
+                "message": "anthropic backend failure",
+            },
+        }
+        assert chunks[-1].startswith("event: message_stop\n")
+
+    @pytest.mark.asyncio
+    async def test_sse_keepalive_responses_emits_response_failed_without_done(self):
+        from omlx.api.stream_lifecycle import StreamProtocol
+
+        state = _ResponsesStreamState(
+            sequence_number=2,
+            response={"id": "resp_123", "object": "response", "model": "test-model", "output": []},
+            prefilling=True,
+        )
+
+        async def failing_gen():
+            if True:
+                raise RuntimeError("responses backend failure")
+            yield ""
+
+        chunks = await _collect(
+            _with_sse_keepalive(
+                failing_gen(),
+                keepalive_chunk=None,
+                protocol=StreamProtocol.OPENAI_RESPONSES,
+                responses_state=state,
+            )
+        )
+        assert len(chunks) == 1
+        assert "[DONE]" not in chunks[0]
+        assert chunks[0].startswith("event: response.failed\n")
+        payload = _event(chunks[0])
+        assert payload["type"] == "response.failed"
+        assert payload["sequence_number"] == 3
+        assert payload["response"]["id"] == "resp_123"
+        assert payload["response"]["status"] == "failed"
+        assert payload["response"]["error"] == {
+            "code": "server_error",
+            "message": "responses backend failure",
+        }
+        assert state.prefilling is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "exc,expected_error_type",
+        [
+            (HTTPException(status_code=400, detail="Bad prompt"), "invalid_request_error"),
+            (HTTPException(status_code=500, detail="Internal failure"), "api_error"),
+            (RuntimeError("Unexpected crash"), "api_error"),
+        ],
+    )
+    async def test_slow_anthropic_json_keepalive_emits_anthropic_error_envelope(
+        self, monkeypatch, exc, expected_error_type
+    ):
+        monkeypatch.setattr(server, "_JSON_KEEPALIVE_GRACE_S", 0.01)
+
+        class _AnthropicRequest:
+            url = SimpleNamespace(path="/v1/messages")
+
+            async def is_disconnected(self):
+                return False
+
+        async def slow_fail():
+            await asyncio.sleep(0.05)
+            raise exc
+
+        response = await server._json_response_or_keepalive(
+            _AnthropicRequest(), slow_fail()
+        )
+        assert isinstance(response, server.StreamingResponse)
+        chunks = [chunk async for chunk in response.body_iterator]
+        assert chunks[0] == " "
+        body = json.loads("".join(chunks))
+        assert body["type"] == "error"
+        assert body["error"]["type"] == expected_error_type
+
+    def test_format_sse_error_frames_covers_all_protocols_and_exceptions(self):
+        from omlx.api.stream_lifecycle import (
+            StreamProtocol,
+            format_sse_error_frames,
+        )
+        from omlx.exceptions import PrefillMemoryExceededError, RequestAbortedError
+
+        prefill_err = PrefillMemoryExceededError(
+            message="Prompt too large", request_id="r1", estimated_bytes=200, limit_bytes=100
+        )
+        abort_err = RequestAbortedError("Model unloading", request_id="r2")
+        http_err = HTTPException(status_code=503, detail="Overloaded")
+
+        # Anthropic: always event: error + message_stop, never [DONE]
+        for exc, expected_type in (
+            (prefill_err, "invalid_request_error"),
+            (abort_err, "invalid_request_error"),
+            (http_err, "api_error"),
+        ):
+            frames = format_sse_error_frames(StreamProtocol.ANTHROPIC, exc)
+            assert len(frames) == 2
+            assert not any("[DONE]" in f for f in frames)
+            payload = json.loads(frames[0].split("data: ", 1)[1])
+            assert payload["type"] == "error"
+            assert payload["error"]["type"] == expected_type
+            assert frames[1].startswith("event: message_stop\n")
+
+        # Responses: always single response.failed frame, never [DONE]
+        state = _ResponsesStreamState(sequence_number=0)
+        for idx, (exc, expected_code) in enumerate(
+            (
+                (prefill_err, "prefill_memory_exceeded"),
+                (abort_err, "request_aborted"),
+                (http_err, "server_error"),
+            ),
+            start=1,
+        ):
+            frames = format_sse_error_frames(
+                StreamProtocol.OPENAI_RESPONSES, exc, responses_state=state
+            )
+            assert len(frames) == 1
+            assert "[DONE]" not in frames[0]
+            payload = _event(frames[0])
+            assert payload["type"] == "response.failed"
+            assert payload["sequence_number"] == idx
+            assert payload["response"]["error"]["code"] == expected_code
+
+        # OpenAI chat & completion: error chunk + [DONE]
+        for proto in (StreamProtocol.OPENAI_CHAT, StreamProtocol.OPENAI_COMPLETION):
+            frames = format_sse_error_frames(proto, abort_err)
+            assert len(frames) == 2
+            assert frames[1] == "data: [DONE]\n\n"
+            payload = json.loads(frames[0].removeprefix("data: ").strip())
+            assert payload["error"]["message"] == "Model unloading"
