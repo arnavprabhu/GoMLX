@@ -20,10 +20,10 @@ from ...wire import HostArray
 from .._stage_base import (
     BaseStage,
     device_name,
-    load_embed_parts,
+    load_embedding,
+    materialize_layer,
     resident_layer_names,
     two_pass_warm,
-    unpack_embedding,
 )
 from . import (
     FIRST_STAGE_MIN,
@@ -66,29 +66,22 @@ class Stage(BaseStage):
 
         def load_layer(i: int) -> Layer:
             wanted = [n for n in names if n.startswith(f"{root}layers.{i}.")]
-            weights = Weights(load(model_dir, wanted), config, root)
-            layer = Layer(weights.at(f"layers.{i}"), text, kinds[i], i in ple)
-            mx.eval(layer.parameters())
-            # The packed tensors of the unpacked linears are no longer needed.
-            del weights
-            mx.clear_cache()
-            return layer
+
+            def build() -> Layer:
+                weights = Weights(load(model_dir, wanted), config, root)
+                return Layer(weights.at(f"layers.{i}"), text, kinds[i], i in ple)
+
+            return materialize_layer(build)
 
         self._load_layer = load_layer
         self.layers = [load_layer(i) for i in range(first, last)]
-        self.embedding = None
+        self.embedding, self.embedding_quant = load_embedding(
+            model_dir, names, config, f"{root}embed_tokens", first=first
+        )
         if first == 0:
-            wanted = [n for n in names if checkpoint.layer_of(n) is None]
-            weights = Weights(load(model_dir, wanted), config, root)
-            self.embedding = load_embed_parts(weights.arrays, f"{root}embed_tokens")
-            self.embedding_quant = weights.quantization("embed_tokens")
-            mx.eval(self.embedding)
             self.dtype = self._embed(mx.array([0])).dtype
         else:
             self.dtype = self.layers[0].attn_hc.down.weight.dtype
-
-    def _embed(self, tokens: mx.array) -> mx.array:
-        return unpack_embedding(self.embedding, tokens, self.embedding_quant)
 
     def load_prefix(self, job: list, state: Arrays) -> None:
         for j, cache in enumerate(job):
@@ -164,7 +157,3 @@ class Stage(BaseStage):
         ids = mx.array(np.asarray(tokens, dtype=np.int32))
         h, state = self._forward(job, ids, h, inputs)
         return {"h": to_host(h)}, {name: to_host(a) for name, a in state.items()}
-
-
-def load_stage(model_dir: str | Path, first: int, last: int) -> Stage:
-    return Stage(model_dir, first, last)

@@ -578,8 +578,8 @@ def main(argv: list[str] | None = None) -> int:
     tensors.limit_memory(args.memory_limit)
     tensors.weights_on_gpu = args.weights_on_gpu
     tensors.packed_weights = args.packed_weights
-    stage = families.stage_module(args.model_type).load_stage(
-        args.model, args.first, args.last
+    stage = families.load_stage(
+        args.model_type, args.model, args.first, args.last
     )
     held = stage.memory_bytes()
     stage.peak_bytes()
