@@ -8,8 +8,9 @@ import math
 from types import SimpleNamespace
 
 import mlx.core as mx
-import xgrammar as xgr
-from hypothesis import assume, given, strategies as st
+import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, invariant, rule
 
 from omlx.adapter.gemma4 import Gemma4OutputParserSession
@@ -32,7 +33,6 @@ from omlx.api.thinking import (
     normalize_think_tags,
     prompt_opens_thinking,
 )
-from omlx.scheduler import opened_think_end
 from omlx.api.tool_calling import (
     ToolCallStreamFilter,
     _repair_json_value,
@@ -40,6 +40,12 @@ from omlx.api.tool_calling import (
     repair_parameter_open_tags,
     sanitize_tool_call_markup,
 )
+from omlx.scheduler import opened_think_end
+
+try:
+    import xgrammar as xgr
+except ImportError:
+    xgr = None
 
 
 def _split_by_cuts(text: str, cuts: list[int]) -> list[str]:
@@ -367,16 +373,21 @@ def test_harmony_parser_forged_markers_and_malformed_tails(
 # ---------------------------------------------------------------------------
 
 _VOCAB = ["<pad>", "<s>", "</s>", "{", "}", '"', ":", "a", "b", "1", "2", " ", "<think>", "</think>"]
-_TINFO = xgr.TokenizerInfo(_VOCAB, vocab_size=len(_VOCAB), stop_token_ids=[2])
-_GRAMMAR_COMPILER = xgr.GrammarCompiler(_TINFO, cache_limit_bytes=GRAMMAR_CACHE_LIMIT_BYTES)
-_COMPILED_JSON_OBJ_GRAMMAR = compile_qwen4_grammar(
-    _GRAMMAR_COMPILER,
-    {"type": "json_schema", "json_schema": {"type": "object"}},
-    thinking=False,
-    max_whitespace_cnt=2,
-)
+_COMPILED_JSON_OBJ_GRAMMAR: object | None = None
+if xgr is not None:
+    _TINFO = xgr.TokenizerInfo(_VOCAB, vocab_size=len(_VOCAB), stop_token_ids=[2])
+    _GRAMMAR_COMPILER = xgr.GrammarCompiler(
+        _TINFO, cache_limit_bytes=GRAMMAR_CACHE_LIMIT_BYTES
+    )
+    _COMPILED_JSON_OBJ_GRAMMAR = compile_qwen4_grammar(
+        _GRAMMAR_COMPILER,
+        {"type": "json_schema", "json_schema": {"type": "object"}},
+        thinking=False,
+        max_whitespace_cnt=2,
+    )
 
 
+@pytest.mark.skipif(xgr is None, reason="xgrammar not installed")
 @given(
     speculative_steps=st.lists(st.integers(0, 13), min_size=1, max_size=6),
     rollback_to=st.integers(0, 6),
