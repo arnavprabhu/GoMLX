@@ -2960,6 +2960,8 @@
                 total_time: 0
             },
             statsInterval: null,
+            _statsPollInFlight: false,
+            _statsPollingActive: false,
 
             // Update check state
             updateAvailable: false,
@@ -3977,7 +3979,7 @@
                     statusTimelineVisible: false,
                     _statusStart: 0,
                     _toolTimers: {},
-                    _prefillInterval: null,
+                    _prefillPolling: false,
                     targetMessageId: null,
                     replacingVariantsAt: null,
                     _statsRequestId: null,
@@ -4208,12 +4210,7 @@
 
             ensureStatsPollingForCurrentChat() {
                 if (!this.isCurrentChatStreaming()) return;
-                if (this.statsInterval) {
-                    this.fetchStats();
-                    return;
-                }
-                this.fetchStats();
-                this.statsInterval = setInterval(() => this.fetchStats(), 200);
+                this.startStatsPolling(this.currentChatId, { resetRecentStats: false });
             },
 
             toggleCurrentStreamTimeline() {
@@ -4232,10 +4229,7 @@
 
             resetStreamSession(stream, { preserveStatusLog = false, preserveFinalContent = false } = {}) {
                 if (!stream) return;
-                if (stream._prefillInterval) {
-                    clearInterval(stream._prefillInterval);
-                    stream._prefillInterval = null;
-                }
+                stream._prefillPolling = false;
                 stream.isStreaming = false;
                 stream.streamingContent = '';
                 stream.abortController = null;
@@ -4351,6 +4345,16 @@
         // Refresh model list when returning to chat (e.g. after HF download on dashboard).
         this._modelsVisibilityTimer = null;
         document.addEventListener('visibilitychange', () => {
+            if (document.hidden) {
+                if (this.statsInterval) {
+                    clearTimeout(this.statsInterval);
+                    this.statsInterval = null;
+                }
+                return;
+            }
+            if (document.visibilityState === 'visible' && this.anyChatStreaming()) {
+                this.startStatsPolling(this.currentChatId, { resetRecentStats: false });
+            }
             if (document.visibilityState !== 'visible' || !this.apiKeySet) return;
             clearTimeout(this._modelsVisibilityTimer);
             this._modelsVisibilityTimer = setTimeout(async () => {
@@ -4630,15 +4634,16 @@
 
     startPrefillPolling(chatId) {
         const stream = this.getStreamSession(chatId, true);
-        this.stopPrefillPolling(chatId);
-        stream._prefillInterval = setInterval(() => this._pollPrefill(chatId), 500);
+        stream._prefillPolling = true;
+        if (!this._statsPollingActive) {
+            this.startStatsPolling(chatId, { resetRecentStats: false });
+        }
     },
 
     stopPrefillPolling(chatId) {
         const stream = this.getStreamSession(chatId, false);
-        if (stream?._prefillInterval) {
-            clearInterval(stream._prefillInterval);
-            stream._prefillInterval = null;
+        if (stream) {
+            stream._prefillPolling = false;
         }
     },
 
@@ -4668,48 +4673,39 @@
         };
     },
 
-            async _pollPrefill(chatId) {
-        const stream = this.getStreamSession(chatId, false);
-        if (!stream?.isStreaming) return;
+    _updatePrefillStatus(chatId, stream, data) {
+        if (!stream?.isStreaming || !stream._prefillPolling) return;
         const session = this.getChatSession(chatId, false);
         const modelId = stream.sourceModel || session?.model;
         if (!modelId) return;
-        try {
-            const resp = await fetch('/admin/api/stats', { credentials: 'same-origin' });
-            if (!resp.ok) return;
-            const data = await resp.json();
-            if (this.anyChatStreaming()) {
-                this.claimStatsRequests(data);
-            }
-            const models = data.active_models?.models || [];
-            const gatewayId = this.resolveGatewayModelId(modelId);
-            const model = models.find(m => m.id === gatewayId || m.id === modelId);
-            if (stream.engineStatus?.icon === 'wrench') return; // don't overwrite tool status
-            if (model?.is_loading || (!model && models.some(m => m.is_loading))) {
-                this.setEngineStatus(chatId, { text: window.t('chat.status.loading_model') });
-            } else if (model?.prefilling?.length > 0) {
-                const p = (stream._statsRequestId
-                    ? model.prefilling.find(entry => entry.request_id === stream._statsRequestId)
-                    : null) || model.prefilling[0];
-                if (p.total > 0) {
-                    const pct = Math.round(p.processed / p.total * 100);
-                    if (pct >= 100) {
-                        stream.engineStatus = { text: window.t('chat.status.generating') }; // prefill done, now generating
-                    } else {
-                        const speed = p.speed > 0 ? ` · ${Math.round(p.speed)} ${window.t('chat.stats.tokens_per_second_suffix')}` : '';
-                        stream.engineStatus = {
-                            text: window.t('chat.status.prefilling_percent')
-                                .replace('{percent}', pct)
-                                .replace('{speed}', speed)
-                        };
-                    }
+        const models = data.active_models?.models || [];
+        const gatewayId = this.resolveGatewayModelId(modelId);
+        const model = models.find(m => m.id === gatewayId || m.id === modelId);
+        if (stream.engineStatus?.icon === 'wrench') return;
+        if (model?.is_loading || (!model && models.some(m => m.is_loading))) {
+            this.setEngineStatus(chatId, { text: window.t('chat.status.loading_model') });
+        } else if (model?.prefilling?.length > 0) {
+            const p = (stream._statsRequestId
+                ? model.prefilling.find(entry => entry.request_id === stream._statsRequestId)
+                : null) || model.prefilling[0];
+            if (p.total > 0) {
+                const pct = Math.round(p.processed / p.total * 100);
+                if (pct >= 100) {
+                    stream.engineStatus = { text: window.t('chat.status.generating') };
                 } else {
-                    stream.engineStatus = { text: window.t('chat.status.prefilling') };
+                    const speed = p.speed > 0 ? ` · ${Math.round(p.speed)} ${window.t('chat.stats.tokens_per_second_suffix')}` : '';
+                    stream.engineStatus = {
+                        text: window.t('chat.status.prefilling_percent')
+                            .replace('{percent}', pct)
+                            .replace('{speed}', speed)
+                    };
                 }
-            } else if (model?.generating?.length > 0) {
-                this.setEngineStatus(chatId, { text: window.t('chat.status.generating') });
+            } else {
+                stream.engineStatus = { text: window.t('chat.status.prefilling') };
             }
-        } catch (e) { /* ignore poll errors */ }
+        } else if (model?.generating?.length > 0) {
+            this.setEngineStatus(chatId, { text: window.t('chat.status.generating') });
+        }
     },
 
     // ===== Image Modal Functions =====
@@ -5387,10 +5383,16 @@
         }, 400);
     },
 
-    // Poll stats during generation (per-stream request_id claims avoid bleed across chats/models)
+    // Poll activity during generation (per-stream request_id claims avoid bleed across chats/models)
     async fetchStats() {
+        if (document.hidden || this._statsPollInFlight) return;
+        if (this.statsInterval) {
+            clearTimeout(this.statsInterval);
+            this.statsInterval = null;
+        }
+        this._statsPollInFlight = true;
         try {
-            const resp = await fetch('/admin/api/stats', { credentials: 'same-origin' });
+            const resp = await fetch('/admin/api/activity', { credentials: 'same-origin' });
             if (!resp.ok) return;
             const data = await resp.json();
 
@@ -5400,6 +5402,9 @@
 
             for (const [chatId, stream] of Object.entries(this.streamSessions)) {
                 if (!stream?.isStreaming) continue;
+                if (stream._prefillPolling) {
+                    this._updatePrefillStatus(chatId, stream, data);
+                }
                 stream._liveFooterStats = this.computeLiveFooterStats(chatId, stream, data);
                 // Cache the context-token count against the correct chat as soon as it
                 // is known (i.e. once prefill lands), so a chat cut off mid-stream keeps it.
@@ -5415,15 +5420,17 @@
                 : this.computeLiveFooterStats(this.currentChatId, stream, data);
         } catch (e) {
             console.error('Failed to fetch stats:', e);
+        } finally {
+            this._statsPollInFlight = false;
+            if (this._statsPollingActive && !document.hidden) {
+                this.statsInterval = setTimeout(() => this.fetchStats(), 200);
+            }
         }
     },
 
-    startStatsPolling(chatId = this.currentChatId) {
-        if (!this.statsInterval) {
-            this.statsInterval = setInterval(() => this.fetchStats(), 200);
-        }
-        this.fetchStats();
-        if (chatId === this.currentChatId) {
+    startStatsPolling(chatId = this.currentChatId, { resetRecentStats = true } = {}) {
+        this._statsPollingActive = true;
+        if (resetRecentStats && chatId === this.currentChatId) {
             this.recentStats = {
                 avg_prefill_tps: 0,
                 avg_generation_tps: 0,
@@ -5434,11 +5441,13 @@
                 total_tokens: 0,
             };
         }
+        this.fetchStats();
     },
 
     stopStatsPolling() {
+        this._statsPollingActive = false;
         if (this.statsInterval) {
-            clearInterval(this.statsInterval);
+            clearTimeout(this.statsInterval);
             this.statsInterval = null;
         }
     },
