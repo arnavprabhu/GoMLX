@@ -1039,7 +1039,7 @@
 
                     <!-- ==================== QUANTIZER TAB ==================== -->
                     <div x-show="modelsTab === 'quantizer'" x-cloak
-                         x-effect="quantFormat; symPreset; symQuantizeExperts; oqSelectedModelPath; oqLevel; oqPreserveNgram; oqApplyModelPolicy(); oqRefreshEstimate()">
+                         x-effect="quantFormat; symPreset; symQuantizeExperts; symHessianRefine; oqSelectedModelPath; oqLevel; oqPreserveNgram; oqApplyModelPolicy(); oqRefreshEstimate()">
                         <!-- Header -->
                         <div class="mb-8">
                             <h2 class="text-xs font-bold uppercase tracking-widest text-neutral-400 mb-2">{{ t('models.oq.section_label') }}</h2>
@@ -1132,19 +1132,60 @@
                                     </div>
                                     <!-- Start Button -->
                                     <button @click="startOQQuantization()"
-                                            :disabled="oqStarting || !oqSelectedModelPath"
+                                            :disabled="!oqCanStart()"
                                             class="px-6 py-2.5 bg-neutral-900 text-white text-sm font-semibold rounded-full hover:bg-neutral-800 disabled:opacity-40 disabled:cursor-not-allowed transition-all duration-200 flex items-center gap-2 whitespace-nowrap">
                                         <svg x-show="oqStarting" x-cloak class="animate-spin w-4 h-4" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4" fill="none"/><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/></svg>
                                         <i x-show="!oqStarting" data-lucide="sparkles" class="w-4 h-4"></i>
                                         {{ t('models.oq.start_button') }}
                                     </button>
                                 </div>
-                                <!-- Estimated Memory + BPW + Output Size (below the form row) -->
-                                <div x-show="oqSelectedModelPath" x-cloak class="mt-3 pt-3 border-t border-neutral-100">
+                                <!-- Estimated Memory + BPW + Output Size + Inline Hardware Fit Strip (below the form row) -->
+                                <div x-show="oqSelectedModelPath" x-cloak class="mt-3 pt-3 border-t border-neutral-100 space-y-2.5">
                                     <div x-show="!oqEstimateError" class="text-xs text-neutral-400 flex items-center flex-wrap gap-y-1">
-                                        <span class="inline-flex items-center gap-1.5"><svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M15 2v2"/><path d="M15 20v2"/><path d="M2 15h2"/><path d="M2 9h2"/><path d="M20 15h2"/><path d="M20 9h2"/><path d="M9 2v2"/><path d="M9 20v2"/></svg><span x-text="window.t('models.oq.estimated_memory').replace('{value}', oqEstimatedMemory())"></span></span>
+                                        <span class="inline-flex items-center gap-1.5">
+                                            <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M15 2v2"/><path d="M15 20v2"/><path d="M2 15h2"/><path d="M2 9h2"/><path d="M20 15h2"/><path d="M20 9h2"/><path d="M9 2v2"/><path d="M9 20v2"/></svg>
+                                            <span x-text="window.t('models.oq.estimated_memory').replace('{value}', oqEstimatedMemory())"></span>
+                                            <span x-show="oqEstimate && oqEstimate.memory_mode" x-cloak
+                                                  :class="oqEstimate?.memory_mode === 'full_model' ? 'bg-amber-100 text-amber-800 border-amber-200' : 'bg-neutral-100 text-neutral-600 border-neutral-200'"
+                                                  class="px-1.5 py-0.5 text-[10px] font-semibold rounded border"
+                                                  x-text="oqMemoryModeLabel()"></span>
+                                        </span>
                                         <span class="inline-flex items-center gap-1.5 ml-5"><svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/></svg><span x-text="oqEstimatedBpw() ? window.t('models.oq.effective_bpw').replace('{value}', oqEstimatedBpw()) : window.t('models.oq.calculating')"></span></span>
                                         <span class="inline-flex items-center gap-1.5 ml-5"><svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" x2="2" y1="12" y2="12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><line x1="6" x2="6.01" y1="16" y2="16"/><line x1="10" x2="10.01" y1="16" y2="16"/></svg><span x-text="oqEstimatedOutputSize() ? window.t('models.oq.estimated_output_size').replace('{value}', oqEstimatedOutputSize()) : window.t('models.oq.calculating')"></span></span>
+                                    </div>
+                                    <!-- Inline Hardware Fit Strip -->
+                                    <div x-show="oqEstimate && !oqEstimateError" x-cloak class="space-y-2">
+                                        <div class="flex items-center flex-wrap gap-2 text-xs">
+                                            <span :class="oqFitsDisk() ? 'bg-green-50 text-green-700 border-green-200' : 'bg-red-50 text-red-700 border-red-200'"
+                                                  class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border font-medium">
+                                                <span class="w-1.5 h-1.5 rounded-full" :class="oqFitsDisk() ? 'bg-green-500' : 'bg-red-500'"></span>
+                                                <span x-text="window.t('models.oq.fit_disk_ok').replace('{free}', oqEstimate?.disk_free_formatted || formatFileSize(oqEstimate?.disk_free_bytes)).replace('{required}', oqEstimate?.disk_required_formatted || formatFileSize(oqEstimate?.disk_required_bytes))"></span>
+                                            </span>
+                                            <span :class="oqFitsRam() ? 'bg-green-50 text-green-700 border-green-200' : 'bg-amber-50 text-amber-800 border-amber-200'"
+                                                  class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border font-medium">
+                                                <span class="w-1.5 h-1.5 rounded-full" :class="oqFitsRam() ? 'bg-green-500' : 'bg-amber-500'"></span>
+                                                <span x-text="window.t('models.oq.fit_ram_ok').replace('{available}', oqEstimate?.ram_available_formatted || formatFileSize(oqEstimate?.ram_available_bytes)).replace('{required}', oqEstimate?.ram_required_formatted || oqEstimatedMemory()).replace('{mode}', oqMemoryModeLabel())"></span>
+                                            </span>
+                                        </div>
+                                        <!-- Hard Disk Block Warning -->
+                                        <div x-show="!oqFitsDisk()" x-cloak role="alert"
+                                             class="px-3 py-2 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700 flex items-center gap-2">
+                                            <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="shrink-0"><circle cx="12" cy="12" r="10"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/></svg>
+                                            <span x-text="window.t('models.oq.fit_disk_low').replace('{required}', oqEstimate?.disk_required_formatted || formatFileSize(oqEstimate?.disk_required_bytes)).replace('{free}', oqEstimate?.disk_free_formatted || formatFileSize(oqEstimate?.disk_free_bytes))"></span>
+                                        </div>
+                                        <!-- Soft RAM Guardrail Warning + Confirmation Checkbox -->
+                                        <div x-show="!oqFitsRam()" x-cloak role="status"
+                                             class="px-3 py-2.5 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-800 space-y-2">
+                                            <div class="flex items-start gap-2">
+                                                <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="shrink-0 mt-0.5"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" x2="12" y1="9" y2="13"/><line x1="12" x2="12.01" y1="17" y2="17"/></svg>
+                                                <span x-text="window.t('models.oq.fit_ram_low').replace('{mode}', oqMemoryModeLabel()).replace('{required}', oqEstimate?.ram_required_formatted || oqEstimatedMemory()).replace('{available}', oqEstimate?.ram_available_formatted || formatFileSize(oqEstimate?.ram_available_bytes))"></span>
+                                            </div>
+                                            <label class="inline-flex items-center gap-2 font-medium text-amber-900 cursor-pointer select-none">
+                                                <input type="checkbox" x-model="oqAllowLowMemory"
+                                                       class="rounded border-amber-400 text-neutral-900 focus:ring-neutral-900">
+                                                <span>{{ t('models.oq.fit_ram_confirm') }}</span>
+                                            </label>
+                                        </div>
                                     </div>
                                     <p x-show="oqEstimateError" x-text="oqEstimateError" role="status" class="text-xs text-amber-700"></p>
                                 </div>
@@ -1164,12 +1205,18 @@
                                         </div>
                                         {{ ui.switch('symMseClip', 'symMseClip = !symMseClip', extra_cls='flex-shrink-0') }}
                                     </div>
-                                    <div x-show="symPreset !== 'dense_w6s' && symPreset !== 'dense_w8s'" class="flex items-center justify-between">
+                                    <div x-show="symPreset !== 'dense_w6s' && symPreset !== 'dense_w8s' && symSelectedModelHasExperts()" x-cloak class="flex items-center justify-between">
                                         <div class="flex-1 min-w-0 pr-3">
-                                            <span class="text-sm text-neutral-600">{{ t('models.oq.sym_experts_label') }}</span>
+                                            <div class="flex items-center gap-2 flex-wrap">
+                                                <span class="text-sm text-neutral-600">{{ t('models.oq.sym_experts_label') }}</span>
+                                                <span x-show="symExpertsLockedOn()" x-cloak
+                                                      class="px-2 py-0.5 text-[11px] font-medium rounded-full bg-neutral-100 text-neutral-600 border border-neutral-200">
+                                                    {{ t('models.oq.sym_experts_locked_note') }}
+                                                </span>
+                                            </div>
                                             <p class="text-xs text-neutral-400 mt-0.5 leading-relaxed">{{ t('models.oq.sym_experts_help') }}</p>
                                         </div>
-                                        {{ ui.switch('symQuantizeExperts', 'symQuantizeExperts = !symQuantizeExperts', extra_cls='flex-shrink-0') }}
+                                        {{ ui.switch('symExpertsLockedOn() || symQuantizeExperts', 'if (!symExpertsLockedOn()) symQuantizeExperts = !symQuantizeExperts', disabled_expr='symExpertsLockedOn()', extra_cls='flex-shrink-0') }}
                                     </div>
                                     <div class="flex items-center justify-between">
                                         <div class="flex-1 min-w-0 pr-3">
@@ -1468,6 +1515,34 @@
                                                     <td class="py-2 px-3">{{ t('models.oq.about_table_oqe_affine') }}</td>
                                                     <td class="py-2 px-3">{{ t('models.oq.about_table_oqe_use') }}</td>
                                                 </tr>
+                                            </tbody>
+                                        </table>
+                                    </div>
+                                </div>
+
+                                <div>
+                                    <h5 class="text-base font-bold text-neutral-700">{{ t('models.oq.about_sym_heading') }}</h5>
+                                    <p class="mt-2">{{ t('models.oq.about_sym_body') }}</p>
+                                    <p class="mt-2 text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">{{ t('models.oq.about_sym_hessian_note') }}</p>
+                                    <div class="mt-3 overflow-x-auto">
+                                        <table class="w-full text-xs">
+                                            <thead>
+                                                <tr class="border-b border-neutral-200">
+                                                    <th class="text-left py-2 pr-4 font-semibold text-neutral-600">{{ t('models.oq.about_sym_table_preset') }}</th>
+                                                    <th class="text-left py-2 px-3 font-semibold text-neutral-600">{{ t('models.oq.about_sym_table_bits') }}</th>
+                                                    <th class="text-left py-2 px-3 font-semibold text-neutral-600">{{ t('models.oq.about_sym_table_experts') }}</th>
+                                                    <th class="text-left py-2 px-3 font-semibold text-neutral-600">{{ t('models.oq.about_sym_table_best_use') }}</th>
+                                                </tr>
+                                            </thead>
+                                            <tbody class="text-neutral-500">
+                                                {% for preset_key in ['w8s', 'w6s', 'w4s', 'hybrid_w6_w4', 'hybrid_w8_w4', 'moe_w6_w4', 'moe_w8_w4', 'dense_w6s', 'dense_w8s'] %}
+                                                <tr class="{% if not loop.last %}border-b border-neutral-100{% endif %}">
+                                                    <td class="py-2 pr-4 font-medium text-neutral-600 whitespace-nowrap">{{ t('models.oq.about_sym_' + preset_key + '_name') }}</td>
+                                                    <td class="py-2 px-3">{{ t('models.oq.about_sym_' + preset_key + '_bits') }}</td>
+                                                    <td class="py-2 px-3">{{ t('models.oq.about_sym_' + preset_key + '_experts') }}</td>
+                                                    <td class="py-2 px-3">{{ t('models.oq.about_sym_' + preset_key + '_use') }}</td>
+                                                </tr>
+                                                {% endfor %}
                                             </tbody>
                                         </table>
                                     </div>

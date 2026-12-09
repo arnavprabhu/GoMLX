@@ -1984,6 +1984,7 @@ def estimate_sym_block_int(
     *,
     quantize_experts: bool = False,
     include_quantized: bool = False,
+    hessian_refine: bool = False,
 ) -> dict[str, Any]:
     """Estimate output size and effective BPW from safetensors headers without loading weights."""
     src_path = Path(model_path)
@@ -2038,6 +2039,13 @@ def estimate_sym_block_int(
             total_params += n
 
     effective_bpw = round((est_bytes * 8.0) / max(1, total_params), 2)
+    if hessian_refine:
+        # Hessian refinement falls back to full-model loading plus rotated Gram buffers.
+        memory_bytes = int(source_bytes * 1.35) + 512 * 1024 * 1024
+        memory_mode = "full_model"
+    else:
+        memory_bytes = max(256 * 1024 * 1024, int(est_bytes * 0.15))
+        memory_mode = "streaming"
     return {
         "preset": preset,
         "effective_bpw": effective_bpw,
@@ -2045,7 +2053,8 @@ def estimate_sym_block_int(
         "source_size_bytes": source_bytes,
         "converted_tensors": len(plans),
         "total_tensors": len(headers),
-        "memory_streaming": max(256 * 1024 * 1024, int(est_bytes * 0.15)),
+        "memory_streaming": memory_bytes,
+        "memory_mode": memory_mode,
     }
 
 
