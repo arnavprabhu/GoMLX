@@ -584,13 +584,14 @@
             // File name -> picked for download, for the detail modal's Files tab.
             hfSelectedFiles: {},
 
-            // Recommended (hardware-aware oQ picks) state
+            // Recommended (hardware-aware GoMLX and oQ picks) state
             recommendations: null,
             recommendationsLoading: false,
             recommendationsError: '',
             recommendationsApplying: false,
             // null follows the default: open unless the Mac has 16 GB or less.
             recommendationsUnlockOpen: null,
+            recommendationsFormatFilter: 'all',
 
             // First-run banner. Only shown when the first model list was empty;
             // dismissing hides it until the next page load.
@@ -8750,12 +8751,28 @@
                     : 'models.recommend.note.larger_build');
             },
 
+            recFilteredSection(sectionKey) {
+                const items = this.recommendations?.sections?.[sectionKey] || [];
+                if (this.recommendationsFormatFilter === 'all') return items;
+                return items.filter(item => (item.quant_format || 'oq') === this.recommendationsFormatFilter);
+            },
+
+            recFilterEmptyText() {
+                const labelKey = 'models.recommend.filter.' + this.recommendationsFormatFilter;
+                return window.t('models.recommend.filter.empty').replace('{format}', window.t(labelKey));
+            },
+
+            recNaxLabel() {
+                const gen = this.recommendations?.device?.generation || 'M5';
+                return `${gen} NAX`;
+            },
+
             recBiggerEmptyText() {
                 const best = this.recommendations.sections.best;
                 const smartest = Math.max(...best.map(b => b.smarts), -Infinity);
-                const names = this.recommendations.sections.unlock
+                const names = this.recFilteredSection('unlock')
                     .filter(u => u.kind === 'fits' && u.smarts > smartest && !best.some(b => b.name === u.name))
-                    .map(u => `${u.name} oQ${u.level}e`);
+                    .map(u => `${u.name} ${u.format_label || ('oQ' + u.level + 'e')}`);
                 if (!names.length) return window.t('models.recommend.bigger.empty');
                 return window.t('models.recommend.bigger.empty_unlock').replace('{models}', names.join(', '));
             },

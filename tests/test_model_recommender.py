@@ -649,3 +649,320 @@ class TestCatalog:
         monkeypatch.setattr(rec, "_fetch_families", AsyncMock(side_effect=TimeoutError))
         again, _, stale = await rec.load_families()
         assert again == families and stale
+
+
+def make_gomlx_family(
+    name,
+    total_b,
+    builds,
+    *,
+    active_b=None,
+    kv=20 * 1024,
+    fixed=0,
+    max_context=131072,
+    vision=False,
+    model_type="lfm2",
+    downloads=500,
+):
+    parsed_builds = []
+    for suffix, gb in builds.items():
+        repo_id = f"arnavprabhu/{name}-GoMLX-{suffix}"
+        parsed = rec.parse_build_name(repo_id)
+        assert parsed is not None
+        parsed_builds.append(
+            Build(
+                repo_id,
+                parsed.level,
+                parsed.fp16,
+                parsed.mtp,
+                int(gb * 1e9),
+                0,
+                parsed.quant_format,
+                parsed.format_label,
+            )
+        )
+    return Family(
+        name=name,
+        model_type=model_type,
+        total_params=int(total_b * 1e9),
+        active_params=int((active_b or total_b) * 1e9),
+        kv_bytes_per_token=kv,
+        kv_fixed_bytes=fixed,
+        max_context=max_context,
+        vision=vision,
+        audio=False,
+        downloads=downloads,
+        builds=tuple(parsed_builds),
+    )
+
+
+QWEN4_35B_GOMLX = make_gomlx_family(
+    "Qwen4-35B-A3B",
+    35.0,
+    {"W8S-Q4": 35.1},
+    active_b=4.7,
+    kv=22 * 1024,
+    max_context=131072,
+    vision=True,
+    model_type="qwen4_moe",
+    downloads=1200,
+)
+LFM3_1_7B_GOMLX = make_gomlx_family(
+    "LFM3-1.7B",
+    1.7,
+    {"W6S": 1.65, "W8S": 2.01, "Hybrid-W6-W4": 1.39},
+    kv=16 * 1024,
+    max_context=32768,
+    vision=False,
+    model_type="lfm2",
+    downloads=800,
+)
+
+
+class TestGoMLXSupport:
+    @pytest.mark.parametrize(
+        ("repo_id", "family", "level", "quant_format", "format_label"),
+        [
+            (
+                "arnavprabhu/Qwen4-35B-A3B-GoMLX-W8S-Q4",
+                "Qwen4-35B-A3B",
+                4.0,
+                "gomlx",
+                "GoMLX W8S-Q4",
+            ),
+            (
+                "arnavprabhu/LFM3-1.7B-GoMLX-W6S",
+                "LFM3-1.7B",
+                6.0,
+                "gomlx",
+                "GoMLX W6S",
+            ),
+            (
+                "arnavprabhu/LFM3-1.7B-GoMLX-W8S",
+                "LFM3-1.7B",
+                8.0,
+                "gomlx",
+                "GoMLX W8S",
+            ),
+            (
+                "arnavprabhu/LFM3-1.7B-GoMLX-Hybrid-W6-W4",
+                "LFM3-1.7B",
+                4.5,
+                "gomlx",
+                "GoMLX Hybrid-W6-W4",
+            ),
+            (
+                "arnavprabhu/Demo-7B-GoMLX-W4S-Hessian",
+                "Demo-7B",
+                4.0,
+                "gomlx",
+                "GoMLX W4S",
+            ),
+            (
+                "Jundot/Qwen3.8-27B-oQ4e-mtp",
+                "Qwen3.8-27B",
+                4.0,
+                "oq",
+                "oQ4e",
+            ),
+        ],
+    )
+    def test_parse_build_name_flagship_gomlx_and_oq(
+        self, repo_id, family, level, quant_format, format_label
+    ):
+        parsed = rec.parse_build_name(repo_id)
+        assert parsed is not None
+        assert parsed.family == family
+        assert parsed.level == level
+        assert parsed.quant_format == quant_format
+        assert parsed.format_label == format_label
+        assert parsed.level in rec._RETENTION
+
+    def test_parse_build_name_rejects_unknown_gomlx_preset(self):
+        assert rec.parse_build_name("arnavprabhu/Demo-7B-GoMLX-Unknown") is None
+
+    @pytest.mark.asyncio
+    async def test_fetch_families_includes_gomlx_and_excludes_untrusted_shared(
+        self, monkeypatch
+    ):
+        monkeypatch.setattr(rec, "_catalog", None)
+        monkeypatch.setattr(rec, "_facts_cache", {})
+        monkeypatch.setattr(rec, "_table_cache", {})
+        monkeypatch.setattr(rec, "_uploaders", {})
+        monkeypatch.setattr(rec, "_get_hf_api", lambda: (object(), None))
+
+        rows = [
+            row(
+                "arnavprabhu/LFM3-1.7B-GoMLX-W6S",
+                downloads=500,
+                total=1.7e9,
+                model_type="lfm2",
+            ),
+            row(
+                "arnavprabhu/Qwen4-35B-A3B-GoMLX-W8S-Q4",
+                downloads=1200,
+                total=35e9,
+                model_type="qwen3_5_moe",
+            ),
+            row("Jundot/Qwen3.8-27B-oQ4e-mtp", downloads=15000),
+            row("mlx-community/Untrusted-35B-oQ4e", downloads=999_999),
+        ]
+        seen_queries: dict[str, str] = {}
+
+        def list_models(api, kwargs):
+            seen_queries[kwargs["author"]] = kwargs["search"]
+            return [r for r in rows if r.id.split("/", 1)[0] == kwargs["author"]], False
+
+        dense = {"num_hidden_layers": 4, "num_key_value_heads": 2, "head_dim": 64}
+        facts = {
+            "arnavprabhu/LFM3-1.7B-GoMLX-W6S": {
+                "config": {
+                    **dense,
+                    "quantization_config": {
+                        "quant_method": "gomlx_sym_block_int",
+                        "preset": "w6s",
+                    },
+                },
+                "model_type": "lfm2",
+            },
+            # No quantization_config: falls back cleanly to parsed preset suffix.
+            "arnavprabhu/Qwen4-35B-A3B-GoMLX-W8S-Q4": {
+                "config": dense,
+                "model_type": "qwen3_5_moe",
+            },
+            "Jundot/Qwen3.8-27B-oQ4e-mtp": {"config": dense, "model_type": "qwen3_5"},
+        }
+        sizes = {
+            "arnavprabhu/LFM3-1.7B-GoMLX-W6S": int(1.65e9),
+            "arnavprabhu/Qwen4-35B-A3B-GoMLX-W8S-Q4": int(35.1e9),
+            "Jundot/Qwen3.8-27B-oQ4e-mtp": int(16.97e9),
+            "mlx-community/Untrusted-35B-oQ4e": int(17e9),
+        }
+        monkeypatch.setattr(rec, "_list_models_stale_token_fallback", list_models)
+        monkeypatch.setattr(rec, "_blob_bytes_for_repos", AsyncMock(return_value=sizes))
+        monkeypatch.setattr(
+            rec, "_family_facts", lambda api, endpoint, repo_id, rev: facts[repo_id]
+        )
+        monkeypatch.setattr(
+            rec, "_first_commit_author", lambda api, repo_id: "stranger"
+        )
+
+        families, complete = await rec._fetch_families(rec.RECOMMENDATION_AUTHORS)
+
+        assert complete
+        assert seen_queries == {
+            "arnavprabhu": "GoMLX",
+            "mlx-community": "oQ",
+            "Jundot": "oQ",
+        }
+        by_name = {f.name: f for f in families}
+        assert set(by_name) == {"LFM3-1.7B", "Qwen4-35B-A3B", "Qwen3.8-27B"}
+        assert by_name["LFM3-1.7B"].builds[0].quant_format == "gomlx"
+        assert by_name["LFM3-1.7B"].builds[0].format_label == "GoMLX W6S"
+        assert by_name["Qwen4-35B-A3B"].builds[0].quant_format == "gomlx"
+        assert by_name["Qwen4-35B-A3B"].builds[0].format_label == "GoMLX W8S-Q4"
+        assert by_name["Qwen3.8-27B"].builds[0].quant_format == "oq"
+        assert by_name["Qwen3.8-27B"].builds[0].format_label == "oQ4e"
+
+    def test_m5_m6_prefers_gomlx_and_exposes_nax_accelerated(self, monkeypatch):
+        scenarios = rec.memory_scenarios(mac(monkeypatch, 64))
+        families = [QWEN_35B_A3B, QWEN4_35B_GOMLX]
+
+        # On M5/M6 (nax_capable=True), GoMLX wins within _SIMILAR_SMARTS despite fewer downloads.
+        m5_sections = rec.build_sections(
+            families, scenarios, bandwidth_gbps=273, prefer_fp16=False, nax_capable=True
+        )
+        assert m5_sections["best"][0]["repo_id"] == "arnavprabhu/Qwen4-35B-A3B-GoMLX-W8S-Q4"
+        assert m5_sections["best"][0]["nax_accelerated"] is True
+        assert m5_sections["best"][1]["name"] == "Qwen3.6-35B-A3B"
+        assert m5_sections["best"][1]["quant_format"] == "oq"
+        assert m5_sections["best"][1]["nax_accelerated"] is False
+
+        # On M4 (nax_capable=False), higher-download oQ build stays first and nax_accelerated is False.
+        m4_sections = rec.build_sections(
+            families, scenarios, bandwidth_gbps=273, prefer_fp16=False, nax_capable=False
+        )
+        assert m4_sections["best"][0]["name"] == "Qwen3.6-35B-A3B"
+        assert all(not row["nax_accelerated"] for row in m4_sections["best"])
+
+        # device_info() reports nax_capable on M5 and M6 only.
+        monkeypatch.setattr(rec, "_gpu_cores", lambda: 20)
+        monkeypatch.setattr(omlx.settings, "get_system_memory", lambda: 64 * GiB)
+        for chip, expected in (("Apple M4 Pro", False), ("Apple M5 Pro", True), ("Apple M6 Max", True)):
+            monkeypatch.setattr(rec, "get_chip_name", lambda c=chip: c)
+            assert rec.device_info()["nax_capable"] is expected
+
+    def test_64gb_mac_surfaces_qwen4_gomlx_in_best_for_your_mac(self, monkeypatch):
+        scenarios = rec.memory_scenarios(mac(monkeypatch, 64))
+        families = CATALOG + [QWEN4_35B_GOMLX, LFM3_1_7B_GOMLX]
+
+        sections = rec.build_sections(
+            families, scenarios, bandwidth_gbps=273, prefer_fp16=False, nax_capable=True
+        )
+
+        best_ids = [row["repo_id"] for row in sections["best"]]
+        assert "arnavprabhu/Qwen4-35B-A3B-GoMLX-W8S-Q4" in best_ids
+        qwen4 = next(
+            row
+            for row in sections["best"]
+            if row["repo_id"] == "arnavprabhu/Qwen4-35B-A3B-GoMLX-W8S-Q4"
+        )
+        assert qwen4["quant_format"] == "gomlx"
+        assert qwen4["format_label"] == "GoMLX W8S-Q4"
+        assert qwen4["nax_accelerated"] is True
+        assert qwen4["max_context"] >= 32 * 1024
+
+    def test_16gb_and_32gb_mac_profiles_for_lfm3_gomlx_and_context_rules(
+        self, monkeypatch
+    ):
+        families = CATALOG + [QWEN4_35B_GOMLX, LFM3_1_7B_GOMLX]
+
+        # 16 GB Mac: oversized 27B+ models drop out; LFM3-1.7B GoMLX builds fit cleanly.
+        s16 = rec.build_sections(
+            families,
+            rec.memory_scenarios(mac(monkeypatch, 16)),
+            bandwidth_gbps=153,
+            prefer_fp16=False,
+            nax_capable=True,
+        )
+        assert len(s16["best"]) == 1
+        assert s16["best"][0]["name"] == "LFM3-1.7B"
+        assert s16["best"][0]["quant_format"] == "gomlx"
+        assert s16["best"][0]["format_label"].startswith("GoMLX ")
+        assert s16["best"][0]["max_context"] == 32 * 1024
+        assert s16["precise"] == []
+
+        # Verify all three LFM3-1.7B GoMLX builds evaluate cleanly on 16 GB.
+        budget16 = rec.memory_scenarios(mac(monkeypatch, 16))["now"]
+        for build in LFM3_1_7B_GOMLX.builds:
+            fit = rec.evaluate(LFM3_1_7B_GOMLX, build, budget16, 153)
+            assert fit is not None
+            assert fit.comfortable
+            assert fit.max_context == 32 * 1024
+
+        # 32 GB Mac: Qwen3.8-27B fits in best, and LFM3-1.7B GoMLX appears with >= 32K context.
+        s32 = rec.build_sections(
+            families,
+            rec.memory_scenarios(mac(monkeypatch, 32)),
+            bandwidth_gbps=273,
+            prefer_fp16=False,
+            nax_capable=True,
+        )
+        all_32 = s32["best"] + s32["faster"]
+        lfm_32 = next(row for row in all_32 if row["name"] == "LFM3-1.7B")
+        assert lfm_32["quant_format"] == "gomlx"
+        assert lfm_32["max_context"] == 32 * 1024
+
+        # 8K minimum context rule applies to GoMLX builds.
+        w6s = next(b for b in LFM3_1_7B_GOMLX.builds if b.format_label == "GoMLX W6S")
+        resident = int(w6s.file_bytes * 1.05)
+        tight = rec.Budget(
+            "balanced", 0, 16 * GiB, 0.92, resident + 4096 * LFM3_1_7B_GOMLX.kv_bytes_per_token
+        )
+        assert rec.evaluate(LFM3_1_7B_GOMLX, w6s, tight, 153) is None
+        mid = rec.Budget(
+            "balanced", 0, 16 * GiB, 0.92, resident + 16384 * LFM3_1_7B_GOMLX.kv_bytes_per_token
+        )
+        mid_fit = rec.evaluate(LFM3_1_7B_GOMLX, w6s, mid, 153)
+        assert mid_fit is not None and mid_fit.max_context == 16384 and not mid_fit.comfortable
+

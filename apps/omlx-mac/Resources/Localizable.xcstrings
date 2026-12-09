@@ -52162,7 +52162,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX is running locally at http://127.0.0.1:%@. Open the web dashboard to download your first model, manage settings, and connect your coding tools."
+            "value" : "oMLX is running locally at http://127.0.0.1:%@. Open the web dashboard to download GoMLX-optimized models from the Recommended tab, manage settings, and connect your coding tools."
           }
         },
         "it" : {

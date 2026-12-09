@@ -1,6 +1,9 @@
-{# Recommended source of the Model Downloader: oQ builds priced against this Mac. #}
+{# Recommended source of the Model Downloader: GoMLX and oQ builds priced against this Mac. #}
 {% macro badges(item) %}
-<span class="badge bg-neutral-50 text-neutral-700 border-neutral-200" x-text="'oQ' + {{ item }}.level + 'e'"></span>
+<span class="badge"
+      :class="{{ item }}.quant_format === 'gomlx' ? 'bg-indigo-50 text-indigo-700 border-indigo-200' : 'bg-neutral-50 text-neutral-700 border-neutral-200'"
+      x-text="{{ item }}.format_label || ('oQ' + {{ item }}.level + 'e')"></span>
+<span x-show="{{ item }}.nax_accelerated" class="badge bg-indigo-50 text-indigo-700 border-indigo-200" x-text="recNaxLabel()"></span>
 <span x-show="{{ item }}.vision" class="badge bg-sky-50 text-sky-700 border-sky-200">{{ t('models.recommend.badge.vision') }}</span>
 <span x-show="{{ item }}.audio" class="badge bg-sky-50 text-sky-700 border-sky-200">{{ t('models.recommend.badge.audio') }}</span>
 <span x-show="{{ item }}.mtp" class="badge bg-violet-50 text-violet-700 border-violet-200">{{ t('models.recommend.badge.mtp') }}</span>
@@ -147,14 +150,40 @@
 
             <!-- Best for your Mac -->
             <section class="mt-10">
-                <div class="flex items-center gap-2 mb-1">
-                    <span class="w-7 h-7 rounded-lg grid place-items-center bg-neutral-900 text-white"><i data-lucide="star" class="w-4 h-4"></i></span>
-                    <h3 class="text-lg font-semibold text-neutral-900">{{ t('models.recommend.best.title') }}</h3>
+                <div class="flex flex-col sm:flex-row sm:items-end justify-between gap-4 mb-4">
+                    <div>
+                        <div class="flex items-center gap-2 mb-1">
+                            <span class="w-7 h-7 rounded-lg grid place-items-center bg-neutral-900 text-white"><i data-lucide="star" class="w-4 h-4"></i></span>
+                            <h3 class="text-lg font-semibold text-neutral-900">{{ t('models.recommend.best.title') }}</h3>
+                        </div>
+                        <p class="text-sm text-neutral-500 ml-9">{{ t('models.recommend.best.subtitle') }}</p>
+                    </div>
+                    <div role="group" aria-label="{{ t('models.recommend.filter.label') }}"
+                         class="inline-flex items-center p-1 bg-neutral-100 border border-neutral-200 rounded-lg self-start sm:self-auto shrink-0">
+                        <button type="button" @click="recommendationsFormatFilter = 'all'"
+                                :aria-pressed="recommendationsFormatFilter === 'all'"
+                                :class="recommendationsFormatFilter === 'all' ? 'bg-neutral-900 text-white' : 'text-neutral-600 hover:text-neutral-900'"
+                                class="px-3 py-1 rounded-md text-xs font-medium transition-colors">
+                            {{ t('models.recommend.filter.all') }}
+                        </button>
+                        <button type="button" @click="recommendationsFormatFilter = 'gomlx'"
+                                :aria-pressed="recommendationsFormatFilter === 'gomlx'"
+                                :class="recommendationsFormatFilter === 'gomlx' ? 'bg-neutral-900 text-white' : 'text-neutral-600 hover:text-neutral-900'"
+                                class="px-3 py-1 rounded-md text-xs font-medium transition-colors">
+                            {{ t('models.recommend.filter.gomlx') }}
+                        </button>
+                        <button type="button" @click="recommendationsFormatFilter = 'oq'"
+                                :aria-pressed="recommendationsFormatFilter === 'oq'"
+                                :class="recommendationsFormatFilter === 'oq' ? 'bg-neutral-900 text-white' : 'text-neutral-600 hover:text-neutral-900'"
+                                class="px-3 py-1 rounded-md text-xs font-medium transition-colors">
+                            {{ t('models.recommend.filter.oq') }}
+                        </button>
+                    </div>
                 </div>
-                <p class="text-sm text-neutral-500 mb-4 ml-9">{{ t('models.recommend.best.subtitle') }}</p>
                 <div x-show="!recommendations.sections.best.length" class="bg-white rounded-2xl border border-neutral-200 px-5 py-6 text-sm text-neutral-500">{{ t('models.recommend.best.empty') }}</div>
-                <div x-show="recommendations.sections.best.length" class="grid md:grid-cols-3 gap-4 pt-2">
-                    <template x-for="(item, index) in recommendations.sections.best" :key="item.repo_id">
+                <div x-show="recommendations.sections.best.length && !recFilteredSection('best').length" class="bg-white rounded-2xl border border-neutral-200 px-5 py-6 text-sm text-neutral-500" x-text="recFilterEmptyText()"></div>
+                <div x-show="recFilteredSection('best').length" class="grid md:grid-cols-3 gap-4 pt-2">
+                    <template x-for="(item, index) in recFilteredSection('best')" :key="item.repo_id">
                         <div class="relative bg-white rounded-2xl border p-5 flex flex-col gap-4"
                              :class="index === 0 ? 'border-neutral-900' : 'border-neutral-200'">
                             <span x-show="index === 0" class="absolute -top-2.5 left-5 badge bg-neutral-900 text-white border-neutral-900">
@@ -198,19 +227,19 @@
                         <div class="text-xs font-semibold text-neutral-900">{{ t('models.recommend.bigger.title') }}</div>
                         <div class="text-xs text-neutral-500">{{ t('models.recommend.bigger.subtitle') }}</div>
                     </div>
-                    <template x-for="item in recommendations.sections.bigger" :key="item.repo_id">
+                    <template x-for="item in recFilteredSection('bigger')" :key="item.repo_id">
                         {{ model_row('item', "recNote('bigger', item)") }}
                     </template>
-                    <div x-show="!recommendations.sections.bigger.length" class="px-5 py-3 text-xs text-neutral-500" x-text="recBiggerEmptyText()"></div>
+                    <div x-show="!recFilteredSection('bigger').length" class="px-5 py-3 text-xs text-neutral-500" x-text="recBiggerEmptyText()"></div>
                     <div class="border-t border-neutral-100"></div>
                     <div class="px-5 pt-4 pb-1">
                         <div class="text-xs font-semibold text-neutral-900">{{ t('models.recommend.precise.title') }}</div>
                         <div class="text-xs text-neutral-500">{{ t('models.recommend.precise.subtitle') }}</div>
                     </div>
-                    <template x-for="item in recommendations.sections.precise" :key="item.repo_id">
+                    <template x-for="item in recFilteredSection('precise')" :key="item.repo_id">
                         {{ model_row('item', "recNote('precise', item)") }}
                     </template>
-                    <div x-show="!recommendations.sections.precise.length" class="px-5 py-3 text-xs text-neutral-500">{{ t('models.recommend.precise.empty') }}</div>
+                    <div x-show="!recFilteredSection('precise').length" class="px-5 py-3 text-xs text-neutral-500">{{ t('models.recommend.precise.empty') }}</div>
                 </div>
             </section>
 
@@ -221,9 +250,9 @@
                     <h3 class="text-lg font-semibold text-neutral-900">{{ t('models.recommend.faster.title') }}</h3>
                 </div>
                 <p class="text-sm text-neutral-500 mb-4 ml-9">{{ t('models.recommend.faster.subtitle') }}</p>
-                <div x-show="!recommendations.sections.faster.length" class="bg-white rounded-2xl border border-neutral-200 px-5 py-6 text-sm text-neutral-500">{{ t('models.recommend.faster.empty') }}</div>
-                <div x-show="recommendations.sections.faster.length" class="bg-white rounded-2xl border border-neutral-200 overflow-hidden">
-                    <template x-for="item in recommendations.sections.faster" :key="item.repo_id">
+                <div x-show="!recFilteredSection('faster').length" class="bg-white rounded-2xl border border-neutral-200 px-5 py-6 text-sm text-neutral-500">{{ t('models.recommend.faster.empty') }}</div>
+                <div x-show="recFilteredSection('faster').length" class="bg-white rounded-2xl border border-neutral-200 overflow-hidden">
+                    <template x-for="item in recFilteredSection('faster')" :key="item.repo_id">
                         {{ model_row('item', "recNote('faster', item)") }}
                     </template>
                 </div>
@@ -296,10 +325,10 @@
                         </div>
                         <p class="text-xs text-neutral-600 mt-3" x-text="recUnlockSummary()"></p>
                         <div class="mt-4 rounded-xl border border-neutral-200 overflow-hidden">
-                            <template x-for="item in recommendations.sections.unlock" :key="item.kind + item.repo_id">
+                            <template x-for="item in recFilteredSection('unlock')" :key="item.kind + item.repo_id">
                                 {{ model_row('item', "recNote('unlock', item)", '<template x-for="need in item.needs"><span class="badge bg-amber-50 text-amber-700 border-amber-200" x-text="window.t(\'models.recommend.unlock.needs_\' + need)"></span></template>') }}
                             </template>
-                            <div x-show="!recommendations.sections.unlock.length" class="px-5 py-5 text-sm text-neutral-500">{{ t('models.recommend.unlock.none') }}</div>
+                            <div x-show="!recFilteredSection('unlock').length" class="px-5 py-5 text-sm text-neutral-500">{{ t('models.recommend.unlock.none') }}</div>
                         </div>
                     </div>
                 </div>

@@ -686,7 +686,7 @@ private struct WelcomeCompleteBody: View {
                     .font(.omlxDisplay(30, weight: .semibold))
                     .foregroundStyle(WelcomeStyle.text)
                 Text(String(localized: "welcome.complete.description",
-                            defaultValue: "oMLX is running locally at http://127.0.0.1:\(vm.portText). Open the web dashboard to download your first model, manage settings, and connect your coding tools.",
+                            defaultValue: "oMLX is running locally at http://127.0.0.1:\(vm.portText). Open the web dashboard to download GoMLX-optimized models from the Recommended tab, manage settings, and connect your coding tools.",
                             comment: "Description on the Welcome completion page"))
                     .font(.omlxText(14))
                     .foregroundStyle(WelcomeStyle.muted)

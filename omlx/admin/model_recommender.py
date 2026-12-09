@@ -17,7 +17,7 @@ import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, NamedTuple
 
 from huggingface_hub import HfApi, get_session, hf_hub_url
 from huggingface_hub.utils import build_hf_headers, hf_raise_for_status
@@ -43,13 +43,34 @@ from .hf_downloader import (
 
 logger = logging.getLogger(__name__)
 
-RECOMMENDATION_AUTHORS = ("mlx-community", "Jundot")
-_CURATED_AUTHOR = "Jundot"
+RECOMMENDATION_AUTHORS = ("arnavprabhu", "mlx-community", "Jundot")
+_CURATED_AUTHORS = frozenset({"arnavprabhu", "Jundot"})
+_AUTHOR_SEARCH_TERMS: dict[str, str] = {"arnavprabhu": "GoMLX"}
 
 _BUILD_NAME = re.compile(
     r"^(?P<family>.+)-oQ(?P<level>\d+(?:\.\d+)?)e(?P<fp16>-fp16)?(?P<mtp>-mtp)?$"
 )
-# Share of a model's quality an oQe level keeps, by level.
+_GOMLX_BUILD_NAME = re.compile(
+    r"^(?P<family>.+)-GoMLX-(?P<preset>[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*?)(?P<hessian>-Hessian)?(?P<mtp>-mtp)?$",
+    re.IGNORECASE,
+)
+# Effective bit level for each GoMLX preset suffix.
+_GOMLX_PRESET_LEVELS: dict[str, float] = {
+    "W8S": 8.0,
+    "DENSE-W8S": 8.0,
+    "W6S": 6.0,
+    "DENSE-W6S": 6.0,
+    "AUTO-60": 6.0,
+    "HYBRID-W8-W4": 5.0,
+    "MOE-W8-W4": 5.0,
+    "AUTO-50": 5.0,
+    "HYBRID-W6-W4": 4.5,
+    "MOE-W6-W4": 4.5,
+    "AUTO-45": 4.5,
+    "W8S-Q4": 4.0,
+    "W4S": 4.0,
+}
+# Share of a model's quality a quantization level keeps, by level.
 _RETENTION = {
     2.0: 0.70,
     2.5: 0.80,
@@ -57,6 +78,7 @@ _RETENTION = {
     3.0: 0.88,
     3.5: 0.92,
     4.0: 0.96,
+    4.5: 0.97,
     5.0: 0.98,
     6.0: 0.99,
     8.0: 1.00,
@@ -115,11 +137,24 @@ _BANDWIDTH_GBPS = {
 _VARIANT_BANDWIDTH_SCALE = {"": 1, "Pro": 2, "Max": 4, "Ultra": 8}
 # Chips without native bf16 run the -fp16 builds faster.
 _FP16_CHIPS = frozenset({"M1", "M2"})
+# Chips with Metal 4 NAX hardware acceleration for GoMLX integer kernels.
+_NAX_CHIPS = frozenset({"M5", "M6"})
 
 _CATALOG_TTL = 3600.0
 _INCOMPLETE_CATALOG_TTL = 60.0
 _FAMILY_FETCH_CONCURRENCY = 8
 _SHARD_FETCH_CONCURRENCY = 8
+
+
+class ParsedBuild(NamedTuple):
+    """Parsed metadata extracted from a Hugging Face checkpoint repo ID."""
+
+    family: str
+    level: float
+    fp16: bool
+    mtp: bool
+    quant_format: str
+    format_label: str
 
 
 @dataclass(frozen=True)
@@ -133,6 +168,12 @@ class Build:
     file_bytes: int
     # N-gram / Engram lookup tables the runtime can leave on SSD.
     table_bytes: int = 0
+    quant_format: str = "oq"
+    format_label: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.format_label:
+            object.__setattr__(self, "format_label", f"oQ{self.level:g}e")
 
 
 @dataclass(frozen=True)
@@ -323,13 +364,23 @@ def speed_level(tps: float) -> int:
 # =============================================================================
 
 
-def _builds_for_chip(family: Family, prefer_fp16: bool) -> list[Build]:
-    """One build per level: Lightning MTP first, fp16 only where it is faster."""
+def _builds_for_chip(
+    family: Family, prefer_fp16: bool, *, prefer_gomlx: bool = False
+) -> list[Build]:
+    """One build per level: GoMLX on NAX chips, Lightning MTP first, fp16 only where faster."""
     chosen: dict[float, Build] = {}
     for build in family.builds:
         current = chosen.get(build.level)
-        key = (build.fp16 == prefer_fp16, build.mtp)
-        if current is None or key > (current.fp16 == prefer_fp16, current.mtp):
+        key = (
+            prefer_gomlx and build.quant_format == "gomlx",
+            build.fp16 == prefer_fp16,
+            build.mtp,
+        )
+        if current is None or key > (
+            prefer_gomlx and current.quant_format == "gomlx",
+            current.fp16 == prefer_fp16,
+            current.mtp,
+        ):
             chosen[build.level] = build
     return list(chosen.values())
 
@@ -347,14 +398,20 @@ def _best_per_family(fits: list[Fit]) -> list[Fit]:
     return list(best.values())
 
 
-def rank(fits: list[Fit]) -> list[Fit]:
-    """Smartest first; within 15% of a group leader, most downloaded first."""
+def rank(fits: list[Fit], *, prefer_gomlx: bool = False) -> list[Fit]:
+    """Smartest first; within 15% of a group leader, GoMLX (on NAX) then most downloaded."""
     rest = sorted(fits, key=_by_smarts)
     ordered: list[Fit] = []
     while rest:
         leader = rest[0].smarts
         group = [fit for fit in rest if leader - fit.smarts <= _SIMILAR_SMARTS]
-        group.sort(key=lambda fit: (-fit.family.downloads, *_by_smarts(fit)))
+        group.sort(
+            key=lambda fit: (
+                not (prefer_gomlx and fit.build.quant_format == "gomlx"),
+                -fit.family.downloads,
+                *_by_smarts(fit),
+            )
+        )
         ordered.extend(group)
         taken = {id(fit) for fit in group}
         rest = [fit for fit in rest if id(fit) not in taken]
@@ -362,11 +419,18 @@ def rank(fits: list[Fit]) -> list[Fit]:
 
 
 def _evaluate_all(
-    families: list[Family], budget: Budget, bandwidth: float, prefer_fp16: bool
+    families: list[Family],
+    budget: Budget,
+    bandwidth: float,
+    prefer_fp16: bool,
+    *,
+    prefer_gomlx: bool = False,
 ) -> list[Fit]:
     fits = []
     for family in families:
-        for build in _builds_for_chip(family, prefer_fp16):
+        for build in _builds_for_chip(
+            family, prefer_fp16, prefer_gomlx=prefer_gomlx
+        ):
             fit = evaluate(family, build, budget, bandwidth)
             if fit is not None:
                 fits.append(fit)
@@ -378,13 +442,22 @@ def build_sections(
     scenarios: dict[str, Budget],
     bandwidth_gbps: float,
     prefer_fp16: bool,
+    *,
+    nax_capable: bool = False,
 ) -> dict[str, list[dict]]:
     """Group the builds that load into the Recommended tab's sections."""
-    fits = _evaluate_all(families, scenarios["now"], bandwidth_gbps, prefer_fp16)
+    fits = _evaluate_all(
+        families,
+        scenarios["now"],
+        bandwidth_gbps,
+        prefer_fp16,
+        prefer_gomlx=nax_capable,
+    )
     comfortable = [fit for fit in fits if fit.comfortable]
 
     best = rank(
-        _best_per_family([f for f in comfortable if f.build.level == _BASE_LEVEL])
+        _best_per_family([f for f in comfortable if f.build.level == _BASE_LEVEL]),
+        prefer_gomlx=nax_capable,
     )[:_SECTION_SIZE]
     if len(best) < _SECTION_SIZE:
         taken = {fit.family.name for fit in best}
@@ -395,10 +468,23 @@ def build_sections(
                     for f in fits
                     if f.build.level == _BASE_LEVEL and f.family.name not in taken
                 ]
-            )
+            ),
+            prefer_gomlx=nax_capable,
+        )[: _SECTION_SIZE - len(best)]
+    if len(best) < _SECTION_SIZE:
+        taken = {fit.family.name for fit in best}
+        best += rank(
+            _best_per_family(
+                [
+                    f
+                    for f in comfortable
+                    if f.build.level > _BASE_LEVEL and f.family.name not in taken
+                ]
+            ),
+            prefer_gomlx=nax_capable,
         )[: _SECTION_SIZE - len(best)]
     if not best:
-        best = rank(_best_per_family(fits))[:_SECTION_SIZE]
+        best = rank(_best_per_family(fits), prefer_gomlx=nax_capable)[:_SECTION_SIZE]
     if not best:
         return {"best": [], "bigger": [], "precise": [], "faster": [], "unlock": []}
 
@@ -412,10 +498,13 @@ def build_sections(
         and fit.tokens_per_second >= lead.tokens_per_second
     ]
     if dominant:
-        best = rank(_best_per_family(dominant + best))[:_SECTION_SIZE]
+        best = rank(
+            _best_per_family(dominant + best), prefer_gomlx=nax_capable
+        )[:_SECTION_SIZE]
         lead = best[0]
 
-    best_names = {fit.family.name for fit in best}
+    best_by_family = {fit.family.name: fit for fit in best}
+    best_names = set(best_by_family)
     top_smarts = max(fit.smarts for fit in best)
     top_size = max(dense_equivalent_params(fit.family) for fit in best)
 
@@ -429,16 +518,19 @@ def build_sections(
                 and dense_equivalent_params(fit.family) > top_size
                 and fit.smarts > top_smarts
             ]
-        )
+        ),
+        prefer_gomlx=nax_capable,
     )[:_SMARTER_GROUP_SIZE]
     precise = rank(
         _best_per_family(
             [
                 fit
                 for fit in comfortable
-                if fit.family.name in best_names and fit.build.level > _BASE_LEVEL
+                if fit.family.name in best_names
+                and fit.build.level > best_by_family[fit.family.name].build.level
             ]
-        )
+        ),
+        prefer_gomlx=nax_capable,
     )[:_SMARTER_GROUP_SIZE]
     shown = best_names | {fit.family.name for fit in bigger}
     # Faster means a smaller model, not a squeezed build of a bigger one.
@@ -452,21 +544,28 @@ def build_sections(
                 and fit.smarts < top_smarts
                 and fit.tokens_per_second >= lead.tokens_per_second * _FASTER_MIN_RATIO
             ]
-        )
+        ),
+        prefer_gomlx=nax_capable,
     )[:_SECTION_SIZE]
 
     unlock = _unlock_section(
-        families, scenarios, bandwidth_gbps, prefer_fp16, fits, best
+        families,
+        scenarios,
+        bandwidth_gbps,
+        prefer_fp16,
+        fits,
+        best,
+        nax_capable=nax_capable,
     )
 
-    best_by_family = {fit.family.name: fit for fit in best}
     return {
-        "best": [_serialize(fit, lead) for fit in best],
-        "bigger": [_serialize(fit, lead) for fit in bigger],
+        "best": [_serialize(fit, lead, nax_capable=nax_capable) for fit in best],
+        "bigger": [_serialize(fit, lead, nax_capable=nax_capable) for fit in bigger],
         "precise": [
-            _serialize(fit, best_by_family[fit.family.name]) for fit in precise
+            _serialize(fit, best_by_family[fit.family.name], nax_capable=nax_capable)
+            for fit in precise
         ],
-        "faster": [_serialize(fit, lead) for fit in faster],
+        "faster": [_serialize(fit, lead, nax_capable=nax_capable) for fit in faster],
         "unlock": unlock,
     }
 
@@ -478,6 +577,8 @@ def _unlock_section(
     prefer_fp16: bool,
     fits_now: list[Fit],
     best: list[Fit],
+    *,
+    nax_capable: bool = False,
 ) -> list[dict]:
     """Builds that only load after raising the memory guard and/or wired limit."""
     both = scenarios["both"]
@@ -498,14 +599,22 @@ def _unlock_section(
 
     candidates = [
         fit
-        for fit in _evaluate_all(families, both, bandwidth, prefer_fp16)
+        for fit in _evaluate_all(
+            families, both, bandwidth, prefer_fp16, prefer_gomlx=nax_capable
+        )
         if fit.comfortable
         and fit.build.repo_id not in loaded
         and fit.smarts > best_now.get(fit.family.name, -math.inf)
     ]
     rows = [
-        {**_serialize(fit, best[0]), "kind": "fits", "needs": needs(fit, _comfortable)}
-        for fit in rank(_best_per_family(candidates))[:_SECTION_SIZE]
+        {
+            **_serialize(fit, best[0], nax_capable=nax_capable),
+            "kind": "fits",
+            "needs": needs(fit, _comfortable),
+        }
+        for fit in rank(_best_per_family(candidates), prefer_gomlx=nax_capable)[
+            :_SECTION_SIZE
+        ]
     ]
     for fit in best:
         if not fit.table_on_ssd:
@@ -520,7 +629,7 @@ def _unlock_section(
             continue
         rows.append(
             {
-                **_serialize(resident, fit),
+                **_serialize(resident, fit, nax_capable=nax_capable),
                 "kind": "table_in_memory",
                 "needs": needs(fit, lambda f: f is not None and not f.table_on_ssd),
             }
@@ -536,13 +645,16 @@ def _reevaluate(fit: Fit, budget: Budget, bandwidth: float) -> Fit | None:
     return evaluate(fit.family, fit.build, budget, bandwidth)
 
 
-def _serialize(fit: Fit, base: Fit) -> dict:
+def _serialize(fit: Fit, base: Fit, *, nax_capable: bool = False) -> dict:
     family, build = fit.family, fit.build
     return {
         "repo_id": build.repo_id,
         "name": family.name,
         "model_type": family.model_type,
         "level": build.level,
+        "quant_format": build.quant_format,
+        "format_label": build.format_label,
+        "nax_accelerated": bool(nax_capable and build.quant_format == "gomlx"),
         "fp16": build.fp16,
         "mtp": build.mtp,
         "vision": family.vision,
@@ -594,6 +706,7 @@ def device_info() -> dict:
         "memory_bytes": int(_settings.get_system_memory()),
         "bandwidth_gbps": bandwidth,
         "prefers_fp16": generation in _FP16_CHIPS,
+        "nax_capable": generation in _NAX_CHIPS,
     }
 
 
@@ -602,16 +715,34 @@ def device_info() -> dict:
 # =============================================================================
 
 
-def parse_build_name(repo_id: str) -> tuple[str, float, bool, bool] | None:
-    """(family, level, fp16, mtp) from `owner/<family>-oQ<level>e[-fp16][-mtp]`."""
-    match = _BUILD_NAME.match(repo_id.split("/", 1)[-1])
-    if match is None:
+def parse_build_name(repo_id: str) -> ParsedBuild | None:
+    """Parse `(family, level, fp16, mtp, quant_format, format_label)` from a repo ID."""
+    name = repo_id.split("/", 1)[-1]
+    match = _BUILD_NAME.match(name)
+    if match is not None:
+        level = float(match["level"])
+        return ParsedBuild(
+            match["family"],
+            level,
+            bool(match["fp16"]),
+            bool(match["mtp"]),
+            "oq",
+            f"oQ{level:g}e",
+        )
+    gomlx = _GOMLX_BUILD_NAME.match(name)
+    if gomlx is None:
         return None
-    return (
-        match["family"],
-        float(match["level"]),
-        bool(match["fp16"]),
-        bool(match["mtp"]),
+    preset = gomlx["preset"]
+    level = _GOMLX_PRESET_LEVELS.get(preset.upper())
+    if level is None:
+        return None
+    return ParsedBuild(
+        gomlx["family"],
+        level,
+        False,
+        bool(gomlx["mtp"]),
+        "gomlx",
+        f"GoMLX {preset}",
     )
 
 
@@ -796,9 +927,15 @@ def _family_facts(
     api: HfApi, endpoint: str | None, repo_id: str, revision: str | None
 ) -> dict:
     """Config-derived facts for one family, read from its representative build."""
+    from ..model_discovery import is_gomlx_sym_block_int_config
+
     config = _read_json(endpoint, repo_id, "config.json", revision)
     model_type = _model_type(config)
-    facts: dict[str, Any] = {"config": config, "model_type": model_type}
+    facts: dict[str, Any] = {
+        "config": config,
+        "model_type": model_type,
+        "is_gomlx_config": is_gomlx_sym_block_int_config(config),
+    }
     if model_type == "deepseek_v41":
         report = (config.get("omlx_deepseek_v41") or {}).get(
             "quantization_report"
@@ -844,9 +981,32 @@ def _assemble_family(
     if total <= 0:
         return None
     per_token, fixed = kv_cache_cost(config)
+    from ..model_discovery import is_gomlx_sym_block_int_config
+
+    rep_is_gomlx = is_gomlx_sym_block_int_config(config)
+
+    def _build_entry(row: Any, parsed: ParsedBuild) -> Build:
+        quant_format = parsed.quant_format
+        format_label = parsed.format_label
+        if row is representative and rep_is_gomlx and quant_format != "gomlx":
+            preset = str((config.get("quantization_config") or {}).get("preset") or "")
+            tag = preset.replace("_", "-").upper()
+            quant_format = "gomlx"
+            format_label = f"GoMLX {tag}" if tag else "GoMLX"
+        return Build(
+            row.id,
+            parsed.level,
+            parsed.fp16,
+            parsed.mtp,
+            int(sizes[row.id]),
+            tables[row.id],
+            quant_format,
+            format_label,
+        )
+
     builds = tuple(
-        Build(row.id, level, fp16, mtp, int(sizes[row.id]), tables[row.id])
-        for row, (_, level, fp16, mtp) in rows
+        _build_entry(row, parsed)
+        for row, parsed in rows
         if sizes.get(row.id, 0) > 0 and row.id in tables
     )
     if not builds:
@@ -875,8 +1035,12 @@ def _first_commit_author(api: HfApi, repo_id: str) -> str:
     return (commits[-1].authors or [""])[0] if commits else ""
 
 
+def _is_curated_repo(repo_id: str) -> bool:
+    return repo_id.split("/", 1)[0] in _CURATED_AUTHORS
+
+
 async def _fetch_families(authors: tuple[str, ...]) -> tuple[list[Family], bool]:
-    """List the authors' oQ builds and resolve each family. Returns (families, complete)."""
+    """List the authors' GoMLX and oQ builds and resolve each family. Returns (families, complete)."""
     api, endpoint = _get_hf_api()
     listings = await asyncio.gather(
         *(
@@ -886,7 +1050,7 @@ async def _fetch_families(authors: tuple[str, ...]) -> tuple[list[Family], bool]
                     api,
                     {
                         "author": author,
-                        "search": "oQ",
+                        "search": _AUTHOR_SEARCH_TERMS.get(author, "oQ"),
                         "sort": "downloads",
                         "limit": 1000,
                         "expand": _LIST_EXPAND,
@@ -899,13 +1063,17 @@ async def _fetch_families(authors: tuple[str, ...]) -> tuple[list[Family], bool]
         return_exceptions=True,
     )
     rows: list[Any] = []
+    seen_ids: set[str] = set()
     failed: list[BaseException] = []
     for author, listing in zip(authors, listings):
         if isinstance(listing, BaseException):
-            logger.warning("Could not list oQ builds from %s: %s", author, listing)
+            logger.warning("Could not list builds from %s: %s", author, listing)
             failed.append(listing)
         else:
-            rows += listing[0]
+            for item in listing[0]:
+                if item.id not in seen_ids:
+                    seen_ids.add(item.id)
+                    rows.append(item)
     if failed and (len(failed) == len(authors) or _catalog is not None):
         raise failed[0]
     rows.sort(key=lambda row: -(getattr(row, "downloads", 0) or 0))
@@ -913,7 +1081,7 @@ async def _fetch_families(authors: tuple[str, ...]) -> tuple[list[Family], bool]
     shared = [
         row.id
         for row in rows
-        if not row.id.startswith(f"{_CURATED_AUTHOR}/")
+        if not _is_curated_repo(row.id)
         and row.id not in _uploaders
         and parse_build_name(row.id) is not None
     ]
@@ -931,21 +1099,21 @@ async def _fetch_families(authors: tuple[str, ...]) -> tuple[list[Family], bool]
 
     await asyncio.gather(*(read_uploader(repo_id) for repo_id in shared))
 
-    groups: dict[str, list[tuple[Any, tuple]]] = {}
+    groups: dict[str, list[tuple[Any, ParsedBuild]]] = {}
     for row in rows:
         if (
-            not row.id.startswith(f"{_CURATED_AUTHOR}/")
-            and _uploaders.get(row.id) != _CURATED_AUTHOR
+            not _is_curated_repo(row.id)
+            and _uploaders.get(row.id) not in _CURATED_AUTHORS
         ):
             continue
         parsed = parse_build_name(row.id)
-        if parsed is None or parsed[1] not in _RETENTION:
+        if parsed is None or parsed.level not in _RETENTION:
             continue
         if _EXCLUDED_TAGS & set(getattr(row, "tags", None) or ()):
             continue
         if getattr(row, "pipeline_tag", None) not in _CHAT_PIPELINES:
             continue
-        groups.setdefault(parsed[0], []).append((row, parsed))
+        groups.setdefault(parsed.family, []).append((row, parsed))
 
     # Separate slots, so slow table reads do not hold back the family configs.
     config_slots = asyncio.Semaphore(_FAMILY_FETCH_CONCURRENCY)
@@ -1062,7 +1230,11 @@ async def recommendations(memory_settings: Any) -> dict:
     now = scenarios["now"]
     static = _static_ceiling(memory, memory.tier)
     sections = build_sections(
-        families, scenarios, device["bandwidth_gbps"], device["prefers_fp16"]
+        families,
+        scenarios,
+        device["bandwidth_gbps"],
+        device["prefers_fp16"],
+        nax_capable=device["nax_capable"],
     )
     metal_binds = memory.guard_enabled and 0 < now.metal_cap < static
     return {
