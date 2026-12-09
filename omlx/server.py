@@ -928,6 +928,7 @@ else:
             ui_language=configured_ui_language,
             main_api_key=configured_api_key,
             custom_theme=configured_custom_theme,
+            accepts_keyless_api=_accepts_requests_without_key,
         )
     )
     # Before admin_router so the page routes keep their original order.

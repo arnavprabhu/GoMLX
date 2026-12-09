@@ -87,3 +87,32 @@ def test_chat_sidebar_model_settings_use_i18n_keys():
     ]
     for literal in hardcoded:
         assert literal not in html
+
+
+def test_chat_empty_states_and_auth_headers_contract():
+    html = _chat_template()
+    en = json.loads(
+        (Path(__file__).resolve().parents[1] / "omlx_web/i18n/en.json").read_text(
+            encoding="utf-8"
+        )
+    )
+
+    new_keys = [
+        "chat.models_empty_title",
+        "chat.models_empty_description",
+        "chat.models_empty_non_chat_description",
+        "chat.models_error_title",
+        "chat.models_error_description",
+        "chat.models_error_status",
+        "chat.models_open_models",
+        "chat.models_retry",
+        "chat.composer.no_model_loaded",
+        "chat.composer.loading_models",
+    ]
+    for key in new_keys:
+        assert key in en
+        assert key in html
+
+    assert "alert(window.t('chat.error.incorrect_api_key'))" not in html
+    assert "'Authorization': `Bearer ${this.getApiKey()}`" not in html
+    assert "/admin/dashboard?tab=models&modelsTab=downloader" in html
