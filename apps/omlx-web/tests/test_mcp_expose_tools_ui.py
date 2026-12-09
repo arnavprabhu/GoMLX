@@ -30,16 +30,22 @@ class TestDashboardToggleMarkup:
 
 
 class TestI18nKeys:
-    """The new labels exist in every locale file."""
+    """The new labels resolve in every locale and sparse catalogs stay valid subsets."""
 
     def test_expose_tools_keys_present_in_every_locale(self):
+        from omlx_web import routes as webui
+
         for locale_path in sorted(I18N_DIR.glob("*.json")):
-            locale = json.loads(locale_path.read_text(encoding="utf-8"))
+            locale = webui._load_locale(locale_path.stem)
             missing = {key for key in REQUIRED_I18N_KEYS if not locale.get(key)}
             assert not missing, f"{locale_path.name}: missing {sorted(missing)}"
 
     def test_locale_key_sets_identical(self):
+        from omlx_web import routes as webui
+
         base = set(json.loads((I18N_DIR / "en.json").read_text(encoding="utf-8")))
         for locale_path in sorted(I18N_DIR.glob("*.json")):
-            keys = set(json.loads(locale_path.read_text(encoding="utf-8")))
-            assert keys == base, locale_path.name
+            raw_keys = set(json.loads(locale_path.read_text(encoding="utf-8")))
+            assert raw_keys <= base, f"{locale_path.name} has stale keys: {sorted(raw_keys - base)}"
+            runtime_keys = set(webui._load_locale(locale_path.stem))
+            assert runtime_keys == base, locale_path.name

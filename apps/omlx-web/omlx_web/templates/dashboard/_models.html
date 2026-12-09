@@ -1119,15 +1119,15 @@
                                         <select x-model="symPreset"
                                                 @change="if ((symPreset === 'dense_w6s' || symPreset === 'dense_w8s') && !symSourceModels().some(m => m.path === oqSelectedModelPath)) oqSelectedModelPath = ''"
                                                 class="w-full px-4 py-2.5 bg-white border border-neutral-300 rounded-lg text-sm text-neutral-900 focus:outline-none focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
-                                            <option value="w6s">W6S — Beats FP8 (GS=128)</option>
-                                            <option value="w8s">W8S — Max Quality &amp; Prefill</option>
-                                            <option value="hybrid_w6_w4">Hybrid W6/W4</option>
-                                            <option value="hybrid_w8_w4">Hybrid W8/W4</option>
-                                            <option value="moe_w6_w4">MoE W6/W4 (SymSwitchLinear)</option>
-                                            <option value="moe_w8_w4">MoE W8/W4 (SymSwitchLinear)</option>
-                                            <option value="w4s">W4S — Fastest Decode</option>
-                                            <option value="dense_w6s">Dense W6S (Hybrid MLX MoE)</option>
-                                            <option value="dense_w8s">Dense W8S (Hybrid MLX MoE)</option>
+                                            <option value="w6s">{{ t('models.oq.sym_preset.w6s') }}</option>
+                                            <option value="w8s">{{ t('models.oq.sym_preset.w8s') }}</option>
+                                            <option value="hybrid_w6_w4">{{ t('models.oq.sym_preset.hybrid_w6_w4') }}</option>
+                                            <option value="hybrid_w8_w4">{{ t('models.oq.sym_preset.hybrid_w8_w4') }}</option>
+                                            <option value="moe_w6_w4">{{ t('models.oq.sym_preset.moe_w6_w4') }}</option>
+                                            <option value="moe_w8_w4">{{ t('models.oq.sym_preset.moe_w8_w4') }}</option>
+                                            <option value="w4s">{{ t('models.oq.sym_preset.w4s') }}</option>
+                                            <option value="dense_w6s">{{ t('models.oq.sym_preset.dense_w6s') }}</option>
+                                            <option value="dense_w8s">{{ t('models.oq.sym_preset.dense_w8s') }}</option>
                                         </select>
                                     </div>
                                     <!-- Start Button -->

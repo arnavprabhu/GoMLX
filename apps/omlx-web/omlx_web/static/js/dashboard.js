@@ -8118,18 +8118,21 @@
             },
 
             symPresetLabel(preset) {
-                const labels = {
-                    w6s: 'GoMLX W6S (Beats FP8)',
-                    w8s: 'GoMLX W8S (Max Quality)',
-                    hybrid_w6_w4: 'GoMLX Hybrid W6/W4',
-                    hybrid_w8_w4: 'GoMLX Hybrid W8/W4',
-                    moe_w6_w4: 'GoMLX MoE W6/W4 (Switch)',
-                    moe_w8_w4: 'GoMLX MoE W8/W4 (Switch)',
-                    w4s: 'GoMLX W4S (Fastest)',
-                    dense_w6s: 'GoMLX Dense W6S (Hybrid MoE)',
-                    dense_w8s: 'GoMLX Dense W8S (Hybrid MoE)',
-                };
-                return labels[preset] || preset;
+                const knownPresets = [
+                    'w6s',
+                    'w8s',
+                    'hybrid_w6_w4',
+                    'hybrid_w8_w4',
+                    'moe_w6_w4',
+                    'moe_w8_w4',
+                    'w4s',
+                    'dense_w6s',
+                    'dense_w8s',
+                ];
+                if (knownPresets.includes(preset)) {
+                    return window.t(`models.oq.sym_preset_short.${preset}`);
+                }
+                return preset;
             },
 
             symSelectedModelHasExperts() {

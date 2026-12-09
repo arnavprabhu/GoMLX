@@ -48,6 +48,21 @@ templates.env.globals["static"] = _static_version
 
 # i18n defaults (English). _sync_locale() switches them per render.
 _i18n_dir = Path(__file__).parent / "i18n"
+COMPLETE_COVERAGE_THRESHOLD = 85
+SUPPORTED_LANGUAGES: tuple[str, ...] = (
+    "en",
+    "de",
+    "zh",
+    "zh-TW",
+    "ko",
+    "ja",
+    "ru",
+    "es",
+    "fr",
+    "pt-BR",
+    "cs",
+    "it",
+)
 _en_locale: dict = {}
 try:
     _en_locale = json.loads((_i18n_dir / "en.json").read_text(encoding="utf-8"))
@@ -57,6 +72,59 @@ templates.env.globals["t"] = lambda key: _en_locale.get(key, key)
 templates.env.globals["custom_theme"] = lambda: None
 templates.env.globals["locale_json"] = json.dumps(_en_locale, ensure_ascii=False)
 templates.env.globals["current_lang"] = "en"
+
+
+def _compute_locale_coverage() -> dict[str, dict]:
+    """Compute per-locale translation coverage against _en_locale from _i18n_dir."""
+    total = len(_en_locale)
+    coverage: dict[str, dict] = {}
+    for lang in SUPPORTED_LANGUAGES:
+        if lang == "en":
+            translated = total
+            percent = 100 if total else 0
+        else:
+            path = _i18n_dir / f"{lang}.json"
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                raw = {}
+            translated = sum(1 for key in raw if key in _en_locale)
+            percent = round((translated / total) * 100) if total else 0
+        coverage[lang] = {
+            "code": lang,
+            "translated": translated,
+            "total": total,
+            "percent": percent,
+            "complete": percent >= COMPLETE_COVERAGE_THRESHOLD,
+        }
+    return coverage
+
+
+def _split_locale_groups(
+    coverage: dict[str, dict],
+) -> tuple[list[dict], list[dict]]:
+    """Split locales into Complete (>= threshold) and Partial (< threshold) groups."""
+    complete = [item for item in coverage.values() if item["complete"]]
+    partial = [item for item in coverage.values() if not item["complete"]]
+    # Keep English first in Complete, then order remaining locales by coverage descending.
+    complete.sort(key=lambda item: (item["code"] != "en", -item["percent"], item["code"]))
+    partial.sort(key=lambda item: (-item["percent"], item["code"]))
+    return complete, partial
+
+
+def _refresh_coverage_globals(current_lang: str) -> None:
+    """Populate template globals with live coverage metadata for all locales."""
+    coverage = _compute_locale_coverage()
+    complete, partial = _split_locale_groups(coverage)
+    templates.env.globals["locale_coverage"] = coverage
+    templates.env.globals["complete_locales"] = complete
+    templates.env.globals["partial_locales"] = partial
+    templates.env.globals["current_locale_coverage"] = coverage.get(
+        current_lang, coverage["en"]
+    )
+
+
+_refresh_coverage_globals("en")
 
 
 def _load_locale(language: str) -> dict:
@@ -94,6 +162,7 @@ def _sync_locale() -> None:
     templates.env.globals["t"] = _make_t(locale)
     templates.env.globals["locale_json"] = json.dumps(locale, ensure_ascii=False)
     templates.env.globals["current_lang"] = lang
+    _refresh_coverage_globals(lang)
 
 
 def set_host(host: WebUIHost) -> None:

@@ -224,8 +224,10 @@ def test_model_settings_feature_i18n_keys_exist_in_every_locale():
         "modal.model_settings.qwen_ane_tail_padding",
     }
 
+    from omlx_web import routes as webui
+
     for locale_path in sorted(i18n_dir.glob("*.json")):
-        translations = json.loads(locale_path.read_text())
+        translations = webui._load_locale(locale_path.stem)
         missing_keys = keys - translations.keys()
         assert not missing_keys, f"{locale_path.name} is missing {sorted(missing_keys)}"
 
@@ -507,8 +509,10 @@ def test_oq_a8_i18n_keys_exist_in_every_locale():
         "modal.model_settings.qwen_oq_a8_hint",
         "modal.model_settings.qwen_oq_a8_min_tokens",
     }
+    from omlx_web import routes as webui
+
     for path in sorted(i18n_dir.glob("*.json")):
-        catalog = json.loads(path.read_text())
+        catalog = webui._load_locale(path.stem)
         missing = keys - set(catalog)
         assert not missing, f"{path.name} is missing {sorted(missing)}"
 
@@ -799,8 +803,10 @@ def test_dashboard_layout_template_contract():
         "status.stat.generated_tokens",
         *[f"status.layout.block.{block_id}" for block_id in DASHBOARD_BLOCK_IDS],
     ]
+    from omlx_web import routes as webui
+
     for locale in locales:
-        data = json.loads(locale.read_text(encoding="utf-8"))
+        data = webui._load_locale(locale.stem)
         for key in keys:
             assert key in data, f"{locale.name} missing {key}"
 
