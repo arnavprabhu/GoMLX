@@ -179,6 +179,133 @@ def test_qwen35_yarn_factor_and_config_injection_invariants(
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+@settings(max_examples=25)
+@given(
+    global_mask=st.lists(st.booleans(), min_size=2, max_size=16).filter(
+        lambda mask: any(mask) and not all(mask)
+    ),
+    kv_format=st.sampled_from(["bf16", "int8"]),
+)
+def test_qwen4_global_attention_layer_type_parity(
+    global_mask: list[bool],
+    kv_format: str,
+) -> None:
+    from omlx.engine.splash import _kv_bytes_per_token
+    from omlx.memory_monitor import make_prefill_memory_profile
+    from omlx.model_settings import GLOBAL_ATTENTION_LAYER_TYPES
+    from omlx.oq import _global_attention_layers
+    from omlx.patches.mlx_vlm_qwen4_exp_compat import apply_mlx_vlm_qwen4_exp_compat_patch
+
+    apply_mlx_vlm_qwen4_exp_compat_patch()
+    from mlx_vlm.models.qwen4_exp.config import TextConfig
+
+    num_layers = len(global_mask)
+    expected_indices = {i for i, is_global in enumerate(global_mask) if is_global}
+    expected_qsa_count = len(expected_indices)
+    expected_normalized = [
+        "qwen_sparse_attention" if is_global else "linear_attention"
+        for is_global in global_mask
+    ]
+    first_linear_one_indexed = next(
+        i + 1 for i, is_global in enumerate(global_mask) if not is_global
+    )
+
+    kv_results: list[int] = []
+    profile_counts: list[int] = []
+    oq_indices: list[set[int]] = []
+
+    for global_kind in sorted(GLOBAL_ATTENTION_LAYER_TYPES):
+        schedule = [
+            global_kind if is_global else "linear_attention" for is_global in global_mask
+        ]
+        params = {
+            "model_type": "qwen4_exp_text",
+            "hidden_size": 32,
+            "num_hidden_layers": num_layers,
+            "num_attention_heads": 4,
+            "linear_num_value_heads": 4,
+            "linear_num_key_heads": 2,
+            "linear_key_head_dim": 8,
+            "linear_value_head_dim": 8,
+            "linear_conv_kernel_dim": 3,
+            "num_experts": 4,
+            "num_experts_per_tok": 2,
+            "shared_expert_intermediate_size": 16,
+            "moe_intermediate_size": 16,
+            "rms_norm_eps": 1e-6,
+            "vocab_size": 64,
+            "num_key_value_heads": 2,
+            "max_position_embeddings": 128,
+            "hc_count": 2,
+            "hc_lowrank": 8,
+            "head_dim": 8,
+            "layer_types": list(schedule),
+            "full_attention_interval": 4,
+            "ple_layer_ids": [first_linear_one_indexed],
+            "ple_embed_dim": 32,
+            "ple_conv_kernel_size": 3,
+            "ngram_size": 3,
+            "heads_per_ngram": 2,
+            "ngram_vocab_size_base": 17,
+            "make_ngram_vocab_size_divisible_by": 4,
+            "split_ngram_parts": 4,
+            "indexer_n_heads": 2,
+            "indexer_kv_heads": 1,
+            "indexer_head_dim": 8,
+            "indexer_budget": 8,
+            "indexer_compress_ratio": 2,
+            "eos_token_id": 1,
+            "rope_parameters": {
+                "rope_type": "default",
+                "mrope_section": [2, 1, 1],
+                "rope_theta": 10_000,
+                "partial_rotary_factor": 1.0,
+            },
+        }
+        direct = TextConfig(**params)
+        from_dict = TextConfig.from_dict(params)
+        assert direct.layer_types == expected_normalized
+        assert from_dict.layer_types == expected_normalized
+
+        profile = make_prefill_memory_profile(
+            SimpleNamespace(
+                model_type="qwen4_exp",
+                num_hidden_layers=num_layers,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                head_dim=8,
+                indexer_n_heads=2,
+                indexer_head_dim=8,
+                indexer_budget=8,
+                indexer_compress_ratio=2,
+                full_attention_interval=4,
+                layer_types=schedule,
+            ),
+            compute_dtype_size=2,
+        )
+        assert profile is not None
+        profile_counts.append(profile.qsa_layers)
+
+        kv_results.append(
+            _kv_bytes_per_token(
+                {
+                    "model_type": "qwen4_exp_text",
+                    "num_hidden_layers": num_layers,
+                    "full_attention_interval": 4,
+                    "num_key_value_heads": 2,
+                    "head_dim": 8,
+                    "layer_types": schedule,
+                },
+                kv_format,
+            )
+        )
+        oq_indices.append(_global_attention_layers({"layer_types": schedule}))
+
+    assert profile_counts == [expected_qsa_count] * len(GLOBAL_ATTENTION_LAYER_TYPES)
+    assert len(set(kv_results)) == 1
+    assert all(indices == expected_indices for indices in oq_indices)
+
+
 # ---------------------------------------------------------------------------
 # Family 11.4: Upstream mlx-lm/mlx-vlm Runtime Patches & KV Capacity
 # ---------------------------------------------------------------------------

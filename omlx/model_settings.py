@@ -52,6 +52,10 @@ MOE_OFFLOAD_MTP_MODEL_TYPES = (
 
 QWEN4_EXP_MODEL_TYPES = frozenset({"qwen4_exp", "qwen4_moe"})
 
+GLOBAL_ATTENTION_LAYER_TYPES = frozenset(
+    {"full_attention", "indexed_attention", "qwen_sparse_attention"}
+)
+
 
 def is_qwen4_exp_model_type(model_type: str | None) -> bool:
     """True for checkpoints served by the vendored Qwen4-Exp implementation."""
