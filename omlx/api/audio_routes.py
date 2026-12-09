@@ -724,26 +724,43 @@ def _lfm3_speech(engine):
     return engine.speech if isinstance(engine, VLMBatchedEngine) else None
 
 
+def _rejects_ws_origin(websocket: WebSocket) -> bool:
+    from omlx.admin.auth import is_local_origin
+    from omlx.server import (
+        _accepts_requests_without_key,
+        allows_unauthenticated_inference,
+    )
+
+    return (
+        not allows_unauthenticated_inference()
+        and _accepts_requests_without_key()
+        and not is_local_origin(websocket)
+    )
+
+
 def _verify_ws_api_key(websocket: WebSocket, api_key: Optional[str]) -> bool:
     """Verify an in-band API key, including the manual inference opt-in.
 
     WebSocket connections from browsers cannot carry an Authorization
     header, so the key arrives inside the {"type": "start"} message.
     """
-    from omlx.server import _server_state, allows_unauthenticated_inference
+    from omlx.admin.auth import check_api_key, is_local_origin, verify_any_api_key
+    from omlx.server import (
+        _accepts_requests_without_key,
+        _server_state,
+        allows_unauthenticated_inference,
+    )
 
     if allows_unauthenticated_inference():
         return True
+    if _accepts_requests_without_key() and is_local_origin(websocket):
+        return True
     if _server_state.api_key is None:
-        return True
-    gs = _server_state.global_settings
-    if gs is not None and gs.auth.skip_api_key_verification:
-        return True
+        return False
     if not api_key or not isinstance(api_key, str):
         return False
 
-    from omlx.admin.auth import check_api_key, verify_any_api_key
-
+    gs = _server_state.global_settings
     sub_keys = gs.auth.sub_keys if gs is not None else []
     return check_api_key(
         websocket,
@@ -763,6 +780,9 @@ async def realtime_transcription(websocket: WebSocket) -> None:
       client → {"type": "stop"} (or closes the socket to abandon)
       server → remaining deltas, then {"type": "transcript.done", "text": ...}
     """
+    if _rejects_ws_origin(websocket):
+        await websocket.close(code=1008)
+        return
     await websocket.accept()
 
     async def _reject(detail: str, close_code: int = 1008) -> None:
@@ -1068,6 +1088,9 @@ async def realtime_voice(websocket: WebSocket, model: str | None = None) -> None
     with ``response.create``. There is no server turn detection; barge-in is
     ``response.cancel`` followed by ``conversation.item.truncate``.
     """
+    if _rejects_ws_origin(websocket):
+        await websocket.close(code=1008)
+        return
     offered = websocket.scope.get("subprotocols") or []
     await websocket.accept(subprotocol="realtime" if "realtime" in offered else None)
     send_lock = asyncio.Lock()
