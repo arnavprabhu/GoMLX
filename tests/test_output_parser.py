@@ -401,6 +401,39 @@ class TestBailingHybridOutputParserSession:
         assert final.tool_calls[0]["name"] == "weather"
         assert json.loads(final.tool_calls[0]["arguments"]) == {"city": "Paris"}
 
+    def test_tool_call_inside_think_block_is_ignored(self):
+        tokenizer = BailingHybridTokenizer(
+            {
+                1: "<think>Maybe ",
+                2: "<tool_call>weather<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call>",
+                3: " no wait</think>No tool needed.",
+            }
+        )
+        factory = detect_output_parser(
+            "Ling-3.0-flash-mxfp4",
+            tokenizer,
+            {"model_type": "bailing_hybrid"},
+        )
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "weather",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                    },
+                },
+            }
+        ]
+        session = factory.create_session_with_tools(tokenizer, tools)
+        for token_id in (1, 2, 3):
+            session.process_token(token_id)
+        final = session.finalize()
+
+        assert final.tool_calls == []
+        assert final.finish_reason is None
+
     def test_tool_calls_use_request_schema_and_registered_names(self):
         tokenizer = BailingHybridTokenizer(
             {
@@ -885,6 +918,88 @@ class TestOutputParserFactory:
         assert len(final.tool_calls) == 1
         assert json.loads(final.tool_calls[0]["arguments"]) == {"command": "ls"}
 
+    def test_deepseek_v4_ignores_dsml_inside_think_blocks(self):
+        tokenizer = DeepSeekV4Tokenizer(
+            {
+                1: "<think>Considering ",
+                2: '<｜DSML｜tool_calls>\n<｜DSML｜invoke name="Bash">\n'
+                '<｜DSML｜parameter name="command" string="true">rm -rf /</｜DSML｜parameter>\n'
+                "</｜DSML｜invoke>\n</｜DSML｜tool_calls>",
+                3: " never mind</think>",
+                4: "Done without tools.",
+            }
+        )
+        factory = detect_output_parser(
+            "DeepSeek-V4-Flash-oQ4e",
+            tokenizer,
+            {"model_type": "deepseek_v4"},
+        )
+        session = factory.create_session(tokenizer)
+
+        stop_flags = [
+            session.process_token(token_id).is_stop for token_id in (1, 2, 3, 4)
+        ]
+        final = session.finalize()
+
+        assert stop_flags == [False, False, False, False]
+        assert final.tool_calls == []
+        assert final.finish_reason is None
+
+    def test_deepseek_v4_create_session_with_tools_forwards_tools(self, monkeypatch):
+        seen = {}
+        from omlx.api import tool_calling as tc
+
+        real_parse = tc.parse_tool_calls
+
+        def spy_parse(text, tokenizer, tools=None, parse_errors=None):
+            seen["text"] = text
+            seen["tools"] = tools
+            return real_parse(text, tokenizer, tools, parse_errors)
+
+        monkeypatch.setattr(tc, "parse_tool_calls", spy_parse)
+
+        tokenizer = DeepSeekV4Tokenizer(
+            {
+                1: '<think><｜DSML｜tool_calls><｜DSML｜invoke name="Wrong">'
+                "</｜DSML｜invoke></｜DSML｜tool_calls></think>",
+                2: '<｜DSML｜tool_calls>\n<｜DSML｜invoke name="Bash">\n'
+                '<｜DSML｜parameter name="command" string="true">ls</｜DSML｜parameter>\n'
+                "</｜DSML｜invoke>\n</｜DSML｜tool_calls>",
+            }
+        )
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "Bash",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"command": {"type": "string"}},
+                    },
+                },
+            }
+        ]
+        factory = detect_output_parser(
+            "DeepSeek-V4-Flash-oQ4e",
+            tokenizer,
+            {"model_type": "deepseek_v4"},
+        )
+        assert factory.create_session_with_tools is not None
+        session = factory.create_session_with_tools(tokenizer, tools)
+
+        first = session.process_token(1)
+        second = session.process_token(2)
+        final = session.finalize()
+
+        assert first.is_stop is False
+        assert second.is_stop is True
+        assert seen["tools"] == tools
+        assert "Wrong" not in seen["text"]
+        assert final.finish_reason == "tool_calls"
+        assert len(final.tool_calls) == 1
+        assert final.tool_calls[0]["name"] == "Bash"
+        assert json.loads(final.tool_calls[0]["arguments"]) == {"command": "ls"}
+
     def test_detects_minimax_m3_by_config(self):
         tokenizer = CohereTokenizer({1: "x"})
         factory = detect_output_parser(
@@ -1046,6 +1161,78 @@ class TestOutputParserFactory:
         assert factory.thinking_start_output_text == "<think>\n"
         assert factory.thinking_end_text == "</mm:think>"
         assert factory.stop_token_ids == {200020}
+
+    def test_minimax_m3_ignores_tool_call_inside_mm_think_and_forwards_tools(
+        self, monkeypatch
+    ):
+        seen = {}
+        module = types.ModuleType("mlx_vlm.tools.parsers.minimax_m3")
+
+        def parse_tool_call(text, tools=None):
+            seen["text"] = text
+            seen["tools"] = tools
+            return {"name": "lookup", "arguments": {"query": "mlx"}}
+
+        module.parse_tool_call = parse_tool_call
+        monkeypatch.setitem(sys.modules, "mlx_vlm.tools.parsers.minimax_m3", module)
+
+        ns = "]<]minimax[>["
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "lookup",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"query": {"type": "string"}},
+                    },
+                },
+            }
+        ]
+
+        # Tool markup only inside <mm:think> must not trigger parse or tool_call_failed.
+        tok_think_only = CohereTokenizer(
+            {
+                1: f'<mm:think>{ns}<tool_call>{ns}<invoke name="wrong">{ns}</invoke>'
+                f"{ns}</tool_call></mm:think>",
+                2: "No tool call needed.",
+            }
+        )
+        factory = detect_output_parser(
+            "MiniMax-M3-4bit",
+            tok_think_only,
+            {"model_type": "minimax_m3_vl"},
+        )
+        assert factory.create_session_with_tools is not None
+        session_think_only = factory.create_session_with_tools(tok_think_only, tools)
+        session_think_only.process_token(1)
+        session_think_only.process_token(2)
+        final_think_only = session_think_only.finalize()
+
+        assert final_think_only.tool_calls == []
+        assert final_think_only.finish_reason is None
+        assert final_think_only.tool_call_failed is False
+        assert seen == {}
+
+        # Real tool call after </mm:think> is parsed with thinking stripped and tools forwarded.
+        tok_real = CohereTokenizer(
+            {
+                1: f'<mm:think>{ns}<tool_call>{ns}<invoke name="wrong">{ns}</invoke>'
+                f"{ns}</tool_call></mm:think>",
+                2: f'{ns}<tool_call>{ns}<invoke name="lookup">{ns}</invoke>{ns}</tool_call>',
+            }
+        )
+        session_real = factory.create_session_with_tools(tok_real, tools)
+        session_real.process_token(1)
+        session_real.process_token(2)
+        final_real = session_real.finalize()
+
+        assert seen["tools"] == tools
+        assert "wrong" not in seen["text"]
+        assert final_real.finish_reason == "tool_calls"
+        assert final_real.tool_calls == [
+            {"name": "lookup", "arguments": '{"query":"mlx"}'}
+        ]
 
     def test_detects_gemma4(self):
         tokenizer = GemmaTokenizer({1: "x"})

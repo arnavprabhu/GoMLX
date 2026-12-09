@@ -231,6 +231,19 @@ def _is_minimax_m3_model(
     return "minimax" in lowered and "m3" in lowered
 
 
+def _thinking_delimiters(tokenizer: Any) -> tuple[str, str]:
+    think_start = getattr(tokenizer, "think_start", None)
+    think_end = getattr(tokenizer, "think_end", None)
+    if (
+        isinstance(think_start, str)
+        and isinstance(think_end, str)
+        and think_start
+        and think_end
+    ):
+        return think_start, think_end
+    return "<think>", "</think>"
+
+
 class _BaseToolFilterParserSession:
     """Shared detokenizer and dual ToolCallStreamFilter plumbing."""
 
@@ -317,10 +330,11 @@ class BailingHybridOutputParserSession(_BaseToolFilterParserSession):
         tool_calls: list[dict[str, str]] = []
         if self._tools:
             try:
-                from ..api.tool_calling import parse_tool_calls
+                from ..api.tool_calling import _strip_thinking_blocks, parse_tool_calls
 
+                parse_text = _strip_thinking_blocks(self._raw_text, self._tokenizer)
                 _, parsed_calls = parse_tool_calls(
-                    self._raw_text,
+                    parse_text,
                     self._tokenizer,
                     self._tools,
                 )
@@ -591,8 +605,14 @@ class DeepSeekV4OutputParserSession(_BaseToolFilterParserSession):
 
     _filter_label = "DeepSeek V4"
 
-    def __init__(self, tokenizer: Any, model_path: str | None = None):
+    def __init__(
+        self,
+        tokenizer: Any,
+        model_path: str | None = None,
+        tools: list[dict] | None = None,
+    ):
         super().__init__(tokenizer, model_path)
+        self._tools = tools
         self._tool_start = (
             getattr(tokenizer, "tool_call_start", None) or _DEEPSEEK_V4_TOOL_CALL_START
         )
@@ -602,14 +622,25 @@ class DeepSeekV4OutputParserSession(_BaseToolFilterParserSession):
         self._stopped = False
 
     def _trim_at_first_tool_block_end(self, text: str) -> tuple[str, bool]:
-        start_idx = text.find(self._tool_start)
-        if start_idx < 0:
-            return text, False
-        end_idx = text.find(self._tool_end, start_idx)
-        if end_idx < 0:
-            return text, False
-        cutoff = end_idx + len(self._tool_end)
-        return text[:cutoff], True
+        think_start, think_end = _thinking_delimiters(self._tokenizer)
+        pos = 0
+        while pos < len(text):
+            start_idx = text.find(self._tool_start, pos)
+            if start_idx < 0:
+                return text, False
+            think_idx = text.find(think_start, pos)
+            if 0 <= think_idx < start_idx:
+                close_idx = text.find(think_end, think_idx + len(think_start))
+                if close_idx < 0:
+                    return text, False
+                pos = close_idx + len(think_end)
+                continue
+            end_idx = text.find(self._tool_end, start_idx)
+            if end_idx < 0:
+                return text, False
+            cutoff = end_idx + len(self._tool_end)
+            return text[:cutoff], True
+        return text, False
 
     def process_token(self, token_id: int) -> OutputParserTokenResult:
         if self._stopped:
@@ -650,9 +681,12 @@ class DeepSeekV4OutputParserSession(_BaseToolFilterParserSession):
 
         tool_calls: list[dict[str, str]] = []
         try:
-            from ..api.tool_calling import parse_tool_calls
+            from ..api.tool_calling import _strip_thinking_blocks, parse_tool_calls
 
-            _, parsed_calls = parse_tool_calls(self._raw_text, self._tokenizer)
+            parse_text = _strip_thinking_blocks(self._raw_text, self._tokenizer)
+            _, parsed_calls = parse_tool_calls(
+                parse_text, self._tokenizer, self._tools
+            )
             for call in parsed_calls or []:
                 tool_calls.append(
                     {
@@ -677,8 +711,14 @@ class MiniMaxM3OutputParserSession(_BaseToolFilterParserSession):
 
     _filter_label = "MiniMax M3"
 
-    def __init__(self, tokenizer: Any, model_path: str | None = None):
+    def __init__(
+        self,
+        tokenizer: Any,
+        model_path: str | None = None,
+        tools: list[dict] | None = None,
+    ):
         super().__init__(tokenizer, model_path)
+        self._tools = tools
         self._stream_normalizer = _MiniMaxM3ProtocolNormalizer()
         self._visible_normalizer = _MiniMaxM3ProtocolNormalizer()
 
@@ -751,7 +791,11 @@ class MiniMaxM3OutputParserSession(_BaseToolFilterParserSession):
         )
 
         tool_calls: list[dict[str, str]] = []
-        if _MINIMAX_TOOL_CALL_START in self._raw_text:
+        from ..api.tool_calling import _strip_thinking_blocks
+
+        parse_text = _strip_thinking_blocks(self._raw_text, self._tokenizer)
+        has_tool_call = _MINIMAX_TOOL_CALL_START in parse_text
+        if has_tool_call:
             try:
                 from ..patches.mlx_vlm_minimax_m3_compat import (
                     apply_mlx_vlm_minimax_m3_compat_patch,
@@ -761,7 +805,11 @@ class MiniMaxM3OutputParserSession(_BaseToolFilterParserSession):
 
                 from mlx_vlm.tools.parsers.minimax_m3 import parse_tool_call
 
-                parsed = parse_tool_call(self._raw_text)
+                parsed = (
+                    parse_tool_call(parse_text, self._tools)
+                    if self._tools is not None
+                    else parse_tool_call(parse_text)
+                )
                 parsed_calls = parsed if isinstance(parsed, list) else [parsed]
                 tool_calls = [
                     {
@@ -781,8 +829,7 @@ class MiniMaxM3OutputParserSession(_BaseToolFilterParserSession):
             visible_text=visible_text,
             tool_calls=tool_calls,
             finish_reason="tool_calls" if tool_calls else None,
-            tool_call_failed=not tool_calls
-            and _MINIMAX_TOOL_CALL_START in self._raw_text,
+            tool_call_failed=not tool_calls and has_tool_call,
         )
 
 
@@ -1534,6 +1581,13 @@ def detect_output_parser(
                 session_tokenizer,
                 model_path=session_model_path,
             ),
+            create_session_with_tools=lambda session_tokenizer, tools: (
+                DeepSeekV4OutputParserSession(
+                    session_tokenizer,
+                    model_path=session_model_path,
+                    tools=tools,
+                )
+            ),
             stop_token_ids=set(),
             protocol_marker_texts=(
                 _DEEPSEEK_V4_TOOL_CALL_START,
@@ -1634,6 +1688,13 @@ def detect_output_parser(
             create_session=lambda session_tokenizer: MiniMaxM3OutputParserSession(
                 session_tokenizer,
                 model_path=session_model_path,
+            ),
+            create_session_with_tools=lambda session_tokenizer, tools: (
+                MiniMaxM3OutputParserSession(
+                    session_tokenizer,
+                    model_path=session_model_path,
+                    tools=tools,
+                )
             ),
             stop_token_ids=minimax_stop_ids,
             thinking_start_text=_MINIMAX_THINK_START,

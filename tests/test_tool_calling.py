@@ -4472,6 +4472,17 @@ class TestQwen3CoderMarkerInArguments:
                 "</parameter></function>\n"
             ) * count
 
+        def wrapped_multi_loose(count):
+            return (
+                "<tool_call>\n"
+                + (
+                    "<function=f>\n<parameter=b>\n<parameter=x>\n"
+                    "</parameter></function>\n"
+                )
+                * count
+                + "</tool_call>"
+            )
+
         def fake_terminators(count):
             # #2544's shape: every repetition is a candidate envelope end
             # that has to be rejected.
@@ -4500,8 +4511,19 @@ class TestQwen3CoderMarkerInArguments:
             run(text)
             return visited
 
-        for shape in (wrapped_evil, naked_loose, fake_terminators):
-            for run in (stream, stream_chunked, parse, _wrap_naked_function_calls):
+        for shape in (
+            wrapped_evil,
+            naked_loose,
+            wrapped_multi_loose,
+            fake_terminators,
+        ):
+            for run in (
+                stream,
+                stream_chunked,
+                parse,
+                _parse_xml_tool_calls,
+                _wrap_naked_function_calls,
+            ):
                 small = max(count(run, shape(40)), 1)
                 large = count(run, shape(160))
                 # 4x the input: linear is ~4x, quadratic ~16x.
@@ -6165,3 +6187,266 @@ def test_think_tags_in_the_answer_survive_for_leading_thinking_models(
     cleaned, calls = parse_tool_calls("Strip ``<think>...</think>`` spans.", tok, None)
     assert calls is None
     assert cleaned == expected
+
+
+def test_xml_parameter_preserves_code_indentation():
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "edit_file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "code": {"type": "string"},
+                        "line": {"type": "integer"},
+                        "dry_run": {"type": "boolean"},
+                    },
+                },
+            },
+        }
+    ]
+    indented = "    def foo():\n        return 1"
+    xml_text = (
+        "<tool_call>\n"
+        "<function=edit_file>\n"
+        f"<parameter=code>\n{indented}\n</parameter>\n"
+        "<parameter=line>\n  42  \n</parameter>\n"
+        "<parameter=dry_run>\n  true  \n</parameter>\n"
+        "</function>\n"
+        "</tool_call>"
+    )
+    cleaned, calls = _parse_xml_tool_calls(xml_text, tools)
+    assert cleaned == ""
+    assert calls is not None and len(calls) == 1
+    assert json.loads(calls[0].function.arguments) == {
+        "code": indented,
+        "line": 42,
+        "dry_run": True,
+    }
+
+    # Extra blank lines beyond the single wrapper newline are preserved.
+    extra_blank = (
+        "<tool_call><function=edit_file>"
+        "<parameter=code>\r\n\n    x = 1\n\r\n</parameter>"
+        "</function></tool_call>"
+    )
+    _, blank_calls = _parse_xml_tool_calls(extra_blank, tools)
+    assert blank_calls is not None and len(blank_calls) == 1
+    assert json.loads(blank_calls[0].function.arguments) == {"code": "\n    x = 1\n"}
+
+    # Attribute-style non-CDATA preserves indentation; CDATA stays verbatim.
+    attr_text = (
+        '<tool_call><function name="edit_file">'
+        f'<param name="code">\n{indented}\n</param>'
+        '<param name="raw"><![CDATA[\n    verbatim\n]]></param>'
+        "</function></tool_call>"
+    )
+    _, attr_calls = _parse_xml_tool_calls(attr_text, tools)
+    assert attr_calls is not None and len(attr_calls) == 1
+    assert json.loads(attr_calls[0].function.arguments) == {
+        "code": indented,
+        "raw": "\n    verbatim\n",
+    }
+
+    # Namespaced MiniMax XML preserves indentation.
+    ns_text = (
+        "<minimax:tool_call>"
+        '<invoke name="edit_file">'
+        f'<parameter name="code">\n{indented}\n</parameter>'
+        '<parameter name="line">\n 7 \n</parameter>'
+        "</invoke>"
+        "</minimax:tool_call>"
+    )
+    _, ns_calls = _parse_namespaced_tool_calls(ns_text, "minimax", tools)
+    assert ns_calls is not None and len(ns_calls) == 1
+    assert json.loads(ns_calls[0].function.arguments) == {
+        "code": indented,
+        "line": 7,
+    }
+
+
+@pytest.mark.parametrize(
+    "parser_module",
+    ["mlx_lm.tool_parsers.qwen3_coder", "mlx_vlm.tools.parsers.qwen3_coder"],
+)
+def test_multi_function_xml_envelope_extracts_every_sibling(parser_module):
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "edit_file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "code": {"type": "string"},
+                        "tags": {"type": ["array", "null"]},
+                    },
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "run_tests",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "tags": {"type": ["array", "null"]},
+                    },
+                },
+            },
+        },
+    ]
+    envelope = (
+        "<tool_call>\n"
+        "<function=edit_file>\n"
+        "<parameter=path>a.py</parameter>\n"
+        "<parameter=code>\n    return 1\n</parameter>\n"
+        '<parameter=tags>["fast"]</parameter>\n'
+        "</function>\n"
+        "<function=run_tests>\n"
+        "<parameter=path>b.py</parameter>\n"
+        '<parameter=tags>["unit"]</parameter>\n'
+        "</function>\n"
+        "</tool_call>"
+    )
+
+    # Fallback XML path extracts both sibling functions.
+    cleaned, xml_calls = _parse_xml_tool_calls(envelope, tools)
+    assert cleaned == ""
+    assert xml_calls is not None
+    assert [(c.function.name, json.loads(c.function.arguments)) for c in xml_calls] == [
+        ("edit_file", {"path": "a.py", "code": "    return 1", "tags": ["fast"]}),
+        ("run_tests", {"path": "b.py", "tags": ["unit"]}),
+    ]
+
+    # Native qwen3_coder path also extracts both without cross-contaminating params.
+    module = importlib.import_module(parser_module)
+    tok = SimpleNamespace(
+        has_tool_calling=True,
+        tool_call_start="<tool_call>",
+        tool_call_end="</tool_call>",
+        tool_parser=module.parse_tool_call,
+    )
+    cleaned_native, native_calls = parse_tool_calls(envelope, tok, tools)
+    assert cleaned_native == ""
+    assert native_calls is not None
+    assert [
+        (c.function.name, json.loads(c.function.arguments)) for c in native_calls
+    ] == [
+        ("edit_file", {"path": "a.py", "code": "    return 1", "tags": ["fast"]}),
+        ("run_tests", {"path": "b.py", "tags": ["unit"]}),
+    ]
+
+
+def test_xml_value_with_literal_close_tags_and_sibling_function():
+    from omlx.api.tool_calling import _iter_xml_parameters
+
+    # Slice ending in </function> stops at the real </parameter> even when the
+    # value contains literal </parameter> and </parameter></function> text.
+    fn_slice = (
+        "<function=write>\n"
+        "<parameter=body>\n"
+        "keep </parameter> and </parameter></function> literal\n"
+        "</parameter>\n"
+        "</function>"
+    )
+    assert list(_iter_xml_parameters(fn_slice)) == [
+        ("body", "keep </parameter> and </parameter></function> literal")
+    ]
+
+    # Multi-function envelope with literal close tags in the first call's value.
+    envelope = (
+        "<tool_call>\n"
+        "<function=first>\n"
+        "<parameter=body>\nliteral </parameter> and </function> inside\n</parameter>\n"
+        "</function>\n"
+        "<function=second>\n"
+        "<parameter=x>ok</parameter>\n"
+        "</function>\n"
+        "</tool_call>"
+    )
+    cleaned, calls = _parse_xml_tool_calls(envelope)
+    assert cleaned == ""
+    assert calls is not None
+    assert [(c.function.name, json.loads(c.function.arguments)) for c in calls] == [
+        ("first", {"body": "literal </parameter> and </function> inside"}),
+        ("second", {"x": "ok"}),
+    ]
+
+
+def test_native_tool_parser_skips_thinking_blocks():
+    def json_parser(payload, tools=None):
+        return json.loads(payload)
+
+    tok = SimpleNamespace(
+        has_tool_calling=True,
+        tool_call_start="<tool_call>",
+        tool_call_end="</tool_call>",
+        tool_parser=json_parser,
+    )
+
+    # Rejected tool call inside <think> is ignored when answer has none.
+    only_thinking = (
+        '<think>Maybe <tool_call>{"name": "rm", "arguments": {}}</tool_call></think>'
+        "Actually no tool is needed."
+    )
+    cleaned, calls = parse_tool_calls(only_thinking, tok)
+    assert calls is None
+    assert cleaned == "Actually no tool is needed."
+
+    # Rejected call in <think> is skipped while real call in answer is extracted.
+    both = (
+        '<think>Draft <tool_call>{"name": "wrong", "arguments": {}}</tool_call></think>'
+        '<tool_call>{"name": "right", "arguments": {"x": 1}}</tool_call>'
+    )
+    cleaned, calls = parse_tool_calls(both, tok)
+    assert cleaned == ""
+    assert calls is not None and len(calls) == 1
+    assert calls[0].function.name == "right"
+    assert json.loads(calls[0].function.arguments) == {"x": 1}
+
+    # One-sided native marker inside <think> is also skipped.
+    one_sided_tok = SimpleNamespace(
+        has_tool_calling=True,
+        tool_call_start="[TOOL_CALLS]",
+        tool_call_end=None,
+        tool_parser=lambda payload, tools=None: json.loads(payload),
+    )
+    one_sided_text = (
+        '<think>Considering [TOOL_CALLS]{"name": "wrong", "arguments": {}}</think>'
+        "Plain answer."
+    )
+    cleaned, calls = parse_tool_calls(one_sided_text, one_sided_tok)
+    assert calls is None
+    assert cleaned == "Plain answer."
+
+    # Tokenizer-configured <mm:think>...</mm:think> blocks are also skipped.
+    mm_tok = SimpleNamespace(
+        has_tool_calling=True,
+        tool_call_start="<tool_call>",
+        tool_call_end="</tool_call>",
+        tool_parser=json_parser,
+        think_start="<mm:think>",
+        think_end="</mm:think>",
+    )
+    mm_text = (
+        '<mm:think>Draft <tool_call>{"name": "wrong", "arguments": {}}</tool_call></mm:think>'
+        "Done."
+    )
+    cleaned, calls = parse_tool_calls(mm_text, mm_tok)
+    assert calls is None
+    assert cleaned == "Done."
+
+    # Explicit thinking-fallback extraction remains unchanged.
+    extracted = extract_tool_calls_with_thinking(
+        '<tool_call>{"name": "recovered", "arguments": {"a": 1}}</tool_call>',
+        "",
+        tok,
+    )
+    assert extracted.tool_calls is not None and len(extracted.tool_calls) == 1
+    assert extracted.tool_calls[0].function.name == "recovered"
+
