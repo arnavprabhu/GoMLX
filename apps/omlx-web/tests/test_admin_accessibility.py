@@ -91,6 +91,11 @@ def test_the_step_below_xs_reaches_the_compiled_stylesheet():
     assert ".text-caption{font-size:10px}" in TAILWIND
 
 
+def test_minimum_target_size_utilities_reach_the_compiled_stylesheet():
+    assert ".min-w-6{min-width:1.5rem}" in TAILWIND
+    assert ".min-h-6{min-height:1.5rem}" in TAILWIND
+
+
 class _SwallowedTagParser(HTMLParser):
     def __init__(self):
         super().__init__()
