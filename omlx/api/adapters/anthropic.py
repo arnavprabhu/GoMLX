@@ -8,7 +8,7 @@ internal request/response format used by the inference engine.
 
 import json
 import uuid
-from typing import Any, List, Optional
+from typing import Any, Optional
 
 from .base import (
     BaseAdapter,

@@ -5,7 +5,7 @@ import json
 import logging
 import random
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Optional
 
 from .base import BaseBenchmark
 from .datasets import deterministic_sample, load_jsonl, stratified_sample

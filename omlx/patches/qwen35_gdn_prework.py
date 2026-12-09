@@ -398,7 +398,6 @@ def _build_qwen4_step_source(verify: bool) -> str:
     """Build fused GDN prework+recurrence+normgate source for single-step or S-step verify."""
     step_sz = "S" if verify else "1"
     loop_hdr = "    for (uint t = 0; t < uint(S); ++t) {" if verify else ""
-    loop_ftr = ""
     t_idx = "t" if verify else "0"
     if verify:
         extra_decls = """

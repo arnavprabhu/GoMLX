@@ -9,7 +9,7 @@ providing non-blocking output collection with intelligent aggregation.
 
 import asyncio
 from dataclasses import dataclass, replace
-from typing import List, Optional
+from typing import Optional
 
 from .request import RequestOutput
 

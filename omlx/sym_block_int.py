@@ -255,7 +255,7 @@ def _hessian_refine_codes(
 ) -> mx.array:
     """Vectorized coordinate-descent rounding minimizing ``Tr((W - Wq) H (W - Wq)^T)``."""
     lo = -qmax if qmin is None else float(qmin)
-    N, G, B = int(wf.shape[0]), int(wf.shape[1]), int(wf.shape[2])
+    _, G, B = int(wf.shape[0]), int(wf.shape[1]), int(wf.shape[2])
     if hessian.shape != (G, B, B):
         raise ValueError(
             f"Expected hessian shape ({G}, {B}, {B}), got {hessian.shape}"

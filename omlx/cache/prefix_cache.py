@@ -2185,7 +2185,7 @@ class BlockAwarePrefixCache(CacheManager):
             "MiniMaxM3BatchKVCache",
         }
         max_seq_len = 0
-        for layer_idx, layer_state in enumerate(cache_data):
+        for layer_state in cache_data:
             try:
                 if "state" not in layer_state:
                     continue

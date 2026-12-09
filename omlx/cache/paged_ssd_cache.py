@@ -53,7 +53,6 @@ logger = logging.getLogger(__name__)
 # Check for MLX
 try:
     import mlx.core as mx
-    from mlx.utils import tree_flatten, tree_unflatten
 
     HAS_MLX = True
 except ImportError:

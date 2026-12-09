@@ -3569,7 +3569,7 @@ def multi_qmv(x: mx.array, layers) -> Optional[list]:
     if any((p[3], p[4]) != (bits, gs) for p in parts):
         return None
     rows = []
-    for w, s, b, _, _ in parts:
+    for w, s, _b, _, _ in parts:
         if w.ndim != 2 or w.shape[1] * 32 // bits != K or s.dtype != x.dtype:
             return None
         rows.append(w.shape[0])

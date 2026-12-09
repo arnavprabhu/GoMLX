@@ -143,7 +143,6 @@ from .api.openai_models import (
     DetokenizeRequest,
     DetokenizeResponse,
     ModelInfo,
-    ModelsResponse,
     PromptTokensDetails,
     TokenizeChatRequest,
     TokenizeRequest,

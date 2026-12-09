@@ -9,7 +9,6 @@ for better throughput when serving multiple concurrent requests.
 import asyncio
 import contextlib
 import copy
-import functools
 import logging
 import threading
 from collections.abc import AsyncIterator
