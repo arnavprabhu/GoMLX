@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Coverage verification for the 2,732-commit historical bug-to-property-test manifest."""
+"""Coverage verification for the historical bug-to-property-test manifest."""
 
 from __future__ import annotations
 
 import importlib
 import json
 import re
+import subprocess
 from pathlib import Path
 
+import pytest
 from hypothesis import is_hypothesis_test
 from hypothesis.stateful import RuleBasedStateMachine
 
@@ -15,6 +17,7 @@ _PROP_DIR = Path(__file__).resolve().parent
 _REPO_ROOT = _PROP_DIR.parents[1]
 _MANIFEST_PATH = _PROP_DIR / "bug_catalog_manifest.json"
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_FIX_COMMIT_RE = re.compile(r"^fix(\([^)]*\))?!?:", re.IGNORECASE)
 
 
 def _resolve_node_target(node_id: str) -> tuple[object, object]:
@@ -48,20 +51,38 @@ def _is_real_hypothesis_target(mod: object, obj: object, node_id: str) -> bool:
     return is_hypothesis_test(obj)
 
 
-def test_bug_catalog_manifest_covers_all_2732_commits_and_59_families() -> None:
+def _require_full_git_repo() -> None:
+    if not (_REPO_ROOT / ".git").exists():
+        pytest.skip("Git repository metadata (.git) is not available")
+    try:
+        res = subprocess.run(
+            ["git", "rev-parse", "--is-shallow-repository"],
+            cwd=_REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except FileNotFoundError:
+        pytest.skip("git executable is not available")
+    if res.returncode != 0:
+        pytest.skip(f"Unable to query git repository: {res.stderr.strip()}")
+    if res.stdout.strip().lower() == "true":
+        pytest.skip("Skipping full-history manifest check in shallow clone")
+
+
+def test_bug_catalog_manifest_covers_all_commits_and_families() -> None:
     manifest = json.loads(_MANIFEST_PATH.read_text(encoding="utf-8"))
     metadata = manifest["metadata"]
     families = manifest["families"]
     commits = manifest["commits"]
 
-    assert metadata["total_commits"] == 2732
-    assert metadata["total_families"] == 59
-    assert metadata["total_subsystems"] == 13
-    assert len(commits) == 2732
-    assert len(families) == 59
+    assert commits, "Manifest commits map must not be empty"
+    assert families, "Manifest families map must not be empty"
 
     subsystems = {entry["subsystem"] for entry in families.values()}
-    assert len(subsystems) == 13
+    assert metadata["total_commits"] == len(commits)
+    assert metadata["total_families"] == len(families)
+    assert metadata["total_subsystems"] == len(subsystems)
 
     seen_families: set[str] = set()
     referenced_node_ids: set[str] = set()
@@ -92,3 +113,49 @@ def test_bug_catalog_manifest_covers_all_2732_commits_and_59_families() -> None:
             assert _is_real_hypothesis_target(mod, target, node_id), (
                 f"{node_id} is not a Hypothesis test or RuleBasedStateMachine"
             )
+
+
+def test_bug_catalog_manifest_covers_all_git_fix_commits() -> None:
+    _require_full_git_repo()
+    commits = json.loads(_MANIFEST_PATH.read_text(encoding="utf-8"))["commits"]
+
+    res = subprocess.run(
+        ["git", "log", "--format=%H %s"],
+        cwd=_REPO_ROOT,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=True,
+    )
+    unmapped: list[tuple[str, str]] = []
+    for line in res.stdout.splitlines():
+        sha, _, subject = line.partition(" ")
+        if _FIX_COMMIT_RE.match(subject) and sha not in commits:
+            unmapped.append((sha, subject))
+
+    assert not unmapped, (
+        f"{len(unmapped)} unmapped fix commit(s) missing from bug_catalog_manifest.json:\n"
+        + "\n".join(f"  {sha} {subject}" for sha, subject in unmapped)
+    )
+
+
+def test_bug_catalog_manifest_has_no_phantom_shas() -> None:
+    _require_full_git_repo()
+    commits = json.loads(_MANIFEST_PATH.read_text(encoding="utf-8"))["commits"]
+
+    res = subprocess.run(
+        ["git", "rev-list", "--all"],
+        cwd=_REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    all_shas = set(res.stdout.splitlines())
+    phantom_shas = sorted(sha for sha in commits if sha not in all_shas)
+
+    assert not phantom_shas, (
+        f"{len(phantom_shas)} phantom SHA(s) in bug_catalog_manifest.json "
+        "absent from git rev-list --all:\n"
+        + "\n".join(f"  {sha}" for sha in phantom_shas)
+    )

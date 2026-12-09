@@ -596,7 +596,7 @@ See [docs/TESTING.md](docs/TESTING.md) for the full test layout and targeted sui
   ```bash
   python -m pytest tests/formal/   # requires z3-solver
   ```
-- **Historical bug property-based testing (`tests/property/`)**: **80 Hypothesis property tests and `RuleBasedStateMachine`s** across 10 modules mapping **100% of 2,732 historical bug-fix commits** across **13 subsystems / 59 families** via `tests/property/bug_catalog_manifest.json` (enforced by `tests/property/test_catalog_coverage.py`). Covers 3 newly uncovered and fixed bugs (`apply_min_p(0.0)`, `RealtimeTranscriptionSession.feed_pcm16` odd-byte chunks, and `BatchTurboQuantKVCache.filter` negative `_phys_end`).
+- **Historical bug property-based testing (`tests/property/`)**: **80 Hypothesis property tests and `RuleBasedStateMachine`s** across 10 modules mapping **100% of conventional `fix(...)` commits in git history** across **13 subsystems / 59 families** via `tests/property/bug_catalog_manifest.json` (enforced dynamically against live git history by `tests/property/test_catalog_coverage.py`). Covers 3 newly uncovered and fixed bugs (`apply_min_p(0.0)`, `RealtimeTranscriptionSession.feed_pcm16` odd-byte chunks, and `BatchTurboQuantKVCache.filter` negative `_phys_end`).
   ```bash
   python -m pytest tests/property/ # requires hypothesis
   ```
