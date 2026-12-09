@@ -191,12 +191,6 @@ def test_nax_tiles_deduplicated_mma():
 
 
 def test_turboquant_install_sdpa_hook_preserves_vlm_delegate(monkeypatch):
-    # Provide lightweight fake mlx / mlx_lm / mlx_vlm modules so this runs on any host.
-    fake_mlx = types.ModuleType("mlx")
-    fake_mx = types.ModuleType("mlx.core")
-    fake_mx.array = object
-    fake_mlx.core = fake_mx
-
     lm_calls = []
     vlm_calls = []
 
@@ -229,12 +223,7 @@ def test_turboquant_install_sdpa_hook_preserves_vlm_delegate(monkeypatch):
     fake_mlx_vlm.models = fake_mlx_vlm_models
     fake_mlx_vlm_models.base = fake_mlx_vlm_base
 
-    fake_tq_kv = types.ModuleType("omlx.turboquant_kv")
-    fake_tq_kv._state_length = lambda x: 0
-
     for name, mod in {
-        "mlx": fake_mlx,
-        "mlx.core": fake_mx,
         "mlx_lm": fake_mlx_lm,
         "mlx_lm.models": fake_mlx_lm_models,
         "mlx_lm.models.base": fake_mlx_lm_base,
@@ -244,50 +233,84 @@ def test_turboquant_install_sdpa_hook_preserves_vlm_delegate(monkeypatch):
         "mlx_vlm.models": fake_mlx_vlm_models,
         "mlx_vlm.models.base": fake_mlx_vlm_base,
         "mlx_vlm.models.fake_vlm": fake_mlx_vlm_sub,
-        "omlx.turboquant_kv": fake_tq_kv,
     }.items():
         monkeypatch.setitem(sys.modules, name, mod)
 
-    # Create lightweight package shells so importing omlx.patches.turboquant_attention
-    # does not trigger omlx/__init__.py heavy imports when mlx is absent.
-    omlx_pkg = types.ModuleType("omlx")
-    omlx_pkg.__path__ = [str(REPO_ROOT / "omlx")]
-    patches_pkg = types.ModuleType("omlx.patches")
-    patches_pkg.__path__ = [str(PATCHES_DIR)]
-    monkeypatch.setitem(sys.modules, "omlx", omlx_pkg)
-    monkeypatch.setitem(sys.modules, "omlx.patches", patches_pkg)
-    monkeypatch.delitem(sys.modules, "omlx.patches._shared_metal", raising=False)
-    monkeypatch.delitem(sys.modules, "omlx.patches.turboquant_attention", raising=False)
+    stubbed_mlx = False
+    try:
+        importlib.import_module("mlx.core")
+    except ImportError:
+        stubbed_mlx = True
 
-    tq = importlib.import_module("omlx.patches.turboquant_attention")
-    monkeypatch.setattr(tq, "_PATCHED", False)
-    monkeypatch.setattr(tq, "_unwrap_tq_cache", lambda cache: (None, None))
-    monkeypatch.setattr(tq, "_patch_update_eval_policy", lambda: None)
-    monkeypatch.setattr(tq, "_patch_vlm_target_verify_attention", lambda: None)
+    saved_omlx_mods: dict[str, types.ModuleType | None] = {}
+    if stubbed_mlx:
+        # Provide lightweight fake mlx / omlx shells only when mlx is absent
+        # (e.g. non-Apple-Silicon hosts), and restore sys.modules in finally so
+        # fake mlx.core never leaks into subsequent tests.
+        fake_mlx = types.ModuleType("mlx")
+        fake_mx = types.ModuleType("mlx.core")
+        fake_mx.array = object
+        fake_mlx.core = fake_mx
 
-    assert tq.apply_turboquant_attention_patch() is True
-    assert fake_mlx_lm_base.scaled_dot_product_attention is not lm_original_sdpa
-    assert fake_mlx_vlm_base.scaled_dot_product_attention is not vlm_original_sdpa
-    assert (
-        fake_mlx_lm_base.scaled_dot_product_attention
-        is not fake_mlx_vlm_base.scaled_dot_product_attention
-    )
-    assert (
-        fake_mlx_lm_sub.scaled_dot_product_attention
-        is fake_mlx_lm_base.scaled_dot_product_attention
-    )
-    assert (
-        fake_mlx_vlm_sub.scaled_dot_product_attention
-        is fake_mlx_vlm_base.scaled_dot_product_attention
-    )
+        fake_tq_kv = types.ModuleType("omlx.turboquant_kv")
+        fake_tq_kv._state_length = lambda x: 0
 
-    assert (
-        fake_mlx_lm_base.scaled_dot_product_attention("q_lm", "k", "v", None, 0.5, None)
-        == "lm-result"
-    )
-    assert (
-        fake_mlx_vlm_base.scaled_dot_product_attention("q_vlm", "k", "v", None, 0.25, None)
-        == "vlm-result"
-    )
-    assert lm_calls == [("q_lm", 0.5)]
-    assert vlm_calls == [("q_vlm", 0.25)]
+        omlx_pkg = types.ModuleType("omlx")
+        omlx_pkg.__path__ = [str(REPO_ROOT / "omlx")]
+        patches_pkg = types.ModuleType("omlx.patches")
+        patches_pkg.__path__ = [str(PATCHES_DIR)]
+
+        for name, mod in {
+            "mlx": fake_mlx,
+            "mlx.core": fake_mx,
+            "omlx": omlx_pkg,
+            "omlx.patches": patches_pkg,
+            "omlx.turboquant_kv": fake_tq_kv,
+        }.items():
+            monkeypatch.setitem(sys.modules, name, mod)
+
+        for mod_name in (
+            "omlx.patches._shared_metal",
+            "omlx.patches.turboquant_attention",
+        ):
+            saved_omlx_mods[mod_name] = sys.modules.pop(mod_name, None)
+
+    try:
+        tq = importlib.import_module("omlx.patches.turboquant_attention")
+        monkeypatch.setattr(tq, "_PATCHED", False)
+        monkeypatch.setattr(tq, "_unwrap_tq_cache", lambda cache: (None, None))
+        monkeypatch.setattr(tq, "_patch_update_eval_policy", lambda: None)
+        monkeypatch.setattr(tq, "_patch_vlm_target_verify_attention", lambda: None)
+
+        assert tq.apply_turboquant_attention_patch() is True
+        assert fake_mlx_lm_base.scaled_dot_product_attention is not lm_original_sdpa
+        assert fake_mlx_vlm_base.scaled_dot_product_attention is not vlm_original_sdpa
+        assert (
+            fake_mlx_lm_base.scaled_dot_product_attention
+            is not fake_mlx_vlm_base.scaled_dot_product_attention
+        )
+        assert (
+            fake_mlx_lm_sub.scaled_dot_product_attention
+            is fake_mlx_lm_base.scaled_dot_product_attention
+        )
+        assert (
+            fake_mlx_vlm_sub.scaled_dot_product_attention
+            is fake_mlx_vlm_base.scaled_dot_product_attention
+        )
+
+        assert (
+            fake_mlx_lm_base.scaled_dot_product_attention("q_lm", "k", "v", None, 0.5, None)
+            == "lm-result"
+        )
+        assert (
+            fake_mlx_vlm_base.scaled_dot_product_attention("q_vlm", "k", "v", None, 0.25, None)
+            == "vlm-result"
+        )
+        assert lm_calls == [("q_lm", 0.5)]
+        assert vlm_calls == [("q_vlm", 0.25)]
+    finally:
+        for mod_name, prev in saved_omlx_mods.items():
+            if prev is None:
+                sys.modules.pop(mod_name, None)
+            else:
+                sys.modules[mod_name] = prev
