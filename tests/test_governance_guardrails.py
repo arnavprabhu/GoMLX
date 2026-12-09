@@ -1,0 +1,357 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Tests for GoMLX CI governance guardrails and upstream drift detection."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_SCRIPTS_DIR = _REPO_ROOT / ".github" / "scripts"
+_POLICY_PATH = _REPO_ROOT / ".github" / "governance_policy.json"
+
+
+def _load_script_module(name: str, path: Path):
+    if str(_SCRIPTS_DIR) not in sys.path:
+        sys.path.insert(0, str(_SCRIPTS_DIR))
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_GUARDRAILS = _load_script_module("check_guardrails", _SCRIPTS_DIR / "check_guardrails.py")
+_DRIFT = _load_script_module("upstream_drift", _SCRIPTS_DIR / "upstream_drift.py")
+
+
+def _git(repo: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+def _init_repo(tmp_path: Path, initial_files: dict[str, str]) -> Path:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test User")
+    pyproject = (
+        '[tool.ruff]\n'
+        'line-length = 88\n'
+        'select = ["E", "F", "W", "I", "N", "UP", "B", "SIM"]\n'
+        'ignore = ["E501", "B905"]\n'
+        'extend-exclude = ["omlx/patches/*/vendor"]\n'
+        '\n'
+        '[tool.mypy]\n'
+        'python_version = "3.11"\n'
+        'warn_return_any = true\n'
+        'warn_unused_configs = true\n'
+        'ignore_missing_imports = true\n'
+    )
+    (repo / "pyproject.toml").write_text(pyproject, encoding="utf-8")
+    for rel, content in initial_files.items():
+        path = repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "initial")
+    return repo
+
+
+def test_governance_policy_matches_expected_baselines() -> None:
+    policy = json.loads(_POLICY_PATH.read_text(encoding="utf-8"))
+    denylist = policy["deleted_files_denylist"]
+    legacy_flags = policy["legacy_omlx_flags"]
+    protected = policy["protected_capabilities"]
+
+    assert len(denylist) == 32
+    assert len(set(denylist)) == 32
+    vendored = [p for p in denylist if "/vendor/" in p and p.startswith("omlx/patches/")]
+    assert len(vendored) == 30
+    assert (
+        "omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp/config.py"
+        in denylist
+    )
+
+    assert len(legacy_flags) == 75
+    assert len(set(legacy_flags)) == 75
+    assert "OMLX_PORT" in legacy_flags
+
+    assert set(protected.keys()) == {
+        "Metal 4 NAX kernels",
+        "FWHT-128 rotation",
+        "SymBlock",
+    }
+
+
+def test_governance_scripts_contain_no_suppressions_or_flags() -> None:
+    noqa_token = "#" + " noqa"
+    type_ignore_token = "#" + " type: ignore"
+    flag_prefix = "OMLX" + "_"
+    for script in (_SCRIPTS_DIR / "check_guardrails.py", _SCRIPTS_DIR / "upstream_drift.py"):
+        text = script.read_text(encoding="utf-8")
+        assert noqa_token not in text
+        assert type_ignore_token not in text
+        assert flag_prefix not in text
+
+
+def test_triage_js_links_point_to_gomlx_and_keep_ideas_upstream() -> None:
+    triage_text = (_SCRIPTS_DIR / "triage.js").read_text(encoding="utf-8")
+    assert (
+        "const CONTRIBUTING_URL = 'https://github.com/arnavprabhu/GoMLX/blob/main/docs/CONTRIBUTING.md';"
+        in triage_text
+    )
+    assert (
+        "const TEMPLATE_URL = 'https://github.com/arnavprabhu/GoMLX/blob/main/.github/pull_request_template.md';"
+        in triage_text
+    )
+    assert (
+        "const IDEAS_URL = 'https://github.com/jundot/omlx/discussions/categories/ideas';"
+        in triage_text
+    )
+
+
+def test_ratchet_blocks_new_suppressions_and_new_flags(tmp_path: Path) -> None:
+    repo = _init_repo(
+        tmp_path,
+        {
+            "omlx/example.py": (
+                "import os\n\n"
+                "def existing(x: int) -> int:\n"
+                "    return x + 1\n"
+            )
+        },
+    )
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    noqa_comment = "#" + " noqa: F401"
+    type_ignore_comment = "#" + " type: ignore[assignment]"
+    new_flag = "OMLX" + "_NEW_EXPERIMENTAL_SWITCH"
+    (repo / "omlx/example.py").write_text(
+        "import os\n\n"
+        "def existing(x: int) -> int:\n"
+        "    return x + 1\n\n"
+        f"UNUSED = 1  {noqa_comment}\n"
+        f"TYPED: int = 'bad'  {type_ignore_comment}\n"
+        f"FLAG = os.environ.get('{new_flag}')\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "add violations")
+
+    policy = _GUARDRAILS.load_policy(_POLICY_PATH)
+    result = _GUARDRAILS.run_checks(repo, policy, base=base_sha, head="HEAD", skip_tools=True)
+
+    assert result.failed
+    assert len(result.suppression_violations) == 2
+    assert any("omlx/example.py:6:" in v for v in result.suppression_violations)
+    assert any("omlx/example.py:7:" in v for v in result.suppression_violations)
+    assert len(result.flag_violations) == 1
+    assert f"omlx/example.py:8: new OMLX_* flag '{new_flag}'" in result.flag_violations[0]
+
+
+def test_ratchet_allows_legacy_flags_and_unchanged_file_errors(tmp_path: Path) -> None:
+    noqa_comment = "#" + " noqa: F401"
+    repo = _init_repo(
+        tmp_path,
+        {
+            "omlx/legacy.py": (
+                f"import sys  {noqa_comment}\n"
+                "import os\n\n"
+                "BAD_EXISTING: int = 'preexisting'\n\n"
+                "def helper(x: int) -> int:\n"
+                "    return x\n"
+            )
+        },
+    )
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    (repo / "omlx/legacy.py").write_text(
+        f"import sys  {noqa_comment}\n"
+        "import os\n\n"
+        "BAD_EXISTING: int = 'preexisting'\n\n"
+        "def helper(x: int) -> int:\n"
+        "    return x\n\n"
+        "def clean_addition() -> str:\n"
+        "    return os.environ.get('OMLX_PORT', '8000')\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "clean addition in legacy file")
+
+    policy = _GUARDRAILS.load_policy(_POLICY_PATH)
+    result = _GUARDRAILS.run_checks(repo, policy, base=base_sha, head="HEAD", skip_tools=False)
+
+    assert not result.failed
+    assert result.suppression_violations == []
+    assert result.flag_violations == []
+    assert result.ruff_violations == []
+    assert result.mypy_violations == []
+
+
+def test_diff_scoped_ruff_and_mypy_catch_new_errors(tmp_path: Path) -> None:
+    repo = _init_repo(
+        tmp_path,
+        {
+            "omlx/typed_mod.py": (
+                "def add(a: int, b: int) -> int:\n"
+                "    return a + b\n"
+            )
+        },
+    )
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    (repo / "omlx/typed_mod.py").write_text(
+        "import unused_module\n\n"
+        "def add(a: int, b: int) -> int:\n"
+        "    return a + b\n\n"
+        "def broken(x: int) -> int:\n"
+        "    return 'not-an-int'\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "introduce ruff and mypy errors")
+
+    policy = _GUARDRAILS.load_policy(_POLICY_PATH)
+    result = _GUARDRAILS.run_checks(repo, policy, base=base_sha, head="HEAD", skip_tools=False)
+
+    assert result.failed
+    assert any("omlx/typed_mod.py:1:" in v and "F401" in v for v in result.ruff_violations)
+    assert any("omlx/typed_mod.py:7:" in v and "return-value" in v for v in result.mypy_violations)
+
+
+def test_denylist_blocks_reintroduced_cf7d927d_file(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path, {"README.md": "hello\n"})
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    readded = repo / "omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp/config.py"
+    readded.parent.mkdir(parents=True, exist_ok=True)
+    readded.write_text("VALUE = 1\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "reintroduce vendored config")
+
+    policy = _GUARDRAILS.load_policy(_POLICY_PATH)
+    result = _GUARDRAILS.run_checks(repo, policy, base=base_sha, head="HEAD", skip_tools=True)
+
+    assert result.failed
+    assert result.denylist_violations == [
+        "omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp/config.py: "
+        "reintroduced file deleted in commit cf7d927d"
+    ]
+
+
+def test_protected_capability_summary_table(tmp_path: Path) -> None:
+    repo = _init_repo(
+        tmp_path,
+        {
+            "omlx/custom_kernels/nax_tiles.py": "TILE = 1\n",
+            "omlx/oq.py": "OQ = 1\n",
+            "omlx/sym_block_int.py": "SYM = 1\n",
+        },
+    )
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    (repo / "omlx/custom_kernels/nax_tiles.py").write_text("TILE = 2\n", encoding="utf-8")
+    (repo / "omlx/oq.py").write_text("OQ = 2\n", encoding="utf-8")
+    (repo / "omlx/sym_block_int.py").unlink()
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "touch protected capabilities")
+
+    policy = _GUARDRAILS.load_policy(_POLICY_PATH)
+    result = _GUARDRAILS.run_checks(repo, policy, base=base_sha, head="HEAD", skip_tools=True)
+
+    assert not result.failed
+    assert result.protected_impacts == [
+        ("Metal 4 NAX kernels", "modified", "omlx/custom_kernels/nax_tiles.py"),
+        ("FWHT-128 rotation", "modified", "omlx/oq.py"),
+        ("SymBlock", "deleted", "omlx/sym_block_int.py"),
+    ]
+    summary = _GUARDRAILS.format_markdown_summary(result)
+    assert "### Protected Capability Impact (Review Notice)" in summary
+    assert "| Metal 4 NAX kernels | `modified` | `omlx/custom_kernels/nax_tiles.py` |" in summary
+    assert "| FWHT-128 rotation | `modified` | `omlx/oq.py` |" in summary
+    assert "| SymBlock | `deleted` | `omlx/sym_block_int.py` |" in summary
+
+
+def test_upstream_drift_classifies_denylist_and_protected_overlaps(tmp_path: Path) -> None:
+    repo = _init_repo(
+        tmp_path,
+        {
+            "README.md": "base\n",
+            "omlx/oq.py": "OQ = 1\n",
+        },
+    )
+    _git(repo, "checkout", "-b", "upstream-main")
+
+    vendored_rel = "omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp/config.py"
+    vendored_path = repo / vendored_rel
+    vendored_path.parent.mkdir(parents=True, exist_ok=True)
+    vendored_path.write_text("CONFIG = True\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "upstream touches deleted vendored config")
+
+    (repo / "omlx/oq.py").write_text("OQ = 2\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "upstream touches FWHT oq.py")
+
+    (repo / "README.md").write_text("base\nupstream note\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "upstream readme update")
+
+    _git(repo, "checkout", "main")
+
+    policy = _GUARDRAILS.load_policy(_POLICY_PATH)
+    commits = _DRIFT.collect_upstream_drift(
+        repo,
+        policy,
+        local_ref="HEAD",
+        upstream_ref="upstream-main",
+    )
+
+    assert len(commits) == 3
+    by_subject = {c.subject: c for c in commits}
+    assert by_subject["upstream touches deleted vendored config"].denylist_hits == [vendored_rel]
+    assert by_subject["upstream touches FWHT oq.py"].protected_hits == [
+        ("FWHT-128 rotation", "omlx/oq.py")
+    ]
+    assert by_subject["upstream readme update"].denylist_hits == []
+    assert by_subject["upstream readme update"].protected_hits == []
+
+    report = _DRIFT.format_drift_report(commits)
+    assert "Deleted-File Denylist Collisions" in report
+    assert vendored_rel in report
+    assert "Protected Capability Overlaps" in report
+    assert "FWHT-128 rotation: `omlx/oq.py`" in report
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        ("omlx/custom_kernels/nax.py", ["Metal 4 NAX kernels"]),
+        ("omlx/custom_kernels/nax_skinny_qmm.py", ["Metal 4 NAX kernels"]),
+        ("omlx/custom_kernels/quant_matmul/csrc/oq_a8.cpp", ["Metal 4 NAX kernels"]),
+        ("omlx/custom_kernels/lowbit/csrc/lowbit_qmv.cpp", ["Metal 4 NAX kernels"]),
+        ("omlx/oq.py", ["FWHT-128 rotation"]),
+        ("omlx/custom_kernels/oqh/csrc/oqh.cpp", ["FWHT-128 rotation"]),
+        ("omlx/turboquant_kv.py", ["FWHT-128 rotation"]),
+        ("omlx/sym_block_int.py", ["SymBlock"]),
+        ("omlx/admin/routes.py", ["SymBlock"]),
+        ("omlx/server.py", []),
+    ],
+)
+def test_protected_capability_classification(path: str, expected: list[str]) -> None:
+    policy = _GUARDRAILS.load_policy(_POLICY_PATH)
+    assert _GUARDRAILS.classify_protected_capabilities(path, policy.protected_capabilities) == expected
