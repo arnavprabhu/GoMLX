@@ -2002,6 +2002,7 @@ def estimate_sym_block_int(
     est_bytes = 0
     total_params = 0
     converted_prefixes = set(plans.keys())
+    auto_budget_bpw = _AUTO_BUDGET_BPW.get(preset)
 
     for key, (_shard, dt_name, shape) in headers.items():
         if key.endswith(".scales") or key.endswith(".biases"):
@@ -2014,19 +2015,22 @@ def estimate_sym_block_int(
             if spec is not None:
                 mult = max(1, int(spec["num_experts"])) if spec["is_switch"] else 1
                 elems = mult * int(spec["out_dims"]) * int(spec["in_dims"])
-                packed_bytes = (
-                    mult
-                    * int(spec["out_dims"])
-                    * ((int(spec["in_dims"]) * int(spec["bits"])) // 32)
-                    * 4
-                )
-                scale_bytes = (
-                    mult
-                    * int(spec["out_dims"])
-                    * (int(spec["in_dims"]) // SYM_GROUP_SIZE)
-                    * 2
-                )
-                est_bytes += packed_bytes + scale_bytes
+                if auto_budget_bpw is not None:
+                    est_bytes += int(round((elems * auto_budget_bpw) / 8.0))
+                else:
+                    packed_bytes = (
+                        mult
+                        * int(spec["out_dims"])
+                        * ((int(spec["in_dims"]) * int(spec["bits"])) // 32)
+                        * 4
+                    )
+                    scale_bytes = (
+                        mult
+                        * int(spec["out_dims"])
+                        * (int(spec["in_dims"]) // SYM_GROUP_SIZE)
+                        * 2
+                    )
+                    est_bytes += packed_bytes + scale_bytes
                 total_params += elems
                 continue
         elem_size = _SAFETENSORS_DTYPE_BYTES.get(dt_name, 2)
@@ -2038,6 +2042,11 @@ def estimate_sym_block_int(
             total_params += n
 
     effective_bpw = round((est_bytes * 8.0) / max(1, total_params), 2)
+    memory_streaming = (
+        max(256 * 1024 * 1024, source_bytes)
+        if auto_budget_bpw is not None
+        else max(256 * 1024 * 1024, int(est_bytes * 0.15))
+    )
     return {
         "preset": preset,
         "effective_bpw": effective_bpw,
@@ -2045,7 +2054,7 @@ def estimate_sym_block_int(
         "source_size_bytes": source_bytes,
         "converted_tensors": len(plans),
         "total_tensors": len(headers),
-        "memory_streaming": max(256 * 1024 * 1024, int(est_bytes * 0.15)),
+        "memory_streaming": memory_streaming,
     }
 
 
@@ -2312,7 +2321,7 @@ def quantize_checkpoint_streaming(
     max_shard_bytes: int = 4_500_000_000,
 ) -> dict[str, Any]:
     """Stream safetensors shards into a ``gomlx_sym_block_int`` checkpoint without full-model RAM."""
-    if hessian_refine:
+    if hessian_refine or preset in _AUTO_BUDGET_BPW:
         return quantize_checkpoint(
             src_dir,
             out_dir,
@@ -2322,7 +2331,7 @@ def quantize_checkpoint_streaming(
             is_vlm=is_vlm,
             include_quantized=include_quantized,
             quantize_experts=quantize_experts,
-            hessian_refine=True,
+            hessian_refine=hessian_refine,
             preserve_mtp=preserve_mtp,
             progress_cb=progress_cb,
             max_shard_bytes=max_shard_bytes,

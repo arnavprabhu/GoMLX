@@ -8117,19 +8117,24 @@
                 return this.oqModels;
             },
 
+            symPresets: [
+                { value: 'w6s', optionLabel: 'W6S — Beats FP8 (GS=128)', label: 'GoMLX W6S (Beats FP8)' },
+                { value: 'w8s', optionLabel: 'W8S — Max Quality & Prefill', label: 'GoMLX W8S (Max Quality)' },
+                { value: 'auto_45', optionLabel: 'Auto 4.5 bpw — Sensitivity Knapsack', label: 'GoMLX Auto 4.5 bpw (Sensitivity Knapsack)' },
+                { value: 'auto_50', optionLabel: 'Auto 5.0 bpw — Sensitivity Knapsack', label: 'GoMLX Auto 5.0 bpw (Sensitivity Knapsack)' },
+                { value: 'auto_60', optionLabel: 'Auto 6.0 bpw — Sensitivity Knapsack', label: 'GoMLX Auto 6.0 bpw (Sensitivity Knapsack)' },
+                { value: 'hybrid_w6_w4', optionLabel: 'Hybrid W6/W4', label: 'GoMLX Hybrid W6/W4' },
+                { value: 'hybrid_w8_w4', optionLabel: 'Hybrid W8/W4', label: 'GoMLX Hybrid W8/W4' },
+                { value: 'moe_w6_w4', optionLabel: 'MoE W6/W4 (SymSwitchLinear)', label: 'GoMLX MoE W6/W4 (Switch)' },
+                { value: 'moe_w8_w4', optionLabel: 'MoE W8/W4 (SymSwitchLinear)', label: 'GoMLX MoE W8/W4 (Switch)' },
+                { value: 'w4s', optionLabel: 'W4S — Fastest Decode', label: 'GoMLX W4S (Fastest)' },
+                { value: 'dense_w6s', optionLabel: 'Dense W6S (Hybrid MLX MoE)', label: 'GoMLX Dense W6S (Hybrid MoE)' },
+                { value: 'dense_w8s', optionLabel: 'Dense W8S (Hybrid MLX MoE)', label: 'GoMLX Dense W8S (Hybrid MoE)' },
+            ],
+
             symPresetLabel(preset) {
-                const labels = {
-                    w6s: 'GoMLX W6S (Beats FP8)',
-                    w8s: 'GoMLX W8S (Max Quality)',
-                    hybrid_w6_w4: 'GoMLX Hybrid W6/W4',
-                    hybrid_w8_w4: 'GoMLX Hybrid W8/W4',
-                    moe_w6_w4: 'GoMLX MoE W6/W4 (Switch)',
-                    moe_w8_w4: 'GoMLX MoE W8/W4 (Switch)',
-                    w4s: 'GoMLX W4S (Fastest)',
-                    dense_w6s: 'GoMLX Dense W6S (Hybrid MoE)',
-                    dense_w8s: 'GoMLX Dense W8S (Hybrid MoE)',
-                };
-                return labels[preset] || preset;
+                const entry = this.symPresets.find(p => p.value === preset);
+                return entry ? entry.label : preset;
             },
 
             symSelectedModelHasExperts() {
