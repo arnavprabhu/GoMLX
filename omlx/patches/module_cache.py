@@ -25,7 +25,8 @@ from __future__ import annotations
 
 from itertools import chain
 from operator import is_
-from typing import Any, Callable, Sequence
+from typing import Any
+from collections.abc import Callable, Sequence
 
 import mlx.core as mx
 import mlx.nn as nn

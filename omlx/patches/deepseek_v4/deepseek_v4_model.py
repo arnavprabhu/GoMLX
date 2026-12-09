@@ -3,7 +3,7 @@
 import logging
 from dataclasses import dataclass, field
 from functools import lru_cache, partial
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -94,7 +94,7 @@ def _project_attention_output(attn: nn.Module, out: mx.array, offset: Any) -> mx
 
 def _batched_m1_attention(
     queries: mx.array,
-    key_rows: List[mx.array],
+    key_rows: list[mx.array],
     scale: float,
     sinks: mx.array,
 ) -> mx.array:
@@ -139,7 +139,7 @@ def _local_padding_free(local_cache: Any) -> bool:
     return free
 
 
-def _single_row_decode_mask(mask: Optional[mx.array], local_cache: Any, B: int, L: int) -> Optional[mx.array]:
+def _single_row_decode_mask(mask: mx.array | None, local_cache: Any, B: int, L: int) -> mx.array | None:
     """Drop the local mask for one-row decode on a padding-free single-row batch cache.
 
     ``BatchRotatingKVCache.make_mask`` returns an array even when every slot is valid. Once the row holds no padding
@@ -180,7 +180,7 @@ def _is_dspark_model(config: Any) -> bool:
     )
 
 
-def _materialize_cache_arrays(cache: Optional[Any]) -> None:
+def _materialize_cache_arrays(cache: Any | None) -> None:
     """Detach DeepSeek-V4 cache update graphs from prior decode steps.
 
     ``mx.async_eval`` cuts the graphs like ``mx.eval`` without blocking the forward.
@@ -225,12 +225,12 @@ class ModelArgs(BaseModelArgs):
     max_position_embeddings: int = 1048576
     rms_norm_eps: float = 1e-6
     rope_theta: float = 10000.0
-    rope_scaling: Optional[Dict] = None
+    rope_scaling: dict | None = None
     attention_bias: bool = False
     attention_dropout: float = 0.0
     head_dim: int = 512
     scoring_func: str = "sqrtsoftplus"
-    compress_ratios: List[int] = field(default_factory=list)
+    compress_ratios: list[int] = field(default_factory=list)
     compress_rope_theta: float = 160000.0
     hc_mult: int = 4
     hc_sinkhorn_iters: int = 20
@@ -249,7 +249,7 @@ class ModelArgs(BaseModelArgs):
     # so these fields are the architecture discriminator.
     dspark_block_size: int = 0
     dspark_noise_token_id: int = 0
-    dspark_target_layer_ids: List[int] = field(default_factory=list)
+    dspark_target_layer_ids: list[int] = field(default_factory=list)
     dspark_markov_rank: int = 256
     n_mtp_layers: int = 0
     tie_word_embeddings: bool = False
@@ -342,7 +342,7 @@ def _expert_select(
     routed_scaling_factor: float,
     norm_topk_prob: bool,
     scoring_func: str,
-) -> Tuple[mx.array, mx.array]:
+) -> tuple[mx.array, mx.array]:
     scores = _score_func(logits.astype(mx.float32), scoring_func)
     biased = scores + e_score_correction_bias
     inds = mx.argpartition(-biased, kth=top_k - 1, axis=-1)[..., :top_k]
@@ -359,7 +359,7 @@ def _hash_expert_select(
     routed_scaling_factor: float,
     norm_topk_prob: bool,
     scoring_func: str,
-) -> Tuple[mx.array, mx.array]:
+) -> tuple[mx.array, mx.array]:
     scores = _score_func(logits.astype(mx.float32), scoring_func)
     inds = tid2eid[input_ids]
     return inds, _finalize_expert_weights(
@@ -395,7 +395,7 @@ class LimitedSwiGLU(nn.Module):
 # DeepseekV4RoPE imported from mlx_vlm.models.deepseek_v4.language
 
 
-def _apply_score_mask(scores: mx.array, mask: Optional[mx.array]) -> mx.array:
+def _apply_score_mask(scores: mx.array, mask: mx.array | None) -> mx.array:
     if mask is None:
         return scores
     if mask.dtype == mx.bool_:
@@ -429,7 +429,7 @@ def _dspark_ring_mm(
     )[:, None]
 
 
-def _extend_mask(mask: Optional[mx.array], pool_mask: Optional[mx.array], N: int):
+def _extend_mask(mask: mx.array | None, pool_mask: mx.array | None, N: int):
     if mask is None:
         return None
 
@@ -688,18 +688,18 @@ def _sparse_pooled_attention(
     local_kv: mx.array,
     pooled: mx.array,
     topk: mx.array,
-    local_mask: Optional[mx.array],
-    pooled_mask: Optional[mx.array],
+    local_mask: mx.array | None,
+    pooled_mask: mx.array | None,
     scale: float,
-    sinks: Optional[mx.array],
-    q_offset: Optional[Union[int, mx.array]] = None,
-    compress_ratio: Optional[int] = None,
-    local_window: Optional[int] = None,
+    sinks: mx.array | None,
+    q_offset: int | mx.array | None = None,
+    compress_ratio: int | None = None,
+    local_window: int | None = None,
     decode_consistent: bool = False,
     native_only: bool = False,
     _standard_mask: bool = False,
     verify_rows: bool = False,
-) -> Optional[mx.array]:
+) -> mx.array | None:
     global _DEEPSEEK_V4_SPARSE_ATTENTION_NATIVE_DISABLED
 
     B, H, L, D = q.shape
@@ -850,7 +850,7 @@ class MoEGate(nn.Module):
                 (self.num_experts,), dtype=mx.float32
             )
 
-    def __call__(self, x: mx.array, input_ids: Optional[mx.array] = None):
+    def __call__(self, x: mx.array, input_ids: mx.array | None = None):
         logits = decode_matmul(x, self.weight.T)
 
         if self.hash:
@@ -881,7 +881,7 @@ class DeepseekV4MLP(nn.Module):
     def __init__(
         self,
         config: ModelArgs,
-        intermediate_size: Optional[int] = None,
+        intermediate_size: int | None = None,
         swiglu_limit: float = 0.0,
     ):
         super().__init__()
@@ -972,15 +972,15 @@ class Compressor(nn.Module):
             freq_scale=compress_ratio,
         )
 
-    def project(self, x: mx.array) -> Tuple[mx.array, mx.array]:
+    def project(self, x: mx.array) -> tuple[mx.array, mx.array]:
         return self.wkv(x), self.wgate(x)
 
     def consume(
         self,
         kv: mx.array,
         gate: mx.array,
-        pool_cache: Optional[PoolingCache],
-        offset: Union[int, mx.array],
+        pool_cache: PoolingCache | None,
+        offset: int | mx.array,
     ) -> mx.array:
         B, _, _ = kv.shape
         if pool_cache is None:
@@ -1042,8 +1042,8 @@ class Compressor(nn.Module):
     def __call__(
         self,
         x: mx.array,
-        pool_cache: Optional[PoolingCache],
-        offset: Union[int, mx.array],
+        pool_cache: PoolingCache | None,
+        offset: int | mx.array,
     ) -> mx.array:
         return self.consume(*self.project(x), pool_cache, offset)
 
@@ -1051,7 +1051,7 @@ class Compressor(nn.Module):
 @lru_cache(maxsize=512)
 def _rotating_snapshot_indices(
     ring_size: int,
-    slots: Tuple[int, ...],
+    slots: tuple[int, ...],
 ) -> mx.array:
     """Reuse the immutable physical-ring gather plan across model layers."""
     indices = []
@@ -1070,9 +1070,9 @@ class _RotatingVerifyView:
 
 
 def _stage_full_rotating_verify_view(
-    cache: Optional[RotatingKVCache],
+    cache: RotatingKVCache | None,
     kv: mx.array,
-) -> Optional[_RotatingVerifyView]:
+) -> _RotatingVerifyView | None:
     """Advance a full ring and retain its M physical row maps.
 
     The returned source remains immutable while the cache is rebound to its
@@ -1138,7 +1138,7 @@ def _stage_full_rotating_verify_view(
 
 def _materialize_rotating_verify_rows(
     view: _RotatingVerifyView,
-) -> List[mx.array]:
+) -> list[mx.array]:
     snapshots = mx.take(view.source, view.indices, axis=0)
     return [
         snapshots[idx : idx + 1][:, None] for idx in range(int(view.indices.shape[0]))
@@ -1146,9 +1146,9 @@ def _materialize_rotating_verify_rows(
 
 
 def _consume_rotating_verify_rows(
-    cache: Optional[RotatingKVCache],
+    cache: RotatingKVCache | None,
     kv: mx.array,
-) -> List[mx.array]:
+) -> list[mx.array]:
     """Advance a physical ring once and expose every exact M=1 snapshot."""
     view = _stage_full_rotating_verify_view(cache, kv)
     if view is not None:
@@ -1173,9 +1173,9 @@ def _consume_verify_rows(
     compressor: Compressor,
     kv: mx.array,
     gate: mx.array,
-    pool_cache: Optional[PoolingCache],
-    offset: Union[int, mx.array],
-) -> List[mx.array]:
+    pool_cache: PoolingCache | None,
+    offset: int | mx.array,
+) -> list[mx.array]:
     """Consume one short verify block and expose its M decode snapshots."""
     steps = int(kv.shape[1])
     if pool_cache is None:
@@ -1263,11 +1263,11 @@ class Indexer(nn.Module):
         x: mx.array,
         q_residual: mx.array,
         position_rope: DeepseekV4RoPE,
-        pool_cache: Optional[PoolingCache],
-        offset: Union[int, mx.array],
-        compressor_projection: Optional[Tuple[mx.array, mx.array]] = None,
-        projected_q: Optional[mx.array] = None,
-        projected_weights: Optional[mx.array] = None,
+        pool_cache: PoolingCache | None,
+        offset: int | mx.array,
+        compressor_projection: tuple[mx.array, mx.array] | None = None,
+        projected_q: mx.array | None = None,
+        projected_weights: mx.array | None = None,
     ):
         B, L, _ = x.shape
         if compressor_projection is None:
@@ -1449,7 +1449,7 @@ def _score_and_topk_indexer_batch(
     pooled_batch: mx.array,
     weights_batch: mx.array,
     k: int,
-    valid: Optional[mx.array] = None,
+    valid: mx.array | None = None,
 ) -> mx.array:
     global _DEEPSEEK_V4_DSPARK_TOPK_NATIVE_DISABLED
 
@@ -1485,10 +1485,10 @@ def _score_and_topk_indexer_batch(
 
 def _batch_indexer_rows(
     indexer: Indexer,
-    pooled_rows: List[mx.array],
+    pooled_rows: list[mx.array],
     projected_q: mx.array,
     projected_weights: mx.array,
-) -> List[Optional[mx.array]]:
+) -> list[mx.array | None]:
     """Select each decode row's pooled indices with grouped FP32 GEMMs."""
     lengths = [int(row.shape[1]) for row in pooled_rows]
     if len(lengths) > 1 and min(lengths) > indexer.index_topk:
@@ -1522,7 +1522,7 @@ def _batch_indexer_rows(
         )
         return [indices[idx : idx + 1] for idx in range(len(lengths))]
 
-    results: List[Optional[mx.array]] = []
+    results: list[mx.array | None] = []
     start = 0
     while start < len(pooled_rows):
         pooled_length = int(pooled_rows[start].shape[1])
@@ -1629,10 +1629,10 @@ class _DeepseekV4AttentionBase(nn.Module):
         self,
         q: mx.array,
         kv: mx.array,
-        pooled: Optional[mx.array],
-        pooled_mask: Optional[mx.array],
-        mask: Optional[mx.array],
-        local_cache: Optional[Any],
+        pooled: mx.array | None,
+        pooled_mask: mx.array | None,
+        mask: mx.array | None,
+        local_cache: Any | None,
         offset: Any,
         *,
         _standard_mask: bool,
@@ -1680,8 +1680,8 @@ class LocalAttention(_DeepseekV4AttentionBase):
     def __call__(
         self,
         x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        mask: mx.array | None = None,
+        cache: Any | None = None,
         *,
         _standard_mask: bool = False,
     ) -> mx.array:
@@ -1715,8 +1715,8 @@ class CompressedAttention(_DeepseekV4AttentionBase):
     def __call__(
         self,
         x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        mask: mx.array | None = None,
+        cache: Any | None = None,
         *,
         _standard_mask: bool = False,
     ) -> mx.array:
@@ -1821,8 +1821,8 @@ class SparseCompressedAttention(_DeepseekV4AttentionBase):
     def __call__(
         self,
         x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        mask: mx.array | None = None,
+        cache: Any | None = None,
         *,
         _standard_mask: bool = False,
     ) -> mx.array:
@@ -2022,8 +2022,8 @@ class DeepseekV4Block(nn.Module):
     def __call__(
         self,
         h: mx.array,
-        mask: Optional[mx.array],
-        cache: Optional[Any],
+        mask: mx.array | None,
+        cache: Any | None,
         input_ids: mx.array,
         *,
         _standard_mask: bool = False,
@@ -2058,7 +2058,7 @@ class DeepseekV4Model(PipelineMixin, nn.Module):
         self.norm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.hc_head = HyperHead(config)
 
-    def __call__(self, inputs: mx.array, cache: Optional[Any] = None) -> mx.array:
+    def __call__(self, inputs: mx.array, cache: Any | None = None) -> mx.array:
         h = self.embed_tokens(inputs)
         h = mx.broadcast_to(
             h[:, :, None, :],
@@ -2114,7 +2114,7 @@ class Model(nn.Module):
         self.model = DeepseekV4Model(config)
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
 
-    def __call__(self, inputs: mx.array, cache: Optional[Any] = None):
+    def __call__(self, inputs: mx.array, cache: Any | None = None):
         return self.lm_head(self.model(inputs, cache))
 
     @property
@@ -2161,13 +2161,13 @@ class Model(nn.Module):
 
     @staticmethod
     def _sanitize_weights(
-        weights: Dict[str, mx.array],
+        weights: dict[str, mx.array],
         args: Any,
         *,
         has_mtp: bool = False,
         is_dspark: bool = False,
         mtp_count: int = 0,
-    ) -> Dict[str, mx.array]:
+    ) -> dict[str, mx.array]:
         n_layers = args.num_hidden_layers
 
         new_weights = {}
@@ -2317,10 +2317,10 @@ class Model(nn.Module):
 
         return weights
 
-    def sanitize(self, weights: Dict[str, mx.array]) -> Dict[str, mx.array]:
+    def sanitize(self, weights: dict[str, mx.array]) -> dict[str, mx.array]:
         return Model._sanitize_weights(weights, self.args)
 
-    def shard(self, group: Optional[mx.distributed.Group] = None):
+    def shard(self, group: mx.distributed.Group | None = None):
         group = group or mx.distributed.init()
         N = group.size()
         rank = group.rank()

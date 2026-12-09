@@ -5,7 +5,7 @@
 import copy
 import json
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 import mlx_vlm.models.deepseek_v4.encoding_dsv4 as _enc
 from mlx_vlm.models.deepseek_v4.encoding_dsv4 import (
@@ -39,7 +39,7 @@ logger = logging.getLogger(__name__)
 
 supports_mid_system_messages = False
 
-REASONING_EFFORT_ALIASES: Dict[str, str] = {
+REASONING_EFFORT_ALIASES: dict[str, str] = {
     "none": "low",
     "off": "low",
     "minimal": "low",
@@ -54,7 +54,7 @@ REASONING_EFFORT_ALIASES: Dict[str, str] = {
 }
 
 
-def normalize_reasoning_effort(value: Optional[str]) -> str:
+def normalize_reasoning_effort(value: str | None) -> str:
     """Map a client-supplied reasoning effort to a supported level."""
     if not value:
         return DEFAULT_REASONING_EFFORT
@@ -77,7 +77,7 @@ def to_json(value: Any) -> str:
         return json.dumps(value, ensure_ascii=True)
 
 
-def encode_arguments_to_dsml(tool_call: Dict[str, str]) -> str:
+def encode_arguments_to_dsml(tool_call: dict[str, str]) -> str:
     """Convert tool_call arguments (dict or JSON string) to DSML parameter elements."""
     p_dsml_template = '<{dsml_token}parameter name="{key}" string="{is_str}">{value}</{dsml_token}parameter>'
     p_dsml_strs = []
@@ -111,10 +111,10 @@ _enc.encode_arguments_to_dsml = encode_arguments_to_dsml
 
 def render_message(
     index: int,
-    messages: List[Dict[str, Any]],
+    messages: list[dict[str, Any]],
     thinking_mode: str,
     drop_thinking: bool = True,
-    reasoning_effort: Optional[str] = None,
+    reasoning_effort: str | None = None,
 ) -> str:
     return _enc.render_message(
         index,
@@ -126,12 +126,12 @@ def render_message(
 
 
 def encode_messages(
-    messages: List[Dict[str, Any]],
+    messages: list[dict[str, Any]],
     thinking_mode: str = "thinking",
-    context: Optional[List[Dict[str, Any]]] = None,
+    context: list[dict[str, Any]] | None = None,
     drop_thinking: bool = True,
     add_default_bos_token: bool = True,
-    reasoning_effort: Optional[str] = None,
+    reasoning_effort: str | None = None,
 ) -> str:
     return _enc.encode_messages(
         messages,
@@ -144,10 +144,10 @@ def encode_messages(
 
 
 def _attach_request_tools(
-    messages: List[Dict[str, Any]],
+    messages: list[dict[str, Any]],
     tools: Any,
-    context: Optional[List[Dict[str, Any]]] = None,
-) -> tuple[List[Dict[str, Any]], Optional[List[Dict[str, Any]]]]:
+    context: list[dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None]:
     """Attach request-level tools where the reference encoder expects them."""
     copied_messages = [copy.deepcopy(message) for message in messages]
     copied_context = (
@@ -173,7 +173,7 @@ def _attach_request_tools(
     return copied_messages, copied_context
 
 
-def _latest_reminder_content_as_text(content: Any) -> Optional[str]:
+def _latest_reminder_content_as_text(content: Any) -> str | None:
     """Return text-only system content, or None for unsupported content."""
     if content is None:
         return ""
@@ -195,11 +195,11 @@ def _latest_reminder_content_as_text(content: Any) -> Optional[str]:
 
 
 def relocate_mid_system_messages(
-    messages: List[Dict[str, Any]],
-) -> Optional[List[Dict[str, Any]]]:
+    messages: list[dict[str, Any]],
+) -> list[dict[str, Any]] | None:
     """Move supported inline system runs to V4 ``latest_reminder`` context."""
     source = [copy.deepcopy(message) for message in messages]
-    relocated: List[Dict[str, Any]] = []
+    relocated: list[dict[str, Any]] = []
     seen_non_system = False
     index = 0
 

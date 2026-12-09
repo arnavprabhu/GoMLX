@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -58,7 +58,7 @@ class DSparkContextCache:
     def __init__(self, max_size: int):
         self.max_size = int(max_size)
         self.offset = 0
-        self.keys: Optional[mx.array] = None
+        self.keys: mx.array | None = None
 
     def _chronological(self, value: mx.array) -> mx.array:
         """Temporarily expose a full physical ring from oldest to newest."""
@@ -89,7 +89,7 @@ class DSparkContextCache:
         self,
         keys: mx.array,
         *,
-        start_offset: Optional[int] = None,
+        start_offset: int | None = None,
     ) -> None:
         length = int(keys.shape[2])
         if start_offset is not None:
@@ -118,11 +118,11 @@ class _DSparkPrimeContext:
     expected_target_offset: int
 
 
-def _target_cache_offset(cache: Optional[list[Any]]) -> Optional[int]:
+def _target_cache_offset(cache: list[Any] | None) -> int | None:
     if not cache:
         return None
 
-    def read(entry: Any) -> Optional[int]:
+    def read(entry: Any) -> int | None:
         offset = getattr(entry, "offset", None)
         if type(offset) is int:
             return offset
@@ -155,7 +155,7 @@ def capture_prompt(
     host: Any,
     inputs: mx.array,
     aux_hidden: mx.array,
-    target_cache: Optional[list[Any]],
+    target_cache: list[Any] | None,
     *,
     schedule: bool = True,
 ) -> None:
@@ -205,9 +205,9 @@ def _capture_prompt(host, inputs, aux_hidden, target_cache, schedule):
 
 def take_primed(
     host: Any,
-    target_cache: Optional[list[Any]],
+    target_cache: list[Any] | None,
     _main_token: Any,
-) -> Optional[tuple[list[DSparkContextCache], int]]:
+) -> tuple[list[DSparkContextCache], int] | None:
     """Finish the prompt-to-decode seam for the native MTP batch loop."""
     ctx = getattr(host, _PRIME_CTX_ATTR, None)
     drop_primed(host)
@@ -241,7 +241,7 @@ def register(dsv4: Any) -> None:
             main_x: mx.array,
             cache: DSparkContextCache,
             *,
-            start_offset: Optional[int] = None,
+            start_offset: int | None = None,
         ) -> None:
             offset = cache.offset if start_offset is None else int(start_offset)
             batch, length, _ = main_x.shape
@@ -253,7 +253,7 @@ def register(dsv4: Any) -> None:
             self,
             x: mx.array,
             cache: DSparkContextCache,
-            query_width: Optional[int] = None,
+            query_width: int | None = None,
         ) -> mx.array:
             batch, block_width, _ = x.shape
             query_width = min(int(query_width or block_width), block_width)
@@ -342,7 +342,7 @@ def register(dsv4: Any) -> None:
             hidden: mx.array,
             input_ids: mx.array,
             cache: DSparkContextCache,
-            output_width: Optional[int] = None,
+            output_width: int | None = None,
         ) -> mx.array:
             residual = hidden
             x, post, comb = self.attn_hc(hidden)

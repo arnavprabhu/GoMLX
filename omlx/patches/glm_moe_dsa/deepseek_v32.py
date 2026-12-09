@@ -1,6 +1,6 @@
 # Copyright © 2025 Apple Inc.
 
-from typing import Any, Optional
+from typing import Any
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -184,8 +184,8 @@ class Indexer(nn.Module):
         self,
         x: mx.array,
         qr: mx.array,
-        mask: Optional[mx.array],
-        cache: Optional[Any] = None,
+        mask: mx.array | None,
+        cache: Any | None = None,
     ):
         # Computes top_k indices for attention
         b, s, _ = x.shape
@@ -248,7 +248,7 @@ class Indexer(nn.Module):
             return indices
 
         def select_topk(
-            scores, prefix_rows: int = 0, causal_valid_prefix: Optional[bool] = None
+            scores, prefix_rows: int = 0, causal_valid_prefix: bool | None = None
         ):
             indices = None
             use_native_topk = (

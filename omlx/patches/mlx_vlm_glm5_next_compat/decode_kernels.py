@@ -37,7 +37,6 @@ import os
 import re
 from collections import Counter
 from functools import lru_cache
-from typing import Optional
 
 import mlx.core as mx
 import numpy as np
@@ -460,7 +459,7 @@ def _shared_gate_up_kernel():
     )
 
 
-def mlp_gate_up_swiglu(x: mx.array, gate, up, limit: float) -> Optional[mx.array]:
+def mlp_gate_up_swiglu(x: mx.array, gate, up, limit: float) -> mx.array | None:
     """One token of Glm5NextMLP's gate/up projections and clamped SwiGLU in
     one dispatch (the shared-expert gate/up kernel): ``silu(min(gate(x),
     limit)) * clip(up(x), -limit, limit)`` for ``x`` [1, K], each projection
@@ -617,7 +616,7 @@ def _gate_up_kernel(
     shared_wide: bool = False,
     slot_major: bool = False,
     select: bool = False,
-    oqh: Optional[str] = None,
+    oqh: str | None = None,
 ):
     """``oqh``: None for affine experts, "rows" or "groups" for oQh experts."""
     routes = ["sel_sig", "sel_biased", "sel_scaling"] if select else ["indices"]
@@ -658,7 +657,7 @@ def _down_kernel(
     add_shared_y: bool,
     slot_major: bool = False,
     shared_wide: bool = False,
-    oqh: Optional[str] = None,
+    oqh: str | None = None,
 ):
     """``oqh``: None for affine experts, "rows" or "groups" for oQh experts."""
     routed = ["down_w", "down_rs"] if oqh == "rows" else ["down_w", "down_s", "down_b"]
@@ -736,7 +735,7 @@ def _oqh_group_parts(layer):
 _ROUTED_PARTS = {None: _affine_parts, "rows": _oqh_parts, "groups": _oqh_group_parts}
 
 
-def _oqh_mode(layer, rotated) -> Optional[str]:
+def _oqh_mode(layer, rotated) -> str | None:
     """None for affine experts; for oQh ones (a rotated input) "rows" or "groups"."""
     if rotated is None:
         return None
@@ -820,7 +819,7 @@ def moe_gate_up_swiglu(
     nsg: int = 2,
     shared_wide: bool = False,
     select=None,
-    x_rot: Optional[mx.array] = None,
+    x_rot: mx.array | None = None,
 ):
     """Clamped-SwiGLU activations for every (token, routed expert[, shared]).
 
@@ -963,13 +962,13 @@ def moe_down_combine(
     scores: mx.array,
     routed_down,
     shared_down=None,
-    shared_y: Optional[mx.array] = None,
+    shared_y: mx.array | None = None,
     *,
-    shared_act: Optional[mx.array] = None,
-    rps: Optional[int] = None,
+    shared_act: mx.array | None = None,
+    rps: int | None = None,
     nsg: int = 2,
-    act_rot: Optional[mx.array] = None,
-) -> Optional[mx.array]:
+    act_rot: mx.array | None = None,
+) -> mx.array | None:
     """Routed down projections combined with the routing weights (+ shared).
 
     ``act`` is [T, TOPK (+1), K] from :func:`moe_gate_up_swiglu`, ``scores``
@@ -1175,7 +1174,7 @@ def router_weights(gate) -> mx.array:
     return _exact_bf16(gate, "weight")
 
 
-def hc_mix(x: mx.array, fn: mx.array, eps: float) -> Optional[mx.array]:
+def hc_mix(x: mx.array, fn: mx.array, eps: float) -> mx.array | None:
     """``(rms_norm(x.astype(f32).flatten(-2)) @ fn.T)`` per token, M=1 exact.
 
     ``x`` is [B, L, HC, D] bf16/fp16, ``fn`` [MIX, HC*D] float32 (or its
@@ -1305,7 +1304,7 @@ def dsa_decode_scores(
     kpool: int,
     *,
     nsg: int = 8,
-) -> Optional[mx.array]:
+) -> mx.array | None:
     """Masked indexer scores for L <= 8 query rows of one sequence.
 
     ``q`` [1, L, H, D], ``pool_keys`` [1, P, D],
@@ -1499,7 +1498,7 @@ def dsa_select_topk(
     kpool: int,
     tail_width: int,
     output_width: int,
-) -> Optional[mx.array]:
+) -> mx.array | None:
     """Selected token indices of ``scores`` [1, L, P] (L <= 8): the native
     ``dsa_topk_indices(scores[:, None], topk)`` pool rows, expanded as
     Glm5NextIndexer.__call__ expands them. ``left_padding`` is the KV
@@ -1587,7 +1586,7 @@ def _pool_compress_kernel():
     )
 
 
-def pool_compress(keys: mx.array, gate: mx.array, ape: mx.array) -> Optional[mx.array]:
+def pool_compress(keys: mx.array, gate: mx.array, ape: mx.array) -> mx.array | None:
     """``Glm5NextIndexer._compress_windows(keys, gate)``: ``keys`` and
     ``gate`` [B, S, hd], ``ape`` [kpool, hd], all of one 16-bit float dtype.
     Returns [B, S // kpool, hd], or None when not covered."""
@@ -1773,7 +1772,7 @@ def dsa_decode_attention_supported(heads: int, dim: int, dtype) -> bool:
 
 def dsa_decode_attention(
     q_lat: mx.array, kv_latent: mx.array, indices: mx.array, scale: float
-) -> Optional[mx.array]:
+) -> mx.array | None:
     """``dsa_gather_selected`` + ``mx.fast.scaled_dot_product_attention`` of
     one token: ``q_lat`` [1, H, 1, D] embedded queries, ``kv_latent`` [1, 1,
     Kv, D], ``indices`` [1, 1, W] int32 (-1 = unused). Returns [1, H, 1, D],
@@ -2034,8 +2033,8 @@ def dsa_attention_rows(
     idx: mx.array,
     kv_lens: mx.array,
     scale: float,
-    valid: Optional[mx.array] = None,
-) -> Optional[mx.array]:
+    valid: mx.array | None = None,
+) -> mx.array | None:
     """Sparse attention of R one-token rows over their selected latent rows,
     each row as its decode step computes it (gather + SDPA fallback).
 
@@ -2423,11 +2422,11 @@ def _kda_kernel(
 
 def kda_decode_step(
     proj: mx.array,
-    conv_state: Optional[mx.array],
+    conv_state: mx.array | None,
     conv_w: mx.array,
     a_log: mx.array,
     dt_bias: mx.array,
-    state: Optional[mx.array],
+    state: mx.array | None,
     norm_w: mx.array,
     *,
     heads: int,
@@ -2441,8 +2440,8 @@ def kda_decode_step(
     lower_bound: float,
     f_b=None,
     g_b=None,
-    a_pre: Optional[mx.array] = None,
-    gate_pre: Optional[mx.array] = None,
+    a_pre: mx.array | None = None,
+    gate_pre: mx.array | None = None,
 ):
     """Fused KDA layer body for B sequences of T <= 8 tokens each.
 
@@ -2875,7 +2874,7 @@ def nax_relaxed_fp32_matmul() -> bool:
 
 
 @lru_cache(maxsize=None)
-def hc_comb_product() -> Optional[str]:
+def hc_comb_product() -> str | None:
     """How MLX runs the one-token fp32 comb product of the HC expand
     ([HC, HC] x [HC, D]): ``"nax"`` (relaxed matmul2d), ``"simd"`` (8x8
     simdgroup MMAs, GPUs without NAX) or None when no kernel here replays it
@@ -2901,7 +2900,7 @@ def _hc_expand1_kernel(product: str):
 
 def hc_expand_one(
     x: mx.array, residual: mx.array, post: mx.array, comb: mx.array
-) -> Optional[mx.array]:
+) -> mx.array | None:
     """``_hc_expand_op(x, residual, post, comb)`` for a single token.
 
     ``x`` [1, 1, D], ``residual`` [1, 1, HC, D] (bf16/fp16), ``post``
@@ -3425,7 +3424,7 @@ def _mh_qmv_kernel(fast: bool):
     )
 
 
-def mla_head_qmv(x: mx.array, layer, nsg: int = 8) -> Optional[mx.array]:
+def mla_head_qmv(x: mx.array, layer, nsg: int = 8) -> mx.array | None:
     """``layer(x)`` (a ``QuantizedMultiLinear``, transpose=True) for one token:
     ``x`` [1, H, 1, K] -> [1, H, 1, N], or None when not covered."""
     if getattr(layer, "mode", "affine") != "affine" or layer.get("biases") is None:
@@ -3550,7 +3549,7 @@ def _multi_qmv_kernel(n_parts: int, tokens: int):
     )
 
 
-def multi_qmv(x: mx.array, layers) -> Optional[list]:
+def multi_qmv(x: mx.array, layers) -> list | None:
     """``[linear(x) for linear in layers]`` for 1..8 rows in one dispatch.
 
     ``x`` [T, K]; ``layers`` 1..4 affine quantized linears (no bias) with the
@@ -3707,7 +3706,7 @@ def _rows_gemv_kernel():
     )
 
 
-def rows_gemv(x: mx.array, weight: mx.array) -> Optional[mx.array]:
+def rows_gemv(x: mx.array, weight: mx.array) -> mx.array | None:
     """``x @ weight.T`` with every row as the one-row gemv computes it.
 
     ``x`` [..., K] (2..16 rows), ``weight`` [N, K] of x's dtype (bf16/fp16).

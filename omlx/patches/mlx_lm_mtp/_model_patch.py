@@ -4,15 +4,16 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Callable, Optional
+from typing import Any
+from collections.abc import Callable
 
 
 def wrap_args_from_dict(
     args_cls: Any,
-    extend_fn: Optional[Callable[[Any, dict], None]] = None,
+    extend_fn: Callable[[Any, dict], None] | None = None,
     *,
     marker: str = "_omlx_mtp_args_patched",
-    attr_name: Optional[str] = "num_nextn_predict_layers",
+    attr_name: str | None = "num_nextn_predict_layers",
     preserve_existing: bool = False,
 ) -> None:
     """Wrap ``ModelArgs.from_dict`` once to surface MTP config fields."""
@@ -63,7 +64,7 @@ def mtp_clamp_accept(
     accepted: int,
     num_drafts: int,
     *,
-    skip_predicate: Optional[Callable[[Any], bool]] = None,
+    skip_predicate: Callable[[Any], bool] | None = None,
 ) -> int:
     """Return the largest ``m <= accepted`` whose rollback every layer supports."""
     for m in range(int(accepted), -1, -1):

@@ -20,7 +20,6 @@ When TurboQuantKVCache is detected, routes attention to:
 
 import logging
 from functools import cache
-from typing import Optional
 
 import mlx.core as mx
 from mlx_lm.models.cache import create_causal_mask
@@ -1006,8 +1005,8 @@ def apply_turboquant_attention_patch() -> bool:
         values,
         cache,
         scale: float,
-        mask: Optional[mx.array],
-        sinks: Optional[mx.array] = None,
+        mask: mx.array | None,
+        sinks: mx.array | None = None,
     ) -> mx.array:
         from ..turboquant_kv import _state_length
 

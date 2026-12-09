@@ -55,7 +55,6 @@ import ctypes.util
 import logging
 import sys
 from functools import lru_cache
-from typing import Optional
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -534,7 +533,7 @@ def qkv_rope_split(
     rope_dims: int,
     rope_base: float,
     rope_scale: float = 1.0,
-    v_scale: Optional[float],
+    v_scale: float | None,
 ):
     """Split a fused ``(B, L, H*D + Hkv*D + Hkv*Dv)`` projection into roped
     ``q (B, H, L, D)``, roped ``k (B, Hkv, L, D)`` and scaled ``v``.
@@ -631,7 +630,7 @@ def _gate_cache(gate) -> _GateCache:
     return gc
 
 
-def _fuse_qkv(attn) -> Optional[_FusedQKV]:
+def _fuse_qkv(attn) -> _FusedQKV | None:
     """Concatenate q/k/v weights once and rebind the projections to views.
 
     The fused buffer replaces the three separate ones (the projections keep
@@ -679,7 +678,7 @@ def _fuse_qkv(attn) -> Optional[_FusedQKV]:
 _SWIGLU_MODULES = ("mlx_lm.models.switch_layers", "omlx.patches.glm_moe_dsa.switch_layers")
 
 
-def _expert_kind(switch_mlp) -> Optional[str]:
+def _expert_kind(switch_mlp) -> str | None:
     """``"split"`` / ``"fused"`` when the decode expert kernels reproduce this
     ``SwitchGLU`` (MXFP4 gs32 experts, SwiGLU activation), else ``None``."""
     if (
@@ -712,7 +711,7 @@ def _expert_kind(switch_mlp) -> Optional[str]:
     return "split"
 
 
-def _expert_layout(mlp) -> Optional[str]:
+def _expert_layout(mlp) -> str | None:
     """``_expert_kind`` of ``mlp.switch_mlp``, cached against the identity of
     the modules it was derived from (a later regroup re-derives it)."""
     sw = mlp["switch_mlp"]

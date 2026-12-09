@@ -42,7 +42,7 @@ from __future__ import annotations
 import functools
 import re
 import subprocess
-from typing import NamedTuple, Optional, Tuple
+from typing import NamedTuple
 
 import mlx.core as mx
 
@@ -361,12 +361,12 @@ _PC_MAX_ROWS = 128  # rows per threadgroup: 8 lanes each, and at most 2 heads
 class PerCoreConfig(NamedTuple):
     """Launch shape of the per-core recurrence (every variant is exact)."""
 
-    threadgroups: Optional[int] = None  # default: one per GPU core
+    threadgroups: int | None = None  # default: one per GPU core
     tb: int = _PC_TB
 
 
 @functools.lru_cache(maxsize=1)
-def gpu_core_count() -> Optional[int]:
+def gpu_core_count() -> int | None:
     """GPU core count from the IORegistry (AGXAccelerator gpu-core-count)."""
     try:
         out = subprocess.run(
@@ -381,7 +381,7 @@ def gpu_core_count() -> Optional[int]:
     return int(match.group(1)) if match else None
 
 
-def _percore_threadgroups(rows: int, cfg: PerCoreConfig) -> Optional[int]:
+def _percore_threadgroups(rows: int, cfg: PerCoreConfig) -> int | None:
     ntg = cfg.threadgroups
     if ntg is None:
         # One threadgroup per core: measured to land exactly one per core,
@@ -432,7 +432,7 @@ def _pc_reduce_y4(s0: int) -> str:
             }}"""
 
 
-def _pc_step(t, reduce4_prev: Optional[int], keep: Optional[int]) -> str:
+def _pc_step(t, reduce4_prev: int | None, keep: int | None) -> str:
     """One recurrence step at block-local index t (int, or "t" in the tail loop).
 
     reduce4_prev: reduce the four pending q.S partials of steps
@@ -739,7 +739,7 @@ def kda_recurrence(
     lower_bound: float,
     state: mx.array,
     config=None,
-) -> Tuple[mx.array, mx.array]:
+) -> tuple[mx.array, mx.array]:
     """Vector-gated delta rule over a prompt chunk (safe-gate variant).
 
     q, k, a: [B, T, H, 128]; v: [B, T, H, 128]; beta: [B, T, H] (sigmoid

@@ -7,7 +7,7 @@ import re
 import sys
 from functools import lru_cache
 from pathlib import Path
-from typing import Callable, Optional
+from collections.abc import Callable
 
 import mlx.core as mx
 
@@ -31,7 +31,7 @@ _DEQUANTIZE_END_RE = re.compile(
 def read_mlx_headers(
     paths: tuple[str, ...],
     skip: tuple[str, ...] = (),
-) -> Optional[str]:
+) -> str | None:
     """Flatten quoted mlx/ Metal headers from the installed mlx package."""
     root = Path(mx.__file__).parent / "include"
     if not root.is_dir():

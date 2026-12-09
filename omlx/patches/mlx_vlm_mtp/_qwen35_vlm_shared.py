@@ -6,7 +6,8 @@ from __future__ import annotations
 import copy
 import logging
 import weakref
-from typing import Any, Callable, Optional
+from typing import Any
+from collections.abc import Callable
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -409,8 +410,8 @@ def sanitize_qwen35_vlm_weights(
     weights: dict,
     *,
     is_moe: bool,
-    key_transform: Optional[Callable[[str], str]] = None,
-    preprocess_weights: Optional[Callable[[dict], dict]] = None,
+    key_transform: Callable[[str], str] | None = None,
+    preprocess_weights: Callable[[dict], dict] | None = None,
 ) -> dict:
     if preprocess_weights is not None:
         weights = preprocess_weights(weights)

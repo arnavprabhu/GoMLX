@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import logging
 import sys
-from typing import Any, Dict
+from typing import Any
 
 from . import deepseek_v4_dspark, prompt_priming
 from ._model_patch import (
@@ -587,7 +587,7 @@ def _patch_model(dsv4: Any) -> None:
     def _partial_rollback(self, cache, accepted: int, num_drafts: int) -> bool:
         return mtp_partial_rollback(cache, accepted, num_drafts, "DeepSeek-V4", logger)
 
-    def sanitize(self, weights: Dict[str, Any]) -> Dict[str, Any]:
+    def sanitize(self, weights: dict[str, Any]) -> dict[str, Any]:
         is_dspark = bool(getattr(self, "_omlx_dspark_decode_enabled", False))
         has_mtp = hasattr(self, "mtp")
         has_mtp_weights = any(k.startswith("mtp.") for k in weights)

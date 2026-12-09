@@ -37,7 +37,6 @@ from __future__ import annotations
 
 import math
 from functools import lru_cache
-from typing import Optional
 
 import mlx.core as mx
 
@@ -410,7 +409,7 @@ def _dummy(dtype):
     return arr
 
 
-def sdpa_flash(q, k, v, scale: float, mask, sinks) -> Optional[mx.array]:
+def sdpa_flash(q, k, v, scale: float, mask, sinks) -> mx.array | None:
     """Attention of ``q (B, H, L, D)`` over ``k (B, Hk, S, D)`` /
     ``v (B, Hk, S, Dv)`` for ``L <= MAX_ROWS`` rows, returned as
     ``(B, L, H * Dv)``.

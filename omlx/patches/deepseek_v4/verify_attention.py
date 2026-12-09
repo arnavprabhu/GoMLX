@@ -14,7 +14,7 @@ Multiple verify rows share one dispatch while retaining independent KV views.
 
 from __future__ import annotations
 
-from typing import Sequence
+from collections.abc import Sequence
 
 import mlx.core as mx
 

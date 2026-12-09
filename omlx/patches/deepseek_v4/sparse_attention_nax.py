@@ -29,7 +29,6 @@ reference already rounds P to bf16 before P V.
 from __future__ import annotations
 
 import logging
-from typing import Optional
 
 import mlx.core as mx
 
@@ -124,7 +123,7 @@ def sparse_topk_attention_nax(
     *,
     q_token_major: bool = False,
     p_lo: bool = True,
-) -> Optional[mx.array]:
+) -> mx.array | None:
     """``wsdpa_topk_prefill`` on the tensor units, or None.
 
     q: [1, H, L, 512] bf16 with H a multiple of 32 ([1, L, H, 512] with

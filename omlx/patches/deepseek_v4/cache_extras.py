@@ -10,7 +10,6 @@ by patches/deepseek_v4/__init__.py so DeepSeek V4 model code can do
 When mlx-lm merges PR 1192 upstream, this file should be deleted along
 with the rest of the deepseek_v4 patch directory.
 """
-from typing import List
 
 import mlx.core as mx
 
@@ -420,7 +419,7 @@ class BatchPoolingCache(_BasePoolingCache):
 
     _omlx_mtp_batch_rollback_cache = True
 
-    def __init__(self, ratio: int, left_padding: List[int]):
+    def __init__(self, ratio: int, left_padding: list[int]):
         self.ratio = ratio
 
         if not all(p == 0 for p in left_padding):

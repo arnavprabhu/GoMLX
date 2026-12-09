@@ -61,7 +61,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from typing import Any, List, Optional
+from typing import Any
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -144,10 +144,10 @@ class _InklingMTPCacheList(list):
 class _InklingPrimeCtx:
     """Sliding-window prompt capture (no head forwards until activation)."""
 
-    tok_chunks: List[Any] = field(default_factory=list)  # (1, s) each
-    hid_chunks: List[Any] = field(default_factory=list)  # (1, s, H) each
+    tok_chunks: list[Any] = field(default_factory=list)  # (1, s) each
+    hid_chunks: list[Any] = field(default_factory=list)  # (1, s, H) each
     total: int = 0
-    pending_hidden: Optional[Any] = None
+    pending_hidden: Any | None = None
     expected_offset: int = 0
     valid: bool = True
 

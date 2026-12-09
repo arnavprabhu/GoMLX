@@ -34,8 +34,6 @@ software-pipelined variant nondeterministic on M5.
 
 from __future__ import annotations
 
-from typing import Optional
-
 import mlx.core as mx
 
 from omlx.patches._shared_metal import (
@@ -163,7 +161,7 @@ def sparse_mla_attention_nax(
     q_pe: mx.array | None = None,
     k_pe: mx.array | None = None,
     sinks: mx.array | None = None,
-) -> Optional[mx.array]:
+) -> mx.array | None:
     """Causal sparse MLA for NoPE latents on the tensor units.
 
     q_latent: [1, H, L, 512], kv_latent: [1, 1, K, 512] (bf16/fp16, the

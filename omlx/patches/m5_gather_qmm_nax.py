@@ -103,7 +103,7 @@ import math
 import threading
 from functools import partial
 from pathlib import Path
-from typing import NamedTuple, Optional
+from typing import NamedTuple
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -137,7 +137,7 @@ _MLX_MM_HEADERS = (
 )
 
 
-def _read_mlx_headers(paths: tuple[str, ...]) -> Optional[str]:
+def _read_mlx_headers(paths: tuple[str, ...]) -> str | None:
     return read_mlx_headers(paths, skip=MLX_UTILS_HEADERS)
 
 
@@ -1391,12 +1391,12 @@ def supports(
     x: mx.array,
     w: mx.array,
     scales: mx.array,
-    biases: Optional[mx.array],
+    biases: mx.array | None,
     indices: mx.array,
     group_size: int,
     bits: int,
     mode: str,
-    row_map: Optional[mx.array] = None,
+    row_map: mx.array | None = None,
     *,
     allow_low_bit_affine: bool = False,
 ) -> bool:
@@ -1603,7 +1603,7 @@ def _canary_problem(dtype, mode, bits, group_size, N, K, x_scale=0.5):
     return wq, scales, biases, wd, x, idx
 
 
-def _self_test(key: tuple) -> Optional[bool]:
+def _self_test(key: tuple) -> bool | None:
     """Run one kernel instantiation on a small canary.
 
     K % 64 == 0 must be bit-identical to mlx's sorted kernel (correct
@@ -1723,7 +1723,7 @@ def _ref_scaled_swiglu_oai(
 
 
 def reference_activation(
-    x_up: mx.array, x_gate: mx.array, limit: Optional[float] = None
+    x_up: mx.array, x_gate: mx.array, limit: float | None = None
 ) -> mx.array:
     """The unfused path's activation: ``silu(gate) * up`` as MLX's compiled
     kernel computes it, clamped first like GLM-5.3 when ``limit`` is set."""
@@ -1753,7 +1753,7 @@ def _bits_equal(a: mx.array, b: mx.array) -> bool:
     return bool(mx.array_equal(a.view(view), b.view(view)).item())
 
 
-def _self_test_act(key: tuple) -> Optional[bool]:
+def _self_test_act(key: tuple) -> bool | None:
     """Run one activation-epilogue instantiation on a small canary against
     the unfused path: the plain kernel with the same configuration, split
     into gate and up, then the reference activation (bitwise, including the
@@ -1799,7 +1799,7 @@ def _self_test_act(key: tuple) -> Optional[bool]:
     return ok
 
 
-def _self_test_row_map(key: tuple, *, with_act: bool) -> Optional[bool]:
+def _self_test_row_map(key: tuple, *, with_act: bool) -> bool | None:
     dtype, mode, bits, group_size, plan, align_n, align_k = key[:7]
     n = 2 * _BN if with_act else (128 if align_n else 96)
     k = _canary_k(plan, align_k)
@@ -1844,7 +1844,7 @@ def _self_test_row_map(key: tuple, *, with_act: bool) -> Optional[bool]:
     return ok
 
 
-def _self_test_act_map(key: tuple) -> Optional[bool]:
+def _self_test_act_map(key: tuple) -> bool | None:
     return _self_test_row_map(key, with_act=True)
 
 
@@ -1869,17 +1869,17 @@ def sorted_gather_qmm(
     x: mx.array,
     w: mx.array,
     scales: mx.array,
-    biases: Optional[mx.array],
+    biases: mx.array | None,
     indices: mx.array,
     *,
     group_size: int,
     bits: int,
     mode: str = "affine",
     stream=None,
-    plan: Optional[Plan] = None,
+    plan: Plan | None = None,
     verify: bool = True,
     row_map: mx.array | None = None,
-) -> Optional[mx.array]:
+) -> mx.array | None:
     """``x @ w[indices].T`` for sorted rows on the tensor units.
 
     ``indices`` must group each expert's rows in one contiguous run (see
@@ -1956,18 +1956,18 @@ def sorted_gather_qmm_swiglu(
     x: mx.array,
     w: mx.array,
     scales: mx.array,
-    biases: Optional[mx.array],
+    biases: mx.array | None,
     indices: mx.array,
     *,
     group_size: int,
     bits: int,
     mode: str = "affine",
-    limit: Optional[float] = None,
+    limit: float | None = None,
     stream=None,
-    plan: Optional[Plan] = None,
+    plan: Plan | None = None,
     verify: bool = True,
-    row_map: Optional[mx.array] = None,
-) -> Optional[mx.array]:
+    row_map: mx.array | None = None,
+) -> mx.array | None:
     """The SwiGLU of a fused gate/up projection for sorted rows, in one kernel.
 
     ``w`` (with ``scales``/``biases``) holds each expert's gate rows followed
@@ -2021,10 +2021,10 @@ def sorted_gather_qmm_swiglu_oai(
     beta: float,
     expert_scales: tuple[mx.array, mx.array],
     stream=None,
-    plan: Optional[Plan] = None,
+    plan: Plan | None = None,
     verify: bool = True,
-    row_map: Optional[mx.array] = None,
-) -> Optional[mx.array]:
+    row_map: mx.array | None = None,
+) -> mx.array | None:
     """MiniMax M3.1's scaled SwiGLU-OAI of separate gate and up projections
     for sorted rows, in one kernel.
 
