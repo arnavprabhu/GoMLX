@@ -2482,7 +2482,7 @@
                         window.location.href = '/admin';
                         return { ok: false, redirected: true, data: {} };
                     }
-                    const data = await r.json().catch(() => ({}));
+                    const data = typeof r.json === 'function' ? await r.json().catch(() => ({})) : {};
                     if (!r.ok && !ignoreStatuses.includes(r.status)) {
                         const raw = formatError ? this.formatApiError(data.detail) : data.detail;
                         const msg = raw || (fallbackErrorKey ? window.t(fallbackErrorKey) : `HTTP ${r.status}`);

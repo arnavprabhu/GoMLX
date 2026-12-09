@@ -37,8 +37,21 @@ vm.runInContext(fs.readFileSync(path.join(root, 'omlx_web/static/js/dashboard.js
         const scope = {modelSettings: {[enabled]:false, [key]:true}, selectedModel: null};
         assert.equal(vm.runInNewContext(offload.match(/:disabled="([^"]+)"/)[1], scope), true);
         const lines = html.split('\n');
-        const i = lines.findIndex(line => line.includes('@click=') && line.includes(`modelSettings.${key} = !modelSettings.${key}`));
-        const disabled = lines[i+1].match(/:disabled="([^"]+)"/)[1];
+        const i = lines.findIndex(line => (line.includes('@click=') || line.includes('ui.switch(')) && line.includes(`modelSettings.${key} = !modelSettings.${key}`));
+        let disabled;
+        const rawDisabled = lines[i+1]?.match(/:disabled="([^"]+)"/);
+        if (rawDisabled) {
+            disabled = rawDisabled[1];
+        } else {
+            const inlineDisabled = lines[i].match(/disabled_expr="([^"]+)"/);
+            if (inlineDisabled) {
+                disabled = inlineDisabled[1];
+            } else {
+                const varName = lines[i].match(/disabled_expr=(\w+)/)[1];
+                const setLine = lines.slice(Math.max(0, i - 5), i).find(line => line.includes(`{% set ${varName} =`));
+                disabled = setLine.match(new RegExp(`\\{%\\s*set\\s+${varName}\\s*=\\s*"([^"]+)"`))[1];
+            }
+        }
         assert.equal(vm.runInNewContext(disabled, {modelSettings:{[enabled]:true}, selectedModel: null}), true);
     }
     const percent = 'moe_expert_offload_resident_percent';

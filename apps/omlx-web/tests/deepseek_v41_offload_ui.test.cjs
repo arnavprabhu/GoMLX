@@ -34,8 +34,10 @@ vm.runInContext(fs.readFileSync(path.join(root, 'omlx_web/static/js/dashboard.js
                 'omlx_web/templates/dashboard/_modal_model_settings.html'), 'utf8');
             const section = html.split('<!-- SSD N-gram Offload (Qwen4 PLE or DeepSeek V4.1 Engram) -->')[1]
                 .split('<!-- MoE Expert Offload -->')[0];
-            const click = section.match(/@click="([^"]+)"/)[1];
-            const disabled = section.match(/:disabled="([^"]+)"/)[1];
+            const click = (section.match(/@click="([^"]+)"/)
+                || section.match(/ui\.switch\("[^"]+",\s*"([^"]+)"/))[1];
+            const disabled = (section.match(/:disabled="([^"]+)"/)
+                || section.match(/disabled_expr="([^"]+)"/))[1];
             const scope = {modelSettings: app.modelSettings, ssdNgramOffloadKey: () => app.ssdNgramOffloadKey()};
             assert.equal(vm.runInNewContext(disabled, scope), forced);
             vm.runInNewContext(click, scope);
@@ -165,7 +167,8 @@ vm.runInContext(fs.readFileSync(path.join(root, 'omlx_web/static/js/dashboard.js
     }
 
     await refreshed();
-    const mtpClick = html.match(/@click="([^"\n]*oqPreserveMtp = !oqPreserveMtp)"/)[1];
+    const mtpClick = (html.match(/@click="([^"\n]*oqPreserveMtp = !oqPreserveMtp)"/)
+        || html.match(/ui\.switch\('[^']+',\s*'([^'\n]*oqPreserveMtp = !oqPreserveMtp)'/))[1];
     vm.runInNewContext(`with (app) { ${mtpClick} }`, {app});
     assert.equal((await refreshed()).preserve_mtp, 'true');
     app.oqPreserveMtp = false;
