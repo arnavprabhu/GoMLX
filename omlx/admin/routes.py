@@ -8052,7 +8052,7 @@ async def get_hf_model_info(
         raise HTTPException(
             status_code=400, detail="Query parameter 'repo_id' is required"
         )
-    from huggingface_hub.utils import RepositoryNotFoundError
+    from huggingface_hub.utils import GatedRepoError, RepositoryNotFoundError
     from .hf_downloader import HFDownloader
 
     repo_id = repo_id.strip()
@@ -8066,6 +8066,15 @@ async def get_hf_model_info(
             repo_id=repo_id,
             local_dir=local_dir,
             token=request.headers.get("x-hf-token") or None,
+        )
+    # GatedRepoError subclasses RepositoryNotFoundError.
+    except GatedRepoError:
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"Repository '{repo_id}' is gated. "
+                "Please provide a valid HuggingFace token with access."
+            ),
         )
     except RepositoryNotFoundError:
         raise HTTPException(status_code=404, detail=f"Model '{repo_id}' not found")
