@@ -1,10 +1,6 @@
+{% import "components/ui.html" as ui %}
     <!-- Settings snapshot modal: reset confirmation / omlx.ai candidates / pasted recipe -->
-    <dialog x-effect="settingsApply.open ? $el.showModal() : $el.close()" x-cloak
-         class="dashboard-dialog fixed inset-0 z-[60] overflow-y-auto"
-         role="dialog" aria-modal="true" aria-labelledby="settings-apply-modal-title"
-         @keydown.tab="trapDialogFocus($event)"
-         @cancel.prevent="closeSettingsApply()">
-        <div class="fixed inset-0 bg-black/50" @click="closeSettingsApply()"></div>
+    {% call ui.modal_dialog('settingsApply.open', 'closeSettingsApply()', aria_labelledby='settings-apply-modal-title', z_cls='z-[60]') %}
         <div class="flex min-h-full items-center justify-center p-4">
             <div class="relative bg-white rounded-2xl shadow-2xl w-full max-w-xl p-6" @click.stop>
                 <div class="flex items-center justify-between mb-4">
@@ -141,4 +137,4 @@
                 </div>
             </div>
         </div>
-    </dialog>
+    {% endcall %}

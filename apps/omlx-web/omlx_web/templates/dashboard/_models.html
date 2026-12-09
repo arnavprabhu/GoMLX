@@ -1667,13 +1667,12 @@
                         </div>
 
                         <!-- Upload Confirmation Modal -->
-                        <template x-if="uploadModalOpen">
-                            <div class="fixed inset-0 z-[100] flex items-center justify-center" @keydown.escape.window="uploadModalOpen = false">
-                                <div class="absolute inset-0 bg-black/40 backdrop-blur-sm" @click="uploadModalOpen = false"></div>
-                                <div class="relative bg-white rounded-2xl shadow-2xl w-full max-w-md mx-4 overflow-hidden">
+                        {% call ui.modal_dialog('uploadModalOpen', 'uploadModalOpen = false', aria_labelledby='upload-modal-title', z_cls='z-[100]', backdrop_cls='bg-black/40 backdrop-blur-sm') %}
+                            <div class="flex min-h-full items-center justify-center p-4">
+                                <div class="relative bg-white rounded-2xl shadow-2xl w-full max-w-md overflow-hidden" @click.stop>
                                     <!-- Modal header -->
                                     <div class="px-6 py-4 border-b border-neutral-100">
-                                        <h3 class="text-base font-semibold text-neutral-900" x-text="window.t('models.uploader.modal_title')"></h3>
+                                        <h3 id="upload-modal-title" class="text-base font-semibold text-neutral-900" x-text="window.t('models.uploader.modal_title')"></h3>
                                     </div>
                                     <!-- Modal body -->
                                     <div class="px-6 py-5 space-y-4">
@@ -1740,21 +1739,17 @@
                                     </div>
                                 </div>
                             </div>
-                        </template>
+                        {% endcall %}
                     </div>
 
                 </div>
 
                 <!-- Model Detail Modal -->
-                <div x-show="hfModelDetail || hfModelDetailLoading || msModelDetail || msModelDetailLoading"
-                     x-cloak
-                     class="fixed inset-0 z-[100] flex items-center justify-center"
-                     @keydown.escape.window="closeModelDetail()">
-                    <!-- Backdrop -->
-                    <div class="absolute inset-0 bg-black/40 backdrop-blur-sm" @click="closeModelDetail()"></div>
-                    <!-- Modal: fixed size, 480px wide, 70vh tall -->
-                    <div class="relative bg-white rounded-2xl shadow-2xl border border-neutral-200 overflow-hidden flex flex-col"
-                         style="width: 800px; height: 70vh;">
+                {% call ui.modal_dialog('hfModelDetail || hfModelDetailLoading || msModelDetail || msModelDetailLoading', 'closeModelDetail()', aria_label=t('models.detail.loading'), z_cls='z-[100]', backdrop_cls='bg-black/40 backdrop-blur-sm', attrs=':aria-label="(hfModelDetail && hfModelDetail.repo_id) || (msModelDetail && msModelDetail.repo_id) || window.t(\'models.detail.loading\')"') %}
+                    <div class="flex min-h-full items-center justify-center p-4">
+                        <!-- Modal: fixed size, 800px wide, 70vh tall -->
+                        <div class="relative bg-white rounded-2xl shadow-2xl border border-neutral-200 overflow-hidden flex flex-col"
+                             style="width: 800px; height: 70vh;" @click.stop>
                         <!-- Loading -->
                         <div x-show="(hfModelDetailLoading && !hfModelDetail) || (msModelDetailLoading && !msModelDetail)" class="p-12 text-center">
                             <div class="inline-block w-6 h-6 border-2 border-neutral-300 border-t-neutral-600 rounded-full animate-spin mb-3"></div>
@@ -2024,6 +2019,7 @@
                                 </div>
                             </div>
                         </template>
+                        </div>
                     </div>
-                </div>
+                {% endcall %}
             </div>
