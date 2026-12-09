@@ -15,11 +15,12 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   build-wheels:
     runs-on: macos-26
+    timeout-minutes: 45
     env:
       # Compile the separate NAX library with SDK 26.5; ordinary kernels
       # retain their macOS 15.0 deployment target.
@@ -112,6 +113,7 @@ jobs:
     if: github.event_name == 'release'
     needs: build-wheels
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
