@@ -222,6 +222,7 @@ dev = [
     "black>=23.0.0",
     "ruff>=0.1.0",
     "mypy>=1.0.0",
+    "pre-commit>=3.7.0",
     "mcp>=2.0.0,<3",
     "venvstacks>=0.7.0",
     "pbs-installer>=2026.10.26",

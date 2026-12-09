@@ -24,6 +24,7 @@ git clone https://github.com/<your-username>/GoMLX.git
 cd GoMLX
 git checkout -b fix/describe-the-change
 make dev        # Editable install with dev tools and the native custom kernels
+make hooks      # Install git pre-commit hooks from .pre-commit-config.yaml
 ```
 
 `make dev` builds the native custom kernels, which needs full Xcode with the Metal toolchain. Use `make dev-no-kernels` on a machine without it. Both development targets require pip 25.1+ to install the PEP 735 `dev` dependency group. See [Custom kernels](custom-kernels.md) for how the kernels are laid out and how to add one.
@@ -36,7 +37,7 @@ See [Development](../README.md#development) for the other `make` targets and app
 - If you haven't had a PR merged here before, open an issue or discussion before sending a PR with over 1,000 changed lines or a new subsystem, so I can check the approach before you put in the work. I move such PRs to draft until that discussion happens.
 - Keep each PR focused on one problem or coherent feature. Include the settings, API, and UI integration it needs, but separate unrelated changes. For stacked PRs, explain the dependency and merge order.
 - Fix the underlying problem and reuse existing code paths. Preserve supported behavior; explain any compatibility changes or performance tradeoffs.
-- Format the lines you change with Black and follow the Ruff configuration. Keep unrelated formatting and development artifacts out of the diff. Preserve third-party license notices and use Apache-2.0 SPDX headers for new original code.
+- Format the lines you change with Black and follow the Ruff configuration. Keep unrelated formatting and development artifacts out of the diff. Preserve third-party license notices and use Apache-2.0 SPDX headers for new original code. Run `make hooks` once after setup so `git commit` checks staged files automatically, or run `pre-commit run` on staged files and `make lint` (`pre-commit run --all-files`) manually.
 
 ## Test Your Change
 
