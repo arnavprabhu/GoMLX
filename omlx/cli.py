@@ -547,6 +547,21 @@ def serve_command(args):
         )
         latest_transformers(settings.base_path).finish_boot()
 
+        from .custom_kernels import native_kernel_status
+
+        kernel_status = native_kernel_status()
+        missing_kernels = [
+            name for name, info in kernel_status.items() if not info.get("available")
+        ]
+        if missing_kernels:
+            active_count = len(kernel_status) - len(missing_kernels)
+            print(
+                f"Warning: Native Metal kernels missing ({active_count}/{len(kernel_status)} active): "
+                f"{', '.join(missing_kernels)}. "
+                "GLM-5.2, MiniMax M3, and Qwen3.5 may fall back to slower generic paths (up to 30x slower prefill). "
+                "Run 'omlx diagnose kernels' for details, 'make kernels' to rebuild, or install the official DMG."
+            )
+
         for h in http_hosts:
             print(f"Starting server at http://{bracket_host(h)}:{settings.server.port}")
         server = uvicorn.Server(uvicorn_config)
@@ -1044,13 +1059,46 @@ def diagnose_menubar() -> int:
     return 0
 
 
+def diagnose_kernels() -> int:
+    """Inspect native custom Metal kernel availability and print recovery steps."""
+    from .custom_kernels import native_kernel_status
+
+    status = native_kernel_status()
+    missing = [name for name, info in status.items() if not info.get("available")]
+    active = len(status) - len(missing)
+
+    print(f"Native Metal kernels ({active}/{len(status)} active):")
+    for name, info in status.items():
+        if info.get("available"):
+            print(f"  [ok] {name}")
+        else:
+            err = info.get("import_error") or "unavailable"
+            print(f"  [missing] {name}: {err}")
+
+    if not missing:
+        print("All native Metal kernels are available.")
+        return 0
+
+    print()
+    print(
+        f"Missing native kernels: {', '.join(missing)}. "
+        "GLM-5.2, MiniMax M3, and Qwen3.5 will fall back to slower generic paths (up to 30x slower prefill)."
+    )
+    print("Recovery steps:")
+    print("  1. Rebuild from source (requires full Xcode): make kernels")
+    print("  2. Or install the official DMG with prebuilt native kernels")
+    return 1
+
+
 def diagnose_command(args) -> int:
     """Dispatch 'omlx diagnose <target>' to the appropriate subcommand."""
     target = getattr(args, "target", None)
     if target == "menubar":
         return diagnose_menubar()
+    if target == "kernels":
+        return diagnose_kernels()
     print(f"Unknown diagnose target: {target}")
-    print("Available: menubar")
+    print("Available: menubar, kernels")
     return 1
 
 
@@ -1594,8 +1642,11 @@ Example directory structure:
     diagnose_parser.add_argument(
         "target",
         type=str,
-        choices=["menubar"],
-        help="What to diagnose. 'menubar' checks Tahoe ControlCenter visibility.",
+        choices=["menubar", "kernels"],
+        help=(
+            "What to diagnose. 'menubar' checks Tahoe ControlCenter visibility; "
+            "'kernels' checks native Metal kernel availability."
+        ),
     )
 
     # Cluster diagnostics and planning for the first implementation slice.

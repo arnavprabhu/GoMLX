@@ -23,9 +23,27 @@ final class MenubarStatsPoller {
         var avgGenerationTps: Double?
         var totalRequests: Int?
         var activeModels: ActiveModels?
+        var customKernels: [String: CustomKernelStatus]?
 
         var liveActivity: LiveActivity? {
             LiveActivity(activeModels: activeModels)
+        }
+
+        var missingNativeKernels: [String] {
+            guard let customKernels else { return [] }
+            return customKernels
+                .filter { !$0.value.available }
+                .map(\.key)
+                .sorted()
+        }
+
+        var activeNativeKernelCount: Int {
+            guard let customKernels else { return 0 }
+            return customKernels.values.filter(\.available).count
+        }
+
+        var totalNativeKernelCount: Int {
+            customKernels?.count ?? 0
         }
 
         enum CodingKeys: String, CodingKey {
@@ -36,6 +54,17 @@ final class MenubarStatsPoller {
             case avgGenerationTps = "avg_generation_tps"
             case totalRequests    = "total_requests"
             case activeModels     = "active_models"
+            case customKernels    = "custom_kernels"
+        }
+
+        struct CustomKernelStatus: Codable, Sendable, Equatable {
+            let available: Bool
+            let importError: String?
+
+            enum CodingKeys: String, CodingKey {
+                case available
+                case importError = "import_error"
+            }
         }
 
         struct ActiveModels: Codable, Sendable, Equatable {

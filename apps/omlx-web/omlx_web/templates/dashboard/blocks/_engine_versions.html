@@ -23,5 +23,13 @@
                 </div>
             </div>
         </template>
+        <div x-show="kernelStatusSummary()" x-cloak class="flex items-center justify-between px-6 py-4">
+            <label class="text-sm text-neutral-700 font-medium">{{ t('status.engines.native_kernels') }}</label>
+            <div class="flex items-center gap-2">
+                <code class="px-3 py-1.5 rounded-lg text-sm font-mono"
+                      :class="kernelStatusSummary()?.hasMissing ? 'bg-amber-50 border border-amber-200 text-amber-900' : 'bg-neutral-50 text-neutral-700'"
+                      x-text="kernelActiveCountText()"></code>
+            </div>
+        </div>
     </div>
 </div>

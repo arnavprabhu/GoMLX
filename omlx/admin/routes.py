@@ -6890,6 +6890,7 @@ async def get_server_stats(
         port = global_settings.tls.port
     api_key_set = bool(global_settings and global_settings.auth.api_key)
 
+    from ..custom_kernels import native_kernel_status
     from ..utils.install import get_cli_prefix
 
     # Build active_models data for the dashboard card.
@@ -6909,6 +6910,7 @@ async def get_server_stats(
         "engines": _get_engine_info(),
         "active_models": active_models_data,
         "runtime_cache": runtime_cache_data,
+        "custom_kernels": native_kernel_status(),
     }
 
 

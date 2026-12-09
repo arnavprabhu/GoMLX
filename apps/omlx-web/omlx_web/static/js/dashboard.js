@@ -411,6 +411,7 @@
                 port: 8000,
                 api_key_set: false,
                 engines: {},
+                custom_kernels: null,
                 active_models: {
                     models: [],
                     model_memory_used: 0,
@@ -597,6 +598,7 @@
             onboardingStartedEmpty: false,
             onboardingDismissed: false,
             onboardingReadyDismissed: false,
+            kernelWarningDismissed: false,
 
             // ModelScope Downloader state
             downloaderSource: 'hf',
@@ -8640,6 +8642,47 @@
             get onboardingReadyName() {
                 const model = this.models.find(m => !m.virtual && !m.is_helper);
                 return model ? (model.display_name || model.id) : '';
+            },
+
+            kernelStatusSummary() {
+                const kernels = this.stats?.custom_kernels;
+                if (!kernels || typeof kernels !== 'object') return null;
+                const entries = Object.entries(kernels);
+                if (entries.length === 0) return null;
+                const missing = entries
+                    .filter(([, info]) => !info || info.available === false)
+                    .map(([name]) => name);
+                const total = entries.length;
+                const active = total - missing.length;
+                return { active, total, missing, hasMissing: missing.length > 0 };
+            },
+
+            showKernelWarningBanner() {
+                const summary = this.kernelStatusSummary();
+                return Boolean(!this.kernelWarningDismissed && summary && summary.hasMissing);
+            },
+
+            kernelWarningTitle() {
+                const summary = this.kernelStatusSummary();
+                if (!summary) return '';
+                return window.t('status.kernels.banner_title')
+                    .replace('{active}', summary.active)
+                    .replace('{total}', summary.total);
+            },
+
+            kernelWarningMissingText() {
+                const summary = this.kernelStatusSummary();
+                if (!summary || !summary.hasMissing) return '';
+                return window.t('status.kernels.banner_missing')
+                    .replace('{packages}', summary.missing.join(', '));
+            },
+
+            kernelActiveCountText() {
+                const summary = this.kernelStatusSummary();
+                if (!summary) return '';
+                return window.t('status.engines.native_kernels_active')
+                    .replace('{active}', summary.active)
+                    .replace('{total}', summary.total);
             },
 
             // =================================================================

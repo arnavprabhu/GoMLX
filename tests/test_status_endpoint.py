@@ -288,3 +288,47 @@ class TestStatusCustomKernels:
         for name, report in status.items():
             assert report["available"] is False, name
             assert "simulated native import explosion" in report["import_error"]
+
+    def test_health_includes_custom_kernels_when_healthy_and_loading(self, client):
+        from omlx.custom_kernels import NATIVE_KERNEL_PACKAGES
+
+        state = ServerState()
+        with patch("omlx.server._server_state", state):
+            resp = client.get("/health")
+            assert resp.status_code == 200
+            data = resp.json()
+            assert data["status"] == "healthy"
+            assert set(data["custom_kernels"]) == set(NATIVE_KERNEL_PACKAGES)
+
+            state.pinned_preload_complete = False
+            resp_loading = client.get("/health")
+            assert resp_loading.status_code == 503
+            loading_data = resp_loading.json()
+            assert loading_data["status"] == "loading"
+            assert set(loading_data["custom_kernels"]) == set(NATIVE_KERNEL_PACKAGES)
+
+    def test_admin_stats_includes_custom_kernels(self, client):
+        from omlx.admin import auth
+        from omlx.admin import routes as admin_routes
+        from omlx.custom_kernels import NATIVE_KERNEL_PACKAGES
+
+        expected = {
+            name: {"available": name == "attention", "import_error": None if name == "attention" else "missing"}
+            for name in NATIVE_KERNEL_PACKAGES
+        }
+        with (
+            patch.object(auth, "require_admin", return_value=True),
+            patch("omlx.custom_kernels.native_kernel_status", return_value=expected),
+            patch.object(admin_routes, "_get_global_settings", return_value=None),
+            patch.object(admin_routes, "_build_active_models_data", return_value={"models": []}),
+            patch.object(admin_routes, "_build_runtime_cache_observability", return_value={}),
+            patch.object(admin_routes, "_get_engine_info", return_value={}),
+        ):
+            app.dependency_overrides[admin_routes.require_admin] = lambda: True
+            try:
+                resp = client.get("/admin/api/stats")
+            finally:
+                app.dependency_overrides.pop(admin_routes.require_admin, None)
+
+        assert resp.status_code == 200
+        assert resp.json()["custom_kernels"] == expected
