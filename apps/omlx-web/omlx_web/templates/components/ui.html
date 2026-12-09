@@ -25,7 +25,7 @@
 </button>
 {%- endmacro %}
 
-{% macro switch(expr, click_expr, disabled_expr='', active_class='bg-black', focus_ring='focus:ring-black', extra_cls='', aria_label='', title_expr='') -%}
+{% macro switch(expr, click_expr, disabled_expr='', active_class='bg-black', focus_ring='', extra_cls='', aria_label='', title_expr='') -%}
 <button type="button"
         @click="{{ click_expr }}"
         {% if aria_label %}aria-label="{{ aria_label }}"{% endif %}
@@ -34,7 +34,7 @@
         {% if disabled_expr %}:class="[({{ expr }}) ? '{{ active_class }}' : 'bg-neutral-200', ({{ disabled_expr }}) ? 'opacity-40 cursor-not-allowed' : '']"{% else %}:class="({{ expr }}) ? '{{ active_class }}' : 'bg-neutral-200'"{% endif %}
         role="switch"
         :aria-checked="({{ expr }}) ? 'true' : 'false'"
-        class="relative w-11 h-6 rounded-full transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-offset-2 {{ focus_ring }} {{ extra_cls }}">
+        class="relative w-11 h-6 rounded-full transition-colors duration-300 {{ extra_cls }}">
     <span :class="({{ expr }}) ? 'translate-x-5' : 'translate-x-0'"
           class="block w-5 h-5 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"></span>
 </button>

@@ -5,6 +5,14 @@ from pathlib import Path
 ROOT = Path(__file__).parents[1]
 BASE = (ROOT / "omlx_web/templates/base.html").read_text(encoding="utf-8")
 THEME = (ROOT / "omlx_web/static/css/theme.css").read_text(encoding="utf-8")
+DASHBOARD = (ROOT / "omlx_web/static/css/dashboard.css").read_text(encoding="utf-8")
+LOGIN = (ROOT / "omlx_web/templates/login.html").read_text(encoding="utf-8")
+CHAT = (ROOT / "omlx_web/templates/chat.html").read_text(encoding="utf-8")
+BENCH = (ROOT / "omlx_web/templates/dashboard/_bench.html").read_text(encoding="utf-8")
+APPLICATIONS = (
+    ROOT / "omlx_web/templates/dashboard/blocks/_applications.html"
+).read_text(encoding="utf-8")
+UI_MACROS = (ROOT / "omlx_web/templates/components/ui.html").read_text(encoding="utf-8")
 TAILWIND = (ROOT / "omlx_web/static/css/tailwind.css").read_text(encoding="utf-8")
 PAGES = sorted((ROOT / "omlx_web/templates").rglob("*.html")) + sorted(
     (ROOT / "omlx_web/static/js").glob("*.js")
@@ -46,26 +54,65 @@ def _contrast_ratio(first: str, second: str) -> float:
 
 
 def test_focus_ring_uses_theme_aware_two_pixel_outline():
-    focus_rule = re.search(
-        r"\[data-enhanced-readability\] :focus-visible[^{]*\{([^}]*)\}",
-        BASE,
-        re.DOTALL,
-    )
+    focus_rule = re.search(r"(?:^|\n):focus-visible\s*\{([^}]*)\}", THEME, re.DOTALL)
     assert focus_rule is not None
-    assert "outline: 2px solid var(--focus-ring-color) !important" in focus_rule.group(
-        1
-    )
-    assert "var(--text-primary" not in focus_rule.group(1)
+    body = focus_rule.group(1)
+    assert "outline: 2px solid var(--focus-ring-color);" in body
+    assert "outline-offset: 2px;" in body
+    assert "scroll-margin-top:" in body
+    assert "var(--text-primary" not in body
+    assert "[data-enhanced-readability] :focus-visible" not in BASE
+    assert re.search(r"input:focus\s*,\s*select:focus\s*,\s*textarea:focus", BASE) is None
 
 
 def test_focus_ring_contrasts_with_login_backgrounds():
     light_ring = _css_color(THEME, r":root", "--focus-ring-color")
+    light_control = _css_color(THEME, r":root", "--bg-secondary")
     dark_ring = _css_color(THEME, r'\[data-theme="dark"\]', "--focus-ring-color")
     dark_page = _css_color(THEME, r'\[data-theme="dark"\]', "--bg-primary")
     dark_control = _css_color(THEME, r'\[data-theme="dark"\]', "--bg-secondary")
     assert _contrast_ratio(light_ring, "#ffffff") >= 3
+    assert _contrast_ratio(light_ring, light_control) >= 3
     assert _contrast_ratio(dark_ring, dark_page) >= 3
     assert _contrast_ratio(dark_ring, dark_control) >= 3
+
+
+def test_no_low_contrast_important_focus_overrides():
+    low_contrast_shadow = re.compile(
+        r":focus[^{]*\{[^}]*box-shadow:[^;]*rgb\(var\(--palette-(?:white|black)\)\s*/\s*0\.1\)[^;]*!important",
+        re.DOTALL,
+    )
+    for name, source in (
+        ("base.html", BASE),
+        ("dashboard.css", DASHBOARD),
+        ("login.html", LOGIN),
+    ):
+        assert low_contrast_shadow.search(source) is None, (
+            f"{name} contains a low-contrast !important focus box-shadow override"
+        )
+
+    assert "focus:outline-none" not in LOGIN
+    assert "focus:outline-none" not in APPLICATIONS
+    assert "focus:outline-none" not in BENCH
+    assert "focus:outline-none" not in UI_MACROS
+
+    inline_edit = re.search(r"\.inline-edit-textarea\s*\{([^}]*)\}", CHAT, re.DOTALL)
+    assert inline_edit is not None
+    assert "outline: none" not in inline_edit.group(1)
+
+    webkit_thumb = re.search(
+        r'\.reasoning-slider input\[type="range"\]:focus-visible::-webkit-slider-thumb\s*\{([^}]*)\}',
+        CHAT,
+        re.DOTALL,
+    )
+    moz_thumb = re.search(
+        r'\.reasoning-slider input\[type="range"\]:focus-visible::-moz-range-thumb\s*\{([^}]*)\}',
+        CHAT,
+        re.DOTALL,
+    )
+    assert webkit_thumb is not None
+    assert moz_thumb is not None
+    assert moz_thumb.group(1).strip() == webkit_thumb.group(1).strip()
 
 
 # docs/web-ui-design.md spells out the ramp: caption 10, xs 12, sm 14, base/lg

@@ -600,7 +600,6 @@
         font-family: inherit;
         font-size: 14px;
         line-height: 1.6;
-        outline: none;
     }
 
     .inline-edit-actions {
@@ -960,6 +959,10 @@
     }
 
     .reasoning-slider input[type="range"]:focus-visible::-webkit-slider-thumb {
+        box-shadow: 0 0 0 3px rgb(var(--palette-white) / 0.5), 0 0 0 5px var(--timeline-accent);
+    }
+
+    .reasoning-slider input[type="range"]:focus-visible::-moz-range-thumb {
         box-shadow: 0 0 0 3px rgb(var(--palette-white) / 0.5), 0 0 0 5px var(--timeline-accent);
     }
 

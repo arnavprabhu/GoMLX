@@ -110,7 +110,6 @@
     [data-theme="dark"] input:not([type="range"]):focus,
     [data-theme="dark"] select:focus,
     [data-theme="dark"] textarea:not(.bg-neutral-900):focus {
-        box-shadow: 0 0 0 2px rgb(var(--palette-white) / 0.1) !important;
         border-color: var(--border-normal) !important;
     }
     [data-theme="dark"] select option {
