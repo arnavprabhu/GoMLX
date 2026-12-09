@@ -74,6 +74,23 @@
                         </div>
                     </template>
 
+                    <!-- Stale metrics banner when stats polling loses connection -->
+                    <div x-show="statsStale" x-cloak role="alert" data-stale-metrics-banner
+                         class="mb-4 rounded-2xl border border-amber-200 bg-amber-50 px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
+                        <div class="flex items-center gap-3 min-w-0 text-amber-800">
+                            <i data-lucide="triangle-alert" class="w-4 h-4 flex-shrink-0"></i>
+                            <div class="min-w-0">
+                                <div class="text-sm font-semibold">{{ t('status.stale_metrics.title') }}</div>
+                                <div class="text-xs opacity-90" x-text="statsError || window.t('status.stale_metrics.message')"></div>
+                            </div>
+                        </div>
+                        <button type="button" @click="loadStats(true)"
+                                class="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-full bg-accent text-accent-fg hover:bg-accent-hover transition-colors">
+                            <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>
+                            <span>{{ t('status.stale_metrics.retry') }}</span>
+                        </button>
+                    </div>
+
                     <!-- Server status header: identity, uptime and the two lifecycle actions. -->
                     <div class="bg-white rounded-2xl border border-neutral-200 mb-6">
                         <div class="flex flex-wrap items-center justify-between gap-4 px-6 py-5">

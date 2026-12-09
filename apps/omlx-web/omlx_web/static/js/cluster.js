@@ -3837,6 +3837,10 @@ function clusterWizard() {
         // Feedback — toasts, never modals
         // =====================================================================
         notify(type, message, timeoutMs = 6000) {
+            if (typeof window !== 'undefined' && typeof window.omlxToast === 'function') {
+                window.omlxToast(type, message, { duration: timeoutMs });
+                return;
+            }
             const id = ++this.toastSeq;
             this.toasts.push({ id, type, message });
             setTimeout(() => {
