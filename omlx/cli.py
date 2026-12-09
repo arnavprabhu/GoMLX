@@ -1220,13 +1220,94 @@ def cluster_command(args) -> int:
     return 2
 
 
+def _format_quantize_preset_epilog() -> str:
+    from .sym_block_int import PRESET_METADATA, PRESETS
+
+    lines = ["Presets:"]
+    width = max(len(name) for name in PRESETS)
+    for name in PRESETS:
+        meta = PRESET_METADATA[name]
+        suffix = " [requires calibration]" if meta["requires_calibration"] else ""
+        lines.append(f"  {name:<{width}}  {meta['description']}{suffix}")
+    lines.append("")
+    lines.append("Examples:")
+    lines.append("  omlx quantize ~/.omlx/models/my-model ~/.omlx/models/my-model-w6s --preset w6s")
+    lines.append("  omlx quantize ~/.omlx/models/my-model ~/.omlx/models/my-model-auto50 --preset auto_50")
+    return "\n".join(lines)
+
+
+def quantize_command(args: argparse.Namespace) -> int:
+    """Validate inputs, run GoMLX quantization with live progress, and print a summary."""
+    model_dir = Path(args.model_path)
+    if not model_dir.exists() or not model_dir.is_dir():
+        print(
+            f"Error: Source model directory not found: {model_dir}\n"
+            "Provide a valid local model directory containing config.json.",
+            file=sys.stderr,
+        )
+        return 1
+    if not (model_dir / "config.json").is_file():
+        print(
+            f"Error: Missing config.json in {model_dir}\n"
+            "Provide a valid local model directory containing config.json and safetensors weights.",
+            file=sys.stderr,
+        )
+        return 1
+
+    is_tty = sys.stdout.isatty()
+    wrote_tty_line = False
+
+    def _progress_cb(phase: str, pct: float, detail: str = "") -> None:
+        nonlocal wrote_tty_line
+        text = f"[{pct:5.1f}%] {phase}: {detail}" if detail else f"[{pct:5.1f}%] {phase}"
+        if is_tty:
+            sys.stdout.write(f"\r\x1b[K{text}")
+            sys.stdout.flush()
+            wrote_tty_line = True
+        else:
+            print(text, flush=True)
+
+    try:
+        from .sym_block_int import quantize_checkpoint
+
+        qcfg = quantize_checkpoint(
+            args.model_path,
+            args.output_dir,
+            preset=args.preset,
+            hadamard=not args.no_hadamard,
+            mse_clip=not args.no_mse_clip,
+            include_quantized=args.include_quantized,
+            quantize_experts=args.quantize_experts,
+            hessian_refine=args.hessian_refine,
+            streaming=args.streaming,
+            preserve_mtp=not args.no_preserve_mtp,
+            progress_cb=_progress_cb,
+        )
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        if wrote_tty_line:
+            print(flush=True)
+        print(f"Error: Quantization failed: {exc}", file=sys.stderr)
+        return 1
+
+    if wrote_tty_line:
+        print(flush=True)
+    sw_count = len(qcfg.get("switch_layers") or {})
+    print(
+        f"Quantized {len(qcfg['layers'])} linear + {sw_count} switch layers "
+        f"({args.preset}, hadamard={qcfg['hadamard']}, mse_clip={qcfg['mse_clip']}) "
+        f"-> {args.output_dir}"
+    )
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="omlx: Production-ready LLM server for Apple Silicon",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  omlx serve mlx-community/Llama-3.2-3B-Instruct-4bit --port 8000
+  omlx serve --model-dir ~/.omlx/models --port 8000
+  omlx quantize ~/.omlx/models/my-model ~/.omlx/models/my-model-w6s --preset w6s
   omlx launch codex --model qwen3.5
         """,
     )
@@ -1728,15 +1809,17 @@ Example directory structure:
 
     quantize_parser = subparsers.add_parser(
         "quantize",
-        help="Quantize a local model into GoMLX Symmetric Block-Integer (M5 NAX)",
+        help="Quantize a local model into GoMLX symmetric block-integer format",
+        description="Compress a local model checkpoint into GoMLX symmetric block-integer format.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     quantize_parser.add_argument(
         "model_path",
-        help="Path to the source BF16/FP16/MLX model directory",
+        help="Path to the source model directory containing config.json and safetensors weights",
     )
     quantize_parser.add_argument(
         "output_dir",
-        help="Directory to write the quantized GoMLX checkpoint",
+        help="Directory where the quantized checkpoint will be written",
     )
     quantize_parser.add_argument(
         "--preset",
@@ -1755,48 +1838,50 @@ Example directory structure:
             "auto_60",
         ),
         default="w6s",
-        help="Quantization preset (default: w6s)",
+        help="Quality-vs-size quantization preset (default: w6s; see Presets below)",
     )
     quantize_parser.add_argument(
         "--no-hadamard",
         action="store_true",
-        help="Disable block-Hadamard (FWHT-128) outlier smoothing",
+        help="Disable block-Hadamard outlier smoothing before quantization",
     )
     quantize_parser.add_argument(
         "--no-mse-clip",
         action="store_true",
-        help="Disable per-block MSE-optimal clipping for W4S/W6S",
+        help="Disable per-block optimal clipping for 4-bit and 6-bit weights",
     )
     quantize_parser.add_argument(
         "--include-quantized",
         action="store_true",
-        help="Also re-pack existing QuantizedLinear layers into SymBlockLinear",
+        help="Also re-quantize layers that are already MLX-quantized in the source model",
     )
     quantize_parser.add_argument(
         "--quantize-experts",
         action="store_true",
-        help="Also convert routed MoE SwitchLinear layers into SymSwitchLinear",
+        help="Also quantize routed Mixture-of-Experts (MoE) expert weights",
     )
     quantize_parser.add_argument(
         "--hessian-refine",
         action="store_true",
-        help="Run calibration Hessian collection and coordinate-descent rounding refinement",
+        help="Run calibration passes to refine weight rounding for higher accuracy",
     )
     quantize_parser.add_argument(
         "--streaming",
         action="store_true",
-        help="Stream safetensors shards directly without loading the full model into RAM",
+        help="Stream weight shards directly from disk to minimize peak RAM usage",
     )
     quantize_parser.add_argument(
         "--no-preserve-mtp",
         action="store_true",
-        help="Drop source MTP speculative head weights instead of preserving them",
+        help="Drop multi-token prediction (MTP) head weights instead of keeping them",
     )
 
     # Split launch's forwarding separator before argparse. parse_known_args()
     # inconsistently retains it when known options precede it, and stripping it
     # afterward cannot distinguish it from a separator intended for the tool.
     argv = sys.argv[1:]
+    if argv[:1] == ["quantize"]:
+        quantize_parser.epilog = _format_quantize_preset_epilog()
     if argv[:1] == ["launch"] and "--" in argv[2:]:
         separator_index = argv.index("--", 2)
         args, extra_args = parser.parse_known_args(argv[:separator_index])
@@ -1826,26 +1911,7 @@ Example directory structure:
         elif args.command == "cluster":
             sys.exit(cluster_command(args))
         elif args.command == "quantize":
-            from .sym_block_int import quantize_checkpoint
-
-            qcfg = quantize_checkpoint(
-                args.model_path,
-                args.output_dir,
-                preset=args.preset,
-                hadamard=not args.no_hadamard,
-                mse_clip=not args.no_mse_clip,
-                include_quantized=args.include_quantized,
-                quantize_experts=args.quantize_experts,
-                hessian_refine=args.hessian_refine,
-                streaming=args.streaming,
-                preserve_mtp=not args.no_preserve_mtp,
-            )
-            sw_count = len(qcfg.get("switch_layers") or {})
-            print(
-                f"Quantized {len(qcfg['layers'])} linear + {sw_count} switch layers "
-                f"({args.preset}, hadamard={qcfg['hadamard']}, mse_clip={qcfg['mse_clip']}) "
-                f"-> {args.output_dir}"
-            )
+            sys.exit(quantize_command(args))
         else:
             parser.print_help()
             sys.exit(1)

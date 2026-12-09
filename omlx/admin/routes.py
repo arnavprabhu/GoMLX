@@ -9385,6 +9385,23 @@ async def list_oq_models(is_admin: bool = Depends(require_admin)):
     return {"models": source_models, "all_models": all_models}
 
 
+@router.get("/api/oq/presets")
+async def list_oq_presets(is_admin: bool = Depends(require_admin)):
+    """Return canonical GoMLX symmetric block-integer quantization preset metadata."""
+    from ..sym_block_int import PRESET_METADATA, PRESETS
+
+    presets = [
+        {
+            "id": preset_id,
+            "dense_bits": PRESETS[preset_id][0],
+            "mlp_bits": PRESETS[preset_id][1],
+            **PRESET_METADATA[preset_id],
+        }
+        for preset_id in PRESETS
+    ]
+    return {"presets": presets}
+
+
 @router.get("/api/oq/estimate")
 async def estimate_oq(
     model_path: str,
