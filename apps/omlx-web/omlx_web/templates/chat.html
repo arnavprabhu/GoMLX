@@ -203,6 +203,162 @@
         max-width: 768px;
     }
 
+    .chat-error-card {
+        background: var(--danger-soft);
+        border: 1px solid var(--danger-line);
+        border-radius: 14px;
+        max-width: 768px;
+        padding: 16px 20px;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+    }
+
+    .chat-error-card-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        flex-wrap: wrap;
+    }
+
+    .chat-error-card-title {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        font-size: 14px;
+        font-weight: 600;
+        color: var(--danger-text);
+    }
+
+    .chat-error-card-icon {
+        color: var(--danger);
+        flex-shrink: 0;
+    }
+
+    .chat-error-card-meta {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+    }
+
+    .chat-error-card-model {
+        font-size: 12px;
+        font-weight: 500;
+        color: var(--text-secondary);
+    }
+
+    .chat-error-card-badge {
+        display: inline-flex;
+        align-items: center;
+        padding: 2px 8px;
+        border-radius: 6px;
+        font-size: 11px;
+        font-weight: 500;
+        line-height: 16px;
+        background: rgb(var(--palette-red-500) / 0.12);
+        border: 1px solid var(--danger-line);
+        color: var(--danger-text);
+    }
+
+    .chat-error-card-message {
+        margin: 0;
+        font-size: 14px;
+        line-height: 1.55;
+        color: var(--danger-text);
+        word-break: break-word;
+    }
+
+    .chat-error-card-details {
+        margin: 0;
+        border-radius: 8px;
+        background: var(--bg-primary);
+        border: 1px solid var(--danger-line);
+        padding: 8px 12px;
+        font-size: 12px;
+        line-height: 1.5;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        color: var(--text-secondary);
+        overflow-x: auto;
+        white-space: pre-wrap;
+        word-break: break-word;
+        max-height: 240px;
+        overflow-y: auto;
+    }
+
+    .chat-error-card-actions {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 10px;
+        padding-top: 2px;
+    }
+
+    .chat-error-btn-retry {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 6px 14px;
+        border-radius: 8px;
+        border: none;
+        background: var(--btn-primary);
+        color: var(--btn-primary-text);
+        font-size: 13px;
+        font-weight: 500;
+        cursor: pointer;
+        transition: opacity 0.15s ease, background 0.15s ease;
+    }
+
+    .chat-error-btn-retry:hover:not(:disabled) {
+        background: var(--btn-primary-hover);
+    }
+
+    .chat-error-btn-retry:disabled {
+        opacity: 0.45;
+        cursor: not-allowed;
+    }
+
+    .chat-error-btn-dismiss {
+        display: inline-flex;
+        align-items: center;
+        padding: 6px 14px;
+        border-radius: 8px;
+        border: 1px solid var(--border-normal);
+        background: var(--bg-primary);
+        color: var(--text-primary);
+        font-size: 13px;
+        font-weight: 500;
+        cursor: pointer;
+        transition: background 0.15s ease;
+    }
+
+    .chat-error-btn-dismiss:hover:not(:disabled) {
+        background: var(--bg-tertiary);
+    }
+
+    .chat-error-btn-dismiss:disabled {
+        opacity: 0.5;
+        cursor: not-allowed;
+    }
+
+    .chat-error-btn-details {
+        display: inline-flex;
+        align-items: center;
+        padding: 4px 6px;
+        border: none;
+        background: transparent;
+        color: var(--text-secondary);
+        font-size: 12px;
+        font-weight: 500;
+        cursor: pointer;
+        transition: color 0.15s ease;
+    }
+
+    .chat-error-btn-details:hover {
+        color: var(--text-primary);
+    }
+
     .message-header {
         padding: 8px 12px;
         border-bottom: 1px solid var(--border-faint);
@@ -575,8 +731,34 @@
         transition: all 0.15s;
     }
 
-    .user-message:hover .user-message-actions {
+    .user-message:hover .user-message-actions,
+    .user-message-actions.user-message-actions--visible {
         opacity: 1;
+    }
+
+    .user-message-resend-btn {
+        height: 28px;
+        padding: 0 10px;
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        border-radius: 6px;
+        border: 1px solid var(--border-normal);
+        background: var(--bg-primary);
+        color: var(--text-primary);
+        font-size: 12px;
+        font-weight: 500;
+        cursor: pointer;
+        transition: background 0.15s ease, color 0.15s ease;
+    }
+
+    .user-message-resend-btn:hover:not(:disabled) {
+        background: var(--bg-tertiary);
+    }
+
+    .user-message-resend-btn:disabled {
+        opacity: 0.5;
+        cursor: not-allowed;
     }
 
     .user-message-action-btn:hover {
@@ -1451,7 +1633,17 @@
                         <!-- User Message -->
                         <div x-show="msg.role === 'user'" class="flex justify-end">
                             <div class="user-message" :class="{ 'is-editing': editingIndex === index }">
-                                <div x-show="editingIndex !== index" class="user-message-actions" x-data="{ contextOpen: false }">
+                                <div x-show="editingIndex !== index" class="user-message-actions"
+                                    :class="{ 'user-message-actions--visible': canResendUserMessage(index) }"
+                                    x-data="{ contextOpen: false }">
+                                    <button x-show="canResendUserMessage(index)"
+                                        @click="resendUserMessage(index)"
+                                        type="button"
+                                        class="user-message-resend-btn"
+                                        title="{{ t('chat.resend_tooltip') }}">
+                                        <i data-lucide="rotate-cw" class="w-3.5 h-3.5"></i>
+                                        <span>{{ t('chat.resend') }}</span>
+                                    </button>
                                     <button @click="copyMessage(msg.content)" class="user-message-action-btn"
                                         title="{{ t('chat.copy_tooltip') }}">
                                         <i data-lucide="copy" class="w-4 h-4"></i>
@@ -1706,7 +1898,7 @@
                         </div>
 
                         <!-- Assistant Message -->
-                        <div x-show="msg.role === 'assistant' && !msg._toolRound && msg._ui !== false" class="assistant-message">
+                        <div x-show="msg.role === 'assistant' && !msg._toolRound && msg._ui !== false && (!msg._error || hasPartialAssistantContent(msg))" class="assistant-message">
                             <div class="message-header">
                                 <div class="flex items-center gap-2 text-sm font-medium"
                                     style="color: var(--text-primary);">
@@ -1801,6 +1993,50 @@
                             <div class="message-body markdown-content" data-math-pending="true"
                                 :data-math-version="typeof msg.content === 'string' ? String(msg.content.length) : '0'"
                                 x-html="renderMarkdown(msg.content)"></div>
+                        </div>
+
+                        <!-- Inline Error Card -->
+                        <div x-show="msg.role === 'assistant' && !msg._toolRound && msg._ui !== false && Boolean(msg._error)"
+                            x-data="{ detailsOpen: false }"
+                            class="chat-error-card"
+                            :class="{ 'mt-3': hasPartialAssistantContent(msg) }"
+                            role="alert">
+                            <div class="chat-error-card-header">
+                                <div class="chat-error-card-title">
+                                    <i data-lucide="alert-circle" class="w-4 h-4 chat-error-card-icon"></i>
+                                    <span>{{ t('chat.error_card.title') }}</span>
+                                </div>
+                                <div class="chat-error-card-meta">
+                                    <span class="chat-error-card-model" x-text="variantModelLabel(msg)"></span>
+                                    <span x-show="errorBadgeLabel(msg._error)"
+                                        class="chat-error-card-badge"
+                                        x-text="errorBadgeLabel(msg._error)"></span>
+                                </div>
+                            </div>
+                            <p class="chat-error-card-message" x-text="msg._error?.message || ''"></p>
+                            <pre x-show="detailsOpen && msg._error?.raw" class="chat-error-card-details" x-text="msg._error?.raw || ''"></pre>
+                            <div class="chat-error-card-actions">
+                                <button type="button"
+                                    class="chat-error-btn-retry"
+                                    :disabled="Boolean(msg._transcription) || isCurrentChatStreaming()"
+                                    :title="msg._transcription ? window.t('chat.error_card.retry_disabled_audio') : window.t('chat.error_card.retry')"
+                                    @click="retryFailedMessage(index)">
+                                    <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>
+                                    <span>{{ t('chat.error_card.retry') }}</span>
+                                </button>
+                                <button type="button"
+                                    class="chat-error-btn-dismiss"
+                                    :disabled="isCurrentChatStreaming()"
+                                    @click="dismissErrorMessage(index)">
+                                    {{ t('chat.error_card.dismiss') }}
+                                </button>
+                                <button type="button"
+                                    x-show="Boolean(msg._error?.raw)"
+                                    class="chat-error-btn-details"
+                                    @click="detailsOpen = !detailsOpen"
+                                    x-text="detailsOpen ? window.t('chat.error_card.hide_details') : window.t('chat.error_card.show_details')">
+                                </button>
+                            </div>
                         </div>
                     </div>
                 </template>
@@ -3421,15 +3657,107 @@
                 return segments.length ? segments : [turnMessages];
             },
 
+            hasPartialAssistantContent(msg) {
+                if (!msg) return false;
+                const hasText = typeof msg.content === 'string' && msg.content.trim().length > 0;
+                return hasText || this.hasVisibleThinking(msg._thinking);
+            },
+
+            isErrorOnlyMessage(msg) {
+                return Boolean(msg?._error && !this.hasPartialAssistantContent(msg));
+            },
+
+            errorBadgeLabel(err) {
+                if (!err) return '';
+                if (err.status != null && err.status !== '') {
+                    return window.t('chat.error_card.http_badge').replace('{status}', String(err.status));
+                }
+                return err.omlxCode || err.code || '';
+            },
+
+            parseStructuredError(rawInput, status = null, opts = {}) {
+                const rawText = typeof opts.rawText === 'string'
+                    ? opts.rawText
+                    : (typeof rawInput === 'string' ? rawInput : null);
+                let payload = null;
+                if (rawInput && typeof rawInput === 'object') {
+                    payload = rawInput;
+                } else if (typeof rawInput === 'string' && rawInput.trim()) {
+                    try {
+                        const parsed = JSON.parse(rawInput);
+                        if (parsed && typeof parsed === 'object') payload = parsed;
+                    } catch (e) { }
+                }
+
+                const errObj = payload?.error && typeof payload.error === 'object' ? payload.error : null;
+                const detail = payload?.detail;
+                const detailText = typeof detail === 'string'
+                    ? detail
+                    : (detail != null ? JSON.stringify(detail) : null);
+
+                const parsedMessage = (typeof errObj?.message === 'string' && errObj.message.trim())
+                    || (typeof detailText === 'string' && detailText.trim())
+                    || (typeof payload?.message === 'string' && payload.message.trim())
+                    || (typeof opts.fallbackMessage === 'string' && opts.fallbackMessage.trim())
+                    || (typeof rawText === 'string' && rawText.trim())
+                    || (status != null ? `HTTP ${status}` : 'Request failed');
+
+                const omlxCode = typeof errObj?.omlx_code === 'string' && errObj.omlx_code
+                    ? errObj.omlx_code
+                    : null;
+                const code = omlxCode
+                    || (errObj?.code != null && String(errObj.code))
+                    || (payload?.code != null && String(payload.code))
+                    || null;
+                const type = (typeof errObj?.type === 'string' && errObj.type)
+                    || (typeof payload?.type === 'string' && payload.type)
+                    || null;
+
+                let raw = null;
+                if (payload) {
+                    raw = JSON.stringify(payload, null, 2);
+                } else if (typeof rawText === 'string' && rawText.trim() && rawText.trim() !== parsedMessage.trim()) {
+                    raw = rawText.trim();
+                }
+
+                return {
+                    message: parsedMessage,
+                    status: typeof status === 'number' ? status : null,
+                    code,
+                    omlxCode,
+                    type,
+                    raw,
+                };
+            },
+
+            createStructuredError(rawInput, status = null, opts = {}) {
+                const structured = this.parseStructuredError(rawInput, status, opts);
+                const err = new Error(structured.message);
+                err._structuredError = structured;
+                return err;
+            },
+
+            extractStructuredError(error) {
+                if (error?._structuredError && typeof error._structuredError === 'object') {
+                    return { ...error._structuredError };
+                }
+                const message = typeof error?.message === 'string' && error.message.trim()
+                    ? error.message.trim()
+                    : String(error || 'Request failed');
+                return this.parseStructuredError(message, null);
+            },
+
             getActiveVariantChain(turnMessages, activeVariantId) {
                 if (!turnMessages.length) return [];
                 const segments = this.splitTurnSegments(turnMessages);
-                if (segments.length <= 1) return turnMessages;
+                const isFailedSegment = seg => seg.some(m => Boolean(m._error));
+                const validSegments = segments.filter(s => !isFailedSegment(s));
+                if (!validSegments.length) return [];
                 if (activeVariantId) {
-                    const match = segments.find(s => s.some(m => m.id === activeVariantId));
+                    const match = validSegments.find(s => s.some(m => m.id === activeVariantId));
                     if (match) return match;
                 }
-                return segments[segments.length - 1];
+                return validSegments[validSegments.length - 1];
             },
 
             getVariantChainFrom(turnMessages, variantId) {
@@ -3485,9 +3813,29 @@
                 const variants = [];
                 for (let i = userIndex + 1; i < messages.length && messages[i].role !== 'user'; i++) {
                     const m = messages[i];
-                    if (m.role === 'assistant' && m._ui !== false) variants.push(m);
+                    if (m.role === 'assistant' && m._ui !== false && !this.isErrorOnlyMessage(m)) {
+                        variants.push(m);
+                    }
                 }
                 return variants;
+            },
+
+            hasNonErrorAssistantReply(messages, userIndex) {
+                if (!messages[userIndex] || messages[userIndex].role !== 'user') return false;
+                for (let i = userIndex + 1; i < messages.length && messages[i].role !== 'user'; i++) {
+                    const m = messages[i];
+                    if (m.role === 'assistant' && m._ui !== false && !m._error) {
+                        return true;
+                    }
+                }
+                return false;
+            },
+
+            canResendUserMessage(index) {
+                if (this.isCurrentChatStreaming()) return false;
+                const msg = this.messages[index];
+                if (!msg || msg.role !== 'user' || msg._audio) return false;
+                return !this.hasNonErrorAssistantReply(this.messages, index);
             },
 
             getTurnVariantsForUser(userIndex) {
@@ -3896,7 +4244,7 @@
                     messages, systemPrompt, variantUserIndex
                 );
                 const out = this.getApiTurnMessages(messages, excludeVariantsAtUserIndex, regenChainId)
-                    .filter(msg => ['user', 'assistant', 'tool', 'system'].includes(msg.role))
+                    .filter(msg => ['user', 'assistant', 'tool', 'system'].includes(msg.role) && !msg._error)
                     .map(msg => {
                         const m = { role: msg.role, content: this.buildContentForApi(msg.content) };
                         if (this.hasVisibleThinking(msg.reasoning_content)) {
@@ -6246,17 +6594,22 @@
             });
             if (!response.ok) {
                 if (response.status === 404) {
-                    throw new Error(window.t('chat.error.asr_not_available'));
+                    throw this.createStructuredError(
+                        window.t('chat.error.asr_not_available'),
+                        response.status
+                    );
                 }
                 const errorText = await response.text();
+                let payload = null;
                 let detail = null;
                 try {
-                    const payload = JSON.parse(errorText);
+                    payload = JSON.parse(errorText);
                     detail = payload?.error?.message || payload?.detail;
                 } catch (e) { }
-                throw new Error(
-                    (typeof detail === 'string' && detail) || errorText || `Error: ${response.status}`
-                );
+                throw this.createStructuredError(payload || errorText, response.status, {
+                    fallbackMessage: typeof detail === 'string' && detail ? detail : null,
+                    rawText: errorText,
+                });
             }
 
             const reader = response.body.getReader();
@@ -6274,6 +6627,9 @@
                     if (line.trim() === 'data: [DONE]') continue;
                     let data;
                     try { data = JSON.parse(line.slice(6)); } catch (e) { continue; }
+                    if (data?.error) {
+                        throw this.createStructuredError(data, data.error?.status ?? null);
+                    }
                     if (data.type === 'transcript.text.delta' && data.delta) {
                         if (firstDelta) {
                             firstDelta = false;
@@ -6319,8 +6675,10 @@
                 chatSession.messages.push({
                     id: stream.targetMessageId,
                     role: 'assistant',
-                    content: `Error: ${error.message}`,
+                    content: stream.streamingContent || '',
                     model: requestModel,
+                    _transcription: true,
+                    _error: this.extractStructuredError(error),
                     _perfVisible: false,
                 });
                 this.saveCurrentChat(chatId, chatSession.messages, chatSession.model, chatSession.systemPrompt);
@@ -6787,7 +7145,7 @@
 
             if (!response.ok) {
                 const errorText = await response.text();
-                throw new Error(errorText || `Error: ${response.status}`);
+                throw this.createStructuredError(errorText, response.status);
             }
 
             const reader = response.body.getReader();
@@ -6811,8 +7169,17 @@
                     if (line.trim() === '' || line.trim() === 'data: [DONE]') continue;
 
                     if (line.startsWith('data: ')) {
+                        let data;
                         try {
-                            const data = JSON.parse(line.slice(6));
+                            data = JSON.parse(line.slice(6));
+                        } catch (e) {
+                            console.error('Error parsing SSE:', e);
+                            continue;
+                        }
+                        if (data?.error) {
+                            throw this.createStructuredError(data, data.error?.status ?? null);
+                        }
+                        try {
                             if (data.prompt_progress) {
                                 this.applyPromptProgress(context.chatId, data.prompt_progress);
                                 continue;
@@ -7099,16 +7466,16 @@
                 console.error('Streaming error:', error);
                 // The stream can die with tokens already on screen — a backgrounded
                 // WebKit tab kills the fetch ("TypeError: Load failed"). Keep that
-                // text, as the Stop path does, instead of replacing it with the
-                // error line alone. Appending the error keeps the failure visible.
+                // text separate from the structured error card metadata.
                 const partialContent = (stream._toolRoundContent || '') + (stream.streamingContent || '');
                 const errMsg = {
                     id: stream.targetMessageId || this.newMessageId(),
                     role: 'assistant',
-                    content: partialContent ? `${partialContent}\n\nError: ${error.message}` : `Error: ${error.message}`,
+                    content: partialContent,
                     reasoning_content: this.hasVisibleThinking(stream.streamingThinking) ? stream.streamingThinking : null,
                     model: requestModel,
                     meta: this.captureGenerationContext(requestModel, context.systemPrompt, context._profile, context._generationOverride),
+                    _error: this.extractStructuredError(error),
                     _perfVisible: false,
                     _thinkingOpen: false,
                 };
@@ -7247,6 +7614,110 @@
             _variantUserIndex: userIdx,
             _excludeVariantsAtUserIndex: this.getTurnVariantsAt(session.messages, userIdx).length > 0
                 ? userIdx : null,
+        }, 0);
+    },
+
+    _removeTurnErrorSegment(session, userIdx, messageId) {
+        if (userIdx < 0 || !session?.messages[userIdx]) return false;
+        const turnMsgs = [];
+        for (let i = userIdx + 1; i < session.messages.length && session.messages[i].role !== 'user'; i++) {
+            turnMsgs.push(session.messages[i]);
+        }
+        const segment = this.splitTurnSegments(turnMsgs).find(s => s.some(m => m.id === messageId));
+        const removeIds = new Set(segment ? segment.map(m => m.id) : [messageId]);
+        session.messages = session.messages.filter(m => !removeIds.has(m.id));
+
+        const user = session.messages[userIdx];
+        if (user) {
+            const remaining = this.getTurnVariantsAt(session.messages, userIdx);
+            if (remaining.length) {
+                const activeId = user._activeVariantId;
+                const next = remaining.find(v => v.id === activeId) || remaining[remaining.length - 1];
+                user._activeVariantId = next.id;
+                this.applyVariantStats(next);
+            } else {
+                delete user._activeVariantId;
+            }
+        }
+        return true;
+    },
+
+    dismissErrorMessage(index) {
+        if (this.isCurrentChatStreaming()) return;
+        const session = this.getChatSession(this.currentChatId, true);
+        if (!session) return;
+        const msg = session.messages[index];
+        if (!msg || !msg._error) return;
+
+        const userIdx = this.findUserIndexForMessage(session.messages, index);
+        if (userIdx >= 0) {
+            this._removeTurnErrorSegment(session, userIdx, msg.id);
+        } else {
+            session.messages = session.messages.filter((_, i) => i !== index);
+        }
+        this.messages = session.messages;
+        this.syncFooterStatsFromMessages(session.messages);
+        this.saveCurrentChat(this.currentChatId);
+        this.scheduleEnhanceMessages();
+    },
+
+    async retryFailedMessage(index) {
+        if (this.isCurrentChatStreaming()) return;
+        const session = this.getChatSession(this.currentChatId, true);
+        if (!session) return;
+        const origMsg = session.messages[index];
+        if (!origMsg || origMsg.role !== 'assistant' || !origMsg._error) return;
+        if (origMsg._transcription) return;
+
+        const userIdx = this.findUserIndexForMessage(session.messages, index);
+        if (userIdx < 0) return;
+
+        this._removeTurnErrorSegment(session, userIdx, origMsg.id);
+        const profileToUse = this.resolveStreamProfile(null, session);
+        this.messages = session.messages;
+        this.saveCurrentChat(this.currentChatId);
+        this.scheduleEnhanceMessages();
+
+        await this.streamResponse({
+            chatId: this.currentChatId,
+            model: this.currentModel,
+            systemPrompt: this.systemPrompt,
+            _profile: profileToUse,
+            _variantUserIndex: userIdx,
+            _excludeVariantsAtUserIndex: this.getTurnVariantsAt(session.messages, userIdx).length > 0
+                ? userIdx : null,
+        }, 0);
+    },
+
+    async resendUserMessage(index) {
+        if (this.isCurrentChatStreaming()) return;
+        const session = this.getChatSession(this.currentChatId, true);
+        if (!session) return;
+        const userMsg = session.messages[index];
+        if (!userMsg || userMsg.role !== 'user' || userMsg._audio) return;
+        if (this.hasNonErrorAssistantReply(session.messages, index)) return;
+
+        // Remove any prior error entries attached to this user turn before resending.
+        const errorIds = [];
+        for (let i = index + 1; i < session.messages.length && session.messages[i].role !== 'user'; i++) {
+            if (session.messages[i]._error) errorIds.push(session.messages[i].id);
+        }
+        for (const errId of errorIds) {
+            this._removeTurnErrorSegment(session, index, errId);
+        }
+
+        const profileToUse = this.resolveStreamProfile(null, session);
+        this.messages = session.messages;
+        this.saveCurrentChat(this.currentChatId);
+        this.scheduleEnhanceMessages();
+
+        await this.streamResponse({
+            chatId: this.currentChatId,
+            model: this.currentModel,
+            systemPrompt: this.systemPrompt,
+            _profile: profileToUse,
+            _variantUserIndex: index,
+            _excludeVariantsAtUserIndex: null,
         }, 0);
     },
 
