@@ -4203,3 +4203,32 @@ class TestFindLoneSurrogate:
 
         part["text"] = "hi \ud83d"
         assert find_lone_surrogate(body) == "messages[0].content[0].text"
+
+    def test_accepts_empty_pure_ascii_and_nested_containers(self):
+        assert find_lone_surrogate("") is None
+        assert find_lone_surrogate("plain ascii text 123 !@#\n\t") is None
+
+        payload = {
+            "model": "qwen3",
+            "messages": [
+                {"role": "system", "content": ""},
+                {
+                    "role": "user",
+                    "content": (
+                        {"type": "text", "text": "hello world"},
+                        {"type": "text", "text": "ascii\x00\x7f"},
+                    ),
+                },
+            ],
+            "max_tokens": 128,
+            "stream": False,
+            "stop": None,
+        }
+        assert find_lone_surrogate(payload) is None
+
+        assert find_lone_surrogate("prefix \ud800") == "body"
+        payload["messages"][1]["content"] = (
+            {"type": "text", "text": "clean ascii"},
+            {"type": "text", "text": "mixed ascii \udfff"},
+        )
+        assert find_lone_surrogate(payload) == "messages[1].content[1].text"
