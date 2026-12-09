@@ -23,11 +23,16 @@ struct PerformanceScreen: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            ErrorBanner(
+                message: vm.lastError,
+                onRetry: { Task { await vm.load(client: services.client) } },
+                onDismiss: { vm.lastError = nil }
+            )
             SchedulerSection(vm: vm)
             MemoryLifecycleSection(vm: vm)
             CacheSection(vm: vm)
 
-            FooterBar(error: vm.lastError) {
+            FooterBar {
                 Button(String(localized: "settings.button.reset_defaults",
                               defaultValue: "Reset Defaults",
                               comment: "Fill this screen with defaults before applying")) {
