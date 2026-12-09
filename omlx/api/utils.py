@@ -1391,6 +1391,19 @@ def extract_k2_horizon_messages(
         )
     else:
         processed = [dict(msg) for msg in messages]
+        if max_tool_result_tokens and tokenizer:
+            from .anthropic_utils import truncate_tool_result
+
+            for msg in processed:
+                if (
+                    msg.get("role") == "tool"
+                    and isinstance(msg.get("content"), str)
+                    and msg["content"]
+                    and "<truncated " not in msg["content"]
+                ):
+                    msg["content"] = truncate_tool_result(
+                        msg["content"], max_tool_result_tokens, tokenizer
+                    )
 
     for msg in processed:
         if msg.get("role") != "assistant":
