@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import re
 import sys
-from functools import lru_cache
+from functools import cache, lru_cache
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -85,7 +85,7 @@ using namespace metal;
 """
 
 
-@lru_cache(maxsize=None)
+@cache
 def nax_available() -> bool:
     """True when the host GPU exposes Apple M5 tensor-unit (NAX) kernels."""
     try:
