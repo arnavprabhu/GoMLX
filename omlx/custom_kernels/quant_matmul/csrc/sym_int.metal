@@ -9,6 +9,7 @@
 #include <metal_stdlib>
 
 #include "mlx/backend/metal/kernels/utils.h"
+#include "sym_vq_tables.h"
 // clang-format on
 
 using namespace metal;
@@ -62,21 +63,98 @@ METAL_FUNC void sym_fwht_128_in_reg(thread float f[8], int lane16) {
   }
 }
 
+constant constexpr int8_t kSymLut3[8] = {-35, -22, -12, -4, 4, 12, 22, 35};
+constant constexpr int8_t kSymLut4[16] = {
+    -64, -48, -38, -29, -22, -16, -9, -3, 3, 9, 16, 22, 29, 38, 48, 64};
+constant constexpr int8_t kSymLut5[32] = {
+    -127, -108, -95, -84, -76, -68, -60, -53,
+    -47,  -40,  -34, -28, -22, -15, -9,  -3,
+    3,    9,    15,  22,  28,  34,  40,  47,
+    53,   60,   68,  76,  84,  95,  108, 127};
+
+METAL_FUNC char4 sym_lut2_swar(uint32_t u) {
+  const uint32_t shifted = (u * 7u) - ((u >> 1) & 0x01010101u);
+  return as_type<char4>(shifted) - char4(10);
+}
+METAL_FUNC char4 sym_lut3_v4(uchar4 u) {
+  return char4(kSymLut3[u.x], kSymLut3[u.y], kSymLut3[u.z], kSymLut3[u.w]);
+}
+METAL_FUNC char4 sym_lut4_v4(uchar4 u) {
+  return char4(kSymLut4[u.x], kSymLut4[u.y], kSymLut4[u.z], kSymLut4[u.w]);
+}
+METAL_FUNC char4 sym_lut5_v4(uchar4 u) {
+  return char4(kSymLut5[u.x], kSymLut5[u.y], kSymLut5[u.z], kSymLut5[u.w]);
+}
+
+METAL_FUNC float sym_load_scale(
+    const device uint16_t* scales,
+    size_t idx,
+    int scale_fp16) {
+  const uint16_t raw = scales[idx];
+  return (scale_fp16 != 0) ? float(as_type<half>(raw))
+                           : float(as_type<bfloat>(raw));
+}
+
+METAL_FUNC char4 sym_apply_sign4(char4 mag, uint sgn) {
+  return select(
+      mag,
+      -mag,
+      bool4(
+          (sgn & 1u) != 0u,
+          (sgn & 2u) != 0u,
+          (sgn & 4u) != 0u,
+          (sgn & 8u) != 0u));
+}
+
 template <int BITS>
 METAL_FUNC char4 sym_decode_quad(
     uint32_t w0,
     uint32_t w1,
     uint32_t w2,
     uint32_t w3,
-    int t) {
+    int t,
+    int run_odd = 0) {
   if (BITS == 8) {
     const uint32_t w = (t == 0) ? w0 : (t == 1) ? w1 : (t == 2) ? w2 : w3;
     return as_type<char4>(w);
+  }
+  if (BITS == 2) {
+    return sym_lut2_swar((w0 >> (2 * t)) & 0x03030303u);
+  }
+  if (BITS == 22) {
+    const uint32_t oct16 = (t < 2) ? (w0 & 0xffffu) : (w0 >> 16);
+    const uint idx = oct16 & 0xffu;
+    const uint sgn = (oct16 >> (8 + 4 * (t & 1))) & 0xfu;
+    const char4 mag = (t & 1) ? kSymV8LutHi[idx] : kSymV8LutLo[idx];
+    return sym_apply_sign4(mag, sgn);
+  }
+  if (BITS == 25) {
+    const uint b = (w0 >> (8 * t)) & 0xffu;
+    const uint idx = b & 63u;
+    const uint sgn = (b >> 6) | (((w1 >> (run_odd * 8 + 2 * t)) & 3u) << 2);
+    return sym_apply_sign4(kSymV4Lut64[idx], sgn);
+  }
+  if (BITS == 23) {
+    const uint idx = (w0 >> (8 * t)) & 0xffu;
+    const uint sgn = (w1 >> (run_odd * 16 + 4 * t)) & 0xfu;
+    return sym_apply_sign4(kSymV4Lut256[idx], sgn);
+  }
+  if (BITS == 3) {
+    const uint32_t lo = (w0 >> (2 * t)) & 0x03030303u;
+    const uint32_t hi = ((w1 >> (run_odd * 4 + t)) & 0x01010101u) << 2;
+    return sym_lut3_v4(as_type<uchar4>(lo | hi));
   }
   const uint32_t wp = (t < 2) ? w0 : w1;
   const uint32_t lo = (wp >> (4 * (t & 1))) & 0x0f0f0f0fu;
   if (BITS == 4) {
     return as_type<char4>(lo) - char4(8);
+  }
+  if (BITS == 14) {
+    return sym_lut4_v4(as_type<uchar4>(lo));
+  }
+  if (BITS == 5) {
+    const uint32_t hi = ((w2 >> (run_odd * 4 + t)) & 0x01010101u) << 4;
+    return sym_lut5_v4(as_type<uchar4>(lo | hi));
   }
   const uint32_t hi = ((w2 >> (2 * t)) & 0x03030303u) << 4;
   return as_type<char4>(lo | hi) - char4(32);
@@ -195,19 +273,89 @@ instantiate_sym_a8_stage_a(bfloat16_t, 0);
 instantiate_sym_a8_stage_a(bfloat16_t, 1);
 
 // Decode 8 consecutive signed symmetric weights (elements 0..7 when hi_half==0,
-// elements 8..15 when hi_half==1) from one 16-element packed run.
+// elements 8..15 when hi_half==1) from one 16-element packed run at row base w_row.
 template <int BITS>
-METAL_FUNC void sym_decode_oct(
-    const device uint32_t* wr,
+METAL_FUNC void sym_decode_oct_run(
+    const device uint32_t* w_row,
+    int run,
     int hi_half,
     thread float4& q0,
     thread float4& q1) {
   if (BITS == 8) {
+    const device uint32_t* wr = w_row + size_t(run) * 4;
     const uint2 ab = *reinterpret_cast<const device uint2*>(wr + hi_half * 2);
     q0 = float4(as_type<char4>(ab.x));
     q1 = float4(as_type<char4>(ab.y));
     return;
   }
+  if (BITS == 2) {
+    const uint32_t w0 = w_row[size_t(run)];
+    q0 = float4(sym_lut2_swar((w0 >> (hi_half * 4)) & 0x03030303u));
+    q1 = float4(sym_lut2_swar((w0 >> (hi_half * 4 + 2)) & 0x03030303u));
+    return;
+  }
+  if (BITS == 22) {
+    const uint32_t w0 = w_row[size_t(run)];
+    const uint32_t oct16 = (hi_half == 0) ? (w0 & 0xffffu) : (w0 >> 16);
+    const uint idx = oct16 & 0xffu;
+    const uint sgn0 = (oct16 >> 8) & 0xfu;
+    const uint sgn1 = (oct16 >> 12) & 0xfu;
+    q0 = float4(sym_apply_sign4(kSymV8LutLo[idx], sgn0));
+    q1 = float4(sym_apply_sign4(kSymV8LutHi[idx], sgn1));
+    return;
+  }
+  if (BITS == 25) {
+    const int sub_idx = run >> 2;
+    const int rx = run & 3;
+    const device uint32_t* wr = w_row + size_t(sub_idx) * 5;
+    const uint32_t w0 = wr[rx];
+    const uint32_t w1 = wr[4];
+    q0 = float4(sym_decode_quad<25>(w0, w1, 0u, 0u, hi_half * 2, rx));
+    q1 = float4(sym_decode_quad<25>(w0, w1, 0u, 0u, hi_half * 2 + 1, rx));
+    return;
+  }
+  if (BITS == 23) {
+    const int pair = run >> 1;
+    const int odd = run & 1;
+    const device uint32_t* wr = w_row + size_t(pair) * 3;
+    const uint32_t w0 = wr[odd];
+    const uint32_t w1 = wr[2];
+    q0 = float4(sym_decode_quad<23>(w0, w1, 0u, 0u, hi_half * 2, odd));
+    q1 = float4(sym_decode_quad<23>(w0, w1, 0u, 0u, hi_half * 2 + 1, odd));
+    return;
+  }
+  if (BITS == 3) {
+    const int pair = run >> 1;
+    const int odd = run & 1;
+    const device uint32_t* wr = w_row + size_t(pair) * 3;
+    const uint32_t w_lo = wr[odd];
+    const uint32_t w_hi = wr[2];
+    const uint32_t lo0 = (w_lo >> (hi_half * 4)) & 0x03030303u;
+    const uint32_t lo1 = (w_lo >> (hi_half * 4 + 2)) & 0x03030303u;
+    const int hs = odd * 4 + hi_half * 2;
+    const uint32_t hi0 = ((w_hi >> hs) & 0x01010101u) << 2;
+    const uint32_t hi1 = ((w_hi >> (hs + 1)) & 0x01010101u) << 2;
+    q0 = float4(sym_lut3_v4(as_type<uchar4>(lo0 | hi0)));
+    q1 = float4(sym_lut3_v4(as_type<uchar4>(lo1 | hi1)));
+    return;
+  }
+  if (BITS == 5) {
+    const int pair = run >> 1;
+    const int odd = run & 1;
+    const device uint32_t* wr = w_row + size_t(pair) * 5;
+    const uint32_t wp = wr[odd * 2 + hi_half];
+    const uint32_t w_hi = wr[4];
+    const uint32_t lo0 = wp & 0x0f0f0f0fu;
+    const uint32_t lo1 = (wp >> 4) & 0x0f0f0f0fu;
+    const int hs = odd * 4 + hi_half * 2;
+    const uint32_t hi0 = ((w_hi >> hs) & 0x01010101u) << 4;
+    const uint32_t hi1 = ((w_hi >> (hs + 1)) & 0x01010101u) << 4;
+    q0 = float4(sym_lut5_v4(as_type<uchar4>(lo0 | hi0)));
+    q1 = float4(sym_lut5_v4(as_type<uchar4>(lo1 | hi1)));
+    return;
+  }
+  constexpr int kRunWords = (BITS == 6) ? 3 : 2;
+  const device uint32_t* wr = w_row + size_t(run) * size_t(kRunWords);
   const uint32_t wp = wr[hi_half];
   const uint32_t lo0 = wp & 0x0f0f0f0fu;
   const uint32_t lo1 = (wp >> 4) & 0x0f0f0f0fu;
@@ -216,11 +364,31 @@ METAL_FUNC void sym_decode_oct(
     q1 = float4(as_type<char4>(lo1) - char4(8));
     return;
   }
+  if (BITS == 14) {
+    q0 = float4(sym_lut4_v4(as_type<uchar4>(lo0)));
+    q1 = float4(sym_lut4_v4(as_type<uchar4>(lo1)));
+    return;
+  }
   const uint32_t w2 = wr[2];
   const uint32_t hi0 = ((w2 >> (hi_half * 4)) & 0x03030303u) << 4;
   const uint32_t hi1 = ((w2 >> (hi_half * 4 + 2)) & 0x03030303u) << 4;
   q0 = float4(as_type<char4>(lo0 | hi0) - char4(32));
   q1 = float4(as_type<char4>(lo1 | hi1) - char4(32));
+}
+
+template <int BITS>
+METAL_FUNC size_t sym_row_words(int K) {
+  if (BITS == 22) {
+    return (size_t(K) * 2) / 32;
+  }
+  if (BITS == 23) {
+    return (size_t(K) * 3) / 32;
+  }
+  if (BITS == 25) {
+    return (size_t(K) * 5) / 64;
+  }
+  constexpr int kEffBits = (BITS == 14) ? 4 : BITS;
+  return (size_t(K) * size_t(kEffBits)) / 32;
 }
 
 // High-bandwidth symmetric A16 GEMV/small-M tile matching M5's optimal
@@ -232,15 +400,15 @@ template <typename T, int BITS, int ROWS, int HADAMARD>
 [[kernel]] void sym_qmv_tile(
     const device T* x [[buffer(0)]],
     const device uint32_t* w [[buffer(1)]],
-    const device T* scales [[buffer(2)]],
+    const device uint16_t* scales [[buffer(2)]],
     device T* out [[buffer(3)]],
     const constant int& K [[buffer(4)]],
     const constant int& N [[buffer(5)]],
     const constant int& M [[buffer(6)]],
+    const constant int& scale_fp16 [[buffer(7)]],
     uint3 tgid [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
-  constexpr int kRunWords = (BITS == 8) ? 4 : (BITS == 6) ? 3 : 2;
   constexpr int kRps = 4;
 
   const int m_base = int(tgid.y) * ROWS;
@@ -250,15 +418,14 @@ template <typename T, int BITS, int ROWS, int HADAMARD>
   }
   const int n_rows = min(kRps, N - n_base);
   const int m_rows = min(ROWS, M - m_base);
-  const int runs = K / 16;
   const int groups = K / kSymGroup;
-  const size_t w_stride = size_t(runs) * size_t(kRunWords);
+  const size_t w_stride = sym_row_words<BITS>(K);
 
   const device uint32_t* wbase = w + size_t(n_base) * w_stride;
-  const device T* sbase = scales + size_t(n_base) * size_t(groups);
+  const device uint16_t* sbase = scales + size_t(n_base) * size_t(groups);
 
   const device uint32_t* w_ptrs[kRps];
-  const device T* s_ptrs[kRps];
+  const device uint16_t* s_ptrs[kRps];
   #pragma clang loop unroll(full)
   for (int r = 0; r < kRps; ++r) {
     const int r_eff = min(r, n_rows - 1);
@@ -284,7 +451,6 @@ template <typename T, int BITS, int ROWS, int HADAMARD>
     const int k_elem = k + lane * 8;
     const int run = k_elem >> 4;
     const int g = k_elem >> 7;
-    const size_t w_off = size_t(run) * size_t(kRunWords);
 
     float4 xs0[ROWS], xs1[ROWS];
     #pragma clang loop unroll(full)
@@ -310,8 +476,8 @@ template <typename T, int BITS, int ROWS, int HADAMARD>
     #pragma clang loop unroll(full)
     for (int r = 0; r < kRps; ++r) {
       float4 q0, q1;
-      sym_decode_oct<BITS>(w_ptrs[r] + w_off, hi_half, q0, q1);
-      const float sw = float(s_ptrs[r][size_t(g)]);
+      sym_decode_oct_run<BITS>(w_ptrs[r], run, hi_half, q0, q1);
+      const float sw = sym_load_scale(s_ptrs[r], size_t(g), scale_fp16);
       #pragma clang loop unroll(full)
       for (int i = 0; i < ROWS; ++i) {
         const float dot = metal::dot(xs0[i], q0) + metal::dot(xs1[i], q1);
@@ -324,7 +490,6 @@ template <typename T, int BITS, int ROWS, int HADAMARD>
     const int k_elem = k_full + lane * 8;
     const int run = k_elem >> 4;
     const int g = k_elem >> 7;
-    const size_t w_off = size_t(run) * size_t(kRunWords);
 
     float4 xs0[ROWS], xs1[ROWS];
     #pragma clang loop unroll(full)
@@ -350,8 +515,8 @@ template <typename T, int BITS, int ROWS, int HADAMARD>
     #pragma clang loop unroll(full)
     for (int r = 0; r < kRps; ++r) {
       float4 q0, q1;
-      sym_decode_oct<BITS>(w_ptrs[r] + w_off, hi_half, q0, q1);
-      const float sw = float(s_ptrs[r][size_t(g)]);
+      sym_decode_oct_run<BITS>(w_ptrs[r], run, hi_half, q0, q1);
+      const float sw = sym_load_scale(s_ptrs[r], size_t(g), scale_fp16);
       #pragma clang loop unroll(full)
       for (int i = 0; i < ROWS; ++i) {
         const float dot = metal::dot(xs0[i], q0) + metal::dot(xs1[i], q1);
@@ -406,20 +571,48 @@ template <typename T, int BITS, int ROWS, int HADAMARD>
       4,                                                                      \
       hadamard)
 
+instantiate_sym_qmv_tile_rows(float16_t, 2, 0);
+instantiate_sym_qmv_tile_rows(float16_t, 22, 0);
+instantiate_sym_qmv_tile_rows(float16_t, 25, 0);
+instantiate_sym_qmv_tile_rows(float16_t, 23, 0);
+instantiate_sym_qmv_tile_rows(float16_t, 3, 0);
 instantiate_sym_qmv_tile_rows(float16_t, 4, 0);
+instantiate_sym_qmv_tile_rows(float16_t, 14, 0);
+instantiate_sym_qmv_tile_rows(float16_t, 5, 0);
 instantiate_sym_qmv_tile_rows(float16_t, 6, 0);
 instantiate_sym_qmv_tile_rows(float16_t, 8, 0);
+instantiate_sym_qmv_tile_rows(bfloat16_t, 2, 0);
+instantiate_sym_qmv_tile_rows(bfloat16_t, 22, 0);
+instantiate_sym_qmv_tile_rows(bfloat16_t, 25, 0);
+instantiate_sym_qmv_tile_rows(bfloat16_t, 23, 0);
+instantiate_sym_qmv_tile_rows(bfloat16_t, 3, 0);
 instantiate_sym_qmv_tile_rows(bfloat16_t, 4, 0);
+instantiate_sym_qmv_tile_rows(bfloat16_t, 14, 0);
+instantiate_sym_qmv_tile_rows(bfloat16_t, 5, 0);
 instantiate_sym_qmv_tile_rows(bfloat16_t, 6, 0);
 instantiate_sym_qmv_tile_rows(bfloat16_t, 8, 0);
+instantiate_sym_qmv_tile_rows(float16_t, 2, 1);
+instantiate_sym_qmv_tile_rows(float16_t, 22, 1);
+instantiate_sym_qmv_tile_rows(float16_t, 25, 1);
+instantiate_sym_qmv_tile_rows(float16_t, 23, 1);
+instantiate_sym_qmv_tile_rows(float16_t, 3, 1);
 instantiate_sym_qmv_tile_rows(float16_t, 4, 1);
+instantiate_sym_qmv_tile_rows(float16_t, 14, 1);
+instantiate_sym_qmv_tile_rows(float16_t, 5, 1);
 instantiate_sym_qmv_tile_rows(float16_t, 6, 1);
 instantiate_sym_qmv_tile_rows(float16_t, 8, 1);
+instantiate_sym_qmv_tile_rows(bfloat16_t, 2, 1);
+instantiate_sym_qmv_tile_rows(bfloat16_t, 22, 1);
+instantiate_sym_qmv_tile_rows(bfloat16_t, 25, 1);
+instantiate_sym_qmv_tile_rows(bfloat16_t, 23, 1);
+instantiate_sym_qmv_tile_rows(bfloat16_t, 3, 1);
 instantiate_sym_qmv_tile_rows(bfloat16_t, 4, 1);
+instantiate_sym_qmv_tile_rows(bfloat16_t, 14, 1);
+instantiate_sym_qmv_tile_rows(bfloat16_t, 5, 1);
 instantiate_sym_qmv_tile_rows(bfloat16_t, 6, 1);
 instantiate_sym_qmv_tile_rows(bfloat16_t, 8, 1);
 
-// Reference dequantization kernel: packed [N, K*bits/32] + scales [N, K/128]
+// Reference dequantization kernel: packed [N, K*eff_bits/32] + scales [N, K/128]
 // -> [N, K] in scales.dtype.
 template <typename T, int BITS>
 [[kernel]] void sym_dequant(
@@ -429,7 +622,6 @@ template <typename T, int BITS>
     const constant int& K [[buffer(3)]],
     const constant int& N [[buffer(4)]],
     uint2 gid [[thread_position_in_grid]]) {
-  constexpr int kRunWords = (BITS == 8) ? 4 : (BITS == 6) ? 3 : 2;
   const int run = int(gid.x);
   const int n = int(gid.y);
   const int runs = K / 16;
@@ -439,18 +631,44 @@ template <typename T, int BITS>
   const int groups = K / kSymGroup;
   const int g = run >> 3;
   const float sw = float(scales[size_t(n) * size_t(groups) + size_t(g)]);
-  const device uint32_t* wr =
-      w + (size_t(n) * size_t(runs) + size_t(run)) * size_t(kRunWords);
-  const uint32_t w0 = wr[0];
-  const uint32_t w1 = wr[1];
-  const uint32_t w2 = (BITS >= 6) ? wr[2] : 0u;
-  const uint32_t w3 = (BITS == 8) ? wr[3] : 0u;
+  const device uint32_t* w_row = w + size_t(n) * sym_row_words<BITS>(K);
+  uint32_t w0 = 0u, w1 = 0u, w2 = 0u, w3 = 0u;
+  int run_odd = 0;
+  if (BITS == 2 || BITS == 22) {
+    w0 = w_row[size_t(run)];
+  } else if (BITS == 25) {
+    const int sub_idx = run >> 2;
+    run_odd = run & 3;
+    const device uint32_t* wr = w_row + size_t(sub_idx) * 5;
+    w0 = wr[run_odd];
+    w1 = wr[4];
+  } else if (BITS == 3 || BITS == 23) {
+    const int pair = run >> 1;
+    run_odd = run & 1;
+    const device uint32_t* wr = w_row + size_t(pair) * 3;
+    w0 = wr[run_odd];
+    w1 = wr[2];
+  } else if (BITS == 5) {
+    const int pair = run >> 1;
+    run_odd = run & 1;
+    const device uint32_t* wr = w_row + size_t(pair) * 5;
+    w0 = wr[run_odd * 2];
+    w1 = wr[run_odd * 2 + 1];
+    w2 = wr[4];
+  } else {
+    constexpr int kRunWords = (BITS == 8) ? 4 : (BITS == 6) ? 3 : 2;
+    const device uint32_t* wr = w_row + size_t(run) * size_t(kRunWords);
+    w0 = wr[0];
+    w1 = wr[1];
+    w2 = (BITS == 6 || BITS == 8) ? wr[2] : 0u;
+    w3 = (BITS == 8) ? wr[3] : 0u;
+  }
 
   device vec<T, 4>* dst =
       reinterpret_cast<device vec<T, 4>*>(out + size_t(n) * size_t(K) + size_t(run) * 16);
   #pragma clang loop unroll(full)
   for (int t = 0; t < 4; ++t) {
-    const char4 q = sym_decode_quad<BITS>(w0, w1, w2, w3, t);
+    const char4 q = sym_decode_quad<BITS>(w0, w1, w2, w3, t, run_odd);
     dst[t] = vec<T, 4>(
         T(float(q.x) * sw),
         T(float(q.y) * sw),
@@ -462,10 +680,24 @@ template <typename T, int BITS>
 #define instantiate_sym_dequant(type, bits)                                   \
   instantiate_kernel("sym_dequant_q" #bits "_" #type, sym_dequant, type, bits)
 
+instantiate_sym_dequant(float16_t, 2);
+instantiate_sym_dequant(float16_t, 22);
+instantiate_sym_dequant(float16_t, 25);
+instantiate_sym_dequant(float16_t, 23);
+instantiate_sym_dequant(float16_t, 3);
 instantiate_sym_dequant(float16_t, 4);
+instantiate_sym_dequant(float16_t, 14);
+instantiate_sym_dequant(float16_t, 5);
 instantiate_sym_dequant(float16_t, 6);
 instantiate_sym_dequant(float16_t, 8);
+instantiate_sym_dequant(bfloat16_t, 2);
+instantiate_sym_dequant(bfloat16_t, 22);
+instantiate_sym_dequant(bfloat16_t, 25);
+instantiate_sym_dequant(bfloat16_t, 23);
+instantiate_sym_dequant(bfloat16_t, 3);
 instantiate_sym_dequant(bfloat16_t, 4);
+instantiate_sym_dequant(bfloat16_t, 14);
+instantiate_sym_dequant(bfloat16_t, 5);
 instantiate_sym_dequant(bfloat16_t, 6);
 instantiate_sym_dequant(bfloat16_t, 8);
 
@@ -554,7 +786,7 @@ template <typename T, int BITS, int HADAMARD>
 [[kernel]] void sym_gather_qmv(
     const device T* x [[buffer(0)]],
     const device uint32_t* w [[buffer(1)]],
-    const device T* scales [[buffer(2)]],
+    const device uint16_t* scales [[buffer(2)]],
     const device uint32_t* rhs_indices [[buffer(3)]],
     device T* out [[buffer(4)]],
     const constant int& K [[buffer(5)]],
@@ -562,10 +794,10 @@ template <typename T, int BITS, int HADAMARD>
     const constant int& E [[buffer(7)]],
     const constant int& total_routes [[buffer(8)]],
     const constant int& routes_per_x [[buffer(9)]],
+    const constant int& scale_fp16 [[buffer(10)]],
     uint3 tgid [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
-  constexpr int kRunWords = (BITS == 8) ? 4 : (BITS == 6) ? 3 : 2;
   constexpr int kRps = 4;
 
   const int route = int(tgid.y);
@@ -584,13 +816,12 @@ template <typename T, int BITS, int HADAMARD>
     return;
   }
 
-  const int runs = K / 16;
   const int groups = K / kSymGroup;
-  const size_t w_stride = size_t(runs) * size_t(kRunWords);
+  const size_t w_stride = sym_row_words<BITS>(K);
   const size_t w_expert_off = (size_t(expert) * size_t(N) + size_t(n_base)) * w_stride;
   const size_t s_expert_off = (size_t(expert) * size_t(N) + size_t(n_base)) * size_t(groups);
   const device uint32_t* wbase = w + w_expert_off;
-  const device T* sbase = scales + s_expert_off;
+  const device uint16_t* sbase = scales + s_expert_off;
   const int x_row = route / routes_per_x;
   const size_t x_row_off = size_t(x_row) * size_t(K);
 
@@ -606,7 +837,6 @@ template <typename T, int BITS, int HADAMARD>
     }
     const int run = k_elem >> 4;
     const int g = k_elem >> 7;
-    const size_t w_off = size_t(run) * size_t(kRunWords);
 
     const device vec<T, 4>* xr4 =
         reinterpret_cast<const device vec<T, 4>*>(x + x_row_off + size_t(k_elem));
@@ -630,8 +860,9 @@ template <typename T, int BITS, int HADAMARD>
     for (int r = 0; r < kRps; ++r) {
       if (r < n_rows) {
         float4 q0, q1;
-        sym_decode_oct<BITS>(wbase + size_t(r) * w_stride + w_off, hi_half, q0, q1);
-        const float sw = float(sbase[size_t(r) * size_t(groups) + size_t(g)]);
+        sym_decode_oct_run<BITS>(wbase + size_t(r) * w_stride, run, hi_half, q0, q1);
+        const float sw = sym_load_scale(
+            sbase, size_t(r) * size_t(groups) + size_t(g), scale_fp16);
         const float dot = metal::dot(xs0, q0) + metal::dot(xs1, q1);
         acc[r] = metal::fma(sw, dot, acc[r]);
       }
@@ -657,16 +888,44 @@ template <typename T, int BITS, int HADAMARD>
       bits,                                                                   \
       hadamard)
 
+instantiate_sym_gather_qmv(float16_t, 2, 0);
+instantiate_sym_gather_qmv(float16_t, 22, 0);
+instantiate_sym_gather_qmv(float16_t, 25, 0);
+instantiate_sym_gather_qmv(float16_t, 23, 0);
+instantiate_sym_gather_qmv(float16_t, 3, 0);
 instantiate_sym_gather_qmv(float16_t, 4, 0);
+instantiate_sym_gather_qmv(float16_t, 14, 0);
+instantiate_sym_gather_qmv(float16_t, 5, 0);
 instantiate_sym_gather_qmv(float16_t, 6, 0);
 instantiate_sym_gather_qmv(float16_t, 8, 0);
+instantiate_sym_gather_qmv(bfloat16_t, 2, 0);
+instantiate_sym_gather_qmv(bfloat16_t, 22, 0);
+instantiate_sym_gather_qmv(bfloat16_t, 25, 0);
+instantiate_sym_gather_qmv(bfloat16_t, 23, 0);
+instantiate_sym_gather_qmv(bfloat16_t, 3, 0);
 instantiate_sym_gather_qmv(bfloat16_t, 4, 0);
+instantiate_sym_gather_qmv(bfloat16_t, 14, 0);
+instantiate_sym_gather_qmv(bfloat16_t, 5, 0);
 instantiate_sym_gather_qmv(bfloat16_t, 6, 0);
 instantiate_sym_gather_qmv(bfloat16_t, 8, 0);
+instantiate_sym_gather_qmv(float16_t, 2, 1);
+instantiate_sym_gather_qmv(float16_t, 22, 1);
+instantiate_sym_gather_qmv(float16_t, 25, 1);
+instantiate_sym_gather_qmv(float16_t, 23, 1);
+instantiate_sym_gather_qmv(float16_t, 3, 1);
 instantiate_sym_gather_qmv(float16_t, 4, 1);
+instantiate_sym_gather_qmv(float16_t, 14, 1);
+instantiate_sym_gather_qmv(float16_t, 5, 1);
 instantiate_sym_gather_qmv(float16_t, 6, 1);
 instantiate_sym_gather_qmv(float16_t, 8, 1);
+instantiate_sym_gather_qmv(bfloat16_t, 2, 1);
+instantiate_sym_gather_qmv(bfloat16_t, 22, 1);
+instantiate_sym_gather_qmv(bfloat16_t, 25, 1);
+instantiate_sym_gather_qmv(bfloat16_t, 23, 1);
+instantiate_sym_gather_qmv(bfloat16_t, 3, 1);
 instantiate_sym_gather_qmv(bfloat16_t, 4, 1);
+instantiate_sym_gather_qmv(bfloat16_t, 14, 1);
+instantiate_sym_gather_qmv(bfloat16_t, 5, 1);
 instantiate_sym_gather_qmv(bfloat16_t, 6, 1);
 instantiate_sym_gather_qmv(bfloat16_t, 8, 1);
 
@@ -678,15 +937,15 @@ template <typename T, int BITS, int HADAMARD>
 [[kernel]] void sym_qmv_verify8(
     const device T* x [[buffer(0)]],
     const device uint32_t* w [[buffer(1)]],
-    const device T* scales [[buffer(2)]],
+    const device uint16_t* scales [[buffer(2)]],
     device T* out [[buffer(3)]],
     const constant int& K [[buffer(4)]],
     const constant int& N [[buffer(5)]],
     const constant int& M [[buffer(6)]],
+    const constant int& scale_fp16 [[buffer(7)]],
     uint3 tgid [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
-  constexpr int kRunWords = (BITS == 8) ? 4 : (BITS == 6) ? 3 : 2;
   constexpr int kRows = 8;
   constexpr int kRps = 2;
 
@@ -697,15 +956,14 @@ template <typename T, int BITS, int HADAMARD>
   }
   const int n_rows = min(kRps, N - n_base);
   const int m_rows = min(kRows, M - m_base);
-  const int runs = K / 16;
   const int groups = K / kSymGroup;
-  const size_t w_stride = size_t(runs) * size_t(kRunWords);
+  const size_t w_stride = sym_row_words<BITS>(K);
 
   const device uint32_t* w0_ptr = w + size_t(n_base) * w_stride;
   const device uint32_t* w1_ptr =
       w + size_t(n_base + (n_rows > 1 ? 1 : 0)) * w_stride;
-  const device T* s0_ptr = scales + size_t(n_base) * size_t(groups);
-  const device T* s1_ptr =
+  const device uint16_t* s0_ptr = scales + size_t(n_base) * size_t(groups);
+  const device uint16_t* s1_ptr =
       scales + size_t(n_base + (n_rows > 1 ? 1 : 0)) * size_t(groups);
 
   float acc[kRows][kRps];
@@ -724,13 +982,12 @@ template <typename T, int BITS, int HADAMARD>
     const int k_elem = k + lane * 8;
     const int run = k_elem >> 4;
     const int g = k_elem >> 7;
-    const size_t w_off = size_t(run) * size_t(kRunWords);
 
     float4 q0_0, q1_0, q0_1, q1_1;
-    sym_decode_oct<BITS>(w0_ptr + w_off, hi_half, q0_0, q1_0);
-    sym_decode_oct<BITS>(w1_ptr + w_off, hi_half, q0_1, q1_1);
-    const float sw0 = float(s0_ptr[size_t(g)]);
-    const float sw1 = float(s1_ptr[size_t(g)]);
+    sym_decode_oct_run<BITS>(w0_ptr, run, hi_half, q0_0, q1_0);
+    sym_decode_oct_run<BITS>(w1_ptr, run, hi_half, q0_1, q1_1);
+    const float sw0 = sym_load_scale(s0_ptr, size_t(g), scale_fp16);
+    const float sw1 = sym_load_scale(s1_ptr, size_t(g), scale_fp16);
 
     #pragma clang loop unroll(full)
     for (int i = 0; i < kRows; ++i) {
@@ -762,13 +1019,12 @@ template <typename T, int BITS, int HADAMARD>
     const int k_elem = k_full + lane * 8;
     const int run = k_elem >> 4;
     const int g = k_elem >> 7;
-    const size_t w_off = size_t(run) * size_t(kRunWords);
 
     float4 q0_0, q1_0, q0_1, q1_1;
-    sym_decode_oct<BITS>(w0_ptr + w_off, hi_half, q0_0, q1_0);
-    sym_decode_oct<BITS>(w1_ptr + w_off, hi_half, q0_1, q1_1);
-    const float sw0 = float(s0_ptr[size_t(g)]);
-    const float sw1 = float(s1_ptr[size_t(g)]);
+    sym_decode_oct_run<BITS>(w0_ptr, run, hi_half, q0_0, q1_0);
+    sym_decode_oct_run<BITS>(w1_ptr, run, hi_half, q0_1, q1_1);
+    const float sw0 = sym_load_scale(s0_ptr, size_t(g), scale_fp16);
+    const float sw1 = sym_load_scale(s1_ptr, size_t(g), scale_fp16);
 
     #pragma clang loop unroll(full)
     for (int i = 0; i < kRows; ++i) {
@@ -820,16 +1076,44 @@ template <typename T, int BITS, int HADAMARD>
       bits,                                                                   \
       hadamard)
 
+instantiate_sym_qmv_verify8(float16_t, 2, 0);
+instantiate_sym_qmv_verify8(float16_t, 22, 0);
+instantiate_sym_qmv_verify8(float16_t, 25, 0);
+instantiate_sym_qmv_verify8(float16_t, 23, 0);
+instantiate_sym_qmv_verify8(float16_t, 3, 0);
 instantiate_sym_qmv_verify8(float16_t, 4, 0);
+instantiate_sym_qmv_verify8(float16_t, 14, 0);
+instantiate_sym_qmv_verify8(float16_t, 5, 0);
 instantiate_sym_qmv_verify8(float16_t, 6, 0);
 instantiate_sym_qmv_verify8(float16_t, 8, 0);
+instantiate_sym_qmv_verify8(bfloat16_t, 2, 0);
+instantiate_sym_qmv_verify8(bfloat16_t, 22, 0);
+instantiate_sym_qmv_verify8(bfloat16_t, 25, 0);
+instantiate_sym_qmv_verify8(bfloat16_t, 23, 0);
+instantiate_sym_qmv_verify8(bfloat16_t, 3, 0);
 instantiate_sym_qmv_verify8(bfloat16_t, 4, 0);
+instantiate_sym_qmv_verify8(bfloat16_t, 14, 0);
+instantiate_sym_qmv_verify8(bfloat16_t, 5, 0);
 instantiate_sym_qmv_verify8(bfloat16_t, 6, 0);
 instantiate_sym_qmv_verify8(bfloat16_t, 8, 0);
+instantiate_sym_qmv_verify8(float16_t, 2, 1);
+instantiate_sym_qmv_verify8(float16_t, 22, 1);
+instantiate_sym_qmv_verify8(float16_t, 25, 1);
+instantiate_sym_qmv_verify8(float16_t, 23, 1);
+instantiate_sym_qmv_verify8(float16_t, 3, 1);
 instantiate_sym_qmv_verify8(float16_t, 4, 1);
+instantiate_sym_qmv_verify8(float16_t, 14, 1);
+instantiate_sym_qmv_verify8(float16_t, 5, 1);
 instantiate_sym_qmv_verify8(float16_t, 6, 1);
 instantiate_sym_qmv_verify8(float16_t, 8, 1);
+instantiate_sym_qmv_verify8(bfloat16_t, 2, 1);
+instantiate_sym_qmv_verify8(bfloat16_t, 22, 1);
+instantiate_sym_qmv_verify8(bfloat16_t, 25, 1);
+instantiate_sym_qmv_verify8(bfloat16_t, 23, 1);
+instantiate_sym_qmv_verify8(bfloat16_t, 3, 1);
 instantiate_sym_qmv_verify8(bfloat16_t, 4, 1);
+instantiate_sym_qmv_verify8(bfloat16_t, 14, 1);
+instantiate_sym_qmv_verify8(bfloat16_t, 5, 1);
 instantiate_sym_qmv_verify8(bfloat16_t, 6, 1);
 instantiate_sym_qmv_verify8(bfloat16_t, 8, 1);
 
