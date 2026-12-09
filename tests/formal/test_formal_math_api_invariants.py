@@ -24,7 +24,7 @@ from tests.formal._z3_helpers import (
 
 
 def test_inv_q1_sym_block_int_bitpacking_bijectivity():
-    """INV-Q1: W4S and W6S pack_sym_weights <-> sym_decode_quad bijectivity for 16 elements."""
+    """INV-Q1: W4S, W6S, and W8S pack_sym_weights <-> decode bijectivity for 16 elements."""
     # W4S: 16 signed codes in [-8, 7] -> (w0, w1) -> 4 char4 quads
     s4 = z3.Solver()
     q4 = [z3.BitVec(f"q4_{i}", 32) for i in range(16)]
@@ -79,28 +79,55 @@ def test_inv_q1_sym_block_int_bitpacking_bijectivity():
     s6.add(z3.Or(*mismatches_6))
     assert_unsat(s6, "INV-Q1-W6S")
 
+    # W8S: 16 signed two's-complement codes in [-128, 127] -> 4 uint32 words -> 16 int8 codes
+    s8 = z3.Solver()
+    q8 = [z3.BitVec(f"q8_{i}", 32) for i in range(16)]
+    for x in q8:
+        s8.add(x >= -128, x <= 127)
+
+    mismatches_8 = []
+    for t in range(4):
+        b = [z3.Extract(7, 0, q8[4 * t + c]) for c in range(4)]
+        wt = z3.Concat(b[3], b[2], b[1], b[0])
+        for c in range(4):
+            decoded = z3.SignExt(24, z3.Extract(8 * c + 7, 8 * c, wt))
+            mismatches_8.append(decoded != q8[4 * t + c])
+    s8.add(z3.Or(*mismatches_8))
+    assert_unsat(s8, "INV-Q1-W8S")
+
 
 def test_inv_q2_sym_scale_nonneg_zero_guard_and_symmetry():
-    """INV-Q2: Symmetric scale >= 0, zero-block guard produces 0 scale/inv/q, symmetric range."""
+    """INV-Q2: v2 scale >= 0, zero-block & fp16-underflow zero-guard, and [qmin, qmax] bounds."""
     s = z3.Solver()
     v = [z3.Real(f"v_{i}") for i in range(4)]
-    qmax = z3.Int("qmax")
-    s.add(z3.Or(qmax == 7, qmax == 31, qmax == 127))
+    qmin, qmax = z3.Ints("qmin qmax")
+    s.add(
+        z3.Or(
+            z3.And(qmin == -8, qmax == 7),
+            z3.And(qmin == -32, qmax == 31),
+            z3.And(qmin == -128, qmax == 127),
+        )
+    )
 
     amax = z3_abs(v[0])
     for x in v[1:]:
         amax = z3_max(amax, z3_abs(x))
 
-    scale = z3.If(amax > 0, amax / z3.ToReal(qmax), z3.RealVal(0))
-    inv = z3.If(scale > 0, z3.RealVal(1) / scale, z3.RealVal(0))
-    q_real = [z3_clamp(x * inv, -z3.ToReal(qmax), z3.ToReal(qmax)) for x in v]
+    # Model float16/bfloat16 scale rounding, including underflow to 0 when amax > 0.
+    scale_raw = z3.If(amax > 0, amax / z3.ToReal(qmax), z3.RealVal(0))
+    scale_rt = z3.Real("scale_rt")
+    s.add(scale_rt >= 0)
+    s.add(z3.Implies(scale_raw == 0, scale_rt == 0))
+
+    inv = z3.If(scale_rt > 0, z3.RealVal(1) / scale_rt, z3.RealVal(0))
+    q_real = [z3_clamp(x * inv, z3.ToReal(qmin), z3.ToReal(qmax)) for x in v]
 
     all_zero = z3.And(*[x == 0 for x in v])
     violation = z3.Or(
-        scale < 0,
-        z3.And(all_zero, z3.Or(scale != 0, inv != 0, *[qr != 0 for qr in q_real])),
-        z3.And(z3.Not(all_zero), scale <= 0),
-        *[z3.Or(qr < -z3.ToReal(qmax), qr > z3.ToReal(qmax)) for qr in q_real],
+        scale_rt < 0,
+        z3.And(all_zero, z3.Or(scale_rt != 0, inv != 0, *[qr != 0 for qr in q_real])),
+        z3.And(scale_rt == 0, z3.Or(inv != 0, *[qr != 0 for qr in q_real])),
+        *[z3.Or(qr < z3.ToReal(qmin), qr > z3.ToReal(qmax)) for qr in q_real],
     )
     s.add(violation)
     assert_unsat(s, "INV-Q2")
@@ -515,42 +542,82 @@ def test_inv_q22_sym_qmv_verify8_and_rmsnorm_a8_bounds():
 
 
 def test_inv_q23_full_h_scale_refit_and_knapsack_budget_invariants():
-    """INV-Q23: Full-H block scale refit monotonicity and sensitivity knapsack budget conservation."""
-    # (a) Exact Full-H block scale refit monotonicity:
-    # For E' = E - ds * q_g and PSD H_gg (den = q_g^T H_gg q_g >= 0, num = grad_g . q_g),
-    # Tr(E' H E'^T) - Tr(E H E^T) = ds * (ds * den - 2 * num).
-    # Accepting iff d_obj < 0 strictly lowers the quadratic output objective.
+    """INV-Q23: Full-H PSD quadratic-form scale refit monotonicity and multi-step knapsack budget."""
+    # (a) Concrete 2D PSD quadratic-form proof for _hessian_refine_full_gpu scale refit:
+    # For symmetric PSD H = [[h00, h01], [h01, h11]], e' = e - ds * q, grad = e @ H,
+    # den = q^T H q >= 0, num = grad . q, and e'^T H e' - e^T H e == ds * (ds * den - 2 * num).
     s = z3.Solver()
-    ds, den, num, old_obj = z3.Reals("ds den num old_obj")
-    s.add(den >= 0, old_obj >= 0)
-    d_obj = ds * (ds * den - 2 * num)
-    s.add(d_obj < 0)
-    s.add(old_obj + d_obj >= old_obj)
-    assert_unsat(s, "INV-Q23-scale-refit-mono")
+    e0, e1, q0, q1, ds = z3.Reals("e0 e1 q0 q1 ds")
+    h00, h01, h11 = z3.Reals("h00 h01 h11")
+    s.add(h00 >= 0, h11 >= 0, h00 * h11 - h01 * h01 >= 0)
 
-    # (b) Sensitivity knapsack budget conservation: each upgrade from b in {4, 6} to b+2
-    # costs elems/4 bytes and is only taken when used + cost <= budget, so total extra
-    # bytes never exceed budget and every assigned bit width stays in {4, 6, 8}.
-    s2 = z3.Solver()
-    used, cost, budget, cur_b = z3.Ints("used cost budget cur_b")
-    s2.add(
-        used >= 0,
-        budget >= 0,
-        used <= budget,
-        cost >= 0,
-        z3.Or(cur_b == 4, cur_b == 6, cur_b == 8),
+    def quad(x0, x1):
+        return h00 * x0 * x0 + 2 * h01 * x0 * x1 + h11 * x1 * x1
+
+    obj_before = quad(e0, e1)
+    grad0 = e0 * h00 + e1 * h01
+    grad1 = e0 * h01 + e1 * h11
+    den = quad(q0, q1)
+    num = grad0 * q0 + grad1 * q1
+    d_obj = ds * (ds * den - 2 * num)
+    obj_cand = quad(e0 - ds * q0, e1 - ds * q1)
+    eff_ds = z3.If(d_obj < 0, ds, z3.RealVal(0))
+    obj_after = quad(e0 - eff_ds * q0, e1 - eff_ds * q1)
+
+    s.add(
+        z3.Or(
+            den < 0,
+            obj_cand - obj_before != d_obj,
+            obj_after > obj_before,
+        )
     )
-    can_upgrade = z3.And(cur_b < 8, used + cost <= budget)
-    next_b = z3.If(can_upgrade, cur_b + 2, cur_b)
-    next_used = z3.If(can_upgrade, used + cost, used)
+    assert_unsat(s, "INV-Q23-scale-refit-psd")
+
+    # (b) Multi-step 2-layer knapsack budget conservation covering 4->6, 6->8, and direct 4->8 jumps.
+    s2 = z3.Solver()
+    k0, k1, budget = z3.Ints("k0 k1 budget")
+    s2.add(k0 >= 1, k1 >= 1, budget >= 0)
+    e0_sz = 128 * k0
+    e1_sz = 128 * k1
+
+    b0 = z3.IntVal(4)
+    b1 = z3.IntVal(4)
+    used = z3.IntVal(0)
+    for step in range(2):
+        pick = z3.Int(f"pick_{step}")
+        nxt_b = z3.Int(f"nxt_b_{step}")
+        s2.add(z3.Or(pick == 0, pick == 1))
+        s2.add(z3.Or(nxt_b == 6, nxt_b == 8))
+        cur_b = z3.If(pick == 0, b0, b1)
+        elems = z3.If(pick == 0, e0_sz, e1_sz)
+        cost = ((nxt_b - cur_b) * elems) / 8
+        take = z3.And(nxt_b > cur_b, used + cost <= budget)
+        b0 = z3.If(z3.And(take, pick == 0), nxt_b, b0)
+        b1 = z3.If(z3.And(take, pick == 1), nxt_b, b1)
+        used = z3.If(take, used + cost, used)
+
+    expected_used = ((b0 - 4) * e0_sz + (b1 - 4) * e1_sz) / 8
     s2.add(
         z3.Or(
-            next_used > budget,
-            next_used < 0,
-            z3.Not(z3.Or(next_b == 4, next_b == 6, next_b == 8)),
+            used < 0,
+            used > budget,
+            used != expected_used,
+            z3.Not(z3.Or(b0 == 4, b0 == 6, b0 == 8)),
+            z3.Not(z3.Or(b1 == 4, b1 == 6, b1 == 8)),
         )
     )
     assert_unsat(s2, "INV-Q23-knapsack-budget")
+
+    # Witness: direct 4->8 upgrade is selected when errs[6] >= errs[4] and errs[8] < errs[4].
+    s3 = z3.Solver()
+    err4, err6, err8, elems_r, budget_r = z3.Reals("err4 err6 err8 elems_r budget_r")
+    s3.add(elems_r == 128, budget_r == 64, err4 > 0, err6 >= err4, err8 >= 0, err8 < err4)
+    cost46 = (2 * elems_r) / 8
+    cost48 = (4 * elems_r) / 8
+    ratio46 = (err4 - err6) / cost46
+    ratio48 = (err4 - err8) / cost48
+    s3.add(cost48 <= budget_r, ratio46 <= 0, ratio48 > 0)
+    assert_sat_counterexample(s3, "INV-Q23-knapsack-4to8-jump")
 
 
 def test_inv_q6_affine_twos_complement_sign_extension_bijectivity():

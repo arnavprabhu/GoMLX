@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import shutil
 import struct
 import threading
@@ -320,8 +321,10 @@ def _hessian_refine_full_gpu(
     for _ in range(n_rounds):
         s64 = mx.repeat(cur_s, 2, axis=-1)[None]
         b64 = qmin * s64
-        u3, _, _ = oq._refine_code_block(w3, u3, s64, b64, H, bits, 64)
-        mx.eval(u3)
+        u3_cand, before, after = oq._refine_code_block(w3, u3, s64, b64, H, bits, 64)
+        if math.isfinite(after) and after <= before:
+            u3 = u3_cand
+            mx.eval(u3)
         if refit_scales:
             q_cur = u3[0] + qmin
             err = w3[0] - q_cur * mx.repeat(cur_s, B, axis=-1)
@@ -338,7 +341,8 @@ def _hessian_refine_full_gpu(
                 s_cand = mx.maximum(sg + ds, 0.0).astype(scale_dtype).astype(mx.float32)
                 eff_ds = s_cand - sg
                 d_obj = eff_ds * (eff_ds * den - 2.0 * num)
-                eff_ds = mx.where(d_obj < 0.0, eff_ds, 0.0)
+                accept = mx.isfinite(s_cand) & mx.isfinite(d_obj) & (d_obj < 0.0)
+                eff_ds = mx.where(accept, eff_ds, 0.0)
                 new_s_cols.append(sg + eff_ds)
                 grad = grad - (eff_ds[:, None] * qg) @ H0[c0:c1, :]
             cur_s = mx.stack(new_s_cols, axis=-1)
@@ -370,6 +374,8 @@ def pack_sym_weights(
     if weight.ndim != 2:
         raise ValueError(f"Expected 2D weight, got shape {weight.shape}")
     N, K = int(weight.shape[0]), int(weight.shape[1])
+    if N <= 0 or K <= 0:
+        raise ValueError(f"Weight dimensions must be positive, got shape ({N}, {K})")
     if K % SYM_GROUP_SIZE != 0:
         raise ValueError(f"K={K} must be a multiple of {SYM_GROUP_SIZE}")
     dt = weight.dtype if weight.dtype in (mx.float16, mx.bfloat16) else mx.bfloat16
@@ -1214,10 +1220,12 @@ def _sym_stacked_weights(
     bits = first.bits
     hadamard = first.hadamard
     dtype = first.scales.dtype
+    input_dims = first.input_dims
     if not all(
         lin.bits == bits
         and lin.hadamard == hadamard
         and lin.scales.dtype == dtype
+        and lin.input_dims == input_dims
         and "bias" not in lin
         for lin in linears
     ):
@@ -2172,6 +2180,29 @@ def collect_sym_layer_hessians(
     return hessians
 
 
+def _unpack_sym_codes(packed: mx.array, bits: int) -> mx.array:
+    lead = packed.shape[:-1]
+    if bits == 8:
+        k = int(packed.shape[-1]) * 4
+        return packed.view(mx.int8).reshape(*lead, k).astype(mx.int32)
+    if bits == 4:
+        k = int(packed.shape[-1]) * 8
+        b = packed.reshape(*lead, k // 16, 2).view(mx.uint8).reshape(*lead, k // 16, 2, 4)
+        u0 = (b[..., 0, :] & 0xF).astype(mx.int32) - 8
+        u1 = ((b[..., 0, :] >> 4) & 0xF).astype(mx.int32) - 8
+        u2 = (b[..., 1, :] & 0xF).astype(mx.int32) - 8
+        u3 = ((b[..., 1, :] >> 4) & 0xF).astype(mx.int32) - 8
+        return mx.stack([u0, u1, u2, u3], axis=-2).reshape(*lead, k)
+    k = (int(packed.shape[-1]) // 3) * 16
+    b = packed.reshape(*lead, k // 16, 3).view(mx.uint8).reshape(*lead, k // 16, 3, 4)
+    b0, b1, b2 = b[..., 0, :], b[..., 1, :], b[..., 2, :]
+    u0 = ((b0 & 0xF) | ((b2 & 0x3) << 4)).astype(mx.int32) - 32
+    u1 = (((b0 >> 4) & 0xF) | (((b2 >> 2) & 0x3) << 4)).astype(mx.int32) - 32
+    u2 = ((b1 & 0xF) | (((b2 >> 4) & 0x3) << 4)).astype(mx.int32) - 32
+    u3 = (((b1 >> 4) & 0xF) | (((b2 >> 6) & 0x3) << 4)).astype(mx.int32) - 32
+    return mx.stack([u0, u1, u2, u3], axis=-2).reshape(*lead, k)
+
+
 def plan_sym_bits_by_sensitivity(
     model: nn.Module,
     hessians: dict[str, mx.array],
@@ -2183,23 +2214,73 @@ def plan_sym_bits_by_sensitivity(
     sens: dict[str, tuple[dict[int, float], int]] = {}
     total_elems = 0
     for path, mod in model.named_modules():
-        if path not in hessians or not isinstance(mod, nn.Linear):
+        if path not in hessians:
             continue
-        w = mod.weight
-        N, K = int(w.shape[0]), int(w.shape[1])
+        need_hadamard = hadamard
+        if isinstance(mod, nn.Linear):
+            w = mod.weight
+            dt = w.dtype if w.dtype in (mx.float16, mx.bfloat16) else mx.bfloat16
+        elif isinstance(mod, SymSwitchLinear):
+            dt = mod.scales.dtype if mod.scales.dtype in (mx.float16, mx.bfloat16) else mx.bfloat16
+            if mod.weight.dtype == mx.uint32:
+                q = _unpack_sym_codes(mod.weight, mod.bits).astype(mx.float32)
+                w = q * mx.repeat(mod.scales.astype(mx.float32), SYM_GROUP_SIZE, axis=-1)
+                need_hadamard = bool(hadamard) != bool(mod.hadamard)
+            else:
+                w = mod.weight
+        elif _is_switch_linear_module(mod):
+            if hasattr(mod, "scales") and hasattr(mod, "group_size"):
+                w = mx.dequantize(
+                    mod.weight,
+                    mod.scales,
+                    mod.get("biases") if hasattr(mod, "get") else getattr(mod, "biases", None),
+                    group_size=mod.group_size,
+                    bits=mod.bits,
+                    mode=getattr(mod, "mode", "affine"),
+                )
+                dt = mod.scales.dtype if mod.scales.dtype in (mx.float16, mx.bfloat16) else mx.bfloat16
+            elif hasattr(mod, "weight") and mod.weight.ndim == 3:
+                w = mod.weight
+                dt = w.dtype if w.dtype in (mx.float16, mx.bfloat16) else mx.bfloat16
+            else:
+                continue
+        else:
+            continue
+
+        if w.ndim == 3:
+            E, N, K = int(w.shape[0]), int(w.shape[1]), int(w.shape[2])
+            rows = E * N
+        elif w.ndim == 2:
+            E = 1
+            N, K = int(w.shape[0]), int(w.shape[1])
+            rows = N
+        else:
+            continue
+        if rows <= 0 or K <= 0 or K % SYM_GROUP_SIZE != 0:
+            continue
         G = K // SYM_GROUP_SIZE
-        dt = w.dtype if w.dtype in (mx.float16, mx.bfloat16) else mx.bfloat16
-        wf = w.astype(mx.float32).reshape(N, G, SYM_GROUP_SIZE)
-        if hadamard:
+        wf = w.astype(mx.float32).reshape(rows, G, SYM_GROUP_SIZE)
+        if need_hadamard:
             wf = mx.hadamard_transform(wf)
         H = hessians[path]
-        h_diag = (
-            mx.maximum(mx.diagonal(H[0] if H.ndim == 3 and H.shape[0] == 1 else H), 1e-12)
-            .astype(mx.float32)
-            .reshape(1, G, SYM_GROUP_SIZE)
-            if H.ndim == 2 or (H.ndim == 3 and H.shape[0] == 1)
-            else mx.maximum(mx.diagonal(H.astype(mx.float32), axis1=-2, axis2=-1), 1e-12)[None]
-        )
+        if H.ndim == 2 or (H.ndim == 3 and H.shape[0] == 1):
+            h_diag = (
+                mx.maximum(mx.diagonal(H[0] if H.ndim == 3 else H), 1e-12)
+                .astype(mx.float32)
+                .reshape(1, G, SYM_GROUP_SIZE)
+            )
+        elif w.ndim == 3 and H.ndim == 3 and H.shape == (E, K, K):
+            h_diag = (
+                mx.maximum(mx.diagonal(H.astype(mx.float32), axis1=-2, axis2=-1), 1e-12)
+                .reshape(E, 1, G, SYM_GROUP_SIZE)
+            )
+            h_diag = mx.broadcast_to(h_diag, (E, N, G, SYM_GROUP_SIZE)).reshape(
+                rows, G, SYM_GROUP_SIZE
+            )
+        else:
+            h_diag = mx.maximum(
+                mx.diagonal(H.astype(mx.float32), axis1=-2, axis2=-1), 1e-12
+            )[None]
         sig = max(float(mx.sum((wf * wf) * h_diag).item()), 1e-12)
         amax = mx.max(mx.abs(wf), axis=-1)
         rms = mx.sqrt(mx.mean(wf * wf, axis=-1))
@@ -2216,7 +2297,7 @@ def plan_sym_bits_by_sensitivity(
             inv = mx.where(s > 0, 1.0 / mx.maximum(s, 1e-30), 0.0)
             q = mx.clip(mx.round(wf * inv[..., None]), qmin, qmax)
             errs[b] = float(mx.sum(((wf - q * s[..., None]) ** 2) * h_diag).item()) / sig
-        elems = N * K
+        elems = rows * K
         sens[path] = (errs, elems)
         total_elems += elems
 
@@ -2232,18 +2313,18 @@ def plan_sym_bits_by_sensitivity(
         best_cost = 0
         for p, (errs, elems) in sens.items():
             cur_b = plan[p]
-            if cur_b >= 8:
-                continue
-            nxt_b = 6 if cur_b == 4 else 8
-            cost = elems // 4  # +2 bits per weight = elems / 4 bytes
-            if used + cost > extra_bytes_budget:
-                continue
-            ratio = (errs[cur_b] - errs[nxt_b]) / max(1, cost)
-            if ratio > best_ratio:
-                best_ratio = ratio
-                best_p = p
-                best_next_b = nxt_b
-                best_cost = cost
+            for nxt_b in SYM_SUPPORTED_BITS:
+                if nxt_b <= cur_b:
+                    continue
+                cost = ((nxt_b - cur_b) * elems) // 8
+                if used + cost > extra_bytes_budget:
+                    continue
+                ratio = (errs[cur_b] - errs[nxt_b]) / max(1, cost)
+                if ratio > best_ratio:
+                    best_ratio = ratio
+                    best_p = p
+                    best_next_b = nxt_b
+                    best_cost = cost
         if best_p is None:
             break
         plan[best_p] = best_next_b

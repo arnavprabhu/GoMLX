@@ -8,8 +8,10 @@ import shutil
 import struct
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 from hypothesis import given, settings, strategies as st
 
@@ -30,12 +32,16 @@ from omlx.oq import (
     validate_gemma4_assistant_pair,
 )
 from omlx.oqh.quantize import dequantize, quantize
+from omlx import oq
 from omlx.sym_block_int import (
     SymBlockLinear,
     SymSwitchLinear,
+    _hessian_refine_full_gpu,
+    _unpack_sym_codes,
     compute_block_hessian,
     fast,
     pack_sym_weights,
+    plan_sym_bits_by_sensitivity,
 )
 
 
@@ -370,3 +376,157 @@ def test_sym_gather_qmm_nax_and_rmsnorm_a8_universal_properties(
         / mx.maximum(mx.sqrt(mx.mean(ref.astype(mx.float32) ** 2)), mx.array(1e-6))
     )
     assert rel < 0.025
+
+
+@settings(max_examples=12, deadline=None)
+@given(
+    n=st.sampled_from([1, 16, 64]),
+    k=st.sampled_from([128, 256]),
+    bits=st.sampled_from([4, 6, 8]),
+    use_fp16=st.booleans(),
+    hadamard=st.booleans(),
+    mse_clip=st.booleans(),
+    scale_mag=st.sampled_from([0.0, 1e-7, 0.05, 5.0]),
+)
+def test_v2_pack_sym_weights_bounds_and_underflow_properties(
+    n: int,
+    k: int,
+    bits: int,
+    use_fp16: bool,
+    hadamard: bool,
+    mse_clip: bool,
+    scale_mag: float,
+) -> None:
+    dtype = mx.float16 if use_fp16 else mx.bfloat16
+    mx.random.seed(77)
+    if scale_mag == 0.0:
+        w = mx.zeros((n, k), dtype=dtype)
+    else:
+        w = (mx.random.normal((n, k), dtype=mx.float32) * scale_mag).astype(dtype)
+
+    packed, scales = pack_sym_weights(w, bits=bits, hadamard=hadamard, mse_clip=mse_clip)
+    codes = _unpack_sym_codes(packed, bits)
+    mx.eval(packed, scales, codes)
+
+    assert packed.shape == (n, (k * bits) // 32)
+    assert scales.shape == (n, k // 128)
+    assert bool(mx.all(mx.isfinite(scales)).item())
+    assert float(mx.min(scales).item()) >= 0.0
+
+    qmin = -(1 << (bits - 1))
+    qmax = (1 << (bits - 1)) - 1
+    codes_np = np.array(codes)
+    assert int(codes_np.min()) >= qmin
+    assert int(codes_np.max()) <= qmax
+    if scale_mag == 0.0:
+        assert float(mx.max(scales).item()) == 0.0
+        assert int(np.max(np.abs(codes_np))) == 0
+
+
+@settings(max_examples=8, deadline=None)
+@given(
+    n=st.sampled_from([4, 8]),
+    k=st.sampled_from([128, 256]),
+    bits=st.sampled_from([4, 6, 8]),
+    refit_scales=st.booleans(),
+    seed=st.integers(min_value=1, max_value=1000),
+)
+def test_full_k_gpu_hessian_refit_monotonicity_properties(
+    n: int,
+    k: int,
+    bits: int,
+    refit_scales: bool,
+    seed: int,
+) -> None:
+    mx.random.seed(seed)
+    g = k // 128
+    wf = (mx.random.normal((n, g, 128), dtype=mx.float32) * 0.2)
+    x_cal = mx.random.normal((16, k), dtype=mx.float32)
+    h_mat = (x_cal.T @ x_cal) / 16.0 + mx.eye(k, dtype=mx.float32) * 0.05
+    H = h_mat[None]
+
+    qmin = -(1 << (bits - 1))
+    qmax = (1 << (bits - 1)) - 1
+    amax = mx.max(mx.abs(wf), axis=-1)
+    scales_f = mx.where(amax > 0, amax / float(qmax), 0.0).astype(mx.bfloat16).astype(mx.float32)
+    inv = mx.where(scales_f > 0, 1.0 / mx.maximum(scales_f, 1e-30), 0.0)
+    q_init = mx.clip(mx.round(wf * inv[..., None]), float(qmin), float(qmax)).astype(mx.int32)
+
+    w2 = wf.reshape(n, k)
+    e0 = w2 - q_init.reshape(n, k).astype(mx.float32) * mx.repeat(scales_f, 128, axis=-1)
+    obj_before = float(mx.sum((e0 @ h_mat) * e0).item())
+
+    if mx.default_device() == mx.gpu:
+        q_out, s_out = _hessian_refine_full_gpu(
+            wf, scales_f, q_init, H, bits, mx.bfloat16, rounds=2, refit_scales=refit_scales
+        )
+    else:
+        def _cpu_noop_refine(w3, u3, s64, b64, h, b, gs):
+            err = mx.repeat(s64, gs, axis=-1) * u3 + mx.repeat(b64, gs, axis=-1) - w3
+            obj = float(mx.sum(err * (err @ h)).item())
+            return u3, obj, obj
+
+        with patch.object(oq, "_refine_code_block", side_effect=_cpu_noop_refine):
+            q_out, s_out = _hessian_refine_full_gpu(
+                wf, scales_f, q_init, H, bits, mx.bfloat16, rounds=2, refit_scales=refit_scales
+            )
+
+    mx.eval(q_out, s_out)
+    assert bool(mx.all(mx.isfinite(s_out)).item())
+    assert float(mx.min(s_out).item()) >= 0.0
+    q_np = np.array(q_out)
+    assert int(q_np.min()) >= qmin
+    assert int(q_np.max()) <= qmax
+
+    e1 = w2 - q_out.reshape(n, k).astype(mx.float32) * mx.repeat(s_out, 128, axis=-1)
+    obj_after = float(mx.sum((e1 @ h_mat) * e1).item())
+    assert obj_after <= obj_before + 1e-3
+
+
+@settings(max_examples=12, deadline=None)
+@given(
+    target_bpw=st.sampled_from([3.5, 4.125, 4.5, 5.0, 6.0, 8.5]),
+    n_experts=st.sampled_from([2, 4]),
+    k=st.sampled_from([128, 256]),
+    hadamard=st.booleans(),
+    seed=st.integers(min_value=1, max_value=1000),
+)
+def test_plan_sym_bits_by_sensitivity_budget_and_switch_properties(
+    target_bpw: float,
+    n_experts: int,
+    k: int,
+    hadamard: bool,
+    seed: int,
+) -> None:
+    class SwitchLinear(nn.Module):
+        def __init__(self, weight: mx.array):
+            super().__init__()
+            self.weight = weight
+
+    class _PropMoE(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.l0 = nn.Linear(k, 8, bias=False)
+            self.l1 = nn.Linear(k, 16, bias=False)
+            self.sw = SwitchLinear(mx.random.normal((n_experts, 8, k), dtype=mx.bfloat16) * 0.2)
+
+    mx.random.seed(seed)
+    model = _PropMoE()
+    model.l0.weight = mx.random.normal((8, k), dtype=mx.bfloat16) * 0.3
+    model.l1.weight = mx.random.normal((16, k), dtype=mx.bfloat16) * 0.05
+    H = mx.eye(k, dtype=mx.float32)[None]
+    hessians = {"l0": H, "l1": H, "sw": H}
+
+    plan = plan_sym_bits_by_sensitivity(model, hessians, target_bpw, hadamard=hadamard)
+    assert set(plan.keys()) == {"l0", "l1", "sw"}
+    assert all(b in (4, 6, 8) for b in plan.values())
+
+    elems_map = {"l0": 8 * k, "l1": 16 * k, "sw": n_experts * 8 * k}
+    total_elems = sum(elems_map.values())
+    budget = int((max(0.0, target_bpw - 4.125) * total_elems) / 8.0)
+    used_bytes = sum(((plan[p] - 4) * elems_map[p]) // 8 for p in plan)
+    assert used_bytes <= budget
+    if target_bpw <= 4.125:
+        assert all(b == 4 for b in plan.values())
+        assert used_bytes == 0
+
