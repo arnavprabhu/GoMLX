@@ -57,7 +57,6 @@ from __future__ import annotations
 import logging
 import struct
 from functools import lru_cache
-from typing import Optional
 
 import mlx.core as mx
 
@@ -851,7 +850,7 @@ def _nax_available() -> bool:
 
 
 def _pass_edges(
-    n_groups: int, nk: int, pass_keys: int, min_groups: Optional[int] = None
+    n_groups: int, nk: int, pass_keys: int, min_groups: int | None = None
 ) -> list[int]:
     """Key-block boundaries of the dispatches for ``nk`` key blocks."""
     if min_groups is None:
@@ -1150,9 +1149,9 @@ def nax_banded_sink_attention(
     sink: mx.array,
     *,
     scale: float,
-    left_padding: Optional[mx.array] = None,
+    left_padding: mx.array | None = None,
     window: int = 0,
-) -> Optional[mx.array]:
+) -> mx.array | None:
     """``kernels.banded_sink_attention`` for prefill blocks, full attention or
     a sliding window as wide as the bias band, or None when unsupported (the
     caller keeps its masked SDPA).
@@ -1210,8 +1209,8 @@ def nax_mixed_head_dim_attention(
     *,
     scale: float,
     mask=None,
-    sinks: Optional[mx.array] = None,
-) -> Optional[mx.array]:
+    sinks: mx.array | None = None,
+) -> mx.array | None:
     """Fused NAX attention for ``qk_dim > v_dim`` prefill; None if unsupported.
 
     ``queries`` [B, H, L, 192], ``keys`` [B, Hk, S, 192], ``values``

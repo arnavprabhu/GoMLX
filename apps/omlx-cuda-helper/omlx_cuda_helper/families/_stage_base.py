@@ -86,7 +86,7 @@ class BaseWeights:
     def __init__(self, arrays: dict[str, mx.array], config: dict[str, Any], root: str):
         self.arrays, self.config, self.root = arrays, config, root
 
-    def at(self, path: str) -> "BaseWeights":
+    def at(self, path: str) -> BaseWeights:
         return type(self)(self.arrays, self.config, f"{self.root}{path}.")
 
     def __contains__(self, name: str) -> bool:

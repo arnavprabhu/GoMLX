@@ -57,7 +57,6 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
-from typing import Optional, Union
 
 import anyio
 from fastapi import Depends, FastAPI, HTTPException, Response
@@ -343,24 +342,24 @@ class ServerState:
     to manage and test.
     """
 
-    engine_pool: Optional[EnginePool] = None
-    default_model: Optional[str] = None
-    mcp_manager: Optional[object] = None
-    mcp_executor: Optional[object] = None
+    engine_pool: EnginePool | None = None
+    default_model: str | None = None
+    mcp_manager: object | None = None
+    mcp_executor: object | None = None
     sampling: SamplingDefaults = field(default_factory=SamplingDefaults)
-    api_key: Optional[str] = None
+    api_key: str | None = None
     # Bind address snapshot for security checks. Unlike GlobalSettings.server.host,
     # this remains unchanged until the process restarts on the new address.
     bind_host: str | None = None
-    settings_manager: Optional[object] = None  # ModelSettingsManager
-    global_settings: Optional[object] = None  # GlobalSettings
-    hf_downloader: Optional[object] = None  # HFDownloader
-    ms_downloader: Optional[object] = None  # MSDownloader
-    process_memory_enforcer: Optional[object] = None  # ProcessMemoryEnforcer
-    gpu_power_limiter: Optional[gpu_power.GpuPowerLimiter] = None
+    settings_manager: object | None = None  # ModelSettingsManager
+    global_settings: object | None = None  # GlobalSettings
+    hf_downloader: object | None = None  # HFDownloader
+    ms_downloader: object | None = None  # MSDownloader
+    process_memory_enforcer: object | None = None  # ProcessMemoryEnforcer
+    gpu_power_limiter: gpu_power.GpuPowerLimiter | None = None
     responses_store: ResponseStore = field(default_factory=ResponseStore)
-    oq_manager: Optional[object] = None  # OQManager
-    hf_uploader: Optional[object] = None  # HFUploader
+    oq_manager: object | None = None  # OQManager
+    hf_uploader: object | None = None  # HFUploader
     # False while the startup pinned-model preload is still running.
     # /health returns 503 with status "loading" until it flips to True so
     # port watchdogs see liveness instead of a closed port (#2184).
@@ -1526,7 +1525,7 @@ async def get_engine(
     _lease: bool = False,
     _leased_out: list | None = None,
     _allow_embedding: bool = False,
-) -> Union[BaseEngine, EmbeddingEngine, RerankerEngine, DecisionEngine]:
+) -> BaseEngine | EmbeddingEngine | RerankerEngine | DecisionEngine:
     """
     Get engine for the specified model and type.
 
@@ -3095,7 +3094,7 @@ async def _with_request_disconnect_abort(
 
 async def _with_sse_keepalive(
     generator: AsyncIterator[str],
-    http_request: Optional["FastAPIRequest"] = None,
+    http_request: FastAPIRequest | None = None,
     interval: float = 10.0,
     disconnect_poll: float = 2.0,
     keepalive_chunk: str | Callable[[], str | None] | None = _KEEPALIVE_COMMENT,
@@ -3353,7 +3352,7 @@ async def _json_response_or_keepalive(
     *,
     media_type: str = "application/json",
     headers: dict | None = None,
-    lease: "_LLMEngineLease | None" = None,
+    lease: _LLMEngineLease | None = None,
 ) -> Response:
     """Resolve a non-streaming JSON-body coroutine, preferring a real HTTP
     status code over the keepalive-streaming fallback.
@@ -7052,8 +7051,8 @@ async def stream_chat_completion(
     messages: list,
     request: ChatCompletionRequest,
     model_load_duration: float = 0.0,
-    resolved_model: Optional[str] = None,
-    response_id: Optional[str] = None,
+    resolved_model: str | None = None,
+    response_id: str | None = None,
     **kwargs,
 ) -> AsyncIterator[str]:
     """Stream chat completion response.
@@ -7095,7 +7094,7 @@ async def stream_chat_completion(
     # whatever is left.
     pending_logprobs: list = []
 
-    def take_logprobs() -> Optional[ChoiceLogprobs]:
+    def take_logprobs() -> ChoiceLogprobs | None:
         if not pending_logprobs:
             return None
         choice_logprobs = _choice_logprobs(pending_logprobs)
@@ -7111,7 +7110,7 @@ async def stream_chat_completion(
         *,
         content: str | None = None,
         reasoning_content: str | None = None,
-        logprobs: Optional[ChoiceLogprobs] = None,
+        logprobs: ChoiceLogprobs | None = None,
     ) -> str:
         if logprobs is None:
             if content is not None:
@@ -7531,7 +7530,7 @@ async def stream_anthropic_messages(
     engine: BaseEngine,
     messages: list,
     request: AnthropicMessagesRequest,
-    resolved_model: Optional[str] = None,
+    resolved_model: str | None = None,
     **kwargs,
 ) -> AsyncIterator[str]:
     """
@@ -8506,7 +8505,7 @@ async def detokenize(
 # =============================================================================
 
 
-def _should_store_response(store_flag: Optional[bool]) -> bool:
+def _should_store_response(store_flag: bool | None) -> bool:
     """OpenAI Responses defaults to storing responses unless explicitly disabled."""
     return store_flag is not False
 
@@ -8882,12 +8881,12 @@ async def stream_responses_api(
     engine: BaseEngine,
     messages: list,
     request: ResponsesRequest,
-    input_messages: Optional[list[dict]] = None,
+    input_messages: list[dict] | None = None,
     store_response: bool = True,
     model_load_duration: float = 0.0,
-    resolved_model: Optional[str] = None,
+    resolved_model: str | None = None,
     response_format=None,
-    namespace_aliases: Optional[dict] = None,
+    namespace_aliases: dict | None = None,
     stream_state: _ResponsesStreamState | None = None,
     **kwargs,
 ) -> AsyncIterator[str]:
@@ -8945,8 +8944,8 @@ async def stream_responses_api(
     reasoning_closed = False
     message_opened = False
     next_output_index = 0
-    reasoning_output_index: Optional[int] = None
-    msg_output_index: Optional[int] = None
+    reasoning_output_index: int | None = None
+    msg_output_index: int | None = None
     reasoning_delta_prefix = ""
     message_delta_prefix = ""
 

@@ -5,7 +5,8 @@ import json
 import logging
 import random
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any
+from collections.abc import Callable
 
 from .base import BaseBenchmark
 from .datasets import deterministic_sample, load_jsonl, stratified_sample
@@ -45,19 +46,19 @@ class MultipleChoiceBenchmark(BaseBenchmark):
 
     quick_size: int = 300
     data_file: str = ""
-    dev_file: Optional[str] = None
+    dev_file: str | None = None
     prompt_intro: str = ""
     question_prefix: str = "Question: "
     answer_cue: str = "Answer"
     default_labels: tuple[str, ...] = ("A", "B", "C", "D")
-    category_field: Optional[str] = None
+    category_field: str | None = None
     category_default: str = "unknown"
-    stratify_key: Optional[str] = None
+    stratify_key: str | None = None
     max_tokens_value: int = 128
-    answer_map: Optional[dict[int, str]] = None
+    answer_map: dict[int, str] | None = None
     parse_choices_field: bool = False
     one_based_choices: bool = False
-    subject_intro_template: Optional[str] = None
+    subject_intro_template: str | None = None
 
     def __init__(self):
         self._few_shot_examples: dict[str, list[dict]] = {}
@@ -70,7 +71,7 @@ class MultipleChoiceBenchmark(BaseBenchmark):
             return raw_answer if raw_answer is not None else default
         return self.answer_map.get(raw_answer, str(raw_answer))
 
-    def _normalize_item(self, item: dict, index: int) -> Optional[dict]:
+    def _normalize_item(self, item: dict, index: int) -> dict | None:
         if self.subject_intro_template is not None:
             choices = (
                 _parse_choices(item.get("choices", []))
@@ -170,7 +171,7 @@ class MultipleChoiceBenchmark(BaseBenchmark):
     def check_answer(self, predicted: str, item: dict) -> bool:
         return predicted == item["answer"]
 
-    def get_category(self, item: dict) -> Optional[str]:
+    def get_category(self, item: dict) -> str | None:
         return item.get(self.category_field) if self.category_field else None
 
 
@@ -285,7 +286,7 @@ class HellaSwagBenchmark(MultipleChoiceBenchmark):
     data_file = "hellaswag_val.jsonl"
     category_field = "activity_label"
 
-    def _normalize_item(self, item: dict, index: int) -> Optional[dict]:
+    def _normalize_item(self, item: dict, index: int) -> dict | None:
         endings = item.get("endings", [])
         label = int(item.get("label", "0"))
         return {
@@ -320,7 +321,7 @@ class TruthfulQABenchmark(MultipleChoiceBenchmark):
     quick_size = 200
     data_file = "truthfulqa_mc.jsonl"
 
-    def _normalize_item(self, item: dict, index: int) -> Optional[dict]:
+    def _normalize_item(self, item: dict, index: int) -> dict | None:
         mc1 = item.get("mc1_targets", {})
         choices = mc1.get("choices", []) if mc1 else []
         labels = mc1.get("labels", []) if mc1 else []
@@ -368,7 +369,7 @@ class WinograndeBenchmark(MultipleChoiceBenchmark):
     data_file = "winogrande_val.jsonl"
     default_labels = ("1", "2")
 
-    def _normalize_item(self, item: dict, index: int) -> Optional[dict]:
+    def _normalize_item(self, item: dict, index: int) -> dict | None:
         return {
             "id": item.get("id", ""),
             "sentence": item["sentence"],

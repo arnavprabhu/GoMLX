@@ -21,7 +21,8 @@ import struct
 import threading
 import weakref
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
+from collections.abc import Callable
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -613,7 +614,7 @@ class SymBlockLinear(nn.Module):
         imatrix: mx.array | None = None,
         hessian: mx.array | None = None,
         a8_min_tokens: int = _DEFAULT_A8_MIN_TOKENS,
-    ) -> "SymBlockLinear":
+    ) -> SymBlockLinear:
         """Convert an ``nn.Linear`` or ``nn.QuantizedLinear`` to ``SymBlockLinear``."""
         if isinstance(linear, nn.QuantizedLinear):
             w = mx.dequantize(
@@ -875,7 +876,7 @@ class SymSwitchLinear(nn.Module):
         mse_clip: bool = True,
         imatrix: mx.array | None = None,
         hessian: mx.array | None = None,
-    ) -> "SymSwitchLinear":
+    ) -> SymSwitchLinear:
         """Convert a ``SwitchLinear`` or ``QuantizedSwitchLinear`` to ``SymSwitchLinear``."""
         if hasattr(switch_mod, "scales") and hasattr(switch_mod, "group_size"):
             w = mx.dequantize(

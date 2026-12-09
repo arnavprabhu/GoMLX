@@ -14,7 +14,8 @@ import tempfile
 import threading
 from dataclasses import dataclass, field, fields
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional
+from typing import Any
+from collections.abc import Callable
 
 from .model_profiles import (
     MODEL_SPECIFIC_PROFILE_FIELDS,
@@ -479,31 +480,31 @@ class ModelSettings:
     """
 
     # Sampling parameters (None means use global default)
-    max_context_window: Optional[int] = None
-    max_tokens: Optional[int] = None
-    temperature: Optional[float] = None
-    top_p: Optional[float] = None
-    top_k: Optional[int] = None
-    repetition_penalty: Optional[float] = None
-    min_p: Optional[float] = None
-    presence_penalty: Optional[float] = None
+    max_context_window: int | None = None
+    max_tokens: int | None = None
+    temperature: float | None = None
+    top_p: float | None = None
+    top_k: int | None = None
+    repetition_penalty: float | None = None
+    min_p: float | None = None
+    presence_penalty: float | None = None
     force_sampling: bool = False
-    max_tool_result_tokens: Optional[int] = None
-    chat_template_kwargs: Optional[Dict[str, Any]] = None
-    forced_ct_kwargs: Optional[list[str]] = (
+    max_tool_result_tokens: int | None = None
+    chat_template_kwargs: dict[str, Any] | None = None
+    forced_ct_kwargs: list[str] | None = (
         None  # Keys that cannot be overridden by API requests
     )
-    ttl_seconds: Optional[int] = None  # Auto-unload after idle seconds (None = no TTL)
-    model_type_override: Optional[str] = (
+    ttl_seconds: int | None = None  # Auto-unload after idle seconds (None = no TTL)
+    model_type_override: str | None = (
         None  # "llm", "vlm", "embedding", "reranker", "decision", or None (auto)
     )
-    model_alias: Optional[str] = (
+    model_alias: str | None = (
         None  # API-visible name (alternative to directory name)
     )
-    index_cache_freq: Optional[int] = (
+    index_cache_freq: int | None = (
         None  # IndexCache: every Nth layer keeps indexer (DeepSeek DSA only)
     )
-    enable_thinking: Optional[bool] = (
+    enable_thinking: bool | None = (
         None  # Explicit toggle for thinking/reasoning mode (None = auto)
     )
     # Qwen4-Exp only: keep the large PLE N-gram table on SSD and gather rows
@@ -516,30 +517,30 @@ class ModelSettings:
     # last window-size tokens; decoder global KV is the encoder-final
     # projection already produced by the midpoint CSA2 layer.
     # None (never saved) means on; only a saved False turns it off.
-    deepseek_v41_ced_prefill_enabled: Optional[bool] = None
+    deepseek_v41_ced_prefill_enabled: bool | None = None
     # Prefill Accelerator: the paired Mac (cluster node id) that runs the
     # first layers of each prompt chunk, and how many (None picks them from
     # measured speed). Applied without reloading the model.
-    prefill_helper_node_id: Optional[str] = None
-    prefill_helper_layers: Optional[int] = None
+    prefill_helper_node_id: str | None = None
+    prefill_helper_layers: int | None = None
     # Recast the checkpoint's bfloat16 leaves (scales, norms, embeddings) to
     # float16 after load, so the forward runs on the GPU's native float16 path
     # instead of the emulated bfloat16 one. Quantized payloads are untouched.
     activation_fp16_enabled: bool = False
-    preserve_thinking: Optional[bool] = (
+    preserve_thinking: bool | None = (
         None  # Keep <think> blocks in historical turns (None = auto, True when template supports it)
     )
-    cache_reasoning_output: Optional[bool] = (
+    cache_reasoning_output: bool | None = (
         None  # Cache <think> output for the next turn (None = auto: when history keeps it)
     )
     thinking_budget_enabled: bool = False
-    thinking_budget_tokens: Optional[int] = None
-    gpu_power_limit_w: Optional[int] = None
-    reasoning_parser: Optional[str] = (
+    thinking_budget_tokens: int | None = None
+    gpu_power_limit_w: int | None = None
+    reasoning_parser: str | None = (
         None  # xgrammar builtin name: "qwen", "harmony", "llama", etc.
     )
     guided_grammar_enabled: bool = False
-    guided_grammar: Optional[str] = None
+    guided_grammar: str | None = None
 
     # KV cache compression
     turboquant_kv_enabled: bool = False
@@ -556,7 +557,7 @@ class ModelSettings:
     qwen35_ane_prefill_enabled: bool = False
     qwen35_ane_prefill_sequence_length: int = 2048
     qwen35_ane_prefill_tail_padding_min_tokens: int = 0
-    qwen35_ane_prefill_fraction: Optional[float] = None  # Backend default
+    qwen35_ane_prefill_fraction: float | None = None  # Backend default
     qwen35_ane_prefill_shared_fraction: float = 1.0
     qwen35_ane_prefill_fused_down: bool = False
     qwen35_ane_prefill_max_layers: int = 64
@@ -584,7 +585,7 @@ class ModelSettings:
     # projection costs no extra weight memory and the module's arrays stay
     # readable by the decode path.
     # None (never saved) means off.
-    a8_prefill_enabled: Optional[bool] = None
+    a8_prefill_enabled: bool | None = None
     a8_prefill_min_tokens: int = 128
 
     # MoE expert offload (stream non-resident experts from the checkpoint)
@@ -593,22 +594,22 @@ class ModelSettings:
 
     # SpecPrefill (experimental: attention-based sparse prefill for MoE models)
     specprefill_enabled: bool = False
-    specprefill_draft_model: Optional[str] = (
+    specprefill_draft_model: str | None = (
         None  # Path to draft model (must share tokenizer)
     )
-    specprefill_keep_pct: Optional[float] = None  # Keep rate (0.1-0.5, default 0.2)
-    specprefill_threshold: Optional[int] = None  # Min tokens to trigger (default 8192)
+    specprefill_keep_pct: float | None = None  # Keep rate (0.1-0.5, default 0.2)
+    specprefill_threshold: int | None = None  # Min tokens to trigger (default 8192)
 
     # DFlash (block diffusion speculative decoding)
     dflash_enabled: bool = False
-    dflash_draft_model: Optional[str] = None  # Path/repo for DFlash draft checkpoint
-    dflash_draft_quant_enabled: Optional[bool] = None
-    dflash_draft_quant_weight_bits: Optional[int] = None  # 2, 4, 8
-    dflash_draft_quant_group_size: Optional[int] = None  # 32, 64, 128
+    dflash_draft_model: str | None = None  # Path/repo for DFlash draft checkpoint
+    dflash_draft_quant_enabled: bool | None = None
+    dflash_draft_quant_weight_bits: int | None = None  # 2, 4, 8
+    dflash_draft_quant_group_size: int | None = None  # 32, 64, 128
     # None uses the draft checkpoint's sliding_window.
-    dflash_draft_window_size: Optional[int] = None
-    dflash_block_size: Optional[int] = None
-    dflash_verify_mode: Optional[str] = None  # "adaptive" | "dflash" | "off"
+    dflash_draft_window_size: int | None = None
+    dflash_block_size: int | None = None
+    dflash_verify_mode: str | None = None  # "adaptive" | "dflash" | "off"
 
     # Lightning MTP uses the embedded head for single and concurrent requests.
     # Equal-depth rows share target verification when supported by the backbone;
@@ -620,10 +621,10 @@ class ModelSettings:
     # None = model-specific default (4 for dense Qwen3.5-family on M5, else 3
     # for DeepSeek-V4 and Qwen3.5/3.6). An adaptive controller picks 1..max
     # per sequence from rolling acceptance/latency estimates.
-    mtp_adaptive_max_depth: Optional[int] = None
+    mtp_adaptive_max_depth: int | None = None
     # Draft exactly this many tokens every cycle, with no adaptive controller.
     # Takes precedence over mtp_adaptive_max_depth; None = adaptive.
-    mtp_fixed_depth: Optional[int] = None
+    mtp_fixed_depth: int | None = None
 
     # VLM MTP speculative decoding via external MTP drafter (mlx-vlm f96138e+).
     # Supported drafter types: gemma4_assistant (for Gemma 4 VLMs), qwen3_5_mtp
@@ -633,16 +634,16 @@ class ModelSettings:
     # processor-backed settings (guided grammar, thinking budget, penalties)
     # — see vlm_mtp_processor_conflicts().
     vlm_mtp_enabled: bool = False
-    vlm_mtp_draft_model: Optional[str] = (
+    vlm_mtp_draft_model: str | None = (
         None  # Path / model id of the assistant drafter
     )
-    vlm_mtp_draft_block_size: Optional[int] = (
+    vlm_mtp_draft_block_size: int | None = (
         None  # Tokens per draft round (None = mlx-vlm default)
     )
 
     # LoRA adapter folder applied on top of the weights at load (PEFT or mlx).
     # The adapter is never served on its own; profiles can expose a variant.
-    lora_adapter: Optional[str] = None
+    lora_adapter: str | None = None
 
     loopcd_enabled: bool = False
     loopcd_skip_thinking: bool = False
@@ -655,7 +656,7 @@ class ModelSettings:
 
     # External engine serving this model instead of oMLX's MLX engines
     # (omlx/engine/splash.py). None runs the model in-process.
-    external_engine: Optional[str] = None
+    external_engine: str | None = None
 
     # Security: opt-in per model. When True, mlx-lm/mlx-vlm/mlx-embeddings/reranker
     # loaders are allowed to execute custom Python from the model repository
@@ -670,12 +671,12 @@ class ModelSettings:
     # the waveform. None keeps the processor default (Gemma 4 audio: 30 s).
     # The model's context still bounds it: EmbeddingGemma 2 fits about 327 s
     # (8192 tokens at 40 ms each); longer inputs get the token-limit error.
-    embedding_audio_max_seconds: Optional[float] = None
+    embedding_audio_max_seconds: float | None = None
 
     # Metadata
-    display_name: Optional[str] = None
-    description: Optional[str] = None
-    active_profile_name: Optional[str] = None  # Name of the currently-applied profile
+    display_name: str | None = None
+    description: str | None = None
+    active_profile_name: str | None = None  # Name of the currently-applied profile
 
     def __post_init__(self) -> None:
         # Profiles retain raw JSON types; engine signatures use repr().
@@ -808,9 +809,9 @@ class ModelSettingsManager:
         self.profiles_file = self.base_path / "model_profiles.json"
         self.templates_file = self.base_path / "global_templates.json"
         self._lock = threading.Lock()
-        self._settings: Dict[str, ModelSettings] = {}
-        self._profiles: Dict[str, Dict[str, Dict[str, Any]]] = {}
-        self._templates: Dict[str, Dict[str, Any]] = {}
+        self._settings: dict[str, ModelSettings] = {}
+        self._profiles: dict[str, dict[str, dict[str, Any]]] = {}
+        self._templates: dict[str, dict[str, Any]] = {}
 
         # Ensure base directory exists
         self.base_path.mkdir(parents=True, exist_ok=True)
@@ -1109,7 +1110,7 @@ class ModelSettingsManager:
     def get_settings_for_request(
         self,
         model_id: str,
-        resolved_model_id: Optional[str] = None,
+        resolved_model_id: str | None = None,
     ) -> ModelSettings:
         """Get settings for an API-requested model name.
 
@@ -1186,7 +1187,7 @@ class ModelSettingsManager:
                 logger.info(f"Deleted settings for model '{model_id}'")
             return removed
 
-    def get_default_model_id(self) -> Optional[str]:
+    def get_default_model_id(self) -> str | None:
         """Get the ID of the default model.
 
         Returns:
@@ -1211,7 +1212,7 @@ class ModelSettingsManager:
                 if settings.is_pinned
             ]
 
-    def get_all_settings(self) -> Dict[str, ModelSettings]:
+    def get_all_settings(self) -> dict[str, ModelSettings]:
         """Get a copy of all model settings.
 
         Returns:
@@ -1334,14 +1335,14 @@ class ModelSettingsManager:
         return candidate
 
     @staticmethod
-    def _profile_api_name(profile: Dict[str, Any]) -> str:
+    def _profile_api_name(profile: dict[str, Any]) -> str:
         api_name = profile.get("api_name") or profile["name"]
         validate_profile_name(api_name)
         return api_name
 
     def _allocate_profile_api_name_locked(
         self,
-        profiles: Dict[str, Dict[str, Any]],
+        profiles: dict[str, dict[str, Any]],
         value: str | None,
         *,
         display_name: str | None,
@@ -1367,7 +1368,7 @@ class ModelSettingsManager:
         return f"{model_id}:{api_name}"
 
     def _display_profile_model_id_locked(
-        self, model_id: str, profile: Dict[str, Any]
+        self, model_id: str, profile: dict[str, Any]
     ) -> str:
         """Advertised form of an exposed profile's model ID.
 
@@ -1382,7 +1383,7 @@ class ModelSettingsManager:
 
     def _find_exposed_profile_locked(
         self, model_id: str
-    ) -> Optional[tuple[str, Dict[str, Any]]]:
+    ) -> tuple[str, dict[str, Any]] | None:
         for base_model_id, profiles in self._profiles.items():
             base = self._settings.get(base_model_id)
             alias = base.model_alias if base else None
@@ -1397,7 +1398,7 @@ class ModelSettingsManager:
         return None
 
     def _settings_with_profile_locked(
-        self, model_id: str, profile: Dict[str, Any]
+        self, model_id: str, profile: dict[str, Any]
     ) -> ModelSettings:
         base = self._settings.get(model_id)
         merged = base.to_dict() if base is not None else {}
@@ -1414,7 +1415,7 @@ class ModelSettingsManager:
         return ModelSettings.from_dict(merged)
 
     def _runtime_settings_with_profile_locked(
-        self, model_id: str, profile: Dict[str, Any]
+        self, model_id: str, profile: dict[str, Any]
     ) -> ModelSettings:
         base = self._settings.get(model_id)
         merged = base.to_dict() if base is not None else {}
@@ -1424,7 +1425,7 @@ class ModelSettingsManager:
         merged, _ = resolve_lora_conflicts(merged)
         return ModelSettings.from_dict(merged)
 
-    def get_exposed_profile_source_model_id(self, model_id: str) -> Optional[str]:
+    def get_exposed_profile_source_model_id(self, model_id: str) -> str | None:
         """Return the base model for an exposed profile model ID, if any."""
         with self._lock:
             candidates = [model_id]
@@ -1439,7 +1440,7 @@ class ModelSettingsManager:
     def get_exposed_profile_runtime_settings_for_request(
         self,
         model_id: str,
-    ) -> Optional[tuple[str, ModelSettings]]:
+    ) -> tuple[str, ModelSettings] | None:
         """Return full runtime settings for an exposed profile request.
 
         Unlike ``get_settings_for_request()``, this includes model-specific
@@ -1491,7 +1492,7 @@ class ModelSettingsManager:
     def _profile_request_ids_locked(
         self,
         model_id: str,
-        profile: Dict[str, Any],
+        profile: dict[str, Any],
     ) -> set[str]:
         base = self._settings.get(model_id)
         base_ids = {model_id}
@@ -1503,7 +1504,7 @@ class ModelSettingsManager:
     def _validate_exposed_profile_ids_available_locked(
         self,
         model_id: str,
-        profile: Dict[str, Any],
+        profile: dict[str, Any],
         *,
         exclude_profile_name: str | None = None,
         reserved_model_ids: set[str] | None = None,
@@ -1562,7 +1563,7 @@ class ModelSettingsManager:
             return exposed
 
     @staticmethod
-    def _has_engine_fields(profile: Dict[str, Any]) -> bool:
+    def _has_engine_fields(profile: dict[str, Any]) -> bool:
         """True when the profile overrides any engine-construction field.
 
         Those fields are ignored by the request-time sampling overlay but are
@@ -1588,7 +1589,7 @@ class ModelSettingsManager:
                 for p in per_model.values()
             ]
 
-    def get_profile(self, model_id: str, name: str) -> Optional[dict]:
+    def get_profile(self, model_id: str, name: str) -> dict | None:
         with self._lock:
             return dict(self._profiles.get(model_id, {}).get(name, {})) or None
 
@@ -1597,12 +1598,12 @@ class ModelSettingsManager:
         model_id: str,
         name: str,
         display_name: str,
-        description: Optional[str],
-        settings: Dict[str, Any],
-        source_template: Optional[str] = None,
+        description: str | None,
+        settings: dict[str, Any],
+        source_template: str | None = None,
         expose_as_model: bool = False,
-        api_name: Optional[str] = None,
-        reserved_model_ids: Optional[set[str]] = None,
+        api_name: str | None = None,
+        reserved_model_ids: set[str] | None = None,
     ) -> dict:
         """Create a new profile. Raises if name is invalid or already exists."""
         validate_profile_name(name)
@@ -1646,15 +1647,15 @@ class ModelSettingsManager:
         model_id: str,
         name: str,
         *,
-        new_name: Optional[str] = None,
-        display_name: Optional[str] = None,
-        description: Optional[str] = None,
-        settings: Optional[Dict[str, Any]] = None,
-        source_template: Optional[str] = None,
-        expose_as_model: Optional[bool] = None,
-        api_name: Optional[str] = None,
-        reserved_model_ids: Optional[set[str]] = None,
-    ) -> Optional[dict]:
+        new_name: str | None = None,
+        display_name: str | None = None,
+        description: str | None = None,
+        settings: dict[str, Any] | None = None,
+        source_template: str | None = None,
+        expose_as_model: bool | None = None,
+        api_name: str | None = None,
+        reserved_model_ids: set[str] | None = None,
+    ) -> dict | None:
         """Update a profile's metadata/settings. Returns updated dict or None if not found."""
         with self._lock:
             per_model = self._profiles.get(model_id, {})
@@ -1758,8 +1759,8 @@ class ModelSettingsManager:
         self,
         model_id: str,
         name: str,
-        settings_sanitizer: Optional[Callable[[dict[str, Any]], None]] = None,
-    ) -> Optional[ModelSettings]:
+        settings_sanitizer: Callable[[dict[str, Any]], None] | None = None,
+    ) -> ModelSettings | None:
         """Merge profile settings into the model's live settings and persist."""
         with self._lock:
             per_model = self._profiles.get(model_id, {})
@@ -1943,7 +1944,7 @@ class ModelSettingsManager:
         with self._lock:
             return [dict(t) for t in self._templates.values()]
 
-    def get_template(self, name: str) -> Optional[dict]:
+    def get_template(self, name: str) -> dict | None:
         with self._lock:
             u = self._templates.get(name)
             return dict(u) if u is not None else None
@@ -1952,8 +1953,8 @@ class ModelSettingsManager:
         self,
         name: str,
         display_name: str,
-        description: Optional[str],
-        settings: Dict[str, Any],
+        description: str | None,
+        settings: dict[str, Any],
     ) -> dict:
         validate_profile_name(name)
         filtered = filter_universal_fields(settings or {})
@@ -1976,8 +1977,8 @@ class ModelSettingsManager:
         self,
         name: str,
         display_name: str,
-        description: Optional[str],
-        settings: Dict[str, Any],
+        description: str | None,
+        settings: dict[str, Any],
     ) -> dict:
         """Create or replace a template with the given settings."""
         validate_profile_name(name)
@@ -2001,11 +2002,11 @@ class ModelSettingsManager:
         self,
         name: str,
         *,
-        new_name: Optional[str] = None,
-        display_name: Optional[str] = None,
-        description: Optional[str] = None,
-        settings: Optional[Dict[str, Any]] = None,
-    ) -> Optional[dict]:
+        new_name: str | None = None,
+        display_name: str | None = None,
+        description: str | None = None,
+        settings: dict[str, Any] | None = None,
+    ) -> dict | None:
         with self._lock:
             if name not in self._templates:
                 return None

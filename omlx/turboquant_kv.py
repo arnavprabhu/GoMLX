@@ -11,12 +11,8 @@ from __future__ import annotations
 
 import logging
 import math
-from typing import TYPE_CHECKING
 
 import mlx.core as mx
-
-if TYPE_CHECKING:
-    from typing import List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +45,7 @@ _LAZY_EXPORTS = frozenset(
 )
 
 
-def turboquant_enabled(bits: Optional[float], scheme: Optional[str] = None) -> bool:
+def turboquant_enabled(bits: float | None, scheme: str | None = None) -> bool:
     if bits is None:
         return False
     if scheme == "turboquant":
@@ -476,7 +472,7 @@ def _build_batch_class(tq_base):
                 self._left_padded = bool(mx.any(self._left_padding).item())
             return self._left_padded
 
-        def __init__(self, left_padding: List[int], bits: float = 4.0, seed: int = 0):
+        def __init__(self, left_padding: list[int], bits: float = 4.0, seed: int = 0):
             self._offset = 0
             self._offset_host = None
             self._left_padding = None
@@ -692,7 +688,7 @@ def _build_batch_class(tq_base):
             self,
             N: int,
             return_array: bool = False,
-            window_size: Optional[int] = None,
+            window_size: int | None = None,
         ):
             offset = self._offset
             if isinstance(offset, int):
@@ -866,7 +862,7 @@ def _build_batch_class(tq_base):
             self._cached_state = None
             self._cached_state_offset = -1
 
-        def extend(self, other: "BatchTurboQuantKVCache"):
+        def extend(self, other: BatchTurboQuantKVCache):
             if not isinstance(other, BatchTurboQuantKVCache):
                 raise TypeError(
                     "BatchTurboQuantKVCache.extend expected BatchTurboQuantKVCache, "
@@ -980,7 +976,7 @@ def _build_batch_class(tq_base):
             return tq
 
         @classmethod
-        def merge(cls, caches: List[TurboQuantKVCache]) -> "BatchTurboQuantKVCache":
+        def merge(cls, caches: list[TurboQuantKVCache]) -> BatchTurboQuantKVCache:
             for cache in caches:
                 if not isinstance(cache, TurboQuantKVCache):
                     raise TypeError(

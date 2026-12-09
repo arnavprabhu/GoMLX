@@ -27,7 +27,6 @@ from __future__ import annotations
 
 import threading
 from functools import lru_cache
-from typing import Optional
 
 import mlx.core as mx
 
@@ -89,8 +88,8 @@ def mixed_head_dim_sdpa(
     *,
     scale: float,
     mask,
-    sinks: Optional[mx.array] = None,
-) -> Optional[mx.array]:
+    sinks: mx.array | None = None,
+) -> mx.array | None:
     """Fused SDPA for prefill with ``qk_dim > v_dim``; None when not applicable.
 
     Four exact routes, best first:
@@ -174,7 +173,7 @@ def _window_block_mask(
     block: int,
     window: int,
     lead: int,
-    user_mask: Optional[mx.array],
+    user_mask: mx.array | None,
     col_start: int,
     pad_q: int,
 ) -> mx.array:
@@ -239,11 +238,11 @@ def blocked_sliding_window_attention(
     *,
     scale: float,
     window: int,
-    sinks: Optional[mx.array] = None,
+    sinks: mx.array | None = None,
     mask=None,
     block: int = 128,
-    query_len: Optional[int] = None,
-) -> Optional[mx.array]:
+    query_len: int | None = None,
+) -> mx.array | None:
     """Causal sliding-window attention computed per query block.
 
     ``keys``/``values`` hold ``P >= 0`` prefix positions immediately preceding

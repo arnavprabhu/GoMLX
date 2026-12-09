@@ -31,7 +31,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, NamedTuple, Optional
+from typing import Any, NamedTuple
 
 import mlx.core as mx
 from mlx.utils import tree_flatten
@@ -277,7 +277,7 @@ class _VLMMTPResponse:
 
     uid: int
     token: int
-    finish_reason: Optional[str] = None
+    finish_reason: str | None = None
     logprobs: Any = None
     prompt_cache: Any = None
     error: str | None = None
@@ -298,7 +298,7 @@ class _ThinkTracker:
         self.done = False
         self._recent: list[int] = []
 
-    def __copy__(self) -> "_ThinkTracker":
+    def __copy__(self) -> _ThinkTracker:
         clone = _ThinkTracker(self.start, self.end, self.in_thinking)
         clone.done = self.done
         clone._recent = list(self._recent)
@@ -339,7 +339,7 @@ def _define_reasoning_aware_stop_classes(stop_sequences_cls: Any) -> tuple[type,
             self._strings = stop_sequences_cls(strings)
             self._think = think
 
-        def matcher(self) -> "_ReasoningAwareMatcher":
+        def matcher(self) -> _ReasoningAwareMatcher:
             return _ReasoningAwareMatcher(self)
 
     class _ReasoningAwareMatcher:
@@ -351,7 +351,7 @@ def _define_reasoning_aware_stop_classes(stop_sequences_cls: Any) -> tuple[type,
             self._strings = owner._strings.matcher()
             self._think = copy.copy(owner._think)
 
-        def __copy__(self) -> "_ReasoningAwareMatcher":
+        def __copy__(self) -> _ReasoningAwareMatcher:
             clone = object.__new__(_ReasoningAwareMatcher)
             clone._owner = self._owner
             clone._always = copy.copy(self._always)
@@ -676,7 +676,7 @@ _QWEN4_WIDE_PREFILL_STEP = 8192
 # instance starting at 0, so two engines serving concurrently (or an engine
 # reload) produce colliding uid sequences. The model object is the one
 # identity both the insert sites and the step chokepoint can see.
-_uid_row_registry: "OrderedDict[tuple[int, int], _RegisteredRow]" = OrderedDict()
+_uid_row_registry: OrderedDict[tuple[int, int], _RegisteredRow] = OrderedDict()
 # Engines run on separate executor threads and share this module-level
 # registry; a plain OrderedDict is not safe under concurrent mutation.
 _uid_row_registry_lock = threading.Lock()
@@ -1817,7 +1817,7 @@ class _BoundaryStoreUnavailable(Exception):
     """
 
 
-def _output_tokens_cacheable(request: "Request") -> bool:
+def _output_tokens_cacheable(request: Request) -> bool:
     """Output tokens are reusable unless the next turn drops a <think> block."""
     return not getattr(request, "needs_think_prefix", False) or bool(
         getattr(request, "preserve_reasoning", False)
@@ -3681,7 +3681,7 @@ class Scheduler:
                 self.block_aware_cache.clear_request_entry(request_id)
 
     def _prepare_system_prefix_store(
-        self, request: "Request", full_cache: list[Any]
+        self, request: Request, full_cache: list[Any]
     ) -> tuple[list[int], list[Any], Any, Any] | None:
         """Build the shared-tail payload (system prefix or branch point)."""
         snapshots = self._boundary_cache_snapshots.get(request.request_id) or {}
@@ -4314,7 +4314,7 @@ class Scheduler:
 
     def _get_output_parser_session(
         self, request_id: str
-    ) -> Optional["OutputParserSession"]:
+    ) -> OutputParserSession | None:
         """Get or create a protocol-specific output parser session."""
         if self._output_parser_factory is None:
             return None
@@ -4990,7 +4990,7 @@ class Scheduler:
 
     def _do_external_prefill(
         self,
-        request: "Request",
+        request: Request,
         tokens: list[int],
         existing_cache: list[Any] | None,
         vlm_embeds: tuple[mx.array, dict[str, Any], int] | None = None,
@@ -5592,7 +5592,7 @@ class Scheduler:
 
     def _emit_step_or_end_boundary(
         self,
-        request: "Request",
+        request: Request,
         prompt_cache: Any,
         total_tokens: int,
         block_size: int,
@@ -6625,13 +6625,13 @@ class Scheduler:
 
     def _dflash_prefill_capture(
         self,
-        request: "Request",
+        request: Request,
         prefill_model: Any,
         start: int,
         n_tokens: int,
         model_kwargs: dict,
         first_chunk: bool = False,
-    ) -> Optional[int]:
+    ) -> int | None:
         """Request drafter layer captures for the chunk's tail inside the window.
 
         Returns the chunk-local offset of the first position to keep, or None
@@ -6654,7 +6654,7 @@ class Scheduler:
         model_kwargs["capture_layer_ids"] = list(drafter.target_layer_ids)
         return max(0, keep_from - start)
 
-    def _dflash_prepare_request(self, request: "Request", cached: int) -> None:
+    def _dflash_prepare_request(self, request: Request, cached: int) -> None:
         """Let the drafter restore context for the cached prompt tokens.
 
         Cached tokens skip prefill; a finished request may have kept the
@@ -6673,7 +6673,7 @@ class Scheduler:
             )
 
     def _dflash_seed_prefill(
-        self, request: "Request", output: Any, keep_from: int, position: int
+        self, request: Request, output: Any, keep_from: int, position: int
     ) -> None:
         drafter = _block_drafter_for(self.model)
         hidden = getattr(output, "hidden_states", None)
@@ -6740,13 +6740,13 @@ class Scheduler:
 
     def _try_schedule_vlm_mtp(
         self,
-        request: "Request",
+        request: Request,
         prompt_cache: Any,
         tokens: list[int],
         sampler: Any,
         sm: Any,
         logits_processors: Any,
-        scheduled: list["Request"],
+        scheduled: list[Request],
         *,
         mark_positions: bool = False,
         chunked_label: bool = False,
@@ -7658,9 +7658,9 @@ class Scheduler:
 
     def _begin_prefill(
         self,
-        request: "Request",
+        request: Request,
         tokens: list[int],
-        existing_cache: "list[Any] | None",
+        existing_cache: list[Any] | None,
     ) -> _PrefillState:
         """Initialise a _PrefillState for a non-VLM request.
 
@@ -7760,9 +7760,9 @@ class Scheduler:
 
     def _start_helper_prefill(
         self,
-        request: "Request",
+        request: Request,
         tokens: list[int],
-        cache: "list[Any] | None",
+        cache: list[Any] | None,
         sampler: Any,
         logits_processors: Any,
     ) -> bool:
@@ -7839,7 +7839,7 @@ class Scheduler:
 
     def _plan_helper_chunk(
         self, state: _PrefillState, started: float, guarded: bool
-    ) -> "_PrefillChunkPlan | None":
+    ) -> _PrefillChunkPlan | None:
         """Take the helper's next grid chunk, or drop the helper and return
         None when the chunk is missing or the memory guard wants it smaller."""
         helper = state.helper
@@ -8480,7 +8480,7 @@ class Scheduler:
         )
 
     def _finalize_chunked_prefill_cache_for_insert(
-        self, request: "Request", prompt_cache: list[Any] | None
+        self, request: Request, prompt_cache: list[Any] | None
     ) -> None:
         """Mirror external prefill's post-prefill cache epilogue."""
         if not prompt_cache or self._turboquant_kv_bits is None:
@@ -8496,9 +8496,9 @@ class Scheduler:
 
     def _insert_prefilled_request(
         self,
-        request: "Request",
+        request: Request,
         state: _PrefillState,
-        scheduled: "list[Request]",
+        scheduled: list[Request],
     ) -> None:
         """Insert a fully-prefilled request into BatchGenerator.
 
@@ -8781,7 +8781,7 @@ class Scheduler:
         self,
         plans: list[_PrefillChunkPlan],
         error: Exception,
-        rejected: "list[RequestOutput]",
+        rejected: list[RequestOutput],
     ) -> None:
         """Tear down every row of a failed packed forward and retry each alone.
 
@@ -8824,8 +8824,8 @@ class Scheduler:
         self,
         request: Request,
         state: _PrefillState,
-        scheduled: "list[Request]",
-        still_prefilling: "deque[Request] | None",
+        scheduled: list[Request],
+        still_prefilling: deque[Request] | None,
     ) -> None:
         """Insert a fully prefilled request into BatchGenerator."""
         rid = request.request_id
@@ -8864,9 +8864,9 @@ class Scheduler:
 
     def _advance_chunked_prefills(
         self,
-        scheduled: "list[Request]",
-        rejected: "list[RequestOutput]",
-        first: "set[str] | frozenset[str]" = frozenset(),
+        scheduled: list[Request],
+        rejected: list[RequestOutput],
+        first: set[str] | frozenset[str] = frozenset(),
     ) -> None:
         """Advance in-flight prefills until decode fairness requires a yield.
 
@@ -9029,14 +9029,14 @@ class Scheduler:
             if request.request_id in self._prefill_states
         )
 
-    def _stop_sequences_for_insert(self, request: "Request") -> Any:
+    def _stop_sequences_for_insert(self, request: Request) -> Any:
         """Stop sequences for an insert; a requeued row keeps its matcher."""
         row_state = _requeue_row_state(request)
         if row_state is not None:
             return _ResumedStopSequences(row_state[2])
         return self._build_state_machine(request)
 
-    def _build_state_machine(self, request: "Request") -> StopSequences:
+    def _build_state_machine(self, request: Request) -> StopSequences:
         """Build a StopSequences for per-request stop tokens.
 
         Combines base stop tokens (EOS, Harmony) with request-specific
@@ -9088,7 +9088,7 @@ class Scheduler:
             return _ReasoningAwareStopSequences(sequences, string_sequences, think)
         return StopSequences(sequences + string_sequences)
 
-    def _stop_think_tracker(self, request: "Request") -> _ThinkTracker | None:
+    def _stop_think_tracker(self, request: Request) -> _ThinkTracker | None:
         """Return a tracker for the request's leading think block, if any."""
         opened = bool(getattr(request, "needs_think_prefix", False))
         start = tuple(self._resolve_think_start_token_ids() or ())
@@ -9118,7 +9118,7 @@ class Scheduler:
 
     def _buffer_stop_sequence_output(
         self,
-        request: "Request",
+        request: Request,
         response: Any,
         output: RequestOutput,
         stop_prefix_chars: int | None = None,
@@ -9255,7 +9255,7 @@ class Scheduler:
             ready.append(pending_output)
         return ready
 
-    def _boundary_snapshot_block_size(self, request: "Request", token_count: int) -> int:
+    def _boundary_snapshot_block_size(self, request: Request, token_count: int) -> int:
         block_size = self.config.paged_cache_block_size
         prefix_hook = getattr(self.model, "minimum_prefill_prefix", None)
         minimum_prefix = (
@@ -9273,7 +9273,7 @@ class Scheduler:
 
     def _emit_prefill_boundary_snapshot(
         self,
-        request: "Request",
+        request: Request,
         prompt_cache: list[Any],
         total_tokens: int,
     ) -> None:
@@ -9309,7 +9309,7 @@ class Scheduler:
             ),
         )
 
-    def _resolve_generation_prompt_start(self, request: "Request") -> None:
+    def _resolve_generation_prompt_start(self, request: Request) -> None:
         """Locate the generation prompt; accept it only if its tokens end the prompt."""
         suffix = getattr(request, "generation_prompt_text", None)
         token_ids = getattr(request, "prompt_token_ids", None)
@@ -9323,7 +9323,7 @@ class Scheduler:
         if 0 < n < len(token_ids) and list(token_ids[-n:]) == list(suffix_ids):
             request.generation_prompt_start = len(token_ids) - n
 
-    def _resolve_system_prefix_end(self, request: "Request") -> None:
+    def _resolve_system_prefix_end(self, request: Request) -> None:
         """Locate where the shared system prefix ends; keep it only off the grid."""
         end = system_prefix_end(request, self.config.paged_cache_block_size)
         if end:
@@ -9333,7 +9333,7 @@ class Scheduler:
     # below it the re-prefill costs less than the snapshot and its two SSD files.
     _JUNCTION_MIN_TOKENS = 512
 
-    def _resolve_junction_end(self, request: "Request") -> None:
+    def _resolve_junction_end(self, request: Request) -> None:
         """Plan a shared tail where this prompt leaves a recently stored sequence.
 
         Hybrid models resume only at a block boundary or a stored tail, so later
@@ -9362,7 +9362,7 @@ class Scheduler:
             request.cached_tokens or 0,
         )
 
-    def _minimum_prefill_prefix(self, request: "Request") -> int:
+    def _minimum_prefill_prefix(self, request: Request) -> int:
         prompt_token_ids = getattr(request, "prompt_token_ids", None)
         prefix_hook = getattr(self.model, "minimum_prefill_prefix", None)
         minimum_prefix = (
@@ -9374,7 +9374,7 @@ class Scheduler:
 
     def _prefill_tail_plan(
         self,
-        request: "Request",
+        request: Request,
         base_size: int,
         n_tokens: int,
         boundary_enabled: bool,
@@ -9398,7 +9398,7 @@ class Scheduler:
 
     def _prefill_system_stop(
         self,
-        request: "Request",
+        request: Request,
         base_size: int,
         n_tokens: int,
         boundary_enabled: bool,
@@ -9419,7 +9419,7 @@ class Scheduler:
 
     def _emit_prefill_tail_snapshot(
         self,
-        request: "Request",
+        request: Request,
         prompt_cache: list[Any],
         total_tokens: int,
     ) -> None:
@@ -9790,7 +9790,7 @@ class Scheduler:
 
         return None
 
-    def _detect_needs_think_prefix(self, request: "Request") -> bool:
+    def _detect_needs_think_prefix(self, request: Request) -> bool:
         """Detect if prompt ends with an open <think> tag (thinking enabled).
 
         Returns False for disabled-thinking patterns like <think></think>
@@ -10527,7 +10527,7 @@ class Scheduler:
         tuple[
             list[int],
             list[dict[str, Any]],
-            Optional["ModelCacheConfig"],
+            ModelCacheConfig | None,
             dict[int, list[dict[str, Any]]],
         ]
         | None
@@ -10900,7 +10900,7 @@ class Scheduler:
         request_id: str,
         uid: int,
         expected_tokens: list[int],
-    ) -> tuple[list[dict[str, Any]], Optional["ModelCacheConfig"]] | None:
+    ) -> tuple[list[dict[str, Any]], ModelCacheConfig | None] | None:
         """Extract live cache only when its token prefix matches exactly."""
         if self.batch_generator is None or uid is None or uid < 0:
             return None
@@ -10996,7 +10996,7 @@ class Scheduler:
         tuple[
             list[int],
             list[dict[str, Any]],
-            Optional["ModelCacheConfig"],
+            ModelCacheConfig | None,
             Any | None,
         ]
         | None
@@ -11336,7 +11336,7 @@ class Scheduler:
     def _extract_cache_states(
         self,
         raw_cache: list[Any],
-    ) -> tuple[list[dict[str, Any]], Optional["ModelCacheConfig"]]:
+    ) -> tuple[list[dict[str, Any]], ModelCacheConfig | None]:
         """
         Extract actual tensor state from each layer cache.
 
@@ -12816,7 +12816,7 @@ class Scheduler:
         )
 
     def _log_vlm_mtp_stats(
-        self, state: "_VLMMTPDecodeState", finish_reason: str
+        self, state: _VLMMTPDecodeState, finish_reason: str
     ) -> None:
         """Emit one INFO line per finished vlm_mtp request with the drafter
         acceptance rate measured for that request.
@@ -13072,7 +13072,7 @@ class Scheduler:
 
     def _align_minimax_m3_partial_cache_to_prefill_step(
         self,
-        request: "Request",
+        request: Request,
     ) -> bool:
         """Align MiniMax M3 partial hits to external prefill chunk boundaries."""
         cache_list = request.prompt_cache
@@ -13221,7 +13221,7 @@ class Scheduler:
             self._do_abort_request(request_id)
 
     def _cleanup_prefill_abort_request(
-        self, request: "Request", temp_uid: int | None = None
+        self, request: Request, temp_uid: int | None = None
     ) -> None:
         """Finish cleanup for a request aborted while it was being prefetched.
 
@@ -13483,7 +13483,7 @@ class Scheduler:
         logger.debug(f"Aborted request {request_id}")
         return True
 
-    def _abort_keeps_cache(self, request: "Request") -> bool:
+    def _abort_keeps_cache(self, request: Request) -> bool:
         """Whether a client cancel stores the request's computed prefix."""
         return (
             self.block_aware_cache is not None
@@ -13505,7 +13505,7 @@ class Scheduler:
             self._apply_turboquant_kv_convert(prompt_cache)
 
     def _prepare_abort_prefill_store(
-        self, request: "Request", prompt_cache: list[Any]
+        self, request: Request, prompt_cache: list[Any]
     ) -> tuple[list[int], list[Any], Any, Any] | None:
         """Extract a cancelled prefill's progress for an off-thread store."""
         if self._store_cache_executor is None:
@@ -13523,7 +13523,7 @@ class Scheduler:
             return None
 
     def _submit_abort_store(
-        self, request: "Request", prepared: tuple[list[int], list[Any], Any, Any]
+        self, request: Request, prepared: tuple[list[int], list[Any], Any, Any]
     ) -> Any:
         """Store a cancelled request's extracted progress off-thread."""
         request_id = request.request_id
@@ -13783,8 +13783,8 @@ class Scheduler:
         return len(self.running) + len(self.prefilling)
 
     def _preflight_memory_check(
-        self, request: "Request"
-    ) -> "_PreflightRejection | None":
+        self, request: Request
+    ) -> _PreflightRejection | None:
         """
         Estimate whether prefill would exceed memory limits.
 
@@ -14240,7 +14240,7 @@ class Scheduler:
 
     def _cleanup_rejected_prefill_request(
         self,
-        request: "Request",
+        request: Request,
         error: Exception,
         rejected_outputs: list[RequestOutput],
         *,
@@ -14275,7 +14275,7 @@ class Scheduler:
 
     def _schedule_waiting(
         self,
-    ) -> tuple[list["Request"], list[RequestOutput]]:
+    ) -> tuple[list[Request], list[RequestOutput]]:
         """
         Move requests from waiting queue to running.
 
@@ -16115,7 +16115,7 @@ class Scheduler:
 
     def _reset_prefill_cache_hit(
         self,
-        request: "Request",
+        request: Request,
         *,
         delete_block_table: bool = False,
         clear_specprefill: bool = False,
@@ -16294,7 +16294,7 @@ class Scheduler:
 
     def _requeue_or_fail_prefill(
         self,
-        request: "Request",
+        request: Request,
         error: Exception,
         *,
         memory_pressure: bool | None = None,
@@ -16338,7 +16338,7 @@ class Scheduler:
         )
         return True
 
-    def _requeue_prefill_retry(self, request: "Request") -> None:
+    def _requeue_prefill_retry(self, request: Request) -> None:
         """Reset a torn-down prefill request and requeue it at the front."""
         # Drops only the SpecPrefill id. A request with an installed RoPE patch
         # skips external/chunked prefill, so it never reaches this reset.
@@ -16377,7 +16377,7 @@ class Scheduler:
             and getattr(self, "_unreconstructible_cache_model", None) is False
         )
 
-    def _memory_requeue_blocker(self, request: "Request") -> str | None:
+    def _memory_requeue_blocker(self, request: Request) -> str | None:
         """Why ``request`` cannot be requeued, or None. Safe on any thread."""
         request_id = request.request_id
         if request.memory_requeues >= self._MAX_MEMORY_REQUEUES:
@@ -16542,7 +16542,7 @@ class Scheduler:
             mx.eval(*arrays)
         return tokens, cache_to_store, model_cache_config, snapshots
 
-    def _store_for_memory_requeue(self, request: "Request") -> int:
+    def _store_for_memory_requeue(self, request: Request) -> int:
         """Write a live request's KV to the paged SSD cache; returns tokens kept."""
         request_id = request.request_id
         state = self._prefill_states.get(request_id)
@@ -16595,7 +16595,7 @@ class Scheduler:
         return len(tokens)
 
     @staticmethod
-    def _save_requeue_row_state(request: "Request", generation: Any, idx: int) -> None:
+    def _save_requeue_row_state(request: Request, generation: Any, idx: int) -> None:
         """Keep a decoding row's sampler, processors and stop matcher."""
         generation._omlx_realign_rows()
         sampler = generation.samplers[idx] if generation.samplers else None
@@ -16611,7 +16611,7 @@ class Scheduler:
                 discard()
         request.requeue_row_state = (sampler, processors, generation._matchers[idx])
 
-    def _detach_for_memory_requeue(self, request: "Request") -> None:
+    def _detach_for_memory_requeue(self, request: Request) -> None:
         """Release a request's live state but keep its stream and output."""
         request_id = request.request_id
         self._clear_request_admission_bookkeeping(request_id)
@@ -16668,7 +16668,7 @@ class Scheduler:
 
     def _pause_for_prefill_eviction(
         self,
-        request: "Request",
+        request: Request,
         eviction: PrefillEvictionRequest,
     ) -> None:
         """Hold a request until EngineCore can evict idle models asynchronously.

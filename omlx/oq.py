@@ -29,7 +29,8 @@ import time as _time
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable, NamedTuple, Optional, Union
+from typing import Any, NamedTuple
+from collections.abc import Callable
 
 import numpy as np
 
@@ -1575,8 +1576,8 @@ def validate_gemma4_assistant_pair(base_config: dict, assistant_config: dict) ->
 
 
 def combine_gemma4_assistant_mtp(
-    output_path: Union[str, Path],
-    assistant_path: Union[str, Path],
+    output_path: str | Path,
+    assistant_path: str | Path,
 ) -> None:
     """Merge a Gemma 4 assistant checkpoint into a quantized output directory.
 
@@ -1734,7 +1735,7 @@ def _synthesize_mtp_quant_entries(
     return quant_entries
 
 
-def _resolve_mtplx_sidecar(model_path: Path, config: dict) -> Optional[Path]:
+def _resolve_mtplx_sidecar(model_path: Path, config: dict) -> Path | None:
     """Resolve the MTPLX side-car weights file, or None.
 
     Follows MTPLX's own resolution order: the config-declared
@@ -1825,7 +1826,7 @@ def _remap_mtp_weights(weights: dict, recipient_prefix: str, *, shift_norms: boo
     return remapped
 
 
-def import_mtplx_sidecar(model_path: Union[str, Path]) -> dict:
+def import_mtplx_sidecar(model_path: str | Path) -> dict:
     """Import an MTPLX side-car head into the model's checkpoint index.
 
     Fail-closed on unsupported runtime contracts. Normalizes the side-car
@@ -1903,7 +1904,7 @@ def _file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _mtp_family_token(config: dict) -> Optional[str]:
+def _mtp_family_token(config: dict) -> str | None:
     """Qwen family token ("qwen3_5" / "qwen3_6") for a config, else None."""
     model_type = config.get("model_type") or (config.get("text_config") or {}).get(
         "model_type"
@@ -2010,7 +2011,7 @@ def _checkpoint_has_unsanitized_conv1d(model_dir: Path, key_map: dict) -> bool:
     return bool(shape) and shape[-1] != 1
 
 
-def _strip_mtp_key_prefix(key: str) -> Optional[str]:
+def _strip_mtp_key_prefix(key: str) -> str | None:
     """Normalize an mtp tensor key to its bare ``mtp.<rest>`` form."""
     from omlx.utils.model_loading import _MTP_WEIGHT_PREFIXES
 
@@ -2021,8 +2022,8 @@ def _strip_mtp_key_prefix(key: str) -> Optional[str]:
 
 
 def validate_mtp_donor_pair(
-    recipient_path: Union[str, Path],
-    donor_path: Union[str, Path],
+    recipient_path: str | Path,
+    donor_path: str | Path,
 ) -> None:
     """Validate that a native MTP head can be grafted donor -> recipient."""
     from omlx.utils.model_loading import _checkpoint_has_mtp_weights
@@ -2053,8 +2054,8 @@ def validate_mtp_donor_pair(
 
 
 def combine_mtp_donor(
-    output_path: Union[str, Path],
-    donor_path: Union[str, Path],
+    output_path: str | Path,
+    donor_path: str | Path,
 ) -> None:
     """Graft a native Qwen3.5/3.6 MTP head from a donor checkpoint.
 
@@ -2118,8 +2119,8 @@ def combine_mtp_donor(
 
 
 def combine_mtp_into_output(
-    output_path: Union[str, Path],
-    donor_path: Union[str, Path],
+    output_path: str | Path,
+    donor_path: str | Path,
 ) -> None:
     """Merge an MTP head into a quantized output, routed on donor type."""
     donor = Path(donor_path)
