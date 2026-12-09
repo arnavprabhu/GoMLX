@@ -33,7 +33,7 @@ def keyboard_page():
     env.globals.update(
         t=lambda key: locale.get(key, key),
         static=lambda path: f"/admin/static/{path}",
-        locale_json=json.dumps(locale),
+        locale_data=locale,
         current_lang="en",
         version="test",
     )

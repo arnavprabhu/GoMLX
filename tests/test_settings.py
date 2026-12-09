@@ -3288,6 +3288,14 @@ class TestUISettings:
         assert UISettings.from_dict({"dashboard_layout": "x"}).dashboard_layout is None
         assert UISettings.from_dict({"dashboard_layout": []}).dashboard_layout is None
 
+    def test_from_dict_falls_back_to_en_for_unsupported_language(self):
+        from omlx.settings import UISettings
+
+        for bad_lang in ("../en", "../../etc/passwd", "xx", "", None, 123):
+            assert UISettings.from_dict({"language": bad_lang}).language == "en"
+        assert UISettings.from_dict({"language": "pt-BR"}).language == "pt-BR"
+        assert UISettings.from_dict({"language": "zh-TW"}).language == "zh-TW"
+
     def test_layout_round_trips_through_settings_file(self, tmp_path):
         layout = {
             "version": 1,
