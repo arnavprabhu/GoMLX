@@ -41,6 +41,22 @@ Measured on a 64 GB Apple M5 Pro (`powermode=2`, AC power). `W6S` and `Hybrid W6
 | GoMLX `W4S` (`GS=128 + FWHT-128 + Clip`) | 2.254 | 0.06547 | 93.7% | 9,227 tok/s (`+24.5%` vs Q4) | 156.6 tok/s | 1.28 GB |
 | *GoMLX `W4S` (no Hadamard ablation)* | *3.154* | *0.43687* | *85.1%* | *9,228 tok/s* | *160.5 tok/s* | *1.28 GB* |
 
+## Held-Out Multi-Domain V3 Validation (`LFM3-1.7B`, M5 Pro)
+
+Measured on a 64 GB Apple M5 Pro (`20-core GPU`, Metal 4 NAX) against exact BF16 teacher logits across a strictly external 4,088-token 8-domain held-out benchmark (`prose_en`, `code_python`, `code_mixed`, `ja`, `ko`, `eu`, `math_reason`, `tool_json`) and a separate 3,066-token 6-domain dev split. GoMLX V3 combines **4-stage topological direct-gradient Asymmetric GPTAQ/QEP** (zero matrix inversion, 100% Metal GPU), **W4-only exact foldable RMSNorm channel scaling** before `FWHT-128`, and **YAQA 1-backward-pass Fisher rate-distortion knapsack** — all with **zero checkpoint format change and zero runtime overhead**:
+
+| Format | Weight Size | DEV KL (↓) | HELD KL (↓) | HELD P99 KL (↓) | HELD PPL (↓) | HELD Top-1 (Hi-Margin) | HELD Top-5 | Prefill 2K | Decode `c1` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| BF16 (reference) | 3.46 GB | 0.00000 | 0.00000 | 0.0000 | 27.65 | 100.00% (100.00%) | 100.00% | — | — |
+| V2 `W4S` (Sym Full-K CD) | 1.28 GB | 0.25976 | 0.19952 | 1.6638 | 31.62 | 77.86% (97.96%) | 96.48% | 9,301 tok/s | 127.9 tok/s |
+| **V3 `W4S` (4-Stage GPTAQ + W4 Norm Fold)** | **1.28 GB** | **0.14554** (`-44.0%`) | **0.17373** (`-12.9%`) | **1.3089** (`-21.3%`) | **28.79** (`-2.83`) | **78.72%** (`98.22%`) | **96.82%** | **9,301 tok/s** | **140.5 tok/s** |
+| V2 `auto_45` (Local-H Knapsack) | 1.35 GB | 0.21498 | 0.14293 | 1.1852 | 30.29 | 81.19% (98.55%) | 97.80% | 8,715 tok/s | 134.9 tok/s |
+| **V3 `auto_45` (YAQA Fisher + Bit-Aware V3)** | **1.35 GB** | **0.10421** (`-51.5%`) | **0.07283** (`-49.0%`) | **0.5145** (`-56.6%`) | **29.12** | **84.64%** (`99.67%`) | **99.12%** | **9,409 tok/s** | **140.0 tok/s** |
+| V2 `Hybrid W6/W4` (Static Heuristic) | 1.39 GB | 0.19055 | 0.10484 | 0.8478 | 29.20 | 82.78% (99.34%) | 98.21% | 8,421 tok/s | 131.6 tok/s |
+| **V3 `auto_47` (YAQA Fisher + Bit-Aware V3)** | **1.39 GB** | **0.09179** (`-51.8%`) | **0.05413** (`-48.4%`) | **0.4176** (`-50.7%`) | **28.76** | **87.38%** (`99.60%`) | **99.39%** | **9,070 tok/s** | **137.2 tok/s** |
+| V2 `W6S` (Sym Full-K CD) | 1.65 GB | 0.03844 | 0.01995 | 0.2120 | 28.08 | 92.12% (100.00%) | 99.85% | 8,433 tok/s | 115.3 tok/s |
+| **V3 `W6S` (Bit-Aware GPTAQ `a=0.2, sh=3`)** | **1.65 GB** | **0.02769** (`-28.0%`) | **0.01877** (`-5.9%`) | **0.1668** (`-21.3%`) | **28.16** | **92.88%** (`100.00%`) | **99.88%** | **8,824 tok/s** | **121.5 tok/s** |
+
 ## Held-Out Quality & Speed vs Real `oQe`, `MXFP8`, and Stock MLX (`LFM3-1.7B`)
 
 Measured on a 64 GB Apple M5 Pro against true BF16 ground truth on a held-out 1,024-token multi-domain code + prose benchmark (48-sample multi-domain calibration from `oqe_calibration_data.json` for `oQe` and GoMLX Full-`K×K` GPU Hessian CD + Refit):
@@ -88,14 +104,16 @@ omlx quantize /path/to/bf16-model /path/to/out-w6s --preset w6s
 #   w4s          - Uniform W4S (GS=128, FWHT-128 + MSE clip)
 #   dense_w8s    - Hybrid MoE: convert dense Q8 layers to W8S, preserve Q4 routed MoE/PLE/vision
 #   dense_w6s    - Hybrid MoE: convert dense Q8 layers to W6S, preserve Q4 routed MoE/PLE/vision
-#   auto_45      - Sensitivity-guided W4S/W6S/W8S knapsack (~4.5 bpw, beats oQe Q4 byte-for-byte)
-#   auto_50      - Sensitivity-guided W4S/W6S/W8S knapsack (~5.0 bpw, beats oQe Hybrid Q6/Q4)
-#   auto_60      - Sensitivity-guided W4S/W6S/W8S knapsack (~6.0 bpw, BF16-matching PPL)
+#   auto_45      - YAQA Fisher W4S/W6S/W8S knapsack + bit-aware GPTAQ (~4.5 bpw, 1.35 GB on LFM3)
+#   auto_47      - YAQA Fisher W4S/W6S/W8S knapsack + bit-aware GPTAQ (~4.71 bpw, 1.39 GB Hybrid size)
+#   auto_50      - YAQA Fisher W4S/W6S/W8S knapsack + bit-aware GPTAQ (~5.0 bpw)
+#   auto_60      - YAQA Fisher W4S/W6S/W8S knapsack + bit-aware GPTAQ (~6.0 bpw)
 
 # Optional flags:
 #   --streaming         Stream safetensors shards directly without full-model RAM
 #   --quantize-experts  Convert 3D SwitchLinear MoE experts to SymSwitchLinear
-#   --hessian-refine    Collect per-block rotated Hessians and run coordinate-descent rounding refinement
+#   --hessian-refine    Run 4-stage direct-gradient GPTAQ + W4 foldable RMSNorm scaling + GPU CD/refit
+#   --target-bpw 4.85   Adaptive YAQA Fisher bit-budget target in bits-per-weight
 #   --no-preserve-mtp   Drop source MTP speculative head weights instead of preserving them
 
 # Also available in the Admin Web UI under Models > Quantizer -> "GoMLX SymBlock (M5/M6 NAX)".
@@ -124,6 +142,7 @@ omlx serve --model-dir /path/to/models
 - **`sym_moe_tile_scan` & `sym_gather_qmm_nax` bounds (`INV-Q21`):** Proves the inductive `max_tiles <= min(R, R/32 + E + 1)` upper bound across all `E + 1` expert/OOB buckets and proves in-bounds weight, `qa`, `sa`, and output indexing for all `bits in {4, 6, 8}`.
 - **`sym_qmv_verify8` & `sym_rmsnorm_a8_stage_a` bounds (`INV-Q22`):** Proves in-bounds weight/scale/activation/output indexing for `ROWS=8, kRps=2` speculative verify tiles across arbitrary `M >= 5, N >= 1, K % 128 == 0`, plus non-negative `sa` and exact `qa`/`sa` bounds for fused RMSNorm+Stage-A.
 - **Full-`H` scale refit & knapsack budget (`INV-Q23`):** Proves every accepted block scale update `ds * (ds * den - 2 * num) < 0` with PSD `H_gg` strictly reduces `Tr(E H E^T)` and proves greedy sensitivity-knapsack upgrades never exceed the target byte budget or escape `{4, 6, 8}` bits.
+- **Direct-gradient GPTAQ, foldable RMSNorm & multi-step knapsack (`INV-Q24`):** Proves exact algebraic descent of direct-gradient asymmetric coordinate steps `delta * (H_jj * delta + 2 * r_j) < 0` without inverting `H`, proves exact equivalence `(W * s) * ((gamma / s) * x_hat) == W * (gamma * x_hat)` for `s in [0.25, 4.0]`, and proves budget conservation across `+2`-bit (`4->6`, `6->8`) and direct `+4`-bit (`4->8`) rate-distortion knapsack upgrades.
 
 ## Implementation Files
 
