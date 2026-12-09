@@ -11,6 +11,7 @@ from pathlib import Path
 
 import mlx.core as mx
 import numpy as np
+import pytest
 from hypothesis import given, settings, strategies as st
 
 from omlx.gguf import (
@@ -105,7 +106,13 @@ def test_oqh_quantize_dequantize_and_pack_sym_weights_invariants(
 # Family 8.2: Custom Metal/NAX Kernels, Quantized GEMM/QMV & Row-Exact Verify
 # ---------------------------------------------------------------------------
 
+_REQUIRES_SYM_KERNELS = pytest.mark.skipif(
+    not fast.sym_int_available(),
+    reason="GoMLX symmetric block-integer native kernels unavailable",
+)
 
+
+@_REQUIRES_SYM_KERNELS
 @settings(max_examples=8)
 @given(
     m=st.integers(min_value=1, max_value=18),
@@ -141,6 +148,7 @@ def test_sym_fwht_involution_and_sym_block_linear_row_exactness(
     assert bool(mx.all(mx.isfinite(y_serial)).item())
 
 
+@_REQUIRES_SYM_KERNELS
 @settings(max_examples=12)
 @given(
     n_experts=st.integers(min_value=2, max_value=4),
