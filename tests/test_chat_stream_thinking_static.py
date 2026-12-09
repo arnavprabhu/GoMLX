@@ -16,23 +16,27 @@ def _server_stream_node(name: str):
     raise AssertionError(f"{name} not found in server.py")
 
 
-def test_stream_chat_completion_starts_parser_when_prompt_opens_thinking():
-    """Chat streaming must not leak prompt-opened thinking as content."""
-    node = _server_stream_node("stream_chat_completion")
-    called = {
-        call.func.id
-        for call in ast.walk(node)
-        if isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
-    }
-    assert "prompt_opens_thinking" in called, (
-        "stream_chat_completion must detect when the rendered chat prompt "
-        "already opens the thinking block; otherwise initial reasoning deltas "
-        "are emitted as public content."
+def _assert_stream_uses_prompt_thinking_init(stream_name: str) -> None:
+    stream_node = _server_stream_node(stream_name)
+    assert "_init_stream_thinking_parser" in _called_names(stream_node), (
+        f"{stream_name} must initialize ThinkingParser via "
+        "_init_stream_thinking_parser so prompt-opened reasoning is not "
+        "leaked as public content."
+    )
+
+    init_node = _server_stream_node("_init_stream_thinking_parser")
+    assert "_chat_prompt_opens_thinking" in _called_names(init_node), (
+        "_init_stream_thinking_parser must delegate to "
+        "_chat_prompt_opens_thinking to detect prompt-opened thinking."
+    )
+    detector_node = _server_stream_node("_chat_prompt_opens_thinking")
+    assert "prompt_opens_thinking" in _called_names(detector_node), (
+        "_chat_prompt_opens_thinking must call prompt_opens_thinking."
     )
 
     thinking_parser_calls = [
         call
-        for call in ast.walk(node)
+        for call in ast.walk(init_node)
         if (
             isinstance(call, ast.Call)
             and isinstance(call.func, ast.Name)
@@ -44,44 +48,20 @@ def test_stream_chat_completion_starts_parser_when_prompt_opens_thinking():
         for call in thinking_parser_calls
         for keyword in call.keywords
     ), (
-        "stream_chat_completion must pass start_in_thinking into "
-        "ThinkingParser so prompt-opened reasoning streams as "
-        "reasoning_content, not content."
+        "_init_stream_thinking_parser must pass start_in_thinking into "
+        "ThinkingParser so prompt-opened reasoning streams as reasoning, "
+        "not content."
     )
+
+
+def test_stream_chat_completion_starts_parser_when_prompt_opens_thinking():
+    """Chat streaming must not leak prompt-opened thinking as content."""
+    _assert_stream_uses_prompt_thinking_init("stream_chat_completion")
 
 
 def test_stream_responses_api_starts_parser_when_prompt_opens_thinking():
     """Responses streaming must not leak prompt-opened thinking as output_text."""
-    node = _server_stream_node("stream_responses_api")
-    called = {
-        call.func.id
-        for call in ast.walk(node)
-        if isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
-    }
-    assert "prompt_opens_thinking" in called, (
-        "stream_responses_api must detect when the rendered chat prompt "
-        "already opens the thinking block; otherwise initial reasoning deltas "
-        "are emitted as output_text instead of a reasoning item."
-    )
-
-    thinking_parser_calls = [
-        call
-        for call in ast.walk(node)
-        if (
-            isinstance(call, ast.Call)
-            and isinstance(call.func, ast.Name)
-            and call.func.id == "ThinkingParser"
-        )
-    ]
-    assert any(
-        keyword.arg == "start_in_thinking"
-        for call in thinking_parser_calls
-        for keyword in call.keywords
-    ), (
-        "stream_responses_api must pass start_in_thinking into "
-        "ThinkingParser so prompt-opened reasoning streams as "
-        "reasoning summary deltas, not output_text."
-    )
+    _assert_stream_uses_prompt_thinking_init("stream_responses_api")
 
 
 def _called_names(node) -> set[str]:
@@ -114,22 +94,39 @@ def test_nonstream_builders_split_prompt_opened_thinking():
         "_build_responses_api",
     ):
         node = _server_stream_node(name)
-        split_calls = [
-            call
-            for call in ast.walk(node)
-            if isinstance(call, ast.Call)
-            and isinstance(call.func, ast.Name)
-            and call.func.id == "extract_thinking"
-        ]
-        assert split_calls, name
-        for call in split_calls:
-            flags = [kw.value for kw in call.keywords if kw.arg == "start_in_thinking"]
-            assert len(flags) == 1, f"{name} must pass start_in_thinking"
-            assert (
-                isinstance(flags[0], ast.Call)
-                and isinstance(flags[0].func, ast.Name)
-                and flags[0].func.id == "_chat_prompt_opens_thinking"
-            ), f"{name} must not gate start_in_thinking on the finish reason"
+        assert "_execute_nonstream_chat_generation" in _called_names(node), name
+
+    helper_node = _server_stream_node("_execute_nonstream_chat_generation")
+    detector_assigns = [
+        stmt
+        for stmt in ast.walk(helper_node)
+        if isinstance(stmt, ast.Assign)
+        and len(stmt.targets) == 1
+        and isinstance(stmt.targets[0], ast.Name)
+        and isinstance(stmt.value, ast.Call)
+        and isinstance(stmt.value.func, ast.Name)
+        and stmt.value.func.id == "_chat_prompt_opens_thinking"
+    ]
+    assert len(detector_assigns) == 1, (
+        "_execute_nonstream_chat_generation must compute "
+        "_chat_prompt_opens_thinking once unconditionally"
+    )
+    flag_var = detector_assigns[0].targets[0].id
+
+    split_calls = [
+        call
+        for call in ast.walk(helper_node)
+        if isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Name)
+        and call.func.id == "extract_thinking"
+    ]
+    assert split_calls, "_execute_nonstream_chat_generation"
+    for call in split_calls:
+        flags = [kw.value for kw in call.keywords if kw.arg == "start_in_thinking"]
+        assert len(flags) == 1, "extract_thinking must pass start_in_thinking"
+        assert (
+            isinstance(flags[0], ast.Name) and flags[0].id == flag_var
+        ), "extract_thinking must not gate start_in_thinking on the finish reason"
 
 
 def test_responses_stream_start_state_follows_rendered_prompt_only():
