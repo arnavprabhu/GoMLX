@@ -5,7 +5,9 @@ KERNEL_BUILD_DEPS = $(shell $(PYTHON) -c "import tomllib; \
 	reqs = tomllib.load(open('pyproject.toml', 'rb'))['build-system']['requires']; \
 	print(' '.join(repr(r) for r in reqs if r.startswith(('setuptools', 'cmake', 'nanobind'))))")
 
-.PHONY: install install-no-kernels mcp dev dev-no-kernels kernels clean-kernels web app
+BASE ?= origin/main
+
+.PHONY: install install-no-kernels mcp dev dev-no-kernels kernels clean-kernels web app lint
 
 # Editable install of the server and the web UI, then the native custom kernels.
 install: install-no-kernels
@@ -48,3 +50,7 @@ web:
 # Build a runnable macOS app bundle with freshly compiled native custom kernels.
 app:
 	apps/omlx-mac/Scripts/build.sh release --with-custom-kernel
+
+# Run diff-scoped Ruff lint and LOC minimalism report against origin/main.
+lint:
+	$(PYTHON) .github/scripts/minimalism_check.py --base $(BASE)

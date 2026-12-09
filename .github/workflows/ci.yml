@@ -108,3 +108,81 @@ jobs:
           -testRegion US
           CODE_SIGNING_ALLOWED=NO
           test
+
+  minimalism:
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      should_comment: ${{ steps.check.outputs.should_comment }}
+      report_b64: ${{ steps.check.outputs.report_b64 }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install Ruff
+        run: python -m pip install --quiet "ruff>=0.1.0"
+
+      - name: Run diff-scoped lint and minimalism report
+        id: check
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            base_ref="$PR_BASE_SHA"
+          elif [ -n "$PUSH_BEFORE_SHA" ] && [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+            base_ref="$PUSH_BEFORE_SHA"
+          else
+            base_ref="HEAD~1"
+          fi
+          python .github/scripts/minimalism_check.py --base "$base_ref" --head HEAD
+
+  minimalism-comment:
+    needs: minimalism
+    if: >-
+      always() &&
+      github.event_name == 'pull_request' &&
+      needs.minimalism.outputs.should_comment == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Upsert sticky minimalism PR comment
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          REPORT_B64: ${{ needs.minimalism.outputs.report_b64 }}
+        with:
+          script: |
+            const marker = '<!-- gomlx-minimalism-report -->';
+            const body = Buffer.from(process.env.REPORT_B64 || '', 'base64').toString('utf8');
+            if (!body) return;
+            const { owner, repo } = context.repo;
+            const issue_number = context.payload.pull_request.number;
+            try {
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                owner,
+                repo,
+                issue_number,
+                per_page: 100,
+              });
+              const existing = comments.find((c) => c.body && c.body.includes(marker));
+              if (existing) {
+                await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+              } else {
+                await github.rest.issues.createComment({ owner, repo, issue_number, body });
+              }
+            } catch (err) {
+              if (err.status === 403) {
+                core.warning('Skipping sticky PR comment due to read-only token permissions (e.g. fork PR).');
+                return;
+              }
+              throw err;
+            }
