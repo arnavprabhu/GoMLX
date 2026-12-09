@@ -1557,3 +1557,295 @@ async def test_distributed_stream_chat_recovers_reasoning_only_reply_as_content(
     for output in outputs:
         parser.feed(output.new_text)
     assert parser.finish() == ("", "Paris is it.")
+
+
+def test_payload_builders_preserve_wire_contract_and_unbound_stub_compatibility():
+    deployment = replace(
+        _deployment(),
+        execution=replace(execution_profile("balanced"), sampling_rank_only=False),
+    )
+    stub = SimpleNamespace(deployment=deployment)
+    tools = [{"type": "function", "function": {"name": "ping", "parameters": {}}}]
+    shared_kwargs = {
+        "frequency_penalty": 0.25,
+        "xtc_probability": 0.4,
+        "xtc_threshold": 0.2,
+        "repetition_context_size": 64,
+        "seed": 42,
+        "chat_template_kwargs": {"reasoning_effort": "medium"},
+        "thinking_budget": 1024,
+    }
+    chat_payload = DistributedBatchedEngine._chat_payload(
+        stub,
+        messages=[
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {"function": {"name": "ping", "arguments": {"n": 1}}}
+                ],
+            }
+        ],
+        tools=tools,
+        max_tokens=128,
+        temperature=0.5,
+        top_p=0.8,
+        top_k=20,
+        min_p=0.05,
+        repetition_penalty=1.1,
+        presence_penalty=0.3,
+        stop=["END"],
+        stream=True,
+        kwargs=dict(shared_kwargs),
+    )
+    completion_payload = DistributedBatchedEngine._completion_payload(
+        stub,
+        prompt="hello",
+        max_tokens=128,
+        temperature=0.5,
+        top_p=0.8,
+        top_k=20,
+        min_p=0.05,
+        repetition_penalty=1.1,
+        presence_penalty=0.3,
+        stop=["END"],
+        stream=True,
+        kwargs=dict(shared_kwargs),
+    )
+
+    assert chat_payload == {
+        "model": "default_model",
+        "messages": [
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {"function": {"name": "ping", "arguments": '{"n": 1}'}}
+                ],
+            }
+        ],
+        "max_tokens": 128,
+        "temperature": 0.5,
+        "top_p": 0.8,
+        "top_k": 20,
+        "min_p": 0.05,
+        "repetition_penalty": 1.1,
+        "presence_penalty": 0.3,
+        "frequency_penalty": 0.25,
+        "xtc_probability": 0.4,
+        "xtc_threshold": 0.2,
+        "stream": True,
+        "repetition_context_size": 64,
+        "tools": tools,
+        "stop": ["END"],
+        "seed": 42,
+        "chat_template_kwargs": {
+            "reasoning_effort": "medium",
+            "thinking_budget": 1024,
+        },
+        "stream_options": {"include_usage": True},
+    }
+    assert completion_payload == {
+        "model": "default_model",
+        "prompt": "hello",
+        "max_tokens": 128,
+        "temperature": 0.5,
+        "top_p": 0.8,
+        "top_k": 20,
+        "min_p": 0.05,
+        "repetition_penalty": 1.1,
+        "presence_penalty": 0.3,
+        "frequency_penalty": 0.25,
+        "xtc_probability": 0.4,
+        "xtc_threshold": 0.2,
+        "stream": True,
+        "repetition_context_size": 64,
+        "stop": ["END"],
+        "seed": 42,
+        "chat_template_kwargs": {
+            "reasoning_effort": "medium",
+            "thinking_budget": 1024,
+        },
+        "stream_options": {"include_usage": True},
+    }
+
+
+def _unbound_proxy_stub(client: httpx.AsyncClient) -> SimpleNamespace:
+    async def _enter_request(request_id=None):
+        return request_id or "stub-req-1"
+
+    async def _leave_request(request_id=None):
+        return None
+
+    async def _record_strategy_benchmark(**_kwargs):
+        return None
+
+    return SimpleNamespace(
+        _loaded=True,
+        _tokenizer=_Tokenizer(),
+        deployment=_deployment(),
+        _ensure_available=lambda: client,
+        _chat_payload=lambda **kw: DistributedBatchedEngine._chat_payload(
+            SimpleNamespace(deployment=_deployment()), **kw
+        ),
+        _completion_payload=lambda **kw: DistributedBatchedEngine._completion_payload(
+            SimpleNamespace(deployment=_deployment()), **kw
+        ),
+        _enter_request=_enter_request,
+        _leave_request=_leave_request,
+        _backend_request_headers=DistributedBatchedEngine._backend_request_headers,
+        _backend_error_detail=DistributedBatchedEngine._backend_error_detail,
+        _raise_for_backend=lambda _response: None,
+        _raise_if_aborted=lambda _request_id: None,
+        _mark_backend_finished=lambda _request_id: None,
+        _request_state=lambda _request_id: None,
+        _normalize_backend_tool_calls=DistributedBatchedEngine._normalize_backend_tool_calls,
+        _join_reasoning_and_content=DistributedBatchedEngine._join_reasoning_and_content,
+        _record_strategy_benchmark=_record_strategy_benchmark,
+    )
+
+
+@pytest.mark.asyncio
+async def test_non_streaming_proxy_preserves_invalid_json_messages_and_stub_compatibility():
+    engine = _ready_engine(lambda _request: httpx.Response(200, text="not-json"))
+    try:
+        with pytest.raises(
+            DistributedInferenceError,
+            match="^rank-zero backend returned invalid chat JSON$",
+        ):
+            await engine.chat([{"role": "user", "content": "hi"}])
+        with pytest.raises(
+            DistributedInferenceError,
+            match="^rank-zero backend returned invalid completion JSON$",
+        ):
+            await engine.generate("hi")
+    finally:
+        await engine._client.aclose()
+
+    def ok_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/chat/completions":
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {"role": "assistant", "content": "chat-ok"},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 3, "completion_tokens": 2},
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"text": "comp-ok", "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 4, "completion_tokens": 2},
+            },
+        )
+
+    client = httpx.AsyncClient(
+        base_url="http://127.0.0.1:1",
+        transport=httpx.MockTransport(ok_handler),
+    )
+    stub = _unbound_proxy_stub(client)
+    try:
+        chat_out = await DistributedBatchedEngine.chat(
+            stub, [{"role": "user", "content": "hi"}]
+        )
+        gen_out = await DistributedBatchedEngine.generate(stub, "hi")
+    finally:
+        await client.aclose()
+
+    assert chat_out.text == "chat-ok"
+    assert gen_out.text == "comp-ok"
+
+
+@pytest.mark.asyncio
+async def test_streaming_proxy_preserves_error_prefixes_and_stub_compatibility():
+    bad_json_engine = _ready_engine(
+        lambda _request: httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text="data: {bad\n\n",
+        )
+    )
+    try:
+        with pytest.raises(
+            DistributedInferenceError,
+            match="^rank-zero backend emitted invalid chat SSE JSON$",
+        ):
+            [o async for o in bad_json_engine.stream_chat([{"role": "user", "content": "hi"}])]
+        with pytest.raises(
+            DistributedInferenceError,
+            match="^rank-zero backend emitted invalid SSE JSON$",
+        ):
+            [o async for o in bad_json_engine.stream_generate("hi")]
+    finally:
+        await bad_json_engine._client.aclose()
+
+    bad_details_event = json.dumps(
+        {"choices": [], "usage": {"prompt_tokens_details": "bad"}}
+    )
+    bad_details_engine = _ready_engine(
+        lambda _request: httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text=f"data: {bad_details_event}\n\n",
+        )
+    )
+    try:
+        with pytest.raises(
+            DistributedInferenceError,
+            match="^rank-zero backend emitted invalid chat token details$",
+        ):
+            [
+                o
+                async for o in bad_details_engine.stream_chat(
+                    [{"role": "user", "content": "hi"}]
+                )
+            ]
+        with pytest.raises(
+            DistributedInferenceError,
+            match="^rank-zero backend emitted invalid token details$",
+        ):
+            [o async for o in bad_details_engine.stream_generate("hi")]
+    finally:
+        await bad_details_engine._client.aclose()
+
+    def stream_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/chat/completions":
+            events = [
+                {"choices": [{"delta": {"content": "hi"}, "finish_reason": "stop"}]}
+            ]
+        else:
+            events = [
+                {"choices": [{"text": "A", "finish_reason": None}]},
+                {"choices": [{"text": "B", "finish_reason": "stop"}]},
+            ]
+        body = "".join(f"data: {json.dumps(e)}\n\n" for e in events) + "data: [DONE]\n\n"
+        return httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, text=body
+        )
+
+    client = httpx.AsyncClient(
+        base_url="http://127.0.0.1:1",
+        transport=httpx.MockTransport(stream_handler),
+    )
+    stub = _unbound_proxy_stub(client)
+    try:
+        chat_chunks = [
+            o
+            async for o in DistributedBatchedEngine.stream_chat(
+                stub, [{"role": "user", "content": "hello"}]
+            )
+        ]
+        gen_chunks = [
+            o async for o in DistributedBatchedEngine.stream_generate(stub, "hello")
+        ]
+    finally:
+        await client.aclose()
+
+    assert chat_chunks[0].prompt_tokens == 0
+    assert chat_chunks[-1].text == "hi"
+    assert gen_chunks[0].prompt_tokens == len(b"hello")
+    assert [o.new_text for o in gen_chunks] == ["A", "B"]
+    assert gen_chunks[-1].text == "AB"

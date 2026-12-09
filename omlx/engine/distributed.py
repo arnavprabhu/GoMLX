@@ -11,7 +11,7 @@ import os
 import shlex
 import subprocess
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
@@ -706,10 +706,11 @@ raise SystemExit(2)
                 field="no_repeat_ngram_size",
             )
 
-    def _completion_payload(
+    def _build_request_payload(
         self,
         *,
-        prompt: str,
+        input_field: str,
+        input_value: Any,
         max_tokens: int,
         temperature: float,
         top_p: float,
@@ -720,8 +721,9 @@ raise SystemExit(2)
         stop: list[str] | None,
         stream: bool,
         kwargs: dict[str, Any],
+        tools: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        self._validate_request_features(kwargs)
+        DistributedBatchedEngine._validate_request_features(kwargs)
         if (
             kwargs.get("seed") is not None
             and self.deployment.execution.sampling_rank_only
@@ -732,7 +734,7 @@ raise SystemExit(2)
             )
         payload: dict[str, Any] = {
             "model": "default_model",
-            "prompt": prompt,
+            input_field: input_value,
             "max_tokens": max_tokens,
             "temperature": temperature,
             "top_p": top_p,
@@ -752,6 +754,8 @@ raise SystemExit(2)
             # window never overlap their own penalty context, so the
             # penalty is inert no matter its value.
             payload["repetition_context_size"] = repetition_context_size
+        if tools:
+            payload["tools"] = tools
         if stop:
             payload["stop"] = stop
         if kwargs.get("seed") is not None:
@@ -767,6 +771,37 @@ raise SystemExit(2)
         if stream:
             payload["stream_options"] = {"include_usage": True}
         return payload
+
+    def _completion_payload(
+        self,
+        *,
+        prompt: str,
+        max_tokens: int,
+        temperature: float,
+        top_p: float,
+        top_k: int,
+        min_p: float,
+        repetition_penalty: float,
+        presence_penalty: float,
+        stop: list[str] | None,
+        stream: bool,
+        kwargs: dict[str, Any],
+    ) -> dict[str, Any]:
+        return DistributedBatchedEngine._build_request_payload(
+            self,
+            input_field="prompt",
+            input_value=prompt,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            min_p=min_p,
+            repetition_penalty=repetition_penalty,
+            presence_penalty=presence_penalty,
+            stop=stop,
+            stream=stream,
+            kwargs=kwargs,
+        )
 
     def _chat_payload(
         self,
@@ -794,51 +829,22 @@ raise SystemExit(2)
         response.
         """
 
-        self._validate_request_features(kwargs)
-        if (
-            kwargs.get("seed") is not None
-            and self.deployment.execution.sampling_rank_only
-        ):
-            raise ValueError(
-                "seeded single-request generation is incompatible with the "
-                "experimental sampling-rank-only output path"
-            )
-        payload: dict[str, Any] = {
-            "model": "default_model",
-            "messages": self._backend_chat_messages(messages),
-            "max_tokens": max_tokens,
-            "temperature": temperature,
-            "top_p": top_p,
-            "top_k": top_k,
-            "min_p": min_p,
-            "repetition_penalty": repetition_penalty,
-            "presence_penalty": presence_penalty,
-            "frequency_penalty": kwargs.get("frequency_penalty", 0.0),
-            "xtc_probability": kwargs.get("xtc_probability", 0.0),
-            "xtc_threshold": kwargs.get("xtc_threshold", 0.1),
-            "stream": stream,
-        }
-        repetition_context_size = kwargs.get("repetition_context_size")
-        if repetition_context_size is not None:
-            # See _completion_payload: widens the penalty look-back window.
-            payload["repetition_context_size"] = repetition_context_size
-        if tools:
-            payload["tools"] = tools
-        if stop:
-            payload["stop"] = stop
-        if kwargs.get("seed") is not None:
-            payload["seed"] = kwargs["seed"]
-        chat_template_kwargs = dict(kwargs.get("chat_template_kwargs") or {})
-        # MLX-LM's private server reads thinking budgets from chat_template_kwargs
-        # on the request body, not from a top-level field. Fold it in so the rank
-        # sees it and can build its budget processor per request.
-        if kwargs.get("thinking_budget") is not None:
-            chat_template_kwargs["thinking_budget"] = kwargs["thinking_budget"]
-        if chat_template_kwargs:
-            payload["chat_template_kwargs"] = chat_template_kwargs
-        if stream:
-            payload["stream_options"] = {"include_usage": True}
-        return payload
+        return DistributedBatchedEngine._build_request_payload(
+            self,
+            input_field="messages",
+            input_value=DistributedBatchedEngine._backend_chat_messages(messages),
+            tools=tools,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            min_p=min_p,
+            repetition_penalty=repetition_penalty,
+            presence_penalty=presence_penalty,
+            stop=stop,
+            stream=stream,
+            kwargs=kwargs,
+        )
 
     @staticmethod
     def _backend_chat_messages(
@@ -1229,6 +1235,228 @@ raise SystemExit(2)
                 return False
             await asyncio.sleep(0.1)
 
+    async def _post_backend_json(
+        self,
+        *,
+        path: str,
+        requested_id: str | None,
+        build_payload: Callable[[], dict[str, Any]],
+        json_kind: str,
+    ) -> tuple[Any, float]:
+        if not self._loaded:
+            await self.start()
+        client = self._ensure_available()
+        payload = build_payload()
+        request_id = await self._enter_request(requested_id)
+        headers = self._backend_request_headers(request_id)
+        started_at = time.monotonic()
+        try:
+            response = await client.post(path, json=payload, headers=headers)
+            if response.status_code >= 400:
+                detail = self._backend_error_detail(response)
+                for retry_payload in _reasoning_effort_retry_payloads(payload, detail):
+                    response = await client.post(
+                        path,
+                        json=retry_payload,
+                        headers=headers,
+                    )
+                    if response.status_code < 400:
+                        break
+            self._raise_for_backend(response)
+            self._raise_if_aborted(request_id)
+            body = response.json()
+        except httpx.ReadTimeout as exc:
+            self._cancel_backend_after_timeout(request_id)
+            raise self._read_timeout_error(stream=False) from exc
+        except httpx.HTTPError as exc:
+            self._raise_if_aborted(request_id)
+            raise await self._transport_failure_error(
+                exc,
+                stream=False,
+            ) from exc
+        except json.JSONDecodeError as exc:
+            raise DistributedInferenceError(
+                f"rank-zero backend returned invalid {json_kind} JSON"
+            ) from exc
+        finally:
+            self._mark_backend_finished(request_id)
+            await self._leave_request(request_id)
+        return body, started_at
+
+    async def _stream_backend_sse(
+        self,
+        *,
+        path: str,
+        requested_id: str | None,
+        build_payload: Callable[[], dict[str, Any]],
+        initial_prompt_tokens: int | Callable[[], int],
+        error_prefix: str,
+        parse_choice: Callable[[dict[str, Any]], tuple[str, str | None]],
+        finalize: Callable[[str | None], tuple[str, str, list[dict[str, Any]] | None]],
+    ) -> AsyncIterator[GenerationOutput]:
+        if not self._loaded:
+            await self.start()
+        client = self._ensure_available()
+        payload = build_payload()
+        prompt_tokens = (
+            initial_prompt_tokens()
+            if callable(initial_prompt_tokens)
+            else initial_prompt_tokens
+        )
+        completion_tokens = 0
+        cached_tokens = 0
+        finish_reason: str | None = None
+        full_text = ""
+        first_token_at: float | None = None
+        request_started_at = time.monotonic()
+
+        request_id = await self._enter_request(requested_id)
+        headers = self._backend_request_headers(request_id)
+        try:
+            # Extend `attempts` only once from the first failure's detail so an
+            # unsupported reasoning_effort never turns into an unbounded loop.
+            attempts = [payload]
+            attempt_index = 0
+            while True:
+                attempt_payload = attempts[attempt_index]
+                async with client.stream(
+                    "POST",
+                    path,
+                    json=attempt_payload,
+                    headers=headers,
+                ) as response:
+                    state = self._request_state(request_id)
+                    if state is not None:
+                        state.response = response
+                    if response.status_code >= 400:
+                        await response.aread()
+                        if attempt_index == 0:
+                            detail = self._backend_error_detail(response)
+                            attempts.extend(
+                                _reasoning_effort_retry_payloads(
+                                    attempt_payload, detail
+                                )
+                            )
+                        if attempt_index + 1 < len(attempts):
+                            attempt_index += 1
+                            continue
+                        self._raise_for_backend(response)
+                    async for line in response.aiter_lines():
+                        self._raise_if_aborted(request_id)
+                        if not line.startswith("data:"):
+                            continue
+                        data = line.removeprefix("data:").strip()
+                        if not data or data == "[DONE]":
+                            continue
+                        try:
+                            event = json.loads(data)
+                        except json.JSONDecodeError as exc:
+                            raise DistributedInferenceError(
+                                f"rank-zero backend emitted invalid {error_prefix}SSE JSON"
+                            ) from exc
+                        if not isinstance(event, dict):
+                            raise DistributedInferenceError(
+                                f"rank-zero backend emitted an invalid {error_prefix}SSE event"
+                            )
+                        usage = event.get("usage") or {}
+                        if usage:
+                            if not isinstance(usage, dict):
+                                raise DistributedInferenceError(
+                                    f"rank-zero backend emitted invalid {error_prefix}usage"
+                                )
+                            prompt_tokens = int(
+                                usage.get("prompt_tokens", prompt_tokens)
+                            )
+                            completion_tokens = int(
+                                usage.get("completion_tokens", completion_tokens)
+                            )
+                            details = usage.get("prompt_tokens_details") or {}
+                            if not isinstance(details, dict):
+                                raise DistributedInferenceError(
+                                    f"rank-zero backend emitted invalid "
+                                    f"{error_prefix}token details"
+                                )
+                            cached_tokens = int(details.get("cached_tokens", 0))
+                        choices = event.get("choices") or []
+                        if not isinstance(choices, list):
+                            raise DistributedInferenceError(
+                                f"rank-zero backend emitted invalid {error_prefix}choices"
+                            )
+                        if not choices:
+                            continue
+                        choice = choices[0]
+                        if not isinstance(choice, dict):
+                            raise DistributedInferenceError(
+                                f"rank-zero backend emitted an invalid {error_prefix}choice"
+                            )
+                        new_text, reason = parse_choice(choice)
+                        if reason is not None:
+                            finish_reason = reason
+                        if new_text:
+                            now = time.monotonic()
+                            if first_token_at is None:
+                                first_token_at = now
+                            full_text += new_text
+                            # MLX-LM streams one generated response at a time but
+                            # sends exact usage only in its terminal SSE event.
+                            # Keep oMLX's live counters advancing, then replace
+                            # them with the exact backend count at completion.
+                            completion_tokens += 1
+                            yield GenerationOutput(
+                                text=full_text,
+                                new_text=new_text,
+                                prompt_tokens=prompt_tokens,
+                                completion_tokens=completion_tokens,
+                                finish_reason=None,
+                                finished=False,
+                                cached_tokens=cached_tokens,
+                                generated_at=now,
+                                generated_until=now,
+                                first_token_at=first_token_at,
+                            )
+                    break
+        except (TypeError, ValueError) as exc:
+            raise DistributedInferenceError(
+                f"rank-zero backend emitted invalid {error_prefix}token counts"
+            ) from exc
+        except httpx.ReadTimeout as exc:
+            self._cancel_backend_after_timeout(request_id)
+            raise self._read_timeout_error(stream=True) from exc
+        except httpx.HTTPError as exc:
+            self._raise_if_aborted(request_id)
+            raise await self._transport_failure_error(
+                exc,
+                stream=True,
+            ) from exc
+        finally:
+            self._mark_backend_finished(request_id)
+            await self._leave_request(request_id)
+
+        final_new_text, final_finish_reason, tool_calls = finalize(finish_reason)
+        finished_at = time.monotonic()
+        await self._record_strategy_benchmark(
+            prompt_tokens=prompt_tokens,
+            uncached_prompt_tokens=max(0, prompt_tokens - cached_tokens),
+            completion_tokens=completion_tokens,
+            started_at=request_started_at,
+            first_token_at=first_token_at,
+            finished_at=finished_at,
+        )
+        full_text += final_new_text
+        yield GenerationOutput(
+            text=full_text,
+            new_text=final_new_text,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            finish_reason=final_finish_reason,
+            finished=True,
+            tool_calls=tool_calls,
+            cached_tokens=cached_tokens,
+            generated_at=first_token_at,
+            generated_until=finished_at,
+            first_token_at=first_token_at,
+        )
+
     async def chat(
         self,
         messages: list[dict[str, Any]],
@@ -1259,60 +1487,28 @@ raise SystemExit(2)
                 tools=tools,
                 **kwargs,
             )
-        if not self._loaded:
-            await self.start()
-        client = self._ensure_available()
         requested_id = kwargs.pop("_request_id", None)
-        payload = self._chat_payload(
-            messages=messages,
-            tools=tools,
-            max_tokens=max_tokens,
-            temperature=temperature,
-            top_p=top_p,
-            top_k=top_k,
-            min_p=min_p,
-            repetition_penalty=repetition_penalty,
-            presence_penalty=presence_penalty,
-            stop=kwargs.pop("stop", None),
-            stream=False,
-            kwargs=kwargs,
-        )
-        request_id = await self._enter_request(requested_id)
-        headers = self._backend_request_headers(request_id)
-        started_at = time.monotonic()
-        try:
-            response = await client.post(
-                "/v1/chat/completions", json=payload, headers=headers
-            )
-            if response.status_code >= 400:
-                detail = self._backend_error_detail(response)
-                for retry_payload in _reasoning_effort_retry_payloads(payload, detail):
-                    response = await client.post(
-                        "/v1/chat/completions",
-                        json=retry_payload,
-                        headers=headers,
-                    )
-                    if response.status_code < 400:
-                        break
-            self._raise_for_backend(response)
-            self._raise_if_aborted(request_id)
-            body = response.json()
-        except httpx.ReadTimeout as exc:
-            self._cancel_backend_after_timeout(request_id)
-            raise self._read_timeout_error(stream=False) from exc
-        except httpx.HTTPError as exc:
-            self._raise_if_aborted(request_id)
-            raise await self._transport_failure_error(
-                exc,
+        stop = kwargs.pop("stop", None)
+        body, started_at = await DistributedBatchedEngine._post_backend_json(
+            self,
+            path="/v1/chat/completions",
+            requested_id=requested_id,
+            build_payload=lambda: self._chat_payload(
+                messages=messages,
+                tools=tools,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                min_p=min_p,
+                repetition_penalty=repetition_penalty,
+                presence_penalty=presence_penalty,
+                stop=stop,
                 stream=False,
-            ) from exc
-        except json.JSONDecodeError as exc:
-            raise DistributedInferenceError(
-                "rank-zero backend returned invalid chat JSON"
-            ) from exc
-        finally:
-            self._mark_backend_finished(request_id)
-            await self._leave_request(request_id)
+                kwargs=kwargs,
+            ),
+            json_kind="chat",
+        )
 
         try:
             choice = body["choices"][0]
@@ -1375,235 +1571,99 @@ raise SystemExit(2)
             ):
                 yield output
             return
-        if not self._loaded:
-            await self.start()
-        client = self._ensure_available()
         requested_id = kwargs.pop("_request_id", None)
-        payload = self._chat_payload(
-            messages=messages,
-            tools=tools,
-            max_tokens=max_tokens,
-            temperature=temperature,
-            top_p=top_p,
-            top_k=top_k,
-            min_p=min_p,
-            repetition_penalty=repetition_penalty,
-            presence_penalty=presence_penalty,
-            stop=kwargs.pop("stop", None),
-            stream=True,
-            kwargs=kwargs,
-        )
-        prompt_tokens = 0
-        completion_tokens = 0
-        cached_tokens = 0
-        finish_reason: str | None = None
-        full_text = ""
-        first_token_at: float | None = None
-        request_started_at = time.monotonic()
+        stop = kwargs.pop("stop", None)
         reasoning_open = False
         backend_tool_calls: dict[int, dict[str, Any]] = {}
 
-        request_id = await self._enter_request(requested_id)
-        headers = self._backend_request_headers(request_id)
-        try:
-            # A client that always sends an unsupported reasoning_effort must
-            # never turn this into an unbounded retry loop: `attempts` is
-            # extended (by at most two entries) only once, from the FIRST
-            # failure's detail, so this terminates in at most three tries.
-            attempts = [payload]
-            attempt_index = 0
-            while True:
-                attempt_payload = attempts[attempt_index]
-                async with client.stream(
-                    "POST",
-                    "/v1/chat/completions",
-                    json=attempt_payload,
-                    headers=headers,
-                ) as response:
-                    state = self._request_state(request_id)
-                    if state is not None:
-                        state.response = response
-                    if response.status_code >= 400:
-                        await response.aread()
-                        if attempt_index == 0:
-                            detail = self._backend_error_detail(response)
-                            attempts.extend(
-                                _reasoning_effort_retry_payloads(
-                                    attempt_payload, detail
-                                )
-                            )
-                        if attempt_index + 1 < len(attempts):
-                            attempt_index += 1
-                            continue
-                        self._raise_for_backend(response)
-                    async for line in response.aiter_lines():
-                        self._raise_if_aborted(request_id)
-                        if not line.startswith("data:"):
-                            continue
-                        data = line.removeprefix("data:").strip()
-                        if not data or data == "[DONE]":
-                            continue
-                        try:
-                            event = json.loads(data)
-                        except json.JSONDecodeError as exc:
-                            raise DistributedInferenceError(
-                                "rank-zero backend emitted invalid chat SSE JSON"
-                            ) from exc
-                        if not isinstance(event, dict):
-                            raise DistributedInferenceError(
-                                "rank-zero backend emitted an invalid chat SSE event"
-                            )
-                        usage = event.get("usage") or {}
-                        if usage:
-                            if not isinstance(usage, dict):
-                                raise DistributedInferenceError(
-                                    "rank-zero backend emitted invalid chat usage"
-                                )
-                            prompt_tokens = int(
-                                usage.get("prompt_tokens", prompt_tokens)
-                            )
-                            completion_tokens = int(
-                                usage.get("completion_tokens", completion_tokens)
-                            )
-                            details = usage.get("prompt_tokens_details") or {}
-                            if not isinstance(details, dict):
-                                raise DistributedInferenceError(
-                                    "rank-zero backend emitted invalid "
-                                    "chat token details"
-                                )
-                            cached_tokens = int(details.get("cached_tokens", 0))
-                        choices = event.get("choices") or []
-                        if not isinstance(choices, list):
-                            raise DistributedInferenceError(
-                                "rank-zero backend emitted invalid chat choices"
-                            )
-                        if not choices:
-                            continue
-                        choice = choices[0]
-                        if not isinstance(choice, dict):
-                            raise DistributedInferenceError(
-                                "rank-zero backend emitted an invalid chat choice"
-                            )
-                        delta = choice.get("delta") or {}
-                        if not isinstance(delta, dict):
-                            raise DistributedInferenceError(
-                                "rank-zero backend emitted an invalid chat delta"
-                            )
+        def parse_choice(choice: dict[str, Any]) -> tuple[str, str | None]:
+            nonlocal reasoning_open
+            delta = choice.get("delta") or {}
+            if not isinstance(delta, dict):
+                raise DistributedInferenceError(
+                    "rank-zero backend emitted an invalid chat delta"
+                )
 
-                        raw_tool_calls = delta.get("tool_calls") or []
-                        if not isinstance(raw_tool_calls, list):
-                            raise DistributedInferenceError(
-                                "rank-zero backend emitted invalid chat tool calls"
-                            )
-                        for raw_call in raw_tool_calls:
-                            if not isinstance(raw_call, dict):
-                                continue
-                            index = raw_call.get("index", len(backend_tool_calls))
-                            if not isinstance(index, int):
-                                continue
-                            target = backend_tool_calls.setdefault(
-                                index,
-                                {
-                                    "id": None,
-                                    "type": "function",
-                                    "function": {"name": "", "arguments": ""},
-                                },
-                            )
-                            if raw_call.get("id"):
-                                target["id"] = raw_call["id"]
-                            function = raw_call.get("function") or {}
-                            if isinstance(function, dict):
-                                if isinstance(function.get("name"), str):
-                                    target["function"]["name"] += function["name"]
-                                if isinstance(function.get("arguments"), str):
-                                    target["function"]["arguments"] += function[
-                                        "arguments"
-                                    ]
+            raw_tool_calls = delta.get("tool_calls") or []
+            if not isinstance(raw_tool_calls, list):
+                raise DistributedInferenceError(
+                    "rank-zero backend emitted invalid chat tool calls"
+                )
+            for raw_call in raw_tool_calls:
+                if not isinstance(raw_call, dict):
+                    continue
+                index = raw_call.get("index", len(backend_tool_calls))
+                if not isinstance(index, int):
+                    continue
+                target = backend_tool_calls.setdefault(
+                    index,
+                    {
+                        "id": None,
+                        "type": "function",
+                        "function": {"name": "", "arguments": ""},
+                    },
+                )
+                if raw_call.get("id"):
+                    target["id"] = raw_call["id"]
+                function = raw_call.get("function") or {}
+                if isinstance(function, dict):
+                    if isinstance(function.get("name"), str):
+                        target["function"]["name"] += function["name"]
+                    if isinstance(function.get("arguments"), str):
+                        target["function"]["arguments"] += function["arguments"]
 
-                        new_text = ""
-                        reasoning = delta.get("reasoning") or delta.get(
-                            "reasoning_content"
-                        )
-                        if isinstance(reasoning, str) and reasoning:
-                            if not reasoning_open:
-                                new_text += "<think>"
-                                reasoning_open = True
-                            new_text += reasoning
-                        content = delta.get("content")
-                        if isinstance(content, str) and content:
-                            if reasoning_open:
-                                new_text += "</think>"
-                                reasoning_open = False
-                            new_text += content
-                        if raw_tool_calls and reasoning_open:
-                            new_text += "</think>"
-                            reasoning_open = False
+            new_text = ""
+            reasoning = delta.get("reasoning") or delta.get("reasoning_content")
+            if isinstance(reasoning, str) and reasoning:
+                if not reasoning_open:
+                    new_text += "<think>"
+                    reasoning_open = True
+                new_text += reasoning
+            content = delta.get("content")
+            if isinstance(content, str) and content:
+                if reasoning_open:
+                    new_text += "</think>"
+                    reasoning_open = False
+                new_text += content
+            if raw_tool_calls and reasoning_open:
+                new_text += "</think>"
+                reasoning_open = False
+            return new_text, choice.get("finish_reason")
 
-                        reason = choice.get("finish_reason")
-                        if reason is not None:
-                            finish_reason = reason
-                        if new_text:
-                            now = time.monotonic()
-                            if first_token_at is None:
-                                first_token_at = now
-                            full_text += new_text
-                            completion_tokens += 1
-                            yield GenerationOutput(
-                                text=full_text,
-                                new_text=new_text,
-                                prompt_tokens=prompt_tokens,
-                                completion_tokens=completion_tokens,
-                                finish_reason=None,
-                                finished=False,
-                                cached_tokens=cached_tokens,
-                                generated_at=now,
-                                generated_until=now,
-                                first_token_at=first_token_at,
-                            )
-                    break
-        except (TypeError, ValueError) as exc:
-            raise DistributedInferenceError(
-                "rank-zero backend emitted invalid chat token counts"
-            ) from exc
-        except httpx.ReadTimeout as exc:
-            self._cancel_backend_after_timeout(request_id)
-            raise self._read_timeout_error(stream=True) from exc
-        except httpx.HTTPError as exc:
-            self._raise_if_aborted(request_id)
-            raise await self._transport_failure_error(
-                exc,
+        def finalize(
+            finish_reason: str | None,
+        ) -> tuple[str, str, list[dict[str, Any]] | None]:
+            # Keep an open think block open; the thinking parser recovers it as content.
+            tool_calls = self._normalize_backend_tool_calls(
+                [backend_tool_calls[index] for index in sorted(backend_tool_calls)]
+            )
+            final_reason = "tool_calls" if tool_calls else (finish_reason or "stop")
+            return "", final_reason, tool_calls
+
+        async for output in DistributedBatchedEngine._stream_backend_sse(
+            self,
+            path="/v1/chat/completions",
+            requested_id=requested_id,
+            build_payload=lambda: self._chat_payload(
+                messages=messages,
+                tools=tools,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                min_p=min_p,
+                repetition_penalty=repetition_penalty,
+                presence_penalty=presence_penalty,
+                stop=stop,
                 stream=True,
-            ) from exc
-        finally:
-            self._mark_backend_finished(request_id)
-            await self._leave_request(request_id)
-
-        # Keep an open think block open; the thinking parser recovers it as content.
-        tool_calls = self._normalize_backend_tool_calls(
-            [backend_tool_calls[index] for index in sorted(backend_tool_calls)]
-        )
-        finished_at = time.monotonic()
-        await self._record_strategy_benchmark(
-            prompt_tokens=prompt_tokens,
-            uncached_prompt_tokens=max(0, prompt_tokens - cached_tokens),
-            completion_tokens=completion_tokens,
-            started_at=request_started_at,
-            first_token_at=first_token_at,
-            finished_at=finished_at,
-        )
-        yield GenerationOutput(
-            text=full_text,
-            new_text="",
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            finish_reason=("tool_calls" if tool_calls else (finish_reason or "stop")),
-            finished=True,
-            tool_calls=tool_calls,
-            cached_tokens=cached_tokens,
-            generated_at=first_token_at,
-            generated_until=finished_at,
-            first_token_at=first_token_at,
-        )
+                kwargs=kwargs,
+            ),
+            initial_prompt_tokens=0,
+            error_prefix="chat ",
+            parse_choice=parse_choice,
+            finalize=finalize,
+        ):
+            yield output
 
     async def generate(
         self,
@@ -1618,59 +1678,26 @@ raise SystemExit(2)
         stop: list[str] | None = None,
         **kwargs: Any,
     ) -> GenerationOutput:
-        if not self._loaded:
-            await self.start()
-        client = self._ensure_available()
         requested_id = kwargs.pop("_request_id", None)
-        payload = self._completion_payload(
-            prompt=prompt,
-            max_tokens=max_tokens,
-            temperature=temperature,
-            top_p=top_p,
-            top_k=top_k,
-            min_p=min_p,
-            repetition_penalty=repetition_penalty,
-            presence_penalty=presence_penalty,
-            stop=stop,
-            stream=False,
-            kwargs=kwargs,
-        )
-        request_id = await self._enter_request(requested_id)
-        headers = self._backend_request_headers(request_id)
-        started_at = time.monotonic()
-        try:
-            response = await client.post(
-                "/v1/completions", json=payload, headers=headers
-            )
-            if response.status_code >= 400:
-                detail = self._backend_error_detail(response)
-                for retry_payload in _reasoning_effort_retry_payloads(payload, detail):
-                    response = await client.post(
-                        "/v1/completions",
-                        json=retry_payload,
-                        headers=headers,
-                    )
-                    if response.status_code < 400:
-                        break
-            self._raise_for_backend(response)
-            self._raise_if_aborted(request_id)
-            body = response.json()
-        except httpx.ReadTimeout as exc:
-            self._cancel_backend_after_timeout(request_id)
-            raise self._read_timeout_error(stream=False) from exc
-        except httpx.HTTPError as exc:
-            self._raise_if_aborted(request_id)
-            raise await self._transport_failure_error(
-                exc,
+        body, started_at = await DistributedBatchedEngine._post_backend_json(
+            self,
+            path="/v1/completions",
+            requested_id=requested_id,
+            build_payload=lambda: self._completion_payload(
+                prompt=prompt,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                min_p=min_p,
+                repetition_penalty=repetition_penalty,
+                presence_penalty=presence_penalty,
+                stop=stop,
                 stream=False,
-            ) from exc
-        except json.JSONDecodeError as exc:
-            raise DistributedInferenceError(
-                "rank-zero backend returned invalid completion JSON"
-            ) from exc
-        finally:
-            self._mark_backend_finished(request_id)
-            await self._leave_request(request_id)
+                kwargs=kwargs,
+            ),
+            json_kind="completion",
+        )
 
         try:
             choice = body["choices"][0]
@@ -1705,177 +1732,46 @@ raise SystemExit(2)
         stop: list[str] | None = None,
         **kwargs: Any,
     ) -> AsyncIterator[GenerationOutput]:
-        if not self._loaded:
-            await self.start()
-        client = self._ensure_available()
         requested_id = kwargs.pop("_request_id", None)
-        payload = self._completion_payload(
-            prompt=prompt,
-            max_tokens=max_tokens,
-            temperature=temperature,
-            top_p=top_p,
-            top_k=top_k,
-            min_p=min_p,
-            repetition_penalty=repetition_penalty,
-            presence_penalty=presence_penalty,
-            stop=stop,
-            stream=True,
-            kwargs=kwargs,
-        )
-        prompt_tokens = len(self._tokenizer.encode(prompt))
-        completion_tokens = 0
-        cached_tokens = 0
-        finish_reason: str | None = None
         pending_final_text = ""
-        full_text = ""
-        first_token_at: float | None = None
-        request_started_at = time.monotonic()
 
-        request_id = await self._enter_request(requested_id)
-        headers = self._backend_request_headers(request_id)
-        try:
-            # See stream_chat for the retry-bound rationale.
-            attempts = [payload]
-            attempt_index = 0
-            while True:
-                attempt_payload = attempts[attempt_index]
-                async with client.stream(
-                    "POST",
-                    "/v1/completions",
-                    json=attempt_payload,
-                    headers=headers,
-                ) as response:
-                    state = self._request_state(request_id)
-                    if state is not None:
-                        state.response = response
-                    if response.status_code >= 400:
-                        await response.aread()
-                        if attempt_index == 0:
-                            detail = self._backend_error_detail(response)
-                            attempts.extend(
-                                _reasoning_effort_retry_payloads(
-                                    attempt_payload, detail
-                                )
-                            )
-                        if attempt_index + 1 < len(attempts):
-                            attempt_index += 1
-                            continue
-                        self._raise_for_backend(response)
-                    async for line in response.aiter_lines():
-                        self._raise_if_aborted(request_id)
-                        if not line.startswith("data:"):
-                            continue
-                        data = line.removeprefix("data:").strip()
-                        if not data or data == "[DONE]":
-                            continue
-                        try:
-                            event = json.loads(data)
-                        except json.JSONDecodeError as exc:
-                            raise DistributedInferenceError(
-                                "rank-zero backend emitted invalid SSE JSON"
-                            ) from exc
-                        if not isinstance(event, dict):
-                            raise DistributedInferenceError(
-                                "rank-zero backend emitted an invalid SSE event"
-                            )
-                        usage = event.get("usage") or {}
-                        if usage:
-                            if not isinstance(usage, dict):
-                                raise DistributedInferenceError(
-                                    "rank-zero backend emitted invalid usage"
-                                )
-                            prompt_tokens = int(
-                                usage.get("prompt_tokens", prompt_tokens)
-                            )
-                            completion_tokens = int(
-                                usage.get("completion_tokens", completion_tokens)
-                            )
-                            details = usage.get("prompt_tokens_details") or {}
-                            if not isinstance(details, dict):
-                                raise DistributedInferenceError(
-                                    "rank-zero backend emitted invalid token details"
-                                )
-                            cached_tokens = int(details.get("cached_tokens", 0))
-                        choices = event.get("choices") or []
-                        if not isinstance(choices, list):
-                            raise DistributedInferenceError(
-                                "rank-zero backend emitted invalid choices"
-                            )
-                        if not choices:
-                            continue
-                        choice = choices[0]
-                        if not isinstance(choice, dict):
-                            raise DistributedInferenceError(
-                                "rank-zero backend emitted an invalid choice"
-                            )
-                        new_text = choice.get("text") or ""
-                        reason = choice.get("finish_reason")
-                        if reason is not None:
-                            finish_reason = reason
-                            pending_final_text += new_text
-                            continue
-                        if new_text:
-                            now = time.monotonic()
-                            if first_token_at is None:
-                                first_token_at = now
-                            full_text += new_text
-                            # MLX-LM streams one generated response at a time but
-                            # sends exact usage only in its terminal SSE event.
-                            # Keep oMLX's live counters advancing, then replace
-                            # them with the exact backend count at completion.
-                            completion_tokens += 1
-                            yield GenerationOutput(
-                                text=full_text,
-                                new_text=new_text,
-                                prompt_tokens=prompt_tokens,
-                                completion_tokens=completion_tokens,
-                                finish_reason=None,
-                                finished=False,
-                                cached_tokens=cached_tokens,
-                                generated_at=now,
-                                generated_until=now,
-                                first_token_at=first_token_at,
-                            )
-                    break
-        except (TypeError, ValueError) as exc:
-            raise DistributedInferenceError(
-                "rank-zero backend emitted invalid token counts"
-            ) from exc
-        except httpx.ReadTimeout as exc:
-            self._cancel_backend_after_timeout(request_id)
-            raise self._read_timeout_error(stream=True) from exc
-        except httpx.HTTPError as exc:
-            self._raise_if_aborted(request_id)
-            raise await self._transport_failure_error(
-                exc,
+        def parse_choice(choice: dict[str, Any]) -> tuple[str, str | None]:
+            nonlocal pending_final_text
+            new_text = choice.get("text") or ""
+            reason = choice.get("finish_reason")
+            if reason is not None:
+                pending_final_text += new_text
+                return "", reason
+            return new_text, None
+
+        def finalize(
+            finish_reason: str | None,
+        ) -> tuple[str, str, list[dict[str, Any]] | None]:
+            return pending_final_text, finish_reason or "stop", None
+
+        async for output in DistributedBatchedEngine._stream_backend_sse(
+            self,
+            path="/v1/completions",
+            requested_id=requested_id,
+            build_payload=lambda: self._completion_payload(
+                prompt=prompt,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                min_p=min_p,
+                repetition_penalty=repetition_penalty,
+                presence_penalty=presence_penalty,
+                stop=stop,
                 stream=True,
-            ) from exc
-        finally:
-            self._mark_backend_finished(request_id)
-            await self._leave_request(request_id)
-
-        finished_at = time.monotonic()
-        await self._record_strategy_benchmark(
-            prompt_tokens=prompt_tokens,
-            uncached_prompt_tokens=max(0, prompt_tokens - cached_tokens),
-            completion_tokens=completion_tokens,
-            started_at=request_started_at,
-            first_token_at=first_token_at,
-            finished_at=finished_at,
-        )
-        full_text += pending_final_text
-        yield GenerationOutput(
-            text=full_text,
-            new_text=pending_final_text,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            finish_reason=finish_reason or "stop",
-            finished=True,
-            cached_tokens=cached_tokens,
-            generated_at=first_token_at,
-            generated_until=finished_at,
-            first_token_at=first_token_at,
-        )
+                kwargs=kwargs,
+            ),
+            initial_prompt_tokens=lambda: len(self._tokenizer.encode(prompt)),
+            error_prefix="",
+            parse_choice=parse_choice,
+            finalize=finalize,
+        ):
+            yield output
 
     async def _record_strategy_benchmark(
         self,
