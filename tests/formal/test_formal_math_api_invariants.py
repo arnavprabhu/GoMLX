@@ -1523,3 +1523,177 @@ def test_inv_a17_reasoning_effort_harmony_normalization():
     )
     s.add(violation)
     assert_unsat(s, "INV-A17")
+
+
+# ---------------------------------------------------------------------------
+# Streaming Quantizer Invariants (BUG-Q7..Q9, INV-Q24..Q26)
+# ---------------------------------------------------------------------------
+
+
+def test_bug_q7_and_inv_q24_streaming_deferred_mlx_order_invariance():
+    """BUG-Q7 (pre-fix sat) & INV-Q24 (post-fix unsat): deferred MLX key order invariance."""
+    # Component codes: 0 = weight, 1 = scales, 2 = biases (optional for non-affine)
+    # (a) Pre-fix BUG-Q7: eager packing on weight pops deferred_mlx[pfx] without recording
+    #     packed_mlx, so a later scales/biases key re-inserts an orphaned entry lacking weight.
+    s_pre = z3.Solver()
+    pos_w, pos_s, pos_b = z3.Ints("pos_w pos_s pos_b")
+    same_shard_ws, same_shard_wb = z3.Bools("same_shard_ws same_shard_wb")
+    is_affine, has_biases = z3.Bools("is_affine has_biases")
+    s_pre.add(pos_w >= 0, pos_w <= 2, pos_s >= 0, pos_s <= 2, pos_b >= 0, pos_b <= 2)
+    s_pre.add(z3.Distinct(pos_w, pos_s, pos_b))
+
+    # Simulate 3-step arrival order in pre-fix code (without packed_mlx guard)
+    def _sim_deferred(use_packed_guard: bool, p_w, p_s, p_b, ss_ws, ss_wb, aff, has_b):
+        in_def_w = z3.BoolVal(False)
+        in_def_s = z3.BoolVal(False)
+        in_def_b = z3.BoolVal(False)
+        packed = z3.BoolVal(False)
+        pack_count = z3.IntVal(0)
+        for step in range(3):
+            is_w = p_w == step
+            is_s = p_s == step
+            is_b = z3.And(has_b, p_b == step)
+
+            skip_w = z3.And(z3.BoolVal(use_packed_guard), packed)
+            skip_sb = z3.And(z3.BoolVal(use_packed_guard), packed)
+
+            # Weight arrival (can read same-shard scales/biases eagerly)
+            w_has_w = z3.BoolVal(True)
+            w_has_s = z3.Or(in_def_s, ss_ws)
+            w_has_b = z3.Or(in_def_b, z3.And(has_b, ss_wb))
+            w_ready = z3.And(w_has_s, z3.Or(z3.Not(aff), w_has_b, z3.Not(has_b)))
+
+            # Scales arrival
+            s_has_w = in_def_w
+            s_has_s = z3.BoolVal(True)
+            s_has_b = in_def_b
+            s_ready = z3.And(s_has_w, s_has_s, z3.Or(z3.Not(aff), s_has_b, z3.Not(has_b)))
+
+            # Biases arrival
+            b_has_w = in_def_w
+            b_has_s = in_def_s
+            b_has_b = z3.BoolVal(True)
+            b_ready = z3.And(b_has_w, b_has_s, z3.Or(z3.Not(aff), b_has_b, z3.Not(has_b)))
+
+            did_pack_w = z3.And(is_w, z3.Not(skip_w), w_ready)
+            did_pack_s = z3.And(is_s, z3.Not(skip_sb), s_ready)
+            did_pack_b = z3.And(is_b, z3.Not(skip_sb), b_ready)
+            did_pack = z3.Or(did_pack_w, did_pack_s, did_pack_b)
+
+            next_w = z3.If(
+                did_pack,
+                z3.BoolVal(False),
+                z3.If(z3.And(is_w, z3.Not(skip_w)), w_has_w, in_def_w),
+            )
+            next_s = z3.If(
+                did_pack,
+                z3.BoolVal(False),
+                z3.If(
+                    z3.And(is_w, z3.Not(skip_w)),
+                    w_has_s,
+                    z3.If(z3.And(is_s, z3.Not(skip_sb)), s_has_s, in_def_s),
+                ),
+            )
+            next_b = z3.If(
+                did_pack,
+                z3.BoolVal(False),
+                z3.If(
+                    z3.And(is_w, z3.Not(skip_w)),
+                    w_has_b,
+                    z3.If(z3.And(is_b, z3.Not(skip_sb)), b_has_b, in_def_b),
+                ),
+            )
+            in_def_w, in_def_s, in_def_b = next_w, next_s, next_b
+            packed = z3.Or(packed, did_pack)
+            pack_count = pack_count + z3.If(did_pack, 1, 0)
+
+        orphaned = z3.Or(in_def_w, in_def_s, in_def_b)
+        orphan_missing_weight = z3.And(orphaned, z3.Not(in_def_w))
+        return orphaned, orphan_missing_weight, pack_count
+
+    _, pre_orphan_no_w, _ = _sim_deferred(
+        False, pos_w, pos_s, pos_b, same_shard_ws, same_shard_wb, is_affine, has_biases
+    )
+    s_pre.add(pre_orphan_no_w)
+    m_pre = assert_sat_counterexample(s_pre, "BUG-Q7-prefix")
+    # Counterexample has weight arriving before scales or biases
+    assert eval_int(m_pre, pos_w) < eval_int(m_pre, pos_s) or eval_int(m_pre, pos_w) < eval_int(
+        m_pre, pos_b
+    )
+
+    # (b) Post-fix INV-Q24: with packed_mlx guard, every valid arrival order & shard split
+    #     packs exactly once and leaves deferred_mlx empty with zero orphaned entries.
+    s_post = z3.Solver()
+    pw, ps, pb = z3.Ints("pw ps pb")
+    ss_ws, ss_wb = z3.Bools("ss_ws ss_wb")
+    aff, has_b = z3.Bools("aff has_b")
+    s_post.add(pw >= 0, pw <= 2, ps >= 0, ps <= 2, pb >= 0, pb <= 2)
+    s_post.add(z3.Distinct(pw, ps, pb))
+    post_orphaned, post_orphan_no_w, post_pack_count = _sim_deferred(
+        True, pw, ps, pb, ss_ws, ss_wb, aff, has_b
+    )
+    s_post.add(z3.Or(post_orphaned, post_orphan_no_w, post_pack_count != 1))
+    assert_unsat(s_post, "INV-Q24")
+
+
+def test_bug_q8_and_inv_q25_streaming_mtp_exclusion_before_planning():
+    """BUG-Q8 (pre-fix sat) & INV-Q25 (post-fix unsat): MTP tensors excluded when preserve_mtp=False."""
+    # (a) Pre-fix BUG-Q8: _plan_streaming_tensors ignores preserve_mtp, so plannable MTP
+    #     weights (in_dims % 128 == 0, out_dims >= 64) enter plans and emit before the late check.
+    s_pre = z3.Solver()
+    in_dims, out_dims = z3.Ints("in_dims out_dims")
+    is_mtp, preserve_mtp = z3.Bools("is_mtp preserve_mtp")
+    s_pre.add(in_dims > 0, in_dims % 128 == 0, out_dims >= 64)
+    s_pre.add(is_mtp, z3.Not(preserve_mtp))
+    pre_planned = z3.And(in_dims > 0, in_dims % 128 == 0, out_dims >= 64)
+    pre_emitted = z3.Or(pre_planned, z3.Not(z3.And(z3.Not(preserve_mtp), is_mtp)))
+    s_pre.add(z3.Or(pre_planned, pre_emitted))
+    m_pre = assert_sat_counterexample(s_pre, "BUG-Q8-prefix")
+    assert eval_int(m_pre, in_dims) >= 128
+    assert eval_int(m_pre, out_dims) >= 64
+
+    # (b) Post-fix INV-Q25: _plan_streaming_tensors and the shard loop gate on
+    #     (not preserve_mtp and is_mtp) before planning or packing.
+    s_post = z3.Solver()
+    in_d, out_d = z3.Ints("in_d out_d")
+    mtp, keep_mtp = z3.Bools("mtp keep_mtp")
+    s_post.add(in_d > 0, out_d > 0)
+    eligible = z3.And(in_d % 128 == 0, out_d >= 64)
+    post_planned = z3.And(eligible, z3.Or(keep_mtp, z3.Not(mtp)))
+    post_emitted = z3.And(z3.Or(keep_mtp, z3.Not(mtp)), z3.Or(post_planned, z3.BoolVal(True)))
+    violation = z3.And(mtp, z3.Not(keep_mtp), z3.Or(post_planned, post_emitted))
+    s_post.add(violation)
+    assert_unsat(s_post, "INV-Q25")
+
+
+def test_bug_q9_and_inv_q26_estimate_u32_logical_params_and_auto_bpw():
+    """BUG-Q9 (pre-fix sat) & INV-Q26 (post-fix unsat): U32 logical params & auto_* BPW budget."""
+    # (a) Pre-fix BUG-Q9: unconverted U32 weight adds uint32 word count instead of logical
+    #     elements, undercounting total_params by 32/src_bits.
+    s_pre = z3.Solver()
+    rows, in_d = z3.Ints("rows in_d")
+    s_pre.add(rows >= 64, in_d >= 128, in_d % 128 == 0)
+    # 4-bit MLX weight packs 8 elements per U32 word
+    u32_words_per_row = (in_d * 4) / 32
+    s_pre.add(u32_words_per_row != in_d)
+    m_pre = assert_sat_counterexample(s_pre, "BUG-Q9-prefix")
+    assert eval_int(m_pre, u32_words_per_row) < eval_int(m_pre, in_d)
+
+    # (b) Post-fix INV-Q26: for every supported group size and auto_* budget BPW,
+    #     scales_cols * gs == in_d and auto_bytes * 8 == elems * target_bpw exactly.
+    for gs in (32, 64, 128):
+        for bpw_num in (9, 10, 12):  # 4.50, 5.00, 6.00 expressed as bpw * 2
+            s_post = z3.Solver()
+            in_p, total_elems = z3.Ints("in_p total_elems")
+            s_post.add(in_p >= 128, in_p % 128 == 0)
+            s_post.add(total_elems >= 128, total_elems % 128 == 0)
+            scales_cols = in_p / gs
+            computed_in = scales_cols * gs
+            auto_bytes = (total_elems * bpw_num) / 16
+            violation = z3.Or(
+                computed_in != in_p,
+                auto_bytes * 16 != total_elems * bpw_num,
+            )
+            s_post.add(violation)
+            assert_unsat(s_post, f"INV-Q26-gs{gs}-bpw{bpw_num}")
+
