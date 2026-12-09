@@ -1,0 +1,544 @@
+{
+  "metadata": {
+    "schema_version": 1,
+    "total_runtime_invariants": 35,
+    "total_math_api_invariants": 41,
+    "total_quantization_invariants": 24,
+    "total_api_invariants": 17,
+    "total_invariants": 76
+  },
+  "invariants": {
+    "INV-SCH-01": {
+      "category": "runtime",
+      "subsystem": "scheduler",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_sch_01_batch_concurrency_cap_and_serial_exclusion",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_sch_01_batch_concurrency_cap_and_serial_exclusion",
+      "production_target": "omlx/scheduler.py"
+    },
+    "INV-SCH-02": {
+      "category": "runtime",
+      "subsystem": "scheduler",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_sch_02_waiting_queue_cap_and_empty_prompt_rejection",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_sch_02_waiting_queue_cap_and_empty_prompt_rejection",
+      "production_target": "omlx/scheduler.py"
+    },
+    "INV-SCH-03": {
+      "category": "runtime",
+      "subsystem": "scheduler",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_sch_03_request_state_partition_and_lifecycle_bmc",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_sch_03_request_state_partition_and_lifecycle",
+      "production_target": "omlx/scheduler.py"
+    },
+    "INV-SCH-04": {
+      "category": "runtime",
+      "subsystem": "scheduler",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_sch_04_chunked_prefill_boundary_and_tail_monotonicity",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_sch_04_chunked_prefill_boundary_and_tail_monotonicity",
+      "production_target": "omlx/scheduler.py"
+    },
+    "INV-SCH-05": {
+      "category": "runtime",
+      "subsystem": "scheduler",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_bug_05_and_inv_sch_05_prefill_safety_guard_min_chunk",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_bug_05_guard_prefill_chunk_small_chunk",
+      "production_target": "omlx/scheduler.py"
+    },
+    "INV-SCH-06": {
+      "category": "runtime",
+      "subsystem": "scheduler",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_sch_06_adaptive_chunk_quantization_grid_snap",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_sch_06_adaptive_chunk_quantization_grid_snap",
+      "production_target": "omlx/scheduler.py"
+    },
+    "INV-SCH-07": {
+      "category": "runtime",
+      "subsystem": "scheduler",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_sch_07_decode_fairness_debt_gate_and_liveness",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_sch_07_decode_fairness_debt_gate_and_liveness",
+      "production_target": "omlx/scheduler.py"
+    },
+    "INV-SCH-08": {
+      "category": "runtime",
+      "subsystem": "scheduler",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_sch_08_store_cache_bounded_inflight_backpressure",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_sch_08_store_cache_bounded_inflight_backpressure",
+      "production_target": "omlx/scheduler.py"
+    },
+    "INV-SCH-09": {
+      "category": "runtime",
+      "subsystem": "scheduler",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_sch_09_memory_requeue_atomicity_and_vlm_prefix",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_sch_09_memory_requeue_atomicity_and_vlm_prefix",
+      "production_target": "omlx/scheduler.py"
+    },
+    "INV-CAC-01": {
+      "category": "runtime",
+      "subsystem": "cache",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_cac_01_chain_hash_determinism_and_domain_isolation",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_cac_01_chain_hash_determinism_and_domain_isolation",
+      "production_target": "omlx/cache/paged_cache.py"
+    },
+    "INV-CAC-02": {
+      "category": "runtime",
+      "subsystem": "cache",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_cac_02_prefix_match_contiguity_and_atomic_acquisition",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_cac_02_prefix_match_contiguity_and_atomic_acquisition",
+      "production_target": "omlx/cache/paged_cache.py"
+    },
+    "INV-CAC-03": {
+      "category": "runtime",
+      "subsystem": "cache",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_cac_03_block_refcount_and_pool_conservation",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_cac_03_block_refcount_and_pool_conservation",
+      "production_target": "omlx/cache/paged_cache.py"
+    },
+    "INV-CAC-04": {
+      "category": "runtime",
+      "subsystem": "cache",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_cac_04_two_generation_tip_lineage_bound",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_cac_04_two_generation_tip_lineage_bound",
+      "production_target": "omlx/cache/prefix_cache.py"
+    },
+    "INV-CAC-05": {
+      "category": "runtime",
+      "subsystem": "cache",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_cac_05_split_gdn_sidecar_atomicity_and_rollback",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_cac_05_split_gdn_sidecar_atomicity_and_rollback",
+      "production_target": "omlx/cache/paged_ssd_cache.py"
+    },
+    "INV-CAC-06": {
+      "category": "runtime",
+      "subsystem": "cache",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_bug_04_and_inv_cac_06_shared_hot_cache_budget",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_bug_04_shared_hot_cache_budget",
+      "production_target": "omlx/cache/paged_ssd_cache.py"
+    },
+    "INV-CAC-07": {
+      "category": "runtime",
+      "subsystem": "cache",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_cac_07_ssd_cache_index_and_views_conservation",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_cac_07_ssd_cache_index_and_views_conservation",
+      "production_target": "omlx/cache/paged_ssd_cache.py"
+    },
+    "INV-CAC-08": {
+      "category": "runtime",
+      "subsystem": "cache",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_cac_08_ssd_effective_capacity_and_headroom",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_cac_08_ssd_effective_capacity_and_headroom",
+      "production_target": "omlx/cache/paged_ssd_cache.py"
+    },
+    "INV-CAC-09": {
+      "category": "runtime",
+      "subsystem": "cache",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_cac_09_safetensors_alignment_and_write_commit_ordering",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_cac_09_safetensors_alignment_and_write_commit_ordering",
+      "production_target": "omlx/cache/paged_ssd_cache.py"
+    },
+    "INV-MEM-01": {
+      "category": "runtime",
+      "subsystem": "memory",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_mem_01_three_component_hard_ceiling_composition",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_mem_01_three_component_hard_ceiling_composition",
+      "production_target": "omlx/process_memory_enforcer.py"
+    },
+    "INV-MEM-02": {
+      "category": "runtime",
+      "subsystem": "memory",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_mem_02_release_credit_conservation_and_windowed_decay",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_mem_02_release_credit_conservation_and_windowed_decay",
+      "production_target": "omlx/process_memory_enforcer.py"
+    },
+    "INV-MEM-03": {
+      "category": "runtime",
+      "subsystem": "memory",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_bug_03_and_inv_mem_03_watermark_ordering_and_hysteresis",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_bug_03_enforcer_watermark_ordering",
+      "production_target": "omlx/process_memory_enforcer.py"
+    },
+    "INV-MEM-04": {
+      "category": "runtime",
+      "subsystem": "memory",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_mem_04_residency_ceiling_vs_final_ceiling",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_mem_04_residency_ceiling_vs_final_ceiling",
+      "production_target": "omlx/process_memory_enforcer.py"
+    },
+    "INV-MEM-05": {
+      "category": "runtime",
+      "subsystem": "memory",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_mem_05_emergency_pressure_and_grace_poll_bound",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_mem_05_emergency_pressure_and_grace_poll_bound",
+      "production_target": "omlx/process_memory_enforcer.py"
+    },
+    "INV-MEM-06": {
+      "category": "runtime",
+      "subsystem": "memory",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_mem_06_scheduler_watermark_propagation",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_mem_06_scheduler_watermark_propagation",
+      "production_target": "omlx/process_memory_enforcer.py"
+    },
+    "INV-MEM-07": {
+      "category": "runtime",
+      "subsystem": "memory",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_mem_07_sdpa_route_dispatch_and_prefill_peak_monotonicity",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_mem_07_sdpa_route_dispatch_and_prefill_peak_monotonicity",
+      "production_target": "omlx/memory_monitor.py"
+    },
+    "INV-MEM-08": {
+      "category": "runtime",
+      "subsystem": "memory",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_bug_06_and_inv_mem_08_estimate_blocks_to_free",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_bug_06_memory_monitor_estimate_blocks_zero",
+      "production_target": "omlx/memory_monitor.py"
+    },
+    "INV-ENG-01": {
+      "category": "runtime",
+      "subsystem": "engine_pool",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_eng_01_pool_resident_memory_conservation",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_eng_01_pool_resident_memory_conservation",
+      "production_target": "omlx/engine_pool.py"
+    },
+    "INV-ENG-02": {
+      "category": "runtime",
+      "subsystem": "engine_pool",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_eng_02_lease_and_pin_protection_against_eviction",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_eng_02_lease_and_pin_protection_against_eviction",
+      "production_target": "omlx/engine_pool.py"
+    },
+    "INV-ENG-03": {
+      "category": "runtime",
+      "subsystem": "engine_pool",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_eng_03_preload_admission_ceiling_refusal",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_eng_03_preload_admission_ceiling_refusal",
+      "production_target": "omlx/engine_pool.py"
+    },
+    "INV-ENG-04": {
+      "category": "runtime",
+      "subsystem": "engine_pool",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_eng_04_prefill_headroom_eviction_ladder_return",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_eng_04_prefill_headroom_eviction_ladder_return",
+      "production_target": "omlx/engine_pool.py"
+    },
+    "INV-CLU-01": {
+      "category": "runtime",
+      "subsystem": "cluster",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_clu_01_contiguous_layer_partition_and_stage_starts",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_clu_01_contiguous_layer_partition_and_stage_starts",
+      "production_target": "omlx/cluster/planner.py"
+    },
+    "INV-CLU-02": {
+      "category": "runtime",
+      "subsystem": "cluster",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_clu_02_per_node_weight_ceiling_and_kv_fit",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_clu_02_per_node_weight_ceiling_and_kv_fit",
+      "production_target": "omlx/cluster/planner.py"
+    },
+    "INV-CLU-03": {
+      "category": "runtime",
+      "subsystem": "cluster",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_bug_02_and_inv_clu_03_hybrid_tp_stage_budget",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_bug_02_tp_stage_budget_no_fabricated_byte",
+      "production_target": "omlx/cluster/planner.py"
+    },
+    "INV-CLU-04": {
+      "category": "runtime",
+      "subsystem": "cluster",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_bug_01_and_inv_clu_04_proportional_layer_allocation",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_bug_01_allocate_layers_proportional",
+      "production_target": "omlx/cluster/planner.py"
+    },
+    "INV-AUTH-01": {
+      "category": "runtime",
+      "subsystem": "auth",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_auth_01_local_origin_and_cross_site_lockout",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_auth_01_local_origin_and_cross_site_lockout",
+      "production_target": "omlx/server.py"
+    },
+    "INV-Q1": {
+      "category": "quantization",
+      "subsystem": "sym_block_int",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_q1_sym_block_int_bitpacking_bijectivity",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q1_sym_block_int_bitpacking_bijectivity",
+      "production_target": "omlx/sym_block_int.py"
+    },
+    "INV-Q2": {
+      "category": "quantization",
+      "subsystem": "sym_block_int",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_q2_sym_scale_nonneg_zero_guard_and_symmetry",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q2_sym_scale_nonneg_zero_guard_and_symmetry",
+      "production_target": "omlx/sym_block_int.py"
+    },
+    "INV-Q3": {
+      "category": "quantization",
+      "subsystem": "sym_block_int",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_q3_fwht_128_involution_and_orthogonality",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q3_fwht_128_involution_and_orthogonality",
+      "production_target": "omlx/custom_kernels/quant_matmul/fast.py"
+    },
+    "INV-Q4": {
+      "category": "quantization",
+      "subsystem": "sym_block_int",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_bug_q1_and_inv_q4_sym_dequant_contiguity_and_nax_bounds",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_bug_q1_sym_dequant_noncontiguous",
+      "production_target": "omlx/custom_kernels/quant_matmul/fast.py"
+    },
+    "INV-Q5": {
+      "category": "quantization",
+      "subsystem": "sym_block_int",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_q5_sym_stacked_weights_homogeneity",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q5_sym_stacked_weights_homogeneity",
+      "production_target": "omlx/sym_block_int.py"
+    },
+    "INV-Q6": {
+      "category": "quantization",
+      "subsystem": "affine4",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_q6_affine_twos_complement_sign_extension_bijectivity",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q6_q7_q8_affine4_codec_invariants",
+      "production_target": "omlx/affine4.py"
+    },
+    "INV-Q7": {
+      "category": "quantization",
+      "subsystem": "affine4",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_q7_affine_asymmetric_scale_and_code_bounds",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q6_q7_q8_affine4_codec_invariants",
+      "production_target": "omlx/affine4.py"
+    },
+    "INV-Q8": {
+      "category": "quantization",
+      "subsystem": "affine4",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_q8_affine_mpp_tensorops_accumulator_headroom",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q6_q7_q8_affine4_codec_invariants",
+      "production_target": "omlx/affine4.py"
+    },
+    "INV-Q9": {
+      "category": "quantization",
+      "subsystem": "turboquant",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_bug_q2_and_inv_q9_turboquant_kv_invariants",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_bug_q2_turboquant_infer_head_dim",
+      "production_target": "omlx/turboquant_kv.py"
+    },
+    "INV-Q10": {
+      "category": "quantization",
+      "subsystem": "oq",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_q10_oq_mixed_bit_decoder_equivalence_and_bounds",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q10_q12_q15_q16_q18_oq_and_kernel_contracts",
+      "production_target": "omlx/oq.py"
+    },
+    "INV-Q11": {
+      "category": "quantization",
+      "subsystem": "oq",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_bug_q3_and_inv_q11_oq_q8_centering_exactness_and_layout",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_bug_q3_oq_a8_qmm_t_rejects_layout0_metadata",
+      "production_target": "omlx/custom_kernels/quant_matmul/fast.py"
+    },
+    "INV-Q12": {
+      "category": "quantization",
+      "subsystem": "oq",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_q12_oq_packed_linear_metadata_alignment",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q10_q12_q15_q16_q18_oq_and_kernel_contracts",
+      "production_target": "omlx/oq.py"
+    },
+    "INV-Q13": {
+      "category": "quantization",
+      "subsystem": "quant_matmul",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_bug_q4_and_inv_q13_t5_divmod_and_activation_type_safety",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_bug_q4_t5_qmv_bfloat16_ones",
+      "production_target": "omlx/custom_kernels/quant_matmul/fast.py"
+    },
+    "INV-Q14": {
+      "category": "quantization",
+      "subsystem": "quant_matmul",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_bug_q5_and_inv_q14_t5_wide_kernel_dispatch",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_bug_q5_t5_qmv_wide_m1",
+      "production_target": "omlx/custom_kernels/quant_matmul/fast.py"
+    },
+    "INV-Q15": {
+      "category": "quantization",
+      "subsystem": "quant_matmul",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_q15_sorted_gather_qmm_contiguous_runs_and_tiles",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q10_q12_q15_q16_q18_oq_and_kernel_contracts",
+      "production_target": "omlx/custom_kernels/quant_matmul/fast.py"
+    },
+    "INV-Q16": {
+      "category": "quantization",
+      "subsystem": "quant_matmul",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_q16_skinny_nax_split_and_5bit_packing",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q10_q12_q15_q16_q18_oq_and_kernel_contracts",
+      "production_target": "omlx/custom_kernels/quant_matmul/fast.py"
+    },
+    "INV-Q17": {
+      "category": "quantization",
+      "subsystem": "oq",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_bug_q6_and_inv_q17_block_fp8_padding",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_bug_q6_block_dequant_fp8_mxfp8_unaligned_cols",
+      "production_target": "omlx/oq.py"
+    },
+    "INV-Q18": {
+      "category": "quantization",
+      "subsystem": "quant_matmul",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_q18_split_n_affine_nax_tile_bounds",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q10_q12_q15_q16_q18_oq_and_kernel_contracts",
+      "production_target": "omlx/custom_kernels/quant_matmul/fast.py"
+    },
+    "INV-Q19": {
+      "category": "quantization",
+      "subsystem": "sym_block_int",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_q19_sym_gather_qmv_and_rmsnorm_fwht_bounds",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q19_q20_sym_gather_rmsnorm_and_hessian",
+      "production_target": "omlx/custom_kernels/quant_matmul/fast.py"
+    },
+    "INV-Q19B": {
+      "category": "quantization",
+      "subsystem": "oq",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_q19_oq_quantized_bytes_and_bpw_nonsingularity",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q19b_oq_quantized_bytes_and_bpw_nonsingularity",
+      "production_target": "omlx/oq.py"
+    },
+    "INV-Q20": {
+      "category": "quantization",
+      "subsystem": "sym_block_int",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_q20_hessian_coordinate_descent_monotonicity",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q19_q20_sym_gather_rmsnorm_and_hessian",
+      "production_target": "omlx/sym_block_int.py"
+    },
+    "INV-Q21": {
+      "category": "quantization",
+      "subsystem": "sym_block_int",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_q21_sym_moe_tile_scan_and_gather_qmm_nax_bounds",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q21_q22_sym_moe_nax_verify8_and_rmsnorm_a8",
+      "production_target": "omlx/custom_kernels/quant_matmul/fast.py"
+    },
+    "INV-Q22": {
+      "category": "quantization",
+      "subsystem": "sym_block_int",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_q22_sym_qmv_verify8_and_rmsnorm_a8_bounds",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q21_q22_sym_moe_nax_verify8_and_rmsnorm_a8",
+      "production_target": "omlx/custom_kernels/quant_matmul/fast.py"
+    },
+    "INV-Q23": {
+      "category": "quantization",
+      "subsystem": "sym_block_int",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_q23_full_h_scale_refit_and_knapsack_budget_invariants",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q23_full_h_scale_refit_and_knapsack_budget",
+      "production_target": "omlx/sym_block_int.py"
+    },
+    "INV-A1": {
+      "category": "api",
+      "subsystem": "api",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_bug_a1_and_inv_a1_thinking_parser_tags_and_finish",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_bug_a1_thinking_parser_mm_think_and_finish_buffer",
+      "production_target": "omlx/api/thinking.py"
+    },
+    "INV-A2": {
+      "category": "api",
+      "subsystem": "api",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_a2_leading_only_tags_done_monotonicity",
+      "live_test_node": null,
+      "production_target": "omlx/api/thinking.py"
+    },
+    "INV-A3": {
+      "category": "api",
+      "subsystem": "api",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_a3_tool_call_stream_filter_chunk_split_invariance",
+      "live_test_node": null,
+      "production_target": "omlx/api/tool_calling.py"
+    },
+    "INV-A4": {
+      "category": "api",
+      "subsystem": "api",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_bug_a2_and_inv_a4_tool_filter_eof_unwind_and_embedded_close",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_bug_a2_tool_call_filter_eof_unwind_recording",
+      "production_target": "omlx/api/tool_calling.py"
+    },
+    "INV-A5": {
+      "category": "api",
+      "subsystem": "api",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_a5_bounded_envelope_queue_and_index_bijection",
+      "live_test_node": null,
+      "production_target": "omlx/api/tool_calling.py"
+    },
+    "INV-A6": {
+      "category": "api",
+      "subsystem": "api",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_a6_naked_function_orphan_wrapper_suppression",
+      "live_test_node": null,
+      "production_target": "omlx/api/parser_tool_calls.py"
+    },
+    "INV-A7": {
+      "category": "api",
+      "subsystem": "api",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_a7_withheld_recovery_vs_incomplete_failure_mutex",
+      "live_test_node": null,
+      "production_target": "omlx/api/tool_calling.py"
+    },
+    "INV-A8": {
+      "category": "api",
+      "subsystem": "api",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_a8_gemma4_arg_transcoder_bounds_and_fallback_isolation",
+      "live_test_node": null,
+      "production_target": "omlx/api/parser_tool_calls.py"
+    },
+    "INV-A9": {
+      "category": "api",
+      "subsystem": "api",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_bug_a3_and_inv_a9_json_value_repair_trailing_escape",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_bug_a3_repair_json_value_trailing_backslash",
+      "production_target": "omlx/api/parser_tool_calls.py"
+    },
+    "INV-A10": {
+      "category": "api",
+      "subsystem": "api",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_bug_a4_and_inv_a10_stop_sequence_reasoning_transition",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_bug_a4_stop_string_on_closing_think_token",
+      "production_target": "omlx/api/thinking.py"
+    },
+    "INV-A11": {
+      "category": "api",
+      "subsystem": "api",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_a11_reasoning_aware_matcher_copy_and_reset",
+      "live_test_node": null,
+      "production_target": "omlx/api/thinking.py"
+    },
+    "INV-A12": {
+      "category": "api",
+      "subsystem": "api",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_a12_output_collector_conservation_and_stream_interval",
+      "live_test_node": null,
+      "production_target": "omlx/api/utils.py"
+    },
+    "INV-A13": {
+      "category": "api",
+      "subsystem": "api",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_a13_token_usage_conservation_and_anthropic_partition",
+      "live_test_node": null,
+      "production_target": "omlx/api/anthropic_utils.py"
+    },
+    "INV-A14": {
+      "category": "api",
+      "subsystem": "api",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_bug_a5_and_inv_a14_anthropic_sse_block_lifecycle",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_bug_a5_anthropic_adapter_stream_blocks",
+      "production_target": "omlx/api/anthropic_utils.py"
+    },
+    "INV-A15": {
+      "category": "api",
+      "subsystem": "api",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_bug_a6_and_inv_a15_responses_api_delta_done_equivalence",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_bug_a6_responses_api_delta_done_consistency",
+      "production_target": "omlx/api/responses_utils.py"
+    },
+    "INV-A16": {
+      "category": "api",
+      "subsystem": "api",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_a16_request_validation_and_body_limit",
+      "live_test_node": null,
+      "production_target": "omlx/api/body_limit.py"
+    },
+    "INV-A17": {
+      "category": "api",
+      "subsystem": "api",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_a17_reasoning_effort_harmony_normalization",
+      "live_test_node": null,
+      "production_target": "omlx/api/openai_models.py"
+    }
+  }
+}

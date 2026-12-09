@@ -3429,9 +3429,11 @@ class EnginePool:
         evicted_any = False
         evicted_count = 0
         reclaim_attempted = False
+        reclaim_freed = 0
         slots_exhausted = False
         slots_freed = 0
         ane_release_attempted = False
+        ane_freed = 0
         hot_cache_attempted = False
         hot_cache_released = False
         reason = str(getattr(eviction_request, "reason", "") or "")
@@ -3499,7 +3501,7 @@ class EnginePool:
                 if not recurring and not reclaim_attempted and mx.get_cache_memory():
                     # Pooled buffers cost nothing to return, so they go first.
                     reclaim_attempted = True
-                    await self._reclaim_pooled_buffers_for_prefill(
+                    reclaim_freed += await self._reclaim_pooled_buffers_for_prefill(
                         exclude_model_id, request_id
                     )
                     continue
@@ -3538,7 +3540,7 @@ class EnginePool:
                     # already tried to obtain headroom in a previous callback.
                     if recurring and not ane_release_attempted:
                         ane_release_attempted = True
-                        await self._release_ane_prefill_for_headroom(
+                        ane_freed += await self._release_ane_prefill_for_headroom(
                             exclude_model_id, request_id
                         )
                         # Re-measure regardless of the reported delta: the
@@ -3552,7 +3554,7 @@ class EnginePool:
                         # requesting engine's own MLX thread, then let the
                         # loop re-measure.
                         reclaim_attempted = True
-                        await self._reclaim_pooled_buffers_for_prefill(
+                        reclaim_freed += await self._reclaim_pooled_buffers_for_prefill(
                             exclude_model_id, request_id
                         )
                         # Re-measure regardless of the reported delta: the
@@ -3573,7 +3575,7 @@ class EnginePool:
                         # prefill instead of chunks collapsing to the floor.
                         # Banks come back at the model's next load.
                         ane_release_attempted = True
-                        await self._release_ane_prefill_for_headroom(
+                        ane_freed += await self._release_ane_prefill_for_headroom(
                             exclude_model_id, request_id
                         )
                         # Re-measure regardless of the reported delta, for
@@ -3591,7 +3593,13 @@ class EnginePool:
                         )
                     # The scheduler may still fit a smaller chunk.
                     _log_decision("insufficient_headroom")
-                    return evicted_any
+                    return (
+                        evicted_any
+                        or reclaim_freed > 0
+                        or slots_freed > 0
+                        or ane_freed > 0
+                        or hot_cache_released
+                    )
 
                 logger.info(
                     "Evicting idle model '%s' for prefill headroom on '%s' "
