@@ -1376,8 +1376,8 @@ def test_inv_a13_token_usage_conservation_and_anthropic_partition():
 
 
 def test_bug_a5_and_inv_a14_anthropic_sse_block_lifecycle():
-    """BUG-A5 (pre-fix sat) & INV-A14 (post-fix unsat): AnthropicAdapter block types & stop_reason."""
-    # (a) Pre-fix BUG-A5: AnthropicAdapter always opens block 0 as "text" and emits tool delta on it
+    """BUG-A5 (pre-fix sat) & INV-A14 (post-fix unsat): Anthropic SSE block types & stop_reason."""
+    # (a) Pre-fix BUG-A5: naive Anthropic SSE streaming always opens block 0 as "text" and emits tool delta on it
     s_pre = z3.Solver()
     has_tool_delta = z3.Bool("has_tool_delta")
     s_pre.add(has_tool_delta)
