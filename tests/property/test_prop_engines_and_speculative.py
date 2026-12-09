@@ -8,8 +8,9 @@ import base64
 import io
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
+import mlx.core as mx
 import numpy as np
 import pytest
 from hypothesis import assume, given, settings, strategies as st
@@ -34,6 +35,8 @@ from omlx.patches.mlx_lm_mtp.batch_generator import (
     _DepthController,
     _MtpParkState,
 )
+from omlx.patches.mlx_lm_mtp import batch_generator as mtp_bg
+from omlx.patches.mlx_lm_mtp import fused_batch as mtp_fused_batch
 from omlx.patches.mlx_lm_mtp.prompt_priming import _head_cache_arrays
 from omlx.patches.mlx_vlm_mtp._qwen35_vlm_shared import make_mtp_mlp
 from omlx.specprefill.draft import _last_reachable_boundary
@@ -634,3 +637,144 @@ def test_mtp_num_experts_factory_and_head_cache_arrays_invariants(
     collected = _head_cache_arrays([container])
     assert len(collected) == 1 + n_tuple_arrays
     assert all(isinstance(arr, mx.array) for arr in collected)
+
+
+@settings(max_examples=20)
+@given(
+    initial_dirs=st.lists(
+        st.text(alphabet="abcdef0123456789", min_size=1, max_size=6),
+        min_size=1,
+        max_size=3,
+        unique=True,
+    ),
+    updated_dirs=st.lists(
+        st.text(alphabet="ghijkl0123456789", min_size=1, max_size=6),
+        min_size=1,
+        max_size=3,
+        unique=True,
+    ),
+    pass_single_str=st.booleans(),
+    pinned=st.lists(
+        st.text(alphabet="mnopqr0123456789", min_size=1, max_size=6),
+        min_size=0,
+        max_size=2,
+        unique=True,
+    ),
+)
+def test_engine_pool_discover_models_rescans_current_directories(
+    initial_dirs: list[str],
+    updated_dirs: list[str],
+    pass_single_str: bool,
+    pinned: list[str],
+) -> None:
+    scanned_calls: list[list[Path]] = []
+
+    def _fake_discover(dirs, _gguf_root, _adapters):
+        scanned_calls.append(list(dirs))
+        return {}
+
+    pool = EnginePool()
+    with patch("omlx.model_discovery.discover_models_from_dirs", side_effect=_fake_discover):
+        first_arg = initial_dirs[0] if pass_single_str else initial_dirs
+        pool.discover_models(first_arg)
+        expected_first = [Path(initial_dirs[0])] if pass_single_str else [Path(d) for d in initial_dirs]
+        assert pool._model_dirs == expected_first
+
+        pool.discover_models(updated_dirs)
+        expected_updated = [Path(d) for d in updated_dirs]
+        assert pool._model_dirs == expected_updated
+
+        pool.discover_models(pinned_models=pinned)
+        assert pool._model_dirs == expected_updated
+        assert scanned_calls == [expected_first, expected_updated, expected_updated]
+
+
+@settings(max_examples=20)
+@given(
+    n_rows=st.integers(min_value=2, max_value=4),
+    n_active_jobs=st.integers(min_value=0, max_value=4),
+    predrafted=st.booleans(),
+)
+def test_mtp_fused_batch_skips_batched_draft_when_no_row_has_draft_job(
+    n_rows: int,
+    n_active_jobs: int,
+    predrafted: bool,
+) -> None:
+    active_jobs = min(n_active_jobs, n_rows)
+    draft_calls: list[list[object]] = []
+    discard_calls: list[int] = []
+
+    class _FakeDrafter:
+        context_copy = False
+
+        def draft(self, jobs: list[object]) -> None:
+            if not jobs:
+                raise ValueError("max() arg is an empty sequence")
+            draft_calls.append(list(jobs))
+
+        def predraft_batch(self, _items: list[object]) -> bool:
+            return predrafted
+
+        def adopt_predraft_batch(self, _states: list[object], _counts: list[int]) -> None:
+            pass
+
+        def discard_predraft(self) -> None:
+            discard_calls.append(1)
+
+    drafter = _FakeDrafter()
+    model = SimpleNamespace(_omlx_drafter=drafter)
+    batch = SimpleNamespace(
+        model=model,
+        prompt_cache=None,
+        _token_context=[[] for _ in range(n_rows)],
+        _omlx_mtp_batch_state=SimpleNamespace(),
+    )
+    rows = []
+    for i in range(n_rows):
+        row = SimpleNamespace(prompt_cache=[], _token_context=[[i]])
+        state = SimpleNamespace(
+            uid=i + 1,
+            next_main=mx.array([1], dtype=mx.int32),
+            drafts=mx.array([2], dtype=mx.int32),
+            copy_drafts=False,
+            boundary_emit_pending=False,
+        )
+        rows.append((i, row, state))
+
+    fake_cache = [SimpleNamespace(extract=lambda _idx: SimpleNamespace())]
+    logits = mx.zeros((n_rows, 2, 4), dtype=mx.float32)
+    hidden = mx.zeros((n_rows, 2, 4), dtype=mx.float32)
+    captured = [mx.zeros((n_rows, 2, 4), dtype=mx.float32)]
+
+    emitted = 0
+
+    def _fake_verify_cycle(row, state, **kwargs):
+        nonlocal emitted
+        jobs = kwargs.get("draft_jobs")
+        if jobs is not None and emitted < active_jobs:
+            emitted += 1
+            jobs.append((row, state, [mx.zeros((1, 1, 4))], mx.array([1]), None))
+        row.prompt_cache = []
+
+    replacements: dict[int, object] = {}
+    with (
+        patch.object(mtp_bg, "_merge_row_caches", return_value=fake_cache),
+        patch.object(mtp_bg, "_set_batched_mrope_deltas"),
+        patch.object(mtp_bg, "_set_singleton_mrope_delta"),
+        patch.object(mtp_bg, "_drafter_capture_ids", return_value=[]),
+        patch.object(mtp_bg, "_call_backbone_captured", return_value=(logits, hidden, None, captured)),
+        patch.object(mtp_bg, "_is_greedy", return_value=True),
+        patch.object(mtp_bg, "_proc_list", return_value=None),
+        patch.object(mtp_bg, "_run_verify_cycle_chain", side_effect=_fake_verify_cycle),
+        patch.object(mtp_bg, "_clear_rollback"),
+        patch.object(mtp_fused_batch, "_predraft_rows", return_value=predrafted),
+    ):
+        mtp_fused_batch._advance_group(batch, depth=1, rows=rows, replacements=replacements, cache=None)
+
+    if active_jobs == 0:
+        assert draft_calls == []
+        assert len(discard_calls) == (1 if predrafted else 0)
+    else:
+        if not predrafted:
+            assert len(draft_calls) == 1
+            assert len(draft_calls[0]) == active_jobs
