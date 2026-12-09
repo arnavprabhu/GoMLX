@@ -814,6 +814,7 @@ class GlobalSettingsRequest(BaseModel):
     log_level: str | None = None
     server_aliases: list[str] | None = None
     sse_keepalive_mode: str | None = None
+    json_keepalive_mode: str | None = None
     auto_start_on_launch: bool | None = None
     burst_decode_mode: str | None = None  # "off" / "light" / "balanced" / "aggressive"
     preserve_mid_system_cache: bool | None = None
@@ -4966,12 +4967,13 @@ def _global_settings_response(global_settings):
     server_dict = _copy_attrs(
         global_settings.server,
         (
-            "host", "port", "log_level", "sse_keepalive_mode",
+            "host", "port", "log_level", "sse_keepalive_mode", "json_keepalive_mode",
             "auto_start_on_launch", "burst_decode_mode", "max_audio_upload_size",
             "preserve_mid_system_cache", "gpu_keep_warm_interval",
             "gpu_keep_warm_idle_window", "distributed_inference_enabled",
         ),
         defaults={
+            "json_keepalive_mode": "off",
             "preserve_mid_system_cache": True,
             "gpu_keep_warm_interval": 0.5,
             "gpu_keep_warm_idle_window": 300.0,
@@ -5425,6 +5427,16 @@ async def update_global_settings(
             )
         global_settings.server.sse_keepalive_mode = request.sse_keepalive_mode
         runtime_applied.append("sse_keepalive_mode")
+    if request.json_keepalive_mode is not None:
+        valid_json_modes = {"off", "space"}
+        if request.json_keepalive_mode not in valid_json_modes:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid json_keepalive_mode: {request.json_keepalive_mode} "
+                f"(must be one of {sorted(valid_json_modes)})",
+            )
+        global_settings.server.json_keepalive_mode = request.json_keepalive_mode
+        runtime_applied.append("json_keepalive_mode")
     if request.burst_decode_mode is not None:
         if request.burst_decode_mode not in BURST_DECODE_MODES:
             raise HTTPException(

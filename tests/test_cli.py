@@ -1685,6 +1685,7 @@ class TestHasCliOverrides:
         ("field", "value"),
         [
             ("sse_keepalive_mode", "off"),
+            ("json_keepalive_mode", "space"),
             ("max_audio_upload_size", "250MB"),
             ("max_concurrent_requests", 2),
             ("paged_ssd_cache_dir", "/tmp/cache"),
@@ -1701,6 +1702,29 @@ class TestHasCliOverrides:
         from omlx.cli import _has_cli_overrides
 
         assert _has_cli_overrides(self._make_args(**{field: value})) is True
+
+    def test_json_keepalive_mode_cli_flag_overrides_settings(self, monkeypatch):
+        import sys
+
+        import omlx.cli as cli_mod
+        from omlx.settings import GlobalSettings
+
+        captured = {}
+
+        def _fake_serve(args):
+            captured["args"] = args
+
+        monkeypatch.setattr(cli_mod, "serve_command", _fake_serve)
+        monkeypatch.setattr(
+            sys, "argv", ["omlx", "serve", "--json-keepalive-mode", "space"]
+        )
+        cli_mod.main()
+
+        args = captured["args"]
+        assert args.json_keepalive_mode == "space"
+        settings = GlobalSettings()
+        settings._apply_cli_overrides(args)
+        assert settings.server.json_keepalive_mode == "space"
 
     def test_api_key_alone_is_not_persisted(self):
         """A command-line secret must not be written to settings.json."""
