@@ -1109,3 +1109,72 @@ class TestPagedCacheManager:
 
         assert num_tokens == 0
         assert len(cached_blocks) == 0
+
+
+class TestPrecomputedBlockHashAndLocking:
+    """Verify find_cached_block and register_block_hash avoid hashing under _lock."""
+
+    def test_find_and_register_accept_precomputed_block_hash(self, monkeypatch):
+        import omlx.cache.paged_cache as paged_cache_mod
+
+        manager = PagedCacheManager(
+            block_size=4, max_blocks=16, model_name="test-model", initial_blocks=16
+        )
+        tokens = [10, 20, 30, 40]
+        precomputed = compute_block_hash(None, tokens, model_name="test-model")
+        block = manager.allocate_block()
+        assert block is not None
+
+        def fail_if_called(*args, **kwargs):
+            raise AssertionError("compute_block_hash should not be called")
+
+        monkeypatch.setattr(paged_cache_mod, "compute_block_hash", fail_if_called)
+
+        manager.register_block_hash(block, tokens, None, block_hash=precomputed)
+        found = manager.find_cached_block(tokens, None, block_hash=precomputed)
+
+        assert block.block_hash == precomputed
+        assert found is block
+
+    def test_find_and_register_compute_hash_outside_lock(self, monkeypatch):
+        import omlx.cache.paged_cache as paged_cache_mod
+
+        manager = PagedCacheManager(
+            block_size=4, max_blocks=16, model_name="test-model", initial_blocks=16
+        )
+
+        class TrackingLock:
+            def __init__(self, inner):
+                self._inner = inner
+                self.held = False
+
+            def __enter__(self):
+                self._inner.__enter__()
+                self.held = True
+                return self
+
+            def __exit__(self, *exc):
+                self.held = False
+                return self._inner.__exit__(*exc)
+
+        tracker = TrackingLock(manager._lock)
+        manager._lock = tracker
+
+        observed_lock_states = []
+        real_compute = paged_cache_mod.compute_block_hash
+
+        def spy_compute(*args, **kwargs):
+            observed_lock_states.append(tracker.held)
+            return real_compute(*args, **kwargs)
+
+        monkeypatch.setattr(paged_cache_mod, "compute_block_hash", spy_compute)
+
+        block = manager.allocate_block()
+        assert block is not None
+        tokens = [1, 2, 3, 4]
+        manager.register_block_hash(block, tokens, None)
+        found = manager.find_cached_block(tokens, None)
+
+        assert found is block
+        assert observed_lock_states == [False, False]
+

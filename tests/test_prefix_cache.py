@@ -5548,3 +5548,226 @@ def test_restore_pool_flush_raises_failed_command_buffer(monkeypatch):
     )
     with pytest.raises(RuntimeError, match="GPU Hang"):
         BlockAwarePrefixCache._flush_restore_pool_if_over(1)
+
+
+def test_store_cache_hashes_once_per_block_caches_seq_len_and_batches_eval(
+    tmp_path, monkeypatch
+):
+    """store_cache hashes once/block, computes seq_len once, and batches mx.eval."""
+    mx = pytest.importorskip("mlx.core")
+    import omlx.cache.paged_cache as paged_cache_mod
+    import omlx.cache.paged_ssd_cache as ssd_cache_mod
+
+    block_size = 4
+    num_blocks = 20
+    total_tokens = block_size * num_blocks
+    tokens = list(range(total_tokens))
+
+    ssd = PagedSSDCacheManager(
+        cache_dir=tmp_path / "ssd",
+        max_size_bytes=128 << 20,
+        hot_cache_max_bytes=128 << 20,
+        hot_cache_only=True,
+        expected_model_name="test-model",
+    )
+    paged = PagedCacheManager(
+        block_size=block_size,
+        max_blocks=64,
+        model_name="test-model",
+        initial_blocks=64,
+    )
+    cache = BlockAwarePrefixCache(
+        model=MockModel(num_layers=2),
+        paged_cache_manager=paged,
+        paged_ssd_cache_manager=ssd,
+    )
+
+    k = mx.arange(1 * 2 * total_tokens * 4, dtype=mx.float16).reshape(
+        1, 2, total_tokens, 4
+    )
+    v = k + 1
+    mx.eval(k, v)
+    cache_data = [
+        {"state": (k, v), "cache_type": "KVCache", "class_name": "KVCache", "meta_state": (total_tokens,)},
+        {"state": (k, v), "cache_type": "KVCache", "class_name": "KVCache", "meta_state": (total_tokens,)},
+    ]
+
+    hash_calls = 0
+    real_compute_hash = paged_cache_mod.compute_block_hash
+
+    def spy_compute_hash(*args, **kwargs):
+        nonlocal hash_calls
+        hash_calls += 1
+        return real_compute_hash(*args, **kwargs)
+
+    seq_len_calls = 0
+    real_get_seq_len = cache._get_cache_seq_len
+
+    def spy_get_seq_len(*args, **kwargs):
+        nonlocal seq_len_calls
+        seq_len_calls += 1
+        return real_get_seq_len(*args, **kwargs)
+
+    eval_calls = 0
+    real_eval = ssd_cache_mod.mx.eval
+
+    def spy_eval(*args, **kwargs):
+        nonlocal eval_calls
+        eval_calls += 1
+        return real_eval(*args, **kwargs)
+
+    monkeypatch.setattr(paged_cache_mod, "compute_block_hash", spy_compute_hash)
+    monkeypatch.setattr(prefix_cache_module, "compute_block_hash", spy_compute_hash)
+    monkeypatch.setattr(cache, "_get_cache_seq_len", spy_get_seq_len)
+    monkeypatch.setattr(ssd_cache_mod.mx, "eval", spy_eval)
+
+    try:
+        table = cache.store_cache("req-fresh", tokens, cache_data)
+        assert table is not None
+        assert len(table.block_ids) == num_blocks
+        assert hash_calls == num_blocks
+        assert seq_len_calls == 1
+        assert eval_calls == 2  # 16 + 4
+
+        # Second store hits deduplication on all blocks: 1 hash/block, 0 seq_len, 0 eval.
+        hash_calls = 0
+        seq_len_calls = 0
+        eval_calls = 0
+        dedup_table = cache.store_cache("req-dedup", tokens, cache_data)
+        assert dedup_table is not None
+        assert len(dedup_table.block_ids) == num_blocks
+        assert hash_calls == num_blocks
+        assert seq_len_calls == 0
+        assert eval_calls == 0
+    finally:
+        ssd.close()
+
+
+def test_store_cache_chunk_rollback_on_save_and_split_gdn_failure(
+    tmp_path, monkeypatch
+):
+    """Chunk failures roll back the failing block and all trailing blocks cleanly."""
+    mx = pytest.importorskip("mlx.core")
+
+    block_size = 4
+    num_blocks = 5
+    total_tokens = block_size * num_blocks
+    tokens = list(range(total_tokens))
+
+    k = mx.zeros((1, 2, total_tokens, 4), dtype=mx.float16)
+    v = mx.zeros((1, 2, total_tokens, 4), dtype=mx.float16)
+    mx.eval(k, v)
+    cache_data = [
+        {"state": (k, v), "cache_type": "KVCache", "class_name": "KVCache", "meta_state": (total_tokens,)}
+    ]
+
+    # Case 1: save_blocks fails at index 2 of 5.
+    ssd = PagedSSDCacheManager(
+        cache_dir=tmp_path / "ssd_fail",
+        max_size_bytes=64 << 20,
+        hot_cache_max_bytes=64 << 20,
+        hot_cache_only=True,
+        expected_model_name="test-model",
+    )
+    paged = PagedCacheManager(
+        block_size=block_size,
+        max_blocks=32,
+        model_name="test-model",
+        initial_blocks=32,
+    )
+    cache = BlockAwarePrefixCache(
+        model=MockModel(num_layers=1),
+        paged_cache_manager=paged,
+        paged_ssd_cache_manager=ssd,
+    )
+
+    enqueue_count = 0
+    real_enqueue = ssd._enqueue_prepared_block
+
+    def fail_third_enqueue(prepared, tensors_raw):
+        nonlocal enqueue_count
+        enqueue_count += 1
+        if enqueue_count == 3:
+            return False
+        return real_enqueue(prepared, tensors_raw)
+
+    monkeypatch.setattr(ssd, "_enqueue_prepared_block", fail_third_enqueue)
+    try:
+        table = cache.store_cache("req-fail-save", tokens, cache_data)
+        assert table is not None
+        assert len(table.block_ids) == 2
+        assert table.num_tokens == 2 * block_size
+        assert set(paged.allocated_blocks) == {0, *table.block_ids}
+        assert len(paged.cached_block_hash_to_block._cache) == 2
+        assert ssd._stats["saves"] == 2
+    finally:
+        ssd.close()
+
+    # Case 2: split-GDN checkpoint commit fails at index 1 of 4 after save_blocks succeeds.
+    ssd2 = PagedSSDCacheManager(
+        cache_dir=tmp_path / "ssd_gdn",
+        max_size_bytes=64 << 20,
+        hot_cache_max_bytes=64 << 20,
+        hot_cache_only=False,
+        expected_model_name="test-model",
+        gdn_ssd_split_enabled=True,
+    )
+    paged2 = PagedCacheManager(
+        block_size=block_size,
+        max_blocks=32,
+        model_name="test-model",
+        initial_blocks=32,
+    )
+    cache2 = BlockAwarePrefixCache(
+        model=MockModel(num_layers=2),
+        paged_cache_manager=paged2,
+        paged_ssd_cache_manager=ssd2,
+        gdn_ssd_split_enabled=True,
+    )
+
+    class _FakeBoundaryProvider(dict):
+        def commit_gdn_checkpoint(self, *args, **kwargs):
+            return True
+
+    commit_calls = 0
+
+    def fail_second_commit(*args, **kwargs):
+        nonlocal commit_calls
+        commit_calls += 1
+        return commit_calls == 1
+
+    monkeypatch.setattr(cache2, "_commit_split_gdn_checkpoint", fail_second_commit)
+    arr_state = mx.zeros((1, 2, 4), dtype=mx.float16)
+    mx.eval(arr_state)
+    try:
+        table2 = cache2.store_cache(
+            "req-fail-gdn",
+            tokens[: 4 * block_size],
+            [
+                {
+                    "state": (k[:, :, : 4 * block_size, :], v[:, :, : 4 * block_size, :]),
+                    "cache_type": "KVCache",
+                    "class_name": "KVCache",
+                    "meta_state": (4 * block_size,),
+                },
+                {
+                    "state": (arr_state, arr_state),
+                    "cache_type": "ArraysCache",
+                    "class_name": "ArraysCache",
+                    "meta_state": (),
+                },
+            ],
+            boundary_snapshots=_FakeBoundaryProvider(),
+        )
+        assert table2 is not None
+        assert len(table2.block_ids) == 1
+        assert table2.num_tokens == block_size
+        assert set(paged2.allocated_blocks) == {0, *table2.block_ids}
+        assert len(paged2.cached_block_hash_to_block._cache) == 1
+        kept_hash = paged2.allocated_blocks[table2.block_ids[0]].block_hash
+        assert kept_hash is not None
+        assert ssd2.has_block(kept_hash)
+        assert len(ssd2._hot_cache) == 1
+    finally:
+        ssd2.close()
+
