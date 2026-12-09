@@ -401,6 +401,7 @@ class EngineEntry:
     is_helper: bool = False  # Speculative-decoding drafter (dFlash/Assistant/MTP)
     model_format: str | None = None  # "gguf": served by an external engine only
     source_path: str | None = None  # The GGUF file a generated folder links to
+    sym_block: dict | None = None  # GoMLX SymBlock quantization metadata
     engine: (
         BaseEngine
         | EmbeddingEngine
@@ -1659,6 +1660,7 @@ class EnginePool:
                 # update the pinned flag. Replacing an in-flight entry would
                 # orphan the engine the load attaches on completion (#2307).
                 existing.is_pinned = model_id in pinned_set
+                existing.sym_block = getattr(info, "sym_block", existing.sym_block)
             else:
                 # New or unloaded model: create fresh entry
                 self._entries[model_id] = EngineEntry(
@@ -1681,6 +1683,7 @@ class EnginePool:
                     is_helper=getattr(info, "is_helper", False),
                     model_format=getattr(info, "model_format", None),
                     source_path=getattr(info, "source_path", None),
+                    sym_block=getattr(info, "sym_block", None),
                     is_pinned=model_id in pinned_set,
                 )
 
@@ -5052,6 +5055,7 @@ class EnginePool:
                     "source_repo_id": e.source_repo_id,
                     "model_format": e.model_format,
                     "source_path": e.source_path,
+                    "sym_block": e.sym_block,
                     "last_access": e.last_access if e.last_access > 0 else None,
                 }
             )

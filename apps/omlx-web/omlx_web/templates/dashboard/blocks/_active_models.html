@@ -1,3 +1,4 @@
+{% import "components/ui.html" as ui %}
 <!-- Active Models -->
 {% macro stop_request_btn(req_expr) %}
 <button x-show="m.request_abort" @click="abortRequest(m.id, {{ req_expr }}.request_id)"
@@ -72,9 +73,11 @@
                                 <svg x-show="copied" x-cloak class="w-3.5 h-3.5" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>
                             </button>
                         </div>
-                        <div class="mt-1 flex flex-wrap items-center gap-1" x-show="m.cluster" x-cloak>
-                            <span class="badge bg-violet-50 text-violet-600 border-violet-200"
-                                  x-text="clusterBadgeLabel(m.cluster)"></span>
+                        <div class="mt-1 flex flex-wrap items-center gap-1" x-show="m.cluster || m.sym_block" x-cloak>
+                            {{ ui.sym_block_badge('m.sym_block') }}
+                            <span x-show="m.cluster"
+                                  class="badge bg-violet-50 text-violet-600 border-violet-200"
+                                  x-text="m.cluster ? clusterBadgeLabel(m.cluster) : ''"></span>
                             <span x-show="m.cluster?.live?.stale"
                                   class="badge bg-amber-50 text-amber-700 border-amber-200"
                                   x-text="window.t('cluster.badge.stale')"></span>
@@ -133,6 +136,8 @@
                             <svg x-show="!copied" class="w-3.5 h-3.5" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
                             <svg x-show="copied" x-cloak class="w-3.5 h-3.5" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>
                         </button>
+                        <!-- SymBlock badge -->
+                        {{ ui.sym_block_badge('m.sym_block') }}
                         <!-- Cluster badge -->
                         <template x-if="m.cluster">
                             <span class="flex items-center gap-1">
@@ -198,6 +203,7 @@
                         </div>
                     </div>
                 </div>
+                {{ ui.model_action_error('m.id', 'mt-2') }}
                 <!-- Prefill sub-rows -->
                 <template x-if="m.prefilling && m.prefilling.length > 0">
                     <div class="mt-2 ml-5 space-y-1.5">
