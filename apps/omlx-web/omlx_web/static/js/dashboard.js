@@ -1077,17 +1077,7 @@
             },
 
             trapDialogFocus(event) {
-                const dialog = event.currentTarget;
-                const controls = Array.from(dialog.querySelectorAll(
-                    'a[href], button, input, select, textarea, [tabindex]'
-                )).filter(el => el.tabIndex >= 0 && !el.matches(':disabled')
-                    && el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden');
-                const index = controls.indexOf(document.activeElement);
-                if (!controls.length || (event.shiftKey ? index <= 0 : index === controls.length - 1)) {
-                    event.preventDefault();
-                    const target = event.shiftKey ? controls.at(-1) : controls[0];
-                    (target || dialog.querySelector('[autofocus]')).focus();
-                }
+                window.omlxCommon.trapDialogFocus(event);
             },
 
             setSettingsTab(tab) {
@@ -1236,22 +1226,12 @@
                 this.setModelsTab('downloader');
             },
 
-           async checkForUpdate() {
-                try {
-                    const resp = await fetch('/admin/api/update-check');
-                    if (resp.ok) {
-                        const data = await resp.json();
-                        this.updateAvailable = data.update_available;
-                        this.latestVersion = data.latest_version;
-                        this.releaseUrl = data.release_url;
-                    }
-                } catch (e) {
-                    // Silently ignore - not critical
-                }
+            checkForUpdate() {
+                return window.omlxCommon.checkForUpdate(this);
             },
 
             startUpdateCheckTimer() {
-                this._updateCheckTimer = setInterval(() => this.checkForUpdate(), 3600000);
+                window.omlxCommon.startUpdateCheckTimer(this);
             },
 
             stopUpdateCheckTimer() {
@@ -5267,18 +5247,7 @@
             },
 
             _copyFallback(text) {
-                const textarea = document.createElement('textarea');
-                textarea.value = text;
-                textarea.style.position = 'fixed';
-                textarea.style.opacity = '0';
-                document.body.appendChild(textarea);
-                textarea.select();
-                try {
-                    document.execCommand('copy');
-                } catch (err) {
-                    console.error('Failed to copy:', err);
-                }
-                document.body.removeChild(textarea);
+                window.omlxCommon.copyFallback(text);
             },
 
             async logout() {
@@ -7378,9 +7347,7 @@
 
             // Theme select
             setTheme(theme) {
-                this.theme = theme;
-                localStorage.setItem(THEME_STORAGE_KEY, this.theme);
-                this.applyTheme();
+                window.omlxCommon.setTheme(this, theme, THEME_STORAGE_KEY);
             },
 
             setEnhancedReadability(enabled) {
@@ -7759,29 +7726,7 @@
             },
 
             applyTheme() {
-                // Clean up existing listener
-                if (this.systemThemeListener) {
-                    window.matchMedia('(prefers-color-scheme: dark)').removeEventListener('change', this.systemThemeListener);
-                    this.systemThemeListener = null;
-                }
-
-                if (this.theme === 'auto') {
-                    // Detect system theme
-                    const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-                    this.activeTheme = prefersDark ? 'dark' : 'light';
-                    document.documentElement.setAttribute('data-theme', this.activeTheme);
-
-                    // Add listener for system theme changes
-                    this.systemThemeListener = (e) => {
-                        this.activeTheme = e.matches ? 'dark' : 'light';
-                        document.documentElement.setAttribute('data-theme', this.activeTheme);
-                    };
-                    window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', this.systemThemeListener);
-                } else {
-                    // Use explicit theme
-                    this.activeTheme = this.theme;
-                    document.documentElement.setAttribute('data-theme', this.activeTheme);
-                }
+                window.omlxCommon.applyTheme(this);
             },
 
             // =================================================================

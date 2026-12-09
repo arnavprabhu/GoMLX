@@ -55,22 +55,9 @@
 
                         <!-- Language Section -->
                         <div id="settings-language" class="settings-section bg-white rounded-2xl border border-neutral-200 overflow-hidden">
-                            <div class="flex items-center justify-between px-6 py-4 bg-neutral-100 border-b border-neutral-200">
-                                <div class="flex items-center gap-3">
-                                    <i data-lucide="globe" class="w-4 h-4 text-neutral-500"></i>
-                                    <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('settings.language.section_label') }}</span>
-                                    <button type="button" @click="settingsCopyAnchor('settings-language')"
-                                            class="p-1 rounded-lg text-neutral-400 hover:text-neutral-700 hover:bg-neutral-200 transition-colors"
-                                            :title="settingsCopiedAnchor === 'settings-language' ? window.t('cluster.common.copied') : window.t('settings.sections.copy_link')"
-                                            :aria-label="window.t('settings.sections.copy_link')">
-                                        <i x-show="settingsCopiedAnchor !== 'settings-language'" data-lucide="link" class="w-3.5 h-3.5"></i>
-                                        <i x-show="settingsCopiedAnchor === 'settings-language'" x-cloak data-lucide="check" class="w-3.5 h-3.5"></i>
-                                    </button>
-                                </div>
-                            </div>
+                            {{ ui.section_head('globe', 'settings.language.section_label', copy_id='settings-language') }}
                             <div class="divide-y divide-neutral-100">
-                                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
-                                    <label class="text-sm text-neutral-700">{{ t('settings.language.label') }}</label>
+                                {% call ui.setting_row('settings.language.label', gap='gap-2') %}
                                     <select x-model="globalSettings.ui.language"
                                             @change="if (!globalDefaultsPending) saveLanguage(globalSettings.ui.language)"
                                             class="px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
@@ -87,70 +74,36 @@
                                         <option value="cs">{{ t('settings.language.cs') }}</option>
                                         <option value="it">{{ t('settings.language.it') }}</option>
                                     </select>
-                                </div>
+                                {% endcall %}
                             </div>
                         </div>
 
                         <!-- Appearance Section -->
                         <div id="settings-appearance" class="settings-section bg-white rounded-2xl border border-neutral-200 overflow-hidden">
-                            <div class="flex items-center justify-between px-6 py-4 bg-neutral-100 border-b border-neutral-200">
-                                <div class="flex items-center gap-3">
-                                    <i data-lucide="sun-moon" class="w-4 h-4 text-neutral-500"></i>
-                                    <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('settings.sections.appearance') }}</span>
-                                    <button type="button" @click="settingsCopyAnchor('settings-appearance')"
-                                            class="p-1 rounded-lg text-neutral-400 hover:text-neutral-700 hover:bg-neutral-200 transition-colors"
-                                            :title="settingsCopiedAnchor === 'settings-appearance' ? window.t('cluster.common.copied') : window.t('settings.sections.copy_link')"
-                                            :aria-label="window.t('settings.sections.copy_link')">
-                                        <i x-show="settingsCopiedAnchor !== 'settings-appearance'" data-lucide="link" class="w-3.5 h-3.5"></i>
-                                        <i x-show="settingsCopiedAnchor === 'settings-appearance'" x-cloak data-lucide="check" class="w-3.5 h-3.5"></i>
-                                    </button>
-                                </div>
-                            </div>
+                            {{ ui.section_head('sun-moon', 'settings.sections.appearance', copy_id='settings-appearance') }}
                             <div class="divide-y divide-neutral-100">
-                                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
-                                    <label class="text-sm text-neutral-700">{{ t('chat.theme_label') }}</label>
+                                {% call ui.setting_row('chat.theme_label', gap='gap-2') %}
                                     {{ ui.segmented([('auto', t('navbar.theme.auto')), ('light', t('navbar.theme.light_mode')), ('dark', t('navbar.theme.dark_mode'))],
                                                     'theme', "setTheme('{value}')", aria_label=t('chat.theme_label')) }}
-                                </div>
-                                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
-                                    <label class="text-sm text-neutral-700">{{ t('settings.appearance.number_scale') }}</label>
+                                {% endcall %}
+                                {% call ui.setting_row('settings.appearance.number_scale', gap='gap-2') %}
                                     {{ ui.segmented([('compact', t('settings.appearance.number_scale_compact')),
                                                      ('exact', t('settings.appearance.number_scale_exact'))],
                                                     'statsNumberScale', "setStatsNumberScale('{value}')",
                                                     aria_label=t('settings.appearance.number_scale')) }}
-                                </div>
-                                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
-                                    <div>
-                                        <label class="text-sm text-neutral-700">{{ t('chat.enhanced_readability') }}</label>
-                                        <p class="text-xs text-neutral-400 mt-0.5">{{ t('chat.enhanced_readability_desc') }}</p>
-                                    </div>
-                                    {{ ui.switch('enhancedReadability', 'setEnhancedReadability(!enhancedReadability)', extra_cls='flex-shrink-0') }}
-                                </div>
+                                {% endcall %}
+                                {{ ui.setting_switch('chat.enhanced_readability', 'enhancedReadability', 'chat.enhanced_readability_desc', click_expr='setEnhancedReadability(!enhancedReadability)', extra_cls='flex-shrink-0') }}
                             </div>
                         </div>
 
                         <!-- Auth & Info Section -->
                         <div id="settings-auth" class="settings-section bg-white rounded-2xl border border-neutral-200 overflow-hidden">
-                            <div class="flex items-center justify-between px-6 py-4 bg-neutral-100 border-b border-neutral-200">
-                                <div class="flex items-center gap-3">
-                                    <i data-lucide="shield" class="w-4 h-4 text-neutral-500"></i>
-                                    <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('settings.auth.section_label') }}</span>
-                                    {{ ui.section_copy('settings-auth') }}
-                                </div>
-                            </div>
+                            {{ ui.section_head('shield', 'settings.auth.section_label', copy_id='settings-auth') }}
                             <div class="divide-y divide-neutral-100">
-                                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
-                                    <div>
-                                        <label class="text-sm text-neutral-700">{{ t('settings.auth.base_path') }}</label>
-                                        <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.auth.base_path_hint') }}</p>
-                                    </div>
+                                {% call ui.setting_row('settings.auth.base_path', 'settings.auth.base_path_hint', gap='gap-2') %}
                                     <span class="text-sm text-neutral-700 font-mono" x-text="globalSettings.base_path || '~/.omlx'"></span>
-                                </div>
-                                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
-                                    <div>
-                                        <label class="text-sm text-neutral-700">{{ t('settings.auth.api_key') }}</label>
-                                        <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.auth.api_key_hint') }}</p>
-                                    </div>
+                                {% endcall %}
+                                {% call ui.setting_row('settings.auth.api_key', 'settings.auth.api_key_hint', gap='gap-2') %}
                                     <div class="flex items-center gap-2">
                                         <input :type="showApiKey ? 'text' : 'password'"
                                                :value="apiKeyInputDisplay"
@@ -168,7 +121,7 @@
                                             </template>
                                         </button>
                                     </div>
-                                </div>
+                                {% endcall %}
                                 <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
                                     <div>
                                         <label class="text-sm text-neutral-700">{{ t('settings.auth.skip_verification') }}</label>
@@ -388,11 +341,7 @@
                                     </div>
                                     {{ ui.switch('globalSettings.huggingface.hf_cache_enabled', 'globalSettings.huggingface.hf_cache_enabled = !globalSettings.huggingface.hf_cache_enabled') }}
                                 </div>
-                                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 px-4 sm:px-6 py-4">
-                                    <div>
-                                        <label class="text-sm text-neutral-700">{{ t('settings.model.hf_token') }}</label>
-                                        <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.model.hf_token_hint') }}</p>
-                                    </div>
+                                {% call ui.setting_row('settings.model.hf_token', 'settings.model.hf_token_hint') %}
                                     <div class="flex items-center gap-2">
                                         <input type="password"
                                                x-model="hfTokenInput"
@@ -407,7 +356,7 @@
                                             {{ t('settings.model.hf_token_clear') }}
                                         </button>
                                     </div>
-                                </div>
+                                {% endcall %}
                             </div>
                         </div>
 
@@ -748,13 +697,7 @@
                                         </div>
                                     </div>
                                     <div class="divide-y divide-neutral-100">
-                                        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
-                                            <div class="flex-1 min-w-0">
-                                                <label class="text-sm text-neutral-700">{{ t('settings.advanced.distributed_inference_enabled') }}</label>
-                                                <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.advanced.distributed_inference_hint') }}</p>
-                                            </div>
-                                            {{ ui.switch('globalSettings.server.distributed_inference_enabled', 'globalSettings.server.distributed_inference_enabled = !globalSettings.server.distributed_inference_enabled', extra_cls='flex-shrink-0') }}
-                                        </div>
+                                        {{ ui.setting_switch('settings.advanced.distributed_inference_enabled', 'globalSettings.server.distributed_inference_enabled', 'settings.advanced.distributed_inference_hint', extra_cls='flex-shrink-0') }}
                                     </div>
 
                                     <!-- Performance subsection -->
@@ -765,11 +708,7 @@
                                         </div>
                                     </div>
                                     <div class="divide-y divide-neutral-100">
-                                        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
-                                            <div class="flex-1">
-                                                <label class="text-sm text-neutral-700">{{ t('settings.advanced.burst_decode') }}</label>
-                                                <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.advanced.burst_decode_hint') }}</p>
-                                            </div>
+                                        {% call ui.setting_row('settings.advanced.burst_decode', 'settings.advanced.burst_decode_hint', gap='gap-2') %}
                                             <select x-model="globalSettings.server.burst_decode_mode"
                                                     class="w-full sm:w-64 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
                                                 <option value="off">{{ t('settings.advanced.burst_decode_off') }}</option>
@@ -777,13 +716,9 @@
                                                 <option value="balanced">{{ t('settings.advanced.burst_decode_balanced') }}</option>
                                                 <option value="aggressive">{{ t('settings.advanced.burst_decode_aggressive') }}</option>
                                             </select>
-                                        </div>
+                                        {% endcall %}
                                         {{ ui.setting_switch('settings.advanced.preserve_mid_system_cache', 'globalSettings.server.preserve_mid_system_cache', 'settings.advanced.preserve_mid_system_cache_hint') }}
-                                        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
-                                            <div class="flex-1">
-                                                <label class="text-sm text-neutral-700">{{ t('settings.advanced.gpu_keep_warm_idle_window') }}</label>
-                                                <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.advanced.gpu_keep_warm_idle_window_hint') }}</p>
-                                            </div>
+                                        {% call ui.setting_row('settings.advanced.gpu_keep_warm_idle_window', 'settings.advanced.gpu_keep_warm_idle_window_hint', gap='gap-2') %}
                                             <select x-model.number="globalSettings.server.gpu_keep_warm_idle_window"
                                                     class="w-full sm:w-64 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
                                                 <option value="0">{{ t('settings.advanced.gpu_keep_warm_idle_window_off') }}</option>
@@ -798,7 +733,7 @@
                                                             x-text="window.t('settings.advanced.gpu_keep_warm_idle_window_custom').replace('{seconds}', globalSettings.server.gpu_keep_warm_idle_window)"></option>
                                                 </template>
                                             </select>
-                                        </div>
+                                        {% endcall %}
                                     </div>
 
                                     <!-- Cache subsection -->
@@ -826,29 +761,21 @@
                                         <p class="text-xs text-neutral-400 mt-1.5">{{ t('settings.advanced.gdn_cache_policy_hint') }}</p>
                                     </div>
                                     <div class="divide-y divide-neutral-100">
-                                        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
-                                            <div class="flex-1">
-                                                <label class="text-sm text-neutral-700">{{ t('settings.advanced.gdn_snapshot_storage') }}</label>
-                                                <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.advanced.gdn_snapshot_storage_hint') }}</p>
-                                            </div>
+                                        {% call ui.setting_row('settings.advanced.gdn_snapshot_storage', 'settings.advanced.gdn_snapshot_storage_hint', gap='gap-2') %}
                                             <select x-model="globalSettings.cache.gdn_snapshot_storage"
                                                     class="w-full sm:w-64 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
                                                 <option value="auto">{{ t('settings.advanced.gdn_snapshot_storage_auto') }}</option>
                                                 <option value="ssd_sidecar">{{ t('settings.advanced.gdn_snapshot_storage_ssd') }}</option>
                                                 <option value="embedded">{{ t('settings.advanced.gdn_snapshot_storage_embedded') }}</option>
                                             </select>
-                                        </div>
-                                        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
-                                            <div class="flex-1">
-                                                <label class="text-sm text-neutral-700">{{ t('settings.advanced.gdn_pending_write_limit') }}</label>
-                                                <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.advanced.gdn_pending_write_limit_hint') }}</p>
-                                            </div>
+                                        {% endcall %}
+                                        {% call ui.setting_row('settings.advanced.gdn_pending_write_limit', 'settings.advanced.gdn_pending_write_limit_hint', gap='gap-2') %}
                                             <input type="text"
                                                    x-model="globalSettings.cache.gdn_ssd_pending_max_size"
                                                    :disabled="globalSettings.cache.gdn_snapshot_storage === 'embedded' || globalSettings.cache.hot_cache_only || !globalSettings.cache.enabled"
                                                    placeholder="512MB"
                                                    class="w-full sm:w-64 px-3 py-2 text-sm text-right border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all font-mono text-xs disabled:opacity-50 disabled:cursor-not-allowed">
-                                        </div>
+                                        {% endcall %}
                                         <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
                                             <div class="flex-1">
                                                 <label class="text-sm text-neutral-700">{{ t('settings.advanced.gdn_sidecar_state_precision') }}</label>
@@ -880,16 +807,12 @@
                                         </div>
                                     </div>
                                     <div class="divide-y divide-neutral-100">
-                                        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
-                                            <div class="flex-1">
-                                                <label class="text-sm text-neutral-700">{{ t('settings.advanced.max_audio_upload_size') }}</label>
-                                                <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.advanced.max_audio_upload_size_hint') }}</p>
-                                            </div>
+                                        {% call ui.setting_row('settings.advanced.max_audio_upload_size', 'settings.advanced.max_audio_upload_size_hint', gap='gap-2') %}
                                             <input type="text"
                                                    x-model.trim="globalSettings.server.max_audio_upload_size"
                                                    placeholder="100MB"
                                                    class="w-full sm:w-64 px-3 py-2 text-sm text-right border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all font-mono text-xs">
-                                        </div>
+                                        {% endcall %}
                                     </div>
 
                                     <!-- Streaming subsection -->
@@ -900,18 +823,14 @@
                                         </div>
                                     </div>
                                     <div class="divide-y divide-neutral-100">
-                                        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
-                                            <div class="flex-1">
-                                                <label class="text-sm text-neutral-700">{{ t('settings.advanced.sse_keepalive_mode') }}</label>
-                                                <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.advanced.sse_keepalive_mode_hint') }}</p>
-                                            </div>
+                                        {% call ui.setting_row('settings.advanced.sse_keepalive_mode', 'settings.advanced.sse_keepalive_mode_hint', gap='gap-2') %}
                                             <select x-model="globalSettings.server.sse_keepalive_mode"
                                                     class="w-full sm:w-64 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
                                                 <option value="chunk">{{ t('settings.advanced.sse_keepalive_mode_chunk') }}</option>
                                                 <option value="comment">{{ t('settings.advanced.sse_keepalive_mode_comment') }}</option>
                                                 <option value="off">{{ t('settings.advanced.sse_keepalive_mode_off') }}</option>
                                             </select>
-                                        </div>
+                                        {% endcall %}
                                     </div>
                                 </div>
                             </div>
@@ -1239,13 +1158,7 @@
                             </div>
                         </div>
                         <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden">
-                            <div class="flex items-center justify-between px-6 py-4 bg-neutral-100 border-b border-neutral-200">
-                                <div class="flex items-center gap-3">
-                                    <i data-lucide="file-text" class="w-4 h-4 text-neutral-500"></i>
-                                    <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('settings.integrations.markitdown.section_label') }}</span>
-                                </div>
-                                <span class="badge bg-neutral-200 text-neutral-600 border-neutral-300">{{ t('settings.integrations.markitdown.formats_badge') }}</span>
-                            </div>
+                            {{ ui.section_head('file-text', 'settings.integrations.markitdown.section_label', badge_key='settings.integrations.markitdown.formats_badge', badge_cls='bg-neutral-200 text-neutral-600 border-neutral-300') }}
                             <div class="divide-y divide-neutral-100">
                                 {% call ui.setting_row('settings.integrations.markitdown.enabled', 'settings.integrations.markitdown.enabled_hint') %}
                                     {{ ui.switch('globalSettings.integrations.markitdown_enabled', 'globalSettings.integrations.markitdown_enabled = !globalSettings.integrations.markitdown_enabled; saveIntegrationSettings().then(() => loadModels())') }}
@@ -1307,29 +1220,13 @@
                                 <span class="badge bg-neutral-200 text-neutral-600 border-neutral-300 font-mono">macos-say</span>
                             </div>
                             <div class="divide-y divide-neutral-100">
-                                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 px-4 sm:px-6 py-4">
-                                    <div>
-                                        <label class="text-sm text-neutral-700">{{ t('settings.integrations.macos_say.enabled') }}</label>
-                                        <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.macos_say.enabled_hint') }}</p>
-                                    </div>
-                                    {{ ui.switch('globalSettings.integrations.macos_say_enabled', 'globalSettings.integrations.macos_say_enabled = !globalSettings.integrations.macos_say_enabled; saveIntegrationSettings()') }}
-                                </div>
+                                {{ ui.setting_switch('settings.integrations.macos_say.enabled', 'globalSettings.integrations.macos_say_enabled', 'settings.integrations.macos_say.enabled_hint', click_expr='globalSettings.integrations.macos_say_enabled = !globalSettings.integrations.macos_say_enabled; saveIntegrationSettings()', gap='gap-3') }}
                             </div>
                         </div>
                         <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden">
-                            <div class="flex items-center justify-between px-6 py-4 bg-neutral-100 border-b border-neutral-200">
-                                <div class="flex items-center gap-3">
-                                    <i data-lucide="globe" class="w-4 h-4 text-neutral-500"></i>
-                                    <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('settings.integrations.websearch.section_label') }}</span>
-                                </div>
-                                <span class="badge bg-neutral-200 text-neutral-600 border-neutral-300">{{ t('settings.integrations.websearch.providers_badge') }}</span>
-                            </div>
+                            {{ ui.section_head('globe', 'settings.integrations.websearch.section_label', badge_key='settings.integrations.websearch.providers_badge', badge_cls='bg-neutral-200 text-neutral-600 border-neutral-300') }}
                             <div class="divide-y divide-neutral-100">
-                                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 px-4 sm:px-6 py-4">
-                                    <div>
-                                        <label class="text-sm text-neutral-700">{{ t('settings.integrations.websearch.provider') }}</label>
-                                        <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.websearch.provider_hint') }}</p>
-                                    </div>
+                                {% call ui.setting_row('settings.integrations.websearch.provider', 'settings.integrations.websearch.provider_hint') %}
                                     <select x-model="globalSettings.integrations.web_search_provider"
                                             @change="saveIntegrationSettings()"
                                             class="w-full sm:w-64 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
@@ -1339,7 +1236,7 @@
                                         <option value="brave">{{ t('settings.integrations.websearch.provider_brave') }}</option>
                                         <option value="searxng">{{ t('settings.integrations.websearch.provider_searxng') }}</option>
                                     </select>
-                                </div>
+                                {% endcall %}
                                 <div x-show="globalSettings.integrations.web_search_provider === 'ddgs_custom'"
                                      class="flex flex-col gap-3 px-4 sm:px-6 py-4">
                                     <div>
@@ -1382,29 +1279,21 @@
                                            placeholder="http://localhost:8888"
                                            class="w-full sm:w-64 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
                                 </div>
-                                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 px-4 sm:px-6 py-4">
-                                    <div>
-                                        <label class="text-sm text-neutral-700">{{ t('settings.integrations.websearch.max_results') }}</label>
-                                        <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.websearch.max_results_hint') }}</p>
-                                    </div>
+                                {% call ui.setting_row('settings.integrations.websearch.max_results', 'settings.integrations.websearch.max_results_hint') %}
                                     <input type="number"
                                            min="1" max="10"
                                            x-model.number="globalSettings.integrations.web_search_max_results"
                                            @change="saveIntegrationSettings()"
                                            class="w-24 px-3 py-2 text-sm text-right border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
-                                </div>
-                                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 px-4 sm:px-6 py-4">
-                                    <div>
-                                        <label class="text-sm text-neutral-700">{{ t('settings.integrations.websearch.content_mode') }}</label>
-                                        <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.websearch.content_mode_hint') }}</p>
-                                    </div>
+                                {% endcall %}
+                                {% call ui.setting_row('settings.integrations.websearch.content_mode', 'settings.integrations.websearch.content_mode_hint') %}
                                     <select x-model="globalSettings.integrations.web_search_content_mode"
                                             @change="saveIntegrationSettings()"
                                             class="w-full sm:w-64 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
                                         <option value="snippet">{{ t('settings.integrations.websearch.content_mode_snippet') }}</option>
                                         <option value="full">{{ t('settings.integrations.websearch.content_mode_full') }}</option>
                                     </select>
-                                </div>
+                                {% endcall %}
                                 <div x-show="globalSettings.integrations.web_search_content_mode === 'full'"
                                      class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 px-4 sm:px-6 py-4">
                                     <div>

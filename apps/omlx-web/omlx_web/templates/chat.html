@@ -7251,18 +7251,7 @@
     },
 
     _copyFallback(text) {
-        const textarea = document.createElement('textarea');
-        textarea.value = text;
-        textarea.style.position = 'fixed';
-        textarea.style.opacity = '0';
-        document.body.appendChild(textarea);
-        textarea.select();
-        try {
-            document.execCommand('copy');
-        } catch (err) {
-            console.error('Failed to copy:', err);
-        }
-        document.body.removeChild(textarea);
+        window.omlxCommon.copyFallback(text);
     },
 
     _copyText(text) {
@@ -7944,18 +7933,7 @@
     },
 
     trapDialogFocus(event) {
-        const container = event.currentTarget;
-        const controls = Array.from(container.querySelectorAll(
-            'a[href], button, input, select, textarea, [tabindex]'
-        )).filter(el => el.tabIndex >= 0 && !el.matches(':disabled')
-            && el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden');
-        const index = controls.indexOf(document.activeElement);
-        if (!controls.length || index < 0
-            || (event.shiftKey ? index <= 0 : index === controls.length - 1)) {
-            event.preventDefault();
-            const target = event.shiftKey ? controls.at(-1) : controls[0];
-            (target || container).focus();
-        }
+        window.omlxCommon.trapDialogFocus(event);
     },
 
     // Enter sends; Shift+Enter makes a newline. On touch devices Enter always makes a
@@ -8339,27 +8317,15 @@
     },
 
     setTheme(theme) {
-        this.theme = theme;
-        localStorage.setItem(THEME_STORAGE_KEY, this.theme);
-        this.applyTheme();
+        window.omlxCommon.setTheme(this, theme, THEME_STORAGE_KEY);
     },
 
-    async checkForUpdate() {
-        try {
-            const resp = await fetch('/admin/api/update-check');
-            if (resp.ok) {
-                const data = await resp.json();
-                this.updateAvailable = data.update_available;
-                this.latestVersion = data.latest_version;
-                this.releaseUrl = data.release_url;
-            }
-        } catch (e) {
-            // Silently ignore - not critical
-        }
+    checkForUpdate() {
+        return window.omlxCommon.checkForUpdate(this);
     },
 
     startUpdateCheckTimer() {
-        this._updateCheckTimer = setInterval(() => this.checkForUpdate(), 3600000);
+        window.omlxCommon.startUpdateCheckTimer(this);
     },
 
     _finishThinkingState(chatId, stream, includeTokens = false) {
@@ -8384,29 +8350,7 @@
     },
 
     applyTheme() {
-        // Clean up existing listener
-        if (this.systemThemeListener) {
-            window.matchMedia('(prefers-color-scheme: dark)').removeEventListener('change', this.systemThemeListener);
-            this.systemThemeListener = null;
-        }
-
-        if (this.theme === 'auto') {
-            // Detect system theme
-            const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-            this.activeTheme = prefersDark ? 'dark' : 'light';
-
-            // Add listener for system theme changes
-            this.systemThemeListener = (e) => {
-                this.activeTheme = e.matches ? 'dark' : 'light';
-                this._applyActiveThemeDom();
-            };
-            window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', this.systemThemeListener);
-        } else {
-            // Use explicit theme
-            this.activeTheme = this.theme;
-        }
-
-        this._applyActiveThemeDom();
+        window.omlxCommon.applyTheme(this, () => this._applyActiveThemeDom());
     }
         };
     }
