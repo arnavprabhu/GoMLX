@@ -2535,5 +2535,8 @@
   "cluster.cuda_guide.windows_firewall": "在管理员权限的 PowerShell 中，允许这台 Mac 访问辅助设备。",
   "cluster.cuda_guide.windows_run": "在 PowerShell 中启动辅助设备。它会请求与这台 Mac 配对：在此页面输入其日志中的验证码。如果这台 Mac 有多个地址，请使用 PC 能访问的那个。",
   "cluster.cuda_guide.spark_run": "DGX OS 自带 Docker 和 NVIDIA Container Toolkit。启动辅助设备。它会出现在此页面上：点击其上的“配对”，并输入其日志中的验证码。",
-  "cluster.device_card.helper_ready": "{name} 可以加速这台 Mac 上模型的长提示词。"
+  "cluster.device_card.helper_ready": "{name} 可以加速这台 Mac 上模型的长提示词。",
+  "a11y.skip_to_main": "跳转到主要内容",
+  "navbar.primary_nav_label": "主导航",
+  "chat.sidebar_nav_label": "聊天记录"
 }

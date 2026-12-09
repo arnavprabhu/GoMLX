@@ -10,9 +10,9 @@
                     <div x-show="modelsTab === 'manager'" x-cloak>
                         <!-- Header -->
                         <div class="mb-8">
-                            <h2 class="text-xs font-bold uppercase tracking-widest text-neutral-400 mb-2">{{ t('models.manager.section_label') }}</h2>
+                            <p class="text-xs font-bold uppercase tracking-widest text-neutral-400 mb-2">{{ t('models.manager.section_label') }}</p>
                             <div class="flex items-center gap-3">
-                                <h3 class="text-2xl font-bold tracking-tight text-neutral-900">{{ t('models.manager.heading') }}</h3>
+                                <h2 class="text-2xl font-bold tracking-tight text-neutral-900">{{ t('models.manager.heading') }}</h2>
                                 <button @click="reloadModels()"
                                         :disabled="reloading"
                                         class="px-3 py-1.5 text-xs font-medium text-neutral-500 hover:text-neutral-700
@@ -208,9 +208,9 @@
                     <div x-show="modelsTab === 'downloader'" x-cloak>
                         <!-- Header -->
                         <div class="mb-8">
-                            <h2 class="text-xs font-bold uppercase tracking-widest text-neutral-400 mb-2">{{ t('models.downloader.section_label') }}</h2>
+                            <p class="text-xs font-bold uppercase tracking-widest text-neutral-400 mb-2">{{ t('models.downloader.section_label') }}</p>
                             <div class="flex items-center gap-3">
-                                <h3 class="text-2xl font-bold tracking-tight text-neutral-900">{{ t('models.downloader.heading') }}</h3>
+                                <h2 class="text-2xl font-bold tracking-tight text-neutral-900">{{ t('models.downloader.heading') }}</h2>
                                 <div class="relative group">
                                     <button @click="openHfMirrorModal()"
                                             class="p-1.5 rounded-lg text-neutral-400 hover:text-neutral-700 hover:bg-neutral-100 transition-all">
@@ -1042,8 +1042,8 @@
                          x-effect="quantFormat; symPreset; symQuantizeExperts; oqSelectedModelPath; oqLevel; oqPreserveNgram; oqApplyModelPolicy(); oqRefreshEstimate()">
                         <!-- Header -->
                         <div class="mb-8">
-                            <h2 class="text-xs font-bold uppercase tracking-widest text-neutral-400 mb-2">{{ t('models.oq.section_label') }}</h2>
-                            <h3 class="text-2xl font-bold tracking-tight text-neutral-900">{{ t('models.oq.heading') }}</h3>
+                            <p class="text-xs font-bold uppercase tracking-widest text-neutral-400 mb-2">{{ t('models.oq.section_label') }}</p>
+                            <h2 class="text-2xl font-bold tracking-tight text-neutral-900">{{ t('models.oq.heading') }}</h2>
                             <p class="text-sm text-neutral-500 mt-2">{{ t('models.oq.description') }}</p>
                         </div>
 
@@ -1389,7 +1389,7 @@
                                     :aria-expanded="oqAboutOpen.toString()"
                                     aria-controls="oq-about-panel">
                                 <div>
-                                    <h4 class="text-sm font-semibold text-neutral-700">{{ t('models.oq.about_heading') }}</h4>
+                                    <h3 class="text-sm font-semibold text-neutral-700">{{ t('models.oq.about_heading') }}</h3>
                                     <p class="mt-1 text-xs text-neutral-500">{{ t('models.oq.about_subtitle') }}</p>
                                 </div>
                                 <i data-lucide="chevron-down"
@@ -1402,7 +1402,7 @@
                                  x-transition
                                  class="px-6 py-5 border-t border-neutral-200 text-sm text-neutral-500 leading-relaxed space-y-6">
                                 <div>
-                                    <h4 class="text-lg font-bold text-neutral-800">{{ t('models.oq.about_universal_heading') }}</h4>
+                                    <h3 class="text-lg font-bold text-neutral-800">{{ t('models.oq.about_universal_heading') }}</h3>
                                     <blockquote class="mt-3 border-l-2 border-neutral-300 pl-4 text-neutral-600 italic font-semibold">
                                         <p>{{ t('models.oq.about_quote_1') }}</p>
                                         <p class="mt-1">{{ t('models.oq.about_quote_2') }}</p>
@@ -1411,12 +1411,12 @@
                                 </div>
 
                                 <div>
-                                    <h5 class="text-base font-bold text-neutral-700">{{ t('models.oq.about_mixed_heading') }}</h5>
+                                    <h4 class="text-base font-bold text-neutral-700">{{ t('models.oq.about_mixed_heading') }}</h4>
                                     <p class="mt-2">{{ t('models.oq.about_mixed_body') }}</p>
                                 </div>
 
                                 <div>
-                                    <h5 class="text-base font-bold text-neutral-700">{{ t('models.oq.about_standard_heading') }}</h5>
+                                    <h4 class="text-base font-bold text-neutral-700">{{ t('models.oq.about_standard_heading') }}</h4>
                                     <div class="mt-3 space-y-3">
                                         <div class="flex gap-3">
                                             <i data-lucide="activity" class="w-4 h-4 text-neutral-400 shrink-0 mt-0.5"></i>
@@ -1443,7 +1443,7 @@
                                 </div>
 
                                 <div>
-                                    <h5 class="text-base font-bold text-neutral-700">{{ t('models.oq.about_oqe_heading') }}</h5>
+                                    <h4 class="text-base font-bold text-neutral-700">{{ t('models.oq.about_oqe_heading') }}</h4>
                                     <p class="mt-2">{{ t('models.oq.about_oqe_body') }}</p>
                                     <div class="mt-3 overflow-x-auto">
                                         <table class="w-full text-xs">
@@ -1474,7 +1474,7 @@
                                 </div>
 
                                 <div>
-                                    <h5 class="text-base font-bold text-neutral-700">{{ t('models.oq.about_how_heading') }}</h5>
+                                    <h4 class="text-base font-bold text-neutral-700">{{ t('models.oq.about_how_heading') }}</h4>
                                     <div class="mt-3 space-y-3">
                                         <div class="flex gap-3">
                                             <span class="w-5 h-5 rounded-full bg-neutral-200 text-neutral-700 text-xs font-semibold inline-flex items-center justify-center shrink-0">1</span>
@@ -1515,17 +1515,17 @@
                     <div x-show="modelsTab === 'uploader'" x-cloak>
                         <!-- Header -->
                         <div class="mb-8">
-                            <h2 class="text-xs font-bold uppercase tracking-widest text-neutral-400 mb-2" x-text="window.t('models.uploader.section_label')"></h2>
-                            <h3 class="text-2xl font-bold tracking-tight text-neutral-900" x-text="window.t('models.uploader.heading')"></h3>
+                            <p class="text-xs font-bold uppercase tracking-widest text-neutral-400 mb-2" x-text="window.t('models.uploader.section_label')"></p>
+                            <h2 class="text-2xl font-bold tracking-tight text-neutral-900" x-text="window.t('models.uploader.heading')"></h2>
                             <p class="text-sm text-neutral-500 mt-2" x-text="window.t('models.uploader.description')"></p>
                         </div>
 
                         <!-- HF Credentials Card -->
                         <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden mb-6 p-6">
-                            <h4 class="text-sm font-semibold text-neutral-900 mb-4 flex items-center gap-2">
+                            <h3 class="text-sm font-semibold text-neutral-900 mb-4 flex items-center gap-2">
                                 <i data-lucide="key" class="w-4 h-4 text-neutral-400"></i>
                                 <span x-text="window.t('models.uploader.hf_token_label')"></span>
-                            </h4>
+                            </h3>
                             <p x-show="uploadTokenValidated" x-cloak class="flex items-center gap-2 text-sm text-green-700">
                                 <i data-lucide="check" class="w-4 h-4"></i>
                                 <span x-text="window.t('models.uploader.validated').replace('{username}', uploadHfUsername)"></span>
@@ -1556,11 +1556,11 @@
                         <div x-show="uploadTokenValidated" x-cloak>
                             <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden mb-6">
                                 <div class="px-4 sm:px-6 py-4 border-b border-neutral-100 flex items-center justify-between">
-                                    <h4 class="text-sm font-semibold text-neutral-900 flex items-center gap-2">
+                                    <h3 class="text-sm font-semibold text-neutral-900 flex items-center gap-2">
                                         <i data-lucide="package" class="w-4 h-4 text-neutral-400"></i>
                                         <span x-text="window.t('models.uploader.oq_models_label')"></span>
                                         <span class="text-xs font-normal text-neutral-400" x-text="'(' + uploadOqModels.length + ')'"></span>
-                                    </h4>
+                                    </h3>
                                     <button @click="loadUploadOqModels()"
                                             class="px-3 py-1.5 text-xs font-medium text-neutral-500 hover:text-neutral-700
                                                    hover:bg-neutral-100 rounded-lg transition-all flex items-center gap-1.5">
@@ -1597,10 +1597,10 @@
                         <div x-show="uploadTasks.length > 0" x-cloak>
                             <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden">
                                 <div class="px-4 sm:px-6 py-4 border-b border-neutral-100">
-                                    <h4 class="text-sm font-semibold text-neutral-900 flex items-center gap-2">
+                                    <h3 class="text-sm font-semibold text-neutral-900 flex items-center gap-2">
                                         <i data-lucide="list" class="w-4 h-4 text-neutral-400"></i>
                                         <span x-text="window.t('models.uploader.queue_section')"></span>
-                                    </h4>
+                                    </h3>
                                 </div>
                                 <template x-for="task in uploadTasks" :key="task.task_id">
                                     <div class="px-4 sm:px-6 py-4 border-b border-neutral-50 last:border-b-0">

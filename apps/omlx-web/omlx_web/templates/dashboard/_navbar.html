@@ -1,5 +1,5 @@
 {% import "components/ui.html" as ui %}
-    <nav class="w-full py-5 px-6 md:px-12 border-b border-neutral-100 bg-white sticky top-0 z-50">
+    <nav aria-label="{{ t('navbar.primary_nav_label') }}" class="w-full py-5 px-6 md:px-12 border-b border-neutral-100 bg-white sticky top-0 z-50">
         <div class="max-w-7xl mx-auto flex items-center relative">
             <!-- Logo -->
             <div class="flex items-center gap-2">
@@ -32,47 +32,49 @@
             </button>
 
             <!-- Center Navigation -->
-            <div class="hidden lg:flex items-center gap-1 bg-neutral-100 rounded-full p-1 absolute left-1/2 -translate-x-1/2"
-                 role="tablist" aria-label="{{ t('navbar.tablist_label') }}"
-                 @keydown="handleMainTabKeydown($event)">
-                <button
-                    @click="setMainTab('status')"
-                    id="tab-status"
-                    :aria-selected="mainTab === 'status'"
-                    :tabindex="mainTab === 'status' ? 0 : -1"
-                    role="tab"
-                    aria-controls="panel-status"
-                    :class="mainTab === 'status'
-                        ? 'bg-white text-neutral-900 shadow-sm'
-                        : 'text-neutral-600 hover:text-neutral-900'"
-                    class="px-4 py-1.5 rounded-full text-sm font-medium transition-all duration-200 flex items-center gap-1.5"
-                >
-                    <i data-lucide="bar-chart-3" class="w-4 h-4"></i>
-                    {{ t('navbar.tab.status') }}
-                </button>
-                <button
-                    x-show="globalSettings.server.distributed_inference_active"
-                    x-cloak
-                    @click="setMainTab('cluster')"
-                    role="tab"
-                    id="tab-cluster"
-                    aria-controls="panel-cluster"
-                    :aria-selected="mainTab === 'cluster'"
-                    :tabindex="mainTab === 'cluster' ? 0 : -1"
-                    :class="mainTab === 'cluster'
-                        ? 'bg-white text-neutral-900 shadow-sm'
-                        : 'text-neutral-600 hover:text-neutral-900'"
-                    class="px-4 py-1.5 rounded-full text-sm font-medium transition-all duration-200 flex items-center gap-1.5"
-                >
-                    <i data-lucide="network" class="w-4 h-4"></i>
-                    {{ t('navbar.tab.cluster') }}
-                </button>
-                <div class="relative" @mouseenter="modelsDropdown = true" @mouseleave="modelsDropdown = false"
-                     @focusin="modelsDropdown = true"
-                     @focusout="if (!$el.contains($event.relatedTarget)) modelsDropdown = false"
-                     @keydown.escape="modelsDropdown = false">
+            <div data-nav-pill
+                 class="hidden lg:flex items-center gap-1 bg-neutral-100 rounded-full p-1 absolute left-1/2 -translate-x-1/2"
+                 @keydown.escape="closeTabDropdowns(true)"
+                 @focusout="if (!$el.contains($event.relatedTarget)) closeTabDropdowns(false)">
+                <div class="flex items-center gap-1"
+                     role="tablist" aria-label="{{ t('navbar.tablist_label') }}"
+                     @keydown="handleMainTabKeydown($event)">
+                    <button
+                        @click="setMainTab('status')"
+                        id="tab-status"
+                        :aria-selected="mainTab === 'status'"
+                        :tabindex="mainTab === 'status' ? 0 : -1"
+                        role="tab"
+                        aria-controls="panel-status"
+                        :class="mainTab === 'status'
+                            ? 'bg-white text-neutral-900 shadow-sm'
+                            : 'text-neutral-600 hover:text-neutral-900'"
+                        class="px-4 py-1.5 rounded-full text-sm font-medium transition-all duration-200 flex items-center gap-1.5"
+                    >
+                        <i data-lucide="bar-chart-3" class="w-4 h-4"></i>
+                        {{ t('navbar.tab.status') }}
+                    </button>
+                    <button
+                        x-show="globalSettings.server.distributed_inference_active"
+                        x-cloak
+                        @click="setMainTab('cluster')"
+                        role="tab"
+                        id="tab-cluster"
+                        aria-controls="panel-cluster"
+                        :aria-selected="mainTab === 'cluster'"
+                        :tabindex="mainTab === 'cluster' ? 0 : -1"
+                        :class="mainTab === 'cluster'
+                            ? 'bg-white text-neutral-900 shadow-sm'
+                            : 'text-neutral-600 hover:text-neutral-900'"
+                        class="px-4 py-1.5 rounded-full text-sm font-medium transition-all duration-200 flex items-center gap-1.5"
+                    >
+                        <i data-lucide="network" class="w-4 h-4"></i>
+                        {{ t('navbar.tab.cluster') }}
+                    </button>
                     <button
                         @click="setMainTab('models')"
+                        @mouseenter="openTabDropdown('models', $el)"
+                        @mouseleave="scheduleCloseTabDropdown('models')"
                         role="tab"
                         id="tab-models"
                         aria-controls="panel-models"
@@ -83,43 +85,20 @@
                         :class="mainTab === 'models'
                             ? 'bg-white text-neutral-900 shadow-sm'
                             : 'text-neutral-600 hover:text-neutral-900'"
-                        class="px-4 py-1.5 rounded-full text-sm font-medium transition-all duration-200 flex items-center gap-1.5"
+                        class="relative px-4 py-1.5 rounded-full text-sm font-medium transition-all duration-200 flex items-center gap-1.5"
                     >
                         <i data-lucide="hard-drive-download" class="w-4 h-4"></i>
                         {{ t('navbar.tab.models') }}
+                        <span x-show="hfTasks.filter(t => t.status === 'downloading' || t.status === 'pending').length > 0"
+                              x-text="hfTasks.filter(t => t.status === 'downloading' || t.status === 'pending').length"
+                              aria-hidden="true"
+                              class="absolute -top-1 -right-1 w-4 h-4 bg-neutral-900 text-white text-caption font-bold rounded-full flex items-center justify-center pointer-events-none"
+                              x-cloak></span>
                     </button>
-                    <!-- Download count badge -->
-                    <span x-show="hfTasks.filter(t => t.status === 'downloading' || t.status === 'pending').length > 0"
-                          x-text="hfTasks.filter(t => t.status === 'downloading' || t.status === 'pending').length"
-                          class="absolute -top-1 -right-1 w-4 h-4 bg-neutral-900 text-white text-caption font-bold rounded-full flex items-center justify-center pointer-events-none"
-                          x-cloak></span>
-                    <!-- Dropdown menu -->
-                    {% call ui.dropdown_panel("modelsDropdown", "left-1/2 -translate-x-1/2 w-44") %}
-                        {% for tab_key, icon, label_key in [
-                            ('manager', 'hard-drive', 'navbar.dropdown.manager'),
-                            ('downloader', 'cloud-download', 'navbar.dropdown.downloader'),
-                            ('quantizer', 'sparkles', 'navbar.dropdown.quantizer'),
-                            ('uploader', 'cloud-upload', 'navbar.dropdown.uploader'),
-                        ] %}
-                        <button
-                            @click="setModelsTab('{{ tab_key }}'); modelsDropdown = false;"
-                            class="w-full px-4 py-2 text-left text-sm font-medium transition-colors duration-150 flex items-center gap-2 rounded-lg mx-auto"
-                            :class="mainTab === 'models' && modelsTab === '{{ tab_key }}'
-                                ? 'text-neutral-900 bg-neutral-100'
-                                : 'text-neutral-600 hover:text-neutral-900 hover:bg-neutral-50'"
-                        >
-                            <i data-lucide="{{ icon }}" class="w-3.5 h-3.5"></i>
-                            {{ t(label_key) }}
-                        </button>
-                        {% endfor %}
-                    {% endcall %}
-                </div>
-                <div class="relative" @mouseenter="settingsDropdown = true" @mouseleave="settingsDropdown = false"
-                     @focusin="settingsDropdown = true"
-                     @focusout="if (!$el.contains($event.relatedTarget)) settingsDropdown = false"
-                     @keydown.escape="settingsDropdown = false">
                     <button
                         @click="setMainTab('settings')"
+                        @mouseenter="openTabDropdown('settings', $el)"
+                        @mouseleave="scheduleCloseTabDropdown('settings')"
                         role="tab"
                         id="tab-settings"
                         aria-controls="panel-settings"
@@ -136,47 +115,25 @@
                         {{ t('navbar.tab.settings') }}
                         <i data-lucide="chevron-down" class="w-3 h-3 ml-0.5 opacity-50 hidden"></i>
                     </button>
-                    {% call ui.dropdown_panel("settingsDropdown", "left-1/2 -translate-x-1/2 w-52") %}
-                        {% for tab_key, icon, label_key in [
-                            ('global', 'globe', 'navbar.dropdown.global_settings'),
-                            ('models', 'cpu', 'navbar.dropdown.model_settings'),
-                            ('integrations', 'plug', 'navbar.dropdown.integration_settings'),
-                            ('theme', 'palette', 'navbar.dropdown.theme_settings'),
-                        ] %}
-                        <button
-                            @click="setSettingsTab('{{ tab_key }}'); settingsDropdown = false"
-                            class="w-full px-4 py-2 text-left text-sm font-medium transition-colors duration-150 flex items-center gap-2 rounded-lg mx-auto"
-                            :class="mainTab === 'settings' && activeTab === '{{ tab_key }}'
-                                ? 'text-neutral-900 bg-neutral-100'
-                                : 'text-neutral-600 hover:text-neutral-900 hover:bg-neutral-50'"
-                        >
-                            <i data-lucide="{{ icon }}" class="w-3.5 h-3.5"></i>
-                            {{ t(label_key) }}
-                        </button>
-                        {% endfor %}
-                    {% endcall %}
-                </div>
-                <button
-                    @click="setMainTab('logs')"
-                    role="tab"
-                    id="tab-logs"
-                    aria-controls="panel-logs"
-                    :aria-selected="mainTab === 'logs'"
-                    :tabindex="mainTab === 'logs' ? 0 : -1"
-                    :class="mainTab === 'logs'
-                        ? 'bg-white text-neutral-900 shadow-sm'
-                        : 'text-neutral-600 hover:text-neutral-900'"
-                    class="px-4 py-1.5 rounded-full text-sm font-medium transition-all duration-200 flex items-center gap-1.5"
-                >
-                    <i data-lucide="scroll-text" class="w-4 h-4"></i>
-                    {{ t('navbar.tab.logs') }}
-                </button>
-                <div class="relative" @mouseenter="benchDropdown = true" @mouseleave="benchDropdown = false"
-                     @focusin="benchDropdown = true"
-                     @focusout="if (!$el.contains($event.relatedTarget)) benchDropdown = false"
-                     @keydown.escape="benchDropdown = false">
+                    <button
+                        @click="setMainTab('logs')"
+                        role="tab"
+                        id="tab-logs"
+                        aria-controls="panel-logs"
+                        :aria-selected="mainTab === 'logs'"
+                        :tabindex="mainTab === 'logs' ? 0 : -1"
+                        :class="mainTab === 'logs'
+                            ? 'bg-white text-neutral-900 shadow-sm'
+                            : 'text-neutral-600 hover:text-neutral-900'"
+                        class="px-4 py-1.5 rounded-full text-sm font-medium transition-all duration-200 flex items-center gap-1.5"
+                    >
+                        <i data-lucide="scroll-text" class="w-4 h-4"></i>
+                        {{ t('navbar.tab.logs') }}
+                    </button>
                     <button
                         @click="setMainTab('bench')"
+                        @mouseenter="openTabDropdown('bench', $el)"
+                        @mouseleave="scheduleCloseTabDropdown('bench')"
                         role="tab"
                         id="tab-bench"
                         aria-controls="panel-bench"
@@ -192,18 +149,106 @@
                         <i data-lucide="gauge" class="w-4 h-4"></i>
                         {{ t('navbar.tab.bench') }}
                     </button>
-                    <div
-                        x-show="benchDropdown"
-                        x-transition:enter="transition ease-out duration-150"
-                        x-transition:enter-start="opacity-0 translate-y-1"
-                        x-transition:enter-end="opacity-100 translate-y-0"
-                        x-transition:leave="transition ease-in duration-100"
-                        x-transition:leave-start="opacity-100 translate-y-0"
-                        x-transition:leave-end="opacity-0 translate-y-1"
-                        class="absolute left-1/2 -translate-x-1/2 mt-1.5 w-44 bg-white rounded-xl shadow-lg border border-neutral-200 py-1.5 z-[60]"
-                        x-cloak
-                    >
+                </div>
+                <a
+                    href="/admin/chat"
+                    class="px-4 py-1.5 rounded-full text-sm font-medium transition-all duration-200 flex items-center gap-1.5 text-neutral-600 hover:text-neutral-900"
+                >
+                    <i data-lucide="message-circle" class="w-4 h-4"></i>
+                    {{ t('navbar.tab.chat') }}
+                </a>
+
+                <!-- Sub-tab dropdown panels (siblings outside role="tablist") -->
+                <div
+                    id="models-dropdown-menu"
+                    x-show="modelsDropdown"
+                    x-transition:enter="transition ease-out duration-150"
+                    x-transition:enter-start="opacity-0 translate-y-1"
+                    x-transition:enter-end="opacity-100 translate-y-0"
+                    x-transition:leave="transition ease-in duration-100"
+                    x-transition:leave-start="opacity-100 translate-y-0"
+                    x-transition:leave-end="opacity-0 translate-y-1"
+                    @mouseenter="cancelCloseTabDropdown()"
+                    @mouseleave="scheduleCloseTabDropdown('models')"
+                    :style="`left: ${tabDropdownLeft.models}px`"
+                    class="absolute top-full pt-1.5 -translate-x-1/2 w-44 z-[60]"
+                    x-cloak
+                >
+                    <div class="bg-white rounded-xl shadow-lg border border-neutral-200 py-1.5">
+                        {% for tab_key, icon, label_key in [
+                            ('manager', 'hard-drive', 'navbar.dropdown.manager'),
+                            ('downloader', 'cloud-download', 'navbar.dropdown.downloader'),
+                            ('quantizer', 'sparkles', 'navbar.dropdown.quantizer'),
+                            ('uploader', 'cloud-upload', 'navbar.dropdown.uploader'),
+                        ] %}
                         <button
+                            type="button"
+                            @click="setModelsTab('{{ tab_key }}'); modelsDropdown = false;"
+                            class="w-full px-4 py-2 text-left text-sm font-medium transition-colors duration-150 flex items-center gap-2 rounded-lg mx-auto"
+                            :class="mainTab === 'models' && modelsTab === '{{ tab_key }}'
+                                ? 'text-neutral-900 bg-neutral-100'
+                                : 'text-neutral-600 hover:text-neutral-900 hover:bg-neutral-50'"
+                        >
+                            <i data-lucide="{{ icon }}" class="w-3.5 h-3.5"></i>
+                            {{ t(label_key) }}
+                        </button>
+                        {% endfor %}
+                    </div>
+                </div>
+                <div
+                    id="settings-dropdown-menu"
+                    x-show="settingsDropdown"
+                    x-transition:enter="transition ease-out duration-150"
+                    x-transition:enter-start="opacity-0 translate-y-1"
+                    x-transition:enter-end="opacity-100 translate-y-0"
+                    x-transition:leave="transition ease-in duration-100"
+                    x-transition:leave-start="opacity-100 translate-y-0"
+                    x-transition:leave-end="opacity-0 translate-y-1"
+                    @mouseenter="cancelCloseTabDropdown()"
+                    @mouseleave="scheduleCloseTabDropdown('settings')"
+                    :style="`left: ${tabDropdownLeft.settings}px`"
+                    class="absolute top-full pt-1.5 -translate-x-1/2 w-52 z-[60]"
+                    x-cloak
+                >
+                    <div class="bg-white rounded-xl shadow-lg border border-neutral-200 py-1.5">
+                        {% for tab_key, icon, label_key in [
+                            ('global', 'globe', 'navbar.dropdown.global_settings'),
+                            ('models', 'cpu', 'navbar.dropdown.model_settings'),
+                            ('integrations', 'plug', 'navbar.dropdown.integration_settings'),
+                            ('theme', 'palette', 'navbar.dropdown.theme_settings'),
+                        ] %}
+                        <button
+                            type="button"
+                            @click="setSettingsTab('{{ tab_key }}'); settingsDropdown = false"
+                            class="w-full px-4 py-2 text-left text-sm font-medium transition-colors duration-150 flex items-center gap-2 rounded-lg mx-auto"
+                            :class="mainTab === 'settings' && activeTab === '{{ tab_key }}'
+                                ? 'text-neutral-900 bg-neutral-100'
+                                : 'text-neutral-600 hover:text-neutral-900 hover:bg-neutral-50'"
+                        >
+                            <i data-lucide="{{ icon }}" class="w-3.5 h-3.5"></i>
+                            {{ t(label_key) }}
+                        </button>
+                        {% endfor %}
+                    </div>
+                </div>
+                <div
+                    id="bench-dropdown-menu"
+                    x-show="benchDropdown"
+                    x-transition:enter="transition ease-out duration-150"
+                    x-transition:enter-start="opacity-0 translate-y-1"
+                    x-transition:enter-end="opacity-100 translate-y-0"
+                    x-transition:leave="transition ease-in duration-100"
+                    x-transition:leave-start="opacity-100 translate-y-0"
+                    x-transition:leave-end="opacity-0 translate-y-1"
+                    @mouseenter="cancelCloseTabDropdown()"
+                    @mouseleave="scheduleCloseTabDropdown('bench')"
+                    :style="`left: ${tabDropdownLeft.bench}px`"
+                    class="absolute top-full pt-1.5 -translate-x-1/2 w-44 z-[60]"
+                    x-cloak
+                >
+                    <div class="bg-white rounded-xl shadow-lg border border-neutral-200 py-1.5">
+                        <button
+                            type="button"
                             @click="setBenchTab('throughput'); benchDropdown = false;"
                             class="w-full px-4 py-2 text-left text-sm font-medium transition-colors duration-150 flex items-center gap-2 rounded-lg mx-auto"
                             :class="mainTab === 'bench' && benchTab === 'throughput'
@@ -214,6 +259,7 @@
                             {{ t('navbar.dropdown.performance') }}
                         </button>
                         <button
+                            type="button"
                             @click="setBenchTab('accuracy'); benchDropdown = false;"
                             class="w-full px-4 py-2 text-left text-sm font-medium transition-colors duration-150 flex items-center gap-2 rounded-lg mx-auto"
                             :class="mainTab === 'bench' && benchTab === 'accuracy'
@@ -224,6 +270,7 @@
                             {{ t('navbar.dropdown.accuracy') }}
                         </button>
                         <button
+                            type="button"
                             @click="setBenchTab('context'); benchDropdown = false;"
                             class="w-full px-4 py-2 text-left text-sm font-medium transition-colors duration-150 flex items-center gap-2 rounded-lg mx-auto"
                             :class="mainTab === 'bench' && benchTab === 'context'
@@ -235,13 +282,6 @@
                         </button>
                     </div>
                 </div>
-                <a
-                    href="/admin/chat"
-                    class="px-4 py-1.5 rounded-full text-sm font-medium transition-all duration-200 flex items-center gap-1.5 text-neutral-600 hover:text-neutral-900"
-                >
-                    <i data-lucide="message-circle" class="w-4 h-4"></i>
-                    {{ t('navbar.tab.chat') }}
-                </a>
             </div>
 
             <!-- Right: Customize Dashboard + Theme Select + Logout -->
