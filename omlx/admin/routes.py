@@ -10,6 +10,7 @@ This module provides HTTP routes for the admin panel including:
 
 import asyncio
 import copy
+import importlib
 import inspect
 import json
 import logging
@@ -192,6 +193,41 @@ from .recipe import (
 )
 
 logger = logging.getLogger(__name__)
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "REASONING_EFFORT_PROMPTS": (
+        "..patches.deepseek_v4.chat_template_v4",
+        "REASONING_EFFORT_PROMPTS",
+    ),
+    "checkpoint_has_bf16_leaves": (
+        "..utils.model_loading",
+        "checkpoint_has_bf16_leaves",
+    ),
+    "dflash_compatibility": (
+        "..utils.model_loading",
+        "dflash_compatibility",
+    ),
+}
+
+
+def _lazy_import(name: str):
+    if name in globals():
+        return globals()[name]
+    mod_name, attr_name = _LAZY_EXPORTS[name]
+    mod = importlib.import_module(mod_name, __package__)
+    val = getattr(mod, attr_name)
+    globals()[name] = val
+    return val
+
+
+def __getattr__(name: str):
+    if name in _LAZY_EXPORTS:
+        return _lazy_import(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_EXPORTS))
 
 PRESET_REMOTE_URL = "https://omlx.ai/assets/omlx_preset.json"
 
@@ -1120,9 +1156,9 @@ def _dflash_compat_for_model(model_info: dict) -> tuple[bool, str]:
     is_paro, paro_reason = _paroquant_compat_for_model(model_info)
     if is_paro and model_type not in _PAROQUANT_DFLASH_MODEL_TYPES:
         return False, paro_reason
-    from ..utils.model_loading import dflash_compatibility
-
-    return dflash_compatibility(model_type, model_info.get("engine_type"))
+    return _lazy_import("dflash_compatibility")(
+        model_type, model_info.get("engine_type")
+    )
 
 
 def _external_engines_for_model(engine_pool, model_info: dict, settings) -> list[dict]:
@@ -2428,9 +2464,7 @@ def reasoning_levels(model_info: dict) -> list[str]:
     elif model_type.startswith("deepseek_v41"):
         efforts = list(REASONING_EFFORT_MAPPINGS)
     elif model_type.startswith("deepseek_v4"):
-        from ..patches.deepseek_v4.chat_template_v4 import REASONING_EFFORT_PROMPTS
-
-        efforts = list(REASONING_EFFORT_PROMPTS)
+        efforts = list(_lazy_import("REASONING_EFFORT_PROMPTS"))
     elif model_type == "gpt_oss":
         # Harmony folds every level above "high" into "high".
         efforts = ["low", "medium", "high"]
@@ -2633,11 +2667,9 @@ async def list_models(is_admin: bool = Depends(require_admin)):
         moe_offload_supported, _ = moe_offload_compatibility(
             model_info.get("model_path") or ""
         )
-        from ..utils.model_loading import checkpoint_has_bf16_leaves
-
-        activation_fp16_supported = fp16_recast_gpu and checkpoint_has_bf16_leaves(
-            model_info.get("model_path") or ""
-        )
+        activation_fp16_supported = fp16_recast_gpu and _lazy_import(
+            "checkpoint_has_bf16_leaves"
+        )(model_info.get("model_path") or "")
         qwen4_ple_ssd_offload_supported = False
         qwen4_ple_ssd_offload_forced = False
         qwen4_resident_bytes = 0
