@@ -410,10 +410,11 @@
                             </div>
                             <p x-show="modelSettings.enable_thinking == null && modelSettings.thinking_default != null"
                                class="text-xs text-neutral-400" x-text="'{{ t('modal.model_settings.enable_thinking_default')|replace('\\', '\\\\')|replace("'", "\\'") }}'"></p>
-                            <p x-show="modelSettings.enable_thinking != null && modelSettings.thinking_default != null && modelSettings.enable_thinking !== modelSettings.thinking_default"
-                               class="text-xs text-amber-500 cursor-pointer hover:text-amber-700"
-                               @click="modelSettings.enable_thinking = null"
-                               x-text="'{{ t('modal.model_settings.enable_thinking_reset')|replace('\\', '\\\\')|replace("'", "\\'") }}'"></p>
+                            <button type="button"
+                                    x-show="modelSettings.enable_thinking != null && modelSettings.thinking_default != null && modelSettings.enable_thinking !== modelSettings.thinking_default"
+                                    class="block text-left bg-transparent border-0 p-0 text-xs text-amber-500 cursor-pointer hover:text-amber-700 rounded"
+                                    @click="modelSettings.enable_thinking = null"
+                                    x-text="'{{ t('modal.model_settings.enable_thinking_reset')|replace('\\', '\\\\')|replace("'", "\\'") }}'"></button>
                         </div>
                     </div>
                 </section>

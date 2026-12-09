@@ -183,25 +183,29 @@
                                                 <!-- Benchmarks grid -->
                                                 <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
                                                     <template x-for="b in group.benchmarks" :key="b.key">
-                                                        <div @click="accBenchmarks[b.key] = !accBenchmarks[b.key]"
-                                                             class="relative rounded-xl border-2 p-4 cursor-pointer transition-all select-none"
+                                                        <div class="relative rounded-xl border-2 p-4 transition-all select-none"
                                                              :class="accBenchmarks[b.key]
                                                                  ? 'border-neutral-900 bg-neutral-900 text-white shadow-md'
                                                                  : 'border-neutral-200 bg-white text-neutral-500 hover:border-neutral-300 hover:shadow-sm'">
-                                                            <!-- Check icon -->
-                                                            <div class="absolute top-2 right-2">
-                                                                <svg x-show="accBenchmarks[b.key]" class="w-4 h-4 text-white" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
-                                                            </div>
-                                                            <!-- Benchmark name -->
-                                                            <div class="text-lg font-bold mb-1" x-text="b.label"></div>
-                                                            <!-- Description -->
-                                                            <div class="text-caption mb-3 opacity-70" x-text="b.desc"></div>
+                                                            <button type="button"
+                                                                    @click="accBenchmarks[b.key] = !accBenchmarks[b.key]"
+                                                                    :aria-pressed="accBenchmarks[b.key] ? 'true' : 'false'"
+                                                                    class="block w-full text-left bg-transparent border-0 p-0 cursor-pointer text-inherit rounded before:content-[''] before:absolute before:inset-0 before:rounded-xl">
+                                                                <!-- Check icon -->
+                                                                <span class="absolute top-2 right-2" aria-hidden="true">
+                                                                    <svg x-show="accBenchmarks[b.key]" class="w-4 h-4 text-white" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+                                                                </span>
+                                                                <!-- Benchmark name -->
+                                                                <span class="block text-lg font-bold mb-1" x-text="b.label"></span>
+                                                                <!-- Description -->
+                                                                <span class="block text-caption mb-3 opacity-70" x-text="b.desc"></span>
+                                                            </button>
                                                             <!-- Sample size selector -->
                                                             <select x-model.number="accSampleSizes[b.key]"
                                                                     x-init="$nextTick(() => $el.value = accSampleSizes[b.key])"
-                                                                    @click.stop
                                                                     :disabled="!accBenchmarks[b.key]"
-                                                                    class="w-full px-2 py-1 text-xs rounded-lg border transition-all tabular-nums"
+                                                                    :aria-label="b.label + ' ' + window.t('acc_bench.config.samples_unit')"
+                                                                    class="relative z-10 w-full px-2 py-1 text-xs rounded-lg border transition-all tabular-nums"
                                                                     :class="accBenchmarks[b.key]
                                                                         ? 'bg-white/20 border-white/30 text-white disabled:opacity-40 [&>option]:text-neutral-900'
                                                                         : 'bg-neutral-50 border-neutral-200 text-neutral-600 disabled:opacity-40'">

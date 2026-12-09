@@ -83,18 +83,9 @@
                             <div x-show="hfModels.length > 0" class="overflow-x-auto">
                                 <!-- Table Header -->
                                 <div class="flex items-center gap-4 px-4 sm:px-6 py-3 bg-neutral-50 border-b border-neutral-200 text-xs font-bold uppercase tracking-wider text-neutral-500">
-                                    <div class="flex-1 min-w-0 flex items-center gap-1 cursor-pointer hover:text-neutral-700 select-none" @click="toggleManagerSort('name')">
-                                        {{ t('models.manager.table.model') }}
-                                        <span x-show="managerSortBy === 'name'" x-text="managerSortOrder === 'asc' ? '▲' : '▼'" class="text-caption"></span>
-                                    </div>
-                                    <div class="hidden sm:flex w-24 text-center items-center justify-center gap-1 cursor-pointer hover:text-neutral-700 select-none" @click="toggleManagerSort('type')">
-                                        {{ t('models.manager.table.type') }}
-                                        <span x-show="managerSortBy === 'type'" x-text="managerSortOrder === 'asc' ? '▲' : '▼'" class="text-caption"></span>
-                                    </div>
-                                    <div class="hidden sm:flex w-24 text-center items-center justify-center gap-1 cursor-pointer hover:text-neutral-700 select-none" @click="toggleManagerSort('size')">
-                                        {{ t('models.manager.table.size') }}
-                                        <span x-show="managerSortBy === 'size'" x-text="managerSortOrder === 'asc' ? '▲' : '▼'" class="text-caption"></span>
-                                    </div>
+                                    {{ ui.sort_button('name', t('models.manager.table.model'), 'toggleManagerSort', 'managerSortBy', 'managerSortOrder', 'flex-1 min-w-0 flex items-center gap-1 text-left') }}
+                                    {{ ui.sort_button('type', t('models.manager.table.type'), 'toggleManagerSort', 'managerSortBy', 'managerSortOrder', 'hidden sm:flex w-24 text-center items-center justify-center gap-1') }}
+                                    {{ ui.sort_button('size', t('models.manager.table.size'), 'toggleManagerSort', 'managerSortBy', 'managerSortOrder', 'hidden sm:flex w-24 text-center items-center justify-center gap-1') }}
                                     <div class="w-20 text-center"></div>
                                 </div>
 

@@ -130,3 +130,116 @@ def test_toggle_controls_expose_their_state():
             f"{page.relative_to(ROOT)} {' '.join(tag.split())}" for tag in tags
         ]
     assert not unexposed, "state is not exposed for:\n" + "\n".join(unexposed)
+
+
+def test_shared_sort_macros_render_native_buttons():
+    ui = (ROOT / "omlx_web/templates/components/ui.html").read_text(encoding="utf-8")
+    models = (ROOT / "omlx_web/templates/dashboard/_models.html").read_text(
+        encoding="utf-8"
+    )
+    settings = (ROOT / "omlx_web/templates/dashboard/_settings.html").read_text(
+        encoding="utf-8"
+    )
+
+    assert ":aria-sort=" in ui
+    assert 'macro sort_button(' in ui
+    assert '<button type="button" @click="toggleTableSort(' in ui
+    assert "{{ ui.sort_button('name'" in models
+    assert "{{ ui.sort_button('type'" in models
+    assert "{{ ui.sort_button('size'" in models
+    assert not re.search(r"<div\b[^>]*toggleManagerSort", models)
+    assert "{{ ui.sort_button(sort_col," in settings
+    assert not re.search(r"<div\b[^>]*toggleSort\(", settings)
+
+
+def test_remediated_clickables_use_native_buttons():
+    settings = (ROOT / "omlx_web/templates/dashboard/_settings.html").read_text(
+        encoding="utf-8"
+    )
+    modal = (
+        ROOT / "omlx_web/templates/dashboard/_modal_model_settings.html"
+    ).read_text(encoding="utf-8")
+    bench = (ROOT / "omlx_web/templates/dashboard/_bench_accuracy.html").read_text(
+        encoding="utf-8"
+    )
+    chat = (ROOT / "omlx_web/templates/chat.html").read_text(encoding="utf-8")
+
+    # Inline cache edits and reset thinking control
+    assert re.search(r'<button type="button"[^>]*editingHotCache = true', settings)
+    assert re.search(r'<button type="button"[^>]*editingCache = true', settings)
+    assert not re.search(r"<span\b[^>]*editing(?:Hot)?Cache = true", settings)
+    assert re.search(
+        r'<button type="button"[^>]*modelSettings\.enable_thinking = null',
+        modal,
+        re.DOTALL,
+    )
+    assert not re.search(
+        r"<p\b[^>]*modelSettings\.enable_thinking = null", modal, re.DOTALL
+    )
+
+    # Benchmark card uses sibling button with aria-pressed and z-10 select
+    bench_btn = re.search(
+        r'<button type="button"[^>]*accBenchmarks\[b\.key\] = !accBenchmarks\[b\.key\][^>]*>',
+        bench,
+        re.DOTALL,
+    )
+    assert bench_btn is not None
+    assert ":aria-pressed=" in bench_btn.group(0)
+    assert not re.search(
+        r"<div\b[^>]*accBenchmarks\[b\.key\] = !accBenchmarks\[b\.key\]", bench
+    )
+    select_start = bench.index('<select x-model.number="accSampleSizes[b.key]"')
+    select_end = bench.index("</select>", select_start)
+    assert "relative z-10" in bench[select_start:select_end]
+
+    # Chat controls: conversation row, thinking headers, timeline dots, profile rows
+    assert not re.search(r"<div\b[^>]*loadChat\(chat\.id\)", chat)
+    assert re.search(r'<button type="button"[^>]*@click="loadChat\(chat\.id\)"', chat)
+    assert not re.search(r'<div\b[^>]*class="thinking-header"', chat)
+    assert len(re.findall(r'<button type="button"[^>]*class="thinking-header"', chat)) == 4
+    timeline_btn = re.search(
+        r'<button type="button"[^>]*@click="scrollToMessage\(dot\.index\)"[^>]*>',
+        chat,
+        re.DOTALL,
+    )
+    assert timeline_btn is not None
+    assert "@focus=" in timeline_btn.group(0)
+    assert "@blur=" in timeline_btn.group(0)
+    assert ":aria-label=" in timeline_btn.group(0)
+    assert not re.search(r"<div\b[^>]*selectPromptProfile\(p\.name\)", chat)
+    assert re.search(
+        r'<button type="button"[^>]*@click="selectPromptProfile\(p\.name\)"[^>]*:aria-pressed=',
+        chat,
+        re.DOTALL,
+    )
+    assert not re.search(r"<div\b[^>]*selectProfileOption\('__custom__'\)", chat)
+    assert re.search(
+        r'<button type="button"[^>]*@click="selectProfileOption\(\'__custom__\'\)"[^>]*:aria-pressed=',
+        chat,
+        re.DOTALL,
+    )
+
+
+def test_chat_lightbox_images_are_wrapped_in_buttons_with_alt():
+    chat = (ROOT / "omlx_web/templates/chat.html").read_text(encoding="utf-8")
+    assert not re.search(r"<img\b[^>]*openImageModal", chat)
+    wrappers = re.findall(
+        r'<button type="button"[^>]*@click="openImageModal\(imgUrl\)"[^>]*>\s*<img\b[^>]*>',
+        chat,
+        re.DOTALL,
+    )
+    assert len(wrappers) == 2
+    for wrapper in wrappers:
+        assert ":aria-label=" in wrapper
+        assert 'alt=""' in wrapper
+
+
+def test_theme_preview_canvas_stays_aria_hidden_without_tabindex():
+    settings = (ROOT / "omlx_web/templates/dashboard/_settings.html").read_text(
+        encoding="utf-8"
+    )
+    canvas = re.search(r'<canvas\b[^>]*class="theme-preview"[^>]*>', settings, re.DOTALL)
+    assert canvas is not None
+    assert 'aria-hidden="true"' in canvas.group(0)
+    assert "tabindex" not in canvas.group(0)
+
