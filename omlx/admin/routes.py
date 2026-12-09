@@ -126,6 +126,7 @@ from ..settings import (
     burst_decode_env,
 )
 from ..utils import gpu_power
+from ._path_confinement import resolve_confined_model_path
 from ..utils.fatal import is_command_buffer_error
 from ..utils.hardware import (
     compute_owner_hash,
@@ -9385,6 +9386,16 @@ async def list_oq_models(is_admin: bool = Depends(require_admin)):
     return {"models": source_models, "all_models": all_models}
 
 
+def _get_configured_model_dirs() -> list[Path]:
+    if _oq_manager is not None:
+        return list(_oq_manager._model_dirs)
+    if _get_global_settings is not None:
+        global_settings = _get_global_settings()
+        if global_settings is not None:
+            return list(global_settings.get_effective_model_dirs())
+    return []
+
+
 @router.get("/api/oq/estimate")
 async def estimate_oq(
     model_path: str,
@@ -9401,6 +9412,23 @@ async def estimate_oq(
     is_admin: bool = Depends(require_admin),
 ):
     """Estimate effective bpw and output size for a model at given oQ or GoMLX preset."""
+    model_dirs = _get_configured_model_dirs()
+    try:
+        resolved_model = resolve_confined_model_path(
+            model_path, model_dirs, label="Model path"
+        )
+        resolved_assistant = (
+            resolve_confined_model_path(
+                mtp_assistant_model_path,
+                model_dirs,
+                label="Assistant model path",
+            )
+            if mtp_assistant_model_path
+            else None
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
     if quant_format == "gomlx_sym":
         from ..sym_block_int import PRESETS, estimate_sym_block_int
         from .oq_manager import _format_size
@@ -9413,7 +9441,7 @@ async def estimate_oq(
         try:
             est = await asyncio.to_thread(
                 estimate_sym_block_int,
-                model_path,
+                str(resolved_model),
                 sym_preset,
                 quantize_experts=sym_quantize_experts,
                 include_quantized=sym_include_quantized,
@@ -9432,13 +9460,15 @@ async def estimate_oq(
     try:
         result = await asyncio.to_thread(
             estimate_bpw_and_size,
-            model_path,
+            str(resolved_model),
             oq_level,
             preserve_mtp=preserve_mtp,
             preserve_ngram_table=preserve_ngram_table,
             text_only=text_only,
             dtype=dtype,
-            mtp_assistant_model_path=mtp_assistant_model_path,
+            mtp_assistant_model_path=(
+                str(resolved_assistant) if resolved_assistant is not None else ""
+            ),
         )
         return result
     except Exception as e:
@@ -9505,7 +9535,26 @@ async def start_oq_quantization(
                 status_code=400,
                 detail="Invalid imatrix_seq_length. Must be between 64 and 8192.",
             )
-    is_paro, _ = _paroquant_compat_for_model({"model_path": request.model_path})
+    try:
+        source = resolve_confined_model_path(
+            request.model_path, _oq_manager._model_dirs, label="Model path"
+        )
+        if request.sensitivity_model_path:
+            resolve_confined_model_path(
+                request.sensitivity_model_path,
+                _oq_manager._model_dirs,
+                label="Sensitivity model path",
+            )
+        if request.mtp_assistant_model_path:
+            resolve_confined_model_path(
+                request.mtp_assistant_model_path,
+                _oq_manager._model_dirs,
+                label="Assistant model path",
+            )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    is_paro, _ = _paroquant_compat_for_model({"model_path": str(source)})
     if is_paro:
         raise HTTPException(
             status_code=400,
@@ -9515,7 +9564,6 @@ async def start_oq_quantization(
             ),
         )
     settings_manager = _get_settings_manager()
-    source = Path(request.model_path).resolve()
     trust_remote_code = any(
         settings_manager.get_settings(model_id).trust_remote_code
         for model_id, entry in _get_engine_pool()._entries.items()

@@ -27,6 +27,7 @@ except ImportError:
     HAS_MLX = False
 
 from ..model_discovery import _decode_hf_cache_model_id, _has_vision_subconfig
+from ._path_confinement import resolve_confined_model_path
 
 logger = logging.getLogger(__name__)
 
@@ -411,9 +412,24 @@ class OQManager:
         if dtype not in OQ_DTYPES:
             raise ValueError(f"Invalid dtype {dtype!r}. Must be one of {OQ_DTYPES}")
 
-        source = Path(model_path)
+        source = resolve_confined_model_path(
+            model_path, self._model_dirs, label="Model path"
+        )
         if not source.exists() or not (source / "config.json").exists():
             raise ValueError(f"Model not found: {model_path}")
+
+        resolved_sensitivity = ""
+        if sensitivity_model_path:
+            sensitivity = resolve_confined_model_path(
+                sensitivity_model_path,
+                self._model_dirs,
+                label="Sensitivity model path",
+            )
+            if not sensitivity.exists() or not (sensitivity / "config.json").exists():
+                raise ValueError(
+                    f"Sensitivity model not found: {sensitivity_model_path}"
+                )
+            resolved_sensitivity = str(sensitivity)
 
         with open(source / "config.json") as f:
             config = json.load(f)
@@ -445,12 +461,18 @@ class OQManager:
                 "Choose either 'Preserve MTP weights' or 'Combine MTP head', "
                 "not both"
             )
+        resolved_assistant = ""
         if mtp_assistant_model_path:
-            assistant = Path(mtp_assistant_model_path)
+            assistant = resolve_confined_model_path(
+                mtp_assistant_model_path,
+                self._model_dirs,
+                label="Assistant model path",
+            )
             if not assistant.exists() or not (assistant / "config.json").exists():
                 raise ValueError(
                     f"Assistant model not found: {mtp_assistant_model_path}"
                 )
+            resolved_assistant = str(assistant)
             with open(assistant / "config.json") as f:
                 assistant_config = json.load(f)
             if assistant_config.get("model_type") in GEMMA4_ASSISTANT_TYPES.values():
@@ -489,7 +511,7 @@ class OQManager:
         # Check for duplicate active tasks (same level + dtype combo)
         for task in self._tasks.values():
             if (
-                task.model_path == model_path
+                task.model_path == str(source)
                 and task.oq_level == oq_level
                 and task.dtype == dtype
                 and task.enhanced == enhanced
@@ -526,13 +548,13 @@ class OQManager:
         task = QuantTask(
             task_id=task_id,
             model_name=model_name,
-            model_path=model_path,
+            model_path=str(source),
             oq_level=oq_level,
             output_name=output_name,
             output_path=str(output_path),
             source_size=source_size,
             group_size=group_size,
-            sensitivity_model_path=sensitivity_model_path,
+            sensitivity_model_path=resolved_sensitivity,
             text_only=text_only,
             dtype=dtype,
             preserve_mtp=preserve_mtp,
@@ -543,7 +565,7 @@ class OQManager:
             imatrix_strict=imatrix_strict,
             imatrix_num_samples=imatrix_num_samples,
             imatrix_seq_length=imatrix_seq_length,
-            mtp_assistant_model_path=mtp_assistant_model_path,
+            mtp_assistant_model_path=resolved_assistant,
             preserve_ngram_table=preserve_ngram_table,
             hadamard=hadamard,
             trust_remote_code=trust_remote_code,
@@ -579,7 +601,9 @@ class OQManager:
             raise ValueError(
                 f"Invalid GoMLX preset {preset!r}. Must be one of {sorted(PRESETS)}"
             )
-        source = Path(model_path)
+        source = resolve_confined_model_path(
+            model_path, self._model_dirs, label="Model path"
+        )
         if not source.exists() or not (source / "config.json").exists():
             raise ValueError(f"Model not found: {model_path}")
         source_size = _safetensors_size(source)
@@ -608,7 +632,7 @@ class OQManager:
         task = QuantTask(
             task_id=task_id,
             model_name=model_name,
-            model_path=model_path,
+            model_path=str(source),
             oq_level=float(dense_bits),
             output_name=output_name,
             output_path=str(output_path),
