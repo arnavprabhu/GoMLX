@@ -9,7 +9,6 @@ import asyncio
 import json
 import logging
 import os
-import re
 import time
 import uuid
 from collections.abc import Callable
@@ -22,7 +21,10 @@ from typing import Any, Optional
 from pydantic import BaseModel, field_validator
 
 from ..custom_kernels.quant_matmul import fast as quant_fast
-from ..model_discovery import model_display_name
+from ..model_profiles import (
+    MODEL_SPECIFIC_PROFILE_FIELDS,
+    UNIVERSAL_PROFILE_FIELDS,
+)
 from ..model_settings import (
     QWEN4_EXP_MODEL_TYPES,
     a8_prefill_on,
@@ -34,9 +36,19 @@ from ..utils.model_loading import dflash_draft_for
 from ..utils.proc_memory import get_lifetime_max_phys_footprint
 from ..utils.system_sampler import SystemSampler
 from ._bench_shared import (
+    _MAX_MODEL_NAME_LEN,
+    attach_prefill_accelerator,
     cleanup_old_runs_from,
+    collect_upload_metadata,
+    detect_quantization,
     emit_run_event,
     get_active_run_from,
+    parse_upload_response,
+    prefill_helper_details,
+    read_upload_settings_snapshot,
+    sanitize_upload_error,
+    upload_model_name,
+    upload_model_repo,
 )
 from .external_api import ExternalAPIClient, ExternalEndpointConfig
 
@@ -369,74 +381,36 @@ def _derive_feature_flags(model_settings: Any) -> list[dict]:
 # posture, not performance). The *_draft_model fields are included but reduced
 # to a basename — the drafter's identity explains an MTP/DFlash result, while
 # the full path would leak the local filesystem layout and the OS username.
-_UPLOADED_SETTING_FIELDS = (
-    "max_context_window",
-    "max_tokens",
-    "temperature",
-    "top_p",
-    "top_k",
-    "min_p",
-    "repetition_penalty",
-    "presence_penalty",
-    "force_sampling",
-    "enable_thinking",
-    "thinking_budget_enabled",
-    "thinking_budget_tokens",
-    "reasoning_parser",
-    "guided_grammar_enabled",
-    "model_type_override",
-    "index_cache_freq",
-    "turboquant_kv_enabled",
-    "turboquant_kv_scheme",
-    "turboquant_kv_bits",
-    "turboquant_skip_last",
-    "a8_prefill_enabled",
-    "a8_prefill_min_tokens",
+_NON_UPLOADED_PROFILE_FIELDS = frozenset(
+    {
+        "cache_reasoning_output",
+        "chat_template_kwargs",
+        "forced_ct_kwargs",
+        "guided_grammar",
+        "lora_adapter",
+        "max_tool_result_tokens",
+        "preserve_thinking",
+    }
+)
+
+_UPLOAD_ONLY_SETTING_FIELDS = (
     "activation_fp16_enabled",
-    "gpu_power_limit_w",
     "deepseek_v41_ced_prefill_enabled",
     "deepseek_v41_engram_ssd_offload",
+    "model_type_override",
     "qwen4_ple_ssd_offload",
-    "moe_expert_offload_enabled",
-    "moe_expert_offload_resident_fraction",
-    "specprefill_enabled",
-    "specprefill_draft_model",
-    "specprefill_keep_pct",
-    "specprefill_threshold",
-    "dflash_enabled",
-    "dflash_draft_model",
-    "dflash_draft_quant_enabled",
-    "dflash_draft_quant_weight_bits",
-    "dflash_draft_quant_group_size",
-    "dflash_draft_window_size",
-    "dflash_block_size",
-    "dflash_verify_mode",
-    "mtp_enabled",
-    "mtp_adaptive_max_depth",
-    "mtp_fixed_depth",
-    "vlm_mtp_enabled",
-    "vlm_mtp_draft_model",
-    "vlm_mtp_draft_block_size",
-    "loopcd_enabled",
-    "loopcd_skip_thinking",
-    "qwen35_ane_prefill_enabled",
-    "qwen35_ane_prefill_sequence_length",
-    "qwen35_ane_prefill_tail_padding_min_tokens",
-    "qwen35_ane_prefill_fraction",
-    "qwen35_ane_prefill_shared_fraction",
-    "qwen35_ane_prefill_fused_down",
-    "qwen35_ane_prefill_max_layers",
-    "qwen35_ane_prefill_dual_ane",
-    "qwen35_ane_prefill_gdn",
-    "qwen35_ane_prefill_gdn_fraction",
-    "qwen35_ane_prefill_gdn_max_layers",
-    "qwen35_ane_prefill_cpu_enabled",
-    "qwen35_ane_prefill_cpu_fraction",
-    "qwen35_ane_prefill_cpu_down_fraction",
-    "qwen35_ane_prefill_cpu_gdn_fraction",
-    "qwen35_ane_prefill_cpu_threads",
-    "qwen35_ane_prefill_cpu_shared_resource",
 )
+
+UPLOADED_SETTING_FIELDS = (
+    tuple(
+        field_name
+        for field_name in (*UNIVERSAL_PROFILE_FIELDS, *MODEL_SPECIFIC_PROFILE_FIELDS)
+        if field_name not in _NON_UPLOADED_PROFILE_FIELDS
+    )
+    + _UPLOAD_ONLY_SETTING_FIELDS
+)
+
+_UPLOADED_SETTING_FIELDS = UPLOADED_SETTING_FIELDS
 
 _PATH_VALUED_SETTING_FIELDS = frozenset(
     {
@@ -477,7 +451,7 @@ def _filter_uploaded_settings(
         return None
 
     filtered: dict = {}
-    for key in _UPLOADED_SETTING_FIELDS:
+    for key in UPLOADED_SETTING_FIELDS:
         if key not in raw:
             continue
         value = raw[key]
@@ -538,26 +512,7 @@ def _setting_feature_flags(
     return flags
 
 
-def _prefill_helper_details(engine: Any) -> dict | None:
-    """The Prefill Accelerator a loaded model uses right now, if any.
-
-    Hardware only; the helper Mac's name and node id stay local.
-    """
-    manager = getattr(engine, "prefill_helper", None)
-    if not isinstance(manager, PrefillHelperManager):
-        return None
-    status = manager.status()
-    if status.get("state") not in ("ready", "working"):
-        return None
-    memory = status.get("memory")
-    return {
-        "helper": status.get("device"),
-        "helper_memory_gb": round(memory / 2**30) if memory else None,
-        "layers": status.get("held"),
-        "split": "auto" if manager.fixed_layers is None else "fixed",
-        "link": status.get("link"),
-        "a8": manager.a8_min_tokens is not None,
-    }
+_prefill_helper_details = prefill_helper_details
 
 
 async def _wait_for_prefill_helper(run: Any, engine: Any) -> dict | None:
@@ -1701,127 +1656,10 @@ class _ChatBenchmark:
 OMLX_AI_API_URL = "https://omlx.ai/api/benchmarks"
 OMLX_AI_BEST_URL = f"{OMLX_AI_API_URL}/best"
 
-# The leaderboard accepts model_name up to 150 characters.
-_MAX_MODEL_NAME_LEN = 150
-
-
-def _detect_quantization(model_path: str) -> str:
-    """Detect model quantization from config.json or directory name.
-
-    Fallback chain: config.json → directory name → "unknown"
-    """
-    config_path = Path(model_path) / "config.json"
-    if config_path.exists():
-        try:
-            with open(config_path) as f:
-                config = json.load(f)
-            qconfig = config.get("quantization_config", {})
-            bits = qconfig.get("bits")
-            if bits is not None:
-                return f"{bits}bit"
-        except Exception:
-            pass
-
-    # Fallback: extract from directory name
-    dirname = Path(model_path).name
-    match = re.search(
-        r"(2bit|3bit|4bit|6bit|8bit|fp16|bf16|MXFP4|NVFP4)", dirname, re.IGNORECASE
-    )
-    if match:
-        return match.group(1).lower()
-
-    return "unknown"
-
-
-def _upload_model_name(model_id: str) -> str:
-    """Model name to publish: exactly what oMLX shows and its copy button copies.
-
-    Quantization and MLX suffixes used to be stripped here, which lost the one
-    detail that distinguishes two builds of the same model on the leaderboard.
-    The trailing path component is taken defensively — discovery registers ids
-    as a single path component today, so this is a no-op for local runs.
-    """
-    name = model_id.rstrip("/").split("/")[-1]
-    return name[:_MAX_MODEL_NAME_LEN]
-
-
-def _upload_model_repo(
-    model_id: str, entry: Any = None, model_dirs: Any = None
-) -> Optional[str]:
-    """Org-qualified repo id to publish alongside the model name (#1808).
-
-    Uses the same derivation as the models UI display name: the HF repo id
-    when known, otherwise the org/leaf relative path under a configured
-    model dir. Returns None when nothing beyond the bare model id can be
-    derived (flat layouts), so the site simply shows no repo for those rows.
-    """
-    if entry is None:
-        return None
-    try:
-        derived = model_display_name(
-            model_id,
-            getattr(entry, "model_path", None),
-            list(model_dirs or []),
-            source_repo_id=getattr(entry, "source_repo_id", None),
-            source_path=getattr(entry, "source_path", None),
-        )
-    except Exception as e:  # noqa: BLE001
-        logger.debug(f"Benchmark: repo derivation failed: {e}")
-        return None
-    if not isinstance(derived, str) or derived == model_id or "/" not in derived:
-        return None
-    return derived[:_MAX_MODEL_NAME_LEN]
-
-
-def _sanitize_upload_error(resp: Any) -> str:
-    """Extract a user-presentable error string from a failed upload response.
-
-    Avoids dumping raw HTML bodies (e.g. Cloudflare's "Just a moment..."
-    challenge interstitial) into the dashboard's red-x error column.
-    Detects CF mitigation specifically so users get actionable context
-    instead of a 5KB markup blob.
-
-    Resolution order:
-    1. Cloudflare challenge — header ``cf-mitigated: challenge`` is
-       authoritative; a body sniff for "just a moment" / "cf-chl" covers
-       edge transports that strip the header.
-    2. JSON envelope — the omlx.ai API's normal error shape; extract
-       ``error`` / ``detail`` / ``message`` if present, truncated.
-    3. Plain-text body — short responses only; HTML-looking bodies are
-       collapsed to a one-line "non-JSON response (N bytes)" hint.
-    4. Fallback to the bare HTTP status code.
-    """
-    headers = getattr(resp, "headers", {}) or {}
-    cf_mitigated = str(headers.get("cf-mitigated", "")).lower()
-    body = getattr(resp, "text", "") or ""
-    status = getattr(resp, "status_code", "?")
-
-    body_head = body[:512].lower()
-    if (
-        cf_mitigated == "challenge"
-        or "just a moment" in body_head
-        or "cf-chl" in body_head
-    ):
-        ray = headers.get("cf-ray")
-        ray_note = f", Ray ID {ray}" if ray else ""
-        return (
-            f"Cloudflare challenged this request to omlx.ai "
-            f"(HTTP {status}{ray_note}). The block applies to your network, "
-            f"so retrying will not help. Report it to the maintainer."
-        )
-
-    try:
-        data = resp.json()
-        msg = data.get("error") or data.get("detail") or data.get("message")
-        if msg:
-            return str(msg)[:300]
-    except Exception:
-        pass
-
-    text = body.strip()
-    if "<" in text and ">" in text:
-        return f"HTTP {status} — unexpected non-JSON response ({len(body)} bytes)"
-    return text[:300] or f"HTTP {status}"
+_detect_quantization = detect_quantization
+_upload_model_name = upload_model_name
+_upload_model_repo = upload_model_repo
+_sanitize_upload_error = sanitize_upload_error
 
 
 async def _upload_to_omlx_ai(run: BenchmarkRun, engine_pool: Any) -> None:
@@ -1832,17 +1670,6 @@ async def _upload_to_omlx_ai(run: BenchmarkRun, engine_pool: Any) -> None:
     the benchmark run status.
     """
     import requests
-
-    from .._version import __version__
-    from ..utils.hardware import (
-        compute_owner_hash,
-        get_chip_name,
-        get_gpu_core_count,
-        get_io_platform_uuid,
-        get_os_version,
-        get_total_memory_gb,
-        parse_chip_info,
-    )
 
     # Accelerated runs upload too. They carry their flags so the leaderboard
     # can mark and filter them, which is more useful than withholding the one
@@ -1866,31 +1693,9 @@ async def _upload_to_omlx_ai(run: BenchmarkRun, engine_pool: Any) -> None:
         },
     )
 
-    # Collect hardware info
-    chip_string = get_chip_name()
-    chip_name, chip_variant = parse_chip_info(chip_string)
-    memory_gb = round(get_total_memory_gb())
-    gpu_cores = get_gpu_core_count()
-    os_version = get_os_version()
-    omlx_version = __version__
-
-    # Compute owner_hash
-    owner_hash_full = None
-    owner_hash_display = None
-    io_uuid = get_io_platform_uuid()
-    if io_uuid:
-        owner_hash_full = compute_owner_hash(io_uuid, chip_name, gpu_cores, memory_gb)
-        # Display hash is without the verify character
-        owner_hash_display = owner_hash_full[:-1]
-
-    # Get model info
-    entry = engine_pool.get_entry(run.request.model_id)
-    model_path = entry.model_path if entry else ""
-    quantization = _detect_quantization(model_path)
-    model_name = _upload_model_name(run.request.model_id)
-
-    # Generate submission group
-    submission_group = str(uuid.uuid4())
+    metadata = collect_upload_metadata(run.request.model_id, engine_pool)
+    owner_hash_full = metadata["owner_hash_full"]
+    owner_hash_display = metadata["owner_hash_display"]
 
     # Peak process memory for the run. ri_lifetime_max_phys_footprint is a
     # high-water mark since process start, so it only describes this benchmark
@@ -1957,21 +1762,22 @@ async def _upload_to_omlx_ai(run: BenchmarkRun, engine_pool: Any) -> None:
             peak_mem_gb = round(result["peak_memory_bytes"] / (1024**3), 2)
 
         payload = {
-            "chip_name": chip_name,
-            "chip_variant": chip_variant,
-            "memory_gb": memory_gb,
-            "gpu_cores": gpu_cores,
-            "omlx_version": omlx_version,
-            "os_version": os_version,
-            "model_name": model_name,
-            "quantization": quantization,
+            "chip_name": metadata["chip_name"],
+            "chip_variant": metadata["chip_variant"],
+            "memory_gb": metadata["memory_gb"],
+            "gpu_cores": metadata["gpu_cores"],
+            "omlx_version": metadata["omlx_version"],
+            "os_version": metadata["os_version"],
+            "model_name": metadata["model_name"],
+            "model_repo": metadata["model_repo"],
+            "quantization": metadata["quantization"],
             "context_length": context_length,
             "context_profile": run.request.context_profile.value,
             "pp_tps": result["processing_tps"],
             "tg_tps": result["gen_tps"],
             "ttft_ms": result.get("ttft_ms"),
             "peak_memory_gb": peak_mem_gb,
-            "submission_group": submission_group,
+            "submission_group": metadata["submission_group"],
             "peak_footprint_gb": peak_footprint_gb,
             "feature_flags": run.feature_flags,
             "model_settings": _with_benchmark_context(
@@ -1999,54 +1805,13 @@ async def _upload_to_omlx_ai(run: BenchmarkRun, engine_pool: Any) -> None:
                 timeout=15,
             )
 
-            if resp.status_code == 201:
-                data = resp.json()
+            ok, outcome = parse_upload_response(resp)
+            result_dict = {"context_length": context_length, **outcome}
+            if ok:
                 success_count += 1
-                result_dict = {
-                    "context_length": context_length,
-                    "id": data.get("id"),
-                    "url": data.get("url"),
-                }
-                run.upload_state["results"].append(result_dict)
-                await _send_event(
-                    run,
-                    {
-                        "type": "upload",
-                        "data": result_dict,
-                    },
-                )
-            elif resp.status_code == 409:
-                data = resp.json()
-                success_count += 1  # Duplicate is still ok
-                result_dict = {
-                    "context_length": context_length,
-                    "id": data.get("existing_id"),
-                    "url": data.get("existing_url"),
-                    "duplicate": True,
-                }
-                run.upload_state["results"].append(result_dict)
-                await _send_event(
-                    run,
-                    {
-                        "type": "upload",
-                        "data": result_dict,
-                    },
-                )
             else:
                 failed_count += 1
-                error_msg = _sanitize_upload_error(resp)
-                result_dict = {
-                    "context_length": context_length,
-                    "error": error_msg,
-                }
-                run.upload_state["results"].append(result_dict)
-                await _send_event(
-                    run,
-                    {
-                        "type": "upload",
-                        "data": result_dict,
-                    },
-                )
+                error_msg = outcome["error"]
                 # Surface the sanitized message to ops; the full body
                 # (truncated) goes to debug so it can still be retrieved
                 # from the log file if needed.
@@ -2059,6 +1824,14 @@ async def _upload_to_omlx_ai(run: BenchmarkRun, engine_pool: Any) -> None:
                         "Benchmark upload non-JSON body (truncated): %r",
                         (resp.text or "")[:500],
                     )
+            run.upload_state["results"].append(result_dict)
+            await _send_event(
+                run,
+                {
+                    "type": "upload",
+                    "data": result_dict,
+                },
+            )
 
         except Exception as e:
             failed_count += 1
@@ -2139,28 +1912,26 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
         # Snapshot experimental flags at run start. Settings can change mid-run,
         # and the produced numbers are tied to whatever was active when
         # generation actually ran.
-        model_settings = None
         entry = engine_pool.get_entry(request.model_id)
-        model_type = (
-            str(getattr(entry, "config_model_type", "") or "").replace("-", "_").lower()
+        model_settings, model_type, feature_flags, filtered_settings = (
+            read_upload_settings_snapshot(
+                engine_pool,
+                request.model_id,
+                entry,
+                derive_feature_flags=_derive_feature_flags,
+                filter_uploaded_settings=_filter_uploaded_settings,
+                log_prefix="Benchmark",
+            )
         )
-        sm = getattr(engine_pool, "_settings_manager", None)
-        if sm is not None:
-            try:
-                model_settings = sm.get_settings(request.model_id)
-                run.experimental_features.extend(
-                    _detect_experimental_features(model_settings)
-                )
-                run.feature_flags = _derive_feature_flags(model_settings)
-                run.model_settings_snapshot = _with_benchmark_context(
-                    request.context_profile,
-                    _filter_uploaded_settings(model_settings, model_type),
-                )
-            except Exception as e:
-                logger.warning(
-                    f"Benchmark: failed to read experimental flags for "
-                    f"{request.model_id}: {e}"
-                )
+        if model_settings is not None:
+            run.experimental_features.extend(
+                _detect_experimental_features(model_settings)
+            )
+            run.feature_flags = feature_flags
+            run.model_settings_snapshot = _with_benchmark_context(
+                request.context_profile,
+                filtered_settings,
+            )
         lora_adapter = getattr(model_settings, "lora_adapter", None)
 
         # Phase 1: Unload all loaded models
@@ -2240,13 +2011,11 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
             helper = None
             if isinstance(getattr(model_settings, "prefill_helper_node_id", None), str):
                 helper = await _wait_for_prefill_helper(run, engine)
-            if helper is not None:
-                run.feature_flags.append(
-                    {"key": "prefill_accelerator", "label": "Prefill Accelerator"}
-                )
-                run.model_settings_snapshot["prefill_accelerator"] = {
-                    key: value for key, value in helper.items() if key != "a8"
-                }
+            attach_prefill_accelerator(
+                run.feature_flags,
+                run.model_settings_snapshot,
+                helper,
+            )
             run.feature_flags.extend(
                 _setting_feature_flags(
                     model_settings,

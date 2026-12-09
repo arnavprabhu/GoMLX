@@ -167,15 +167,16 @@ from .auth import (
     web_ui_enabled,
 )
 from .benchmark import (
-    _UPLOADED_SETTING_FIELDS,
     OMLX_AI_API_URL,
     OMLX_AI_BEST_URL,
+    UPLOADED_SETTING_FIELDS,
     _sanitize_upload_error,
     _upload_model_name,
 )
 from .benchmark import get_active_run as get_active_throughput_run
 from .benchmark import get_queue as get_throughput_queue
 from .hf_downloader import MODEL_FORMATS, _is_repo_id
+from .oq_manager import QUANT_DEFAULTS, default_hadamard_for_format
 from .recipe import (
     ALL_FIELDS,
     DEFAULTS,
@@ -1007,28 +1008,28 @@ class OQStartRequest(BaseModel):
     """Request model for starting an oQ or GoMLX SymBlock quantization task."""
 
     model_path: str
-    quant_format: str = "oq"
-    oq_level: float = 4.0
-    group_size: int = 64
-    sensitivity_model_path: str = ""
-    text_only: bool = False
-    dtype: str = "bfloat16"
-    preserve_mtp: bool = False
-    auto_proxy_sensitivity: bool = True
-    enhanced: bool = False
-    imatrix_cache_path: str = ""
-    imatrix_reuse_cache: bool = True
-    imatrix_strict: bool = False
-    imatrix_num_samples: int = 128
-    imatrix_seq_length: int = 512
-    mtp_assistant_model_path: str = ""
-    preserve_ngram_table: bool = False
-    hadamard: bool = False
-    sym_preset: str = "w6s"
-    sym_mse_clip: bool = True
-    sym_quantize_experts: bool = False
-    sym_hessian_refine: bool = False
-    sym_include_quantized: bool = False
+    quant_format: str = QUANT_DEFAULTS.quant_format
+    oq_level: float = QUANT_DEFAULTS.oq_level
+    group_size: int = QUANT_DEFAULTS.group_size
+    sensitivity_model_path: str = QUANT_DEFAULTS.sensitivity_model_path
+    text_only: bool = QUANT_DEFAULTS.text_only
+    dtype: str = QUANT_DEFAULTS.dtype
+    preserve_mtp: bool = QUANT_DEFAULTS.preserve_mtp
+    auto_proxy_sensitivity: bool = QUANT_DEFAULTS.auto_proxy_sensitivity
+    enhanced: bool = QUANT_DEFAULTS.enhanced
+    imatrix_cache_path: str = QUANT_DEFAULTS.imatrix_cache_path
+    imatrix_reuse_cache: bool = QUANT_DEFAULTS.imatrix_reuse_cache
+    imatrix_strict: bool = QUANT_DEFAULTS.imatrix_strict
+    imatrix_num_samples: int = QUANT_DEFAULTS.imatrix_num_samples
+    imatrix_seq_length: int = QUANT_DEFAULTS.imatrix_seq_length
+    mtp_assistant_model_path: str = QUANT_DEFAULTS.mtp_assistant_model_path
+    preserve_ngram_table: bool = QUANT_DEFAULTS.preserve_ngram_table
+    hadamard: bool | None = None
+    sym_preset: str = QUANT_DEFAULTS.sym_preset
+    sym_mse_clip: bool = QUANT_DEFAULTS.sym_mse_clip
+    sym_quantize_experts: bool = QUANT_DEFAULTS.sym_quantize_experts
+    sym_hessian_refine: bool = QUANT_DEFAULTS.sym_hessian_refine
+    sym_include_quantized: bool = QUANT_DEFAULTS.sym_include_quantized
 
 
 class HFUploadRequest(BaseModel):
@@ -4262,7 +4263,7 @@ async def _apply_settings_snapshot(
                 continue
             cleaned = drop_group(cleaned, group)
             skipped.append({"feature": group.name, "reason": reason})
-        scope = recipe_scope(cleaned, _UPLOADED_SETTING_FIELDS)
+        scope = recipe_scope(cleaned, UPLOADED_SETTING_FIELDS)
 
     current = mgr.get_settings(model_id).to_dict()
     candidate = build_candidate(current, cleaned, scope)
@@ -9388,16 +9389,16 @@ async def list_oq_models(is_admin: bool = Depends(require_admin)):
 @router.get("/api/oq/estimate")
 async def estimate_oq(
     model_path: str,
-    oq_level: float = 4.0,
-    quant_format: str = "oq",
-    sym_preset: str = "w6s",
-    sym_quantize_experts: bool = False,
-    sym_include_quantized: bool = False,
-    preserve_mtp: bool = False,
-    preserve_ngram_table: bool = False,
-    text_only: bool = False,
-    dtype: str = "bfloat16",
-    mtp_assistant_model_path: str = "",
+    oq_level: float = QUANT_DEFAULTS.oq_level,
+    quant_format: str = QUANT_DEFAULTS.quant_format,
+    sym_preset: str = QUANT_DEFAULTS.sym_preset,
+    sym_quantize_experts: bool = QUANT_DEFAULTS.sym_quantize_experts,
+    sym_include_quantized: bool = QUANT_DEFAULTS.sym_include_quantized,
+    preserve_mtp: bool = QUANT_DEFAULTS.preserve_mtp,
+    preserve_ngram_table: bool = QUANT_DEFAULTS.preserve_ngram_table,
+    text_only: bool = QUANT_DEFAULTS.text_only,
+    dtype: str = QUANT_DEFAULTS.dtype,
+    mtp_assistant_model_path: str = QUANT_DEFAULTS.mtp_assistant_model_path,
     is_admin: bool = Depends(require_admin),
 ):
     """Estimate effective bpw and output size for a model at given oQ or GoMLX preset."""
@@ -9454,6 +9455,12 @@ async def start_oq_quantization(
     if _oq_manager is None:
         raise HTTPException(status_code=503, detail="oQ quantizer not initialized")
 
+    hadamard = (
+        default_hadamard_for_format(request.quant_format)
+        if request.hadamard is None
+        else request.hadamard
+    )
+
     if request.quant_format == "gomlx_sym":
         from ..sym_block_int import PRESETS
 
@@ -9466,7 +9473,7 @@ async def start_oq_quantization(
             task = await _oq_manager.start_sym_quantization(
                 model_path=request.model_path,
                 preset=request.sym_preset,
-                hadamard=request.hadamard,
+                hadamard=hadamard,
                 mse_clip=request.sym_mse_clip,
                 quantize_experts=request.sym_quantize_experts,
                 hessian_refine=request.sym_hessian_refine,
@@ -9539,7 +9546,7 @@ async def start_oq_quantization(
             imatrix_seq_length=request.imatrix_seq_length,
             mtp_assistant_model_path=request.mtp_assistant_model_path,
             preserve_ngram_table=request.preserve_ngram_table,
-            hadamard=request.hadamard,
+            hadamard=hadamard,
             trust_remote_code=trust_remote_code,
         )
         return {"success": True, "task": task.to_dict()}
