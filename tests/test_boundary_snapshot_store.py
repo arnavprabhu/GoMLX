@@ -651,12 +651,12 @@ class TestBoundarySnapshotSSDStore:
         assert snapshot_dir.exists()
         assert list(snapshot_dir.iterdir()) == []
 
-    def test_cleanup_request_blocks_until_writer_finishes_pinned_item(self):
-        """Symmetric regression to cleanup_all: cleanup_request must also
-        wait on the writer's in-flight item before rmtree, otherwise the
-        writer's late ``os.rename`` lands under the just-cleaned dir.
+    def test_cleanup_request_returns_immediately_while_writer_pinned(self):
+        """cleanup_request must return immediately while the writer is blocked
+        and queue directory removal on the writer thread.
         """
         import threading
+        import time
         from unittest.mock import patch
 
         writer_in_item = threading.Event()
@@ -677,41 +677,36 @@ class TestBoundarySnapshotSSDStore:
 
             assert writer_in_item.wait(timeout=5.0), "writer never started"
 
-            cleanup_done = threading.Event()
-
-            def _do_cleanup():
-                self.store.cleanup_request("req-cleanup")
-                cleanup_done.set()
-
-            t = threading.Thread(target=_do_cleanup, name="cleanup-req-test")
-            t.start()
-
-            assert not cleanup_done.wait(timeout=0.5), (
-                "cleanup_request returned while writer was mid-item — "
-                "_writer_busy lock is not being honored"
+            t0 = time.monotonic()
+            self.store.cleanup_request("req-cleanup")
+            elapsed = time.monotonic() - t0
+            assert elapsed < 0.2, (
+                f"cleanup_request blocked for {elapsed:.3f}s while writer was pinned"
             )
+            assert not self.store.has("req-cleanup", 2048)
+            assert self.store.load("req-cleanup", 2048) is None
+            assert self.store.take_staged_file("req-cleanup", 2048, timeout_s=0.1) is None
 
             release_writer.set()
-            assert cleanup_done.wait(timeout=10.0), "cleanup_request hung"
-            t.join(timeout=5.0)
 
-        # After cleanup_request the per-request directory must be gone.
-        req_dir = self.store._snapshot_dir / "req-cleanup"
+            req_dir = self.store._request_dir("req-cleanup")
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if self.store.pending_bytes == 0 and not req_dir.exists():
+                    break
+                time.sleep(0.01)
+
         assert not req_dir.exists()
 
-    def test_cleanup_request_keeps_counter_on_timeout(self):
-        """When ``cleanup_request`` cannot acquire ``_writer_busy`` within
-        ``_CLEANUP_REQUEST_TIMEOUT_S``, it must NOT pop
-        ``_cancelled_requests[request_id]``: the counter is the rescue
-        path the docstring promises for the late-rename window. The
-        previous code popped unconditionally and silently defeated the
-        rescue. Regression for the real bug found in review.
+    def test_cleanup_request_keeps_counter_while_writer_busy(self):
+        """When ``cleanup_request`` runs while the writer is mid-item, it must
+        keep ``_cancelled_requests[request_id]`` so the writer's late-rename
+        rescue catches and removes any committed file.
         """
         import threading
         import time
         from unittest.mock import patch
 
-        # Pin the writer mid-item so the cleanup_request acquire times out.
         writer_in_item = threading.Event()
         release_writer = threading.Event()
         original_write = None
@@ -725,10 +720,7 @@ class TestBoundarySnapshotSSDStore:
 
         original_write = mod._write_safetensors_no_mx
 
-        # Tighten the timeout for the test so the test runs fast.
-        with patch.object(
-            type(self.store), "_CLEANUP_REQUEST_TIMEOUT_S", 0.1
-        ), patch.object(mod, "_write_safetensors_no_mx", side_effect=slow_write):
+        with patch.object(mod, "_write_safetensors_no_mx", side_effect=slow_write):
             self.store.save(
                 "req-timeout-rescue",
                 2048,
@@ -737,43 +729,35 @@ class TestBoundarySnapshotSSDStore:
             )
             assert writer_in_item.wait(timeout=5.0), "writer never started"
 
-            # cleanup_request returns once the 0.1s timeout fires — writer
-            # is still pinned. The counter MUST remain so _is_cancelled
-            # can still catch the late rename.
             self.store.cleanup_request("req-timeout-rescue")
 
             with self.store._cancelled_lock:
                 assert (
                     "req-timeout-rescue" in self.store._cancelled_requests
                 ), (
-                    "counter dropped on timeout — late-rename rescue "
-                    "would be defeated"
+                    "counter dropped while writer was mid-item - late-rename "
+                    "rescue would be defeated"
                 )
             # The writer still owns the raw buffer, so its reservation must
             # remain visible until the cancellation path releases that buffer.
             assert self.store.pending_bytes > 0
 
             # Let the writer finish; rescue then drops the counter via
-            # _is_cancelled → _dec_cancelled.
+            # _is_cancelled -> _dec_cancelled.
             release_writer.set()
+            req_dir = self.store._request_dir("req-timeout-rescue")
             deadline = time.monotonic() + 5.0
             while time.monotonic() < deadline:
-                if self.store.pending_bytes == 0:
+                if self.store.pending_bytes == 0 and not req_dir.exists():
                     break
                 time.sleep(0.02)
             assert self.store.pending_bytes == 0
+            assert not req_dir.exists()
 
-    def test_cleanup_request_timeout_drains_counter_on_writer_early_return(
-        self,
-    ):
-        """Regression: when ``cleanup_request`` times out while
-        ``_cancelled_requests[rid]`` is non-zero, items that the writer
-        later dequeues but whose pending entry was already cleared by
-        cleanup must still decrement the counter on the early-return
-        path. Without that decrement the rid stays in
-        ``_cancelled_requests`` for the process lifetime and every
-        future write under that rid is silently discarded by the
-        ``_is_cancelled`` gates.
+    def test_cleanup_request_drains_counter_on_writer_early_return(self):
+        """When ``cleanup_request`` cancels multiple pending items while the
+        writer is mid-item, subsequent queued items must decrement the counter
+        on the early-return path so the request_id is not pinned forever.
         """
         import threading
         import time
@@ -793,8 +777,6 @@ class TestBoundarySnapshotSSDStore:
         original_write = mod._write_safetensors_no_mx
 
         with patch.object(
-            type(self.store), "_CLEANUP_REQUEST_TIMEOUT_S", 0.1
-        ), patch.object(
             mod, "_write_safetensors_no_mx", side_effect=slow_write
         ):
             # Two items for the same rid: A pins the writer; B sits in
@@ -811,21 +793,12 @@ class TestBoundarySnapshotSSDStore:
                 "writer never started item A"
             )
 
-            # cleanup_request snapshots both pending items, sets
-            # counter=2, then times out (writer still pinned on A).
             self.store.cleanup_request("req-drain")
             with self.store._cancelled_lock:
                 assert (
                     self.store._cancelled_requests.get("req-drain") == 2
-                ), (
-                    "cleanup_request did not record both pending items "
-                    "before timing out"
-                )
+                ), "cleanup_request did not record both pending items"
 
-            # Releasing A lets the writer finish: post-rename
-            # _is_cancelled fires → 2→1. The queue then advances to B
-            # whose pending entry was already cleared by cleanup;
-            # writer's early-return path MUST decrement 1→0 and pop.
             release_writer.set()
 
             deadline = time.monotonic() + 5.0
@@ -842,24 +815,15 @@ class TestBoundarySnapshotSSDStore:
                     f"both items processed: {state}"
                 )
 
-    def test_cleanup_request_no_pending_does_not_pin_counter_on_timeout(self):
-        """Regression: ``cleanup_request("X")`` for an rid with NO
-        pending items must NOT bump ``_cancelled_requests[X] = 0``.
-
-        Previously the unconditional bump would write ``X: 0``, then on
-        the acquired path pop it. On the timeout fallback the pop never
-        ran and the ``X: 0`` entry lingered for the process lifetime —
-        every subsequent ``save()`` under that rid (or any later reuse
-        of the same string) was silently discarded by the writer's
-        ``_is_cancelled`` gates, which check key membership not
-        value > 0.
+    def test_cleanup_request_no_pending_does_not_pin_counter(self):
+        """``cleanup_request`` for an untouched rid must not bump
+        ``_cancelled_requests`` or queue disk cleanup, and later saves under
+        that rid must succeed.
         """
         import threading
         import time
         from unittest.mock import patch
 
-        # Pin the writer with an unrelated save so cleanup_request's
-        # _writer_busy.acquire times out without any item for our rid.
         writer_in_item = threading.Event()
         release_writer = threading.Event()
         original_write = None
@@ -874,8 +838,6 @@ class TestBoundarySnapshotSSDStore:
         original_write = mod._write_safetensors_no_mx
 
         with patch.object(
-            type(self.store), "_CLEANUP_REQUEST_TIMEOUT_S", 0.1
-        ), patch.object(
             mod, "_write_safetensors_no_mx", side_effect=slow_write
         ):
             self.store.save(
@@ -886,8 +848,6 @@ class TestBoundarySnapshotSSDStore:
                 "writer never started blocker item"
             )
 
-            # cleanup_request for an rid that was NEVER saved. count==0.
-            # _writer_busy is held by the blocker → acquire times out.
             self.store.cleanup_request("never-saved-rid")
 
             with self.store._cancelled_lock:
@@ -895,37 +855,139 @@ class TestBoundarySnapshotSSDStore:
                     "never-saved-rid" not in self.store._cancelled_requests
                 ), (
                     "cleanup_request bumped _cancelled_requests for an "
-                    "rid with no pending items — the stale 0-counter "
-                    "would silently kill every future save under that rid"
+                    "rid with no pending items"
                 )
+            with self.store._pending_lock:
+                assert not self.store._pending_cleanups
 
-            # Verify the bug's downstream consequence directly:
-            # a save() under the same rid must succeed, not be discarded
-            # by the writer's _is_cancelled gates.
             release_writer.set()
-            time.sleep(0.2)  # let blocker drain
             ok = self.store.save(
                 "never-saved-rid", 4096, [MagicMock()],
                 _mock_extract_cache_states,
             )
             assert ok, "save() failed"
-            # Wait for the writer to finish.
+            file_path = self._wait_for_disk(self.store, "never-saved-rid", 4096)
+            assert file_path.exists()
+
+    def test_cleanup_request_hides_disk_snapshot_before_background_rmtree(self):
+        """load and take_staged_file must return None immediately after
+        cleanup_request even while the writer is blocked and files remain on disk.
+        """
+        import threading
+        import time
+        from unittest.mock import patch
+
+        from omlx.cache import boundary_snapshot_store as mod
+
+        assert self.store.save(
+            "req-on-disk", 1024, [MagicMock()], _mock_extract_cache_states
+        )
+        file_path = self._wait_for_disk(self.store, "req-on-disk", 1024)
+        assert file_path.is_file()
+
+        writer_in_item = threading.Event()
+        release_writer = threading.Event()
+        original_write = mod._write_safetensors_no_mx
+
+        def slow_write(*args, **kwargs):
+            writer_in_item.set()
+            release_writer.wait(timeout=5.0)
+            return original_write(*args, **kwargs)
+
+        with patch.object(mod, "_write_safetensors_no_mx", side_effect=slow_write):
+            assert self.store.save(
+                "req-blocker", 1024, [MagicMock()], _mock_extract_cache_states
+            )
+            assert writer_in_item.wait(timeout=5.0)
+
+            t0 = time.monotonic()
+            self.store.cleanup_request("req-on-disk")
+            assert time.monotonic() - t0 < 0.2
+
+            # File is still on disk because writer is blocked, but store APIs
+            # must immediately treat the request as cleaned up.
+            assert file_path.is_file()
+            assert not self.store.has("req-on-disk", 1024)
+            assert self.store.load("req-on-disk", 1024) is None
+            assert (
+                self.store.take_staged_file("req-on-disk", 1024, timeout_s=0.1)
+                is None
+            )
+
+            release_writer.set()
+            req_dir = self.store._request_dir("req-on-disk")
             deadline = time.monotonic() + 5.0
             while time.monotonic() < deadline:
-                if self.store.has("never-saved-rid", 4096):
+                if not req_dir.exists():
                     break
-                time.sleep(0.02)
-            file_path = self.store._file_path("never-saved-rid", 4096)
-            # Either the file is on disk OR still buffered in pending —
-            # but it must not have been silently discarded.
-            with self.store._pending_lock:
-                still_pending = (
-                    "never-saved-rid", 4096
-                ) in self.store._pending_writes
-            assert file_path.exists() or still_pending, (
-                "save() under rid was silently discarded — stale "
-                "_cancelled_requests entry defeated the new write"
+                time.sleep(0.01)
+            assert not req_dir.exists()
+
+    def test_cleanup_request_requeued_request_id_preserves_new_snapshot(self):
+        """Reusing a request_id before a queued cleanup drains must not delete
+        the new snapshot and must remove the stale snapshot file.
+        """
+        import threading
+        import time
+        from unittest.mock import patch
+
+        from omlx.cache import boundary_snapshot_store as mod
+
+        assert self.store.save(
+            "req-reuse", 1024, [MagicMock()], _mock_extract_cache_states
+        )
+        old_path = self._wait_for_disk(self.store, "req-reuse", 1024)
+        assert old_path.is_file()
+
+        writer_in_item = threading.Event()
+        release_writer = threading.Event()
+        original_write = mod._write_safetensors_no_mx
+
+        def slow_write(*args, **kwargs):
+            if not writer_in_item.is_set():
+                writer_in_item.set()
+                release_writer.wait(timeout=5.0)
+            return original_write(*args, **kwargs)
+
+        with patch.object(mod, "_write_safetensors_no_mx", side_effect=slow_write):
+            assert self.store.save(
+                "req-blocker", 1024, [MagicMock()], _mock_extract_cache_states
             )
+            assert writer_in_item.wait(timeout=5.0)
+
+            self.store.cleanup_request("req-reuse")
+            assert self.store.save(
+                "req-reuse", 2048, [MagicMock()], _mock_extract_cache_states
+            )
+
+            release_writer.set()
+            new_path = self._wait_for_disk(self.store, "req-reuse", 2048)
+
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                with self.store._pending_lock:
+                    drained = not self.store._pending_cleanups
+                if drained and not old_path.exists():
+                    break
+                time.sleep(0.01)
+
+        assert new_path.is_file()
+        assert not old_path.exists()
+        assert self.store.load("req-reuse", 1024) is None
+        assert self.store.load("req-reuse", 2048) is not None
+
+    def test_shutdown_drains_pending_cleanups(self):
+        """shutdown() must drain queued cleanups before the writer exits."""
+        assert self.store.save(
+            "req-shutdown", 1024, [MagicMock()], _mock_extract_cache_states
+        )
+        file_path = self._wait_for_disk(self.store, "req-shutdown", 1024)
+        assert file_path.is_file()
+
+        self.store.cleanup_request("req-shutdown")
+        self.store.shutdown()
+
+        assert not self.store._request_dir("req-shutdown").exists()
 
     def test_save_queue_full_writes_inline_without_ram_fallback(self):
         """Queue saturation performs one synchronous durable write."""
@@ -952,6 +1014,13 @@ class TestBoundarySnapshotSSDStore:
         assert staged.exists()
 
         self.store.cleanup_request("req-qfull")
+        assert not self.store.has("req-qfull", 2048)
+        assert self.store.load("req-qfull", 2048) is None
+        import time
+
+        deadline = time.monotonic() + 5.0
+        while staged.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
         assert not staged.exists()
         with self.store._cancelled_lock:
             assert "req-qfull" not in self.store._cancelled_requests
