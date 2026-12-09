@@ -29,7 +29,7 @@
 
 import mlx.core as mx
 
-from .._shared_metal import get_or_compile_kernel
+from omlx.patches._shared_metal import get_or_compile_kernel
 
 _KERNELS: dict[str, object] = {}
 

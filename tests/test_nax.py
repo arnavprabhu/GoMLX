@@ -264,3 +264,12 @@ def test_shared_metal_gpu_arch_helpers(monkeypatch, arch, expected_gen, expected
         _shared_metal.gpu_arch_generation.cache_clear()
         _shared_metal.gpu_arch_class.cache_clear()
 
+
+def test_inkling2_verify_attention_uses_gpu_arch_class(monkeypatch):
+    from omlx.patches.inkling2 import verify_attention
+
+    monkeypatch.setattr(verify_attention, "gpu_arch_class", lambda: "s")
+    assert verify_attention._two_pass(1024, 1) is True
+    assert verify_attention._blocks(16384, 8) == 256
+    monkeypatch.setattr(verify_attention, "gpu_arch_class", lambda: "d")
+    assert verify_attention._blocks(16384, 2) == 256

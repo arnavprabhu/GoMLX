@@ -341,7 +341,7 @@ def _two_pass(n_keys: int, gqa: int) -> bool:
 
 def _blocks(n_keys: int, gqa: int) -> int:
     """MLX 0.32.4's block count for a one-row (``n_simds == gqa``) call."""
-    devc = _arch_suffix()
+    devc = gpu_arch_class()
     n_simds = gqa
     if devc == "s":
         blocks = 64
