@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 from mlx.utils import tree_flatten
 
+from omlx import sym_block_int as sbi
 from omlx.custom_kernels.quant_matmul import fast
 from omlx.sym_block_int import (
     SYM_QUANT_METHOD,
@@ -896,7 +897,7 @@ def test_sym_switch_glu_decode_shares_fwht_across_up_and_gate():
         assert spy_fwht.call_count == 1
 
 
-@pytest.mark.parametrize("preset", ["auto_45", "auto_50", "auto_60"])
+@pytest.mark.parametrize("preset", ["auto_45", "auto_47", "auto_50", "auto_60", "v4_2bpw", "v4_4bpw"])
 @pytest.mark.parametrize("hessian_refine", [False, True])
 def test_streaming_delegates_auto_presets_and_preserves_hessian_refine(
     tmp_path, preset, hessian_refine
@@ -988,7 +989,7 @@ def test_estimate_sym_block_int_auto_presets_monotonic_and_full_memory(tmp_path)
     )
     for preset_name, budget in _AUTO_BUDGET_BPW.items():
         est_pure = estimate_sym_block_int(pure_dir, preset=preset_name)
-        assert est_pure["effective_bpw"] == budget
+        assert est_pure["effective_bpw"] == round(budget, 2)
 
     # Large model reports full-model calibration RAM rather than 15% streaming floor
     large_bytes = 2 * 1024 * 1024 * 1024
@@ -1099,4 +1100,229 @@ def test_web_ui_sym_presets_match_backend_presets():
     assert set(ui_presets) == set(PRESETS.keys())
     assert 'x-for="preset in symPresets"' in models_html
     assert '<option value="w6s">' not in models_html
+
+
+def test_pack_sym_weights_direct_gradient_asymmetric_gptaq_monotonic():
+    """Direct-gradient asym_rhs lowers the exact GPTAQ objective without matrix inversion."""
+    mx.random.seed(7)
+    N, K = 64, 256
+    w = mx.random.normal((N, K)).astype(mx.bfloat16) * 0.05
+    x_b = mx.random.normal((128, K)).astype(mx.float32)
+    x_q = x_b + 0.15 * mx.random.normal((128, K)).astype(mx.float32)
+    xb_r = mx.hadamard_transform(x_b.reshape(128, 2, 128)).reshape(128, K)
+    xq_r = mx.hadamard_transform(x_q.reshape(128, 2, 128)).reshape(128, K)
+    h_qq = (xq_r.T @ xq_r) / 128.0
+    h_qb = (xq_r.T @ xb_r) / 128.0
+    h_reg = sbi._shrink_sym_gram(h_qq, 1.0)
+    w_rot = mx.hadamard_transform(w.astype(mx.float32).reshape(N, 2, 128)).reshape(N, K)
+    asym_rhs = 0.5 * (w_rot @ (h_qb.T - h_qq))
+
+    pw0, sc0 = sbi.pack_sym_weights(w, 4, hadamard=True, mse_clip=True)
+    pw1, sc1 = sbi.pack_sym_weights(
+        w, 4, hadamard=True, mse_clip=True, hessian=h_reg, asym_rhs=asym_rhs
+    )
+
+    def _asym_obj(pw, sc):
+        wq = fast.sym_dequant(pw, sc, 4).astype(mx.float32)
+        d = wq - w_rot
+        return float(mx.sum(d * (d @ h_reg[0] - 2.0 * asym_rhs)).item())
+
+    assert _asym_obj(pw1, sc1) < _asym_obj(pw0, sc0)
+
+
+def test_foldable_rmsnorm_scaling_preserves_output_and_skips_high_bits():
+    """W4-only RMSNorm folding preserves layer output and leaves W6/W8 norm groups untouched."""
+    mx.random.seed(11)
+    K = 256
+
+    class _MiniBlock(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.operator_norm = nn.RMSNorm(K)
+            self.ffn_norm = nn.RMSNorm(K)
+            self.self_attn = nn.Module()
+            self.self_attn.q_proj = nn.Linear(K, 128, bias=False)
+            self.self_attn.k_proj = nn.Linear(K, 128, bias=False)
+            self.feed_forward = nn.Module()
+            self.feed_forward.w1 = nn.Linear(K, 128, bias=False)
+            self.feed_forward.w3 = nn.Linear(K, 128, bias=False)
+            self.feed_forward.w2 = nn.Linear(128, K, bias=False)
+
+        def __call__(self, x):
+            h = self.operator_norm(x)
+            a = self.self_attn.q_proj(h) + self.self_attn.k_proj(h)
+            f = self.ffn_norm(x)
+            m = self.feed_forward.w2(nn.silu(self.feed_forward.w1(f)) * self.feed_forward.w3(f))
+            return x + m + mx.concatenate([a, a], axis=-1)
+
+    blk = _MiniBlock()
+    # Inject strong channel outliers into probe input so exponent p > 0 is chosen
+    scale_vec = mx.where(mx.arange(K) % 16 == 0, 8.0, 0.5).astype(mx.bfloat16)
+    x = (mx.random.normal((2, 16, K)).astype(mx.bfloat16)) * scale_vec
+    y_before = blk(x)
+    op_norm_before = mx.array(blk.operator_norm.weight)
+    mx.eval(y_before, op_norm_before)
+
+    # Attention is W6 (must NOT be folded), MLP is W4 (eligible for folding)
+    bits_map = {
+        "self_attn.q_proj": 6,
+        "self_attn.k_proj": 6,
+        "feed_forward.w1": 4,
+        "feed_forward.w3": 4,
+        "feed_forward.w2": 4,
+    }
+    folded = sbi._apply_foldable_rmsnorm_scaling(
+        blk, [x], (), {}, bits_map, hadamard=True, max_bits=4
+    )
+    y_after = blk(x)
+    mx.eval(y_after, blk.operator_norm.weight)
+
+    assert folded <= 1
+    assert float(mx.max(mx.abs(blk.operator_norm.weight - op_norm_before)).item()) == 0.0
+    rel_err = float(
+        mx.sqrt(mx.mean((y_after.astype(mx.float32) - y_before.astype(mx.float32)) ** 2))
+        / mx.maximum(mx.sqrt(mx.mean(y_before.astype(mx.float32) ** 2)), mx.array(1e-6))
+    )
+    assert rel_err < 0.015
+
+
+def test_yaqa_fisher_knapsack_and_quantize_model_gptaq_end_to_end():
+    """YAQA Fisher knapsack + 4-stage quantize_model_gptaq convert a mini decoder cleanly."""
+    mx.random.seed(23)
+    K, V = 128, 64
+
+    class _ToyDecoderLayer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.operator_norm = nn.RMSNorm(K)
+            self.ffn_norm = nn.RMSNorm(K)
+            self.self_attn = nn.Module()
+            self.self_attn.q_proj = nn.Linear(K, K, bias=False)
+            self.self_attn.o_proj = nn.Linear(K, K, bias=False)
+            self.feed_forward = nn.Module()
+            self.feed_forward.w1 = nn.Linear(K, K, bias=False)
+            self.feed_forward.w3 = nn.Linear(K, K, bias=False)
+            self.feed_forward.w2 = nn.Linear(K, K, bias=False)
+
+        def __call__(self, x):
+            x = x + self.self_attn.o_proj(self.self_attn.q_proj(self.operator_norm(x)))
+            f = self.ffn_norm(x)
+            return x + self.feed_forward.w2(
+                nn.silu(self.feed_forward.w1(f)) * self.feed_forward.w3(f)
+            )
+
+    class _ToyLM(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed_tokens = nn.Embedding(V, K)
+            self.layers = [_ToyDecoderLayer(), _ToyDecoderLayer()]
+            self.lm_head = nn.Linear(K, V, bias=False)
+
+        def __call__(self, ids):
+            h = self.embed_tokens(ids)
+            for lyr in self.layers:
+                h = lyr(h)
+            return self.lm_head(h)
+
+    model = _ToyLM()
+    batches = [mx.random.randint(0, V, (2, 16)).astype(mx.int32) for _ in range(2)]
+    ref_logits = model(batches[0])
+    mx.eval(ref_logits)
+
+    plan = sbi.plan_sym_bits_by_yaqa_fisher(model, batches, target_bpw=5.0, hadamard=True)
+    assert len(plan) == 10
+    assert set(plan.values()).issubset({4, 6, 8})
+    assert any(b > 4 for b in plan.values())
+
+    qcfg = sbi.quantize_model_gptaq(
+        model, batches, preset="auto_47", hadamard=True, bit_plan=plan
+    )
+    assert qcfg["asymmetric_gptaq"] is True
+    assert len(qcfg["layers"]) == 10
+    assert all(
+        isinstance(mod, sbi.SymBlockLinear)
+        for p, mod in model.named_modules()
+        if p in qcfg["layers"]
+    )
+    got_logits = model(batches[0])
+    mx.eval(got_logits)
+    assert got_logits.shape == ref_logits.shape
+    assert bool(mx.all(mx.isfinite(got_logits)).item())
+
+
+def test_solve_bit_knapsack_direct_4_to_8_upgrade_and_budget():
+    """Rate-distortion knapsack supports direct 4->8 jumps and never exceeds byte budget."""
+    sens = {
+        "a": ({4: 1.0, 6: 0.99, 8: 0.0}, 1024),  # 4->8 gives huge gain/byte vs 4->6
+        "b": ({4: 0.1, 6: 0.05, 8: 0.0}, 1024),
+    }
+    # Budget for +2 bits average across 2048 elems = 512 bytes = enough for 'a' 4->8 (512 bytes)
+    plan = sbi._solve_bit_knapsack(sens, target_bpw=6.125)
+    assert plan["a"] == 8
+    assert plan["b"] == 4
+
+
+@pytest.mark.parametrize("bits", [2, 3, 5, 14, 22, 23, 25])
+def test_v4_nonuniform_and_vq_pack_dequant_qmv_nax_and_mixed_fp16_scales(bits: int):
+    """All V4/V4.6 non-uniform and VQ bit-widths match reference dequant and preserve bf16 activations."""
+    if not fast.sym_int_available():
+        pytest.skip("sym_int native kernels unavailable")
+
+    mx.random.seed(100 + bits)
+    N, K = 64, 256
+    w = mx.random.normal((N, K)).astype(mx.bfloat16) * 0.03
+    x_dec = mx.random.normal((1, K)).astype(mx.bfloat16)
+    x_pre = mx.random.normal((32, K)).astype(mx.bfloat16)
+    pw, sc = sbi.pack_sym_weights(w, bits, hadamard=True, mse_clip=True, scale_dtype=mx.float16)
+    mx.eval(pw, sc)
+
+    assert sc.dtype == mx.float16
+    assert pw.shape == (N, sbi._sym_pack_words(K, bits))
+    dq_rot = fast.sym_dequant(pw, sc, bits).astype(mx.float32)
+    dq = mx.hadamard_transform(dq_rot.reshape(N, K // 128, 128)).reshape(N, K)
+
+    lin = sbi.SymBlockLinear(K, N, bits=bits, hadamard=True, dtype=mx.float16)
+    lin.weight = pw
+    lin.scales = sc
+    y_dec = lin(x_dec)
+    y_pre = lin(x_pre)
+    mx.eval(y_dec, y_pre)
+
+    assert y_dec.dtype == mx.bfloat16
+    assert y_pre.dtype == mx.bfloat16
+    ref_dec = (x_dec.astype(mx.float32) @ dq.T).astype(mx.bfloat16)
+    ref_pre = (x_pre.astype(mx.float32) @ dq.T).astype(mx.bfloat16)
+    assert float(mx.max(mx.abs(y_dec.astype(mx.float32) - ref_dec.astype(mx.float32))).item()) < 0.05
+    rel_pre = float(
+        mx.sqrt(mx.mean((y_pre.astype(mx.float32) - ref_pre.astype(mx.float32)) ** 2))
+        / mx.maximum(mx.sqrt(mx.mean(ref_pre.astype(mx.float32) ** 2)), mx.array(1e-6))
+    )
+    assert rel_pre < 0.025
+
+
+def test_v4_sqnr_hierarchy_w2n_w2v8_w25v4_w3n_w3v4_w4n_w5n():
+    """VQ and Lloyd-Max tiers form a strictly improving Gaussian SQNR hierarchy."""
+    if not fast.sym_int_available():
+        pytest.skip("sym_int native kernels unavailable")
+
+    mx.random.seed(77)
+    N, K = 128, 512
+    w = mx.random.normal((N, K)).astype(mx.bfloat16) * 0.05
+    wf = w.astype(mx.float32)
+    sig = float(mx.mean(wf * wf).item())
+    sqnrs: dict[int, float] = {}
+    for bits in (2, 22, 25, 3, 23, 14, 5, 6):
+        pw, sc = sbi.pack_sym_weights(w, bits, hadamard=True, mse_clip=True, scale_dtype=mx.float16)
+        dq = mx.hadamard_transform(
+            fast.sym_dequant(pw, sc, bits).astype(mx.float32).reshape(N, K // 128, 128)
+        ).reshape(N, K)
+        mse = float(mx.mean((wf - dq) ** 2).item())
+        sqnrs[bits] = 10.0 * float(mx.log10(mx.array(sig / max(mse, 1e-12))).item())
+
+    assert sqnrs[22] > sqnrs[2] + 0.5
+    assert sqnrs[25] > sqnrs[22] + 2.0
+    assert sqnrs[23] > sqnrs[3] + 0.8
+    assert sqnrs[23] > sqnrs[25] + 2.5
+    assert sqnrs[5] > sqnrs[14] + 5.0
+    assert sqnrs[6] > sqnrs[5] + 4.0
 
