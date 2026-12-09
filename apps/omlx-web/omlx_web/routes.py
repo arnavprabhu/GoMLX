@@ -27,6 +27,9 @@ class WebUIHost:
     main_api_key: Callable[[], str | None]
     # Saved color token overrides, painted with the first frame of every page.
     custom_theme: Callable[[], dict | None] = lambda: None
+    product_name: str = "GoMLX"
+    repo_url: str = "https://github.com/arnavprabhu/GoMLX"
+    homebrew_install_command: str = "brew install arnavprabhu/GoMLX/omlx"
 
 
 router = APIRouter(prefix="/admin", tags=["admin"])
@@ -57,6 +60,11 @@ templates.env.globals["t"] = lambda key: _en_locale.get(key, key)
 templates.env.globals["custom_theme"] = lambda: None
 templates.env.globals["locale_json"] = json.dumps(_en_locale, ensure_ascii=False)
 templates.env.globals["current_lang"] = "en"
+templates.env.globals["product_name"] = "GoMLX"
+templates.env.globals["repo_url"] = "https://github.com/arnavprabhu/GoMLX"
+templates.env.globals["homebrew_install_command"] = (
+    "brew install arnavprabhu/GoMLX/omlx"
+)
 
 
 def _load_locale(language: str) -> dict:
@@ -102,6 +110,9 @@ def set_host(host: WebUIHost) -> None:
     _host = host
     templates.env.globals["version"] = host.version
     templates.env.globals["custom_theme"] = lambda: _host.custom_theme()
+    templates.env.globals["product_name"] = host.product_name
+    templates.env.globals["repo_url"] = host.repo_url
+    templates.env.globals["homebrew_install_command"] = host.homebrew_install_command
 
 
 async def require_admin(request: Request) -> bool:

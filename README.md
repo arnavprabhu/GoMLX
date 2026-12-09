@@ -163,28 +163,6 @@ AI benchmark tables throw around a lot of jargon. Here is what each metric means
 
 ## Install
 
-### macOS App
-
-Download the `.dmg` from [Releases](https://github.com/jundot/omlx/releases), drag to Applications, done. The app includes in-app auto-update, so future upgrades are just one click. The macOS app also installs a lightweight `~/.omlx/bin/omlx` CLI shim so terminal commands and Apple Shortcuts can control the app-managed server.
-
-### Homebrew
-
-```bash
-brew tap jundot/omlx https://github.com/jundot/omlx
-brew install jundot/omlx/omlx --with-custom-kernel   # With native custom kernels (needs full Xcode)
-# No full Xcode? brew install jundot/omlx/omlx installs without the kernels
-
-# Upgrade to the latest version
-brew update && brew upgrade omlx
-
-# Run as a background service (auto-restarts on crash)
-omlx start
-
-# Optional: MCP (Model Context Protocol) support, then restart to load it
-/opt/homebrew/opt/omlx/libexec/bin/pip install mcp
-omlx restart
-```
-
 ### From Source (GoMLX)
 
 ```bash
@@ -198,6 +176,28 @@ make mcp                    # Optional: MCP support, restart `omlx serve` to loa
 omlx quantize /path/to/bf16-model ~/.omlx/models/my-model-w6s --preset w6s
 ```
 
+### Homebrew
+
+```bash
+brew tap arnavprabhu/GoMLX https://github.com/arnavprabhu/GoMLX
+brew install arnavprabhu/GoMLX/omlx --with-custom-kernel   # With native custom kernels (needs full Xcode)
+# No full Xcode? brew install arnavprabhu/GoMLX/omlx installs without the kernels
+
+# Upgrade to the latest version
+brew update && brew upgrade omlx
+
+# Run as a background service (auto-restarts on crash)
+omlx start
+
+# Optional: MCP (Model Context Protocol) support, then restart to load it
+/opt/homebrew/opt/omlx/libexec/bin/pip install mcp
+omlx restart
+```
+
+### macOS App (Build from Source)
+
+Build the GoMLX macOS menu-bar app directly from source with `make app` (see [Development -> macOS App](#macos-app)), or check [GoMLX Releases](https://github.com/arnavprabhu/GoMLX/releases) for GoMLX release artifacts. The macOS app also installs a lightweight `~/.omlx/bin/omlx` CLI shim so terminal commands and Apple Shortcuts can control the app-managed server.
+
 Requires macOS 15.0+ (Sequoia), Python 3.11–3.13, and Apple Silicon (M1/M2/M3/M4/M5).
 
 > **Note on native custom kernels:** GLM-5.2, MiniMax M3, and Qwen3.5 need them.
@@ -207,8 +207,8 @@ Requires macOS 15.0+ (Sequoia), Python 3.11–3.13, and Apple Silicon (M1/M2/M3/
 > memory (#2137). `make install` builds them and checks that each one loads. That
 > needs full Xcode with the Metal toolchain (`xcodebuild -downloadComponent
 > MetalToolchain`); Command Line Tools alone do not provide it (`xcrun: error:
-> unable to find utility "metal"`). Without Xcode, use the official DMG, which
-> ships the kernels precompiled, or `make install-no-kernels`. A plain
+> unable to find utility "metal"`). Without Xcode, use `make install-no-kernels`
+> or `brew install arnavprabhu/GoMLX/omlx`. A plain
 > `pip install -e .` also skips them. `make kernels` rebuilds only the kernels
 > from scratch. Homebrew builds them with `--with-custom-kernel`, which also needs
 > full Xcode. To verify any install:
@@ -582,8 +582,8 @@ The native custom kernels need full Xcode with the Metal toolchain (`xcodebuild 
 ### CLI Server
 
 ```bash
-git clone https://github.com/jundot/omlx.git
-cd omlx
+git clone https://github.com/arnavprabhu/GoMLX.git
+cd GoMLX
 make dev
 pytest
 ```

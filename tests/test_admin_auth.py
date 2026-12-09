@@ -389,7 +389,7 @@ class TestCheckUpdate:
             200,
             [{
                 "tag_name": "v99.0.0.dev1",
-                "html_url": "https://github.com/jundot/omlx/releases/tag/v99.0.0.dev1",
+                "html_url": "https://github.com/arnavprabhu/GoMLX/releases/tag/v99.0.0.dev1",
             }],
         )
         with patch("omlx.admin.routes.asyncio") as mock_asyncio:
@@ -406,7 +406,7 @@ class TestCheckUpdate:
             200,
             [{
                 "tag_name": "v99.0.0",
-                "html_url": "https://github.com/jundot/omlx/releases/tag/v99.0.0",
+                "html_url": "https://github.com/arnavprabhu/GoMLX/releases/tag/v99.0.0",
             }],
         )
         with patch("omlx.admin.routes.asyncio") as mock_asyncio:
@@ -423,7 +423,7 @@ class TestCheckUpdate:
             200,
             [{
                 "tag_name": "v99.0.0rc1",
-                "html_url": "https://github.com/jundot/omlx/releases/tag/v99.0.0rc1",
+                "html_url": "https://github.com/arnavprabhu/GoMLX/releases/tag/v99.0.0rc1",
             }],
         )
         with patch("omlx.admin.routes.asyncio") as mock_asyncio:
@@ -432,3 +432,23 @@ class TestCheckUpdate:
 
         assert result["update_available"] is False
         assert result["latest_version"] is None
+
+    @pytest.mark.asyncio
+    async def test_update_check_queries_gomlx_releases_endpoint(self, monkeypatch):
+        """Update check polls arnavprabhu/GoMLX by default and honors OMLX_RELEASES_REPO."""
+        monkeypatch.delenv("OMLX_RELEASES_REPO", raising=False)
+        fake_resp = _FakeResponse(
+            200,
+            [{
+                "tag_name": "v99.0.0",
+                "html_url": "https://github.com/arnavprabhu/GoMLX/releases/tag/v99.0.0",
+            }],
+        )
+        with patch.object(admin_routes.requests, "get", return_value=fake_resp) as get:
+            result = await admin_routes.check_update(is_admin=True)
+
+        assert result["update_available"] is True
+        assert (
+            get.call_args.args[0]
+            == "https://api.github.com/repos/arnavprabhu/GoMLX/releases"
+        )

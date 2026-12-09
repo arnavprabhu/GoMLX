@@ -163,7 +163,10 @@ class TestGenerateModelCard:
             f"> **Updated {date.today().isoformat()}:** Re-quantized with "
             f"oMLX v{__version__}. Please re-download if you have an earlier copy."
         ) in card
-        assert f"(oMLX v{__version__}) mixed-precision quantization." in card
+        assert (
+            "This model was quantized using [oQ](https://github.com/arnavprabhu/GoMLX) "
+            f"(GoMLX v{__version__}) mixed-precision quantization."
+        ) in card
         rows = {line.split(" | ")[0]: line for line in card.splitlines()}
         # 4096 weights in 2048 packed bytes plus a BF16 scale and bias per row.
         assert rows["| Affine 4-bit, group 64"].endswith("| 4.50 |")

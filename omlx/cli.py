@@ -232,6 +232,7 @@ def serve_command(args):
     import os
     import uvicorn
 
+    from ._distribution import PRODUCT_NAME, REPO_URL
     from ._version import __version__
     from . import process_title
     from .integrations.base import bracket_host
@@ -255,8 +256,8 @@ def serve_command(args):
         build_number = None
 
     # Print version banner
-    print("\033[33moMLX - LLM inference, optimized for your Mac\033[0m")
-    print("\033[33m├─ https://github.com/jundot/omlx\033[0m")
+    print(f"\033[33m{PRODUCT_NAME} - LLM inference, optimized for your Mac\033[0m")
+    print(f"\033[33m├─ {REPO_URL}\033[0m")
     if build_number:
         print(f"\033[33m├─ Version: {__version__}\033[0m")
         print(f"\033[33m└─ Build: {build_number}\033[0m")

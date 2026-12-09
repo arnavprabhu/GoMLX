@@ -5856,7 +5856,7 @@
                     window.t('bench.results.text_export.title')
                         .replace('{tagline}', window.t('app.tagline'))
                 );
-                lines.push('https://github.com/jundot/omlx');
+                lines.push('https://github.com/arnavprabhu/GoMLX');
                 if (this.benchRunExternal) {
                     lines.push(
                         window.t('bench.results.text_export.benchmark_model_endpoint')

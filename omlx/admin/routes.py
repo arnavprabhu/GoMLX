@@ -9320,12 +9320,15 @@ async def check_update(
         # Use the releases list (not /releases/latest) and filter by the
         # user's update channel. GitHub's prerelease flag has historically
         # been unreliable for rc/dev tags, so release_check validates tags too.
+        from .._distribution import github_releases_api_url
+
+        releases_api_url = github_releases_api_url()
         page_size = 20
         page = 1
         while True:
             resp = await asyncio.to_thread(
                 requests.get,
-                "https://api.github.com/repos/jundot/omlx/releases",
+                releases_api_url,
                 params={"per_page": page_size, "page": page},
                 timeout=5,
             )

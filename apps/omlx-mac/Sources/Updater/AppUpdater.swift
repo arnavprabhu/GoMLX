@@ -471,14 +471,24 @@ final class AppUpdater {
     // MARK: - Signature verification
 
     /// A plain `--verify` also accepts ad-hoc or foreign signatures, so the
-    /// check pins the Developer ID team that signs releases.
-    nonisolated static let releaseRequirement =
-        #"=anchor apple generic and identifier "app.omlx" and certificate leaf[subject.OU] = "PSK5Q5T46L""#
+    /// check pins the Developer ID team configured in Info.plist. When no
+    /// signing team is configured, in-app signature verification fails closed.
+    nonisolated static var releaseRequirement: String? {
+        DistributionConfig.releaseRequirement()
+    }
 
-    nonisolated static func verifyAppSignature(at appPath: String) throws {
+    nonisolated static func verifyAppSignature(
+        at appPath: String,
+        requirement: String? = Self.releaseRequirement
+    ) throws {
+        guard let requirement else {
+            let detail = "In-app updates require a configured Developer ID signing Team ID"
+            NSLog("oMLX updater: signature verification rejected: %@", detail)
+            throw UpdateError.signatureInvalid(detail)
+        }
         let result = try UpdateInstaller.runProcess(
             "/usr/bin/codesign",
-            arguments: ["--verify", "--deep", "--strict", "-R", Self.releaseRequirement, appPath]
+            arguments: ["--verify", "--deep", "--strict", "-R", requirement, appPath]
         )
         guard result.status == 0 else {
             let detail = result.stderr.isEmpty ? result.stdout : result.stderr
