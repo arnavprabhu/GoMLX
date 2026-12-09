@@ -40,6 +40,9 @@ from omlx.patches._shared_metal import (
 from omlx.patches._shared_metal import (
     build_nax_dsplit_attention,
 )
+from omlx.patches._shared_metal import (
+    nax_available as nax_available,
+)
 
 logger = logging.getLogger(__name__)
 
