@@ -238,6 +238,15 @@ omlx restart
 
 # Foreground server attached to this terminal
 omlx serve --model-dir ~/models
+
+# Manage and chat with models over the running server API
+omlx pull mlx-community/Qwen3-8B-4bit
+omlx ls
+omlx load Qwen3-8B-4bit
+omlx ps
+omlx run Qwen3-8B-4bit "Hello!"
+omlx unload Qwen3-8B-4bit
+omlx rm Qwen3-8B-4bit --yes
 ```
 
 The server discovers LLMs, VLMs, embedding models, and rerankers from subdirectories automatically. Any OpenAI-compatible client can connect to `http://localhost:8000/v1`. A built-in chat UI is also available at `http://localhost:8000/admin/chat`.
@@ -525,6 +534,16 @@ omlx serve --model-dir ~/models --headless
 # Quantize a local BF16/FP16 model into GoMLX Symmetric Block-Integer (W8S/W6S/W4S, GS=128, FWHT-128)
 omlx quantize /path/to/bf16-model ~/models/my-model-w6s --preset w6s
 omlx quantize /path/to/bf16-model ~/models/my-model-hybrid --preset hybrid_w6_w4
+
+# Model management over the running server API (all accept --host, --port, --api-key)
+omlx ls                                          # List discovered models (--json for scripts)
+omlx ps                                          # Show loaded models, memory, and active requests (--json)
+omlx pull mlx-community/Qwen3-8B-4bit            # Download from HuggingFace (--source ms for ModelScope)
+omlx load Qwen3-8B-4bit                          # Load a model into memory
+omlx unload Qwen3-8B-4bit                        # Unload a model from memory
+omlx rm Qwen3-8B-4bit --yes                      # Delete a model from disk via the server
+omlx run Qwen3-8B-4bit                           # Interactive streaming chat (/clear, /exit)
+omlx run Qwen3-8B-4bit "Summarize this"          # One-shot prompt (also supports piped stdin)
 ```
 
 With TLS enabled, `--host` and `--tls-port` (default `8443`) serve HTTPS, and plain HTTP on `--port` moves to `127.0.0.1` for the macOS app and other local tools. `chain.pem` starts with the server certificate, then any intermediates. The certificate must list every DNS name or IP that remote clients use, and those clients need its CA in their trust store. TLS cannot be combined with distributed inference yet.
