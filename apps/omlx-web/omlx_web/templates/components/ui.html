@@ -25,8 +25,9 @@
 </button>
 {%- endmacro %}
 
-{% macro switch(expr, click_expr, disabled_expr='', active_class='bg-black', focus_ring='focus:ring-black', extra_cls='', aria_label='', title_expr='') -%}
+{% macro switch(expr, click_expr, disabled_expr='', active_class='bg-black', focus_ring='focus:ring-black', extra_cls='', aria_label='', title_expr='', id_attr='') -%}
 <button type="button"
+        {% if id_attr %}id="{{ id_attr }}"{% endif %}
         @click="{{ click_expr }}"
         {% if aria_label %}aria-label="{{ aria_label }}"{% endif %}
         {% if disabled_expr %}:disabled="{{ disabled_expr }}"{% endif %}

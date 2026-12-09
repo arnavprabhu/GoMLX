@@ -163,10 +163,13 @@
             settingsCopiedAnchor: null,
             _settingsSyncPausedUntil: 0,
             _settingsScrollWatched: false,
-            // Model settings modal section rail
-            modelSettingsActiveSection: 'ms-basic',
-            _modelSettingsSyncPausedUntil: 0,
-            _modelSettingsScrollFrame: 0,
+            // Model settings modal navigation, drawer, validation, and banners
+            modelSettingsTab: 'essentials',
+            presetsDrawerOpen: false,
+            modelSettingsValidation: { tab: null, field: null, message: '', elementId: null },
+            modelSettingsSaveError: '',
+            modelSettingsStatusBanner: { visible: false, tone: 'info', message: '' },
+            dashboardStatusBanner: { visible: false, tone: 'info', message: '' },
 
             // Mobile menu
             mobileMenuOpen: false,
@@ -1163,38 +1166,147 @@
                 window.addEventListener('resize', onScroll);
             },
 
-            modelSettingsGoToSection(id) {
-                this.modelSettingsActiveSection = id;
-                // Smooth scrolling passes other sections; keep the clicked one marked.
-                this._modelSettingsSyncPausedUntil = Date.now() + 1000;
+            setModelSettingsTab(tab) {
+                if (!['essentials', 'performance', 'experimental'].includes(tab)) return;
+                this.modelSettingsTab = tab;
                 this.$nextTick(() => {
-                    const body = this.$refs.modelSettingsBody;
-                    const target = document.getElementById(id);
-                    if (!body || !target || !target.getClientRects().length) return;
-                    // scrollIntoView would also scroll the page behind the dialog.
-                    const top = body.scrollTop + target.getBoundingClientRect().top
-                        - body.getBoundingClientRect().top - parseFloat(getComputedStyle(body).paddingTop);
-                    const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-                    body.scrollTo({ top, behavior: reduce ? 'auto' : 'smooth' });
+                    if (this.$refs.modelSettingsBody) this.$refs.modelSettingsBody.scrollTop = 0;
                 });
             },
 
-            modelSettingsSyncActiveSection(body) {
-                if (Date.now() < this._modelSettingsSyncPausedUntil) return;
-                const sections = Array.from(body.querySelectorAll('.model-settings-section'))
-                    .filter((el) => el.getClientRects().length);
-                if (!sections.length) return;
-                const atBottom = body.scrollTop > 0 && body.scrollTop + body.clientHeight >= body.scrollHeight - 2;
-                const line = body.getBoundingClientRect().top + parseFloat(getComputedStyle(body).paddingTop);
-                this.modelSettingsActiveSection = this._currentSectionId(sections, atBottom, () => line);
+            handleModelSettingsTabKeydown(event) {
+                const keys = ['ArrowLeft', 'ArrowRight', 'Home', 'End'];
+                if (!keys.includes(event.key)) return;
+                const tabs = Array.from(event.currentTarget.querySelectorAll('[role="tab"]'))
+                    .filter(el => el.getClientRects().length);
+                const index = tabs.indexOf(document.activeElement);
+                if (index < 0 || !tabs.length) return;
+                event.preventDefault();
+                let next = index;
+                if (event.key === 'ArrowRight') next = (index + 1) % tabs.length;
+                else if (event.key === 'ArrowLeft') next = (index - 1 + tabs.length) % tabs.length;
+                else if (event.key === 'Home') next = 0;
+                else if (event.key === 'End') next = tabs.length - 1;
+                tabs[next].focus();
+                tabs[next].click();
             },
 
-            modelSettingsOnScroll(body) {
-                if (this._modelSettingsScrollFrame) return;
-                this._modelSettingsScrollFrame = requestAnimationFrame(() => {
-                    this._modelSettingsScrollFrame = 0;
-                    this.modelSettingsSyncActiveSection(body);
-                });
+            togglePresetsDrawer() {
+                if (this.presetsDrawerOpen) {
+                    this.closePresetsDrawer();
+                } else {
+                    this.presetsDrawerOpen = true;
+                }
+            },
+
+            closePresetsDrawer() {
+                if (this.settingsApply.open && this.settingsApply.phase === 'loading') return;
+                this.settingsApply.open = false;
+                this.presetsDrawerOpen = false;
+            },
+
+            handleModelSettingsEscape() {
+                if (this.settingsApply.open) {
+                    if (this.settingsApply.phase === 'loading') return;
+                    this.closeSettingsApply();
+                    return;
+                }
+                this.closeModelSettings();
+            },
+
+            modelSettingsPerformanceActiveCount() {
+                const ms = this.modelSettings || {};
+                let count = 0;
+                if (ms.mtp_enabled) count++;
+                if (ms.dflash_enabled) count++;
+                if (ms.vlm_mtp_enabled) count++;
+                if (ms.deepseek_v41_ced_prefill_supported && ms.deepseek_v41_ced_prefill_enabled === false) count++;
+                if (ms.a8_prefill_enabled) count++;
+                if (ms.prefill_helper_node_id) count++;
+                const ngramKey = this.ssdNgramOffloadKey();
+                if (ngramKey && ms[ngramKey] && !ms[ngramKey + '_forced']) count++;
+                if (ms.moe_expert_offload_enabled) count++;
+                if (ms.turboquant_kv_enabled) count++;
+                if (ms.external_engine) count++;
+                if (ms.trust_remote_code) count++;
+                if (ms.enableThinkingBudget) count++;
+                if (ms.enableGpuPowerLimit) count++;
+                if (ms.activation_fp16_enabled) count++;
+                if (ms.enableToolResultLimit) count++;
+                if (ms.guided_grammar_enabled) count++;
+                if (ms.reasoning_parser) count++;
+                if (Array.isArray(ms.ctKwargEntries) && ms.ctKwargEntries.length > 0) count++;
+                if (ms.lora_adapter) count++;
+                if (ms.embedding_audio_enabled) count++;
+                return count;
+            },
+
+            modelSettingsExperimentalActiveCount() {
+                const ms = this.modelSettings || {};
+                let count = 0;
+                if (ms.qwen35_ane_prefill_enabled) count++;
+                if (ms.enableIndexCache) count++;
+                if (ms.loopcd_enabled) count++;
+                if (ms.specprefill_enabled) count++;
+                return count;
+            },
+
+            clearModelSettingsValidation() {
+                if (this.modelSettingsValidation.message) {
+                    this.modelSettingsValidation = { tab: null, field: null, message: '', elementId: null };
+                }
+                if (this.modelSettingsSaveError) {
+                    this.modelSettingsSaveError = '';
+                }
+            },
+
+            focusModelSettingsValidationField(elementId) {
+                const id = elementId || this.modelSettingsValidation.elementId;
+                if (!id || typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
+                const focusTarget = () => {
+                    const el = document.getElementById(id);
+                    if (!el) return;
+                    if (typeof el.scrollIntoView === 'function') {
+                        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                    }
+                    if (typeof el.focus === 'function') el.focus();
+                };
+                if (typeof this.$nextTick === 'function') {
+                    this.$nextTick(focusTarget);
+                } else {
+                    focusTarget();
+                }
+            },
+
+            setModelSettingsValidationError(tab, field, message, elementId) {
+                this.modelSettingsValidation = { tab, field, message, elementId };
+                this.modelSettingsSaveError = '';
+                this.modelSettingsTab = tab;
+                this.focusModelSettingsValidationField(elementId);
+            },
+
+            _reloadOutcomeMessage(data) {
+                if (data.auto_reloaded) return window.t('js.info.model_settings_auto_reloaded');
+                if (data.auto_unloaded) return window.t('js.info.model_settings_auto_unloaded');
+                if (data.reload_deferred) return window.t('js.info.model_settings_reload_deferred');
+                return window.t('js.info.model_type_reload_required');
+            },
+
+            notifyModelReloadStatus(data, { inModal = false } = {}) {
+                if (!data || !data.requires_reload) return;
+                const message = this._reloadOutcomeMessage(data);
+                this.dashboardStatusBanner = { visible: true, tone: 'info', message };
+                if (inModal) {
+                    this.modelSettingsStatusBanner = { visible: true, tone: 'info', message };
+                }
+            },
+
+            dismissDashboardStatusBanner() {
+                this.dashboardStatusBanner = { visible: false, tone: 'info', message: '' };
+            },
+
+            dismissModelSettingsStatusBanner() {
+                this.modelSettingsStatusBanner = { visible: false, tone: 'info', message: '' };
             },
 
             settingsCopyAnchor(id) {
@@ -3021,11 +3133,18 @@
                     this.computeDrift();
                 }
                 this._modelSettingsBaseline = JSON.stringify(this.modelSettings);
+                if (!preservingEdits) {
+                    this.modelSettingsTab = 'essentials';
+                    this.presetsDrawerOpen = false;
+                    this.settingsApply.open = false;
+                    this.modelSettingsValidation = { tab: null, field: null, message: '', elementId: null };
+                    this.modelSettingsSaveError = '';
+                    this.modelSettingsStatusBanner = { visible: false, tone: 'info', message: '' };
+                }
                 this.showModelSettingsModal = true;
                 if (!preservingEdits) this.openPrefillHelper(model);
-                // Sync on the next frame: sections have no layout until the dialog opens.
                 this.$nextTick(() => {
-                    if (this.$refs.modelSettingsBody) this.modelSettingsOnScroll(this.$refs.modelSettingsBody);
+                    if (this.$refs.modelSettingsBody) this.$refs.modelSettingsBody.scrollTop = 0;
                 });
             },
 
@@ -3189,6 +3308,8 @@
             // Cancel undoes an applied helper choice; Save keeps it.
             closeModelSettings() {
                 this.showModelSettingsModal = false;
+                this.presetsDrawerOpen = false;
+                this.settingsApply.open = false;
                 const model = this.selectedModel;
                 const body = this.prefillHelper.original;
                 if (!this.prefillHelper.applied || !model || !body) return;
@@ -3426,6 +3547,55 @@
                     if (error) return error;
                 }
                 return null;
+            },
+
+            _qwenAneValidationTarget() {
+                const ms = this.modelSettings;
+                const badInt = (v, min) => v === '' || v === null || v === undefined || !Number.isInteger(Number(v)) || Number(v) < min;
+                const badFrac = (v, min, max) => v === '' || v === null || v === undefined || !Number.isFinite(Number(v)) || Number(v) < min || Number(v) > max;
+                const seq = Number(ms.qwen35_ane_prefill_sequence_length);
+                if (badInt(seq, 1024) || seq % 64 !== 0) {
+                    return { field: 'qwen35_ane_prefill_sequence_length', elementId: 'ms-field-qwen35-ane-seq-len' };
+                }
+                if (badInt(ms.qwen35_ane_prefill_tail_padding_min_tokens, 0) || Number(ms.qwen35_ane_prefill_tail_padding_min_tokens) >= seq) {
+                    return { field: 'qwen35_ane_prefill_tail_padding_min_tokens', elementId: 'ms-field-qwen35-ane-tail-padding' };
+                }
+                if (badFrac(ms.qwen35_ane_prefill_fraction, 0.05, 0.90)) {
+                    return { field: 'qwen35_ane_prefill_fraction', elementId: 'ms-field-qwen35-ane-fraction' };
+                }
+                if (badInt(ms.qwen35_ane_prefill_max_layers, 1)) {
+                    return { field: 'qwen35_ane_prefill_max_layers', elementId: 'ms-field-qwen35-ane-max-layers' };
+                }
+                if (ms.qwen35_ane_prefill_cpu_enabled) {
+                    if (badFrac(ms.qwen35_ane_prefill_cpu_fraction, 0, 0.25)) {
+                        return { field: 'qwen35_ane_prefill_cpu_fraction', elementId: 'ms-field-qwen35-ane-cpu-fraction' };
+                    }
+                    if (badFrac(ms.qwen35_ane_prefill_cpu_down_fraction, 0, 0.50)) {
+                        return { field: 'qwen35_ane_prefill_cpu_down_fraction', elementId: 'ms-field-qwen35-ane-cpu-down-fraction' };
+                    }
+                    if (badFrac(ms.qwen35_ane_prefill_cpu_gdn_fraction, 0, 0.50)) {
+                        return { field: 'qwen35_ane_prefill_cpu_gdn_fraction', elementId: 'ms-field-qwen35-ane-cpu-gdn-fraction' };
+                    }
+                    if (badInt(ms.qwen35_ane_prefill_cpu_threads, 0) || Number(ms.qwen35_ane_prefill_cpu_threads) > 64) {
+                        return { field: 'qwen35_ane_prefill_cpu_threads', elementId: 'ms-field-qwen35-ane-cpu-threads' };
+                    }
+                    if (Number(ms.qwen35_ane_prefill_fraction) + Number(ms.qwen35_ane_prefill_cpu_fraction) >= 1) {
+                        return { field: 'qwen35_ane_prefill_cpu_fraction', elementId: 'ms-field-qwen35-ane-cpu-fraction' };
+                    }
+                }
+                if (ms.qwen35_ane_prefill_gdn) {
+                    if (badFrac(ms.qwen35_ane_prefill_gdn_fraction, 0.05, 0.90)) {
+                        return { field: 'qwen35_ane_prefill_gdn_fraction', elementId: 'ms-field-qwen35-ane-gdn-fraction' };
+                    }
+                    if (ms.qwen35_ane_prefill_cpu_enabled
+                        && Number(ms.qwen35_ane_prefill_gdn_fraction) + Number(ms.qwen35_ane_prefill_cpu_gdn_fraction) >= 1) {
+                        return { field: 'qwen35_ane_prefill_gdn_fraction', elementId: 'ms-field-qwen35-ane-gdn-fraction' };
+                    }
+                    if (badInt(ms.qwen35_ane_prefill_gdn_max_layers, 0)) {
+                        return { field: 'qwen35_ane_prefill_gdn_max_layers', elementId: 'ms-field-qwen35-ane-gdn-max-layers' };
+                    }
+                }
+                return { field: 'qwen35_ane_prefill_sequence_length', elementId: 'ms-field-qwen35-ane-seq-len' };
             },
 
             buildModelSettingsPayload(ms) {
@@ -3674,21 +3844,40 @@
                 if (this.savingModelSettings) return;
                 if (!this.selectedModel) return;
 
+                this.clearModelSettingsValidation();
+
                 const a8PrefillValidationError = this.validateA8PrefillSettings();
                 if (a8PrefillValidationError) {
-                    alert(a8PrefillValidationError);
+                    const isConflict = !!this.modelSettings.qwen35_ane_prefill_enabled;
+                    this.setModelSettingsValidationError(
+                        'performance',
+                        isConflict ? 'a8_prefill_enabled' : 'a8_prefill_min_tokens',
+                        a8PrefillValidationError,
+                        isConflict ? 'ms-field-a8-prefill' : 'ms-field-a8-prefill-min-tokens',
+                    );
                     return;
                 }
 
                 const qwenAneValidationError = this.validateQwenAneSettings();
                 if (qwenAneValidationError) {
-                    alert(qwenAneValidationError);
+                    const target = this._qwenAneValidationTarget();
+                    this.setModelSettingsValidationError(
+                        'experimental',
+                        target.field,
+                        qwenAneValidationError,
+                        target.elementId,
+                    );
                     return;
                 }
 
                 const gpuPowerLimitError = this.validateGpuPowerLimit();
                 if (gpuPowerLimitError) {
-                    alert(gpuPowerLimitError);
+                    this.setModelSettingsValidationError(
+                        'performance',
+                        'gpu_power_limit_w',
+                        gpuPowerLimitError,
+                        'ms-field-gpu-power-limit-w',
+                    );
                     return;
                 }
 
@@ -3719,36 +3908,32 @@
                         await this.loadModels();
                         const data = await response.json();
                         this.prefillHelper.applied = false;
+                        this.presetsDrawerOpen = false;
+                        this.settingsApply.open = false;
                         this.showModelSettingsModal = false;
-                        if (data.requires_reload) {
-                            if (data.auto_reloaded) {
-                                alert(window.t('js.info.model_settings_auto_reloaded'));
-                            } else if (data.auto_unloaded) {
-                                alert(window.t('js.info.model_settings_auto_unloaded'));
-                            } else if (data.reload_deferred) {
-                                alert(window.t('js.info.model_settings_reload_deferred'));
-                            } else {
-                                alert(window.t('js.info.model_type_reload_required'));
-                            }
-                        }
+                        this.notifyModelReloadStatus(data, { inModal: false });
                     } else if (response.status === 401) {
                         window.location.href = '/admin';
                     } else {
                         const data = await response.json();
-                        alert(this.formatApiError(data.detail) || window.t('js.error.save_model_settings_failed'));
+                        this.modelSettingsSaveError = this.formatApiError(data.detail) || window.t('js.error.save_model_settings_failed');
                     }
                 } catch (err) {
                     console.error('Failed to save model settings:', err);
-                    alert(window.t('js.error.save_model_settings_failed'));
+                    this.modelSettingsSaveError = window.t('js.error.save_model_settings_failed');
                 } finally {
                     this.savingModelSettings = false;
                 }
             },
 
-            // Snapshot actions in the settings modal header. All three go
+            // Snapshot actions inside the inline Presets & Snapshots drawer. All three go
             // through server endpoints that decode, validate and persist, so
             // the form is rebuilt from the returned settings.
             openSettingsApply(mode) {
+                this._settingsApplyOpener = (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement)
+                    ? document.activeElement
+                    : null;
+                this.presetsDrawerOpen = true;
                 this.settingsApply = {
                     open: true,
                     mode,
@@ -3759,11 +3944,28 @@
                     error: '',
                 };
                 if (mode === 'optimal') this.loadOptimalCandidates();
+                if (typeof this.$nextTick === 'function') {
+                    this.$nextTick(() => {
+                        const flow = typeof document !== 'undefined' ? document.getElementById('ms-snapshot-flow') : null;
+                        if (!flow) return;
+                        const target = mode === 'recipe'
+                            ? flow.querySelector('textarea:not([readonly])')
+                            : flow.querySelector('button:not([disabled])');
+                        if (target && typeof target.focus === 'function') target.focus();
+                    });
+                }
             },
 
             closeSettingsApply() {
                 if (this.settingsApply.phase === 'loading') return;
                 this.settingsApply.open = false;
+                const opener = this._settingsApplyOpener;
+                this._settingsApplyOpener = null;
+                if (opener && opener.isConnected && typeof this.$nextTick === 'function') {
+                    this.$nextTick(() => {
+                        if (opener.isConnected) opener.focus();
+                    });
+                }
             },
 
             async _settingsActionRequest(method, path, body) {
@@ -3890,17 +4092,7 @@
                     const fresh = (this.models || []).find(m => m.id === this.selectedModel.id);
                     if (fresh) this.selectedModel = fresh;
                 }
-                if (data.requires_reload) {
-                    if (data.auto_reloaded) {
-                        alert(window.t('js.info.model_settings_auto_reloaded'));
-                    } else if (data.auto_unloaded) {
-                        alert(window.t('js.info.model_settings_auto_unloaded'));
-                    } else if (data.reload_deferred) {
-                        alert(window.t('js.info.model_settings_reload_deferred'));
-                    } else {
-                        alert(window.t('js.info.model_type_reload_required'));
-                    }
-                }
+                this.notifyModelReloadStatus(data, { inModal: true });
             },
 
             async loadGenerationDefaults() {
