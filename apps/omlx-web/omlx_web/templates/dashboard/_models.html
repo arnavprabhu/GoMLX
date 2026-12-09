@@ -1248,11 +1248,12 @@
                                             </div>
                                             {{ ui.switch('oqPreserveMtp', 'if (oqSelectedModelHasMtp()) oqPreserveMtp = !oqPreserveMtp', disabled_expr='!oqSelectedModelHasMtp()', extra_cls='flex-shrink-0') }}
                                         </div>
-                                        <!-- Keep the original DeepSeek V4.1 Engram tables (-ngram) -->
-                                        <div x-show="oqSelectedModelType() === 'deepseek_v41'" x-cloak class="flex items-center justify-between">
+                                        <div x-show="oqSelectedModelHasNgramTable()" x-cloak class="flex items-center justify-between">
                                             <div class="flex-1 min-w-0 pr-3">
-                                                <span class="text-sm text-neutral-600">{{ t('models.oq.preserve_ngram') }}</span>
-                                                <p class="text-xs text-neutral-400 mt-0.5 leading-relaxed">{{ t('models.oq.preserve_ngram_help') }}</p>
+                                                <span x-show="oqSelectedModelType() === 'deepseek_v41'" class="text-sm text-neutral-600">{{ t('models.oq.preserve_ngram') }}</span>
+                                                <p x-show="oqSelectedModelType() === 'deepseek_v41'" class="text-xs text-neutral-400 mt-0.5 leading-relaxed">{{ t('models.oq.preserve_ngram_help') }}</p>
+                                                <span x-show="oqSelectedModelType() !== 'deepseek_v41'" class="text-sm text-neutral-600">{{ t('models.oq.preserve_ngram_qwen4') }}</span>
+                                                <p x-show="oqSelectedModelType() !== 'deepseek_v41'" class="text-xs text-neutral-400 mt-0.5 leading-relaxed">{{ t('models.oq.preserve_ngram_qwen4_help') }}</p>
                                             </div>
                                             {{ ui.switch('oqPreserveNgram', 'oqPreserveNgram = !oqPreserveNgram', extra_cls='flex-shrink-0') }}
                                         </div>

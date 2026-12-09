@@ -832,6 +832,7 @@ class GlobalSettingsRequest(BaseModel):
     model_dir: str | None = None  # Deprecated: kept for backward compatibility
     model_fallback: bool | None = None
     hide_helper_models: bool | None = None
+    single_model_mode: bool | None = None
 
     # Memory enforcement
     memory_prefill_memory_guard: bool | None = None
@@ -941,6 +942,7 @@ class GlobalSettingsRequest(BaseModel):
     splash_sparse_kv_memory_gb: float | None = None
     splash_ane_prefill: bool | None = None
     splash_max_concurrent_requests: int | None = None
+    splash_strict_thinking: bool | None = None
     transformers_engine_enabled: bool | None = None
     latest_transformers_enabled: bool | None = None
 
@@ -5018,6 +5020,7 @@ def _global_settings_response(global_settings):
             ],
             "model_fallback": global_settings.model.model_fallback,
             "hide_helper_models": global_settings.model.hide_helper_models,
+            "single_model_mode": global_settings.model.single_model_mode,
         },
         "memory": _copy_attrs(
             global_settings.memory,
@@ -5079,8 +5082,8 @@ def _global_settings_response(global_settings):
                 "splash_path", "splash_kv_format", "splash_activations",
                 "splash_max_memory_gb", "splash_ssd_cache_gb",
                 "splash_sparse_kv_memory_gb", "splash_ane_prefill",
-                "splash_max_concurrent_requests", "transformers_engine_enabled",
-                "latest_transformers_enabled",
+                "splash_max_concurrent_requests", "splash_strict_thinking",
+                "transformers_engine_enabled", "latest_transformers_enabled",
             ),
         ),
         "external_engines": {
@@ -5234,6 +5237,7 @@ _GLOBAL_INTEGRATION_PASSTHROUGH: tuple[tuple[str, str], ...] = (
 
 _GLOBAL_INTEGRATION_BOOLS: tuple[tuple[str, str], ...] = (
     ("splash_ane_prefill", "splash_ane_prefill"),
+    ("splash_strict_thinking", "splash_strict_thinking"),
     ("markitdown_enabled", "markitdown_enabled"),
     ("macos_say_enabled", "macos_say_enabled"),
     ("markitdown_expose_model", "markitdown_expose_model"),
@@ -5516,6 +5520,11 @@ async def update_global_settings(
         global_settings.model.model_dir = new_dirs[0] if new_dirs else None
         runtime_applied.append("model_dirs")
         logger.info(msg)
+    if "single_model_mode" in sent and request.single_model_mode is not None:
+        global_settings.model.single_model_mode = request.single_model_mode
+        if (single_model_pool := _get_engine_pool()) is not None:
+            single_model_pool.single_model_mode = request.single_model_mode
+        runtime_applied.append("single_model_mode")
 
     # Apply memory guard tier + custom ceiling change (Live)
     if (
@@ -7088,7 +7097,7 @@ def _build_active_models_data() -> dict:
         if callable(get_live_requests):
             try:
                 live = get_live_requests()
-                prefilling.extend(live["prefilling"])
+                prefilling = live["prefilling"]
                 generating.extend(live["generating"])
                 active_requests += len(live["prefilling"]) + len(live["generating"])
             except Exception:  # noqa: BLE001

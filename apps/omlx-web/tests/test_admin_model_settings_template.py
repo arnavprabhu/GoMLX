@@ -1037,3 +1037,58 @@ def test_reranker_context_window_i18n_key_exists_in_every_locale():
     for path in sorted(i18n_dir.glob("*.json")):
         catalog = json.loads(path.read_text())
         assert key in catalog, f"{path.name} is missing {key}"
+
+
+def _render_dashboard_partial(name: str) -> str:
+    jinja2 = pytest.importorskip("jinja2")
+    root = Path(__file__).resolve().parents[1]
+    templates_dir = root / "omlx_web/templates"
+    env = jinja2.Environment(loader=jinja2.FileSystemLoader(str(templates_dir)))
+    env.globals["t"] = lambda key, **kwargs: key
+    env.globals["static"] = lambda p: f"/static/{p}"
+    source = (templates_dir / "dashboard" / name).read_text()
+    wrapped = '{% import "components/ui.html" as ui %}\n' + source
+    return env.from_string(wrapped).render(version="0.0.0")
+
+
+def test_dashboard_templates_render_symblock_org_drafts_and_ui_switches():
+    models_rendered = _render_dashboard_partial("_models.html")
+    assert "quantFormat === 'gomlx_sym'" in models_rendered
+    assert 'x-model="symPreset"' in models_rendered
+    assert "symHadamard" in models_rendered
+    assert "symMseClip" in models_rendered
+    assert "symQuantizeExperts" in models_rendered
+    assert "symHessianRefine" in models_rendered
+    assert "oqSelectedModelHasNgramTable()" in models_rendered
+    assert "models.oq.preserve_ngram_qwen4" in models_rendered
+    assert "/api/oq/search-helpers" not in models_rendered
+    assert "oqPrecision" not in models_rendered
+
+    settings_src = (
+        Path(__file__).resolve().parents[1]
+        / "omlx_web/templates/dashboard/_settings.html"
+    ).read_text()
+    assert (
+        "ui.setting_row('settings.resource.single_model_mode'" in settings_src
+    )
+    assert (
+        "ui.setting_row('settings.integrations.splash.strict_thinking'"
+        in settings_src
+    )
+    assert "ui.switch('globalSettings.model.single_model_mode'" in settings_src
+    assert (
+        "ui.switch('globalSettings.integrations.splash_strict_thinking'"
+        in settings_src
+    )
+
+    settings_rendered = _render_dashboard_partial("_settings.html")
+    assert "globalSettings.model.single_model_mode" in settings_rendered
+    assert "globalSettings.integrations.splash_strict_thinking" in settings_rendered
+    assert 'role="switch"' in settings_rendered
+
+    modal_rendered = _render_dashboard_partial("_modal_model_settings.html")
+    assert modal_rendered.count('x-text="m.display_name || m.id"') == 3
+    assert "modal.model_settings.dflash_draft_quant" in modal_rendered
+    assert "modal.model_settings.dflash_conflict_mtp" in modal_rendered
+    assert "modal.model_settings.dflash_conflict_vlm_mtp" in modal_rendered
+

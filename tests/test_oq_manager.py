@@ -968,15 +968,89 @@ async def test_v41_preserve_ngram_table_names_output_and_reaches_export(
 
 
 @pytest.mark.asyncio
+async def test_qwen4_preserve_ngram_table_reaches_export(tmp_path, monkeypatch):
+    source = tmp_path / "Qwen4-35B-A3B"
+    source.mkdir()
+    (source / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}))
+    (source / "model.safetensors").write_bytes(bytes(64))
+    calls = []
+
+    def _fake_quantize(model_path, output_path, *args, **kwargs):
+        calls.append(kwargs)
+        Path(output_path).mkdir(parents=True)
+
+    monkeypatch.setattr("omlx.oq.quantize_oq_streaming", _fake_quantize)
+    manager = OQManager(model_dirs=[str(tmp_path)])
+    task = await manager.start_quantization(
+        str(source), 4, preserve_ngram_table=True
+    )
+    await manager._active_tasks[task.task_id]
+
+    assert task.status is QuantStatus.COMPLETED
+    assert task.output_name == "Qwen4-35B-A3B-oQ4-ngram"
+    assert [call["preserve_ngram_table"] for call in calls] == [True]
+
+
+@pytest.mark.asyncio
 async def test_preserve_ngram_table_is_rejected_outside_v41(tmp_path):
     source = tmp_path / "Llama"
     source.mkdir()
     (source / "config.json").write_text(json.dumps({"model_type": "llama"}))
     (source / "model.safetensors").write_bytes(bytes(64))
     manager = OQManager(model_dirs=[str(tmp_path)])
-    with pytest.raises(ValueError, match="only available for DeepSeek V4.1"):
+    with pytest.raises(ValueError, match="only available for DeepSeek V4.1 and Qwen4"):
         await manager.start_quantization(str(source), 4, preserve_ngram_table=True)
     assert not manager._active_tasks
+
+
+@pytest.mark.asyncio
+async def test_api_oq_start_gomlx_sym_dispatches_to_quantize_checkpoint_streaming(
+    tmp_path, monkeypatch
+):
+    from omlx.admin import routes as admin_routes
+
+    source = tmp_path / "Qwen3-8B"
+    source.mkdir()
+    (source / "config.json").write_text(json.dumps({"model_type": "qwen3"}))
+    (source / "model.safetensors").write_bytes(bytes(64))
+
+    calls = []
+
+    def _fake_sym_quantize(model_path, output_path, **kwargs):
+        calls.append((model_path, output_path, kwargs))
+        Path(output_path).mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(
+        "omlx.sym_block_int.quantize_checkpoint_streaming", _fake_sym_quantize
+    )
+    manager = OQManager(model_dirs=[str(tmp_path)])
+    monkeypatch.setattr(admin_routes, "_oq_manager", manager)
+
+    request = admin_routes.OQStartRequest(
+        model_path=str(source),
+        quant_format="gomlx_sym",
+        hadamard=True,
+        sym_preset="moe_w6_w4",
+        sym_mse_clip=False,
+        sym_quantize_experts=True,
+        sym_hessian_refine=True,
+        sym_include_quantized=False,
+    )
+    result = await admin_routes.start_oq_quantization(request=request, is_admin=True)
+    task_id = result["task"]["task_id"]
+    await manager._active_tasks[task_id]
+
+    assert result["success"] is True
+    assert manager._tasks[task_id].status is QuantStatus.COMPLETED
+    assert len(calls) == 1
+    called_model, _called_out, kwargs = calls[0]
+    assert called_model == str(source)
+    assert kwargs["preset"] == "moe_w6_w4"
+    assert kwargs["hadamard"] is True
+    assert kwargs["mse_clip"] is False
+    assert kwargs["quantize_experts"] is True
+    assert kwargs["hessian_refine"] is True
+    assert kwargs["include_quantized"] is False
 
 
 class TestOQManagerUnreadableEntries:

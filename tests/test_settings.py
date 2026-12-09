@@ -424,6 +424,7 @@ class TestModelSettings:
             "model_dir": "/models",
             "model_fallback": False,
             "hide_helper_models": False,
+            "single_model_mode": False,
         }
 
     def test_from_dict(self):
@@ -462,6 +463,60 @@ class TestModelSettings:
         data = {"model_dirs": ["/models"]}
         settings = ModelSettings.from_dict(data)
         assert settings.model_fallback is False
+
+    def test_admin_update_and_get_single_model_mode_and_splash_strict_thinking(
+        self, tmp_path, monkeypatch
+    ):
+        import asyncio
+
+        from omlx.admin import routes as admin_routes
+
+        gs = GlobalSettings(base_path=tmp_path)
+        pool = MagicMock()
+        pool.single_model_mode = False
+        monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: gs)
+        monkeypatch.setattr(admin_routes, "_get_engine_pool", lambda: pool)
+        monkeypatch.setattr(
+            admin_routes,
+            "_splash_status",
+            lambda _gs: {"available": False, "models": []},
+        )
+        monkeypatch.setattr(
+            admin_routes,
+            "_transformers_status",
+            lambda _gs: {"available": False, "models": []},
+        )
+
+        # Initial GET response exposes defaults via _copy_attrs and model dict.
+        before = admin_routes._global_settings_response(gs)
+        assert before["model"]["single_model_mode"] is False
+        assert before["integrations"]["splash_strict_thinking"] is False
+
+        # Update both fields via model_fields_set and verify runtime + persistence.
+        request = admin_routes.GlobalSettingsRequest(
+            single_model_mode=True,
+            splash_strict_thinking=True,
+        )
+        result = asyncio.run(
+            admin_routes.update_global_settings(request=request, is_admin=True)
+        )
+        assert "single_model_mode" in result["runtime_applied"]
+        assert "integrations" in result["runtime_applied"]
+        assert pool.single_model_mode is True
+
+        reloaded = GlobalSettings.load(base_path=tmp_path)
+        assert reloaded.model.single_model_mode is True
+        assert reloaded.integrations.splash_strict_thinking is True
+
+        after = admin_routes._global_settings_response(reloaded)
+        assert after["model"]["single_model_mode"] is True
+        assert after["integrations"]["splash_strict_thinking"] is True
+
+        # An update omitting both fields must leave them intact.
+        noop = admin_routes.GlobalSettingsRequest(model_fallback=True)
+        asyncio.run(admin_routes.update_global_settings(request=noop, is_admin=True))
+        assert gs.model.single_model_mode is True
+        assert gs.integrations.splash_strict_thinking is True
 
     def test_from_dict_backward_compat(self):
         """Test from_dict migrates old model_dir to model_dirs."""

@@ -597,6 +597,10 @@
                                         </button>
                                     </div>
                                 {% endcall %}
+                                <!-- Single Model Mode -->
+                                {% call ui.setting_row('settings.resource.single_model_mode', 'settings.resource.single_model_mode_description', gap='gap-2') %}
+                                    {{ ui.switch('globalSettings.model.single_model_mode', 'globalSettings.model.single_model_mode = !globalSettings.model.single_model_mode') }}
+                                {% endcall %}
                                 <!-- Idle Timeout -->
                                 {% call ui.setting_row('settings.model.idle_timeout', 'settings.model.idle_timeout_desc', gap='gap-2') %}
                                     <select x-model="idleTimeoutValue"
@@ -1135,6 +1139,9 @@
                                 {% endcall %}
                                 {% call ui.setting_row('settings.integrations.splash.ane_prefill', 'settings.integrations.splash.ane_prefill_hint') %}
                                     {{ ui.switch('globalSettings.integrations.splash_ane_prefill', 'globalSettings.integrations.splash_ane_prefill = !globalSettings.integrations.splash_ane_prefill; saveIntegrationSettings()') }}
+                                {% endcall %}
+                                {% call ui.setting_row('settings.integrations.splash.strict_thinking', 'settings.integrations.splash.strict_thinking_hint') %}
+                                    {{ ui.switch('globalSettings.integrations.splash_strict_thinking', 'globalSettings.integrations.splash_strict_thinking = !globalSettings.integrations.splash_strict_thinking; saveIntegrationSettings()') }}
                                 {% endcall %}
                                 <p x-show="splashOptionsError" x-cloak class="px-4 sm:px-6 py-3 text-xs text-red-500 break-words" x-text="splashOptionsError"></p>
                                 <div x-show="globalSettings.external_engines.splash.models.length" x-cloak class="px-4 sm:px-6 py-4">

@@ -521,8 +521,12 @@
                                     <p x-show="!modelSettings.dflash_compatible && modelSettings.dflash_compatibility_reason"
                                        class="text-xs text-amber-700 mt-1"
                                        x-text="modelSettings.dflash_compatibility_reason"></p>
+                                    <p x-show="modelSettings.dflash_compatible && modelSettings.mtp_enabled"
+                                       class="text-xs text-amber-700 mt-1">{{ t('modal.model_settings.dflash_conflict_mtp') }}</p>
+                                    <p x-show="modelSettings.dflash_compatible && !modelSettings.mtp_enabled && modelSettings.vlm_mtp_enabled"
+                                       class="text-xs text-amber-700 mt-1">{{ t('modal.model_settings.dflash_conflict_vlm_mtp') }}</p>
                                 </div>
-                                {{ ui.switch("modelSettings.dflash_enabled", "if (!modelSettings.moe_expert_offload_enabled && (modelSettings.dflash_compatible && !modelSettings.mtp_enabled && !modelSettings.vlm_mtp_enabled)) modelSettings.dflash_enabled = !modelSettings.dflash_enabled", disabled_expr="modelSettings.moe_expert_offload_enabled || !modelSettings.dflash_compatible || modelSettings.mtp_enabled || modelSettings.vlm_mtp_enabled", extra_cls="flex-shrink-0 mt-0.5", title_expr="modelSettings.dflash_compatible ? (modelSettings.mtp_enabled ? '" ~ (t('modal.model_settings.mtp_conflict_dflash')|replace('\\', '\\\\')|replace("'", "\\'")) ~ "' : (modelSettings.vlm_mtp_enabled ? '" ~ (t('modal.model_settings.vlm_mtp_conflict')|replace('\\', '\\\\')|replace("'", "\\'")) ~ "' : '')) : (modelSettings.dflash_compatibility_reason || 'Unsupported model')") }}
+                                {{ ui.switch("modelSettings.dflash_enabled", "if (!modelSettings.moe_expert_offload_enabled && (modelSettings.dflash_compatible && !modelSettings.mtp_enabled && !modelSettings.vlm_mtp_enabled)) modelSettings.dflash_enabled = !modelSettings.dflash_enabled", disabled_expr="modelSettings.moe_expert_offload_enabled || !modelSettings.dflash_compatible || modelSettings.mtp_enabled || modelSettings.vlm_mtp_enabled", extra_cls="flex-shrink-0 mt-0.5", title_expr="modelSettings.dflash_compatible ? (modelSettings.mtp_enabled ? '" ~ (t('modal.model_settings.dflash_conflict_mtp')|replace('\\', '\\\\')|replace("'", "\\'")) ~ "' : (modelSettings.vlm_mtp_enabled ? '" ~ (t('modal.model_settings.dflash_conflict_vlm_mtp')|replace('\\', '\\\\')|replace("'", "\\'")) ~ "' : '')) : (modelSettings.dflash_compatibility_reason || 'Unsupported model')") }}
                             </div>
                             <div x-show="modelSettings.dflash_enabled" x-transition class="space-y-3 pt-1">
                                 <div>
@@ -531,63 +535,17 @@
                                             class="w-full px-4 py-2.5 border border-neutral-200 rounded-lg text-sm focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
                                         <option value="">{{ t('modal.model_settings.draft_model_placeholder') }}</option>
                                         <template x-for="m in dflashDraftModelCandidates()" :key="m.id">
-                                            <option :value="m.model_path || m.id" x-text="m.id" :selected="modelSettings.dflash_draft_model === (m.model_path || m.id)"></option>
+                                            <option :value="m.model_path || m.id" x-text="m.display_name || m.id" :selected="modelSettings.dflash_draft_model === (m.model_path || m.id)"></option>
                                         </template>
                                     </select>
-                                    <p class="text-xs text-neutral-400 mt-1">{{ t('modal.model_settings.dflash_draft_model_hint') }}</p>
                                 </div>
                                 <div class="bg-neutral-50 rounded-xl">
                                     <div class="flex items-start justify-between gap-3">
                                         <div class="min-w-0">
-                                            <span class="text-sm font-medium text-neutral-700">{{ t('modal.model_settings.dflash_quantization') }}</span>
-                                            <p class="text-xs text-neutral-500 mt-0.5">{{ t('modal.model_settings.dflash_draft_quant_hint') }}</p>
+                                            <span class="text-sm font-medium text-neutral-700">{{ t('modal.model_settings.dflash_draft_quant') }}</span>
+                                            <p class="text-xs text-neutral-500 mt-0.5">{{ t('modal.model_settings.dflash_draft_quant_help') }}</p>
                                         </div>
                                         {{ ui.switch("modelSettings.dflash_draft_quant_enabled", "modelSettings.dflash_draft_quant_enabled = !modelSettings.dflash_draft_quant_enabled", extra_cls="flex-shrink-0 mt-0.5") }}
-                                    </div>
-                                </div>
-                                <div class="grid grid-cols-2 gap-3 pl-4" x-show="modelSettings.dflash_draft_quant_enabled" x-transition>
-                                    <div>
-                                        <label class="block text-xs font-bold uppercase tracking-wider text-neutral-500 mb-2">{{ t('modal.model_settings.dflash_weight_bits') }}</label>
-                                        <select x-model="modelSettings.dflash_draft_quant_weight_bits"
-                                                class="w-full px-4 py-2.5 border border-neutral-200 rounded-lg text-sm focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
-                                            <option value="2">{{ t('modal.model_settings.bits_2') }}</option>
-                                            <option value="4" selected>{{ t('modal.model_settings.bits_4') }}</option>
-                                            <option value="8">{{ t('modal.model_settings.bits_8') }}</option>
-                                        </select>
-                                    </div>
-                                    <div>
-                                        <label class="block text-xs font-bold uppercase tracking-wider text-neutral-500 mb-2">{{ t('modal.model_settings.dflash_group_size') }}</label>
-                                        <select x-model="modelSettings.dflash_draft_quant_group_size"
-                                                class="w-full px-4 py-2.5 border border-neutral-200 rounded-lg text-sm focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
-                                            <option value="32">32</option>
-                                            <option value="64" selected>64</option>
-                                            <option value="128">128</option>
-                                        </select>
-                                    </div>
-                                </div>
-                                <div class="pt-2 border-t border-neutral-200 space-y-3">
-                                    <p class="text-xs font-bold uppercase tracking-wider text-neutral-500">{{ t('modal.model_settings.dflash_long_context_tuning') }}</p>
-                                    <div>
-                                        <label class="block text-xs font-bold uppercase tracking-wider text-neutral-500 mb-2">{{ t('modal.model_settings.dflash_draft_window') }}</label>
-                                        <input type="number" x-model.number="modelSettings.dflash_draft_window_size" min="1" step="128" placeholder="2048"
-                                               class="w-full px-4 py-2.5 border border-neutral-200 rounded-lg text-sm focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
-                                        <p class="text-xs text-neutral-400 mt-1">{{ t('modal.model_settings.dflash_draft_window_hint') }}</p>
-                                    </div>
-                                    <div>
-                                        <label class="block text-xs font-bold uppercase tracking-wider text-neutral-500 mb-2">{{ t('modal.model_settings.dflash_block_size_label') }}</label>
-                                        <input type="number" x-model.number="modelSettings.dflash_block_size" min="1" step="1" placeholder="{{ t('modal.model_settings.dflash_block_size_placeholder') }}"
-                                               class="w-full px-4 py-2.5 border border-neutral-200 rounded-lg text-sm focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
-                                        <p class="text-xs text-neutral-400 mt-1">{{ t('modal.model_settings.dflash_block_size_hint') }}</p>
-                                    </div>
-                                    <div>
-                                        <label class="block text-xs font-bold uppercase tracking-wider text-neutral-500 mb-2">{{ t('modal.model_settings.dflash_verify_mode') }}</label>
-                                        <select x-model="modelSettings.dflash_verify_mode"
-                                                class="w-full px-4 py-2.5 border border-neutral-200 rounded-lg text-sm focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
-                                            <option value="adaptive">{{ t('modal.model_settings.dflash_verify_adaptive') }}</option>
-                                            <option value="dflash">dflash</option>
-                                            <option value="off">{{ t('modal.model_settings.dflash_verify_off') }}</option>
-                                        </select>
-                                        <p class="text-xs text-neutral-400 mt-1">{{ t('modal.model_settings.dflash_verify_hint') }}</p>
                                     </div>
                                 </div>
                             </div>
@@ -613,7 +571,7 @@
                                         class="w-full px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-black bg-white">
                                     <option value="">{{ t('modal.model_settings.vlm_mtp_draft_model_placeholder') }}</option>
                                     <template x-for="m in vlmMtpDraftModelCandidates()" :key="m.id">
-                                        <option :value="m.id" x-text="m.id"></option>
+                                        <option :value="m.id" x-text="m.display_name || m.id"></option>
                                     </template>
                                 </select>
                                 <label class="block text-xs font-medium text-neutral-600 mt-2">{{ t('modal.model_settings.vlm_mtp_block_size') }}</label>
@@ -1470,7 +1428,7 @@
                                             class="w-full px-4 py-2.5 border border-neutral-200 rounded-lg text-sm focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
                                         <option value="">{{ t('modal.model_settings.draft_model_placeholder') }}</option>
                                         <template x-for="m in specPrefillDraftModelCandidates()" :key="m.id">
-                                            <option :value="m.model_path || m.id" x-text="m.id" :selected="modelSettings.specprefill_draft_model === (m.model_path || m.id)"></option>
+                                            <option :value="m.model_path || m.id" x-text="m.display_name || m.id" :selected="modelSettings.specprefill_draft_model === (m.model_path || m.id)"></option>
                                         </template>
                                     </select>
                                     <p class="text-xs text-neutral-400 mt-1">{{ t('modal.model_settings.specprefill_draft_model_hint') }}</p>
