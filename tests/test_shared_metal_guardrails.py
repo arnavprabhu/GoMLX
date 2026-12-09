@@ -202,39 +202,18 @@ def test_turboquant_install_sdpa_hook_preserves_vlm_delegate(monkeypatch):
         vlm_calls.append((queries, scale))
         return "vlm-result"
 
-    fake_mlx_lm = types.ModuleType("mlx_lm")
-    fake_mlx_lm_models = types.ModuleType("mlx_lm.models")
     fake_mlx_lm_base = types.ModuleType("mlx_lm.models.base")
     fake_mlx_lm_base.scaled_dot_product_attention = lm_original_sdpa
-    fake_mlx_lm_cache = types.ModuleType("mlx_lm.models.cache")
-    fake_mlx_lm_cache.create_causal_mask = lambda *a, **kw: None
     fake_mlx_lm_sub = types.ModuleType("mlx_lm.models.fake_lm")
     fake_mlx_lm_sub.scaled_dot_product_attention = lm_original_sdpa
-    fake_mlx_lm.models = fake_mlx_lm_models
-    fake_mlx_lm_models.base = fake_mlx_lm_base
-    fake_mlx_lm_models.cache = fake_mlx_lm_cache
 
-    fake_mlx_vlm = types.ModuleType("mlx_vlm")
-    fake_mlx_vlm_models = types.ModuleType("mlx_vlm.models")
     fake_mlx_vlm_base = types.ModuleType("mlx_vlm.models.base")
     fake_mlx_vlm_base.scaled_dot_product_attention = vlm_original_sdpa
     fake_mlx_vlm_sub = types.ModuleType("mlx_vlm.models.fake_vlm")
     fake_mlx_vlm_sub.scaled_dot_product_attention = vlm_original_sdpa
-    fake_mlx_vlm.models = fake_mlx_vlm_models
-    fake_mlx_vlm_models.base = fake_mlx_vlm_base
 
-    for name, mod in {
-        "mlx_lm": fake_mlx_lm,
-        "mlx_lm.models": fake_mlx_lm_models,
-        "mlx_lm.models.base": fake_mlx_lm_base,
-        "mlx_lm.models.cache": fake_mlx_lm_cache,
-        "mlx_lm.models.fake_lm": fake_mlx_lm_sub,
-        "mlx_vlm": fake_mlx_vlm,
-        "mlx_vlm.models": fake_mlx_vlm_models,
-        "mlx_vlm.models.base": fake_mlx_vlm_base,
-        "mlx_vlm.models.fake_vlm": fake_mlx_vlm_sub,
-    }.items():
-        monkeypatch.setitem(sys.modules, name, mod)
+    fake_tq_kv = types.ModuleType("omlx.turboquant_kv")
+    fake_tq_kv._state_length = lambda x: 0
 
     stubbed_mlx = False
     try:
@@ -252,8 +231,18 @@ def test_turboquant_install_sdpa_hook_preserves_vlm_delegate(monkeypatch):
         fake_mx.array = object
         fake_mlx.core = fake_mx
 
-        fake_tq_kv = types.ModuleType("omlx.turboquant_kv")
-        fake_tq_kv._state_length = lambda x: 0
+        fake_mlx_lm = types.ModuleType("mlx_lm")
+        fake_mlx_lm_models = types.ModuleType("mlx_lm.models")
+        fake_mlx_lm_cache = types.ModuleType("mlx_lm.models.cache")
+        fake_mlx_lm_cache.create_causal_mask = lambda *a, **kw: None
+        fake_mlx_lm.models = fake_mlx_lm_models
+        fake_mlx_lm_models.base = fake_mlx_lm_base
+        fake_mlx_lm_models.cache = fake_mlx_lm_cache
+
+        fake_mlx_vlm = types.ModuleType("mlx_vlm")
+        fake_mlx_vlm_models = types.ModuleType("mlx_vlm.models")
+        fake_mlx_vlm.models = fake_mlx_vlm_models
+        fake_mlx_vlm_models.base = fake_mlx_vlm_base
 
         omlx_pkg = types.ModuleType("omlx")
         omlx_pkg.__path__ = [str(REPO_ROOT / "omlx")]
@@ -263,9 +252,13 @@ def test_turboquant_install_sdpa_hook_preserves_vlm_delegate(monkeypatch):
         for name, mod in {
             "mlx": fake_mlx,
             "mlx.core": fake_mx,
+            "mlx_lm": fake_mlx_lm,
+            "mlx_lm.models": fake_mlx_lm_models,
+            "mlx_lm.models.cache": fake_mlx_lm_cache,
+            "mlx_vlm": fake_mlx_vlm,
+            "mlx_vlm.models": fake_mlx_vlm_models,
             "omlx": omlx_pkg,
             "omlx.patches": patches_pkg,
-            "omlx.turboquant_kv": fake_tq_kv,
         }.items():
             monkeypatch.setitem(sys.modules, name, mod)
 
@@ -274,6 +267,32 @@ def test_turboquant_install_sdpa_hook_preserves_vlm_delegate(monkeypatch):
             "omlx.patches.turboquant_attention",
         ):
             saved_omlx_mods[mod_name] = sys.modules.pop(mod_name, None)
+    else:
+        # Import turboquant_attention before monkeypatching sys.modules so its
+        # top-level imports bind to the real mlx.core and mlx_lm.models.cache.
+        importlib.import_module("omlx.patches.turboquant_attention")
+        for pkg_root, pkg_models, base_mod in (
+            ("mlx_lm", "mlx_lm.models", fake_mlx_lm_base),
+            ("mlx_vlm", "mlx_vlm.models", fake_mlx_vlm_base),
+        ):
+            try:
+                importlib.import_module(pkg_models)
+            except ImportError:
+                root_stub = types.ModuleType(pkg_root)
+                models_stub = types.ModuleType(pkg_models)
+                root_stub.models = models_stub
+                models_stub.base = base_mod
+                monkeypatch.setitem(sys.modules, pkg_root, root_stub)
+                monkeypatch.setitem(sys.modules, pkg_models, models_stub)
+
+    for name, mod in {
+        "mlx_lm.models.base": fake_mlx_lm_base,
+        "mlx_lm.models.fake_lm": fake_mlx_lm_sub,
+        "mlx_vlm.models.base": fake_mlx_vlm_base,
+        "mlx_vlm.models.fake_vlm": fake_mlx_vlm_sub,
+        "omlx.turboquant_kv": fake_tq_kv,
+    }.items():
+        monkeypatch.setitem(sys.modules, name, mod)
 
     try:
         tq = importlib.import_module("omlx.patches.turboquant_attention")
