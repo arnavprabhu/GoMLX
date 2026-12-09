@@ -36,8 +36,9 @@ import mlx.core as mx
 
 from omlx.patches._shared_metal import (
     MPP_METAL_HEADER as _ATTN_HEADER,
+)
+from omlx.patches._shared_metal import (
     build_nax_dsplit_attention,
-    nax_available,
 )
 
 logger = logging.getLogger(__name__)
@@ -115,7 +116,7 @@ _ATTN_SOURCE = build_nax_dsplit_attention(
 )
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _attn_kernel():
     return mx.fast.metal_kernel(
         name="omlx_qwen4_qsa_nax_query_attention",

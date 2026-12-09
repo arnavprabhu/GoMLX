@@ -36,8 +36,7 @@ import logging
 import os
 import re
 from collections import Counter
-from functools import lru_cache
-from typing import Optional
+from functools import cache
 
 import mlx.core as mx
 import numpy as np
@@ -449,7 +448,7 @@ _SHARED_GATE_UP_SOURCE = (
 )
 
 
-@lru_cache(maxsize=None)
+@cache
 def _shared_gate_up_kernel():
     return mx.fast.metal_kernel(
         name="glm5_moe_shared_gate_up_swiglu",
@@ -460,7 +459,7 @@ def _shared_gate_up_kernel():
     )
 
 
-def mlp_gate_up_swiglu(x: mx.array, gate, up, limit: float) -> Optional[mx.array]:
+def mlp_gate_up_swiglu(x: mx.array, gate, up, limit: float) -> mx.array | None:
     """One token of Glm5NextMLP's gate/up projections and clamped SwiGLU in
     one dispatch (the shared-expert gate/up kernel): ``silu(min(gate(x),
     limit)) * clip(up(x), -limit, limit)`` for ``x`` [1, K], each projection
@@ -473,23 +472,23 @@ def mlp_gate_up_swiglu(x: mx.array, gate, up, limit: float) -> Optional[mx.array
     if any(p is None for p in parts):
         return None
     (gw, gs, gb, bits, gsz), (uw, us, ub, ubits, usz) = parts
-    K = x.shape[1]
-    N = gw.shape[0]
+    k = x.shape[1]
+    n = gw.shape[0]
     if (bits, gsz) != (ubits, usz) or gw.ndim != 2 or gw.shape != uw.shape:
         return None
-    if gw.shape[1] * 32 // bits != K or gs.dtype != x.dtype or us.dtype != x.dtype:
+    if gw.shape[1] * 32 // bits != k or gs.dtype != x.dtype or us.dtype != x.dtype:
         return None
     rps, nsg = 4, 2
-    if not _qmv_fast_ok(bits, gsz, N, K) or N % (rps * nsg):
+    if not _qmv_fast_ok(bits, gsz, n, k) or n % (rps * nsg):
         return None
     STATS["mlp_gate_up"] += 1
     return _shared_gate_up_kernel()(
         inputs=[x, mx.array([limit], dtype=mx.float32), gw, gs, gb, uw, us, ub],
-        template=[("T", x.dtype), ("K", K), ("N", N), ("SBITS", bits), ("SGS", gsz),
+        template=[("T", x.dtype), ("K", k), ("N", n), ("SBITS", bits), ("SGS", gsz),
                   ("RPS", rps), ("NSG", nsg)],
-        grid=(32, (N // (rps * nsg)) * nsg, 1),
+        grid=(32, (n // (rps * nsg)) * nsg, 1),
         threadgroup=(32, nsg, 1),
-        output_shapes=[(1, N)],
+        output_shapes=[(1, n)],
         output_dtypes=[x.dtype],
     )[0]
 
@@ -611,13 +610,13 @@ def _source(body: str, **defines) -> str:
     return "\n".join(lines) + "\n" + body + "\n" + "\n".join(undef) + "\n"
 
 
-@lru_cache(maxsize=None)
+@cache
 def _gate_up_kernel(
     has_shared: bool,
     shared_wide: bool = False,
     slot_major: bool = False,
     select: bool = False,
-    oqh: Optional[str] = None,
+    oqh: str | None = None,
 ):
     """``oqh``: None for affine experts, "rows" or "groups" for oQh experts."""
     routes = ["sel_sig", "sel_biased", "sel_scaling"] if select else ["indices"]
@@ -652,13 +651,13 @@ def _gate_up_kernel(
     )
 
 
-@lru_cache(maxsize=None)
+@cache
 def _down_kernel(
     has_shared: bool,
     add_shared_y: bool,
     slot_major: bool = False,
     shared_wide: bool = False,
-    oqh: Optional[str] = None,
+    oqh: str | None = None,
 ):
     """``oqh``: None for affine experts, "rows" or "groups" for oQh experts."""
     routed = ["down_w", "down_rs"] if oqh == "rows" else ["down_w", "down_s", "down_b"]
@@ -736,7 +735,7 @@ def _oqh_group_parts(layer):
 _ROUTED_PARTS = {None: _affine_parts, "rows": _oqh_parts, "groups": _oqh_group_parts}
 
 
-def _oqh_mode(layer, rotated) -> Optional[str]:
+def _oqh_mode(layer, rotated) -> str | None:
     """None for affine experts; for oQh ones (a rotated input) "rows" or "groups"."""
     if rotated is None:
         return None
@@ -820,7 +819,7 @@ def moe_gate_up_swiglu(
     nsg: int = 2,
     shared_wide: bool = False,
     select=None,
-    x_rot: Optional[mx.array] = None,
+    x_rot: mx.array | None = None,
 ):
     """Clamped-SwiGLU activations for every (token, routed expert[, shared]).
 
@@ -846,10 +845,10 @@ def moe_gate_up_swiglu(
         if shared_wide or x.ndim != 2 or x.shape[0] != 1:
             return None
         sig, biased, sel_topk, sel_scaling, sel_norm = select
-        E_r = sig.shape[-1]
-        if sig.shape != (1, E_r) or biased.shape != (1, E_r) or not 1 <= sel_topk <= 32:
+        e_r = sig.shape[-1]
+        if sig.shape != (1, e_r) or biased.shape != (1, e_r) or not 1 <= sel_topk <= 32:
             return None
-        if sig.dtype != mx.float32 or biased.dtype != mx.float32 or E_r > 1024:
+        if sig.dtype != mx.float32 or biased.dtype != mx.float32 or e_r > 1024:
             return None
         indices = mx.zeros((1, sel_topk), dtype=mx.uint32)  # shape only
     oqh = _oqh_mode(routed_gate, x_rot)
@@ -871,21 +870,21 @@ def moe_gate_up_swiglu(
         (gw, gs, gb, rbits, rgs), (uw, us, ub, ubits, ugs) = parts
     if (rbits, rgs) != (ubits, ugs) or gw.shape != uw.shape or gw.ndim != 3:
         return None
-    T, K = x.shape
-    E, N, _ = gw.shape
-    estride, up_off = N, 0
+    t, k = x.shape
+    e, n, _ = gw.shape
+    estride, up_off = n, 0
     if fused_gu:
-        if N % 2:
+        if n % 2:
             return None
-        N //= 2
-        estride, up_off = 2 * N, N
+        n //= 2
+        estride, up_off = 2 * n, n
     topk = indices.shape[1]
     if x.dtype not in (mx.bfloat16, mx.float16) or gs.dtype != x.dtype or us.dtype != x.dtype:
         return None
-    if not _qmv_fast_ok(rbits, rgs, N, K) or N % (rps * nsg):
+    if not _qmv_fast_ok(rbits, rgs, n, k) or n % (rps * nsg):
         return None
     has_shared = shared_gate is not None
-    if shared_wide and (not has_shared or not 2 <= T <= 8 or rps != 4):
+    if shared_wide and (not has_shared or not 2 <= t <= 8 or rps != 4):
         return None
     if select is not None:
         routes = [sig, biased, mx.array([sel_scaling], dtype=mx.float32)]
@@ -898,34 +897,34 @@ def moe_gate_up_swiglu(
     rows = g_views + u_views
     inputs = [x] + ([x_rot] if oqh else []) + routes + limits + rows
     template = [
-        ("T", x.dtype), ("K", K), ("N", N), ("TOPK", topk), ("RBITS", rbits),
+        ("T", x.dtype), ("K", k), ("N", n), ("TOPK", topk), ("RBITS", rbits),
         ("RPS", rps), ("NSG", nsg), ("ESTRIDE", estride), ("UP_OFF", up_off),
     ]
     if oqh != "rows":
         template.append(("RGS", rgs))
     if select is not None:
-        template += [("NE", E_r), ("SEL_NORM", int(bool(sel_norm) and sel_topk > 1))]
+        template += [("NE", e_r), ("SEL_NORM", int(bool(sel_norm) and sel_topk > 1))]
     if has_shared:
-        checked = _shared_expert_parts((shared_gate, shared_up), N, K, x.dtype, shared_wide)
+        checked = _shared_expert_parts((shared_gate, shared_up), n, k, x.dtype, shared_wide)
         if checked is None:
             return None
         ((sgw, sgs, sgb, _, _), (suw, sus, sub, _, _)), sbits, sgsz = checked
         inputs += [sgw, sgs, sgb, suw, sus, sub]
         template += [("SBITS", sbits), ("SGS", sgsz)]
-    slot_major = _slot_major(T)
+    slot_major = _slot_major(t)
     kernel = _gate_up_kernel(has_shared, shared_wide, slot_major, select is not None, oqh)
     STATS["moe_gate_up"] += 1
-    tiles = N // (rps * nsg)
-    slots = T * topk + 1 if shared_wide else T * (topk + int(has_shared))
+    tiles = n // (rps * nsg)
+    slots = t * topk + 1 if shared_wide else t * (topk + int(has_shared))
     grid = (32, slots * nsg, tiles) if slot_major else (32, tiles * nsg, slots)
     if shared_wide:
-        template += [("NTOK", T)]
+        template += [("NTOK", t)]
         routed, shared = kernel(
             inputs=inputs,
             template=template,
             grid=grid,
             threadgroup=(32, nsg, 1),
-            output_shapes=[(T, topk, N), (T, N)],
+            output_shapes=[(t, topk, n), (t, n)],
             output_dtypes=[x.dtype, x.dtype],
         )
         STATS["moe_shared_wide"] += 1
@@ -938,7 +937,7 @@ def moe_gate_up_swiglu(
             template=template,
             grid=grid,
             threadgroup=(32, nsg, 1),
-            output_shapes=[(T, rt, N), (1, topk), (1, topk)],
+            output_shapes=[(t, rt, n), (1, topk), (1, topk)],
             output_dtypes=[x.dtype, mx.uint32, mx.float32],
         )
         return act, sel_indices, sel_scores
@@ -947,7 +946,7 @@ def moe_gate_up_swiglu(
         template=template,
         grid=grid,
         threadgroup=(32, nsg, 1),
-        output_shapes=[(T, rt, N)],
+        output_shapes=[(t, rt, n)],
         output_dtypes=[x.dtype],
     )[0]
 
@@ -963,13 +962,13 @@ def moe_down_combine(
     scores: mx.array,
     routed_down,
     shared_down=None,
-    shared_y: Optional[mx.array] = None,
+    shared_y: mx.array | None = None,
     *,
-    shared_act: Optional[mx.array] = None,
-    rps: Optional[int] = None,
+    shared_act: mx.array | None = None,
+    rps: int | None = None,
     nsg: int = 2,
-    act_rot: Optional[mx.array] = None,
-) -> Optional[mx.array]:
+    act_rot: mx.array | None = None,
+) -> mx.array | None:
     """Routed down projections combined with the routing weights (+ shared).
 
     ``act`` is [T, TOPK (+1), K] from :func:`moe_gate_up_swiglu`, ``scores``
@@ -989,22 +988,22 @@ def moe_down_combine(
         db, rgs = None, 128
     else:
         dw, ds, db, rbits, rgs = p
-    T, rt, K = act.shape
-    E, N, _ = dw.shape
+    t, rt, k = act.shape
+    e, n, _ = dw.shape
     topk = indices.shape[1]
     has_shared = shared_down is not None
     shared_wide = shared_act is not None
     if rps is None:
-        rps = 2 if (T == 1 and not shared_wide and is_nax_available()) else 4
+        rps = 2 if (t == 1 and not shared_wide and is_nax_available()) else 4
     if shared_wide and (not has_shared or shared_y is not None or rps != 4):
         return None
-    if shared_wide and not 2 <= T <= 8:
+    if shared_wide and not 2 <= t <= 8:
         return None
     if rt != topk + int(has_shared and not shared_wide) or ds.dtype != act.dtype:
         return None
-    if not _qmv_fast_ok(rbits, rgs, N, K) or N % (rps * nsg):
+    if not _qmv_fast_ok(rbits, rgs, n, k) or n % (rps * nsg):
         return None
-    if oqh and (act_rot.shape != (T, topk, K) or act_rot.dtype != act.dtype):
+    if oqh and (act_rot.shape != (t, topk, k) or act_rot.dtype != act.dtype):
         return None
     if oqh == "rows":
         rows = _cached_expert_views(routed_down, (dw, ds))
@@ -1012,36 +1011,36 @@ def moe_down_combine(
         rows = _cached_expert_views(routed_down, (dw, ds, db))
     inputs = [act] + ([act_rot] if oqh else []) + [indices, scores] + rows
     template = [
-        ("T", act.dtype), ("K", K), ("N", N), ("TOPK", topk), ("RBITS", rbits),
+        ("T", act.dtype), ("K", k), ("N", n), ("TOPK", topk), ("RBITS", rbits),
         ("RPS", rps), ("NSG", nsg),
     ]
     if oqh != "rows":
         template.append(("RGS", rgs))
     if has_shared:
-        checked = _shared_expert_parts((shared_down,), N, K, act.dtype, shared_wide)
+        checked = _shared_expert_parts((shared_down,), n, k, act.dtype, shared_wide)
         if checked is None:
             return None
         ((sdw, sds, sdb, _, _),), sbits, sgsz = checked
-        if shared_wide and (shared_act.shape != (T, K) or shared_act.dtype != act.dtype or K in (64, 128)):
+        if shared_wide and (shared_act.shape != (t, k) or shared_act.dtype != act.dtype or k in (64, 128)):
             return None
         inputs += [sdw, sds, sdb] + ([shared_act] if shared_wide else [])
         template += [("SBITS", sbits), ("SGS", sgsz)]
     elif shared_y is not None:
-        if shared_y.shape != (T, N) or shared_y.dtype != act.dtype:
+        if shared_y.shape != (t, n) or shared_y.dtype != act.dtype:
             return None
         inputs.append(shared_y)
-    slot_major = _slot_major(T)
+    slot_major = _slot_major(t)
     kernel = _down_kernel(has_shared, shared_y is not None, slot_major, shared_wide, oqh)
     STATS["moe_down"] += 1
     if shared_wide:
         STATS["moe_down_shared_wide"] += 1
-    tiles = N // (rps * nsg)
+    tiles = n // (rps * nsg)
     return kernel(
         inputs=inputs,
         template=template,
-        grid=(32, T * nsg, tiles) if slot_major else (32, tiles * nsg, T),
+        grid=(32, t * nsg, tiles) if slot_major else (32, tiles * nsg, t),
         threadgroup=(32, nsg, 1),
-        output_shapes=[(T, N)],
+        output_shapes=[(t, n)],
         output_dtypes=[act.dtype],
     )[0]
 
@@ -1130,7 +1129,7 @@ _HC_MIX1_SOURCE = r"""
 """
 
 
-@lru_cache(maxsize=None)
+@cache
 def _hc_mix1_kernel():
     return mx.fast.metal_kernel(
         name="glm5_hc_mix_rms_gemv_row",
@@ -1175,7 +1174,7 @@ def router_weights(gate) -> mx.array:
     return _exact_bf16(gate, "weight")
 
 
-def hc_mix(x: mx.array, fn: mx.array, eps: float) -> Optional[mx.array]:
+def hc_mix(x: mx.array, fn: mx.array, eps: float) -> mx.array | None:
     """``(rms_norm(x.astype(f32).flatten(-2)) @ fn.T)`` per token, M=1 exact.
 
     ``x`` is [B, L, HC, D] bf16/fp16, ``fn`` [MIX, HC*D] float32 (or its
@@ -1184,20 +1183,20 @@ def hc_mix(x: mx.array, fn: mx.array, eps: float) -> Optional[mx.array]:
     """
     if x.ndim != 4 or fn.ndim != 2 or fn.dtype not in (mx.float32, mx.bfloat16):
         return None
-    B, L, hc, d = x.shape
-    K = hc * d
+    b, seq_len, hc, d = x.shape
+    k = hc * d
     mix = fn.shape[0]
-    if fn.shape[1] != K or K % 4096 or mix >= 4096 or K < 16 * mix:
+    if fn.shape[1] != k or k % 4096 or mix >= 4096 or 16 * mix > k:
         return None
     if x.dtype not in (mx.bfloat16, mx.float16, mx.float32):
         return None
     STATS["hc_mix"] += 1
     return _hc_mix1_kernel()(
         inputs=[x, fn, mx.array([eps], dtype=mx.float32)],
-        template=[("T", x.dtype), ("HCD", K), ("MIX", mix)],
-        grid=(256 * mix, B * L, 1),
+        template=[("T", x.dtype), ("HCD", k), ("MIX", mix)],
+        grid=(256 * mix, b * seq_len, 1),
         threadgroup=(256, 1, 1),
-        output_shapes=[(B, L, mix)],
+        output_shapes=[(b, seq_len, mix)],
         output_dtypes=[mx.float32],
     )[0]
 
@@ -1285,7 +1284,7 @@ _DSA_SCORES_SOURCE = r"""
 """
 
 
-@lru_cache(maxsize=None)
+@cache
 def _dsa_scores_kernel():
     return mx.fast.metal_kernel(
         name="glm5_dsa_decode_scores",
@@ -1305,7 +1304,7 @@ def dsa_decode_scores(
     kpool: int,
     *,
     nsg: int = 8,
-) -> Optional[mx.array]:
+) -> mx.array | None:
     """Masked indexer scores for L <= 8 query rows of one sequence.
 
     ``q`` [1, L, H, D], ``pool_keys`` [1, P, D],
@@ -1315,9 +1314,9 @@ def dsa_decode_scores(
     """
     if q.ndim != 4 or q.shape[0] != 1 or pool_keys.ndim != 3 or pool_keys.shape[0] != 1:
         return None
-    _, L, H, D = q.shape
-    P = pool_keys.shape[1]
-    if not (1 <= L <= 8) or D % 8 or H % nsg or P == 0:
+    _, seq_len, h, d = q.shape
+    p = pool_keys.shape[1]
+    if not (1 <= seq_len <= 8) or d % 8 or h % nsg or p == 0:
         return None
     if q.dtype not in (mx.bfloat16, mx.float16) or pool_keys.dtype != q.dtype or weights.dtype != q.dtype:
         return None
@@ -1330,12 +1329,12 @@ def dsa_decode_scores(
             pool_keys,
             weights,
             mx.array([query_pos0], dtype=mx.int32),
-            mx.array([pool_len, P], dtype=mx.int32),
+            mx.array([pool_len, p], dtype=mx.int32),
         ],
-        template=[("T", q.dtype), ("L", L), ("HEADS", H), ("DIM", D), ("NSG", nsg), ("KPOOL", kpool)],
-        grid=(32 * ((P + 7) // 8), nsg, 1),
+        template=[("T", q.dtype), ("L", seq_len), ("HEADS", h), ("DIM", d), ("NSG", nsg), ("KPOOL", kpool)],
+        grid=(32 * ((p + 7) // 8), nsg, 1),
         threadgroup=(32, nsg, 1),
-        output_shapes=[(1, L, P)],
+        output_shapes=[(1, seq_len, p)],
         output_dtypes=[q.dtype],
     )[0]
 
@@ -1480,7 +1479,7 @@ _DSA_SELECT_SOURCE = r"""
 """
 
 
-@lru_cache(maxsize=None)
+@cache
 def _dsa_select_kernel():
     return mx.fast.metal_kernel(
         name="glm5_dsa_select_topk",
@@ -1499,7 +1498,7 @@ def dsa_select_topk(
     kpool: int,
     tail_width: int,
     output_width: int,
-) -> Optional[mx.array]:
+) -> mx.array | None:
     """Selected token indices of ``scores`` [1, L, P] (L <= 8): the native
     ``dsa_topk_indices(scores[:, None], topk)`` pool rows, expanded as
     Glm5NextIndexer.__call__ expands them. ``left_padding`` is the KV
@@ -1507,8 +1506,8 @@ def dsa_select_topk(
     output_width] int32, or None when not covered."""
     if scores.ndim != 3 or scores.shape[0] != 1 or not 1 <= scores.shape[1] <= 8:
         return None
-    _, L, P = scores.shape
-    if not 1 <= topk <= P or scores.dtype not in (mx.bfloat16, mx.float16):
+    _, seq_len, p = scores.shape
+    if not 1 <= topk <= p or scores.dtype not in (mx.bfloat16, mx.float16):
         return None
     if output_width < topk * kpool + tail_width:
         return None
@@ -1516,7 +1515,7 @@ def dsa_select_topk(
     return _dsa_select_kernel()(
         inputs=[
             scores,
-            mx.array([P, query_pos0, pool_len], dtype=mx.int32),
+            mx.array([p, query_pos0, pool_len], dtype=mx.int32),
             left_padding.astype(mx.int32) if left_padding.dtype != mx.int32 else left_padding,
         ],
         template=[
@@ -1526,9 +1525,9 @@ def dsa_select_topk(
             ("TAIL_W", tail_width),
             ("OUT_W", output_width),
         ],
-        grid=(1024, L, 1),
+        grid=(1024, seq_len, 1),
         threadgroup=(1024, 1, 1),
-        output_shapes=[(1, 1, L, output_width)],
+        output_shapes=[(1, 1, seq_len, output_width)],
         output_dtypes=[mx.int32],
     )[0]
 
@@ -1577,7 +1576,7 @@ _POOL_COMPRESS_SOURCE = r"""
 """
 
 
-@lru_cache(maxsize=None)
+@cache
 def _pool_compress_kernel():
     return mx.fast.metal_kernel(
         name="glm5_pool_compress",
@@ -1587,15 +1586,15 @@ def _pool_compress_kernel():
     )
 
 
-def pool_compress(keys: mx.array, gate: mx.array, ape: mx.array) -> Optional[mx.array]:
+def pool_compress(keys: mx.array, gate: mx.array, ape: mx.array) -> mx.array | None:
     """``Glm5NextIndexer._compress_windows(keys, gate)``: ``keys`` and
     ``gate`` [B, S, hd], ``ape`` [kpool, hd], all of one 16-bit float dtype.
     Returns [B, S // kpool, hd], or None when not covered."""
     if keys.ndim != 3 or gate.shape != keys.shape or ape.ndim != 2:
         return None
-    B, S, hd = keys.shape
+    b, s, hd = keys.shape
     kp = ape.shape[0]
-    if ape.shape[1] != hd or not 1 <= hd <= 1024 or S < kp:
+    if ape.shape[1] != hd or not 1 <= hd <= 1024 or kp > s:
         return None
     if (
         keys.dtype not in (mx.bfloat16, mx.float16)
@@ -1603,14 +1602,14 @@ def pool_compress(keys: mx.array, gate: mx.array, ape: mx.array) -> Optional[mx.
         or ape.dtype != keys.dtype
     ):
         return None
-    n = S // kp
+    n = s // kp
     STATS["pool_compress"] += 1
     return _pool_compress_kernel()(
         inputs=[keys, gate, ape],
-        template=[("T", keys.dtype), ("KP", kp), ("HD", hd), ("NWIN", n), ("ROWS", S)],
-        grid=(hd, B * n, 1),
+        template=[("T", keys.dtype), ("KP", kp), ("HD", hd), ("NWIN", n), ("ROWS", s)],
+        grid=(hd, b * n, 1),
         threadgroup=(hd, 1, 1),
-        output_shapes=[(B, n, hd)],
+        output_shapes=[(b, n, hd)],
         output_dtypes=[keys.dtype],
     )[0]
 
@@ -1639,7 +1638,7 @@ _DSA_GATHER_SOURCE = r"""
 """
 
 
-@lru_cache(maxsize=None)
+@cache
 def _dsa_gather_kernel():
     return mx.fast.metal_kernel(
         name="glm5_dsa_gather_selected",
@@ -1658,18 +1657,18 @@ def dsa_gather_selected(kv_latent: mx.array, indices: mx.array):
         return None
     if indices.shape[:2] != (1, 1) or indices.dtype != mx.int32:
         return None
-    D = kv_latent.shape[3]
-    W = indices.shape[2]
-    if kv_latent.shape[2] < 1 or D % 8 or kv_latent.dtype not in (mx.bfloat16, mx.float16):
+    d = kv_latent.shape[3]
+    w = indices.shape[2]
+    if kv_latent.shape[2] < 1 or d % 8 or kv_latent.dtype not in (mx.bfloat16, mx.float16):
         return None
     rows = 8
     STATS["dsa_gather"] += 1
     out, valid = _dsa_gather_kernel()(
         inputs=[kv_latent, indices],
-        template=[("T", kv_latent.dtype), ("D", D), ("W", W), ("ROWS", rows)],
-        grid=(32, rows * ((W + rows - 1) // rows), 1),
+        template=[("T", kv_latent.dtype), ("D", d), ("W", w), ("ROWS", rows)],
+        grid=(32, rows * ((w + rows - 1) // rows), 1),
         threadgroup=(32, rows, 1),
-        output_shapes=[(1, 1, W, D), (1, 1, 1, W)],
+        output_shapes=[(1, 1, w, d), (1, 1, 1, w)],
         output_dtypes=[kv_latent.dtype, mx.bool_],
     )
     return out, valid
@@ -1750,7 +1749,7 @@ _DSA_DECODE_ATTN_SOURCE = r"""
 _DSA_DECODE_ATTN_ROWS = 8  # TK: selected rows per threadgroup
 
 
-@lru_cache(maxsize=None)
+@cache
 def _dsa_decode_attn_kernel():
     return mx.fast.metal_kernel(
         name="glm5_dsa_decode_attention_scores",
@@ -1773,7 +1772,7 @@ def dsa_decode_attention_supported(heads: int, dim: int, dtype) -> bool:
 
 def dsa_decode_attention(
     q_lat: mx.array, kv_latent: mx.array, indices: mx.array, scale: float
-) -> Optional[mx.array]:
+) -> mx.array | None:
     """``dsa_gather_selected`` + ``mx.fast.scaled_dot_product_attention`` of
     one token: ``q_lat`` [1, H, 1, D] embedded queries, ``kv_latent`` [1, 1,
     Kv, D], ``indices`` [1, 1, W] int32 (-1 = unused). Returns [1, H, 1, D],
@@ -1784,12 +1783,12 @@ def dsa_decode_attention(
         return None
     if indices.ndim != 3 or indices.shape[:2] != (1, 1) or indices.dtype != mx.int32:
         return None
-    _, H, _, D = q_lat.shape
-    W = indices.shape[2]
+    _, h, _, d = q_lat.shape
+    w = indices.shape[2]
     # One selected row makes the reference scores product a GEMV.
-    if kv_latent.shape[3] != D or kv_latent.dtype != q_lat.dtype or W < 2:
+    if kv_latent.shape[3] != d or kv_latent.dtype != q_lat.dtype or w < 2:
         return None
-    if not dsa_decode_attention_supported(H, D, q_lat.dtype):
+    if not dsa_decode_attention_supported(h, d, q_lat.dtype):
         return None
     tk = _DSA_DECODE_ATTN_ROWS
     STATS["dsa_decode_attention"] += 1
@@ -1801,14 +1800,14 @@ def dsa_decode_attention(
             mx.array([scale], dtype=q_lat.dtype),
             mx.array([mx.finfo(q_lat.dtype).min], dtype=q_lat.dtype),
         ],
-        template=[("T", q_lat.dtype), ("H", H), ("D", D), ("W", W), ("TK", tk)],
-        grid=(4 * H * ((W + tk - 1) // tk), 1, 1),
-        threadgroup=(4 * H, 1, 1),
-        output_shapes=[(1, 1, H, W), (1, 1, W, D)],
+        template=[("T", q_lat.dtype), ("H", h), ("D", d), ("W", w), ("TK", tk)],
+        grid=(4 * h * ((w + tk - 1) // tk), 1, 1),
+        threadgroup=(4 * h, 1, 1),
+        output_shapes=[(1, 1, h, w), (1, 1, w, d)],
         output_dtypes=[q_lat.dtype, q_lat.dtype],
     )
     probs = mx.softmax(scores, axis=-1, precise=True)
-    return (probs @ gathered).reshape(1, H, 1, D)
+    return (probs @ gathered).reshape(1, h, 1, d)
 
 
 # ---------------------------------------------------------------------------
@@ -1986,7 +1985,7 @@ _DSA_ROWS_PV_SOURCE = r"""
 """
 
 
-@lru_cache(maxsize=None)
+@cache
 def _dsa_rows_scores_kernel(masked: bool):
     return mx.fast.metal_kernel(
         name="glm5_dsa_rows_scores" + ("_masked" if masked else ""),
@@ -1998,7 +1997,7 @@ def _dsa_rows_scores_kernel(masked: bool):
     )
 
 
-@lru_cache(maxsize=None)
+@cache
 def _dsa_rows_pv_kernel():
     return mx.fast.metal_kernel(
         name="glm5_dsa_rows_pv",
@@ -2009,12 +2008,12 @@ def _dsa_rows_pv_kernel():
     )
 
 
-def _splitk_partitions(M: int, N: int, K: int):
+def _splitk_partitions(m: int, n: int, k: int):
     """steel_gemm_splitk_axpby's K partitions (count, size) for bk = 16."""
-    tm, tn, tk = (M + 31) // 32, (N + 31) // 32, K // 16
+    tm, tn, tk = (m + 31) // 32, (n + 31) // 32, k // 16
     want = max(1, tk // (tm * tn))
     parts = min(max(2, 1 << (want - 1).bit_length()), 32)
-    return parts, ((K // 16) // parts) * 16
+    return parts, ((k // 16) // parts) * 16
 
 
 def dsa_attention_rows_supported(heads: int, dim: int, width: int, dtype) -> bool:
@@ -2034,8 +2033,8 @@ def dsa_attention_rows(
     idx: mx.array,
     kv_lens: mx.array,
     scale: float,
-    valid: Optional[mx.array] = None,
-) -> Optional[mx.array]:
+    valid: mx.array | None = None,
+) -> mx.array | None:
     """Sparse attention of R one-token rows over their selected latent rows,
     each row as its decode step computes it (gather + SDPA fallback).
 
@@ -2046,12 +2045,12 @@ def dsa_attention_rows(
     covered (NAX GPUs run other GEMMs; W <= 512 changes their kernels)."""
     if q_lat.ndim != 3 or kv.ndim != 2 or idx.ndim != 2 or idx.dtype != mx.int32:
         return None
-    R, H, D = q_lat.shape
-    W = idx.shape[1]
-    if kv.shape[1] != D or idx.shape[0] != R or kv_lens.shape != (R,):
+    r, h, d = q_lat.shape
+    w = idx.shape[1]
+    if kv.shape[1] != d or idx.shape[0] != r or kv_lens.shape != (r,):
         return None
     if kv.dtype != q_lat.dtype or not dsa_attention_rows_supported(
-        H, D, W, q_lat.dtype
+        h, d, w, q_lat.dtype
     ):
         return None
     masked = valid is not None
@@ -2068,27 +2067,27 @@ def dsa_attention_rows(
     STATS["dsa_rows_attention"] += 1
     scores = _dsa_rows_scores_kernel(masked)(
         inputs=inputs,
-        template=[("T", q_lat.dtype), ("H", H), ("D", D), ("W", W)],
-        grid=(128 * ((W + 31) // 32), H // 16, R),
+        template=[("T", q_lat.dtype), ("H", h), ("D", d), ("W", w)],
+        grid=(128 * ((w + 31) // 32), h // 16, r),
         threadgroup=(128, 1, 1),
-        output_shapes=[(R, H, W)],
+        output_shapes=[(r, h, w)],
         output_dtypes=[q_lat.dtype],
     )[0]
     probs = mx.softmax(scores, axis=-1, precise=True)
-    parts, size = _splitk_partitions(H, D, W)
+    parts, size = _splitk_partitions(h, d, w)
     return _dsa_rows_pv_kernel()(
         inputs=[probs, kv, idx, kv_lens.astype(mx.int32)],
         template=[
             ("T", q_lat.dtype),
-            ("H", H),
-            ("D", D),
-            ("W", W),
+            ("H", h),
+            ("D", d),
+            ("W", w),
             ("NP", parts),
             ("PSZ", size),
         ],
-        grid=(32 * parts * (D // 16), H // 16, R),
+        grid=(32 * parts * (d // 16), h // 16, r),
         threadgroup=(32 * parts, 1, 1),
-        output_shapes=[(R, H, D)],
+        output_shapes=[(r, h, d)],
         output_dtypes=[q_lat.dtype],
     )[0]
 
@@ -2387,7 +2386,7 @@ _KDA_SOURCE = r"""
 """
 
 
-@lru_cache(maxsize=None)
+@cache
 def _kda_kernel(
     has_conv_state: bool,
     has_state: bool,
@@ -2423,11 +2422,11 @@ def _kda_kernel(
 
 def kda_decode_step(
     proj: mx.array,
-    conv_state: Optional[mx.array],
+    conv_state: mx.array | None,
     conv_w: mx.array,
     a_log: mx.array,
     dt_bias: mx.array,
-    state: Optional[mx.array],
+    state: mx.array | None,
     norm_w: mx.array,
     *,
     heads: int,
@@ -2441,8 +2440,8 @@ def kda_decode_step(
     lower_bound: float,
     f_b=None,
     g_b=None,
-    a_pre: Optional[mx.array] = None,
-    gate_pre: Optional[mx.array] = None,
+    a_pre: mx.array | None = None,
+    gate_pre: mx.array | None = None,
 ):
     """Fused KDA layer body for B sequences of T <= 8 tokens each.
 
@@ -2456,9 +2455,9 @@ def kda_decode_step(
     """
     if proj.ndim != 3 or proj.dtype not in (mx.bfloat16, mx.float16):
         return None
-    B, T, width = proj.shape
+    b, t, width = proj.shape
     qkv = heads * head_dim
-    if not 1 <= T <= 8 or head_dim != 128 or heads < 1:
+    if not 1 <= t <= 8 or head_dim != 128 or heads < 1:
         return None
     if conv_w.shape != (3 * qkv, 4, 1) or conv_w.dtype != proj.dtype:
         return None
@@ -2469,19 +2468,19 @@ def kda_decode_step(
     if dt_bias.size != qkv or dt_bias.dtype != mx.float32:
         return None
     if conv_state is not None and (
-        conv_state.shape != (B, 3, 3 * qkv) or conv_state.dtype != proj.dtype
+        conv_state.shape != (b, 3, 3 * qkv) or conv_state.dtype != proj.dtype
     ):
         return None
     if state is not None and (
-        state.shape != (B, heads, head_dim, head_dim) or state.dtype != mx.float32
+        state.shape != (b, heads, head_dim, head_dim) or state.dtype != mx.float32
     ):
         return None
     pre = a_pre is not None
     inputs_extra = []
-    template = [("T", proj.dtype), ("TOK", T), ("DK", head_dim), ("QKV", qkv),
+    template = [("T", proj.dtype), ("TOK", t), ("DK", head_dim), ("QKV", qkv),
                 ("PROJ_W", width), ("OFF_FA", off_fa), ("OFF_GA", off_ga), ("OFF_B", off_b)]
     if pre:
-        if gate_pre is None or a_pre.shape != (B, T, qkv) or gate_pre.shape != (B, T, qkv):
+        if gate_pre is None or a_pre.shape != (b, t, qkv) or gate_pre.shape != (b, t, qkv):
             return None
         if a_pre.dtype != proj.dtype or gate_pre.dtype != proj.dtype:
             return None
@@ -2496,7 +2495,7 @@ def kda_decode_step(
             return None
         # 4/8 bits: MLX's qmv_quad (any token count). 5 bits: the one-row
         # qmv (more rows take qmv_wide, which is not replayed).
-        if fbits not in (4, 8) and not (fbits == 5 and T == 1):
+        if fbits not in (4, 8) and not (fbits == 5 and t == 1):
             return None
         if fw.shape != (qkv, 128 * fbits // 32) or gw.shape != fw.shape:
             return None
@@ -2521,9 +2520,9 @@ def kda_decode_step(
     y, conv_out, state_out = kernel(
         inputs=inputs,
         template=template,
-        grid=(1024 * heads, B, 1),
+        grid=(1024 * heads, b, 1),
         threadgroup=(1024, 1, 1),
-        output_shapes=[(B, T, qkv), (B, 3, 3 * qkv), (B, heads, head_dim, head_dim)],
+        output_shapes=[(b, t, qkv), (b, 3, 3 * qkv), (b, heads, head_dim, head_dim)],
         output_dtypes=[proj.dtype, proj.dtype, mx.float32],
     )
     return y, conv_out, state_out
@@ -2619,7 +2618,7 @@ _ROUTER_SELECT_SOURCE = r"""
 """
 
 
-@lru_cache(maxsize=None)
+@cache
 def _router_logits_kernel():
     return mx.fast.metal_kernel(
         name="glm5_router_logits_sigmoid",
@@ -2630,7 +2629,7 @@ def _router_logits_kernel():
     )
 
 
-@lru_cache(maxsize=None)
+@cache
 def _router_select_kernel():
     return mx.fast.metal_kernel(
         name="glm5_router_select",
@@ -2647,22 +2646,22 @@ def moe_router_logits(x: mx.array, weight: mx.array, bias: mx.array):
     ``weight`` may be ``router_weights``' BF16 copy."""
     if x.ndim != 2 or weight.ndim != 2 or bias.ndim != 1:
         return None
-    T, K = x.shape
-    E = weight.shape[0]
-    if weight.shape[1] != K or bias.shape[0] != E:
+    t, k = x.shape
+    e = weight.shape[0]
+    if weight.shape[1] != k or bias.shape[0] != e:
         return None
     if weight.dtype not in (mx.float32, mx.bfloat16) or bias.dtype != mx.float32:
         return None
     if x.dtype not in (mx.bfloat16, mx.float16, mx.float32):
         return None
-    if E < 16 or E >= 4096 or K >= 16 * E or K <= 64 or K % 128 or E % 16 or E > 1024:
+    if e < 16 or e >= 4096 or k >= 16 * e or k <= 64 or k % 128 or e % 16 or e > 1024:
         return None
     sig, biased = _router_logits_kernel()(
         inputs=[x, weight, bias],
-        template=[("T", x.dtype), ("K", K), ("E", E), ("ROWS_PER_SIMD", 1)],
-        grid=(128 * (E // 4), T, 1),
+        template=[("T", x.dtype), ("K", k), ("E", e), ("ROWS_PER_SIMD", 1)],
+        grid=(128 * (e // 4), t, 1),
         threadgroup=(128, 1, 1),
-        output_shapes=[(T, E), (T, E)],
+        output_shapes=[(t, e), (t, e)],
         output_dtypes=[mx.float32, mx.float32],
     )
     STATS["router"] += 1
@@ -2687,21 +2686,21 @@ def moe_router(
     """
     if weight.ndim < 1:
         return None
-    E = weight.shape[0]
-    if not 1 <= top_k <= min(32, E):
+    e = weight.shape[0]
+    if not 1 <= top_k <= min(32, e):
         return None
     pair = moe_router_logits(x, weight, bias)
     if pair is None:
         return None
     sig, biased = pair
-    T = x.shape[0]
+    t = x.shape[0]
     threads = 32  # one simdgroup per token (eight selection rounds)
     indices, scores = _router_select_kernel()(
         inputs=[sig, biased, mx.array([scaling], dtype=mx.float32)],
-        template=[("E", E), ("TOPK", top_k), ("NORM", int(bool(norm_topk_prob) and top_k > 1))],
-        grid=(threads * T, 1, 1),
+        template=[("E", e), ("TOPK", top_k), ("NORM", int(bool(norm_topk_prob) and top_k > 1))],
+        grid=(threads * t, 1, 1),
         threadgroup=(threads, 1, 1),
-        output_shapes=[(T, top_k), (T, top_k)],
+        output_shapes=[(t, top_k), (t, top_k)],
         output_dtypes=[mx.uint32, mx.float32],
     )
     return indices, scores
@@ -2851,7 +2850,7 @@ def _atoi(text: str) -> int:
     return int(m.group(1)) if m else 0
 
 
-@lru_cache(maxsize=None)
+@cache
 def fused_decode_supported() -> bool:
     """True on gen-15+ GPUs (M3 and newer). From gen 15 MLX runs multi-row
     affine qmv as qmv_wide, which these kernels replay, and the 1024-thread
@@ -2863,7 +2862,7 @@ def fused_decode_supported() -> bool:
     return match is not None and int(match.group(1)) >= 15
 
 
-@lru_cache(maxsize=None)
+@cache
 def nax_relaxed_fp32_matmul() -> bool:
     """True when MLX runs fp32 GEMMs on NAX with relaxed (TF32) precision:
     NAX available and ``env::enable_tf32()`` (MLX_ENABLE_TF32, default 1).
@@ -2874,8 +2873,8 @@ def nax_relaxed_fp32_matmul() -> bool:
     return is_nax_available()
 
 
-@lru_cache(maxsize=None)
-def hc_comb_product() -> Optional[str]:
+@cache
+def hc_comb_product() -> str | None:
     """How MLX runs the one-token fp32 comb product of the HC expand
     ([HC, HC] x [HC, D]): ``"nax"`` (relaxed matmul2d), ``"simd"`` (8x8
     simdgroup MMAs, GPUs without NAX) or None when no kernel here replays it
@@ -2887,7 +2886,7 @@ def hc_comb_product() -> Optional[str]:
     return None
 
 
-@lru_cache(maxsize=None)
+@cache
 def _hc_expand1_kernel(product: str):
     simd = product == "simd"
     return mx.fast.metal_kernel(
@@ -2901,7 +2900,7 @@ def _hc_expand1_kernel(product: str):
 
 def hc_expand_one(
     x: mx.array, residual: mx.array, post: mx.array, comb: mx.array
-) -> Optional[mx.array]:
+) -> mx.array | None:
     """``_hc_expand_op(x, residual, post, comb)`` for a single token.
 
     ``x`` [1, 1, D], ``residual`` [1, 1, HC, D] (bf16/fp16), ``post``
@@ -2910,9 +2909,9 @@ def hc_expand_one(
     """
     if x.ndim != 3 or x.shape[:2] != (1, 1) or residual.ndim != 4:
         return None
-    D = x.shape[2]
+    d = x.shape[2]
     hc = residual.shape[2]
-    if residual.shape != (1, 1, hc, D) or not 1 <= hc <= 16 or D % 32:
+    if residual.shape != (1, 1, hc, d) or not 1 <= hc <= 16 or d % 32:
         return None
     if x.dtype not in (mx.bfloat16, mx.float16) or residual.dtype != x.dtype:
         return None
@@ -2924,11 +2923,11 @@ def hc_expand_one(
     if product is None:
         return None
     simds = 8
-    tiles = D // 32
+    tiles = d // 32
     STATS["hc_expand"] += 1
     return _hc_expand1_kernel(product)(
         inputs=[x, residual, post, comb],
-        template=[("T", x.dtype), ("HC", hc), ("D", D), ("SIMDS", simds)],
+        template=[("T", x.dtype), ("HC", hc), ("D", d), ("SIMDS", simds)],
         grid=(32 * simds * ((tiles + simds - 1) // simds), 1, 1),
         threadgroup=(32 * simds, 1, 1),
         output_shapes=[residual.shape],
@@ -3254,7 +3253,7 @@ _HC_POST_SIMD_SOURCE = _HC_POST_PROLOGUE + r"""
 """
 
 
-@lru_cache(maxsize=None)
+@cache
 def _hc_pre_fused_kernel(deferred: bool):
     inputs = ["y", "mm", "post"] if deferred else ["x"]
     inputs += ["fn", "eps", "scale", "base", "norm_weight"]
@@ -3268,7 +3267,7 @@ def _hc_pre_fused_kernel(deferred: bool):
     )
 
 
-@lru_cache(maxsize=None)
+@cache
 def _hc_post_mm_kernel(product: str):
     simd = product == "simd"
     return mx.fast.metal_kernel(
@@ -3312,13 +3311,13 @@ def hc_pre_fused(connection, norm, x=None, deferred=None):
     """
     if deferred is not None:
         y, mm, post = deferred
-        dtype, D = y.dtype, y.shape[-1]
-        if y.shape != (1, 1, D) or mm.shape != (4 * D,) or post.shape != (1, 1, 4):
+        dtype, d = y.dtype, y.shape[-1]
+        if y.shape != (1, 1, d) or mm.shape != (4 * d,) or post.shape != (1, 1, 4):
             return None
         inputs = [y, mm, post]
     else:
-        dtype, D = x.dtype, x.shape[-1]
-        if x.shape != (1, 1, 4, D):
+        dtype, d = x.dtype, x.shape[-1]
+        if x.shape != (1, 1, 4, d):
             return None
         inputs = [x]
     mix = connection.fn.shape[0]
@@ -3330,13 +3329,13 @@ def hc_pre_fused(connection, norm, x=None, deferred=None):
     outs = _hc_pre_fused_kernel(deferred is not None)(
         inputs=inputs,
         template=[
-            ("T", dtype), ("HC", 4), ("D", D),
+            ("T", dtype), ("HC", 4), ("D", d),
             ("HC_EPS_INT", round(connection.hc_eps / 1e-9)),
             ("NORM_EPS_INT", round(norm.eps / 1e-9)),
         ],
         grid=(1024 * (mix // 4), 1, 1),
         threadgroup=(1024, 1, 1),
-        output_shapes=[(1, 1, D), (1, 1, mix)] + ([(1, 1, 4, D)] if deferred is not None else []),
+        output_shapes=[(1, 1, d), (1, 1, mix)] + ([(1, 1, 4, d)] if deferred is not None else []),
         output_dtypes=[dtype, mx.float32] + ([dtype] if deferred is not None else []),
     )
     return outs[0], outs[1], (outs[2] if deferred is not None else None)
@@ -3346,21 +3345,21 @@ def hc_post_mm(connection, mixes: mx.array, residual: mx.array):
     """The post weights, sinkhorn comb [1, 1, HC, HC] (fp32, as exact_hc_norm)
     and hc_expand_one's comb product ``mm`` [HC * D] fp32 of ``residual``
     [1, 1, HC, D] for one token."""
-    D = residual.shape[-1]
+    d = residual.shape[-1]
     simds = 8
-    tiles = D // 32
+    tiles = d // 32
     STATS["hc_post_mm"] += 1
     return tuple(
         _hc_post_mm_kernel(hc_comb_product())(
             inputs=[mixes, connection.scale, connection.base, residual],
             template=[
-                ("T", residual.dtype), ("HC", 4), ("D", D),
+                ("T", residual.dtype), ("HC", 4), ("D", d),
                 ("ITERS", int(connection.sinkhorn_iters)),
                 ("HC_EPS_INT", round(connection.hc_eps / 1e-9)), ("SIMDS", simds),
             ],
             grid=(32 * simds * ((tiles + simds - 1) // simds), 1, 1),
             threadgroup=(32 * simds, 1, 1),
-            output_shapes=[(1, 1, 4), (1, 1, 4, 4), (4 * D,)],
+            output_shapes=[(1, 1, 4), (1, 1, 4, 4), (4 * d,)],
             output_dtypes=[mx.float32, mx.float32, mx.float32],
         )
     )
@@ -3414,7 +3413,7 @@ _MH_QMV_SOURCE = r"""
 """
 
 
-@lru_cache(maxsize=None)
+@cache
 def _mh_qmv_kernel(fast: bool):
     return mx.fast.metal_kernel(
         name="glm5_mla_head_qmv" + ("_fast" if fast else "_block"),
@@ -3425,7 +3424,7 @@ def _mh_qmv_kernel(fast: bool):
     )
 
 
-def mla_head_qmv(x: mx.array, layer, nsg: int = 8) -> Optional[mx.array]:
+def mla_head_qmv(x: mx.array, layer, nsg: int = 8) -> mx.array | None:
     """``layer(x)`` (a ``QuantizedMultiLinear``, transpose=True) for one token:
     ``x`` [1, H, 1, K] -> [1, H, 1, N], or None when not covered."""
     if getattr(layer, "mode", "affine") != "affine" or layer.get("biases") is None:
@@ -3434,31 +3433,31 @@ def mla_head_qmv(x: mx.array, layer, nsg: int = 8) -> Optional[mx.array]:
     bits, gs = layer.bits, layer.group_size
     if x.ndim != 4 or x.shape[0] != 1 or x.shape[2] != 1 or w.ndim != 3:
         return None
-    H, K = x.shape[1], x.shape[3]
-    N = w.shape[1]
-    if w.shape[0] != H or s.shape != (H, N, K // gs) or b.shape != s.shape:
+    h, k = x.shape[1], x.shape[3]
+    n = w.shape[1]
+    if w.shape[0] != h or s.shape != (h, n, k // gs) or b.shape != s.shape:
         return None
-    if bits not in (4, 5, 6, 8) or K % gs or gs not in (32, 64, 128):
+    if bits not in (4, 5, 6, 8) or k % gs or gs not in (32, 64, 128):
         return None
-    if K in (64, 128) and bits in (4, 8):
+    if k in (64, 128) and bits in (4, 8):
         return None  # MLX routes these to qmv_quad
     if x.dtype not in (mx.bfloat16, mx.float16) or s.dtype != x.dtype or b.dtype != x.dtype:
         return None
     pack = {5: 8, 6: 4}.get(bits, 32 // bits)
-    fast = N % 8 == 0 and K % (pack * 2 * 32) == 0
-    if not fast and not (K == pack * 32 and N >= 8 and gs % pack == 0):
+    fast = n % 8 == 0 and k % (pack * 2 * 32) == 0
+    if not fast and not (pack * 32 == k and n >= 8 and gs % pack == 0):
         return None
-    if N % (4 * nsg):
+    if n % (4 * nsg):
         nsg = 2
-        if N % 8:
+        if n % 8:
             return None
     STATS["mla_head_qmv"] += 1
     return _mh_qmv_kernel(fast)(
-        inputs=[x.reshape(H, K), w, s, b],
-        template=[("T", x.dtype), ("K", K), ("N", N), ("BITS", bits), ("GS", gs), ("NSG", nsg)],
-        grid=(32, (N // (4 * nsg)) * nsg, H),
+        inputs=[x.reshape(h, k), w, s, b],
+        template=[("T", x.dtype), ("K", k), ("N", n), ("BITS", bits), ("GS", gs), ("NSG", nsg)],
+        grid=(32, (n // (4 * nsg)) * nsg, h),
         threadgroup=(32, nsg, 1),
-        output_shapes=[(1, H, 1, N)],
+        output_shapes=[(1, h, 1, n)],
         output_dtypes=[x.dtype],
     )[0]
 
@@ -3536,7 +3535,7 @@ _MULTI_QMV_SOURCE = r"""
 """
 
 
-@lru_cache(maxsize=None)
+@cache
 def _multi_qmv_kernel(n_parts: int, tokens: int):
     inputs = ["x"]
     for i in range(n_parts):
@@ -3550,7 +3549,7 @@ def _multi_qmv_kernel(n_parts: int, tokens: int):
     )
 
 
-def multi_qmv(x: mx.array, layers) -> Optional[list]:
+def multi_qmv(x: mx.array, layers) -> list | None:
     """``[linear(x) for linear in layers]`` for 1..8 rows in one dispatch.
 
     ``x`` [T, K]; ``layers`` 1..4 affine quantized linears (no bias) with the
@@ -3559,8 +3558,8 @@ def multi_qmv(x: mx.array, layers) -> Optional[list]:
     """
     if x.ndim != 2 or not 1 <= len(layers) <= 4 or x.dtype not in (mx.bfloat16, mx.float16):
         return None
-    T, K = x.shape
-    if not 1 <= T <= 8:
+    t, k = x.shape
+    if not 1 <= t <= 8:
         return None
     parts = [_affine_parts(m) for m in layers]
     if any(p is None for p in parts):
@@ -3569,30 +3568,30 @@ def multi_qmv(x: mx.array, layers) -> Optional[list]:
     if any((p[3], p[4]) != (bits, gs) for p in parts):
         return None
     rows = []
-    for w, s, b, _, _ in parts:
-        if w.ndim != 2 or w.shape[1] * 32 // bits != K or s.dtype != x.dtype:
+    for w, s, _b, _, _ in parts:
+        if w.ndim != 2 or w.shape[1] * 32 // bits != k or s.dtype != x.dtype:
             return None
         rows.append(w.shape[0])
     if any(n % 8 for n in rows):
         return None
-    if T == 1:
+    if t == 1:
         # qmv_fast only (MLX routes the one-row product there when aligned).
-        if not all(_qmv_fast_ok(bits, gs, n, K) for n in rows):
+        if not all(_qmv_fast_ok(bits, gs, n, k) for n in rows):
             return None
-    elif bits not in (4, 5, 6, 8) or gs % 8 or K % gs or K in (64, 128):
+    elif bits not in (4, 5, 6, 8) or gs % 8 or k % gs or k in (64, 128):
         return None
     inputs = [x]
-    for w, s, b, _, _ in parts:
-        inputs += [w, s, b]
-    template = [("T", x.dtype), ("K", K), ("BITS", bits), ("GS", gs)]
+    for w, s, _b, _, _ in parts:
+        inputs += [w, s, _b]
+    template = [("T", x.dtype), ("K", k), ("BITS", bits), ("GS", gs)]
     template += [(f"N{i}", rows[i] if i < len(rows) else 0) for i in range(4)]
     STATS["multi_qmv"] += 1
-    return list(_multi_qmv_kernel(len(layers), T)(
+    return list(_multi_qmv_kernel(len(layers), t)(
         inputs=inputs,
         template=template,
         grid=(64 * (sum(rows) // 8), 1, 1),
         threadgroup=(64, 1, 1),
-        output_shapes=[(T, n) for n in rows],
+        output_shapes=[(t, n) for n in rows],
         output_dtypes=[x.dtype] * len(rows),
     ))
 
@@ -3697,7 +3696,7 @@ _ROWS_GEMV_SOURCE = r"""
 """
 
 
-@lru_cache(maxsize=None)
+@cache
 def _rows_gemv_kernel():
     return mx.fast.metal_kernel(
         name="glm5_rows_gemv",
@@ -3707,7 +3706,7 @@ def _rows_gemv_kernel():
     )
 
 
-def rows_gemv(x: mx.array, weight: mx.array) -> Optional[mx.array]:
+def rows_gemv(x: mx.array, weight: mx.array) -> mx.array | None:
     """``x @ weight.T`` with every row as the one-row gemv computes it.
 
     ``x`` [..., K] (2..16 rows), ``weight`` [N, K] of x's dtype (bf16/fp16).
@@ -3720,27 +3719,27 @@ def rows_gemv(x: mx.array, weight: mx.array) -> Optional[mx.array]:
         or x.dtype not in (mx.bfloat16, mx.float16)
     ):
         return None
-    N, K = weight.shape
-    if x.ndim < 2 or x.shape[-1] != K or K <= 64 or N < 4:
+    n, k = weight.shape
+    if x.ndim < 2 or x.shape[-1] != k or k <= 64 or n < 4:
         return None
-    rows = x.size // K
+    rows = x.size // k
     if not 2 <= rows <= 16:
         return None
-    bm, bn = (1, 8) if K >= 16 * N else ((8 if N >= 4096 else 4), 1)
+    bm, bn = (1, 8) if k >= 16 * n else ((8 if n >= 4096 else 4), 1)
     STATS["rows_gemv"] += 1
     y = _rows_gemv_kernel()(
-        inputs=[mx.contiguous(x).reshape(rows, K), weight],
+        inputs=[mx.contiguous(x).reshape(rows, k), weight],
         template=[
             ("T", x.dtype),
-            ("K", K),
-            ("N", N),
+            ("K", k),
+            ("N", n),
             ("ROWS", rows),
             ("BM", bm),
             ("BN", bn),
         ],
-        grid=(32 * ((N + 4 * bm - 1) // (4 * bm)), bm * bn, 1),
+        grid=(32 * ((n + 4 * bm - 1) // (4 * bm)), bm * bn, 1),
         threadgroup=(32, bm * bn, 1),
-        output_shapes=[(rows, N)],
+        output_shapes=[(rows, n)],
         output_dtypes=[x.dtype],
     )[0]
-    return y.reshape(*x.shape[:-1], N)
+    return y.reshape(*x.shape[:-1], n)

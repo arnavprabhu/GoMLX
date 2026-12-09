@@ -3031,3 +3031,42 @@ def test_ple_depthwise_conv_validation_mismatch_disables_kernel(_depthwise_conv_
     assert mx.array_equal(out, conv(x)).item()
     assert language._DEPTHWISE_CONV_STATE["enabled"] is False
     assert language._DEPTHWISE_CONV_STATE["validated"] is False
+
+
+def test_qwen4_exp_preimported_upstream_is_replaced_with_warning():
+    import subprocess
+    import sys
+
+    script = """
+import importlib, logging
+from pathlib import Path
+
+records = []
+class Capture(logging.Handler):
+    def emit(self, record):
+        records.append((record.levelno, record.getMessage()))
+
+logging.getLogger("omlx.patches._shared_layers").addHandler(Capture())
+upstream = importlib.import_module("mlx_vlm.models.qwen4_exp")
+assert "mlx_vlm_qwen4_exp_compat" not in str(upstream.__file__)
+
+from omlx.patches.mlx_vlm_qwen4_exp_compat import (
+    _GOMLX_SUBMODULES,
+    _VENDOR_MLX_VLM,
+    apply_mlx_vlm_qwen4_exp_compat_patch,
+)
+assert apply_mlx_vlm_qwen4_exp_compat_patch() is True
+language = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
+assert Path(language.__file__).resolve().is_relative_to(_VENDOR_MLX_VLM.resolve())
+assert any(lvl >= logging.WARNING and "qwen4_exp" in msg for lvl, msg in records)
+for alias, canonical in _GOMLX_SUBMODULES.items():
+    assert importlib.import_module(alias) is importlib.import_module(canonical)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
+

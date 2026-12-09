@@ -3,20 +3,32 @@
 
 from __future__ import annotations
 
-import importlib
 import logging
 from functools import wraps
 from pathlib import Path
 
 import mlx.core as mx
 
-from .._shared_layers import prepend_vendor_paths
 from ..._torch_stub import install as install_torch_stub
 from ...model_settings import QWEN4_EXP_MODEL_TYPES, is_qwen4_exp_model_type
+from .._shared_layers import register_vendored_package
 
 logger = logging.getLogger(__name__)
 
 _VENDOR_MLX_VLM = Path(__file__).resolve().parent / "vendor" / "mlx_vlm"
+_GOMLX_SUBMODULES = {
+    f"mlx_vlm.models.qwen4_exp.{name}": f"omlx.patches.mlx_vlm_qwen4_exp_compat.{name}"
+    for name in (
+        "attn_fused",
+        "cache",
+        "hc_fused",
+        "hc_prefill_nax",
+        "hc_projection",
+        "qsa_batch_rows",
+        "qsa_fast",
+        "qsa_nax",
+    )
+}
 _APPLIED = False
 
 
@@ -32,8 +44,14 @@ def apply_mlx_vlm_qwen4_exp_compat_patch() -> bool:
         import mlx_vlm
         import mlx_vlm.models
 
-        prepend_vendor_paths(mlx_vlm, mlx_vlm.models, _VENDOR_MLX_VLM)
-        importlib.import_module("mlx_vlm.models.qwen4_exp")
+        register_vendored_package(
+            "mlx_vlm.models.qwen4_exp",
+            _VENDOR_MLX_VLM,
+            mlx_vlm_pkg=mlx_vlm,
+            mlx_vlm_models_pkg=mlx_vlm.models,
+            verify_submodule="mlx_vlm.models.qwen4_exp.language",
+            submodule_aliases=_GOMLX_SUBMODULES,
+        )
         _patch_qwen4_exp_config()
         for model_type in QWEN4_EXP_MODEL_TYPES:
             mlx_vlm.utils.MODEL_REMAPPING.setdefault(model_type, "qwen4_exp")
@@ -163,7 +181,7 @@ def _prompt_with_ple_lookahead(self, tokens):
         sti += ti
     lengths = [len(p) for p in tokens]
     max_length = max(lengths)
-    padding = [max_length - l for l in lengths]
+    padding = [max_length - length for length in lengths]
     max_padding = max(padding)
     if max_padding > 0:
         tokens = _right_pad_prompts(tokens, max_length=max_length)
