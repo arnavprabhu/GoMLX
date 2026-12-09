@@ -109,6 +109,10 @@ def test_oqh_quantize_dequantize_and_pack_sym_weights_invariants(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.skipif(
+    not fast.sym_int_available(),
+    reason="GoMLX symmetric block-integer native kernels unavailable",
+)
 @settings(max_examples=8)
 @given(
     m=st.integers(min_value=1, max_value=18),
@@ -156,6 +160,10 @@ def test_sym_fwht_involution_and_sym_block_linear_row_exactness(
         assert rel_rmse < 0.03
 
 
+@pytest.mark.skipif(
+    not fast.sym_int_available(),
+    reason="GoMLX symmetric block-integer native kernels unavailable",
+)
 @settings(max_examples=12)
 @given(
     n_experts=st.integers(min_value=2, max_value=4),
