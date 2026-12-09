@@ -1279,6 +1279,7 @@ def quantize_command(args: argparse.Namespace) -> int:
             include_quantized=args.include_quantized,
             quantize_experts=args.quantize_experts,
             hessian_refine=args.hessian_refine,
+            target_bpw=getattr(args, "target_bpw", None),
             streaming=args.streaming,
             preserve_mtp=not args.no_preserve_mtp,
             progress_cb=_progress_cb,
@@ -1826,7 +1827,11 @@ Example directory structure:
         choices=(
             "w8s",
             "w6s",
+            "w5n",
             "w4s",
+            "w4n",
+            "w3n",
+            "w2n",
             "hybrid_w6_w4",
             "hybrid_w8_w4",
             "moe_w6_w4",
@@ -1834,8 +1839,12 @@ Example directory structure:
             "dense_w6s",
             "dense_w8s",
             "auto_45",
+            "auto_47",
             "auto_50",
             "auto_60",
+            "v4_2bpw",
+            "v4_4bpw",
+            "v4_8bpw",
         ),
         default="w6s",
         help="Quality-vs-size quantization preset (default: w6s; see Presets below)",
@@ -1864,6 +1873,12 @@ Example directory structure:
         "--hessian-refine",
         action="store_true",
         help="Run calibration passes to refine weight rounding for higher accuracy",
+    )
+    quantize_parser.add_argument(
+        "--target-bpw",
+        type=float,
+        default=None,
+        help="Adaptive YAQA Fisher bit-budget target in bits-per-weight (e.g. 4.5, 4.71, 5.2)",
     )
     quantize_parser.add_argument(
         "--streaming",
