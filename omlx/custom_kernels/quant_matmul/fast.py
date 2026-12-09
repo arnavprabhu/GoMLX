@@ -525,13 +525,20 @@ def sym_qmm_t_nax(
     scales: mx.array,
     bits: int,
     *,
+    out_dtype_mode: int = -1,
     stream=None,
 ) -> mx.array:
-    """M5 NAX symmetric block-integer GEMM (W8S/W6S/W4S, GS=128)."""
+    """M5 NAX symmetric block-integer GEMM (W2N/W3N/W4S/W4N/W6S/W8S, GS=128)."""
     if _ext is None or not hasattr(_ext, "sym_qmm_t_nax"):
         raise RuntimeError("sym_qmm_t_nax native kernel is unavailable")
     return _ext.sym_qmm_t_nax(
-        qa, sa, weight, scales, bits, **_native_stream_kwargs(stream)
+        qa,
+        sa,
+        weight,
+        scales,
+        bits,
+        out_dtype_mode=out_dtype_mode,
+        **_native_stream_kwargs(stream),
     )
 
 
@@ -650,6 +657,7 @@ def sym_gather_qmm_nax(
     use_order: bool = False,
     *,
     order_mode: int | None = None,
+    out_dtype_mode: int = -1,
     stream=None,
 ) -> mx.array:
     """Sorted-RHS M5 NAX INT8xINT8->INT32 gathered GEMM for routed MoE experts."""
@@ -667,6 +675,7 @@ def sym_gather_qmm_nax(
         bits,
         routes_per_x,
         resolved_mode,
+        out_dtype_mode=out_dtype_mode,
         **_native_stream_kwargs(stream),
     )
 
