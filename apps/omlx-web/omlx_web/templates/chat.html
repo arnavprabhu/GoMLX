@@ -5072,7 +5072,7 @@
         // localStorage can hold an older snapshot after a quota failure.
         const chats = this.chatHistory || [];
         if (!chats.length) {
-            window.omlxToast?.('info', window.t('chat.no_chats_to_export'));
+            if (typeof window !== 'undefined') window.omlxToast?.('info', window.t('chat.no_chats_to_export'));
             return;
         }
         try {
@@ -5088,7 +5088,7 @@
             URL.revokeObjectURL(url);
         } catch (e) {
             console.error('Failed to download chats:', e);
-            window.omlxToast?.('error', window.t('chat.error.export_failed'));
+            if (typeof window !== 'undefined') window.omlxToast?.('error', window.t('chat.error.export_failed'));
         }
     },
 
@@ -5807,7 +5807,7 @@
         } catch (e) {
             if (e?.name !== 'QuotaExceededError' && !/quota/i.test(String(e?.message || ''))) {
                 console.error('Failed to save chat history:', e);
-                window.omlxToast?.('error', window.t('chat.toast.history_save_failed'), { dedupeKey: 'chat-history-save-error' });
+                if (typeof window !== 'undefined') window.omlxToast?.('error', window.t('chat.toast.history_save_failed'), { dedupeKey: 'chat-history-save-error' });
                 return;
             }
             while (toStore.length > 1) {
@@ -5815,18 +5815,18 @@
                 try {
                     persist();
                     console.warn('Chat history trimmed to fit localStorage quota');
-                    window.omlxToast?.('warning', window.t('chat.toast.history_trimmed'), { dedupeKey: 'chat-history-trimmed' });
+                    if (typeof window !== 'undefined') window.omlxToast?.('warning', window.t('chat.toast.history_trimmed'), { dedupeKey: 'chat-history-trimmed' });
                     return;
                 } catch (retryErr) {
                     if (retryErr?.name !== 'QuotaExceededError' && !/quota/i.test(String(retryErr?.message || ''))) {
                         console.error('Failed to save trimmed chat history:', retryErr);
-                        window.omlxToast?.('error', window.t('chat.toast.history_save_failed'), { dedupeKey: 'chat-history-save-error' });
+                        if (typeof window !== 'undefined') window.omlxToast?.('error', window.t('chat.toast.history_save_failed'), { dedupeKey: 'chat-history-save-error' });
                         return;
                     }
                 }
             }
             console.error('Chat history too large for localStorage even after trimming');
-            window.omlxToast?.('error', window.t('chat.toast.history_quota_exceeded'), { dedupeKey: 'chat-history-quota' });
+            if (typeof window !== 'undefined') window.omlxToast?.('error', window.t('chat.toast.history_quota_exceeded'), { dedupeKey: 'chat-history-quota' });
         }
     },
 
@@ -7168,10 +7168,11 @@
                 // error line alone. Appending the error keeps the failure visible.
                 const partialContent = (stream._toolRoundContent || '') + (stream.streamingContent || '');
                 const errorMessage = error?.message || window.t('chat.error.request_failed');
+                const errorLine = error?.message ? `Error: ${error.message}` : `Error: ${errorMessage}`;
                 const errMsg = {
                     id: stream.targetMessageId || this.newMessageId(),
                     role: 'assistant',
-                    content: partialContent ? `${partialContent}\n\nError: ${errorMessage}` : errorMessage,
+                    content: partialContent ? `${partialContent}\n\n${errorLine}` : errorLine,
                     reasoning_content: this.hasVisibleThinking(stream.streamingThinking) ? stream.streamingThinking : null,
                     model: requestModel,
                     meta: this.captureGenerationContext(requestModel, context.systemPrompt, context._profile, context._generationOverride),
