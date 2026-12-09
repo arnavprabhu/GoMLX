@@ -1,3 +1,4 @@
+{% import "components/ui.html" as ui %}
     <!-- Settings snapshot modal: reset confirmation / omlx.ai candidates / pasted recipe -->
     <dialog x-effect="settingsApply.open ? $el.showModal() : $el.close()" x-cloak
          class="dashboard-dialog fixed inset-0 z-[60] overflow-y-auto"
@@ -9,11 +10,7 @@
             <div class="relative bg-white rounded-2xl shadow-2xl w-full max-w-xl p-6" @click.stop>
                 <div class="flex items-center justify-between mb-4">
                     <h4 id="settings-apply-modal-title" tabindex="-1" autofocus class="text-lg font-bold tracking-tight text-neutral-900 focus:outline-none" x-text="settingsApplyTitle()"></h4>
-                    <button type="button" @click="closeSettingsApply()"
-                            :disabled="settingsApply.phase === 'loading'"
-                            class="p-2 text-neutral-400 hover:text-neutral-600 hover:bg-neutral-100 rounded-lg transition-all disabled:opacity-50">
-                        <i data-lucide="x" class="w-5 h-5"></i>
-                    </button>
+                    {{ ui.icon_button('x', 'closeSettingsApply()', aria_label=t('models.detail.close'), disabled_expr="settingsApply.phase === 'loading'", cls='p-2 text-neutral-400 hover:text-neutral-600 hover:bg-neutral-100 rounded-lg transition-all disabled:opacity-50', icon_cls='w-5 h-5') }}
                 </div>
 
                 <!-- Reset confirmation -->
@@ -46,7 +43,7 @@
 
                 <!-- Loading -->
                 <div x-show="settingsApply.phase === 'loading'" class="flex items-center gap-3 py-6 text-sm text-neutral-600">
-                    <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-5 h-5 animate-spin flex-shrink-0"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>
+                    <svg aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-5 h-5 animate-spin flex-shrink-0"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>
                     <span x-text="settingsApplyLoadingText()"></span>
                 </div>
 

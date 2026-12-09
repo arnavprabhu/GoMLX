@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% import "components/ui.html" as ui %}
 
 {% block title %}{{ t('dashboard.title') }}{% endblock %}
 
@@ -69,10 +70,7 @@
                  @click.stop>
                 <div class="flex items-center justify-between px-6 py-4 border-b border-neutral-200">
                     <h3 id="hf-mirror-modal-title" class="text-base font-semibold text-neutral-900">{{ t('models.downloader.mirror_settings') }}</h3>
-                    <button @click="showHfMirrorModal = false"
-                            class="p-1 rounded-lg text-neutral-400 hover:text-neutral-700 hover:bg-neutral-100 transition-all">
-                        <i data-lucide="x" class="w-4 h-4"></i>
-                    </button>
+                    {{ ui.icon_button('x', 'showHfMirrorModal = false', aria_label=t('models.detail.close'), cls='p-1 rounded-lg text-neutral-400 hover:text-neutral-700 hover:bg-neutral-100 transition-all', icon_cls='w-4 h-4') }}
                 </div>
                 <div class="px-6 py-5">
                     <label class="block text-sm font-medium text-neutral-700 mb-1.5">{{ t('settings.huggingface.endpoint') }}</label>
@@ -93,7 +91,7 @@
                             class="px-4 py-2 text-sm font-medium text-white bg-neutral-900 rounded-full hover:bg-neutral-800 disabled:opacity-50 transition-all">
                         <span x-show="!hfMirrorSaving">{{ t('models.downloader.mirror_save') }}</span>
                         <span x-show="hfMirrorSaving" class="flex items-center gap-2">
-                            <svg class="animate-spin h-3.5 w-3.5" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4" fill="none"/><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/></svg>
+                            <svg aria-hidden="true" focusable="false" class="animate-spin h-3.5 w-3.5" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4" fill="none"/><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/></svg>
                             {{ t('models.downloader.mirror_saving') }}
                         </span>
                     </button>

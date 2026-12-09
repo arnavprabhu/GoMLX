@@ -130,3 +130,157 @@ def test_toggle_controls_expose_their_state():
             f"{page.relative_to(ROOT)} {' '.join(tag.split())}" for tag in tags
         ]
     assert not unexposed, "state is not exposed for:\n" + "\n".join(unexposed)
+
+
+def test_replace_icon_hides_decorative_lucide_svgs():
+    fn = re.search(
+        r"function replaceIcon\(el\)\s*\{(.*?)function processAll\b",
+        BASE,
+        re.DOTALL,
+    )
+    assert fn is not None, "replaceIcon(el) not found in base.html"
+    body = fn.group(1)
+    for attr in ("aria-label", ":aria-label", "aria-labelledby", ":aria-labelledby"):
+        assert attr in body, f"replaceIcon must check {attr} before hiding SVG"
+    assert "role" in body and "'img'" in body
+    assert "setAttribute('aria-hidden', 'true')" in body
+    assert "setAttribute('focusable', 'false')" in body
+
+
+def test_icon_button_macro_exists_and_requires_accessible_name():
+    ui_macros = (ROOT / "omlx_web/templates/components/ui.html").read_text(
+        encoding="utf-8"
+    )
+    macro = re.search(
+        r"\{%-?\s*macro\s+icon_button\((.*?)\)\s*-?%\}(.*?)\{%-?\s*endmacro\s*-?%\}",
+        ui_macros,
+        re.DOTALL,
+    )
+    assert macro is not None, "ui.icon_button macro not found in components/ui.html"
+    body = macro.group(2)
+    assert 'type="button"' in body
+    assert "aria_label" in body and "aria_label_expr" in body
+    assert 'aria-hidden="true"' in body
+    assert "data-lucide=" in body
+
+
+class _IconButtonAndSvgParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.in_script = False
+        self.in_style = False
+        self.button_stack = []
+        self.buttons = []
+        self.svgs = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "script":
+            self.in_script = True
+            return
+        if tag == "style":
+            self.in_style = True
+            return
+        if self.in_script or self.in_style:
+            return
+        attr_dict = dict(attrs)
+        if tag == "svg":
+            self.svgs.append((self.getpos()[0], attr_dict))
+        if tag == "button":
+            self.button_stack.append(
+                {
+                    "line": self.getpos()[0],
+                    "attrs": attr_dict,
+                    "text": [],
+                    "has_x_text": "x-text" in attr_dict,
+                    "has_icon": False,
+                    "has_jinja_expr": False,
+                }
+            )
+        elif self.button_stack:
+            current = self.button_stack[-1]
+            if "x-text" in attr_dict:
+                current["has_x_text"] = True
+            if tag in ("svg", "i") or "data-lucide" in attr_dict:
+                current["has_icon"] = True
+
+    def handle_data(self, data):
+        if self.in_script or self.in_style or not self.button_stack:
+            return
+        cleaned = re.sub(r"\{#.*?#\}", "", data, flags=re.DOTALL)
+        if "{{" in cleaned:
+            self.button_stack[-1]["has_jinja_expr"] = True
+        cleaned = re.sub(r"\{%.*?%\}", "", cleaned, flags=re.DOTALL)
+        if cleaned.strip():
+            self.button_stack[-1]["text"].append(cleaned.strip())
+
+    def handle_endtag(self, tag):
+        if tag == "script":
+            self.in_script = False
+            return
+        if tag == "style":
+            self.in_style = False
+            return
+        if self.in_script or self.in_style:
+            return
+        if tag == "button" and self.button_stack:
+            self.buttons.append(self.button_stack.pop())
+
+
+ARIA_NAME_ATTRS = frozenset(
+    {
+        "aria-label",
+        ":aria-label",
+        "x-bind:aria-label",
+        "aria-labelledby",
+        ":aria-labelledby",
+    }
+)
+
+
+def test_icon_only_buttons_have_explicit_aria_labels():
+    unnamed = []
+    for page in PAGES:
+        if page.suffix != ".html" or page.name == "ui.html":
+            continue
+        parser = _IconButtonAndSvgParser()
+        parser.feed(page.read_text(encoding="utf-8"))
+        for button in parser.buttons:
+            if not button["has_icon"]:
+                continue
+            has_visible_text = (
+                bool(button["text"])
+                or button["has_x_text"]
+                or button["has_jinja_expr"]
+            )
+            has_aria_name = any(attr in button["attrs"] for attr in ARIA_NAME_ATTRS)
+            if not has_visible_text and not has_aria_name:
+                unnamed.append(f"{page.relative_to(ROOT)}:{button['line']}")
+    assert not unnamed, (
+        "icon-only buttons must declare aria-label / :aria-label / aria-labelledby:\n"
+        + "\n".join(unnamed)
+    )
+
+
+def test_decorative_inline_svgs_are_hidden_from_assistive_tech():
+    unhidden = []
+    for page in PAGES:
+        if page.suffix != ".html":
+            continue
+        parser = _IconButtonAndSvgParser()
+        parser.feed(page.read_text(encoding="utf-8"))
+        for line, attrs in parser.svgs:
+            is_informative = attrs.get("role") == "img" or any(
+                attr in attrs for attr in ARIA_NAME_ATTRS
+            )
+            if is_informative:
+                continue
+            if (
+                attrs.get("aria-hidden") != "true"
+                or attrs.get("focusable") != "false"
+            ):
+                unhidden.append(f"{page.relative_to(ROOT)}:{line}")
+    assert not unhidden, (
+        "decorative inline <svg> elements must set aria-hidden='true' and focusable='false':\n"
+        + "\n".join(unhidden)
+    )
+

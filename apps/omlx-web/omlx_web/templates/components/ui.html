@@ -25,6 +25,24 @@
 </button>
 {%- endmacro %}
 
+{#- Accessible icon-only button. Requires a non-empty `aria_label` or `aria_label_expr`. -#}
+{% macro icon_button(icon, click_expr, aria_label='', aria_label_expr='', cls='p-1.5 text-neutral-400 hover:text-neutral-600 hover:bg-neutral-100 rounded-lg transition-all', icon_cls='w-4 h-4', icon_style='', title='', title_expr='', disabled_expr='', show_expr='', attrs='') -%}
+{%- if not (aria_label | trim) and not (aria_label_expr | trim) -%}
+    {{ missing_aria_label_on_icon_button() }}
+{%- endif -%}
+<button type="button"
+        @click="{{ click_expr }}"
+        {% if aria_label %}aria-label="{{ aria_label }}"{% endif %}
+        {% if aria_label_expr %}:aria-label="{{ aria_label_expr }}"{% endif %}
+        {% if title %}title="{{ title }}"{% endif %}
+        {% if title_expr %}:title="{{ title_expr }}"{% endif %}
+        {% if disabled_expr %}:disabled="{{ disabled_expr }}"{% endif %}
+        {% if show_expr %}x-show="{{ show_expr }}"{% endif %}
+        class="{{ cls }}"{% if attrs %} {{ attrs | safe }}{% endif %}>
+    <i data-lucide="{{ icon }}" class="{{ icon_cls }}"{% if icon_style %} style="{{ icon_style }}"{% endif %} aria-hidden="true"></i>
+</button>
+{%- endmacro %}
+
 {% macro switch(expr, click_expr, disabled_expr='', active_class='bg-black', focus_ring='focus:ring-black', extra_cls='', aria_label='', title_expr='') -%}
 <button type="button"
         @click="{{ click_expr }}"
