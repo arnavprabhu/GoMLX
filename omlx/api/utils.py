@@ -230,8 +230,6 @@ def _extract_text_from_content_list(content: list) -> str:
         # Convert Pydantic models to dict
         if hasattr(item, "model_dump"):
             item = item.model_dump()
-        elif hasattr(item, "dict"):
-            item = item.dict()
 
         if isinstance(item, dict):
             if item.get("type") == "text":
@@ -253,8 +251,6 @@ def _extract_multimodal_content_list(content: list) -> list:
     for item in content:
         if hasattr(item, "model_dump"):
             item = item.model_dump()
-        elif hasattr(item, "dict"):
-            item = item.dict()
         if isinstance(item, dict):
             item_type = item.get("type")
             if item_type in ("text", "input_text"):

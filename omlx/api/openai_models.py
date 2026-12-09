@@ -13,7 +13,14 @@ These models define the request and response schemas for:
 import json
 from typing import Annotated, Any, Dict, List, Optional, Union
 
-from pydantic import AliasChoices, BaseModel, Field, field_validator, model_validator
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
 
 from omlx.api.shared_models import (
     BaseUsage,
@@ -277,8 +284,7 @@ class ResponseFormatJsonSchema(BaseModel):
     schema_: dict = Field(alias="schema")  # JSON Schema specification
     strict: Optional[bool] = False
 
-    class Config:
-        populate_by_name = True
+    model_config = ConfigDict(populate_by_name=True)
 
 
 class ResponseFormat(BaseModel):
