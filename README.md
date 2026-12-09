@@ -21,6 +21,7 @@
 <p align="center">
   <a href="#why-gomlx">Why GoMLX</a> ·
   <a href="#which-model-should-i-download">Download Models</a> ·
+  <a href="#what-do-the-format-names-mean">Formats Explained</a> ·
   <a href="#what-do-the-numbers-actually-mean">Metrics Explained</a> ·
   <a href="#install">Install</a> ·
   <a href="#acknowledgments">Credits</a>
@@ -71,6 +72,33 @@ AI benchmark tables throw around a lot of jargon. Here is what each metric means
   - *Why you care:* Bad quantization breaks long memory first. **3/3 exact recall at 128K** proves the model stays sharp even with huge codebases or long chats.
 - **Weight Size & Peak RAM (GB)** — How much disk space and unified Mac memory the model needs.
   - *Why you care:* Every gigabyte saved stays free for your browser, IDE, and longer chat context without macOS swapping to SSD.
+
+---
+
+## What Do the Format Names Mean?
+
+GoMLX checkpoints are built from a family of zero-point-free, block-Hadamard (`FWHT-128`, `GS=128`) integer formats that all decode straight into `int8` on Apple Silicon (and run natively on M5/M6 Metal 4 NAX `INT8 × INT8 -> INT32` tensor units).
+
+Each name follows a simple pattern: **`W<bits><type>`**, where **`W<bits>`** is the payload bit width per weight (all formats add `+0.125 bpw` for one FP16 scale per 128 weights, with no zero-point/bias overhead):
+
+- **`S` — Symmetric Uniform:** evenly spaced signed integers (fastest at 4/6/8-bit where uniform steps are already fine-grained).
+- **`N` — Non-Uniform (Lloyd-Max):** Gaussian-optimal lookup levels. Because `FWHT-128` rotation turns every 128-weight block into a near-exact bell curve, placing more levels near zero and fewer in the tails dramatically reduces quantization error at 2–5 bits for the exact same file size.
+- **`V<d>` — `d`-Dimensional Vector Quantization (VQ):** encodes `d` rotated weights together as one L0-cached half-normal `int8` magnitude vector plus `d` sign bits, beating scalar quantization at ultra-low bit widths (2–3 bpw) while staying hardware-friendly.
+
+| Format | Effective Size (`bpw`) | Encoding | Gaussian SQNR ↑ | Typical Role |
+|---|---:|---|---:|---|
+| **`W2N`** | `2.125` | 2-bit scalar, 4-level Lloyd-Max (`{-10,-3,3,10}`, SWAR decode) | `9.2 dB` | Ultra-low-bit baseline |
+| **`W2V8`** | `2.125` | 2-bit **8D VQ** (`256` 8D centroids + 8 sign bits) | `10.3 dB` | Least-sensitive MLP/expert tensors in `v4_2bpw` |
+| **`W25V4`** | `2.625` | 2.5-bit **4D VQ** (`64` 4D centroids + 4 sign bits) | `13.0 dB` | Mid-sensitivity tensors in `v4_2bpw` |
+| **`W3N`** | `3.125` | 3-bit scalar, 8-level Lloyd-Max | `15.0 dB` | Scalar 3-bit fallback |
+| **`W3V4`** | `3.125` | 3-bit **4D VQ** (`256` 4D centroids + 4 sign bits, 1 KB L0 LUT) | `16.1 dB` | Workhorse 3-bit tier in `v4_2bpw` (beats `W3N` at identical size) |
+| **`W4S`** | `4.125` | 4-bit symmetric uniform (`-8..+7`) | `19.8 dB` | Fastest 4-bit uniform kernel |
+| **`W4N`** | `4.125` | 4-bit scalar, 16-level Lloyd-Max | `21.0 dB` | Lower-sensitivity tensors in `v4_4bpw` / sensitive tensors in `v4_2bpw` |
+| **`W5N`** | `5.125` | 5-bit scalar, 32-level Lloyd-Max (`int8` in `[-127..127]`) | `27.2 dB` | **Workhorse tier in `v4_4bpw`** (4× lower MSE than `W4N`, matches Q5 at `5.125 bpw`) |
+| **`W6S`** | `6.125` | 6-bit symmetric uniform (`-32..+31`) | `31.9 dB` | High-sensitivity attention, shared experts, `lm_head` & standalone `w6s` |
+| **`W8S`** | `8.125` | 8-bit symmetric uniform (`-128..+127`) | `43.8 dB` | Near-lossless `v4_8bpw` and most-sensitive attention projections |
+
+> **Mixed-precision presets (`v4_2bpw`, `v4_4bpw`, `v4_8bpw`):** You do not have to pick these per layer by hand. GoMLX's YAQA KL-Fisher profiler measures each layer's true output-distribution sensitivity and automatically mixes these formats under a fixed byte budget, then refines every layer with 4-stage asymmetric GPTAQ + GPU coordinate descent. See [docs/SYM_BLOCK_INT.md](docs/SYM_BLOCK_INT.md) for the full specification.
 
 ---
 
