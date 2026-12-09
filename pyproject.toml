@@ -214,14 +214,22 @@ bundle = [
 
 # PEP 735 development dependencies — installed by uv sync or pip install --group dev.
 [dependency-groups]
-dev = [
+test = [
     # pytest 9.2 ignores xdist 3.8's loadgroup node id suffix (see ci.yml).
     "pytest>=7.0.0,<9.2",
     "pytest-asyncio>=0.21.0",
     "pytest-xdist>=3.8",
-    "black>=23.0.0",
+    "hypothesis>=6.0.0",
+    "z3-solver>=4.12.0",
+]
+lint = [
     "ruff>=0.1.0",
     "mypy>=1.0.0",
+    "black>=23.0.0",
+]
+dev = [
+    {include-group = "test"},
+    {include-group = "lint"},
     "mcp>=2.0.0,<3",
     "venvstacks>=0.7.0",
     "pbs-installer>=2026.10.26",
@@ -280,11 +288,13 @@ target-version = ["py311", "py312", "py313"]
 
 [tool.ruff]
 line-length = 88
-select = ["E", "F", "W", "I", "N", "UP", "B", "SIM"]
-ignore = ["E501", "B905"]
 # Vendored upstream files (mlx-vlm copies under patches) keep their
 # original formatting for pin-bump diffability.
 extend-exclude = ["omlx/patches/*/vendor"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "N", "UP", "B", "SIM"]
+ignore = ["E501", "B905"]
 
 [tool.mypy]
 python_version = "3.11"
