@@ -1738,12 +1738,18 @@ class SharedHotCacheBudget:
                 del self._children[parent]
         return entry
 
-    def _oldest(self, protected_hashes: set[bytes]) -> tuple[int, bytes] | None:
+    def _oldest(
+        self,
+        protected_hashes: set[bytes],
+        protected_keys: set[tuple[int, bytes]] | None = None,
+    ) -> tuple[int, bytes] | None:
         # A prefix match starts at the root and stops at the first miss, so
         # evict each chain from its tail.
         fallback = None
         for key in self._entries:
             if key[1] in protected_hashes:
+                continue
+            if protected_keys and key in protected_keys:
                 continue
             if key not in self._children:
                 return key
@@ -1863,7 +1869,7 @@ class SharedHotCacheBudget:
             self._touch(key)
 
             while self._total_bytes > self.max_bytes:
-                victim_key = self._oldest(set())
+                victim_key = self._oldest(set(), protected_keys={key})
                 if victim_key is None:
                     break
                 victim = self._pop(victim_key)
