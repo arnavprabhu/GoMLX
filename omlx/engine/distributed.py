@@ -33,7 +33,7 @@ from ..cluster.liveness import (
     marker_owner_is_live,
     read_marker,
 )
-from ..exceptions import InvalidRequestError
+from ..exceptions import DistributedInferenceError, InvalidRequestError
 from ..model_settings import a8_prefill_on, ced_prefill_on
 from ..patches.deepseek_v41.processing import (
     install_tokenizer_protocol as install_deepseek_v41_tokenizer_protocol,
@@ -194,10 +194,6 @@ def _with_model_prefill(
         a8_prefill_min_tokens=int(min_tokens or 128),
     )
     return replace(deployment, execution=execution)
-
-
-class DistributedInferenceError(RuntimeError):
-    """A bounded error surfaced when the private rank-zero backend fails."""
 
 
 class DistributedRequestAborted(DistributedInferenceError):  # noqa: N818

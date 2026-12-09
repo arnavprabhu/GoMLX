@@ -105,7 +105,6 @@ from ..model_settings import (
     validate_kv_compression_settings,
 )
 from ..oqh.format import is_oqh_checkpoint
-from ..patches.deepseek_v4.chat_template_v4 import REASONING_EFFORT_PROMPTS
 from ..patches.deepseek_v41.encoding import REASONING_EFFORT_MAPPINGS
 from ..patches.inkling2 import INKLING2_MODEL_TYPES
 from ..patches.k2_horizon import REASONING_EFFORTS
@@ -136,7 +135,6 @@ from ..utils.hardware import (
     get_total_memory_gb,
     parse_chip_info,
 )
-from ..utils.model_loading import checkpoint_has_bf16_leaves, dflash_compatibility
 from ..utils.network import is_loopback_bind, is_loopback_bind_host
 from ..utils.release_check import (
     effective_update_channel,
@@ -1122,6 +1120,8 @@ def _dflash_compat_for_model(model_info: dict) -> tuple[bool, str]:
     is_paro, paro_reason = _paroquant_compat_for_model(model_info)
     if is_paro and model_type not in _PAROQUANT_DFLASH_MODEL_TYPES:
         return False, paro_reason
+    from ..utils.model_loading import dflash_compatibility
+
     return dflash_compatibility(model_type, model_info.get("engine_type"))
 
 
@@ -2428,6 +2428,8 @@ def reasoning_levels(model_info: dict) -> list[str]:
     elif model_type.startswith("deepseek_v41"):
         efforts = list(REASONING_EFFORT_MAPPINGS)
     elif model_type.startswith("deepseek_v4"):
+        from ..patches.deepseek_v4.chat_template_v4 import REASONING_EFFORT_PROMPTS
+
         efforts = list(REASONING_EFFORT_PROMPTS)
     elif model_type == "gpt_oss":
         # Harmony folds every level above "high" into "high".
@@ -2631,6 +2633,8 @@ async def list_models(is_admin: bool = Depends(require_admin)):
         moe_offload_supported, _ = moe_offload_compatibility(
             model_info.get("model_path") or ""
         )
+        from ..utils.model_loading import checkpoint_has_bf16_leaves
+
         activation_fp16_supported = fp16_recast_gpu and checkpoint_has_bf16_leaves(
             model_info.get("model_path") or ""
         )

@@ -6033,3 +6033,123 @@ class TestIsMetalOutOfMemory:
         outer.__cause__ = oom
 
         assert is_metal_out_of_memory(outer) is True
+
+
+class TestColdImportLazyLoading:
+    """Cold imports of startup modules must not load heavy ML packages."""
+
+    _HEAVY_PACKAGES = (
+        "mlx_vlm",
+        "mlx_audio",
+        "torch",
+        "transformers",
+        "turboquant_kv",
+    )
+
+    @pytest.mark.parametrize(
+        "import_stmt",
+        [
+            "import omlx.server",
+            "import omlx.engine_pool",
+            "import omlx.model_discovery",
+            "from omlx.affine4 import _MAX_SCORE_ELEMENTS",
+        ],
+    )
+    def test_cold_import_skips_heavy_packages(self, import_stmt):
+        import subprocess
+        import sys
+
+        code = (
+            "import json, sys\n"
+            f"{import_stmt}\n"
+            f"heavy = {self._HEAVY_PACKAGES!r}\n"
+            "loaded = [\n"
+            "    m for m in sys.modules\n"
+            "    if any(m == h or m.startswith(h + '.') or m.endswith('.' + h) for h in heavy)\n"
+            "]\n"
+            "print(json.dumps(sorted(loaded)))\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        loaded = json.loads(proc.stdout.strip())
+        assert loaded == [], f"{import_stmt!r} eagerly loaded heavy modules: {loaded[:10]}"
+
+    def test_lazy_exports_and_affine4_dir(self):
+        import omlx.affine4 as affine4_mod
+        from omlx._affine4_impl import (
+            Affine4Codec,
+            Affine4KVCache,
+            Affine8Codec,
+            Affine8KVCache,
+            BatchAffine4KVCache,
+            BatchAffine8KVCache,
+        )
+        from omlx.engine.batched import BatchedEngine
+        from omlx.engine.decision import DecisionEngine
+        from omlx.engine.embedding import EmbeddingEngine
+        from omlx.engine.reranker import RerankerEngine
+        from omlx.engine.vlm import VLMBatchedEngine
+
+        assert set(affine4_mod.__all__).issubset(set(dir(affine4_mod)))
+        assert affine4_mod.Affine4Codec is Affine4Codec
+        assert affine4_mod.Affine8Codec is Affine8Codec
+        assert affine4_mod.Affine4KVCache is Affine4KVCache
+        assert affine4_mod.Affine8KVCache is Affine8KVCache
+        assert affine4_mod.BatchAffine4KVCache is BatchAffine4KVCache
+        assert affine4_mod.BatchAffine8KVCache is BatchAffine8KVCache
+
+        assert engine_pool_module.BatchedEngine is BatchedEngine
+        assert engine_pool_module.VLMBatchedEngine is VLMBatchedEngine
+        assert engine_pool_module.EmbeddingEngine is EmbeddingEngine
+        assert engine_pool_module.RerankerEngine is RerankerEngine
+        assert engine_pool_module.DecisionEngine is DecisionEngine
+
+    @pytest.mark.parametrize("has_mlx_audio", [True, False])
+    def test_server_audio_routes_gated_by_find_spec(self, has_mlx_audio):
+        import subprocess
+        import sys
+
+        code = (
+            "import importlib.machinery, importlib.util, json, sys\n"
+            "_orig_find_spec = importlib.util.find_spec\n"
+            f"_has_audio = {has_mlx_audio!r}\n"
+            "def _patched_find_spec(name, package=None):\n"
+            "    if name == 'mlx_audio':\n"
+            "        return importlib.machinery.ModuleSpec('mlx_audio', None) if _has_audio else None\n"
+            "    return _orig_find_spec(name, package)\n"
+            "importlib.util.find_spec = _patched_find_spec\n"
+            "import omlx.server as srv\n"
+            "def _collect_paths(routes):\n"
+            "    out = set()\n"
+            "    for r in routes:\n"
+            "        if getattr(r, 'path', ''):\n"
+            "            out.add(r.path)\n"
+            "        nested = getattr(r, 'routes', None)\n"
+            "        if nested:\n"
+            "            out.update(_collect_paths(nested))\n"
+            "        orig = getattr(r, 'original_router', None)\n"
+            "        if orig is not None:\n"
+            "            out.update(_collect_paths(orig.routes))\n"
+            "    return out\n"
+            "paths = _collect_paths(srv.app.routes)\n"
+            "print(json.dumps({\n"
+            "    'has_transcriptions': '/v1/audio/transcriptions' in paths,\n"
+            "    'has_realtime': '/v1/realtime' in paths,\n"
+            "    'mlx_audio_loaded': 'mlx_audio' in sys.modules,\n"
+            "}))\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        result = json.loads(proc.stdout.strip())
+        assert result["has_transcriptions"] is has_mlx_audio
+        assert result["has_realtime"] is has_mlx_audio
+        assert result["mlx_audio_loaded"] is False
+

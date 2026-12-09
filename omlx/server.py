@@ -214,13 +214,13 @@ from .api.utils import (
     cache_reasoning_output,
     uses_native_reasoning_content,
 )
-from .engine.distributed import DistributedInferenceError
 from .engine_pool import (
     CLAUDE_DESKTOP_TIER_FAMILY,
     EnginePool,
     build_claude_tier_aliases,
 )
 from .exceptions import (
+    DistributedInferenceError,
     EnginePoolError,
     InsufficientMemoryError,
     InvalidRequestError,
@@ -862,9 +862,7 @@ app.include_router(websearch_router, dependencies=[Depends(verify_inference_api_
 # Include audio routes only when mlx-audio is installed.
 # audio_routes.py itself only imports fastapi/stdlib at module level, so it
 # would always import successfully — we need an explicit mlx-audio check.
-try:
-    import mlx_audio as _  # noqa: F401
-
+if importlib.util.find_spec("mlx_audio") is not None:
     from .api.audio_routes import realtime_router as audio_realtime_router
     from .api.audio_routes import router as audio_router
 
@@ -873,9 +871,6 @@ try:
     # HTTP auth dependencies cannot resolve WebSocket scopes, and browsers cannot set an
     # Authorization header on WebSocket connections.
     app.include_router(audio_realtime_router)
-    del _
-except ImportError:
-    pass
 
 # Include admin routes
 from .admin.auth import (

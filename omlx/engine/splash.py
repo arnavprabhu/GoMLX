@@ -41,7 +41,6 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from transformers import AutoTokenizer
 
 from ..api.utils import _consolidate_system_messages
 from ..exceptions import InvalidRequestError
@@ -1450,9 +1449,12 @@ class SplashEngine(BaseEngine):
     # -- lifecycle -----------------------------------------------------------------
 
     def _load_tokenizer(self) -> None:
+        auto_tokenizer = globals().get("AutoTokenizer")
+        if auto_tokenizer is None:
+            from transformers import AutoTokenizer as auto_tokenizer
         config = _read_config(self._path) or {}
         tokenizer = _tokenizer_dir(self._path, splash_family(config))
-        self._tokenizer = AutoTokenizer.from_pretrained(str(tokenizer))
+        self._tokenizer = auto_tokenizer.from_pretrained(str(tokenizer))
         self._model_type = config.get("model_type")
 
     def _serve_command(self, port: int) -> list[str]:

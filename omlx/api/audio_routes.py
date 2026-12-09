@@ -37,7 +37,6 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from PIL import Image
 
 from ..engine.audio_utils import wav_bytes_to_pcm_frames, wav_header
-from ..engine.lfm3_speech import SPEECH_MODEL_TYPES, VOICES
 from ..engine.realtime_voice import (
     SAMPLE_RATE,
     RealtimeVoiceError,
@@ -46,16 +45,36 @@ from ..engine.realtime_voice import (
     pcm16_bytes,
 )
 from ..engine.tts import MING3_VOICES, is_ming3_config
-from ..engine.vlm import (
-    VLMBatchedEngine,
-    realtime_voice_capabilities,
-    realtime_voice_instructions,
-    realtime_voice_names,
-)
 from ..exceptions import InvalidRequestError, ModelNotFoundError
 from ..server_metrics import get_server_metrics
 from ..utils import gpu_power, macos_say
 from .audio_models import AudioSpeechRequest, AudioTranscriptionResponse
+
+import importlib
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "SPEECH_MODEL_TYPES": ("..engine.lfm3_speech", "SPEECH_MODEL_TYPES"),
+    "VOICES": ("..engine.lfm3_speech", "VOICES"),
+    "VLMBatchedEngine": ("..engine.vlm", "VLMBatchedEngine"),
+    "realtime_voice_capabilities": ("..engine.vlm", "realtime_voice_capabilities"),
+    "realtime_voice_instructions": ("..engine.vlm", "realtime_voice_instructions"),
+    "realtime_voice_names": ("..engine.vlm", "realtime_voice_names"),
+}
+
+
+def _lazy_import(name: str):
+    if name in globals():
+        return globals()[name]
+    mod_name, attr_name = _LAZY_EXPORTS[name]
+    val = getattr(importlib.import_module(mod_name, __package__), attr_name)
+    globals()[name] = val
+    return val
+
+
+def __getattr__(name: str):
+    if name in _LAZY_EXPORTS:
+        return _lazy_import(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 logger = logging.getLogger(__name__)
 
@@ -721,7 +740,7 @@ async def create_transcription(
 
 def _lfm3_speech(engine):
     """Return the speech service of an LFM3-Audio or LFM3-Omni engine, or None."""
-    return engine.speech if isinstance(engine, VLMBatchedEngine) else None
+    return engine.speech if isinstance(engine, _lazy_import("VLMBatchedEngine")) else None
 
 
 def _verify_ws_api_key(websocket: WebSocket, api_key: Optional[str]) -> bool:
@@ -1143,7 +1162,7 @@ async def realtime_voice(websocket: WebSocket, model: str | None = None) -> None
     gpu_limit = None
     try:
         if (
-            not isinstance(engine, VLMBatchedEngine)
+            not isinstance(engine, _lazy_import("VLMBatchedEngine"))
             or not engine.supports_realtime_voice
         ):
             await reject(
@@ -1542,9 +1561,9 @@ async def list_model_voices(model: Optional[str] = None, realtime: bool = False)
             config = {}
         return {
             "model": resolved,
-            "voices": realtime_voice_names(config),
-            "instructions": realtime_voice_instructions(config),
-            "capabilities": realtime_voice_capabilities(config),
+            "voices": _lazy_import("realtime_voice_names")(config),
+            "instructions": _lazy_import("realtime_voice_instructions")(config),
+            "capabilities": _lazy_import("realtime_voice_capabilities")(config),
         }
     voices_dir = model_dir / "voices"
     if voices_dir.is_dir():
@@ -1560,8 +1579,8 @@ async def list_model_voices(model: Optional[str] = None, realtime: bool = False)
             config = {}
         talker = config.get("talker_config") or {}
         spk = talker.get("spk_id") or config.get("spk_id") or {}
-        if config.get("model_type") in SPEECH_MODEL_TYPES:
-            voices = list(VOICES)
+        if config.get("model_type") in _lazy_import("SPEECH_MODEL_TYPES"):
+            voices = list(_lazy_import("VOICES"))
         elif is_ming3_config(config):
             voices = list(MING3_VOICES)
         elif isinstance(spk, dict):

@@ -398,7 +398,7 @@ def _safe_sync_stream(stream=None):
     proceed; re-raise anything else so real GPU errors stay visible.
     """
     _ensure_metal_sync_loaded()
-    target = stream if stream is not None else _default_generation_stream
+    target = stream if stream is not None else _ensure_default_generation_stream()
     try:
         mx.synchronize(target)
     except RuntimeError as e:
@@ -1575,7 +1575,6 @@ def _ensure_cache_imports_loaded() -> dict[str, Any]:
 
 _LAZY_METAL_SYNC_EXPORTS = frozenset(
     {
-        "_default_generation_stream",
         "_mx_buffer_access_lock",
         "_sync_and_clear_cache",
         "clear_thread_streams",
@@ -1617,6 +1616,17 @@ _LAZY_CACHE_TYPE_EXPORTS = frozenset(
         "HAS_CACHE_TYPE_HANDLERS",
     }
 )
+
+
+def _ensure_default_generation_stream() -> Any:
+    g = globals()
+    if "_default_generation_stream" in g:
+        return g["_default_generation_stream"]
+    with _mlx_lm_lock:
+        if "_default_generation_stream" not in g:
+            mod = importlib.import_module("omlx.utils.metal_sync")
+            g["_default_generation_stream"] = mod._default_generation_stream
+    return g["_default_generation_stream"]
 
 
 def _ensure_metal_sync_loaded() -> dict[str, Any]:
@@ -1722,6 +1732,8 @@ def __getattr__(name: str) -> Any:
         g = _ensure_cache_imports_loaded()
         if name in g:
             return g[name]
+    if name == "_default_generation_stream":
+        return _ensure_default_generation_stream()
     if name in _LAZY_METAL_SYNC_EXPORTS:
         g = _ensure_metal_sync_loaded()
         if name in g:
@@ -2934,7 +2946,9 @@ class Scheduler:
         # Rust RefCell.  See: https://github.com/huggingface/tokenizers/issues/537
         self.tokenizer = copy.deepcopy(tokenizer)
         self.config = copy.copy(config) if config else SchedulerConfig()
-        self._stream = stream if stream is not None else _default_generation_stream
+        self._stream = (
+            stream if stream is not None else _ensure_default_generation_stream()
+        )
         serial_model_type = _serial_model_type(model)
         self._serialize_requests = serial_model_type is not None
         if self._serialize_requests and self.config.max_num_seqs > 1:
@@ -6540,7 +6554,7 @@ class Scheduler:
                 if to_eval:
                     mx.eval(*to_eval)
                 # Return replaced buffers in bounded chunks without per-layer GPU syncs.
-                _sync_and_clear_cache(self._stream)
+                _ensure_metal_sync_loaded()["_sync_and_clear_cache"](self._stream)
         self._prefill_chunk_pool = None
         logger.info(
             "Reserved prefill capacity for %d tokens across %d caches (+%.2fGB)",
