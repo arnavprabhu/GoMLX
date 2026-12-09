@@ -26,7 +26,7 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 import mlx.core as mx
 
@@ -70,7 +70,7 @@ class VisionFeatureSSDEntry:
     created_at: float
     last_access: float
     num_tensors: int = 1  # 1 for single image, N for multi-image list
-    grid: Optional[List[int]] = None  # Per-image patch grid [t, h, w].
+    grid: list[int] | None = None  # Per-image patch grid [t, h, w].
 
 
 class VisionFeatureSSDCache:
@@ -87,11 +87,11 @@ class VisionFeatureSSDCache:
 
     def __init__(
         self,
-        cache_dir: Optional[Path] = None,
+        cache_dir: Path | None = None,
         max_size_bytes: int = 10 * 1024**3,
         max_memory_entries: int = 20,
         max_memory_bytes: int = 1024**3,
-        numerics: Optional[str] = None,
+        numerics: str | None = None,
     ):
         self._cache_dir = cache_dir
         self._numerics = numerics
@@ -102,9 +102,9 @@ class VisionFeatureSSDCache:
         # In-memory LRU cache: composite_key -> mx.array (or list[mx.array])
         self._memory_cache: OrderedDict[str, Any] = OrderedDict()
         self._memory_bytes = 0
-        self._memory_entry_bytes: Dict[str, int] = {}
+        self._memory_entry_bytes: dict[str, int] = {}
         # Lets a cache hit rebuild placeholder tokens without the processor.
-        self._memory_grid: Dict[str, List[int]] = {}
+        self._memory_grid: dict[str, list[int]] = {}
         self._memory_lock = threading.Lock()
 
         # SSD index: composite_key -> VisionFeatureSSDEntry
@@ -119,7 +119,7 @@ class VisionFeatureSSDCache:
         self._pending_lock = threading.Lock()
 
         # Stats
-        self._stats: Dict[str, int] = {
+        self._stats: dict[str, int] = {
             "hits": 0,
             "misses": 0,
             "saves": 0,
@@ -138,7 +138,7 @@ class VisionFeatureSSDCache:
         )
         self._writer_thread.start()
 
-    def get(self, image_hash: str, model_name: str) -> Optional[Any]:
+    def get(self, image_hash: str, model_name: str) -> Any | None:
         """Look up cached vision features.
 
         Checks memory LRU first, then SSD. Returns None on miss.
@@ -184,7 +184,7 @@ class VisionFeatureSSDCache:
         image_hash: str,
         model_name: str,
         features: Any,
-        grid: Optional[List[int]] = None,
+        grid: list[int] | None = None,
     ) -> None:
         """Store vision features in the cache.
 
@@ -219,7 +219,7 @@ class VisionFeatureSSDCache:
 
         self._stats["saves"] += 1
 
-    def get_grid(self, image_hash: str, model_name: str) -> Optional[List[int]]:
+    def get_grid(self, image_hash: str, model_name: str) -> list[int] | None:
         """Return the cached patch grid ``[t, h, w]``, or None if not stored."""
         key = _composite_key(self._model_key(model_name), image_hash)
         with self._memory_lock:
@@ -258,7 +258,7 @@ class VisionFeatureSSDCache:
         )
 
     @property
-    def stats(self) -> Dict[str, int]:
+    def stats(self) -> dict[str, int]:
         """Return a copy of cache statistics."""
         return dict(self._stats)
 
@@ -316,7 +316,7 @@ class VisionFeatureSSDCache:
         image_hash: str,
         model_name: str,
         features: Any,
-        grid: Optional[List[int]] = None,
+        grid: list[int] | None = None,
     ) -> None:
         """Extract tensor bytes and enqueue background SSD write."""
         with self._pending_lock:
@@ -416,7 +416,7 @@ class VisionFeatureSSDCache:
                     e,
                 )
 
-    def _load_from_ssd(self, key: str) -> Optional[Any]:
+    def _load_from_ssd(self, key: str) -> Any | None:
         """Load cached features from SSD.
 
         Args:

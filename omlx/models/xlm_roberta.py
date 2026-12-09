@@ -13,7 +13,6 @@ Supports:
 
 import math
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -40,14 +39,14 @@ class ModelArgs(BaseModelArgs):
     output_past: bool = True
     pad_token_id: int = 1
     position_embedding_type: str = "absolute"
-    pooling_config: Optional[dict] = None
+    pooling_config: dict | None = None
 
     # SequenceClassification specific
-    architectures: List[str] = field(default_factory=lambda: ["XLMRobertaModel"])
+    architectures: list[str] = field(default_factory=lambda: ["XLMRobertaModel"])
     num_labels: int = 1
-    classifier_dropout: Optional[float] = None
-    id2label: Optional[Dict[int, str]] = None
-    label2id: Optional[Dict[str, int]] = None
+    classifier_dropout: float | None = None
+    id2label: dict[int, str] | None = None
+    label2id: dict[str, int] | None = None
 
     @property
     def is_sequence_classification(self) -> bool:

@@ -17,7 +17,7 @@ import logging
 import math
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Tuple
+from typing import Any
 
 import mlx.core as mx
 import numpy as np
@@ -187,7 +187,7 @@ class MLXRerankerModel:
 
         return True
 
-    def _load_xlm_roberta(self) -> Tuple[Any, Any]:
+    def _load_xlm_roberta(self) -> tuple[Any, Any]:
         """Load XLMRoberta model using omlx native implementation."""
         import mlx.core as mx
         from mlx.utils import tree_unflatten
@@ -239,7 +239,7 @@ class MLXRerankerModel:
 
         return model, tokenizer
 
-    def _load_vl_reranker(self) -> Tuple[Any, Any]:
+    def _load_vl_reranker(self) -> tuple[Any, Any]:
         """Load a multimodal reranker (e.g., Qwen3-VL-Reranker) via mlx-embeddings.
 
         mlx-embeddings exposes a unified `load()` + `model.process()` API that
@@ -255,7 +255,7 @@ class MLXRerankerModel:
             tokenizer_config={"trust_remote_code": self.trust_remote_code},
         )
 
-    def _build_vl_item(self, item: "str | dict[str, Any]") -> Dict[str, Any]:
+    def _build_vl_item(self, item: "str | dict[str, Any]") -> dict[str, Any]:
         """Normalize a rerank input into the mlx-embeddings VL item format.
 
         Accepts either a bare string (text) or a dict with 'text' and/or
@@ -267,7 +267,7 @@ class MLXRerankerModel:
         if not isinstance(item, dict):
             return {"text": str(item)}
 
-        result: Dict[str, Any] = {}
+        result: dict[str, Any] = {}
         text = item.get("text")
         if text:
             result["text"] = text
@@ -314,7 +314,7 @@ class MLXRerankerModel:
             total_tokens=0,
         )
 
-    def _load_causal_lm(self) -> Tuple[Any, Any]:
+    def _load_causal_lm(self) -> tuple[Any, Any]:
         """Load a CausalLM-based reranker model using mlx-lm."""
         from ..utils.model_loading import (
             lm_load_compat as mlx_lm_load,
@@ -366,7 +366,7 @@ class MLXRerankerModel:
             f"suffix_len={len(self._suffix_tokens)}"
         )
 
-    def _extract_causal_lm_affixes(self, tokenizer: Any) -> Tuple[str, str]:
+    def _extract_causal_lm_affixes(self, tokenizer: Any) -> tuple[str, str]:
         """Extract the static prompt prefix/suffix around the rerank content.
 
         Handles two chat template shapes:
@@ -439,7 +439,7 @@ class MLXRerankerModel:
 
     def _extract_reranker_native_affixes(
         self, tokenizer: Any
-    ) -> "Tuple[Tuple[str, str] | None, str, Exception | None]":
+    ) -> "tuple[tuple[str, str] | None, str, Exception | None]":
         """Extract affixes from a reranker-native chat template, if present.
 
         Returns (affixes, rendered, error). Affixes is None when the template
@@ -486,7 +486,7 @@ class MLXRerankerModel:
         # suffix is used as-is.
         return (parts[0], parts[1]), rendered, None
 
-    def _load_jina_reranker(self) -> Tuple[Any, Any]:
+    def _load_jina_reranker(self) -> tuple[Any, Any]:
         """
         Load a Jina v3 reranker model using mlx-lm.
 
@@ -1192,7 +1192,7 @@ class MLXRerankerModel:
 
         def _truncate_doc_to_fit(
             query_text: str, doc_text: str
-        ) -> Tuple[str, list[int]]:
+        ) -> tuple[str, list[int]]:
             doc_token_ids = _to_token_ids(doc_text)
             if not doc_token_ids:
                 prompt = self._format_jina_prompt(query_text, [""])

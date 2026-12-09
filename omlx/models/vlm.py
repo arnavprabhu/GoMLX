@@ -20,7 +20,7 @@ Architecture:
 """
 
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -119,16 +119,16 @@ class VLMModelAdapter(nn.Module):
         self._offsets_in_cache_lists = self.model_type in _HY_V4_MODEL_TYPES
 
         # Pending vision embeddings state (set before prefill, cleared after)
-        self._pending_embeds: Optional[mx.array] = None
-        self._pending_kwargs: Dict[str, Any] = {}
+        self._pending_embeds: mx.array | None = None
+        self._pending_kwargs: dict[str, Any] = {}
         self._embed_offset: int = 0
 
         # Per-request mRoPE state: UID → rope_delta mapping.
         # Populated by scheduler after VLM prefill, consumed during decode.
         # The _patched_generation_batch_step builds _batch_rope_deltas
         # from this dict + current batch UIDs before each step.
-        self._uid_rope_deltas: Dict[int, float] = {}
-        self._batch_rope_deltas: Optional[mx.array] = None
+        self._uid_rope_deltas: dict[int, float] = {}
+        self._batch_rope_deltas: mx.array | None = None
         # External/chunked text prefill owns a stronger position-shape proof
         # than the generic decode binder: the scheduler has already excluded
         # media embeddings and is advancing one request's scalar cache. Qwen4
@@ -144,7 +144,7 @@ class VLMModelAdapter(nn.Module):
         # call of the bound step and is cleared by the next bind.
         self._qwen4_step_text_positions = False
         # Full prompt ids for the next prefill call (see bind_prefill_prompt_ids).
-        self._prefill_prompt_ids: Optional[List[int]] = None
+        self._prefill_prompt_ids: list[int] | None = None
 
     def release_resources(self) -> None:
         """Drop references to VLM-owned MLX arrays before engine teardown reclaim."""
@@ -266,7 +266,7 @@ class VLMModelAdapter(nn.Module):
             return self._language_model.args
         return self.config
 
-    def make_cache(self) -> List[Any]:
+    def make_cache(self) -> list[Any]:
         """
         Create KV cache using the language model's make_cache().
 
@@ -352,7 +352,7 @@ class VLMModelAdapter(nn.Module):
     def set_pending_embeddings(
         self,
         inputs_embeds: mx.array,
-        extra_kwargs: Optional[Dict[str, Any]] = None,
+        extra_kwargs: dict[str, Any] | None = None,
         start_offset: int = 0,
     ) -> None:
         """
@@ -479,7 +479,7 @@ class VLMModelAdapter(nn.Module):
         self._qwen4_text_prefill_positions = True
         self._qwen4_step_text_positions = False
 
-    def _batch_rope_deltas_for_size(self, batch_size: int) -> Optional[mx.array]:
+    def _batch_rope_deltas_for_size(self, batch_size: int) -> mx.array | None:
         """Return rope deltas aligned to the current model input batch size."""
         if self._batch_rope_deltas is None:
             return None
@@ -600,7 +600,7 @@ class VLMModelAdapter(nn.Module):
         probe = getattr(self._language_model, "ple_gathers_ahead", None)
         return bool(probe()) if probe is not None else False
 
-    def bind_prefill_prompt_ids(self, prompt_ids: Optional[List[int]]) -> None:
+    def bind_prefill_prompt_ids(self, prompt_ids: list[int] | None) -> None:
         """Bind the full prompt ids of the request whose prefill call runs next.
 
         Unlimited-OCR fixes its R-SWA or DASH prompt boundary from
@@ -610,7 +610,7 @@ class VLMModelAdapter(nn.Module):
         """
         self._prefill_prompt_ids = prompt_ids
 
-    def _set_language_prompt_ids(self, cache: Optional[List[Any]]) -> None:
+    def _set_language_prompt_ids(self, cache: list[Any] | None) -> None:
         prompt_ids = self._prefill_prompt_ids
         self._prefill_prompt_ids = None
         if not hasattr(self._language_model, "_prompt_ids"):
@@ -638,7 +638,7 @@ class VLMModelAdapter(nn.Module):
     def __call__(
         self,
         input_ids: mx.array,
-        cache: Optional[List[Any]] = None,
+        cache: list[Any] | None = None,
         skip_lm_head: bool = False,
         **kwargs,
     ) -> Any:
@@ -780,7 +780,7 @@ class VLMModelAdapter(nn.Module):
     def _forward_with_embeddings(
         self,
         input_ids: mx.array,
-        cache: Optional[List[Any]] = None,
+        cache: list[Any] | None = None,
         **kwargs,
     ) -> Any:
         """Forward pass with pre-computed vision embeddings (prefill phase)."""
@@ -805,7 +805,7 @@ class VLMModelAdapter(nn.Module):
 
         return result
 
-    def get_input_embeddings(self, input_ids: mx.array, pixel_values: Optional[mx.array] = None, **kwargs) -> Any:
+    def get_input_embeddings(self, input_ids: mx.array, pixel_values: mx.array | None = None, **kwargs) -> Any:
         """
         Compute vision+text merged embeddings.
 

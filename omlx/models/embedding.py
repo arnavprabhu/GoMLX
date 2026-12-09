@@ -15,7 +15,7 @@ import json
 import logging
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -66,7 +66,7 @@ _MLX_VLM_EMBEDDING_CONTEXT = {"embedding_gemma2": 8192}
 class EmbeddingOutput:
     """Output from embedding generation."""
 
-    embeddings: List[List[float]]
+    embeddings: list[list[float]]
     """List of embedding vectors, one per input text."""
 
     total_tokens: int
@@ -80,7 +80,7 @@ class _ChatTemplateEmbeddingInputs:
     """Build text, image, and audio embedding inputs with an mlx-vlm processor."""
 
     def __init__(
-        self, processor, max_length: int, audio_max_seconds: Optional[float] = None
+        self, processor, max_length: int, audio_max_seconds: float | None = None
     ):
         self._processor = processor
         self._max_length = max_length
@@ -223,7 +223,7 @@ class MLXEmbeddingModel:
         model_name: str,
         trust_remote_code: bool = False,
         audio_enabled: bool = False,
-        audio_max_seconds: Optional[float] = None,
+        audio_max_seconds: float | None = None,
     ):
         """
         Initialize the MLX embedding model.
@@ -245,12 +245,12 @@ class MLXEmbeddingModel:
         self.model = None
         self.processor = None
         self._loaded = False
-        self._hidden_size: Optional[int] = None
+        self._hidden_size: int | None = None
         self._using_native = False
         self._is_compiled = False
         self._compiled_embed = None
         self._remap_input_ids_to_inputs = False
-        self._pooling_mode: Optional[str] = None
+        self._pooling_mode: str | None = None
         self._pooling_source: str = "not resolved"
         self._dense = nn.Sequential()
         self._media_processor = None
@@ -306,7 +306,7 @@ class MLXEmbeddingModel:
         ("bge-m3", "cls"),
     )
 
-    def _pooling_config_path(self, model_path: Path) -> Optional[Path]:
+    def _pooling_config_path(self, model_path: Path) -> Path | None:
         """Locate the Pooling module through ``modules.json``.
 
         sentence-transformers describes its pipeline there; the Pooling module
@@ -333,7 +333,7 @@ class MLXEmbeddingModel:
         return conventional if conventional.is_file() else None
 
     @staticmethod
-    def _pooling_mode_from_config(cfg: Dict[str, Any]) -> Optional[str]:
+    def _pooling_mode_from_config(cfg: dict[str, Any]) -> str | None:
         """Read either config dialect.
 
         Recent sentence-transformers releases write a single
@@ -361,7 +361,7 @@ class MLXEmbeddingModel:
                 return mode
         return None
 
-    def _resolve_pooling_mode(self) -> Tuple[Optional[str], str]:
+    def _resolve_pooling_mode(self) -> tuple[str | None, str]:
         """Resolve the pooling mode and report where it came from.
 
         Returns ``(mode, source)``. ``source`` is logged at load time so an
@@ -685,7 +685,7 @@ class MLXEmbeddingModel:
         return embeddings
 
     def _validate_native_weights(
-        self, model_instance, weights: Dict[str, Any]
+        self, model_instance, weights: dict[str, Any]
     ) -> None:
         """Reject native checkpoints with missing or shape-incompatible core weights."""
         expected_weights = dict(tree_flatten(model_instance.parameters()))
@@ -737,8 +737,8 @@ class MLXEmbeddingModel:
 
     def _normalize_embedding_inputs(
         self,
-        inputs: Union[str, Dict[str, str], List[str], List[Dict[str, str]]],
-    ) -> List[Dict[str, str]]:
+        inputs: str | dict[str, str] | list[str] | list[dict[str, str]],
+    ) -> list[dict[str, str]]:
         """Normalize embedding inputs into item dicts."""
         if not inputs:
             return []
@@ -752,7 +752,7 @@ class MLXEmbeddingModel:
         return [dict(item) for item in inputs]
 
     @staticmethod
-    def _positive_context_length(value: Any) -> Optional[int]:
+    def _positive_context_length(value: Any) -> int | None:
         """Return a usable positive context length from config/tokenizer metadata."""
         if isinstance(value, bool) or not isinstance(value, int):
             return None
@@ -761,7 +761,7 @@ class MLXEmbeddingModel:
         return None
 
     @classmethod
-    def _get_config_value(cls, config: Any, key: str) -> Optional[int]:
+    def _get_config_value(cls, config: Any, key: str) -> int | None:
         if config is None:
             return None
         if isinstance(config, dict):
@@ -769,7 +769,7 @@ class MLXEmbeddingModel:
         return cls._positive_context_length(getattr(config, key, None))
 
     @classmethod
-    def _context_length_from_config(cls, config: Any) -> Optional[int]:
+    def _context_length_from_config(cls, config: Any) -> int | None:
         """Read context length from model config objects or dictionaries."""
         for key in _CONTEXT_LENGTH_ATTRS:
             value = cls._get_config_value(config, key)
@@ -833,7 +833,7 @@ class MLXEmbeddingModel:
     def _prepare_embedding_inputs(
         self,
         processor,
-        inputs: Union[List[str], List[Dict[str, str]]],
+        inputs: list[str] | list[dict[str, str]],
         max_length: int,
         padding: bool,
         truncation: bool,
@@ -937,8 +937,8 @@ class MLXEmbeddingModel:
             self._remap_input_ids_to_inputs = False
 
     def _adapt_model_inputs_for_call(
-        self, model_inputs: Dict[str, Any]
-    ) -> Dict[str, Any]:
+        self, model_inputs: dict[str, Any]
+    ) -> dict[str, Any]:
         """Rename prepared inputs to match the embedding model call signature."""
         adapted_inputs = dict(model_inputs)
         if self._remap_input_ids_to_inputs and "input_ids" in adapted_inputs:
@@ -1024,7 +1024,7 @@ class MLXEmbeddingModel:
 
     def embed(
         self,
-        inputs: Union[str, List[str], List[Dict[str, str]]],
+        inputs: str | list[str] | list[dict[str, str]],
         max_length: int | None = None,
         padding: bool = True,
         truncation: bool = True,
@@ -1263,7 +1263,7 @@ class MLXEmbeddingModel:
 
     def _count_tokens(
         self,
-        inputs: Union[List[str], List[Dict[str, str]]],
+        inputs: list[str] | list[dict[str, str]],
         max_length: int,
         truncation: bool,
     ) -> int:
@@ -1297,7 +1297,7 @@ class MLXEmbeddingModel:
 
         return total
 
-    def _count_prepared_tokens(self, prepared_inputs: Dict[str, Any]) -> int:
+    def _count_prepared_tokens(self, prepared_inputs: dict[str, Any]) -> int:
         """Count tokens from prepared model inputs, including multimodal tokens."""
         attention_mask = prepared_inputs.get("attention_mask")
         if attention_mask is not None:
@@ -1329,7 +1329,7 @@ class MLXEmbeddingModel:
         return 0
 
     @property
-    def hidden_size(self) -> Optional[int]:
+    def hidden_size(self) -> int | None:
         """Get the embedding dimension."""
         return self._hidden_size
 

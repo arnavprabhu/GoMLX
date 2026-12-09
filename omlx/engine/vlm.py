@@ -36,7 +36,7 @@ import logging
 import threading
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 import mlx.core as mx
 import numpy as np
@@ -158,7 +158,7 @@ OCR_MODEL_TYPES = {
 # OCR model types and their default markdown conversion prompts.
 # When an OCR model receives a generic user prompt with an image,
 # the prompt is automatically adjusted for markdown output.
-OCR_MODEL_PROMPTS: Dict[str, str] = {
+OCR_MODEL_PROMPTS: dict[str, str] = {
     "deepseekocr": "Convert the document to markdown.",
     "deepseekocr_2": "Convert the document to markdown.",
     # baidu/Unlimited-OCR upstream-documented single-page baseline. Multi-page
@@ -173,7 +173,7 @@ UNLIMITED_OCR_2_PROMPT = "Multi page parsing."
 # Extra stop sequences for OCR models to prevent degeneration.
 # Many OCR models lack proper EOS handling and generate chat-turn
 # tokens (<|user|>, <|im_start|>, etc.) indefinitely after the OCR output.
-OCR_EXTRA_STOP_SEQUENCES: List[str] = [
+OCR_EXTRA_STOP_SEQUENCES: list[str] = [
     "<|user|>",
     "<|im_start|>",
     "<|im_end|>",
@@ -196,7 +196,7 @@ DIFFUSION_PREFILL_STEP_SIZE = 2048
 
 # Per-model OCR generation defaults from official configs.
 # Applied automatically when no explicit user override is provided.
-OCR_MODEL_GENERATION_DEFAULTS: Dict[str, Dict[str, Any]] = {
+OCR_MODEL_GENERATION_DEFAULTS: dict[str, dict[str, Any]] = {
     "glm_ocr": {
         "temperature": 0.0,
         "repetition_penalty": 1.1,
@@ -1408,7 +1408,7 @@ _CACHED_INPUT_FAST_PREPARE_MODEL_TYPES = _QWEN_VISION_MODELS - {
 }
 
 
-def _grid_row(image_grid_thw: Any, i: int) -> Optional[List[int]]:
+def _grid_row(image_grid_thw: Any, i: int) -> list[int] | None:
     """Row ``i`` of an ``image_grid_thw`` tensor as ``[t, h, w]``, or None."""
     try:
         row = [int(v) for v in image_grid_thw[i]]
@@ -1549,7 +1549,7 @@ def _smart_resize_tokens(
     return (h_bar // patch_size) * (w_bar // patch_size) // (merge_size ** 2)
 
 
-def _read_image_dims(part: dict) -> Optional[tuple]:
+def _read_image_dims(part: dict) -> tuple | None:
     """Best-effort, decode-free ``(width, height)`` for an OpenAI image part.
 
     Handles only ``data:`` base64 URIs. Returns ``None`` for anything else so
@@ -3066,7 +3066,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
 
     def _compute_vision_features(
         self, pixel_values: Any, extra_model_inputs: dict
-    ) -> Optional[mx.array]:
+    ) -> mx.array | None:
         """Compute vision features for caching.
 
         Tries multiple strategies based on model architecture:
@@ -3198,10 +3198,10 @@ class VLMBatchedEngine(_BatchedEngineBase):
         self,
         pixel_values: Any,
         extra_model_inputs: dict,
-        cached_per_image: List[Any],
-        per_hashes: List[str],
-        image_token_count: Optional[int],
-    ) -> Optional[mx.array]:
+        cached_per_image: list[Any],
+        per_hashes: list[str],
+        image_token_count: int | None,
+    ) -> mx.array | None:
         """Encode only uncached images and combine with cached ones in order.
 
         Qwen-style towers attend within each image, so a subset encodes
@@ -3288,8 +3288,8 @@ class VLMBatchedEngine(_BatchedEngineBase):
     def _try_build_cached_vision_inputs(
         self,
         prompt: str,
-        images: List[Any],
-    ) -> Optional[Dict[str, Any]]:
+        images: list[Any],
+    ) -> dict[str, Any] | None:
         """Build ``prepare_inputs``-style inputs, preprocessing only cache misses.
 
         Splits the prompt on the vision marker, tokenizes the text chunks, and
@@ -3335,8 +3335,8 @@ class VLMBatchedEngine(_BatchedEngineBase):
                 return None
 
             per_hashes = compute_per_image_hashes(images)
-            feats: List[Optional[mx.array]] = []
-            grids: List[Optional[List[int]]] = []
+            feats: list[mx.array | None] = []
+            grids: list[list[int] | None] = []
             for h in per_hashes:
                 feat = self._vision_cache.get(h, self._model_name)
                 grid = self._vision_cache.get_grid(h, self._model_name)
@@ -3395,7 +3395,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
                         grid=miss_grids[k],
                     )
 
-            token_ids: List[int] = []
+            token_ids: list[int] = []
             if isinstance(prompt, TokenizedPrompt):
                 pads = iter(grids)
                 for token in prompt.token_ids:
@@ -3448,7 +3448,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
         features: mx.array,
         num_images: int,
         extra_model_inputs: dict,
-    ) -> Optional[List[mx.array]]:
+    ) -> list[mx.array] | None:
         """Split batched vision features into per-image tensors for caching.
 
         Returns a list of per-image feature tensors, or None if the model
@@ -3534,7 +3534,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
         return None
 
     @staticmethod
-    def _as_int_list(value: Any) -> Optional[List[int]]:
+    def _as_int_list(value: Any) -> list[int] | None:
         if value is None:
             return None
         if hasattr(value, "tolist"):
@@ -3544,7 +3544,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
         if not isinstance(value, (list, tuple)):
             return None
 
-        result: List[int] = []
+        result: list[int] = []
         for item in value:
             if hasattr(item, "tolist"):
                 item = item.tolist()
@@ -3559,7 +3559,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
         return result
 
     @staticmethod
-    def _vision_feature_token_count(features: Any) -> Optional[int]:
+    def _vision_feature_token_count(features: Any) -> int | None:
         if isinstance(features, (list, tuple)):
             total = 0
             for feature in features:
@@ -3582,7 +3582,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
 
     def _image_token_count(
         self, input_ids: Any, token_id_attr: str = "image_token_id"
-    ) -> Optional[int]:
+    ) -> int | None:
         config = getattr(self._vlm_model, "config", None)
         image_token_id = getattr(config, token_id_attr, None)
         if image_token_id is None:
@@ -3632,7 +3632,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
         return features
 
     def _vision_features_match_image_tokens(
-        self, features: Any, image_token_count: Optional[int]
+        self, features: Any, image_token_count: int | None
     ) -> bool:
         if image_token_count is None:
             return True
@@ -3670,13 +3670,13 @@ class VLMBatchedEngine(_BatchedEngineBase):
         is_partial: bool | None = None,
         videos: list[str] | None = None,
         video_hashes: list[str] | None = None,
-    ) -> Tuple[
-        List[int],
-        Optional[mx.array],
-        Optional[Dict[str, Any]],
-        Optional[str],
+    ) -> tuple[
+        list[int],
+        mx.array | None,
+        dict[str, Any] | None,
+        str | None,
         int,
-        List[Tuple[int, str]],
+        list[tuple[int, str]],
     ]:
         """
         Run the full VLM preprocessing pipeline:
@@ -4015,7 +4015,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
 
         token_ids = input_ids[0].tolist() if input_ids.ndim > 1 else input_ids.tolist()
         image_cache_key_start = 0
-        image_cache_key_ranges: list[Tuple[int, str]] = []
+        image_cache_key_ranges: list[tuple[int, str]] = []
         if image_message_ranges:
             try:
                 image_starts = None
@@ -4579,7 +4579,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
         vlm_extra_kwargs: dict[str, Any] | None = None,
         vlm_image_hash: str | None = None,
         vlm_cache_key_start: int = 0,
-        vlm_cache_key_ranges: Optional[List[Tuple[int, str]]] = None,
+        vlm_cache_key_ranges: list[tuple[int, str]] | None = None,
         **kwargs,
     ) -> GenerationOutput:
         """Generate a complete response (non-streaming)."""
@@ -4647,7 +4647,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
         vlm_extra_kwargs: dict[str, Any] | None = None,
         vlm_image_hash: str | None = None,
         vlm_cache_key_start: int = 0,
-        vlm_cache_key_ranges: Optional[List[Tuple[int, str]]] = None,
+        vlm_cache_key_ranges: list[tuple[int, str]] | None = None,
         **kwargs,
     ) -> AsyncIterator[GenerationOutput]:
         """Stream generation token by token."""
@@ -5101,8 +5101,8 @@ class VLMBatchedEngine(_BatchedEngineBase):
         messages: list[dict[str, Any]],
         tools: list[dict] | None,
         kwargs: dict,
-    ) -> Tuple[
-        str | list[int], Any, dict | None, str | None, int, List[Tuple[int, str]]
+    ) -> tuple[
+        str | list[int], Any, dict | None, str | None, int, list[tuple[int, str]]
     ]:
         """
         Process chat messages, extracting images and preparing VLM inputs.
