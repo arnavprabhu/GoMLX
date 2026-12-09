@@ -9325,7 +9325,7 @@ async def check_update(
         while True:
             resp = await asyncio.to_thread(
                 requests.get,
-                "https://api.github.com/repos/jundot/omlx/releases",
+                "https://api.github.com/repos/arnavprabhu/GoMLX/releases",
                 params={"per_page": page_size, "page": page},
                 timeout=5,
             )

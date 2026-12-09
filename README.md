@@ -165,14 +165,14 @@ AI benchmark tables throw around a lot of jargon. Here is what each metric means
 
 ### macOS App
 
-Download the `.dmg` from [Releases](https://github.com/jundot/omlx/releases), drag to Applications, done. The app includes in-app auto-update, so future upgrades are just one click. The macOS app also installs a lightweight `~/.omlx/bin/omlx` CLI shim so terminal commands and Apple Shortcuts can control the app-managed server.
+Download the `.dmg` from [Releases](https://github.com/arnavprabhu/GoMLX/releases), drag to Applications, done. The app includes in-app auto-update, so future upgrades are just one click. The macOS app also installs a lightweight `~/.omlx/bin/omlx` CLI shim so terminal commands and Apple Shortcuts can control the app-managed server.
 
 ### Homebrew
 
 ```bash
-brew tap jundot/omlx https://github.com/jundot/omlx
-brew install jundot/omlx/omlx --with-custom-kernel   # With native custom kernels (needs full Xcode)
-# No full Xcode? brew install jundot/omlx/omlx installs without the kernels
+brew tap arnavprabhu/gomlx https://github.com/arnavprabhu/GoMLX
+brew install arnavprabhu/gomlx/omlx --with-custom-kernel   # With native custom kernels (needs full Xcode)
+# No full Xcode? brew install arnavprabhu/gomlx/omlx installs without the kernels
 
 # Upgrade to the latest version
 brew update && brew upgrade omlx

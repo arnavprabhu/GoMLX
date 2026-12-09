@@ -470,15 +470,66 @@ final class AppUpdater {
 
     // MARK: - Signature verification
 
-    /// A plain `--verify` also accepts ad-hoc or foreign signatures, so the
-    /// check pins the Developer ID team that signs releases.
-    nonisolated static let releaseRequirement =
-        #"=anchor apple generic and identifier "app.omlx" and certificate leaf[subject.OU] = "PSK5Q5T46L""#
+    nonisolated static let releaseTeamIDInfoKey = "GoMLXReleaseTeamID"
 
-    nonisolated static func verifyAppSignature(at appPath: String) throws {
+    nonisolated static func releaseTeamID(from infoDictionary: [String: Any]?) -> String? {
+        guard let raw = infoDictionary?[releaseTeamIDInfoKey] as? String else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) })
+        else {
+            return nil
+        }
+        return trimmed
+    }
+
+    nonisolated static func releaseRequirement(
+        bundleIdentifier: String = "app.omlx",
+        teamID: String?
+    ) -> String? {
+        guard let teamID = teamID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !teamID.isEmpty,
+              teamID.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) })
+        else {
+            return nil
+        }
+        return #"=anchor apple generic and identifier "\#(bundleIdentifier)" and certificate leaf[subject.OU] = "\#(teamID)""#
+    }
+
+    nonisolated static func releaseRequirement(from infoDictionary: [String: Any]?) -> String? {
+        let rawBundleID = (infoDictionary?["CFBundleIdentifier"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let bundleID: String
+        if let rawBundleID,
+           !rawBundleID.isEmpty,
+           !rawBundleID.contains("\""),
+           !rawBundleID.contains("$("),
+           !rawBundleID.contains(where: \.isWhitespace) {
+            bundleID = rawBundleID
+        } else {
+            bundleID = "app.omlx"
+        }
+        return releaseRequirement(
+            bundleIdentifier: bundleID,
+            teamID: releaseTeamID(from: infoDictionary)
+        )
+    }
+
+    /// A plain `--verify` also accepts ad-hoc or foreign signatures, so the
+    /// check pins the Developer ID team from Info.plist and fails closed when
+    /// no release team is configured.
+    nonisolated static func verifyAppSignature(
+        at appPath: String,
+        infoDictionary: [String: Any]? = Bundle.main.infoDictionary
+    ) throws {
+        guard let requirement = Self.releaseRequirement(from: infoDictionary) else {
+            let detail = "Release signing team ID (\(releaseTeamIDInfoKey)) is not configured in Info.plist"
+            NSLog("oMLX updater: signature verification failed: %@", detail)
+            throw UpdateError.signatureInvalid(detail)
+        }
         let result = try UpdateInstaller.runProcess(
             "/usr/bin/codesign",
-            arguments: ["--verify", "--deep", "--strict", "-R", Self.releaseRequirement, appPath]
+            arguments: ["--verify", "--deep", "--strict", "-R", requirement, appPath]
         )
         guard result.status == 0 else {
             let detail = result.stderr.isEmpty ? result.stdout : result.stderr

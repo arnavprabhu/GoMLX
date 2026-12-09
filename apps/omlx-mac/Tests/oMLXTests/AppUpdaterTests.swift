@@ -129,6 +129,50 @@ final class AppUpdaterTests: XCTestCase {
         return process.terminationStatus
     }
 
+    func testReleaseRequirementUsesConfiguredTeamIDAndNeverPinsUpstreamTeam() {
+        let info: [String: Any] = [
+            "CFBundleIdentifier": "app.omlx",
+            AppUpdater.releaseTeamIDInfoKey: "ABCDE12345",
+        ]
+        let requirement = AppUpdater.releaseRequirement(from: info)
+
+        XCTAssertEqual(
+            requirement,
+            #"=anchor apple generic and identifier "app.omlx" and certificate leaf[subject.OU] = "ABCDE12345""#
+        )
+        XCTAssertFalse(requirement?.contains("PSK5Q5T46L") ?? true)
+        XCTAssertFalse(
+            AppUpdater.releaseRequirement(from: Bundle.main.infoDictionary)?.contains("PSK5Q5T46L") ?? false
+        )
+    }
+
+    func testReleaseRequirementReturnsNilWhenTeamIDMissingOrInvalid() {
+        XCTAssertNil(AppUpdater.releaseRequirement(from: nil))
+        XCTAssertNil(AppUpdater.releaseRequirement(from: [:]))
+        XCTAssertNil(AppUpdater.releaseRequirement(from: [AppUpdater.releaseTeamIDInfoKey: ""]))
+        XCTAssertNil(AppUpdater.releaseRequirement(from: [AppUpdater.releaseTeamIDInfoKey: "   "]))
+        XCTAssertNil(AppUpdater.releaseRequirement(from: [AppUpdater.releaseTeamIDInfoKey: "$(DEVELOPMENT_TEAM)"]))
+    }
+
+    func testVerifyAppSignatureFailsClosedWhenTeamIDMissingOrEmpty() throws {
+        let appURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("omlx-update-test-unconfigured-\(UUID().uuidString).app")
+        try makeAppBundle(at: appURL)
+        defer { try? FileManager.default.removeItem(at: appURL) }
+
+        XCTAssertEqual(codesign(["-f", "-s", "-", appURL.path]), 0, "test setup: ad-hoc sign failed")
+
+        for info in [[:], [AppUpdater.releaseTeamIDInfoKey: ""], [AppUpdater.releaseTeamIDInfoKey: "$(DEVELOPMENT_TEAM)"]] as [[String: Any]] {
+            XCTAssertThrowsError(
+                try AppUpdater.verifyAppSignature(at: appURL.path, infoDictionary: info)
+            ) { error in
+                guard case AppUpdater.UpdateError.signatureInvalid = error else {
+                    return XCTFail("expected signatureInvalid, got \(error)")
+                }
+            }
+        }
+    }
+
     func testVerifyAppSignatureRejectsAdHocSignedBundle() throws {
         let appURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("omlx-update-test-signed-\(UUID().uuidString).app")
@@ -137,8 +181,12 @@ final class AppUpdaterTests: XCTestCase {
 
         XCTAssertEqual(codesign(["-f", "-s", "-", appURL.path]), 0, "test setup: ad-hoc sign failed")
 
+        let configuredInfo: [String: Any] = [
+            "CFBundleIdentifier": "app.omlx",
+            AppUpdater.releaseTeamIDInfoKey: "ABCDE12345",
+        ]
         XCTAssertThrowsError(
-            try AppUpdater.verifyAppSignature(at: appURL.path)
+            try AppUpdater.verifyAppSignature(at: appURL.path, infoDictionary: configuredInfo)
         ) { error in
             guard case AppUpdater.UpdateError.signatureInvalid = error else {
                 return XCTFail("expected signatureInvalid, got \(error)")

@@ -3,6 +3,35 @@ import XCTest
 
 final class ReleasesCheckerTests: XCTestCase {
 
+    func testReleasesURLTargetsGoMLX() {
+        XCTAssertEqual(
+            ReleasesChecker.releasesURL.absoluteString,
+            "https://api.github.com/repos/arnavprabhu/GoMLX/releases?per_page=20"
+        )
+    }
+
+    func testCheckReturnsNilWhenGoMLXHasNoReleases() async throws {
+        ReleasesStubProtocol.responseData = Data("[]".utf8)
+        ReleasesStubProtocol.statusCode = 200
+        ReleasesStubProtocol.requestedURLs = []
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [ReleasesStubProtocol.self]
+        let session = URLSession(configuration: config)
+
+        let available = try await ReleasesChecker.check(
+            currentVersion: "0.8.6rc1",
+            channel: .stable,
+            session: session
+        )
+
+        XCTAssertNil(available)
+        XCTAssertEqual(
+            ReleasesStubProtocol.requestedURLs,
+            ["https://api.github.com/repos/arnavprabhu/GoMLX/releases?per_page=20"]
+        )
+    }
+
     func testCompareVersionsOrdersPrereleaseSuffixes() {
         XCTAssertEqual(
             ReleasesChecker.compareVersions("0.4.0rc2", "0.4.0rc1"),
@@ -127,7 +156,7 @@ final class ReleasesCheckerTests: XCTestCase {
             tagName: tag,
             name: tag,
             body: nil,
-            htmlURL: URL(string: "https://github.com/jundot/omlx/releases/tag/\(tag)")!,
+            htmlURL: URL(string: "https://github.com/arnavprabhu/GoMLX/releases/tag/\(tag)")!,
             prerelease: prerelease,
             draft: draft,
             assets: []
@@ -192,5 +221,30 @@ final class UpdateControllerPrefsTests: XCTestCase {
 
         controller.backgroundDownload = false
         XCTAssertFalse(UpdateController(storeURL: current, currentVersion: "0.0.0").backgroundDownload)
+    }
+}
+
+private final class ReleasesStubProtocol: URLProtocol, @unchecked Sendable {
+    nonisolated(unsafe) static var responseData = Data()
+    nonisolated(unsafe) static var statusCode = 200
+    nonisolated(unsafe) static var requestedURLs: [String] = []
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    override func startLoading() {
+        if let url = request.url?.absoluteString {
+            Self.requestedURLs.append(url)
+        }
+        let response = HTTPURLResponse(
+            url: request.url!,
+            statusCode: Self.statusCode,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Type": "application/json"]
+        )!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Self.responseData)
+        client?.urlProtocolDidFinishLoading(self)
     }
 }

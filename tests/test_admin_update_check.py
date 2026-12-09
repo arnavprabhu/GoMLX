@@ -46,17 +46,22 @@ class TestCheckUpdate:
         """Should return update_available=True when newer version exists."""
         fake_resp = _FakeResponse(200, [{
             "tag_name": "v99.0.0",
-            "html_url": "https://github.com/jundot/omlx/releases/tag/v99.0.0",
+            "html_url": "https://github.com/arnavprabhu/GoMLX/releases/tag/v99.0.0",
         }])
 
-        with patch("omlx.admin.routes.asyncio") as mock_asyncio:
-            mock_asyncio.to_thread = _make_async_return(fake_resp)
-
+        with patch.object(
+            admin_routes.requests, "get", return_value=fake_resp
+        ) as mock_get:
             result = await admin_routes.check_update(is_admin=True)
 
+        mock_get.assert_called_once_with(
+            "https://api.github.com/repos/arnavprabhu/GoMLX/releases",
+            params={"per_page": 20, "page": 1},
+            timeout=5,
+        )
         assert result["update_available"] is True
         assert result["latest_version"] == "99.0.0"
-        assert "releases/tag" in result["release_url"]
+        assert result["release_url"] == "https://github.com/arnavprabhu/GoMLX/releases/tag/v99.0.0"
 
     @pytest.mark.asyncio
     async def test_stable_update_after_full_prerelease_page(self):
@@ -74,15 +79,35 @@ class TestCheckUpdate:
 
         assert result["update_available"] is True
         assert result["latest_version"] == "99.0.0"
+        assert get.call_args.args[0] == "https://api.github.com/repos/arnavprabhu/GoMLX/releases"
         assert get.call_args.kwargs["params"]["page"] == 2
         assert get.call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_empty_releases_returns_no_update(self):
+        """Should return update_available=False cleanly when GoMLX has no releases yet."""
+        fake_resp = _FakeResponse(200, [])
+
+        with patch.object(
+            admin_routes.requests, "get", return_value=fake_resp
+        ) as mock_get:
+            result = await admin_routes.check_update(is_admin=True)
+
+        mock_get.assert_called_once_with(
+            "https://api.github.com/repos/arnavprabhu/GoMLX/releases",
+            params={"per_page": 20, "page": 1},
+            timeout=5,
+        )
+        assert result["update_available"] is False
+        assert result["latest_version"] is None
+        assert result["release_url"] is None
 
     @pytest.mark.asyncio
     async def test_no_update(self):
         """Should return update_available=False when current version is latest."""
         fake_resp = _FakeResponse(200, [{
             "tag_name": "v0.0.1",
-            "html_url": "https://github.com/jundot/omlx/releases/tag/v0.0.1",
+            "html_url": "https://github.com/arnavprabhu/GoMLX/releases/tag/v0.0.1",
         }])
 
         with patch("omlx.admin.routes.asyncio") as mock_asyncio:
@@ -124,7 +149,7 @@ class TestCheckUpdate:
         """Should not call GitHub API again within TTL window."""
         fake_resp = _FakeResponse(200, [{
             "tag_name": "v99.0.0",
-            "html_url": "https://github.com/jundot/omlx/releases/tag/v99.0.0",
+            "html_url": "https://github.com/arnavprabhu/GoMLX/releases/tag/v99.0.0",
         }])
 
         call_count = 0
@@ -151,7 +176,7 @@ class TestCheckUpdate:
         """Should call GitHub API again after TTL expires."""
         fake_resp = _FakeResponse(200, [{
             "tag_name": "v99.0.0",
-            "html_url": "https://github.com/jundot/omlx/releases/tag/v99.0.0",
+            "html_url": "https://github.com/arnavprabhu/GoMLX/releases/tag/v99.0.0",
         }])
 
         call_count = 0
@@ -183,7 +208,7 @@ class TestCheckUpdate:
             [
                 {
                     "tag_name": "v0.4.0rc2",
-                    "html_url": "https://github.com/jundot/omlx/releases/tag/v0.4.0rc2",
+                    "html_url": "https://github.com/arnavprabhu/GoMLX/releases/tag/v0.4.0rc2",
                 }
             ],
         )
@@ -212,7 +237,7 @@ class TestCheckUpdate:
             [
                 {
                     "tag_name": "v0.4.0rc2",
-                    "html_url": "https://github.com/jundot/omlx/releases/tag/v0.4.0rc2",
+                    "html_url": "https://github.com/arnavprabhu/GoMLX/releases/tag/v0.4.0rc2",
                 }
             ],
         )
@@ -264,7 +289,7 @@ class TestCheckUpdate:
             [
                 {
                     "tag_name": "v0.4.0",
-                    "html_url": "https://github.com/jundot/omlx/releases/tag/v0.4.0",
+                    "html_url": "https://github.com/arnavprabhu/GoMLX/releases/tag/v0.4.0",
                 }
             ],
         )
@@ -292,7 +317,7 @@ class TestCheckUpdate:
             [
                 {
                     "tag_name": "v0.4.1.dev1",
-                    "html_url": "https://github.com/jundot/omlx/releases/tag/v0.4.1.dev1",
+                    "html_url": "https://github.com/arnavprabhu/GoMLX/releases/tag/v0.4.1.dev1",
                 }
             ],
         )
@@ -318,7 +343,7 @@ class TestCheckUpdate:
             [
                 {
                     "tag_name": "v0.4.0rc2",
-                    "html_url": "https://github.com/jundot/omlx/releases/tag/v0.4.0rc2",
+                    "html_url": "https://github.com/arnavprabhu/GoMLX/releases/tag/v0.4.0rc2",
                 }
             ],
         )
