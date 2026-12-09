@@ -411,6 +411,7 @@
                 port: 8000,
                 api_key_set: false,
                 engines: {},
+                custom_kernels: null,
                 active_models: {
                     models: [],
                     model_memory_used: 0,
@@ -597,6 +598,10 @@
             onboardingStartedEmpty: false,
             onboardingDismissed: false,
             onboardingReadyDismissed: false,
+
+            // Native Metal kernel warning banner (dismissible per session).
+            kernelWarningDismissed: false,
+            kernelFixCopied: false,
 
             // ModelScope Downloader state
             downloaderSource: 'hf',
@@ -5259,6 +5264,16 @@
                 } else {
                     this._copyFallback(text);
                 }
+            },
+
+            copyKernelRecoveryCommand() {
+                const cmd = this.stats.custom_kernels?.recovery_command;
+                if (!cmd) return;
+                this.copyToClipboard(cmd);
+                this.kernelFixCopied = true;
+                setTimeout(() => {
+                    this.kernelFixCopied = false;
+                }, 2000);
             },
 
             // Name clients send for a model: its alias when set, as /v1/models lists it.

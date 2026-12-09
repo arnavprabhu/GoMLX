@@ -1120,6 +1120,13 @@ def _collect_sym_readers(container: Any, names: tuple[str, ...]) -> list[tuple[n
 def install_sym_runtime(model: nn.Module) -> int:
     """Install fused RMSNorm+FWHT-128 producer fusion on eligible decoder norms."""
     if not fast.sym_int_available():
+        from omlx.custom_kernels import format_kernel_recovery_hint
+
+        logger.warning(
+            "Skipping symmetric block-integer runtime fusion: native Metal kernels "
+            "(quant_matmul / sym_int) are unavailable. %s",
+            format_kernel_recovery_hint(),
+        )
         return 0
     owner = getattr(model, "language_model", None) or model
     layers = getattr(owner, "layers", None)
@@ -1703,6 +1710,15 @@ def load_sym_block_int_model(
     quant_config = config.get("quantization_config") or {}
     if quant_config.get("quant_method") != SYM_QUANT_METHOD:
         raise ValueError(f"{model_path} is not a {SYM_QUANT_METHOD} checkpoint")
+
+    if not fast.sym_int_available():
+        from omlx.custom_kernels import format_kernel_recovery_hint
+
+        raise RuntimeError(
+            f"Cannot load {SYM_QUANT_METHOD} checkpoint '{model_path}': "
+            "native Metal kernels (quant_matmul / sym_int) are required and unavailable. "
+            f"{format_kernel_recovery_hint()}"
+        )
 
     sym_layers = set((quant_config.get("layers") or {}).keys()) | set(
         (quant_config.get("switch_layers") or {}).keys()
