@@ -11,6 +11,7 @@ from pathlib import Path
 
 import mlx.core as mx
 import numpy as np
+import pytest
 from hypothesis import given, settings, strategies as st
 
 from omlx.gguf import (
@@ -50,14 +51,16 @@ from omlx.sym_block_int import (
     in_dim=st.sampled_from([128, 256]),
     bits=st.sampled_from([4, 6, 8]),
     oq_level=st.sampled_from([3, 4, 5, 6, 8]),
+    seed=st.integers(min_value=0, max_value=2**31 - 1),
 )
 def test_oqh_quantize_dequantize_and_pack_sym_weights_invariants(
     out_dim: int,
     in_dim: int,
     bits: int,
     oq_level: int,
+    seed: int,
 ) -> None:
-    mx.random.seed(42)
+    mx.random.seed(seed)
     w = mx.random.normal((out_dim, in_dim), dtype=mx.float32) * 0.1
     packed, scales = pack_sym_weights(w, bits=bits, hadamard=True, mse_clip=True)
     mx.eval(packed, scales)
@@ -112,14 +115,16 @@ def test_oqh_quantize_dequantize_and_pack_sym_weights_invariants(
     k=st.sampled_from([128, 256]),
     n=st.sampled_from([64, 128]),
     bits=st.sampled_from([4, 6, 8]),
+    seed=st.integers(min_value=0, max_value=2**31 - 1),
 )
 def test_sym_fwht_involution_and_sym_block_linear_row_exactness(
     m: int,
     k: int,
     n: int,
     bits: int,
+    seed: int,
 ) -> None:
-    mx.random.seed(13)
+    mx.random.seed(seed)
     x = mx.random.normal((m, k), dtype=mx.bfloat16) * 0.25
     fwht_twice = fast.sym_fwht_128(fast.sym_fwht_128(x))
     mx.eval(x, fwht_twice)
@@ -140,6 +145,16 @@ def test_sym_fwht_involution_and_sym_block_linear_row_exactness(
     assert bool(mx.all(mx.isfinite(y_batch)).item())
     assert bool(mx.all(mx.isfinite(y_serial)).item())
 
+    diff = y_batch.astype(mx.float32) - y_serial.astype(mx.float32)
+    ref_rms = mx.maximum(mx.sqrt(mx.mean(y_serial.astype(mx.float32) ** 2)), mx.array(1e-6))
+    rel_rmse = float((mx.sqrt(mx.mean(diff ** 2)) / ref_rms).item())
+    if m < layer.a8_min_tokens:
+        max_abs = float(mx.max(mx.abs(diff)).item())
+        assert max_abs < 0.05
+        assert rel_rmse < 0.015
+    else:
+        assert rel_rmse < 0.03
+
 
 @settings(max_examples=12)
 @given(
@@ -149,6 +164,7 @@ def test_sym_fwht_involution_and_sym_block_linear_row_exactness(
     k=st.sampled_from([128, 256]),
     n=st.sampled_from([64, 128]),
     bits=st.sampled_from([4, 6, 8]),
+    seed=st.integers(min_value=0, max_value=2**31 - 1),
 )
 def test_sym_switch_linear_rmsnorm_and_hessian_monotonicity(
     n_experts: int,
@@ -157,8 +173,9 @@ def test_sym_switch_linear_rmsnorm_and_hessian_monotonicity(
     k: int,
     n: int,
     bits: int,
+    seed: int,
 ) -> None:
-    mx.random.seed(19)
+    mx.random.seed(seed)
     sw = SymSwitchLinear(k, n, n_experts, bits=bits, hadamard=True, dtype=mx.bfloat16)
     pw_list, sc_list = [], []
     for _ in range(n_experts):
@@ -208,13 +225,15 @@ def test_sym_switch_linear_rmsnorm_and_hessian_monotonicity(
     rows_a=st.integers(min_value=1, max_value=16),
     rows_b=st.integers(min_value=1, max_value=16),
     dim=st.integers(min_value=4, max_value=32),
+    seed=st.integers(min_value=0, max_value=2**31 - 1),
 )
 def test_oq_imatrix_additivity_and_tracked_tensor_algebra(
     rows_a: int,
     rows_b: int,
     dim: int,
+    seed: int,
 ) -> None:
-    rng = np.random.default_rng(17)
+    rng = np.random.default_rng(seed)
     xa = rng.normal(size=(rows_a, dim)).astype(np.float32)
     xb = rng.normal(size=(rows_b, dim)).astype(np.float32)
     x_all = np.concatenate([xa, xb], axis=0)
@@ -307,6 +326,7 @@ def test_gguf_reader_roundtrip_skip_strings_and_split_discovery(
     num_experts=st.sampled_from([4, 8]),
     bits=st.sampled_from([4, 6, 8]),
     sorted_flag=st.booleans(),
+    seed=st.integers(min_value=0, max_value=2**31 - 1),
 )
 def test_sym_gather_qmm_nax_and_rmsnorm_a8_universal_properties(
     m_tok: int,
@@ -314,10 +334,11 @@ def test_sym_gather_qmm_nax_and_rmsnorm_a8_universal_properties(
     num_experts: int,
     bits: int,
     sorted_flag: bool,
+    seed: int,
 ) -> None:
     if not (fast.sym_int_nax_available() and fast.has_symbol("sym_gather_qmm_nax")):
-        return
-    mx.random.seed(123)
+        pytest.skip("NAX kernels unavailable")
+    mx.random.seed(seed)
     N, K = 128, 256
     sw = SymSwitchLinear(K, N, num_experts, bits=bits, hadamard=True)
     sw.nax_min_routes = 1  # Always exercise the NAX gather path
@@ -370,3 +391,25 @@ def test_sym_gather_qmm_nax_and_rmsnorm_a8_universal_properties(
         / mx.maximum(mx.sqrt(mx.mean(ref.astype(mx.float32) ** 2)), mx.array(1e-6))
     )
     assert rel < 0.025
+
+    if fast.has_symbol("sym_rmsnorm_a8_stage_a"):
+        nw = mx.random.normal((K,)).astype(mx.bfloat16)
+        plain, qa, sa = fast.sym_rmsnorm_a8_stage_a(x_tok, nw, 1e-6, hadamard=True)
+        plain_ref = mx.fast.rms_norm(x_tok, nw, 1e-6)
+        qa_ref, sa_ref = fast.sym_a8_stage_a(plain_ref, hadamard=True)
+        mx.eval(plain, qa, sa, plain_ref, qa_ref, sa_ref)
+        assert plain.shape == plain_ref.shape
+        assert qa.shape == qa_ref.shape
+        assert sa.shape == sa_ref.shape
+        assert float(mx.max(mx.abs(plain.astype(mx.float32) - plain_ref.astype(mx.float32))).item()) < 0.05
+        assert float(mx.min(sa).item()) >= 0.0
+        assert bool(mx.all(mx.isfinite(sa)).item())
+        deq = qa.reshape(m_tok, K // 128, 128).astype(mx.float32) * sa[..., None].astype(mx.float32)
+        deq_ref = qa_ref.reshape(m_tok, K // 128, 128).astype(mx.float32) * sa_ref[..., None].astype(mx.float32)
+        a8_rel = float(
+            (
+                mx.sqrt(mx.mean((deq - deq_ref) ** 2))
+                / mx.maximum(mx.sqrt(mx.mean(deq_ref ** 2)), mx.array(1e-6))
+            ).item()
+        )
+        assert a8_rel < 0.03
