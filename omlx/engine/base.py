@@ -865,6 +865,36 @@ class _BatchedEngineBase(BaseEngine):
     def _loaded_model(self) -> Any:
         return getattr(self, "_model", None)
 
+    def _dflash_host(self) -> Any:
+        model = self._loaded_model()
+        return getattr(model, "language_model", model)
+
+    def _dflash_attach_host(self) -> Any:
+        return self._dflash_host()
+
+    def prepare_dflash_target(self) -> Any:
+        """Return the model a DFlash drafter binds to, ready for captures."""
+        host = self._dflash_host()
+        if not hasattr(host, "rollback_speculative_cache"):
+            from ..patches.mlx_lm_mtp import drafter_target
+
+            drafter_target.apply(host)
+        return self._loaded_model()
+
+    def set_dflash_drafter(self, drafter: Any) -> None:
+        """Attach a DFlash block drafter to the Lightning MTP decode path."""
+        from ..speculative.dflash import attach_drafter
+
+        attach_drafter(self._dflash_attach_host(), drafter)
+        self._dflash_drafter = drafter
+        logger.info(
+            "DFlash drafter attached to engine: %s (kind=%s, block=%d, layers=%s)",
+            self._model_name,
+            drafter.kind,
+            drafter.block_size,
+            drafter.target_layer_ids,
+        )
+
     def _grammar_target_model(self) -> Any:
         return self._loaded_model()
 
@@ -1132,6 +1162,42 @@ class _BatchedEngineBase(BaseEngine):
             sp_kwargs["stop_token_ids"] = stop_token_ids
         return SamplingParams(**sp_kwargs)
 
+    def _prepare_generation_request(
+        self,
+        max_tokens: int,
+        temperature: float,
+        top_p: float,
+        top_k: int,
+        min_p: float,
+        repetition_penalty: float,
+        presence_penalty: float,
+        stop: list[str] | None,
+        kwargs: dict[str, Any],
+        *,
+        prepare_k2_grammar: bool = False,
+        stop_token_ids: list[int] | None = None,
+    ) -> tuple[Any, dict[str, Any], list[dict] | None]:
+        if prepare_k2_grammar:
+            _BatchedEngineBase._prepare_k2_tool_grammar(
+                self, kwargs.get("tools"), kwargs
+            )
+        sampling_params = _BatchedEngineBase._build_sampling_params(
+            self,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            min_p=min_p,
+            repetition_penalty=repetition_penalty,
+            presence_penalty=presence_penalty,
+            stop=stop,
+            kwargs=kwargs,
+            stop_token_ids=stop_token_ids,
+        )
+        specprefill_kwargs = _BatchedEngineBase._pop_specprefill_kwargs(kwargs)
+        tools = kwargs.pop("tools", None)
+        return sampling_params, specprefill_kwargs, tools
+
     @staticmethod
     def _to_generation_output(
         output: Any, *, streaming: bool = False
@@ -1181,6 +1247,28 @@ class _BatchedEngineBase(BaseEngine):
             ),
         )
 
+    async def _generate_core_output(
+        self,
+        *,
+        prompt: str | list[int],
+        sampling_params: Any,
+        tools: list[dict] | None,
+        specprefill_kwargs: dict[str, Any],
+        kwargs: dict[str, Any],
+        extra_generate_kwargs: dict[str, Any] | None = None,
+    ) -> GenerationOutput:
+        output = await self._engine.generate(
+            prompt=prompt,
+            sampling_params=sampling_params,
+            request_id=kwargs.pop("_request_id", None),
+            tools=tools,
+            skip_cache_store=bool(kwargs.get("skip_cache_store", False)),
+            preserve_reasoning=bool(kwargs.get("preserve_reasoning", False)),
+            **(extra_generate_kwargs or {}),
+            **specprefill_kwargs,
+        )
+        return _BatchedEngineBase._to_generation_output(output, streaming=False)
+
     async def _stream_core_outputs(
         self,
         *,
@@ -1213,7 +1301,7 @@ class _BatchedEngineBase(BaseEngine):
             async for output in engine.stream_outputs(request_id):
                 if output.finished:
                     finished_normally = True
-                yield self._to_generation_output(output, streaming=True)
+                yield _BatchedEngineBase._to_generation_output(output, streaming=True)
         except GeneratorExit:
             logger.info(f"[{log_tag}] GeneratorExit caught for request {request_id}")
         finally:
@@ -1299,6 +1387,57 @@ class _BatchedEngineBase(BaseEngine):
         except Exception as e:
             logger.error(f"Chat template rendering failed: {e}")
             raise
+
+    def count_chat_tokens(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict] | None = None,
+        chat_template_kwargs: dict[str, Any] | None = None,
+        is_partial: bool | None = None,
+    ) -> int:
+        """Count prompt tokens for chat messages after applying chat template."""
+        _, token_ids = self.prepare_chat_prompt(
+            messages, tools, chat_template_kwargs, is_partial
+        )
+        return len(token_ids)
+
+    def _inject_specprefill_system_end(
+        self,
+        messages: list[dict[str, Any]],
+        prompt: str | list[int],
+        template_tools: Any,
+        ct_kwargs: dict[str, Any] | None,
+        kwargs: dict[str, Any],
+        full_prompt_token_count: int | None = None,
+    ) -> None:
+        enabled = kwargs.get("specprefill")
+        if enabled is None:
+            enabled = getattr(self._model_settings, "specprefill_enabled", False)
+        if not enabled:
+            return
+        non_system = [
+            m for m in messages if m.get("role") not in ("system", "developer")
+        ]
+        if len(non_system) < len(messages) and non_system:
+            try:
+                apply_fn = getattr(self, "_apply_chat_template", None) or functools.partial(
+                    _BatchedEngineBase._apply_chat_template, self
+                )
+                non_system_prompt = apply_fn(
+                    non_system, template_tools, chat_template_kwargs=ct_kwargs
+                )
+                if full_prompt_token_count is not None:
+                    full_tokens = full_prompt_token_count
+                elif isinstance(prompt, list):
+                    full_tokens = len(prompt)
+                else:
+                    full_tokens = len(self._tokenizer.encode(prompt))
+                non_system_tokens = len(self._tokenizer.encode(non_system_prompt))
+                system_end = full_tokens - non_system_tokens
+                if system_end > 0:
+                    kwargs["specprefill_system_end"] = system_end
+            except Exception as e:
+                logger.debug(f"SpecPrefill: system_end calc failed: {e}")
 
     def _populate_chat_prompt_metadata(
         self,
@@ -1506,6 +1645,60 @@ class _BatchedEngineBase(BaseEngine):
         if packed_projections:
             kwargs["packed_projections"] = True
         return kwargs
+
+    async def _enable_qwen_ane_prefill(
+        self,
+        model: Any,
+        loop: asyncio.AbstractEventLoop,
+        *,
+        oqh: bool,
+        install_dispatch: bool,
+        packed_projections: bool,
+    ) -> int:
+        from ..engine_core import get_mlx_executor
+        from ..model_settings import (
+            ane_prefill_backend,
+            ane_prefill_fraction,
+            validate_ane_prefill,
+        )
+
+        if not getattr(self._model_settings, "qwen35_ane_prefill_enabled", False):
+            return 0
+        if oqh:
+            logger.warning("ANE prefill does not read oQh weights; it stays off")
+            return 0
+        validate_ane_prefill(self._model_settings.to_dict(), self.model_type)
+        if ane_prefill_backend(self.model_type) != "qwen":
+            return 0
+        ane_fraction = ane_prefill_fraction(
+            self._model_settings.qwen35_ane_prefill_fraction, self.model_type
+        )
+        try:
+            from ..patches.qwen35_ane_prefill import enable_qwen35_ane_prefill
+
+            requested_seq_len = int(
+                getattr(
+                    self._model_settings,
+                    "qwen35_ane_prefill_sequence_length",
+                    2048,
+                )
+            )
+            ane_kwargs = _BatchedEngineBase._qwen_ane_prefill_kwargs(
+                self,
+                ane_fraction,
+                requested_seq_len,
+                install_dispatch=install_dispatch,
+                packed_projections=packed_projections,
+            )
+            ane_count = await loop.run_in_executor(
+                get_mlx_executor(),
+                lambda: enable_qwen35_ane_prefill(model, **ane_kwargs),
+            )
+            if ane_count or getattr(model, "_omlx_ane_gdn_prefill_count", 0):
+                return requested_seq_len
+        except Exception:
+            logger.warning("Qwen ANE prefill not enabled", exc_info=True)
+        return 0
 
     def _apply_common_attention_and_moe_patches(self) -> None:
         s = self._model_settings

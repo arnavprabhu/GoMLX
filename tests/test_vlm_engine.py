@@ -3966,3 +3966,34 @@ class TestNativeVideo:
         assert estimate.call_count == 2
         kwargs = engine._preflight_or_raise_with_eviction.call_args.kwargs
         assert kwargs["num_prompt_tokens"] == 1002
+
+
+class TestVLMAnePrefillValidation:
+    """VLMBatchedEngine must validate ANE prefill settings before enabling slices."""
+
+    @pytest.mark.asyncio
+    async def test_enable_qwen_ane_prefill_validates_before_compiling(self):
+        import asyncio
+
+        from omlx.model_settings import ModelSettings
+
+        engine = _make_loaded_engine(model_type="qwen3_5")
+        engine._model_settings = ModelSettings(
+            qwen35_ane_prefill_enabled=True,
+            qwen35_ane_prefill_sequence_length=123,
+        )
+        loop = asyncio.get_running_loop()
+
+        with patch(
+            "omlx.patches.qwen35_ane_prefill.enable_qwen35_ane_prefill"
+        ) as mock_enable:
+            with pytest.raises(ValueError, match="ANE prompt block"):
+                await engine._enable_qwen_ane_prefill(
+                    engine._vlm_model,
+                    loop,
+                    oqh=False,
+                    install_dispatch=False,
+                    packed_projections=False,
+                )
+        mock_enable.assert_not_called()
+

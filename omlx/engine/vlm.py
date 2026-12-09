@@ -52,8 +52,6 @@ from ..exceptions import InvalidRequestError
 from ..model_settings import (
     QWEN4_EXP_MODEL_TYPES,
     a8_prefill_on,
-    ane_prefill_backend,
-    ane_prefill_fraction,
     ced_prefill_on,
     is_qwen4_exp_model_type,
     specprefill_draft,
@@ -69,7 +67,6 @@ from ..patches.gemma4_audio import apply_gemma4_audio_patch
 from ..patches.inkling2 import INKLING2_MODEL_TYPES
 from ..patches.inkling2 import vlm as inkling2_vlm
 from ..patches.inkling2.loopcd import apply_loopcd
-from ..patches.mlx_lm_mtp import drafter_target
 from ..patches.mlx_vlm_minimax_m3_compat import a8 as minimax_a8
 from ..patches.mlx_vlm_pixtral_torch_free import apply_pixtral_torch_free_patch
 from ..patches.muse_spark import model as muse_spark_model
@@ -81,7 +78,7 @@ from ..reasoning_effort import (
     apply_chat_template_with_reasoning_effort_fallback,
 )
 from ..specprefill.draft import attach_specprefill_draft
-from ..speculative.dflash import attach_drafter, detach_drafter
+from ..speculative.dflash import detach_drafter
 from ..utils.prefix_tokens import MIN_CHARS as PREFIX_TOKENS_MIN_CHARS
 from ..utils.prefix_tokens import encode_prompt, prefix_token_cache_for
 from ..utils.image import (
@@ -2142,38 +2139,17 @@ class VLMBatchedEngine(_BatchedEngineBase):
 
         # Qwen ANE prefill compiles its slices from the stock QuantizedLinear
         # layout, so build them before the packed projections replace it.
-        ane_count = 0
-        requested_ane_sequence_length = 2048
         oqh = is_oqh_checkpoint(self._model_name)
-        ane_on = getattr(self._model_settings, "qwen35_ane_prefill_enabled", False)
-        if ane_on and oqh:
-            logger.warning("ANE prefill does not read oQh weights; it stays off")
-        elif ane_on and ane_prefill_backend(self.model_type) == "qwen":
-            ane_fraction = ane_prefill_fraction(
-                self._model_settings.qwen35_ane_prefill_fraction, self.model_type
+        ane_prefill_sequence_length = (
+            await _BatchedEngineBase._enable_qwen_ane_prefill(
+                self,
+                self._vlm_model,
+                loop,
+                oqh=oqh,
+                install_dispatch=False,
+                packed_projections=qwen35_packed_linear.enabled(self._vlm_model),
             )
-            try:
-                from ..patches.qwen35_ane_prefill import enable_qwen35_ane_prefill
-
-                requested_ane_sequence_length = int(
-                    getattr(
-                        self._model_settings,
-                        "qwen35_ane_prefill_sequence_length",
-                        2048,
-                    )
-                )
-                ane_kwargs = self._qwen_ane_prefill_kwargs(
-                    ane_fraction,
-                    requested_ane_sequence_length,
-                    install_dispatch=False,
-                    packed_projections=qwen35_packed_linear.enabled(self._vlm_model),
-                )
-                ane_count = await loop.run_in_executor(
-                    get_mlx_executor(),
-                    lambda: enable_qwen35_ane_prefill(self._vlm_model, **ane_kwargs),
-                )
-            except Exception:
-                logger.warning("Qwen ANE prefill not enabled", exc_info=True)
+        )
 
         # Dense Qwen3.5-family 4-bit projections -> tile-repacked layout for
         # the M5 tensor units. Replaces the layers in place, so resident
@@ -2415,7 +2391,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
             except Exception:
                 logger.debug("oQ A8 prefill patch not applied", exc_info=True)
 
-        if ane_count or getattr(self._vlm_model, "_omlx_ane_gdn_prefill_count", 0):
+        if ane_prefill_sequence_length:
             try:
                 from ..patches.qwen35_ane_prefill import (
                     ane_prefill_transient_bytes,
@@ -2426,7 +2402,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
                 if install_qwen35_ane_prefill_dispatch():
                     configure_qwen35_ane_prefill_scheduler(
                         scheduler,
-                        requested_ane_sequence_length,
+                        ane_prefill_sequence_length,
                     )
                     monitor = getattr(scheduler, "memory_monitor", None)
                     if monitor is not None:
@@ -2481,31 +2457,14 @@ class VLMBatchedEngine(_BatchedEngineBase):
         """The loaded mlx-vlm model (target for external drafters)."""
         return self._vlm_model
 
-    def prepare_dflash_target(self) -> Any:
-        """Return the model a DFlash drafter binds to, ready for captures.
+    def _dflash_host(self) -> Any:
+        return self._vlm_model.language_model
 
-        Language models without speculative rollback (Muse Glimmer) gain
-        layer captures and rollback here, before the drafter binds.
-        """
-        language_model = self._vlm_model.language_model
-        if not hasattr(language_model, "rollback_speculative_cache"):
-            drafter_target.apply(language_model)
-        return self._vlm_model
-
-    def set_dflash_drafter(self, drafter: Any) -> None:
-        """Attach a DFlash block drafter to the Lightning MTP decode path."""
+    def _dflash_attach_host(self) -> Any:
         language_model = getattr(self._adapter, "_language_model", None)
         if language_model is None:
             raise RuntimeError("VLM engine has no language model for the drafter")
-        attach_drafter(language_model, drafter)
-        self._dflash_drafter = drafter
-        logger.info(
-            "DFlash drafter attached to engine: %s (kind=%s, block=%d, layers=%s)",
-            self._model_name,
-            drafter.kind,
-            drafter.block_size,
-            drafter.target_layer_ids,
-        )
+        return language_model
 
     def configure_prefill_helper(self, settings: Any) -> None:
         """Apply the model's Prefill Accelerator choice without a reload."""
@@ -4448,48 +4407,6 @@ class VLMBatchedEngine(_BatchedEngineBase):
             add_generation_prompt=add_generation_prompt,
         )
 
-    def _inject_specprefill_system_end(
-        self,
-        messages: list[dict[str, Any]],
-        prompt: str | list[int],
-        kwargs: dict[str, Any],
-    ) -> None:
-        """Compute the system-prompt token boundary and add it to ``kwargs``.
-
-        SpecPrefill protects the system-prompt region from token dropping. The
-        boundary is derived by subtracting the non-system prompt token count
-        from the full prompt token count (system-only messages usually can't be
-        templated on their own). Shared by ``chat`` and ``stream_chat`` so the
-        non-streaming path protects the system prompt identically. No-op unless
-        SpecPrefill applies to the request and the request has a system prompt.
-
-        ``prompt`` is the already-tokenized VLM prompt (a list of token IDs,
-        per ``_process_chat_messages``), so the full-prompt count is just its
-        length rather than a re-encode.
-        """
-        enabled = kwargs.get("specprefill")
-        if enabled is None:
-            enabled = getattr(self._model_settings, "specprefill_enabled", False)
-        if not enabled:
-            return
-        non_system = [
-            m for m in messages if m.get("role") not in ("system", "developer")
-        ]
-        if len(non_system) < len(messages) and non_system:
-            try:
-                non_system_prompt = self._tokenizer.apply_chat_template(
-                    non_system,
-                    tokenize=False,
-                    add_generation_prompt=True,
-                )
-                full_tokens = len(prompt)
-                non_system_tokens = len(self._tokenizer.encode(non_system_prompt))
-                system_end = full_tokens - non_system_tokens
-                if system_end > 0:
-                    kwargs["specprefill_system_end"] = system_end
-            except Exception as e:
-                logger.debug(f"SpecPrefill: system_end calc failed: {e}")
-
     @staticmethod
     async def _collect_diffusion_stream(
         stream: AsyncIterator[GenerationOutput],
@@ -4509,35 +4426,6 @@ class VLMBatchedEngine(_BatchedEngineBase):
             cached_tokens=0,
         )
 
-    def _build_vlm_sampling_params(
-        self,
-        *,
-        max_tokens: int,
-        temperature: float,
-        top_p: float,
-        top_k: int,
-        min_p: float,
-        repetition_penalty: float,
-        presence_penalty: float,
-        stop: list[str] | None,
-        kwargs: dict[str, Any],
-    ) -> Any:
-        extra_stop_ids: list[int] = []
-        if self.is_ocr_model:
-            extra_stop_ids = self._resolve_ocr_stop_token_ids()
-        return self._build_sampling_params(
-            max_tokens=max_tokens,
-            temperature=temperature,
-            top_p=top_p,
-            top_k=top_k,
-            min_p=min_p,
-            repetition_penalty=repetition_penalty,
-            presence_penalty=presence_penalty,
-            stop=stop,
-            kwargs=kwargs,
-            stop_token_ids=extra_stop_ids or None,
-        )
-
     async def _prepare_vlm_chat_inputs(
         self,
         messages: list[dict[str, Any]],
@@ -4554,10 +4442,20 @@ class VLMBatchedEngine(_BatchedEngineBase):
             tools,
             kwargs,
         )
-        self._inject_specprefill_system_end(messages, result[0], kwargs)
+        template_tools = convert_tools_for_template(tools) if tools else None
+        prompt = result[0]
+        _BatchedEngineBase._inject_specprefill_system_end(
+            self,
+            messages,
+            prompt,
+            template_tools,
+            ct_kwargs,
+            kwargs,
+            full_prompt_token_count=len(prompt) if isinstance(prompt, list) else None,
+        )
         self._populate_chat_prompt_metadata(
             messages,
-            convert_tools_for_template(tools) if tools else None,
+            template_tools,
             ct_kwargs,
             partial,
             kwargs,
@@ -4602,35 +4500,32 @@ class VLMBatchedEngine(_BatchedEngineBase):
                 )
             )
 
-        sampling_params = self._build_vlm_sampling_params(
-            max_tokens=max_tokens,
-            temperature=temperature,
-            top_p=top_p,
-            top_k=top_k,
-            min_p=min_p,
-            repetition_penalty=repetition_penalty,
-            presence_penalty=presence_penalty,
-            stop=stop,
-            kwargs=kwargs,
+        sampling_params, specprefill_kwargs, tools = (
+            _BatchedEngineBase._prepare_generation_request(
+                self, max_tokens, temperature, top_p, top_k, min_p,
+                repetition_penalty, presence_penalty, stop, kwargs,
+                stop_token_ids=(
+                    self._resolve_ocr_stop_token_ids() or None
+                    if self.is_ocr_model
+                    else None
+                ),
+            )
         )
-        specprefill_kwargs = self._pop_specprefill_kwargs(kwargs)
-        tools = kwargs.pop("tools", None)
-
-        output = await self._engine.generate(
+        return await _BatchedEngineBase._generate_core_output(
+            self,
             prompt=prompt,
             sampling_params=sampling_params,
-            request_id=kwargs.pop("_request_id", None),
-            vlm_inputs_embeds=vlm_inputs_embeds,
-            vlm_extra_kwargs=vlm_extra_kwargs,
-            vlm_image_hash=vlm_image_hash,
-            vlm_cache_key_start=vlm_cache_key_start,
-            vlm_cache_key_ranges=vlm_cache_key_ranges,
             tools=tools,
-            skip_cache_store=bool(kwargs.get("skip_cache_store", False)),
-            preserve_reasoning=bool(kwargs.get("preserve_reasoning", False)),
-            **specprefill_kwargs,
+            specprefill_kwargs=specprefill_kwargs,
+            kwargs=kwargs,
+            extra_generate_kwargs={
+                "vlm_inputs_embeds": vlm_inputs_embeds,
+                "vlm_extra_kwargs": vlm_extra_kwargs,
+                "vlm_image_hash": vlm_image_hash,
+                "vlm_cache_key_start": vlm_cache_key_start,
+                "vlm_cache_key_ranges": vlm_cache_key_ranges,
+            },
         )
-        return self._to_generation_output(output)
 
     async def stream_generate(
         self,
@@ -4687,22 +4582,20 @@ class VLMBatchedEngine(_BatchedEngineBase):
                 yield output
             return
 
-        sampling_params = self._build_vlm_sampling_params(
-            max_tokens=max_tokens,
-            temperature=temperature,
-            top_p=top_p,
-            top_k=top_k,
-            min_p=min_p,
-            repetition_penalty=repetition_penalty,
-            presence_penalty=presence_penalty,
-            stop=stop,
-            kwargs=kwargs,
+        sampling_params, specprefill_kwargs, tools = (
+            _BatchedEngineBase._prepare_generation_request(
+                self, max_tokens, temperature, top_p, top_k, min_p,
+                repetition_penalty, presence_penalty, stop, kwargs,
+                stop_token_ids=(
+                    self._resolve_ocr_stop_token_ids() or None
+                    if self.is_ocr_model
+                    else None
+                ),
+            )
         )
-        specprefill_kwargs = self._pop_specprefill_kwargs(kwargs)
-        tools = kwargs.pop("tools", None)
-
         async with contextlib.aclosing(
-            self._stream_core_outputs(
+            _BatchedEngineBase._stream_core_outputs(
+                self,
                 prompt=prompt,
                 sampling_params=sampling_params,
                 tools=tools,
@@ -5592,23 +5485,6 @@ class VLMBatchedEngine(_BatchedEngineBase):
                 await future
                 self._diffusion_cancel_events.discard(cancel_event)
                 self._diffusion_active_requests -= 1
-
-    def count_chat_tokens(
-        self,
-        messages: list[dict[str, Any]],
-        tools: list[dict] | None = None,
-        chat_template_kwargs: dict[str, Any] | None = None,
-        is_partial: bool | None = None,
-    ) -> int:
-        """Count prompt tokens for chat messages (text-only approximation).
-
-        For VLM messages with images, this counts only the text tokens.
-        Image tokens are added during vision encoding and vary by model.
-        """
-        _, token_ids = self.prepare_chat_prompt(
-            messages, tools, chat_template_kwargs, is_partial
-        )
-        return len(token_ids)
 
     def prepare_chat_prompt(
         self,

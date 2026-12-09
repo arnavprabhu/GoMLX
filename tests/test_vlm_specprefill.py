@@ -196,3 +196,51 @@ class TestVLMEngineSpecPrefillForwarding:
 
         call_kwargs = engine._engine.generate.call_args.kwargs
         assert "specprefill_system_end" not in call_kwargs
+
+    def test_inject_specprefill_system_end_passes_tools_and_ct_kwargs(self):
+        engine = VLMBatchedEngine(model_name="test-vlm")
+        engine._model_settings = SimpleNamespace(specprefill_enabled=True)
+        engine._tokenizer = MagicMock()
+
+        def _fake_apply_chat_template(
+            messages,
+            *,
+            tokenize=False,
+            add_generation_prompt=True,
+            tools=None,
+            enable_thinking=None,
+            **extra,
+        ):
+            parts = [m["content"] for m in messages]
+            if tools:
+                parts.append(f"tools:{len(tools)}")
+            if enable_thinking is False:
+                parts.append("no_think")
+            return " ".join(parts)
+
+        engine._tokenizer.apply_chat_template.side_effect = _fake_apply_chat_template
+        engine._tokenizer.encode.side_effect = lambda text, **kwargs: text.split()
+
+        messages = [
+            {"role": "system", "content": "sys one two three"},
+            {"role": "user", "content": "hello"},
+        ]
+        template_tools = [{"type": "function", "function": {"name": "get_weather"}}]
+        ct_kwargs = {"enable_thinking": False}
+        kwargs: dict = {}
+
+        # Full prompt has 10 tokens; non-system renders "hello tools:1 no_think" -> 3 tokens.
+        engine._inject_specprefill_system_end(
+            messages,
+            list(range(10)),
+            template_tools,
+            ct_kwargs,
+            kwargs,
+            full_prompt_token_count=10,
+        )
+
+        assert kwargs["specprefill_system_end"] == 7
+        call_kwargs = engine._tokenizer.apply_chat_template.call_args.kwargs
+        assert call_kwargs["tools"] == template_tools
+        assert call_kwargs["enable_thinking"] is False
+
