@@ -8,7 +8,7 @@ internal request/response format used by the inference engine.
 
 import json
 import uuid
-from typing import Any, List, Optional
+from typing import Any
 
 from .base import (
     BaseAdapter,
@@ -47,7 +47,7 @@ class AnthropicAdapter(BaseAdapter):
 
     def __init__(self) -> None:
         self._block_index: int = 0
-        self._open_block_type: Optional[str] = None
+        self._open_block_type: str | None = None
         self._seen_tool_use: bool = False
 
     @property

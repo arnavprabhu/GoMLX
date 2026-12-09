@@ -6,7 +6,7 @@ Utility functions for text processing.
 
 import json
 import re
-from typing import Any, List
+from typing import Any
 
 from .openai_models import Message
 from .thinking import extract_thinking
@@ -1083,14 +1083,14 @@ def _apply_reasoning_reconstruction(
 
 
 def _extract_message_content(
-    messages: List[Message],
+    messages: list[Message],
     *,
     preserve_multimodal: bool,
     max_tool_result_tokens: int | None = None,
     tokenizer: Any | None = None,
     native_reasoning_content: bool = False,
     consolidate_system_messages: bool = True,
-) -> List[dict]:
+) -> list[dict]:
     processed_messages = []
     multimodal_types = {"image_url", "video_url", "input_audio"}
 
@@ -1236,12 +1236,12 @@ def _extract_message_content(
 
 
 def extract_text_content(
-    messages: List[Message],
+    messages: list[Message],
     max_tool_result_tokens: int | None = None,
     tokenizer: Any | None = None,
     native_reasoning_content: bool = False,
     consolidate_system_messages: bool = True,
-) -> List[dict]:
+) -> list[dict]:
     """
     Extract text content from OpenAI-format messages.
 
@@ -1277,12 +1277,12 @@ def extract_text_content(
 
 
 def extract_multimodal_content(
-    messages: List[Message],
+    messages: list[Message],
     max_tool_result_tokens: int | None = None,
     tokenizer: Any | None = None,
     native_reasoning_content: bool = False,
     consolidate_system_messages: bool = True,
-) -> List[dict]:
+) -> list[dict]:
     """
     Extract content from messages, preserving image_url parts for VLM.
 
@@ -1405,7 +1405,7 @@ def extract_harmony_messages(
     max_tool_result_tokens: int | None = None,
     tokenizer: Any | None = None,
     consolidate_system_messages: bool = True,
-) -> List[dict]:
+) -> list[dict]:
     """
     Extract messages for Harmony (gpt-oss) models.
 

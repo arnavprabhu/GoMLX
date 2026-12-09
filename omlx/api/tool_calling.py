@@ -23,7 +23,8 @@ import logging
 import re
 import uuid
 from dataclasses import dataclass
-from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
+from typing import Any
+from collections.abc import Iterator
 
 import regex
 from jsonschema import Draft202012Validator, SchemaError, ValidationError, validate
@@ -153,7 +154,7 @@ def _serialize_tool_call_arguments(arguments: Any) -> str:
     return "{}"
 
 
-def _build_tool_call(name: str, arguments: Any) -> Optional[ToolCall]:
+def _build_tool_call(name: str, arguments: Any) -> ToolCall | None:
     """Build a ToolCall, dropping this one call if validation cannot finish.
 
     ``FunctionCall`` re-parses the arguments string while validating it, which
@@ -190,7 +191,7 @@ class ToolCallExtraction:
     """Parsed tool-call result plus sanitized reasoning text."""
 
     cleaned_text: str
-    tool_calls: Optional[List[ToolCall]]
+    tool_calls: list[ToolCall] | None
     cleaned_thinking: str
     tool_calls_from_thinking: bool = False
     parse_errors: tuple[str, ...] = ()
@@ -212,7 +213,7 @@ def _is_container_type(ptype: Any) -> bool:
     )
 
 
-def _tool_param_properties(func_name: str, tools: Optional[List]) -> dict:
+def _tool_param_properties(func_name: str, tools: list | None) -> dict:
     """Return the declared parameter properties for a tool, or {}."""
     if not tools:
         return {}
@@ -231,7 +232,7 @@ def _tool_param_properties(func_name: str, tools: Optional[List]) -> dict:
     return {}
 
 
-def _merge_json_fragments(val: str, spec: Any) -> Optional[list]:
+def _merge_json_fragments(val: str, spec: Any) -> list | None:
     """Merge whitespace-separated top-level JSON values into the declared array.
 
     Some models emit an array-typed parameter as one JSON value per line —
@@ -246,7 +247,7 @@ def _merge_json_fragments(val: str, spec: Any) -> Optional[list]:
     spec_type = spec.get("type") if isinstance(spec, dict) else None
     if not isinstance(spec_type, str) or spec_type.strip().lower() not in ("array", "arr", "list"):
         return None
-    fragments: List[Any] = []
+    fragments: list[Any] = []
     pos = 0
     end = len(val)
     while True:
@@ -271,7 +272,7 @@ def _merge_json_fragments(val: str, spec: Any) -> Optional[list]:
     return None
 
 
-def _repair_json_value(val: str) -> Optional[Any]:
+def _repair_json_value(val: str) -> Any | None:
     """Best-effort repair of near-valid JSON with unbalanced brackets.
 
     Rewrites closing brackets that do not match the innermost open bracket
@@ -280,8 +281,8 @@ def _repair_json_value(val: str) -> Optional[Any]:
     appends missing closers.  Returns the parsed value, or None when the
     repaired text still fails to parse.
     """
-    out: List[str] = []
-    stack: List[str] = []
+    out: list[str] = []
+    stack: list[str] = []
     in_string = False
     escaped = False
     for ch in val:
@@ -491,7 +492,7 @@ _DEEP_NEST_ERRORS = (RecursionError, SyntaxError)
 _TOOL_CALL_MAX_BOUNDARY_SCAN = 262_144
 
 
-def _json_value_end(text: str, start: int) -> Optional[int]:
+def _json_value_end(text: str, start: int) -> int | None:
     """Index just past the complete JSON value beginning at/after ``start``.
 
     Returns ``None`` when the text does not begin a JSON object/array there, or
@@ -678,7 +679,7 @@ def _skip_ws(text: str, idx: int) -> int:
 
 def _xml_function_payload_end(
     text: str, payload_start: int, end_marker: str
-) -> Optional[int]:
+) -> int | None:
     """Index just past the ``</function>`` closing an XML function payload.
 
     The ``qwen3_coder`` parser (Qwen3.5/3.6 builds) wraps XML rather than JSON
@@ -757,7 +758,7 @@ def repair_parameter_open_tags(text: str) -> str:
     return _PARAMETER_OPEN_LOST_GT_RE.sub(r"<parameter=\1>", text)
 
 
-def _iter_xml_parameters(params_text: str) -> Iterator[Tuple[str, str]]:
+def _iter_xml_parameters(params_text: str) -> Iterator[tuple[str, str]]:
     """Yield ``(key, value)`` for each ``<parameter=k>v</parameter>`` element.
 
     Scanning advances past each value rather than using ``finditer`` over the
@@ -790,7 +791,7 @@ _ATTR_PARAM_RE = re.compile(
 )
 
 
-def _iter_attr_xml_parameters(params_text: str) -> Iterator[Tuple[str, str]]:
+def _iter_attr_xml_parameters(params_text: str) -> Iterator[tuple[str, str]]:
     """Yield ``(key, value)`` for each ``<param name="k">v</param>`` element.
 
     MiniCPM5's chat template tells the model to wrap values containing
@@ -805,7 +806,7 @@ def _iter_attr_xml_parameters(params_text: str) -> Iterator[Tuple[str, str]]:
 def _find_attr_function_span(
     text: str,
     open_match: Any,
-) -> Optional[Tuple[int, int, str]]:
+) -> tuple[int, int, str] | None:
     """Locate the true end of a <function name="..."> element.
 
     Returns (span_start, span_end, payload) or None if unclosed or malformed.
@@ -860,7 +861,7 @@ def _find_attr_function_span(
 
 def _find_marker_span_end(
     text: str, payload_start: int, end_marker: str
-) -> Optional[Tuple[int, int]]:
+) -> tuple[int, int] | None:
     """Locate the close marker that actually terminates a tool-call payload.
 
     Returns ``(payload_end, span_end)`` or ``None`` when no close marker
@@ -913,7 +914,7 @@ def _find_marker_span_end(
 
 def _iter_marker_spans(
     text: str, start_marker: str, end_marker: str
-) -> Iterator[Tuple[int, int, str]]:
+) -> Iterator[tuple[int, int, str]]:
     """Yield ``(span_start, span_end, payload)`` for each marker-delimited call.
 
     ``span_start`` indexes the start marker and ``span_end`` is just past the
@@ -935,7 +936,7 @@ def _iter_marker_spans(
         pos = span_end
 
 
-def _marker_payloads(text: str, start_marker: str, end_marker: str) -> List[str]:
+def _marker_payloads(text: str, start_marker: str, end_marker: str) -> list[str]:
     """Payloads of every complete marker-delimited tool call, in order."""
     return [payload for _s, _e, payload in _iter_marker_spans(text, start_marker, end_marker)]
 
@@ -947,7 +948,7 @@ def _strip_marker_spans(text: str, start_marker: str, end_marker: str) -> str:
     containing a literal close marker is removed whole instead of leaving its
     tail behind as visible content (#2507).
     """
-    out: List[str] = []
+    out: list[str] = []
     last = 0
     for span_start, span_end, _payload in _iter_marker_spans(
         text, start_marker, end_marker
@@ -959,8 +960,8 @@ def _strip_marker_spans(text: str, start_marker: str, end_marker: str) -> str:
 
 
 def _parse_xml_tool_calls(
-    text: str, tools: Optional[List] = None
-) -> Tuple[str, Optional[List[ToolCall]]]:
+    text: str, tools: list | None = None
+) -> tuple[str, list[ToolCall] | None]:
     """
     Fallback parser for XML-based tool call formats.
 
@@ -1070,8 +1071,8 @@ def _parse_xml_tool_calls(
 
 
 def _parse_namespaced_tool_calls(
-    text: str, namespace: str, tools: Optional[List] = None
-) -> Tuple[str, Optional[List[ToolCall]]]:
+    text: str, namespace: str, tools: list | None = None
+) -> tuple[str, list[ToolCall] | None]:
     """
     Parse namespaced tool call tags like <minimax:tool_call>...</minimax:tool_call>.
 
@@ -1118,8 +1119,8 @@ def _parse_namespaced_tool_calls(
 
 
 def _parse_attribute_function_tool_calls(
-    text: str, tools: Optional[List] = None, *, bare_invoke: bool = False
-) -> Tuple[str, Optional[List[ToolCall]]]:
+    text: str, tools: list | None = None, *, bare_invoke: bool = False
+) -> tuple[str, list[ToolCall] | None]:
     """
     Fallback parser for bare attribute-style tool calls (#3429).
 
@@ -1153,7 +1154,7 @@ def _parse_attribute_function_tool_calls(
 
     open_re = _ATTR_ELEMENT_OPEN_RE if bare_invoke else _ATTR_FUNCTION_OPEN_RE
     tool_calls = []
-    spans: List[Tuple[int, int]] = []
+    spans: list[tuple[int, int]] = []
     pos = 0
     while pos < len(text):
         match = open_re.search(text, pos)
@@ -1185,7 +1186,7 @@ def _parse_attribute_function_tool_calls(
     if not tool_calls:
         return text, None
 
-    out: List[str] = []
+    out: list[str] = []
     last = 0
     for span_start, span_end in spans:
         out.append(text[last:span_start])
@@ -1194,7 +1195,7 @@ def _parse_attribute_function_tool_calls(
     return "".join(out).strip(), tool_calls
 
 
-def _parse_hermes_tool_calls(text: str) -> Tuple[str, Optional[List[ToolCall]]]:
+def _parse_hermes_tool_calls(text: str) -> tuple[str, list[ToolCall] | None]:
     """
     Fallback parser for Hermes-style tool call formats.
 
@@ -1294,7 +1295,7 @@ def _parse_hermes_tool_calls(text: str) -> Tuple[str, Optional[List[ToolCall]]]:
     return cleaned, tool_calls
 
 
-def _parse_bracket_tool_calls(text: str) -> Tuple[str, Optional[List[ToolCall]]]:
+def _parse_bracket_tool_calls(text: str) -> tuple[str, list[ToolCall] | None]:
     """
     Fallback parser for bracket-style tool call formats.
 
@@ -1896,7 +1897,7 @@ def _gemma4_args_to_json_legacy(args_str: str) -> dict:
     return result
 
 
-def _parse_gemma4_tool_call_fallback(text: str) -> Union[dict, list]:
+def _parse_gemma4_tool_call_fallback(text: str) -> dict | list:
     """Robust fallback parser for Gemma 4 ``call:name{args}`` format.
 
     Activated only for Gemma 4 models (guarded by the ``tool_call_start``
@@ -1966,7 +1967,7 @@ def _parse_gemma4_tool_call_fallback(text: str) -> Union[dict, list]:
 
 
 def _remap_tool_call_names(
-    tool_calls: List[ToolCall], tools: Optional[List]
+    tool_calls: list[ToolCall], tools: list | None
 ) -> None:
     """Remap namespace-prefixed emitted tool names onto registered tools.
 
@@ -2009,8 +2010,8 @@ def _remap_tool_call_names(
 
 
 def _parse_k2_tool_calls(
-    text: str, tools: Optional[List] = None
-) -> Tuple[str, Optional[List[ToolCall]]]:
+    text: str, tools: list | None = None
+) -> tuple[str, list[ToolCall] | None]:
     """Keep malformed IFM output as text, like the shared XML fallback."""
     from ..patches.k2_horizon.tool_parser import parse_tool_groups
 
@@ -2032,9 +2033,9 @@ def _parse_k2_tool_calls(
 def parse_tool_calls(
     text: str,
     tokenizer: Any,
-    tools: Optional[List] = None,
-    parse_errors: Optional[List[str]] = None,
-) -> Tuple[str, Optional[List[ToolCall]]]:
+    tools: list | None = None,
+    parse_errors: list[str] | None = None,
+) -> tuple[str, list[ToolCall] | None]:
     """
     Parse tool calls from model output.
 
@@ -2078,9 +2079,9 @@ def parse_tool_calls(
 def _parse_tool_calls_impl(
     text: str,
     tokenizer: Any,
-    tools: Optional[List] = None,
-    parse_errors: Optional[List[str]] = None,
-) -> Tuple[str, Optional[List[ToolCall]]]:
+    tools: list | None = None,
+    parse_errors: list[str] | None = None,
+) -> tuple[str, list[ToolCall] | None]:
     """parse_tool_calls body, pre-remap. See the public wrapper's docstring."""
     cleaned_text = text
 
@@ -2355,7 +2356,7 @@ def _parse_tool_calls_impl(
 
 
 def sanitize_tool_call_markup(
-    text: str, tokenizer: Any, tools: Optional[List] = None
+    text: str, tokenizer: Any, tools: list | None = None
 ) -> str:
     """Remove tool-call control markup while preserving surrounding prose."""
     if not text:
@@ -2375,7 +2376,7 @@ def sanitize_tool_call_markup(
     return cleaned.strip()
 
 
-def _extract_tool_names(tools: List) -> set:
+def _extract_tool_names(tools: list) -> set:
     """Extract function names from OpenAI-format tool definitions."""
     names = set()
     for tool in tools:
@@ -2388,7 +2389,7 @@ def _extract_tool_names(tools: List) -> set:
     return names
 
 
-def _opens_call(payload: str, tools: Optional[List]) -> bool:
+def _opens_call(payload: str, tools: list | None) -> bool:
     return bool(re.match(r"\s*(?:[<{\[]|call:)", payload)) or any(
         re.match(rf"\s*{re.escape(name)}\s*[(\[{{<:]", payload)
         for name in _extract_tool_names(tools or [])
@@ -2519,7 +2520,7 @@ def extract_tool_calls_with_thinking(
     thinking_content: str,
     regular_content: str,
     tokenizer: Any,
-    tools: Optional[List] = None,
+    tools: list | None = None,
     *,
     finish_reason: str | None = None,
 ) -> ToolCallExtraction:
@@ -2659,8 +2660,8 @@ def parse_tool_calls_with_thinking_fallback(
     thinking_content: str,
     regular_content: str,
     tokenizer: Any,
-    tools: Optional[List] = None,
-) -> Tuple[str, Optional[List[ToolCall]]]:
+    tools: list | None = None,
+) -> tuple[str, list[ToolCall] | None]:
     """Parse tool calls from content, falling back to thinking if none found.
 
     Small reasoning models sometimes generate tool call XML inside <think>
@@ -2729,7 +2730,7 @@ class ToolCallStreamFilter:
         self,
         tokenizer: Any,
         *,
-        tools: Optional[Any] = None,
+        tools: Any | None = None,
         consume_dsml_separator: bool = True,
         capture_ordered_segments: bool = False,
     ):
@@ -2743,13 +2744,13 @@ class ToolCallStreamFilter:
             marker = ""
         if marker_end is None:
             marker_end = ""
-        self._marker_pairs: List[Tuple[str, str]] = [
+        self._marker_pairs: list[tuple[str, str]] = [
             ("]<]minimax[>[<tool_call>", "]<]minimax[>[</tool_call>"),
             ("<|tool_call_start|>", "<|tool_call_end|>"),
             ("<tool_call>", "</tool_call>"),
             (_XML_FUNCTION_OPEN, _XML_FUNCTION_CLOSE),
         ]
-        self._suppress_after_markers: List[str] = []
+        self._suppress_after_markers: list[str] = []
         if tools:
             if isinstance(tools, (set, frozenset)):
                 self._registered_tool_names = set(tools)
@@ -2786,10 +2787,10 @@ class ToolCallStreamFilter:
         is_gemma4_tool_marker = (
             marker == "<|tool_call>" and marker_end == "<tool_call|>"
         )
-        self._stray_close_markers: List[str] = (
+        self._stray_close_markers: list[str] = (
             [marker_end] if is_gemma4_tool_marker else []
         )
-        self._orphan_close_markers: List[str] = ["<|tool_call_end|>"]
+        self._orphan_close_markers: list[str] = ["<|tool_call_end|>"]
         if marker_end and not self._is_xml_close_marker(marker_end):
             self._orphan_close_markers.append(marker_end)
         self._orphan_close_markers = list(dict.fromkeys(self._orphan_close_markers))
@@ -2830,7 +2831,7 @@ class ToolCallStreamFilter:
                 skip_patterns.append(re.escape(stray))
         self._fast_skip_re = re.compile("|".join(skip_patterns), re.DOTALL)
 
-        prefixes_by_last: Dict[str, List[Tuple[int, str]]] = {}
+        prefixes_by_last: dict[str, list[tuple[int, str]]] = {}
         fixed_prefix_sources = [
             *(m for m, _close in self._marker_pairs if m),
             *self._bracket_prefixes,
@@ -2844,25 +2845,25 @@ class ToolCallStreamFilter:
                 if prefix not in seen_prefixes:
                     seen_prefixes.add(prefix)
                     prefixes_by_last.setdefault(prefix[-1], []).append((n, prefix))
-        self._prefixes_by_last_char: Dict[str, Tuple[Tuple[int, str], ...]] = {
+        self._prefixes_by_last_char: dict[str, tuple[tuple[int, str], ...]] = {
             ch: tuple(sorted(items, key=lambda x: x[0], reverse=True))
             for ch, items in prefixes_by_last.items()
         }
-        self._suppressing_until: Optional[str] = None
+        self._suppressing_until: str | None = None
         self._suppressing = False
-        self._pending_envelope_parts: List[str] = []
-        self._pending_start_marker: Optional[str] = None
+        self._pending_envelope_parts: list[str] = []
+        self._pending_start_marker: str | None = None
         self._recovery_candidate = ""
         self._saw_tool_call_envelope = False
-        self._completed_envelopes: List[str] = []
+        self._completed_envelopes: list[str] = []
         self._completed_envelope_bytes = 0
         self._completed_envelope_overflowed = False
         self._capture_ordered_segments = bool(capture_ordered_segments)
-        self._ordered_segments: List[ToolCallStreamSegment] = []
+        self._ordered_segments: list[ToolCallStreamSegment] = []
         # IFM groups are parsed together at EOF. Hold from the first opener
         # so failed parsing can return the exact suffix in its original order,
         # including prose between groups, without repeating streamed content.
-        self._ifm_pending_parts: Optional[List[str]] = None
+        self._ifm_pending_parts: list[str] | None = None
         self._reset_json_scan()
 
     @staticmethod
@@ -2920,7 +2921,7 @@ class ToolCallStreamFilter:
             cursors[marker] = tail.find(marker, index + len(marker))
         return False
 
-    def take_completed_envelopes(self) -> List[str]:
+    def take_completed_envelopes(self) -> list[str]:
         """Return complete suppressed envelopes ready for exact parsing.
 
         Populated only when ``capture_ordered_segments=True``. Callers may emit
@@ -2934,7 +2935,7 @@ class ToolCallStreamFilter:
         self._completed_envelope_bytes = 0
         return completed
 
-    def take_ordered_segments(self) -> List[ToolCallStreamSegment]:
+    def take_ordered_segments(self) -> list[ToolCallStreamSegment]:
         """Return content/envelope events in their exact raw stream order."""
 
         segments = self._ordered_segments
@@ -2969,7 +2970,7 @@ class ToolCallStreamFilter:
         tail = "".join(self._pending_envelope_parts) + self._buffer
         return self._tail_is_payload(tail)
 
-    def _record_content(self, out: List[str], text: str) -> None:
+    def _record_content(self, out: list[str], text: str) -> None:
         if not text:
             return
         out.append(text)
@@ -3063,7 +3064,7 @@ class ToolCallStreamFilter:
             # ten, and the buffer is drained into the pending envelope between
             # chunks, so those ten never coexist in it. Accumulate a small
             # persistent head to decide the dialect across drains.
-            head_chunk: Optional[str] = None
+            head_chunk: str | None = None
             if self._payload_head:
                 head_chunk = buffer[i:n]
             else:
@@ -3263,8 +3264,8 @@ class ToolCallStreamFilter:
         self,
         text: str,
         start: int = 0,
-        cache: Optional[Dict[Any, Any]] = None,
-    ) -> Optional[Tuple[int, int, Optional[str]]]:
+        cache: dict[Any, Any] | None = None,
+    ) -> tuple[int, int, str | None] | None:
         """Find earliest complete opening envelope at or after ``start``.
 
         Returns:
@@ -3283,7 +3284,7 @@ class ToolCallStreamFilter:
 
         miss = object()
 
-        def lookup(key: Any, compute: Any) -> Optional[Tuple[int, int, Optional[str]]]:
+        def lookup(key: Any, compute: Any) -> tuple[int, int, str | None] | None:
             if cache is None:
                 return compute()
             hit = cache.get(key, miss)
@@ -3292,13 +3293,13 @@ class ToolCallStreamFilter:
                 cache[key] = hit
             return hit
 
-        starts: List[Tuple[int, int, Optional[str]]] = []
+        starts: list[tuple[int, int, str | None]] = []
 
         for marker, close in self._marker_pairs:
 
             def compute_pair(
                 marker: str = marker, close: str = close
-            ) -> Optional[Tuple[int, int, Optional[str]]]:
+            ) -> tuple[int, int, str | None] | None:
                 idx = text.find(marker, start)
                 return None if idx < 0 else (idx, len(marker), close)
 
@@ -3310,7 +3311,7 @@ class ToolCallStreamFilter:
 
             def compute_orphan(
                 close: str = close,
-            ) -> Optional[Tuple[int, int, Optional[str]]]:
+            ) -> tuple[int, int, str | None] | None:
                 close_idx = text.find(close, start)
                 return None if close_idx < 0 else (close_idx, len(close), None)
 
@@ -3318,7 +3319,7 @@ class ToolCallStreamFilter:
             if hit is not None:
                 starts.append(hit)
 
-        def compute_ns() -> Optional[Tuple[int, int, Optional[str]]]:
+        def compute_ns() -> tuple[int, int, str | None] | None:
             ns_match = self._namespaced_open_re.search(text, start)
             if not ns_match:
                 return None
@@ -3333,8 +3334,8 @@ class ToolCallStreamFilter:
         if hit is not None:
             starts.append(hit)
 
-        def compute_bracket() -> Optional[Tuple[int, int, Optional[str]]]:
-            best: Optional[Tuple[int, int, Optional[str]]] = None
+        def compute_bracket() -> tuple[int, int, str | None] | None:
+            best: tuple[int, int, str | None] | None = None
             for bp in self._bracket_prefixes:
                 bracket_idx = text.find(bp, start)
                 while bracket_idx >= 0:
@@ -3357,7 +3358,7 @@ class ToolCallStreamFilter:
 
             def compute_sa(
                 sa_marker: str = sa_marker,
-            ) -> Optional[Tuple[int, int, Optional[str]]]:
+            ) -> tuple[int, int, str | None] | None:
                 idx = text.find(sa_marker, start)
                 if idx < 0:
                     return None
@@ -3367,7 +3368,7 @@ class ToolCallStreamFilter:
             if hit is not None:
                 starts.append(hit)
 
-        def compute_attr_func() -> Optional[Tuple[int, int, Optional[str]]]:
+        def compute_attr_func() -> tuple[int, int, str | None] | None:
             if not self._registered_tool_names:
                 return None
             open_re = (
@@ -3573,7 +3574,7 @@ class ToolCallStreamFilter:
         if not any(bp in text for bp in self._bracket_prefixes):
             return text
 
-        out: List[str] = []
+        out: list[str] = []
         cursor = 0
         while cursor < len(text):
             bracket_idx = -1
@@ -3646,8 +3647,8 @@ class ToolCallStreamFilter:
         Trailing prose after the last envelope is staged in ``self._buffer``
         so the caller's end-of-stream tail rules still apply to it.
         """
-        out: List[str] = []
-        cache: Dict[Any, Any] = {}
+        out: list[str] = []
+        cache: dict[Any, Any] = {}
         # The close search must not match inside the opening marker itself.
         pos = min(len(start_marker), len(candidate))
         env_start = 0
@@ -3731,7 +3732,7 @@ class ToolCallStreamFilter:
         if not self.active:
             return text
 
-        out: List[str] = []
+        out: list[str] = []
         # Prose/code fast path: skip buffer/envelope scan when no marker can start or trail.
         if (
             not self._buffer
@@ -3919,7 +3920,7 @@ class ToolCallStreamFilter:
         return recovered + buf
 
 
-def convert_tools_for_template(tools: Optional[List]) -> Optional[List[dict]]:
+def convert_tools_for_template(tools: list | None) -> list[dict] | None:
     """
     Convert OpenAI tools format to format expected by tokenizer.apply_chat_template.
 
@@ -4073,8 +4074,8 @@ def format_tool_call_for_message(tool_call: ToolCall) -> dict:
 
 
 def validate_json_schema(
-    data: Any, schema: Dict[str, Any]
-) -> Tuple[bool, Optional[str]]:
+    data: Any, schema: dict[str, Any]
+) -> tuple[bool, str | None]:
     """
     Validate JSON data against a JSON Schema.
 
@@ -4094,7 +4095,7 @@ def validate_json_schema(
         return False, str(e.message)
 
 
-def extract_json_from_text(text: str) -> Optional[Dict[str, Any]]:
+def extract_json_from_text(text: str) -> dict[str, Any] | None:
     """
     Extract JSON from model output text.
 
@@ -4108,7 +4109,7 @@ def extract_json_from_text(text: str) -> Optional[Dict[str, Any]]:
     return extracted[0] if extracted is not None else None
 
 
-def _extract_json_span(text: str) -> Optional[Tuple[Any, str]]:
+def _extract_json_span(text: str) -> tuple[Any, str] | None:
     """
     Extract JSON from model output text, with the exact text it was parsed from.
 
@@ -4154,8 +4155,8 @@ def _extract_json_span(text: str) -> Optional[Tuple[Any, str]]:
 
 
 def parse_json_output(
-    text: str, response_format: Optional[Union[ResponseFormat, Dict[str, Any]]] = None
-) -> Tuple[str, Optional[Dict[str, Any]], bool, Optional[str]]:
+    text: str, response_format: ResponseFormat | dict[str, Any] | None = None
+) -> tuple[str, dict[str, Any] | None, bool, str | None]:
     """
     Parse JSON from model output when response_format is set.
 
@@ -4225,8 +4226,8 @@ def parse_json_output(
 
 
 def build_json_system_prompt(
-    response_format: Optional[Union[ResponseFormat, Dict[str, Any]]] = None,
-) -> Optional[str]:
+    response_format: ResponseFormat | dict[str, Any] | None = None,
+) -> str | None:
     """
     Build a system prompt instruction for JSON output.
 

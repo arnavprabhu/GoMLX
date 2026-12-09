@@ -18,7 +18,6 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
-from typing import Optional
 
 from huggingface_hub.errors import LocalTokenNotFoundError
 
@@ -670,8 +669,8 @@ class HFUploader:
         from huggingface_hub import HfApi
 
         task = self._tasks[task_id]
-        tmp_readme: Optional[Path] = None
-        readme_backup: Optional[Path] = None
+        tmp_readme: Path | None = None
+        readme_backup: Path | None = None
 
         try:
             async with self._upload_sem:
@@ -698,7 +697,7 @@ class HFUploader:
 
                 # Handle README
                 readme_in_model = model_path / "README.md"
-                readme_bytes: Optional[bytes] = None
+                readme_bytes: bytes | None = None
                 if readme_source_path:
                     source_readme = Path(readme_source_path) / "README.md"
                     if source_readme.exists():

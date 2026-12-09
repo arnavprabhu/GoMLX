@@ -139,7 +139,7 @@ class BenchmarkRequest(BaseModel):
     # When set, the benchmark runs against a remote OpenAI-compatible
     # endpoint instead of a local engine and model_id is the remote
     # model name (not validated against the local catalog).
-    external: Optional[ExternalEndpointConfig] = None
+    external: ExternalEndpointConfig | None = None
 
     @field_validator("prompt_lengths")
     @classmethod
@@ -199,12 +199,12 @@ class BenchmarkRun:
 
     bench_id: str
     request: BenchmarkRequest
-    queue_id: Optional[str] = None
+    queue_id: str | None = None
     status: str = "running"  # running, completed, cancelled, error
     events: list[dict] = field(default_factory=list)
     cond: asyncio.Condition = field(default_factory=asyncio.Condition)
     terminal: bool = False
-    task: Optional[asyncio.Task] = None
+    task: asyncio.Task | None = None
     results: list[dict] = field(default_factory=list)
     error_message: str = ""
     # Acceleration features active when the benchmark started. Results are
@@ -214,9 +214,9 @@ class BenchmarkRun:
     # Same snapshot in the upload payload's shape: [{key, label, detail?}].
     feature_flags: list[dict] = field(default_factory=list)
     # Performance-relevant subset of the model's settings at run start.
-    model_settings_snapshot: Optional[dict] = None
+    model_settings_snapshot: dict | None = None
     # Host telemetry sampler, running for the duration of the tests.
-    sampler: Optional[Any] = None
+    sampler: Any | None = None
     # Lifetime footprint high-water mark before the tests began, so the run's
     # own peak can be told apart from a larger one set earlier in the process.
     lifetime_footprint_at_start: int = 0
@@ -260,9 +260,9 @@ class _FeatureFlagSpec:
     legacy: str
     key: str
     label: str
-    detail_attr: Optional[str] = None
-    detail_key_fmt: Optional[str] = None
-    detail_label_fmt: Optional[str] = None
+    detail_attr: str | None = None
+    detail_key_fmt: str | None = None
+    detail_label_fmt: str | None = None
 
 
 # `mtp_enabled` is surfaced as "Lightning MTP" everywhere in the UI, so the
@@ -292,7 +292,7 @@ _FEATURE_FLAG_SPECS = (
 )
 
 
-def _sample_window(run: "BenchmarkRun", window_start: float) -> Optional[dict]:
+def _sample_window(run: "BenchmarkRun", window_start: float) -> dict | None:
     """Aggregate host telemetry for the interval a single test occupied."""
     if run.sampler is None:
         return None
@@ -318,7 +318,7 @@ def _detect_experimental_features(model_settings: Any) -> list[str]:
     ]
 
 
-def _format_bits(value: Any) -> Optional[str]:
+def _format_bits(value: Any) -> str | None:
     """Render a bit-width for display, dropping a trailing .0 (4.0 -> "4")."""
     try:
         number = float(value)
@@ -608,18 +608,18 @@ def _with_benchmark_context(
     }
 
 
-def get_run(bench_id: str) -> Optional[BenchmarkRun]:
+def get_run(bench_id: str) -> BenchmarkRun | None:
     """Get a benchmark run by ID."""
     return _benchmark_runs.get(bench_id)
 
 
-def get_active_run() -> Optional[BenchmarkRun]:
+def get_active_run() -> BenchmarkRun | None:
     """Return the currently-running throughput benchmark, if any."""
     return get_active_run_from(_benchmark_runs)
 
 
 def create_run(
-    request: BenchmarkRequest, queue_id: Optional[str] = None
+    request: BenchmarkRequest, queue_id: str | None = None
 ) -> BenchmarkRun:
     """Create and register a new benchmark run."""
     bench_id = f"bench-{uuid.uuid4().hex[:12]}"
@@ -1747,7 +1747,7 @@ def _upload_model_name(model_id: str) -> str:
 
 def _upload_model_repo(
     model_id: str, entry: Any = None, model_dirs: Any = None
-) -> Optional[str]:
+) -> str | None:
     """Org-qualified repo id to publish alongside the model name (#1808).
 
     Uses the same derivation as the models UI display name: the HF repo id

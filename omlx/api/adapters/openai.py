@@ -9,7 +9,7 @@ request/response format used by the inference engine.
 import json
 import time
 import uuid
-from typing import Any, List, Optional
+from typing import Any
 
 from .base import (
     BaseAdapter,

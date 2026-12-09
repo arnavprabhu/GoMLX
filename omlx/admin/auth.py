@@ -15,7 +15,6 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Optional
 from urllib.parse import urlsplit
 
 from fastapi import HTTPException, Request
@@ -377,7 +376,7 @@ def verify_session(request: Request) -> bool:
     return verify_session_token(token)
 
 
-def _bearer_token(request: Request) -> Optional[str]:
+def _bearer_token(request: Request) -> str | None:
     """Return the Bearer token from the Authorization header, if any."""
     scheme, _, token = request.headers.get("authorization", "").partition(" ")
     if scheme.lower() != "bearer":
