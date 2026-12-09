@@ -638,6 +638,7 @@
             // oQ / GoMLX Quantizer state
             quantFormat: 'oq',
             symPreset: 'w6s',
+            symPresets: [],
             symHadamard: true,
             symMseClip: true,
             symQuantizeExperts: false,
@@ -8106,30 +8107,59 @@
                 if (ok) {
                     this.oqModels = data.models || [];
                     this.oqAllModels = data.all_models || [];
+                    if (Array.isArray(data.sym_presets) && data.sym_presets.length > 0) {
+                        this.symPresets = data.sym_presets;
+                    }
                     this.oqModelsLoaded = true;
                 }
             },
 
+            symPresetList() {
+                if (Array.isArray(this.symPresets) && this.symPresets.length > 0) {
+                    return this.symPresets;
+                }
+                return [
+                    { id: 'w6s', i18n_key: 'models.oq.sym_preset.w6s', source_pool: 'full_precision', dense_bits: 6, mlp_bits: 6, target_bpw: null, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
+                    { id: 'w8s', i18n_key: 'models.oq.sym_preset.w8s', source_pool: 'full_precision', dense_bits: 8, mlp_bits: 8, target_bpw: null, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
+                    { id: 'w4s', i18n_key: 'models.oq.sym_preset.w4s', source_pool: 'full_precision', dense_bits: 4, mlp_bits: 4, target_bpw: null, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
+                    { id: 'hybrid_w6_w4', i18n_key: 'models.oq.sym_preset.hybrid_w6_w4', source_pool: 'full_precision', dense_bits: 6, mlp_bits: 4, target_bpw: null, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
+                    { id: 'hybrid_w8_w4', i18n_key: 'models.oq.sym_preset.hybrid_w8_w4', source_pool: 'full_precision', dense_bits: 8, mlp_bits: 4, target_bpw: null, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
+                    { id: 'moe_w6_w4', i18n_key: 'models.oq.sym_preset.moe_w6_w4', source_pool: 'full_precision', dense_bits: 6, mlp_bits: 4, target_bpw: null, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: true, hessian_refine: false, include_quantized: false } },
+                    { id: 'moe_w8_w4', i18n_key: 'models.oq.sym_preset.moe_w8_w4', source_pool: 'full_precision', dense_bits: 8, mlp_bits: 4, target_bpw: null, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: true, hessian_refine: false, include_quantized: false } },
+                    { id: 'dense_w6s', i18n_key: 'models.oq.sym_preset.dense_w6s', source_pool: 'mlx_quantized', dense_bits: 6, mlp_bits: 6, target_bpw: null, supports_experts: false, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: true } },
+                    { id: 'dense_w8s', i18n_key: 'models.oq.sym_preset.dense_w8s', source_pool: 'mlx_quantized', dense_bits: 8, mlp_bits: 8, target_bpw: null, supports_experts: false, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: true } },
+                    { id: 'auto_45', i18n_key: 'models.oq.sym_preset.auto_45', source_pool: 'full_precision', dense_bits: 6, mlp_bits: 4, target_bpw: 4.5, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
+                    { id: 'auto_50', i18n_key: 'models.oq.sym_preset.auto_50', source_pool: 'full_precision', dense_bits: 6, mlp_bits: 4, target_bpw: 5.0, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
+                    { id: 'auto_60', i18n_key: 'models.oq.sym_preset.auto_60', source_pool: 'full_precision', dense_bits: 6, mlp_bits: 6, target_bpw: 6.0, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
+                ];
+            },
+
+            symPresetMeta(presetId = this.symPreset) {
+                const list = this.symPresetList();
+                return list.find(p => p.id === presetId) || list[0];
+            },
+
+            symPresetIsHybrid(presetId = this.symPreset) {
+                return this.symPresetMeta(presetId)?.source_pool === 'mlx_quantized';
+            },
+
+            symSelectedPresetSupportsExperts() {
+                return this.symPresetMeta(this.symPreset)?.supports_experts !== false;
+            },
+
+            onSymPresetChange() {
+                const meta = this.symPresetMeta(this.symPreset);
+                this.symQuantizeExperts = Boolean(meta?.defaults?.quantize_experts);
+                if (!this.symSourceModels().some(m => m.path === this.oqSelectedModelPath)) {
+                    this.oqSelectedModelPath = '';
+                }
+            },
+
             symSourceModels() {
-                if (this.symPreset === 'dense_w6s' || this.symPreset === 'dense_w8s') {
+                if (this.symPresetIsHybrid(this.symPreset)) {
                     return this.oqAllModels.filter(m => m.is_mlx_quantized);
                 }
                 return this.oqModels;
-            },
-
-            symPresetLabel(preset) {
-                const labels = {
-                    w6s: 'GoMLX W6S (Beats FP8)',
-                    w8s: 'GoMLX W8S (Max Quality)',
-                    hybrid_w6_w4: 'GoMLX Hybrid W6/W4',
-                    hybrid_w8_w4: 'GoMLX Hybrid W8/W4',
-                    moe_w6_w4: 'GoMLX MoE W6/W4 (Switch)',
-                    moe_w8_w4: 'GoMLX MoE W8/W4 (Switch)',
-                    w4s: 'GoMLX W4S (Fastest)',
-                    dense_w6s: 'GoMLX Dense W6S (Hybrid MoE)',
-                    dense_w8s: 'GoMLX Dense W8S (Hybrid MoE)',
-                };
-                return labels[preset] || preset;
             },
 
             symSelectedModelHasExperts() {
@@ -8139,12 +8169,13 @@
 
             oqOutputOptions() {
                 if (this.quantFormat === 'gomlx_sym') {
+                    const meta = this.symPresetMeta(this.symPreset);
                     return {
                         quant_format: 'gomlx_sym',
                         model_path: this.oqSelectedModelPath,
                         sym_preset: this.symPreset,
-                        sym_quantize_experts: this.symQuantizeExperts || this.symPreset === 'moe_w6_w4' || this.symPreset === 'moe_w8_w4',
-                        sym_include_quantized: this.symPreset === 'dense_w6s' || this.symPreset === 'dense_w8s',
+                        sym_quantize_experts: Boolean(this.symQuantizeExperts || meta?.defaults?.quantize_experts),
+                        sym_include_quantized: Boolean(meta?.defaults?.include_quantized || meta?.source_pool === 'mlx_quantized'),
                     };
                 }
                 return {
@@ -8197,7 +8228,7 @@
                         const model = pool.find(m => m.path === this.oqSelectedModelPath);
                         const name = model ? model.name : this.oqSelectedModelPath;
                         const targetLabel = this.quantFormat === 'gomlx_sym'
-                            ? this.symPresetLabel(this.symPreset)
+                            ? window.t(this.symPresetMeta(this.symPreset)?.i18n_key || this.symPreset)
                             : this.oqLevelLabel(this.oqLevel);
                         this.oqSuccess = window.t('models.oq.quantization_started').replace('{name}', name).replace('{model}', targetLabel);
                         await this.loadOQTasks();
@@ -8372,7 +8403,8 @@
                     return this.oqEstimate.memory_streaming_formatted || '';
                 }
                 // Fallback to rough model-level estimate
-                const model = this.oqModels.find(m => m.path === this.oqSelectedModelPath);
+                const pool = this.quantFormat === 'gomlx_sym' ? this.symSourceModels() : this.oqModels;
+                const model = pool.find(m => m.path === this.oqSelectedModelPath);
                 if (!model) return '';
                 return model.memory_streaming?.peak_formatted || '';
             },

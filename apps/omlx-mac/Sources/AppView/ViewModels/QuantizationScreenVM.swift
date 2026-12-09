@@ -3,10 +3,21 @@ import SwiftUI
 @MainActor
 @Observable
 final class QuantizationScreenVM {
+    enum QuantFormat: String, Hashable, CaseIterable, Sendable {
+        case oq = "oq"
+        case gomlxSym = "gomlx_sym"
+    }
+
     // Form state
+    var quantFormat: QuantFormat = .oq
     var selectedModelPath: String = ""
     var sensitivityModelPath: String = ""
     var oqLevel: Double = 4
+    var symPreset: String = "w6s"
+    var symHadamard: Bool = true
+    var symMseClip: Bool = true
+    var symQuantizeExperts: Bool = false
+    var symHessianRefine: Bool = false
     var textOnly: Bool = false
     var preserveMtp: Bool = false
     var preserveNgram: Bool = false
@@ -21,6 +32,7 @@ final class QuantizationScreenVM {
     // Server state
     private(set) var models: [OQModelInfo] = []
     private(set) var allModels: [OQModelInfo] = []
+    private(set) var symPresets: [OQSymPresetInfo] = OQSymPresetInfo.fallbackManifest
     private(set) var modelsLoaded: Bool = false
     private(set) var tasks: [OQTaskDTO] = []
     private(set) var estimate: OQEstimateResponse?
@@ -52,6 +64,102 @@ final class QuantizationScreenVM {
     private static let groupSize = 64
 
     // MARK: Derived
+
+    var currentSymPresetInfo: OQSymPresetInfo? {
+        symPresets.first(where: { $0.id == symPreset }) ?? symPresets.first
+    }
+
+    var symIsHybridPreset: Bool {
+        currentSymPresetInfo?.isHybrid ?? false
+    }
+
+    var activeSourceModels: [OQModelInfo] {
+        if quantFormat == .gomlxSym && symIsHybridPreset {
+            return allModels.filter { $0.isMlxQuantized == true }
+        }
+        return models
+    }
+
+    var selectedModelHasExperts: Bool {
+        (activeSourceModels.first(where: { $0.path == selectedModelPath })?.numExperts ?? 0) > 0
+    }
+
+    var selectedPresetSupportsExperts: Bool {
+        currentSymPresetInfo?.supportsExperts ?? true
+    }
+
+    var effectiveSymQuantizeExperts: Bool {
+        symQuantizeExperts || (currentSymPresetInfo?.defaults.quantizeExperts ?? false)
+    }
+
+    func symPresetLabel(for preset: OQSymPresetInfo) -> String {
+        switch preset.id {
+        case "w6s":
+            return String(localized: "quant.sym.preset.w6s",
+                          defaultValue: "W6S — Balanced quality (beats FP8)",
+                          comment: "GoMLX SymBlock preset picker option")
+        case "w8s":
+            return String(localized: "quant.sym.preset.w8s",
+                          defaultValue: "W8S — Near-lossless (8-bit)",
+                          comment: "GoMLX SymBlock preset picker option")
+        case "w4s":
+            return String(localized: "quant.sym.preset.w4s",
+                          defaultValue: "W4S — Compact footprint (4-bit)",
+                          comment: "GoMLX SymBlock preset picker option")
+        case "hybrid_w6_w4":
+            return String(localized: "quant.sym.preset.hybrid_w6_w4",
+                          defaultValue: "Hybrid W6/W4 — 6-bit attention, 4-bit MLP",
+                          comment: "GoMLX SymBlock preset picker option")
+        case "hybrid_w8_w4":
+            return String(localized: "quant.sym.preset.hybrid_w8_w4",
+                          defaultValue: "Hybrid W8/W4 — 8-bit attention, 4-bit MLP",
+                          comment: "GoMLX SymBlock preset picker option")
+        case "moe_w6_w4":
+            return String(localized: "quant.sym.preset.moe_w6_w4",
+                          defaultValue: "MoE W6/W4 — 6-bit dense, 4-bit experts",
+                          comment: "GoMLX SymBlock preset picker option")
+        case "moe_w8_w4":
+            return String(localized: "quant.sym.preset.moe_w8_w4",
+                          defaultValue: "MoE W8/W4 — 8-bit dense, 4-bit experts",
+                          comment: "GoMLX SymBlock preset picker option")
+        case "dense_w6s":
+            return String(localized: "quant.sym.preset.dense_w6s",
+                          defaultValue: "Dense W6S — Upgrade MLX-quantized MoE (6-bit)",
+                          comment: "GoMLX SymBlock preset picker option")
+        case "dense_w8s":
+            return String(localized: "quant.sym.preset.dense_w8s",
+                          defaultValue: "Dense W8S — Upgrade MLX-quantized MoE (8-bit)",
+                          comment: "GoMLX SymBlock preset picker option")
+        case "auto_45":
+            return String(localized: "quant.sym.preset.auto_45",
+                          defaultValue: "Auto 4.5 bpw — Target 4.5 bits per weight",
+                          comment: "GoMLX SymBlock preset picker option")
+        case "auto_50":
+            return String(localized: "quant.sym.preset.auto_50",
+                          defaultValue: "Auto 5.0 bpw — Target 5.0 bits per weight",
+                          comment: "GoMLX SymBlock preset picker option")
+        case "auto_60":
+            return String(localized: "quant.sym.preset.auto_60",
+                          defaultValue: "Auto 6.0 bpw — Target 6.0 bits per weight",
+                          comment: "GoMLX SymBlock preset picker option")
+        default:
+            return preset.id
+        }
+    }
+
+    func handleFormatChange() {
+        selectedModelPath = ""
+        sensitivityModelPath = ""
+        estimate = nil
+    }
+
+    func handleSymPresetChange() {
+        symQuantizeExperts = currentSymPresetInfo?.defaults.quantizeExperts ?? false
+        if !activeSourceModels.contains(where: { $0.path == selectedModelPath }) {
+            selectedModelPath = ""
+            estimate = nil
+        }
+    }
 
     /// True iff the source model offers sensible sensitivity candidates
     /// (same model family at lower precision, etc.). The HTML hides the
@@ -108,7 +216,7 @@ final class QuantizationScreenVM {
             }
             if let m = est.memoryStreamingFormatted, !m.isEmpty { return m }
         }
-        return models.first(where: { $0.path == selectedModelPath })?
+        return activeSourceModels.first(where: { $0.path == selectedModelPath })?
             .memoryStreaming?.peakFormatted ?? ""
     }
 
@@ -146,6 +254,12 @@ final class QuantizationScreenVM {
             let resp = try await client.listOQModels()
             self.models = resp.models
             self.allModels = resp.allModels
+            if let manifest = resp.symPresets, !manifest.isEmpty {
+                self.symPresets = manifest
+                if !manifest.contains(where: { $0.id == self.symPreset }) {
+                    self.symPreset = manifest[0].id
+                }
+            }
             self.modelsLoaded = true
         } catch {
             self.modelsLoaded = true
@@ -238,7 +352,11 @@ final class QuantizationScreenVM {
         estimate = nil
         guard !selectedModelPath.isEmpty else { return }
         let path = selectedModelPath
+        let format = quantFormat
         let level = oqLevel
+        let preset = symPreset
+        let quantizeExperts = effectiveSymQuantizeExperts
+        let includeQuantized = symIsHybridPreset
         let preserve = selectedHasMTP && preserveMtp
         let preserveTables = selectedHasEngram && preserveNgram
         let onlyText = textOnly
@@ -250,12 +368,19 @@ final class QuantizationScreenVM {
                 let est = try await client.estimateOQ(
                     modelPath: path,
                     oqLevel: level,
+                    quantFormat: format.rawValue,
+                    symPreset: preset,
+                    symQuantizeExperts: quantizeExperts,
+                    symIncludeQuantized: includeQuantized,
                     preserveMtp: preserve,
                     preserveNgramTable: preserveTables,
                     textOnly: onlyText,
                     dtype: outputDtype
                 )
-                guard let self, !Task.isCancelled, self.selectedModelPath == path else {
+                guard let self,
+                      !Task.isCancelled,
+                      self.selectedModelPath == path,
+                      self.quantFormat == format else {
                     return
                 }
                 self.estimate = est
@@ -273,26 +398,38 @@ final class QuantizationScreenVM {
         isStarting = true
         lastError = nil
         lastSuccess = nil
+        let isSym = quantFormat == .gomlxSym
         let body = OQStartRequest(
             modelPath: selectedModelPath,
+            quantFormat: quantFormat.rawValue,
             oqLevel: oqLevel,
             groupSize: Self.groupSize,
-            sensitivityModelPath: sensitivityModelPath,
-            textOnly: textOnly,
+            sensitivityModelPath: isSym ? "" : sensitivityModelPath,
+            textOnly: isSym ? false : textOnly,
             dtype: dtype,
-            preserveMtp: selectedHasMTP && preserveMtp,
-            preserveNgramTable: selectedHasEngram && preserveNgram,
-            enhanced: enhanced,
-            hadamard: hadamardActive,
-            imatrixCachePath: imatrixCachePath.trimmingCharacters(in: .whitespacesAndNewlines),
+            preserveMtp: isSym ? false : (selectedHasMTP && preserveMtp),
+            preserveNgramTable: isSym ? false : (selectedHasEngram && preserveNgram),
+            enhanced: isSym ? false : enhanced,
+            hadamard: isSym ? symHadamard : hadamardActive,
+            imatrixCachePath: isSym ? "" : imatrixCachePath.trimmingCharacters(in: .whitespacesAndNewlines),
             imatrixReuseCache: imatrixReuseCache,
-            imatrixStrict: imatrixStrict
+            imatrixStrict: isSym ? false : imatrixStrict,
+            symPreset: symPreset,
+            symMseClip: symMseClip,
+            symQuantizeExperts: effectiveSymQuantizeExperts,
+            symHessianRefine: symHessianRefine,
+            symIncludeQuantized: symIsHybridPreset
         )
-        let displayName = models.first(where: { $0.path == selectedModelPath })?.name
+        let displayName = activeSourceModels.first(where: { $0.path == selectedModelPath })?.name
             ?? selectedModelPath
-        let levelLabel = ((oqLevel.rounded() == oqLevel)
-            ? "oQ\(Int(oqLevel))" : "oQ\(oqLevel)")
-            + variantSuffix
+        let levelLabel: String
+        if isSym {
+            levelLabel = currentSymPresetInfo.map { symPresetLabel(for: $0) } ?? symPreset
+        } else {
+            levelLabel = ((oqLevel.rounded() == oqLevel)
+                ? "oQ\(Int(oqLevel))" : "oQ\(oqLevel)")
+                + variantSuffix
+        }
         Task { [weak self] in
             defer { Task { @MainActor [weak self] in self?.isStarting = false } }
             do {

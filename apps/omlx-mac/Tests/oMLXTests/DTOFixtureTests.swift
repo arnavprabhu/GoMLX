@@ -100,6 +100,91 @@ final class DTOFixtureTests: XCTestCase {
         XCTAssertEqual(body?["imatrix_cache_path"] as? String, "/Users/test/cache/imatrix.npz")
         XCTAssertEqual(body?["imatrix_reuse_cache"] as? Bool, true)
         XCTAssertEqual(body?["imatrix_strict"] as? Bool, true)
+        XCTAssertEqual(body?["quant_format"] as? String, "oq")
+    }
+
+    func testOQStartRequestEncodesSymBlockOptions() throws {
+        let request = OQStartRequest(
+            modelPath: "/Users/test/models/Qwen3-32B",
+            quantFormat: "gomlx_sym",
+            oqLevel: 4,
+            groupSize: 64,
+            sensitivityModelPath: "",
+            textOnly: false,
+            dtype: "bfloat16",
+            preserveMtp: false,
+            preserveNgramTable: false,
+            enhanced: false,
+            hadamard: true,
+            imatrixCachePath: "",
+            imatrixReuseCache: true,
+            imatrixStrict: false,
+            symPreset: "dense_w6s",
+            symMseClip: true,
+            symQuantizeExperts: false,
+            symHessianRefine: true,
+            symIncludeQuantized: true
+        )
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        let body = try JSONSerialization.jsonObject(with: encoder.encode(request)) as? [String: Any]
+
+        XCTAssertEqual(body?["quant_format"] as? String, "gomlx_sym")
+        XCTAssertEqual(body?["sym_preset"] as? String, "dense_w6s")
+        XCTAssertEqual(body?["hadamard"] as? Bool, true)
+        XCTAssertEqual(body?["sym_mse_clip"] as? Bool, true)
+        XCTAssertEqual(body?["sym_quantize_experts"] as? Bool, false)
+        XCTAssertEqual(body?["sym_hessian_refine"] as? Bool, true)
+        XCTAssertEqual(body?["sym_include_quantized"] as? Bool, true)
+    }
+
+    func testOQModelsResponseDecodesSymPresetManifestAndLegacyFallback() throws {
+        let withManifest = """
+        {
+          "models": [],
+          "all_models": [{
+            "path": "/Users/test/models/Qwen-MoE-4bit",
+            "name": "Qwen-MoE-4bit",
+            "size": 1024,
+            "size_formatted": "1.0 KB",
+            "model_type": "qwen3_moe",
+            "is_quantized": true,
+            "is_mlx_quantized": true,
+            "is_vlm": false,
+            "has_mtp_heads": false,
+            "num_experts": 64
+          }],
+          "sym_presets": [{
+            "id": "dense_w6s",
+            "i18n_key": "models.oq.sym_preset.dense_w6s",
+            "source_pool": "mlx_quantized",
+            "dense_bits": 6,
+            "mlp_bits": 6,
+            "target_bpw": null,
+            "supports_experts": false,
+            "defaults": {
+              "hadamard": true,
+              "mse_clip": true,
+              "quantize_experts": false,
+              "hessian_refine": false,
+              "include_quantized": true
+            }
+          }]
+        }
+        """
+        let decoded = try Self.makeDecoder().decode(OQModelsResponse.self, from: Data(withManifest.utf8))
+        XCTAssertEqual(decoded.allModels.first?.isMlxQuantized, true)
+        XCTAssertEqual(decoded.allModels.first?.numExperts, 64)
+        XCTAssertEqual(decoded.symPresets?.first?.id, "dense_w6s")
+        XCTAssertEqual(decoded.symPresets?.first?.isHybrid, true)
+        XCTAssertEqual(decoded.symPresets?.first?.supportsExperts, false)
+
+        let legacy = """
+        {"models": [], "all_models": []}
+        """
+        let legacyDecoded = try Self.makeDecoder().decode(OQModelsResponse.self, from: Data(legacy.utf8))
+        XCTAssertNil(legacyDecoded.symPresets)
+        XCTAssertEqual(OQSymPresetInfo.fallbackManifest.count, 12)
     }
 
     // MARK: - Stats
