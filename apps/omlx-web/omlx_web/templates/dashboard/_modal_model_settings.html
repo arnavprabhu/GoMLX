@@ -71,7 +71,7 @@
                     <div class="flex items-center justify-between mb-3 gap-3 flex-wrap">
                         <h3 class="text-xs font-bold uppercase tracking-widest text-neutral-400">{{ t('modal.model_settings.profiles.section_label') }}</h3>
                         <div class="flex items-center gap-2">
-                            <span x-show="profileError" x-cloak class="text-xs text-red-600" x-text="profileError"></span>
+                            {% call ui.status_banner('profileError', kind='alert', cls='text-xs text-red-600', attrs='x-text="profileError"', tag='span') %}{% endcall %}
                             <!-- Scope toggle -->
                             <div class="segmented segmented--sm">
                                 <button type="button" @click="setScope('preset')"
