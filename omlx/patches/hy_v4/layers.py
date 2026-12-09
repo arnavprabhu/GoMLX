@@ -9,7 +9,6 @@ at load time, as in mlx-lm's DeepSeek-V3.2.
 
 from __future__ import annotations
 
-import functools
 from typing import Any
 
 import mlx.core as mx
@@ -18,8 +17,8 @@ from mlx_lm.models.mla import MultiLinear
 from mlx_vlm.models.base import create_attention_mask
 
 from ...custom_kernels.attention import fast as attn_fast
-from ...custom_kernels.nax import is_nax_available
 from ...oqh.modules import exact_rows as oqh_exact_rows
+from .._shared_metal import nax_available
 from ..deepseek_v4.switch_layers import SwitchGLU, _sort_threshold
 from ..glm_moe_dsa.sparse_mla_nax import sparse_mla_attention_nax
 from . import exact, indexing, verify_dispatch
@@ -34,11 +33,6 @@ _ROW_CHUNK = 256
 # Up to this many query rows, attention gathers each row's own keys instead of
 # running the prefill-shaped kernels (draft verify blocks, short chunks).
 _VERIFY_ROWS = 16
-
-
-@functools.cache
-def _nax_host() -> bool:
-    return bool(is_nax_available())
 
 
 def _nax_attention(queries, keys, values, scale, mask, sinks):
@@ -856,7 +850,7 @@ class Attention(nn.Module):
         ):
             return None
         q_latent = self.embed_q(q_nope).astype(q_nope.dtype)
-        if _nax_host() and q_nope.shape[0] == 1:
+        if nax_available() and q_nope.shape[0] == 1:
             out = sparse_mla_attention_nax(
                 q_latent,
                 latent.astype(q_nope.dtype),
@@ -908,7 +902,7 @@ class Attention(nn.Module):
         if (
             self.kind != "sliding"
             and queries.dtype in (mx.float16, mx.bfloat16)
-            and _nax_host()
+            and nax_available()
         ):
             out = _nax_attention(
                 queries,

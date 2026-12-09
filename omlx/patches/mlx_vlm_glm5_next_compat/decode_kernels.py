@@ -43,9 +43,14 @@ import mlx.core as mx
 import numpy as np
 
 from omlx.custom_kernels.nax import is_nax_available
-from omlx.patches._shared_metal import read_quantized_primitives
+from omlx.patches._shared_metal import (
+    MPP_HEADER,
+    get_or_compile_kernel,
+    read_quantized_primitives,
+)
 
 logger = logging.getLogger(__name__)
+_KERNEL_CACHE: dict[str, object] = {}
 
 # Successful fused dispatches by kernel family (graph-build time counts; used
 # by tests and profilers to confirm the fused paths engage).
@@ -451,12 +456,13 @@ _SHARED_GATE_UP_SOURCE = (
 
 @lru_cache(maxsize=None)
 def _shared_gate_up_kernel():
-    return mx.fast.metal_kernel(
-        name="glm5_moe_shared_gate_up_swiglu",
-        input_names=["x", "limit", "sh_gate_w", "sh_gate_s", "sh_gate_b", "sh_up_w", "sh_up_s", "sh_up_b"],
-        output_names=["out"],
+    return get_or_compile_kernel(
+        _KERNEL_CACHE,
+        "glm5_moe_shared_gate_up_swiglu",
+        ["x", "limit", "sh_gate_w", "sh_gate_s", "sh_gate_b", "sh_up_w", "sh_up_s", "sh_up_b"],
+        ["out"],
+        _SHARED_GATE_UP_SOURCE,
         header=_QMV_HEADER,
-        source=_SHARED_GATE_UP_SOURCE,
     )
 
 
@@ -635,12 +641,12 @@ def _gate_up_kernel(
     outputs = ["out", "shared_out"] if shared_wide else ["out"]
     if select:
         outputs += ["sel_indices", "sel_scores"]
-    return mx.fast.metal_kernel(
-        name=f"glm5_moe_gate_up_swiglu{suffix}",
-        input_names=inputs,
-        output_names=outputs,
-        header=_QMV_HEADER,
-        source=_source(
+    return get_or_compile_kernel(
+        _KERNEL_CACHE,
+        f"glm5_moe_gate_up_swiglu{suffix}",
+        inputs,
+        outputs,
+        _source(
             _GATE_UP_SOURCE,
             HAS_SHARED=int(has_shared and not shared_wide),
             SHARED_WIDE=int(shared_wide),
@@ -649,6 +655,7 @@ def _gate_up_kernel(
             ROUTED_OQH=int(oqh == "rows"),
             ROUTED_ROT=int(oqh == "groups"),
         ),
+        header=_QMV_HEADER,
     )
 
 
@@ -674,12 +681,12 @@ def _down_kernel(
     )
     suffix += "_sm" if slot_major else ""
     suffix += f"_oqh_{oqh}" if oqh else ""
-    return mx.fast.metal_kernel(
-        name=f"glm5_moe_down_combine{suffix}",
-        input_names=inputs,
-        output_names=["out"],
-        header=_QMV_HEADER,
-        source=_source(
+    return get_or_compile_kernel(
+        _KERNEL_CACHE,
+        f"glm5_moe_down_combine{suffix}",
+        inputs,
+        ["out"],
+        _source(
             _DOWN_SOURCE,
             HAS_SHARED=int(has_shared and not shared_wide),
             ADD_SHARED_Y=int(add_shared_y and not has_shared),
@@ -688,6 +695,7 @@ def _down_kernel(
             ROUTED_OQH=int(oqh == "rows"),
             ROUTED_ROT=int(oqh == "groups"),
         ),
+        header=_QMV_HEADER,
     )
 
 
@@ -1132,11 +1140,12 @@ _HC_MIX1_SOURCE = r"""
 
 @lru_cache(maxsize=None)
 def _hc_mix1_kernel():
-    return mx.fast.metal_kernel(
-        name="glm5_hc_mix_rms_gemv_row",
-        input_names=["x", "fn", "eps"],
-        output_names=["mixes"],
-        source=_HC_MIX1_SOURCE,
+    return get_or_compile_kernel(
+        _KERNEL_CACHE,
+        "glm5_hc_mix_rms_gemv_row",
+        ["x", "fn", "eps"],
+        ["mixes"],
+        _HC_MIX1_SOURCE,
     )
 
 
@@ -1287,12 +1296,13 @@ _DSA_SCORES_SOURCE = r"""
 
 @lru_cache(maxsize=None)
 def _dsa_scores_kernel():
-    return mx.fast.metal_kernel(
-        name="glm5_dsa_decode_scores",
-        input_names=["q", "keys", "w", "qpos", "pool_len_cap"],
-        output_names=["scores"],
+    return get_or_compile_kernel(
+        _KERNEL_CACHE,
+        "glm5_dsa_decode_scores",
+        ["q", "keys", "w", "qpos", "pool_len_cap"],
+        ["scores"],
+        _DSA_SCORES_SOURCE,
         header="#include <metal_simdgroup>\n#include <metal_simdgroup_matrix>\n",
-        source=_DSA_SCORES_SOURCE,
     )
 
 
@@ -1482,11 +1492,12 @@ _DSA_SELECT_SOURCE = r"""
 
 @lru_cache(maxsize=None)
 def _dsa_select_kernel():
-    return mx.fast.metal_kernel(
-        name="glm5_dsa_select_topk",
-        input_names=["scores", "meta", "left_padding"],
-        output_names=["out"],
-        source=_DSA_SELECT_SOURCE,
+    return get_or_compile_kernel(
+        _KERNEL_CACHE,
+        "glm5_dsa_select_topk",
+        ["scores", "meta", "left_padding"],
+        ["out"],
+        _DSA_SELECT_SOURCE,
     )
 
 
@@ -1579,11 +1590,12 @@ _POOL_COMPRESS_SOURCE = r"""
 
 @lru_cache(maxsize=None)
 def _pool_compress_kernel():
-    return mx.fast.metal_kernel(
-        name="glm5_pool_compress",
-        input_names=["keys", "gate", "ape"],
-        output_names=["out"],
-        source=_POOL_COMPRESS_SOURCE,
+    return get_or_compile_kernel(
+        _KERNEL_CACHE,
+        "glm5_pool_compress",
+        ["keys", "gate", "ape"],
+        ["out"],
+        _POOL_COMPRESS_SOURCE,
     )
 
 
@@ -1641,11 +1653,12 @@ _DSA_GATHER_SOURCE = r"""
 
 @lru_cache(maxsize=None)
 def _dsa_gather_kernel():
-    return mx.fast.metal_kernel(
-        name="glm5_dsa_gather_selected",
-        input_names=["kv", "idx"],
-        output_names=["out", "valid"],
-        source=_DSA_GATHER_SOURCE,
+    return get_or_compile_kernel(
+        _KERNEL_CACHE,
+        "glm5_dsa_gather_selected",
+        ["kv", "idx"],
+        ["out", "valid"],
+        _DSA_GATHER_SOURCE,
     )
 
 
@@ -1752,12 +1765,13 @@ _DSA_DECODE_ATTN_ROWS = 8  # TK: selected rows per threadgroup
 
 @lru_cache(maxsize=None)
 def _dsa_decode_attn_kernel():
-    return mx.fast.metal_kernel(
-        name="glm5_dsa_decode_attention_scores",
-        input_names=["q", "kv", "idx", "scale", "lowest_in"],
-        output_names=["scores", "gathered"],
+    return get_or_compile_kernel(
+        _KERNEL_CACHE,
+        "glm5_dsa_decode_attention_scores",
+        ["q", "kv", "idx", "scale", "lowest_in"],
+        ["scores", "gathered"],
+        _DSA_DECODE_ATTN_SOURCE,
         header=_QMV_HEADER,
-        source=_DSA_DECODE_ATTN_SOURCE,
     )
 
 
@@ -1988,24 +2002,26 @@ _DSA_ROWS_PV_SOURCE = r"""
 
 @lru_cache(maxsize=None)
 def _dsa_rows_scores_kernel(masked: bool):
-    return mx.fast.metal_kernel(
-        name="glm5_dsa_rows_scores" + ("_masked" if masked else ""),
-        input_names=["q", "kv", "idx", "kv_lens", "scale", "lowest_in"]
+    return get_or_compile_kernel(
+        _KERNEL_CACHE,
+        "glm5_dsa_rows_scores" + ("_masked" if masked else ""),
+        ["q", "kv", "idx", "kv_lens", "scale", "lowest_in"]
         + (["valid"] if masked else []),
-        output_names=["scores"],
+        ["scores"],
+        _source(_DSA_ROWS_SCORES_SOURCE, MASKED=int(masked)),
         header=_QMV_HEADER,
-        source=_source(_DSA_ROWS_SCORES_SOURCE, MASKED=int(masked)),
     )
 
 
 @lru_cache(maxsize=None)
 def _dsa_rows_pv_kernel():
-    return mx.fast.metal_kernel(
-        name="glm5_dsa_rows_pv",
-        input_names=["probs", "kv", "idx", "kv_lens"],
-        output_names=["out"],
+    return get_or_compile_kernel(
+        _KERNEL_CACHE,
+        "glm5_dsa_rows_pv",
+        ["probs", "kv", "idx", "kv_lens"],
+        ["out"],
+        _DSA_ROWS_PV_SOURCE,
         header=_QMV_HEADER,
-        source=_DSA_ROWS_PV_SOURCE,
     )
 
 
@@ -2403,21 +2419,22 @@ def _kda_kernel(
         inputs += ["a_pre_rows", "gate_pre_rows"]
     else:
         inputs += ["fb_w", "fb_s", "fb_b", "gb_w", "gb_s", "gb_b"]
-    return mx.fast.metal_kernel(
-        name=(
+    return get_or_compile_kernel(
+        _KERNEL_CACHE,
+        (
             f"glm5_kda_decode_c{int(has_conv_state)}_s{int(has_state)}_p{int(pre_ag)}"
             f"{'_q5' if gate5 else ''}"
         ),
-        input_names=inputs,
-        output_names=["y_rows", "conv_state_out_rows", "state_out_rows"],
-        header=_QMV_HEADER,
-        source=_source(
+        inputs,
+        ["y_rows", "conv_state_out_rows", "state_out_rows"],
+        _source(
             _KDA_SOURCE,
             HAS_CONV_STATE=int(has_conv_state),
             HAS_STATE=int(has_state),
             PRE_AG=int(pre_ag),
             GATE5=int(gate5),
         ),
+        header=_QMV_HEADER,
     )
 
 
@@ -2621,23 +2638,25 @@ _ROUTER_SELECT_SOURCE = r"""
 
 @lru_cache(maxsize=None)
 def _router_logits_kernel():
-    return mx.fast.metal_kernel(
-        name="glm5_router_logits_sigmoid",
-        input_names=["x", "w", "bias"],
-        output_names=["sig", "biased_out"],
+    return get_or_compile_kernel(
+        _KERNEL_CACHE,
+        "glm5_router_logits_sigmoid",
+        ["x", "w", "bias"],
+        ["sig", "biased_out"],
+        _ROUTER_LOGITS_SOURCE,
         header=_QMV_HEADER,
-        source=_ROUTER_LOGITS_SOURCE,
     )
 
 
 @lru_cache(maxsize=None)
 def _router_select_kernel():
-    return mx.fast.metal_kernel(
-        name="glm5_router_select",
-        input_names=["sig", "biased", "scaling"],
-        output_names=["indices", "scores"],
+    return get_or_compile_kernel(
+        _KERNEL_CACHE,
+        "glm5_router_select",
+        ["sig", "biased", "scaling"],
+        ["indices", "scores"],
+        _ROUTER_SELECT_SOURCE,
         header=_QMV_HEADER,
-        source=_ROUTER_SELECT_SOURCE,
     )
 
 
@@ -2720,12 +2739,10 @@ def moe_router(
 # (bit-identical to mx.matmul for this shape) and apply the compiled epilogue
 # with its separate multiply/add roundings: one dispatch instead of cast +
 # GEMM + elementwise.
-_NAX_HEADER = r"""
-#include <metal_stdlib>
-#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
-using namespace metal;
-using namespace mpp::tensor_ops;
-
+_NAX_HEADER = (
+    "#include <metal_stdlib>\nusing namespace metal;\n"
+    + MPP_HEADER
+    + r"""
 template <int HC, int D, typename CombPtr, typename T>
 inline void glm_hc_comb_nax_mma(
     CombPtr comb, const device T* residual, int tile, ushort lane,
@@ -2759,6 +2776,7 @@ inline void glm_hc_comb_nax_mma(
   }
 }
 """
+)
 
 _HC_EXPAND1_SOURCE = r"""
   const ushort lane = thread_index_in_simdgroup;
@@ -2890,12 +2908,13 @@ def hc_comb_product() -> Optional[str]:
 @lru_cache(maxsize=None)
 def _hc_expand1_kernel(product: str):
     simd = product == "simd"
-    return mx.fast.metal_kernel(
-        name="glm5_hc_expand_one_token" + ("_simd" if simd else ""),
-        input_names=["x", "residual", "post", "comb"],
-        output_names=["out"],
+    return get_or_compile_kernel(
+        _KERNEL_CACHE,
+        "glm5_hc_expand_one_token" + ("_simd" if simd else ""),
+        ["x", "residual", "post", "comb"],
+        ["out"],
+        _HC_EXPAND1_SIMD_SOURCE if simd else _HC_EXPAND1_SOURCE,
         header=_SIMD_COMB_HEADER if simd else _NAX_HEADER,
-        source=_HC_EXPAND1_SIMD_SOURCE if simd else _HC_EXPAND1_SOURCE,
     )
 
 
@@ -3259,24 +3278,26 @@ def _hc_pre_fused_kernel(deferred: bool):
     inputs = ["y", "mm", "post"] if deferred else ["x"]
     inputs += ["fn", "eps", "scale", "base", "norm_weight"]
     outputs = ["normalized", "mixes"] + (["h_out"] if deferred else [])
-    return mx.fast.metal_kernel(
-        name="glm5_hc_pre_fused" + ("_deferred" if deferred else ""),
-        input_names=inputs,
-        output_names=outputs,
+    return get_or_compile_kernel(
+        _KERNEL_CACHE,
+        "glm5_hc_pre_fused" + ("_deferred" if deferred else ""),
+        inputs,
+        outputs,
+        _source(_HC_PRE_SOURCE, DEFERRED=int(deferred)),
         header=_HC_PRE_HEADER,
-        source=_source(_HC_PRE_SOURCE, DEFERRED=int(deferred)),
     )
 
 
 @lru_cache(maxsize=None)
 def _hc_post_mm_kernel(product: str):
     simd = product == "simd"
-    return mx.fast.metal_kernel(
-        name="glm5_hc_post_comb_mm" + ("_simd" if simd else ""),
-        input_names=["mixes", "scale", "base", "residual"],
-        output_names=["post_out", "comb_out", "mm"],
+    return get_or_compile_kernel(
+        _KERNEL_CACHE,
+        "glm5_hc_post_comb_mm" + ("_simd" if simd else ""),
+        ["mixes", "scale", "base", "residual"],
+        ["post_out", "comb_out", "mm"],
+        _HC_POST_SIMD_SOURCE if simd else _HC_POST_SOURCE,
         header=(_HC_POST_COMB_HEADER + _SIMD_COMB_HEADER) if simd else _HC_POST_HEADER,
-        source=_HC_POST_SIMD_SOURCE if simd else _HC_POST_SOURCE,
     )
 
 
@@ -3416,12 +3437,13 @@ _MH_QMV_SOURCE = r"""
 
 @lru_cache(maxsize=None)
 def _mh_qmv_kernel(fast: bool):
-    return mx.fast.metal_kernel(
-        name="glm5_mla_head_qmv" + ("_fast" if fast else "_block"),
-        input_names=["x", "w", "scales", "biases"],
-        output_names=["y"],
+    return get_or_compile_kernel(
+        _KERNEL_CACHE,
+        "glm5_mla_head_qmv" + ("_fast" if fast else "_block"),
+        ["x", "w", "scales", "biases"],
+        ["y"],
+        _source(_MH_QMV_SOURCE, FAST=int(fast)),
         header=_QMV_HEADER,
-        source=_source(_MH_QMV_SOURCE, FAST=int(fast)),
     )
 
 
@@ -3541,12 +3563,13 @@ def _multi_qmv_kernel(n_parts: int, tokens: int):
     inputs = ["x"]
     for i in range(n_parts):
         inputs += [f"w{i}", f"s{i}", f"b{i}"]
-    return mx.fast.metal_kernel(
-        name=f"glm5_multi_qmv_p{n_parts}_t{tokens}",
-        input_names=inputs,
-        output_names=[f"y{i}" for i in range(n_parts)],
+    return get_or_compile_kernel(
+        _KERNEL_CACHE,
+        f"glm5_multi_qmv_p{n_parts}_t{tokens}",
+        inputs,
+        [f"y{i}" for i in range(n_parts)],
+        _source(_MULTI_QMV_SOURCE, NP=n_parts, TOK=tokens),
         header=_QMV_HEADER,
-        source=_source(_MULTI_QMV_SOURCE, NP=n_parts, TOK=tokens),
     )
 
 
@@ -3699,11 +3722,12 @@ _ROWS_GEMV_SOURCE = r"""
 
 @lru_cache(maxsize=None)
 def _rows_gemv_kernel():
-    return mx.fast.metal_kernel(
-        name="glm5_rows_gemv",
-        input_names=["x", "w"],
-        output_names=["y"],
-        source=_ROWS_GEMV_SOURCE,
+    return get_or_compile_kernel(
+        _KERNEL_CACHE,
+        "glm5_rows_gemv",
+        ["x", "w"],
+        ["y"],
+        _ROWS_GEMV_SOURCE,
     )
 
 

@@ -36,7 +36,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from ..custom_kernels import nax_skinny_qmm
-from ._shared_metal import MLX_UTILS_HEADERS, read_mlx_headers
+from ._shared_metal import MLX_UTILS_HEADERS, MPP_HEADER, nax_available, read_mlx_headers
 from .qwen35_verify_qmm import _is_armed as _verify_armed
 
 logger = logging.getLogger(__name__)
@@ -44,11 +44,6 @@ logger = logging.getLogger(__name__)
 TILE_N = 128
 _SMALL_ROWS = 8
 _KERNELS: dict = {}
-
-_SMALL_HEADER = """
-#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
-using namespace mpp::tensor_ops;
-"""
 
 _SMALL_SOURCE = """
     // A threadgroup owns one TILE_N-column tile. Its PARTS partitions of SG
@@ -322,7 +317,7 @@ def _kernels():
             name="omlx_qwen35_packed_small",
             input_names=["x", "w", "sc", "bi"],
             output_names=["y"],
-            header=_SMALL_HEADER,
+            header=MPP_HEADER,
             source=_SMALL_SOURCE,
         )
         _KERNELS["matvec"] = mx.fast.metal_kernel(
@@ -756,12 +751,7 @@ def enabled(model: Any) -> bool:
     module = type(language).__module__ or ""
     if not ("qwen3_5" in module or "qwen35" in module) or "moe" in module:
         return False
-    try:
-        from omlx.custom_kernels.nax import is_nax_available
-
-        return bool(is_nax_available())
-    except Exception:
-        return False
+    return nax_available()
 
 
 def apply(verifier_cls) -> bool:

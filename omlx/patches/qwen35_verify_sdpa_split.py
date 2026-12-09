@@ -47,6 +47,7 @@ import struct
 import mlx.core as mx
 
 from ..utils.hardware import get_apple_gpu_generation, get_gpu_core_count
+from ._shared_metal import MPP_HEADER
 from .qwen35_verify_qmm import is_row_exact_armed
 
 logger = logging.getLogger(__name__)
@@ -423,11 +424,6 @@ def _wide_causal_sdpa(queries, keys, values, scale):
 # Verify blocks through Metal 4 tensor ops: one threadgroup per KV head and
 # key split holds the rows of every query head in its group (M = 8 x G), so
 # each 64-key block is read once for the whole group.
-_GQA_HEADER = """
-#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
-using namespace mpp::tensor_ops;
-"""
-
 _GQA_PARTIAL = """
     constexpr int D = 256;
     constexpr int N = 64;
@@ -636,7 +632,7 @@ def _gqa_causal_sdpa(queries, keys, values, scale):
             input_names=["q", "k", "v", "params"],
             output_names=["o_part", "ml_part"],
             source=_GQA_PARTIAL,
-            header=_GQA_HEADER,
+            header=MPP_HEADER,
             ensure_row_contiguous=False,
         )
         _GQA_KERNELS["combine"] = mx.fast.metal_kernel(

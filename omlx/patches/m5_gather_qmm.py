@@ -49,16 +49,14 @@ import logging
 
 import mlx.core as mx
 
-from omlx.custom_kernels.nax import is_nax_available
-
 from . import m5_gather_qmm_nax as _nax
+from ._shared_metal import nax_available
 from .moe_routes import sort_routes
 
 logger = logging.getLogger(__name__)
 
 _original_gather_qmm = None
 _defective: bool | None = None
-_nax_host: bool | None = None
 
 # Positional parameters of mx.gather_qmm after (x, w).
 _POSITIONAL = (
@@ -148,16 +146,6 @@ def _needs_reroute(x, args, kwargs) -> bool:
     return x.shape[-1] % 64 != 0
 
 
-def _on_nax_host() -> bool:
-    global _nax_host
-    if _nax_host is None:
-        try:
-            _nax_host = bool(is_nax_available())
-        except Exception:  # noqa: BLE001
-            _nax_host = False
-    return _nax_host
-
-
 def _nax_rows_ok(rows: int, w) -> bool:
     """Gate sorted rhs gather onto NAX above the two-kernel launch crossover."""
     return rows > 128 and w.ndim == 3 and rows // max(int(w.shape[0]), 1) >= 4
@@ -206,7 +194,7 @@ def _gather_qmm_rerouted(x, w, *args, **kwargs):
     if _global_scale(args, kwargs) is not None:
         # The NAX kernels take no global scale; keep MLX's kernel.
         return _original_gather_qmm(x, w, *args, **kwargs)
-    if kwargs.get("sorted_indices") and _on_nax_host():
+    if kwargs.get("sorted_indices") and nax_available():
         out = _nax_sorted_gather_qmm(x, w, args, kwargs)
         if out is not None:
             return out
@@ -221,7 +209,7 @@ _gather_qmm_rerouted._omlx_m5_reroute = True
 def oqh_sorted_gather_qmm(x, w, rscale, indices, bits):
     """Sorted oQh routed experts on the NAX tensor units, reading the row
     scales in the kernel. None keeps the caller's path."""
-    if not getattr(mx.gather_qmm, "_omlx_m5_reroute", False) or not _on_nax_host():
+    if not getattr(mx.gather_qmm, "_omlx_m5_reroute", False) or not nax_available():
         return None
     return _nax.sorted_gather_qmm(
         x,
@@ -292,7 +280,7 @@ def fused_gate_up_activation(proj, x, indices, activation, token_rows=None):
         return None
     if not getattr(mx.gather_qmm, "_omlx_m5_reroute", False):
         return None
-    if not _on_nax_host():
+    if not nax_available():
         return None
     if "bias" in proj or not all(hasattr(proj, a) for a in ("group_size", "bits")):
         return None
@@ -334,7 +322,7 @@ def sorted_gather_qmm_rows(
     take the call; the caller then runs ``mx.gather_qmm``."""
     if not (
         getattr(mx.gather_qmm, "_omlx_m5_reroute", False)
-        and _on_nax_host()
+        and nax_available()
         and _nax_rows_ok(int(row_map.shape[0]), w)
     ):
         return None
@@ -368,7 +356,7 @@ def split_gate_up_swiglu_oai(
     (``m5_gather_qmm_nax.sorted_gather_qmm_swiglu_oai``, self-tested
     bit-identical to the unfused path). None otherwise.
     """
-    if not getattr(mx.gather_qmm, "_omlx_m5_reroute", False) or not _on_nax_host():
+    if not getattr(mx.gather_qmm, "_omlx_m5_reroute", False) or not nax_available():
         return None
     operands, formats = [], set()
     for proj in (gate, up):

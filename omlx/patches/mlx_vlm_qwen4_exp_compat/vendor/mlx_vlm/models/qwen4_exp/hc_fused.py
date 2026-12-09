@@ -34,7 +34,7 @@ import mlx.nn as nn
 from mlx_vlm.speculative.ops.linear import _target_verify_linear
 
 from omlx.patches._shared_metal import HC_TG_LOAD_HEADER as _TG_HEADER
-from omlx.patches._shared_metal import get_or_compile_kernel
+from omlx.patches._shared_metal import get_or_compile_kernel, nax_available
 from omlx.patches._shared_metal import gpu_arch_class as _gpu_class
 from omlx.patches.module_cache import cached_per_module, stacked_weights
 
@@ -55,7 +55,6 @@ _WRITE_DISABLED = False
 # Prefill rows on the tensor units (hc_prefill_nax): three dispatches instead of
 # six, bit-identical.
 _NAX_DISABLED = False
-_NAX_AVAILABLE: bool | None = None
 _INJECT_DOT_HEADER = r"""
 template <typename T, int N, int bits>
 inline float _hc_inj_load(const device T* x, thread float* xt) {
@@ -1020,18 +1019,6 @@ def _tail(hc: int, hidden: int):
     return fn
 
 
-def _nax_available() -> bool:
-    global _NAX_AVAILABLE
-    if _NAX_AVAILABLE is None:
-        try:
-            from omlx.custom_kernels.nax import is_nax_available
-
-            _NAX_AVAILABLE = bool(is_nax_available())
-        except Exception:  # noqa: BLE001 - no tensor units: keep MLX's kernels
-            _NAX_AVAILABLE = False
-    return _NAX_AVAILABLE
-
-
 def _nax_layout_ok(module, width: int, inject) -> bool:
     """Whether the tensor-unit HC kernels support this module's layout."""
     return (
@@ -1048,7 +1035,7 @@ def _nax_layout_ok(module, width: int, inject) -> bool:
             )
         )
         and module.hidden_size % hc_prefill_nax.UP_COLS == 0
-        and _nax_available()
+        and nax_available()
     )
 
 
@@ -1676,7 +1663,7 @@ def _nax_dense_prefill_ok(rows: int, hc: int, hidden: int, lowrank: int) -> bool
         and hidden % hc_prefill_nax.UP_COLS == 0
         and lowrank % 32 == 0
         and hc_prefill_nax.plain_qmm_nax(rows, hc * hidden)
-        and _nax_available()
+        and nax_available()
     )
 
 

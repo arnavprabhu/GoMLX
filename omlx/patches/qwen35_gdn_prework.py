@@ -48,6 +48,7 @@ from ..sym_block_int import (
     sym_block_stacked_call,
 )
 from . import qwen35_gdn_verify_fused, row_exact_gemv
+from ._shared_metal import get_or_compile_kernel
 from .module_cache import cached_per_module, stacked_weights
 from .qwen35_oq_a8 import oq_a8_shared_linears
 from .qwen35_verify_qmm import is_row_exact_armed
@@ -57,6 +58,7 @@ logger = logging.getLogger(__name__)
 
 _PATCHED = False
 _ENGAGED_LOGGED = False
+_KERNEL_CACHE: dict[str, object] = {}
 _KERNEL = None
 _QWEN4_DECODE_KERNEL = None
 _QWEN4_NORM_GATE_KERNEL = None
@@ -575,12 +577,13 @@ _QWEN4_VERIFY_STATES_WRITE = """
 def _kernel():
     global _KERNEL
     if _KERNEL is None:
-        _KERNEL = mx.fast.metal_kernel(
-            name="omlx_qwen35_gdn_prework",
-            input_names=["qkv", "conv_state", "conv_w", "q_scale", "k_scale"],
-            output_names=["q_out", "k_out", "v_out", "conv_out"],
+        _KERNEL = get_or_compile_kernel(
+            _KERNEL_CACHE,
+            "omlx_qwen35_gdn_prework",
+            ["qkv", "conv_state", "conv_w", "q_scale", "k_scale"],
+            ["q_out", "k_out", "v_out", "conv_out"],
+            _SOURCE,
             header=_L2_SUM_HEADER,
-            source=_SOURCE,
         )
     return _KERNEL
 
@@ -625,9 +628,10 @@ def gdn_prework_fused(
 def _qwen4_decode_kernel():
     global _QWEN4_DECODE_KERNEL
     if _QWEN4_DECODE_KERNEL is None:
-        _QWEN4_DECODE_KERNEL = mx.fast.metal_kernel(
-            name="omlx_qwen4_gdn_decode_prework",
-            input_names=[
+        _QWEN4_DECODE_KERNEL = get_or_compile_kernel(
+            _KERNEL_CACHE,
+            "omlx_qwen4_gdn_decode_prework",
+            [
                 "qkv",
                 "conv_state",
                 "conv_w",
@@ -637,7 +641,7 @@ def _qwen4_decode_kernel():
                 "A_log",
                 "dt_bias",
             ],
-            output_names=[
+            [
                 "q_out",
                 "k_out",
                 "v_out",
@@ -645,8 +649,8 @@ def _qwen4_decode_kernel():
                 "g_out",
                 "beta_out",
             ],
+            _QWEN4_DECODE_SOURCE,
             header=_QWEN4_DECODE_HEADER,
-            source=_QWEN4_DECODE_SOURCE,
         )
     return _QWEN4_DECODE_KERNEL
 
@@ -741,9 +745,10 @@ def _qwen4_prefill_kernels():
     global _QWEN4_PREFILL_KERNELS
     if _QWEN4_PREFILL_KERNELS is None:
         _QWEN4_PREFILL_KERNELS = (
-            mx.fast.metal_kernel(
-                name="omlx_qwen4_gdn_prefill_prework",
-                input_names=[
+            get_or_compile_kernel(
+                _KERNEL_CACHE,
+                "omlx_qwen4_gdn_prefill_prework",
+                [
                     "qkv",
                     "conv_state",
                     "conv_w",
@@ -751,15 +756,16 @@ def _qwen4_prefill_kernels():
                     "k_scale",
                     "s_len",
                 ],
-                output_names=["q_out", "k_out", "v_out", "conv_out"],
+                ["q_out", "k_out", "v_out", "conv_out"],
+                _qwen4_prefill_prework_source(),
                 header=_L2_SUM_HEADER,
-                source=_qwen4_prefill_prework_source(),
             ),
-            mx.fast.metal_kernel(
-                name="omlx_qwen4_gdn_prefill_norm_gate",
-                input_names=["y", "z", "norm_w", "eps"],
-                output_names=["out"],
-                source=_qwen4_prefill_norm_gate_source(),
+            get_or_compile_kernel(
+                _KERNEL_CACHE,
+                "omlx_qwen4_gdn_prefill_norm_gate",
+                ["y", "z", "norm_w", "eps"],
+                ["out"],
+                _qwen4_prefill_norm_gate_source(),
             ),
         )
     return _QWEN4_PREFILL_KERNELS
@@ -886,11 +892,12 @@ def _qwen4_prefill(module, inputs, cache):
 def _qwen4_norm_gate_kernel():
     global _QWEN4_NORM_GATE_KERNEL
     if _QWEN4_NORM_GATE_KERNEL is None:
-        _QWEN4_NORM_GATE_KERNEL = mx.fast.metal_kernel(
-            name="omlx_qwen4_gdn_decode_norm_gate",
-            input_names=["y", "z", "norm_w", "eps"],
-            output_names=["out"],
-            source=_QWEN4_NORM_GATE_SOURCE,
+        _QWEN4_NORM_GATE_KERNEL = get_or_compile_kernel(
+            _KERNEL_CACHE,
+            "omlx_qwen4_gdn_decode_norm_gate",
+            ["y", "z", "norm_w", "eps"],
+            ["out"],
+            _QWEN4_NORM_GATE_SOURCE,
         )
     return _QWEN4_NORM_GATE_KERNEL
 
@@ -927,9 +934,10 @@ def _qwen4_decode_recurrence(q, k, v, g, beta, state):
 def _qwen4_decode_step_kernel():
     global _QWEN4_DECODE_STEP_KERNEL
     if _QWEN4_DECODE_STEP_KERNEL is None:
-        _QWEN4_DECODE_STEP_KERNEL = mx.fast.metal_kernel(
-            name="omlx_qwen4_gdn_decode_step",
-            input_names=[
+        _QWEN4_DECODE_STEP_KERNEL = get_or_compile_kernel(
+            _KERNEL_CACHE,
+            "omlx_qwen4_gdn_decode_step",
+            [
                 "qkv",
                 "z",
                 "b_in",
@@ -943,9 +951,9 @@ def _qwen4_decode_step_kernel():
                 "norm_w",
                 "eps",
             ],
-            output_names=["conv_out", "state_out", "out"],
+            ["conv_out", "state_out", "out"],
+            _QWEN4_DECODE_STEP_SOURCE,
             header=_QWEN4_DECODE_HEADER,
-            source=_QWEN4_DECODE_STEP_SOURCE,
         )
     return _QWEN4_DECODE_STEP_KERNEL
 
@@ -1032,15 +1040,16 @@ def qwen4_batch_decode_step_fused(
     [B, ...] states) in one launch."""
     global _QWEN4_BATCH_DECODE_STEP_KERNEL
     if _QWEN4_BATCH_DECODE_STEP_KERNEL is None:
-        _QWEN4_BATCH_DECODE_STEP_KERNEL = mx.fast.metal_kernel(
-            name="omlx_qwen4_gdn_batch_decode_step",
-            input_names=[
+        _QWEN4_BATCH_DECODE_STEP_KERNEL = get_or_compile_kernel(
+            _KERNEL_CACHE,
+            "omlx_qwen4_gdn_batch_decode_step",
+            [
                 "qkv", "z", "b_in", "a_in", "conv_state", "conv_w", "q_scale",
                 "A_log", "dt_bias", "state_in", "norm_w", "eps",
             ],
-            output_names=["conv_out", "state_out", "out"],
+            ["conv_out", "state_out", "out"],
+            _QWEN4_BATCH_DECODE_STEP_SOURCE,
             header=_QWEN4_DECODE_HEADER,
-            source=_QWEN4_BATCH_DECODE_STEP_SOURCE,
         )
     return _launch_qwen4_decode_step(
         _QWEN4_BATCH_DECODE_STEP_KERNEL, qkv.shape[0], qkv, z, b, a, conv_state, conv_w, q_scale,
@@ -1051,9 +1060,10 @@ def qwen4_batch_decode_step_fused(
 def _qwen4_verify_step_kernel(states: bool):
     kernel = _QWEN4_VERIFY_STEP_KERNELS.get(states)
     if kernel is None:
-        kernel = _QWEN4_VERIFY_STEP_KERNELS[states] = mx.fast.metal_kernel(
-            name="omlx_qwen4_gdn_verify_step" + ("_states" if states else ""),
-            input_names=[
+        kernel = _QWEN4_VERIFY_STEP_KERNELS[states] = get_or_compile_kernel(
+            _KERNEL_CACHE,
+            "omlx_qwen4_gdn_verify_step" + ("_states" if states else ""),
+            [
                 "proj",
                 "conv_state",
                 "conv_w",
@@ -1064,13 +1074,13 @@ def _qwen4_verify_step_kernel(states: bool):
                 "norm_w",
                 "eps",
             ],
-            output_names=["conv_out", "window", "state_out"]
+            ["conv_out", "window", "state_out"]
             + (["states"] if states else [])
             + ["out"],
-            header=_QWEN4_DECODE_HEADER,
-            source=_QWEN4_VERIFY_STEP_SOURCE.replace(
+            _QWEN4_VERIFY_STEP_SOURCE.replace(
                 "__STATES__", _QWEN4_VERIFY_STATES_WRITE if states else ""
             ),
+            header=_QWEN4_DECODE_HEADER,
         )
     return kernel
 

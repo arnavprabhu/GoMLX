@@ -411,19 +411,19 @@ struct BaseNAXFrag {
   }
 
   template <
+      bool double_a,
       typename CType,
       typename AType,
       typename BType,
-      bool transpose_a = false,
-      bool transpose_b = false>
-  METAL_FUNC static constexpr void mma(
-      thread dtype_frag_t<CType>& Cn0,
-      thread dtype_frag_t<CType>& Cn1,
-      const thread dtype_frag_t<AType>& A,
-      metal::bool_constant<transpose_a>,
-      const thread dtype_frag_t<BType>& Bn0,
-      const thread dtype_frag_t<BType>& Bn1,
-      metal::bool_constant<transpose_b>) {
+      bool transpose_a,
+      bool transpose_b>
+  METAL_FUNC static constexpr void _mma_impl(
+      thread dtype_frag_t<CType>& C0,
+      thread dtype_frag_t<CType>& C1,
+      const thread dtype_frag_t<AType>& A0,
+      const thread dtype_frag_t<AType>& A1,
+      const thread dtype_frag_t<BType>& B0,
+      const thread dtype_frag_t<BType>& B1) {
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
         16,
         32,
@@ -449,28 +449,51 @@ struct BaseNAXFrag {
 
     OMLX_NAX_UNROLL
     for (short i = 0; i < kElemsPerFrag; i++) {
-      ct_a[i] = A[i];
+      ct_a[i] = A0[i];
+      if constexpr (double_a) {
+        ct_a[kElemsPerFrag + i] = A1[i];
+      }
     }
 
     OMLX_NAX_UNROLL
     for (short i = 0; i < kElemsPerFrag; i++) {
-      ct_b[i] = Bn0[i];
-      ct_b[kElemsPerFrag + i] = Bn1[i];
+      ct_b[i] = B0[i];
+      if constexpr (!double_a) {
+        ct_b[kElemsPerFrag + i] = B1[i];
+      }
     }
 
     OMLX_NAX_UNROLL
     for (short i = 0; i < kElemsPerFrag; i++) {
-      ct_c[i] = Cn0[i];
-      ct_c[kElemsPerFrag + i] = Cn1[i];
+      ct_c[i] = C0[i];
+      ct_c[kElemsPerFrag + i] = C1[i];
     }
 
     gemm_op.run(ct_a, ct_b, ct_c);
 
     OMLX_NAX_UNROLL
     for (short i = 0; i < kElemsPerFrag; i++) {
-      Cn0[i] = ct_c[i];
-      Cn1[i] = ct_c[kElemsPerFrag + i];
+      C0[i] = ct_c[i];
+      C1[i] = ct_c[kElemsPerFrag + i];
     }
+  }
+
+  template <
+      typename CType,
+      typename AType,
+      typename BType,
+      bool transpose_a = false,
+      bool transpose_b = false>
+  METAL_FUNC static constexpr void mma(
+      thread dtype_frag_t<CType>& Cn0,
+      thread dtype_frag_t<CType>& Cn1,
+      const thread dtype_frag_t<AType>& A,
+      metal::bool_constant<transpose_a>,
+      const thread dtype_frag_t<BType>& Bn0,
+      const thread dtype_frag_t<BType>& Bn1,
+      metal::bool_constant<transpose_b>) {
+    _mma_impl<false, CType, AType, BType, transpose_a, transpose_b>(
+        Cn0, Cn1, A, A, Bn0, Bn1);
   }
 
   template <
@@ -487,53 +510,8 @@ struct BaseNAXFrag {
       metal::bool_constant<transpose_a>,
       const thread dtype_frag_t<BType>& B,
       metal::bool_constant<transpose_b>) {
-    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-        16,
-        32,
-        16,
-        transpose_a,
-        transpose_b,
-        true,
-        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
-
-    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> gemm_op;
-
-    auto ct_a =
-        gemm_op
-            .template get_left_input_cooperative_tensor<AType, BType, CType>();
-    auto ct_b =
-        gemm_op
-            .template get_right_input_cooperative_tensor<AType, BType, CType>();
-
-    auto ct_c = gemm_op.template get_destination_cooperative_tensor<
-        metal::remove_addrspace_t<decltype(ct_a)>,
-        metal::remove_addrspace_t<decltype(ct_b)>,
-        CType>();
-
-    OMLX_NAX_UNROLL
-    for (short i = 0; i < kElemsPerFrag; i++) {
-      ct_a[i] = Am0[i];
-      ct_a[kElemsPerFrag + i] = Am1[i];
-    }
-
-    OMLX_NAX_UNROLL
-    for (short i = 0; i < kElemsPerFrag; i++) {
-      ct_b[i] = B[i];
-    }
-
-    OMLX_NAX_UNROLL
-    for (short i = 0; i < kElemsPerFrag; i++) {
-      ct_c[i] = Cm0[i];
-      ct_c[kElemsPerFrag + i] = Cm1[i];
-    }
-
-    gemm_op.run(ct_a, ct_b, ct_c);
-
-    OMLX_NAX_UNROLL
-    for (short i = 0; i < kElemsPerFrag; i++) {
-      Cm0[i] = ct_c[i];
-      Cm1[i] = ct_c[kElemsPerFrag + i];
-    }
+    _mma_impl<true, CType, AType, BType, transpose_a, transpose_b>(
+        Cm0, Cm1, Am0, Am1, B, B);
   }
 };
 

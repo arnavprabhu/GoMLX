@@ -28,12 +28,14 @@ import mlx.core as mx
 from omlx.custom_kernels.nax import is_nax_available
 from omlx.custom_kernels.nax_skinny_qmm import split as _nax_split
 from omlx.custom_kernels.nax_tiles import NAX_TILE_HEADER
+from omlx.patches._shared_metal import get_or_compile_kernel
 
 from .packed_attention import _READ
 
 MAX_ROWS = 16
 ATTN_BLOCK_KEYS = 128
 MXFP8 = ("mxfp8", 8, 32)
+_KERNEL_CACHE: dict[str, object] = {}
 
 ACT_QUANT_HEADER = r"""
 constant float FP4_VALUES[16] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
@@ -636,11 +638,12 @@ _HEAD_BF16_SOURCE = _NAX_PROLOGUE + r"""
 def _pair_kernel(formats):
     header = _HEADER + _nax_role_macros(zip(("A", "B"), formats))
     tag = format_tag(formats)
-    return mx.fast.metal_kernel(
-        name=f"v41_decode_gemv_fp8_nax_{tag}",
-        input_names=["x", "wa", "sa", "ba", "wb", "sb", "bb"],
-        output_names=["ya", "yb"],
-        source=_GEMV_PAIR_SOURCE,
+    return get_or_compile_kernel(
+        _KERNEL_CACHE,
+        f"v41_decode_gemv_fp8_nax_{tag}",
+        ["x", "wa", "sa", "ba", "wb", "sb", "bb"],
+        ["ya", "yb"],
+        _GEMV_PAIR_SOURCE,
         header=header,
     )
 
@@ -649,22 +652,24 @@ def _pair_kernel(formats):
 def _wqb_kernel(fmt):
     header = _HEADER + _nax_role_macros((("W", fmt),))
     tag = format_tag((fmt,))
-    return mx.fast.metal_kernel(
-        name=f"v41_decode_wqb_rope_nax_{tag}",
-        input_names=["x", "w", "sc", "bi", "cosv", "sinv"],
-        output_names=["y"],
-        source=_WQB_ROPE_SOURCE,
+    return get_or_compile_kernel(
+        _KERNEL_CACHE,
+        f"v41_decode_wqb_rope_nax_{tag}",
+        ["x", "w", "sc", "bi", "cosv", "sinv"],
+        ["y"],
+        _WQB_ROPE_SOURCE,
         header=header,
     )
 
 
 @cache
 def _woa_kernel():
-    return mx.fast.metal_kernel(
-        name="v41_decode_woa_nax",
-        input_names=["x", "w", "sc"],
-        output_names=["yq"],
-        source=_WOA_SOURCE,
+    return get_or_compile_kernel(
+        _KERNEL_CACHE,
+        "v41_decode_woa_nax",
+        ["x", "w", "sc"],
+        ["yq"],
+        _WOA_SOURCE,
         header=_HEADER,
     )
 
@@ -673,33 +678,36 @@ def _woa_kernel():
 def _shared_down_kernel(fmt):
     header = _HEADER + _nax_role_macros((("S2", fmt),))
     tag = format_tag((fmt,))
-    return mx.fast.metal_kernel(
-        name=f"v41_decode_moe_down_shared_nax_{tag}",
-        input_names=["hqs", "partial", "sw2", "ss2", "sb2"],
-        output_names=["out"],
-        source=_SHARED_DOWN_SOURCE,
+    return get_or_compile_kernel(
+        _KERNEL_CACHE,
+        f"v41_decode_moe_down_shared_nax_{tag}",
+        ["hqs", "partial", "sw2", "ss2", "sb2"],
+        ["out"],
+        _SHARED_DOWN_SOURCE,
         header=header,
     )
 
 
 @cache
 def _swiglu_aq_kernel():
-    return mx.fast.metal_kernel(
-        name="v41_decode_swiglu_aq_nax",
-        input_names=["g_in", "u_in", "limit"],
-        output_names=["hqs"],
-        source=_SWIGLU_AQ_SOURCE,
+    return get_or_compile_kernel(
+        _KERNEL_CACHE,
+        "v41_decode_swiglu_aq_nax",
+        ["g_in", "u_in", "limit"],
+        ["hqs"],
+        _SWIGLU_AQ_SOURCE,
         header=_HEADER,
     )
 
 
 @cache
 def _head_bf16_kernel():
-    return mx.fast.metal_kernel(
-        name="v41_bf16_head_nax_fp32_output",
-        input_names=["x", "w"],
-        output_names=["y"],
-        source=_HEAD_BF16_SOURCE,
+    return get_or_compile_kernel(
+        _KERNEL_CACHE,
+        "v41_bf16_head_nax_fp32_output",
+        ["x", "w"],
+        ["y"],
+        _HEAD_BF16_SOURCE,
         header=_HEADER,
     )
 
@@ -1117,22 +1125,24 @@ _O_MERGE_LOCAL_SOURCE = r"""
 
 @cache
 def _attn_block_kernel():
-    return mx.fast.metal_kernel(
-        name="v41_decode_attn_block_nax",
-        input_names=["q_all", "window_all", "pooled_all", "wi_all", "ci_all", "meta_all", "scalep"],
-        output_names=["PV_all", "DEN_all", "BMAX_all"],
-        source=_ATTN_BLOCK_NAX_SOURCE,
+    return get_or_compile_kernel(
+        _KERNEL_CACHE,
+        "v41_decode_attn_block_nax",
+        ["q_all", "window_all", "pooled_all", "wi_all", "ci_all", "meta_all", "scalep"],
+        ["PV_all", "DEN_all", "BMAX_all"],
+        _ATTN_BLOCK_NAX_SOURCE,
         header=NAX_TILE_HEADER + _READ + ACT_QUANT_HEADER + _ATTN_BLOCK_KV_HELPER,
     )
 
 
 @cache
 def _o_merge_local_kernel():
-    return mx.fast.metal_kernel(
-        name="v41_decode_o_merge_local_nax",
-        input_names=["PV_all", "DEN_all", "BMAX_all", "sink", "meta_all", "cosv_all", "sinv_all"],
-        output_names=["oq_all"],
-        source=_O_MERGE_LOCAL_SOURCE,
+    return get_or_compile_kernel(
+        _KERNEL_CACHE,
+        "v41_decode_o_merge_local_nax",
+        ["PV_all", "DEN_all", "BMAX_all", "sink", "meta_all", "cosv_all", "sinv_all"],
+        ["oq_all"],
+        _O_MERGE_LOCAL_SOURCE,
         header=ACT_QUANT_HEADER,
     )
 

@@ -62,7 +62,7 @@ from __future__ import annotations
 import mlx.core as mx
 
 from omlx.patches._shared_metal import HC_TG_LOAD_HEADER as _TG_LOAD
-from omlx.patches._shared_metal import get_or_compile_kernel
+from omlx.patches._shared_metal import MPP_METAL_HEADER, get_or_compile_kernel
 
 from .hc_projection import _HEADER as _QDOT_HEADER
 
@@ -77,11 +77,7 @@ UP_COLS = 16
 # Each K step loads one quantization group's scale and bias.
 GROUP_SIZE = 64
 
-_NAX_HEADER = r"""
-#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
-
-using namespace metal;
-
+_NAX_HEADER = MPP_METAL_HEADER + r"""
 // ---- MLX quantized_nax.h: 8-bit-word packing -------------------------------
 template <int bits>
 inline constexpr short hcn_pack_factor() {
