@@ -430,7 +430,7 @@ async def verify_api_key(
     Checks the provided Bearer token against the main API key and all sub keys.
     Also accepts the x-api-key header as a fallback (Anthropic SDK compatibility).
     """
-    if _accepts_requests_without_key():
+    if _accepts_requests_without_key() and is_local_origin(request):
         return True
     if _server_state.api_key is None:
         raise HTTPException(status_code=401, detail="API key required")
@@ -474,15 +474,6 @@ async def verify_inference_api_key(
     if allows_unauthenticated_inference():
         return True
     return await verify_api_key(request, credentials)
-
-
-async def verify_mcp_api_key(
-    request: FastAPIRequest,
-    credentials: HTTPAuthorizationCredentials = Depends(security),
-) -> bool:
-    if _accepts_requests_without_key() and not is_local_origin(request):
-        raise HTTPException(status_code=401, detail="API key required")
-    return await verify_inference_api_key(request, credentials)
 
 
 def distributed_inference_enabled() -> bool:
@@ -850,7 +841,7 @@ from .api.mcp_routes import router as mcp_router
 from .api.mcp_routes import set_mcp_manager_getter
 
 set_mcp_manager_getter(get_mcp_manager)
-app.include_router(mcp_router, dependencies=[Depends(verify_mcp_api_key)])
+app.include_router(mcp_router, dependencies=[Depends(verify_inference_api_key)])
 
 # Include web search routes (chat UI built-in web_search / fetch_url tools)
 from .api.websearch_routes import router as websearch_router
