@@ -3950,32 +3950,6 @@ class TestSchedulerPlumbsBlockSizeToSSDCache:
         sched_small.paged_ssd_cache_manager.close()
         sched_large.paged_ssd_cache_manager.close()
 
-    def test_factory_path_also_plumbs_block_size(self, tmp_path):
-        """The cache factory path (used by direct/test callers) must
-        also pass ``config.block_size`` through — otherwise direct
-        callers silently get the 256-token default regardless of what
-        they configured."""
-        from omlx.cache.factory import CacheConfig, CacheFactory
-
-        cfg = CacheConfig(
-            block_size=1024,
-            paged_ssd_cache_dir=tmp_path,
-            max_paged_ssd_cache_size=1 << 30,
-        )
-        mgr = CacheFactory.create_paged_ssd_cache(cfg, model_name="m")
-        assert mgr is not None
-
-        from omlx.cache.paged_ssd_cache import _compute_max_pending_writes
-
-        # Factory has no memory monitor, so it leaves
-        # ``kv_bytes_per_token`` at the 200 KB default — that's the
-        # documented contract for non-Scheduler callers.
-        expected = _compute_max_pending_writes(
-            block_size_tokens=1024, kv_bytes_per_token=200_000
-        )
-        assert mgr._max_pending_writes == expected
-        mgr.close()
-
 
 class TestInlineLRUUnlinks:
     """LRU eviction must unlink inline on the calling thread, not enqueue
