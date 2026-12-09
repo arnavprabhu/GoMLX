@@ -434,10 +434,6 @@ class BlockAwarePrefixCache(CacheManager):
         self._mtp_prefix_snapshots: OrderedDict[bytes, tuple[int, Any]] = OrderedDict()
         self._mtp_prefix_snapshot_lock = threading.RLock()
 
-        # Callback for restoring cold blocks (deprecated in paged SSD-only mode)
-        # Kept for API compatibility
-        self._cold_restore_callback: Callable[[int, bytes], bool] | None = None
-
         # Statistics
         self._hits = 0
         self._misses = 0
@@ -824,69 +820,6 @@ class BlockAwarePrefixCache(CacheManager):
             and self._canonical_layer_cache_types(metadata.layer_cache_types)
             == self._canonical_layer_cache_types(layer_cache_types)
         )
-
-    def _detect_window_padding_from_blocks(
-        self,
-        block_ids: list[int],
-    ) -> ModelCacheConfig | None:
-        """Detect if blocks contain RotatingKVCache data and build config for padding.
-
-        Checks block metadata from SSD to determine if the cached model uses
-        RotatingKVCache layers. If so, builds a ModelCacheConfig with window_size
-        for use with _apply_window_padding().
-
-        Args:
-            block_ids: List of block IDs to check
-
-        Returns:
-            ModelCacheConfig if RotatingKVCache detected, None otherwise
-        """
-        if not block_ids or self.paged_ssd_cache is None:
-            return None
-
-        first_block = self.paged_cache.allocated_blocks.get(block_ids[0])
-        if not first_block or not first_block.block_hash:
-            return None
-
-        _, metadata = self.paged_ssd_cache.load_block_with_metadata(
-            first_block.block_hash
-        )
-        if not metadata:
-            return None
-
-        layer_cache_types = metadata.get("layer_cache_types")
-        # Note: CacheList layers containing RotatingKVCache sub-caches do NOT need
-        # window padding. CacheList uses last-block-only storage with reject-on-partial
-        # strategy, so the sliding window state is either fully restored (exact match)
-        # or the entire cache is rejected (partial match).
-        if not layer_cache_types or not any(
-            CacheTypeRegistry.is_rotating_family(t) for t in layer_cache_types
-        ):
-            return None
-
-        model_cache_config = ModelCacheConfig.from_type_list(
-            layer_cache_types, model_name=""
-        )
-
-        # Extract window_size from layer meta_states
-        layer_meta_states = metadata.get("layer_meta_states", [])
-        max_window_size = 0
-        for idx, meta in enumerate(layer_meta_states):
-            if not meta or len(meta) < 2:
-                continue
-            # Check if this layer is RotatingKVCache
-            if idx < len(layer_cache_types) and CacheTypeRegistry.is_rotating_family(
-                layer_cache_types[idx]
-            ):
-                # RotatingKVCache meta_state: (keep, max_size, offset, _idx)
-                window_size = int(meta[1])
-                if window_size > max_window_size:
-                    max_window_size = window_size
-
-        if max_window_size > 0:
-            model_cache_config._max_window_size = max_window_size
-
-        return model_cache_config
 
     def fetch_cache(
         self,
@@ -3065,79 +2998,6 @@ class BlockAwarePrefixCache(CacheManager):
 
         return mx.array(tensor)
 
-    def _apply_window_padding(
-        self,
-        matched_blocks: int,
-        model_cache_config: ModelCacheConfig | None = None,
-    ) -> int:
-        """Calculate safe restore limit with window padding for hybrid models.
-
-        For models with RotatingKVCache (sliding window attention), we need to
-        ensure the sliding window is fully populated when generation starts.
-        This means restoring fewer blocks and reprocessing the padding tokens.
-
-        Example (Gemma3: window_size=1024, block_size=256):
-            16 blocks matched -> restore 12 blocks (padding 4 blocks)
-            The 4 padding blocks (1024 tokens) will be reprocessed to fill
-            the RotatingKVCache sliding window.
-
-        Args:
-            matched_blocks: Number of matched cache blocks
-            model_cache_config: Model cache configuration
-
-        Returns:
-            Number of blocks to actually restore (may be less than matched_blocks)
-        """
-        if model_cache_config is None or not model_cache_config.has_rotating_layers():
-            return matched_blocks
-
-        window_size = model_cache_config.get_max_window_size()
-        if window_size <= 0:
-            return matched_blocks
-
-        padding_blocks = math.ceil(window_size / self.block_size)
-        blocks_to_restore = max(0, matched_blocks - padding_blocks)
-
-        if blocks_to_restore < matched_blocks:
-            logger.debug(
-                f"Window padding: {matched_blocks} blocks matched, "
-                f"restoring {blocks_to_restore} blocks "
-                f"(padding {padding_blocks} blocks for window_size={window_size})"
-            )
-
-        return blocks_to_restore
-
-    def get_cache_for_generation(
-        self,
-        request_id: str,
-    ) -> tuple[list[Any] | None, bool]:
-        """
-        Get cache data for generation, loading from paged SSD if needed.
-
-        In paged SSD-only mode, cache data is always loaded from paged SSD via
-        reconstruct_cache().
-
-        Args:
-            request_id: Request identifier
-
-        Returns:
-            Tuple of (cache_data, was_loaded_from_ssd)
-        """
-        entry = self._request_tables.get(request_id)
-        if not entry:
-            return None, False
-
-        # Get blocks with COW
-        _, was_copied = self.paged_cache.get_blocks_for_generation(entry.block_table)
-
-        # In paged SSD-only mode, always reconstruct from paged SSD
-        cache_data = self.reconstruct_cache(entry.block_table)
-        if cache_data is None:
-            return None, False
-
-        entry.last_access = time.time()
-        return cache_data, True
-
     def release_cache(self, request_id: str) -> None:
         """
         Release cache blocks for a completed request.
@@ -3170,44 +3030,6 @@ class BlockAwarePrefixCache(CacheManager):
         entry = self._request_tables.pop(request_id, None)
         if entry:
             logger.debug(f"Cleared request entry for {request_id} (blocks retained)")
-
-    def fork_cache(
-        self,
-        source_request_id: str,
-        new_request_id: str,
-    ) -> BlockTable | None:
-        """
-        Fork cache from one request to another (COW).
-
-        In paged SSD-only mode, cache data is always on paged SSD, so we just
-        increment reference counts for the blocks.
-
-        Args:
-            source_request_id: Source request ID
-            new_request_id: New request ID
-
-        Returns:
-            Forked BlockTable, or None if source not found
-        """
-        source_entry = self._request_tables.get(source_request_id)
-        if not source_entry:
-            return None
-
-        # Fork block table (increments ref counts)
-        forked_table = self.paged_cache.fork_block_table(
-            source_entry.block_table,
-            new_request_id,
-        )
-
-        # Create new entry (cache data is on paged SSD)
-        self._request_tables[new_request_id] = BlockCacheEntry(
-            block_table=forked_table,
-            last_access=time.time(),
-        )
-
-        logger.debug(f"Forked cache: {source_request_id} -> {new_request_id}")
-
-        return forked_table
 
     def preload_blocks(self, block_table: BlockTable) -> int:
         """
@@ -5320,22 +5142,6 @@ class BlockAwarePrefixCache(CacheManager):
         self.paged_cache.clear()
         self.reset_stats()
         return cleared_count
-
-    def set_cold_restore_callback(
-        self,
-        callback: Callable[[int, bytes], bool] | None,
-    ) -> None:
-        """
-        Set callback for restoring cold blocks.
-
-        The callback is invoked when reconstruct_cache() encounters a cold block
-        that needs to be restored from paged SSD.
-
-        Args:
-            callback: Function with signature (block_id: int, block_hash: bytes) -> bool
-                      Returns True if restoration was successful.
-        """
-        self._cold_restore_callback = callback
 
     def __len__(self) -> int:
         """Return number of active request entries."""
