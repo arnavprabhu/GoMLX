@@ -4,11 +4,17 @@ from __future__ import annotations
 
 import base64
 import importlib.util
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+
+pytestmark = pytest.mark.skipif(
+    shutil.which("ruff") is None,
+    reason="ruff is not installed",
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT_PATH = REPO_ROOT / ".github" / "scripts" / "minimalism_check.py"

@@ -127,8 +127,11 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install Ruff
-        run: python -m pip install --quiet "ruff>=0.1.0"
+      - name: Install Ruff and pytest
+        run: python -m pip install --quiet "ruff>=0.1.0" "pytest>=7.0.0,<9.2"
+
+      - name: Run minimalism check unit tests
+        run: python -m pytest --noconftest tests/test_minimalism_check.py
 
       - name: Run diff-scoped lint and minimalism report
         id: check
