@@ -843,6 +843,7 @@ def convert_internal_to_anthropic_response(
     thinking: str | None = None,
     cached_tokens: int = 0,
     request_uses_cache_control: bool = False,
+    stop_sequence: str | None = None,
 ) -> MessagesResponse:
     """
     Convert internal output to Anthropic MessagesResponse.
@@ -917,7 +918,12 @@ def convert_internal_to_anthropic_response(
         content.append(ContentBlockText(type="text", text=""))
 
     # Map finish reason to stop reason
-    stop_reason = map_finish_reason_to_stop_reason(finish_reason, bool(tool_calls))
+    stop_reason = map_finish_reason_to_stop_reason(
+        finish_reason, bool(tool_calls), stop_sequence=stop_sequence
+    )
+    resolved_stop_sequence = (
+        stop_sequence if stop_reason == "stop_sequence" and stop_sequence else None
+    )
 
     # Anthropic's three input-side fields are a disjoint partition of the
     # prompt and only carry non-zero values when the request opted into
@@ -939,6 +945,7 @@ def convert_internal_to_anthropic_response(
         model=model,
         content=content,
         stop_reason=stop_reason,
+        stop_sequence=resolved_stop_sequence,
         usage=AnthropicUsage(
             input_tokens=input_display,
             output_tokens=completion_tokens,
@@ -949,17 +956,20 @@ def convert_internal_to_anthropic_response(
 
 
 def map_finish_reason_to_stop_reason(
-    finish_reason: str | None, has_tool_calls: bool
+    finish_reason: str | None,
+    has_tool_calls: bool,
+    stop_sequence: str | None = None,
 ) -> str | None:
     """
     Map internal finish_reason to Anthropic stop_reason.
 
-    Internal: "stop", "length", "tool_calls"
+    Internal: "stop", "length", "tool_calls", "stop_sequence"
     Anthropic: "end_turn", "max_tokens", "stop_sequence", "tool_use"
 
     Args:
         finish_reason: Internal finish reason
         has_tool_calls: Whether the response contains tool calls
+        stop_sequence: Matched stop sequence string, if any
 
     Returns:
         Anthropic stop_reason
@@ -974,10 +984,14 @@ def map_finish_reason_to_stop_reason(
     if finish_reason is None:
         return None
 
+    if finish_reason == "stop_sequence" or (finish_reason == "stop" and stop_sequence):
+        return "stop_sequence"
+
     mapping = {
         "stop": "end_turn",
         "length": "max_tokens",
         "tool_calls": "tool_use",
+        "stop_sequence": "stop_sequence",
     }
 
     return mapping.get(finish_reason, "end_turn")

@@ -630,6 +630,143 @@ class TestAnthropicStreamingEvents:
         # Model should be in message_start event
         assert "claude-3-opus" in result
 
+    def test_format_response_propagates_stop_sequence(self, adapter):
+        """Non-streaming adapter forwards matched stop_sequence and respects precedence."""
+        request = MessagesRequest(
+            model="claude-3-sonnet",
+            max_tokens=1024,
+            messages=[AnthropicMessage(role="user", content="Hello")],
+        )
+
+        stopped = adapter.format_response(
+            InternalResponse(
+                text="Answer",
+                finish_reason="stop",
+                stop_sequence="###",
+                prompt_tokens=5,
+                completion_tokens=2,
+            ),
+            request,
+        )
+        assert stopped.stop_reason == "stop_sequence"
+        assert stopped.stop_sequence == "###"
+
+        truncated = adapter.format_response(
+            InternalResponse(
+                text="Answer",
+                finish_reason="length",
+                stop_sequence="###",
+                prompt_tokens=5,
+                completion_tokens=2,
+            ),
+            request,
+        )
+        assert truncated.stop_reason == "max_tokens"
+        assert truncated.stop_sequence is None
+
+    def test_format_stream_chunk_emits_stop_sequence_in_message_delta(self, adapter):
+        """Streaming adapter emits stop_reason='stop_sequence' and stop_sequence in message_delta."""
+        request = MessagesRequest(
+            model="claude-3-sonnet",
+            max_tokens=1024,
+            messages=[AnthropicMessage(role="user", content="Hello")],
+        )
+
+        adapter.format_stream_chunk(StreamChunk(text="Answer", is_first=True), request)
+        last = adapter.format_stream_chunk(
+            StreamChunk(
+                text="",
+                finish_reason="stop",
+                stop_sequence="###",
+                is_last=True,
+                completion_tokens=4,
+            ),
+            request,
+        )
+
+        delta_events = [
+            json.loads(block.split("data: ", 1)[1])
+            for block in last.strip().split("\n\n")
+            if block.startswith("event: message_delta\n")
+        ]
+        assert len(delta_events) == 1
+        assert delta_events[0]["delta"] == {
+            "stop_reason": "stop_sequence",
+            "stop_sequence": "###",
+        }
+
+    @pytest.mark.asyncio
+    async def test_stream_anthropic_messages_emits_matched_stop_sequence(self):
+        """stream_anthropic_messages forwards matched_stop_sequence to message_delta."""
+        from omlx.engine.base import GenerationOutput
+        from omlx.server import stream_anthropic_messages
+
+        class _FakeEngine:
+            tokenizer = None
+
+            def __init__(self, chunks):
+                self._chunks = chunks
+
+            async def stream_chat(self, messages, **kwargs):
+                for chunk in self._chunks:
+                    yield chunk
+
+        request = MessagesRequest(
+            model="test-model",
+            max_tokens=64,
+            messages=[AnthropicMessage(role="user", content="Hi")],
+            stop_sequences=["STOP_HERE"],
+            stream=True,
+        )
+
+        engine = _FakeEngine(
+            [
+                GenerationOutput(
+                    text="Hello",
+                    new_text="Hello",
+                    prompt_tokens=4,
+                    completion_tokens=2,
+                    finished=True,
+                    finish_reason="stop",
+                    matched_stop_sequence="STOP_HERE",
+                )
+            ]
+        )
+        events = [
+            ev
+            async for ev in stream_anthropic_messages(
+                engine, [{"role": "user", "content": "Hi"}], request
+            )
+        ]
+        delta_events = [
+            json.loads(ev.split("data: ", 1)[1])
+            for ev in events
+            if ev.startswith("event: message_delta\n")
+        ]
+        assert len(delta_events) == 1
+        assert delta_events[0]["delta"] == {
+            "stop_reason": "stop_sequence",
+            "stop_sequence": "STOP_HERE",
+        }
+
+        empty_engine = _FakeEngine([])
+        empty_events = [
+            ev
+            async for ev in stream_anthropic_messages(
+                empty_engine, [{"role": "user", "content": "Hi"}], request
+            )
+        ]
+        empty_deltas = [
+            json.loads(ev.split("data: ", 1)[1])
+            for ev in empty_events
+            if ev.startswith("event: message_delta\n")
+        ]
+        assert len(empty_deltas) == 1
+        assert empty_deltas[0]["delta"] == {
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+        }
+
 
 class TestAnthropicToolUseConversion:
     """Tests for tool_use block conversion in convert_anthropic_to_internal (issue #159)."""

@@ -117,6 +117,7 @@ class AnthropicAdapter(BaseAdapter):
             completion_tokens=response.completion_tokens,
             model=request.model,
             tool_calls=response.tool_calls,
+            stop_sequence=response.stop_sequence,
         )
 
     def format_stream_chunk(
@@ -187,13 +188,20 @@ class AnthropicAdapter(BaseAdapter):
             if self._open_block_type is not None:
                 events.append(create_content_block_stop_event(self._block_index))
                 self._open_block_type = None
+            stop_reason = map_finish_reason_to_stop_reason(
+                chunk.finish_reason,
+                self._seen_tool_use or bool(chunk.tool_call_delta),
+                stop_sequence=chunk.stop_sequence,
+            )
             events.append(
                 create_message_delta_event(
-                    stop_reason=map_finish_reason_to_stop_reason(
-                        chunk.finish_reason,
-                        self._seen_tool_use or bool(chunk.tool_call_delta),
-                    ),
+                    stop_reason=stop_reason,
                     output_tokens=chunk.completion_tokens,
+                    stop_sequence=(
+                        chunk.stop_sequence
+                        if stop_reason == "stop_sequence" and chunk.stop_sequence
+                        else None
+                    ),
                 )
             )
             events.append(create_message_stop_event())

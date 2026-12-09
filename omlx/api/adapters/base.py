@@ -72,6 +72,7 @@ class InternalResponse:
     # Generated content
     text: str
     finish_reason: Optional[str] = None
+    stop_sequence: Optional[str] = None
     reasoning_content: Optional[str] = None
 
     # Token counts
@@ -94,6 +95,7 @@ class StreamChunk:
     text: str = ""
     reasoning_content: Optional[str] = None
     finish_reason: Optional[str] = None
+    stop_sequence: Optional[str] = None
     tool_call_delta: Optional[Dict[str, Any]] = None
     is_first: bool = False
     is_last: bool = False
