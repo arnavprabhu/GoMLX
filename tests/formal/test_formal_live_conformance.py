@@ -177,13 +177,22 @@ def test_live_bug_04_shared_hot_cache_budget():
     assert (owner, b"new") not in fit_victims
     assert fit_victims == [(owner, b"old")]
 
-    # 4) Fitting child block with parent_hash=b"b1" must evict parent fallback, never self-evict
+    # 4) Fitting child block preserves prefix-chain reachability:
+    #    - When only its ancestor is cached, evict the tail (b2) so root b1 stays reachable.
+    #    - When an unrelated older leaf exists, evict that leaf and keep chain b1 -> b2.
     child_budget = SharedHotCacheBudget(max_bytes)
     child_budget.put(owner, b"b1", 60, parent_hash=None)
     child_victims = child_budget.put(owner, b"b2", 60, parent_hash=b"b1")
     assert child_budget.total_bytes == 60 <= max_bytes
-    assert (owner, b"b2") not in child_victims, "Fitting child block must never self-evict"
-    assert child_victims == [(owner, b"b1")]
+    assert child_victims == [(owner, b"b2")]
+
+    chain_budget = SharedHotCacheBudget(max_bytes)
+    chain_budget.put(owner, b"unrelated", 50, parent_hash=None)
+    chain_budget.put(owner, b"b1", 40, parent_hash=None)
+    chain_victims = chain_budget.put(owner, b"b2", 40, parent_hash=b"b1")
+    assert chain_budget.total_bytes == 80 <= max_bytes
+    assert (owner, b"b2") not in chain_victims
+    assert chain_victims == [(owner, b"unrelated")]
 
     # 5) Multi-owner colliding block_hash must evict the other owner's entry to stay within max_bytes
     other_owner = SimpleNamespace(
