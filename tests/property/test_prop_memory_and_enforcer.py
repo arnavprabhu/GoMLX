@@ -144,6 +144,9 @@ class MemoryEnforcerPressureStateMachine(RuleBasedStateMachine):
         )
         self.enforcer._running = True
         self.ceiling = self.enforcer.get_final_ceiling()
+        self.abort_limit = self.enforcer._get_abort_limit_bytes()
+        self.enforcer._get_hard_limit_bytes = lambda: self.ceiling
+        self.enforcer._get_abort_limit_bytes = lambda: self.abort_limit
         self.enforcer._current_usage_bytes = lambda: self.usage_bytes
         self.enforcer._hot_cache_used_bytes = lambda: self.hot_bytes
         self.enforcer._pool_bytes = lambda: self.pool_bytes
@@ -190,19 +193,23 @@ class MemoryEnforcerPressureStateMachine(RuleBasedStateMachine):
         self.usage_bytes = int(self.ceiling * usage_ratio)
         self.hot_bytes = min(self.usage_bytes, int(self.ceiling * hot_ratio))
         self.pool_bytes = min(self.usage_bytes - self.hot_bytes, int(self.ceiling * pool_ratio))
-        abort_limit = self.enforcer._get_abort_limit_bytes()
-        drainable = self.hot_bytes + self.pool_bytes
-        could_avoid_emergency = (self.usage_bytes - drainable) <= abort_limit
+        ceiling = self.ceiling
+        soft = int(ceiling * self.enforcer._soft_threshold)
+        hard = int(ceiling * self.enforcer._hard_threshold)
+        emergency_limit = self.abort_limit if self.abort_limit > 0 else ceiling
+        max_hot_freed = (
+            min(self.hot_bytes, max(0, self.usage_bytes - soft))
+            if self.usage_bytes >= hard
+            else 0
+        )
+        could_avoid_emergency = (self.usage_bytes - max_hot_freed) < emergency_limit
         guaranteed_emergency = (
             self.usage_bytes - self.hot_bytes
-            >= abort_limit + pme._EMERGENCY_OVER_CEILING_MARGIN_BYTES
+            >= emergency_limit + pme._EMERGENCY_OVER_CEILING_MARGIN_BYTES
         )
 
         self._loop.run_until_complete(self.enforcer._check_and_enforce())
 
-        ceiling = self.enforcer._get_hard_limit_bytes()
-        soft = int(ceiling * self.enforcer._soft_threshold)
-        hard = int(ceiling * self.enforcer._hard_threshold)
         if self.usage_bytes < soft:
             assert self.enforcer.get_pressure_level() == "ok"
             assert self.enforcer._pressure_reclaim_grace_polls == 0
