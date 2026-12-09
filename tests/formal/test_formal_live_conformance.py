@@ -675,3 +675,119 @@ def test_live_inv_q21_q22_sym_moe_nax_verify8_and_rmsnorm_a8():
             / mx.sqrt(mx.mean(ref.astype(mx.float32) ** 2))
         )
         assert rel < 0.02
+
+
+def test_live_inv_srv_01_non_diffusion_decode_speed_denominator():
+    """INV-SRV-01 live: Z3-synthesized timings verify _record_generation_metrics uses gen_duration."""
+    from omlx.server import _record_generation_metrics
+    from omlx.server_metrics import reset_server_metrics
+
+    s = z3.Solver()
+    prefill_ms, decode_ms, tokens = z3.Ints("prefill_ms decode_ms tokens")
+    s.add(prefill_ms >= 500, prefill_ms <= 5000)
+    s.add(decode_ms >= 100, decode_ms <= 2000)
+    s.add(tokens >= 10, tokens <= 500)
+    m = assert_sat_counterexample(s, "INV-SRV-01-live-synth")
+
+    prefill_s = eval_int(m, prefill_ms) / 1000.0
+    decode_s = eval_int(m, decode_ms) / 1000.0
+    comp_tokens = eval_int(m, tokens)
+    start_t = 500.0
+    first_t = start_t + prefill_s
+    end_t = first_t + decode_s
+
+    reset_server_metrics()
+    with patch("omlx.server.time.perf_counter", return_value=end_t):
+        total_dur, _pf, gen_dur, ttft, tps = _record_generation_metrics(
+            SimpleNamespace(is_diffusion_model=False),
+            prompt_tokens=100,
+            completion_tokens=comp_tokens,
+            cached_tokens=0,
+            start_time=start_t,
+            first_token_time=first_t,
+            resolved_model="live-llm",
+        )
+    assert ttft == pytest.approx(prefill_s)
+    assert gen_dur == pytest.approx(decode_s)
+    assert tps == pytest.approx(comp_tokens / decode_s)
+    assert tps > comp_tokens / total_dur
+
+
+def test_live_inv_srv_02_responses_tool_only_stream_ttft():
+    """INV-SRV-02 live: Z3-synthesized tool-only Responses stream records accurate first_token_time."""
+    from omlx.api.responses_models import ResponsesRequest
+    from omlx.server import stream_responses_api
+    from omlx.server_metrics import reset_server_metrics
+
+    s = z3.Solver()
+    prefill_ms, tail_ms = z3.Ints("prefill_ms tail_ms")
+    s.add(prefill_ms >= 100, prefill_ms <= 3000)
+    s.add(tail_ms >= 200, tail_ms <= 4000)
+    m = assert_sat_counterexample(s, "INV-SRV-02-live-synth")
+
+    start_t = 200.0
+    first_tok_at = start_t + eval_int(m, prefill_ms) / 1000.0
+    end_t = first_tok_at + eval_int(m, tail_ms) / 1000.0
+
+    recorded: list[dict] = []
+
+    def fake_record(*args, **kwargs):
+        recorded.append(kwargs)
+        ft = kwargs["first_token_time"]
+        ttft = (ft - start_t) if ft is not None else (end_t - start_t)
+        return (end_t - start_t, ttft, end_t - (ft or start_t), ttft, 10.0)
+
+    tool_chunk = SimpleNamespace(
+        new_text="",
+        text="",
+        tool_calls=[
+            SimpleNamespace(id="call_z3", name="lookup", arguments='{"q":"test"}')
+        ],
+        prompt_tokens=64,
+        completion_tokens=8,
+        cached_tokens=0,
+        finish_reason="tool_calls",
+        finished=True,
+        first_token_at=first_tok_at,
+        generated_at=first_tok_at + 0.05,
+    )
+
+    class _Engine:
+        model_name = "live-llm"
+        model_type = "llama"
+        is_diffusion_model = False
+        supports_native_response_format = False
+        tokenizer = SimpleNamespace(
+            think_start=None,
+            think_end=None,
+            tool_call_start=None,
+            tool_call_end=None,
+        )
+
+        async def stream_chat(self, **kwargs):
+            yield tool_chunk
+
+    reset_server_metrics()
+    req = ResponsesRequest(model="live-llm", input="run tool", stream=True)
+
+    async def _run():
+        with (
+            patch("omlx.server._record_generation_metrics", side_effect=fake_record),
+            patch("omlx.server.time.perf_counter", return_value=end_t),
+        ):
+            return [
+                ev
+                async for ev in stream_responses_api(
+                    _Engine(),
+                    [{"role": "user", "content": "run tool"}],
+                    req,
+                    "live-llm",
+                    start_t,
+                )
+            ]
+
+    events = asyncio.run(_run())
+    assert events
+    assert len(recorded) == 1
+    assert recorded[0]["first_token_time"] == pytest.approx(first_tok_at)
+    assert recorded[0]["first_token_time"] - start_t < end_t - start_t
