@@ -63,7 +63,7 @@ def _strip_allowed_attribution(rel_path: str, text: str) -> str:
         kept: list[str] = []
         in_acknowledgments = False
         for idx, line in enumerate(lines, start=1):
-            if line.strip() == "## Acknowledgments":
+            if line.strip() in {"## Acknowledgments", "## License & Acknowledgments"}:
                 in_acknowledgments = True
             if in_acknowledgments:
                 continue
@@ -176,7 +176,7 @@ class TestReadmeAndPackagingIdentity:
     def test_readme_puts_gomlx_source_and_homebrew_first_and_keeps_attribution(self):
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         install_pos = readme.index("## Install")
-        source_pos = readme.index("### From Source (GoMLX)", install_pos)
+        source_pos = readme.index("### From Source", install_pos)
         homebrew_pos = readme.index("### Homebrew", install_pos)
         macos_pos = readme.index("### macOS App", install_pos)
 
@@ -185,9 +185,9 @@ class TestReadmeAndPackagingIdentity:
         assert "git clone https://github.com/arnavprabhu/GoMLX.git" in readme
 
         # Explicit upstream attribution must remain intact.
-        assert "**Credit to upstream oMLX:**" in readme
+        assert "Built on **[jundot/omlx](https://github.com/jundot/omlx)**" in readme
         assert "https://github.com/jundot/omlx" in readme
-        assert "## Acknowledgments" in readme
+        assert "## License & Acknowledgments" in readme
 
     def test_formula_points_to_gomlx(self):
         formula = (REPO_ROOT / "Formula" / "omlx.rb").read_text(encoding="utf-8")

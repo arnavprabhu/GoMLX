@@ -1744,7 +1744,11 @@ Example directory structure:
         choices=(
             "w8s",
             "w6s",
+            "w5n",
             "w4s",
+            "w4n",
+            "w3n",
+            "w2n",
             "hybrid_w6_w4",
             "hybrid_w8_w4",
             "moe_w6_w4",
@@ -1752,8 +1756,12 @@ Example directory structure:
             "dense_w6s",
             "dense_w8s",
             "auto_45",
+            "auto_47",
             "auto_50",
             "auto_60",
+            "v4_2bpw",
+            "v4_4bpw",
+            "v4_8bpw",
         ),
         default="w6s",
         help="Quantization preset (default: w6s)",
@@ -1781,7 +1789,13 @@ Example directory structure:
     quantize_parser.add_argument(
         "--hessian-refine",
         action="store_true",
-        help="Run calibration Hessian collection and coordinate-descent rounding refinement",
+        help="Run calibration Hessian / 4-stage GPTAQ + W4 RMSNorm scaling refinement",
+    )
+    quantize_parser.add_argument(
+        "--target-bpw",
+        type=float,
+        default=None,
+        help="Adaptive YAQA Fisher bit-budget target in bits-per-weight (e.g. 4.5, 4.71, 5.2)",
     )
     quantize_parser.add_argument(
         "--streaming",
@@ -1838,6 +1852,7 @@ Example directory structure:
                 include_quantized=args.include_quantized,
                 quantize_experts=args.quantize_experts,
                 hessian_refine=args.hessian_refine,
+                target_bpw=args.target_bpw,
                 streaming=args.streaming,
                 preserve_mtp=not args.no_preserve_mtp,
             )
