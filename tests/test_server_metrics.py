@@ -7,7 +7,12 @@ from pathlib import Path
 
 import pytest
 
-from omlx.server_metrics import ServerMetrics, get_server_metrics, reset_server_metrics
+from omlx.server_metrics import (
+    ServerMetrics,
+    classify_route_group,
+    get_server_metrics,
+    reset_server_metrics,
+)
 
 
 class TestServerMetrics:
@@ -190,6 +195,7 @@ class TestServerMetrics:
             "avg_prefill_tps",
             "avg_generation_tps",
             "uptime_seconds",
+            "reliability",
         }
         assert set(snapshot.keys()) == expected_fields
 
@@ -506,6 +512,183 @@ class TestServerMetricsSingleton:
         assert m1 is not m2
         snapshot = m2.get_snapshot()
         assert snapshot["total_tokens_served"] == 0
+
+
+class TestReliabilityMetrics:
+    """Tests for bounded session reliability counters in ServerMetrics."""
+
+    def test_classify_route_group(self):
+        assert classify_route_group("/v1/chat/completions") == "chat"
+        assert classify_route_group("/v1/completions") == "completions"
+        assert classify_route_group("/v1/messages") == "messages"
+        assert classify_route_group("/v1/messages/count_tokens") == "messages"
+        assert classify_route_group("/v1/responses") == "responses"
+        assert classify_route_group("/v1/responses/resp_123") == "responses"
+        assert classify_route_group("/v1/models") == "other"
+        assert classify_route_group("/admin/api/login") == "other"
+        assert classify_route_group("/v1/chat_unknown") == "other"
+
+    def test_initial_reliability_snapshot(self):
+        metrics = ServerMetrics()
+        rel = metrics.get_snapshot()["reliability"]
+
+        assert rel == {
+            "http_errors": {
+                "total": 0,
+                "4xx": 0,
+                "5xx": 0,
+                "by_route": {
+                    "chat": {"4xx": 0, "5xx": 0},
+                    "completions": {"4xx": 0, "5xx": 0},
+                    "messages": {"4xx": 0, "5xx": 0},
+                    "responses": {"4xx": 0, "5xx": 0},
+                    "other": {"4xx": 0, "5xx": 0},
+                },
+            },
+            "stream_aborts": {
+                "total": 0,
+                "client_disconnect": 0,
+                "stream_error": 0,
+                "prefill_rejected": 0,
+            },
+            "preflight_rejections": {
+                "total": 0,
+                "hard_limit": 0,
+                "admission_paused": 0,
+                "other": 0,
+            },
+            "tool_failures": {
+                "total": 0,
+                "by_route": {
+                    "chat": 0,
+                    "completions": 0,
+                    "messages": 0,
+                    "responses": 0,
+                    "other": 0,
+                },
+            },
+        }
+
+    def test_record_http_error_bounds_keys_and_ignores_non_errors(self):
+        metrics = ServerMetrics()
+        metrics.record_http_error(200, "chat")
+        metrics.record_http_error(302, "other")
+        metrics.record_http_error(400, "chat")
+        metrics.record_http_error(422, "messages")
+        metrics.record_http_error(503, "responses")
+        metrics.record_http_error(500, "/raw/unbounded/path")
+
+        http_errors = metrics.get_snapshot()["reliability"]["http_errors"]
+        assert http_errors["total"] == 4
+        assert http_errors["4xx"] == 2
+        assert http_errors["5xx"] == 2
+        assert http_errors["by_route"]["chat"] == {"4xx": 1, "5xx": 0}
+        assert http_errors["by_route"]["messages"] == {"4xx": 1, "5xx": 0}
+        assert http_errors["by_route"]["responses"] == {"4xx": 0, "5xx": 1}
+        assert http_errors["by_route"]["other"] == {"4xx": 0, "5xx": 1}
+        assert "/raw/unbounded/path" not in http_errors["by_route"]
+
+    def test_record_stream_aborts_preflight_and_tool_failures(self):
+        metrics = ServerMetrics()
+        metrics.record_stream_abort("client_disconnect")
+        metrics.record_stream_abort("stream_error")
+        metrics.record_stream_abort("prefill_rejected")
+        metrics.record_stream_abort("unexpected_reason")
+
+        metrics.record_preflight_rejection("hard_limit")
+        metrics.record_preflight_rejection("admission_paused")
+        metrics.record_preflight_rejection("mystery_guard")
+
+        metrics.record_tool_failure("chat")
+        metrics.record_tool_failure("messages")
+        metrics.record_tool_failure("responses")
+        metrics.record_tool_failure("/v1/unbounded")
+
+        rel = metrics.get_snapshot()["reliability"]
+        assert rel["stream_aborts"] == {
+            "total": 4,
+            "client_disconnect": 1,
+            "stream_error": 2,
+            "prefill_rejected": 1,
+        }
+        assert rel["preflight_rejections"] == {
+            "total": 3,
+            "hard_limit": 1,
+            "admission_paused": 1,
+            "other": 1,
+        }
+        assert rel["tool_failures"] == {
+            "total": 4,
+            "by_route": {
+                "chat": 1,
+                "completions": 0,
+                "messages": 1,
+                "responses": 1,
+                "other": 1,
+            },
+        }
+
+    def test_clear_metrics_resets_reliability_without_affecting_alltime(self):
+        metrics = ServerMetrics()
+        metrics.record_request_complete(prompt_tokens=100, completion_tokens=50)
+        metrics.record_http_error(500, "chat")
+        metrics.record_stream_abort("client_disconnect")
+        metrics.record_preflight_rejection("hard_limit")
+        metrics.record_tool_failure("messages")
+
+        metrics.clear_metrics()
+
+        session = metrics.get_snapshot(scope="session")
+        assert session["reliability"]["http_errors"]["total"] == 0
+        assert session["reliability"]["stream_aborts"]["total"] == 0
+        assert session["reliability"]["preflight_rejections"]["total"] == 0
+        assert session["reliability"]["tool_failures"]["total"] == 0
+
+        alltime = metrics.get_snapshot(scope="alltime")
+        assert alltime["total_prompt_tokens"] == 100
+        assert alltime["total_completion_tokens"] == 50
+
+    def test_reliability_snapshot_is_defensive_copy(self):
+        metrics = ServerMetrics()
+        metrics.record_http_error(400, "chat")
+        rel = metrics.get_snapshot()["reliability"]
+        rel["http_errors"]["by_route"]["chat"]["4xx"] = 999
+        rel["stream_aborts"]["client_disconnect"] = 999
+        rel["preflight_rejections"]["hard_limit"] = 999
+        rel["tool_failures"]["by_route"]["chat"] = 999
+
+        fresh = metrics.get_snapshot()["reliability"]
+        assert fresh["http_errors"]["by_route"]["chat"]["4xx"] == 1
+        assert fresh["stream_aborts"]["client_disconnect"] == 0
+        assert fresh["preflight_rejections"]["hard_limit"] == 0
+        assert fresh["tool_failures"]["by_route"]["chat"] == 0
+
+    def test_reliability_thread_safety(self):
+        metrics = ServerMetrics()
+        num_threads = 8
+        per_thread = 50
+
+        def worker():
+            for _ in range(per_thread):
+                metrics.record_http_error(400, "chat")
+                metrics.record_http_error(503, "messages")
+                metrics.record_stream_abort("stream_error")
+                metrics.record_preflight_rejection("hard_limit")
+                metrics.record_tool_failure("responses")
+
+        threads = [threading.Thread(target=worker) for _ in range(num_threads)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        expected = num_threads * per_thread
+        rel = metrics.get_snapshot()["reliability"]
+        assert rel["http_errors"]["4xx"] == expected
+        assert rel["http_errors"]["5xx"] == expected
+        assert rel["stream_aborts"]["stream_error"] == expected
+        assert rel["preflight_rejections"]["hard_limit"] == expected
+        assert rel["tool_failures"]["by_route"]["responses"] == expected
 
 
 class TestGenerationMetricsAndResponsesTTFT:

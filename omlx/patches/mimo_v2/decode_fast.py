@@ -54,13 +54,13 @@ import ctypes
 import ctypes.util
 import logging
 import sys
-from functools import lru_cache
+from functools import cache
 from typing import Optional
 
 import mlx.core as mx
 import mlx.nn as nn
 
-from omlx.custom_kernels.nax import is_nax_available
+from omlx.patches._shared_metal import nax_available
 from omlx.patches.mimo_v2 import moe_decode, sdpa_flash
 from omlx.patches.mlx_lm_mtp import drafter_target
 
@@ -77,10 +77,7 @@ _SELECT_MAX_TOPK = 32
 
 def enabled() -> bool:
     """On M5 (NAX) GPUs, where the fused path is validated."""
-    try:
-        return bool(is_nax_available())
-    except Exception:  # noqa: BLE001
-        return False
+    return nax_available()
 
 
 # Key count from which ``sdpa_flash`` serves decode / verify attention.
@@ -348,7 +345,7 @@ _ROUTER_GEMV_SOURCE = r"""
 """
 
 
-@lru_cache(maxsize=None)
+@cache
 def _router_gemv_kernel():
     return mx.fast.metal_kernel(
         name="omlx_mimo_router_gemv",
@@ -389,7 +386,7 @@ def router_logits(x, weight):
     return out
 
 
-@lru_cache(maxsize=None)
+@cache
 def _add_rms_kernel(want_f32: bool):
     return mx.fast.metal_kernel(
         name="omlx_mimo_add_rms" + ("_f32" if want_f32 else ""),
@@ -402,7 +399,7 @@ def _add_rms_kernel(want_f32: bool):
     )
 
 
-@lru_cache(maxsize=None)
+@cache
 def _combine_rms_kernel():
     return mx.fast.metal_kernel(
         name="omlx_mimo_combine_rms",
@@ -412,7 +409,7 @@ def _combine_rms_kernel():
     )
 
 
-@lru_cache(maxsize=None)
+@cache
 def _select_kernel():
     return mx.fast.metal_kernel(
         name="omlx_mimo_router_select",
@@ -422,7 +419,7 @@ def _select_kernel():
     )
 
 
-@lru_cache(maxsize=None)
+@cache
 def _rope_split_kernel():
     return mx.fast.metal_kernel(
         name="omlx_mimo_qkv_rope_split",
@@ -437,7 +434,7 @@ def _rms_threads(axis: int) -> int:
     return 32 * ((needed + 31) // 32)
 
 
-@lru_cache(maxsize=None)
+@cache
 def _eps_array(eps: float):
     return mx.array([eps], dtype=mx.float32)
 
@@ -494,7 +491,7 @@ def router_select(logits, bias, top_k: int, norm_topk_prob: bool, scale: float):
     return inds, scores
 
 
-@lru_cache(maxsize=None)
+@cache
 def _log2f(value: float) -> float:
     """``std::log2(float)`` as MLX's rope dispatch computes the base."""
     lib = ctypes.CDLL(ctypes.util.find_library("m") or None)
@@ -504,12 +501,12 @@ def _log2f(value: float) -> float:
     return float(fn(ctypes.c_float(value)))
 
 
-@lru_cache(maxsize=None)
+@cache
 def _f32_scalar(value: float):
     return mx.array([value], dtype=mx.float32)
 
 
-@lru_cache(maxsize=None)
+@cache
 def _typed_scalar(value: float, dtype):
     return mx.array([value], dtype=dtype)
 

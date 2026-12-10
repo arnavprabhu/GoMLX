@@ -216,12 +216,12 @@ def test_audited_templates_and_scripts_have_no_hardcoded_english_regressions():
 
 def _render_settings_for_locale(lang: str) -> str:
     prev_t = webui.templates.env.globals["t"]
-    prev_json = webui.templates.env.globals["locale_json"]
+    prev_data = webui.templates.env.globals["locale_data"]
     prev_lang = webui.templates.env.globals["current_lang"]
     try:
         locale = webui._load_locale(lang)
         webui.templates.env.globals["t"] = webui._make_t(locale)
-        webui.templates.env.globals["locale_json"] = json.dumps(locale, ensure_ascii=False)
+        webui.templates.env.globals["locale_data"] = locale
         webui.templates.env.globals["current_lang"] = lang
         webui._refresh_coverage_globals(lang)
         template = webui.templates.get_template("dashboard/_settings.html")
@@ -229,7 +229,7 @@ def _render_settings_for_locale(lang: str) -> str:
         return template.render({"request": Request(scope), "version": "0.0.0-test"})
     finally:
         webui.templates.env.globals["t"] = prev_t
-        webui.templates.env.globals["locale_json"] = prev_json
+        webui.templates.env.globals["locale_data"] = prev_data
         webui.templates.env.globals["current_lang"] = prev_lang
         webui._refresh_coverage_globals(prev_lang)
 

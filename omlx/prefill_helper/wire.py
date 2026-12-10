@@ -16,8 +16,12 @@ import socket
 import struct
 from typing import Any
 
-import mlx.core as mx
 import numpy as np
+
+try:
+    import mlx.core as mx
+except ImportError:
+    mx = None
 
 PROTOCOL = 1
 # Chunks a helper may run ahead of the host's acknowledgements.
@@ -30,19 +34,34 @@ class ProtocolError(RuntimeError):
     pass
 
 
+def control_key(cluster_key: bytes) -> bytes:
+    """Key of the control channel, derived from the pairing key."""
+    return hmac.new(cluster_key, b"omlx-prefill-control-v1", hashlib.sha256).digest()
+
+
+def data_token(cluster_key: bytes, session: bytes) -> bytes:
+    """Token of one prefill session; both ends derive it from the session id."""
+    digest = hmac.new(
+        cluster_key, b"omlx-prefill-data-v1\0" + session, hashlib.sha256
+    ).hexdigest()
+    return digest.encode()
+
+
 def tune(sock: socket.socket) -> None:
+    """Low latency, 8 MiB buffers, and a dead-peer timeout of about 25 s."""
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8 << 20)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8 << 20)
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-    # A pulled cable or a sleeping Mac sends no FIN; notice it in ~25 s
-    # instead of the system's two hours.
-    for name, value in (
-        ("TCP_KEEPALIVE", 10),
-        ("TCP_KEEPINTVL", 5),
-        ("TCP_KEEPCNT", 3),
+    # Linux names the idle time TCP_KEEPIDLE, macOS TCP_KEEPALIVE.
+    idle = getattr(socket, "TCP_KEEPIDLE", None) or getattr(
+        socket, "TCP_KEEPALIVE", None
+    )
+    for option, value in (
+        (idle, 10),
+        (getattr(socket, "TCP_KEEPINTVL", None), 5),
+        (getattr(socket, "TCP_KEEPCNT", None), 3),
     ):
-        option = getattr(socket, name, None)
         if option is not None:
             sock.setsockopt(socket.IPPROTO_TCP, option, value)
 
@@ -97,36 +116,65 @@ def send(
             sock.sendall(memoryview(data).cast("B"))
 
 
-def recv_header(sock: socket.socket) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+def recv_header(
+    sock: socket.socket, *, max_header: int = _MAX_HEADER
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """A frame's meta and the specs of the arrays that follow it."""
     size = bytearray(4)
     _recv_exact(sock, memoryview(size))
     (length,) = struct.unpack("<I", size)
-    if length > _MAX_HEADER:
+    if length > max_header:
         raise ProtocolError("frame header too large")
     header = bytearray(length)
     _recv_exact(sock, memoryview(header))
-    parsed = json.loads(header)
-    return parsed["meta"], parsed["arrays"]
+    try:
+        parsed = json.loads(header)
+        meta, specs = parsed["meta"], parsed["arrays"]
+        for s in specs:
+            s["name"], s["dtype"], np.dtype(s["np"]), tuple(s["shape"])
+    except (KeyError, TypeError, ValueError) as error:
+        raise ProtocolError("malformed frame header") from error
+    if not isinstance(meta, dict):
+        raise ProtocolError("malformed frame header")
+    return meta, specs
 
 
 def recv_arrays(
-    sock: socket.socket, specs: list[dict[str, Any]]
+    sock: socket.socket,
+    specs: list[dict[str, Any]],
+    *,
+    max_bytes: int | None = None,
 ) -> dict[str, tuple[np.ndarray, str]]:
+    try:
+        shapes = [
+            (s["name"], s["dtype"], np.dtype(s["np"]), tuple(s["shape"])) for s in specs
+        ]
+    except (KeyError, TypeError, ValueError) as error:
+        raise ProtocolError("malformed frame header") from error
+    if max_bytes is not None:
+        total = sum(
+            dtype.itemsize * int(np.prod(shape)) for _, _, dtype, shape in shapes
+        )
+        if total > max_bytes:
+            raise ProtocolError("frame payload too large")
     arrays = {}
-    for spec in specs:
-        data = np.empty(spec["shape"], np.dtype(spec["np"]))
+    for name, mlx_dtype, dtype, shape in shapes:
+        data = np.empty(shape, dtype)
         if data.nbytes:
             _recv_exact(sock, memoryview(data).cast("B"))
-        arrays[spec["name"]] = (data, spec["dtype"])
+        arrays[name] = (data, mlx_dtype)
     return arrays
 
 
 def recv(
     sock: socket.socket,
+    *,
+    max_header: int = _MAX_HEADER,
+    max_bytes: int | None = None,
 ) -> tuple[dict[str, Any], dict[str, tuple[np.ndarray, str]]]:
-    meta, specs = recv_header(sock)
-    return meta, recv_arrays(sock, specs)
+    """One frame. ``max_bytes`` bounds the array payload of an untrusted peer."""
+    meta, specs = recv_header(sock, max_header=max_header)
+    return meta, recv_arrays(sock, specs, max_bytes=max_bytes)
 
 
 def _digest(token: bytes, label: bytes, nonce: bytes) -> bytes:

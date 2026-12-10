@@ -24,7 +24,10 @@ if TYPE_CHECKING:
     from omlx.cache.paged_cache import PagedCacheManager
 
 from omlx.exceptions import PrefillMemoryExceededError, describe_ceiling_binding
-from omlx.model_settings import is_qwen4_exp_model_type
+from omlx.model_settings import (
+    GLOBAL_ATTENTION_LAYER_TYPES,
+    is_qwen4_exp_model_type,
+)
 from omlx.patches.deepseek_v4.indexer_dispatch import (
     native_indexer_available,
     native_indexer_eligible,
@@ -1711,7 +1714,7 @@ def _make_qwen4_exp_prefill_memory_profile(
     qsa_layers = sum(
         1
         for kind in layer_types
-        if kind in {"qwen_sparse_attention", "full_attention"}
+        if kind in GLOBAL_ATTENTION_LAYER_TYPES
     )
     if qsa_layers <= 0:
         interval = _cfg_get(config, "full_attention_interval") or 4

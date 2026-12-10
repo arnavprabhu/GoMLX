@@ -1525,7 +1525,7 @@ def _fake_daemon(root, events):
     def one(sock):
         try:
             wire.recv(sock)
-            wire.authenticate(sock, agent._control_key(_KEY), server=True)
+            wire.authenticate(sock, wire.control_key(_KEY), server=True)
             wire.send(sock, {"op": "hello", "v": 1, "node_id": "helper"})
             while True:
                 wire.send(sock, reply_to(*wire.recv(sock)))
@@ -1605,7 +1605,7 @@ def test_agent_transport_drives_a_helper_daemon(tmp_path, monkeypatch):
     )
     start = next(meta for op, meta in events if op == "start")
     assert (start["model"], start["contract"]) == ("Model", DSV41.contract)
-    assert process.token == agent._data_token(_KEY, bytes.fromhex(start["session"]))
+    assert process.token == wire.data_token(_KEY, bytes.fromhex(start["session"]))
     assert (process.port, process.hello) == (4242, {"layers": 5})
     process.stop()
 

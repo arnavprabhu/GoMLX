@@ -295,6 +295,177 @@ class TestThinkingBudgetProcessor:
             logits = _make_logits()
             assert mx.array_equal(proc(_make_tokens(*history), logits), logits).item()
 
+    def test_partial_multitoken_close_tag_completes_without_duplication(self):
+        """Expiring mid-close-tag skips leading tokens and already-emitted prefix."""
+        proc = ThinkingBudgetProcessor(
+            think_end_token_ids=[10, 11, 12],
+            budget=2,
+            think_start_token_id=self.THINK_START_ID,
+            leading_token_ids=[98],
+            trailing_token_ids=[99],
+        )
+        # Call 1 (prompt): thinking_tokens -> 1
+        logits0 = proc(_make_tokens(5), _make_logits())
+        assert not proc._forcing
+        assert mx.array_equal(logits0, _make_logits())
+
+        # Call 2: model emitted prefix token 10 of [10, 11, 12]; budget=2 hit.
+        # Must force 11 (skipping leading 98 and already-emitted 10), then 12, then 99.
+        logits1 = proc(_make_tokens(5, 10), _make_logits())
+        assert proc._forcing
+        assert logits1[0, 11].item() == 0.0
+        assert logits1[0, 98].item() == float("-inf")
+        assert logits1[0, 10].item() == float("-inf")
+
+        logits2 = proc(_make_tokens(5, 10, 11), _make_logits())
+        assert proc._forcing
+        assert logits2[0, 12].item() == 0.0
+
+        logits3 = proc(_make_tokens(5, 10, 11, 12), _make_logits())
+        assert proc._forcing
+        assert logits3[0, 99].item() == 0.0
+
+        logits4 = proc(_make_tokens(5, 10, 11, 12, 99), _make_logits())
+        assert proc._done
+        assert not proc._forcing
+        assert mx.array_equal(logits4, _make_logits())
+
+    def test_partial_multitoken_close_tag_longer_prefix(self):
+        """Longest matching prefix (length 2 of 3) only forces the final token."""
+        proc = ThinkingBudgetProcessor(
+            think_end_token_ids=[10, 11, 12],
+            budget=3,
+            think_start_token_id=self.THINK_START_ID,
+            leading_token_ids=[98],
+        )
+        proc(_make_tokens(5), _make_logits())
+        proc(_make_tokens(5, 10), _make_logits())
+        logits = proc(_make_tokens(5, 10, 11), _make_logits())
+        assert proc._forcing
+        assert logits[0, 12].item() == 0.0
+
+        done_logits = proc(_make_tokens(5, 10, 11, 12), _make_logits())
+        assert proc._done
+        assert mx.array_equal(done_logits, _make_logits())
+
+    def test_partial_multitoken_close_tag_preserved_across_utf8_wait(self):
+        """Preserving _recent_tokens across _waiting_utf8 avoids doubling close tags."""
+        pieces = {
+            10: b"\xe2",
+            11: b"\x82\xac",
+        }
+        proc = ThinkingBudgetProcessor(
+            think_end_token_ids=[10, 11, 12],
+            budget=2,
+            think_start_token_id=self.THINK_START_ID,
+            leading_token_ids=[98],
+            trailing_token_ids=[99],
+            token_to_piece=lambda tid: pieces.get(tid, "x"),
+        )
+        proc(_make_tokens(5), _make_logits())
+        # Token 10 is both an incomplete UTF-8 lead byte and prefix[0] of [10, 11, 12].
+        logits_wait = proc(_make_tokens(5, 10), _make_logits())
+        assert proc._waiting_utf8
+        assert not proc._forcing
+        assert mx.array_equal(logits_wait, _make_logits())
+
+        # Token 11 completes UTF-8 and matches prefix[1]; processor must force 12 next.
+        logits_force = proc(_make_tokens(5, 10, 11), _make_logits())
+        assert not proc._waiting_utf8
+        assert proc._forcing
+        assert logits_force[0, 12].item() == 0.0
+
+        logits_trail = proc(_make_tokens(5, 10, 11, 12), _make_logits())
+        assert logits_trail[0, 99].item() == 0.0
+
+        logits_done = proc(_make_tokens(5, 10, 11, 12, 99), _make_logits())
+        assert proc._done
+        assert mx.array_equal(logits_done, _make_logits())
+
+    def test_multitoken_start_marker_activates_from_dormant_and_reentry(self):
+        """Multi-token open markers (e.g. Harmony) activate dormant and post-done processors."""
+        proc = ThinkingBudgetProcessor(
+            think_end_token_ids=[42],
+            budget=1,
+            think_start_token_ids=[70, 71, 72],
+            start_in_thinking=False,
+        )
+        history = [1, 2]
+        # Prompt and regular tokens (including a broken partial start prefix) stay dormant.
+        for tok in (None, 15, 70, 71, 16, 70, 71):
+            if tok is not None:
+                history.append(tok)
+            logits = proc(_make_tokens(*history), _make_logits())
+            assert not proc._in_thinking
+            assert not proc._forcing
+            assert mx.array_equal(logits, _make_logits())
+
+        # Completing [70, 71, 72] enters thinking and forces 42 at budget=1.
+        history.append(72)
+        forced = proc(_make_tokens(*history), _make_logits())
+        assert proc._forcing
+        assert forced[0, 42].item() == 0.0
+
+        history.append(42)
+        after_close = proc(_make_tokens(*history), _make_logits())
+        assert proc._done
+        assert mx.array_equal(after_close, _make_logits())
+
+        # Re-entry via the same multi-token start marker enforces budget again.
+        for tok in (70, 71):
+            history.append(tok)
+            assert mx.array_equal(proc(_make_tokens(*history), _make_logits()), _make_logits())
+        history.append(72)
+        reforced = proc(_make_tokens(*history), _make_logits())
+        assert proc._forcing
+        assert reforced[0, 42].item() == 0.0
+
+    def test_snapshot_restore_parity_for_multitoken_start_and_partial_end(self):
+        """snapshot_state/restore_state preserves both start and end sliding windows."""
+        proc = ThinkingBudgetProcessor(
+            think_end_token_ids=[10, 11, 12],
+            budget=2,
+            think_start_token_ids=[70, 71],
+            leading_token_ids=[98],
+            start_in_thinking=False,
+        )
+        # Advance partway through the multi-token start marker.
+        proc(_make_tokens(1), _make_logits())
+        proc(_make_tokens(1, 70), _make_logits())
+        snap_start = proc.snapshot_state()
+
+        # Complete start marker, then emit partial close tag [10] to trigger forcing at 11.
+        proc(_make_tokens(1, 70, 71), _make_logits())
+        snap_mid_think = proc.snapshot_state()
+        forced_1 = proc(_make_tokens(1, 70, 71, 10), _make_logits())
+        assert forced_1[0, 11].item() == 0.0
+
+        # Rewind to mid-start-marker and replay a different branch, then restore and verify exact match.
+        proc.restore_state(snap_start)
+        assert not proc._in_thinking
+        assert mx.array_equal(proc(_make_tokens(1, 70, 99), _make_logits()), _make_logits())
+
+        proc.restore_state(snap_start)
+        proc(_make_tokens(1, 70, 71), _make_logits())
+        assert proc.snapshot_state() == snap_mid_think
+        forced_2 = proc(_make_tokens(1, 70, 71, 10), _make_logits())
+        assert mx.array_equal(forced_1, forced_2)
+
+    def test_dormant_zero_budget_inert_for_is_conservative(self):
+        """inert_for() must return False when dormant with budget=0."""
+        proc = ThinkingBudgetProcessor(
+            think_end_token_ids=[self.THINK_END_ID],
+            budget=0,
+            think_start_token_id=self.THINK_START_ID,
+            start_in_thinking=False,
+        )
+        assert not proc.inert_for(0)
+        assert not proc.inert_for(1)
+        assert mx.array_equal(proc(_make_tokens(10), _make_logits()), _make_logits())
+        assert mx.array_equal(proc(_make_tokens(10, 20), _make_logits()), _make_logits())
+        forced = proc(_make_tokens(10, 20, self.THINK_START_ID), _make_logits())
+        assert forced[0, self.THINK_END_ID].item() == 0.0
+
 
 # ---------------------------------------------------------------------------
 # ModelSettings serialization
@@ -433,9 +604,12 @@ class TestParserBackedThinkingBudgetWiring:
         factory = OutputParserFactory(
             kind="gemma4",
             create_session=MagicMock(),
+            thinking_start_text="<|channel>thought",
             thinking_end_text="<channel|>",
         )
-        scheduler = self._make_scheduler(factory, {"<channel|>": [101]})
+        scheduler = self._make_scheduler(
+            factory, {"<|channel>thought": [100], "<channel|>": [101]}
+        )
         request = self._make_request()
 
         _, processors = scheduler._build_sampler_and_processors(
@@ -447,14 +621,19 @@ class TestParserBackedThinkingBudgetWiring:
         ]
         assert len(budget_processors) == 1
         assert budget_processors[0]._think_end_ids == [101]
+        assert budget_processors[0]._think_start_ids == [100]
+        assert budget_processors[0]._in_thinking is False
 
     def test_parser_marker_ignores_none_tokenizer_think_end(self):
         factory = OutputParserFactory(
             kind="gemma4",
             create_session=MagicMock(),
+            thinking_start_text="<|channel>thought",
             thinking_end_text="<channel|>",
         )
-        scheduler = self._make_scheduler(factory, {"<channel|>": [101]})
+        scheduler = self._make_scheduler(
+            factory, {"<|channel>thought": [100], "<channel|>": [101]}
+        )
         scheduler._resolve_think_close_pattern = (
             Scheduler._resolve_think_close_pattern.__get__(scheduler, Scheduler)
         )
@@ -471,6 +650,7 @@ class TestParserBackedThinkingBudgetWiring:
         ]
         assert len(budget_processors) == 1
         assert budget_processors[0]._think_end_ids == [101]
+        assert budget_processors[0]._in_thinking is False
 
     def test_token_piece_to_bytes_handles_sentencepiece_byte_fallback(self):
         scheduler = self._make_scheduler(None, {})
@@ -488,12 +668,14 @@ class TestParserBackedThinkingBudgetWiring:
         )
         scheduler.tokenizer.think_start_id = None
         request = self._make_request()
+        request.needs_think_prefix = True
         request.sampling_params.thinking_budget = 0
 
         _, processors = scheduler._build_sampler_and_processors(
             request.sampling_params, request
         )
         budget = next(p for p in processors if isinstance(p, ThinkingBudgetProcessor))
+        assert budget._in_thinking is True
         tokens = list(request.prompt_token_ids)
         zeros = mx.zeros((1, 256))
 
@@ -504,22 +686,26 @@ class TestParserBackedThinkingBudgetWiring:
         assert mx.argmax(budget(tokens, zeros)).item() == 200
 
     def test_harmony_uses_parser_thinking_close_and_final_header(self):
+        start_header = "<|channel|>analysis<|message|>"
         final_header = "<|start|>assistant<|channel|>final<|message|>"
         factory = OutputParserFactory(
             kind="harmony",
             create_session=MagicMock(),
+            thinking_start_text=start_header,
             thinking_end_text="<|end|>",
             thinking_end_trailing_text=final_header,
         )
         scheduler = self._make_scheduler(
             factory,
             {
+                start_header: [190, 191, 192],
                 "<|end|>": [200],
                 final_header: [201, 202, 203, 204, 205],
             },
         )
         request = self._make_request()
         request.is_harmony_model = True
+        request.sampling_params.thinking_budget = 1
 
         _, processors = scheduler._build_sampler_and_processors(
             request.sampling_params, request
@@ -529,8 +715,52 @@ class TestParserBackedThinkingBudgetWiring:
             p for p in processors if isinstance(p, ThinkingBudgetProcessor)
         ]
         assert len(budget_processors) == 1
-        assert budget_processors[0]._think_end_ids == [200]
-        assert budget_processors[0]._force_sequence == [200, 201, 202, 203, 204, 205]
+        budget = budget_processors[0]
+        assert budget._in_thinking is False
+        assert budget._think_start_ids == [190, 191, 192]
+        assert budget._think_end_ids == [200]
+        assert budget._force_sequence == [200, 201, 202, 203, 204, 205]
+
+        # Regular answer tokens must not inject <|end|>.
+        tokens = list(request.prompt_token_ids)
+        zeros = mx.zeros((1, 256))
+        assert mx.array_equal(budget(tokens, zeros), zeros)
+        tokens.append(50)
+        assert mx.array_equal(budget(tokens, zeros), zeros)
+
+        # Emitting the multi-token Harmony analysis header activates the budget.
+        for tok in (190, 191):
+            tokens.append(tok)
+            assert mx.array_equal(budget(tokens, zeros), zeros)
+        tokens.append(192)
+        assert mx.argmax(budget(tokens, zeros)).item() == 200
+
+    def test_non_parser_model_without_think_prefix_attaches_dormant_processor(self):
+        scheduler = self._make_scheduler(None, {"<think>": [41], "</think>": [42]})
+        scheduler.tokenizer.think_start_id = 41
+        scheduler.tokenizer.think_end_id = 42
+        request = self._make_request()
+        request.sampling_params.thinking_budget = 1
+
+        _, processors = scheduler._build_sampler_and_processors(
+            request.sampling_params, request
+        )
+        budget_processors = [
+            p for p in processors if isinstance(p, ThinkingBudgetProcessor)
+        ]
+        assert len(budget_processors) == 1
+        budget = budget_processors[0]
+        assert budget._in_thinking is False
+        assert budget._think_start_ids == [41]
+        assert budget._think_end_ids == [42]
+
+        tokens = list(request.prompt_token_ids)
+        zeros = mx.zeros((1, 64))
+        assert mx.array_equal(budget(tokens, zeros), zeros)
+        tokens.append(10)
+        assert mx.array_equal(budget(tokens, zeros), zeros)
+        tokens.append(41)
+        assert mx.argmax(budget(tokens, zeros)).item() == 42
 
 
 # ---------------------------------------------------------------------------
@@ -566,6 +796,122 @@ class TestResolveThinkingBudget:
         req = MagicMock(spec=[])
         result = resolve(req, None)
         assert result is None
+
+    def test_anthropic_disabled_overrides_model_default_budget(self, monkeypatch):
+        from types import SimpleNamespace
+
+        import omlx.server as server_mod
+
+        ms = ModelSettings(thinking_budget_enabled=True, thinking_budget_tokens=2048)
+        monkeypatch.setattr(server_mod, "get_model_settings_for_request", lambda _: ms)
+        req = SimpleNamespace(
+            thinking=SimpleNamespace(type="disabled", budget_tokens=None)
+        )
+        assert server_mod._resolve_thinking_budget(req, "test-model") is None
+
+    def test_merge_chat_template_kwargs_zero_budget_disables_thinking(self, monkeypatch):
+        from types import SimpleNamespace
+
+        import omlx.server as server_mod
+
+        monkeypatch.setattr(server_mod, "get_model_settings_for_request", lambda _: None)
+        req = SimpleNamespace(
+            model="test-model",
+            thinking_budget=0,
+            chat_template_kwargs=None,
+            reasoning_effort=None,
+        )
+        merged, budget = server_mod._merge_chat_template_kwargs(req, None)
+        assert budget == 0
+        assert merged["enable_thinking"] is False
+
+        # Explicit caller override must not be overwritten by zero budget.
+        req_override = SimpleNamespace(
+            model="test-model",
+            thinking_budget=0,
+            chat_template_kwargs={"enable_thinking": True},
+            reasoning_effort=None,
+        )
+        merged_override, budget_override = server_mod._merge_chat_template_kwargs(
+            req_override, None
+        )
+        assert budget_override == 0
+        assert merged_override["enable_thinking"] is True
+
+    @pytest.mark.asyncio
+    async def test_prepare_anthropic_prompt_disabled_and_zero_budget(self, monkeypatch):
+        from types import SimpleNamespace
+
+        import omlx.server as server_mod
+        from omlx.api.anthropic_models import MessagesRequest as AnthropicMessagesRequest
+
+        ms = ModelSettings(thinking_budget_enabled=True, thinking_budget_tokens=2048)
+        monkeypatch.setattr(server_mod, "get_model_settings_for_request", lambda _: ms)
+        monkeypatch.setattr(
+            server_mod,
+            "get_engine_pool",
+            lambda: SimpleNamespace(get_entry=lambda _: None),
+        )
+        monkeypatch.setattr(
+            server_mod, "_apply_preserve_thinking_default", lambda *_: None
+        )
+        monkeypatch.setattr(
+            server_mod, "_resolve_tools_for_template", lambda *_, **__: None
+        )
+
+        async def _noop_probe(*_):
+            return None
+
+        monkeypatch.setattr(
+            server_mod, "_ensure_tokenizer_for_system_probe", _noop_probe
+        )
+        monkeypatch.setattr(
+            server_mod,
+            "prepare_system_messages_for_template",
+            lambda msgs, *_, **__: msgs,
+        )
+
+        engine = SimpleNamespace(model_type="qwen3", tokenizer=None)
+
+        # Case 1: thinking={"type": "disabled"} must not leak model default budget.
+        req_disabled = AnthropicMessagesRequest(
+            model="test-model",
+            max_tokens=64,
+            messages=[{"role": "user", "content": "hi"}],
+            thinking={"type": "disabled"},
+        )
+        prompt_disabled = await server_mod._prepare_anthropic_prompt(
+            req_disabled, engine, "test-model"
+        )
+        assert prompt_disabled.thinking_budget is None
+        assert prompt_disabled.chat_template_kwargs["enable_thinking"] is False
+
+        # Case 2: zero budget with no explicit enable_thinking sets enable_thinking=False.
+        monkeypatch.setattr(server_mod, "get_model_settings_for_request", lambda _: None)
+        monkeypatch.setattr(server_mod, "_resolve_thinking_budget", lambda *_: 0)
+        req_zero = AnthropicMessagesRequest(
+            model="test-model",
+            max_tokens=64,
+            messages=[{"role": "user", "content": "hi"}],
+        )
+        prompt_zero = await server_mod._prepare_anthropic_prompt(
+            req_zero, engine, "test-model"
+        )
+        assert prompt_zero.thinking_budget == 0
+        assert prompt_zero.chat_template_kwargs["enable_thinking"] is False
+
+        # Case 3: explicit enable_thinking=True override is preserved even with zero budget.
+        req_override = AnthropicMessagesRequest(
+            model="test-model",
+            max_tokens=64,
+            messages=[{"role": "user", "content": "hi"}],
+            chat_template_kwargs={"enable_thinking": True},
+        )
+        prompt_override = await server_mod._prepare_anthropic_prompt(
+            req_override, engine, "test-model"
+        )
+        assert prompt_override.thinking_budget == 0
+        assert prompt_override.chat_template_kwargs["enable_thinking"] is True
 
 
 class TestCompletionsThinkingBudget:

@@ -444,3 +444,58 @@ def test_model_picker_button_stays_inside_its_shrinking_menu():
     assert 'class="composer-menu min-w-0" style="max-width: 15rem;"' in picker
     assert 'style="max-width: 100%;"' in picker
     assert 'class="truncate min-w-0"' in picker
+
+
+def test_chat_settings_are_unified_in_right_drawer():
+    html = _template()
+
+    # Separate chat settings modal and its Alpine state flag are removed.
+    assert "showChatSettingsModal" not in html
+
+    # Only one settings gear icon remains (the left sidebar footer button).
+    assert html.count('data-lucide="settings"') == 1
+    sidebar_footer = _section(html, "<!-- Sidebar Footer -->", "<!-- Main Content -->")
+    assert "@click=\"rightSidebarTab = 'chat'; openRightDrawer()\"" in sidebar_footer
+    assert 'data-lucide="settings"' in sidebar_footer
+
+    # Top-right floating toggle uses panel-right to pair with panel-right-close.
+    floating = _section(
+        html, "<!-- Floating Sidebar Toggles -->", "<!-- Messages area with rail -->"
+    )
+    assert 'data-lucide="panel-right"' in floating
+    assert 'data-lucide="settings"' not in floating
+
+    # Right drawer Chat tab holds Theme above Allow SVG under Appearance, plus Chat History.
+    right_drawer = _section(html, "<!-- Right Sidebar -->", "<!-- Image Modal -->")
+    chat_tab = _section(
+        right_drawer,
+        "<!-- ==================== SETTINGS TAB ==================== -->",
+        "<!-- Performance Stats Panel on the Bottom -->",
+    )
+    appearance = _section(chat_tab, "<!-- Appearance -->", "<!-- Behavior -->")
+    assert "setTheme($event.target.value)" in appearance
+    assert "setAllowSvg(!allowSvg)" in appearance
+    assert appearance.index("setTheme($event.target.value)") < appearance.index(
+        "setAllowSvg(!allowSvg)"
+    )
+
+    chat_history = _section(chat_tab, "<!-- Chat History -->", "</div>\n\n        </div>")
+    assert 'x-ref="importChatsInput"' in chat_history
+    assert '@change="importChats($event)"' in chat_history
+    assert '@click="downloadChats()"' in chat_history
+    assert '@click="$refs.importChatsInput.click()"' in chat_history
+    assert '@click="clearAllHistory()"' in chat_history
+
+    # Composer popover still routes Edit -> profile tab and All settings -> chat tab.
+    popover = _section(
+        html, "<!-- Sampling / profile settings -->", "<!-- Model picker -->"
+    )
+    assert "@click=\"open = false; rightSidebarTab = 'profile'; openRightDrawer()\"" in popover
+    assert "@click=\"open = false; rightSidebarTab = 'chat'; openRightDrawer()\"" in popover
+
+    # Every locale distinguishes the right panel toggle tooltip from sidebar Settings.
+    for locale_path in I18N_DIR.glob("*.json"):
+        translations = json.loads(locale_path.read_text(encoding="utf-8"))
+        assert translations["chat.show_settings_tooltip"] != translations["chat.chat_settings"]
+        assert translations["chat.close_settings_tooltip"] != translations["chat.chat_settings"]
+
