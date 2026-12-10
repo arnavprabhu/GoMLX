@@ -52,6 +52,7 @@ class TestServerSettings:
         assert settings.log_level == "info"
         assert settings.cors_origins == ["*"]
         assert settings.sse_keepalive_mode == "chunk"
+        assert settings.json_keepalive_mode == "off"
         assert settings.auto_start_on_launch is True
         assert settings.burst_decode_mode == "balanced"
         assert settings.preserve_mid_system_cache is True
@@ -86,6 +87,7 @@ class TestServerSettings:
             "cors_origins": ["*"],
             "server_aliases": [],
             "sse_keepalive_mode": "chunk",
+            "json_keepalive_mode": "off",
             "auto_start_on_launch": True,
             "burst_decode_mode": "balanced",
             "preserve_mid_system_cache": True,
@@ -113,6 +115,14 @@ class TestServerSettings:
             settings = ServerSettings.from_dict({"sse_keepalive_mode": mode})
             assert settings.sse_keepalive_mode == mode
             assert settings.to_dict()["sse_keepalive_mode"] == mode
+
+    def test_from_dict_json_keepalive_mode(self):
+        """json_keepalive_mode defaults to off and round-trips through from_dict / to_dict."""
+        assert ServerSettings.from_dict({}).json_keepalive_mode == "off"
+        for mode in ("off", "space"):
+            settings = ServerSettings.from_dict({"json_keepalive_mode": mode})
+            assert settings.json_keepalive_mode == mode
+            assert settings.to_dict()["json_keepalive_mode"] == mode
 
     def test_from_dict_burst_decode_mode(self):
         """burst_decode_mode round-trips through from_dict / to_dict."""
@@ -1834,6 +1844,21 @@ class TestGlobalSettings:
             errors = settings.validate()
             assert errors == []
 
+    def test_validate_invalid_json_keepalive_mode(self):
+        """Validation rejects unknown json_keepalive_mode values."""
+        settings = GlobalSettings()
+        settings.server.json_keepalive_mode = "bogus"
+        errors = settings.validate()
+        assert any("json_keepalive_mode" in e for e in errors)
+
+    def test_validate_valid_json_keepalive_modes(self):
+        """Validation accepts off / space."""
+        for mode in ("off", "space"):
+            settings = GlobalSettings()
+            settings.server.json_keepalive_mode = mode
+            errors = settings.validate()
+            assert errors == []
+
     def test_validate_invalid_max_audio_upload_size(self):
         """Validation rejects unparseable or non-positive audio upload limits."""
         settings = GlobalSettings()
@@ -3349,6 +3374,14 @@ class TestUISettings:
 
         assert UISettings.from_dict({"dashboard_layout": "x"}).dashboard_layout is None
         assert UISettings.from_dict({"dashboard_layout": []}).dashboard_layout is None
+
+    def test_from_dict_falls_back_to_en_for_unsupported_language(self):
+        from omlx.settings import UISettings
+
+        for bad_lang in ("../en", "../../etc/passwd", "xx", "", None, 123):
+            assert UISettings.from_dict({"language": bad_lang}).language == "en"
+        assert UISettings.from_dict({"language": "pt-BR"}).language == "pt-BR"
+        assert UISettings.from_dict({"language": "zh-TW"}).language == "zh-TW"
 
     def test_layout_round_trips_through_settings_file(self, tmp_path):
         layout = {

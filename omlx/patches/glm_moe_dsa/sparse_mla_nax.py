@@ -41,6 +41,7 @@ import mlx.core as mx
 from omlx.patches._shared_metal import (
     MPP_HEADER as _HEADER,
     build_nax_sparse_mla_512,
+    get_or_compile_kernel,
     nax_available as nax_sparse_mla_available,
 )
 
@@ -135,23 +136,17 @@ def _source(rope: bool, sinks: bool) -> str:
 
 
 def _kernel(rope: bool = False, sinks: bool = False):
-    if (rope, sinks) not in _KERNELS:
-        inputs = ["q", "kv", "idx", "params", "scale"]
-        if rope:
-            inputs += ["q_pe", "k_pe"]
-        if sinks:
-            inputs.append("sinks")
-        name = "omlx_glm_sparse_mla_nax_v2"
-        if rope:
-            name = "omlx_hy4_sparse_mla_nax" if sinks else "omlx_glm_dsa_sparse_mla_nax"
-        _KERNELS[rope, sinks] = mx.fast.metal_kernel(
-            name=name,
-            input_names=inputs,
-            output_names=["out"],
-            header=_HEADER,
-            source=_source(rope, sinks),
-        )
-    return _KERNELS[rope, sinks]
+    inputs = ["q", "kv", "idx", "params", "scale"]
+    if rope:
+        inputs += ["q_pe", "k_pe"]
+    if sinks:
+        inputs.append("sinks")
+    name = "omlx_glm_sparse_mla_nax_v2"
+    if rope:
+        name = "omlx_hy4_sparse_mla_nax" if sinks else "omlx_glm_dsa_sparse_mla_nax"
+    return get_or_compile_kernel(
+        _KERNELS, name, inputs, ["out"], lambda: _source(rope, sinks), _HEADER
+    )
 
 
 def sparse_mla_attention_nax(

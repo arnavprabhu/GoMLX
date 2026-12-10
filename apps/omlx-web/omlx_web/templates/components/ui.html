@@ -138,3 +138,11 @@
     {{ switch(expr, click_expr or (expr ~ ' = !' ~ expr), disabled_expr=disabled_expr, extra_cls=extra_cls, title_expr=title_expr, aria_label=aria_label) }}
 </div>
 {%- endmacro %}
+
+{#- Persistent live-region wrapper around an Alpine x-show status or error banner.
+    The outer region stays mounted so screen readers announce updates reliably. -#}
+{% macro status_banner(show_expr, kind='status', cls='', transitions=False, attrs='', wrapper_cls='', wrapper_attrs='', tag='div') -%}
+<{{ tag }}{% if wrapper_cls %} class="{{ wrapper_cls }}"{% endif %}{% if wrapper_attrs %} {{ wrapper_attrs | safe }}{% endif %} role="{{ 'alert' if kind == 'alert' else 'status' }}" aria-live="{{ 'assertive' if kind == 'alert' else 'polite' }}" aria-atomic="true">
+    <{{ tag }} x-show="{{ show_expr }}" x-cloak{% if transitions %} x-transition:enter="transition ease-out duration-200" x-transition:leave="transition ease-in duration-150"{% endif %}{% if cls %} class="{{ cls }}"{% endif %}{% if attrs %} {{ attrs | safe }}{% endif %}>{{ caller() }}</{{ tag }}>
+</{{ tag }}>
+{%- endmacro %}

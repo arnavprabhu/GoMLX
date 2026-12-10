@@ -5,7 +5,7 @@ KERNEL_BUILD_DEPS = $(shell $(PYTHON) -c "import tomllib; \
 	reqs = tomllib.load(open('pyproject.toml', 'rb'))['build-system']['requires']; \
 	print(' '.join(repr(r) for r in reqs if r.startswith(('setuptools', 'cmake', 'nanobind'))))")
 
-.PHONY: install install-no-kernels mcp dev dev-no-kernels kernels clean-kernels web app
+.PHONY: install install-no-kernels mcp dev dev-no-kernels hooks lint kernels clean-kernels web app
 
 # Editable install of the server and the web UI, then the native custom kernels.
 install: install-no-kernels
@@ -26,6 +26,14 @@ dev: dev-no-kernels
 
 dev-no-kernels:
 	$(PYTHON) -m pip install -e . --group dev
+
+# Install git pre-commit hooks from .pre-commit-config.yaml.
+hooks:
+	$(PYTHON) -m pre_commit install
+
+# Run all pre-commit hooks across the repository.
+lint:
+	$(PYTHON) -m pre_commit run --all-files
 
 # Rebuild every native custom kernel in place from scratch, then check that each one loads.
 # Needs full Xcode for the Metal compiler.
