@@ -31,10 +31,16 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import mlx.core as mx
 from mlx.utils import tree_flatten
+
+if TYPE_CHECKING:
+    from mlx_lm.generate import StopSequences
+
+    from .adapter.output_parser import OutputParserSession
+    from .cache.hybrid_cache import ModelCacheConfig
 
 # Lazy-loaded upstream mlx-lm / mlx-vlm bindings (populated on first Scheduler /
 # batching use or when those modules are imported externally).
@@ -4325,9 +4331,7 @@ class Scheduler:
         self._request_detokenizers.pop(request_id, None)
         # Let GC collect - no pooling to prevent state contamination
 
-    def _get_output_parser_session(
-        self, request_id: str
-    ) -> OutputParserSession | None:
+    def _get_output_parser_session(self, request_id: str) -> OutputParserSession | None:
         """Get or create a protocol-specific output parser session."""
         if self._output_parser_factory is None:
             return None
@@ -12855,9 +12859,7 @@ class Scheduler:
             request.num_output_tokens,
         )
 
-    def _log_vlm_mtp_stats(
-        self, state: _VLMMTPDecodeState, finish_reason: str
-    ) -> None:
+    def _log_vlm_mtp_stats(self, state: _VLMMTPDecodeState, finish_reason: str) -> None:
         """Emit one INFO line per finished vlm_mtp request with the drafter
         acceptance rate measured for that request.
 
@@ -13822,9 +13824,7 @@ class Scheduler:
         """Return requests already occupying scheduler capacity."""
         return len(self.running) + len(self.prefilling)
 
-    def _preflight_memory_check(
-        self, request: Request
-    ) -> _PreflightRejection | None:
+    def _preflight_memory_check(self, request: Request) -> _PreflightRejection | None:
         """
         Estimate whether prefill would exceed memory limits.
 

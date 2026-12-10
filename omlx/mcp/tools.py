@@ -99,7 +99,7 @@ def format_tool_result(result: MCPToolResult, tool_call_id: str) -> dict[str, An
 
 
 def format_tool_results(
-    results: list[tuple[MCPToolResult, str]]
+    results: list[tuple[MCPToolResult, str]],
 ) -> list[dict[str, Any]]:
     """
     Format multiple tool results as messages.

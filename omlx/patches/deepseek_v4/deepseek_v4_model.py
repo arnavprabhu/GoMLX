@@ -9,6 +9,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.layers.distributed import shard_inplace, shard_linear, sum_gradients
 from mlx.utils import tree_flatten
+from mlx_vlm.models.deepseek_v4.language import DeepseekV4RoPE
 
 from omlx.patches.deepseek_v4.decode_consistency import (
     is_armed as is_dspark_verify_armed,
@@ -30,8 +31,6 @@ from omlx.patches.deepseek_v4.verify_attention import (
     steel_rowwise_available,
 )
 from omlx.patches.deepseek_v4.wsdpa_attention import wsdpa_prefill, wsdpa_topk_prefill
-
-from mlx_vlm.models.deepseek_v4.language import DeepseekV4RoPE
 
 from .base import BaseModelArgs, create_attention_mask, scaled_dot_product_attention
 from .cache import CacheList, PoolingCache, RotatingKVCache
@@ -139,7 +138,9 @@ def _local_padding_free(local_cache: Any) -> bool:
     return free
 
 
-def _single_row_decode_mask(mask: mx.array | None, local_cache: Any, B: int, L: int) -> mx.array | None:
+def _single_row_decode_mask(
+    mask: mx.array | None, local_cache: Any, batch_size: int, seq_len: int
+) -> mx.array | None:
     """Drop the local mask for one-row decode on a padding-free single-row batch cache.
 
     ``BatchRotatingKVCache.make_mask`` returns an array even when every slot is valid. Once the row holds no padding
@@ -147,7 +148,7 @@ def _single_row_decode_mask(mask: mx.array | None, local_cache: Any, B: int, L: 
     the unmasked one the decode-consistent exact path reproduces. Returning ``None`` keeps a request that went through
     a batch on the same arithmetic as one that never did, with MTP on or off.
     """
-    if mask is None or B != 1 or L != 1 or local_cache is None:
+    if mask is None or batch_size != 1 or seq_len != 1 or local_cache is None:
         return mask
     if not isinstance(getattr(local_cache, "left_padding", None), mx.array):
         return mask
@@ -429,7 +430,7 @@ def _dspark_ring_mm(
     )[:, None]
 
 
-def _extend_mask(mask: mx.array | None, pool_mask: mx.array | None, N: int):
+def _extend_mask(mask: mx.array | None, pool_mask: mx.array | None, total_len: int):
     if mask is None:
         return None
 
@@ -438,11 +439,11 @@ def _extend_mask(mask: mx.array | None, pool_mask: mx.array | None, N: int):
     B, H, L, S = mask.shape
 
     if pool_mask is None:
-        pool_mask = mx.ones((B, H, L, N - S), dtype=mx.bool_)
+        pool_mask = mx.ones((B, H, L, total_len - S), dtype=mx.bool_)
     elif pool_mask.ndim == 2:
-        pool_mask = mx.broadcast_to(pool_mask, (B, H, L, N - S))
+        pool_mask = mx.broadcast_to(pool_mask, (B, H, L, total_len - S))
     elif pool_mask.ndim == 3:
-        pool_mask = mx.broadcast_to(pool_mask[:, None], (B, H, L, N - S))
+        pool_mask = mx.broadcast_to(pool_mask[:, None], (B, H, L, total_len - S))
 
     full_mask = mx.concatenate([mask, pool_mask], axis=-1)
 

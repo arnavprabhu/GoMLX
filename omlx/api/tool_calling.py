@@ -22,9 +22,9 @@ import json
 import logging
 import re
 import uuid
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
-from collections.abc import Iterator
 
 import regex
 from jsonschema import Draft202012Validator, SchemaError, ValidationError, validate
@@ -2012,9 +2012,7 @@ def _parse_gemma4_tool_call_fallback(text: str) -> dict | list:
     return results[0] if len(results) == 1 else results
 
 
-def _remap_tool_call_names(
-    tool_calls: list[ToolCall], tools: list | None
-) -> None:
+def _remap_tool_call_names(tool_calls: list[ToolCall], tools: list | None) -> None:
     """Remap namespace-prefixed emitted tool names onto registered tools.
 
     Gemma 4 emits names like ``google:mcp:text_generation:create-pdf-file``
@@ -4216,9 +4214,7 @@ def format_tool_call_for_message(tool_call: ToolCall) -> dict:
 # =============================================================================
 
 
-def validate_json_schema(
-    data: Any, schema: dict[str, Any]
-) -> tuple[bool, str | None]:
+def validate_json_schema(data: Any, schema: dict[str, Any]) -> tuple[bool, str | None]:
     """
     Validate JSON data against a JSON Schema.
 

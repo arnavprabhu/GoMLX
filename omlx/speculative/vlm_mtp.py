@@ -37,8 +37,8 @@ generated tokens.
 from __future__ import annotations
 
 import logging
-from typing import Any
 from collections.abc import Callable, Generator
+from typing import Any
 
 import mlx.core as mx
 import mlx.nn as nn

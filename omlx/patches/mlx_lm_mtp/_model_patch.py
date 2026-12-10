@@ -4,8 +4,8 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
 from collections.abc import Callable
+from typing import Any
 
 
 def wrap_args_from_dict(

@@ -26,11 +26,11 @@ import sys
 import tempfile
 import threading
 import time as _time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, NamedTuple
-from collections.abc import Callable
 
 import numpy as np
 
@@ -9216,6 +9216,7 @@ def _collect_streamed_glm5_next_mtp(
     """Streamed counterpart of the glm5_next branch of _collect_mtp_head_imatrix."""
     from mlx_vlm.models.glm5_next import language as g5_lang
     from mlx_vlm.models.glm5_next.config import TextConfig
+
     from omlx.patches.mlx_vlm_mtp import glm5_next_vlm_runtime
 
     glm5_next_vlm_runtime.apply()

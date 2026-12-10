@@ -8,7 +8,6 @@ from pydantic import BaseModel, Field, model_serializer, model_validator
 
 from .shared_models import IDPrefix, generate_id, get_unix_timestamp
 
-
 # =============================================================================
 # Request Models
 # =============================================================================

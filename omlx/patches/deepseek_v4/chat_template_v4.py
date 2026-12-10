@@ -29,8 +29,8 @@ from mlx_vlm.models.deepseek_v4.encoding_dsv4 import (
     thinking_start_token,
     tool_call_template,
     tool_calls_block_name,
-    tool_calls_template,
     tool_calls_from_openai_format,
+    tool_calls_template,
     tool_calls_to_openai_format,
     tools_from_openai_format,
 )

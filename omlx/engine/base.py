@@ -12,9 +12,9 @@ import time
 import uuid
 from abc import ABC, abstractmethod
 from collections import OrderedDict
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any
-from collections.abc import AsyncIterator
 
 import mlx.core as mx
 
@@ -1334,7 +1334,9 @@ class _BatchedEngineBase(BaseEngine):
         add_generation_prompt: bool | None = None,
     ) -> str:
         from ..api.utils import detect_and_strip_partial
-        from ..reasoning_effort import apply_chat_template_with_reasoning_effort_fallback
+        from ..reasoning_effort import (
+            apply_chat_template_with_reasoning_effort_fallback,
+        )
 
         if not hasattr(self._tokenizer, "apply_chat_template"):
             prompt = "\n".join(f"{m['role']}: {m['content']}" for m in messages)

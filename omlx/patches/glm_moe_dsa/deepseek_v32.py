@@ -5,13 +5,13 @@ from typing import Any
 import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.layers.distributed import shard_inplace
-
 from mlx_lm.models import deepseek_v32 as _up
 from mlx_lm.models.rope_utils import initialize_rope
+
 from .kernels import fast as glm_fast
 from .sparse_mla import (
-    fused_indexer_scores,
     fused_index_score_reduce,
+    fused_indexer_scores,
 )
 from .switch_layers import SwitchGLU
 

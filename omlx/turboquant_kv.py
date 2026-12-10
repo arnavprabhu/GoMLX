@@ -11,8 +11,12 @@ from __future__ import annotations
 
 import logging
 import math
+from typing import TYPE_CHECKING
 
 import mlx.core as mx
+
+if TYPE_CHECKING:
+    from mlx_vlm.turboquant import TurboQuantKVCache
 
 logger = logging.getLogger(__name__)
 

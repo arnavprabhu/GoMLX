@@ -684,9 +684,7 @@ class MLXEmbeddingModel:
             embeddings = mx.mean(embeddings, axis=1)
         return embeddings
 
-    def _validate_native_weights(
-        self, model_instance, weights: dict[str, Any]
-    ) -> None:
+    def _validate_native_weights(self, model_instance, weights: dict[str, Any]) -> None:
         """Reject native checkpoints with missing or shape-incompatible core weights."""
         expected_weights = dict(tree_flatten(model_instance.parameters()))
         expected_weight_names = set(expected_weights.keys())

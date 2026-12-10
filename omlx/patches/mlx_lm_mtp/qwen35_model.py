@@ -54,11 +54,11 @@ from typing import Any
 
 from mlx_lm.models.base import gather_last_axis
 
+from . import prompt_priming
 from ._model_patch import (
     delegate_outer_mtp_wrapper,
     wrap_args_from_dict,
 )
-from . import prompt_priming
 
 logger = logging.getLogger(__name__)
 
@@ -734,6 +734,8 @@ def _patch_qwen3_5_moe() -> None:
 
     from ..mlx_vlm_mtp._qwen35_vlm_shared import (
         _stack_per_expert,
+    )
+    from ..mlx_vlm_mtp._qwen35_vlm_shared import (
         _unfuse_layer_experts as _unfuse_experts,
     )
 

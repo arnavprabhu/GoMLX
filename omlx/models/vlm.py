@@ -810,7 +810,9 @@ class VLMModelAdapter(nn.Module):
 
         return result
 
-    def get_input_embeddings(self, input_ids: mx.array, pixel_values: mx.array | None = None, **kwargs) -> Any:
+    def get_input_embeddings(
+        self, input_ids: mx.array, pixel_values: mx.array | None = None, **kwargs
+    ) -> Any:
         """
         Compute vision+text merged embeddings.
 

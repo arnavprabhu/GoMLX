@@ -264,3 +264,33 @@ def test_targeted_file_check_enforces_full_file(tmp_path: Path) -> None:
         ["--check", "mypy", "--repo-root", str(repo), "pkg/target.py"]
     )
     assert rc != 0
+
+
+@_REQUIRES_ALL_TOOLS
+def test_import_edit_before_class_passes_ruff_and_black(tmp_path: Path) -> None:
+    initial = (
+        "from typing import Any, Dict\n"
+        "\n"
+        "\n"
+        "class Sample:\n"
+        "    def __init__(self, value: Any) -> None:\n"
+        "        self.value = value\n"
+    )
+    repo, base_sha = _init_repo(tmp_path, {"pkg/sample.py": initial})
+    updated = initial.replace(
+        "from typing import Any, Dict\n", "from typing import Any\n"
+    )
+    _commit_changes(repo, {"pkg/sample.py": updated})
+    rc = check_static.main(
+        [
+            "--check",
+            "all",
+            "--base",
+            base_sha,
+            "--head",
+            "HEAD",
+            "--repo-root",
+            str(repo),
+        ]
+    )
+    assert rc == 0

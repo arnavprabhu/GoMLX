@@ -27,6 +27,8 @@ import os
 import sys
 import threading
 import types
+from collections.abc import Callable
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -173,7 +175,7 @@ _KNOWN_PROBE_NAMES: frozenset[str] = frozenset({
 })
 
 
-def _make_top_level_torch_getattr() -> callable:
+def _make_top_level_torch_getattr() -> Callable[[str], Any]:
     """Return a ``__getattr__`` for the stub's top-level torch module.
 
     Real-torch users who reach an unset attribute would get an

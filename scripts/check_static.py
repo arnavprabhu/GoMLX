@@ -328,6 +328,52 @@ def run_ruff(repo_root: Path, scope: DiffScope) -> int:
     return 1 if violations else 0
 
 
+def _black_diff_changed_lines(diff_text: str) -> list[tuple[int, int]]:
+    """Return 1-based original-file line ranges actually modified in a Black diff."""
+    changed: list[tuple[int, int]] = []
+    old_line = 0
+    in_hunk = False
+    for line in diff_text.splitlines():
+        if line.startswith("@@ "):
+            match = re.match(r"^@@ -(\d+)(?:,\d+)? \+\d+(?:,\d+)? @@", line)
+            if match:
+                old_line = int(match.group(1))
+                in_hunk = True
+            else:
+                in_hunk = False
+            continue
+        if not in_hunk:
+            continue
+        if line.startswith(" "):
+            old_line += 1
+        elif line.startswith("-"):
+            changed.append((old_line, old_line))
+            old_line += 1
+        elif line.startswith("+"):
+            anchor = max(1, old_line - 1)
+            changed.append((anchor, max(anchor, old_line)))
+    return changed
+
+
+def _has_full_file_black_overlap(
+    repo_root: Path, rel_path: str, ranges: list[tuple[int, int]]
+) -> bool:
+    """Confirm whether whole-file Black also reformats any line in ranges."""
+    full_proc = subprocess.run(
+        ["black", "--check", "--diff", "--", rel_path],
+        cwd=repo_root,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if full_proc.returncode == 0:
+        return False
+    if full_proc.returncode != 1:
+        return True
+    full_changed = _black_diff_changed_lines(full_proc.stdout)
+    return any(_overlaps_any(start, end, ranges) for start, end in full_changed)
+
+
 def run_black(repo_root: Path, scope: DiffScope) -> int:
     """Run Black in check mode on full files and modified line ranges."""
     failed = False
@@ -358,6 +404,10 @@ def run_black(repo_root: Path, scope: DiffScope) -> int:
             check=False,
         )
         if proc.returncode != 0:
+            if proc.returncode == 1 and not _has_full_file_black_overlap(
+                repo_root, rel_path, ranges
+            ):
+                continue
             failed = True
             if proc.stdout:
                 sys.stdout.write(proc.stdout)

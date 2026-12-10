@@ -63,7 +63,6 @@ from ..oqh.format import is_oqh_checkpoint
 from ..patches import qwen35_packed_linear
 from ..patches.ernie5_5 import loading as ernie5_5_loading
 from ..patches.ernie5_5.processing import TokenizedPrompt
-from ..patches.mlx_vlm_qwen4_exp_compat.chat import install_segment_chat
 from ..patches.gemma3_prefill_linear import apply_gemma3_prefill_linear_patch
 from ..patches.gemma4_audio import apply_gemma4_audio_patch
 from ..patches.inkling2 import INKLING2_MODEL_TYPES
@@ -71,6 +70,7 @@ from ..patches.inkling2 import vlm as inkling2_vlm
 from ..patches.inkling2.loopcd import apply_loopcd
 from ..patches.mlx_vlm_minimax_m3_compat import a8 as minimax_a8
 from ..patches.mlx_vlm_pixtral_torch_free import apply_pixtral_torch_free_patch
+from ..patches.mlx_vlm_qwen4_exp_compat.chat import install_segment_chat
 from ..patches.muse_spark import model as muse_spark_model
 from ..prefill_helper.adapters import adapter_for_model as stage_adapter_for
 from ..prefill_helper.manager import PrefillHelperManager
@@ -81,14 +81,14 @@ from ..reasoning_effort import (
 )
 from ..specprefill.draft import attach_specprefill_draft
 from ..speculative.dflash import detach_drafter
-from ..utils.prefix_tokens import MIN_CHARS as PREFIX_TOKENS_MIN_CHARS
-from ..utils.prefix_tokens import prefix_token_cache_for
 from ..utils.image import (
     compute_per_image_hashes,
     extract_images_from_messages,
     extract_media_from_messages,
     image_hash_prefixes,
 )
+from ..utils.prefix_tokens import MIN_CHARS as PREFIX_TOKENS_MIN_CHARS
+from ..utils.prefix_tokens import prefix_token_cache_for
 from ..utils.sampling import seed_request_stream
 from ..utils.video import (
     NATIVE_VIDEO_MODEL_TYPES,
@@ -1253,6 +1253,7 @@ def _force_qwen4_exp_sanitize_on_load(model_dir: Path):
         return
 
     import safetensors
+
     from ..patches.mlx_vlm_qwen4_exp_compat.ple_load_resources import ple_load_resources
 
     original_safe_open = safetensors.safe_open

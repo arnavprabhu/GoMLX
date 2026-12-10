@@ -603,7 +603,7 @@ def test_glm_native_fused_kernels_match_reference(monkeypatch):
     topk_indices = mx.array([[rows]], dtype=mx.uint32)
     block_masks = topk_indices_to_block_masks(
         topk_indices,
-        L=q_len,
+        q_len=q_len,
         K=k_len,
         q_block_size=16,
         k_block_size=8,

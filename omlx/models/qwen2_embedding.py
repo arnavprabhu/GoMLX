@@ -63,9 +63,7 @@ class ModelArgs(BaseModelArgs):
     eos_token_id: int | None = None
     pad_token_id: int | None = None
 
-    architectures: list[str] = field(
-        default_factory=lambda: ["Qwen2ForCausalLM"]
-    )
+    architectures: list[str] = field(default_factory=lambda: ["Qwen2ForCausalLM"])
 
     def __post_init__(self):
         """Derive grouped-query and head dims that Qwen2 leaves implicit."""

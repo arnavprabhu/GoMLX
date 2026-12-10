@@ -20,9 +20,9 @@ import shutil
 import struct
 import threading
 import weakref
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
-from collections.abc import Callable
 
 import mlx.core as mx
 import mlx.nn as nn

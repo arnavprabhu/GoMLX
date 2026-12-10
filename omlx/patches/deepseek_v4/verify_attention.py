@@ -20,7 +20,6 @@ import mlx.core as mx
 
 from .._shared_metal import gpu_arch_class
 
-
 _ROWWISE_KERNEL_EXACT: bool | None = None
 
 

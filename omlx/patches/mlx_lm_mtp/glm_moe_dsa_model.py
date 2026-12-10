@@ -46,6 +46,8 @@ from typing import Any
 from . import prompt_priming
 from ._model_patch import (
     mtp_partial_rollback as _shared_partial_rollback,
+)
+from ._model_patch import (
     wrap_args_from_dict,
 )
 

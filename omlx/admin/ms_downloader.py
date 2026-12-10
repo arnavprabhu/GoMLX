@@ -12,8 +12,8 @@ import logging
 import os
 import shutil
 import time
-from pathlib import Path
 from collections.abc import Callable
+from pathlib import Path
 
 import requests
 
@@ -23,10 +23,10 @@ from .hf_downloader import (
     DownloadStatus,
     DownloadTask,
     _BaseDownloader,
-    _SpeedMeter,
-    _WireSpeedMeter,
     _format_model_size,
     _format_param_count,
+    _SpeedMeter,
+    _WireSpeedMeter,
 )
 
 logger = logging.getLogger(__name__)

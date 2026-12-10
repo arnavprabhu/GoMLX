@@ -297,9 +297,7 @@ def _eligible_host(model: Any) -> Any | None:
     return None
 
 
-def _clone_mtp_cache(
-    cache: list[Any], *, target: int | None = None
-) -> list[Any]:
+def _clone_mtp_cache(cache: list[Any], *, target: int | None = None) -> list[Any]:
     """Detach an MTP cache so later decode writes cannot mutate a snapshot."""
     import copy
 

@@ -22,12 +22,12 @@ import threading
 import time
 import uuid
 import weakref
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import (
     Any,
 )
-from collections.abc import AsyncIterator, Awaitable, Callable
 
 import mlx.core as mx
 

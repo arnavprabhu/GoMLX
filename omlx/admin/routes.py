@@ -89,22 +89,22 @@ from ..model_profiles import (
 )
 from ..model_settings import (
     MAX_LIGHTNING_MTP_DRAFT_TOKENS,
+    MOE_OFFLOAD_MTP_MODEL_TYPES,
     ModelSettings,
     ModelSettingsManager,
     ane_prefill_backend,
     ane_prefill_fraction,
+    is_qwen4_exp_model_type,
     lora_adapter_conflict,
+    merge_chat_template_kwargs,
+    oq_a8_model_supported,
     resolve_lora_conflicts,
     resolve_qwen35_prefill_conflicts,
     resolve_vlm_mtp_conflicts,
     specprefill_draft,
     validate_ane_prefill,
-    validate_moe_expert_offload,
-    MOE_OFFLOAD_MTP_MODEL_TYPES,
-    is_qwen4_exp_model_type,
-    merge_chat_template_kwargs,
-    oq_a8_model_supported,
     validate_kv_compression_settings,
+    validate_moe_expert_offload,
 )
 from ..oqh.format import is_oqh_checkpoint, is_oqh_config
 from ..patches.deepseek_v41.encoding import REASONING_EFFORT_MAPPINGS
@@ -112,11 +112,10 @@ from ..patches.inkling2 import INKLING2_MODEL_TYPES
 from ..patches.k2_horizon import REASONING_EFFORTS
 from ..patches.moe_offload_compat import moe_offload_compatibility
 from ..prefill_helper.adapters import adapter_for_model as stage_adapter_for
-from ..prefill_helper.routes import helper_status as prefill_helper_status
 from ..prefill_helper.manager import release_helper as release_prefill_helper
+from ..prefill_helper.routes import helper_status as prefill_helper_status
 from ..prefill_helper.routes import prepare_unloaded as prepare_prefill_helper
 from ..request import live_decode_rate
-from ..torch_runtime import latest_transformers, torch_runtime
 from ..settings import (
     BURST_DECODE_MODES,
     SPLASH_ACTIVATIONS,
@@ -127,8 +126,8 @@ from ..settings import (
     SubKeyEntry,
     burst_decode_env,
 )
+from ..torch_runtime import latest_transformers, torch_runtime
 from ..utils import gpu_power
-from ._path_confinement import resolve_confined_model_path
 from ..utils.fatal import is_command_buffer_error
 from ..utils.hardware import (
     compute_owner_hash,
@@ -153,6 +152,7 @@ from ..websearch import (
 )
 from ..websearch import SUPPORTED_PROVIDERS as SUPPORTED_WEB_SEARCH_PROVIDERS
 from . import model_recommender
+from ._path_confinement import resolve_confined_model_path
 from .auth import (
     REMEMBER_ME_MAX_AGE,
     SESSION_MAX_AGE,
@@ -5695,7 +5695,12 @@ async def update_global_settings(
         raise HTTPException(status_code=503, detail="Server not initialized")
 
     from ..server import _server_state
-    from ..utils.network import is_loopback_bind, is_valid_alias, is_valid_bind_host, network_auth_error
+    from ..utils.network import (
+        is_loopback_bind,
+        is_valid_alias,
+        is_valid_bind_host,
+        network_auth_error,
+    )
 
     # Infinity would persist and break JSON encoding of the settings response.
     for name in ("gpu_keep_warm_interval", "gpu_keep_warm_idle_window"):
@@ -8476,6 +8481,7 @@ async def get_hf_model_info(
             status_code=400, detail="Query parameter 'repo_id' is required"
         )
     from huggingface_hub.utils import GatedRepoError, RepositoryNotFoundError
+
     from .hf_downloader import HFDownloader
 
     repo_id = repo_id.strip()
@@ -9253,6 +9259,7 @@ async def cancel_accuracy_queue(
 
 def _sse_benchmark_stream(get_run, bench_id: str, not_found_label: str):
     import json
+
     from fastapi.responses import StreamingResponse
 
     run = get_run(bench_id)

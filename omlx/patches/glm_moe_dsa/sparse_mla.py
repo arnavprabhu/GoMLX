@@ -97,7 +97,7 @@ def _make_topk_indices_to_block_masks_kernel():
 def topk_indices_to_block_masks(
     topk_indices: mx.array,
     *,
-    L: int | None = None,
+    q_len: int | None = None,
     K: int,
     q_block_size: int = 32,
     k_block_size: int = 16,
@@ -118,17 +118,17 @@ def topk_indices_to_block_masks(
         return None
 
     B, _, L_in, topk = topk_indices.shape
-    L = L_in if L is None else L
-    causal_prefix_rows = max(0, min(causal_prefix_rows, L))
+    seq_len = L_in if q_len is None else q_len
+    causal_prefix_rows = max(0, min(causal_prefix_rows, seq_len))
     compact_prefix_topk = (
         causal_prefix_indices
         and causal_prefix_rows > 0
-        and L_in == L - causal_prefix_rows
+        and L_in == seq_len - causal_prefix_rows
     )
-    if (L != L_in and not compact_prefix_topk) or K <= 0 or topk <= 0:
+    if (seq_len != L_in and not compact_prefix_topk) or K <= 0 or topk <= 0:
         return None
 
-    q_blocks = (L + q_block_size - 1) // q_block_size
+    q_blocks = (seq_len + q_block_size - 1) // q_block_size
     k_blocks = (K + k_block_size - 1) // k_block_size
 
     kernel = _make_topk_indices_to_block_masks_kernel()
@@ -139,7 +139,7 @@ def topk_indices_to_block_masks(
         inputs=[topk_indices.astype(mx.uint32)],
         template=[
             ("B", B),
-            ("L", L),
+            ("L", seq_len),
             ("K", K),
             ("TOPK", topk),
             ("TOPK_ROWS", L_in),
@@ -152,11 +152,11 @@ def topk_indices_to_block_masks(
             ("PREFIX_ROWS", causal_prefix_rows),
             ("COMPACT_PREFIX_TOPK", compact_prefix_topk),
         ],
-        grid=(B * L * topk, 1, 1),
+        grid=(B * seq_len * topk, 1, 1),
         threadgroup=(256, 1, 1),
         output_shapes=[
             (B, 1, q_blocks, k_blocks),
-            (B, 1, L, k_blocks),
+            (B, 1, seq_len, k_blocks),
         ],
         output_dtypes=[mx.bool_, mx.uint32],
         init_value=0,
@@ -197,7 +197,7 @@ def exact_block_token_attention(
 
     block_masks = topk_indices_to_block_masks(
         topk_indices,
-        L=q.shape[2],
+        q_len=q.shape[2],
         K=k.shape[2],
         q_block_size=q_block_size,
         k_block_size=k_block_size,

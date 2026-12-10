@@ -622,9 +622,7 @@ def get_active_run() -> BenchmarkRun | None:
     return get_active_run_from(_benchmark_runs)
 
 
-def create_run(
-    request: BenchmarkRequest, queue_id: str | None = None
-) -> BenchmarkRun:
+def create_run(request: BenchmarkRequest, queue_id: str | None = None) -> BenchmarkRun:
     """Create and register a new benchmark run."""
     bench_id = f"bench-{uuid.uuid4().hex[:12]}"
     run = BenchmarkRun(bench_id=bench_id, request=request, queue_id=queue_id)

@@ -12,10 +12,10 @@ import logging
 import os
 import tempfile
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any
-from collections.abc import Callable
 
 from .model_profiles import (
     MODEL_SPECIFIC_PROFILE_FIELDS,
@@ -26,8 +26,8 @@ from .model_profiles import (
     normalize_turboquant_kv_bits,
     rename_legacy_fields,
     slugify_profile_api_name,
-    validate_profile_name,
     utcnow,
+    validate_profile_name,
 )
 
 logger = logging.getLogger(__name__)
@@ -526,9 +526,7 @@ class ModelSettings:
     model_type_override: str | None = (
         None  # "llm", "vlm", "embedding", "reranker", "decision", or None (auto)
     )
-    model_alias: str | None = (
-        None  # API-visible name (alternative to directory name)
-    )
+    model_alias: str | None = None  # API-visible name (alternative to directory name)
     index_cache_freq: int | None = (
         None  # IndexCache: every Nth layer keeps indexer (DeepSeek DSA only)
     )
@@ -662,9 +660,7 @@ class ModelSettings:
     # processor-backed settings (guided grammar, thinking budget, penalties)
     # — see vlm_mtp_processor_conflicts().
     vlm_mtp_enabled: bool = False
-    vlm_mtp_draft_model: str | None = (
-        None  # Path / model id of the assistant drafter
-    )
+    vlm_mtp_draft_model: str | None = None  # Path / model id of the assistant drafter
     vlm_mtp_draft_block_size: int | None = (
         None  # Tokens per draft round (None = mlx-vlm default)
     )

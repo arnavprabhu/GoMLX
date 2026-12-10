@@ -9,7 +9,7 @@ import logging
 from typing import Any
 
 from .client import MCPClient
-from .tools import merge_tools, mcp_tools_to_openai, openai_call_to_mcp
+from .tools import mcp_tools_to_openai, merge_tools, openai_call_to_mcp
 from .types import (
     MCPConfig,
     MCPServerStatus,

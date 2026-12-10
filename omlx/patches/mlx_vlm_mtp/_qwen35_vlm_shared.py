@@ -6,8 +6,8 @@ from __future__ import annotations
 import copy
 import logging
 import weakref
-from typing import Any
 from collections.abc import Callable
+from typing import Any
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -189,8 +189,8 @@ def patch_vlm_language_model(
     original_call = cls.__call__
 
     def __init__(self, args, config=None):
-        from . import is_mtp_attach_enabled
         from ..mlx_lm_mtp import is_mtp_active
+        from . import is_mtp_attach_enabled
 
         if guard_subclass and type(self) is not cls:
             return original_init(self, args, config)

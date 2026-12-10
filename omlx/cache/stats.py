@@ -6,7 +6,7 @@ This module provides base classes and utilities for tracking cache performance
 metrics across different cache implementations (prefix, paged, VLM, paged SSD).
 """
 
-from dataclasses import dataclass, asdict, field
+from dataclasses import asdict, dataclass, field
 from typing import Any
 
 

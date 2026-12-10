@@ -26,8 +26,8 @@ from __future__ import annotations
 import inspect
 import logging
 import math
-from typing import Any
 from collections.abc import Callable
+from typing import Any
 
 import mlx.core as mx
 

@@ -11,8 +11,8 @@ Provides:
 import base64
 import math
 import struct
-from typing import Any
 from collections.abc import Sequence
+from typing import Any
 
 from ..exceptions import InvalidRequestError
 from .embedding_models import EmbeddingInputItem
@@ -250,7 +250,7 @@ def _item_from_content_parts(parts: list[Any]) -> dict[str, str]:
 
 
 def normalize_embedding_items(
-    items: list[EmbeddingInputItem | dict[str, Any]]
+    items: list[EmbeddingInputItem | dict[str, Any]],
 ) -> list[dict[str, str]]:
     """
     Normalize structured embedding items into plain dicts.

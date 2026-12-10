@@ -4,20 +4,20 @@ from dataclasses import dataclass
 from typing import Any
 
 import mlx.core as mx
-
 from mlx_lm.models.base import (
     BaseModelArgs,
     create_attention_mask,
     scaled_dot_product_attention,
 )
 from mlx_lm.models.cache import CacheList, KVCache
-from .kernels import fast as glm_fast
+
 from .deepseek_v32 import (
     DeepseekV32Attention,
     DeepseekV32DecoderLayer,
     DeepseekV32Model,
 )
 from .deepseek_v32 import Model as DSV32Model
+from .kernels import fast as glm_fast
 from .sparse_mla import (
     exact_block_token_attention,
     q8_vup_flat,
@@ -153,7 +153,7 @@ class ModelArgs(BaseModelArgs):
     rms_norm_eps: float
     rope_parameters: dict
     attention_bias: bool
-    rope_scaling: dict = None
+    rope_scaling: dict | None = None
     rope_theta: float | None = None
     indexer_rope_interleave: bool = True
     indexer_types: list[str] | None = None

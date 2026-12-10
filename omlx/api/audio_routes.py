@@ -11,6 +11,7 @@ This module provides OpenAI-compatible audio endpoints:
 import asyncio
 import base64
 import contextlib
+import importlib
 import io
 import json
 import logging
@@ -19,9 +20,9 @@ import os
 import re
 import tempfile
 import uuid
+from collections.abc import AsyncIterator
 from pathlib import Path
 from types import SimpleNamespace
-from collections.abc import AsyncIterator
 
 import anyio
 from fastapi import (
@@ -49,8 +50,6 @@ from ..exceptions import InvalidRequestError, ModelNotFoundError
 from ..server_metrics import get_server_metrics
 from ..utils import gpu_power, macos_say
 from .audio_models import AudioSpeechRequest, AudioTranscriptionResponse
-
-import importlib
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "SPEECH_MODEL_TYPES": ("..engine.lfm3_speech", "SPEECH_MODEL_TYPES"),
@@ -485,7 +484,7 @@ async def _stream_speech_response(
             request.model, len(request.input), len(segments), request.voice, request.language or "auto",
         )
 
-        stream_format: tuple[int, int, int] | None = None
+        stream_format = None
         for idx, segment in enumerate(segments, start=1):
             wav_bytes = await engine.synthesize(
                 segment,

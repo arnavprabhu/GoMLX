@@ -6,9 +6,9 @@ import logging
 import re
 import time
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
-from collections.abc import Callable
 
 from omlx.api.thinking import normalize_think_tags
 
@@ -274,7 +274,9 @@ class BaseBenchmark(ABC):
         }
 
     def _question_max_tokens(
-        self, engine: Any, enable_thinking: bool,
+        self,
+        engine: Any,
+        enable_thinking: bool,
         max_tokens_override: int | None = None,
     ) -> int:
         # max_tokens is always benchmark-controlled - a model's small configured
@@ -294,7 +296,10 @@ class BaseBenchmark(ABC):
         return max_tokens
 
     async def _eval_single(
-        self, engine: Any, item: dict, index: int,
+        self,
+        engine: Any,
+        item: dict,
+        index: int,
         sampling_kwargs: dict | None = None,
         enable_thinking: bool = False,
         max_tokens_override: int | None = None,
