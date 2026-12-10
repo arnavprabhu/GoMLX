@@ -294,6 +294,122 @@ def test_toggle_controls_expose_their_state():
     assert not unexposed, "state is not exposed for:\n" + "\n".join(unexposed)
 
 
+def test_shared_sort_macros_render_native_buttons():
+    ui = (ROOT / "omlx_web/templates/components/ui.html").read_text(encoding="utf-8")
+    models = (ROOT / "omlx_web/templates/dashboard/_models.html").read_text(
+        encoding="utf-8"
+    )
+    settings = (ROOT / "omlx_web/templates/dashboard/_settings.html").read_text(
+        encoding="utf-8"
+    )
+
+    assert ":aria-sort=" in ui
+    assert "macro sort_button(" in ui
+    assert '<button type="button" @click="toggleTableSort(' in ui
+    assert "{{ ui.sort_button('name'" in models
+    assert "{{ ui.sort_button('type'" in models
+    assert "{{ ui.sort_button('size'" in models
+    assert not re.search(r"<div\b[^>]*toggleManagerSort", models)
+    assert "{{ ui.sort_button(sort_col," in settings
+    assert not re.search(r"<div\b[^>]*toggleSort\(", settings)
+
+
+def test_remediated_clickables_use_native_buttons():
+    settings = (ROOT / "omlx_web/templates/dashboard/_settings.html").read_text(
+        encoding="utf-8"
+    )
+    modal = (
+        ROOT / "omlx_web/templates/dashboard/_modal_model_settings.html"
+    ).read_text(encoding="utf-8")
+    bench = (ROOT / "omlx_web/templates/dashboard/_bench_accuracy.html").read_text(
+        encoding="utf-8"
+    )
+    chat = (ROOT / "omlx_web/templates/chat.html").read_text(encoding="utf-8")
+
+    # Inline cache edits and reset thinking control
+    assert re.search(r'<button type="button"[^>]*editingHotCache = true', settings)
+    assert re.search(r'<button type="button"[^>]*editingCache = true', settings)
+    assert not re.search(r"<span\b[^>]*editing(?:Hot)?Cache = true", settings)
+    assert re.search(
+        r'<button type="button"[^>]*modelSettings\.enable_thinking = null',
+        modal,
+        re.DOTALL,
+    )
+    assert not re.search(
+        r"<p\b[^>]*modelSettings\.enable_thinking = null", modal, re.DOTALL
+    )
+
+    # Benchmark card uses sibling button with aria-pressed and z-10 select
+    bench_btn = re.search(
+        r'<button type="button"[^>]*accBenchmarks\[b\.key\] = !accBenchmarks\[b\.key\][^>]*>',
+        bench,
+        re.DOTALL,
+    )
+    assert bench_btn is not None
+    assert ":aria-pressed=" in bench_btn.group(0)
+    assert not re.search(
+        r"<div\b[^>]*accBenchmarks\[b\.key\] = !accBenchmarks\[b\.key\]", bench
+    )
+    select_start = bench.index('<select x-model.number="accSampleSizes[b.key]"')
+    select_end = bench.index("</select>", select_start)
+    assert "relative z-10" in bench[select_start:select_end]
+
+    # Chat controls: conversation row, thinking headers, timeline dots, profile rows
+    assert not re.search(r"<div\b[^>]*loadChat\(chat\.id\)", chat)
+    assert re.search(r'<button type="button"[^>]*@click="loadChat\(chat\.id\)"', chat)
+    assert not re.search(r'<div\b[^>]*class="thinking-header"', chat)
+    assert (
+        len(re.findall(r'<button type="button"[^>]*class="thinking-header"', chat)) == 4
+    )
+    timeline_btn = re.search(
+        r'<button type="button"[^>]*@click="scrollToMessage\(dot\.index\)"[^>]*>',
+        chat,
+        re.DOTALL,
+    )
+    assert timeline_btn is not None
+    assert "@focus=" in timeline_btn.group(0)
+    assert "@blur=" in timeline_btn.group(0)
+    assert ":aria-label=" in timeline_btn.group(0)
+    assert not re.search(r"<div\b[^>]*selectPromptProfile\(p\.name\)", chat)
+    assert re.search(
+        r'<button type="button"[^>]*@click="selectPromptProfile\(p\.name\)"[^>]*:aria-pressed=',
+        chat,
+        re.DOTALL,
+    )
+    assert not re.search(r"<div\b[^>]*selectProfileOption\('__custom__'\)", chat)
+    assert re.search(
+        r'<button type="button"[^>]*@click="selectProfileOption\(\'__custom__\'\)"[^>]*:aria-pressed=',
+        chat,
+        re.DOTALL,
+    )
+
+
+def test_chat_lightbox_images_are_wrapped_in_buttons_with_alt():
+    chat = (ROOT / "omlx_web/templates/chat.html").read_text(encoding="utf-8")
+    assert not re.search(r"<img\b[^>]*openImageModal", chat)
+    wrappers = re.findall(
+        r'<button type="button"[^>]*@click="openImageModal\(imgUrl\)"[^>]*>\s*<img\b[^>]*>',
+        chat,
+        re.DOTALL,
+    )
+    assert len(wrappers) == 2
+    for wrapper in wrappers:
+        assert ":aria-label=" in wrapper
+        assert 'alt=""' in wrapper
+
+
+def test_theme_preview_canvas_stays_aria_hidden_without_tabindex():
+    settings = (ROOT / "omlx_web/templates/dashboard/_settings.html").read_text(
+        encoding="utf-8"
+    )
+    canvas = re.search(
+        r'<canvas\b[^>]*class="theme-preview"[^>]*>', settings, re.DOTALL
+    )
+    assert canvas is not None
+    assert 'aria-hidden="true"' in canvas.group(0)
+    assert "tabindex" not in canvas.group(0)
+
+
 def _render_template(template_name: str) -> str:
     translations = json.loads(
         (ROOT / "omlx_web/i18n/en.json").read_text(encoding="utf-8")
@@ -475,11 +591,9 @@ def test_status_banners_and_inline_errors_use_persistent_live_regions():
             "ui.status_banner('uploadError'",
             "ui.status_banner('uploadSuccess'",
         ],
-        "omlx_web/templates/dashboard/_modal_settings_apply.html": [
-            'ui.status_banner("settingsApply.phase === \'error\'"',
-        ],
         "omlx_web/templates/dashboard/_modal_model_settings.html": [
             "ui.status_banner('profileError'",
+            "ui.status_banner(\"settingsApply.phase === 'error'\"",
         ],
         "omlx_web/templates/dashboard/_bench.html": ["ui.status_banner('benchError'"],
         "omlx_web/templates/dashboard/_bench_context.html": [
@@ -499,9 +613,12 @@ def test_cluster_toasts_use_region_without_duplicate_live_roles():
     cluster_html = (ROOT / "omlx_web/templates/dashboard/_cluster.html").read_text(
         encoding="utf-8"
     )
+    assert "data-cluster-toasts" not in cluster_html
+
+    base_html = (ROOT / "omlx_web/templates/base.html").read_text(encoding="utf-8")
     toast_block = re.search(
-        r"<div[^>]*data-cluster-toasts[^>]*>.*?</template>\s*</div>",
-        cluster_html,
+        r"<div[^>]*id=\"omlx-toast-stack\"[^>]*>",
+        base_html,
         re.DOTALL,
     )
     assert toast_block is not None
@@ -578,3 +695,156 @@ def test_chat_streaming_and_warnings_expose_status_semantics():
     assert "window.omlxAnnounce(window.t('chat.status.stopped'), 'polite')" in chat_html
     assert "window.omlxAnnounce(error.message || 'Error', 'assertive')" in chat_html
     assert "window.omlxAnnounce(window.t('cluster.common.copied'), 'polite')" in chat_html
+
+
+def test_replace_icon_hides_decorative_lucide_svgs():
+    fn = re.search(
+        r"function replaceIcon\(el\)\s*\{(.*?)function processAll\b",
+        BASE,
+        re.DOTALL,
+    )
+    assert fn is not None, "replaceIcon(el) not found in base.html"
+    body = fn.group(1)
+    for attr in ("aria-label", ":aria-label", "aria-labelledby", ":aria-labelledby"):
+        assert attr in body, f"replaceIcon must check {attr} before hiding SVG"
+    assert "role" in body and "'img'" in body
+    assert "setAttribute('aria-hidden', 'true')" in body
+    assert "setAttribute('focusable', 'false')" in body
+
+
+def test_icon_button_macro_exists_and_requires_accessible_name():
+    ui_macros = (ROOT / "omlx_web/templates/components/ui.html").read_text(
+        encoding="utf-8"
+    )
+    macro = re.search(
+        r"\{%-?\s*macro\s+icon_button\((.*?)\)\s*-?%\}(.*?)\{%-?\s*endmacro\s*-?%\}",
+        ui_macros,
+        re.DOTALL,
+    )
+    assert macro is not None, "ui.icon_button macro not found in components/ui.html"
+    body = macro.group(2)
+    assert 'type="button"' in body
+    assert "aria_label" in body and "aria_label_expr" in body
+    assert 'aria-hidden="true"' in body
+    assert "data-lucide=" in body
+
+
+class _IconButtonAndSvgParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.in_script = False
+        self.in_style = False
+        self.button_stack = []
+        self.buttons = []
+        self.svgs = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "script":
+            self.in_script = True
+            return
+        if tag == "style":
+            self.in_style = True
+            return
+        if self.in_script or self.in_style:
+            return
+        attr_dict = dict(attrs)
+        if tag == "svg":
+            self.svgs.append((self.getpos()[0], attr_dict))
+        if tag == "button":
+            self.button_stack.append(
+                {
+                    "line": self.getpos()[0],
+                    "attrs": attr_dict,
+                    "text": [],
+                    "has_x_text": "x-text" in attr_dict,
+                    "has_icon": False,
+                    "has_jinja_expr": False,
+                }
+            )
+        elif self.button_stack:
+            current = self.button_stack[-1]
+            if "x-text" in attr_dict:
+                current["has_x_text"] = True
+            if tag in ("svg", "i") or "data-lucide" in attr_dict:
+                current["has_icon"] = True
+
+    def handle_data(self, data):
+        if self.in_script or self.in_style or not self.button_stack:
+            return
+        cleaned = re.sub(r"\{#.*?#\}", "", data, flags=re.DOTALL)
+        if "{{" in cleaned:
+            self.button_stack[-1]["has_jinja_expr"] = True
+        cleaned = re.sub(r"\{%.*?%\}", "", cleaned, flags=re.DOTALL)
+        if cleaned.strip():
+            self.button_stack[-1]["text"].append(cleaned.strip())
+
+    def handle_endtag(self, tag):
+        if tag == "script":
+            self.in_script = False
+            return
+        if tag == "style":
+            self.in_style = False
+            return
+        if self.in_script or self.in_style:
+            return
+        if tag == "button" and self.button_stack:
+            self.buttons.append(self.button_stack.pop())
+
+
+ARIA_NAME_ATTRS = frozenset(
+    {
+        "aria-label",
+        ":aria-label",
+        "x-bind:aria-label",
+        "aria-labelledby",
+        ":aria-labelledby",
+    }
+)
+
+
+def test_icon_only_buttons_have_explicit_aria_labels():
+    unnamed = []
+    for page in PAGES:
+        if page.suffix != ".html" or page.name == "ui.html":
+            continue
+        parser = _IconButtonAndSvgParser()
+        parser.feed(page.read_text(encoding="utf-8"))
+        for button in parser.buttons:
+            if not button["has_icon"]:
+                continue
+            has_visible_text = (
+                bool(button["text"])
+                or button["has_x_text"]
+                or button["has_jinja_expr"]
+            )
+            has_aria_name = any(attr in button["attrs"] for attr in ARIA_NAME_ATTRS)
+            if not has_visible_text and not has_aria_name:
+                unnamed.append(f"{page.relative_to(ROOT)}:{button['line']}")
+    assert not unnamed, (
+        "icon-only buttons must declare aria-label / :aria-label / aria-labelledby:\n"
+        + "\n".join(unnamed)
+    )
+
+
+def test_decorative_inline_svgs_are_hidden_from_assistive_tech():
+    unhidden = []
+    for page in PAGES:
+        if page.suffix != ".html":
+            continue
+        parser = _IconButtonAndSvgParser()
+        parser.feed(page.read_text(encoding="utf-8"))
+        for line, attrs in parser.svgs:
+            is_informative = attrs.get("role") == "img" or any(
+                attr in attrs for attr in ARIA_NAME_ATTRS
+            )
+            if is_informative:
+                continue
+            if (
+                attrs.get("aria-hidden") != "true"
+                or attrs.get("focusable") != "false"
+            ):
+                unhidden.append(f"{page.relative_to(ROOT)}:{line}")
+    assert not unhidden, (
+        "decorative inline <svg> elements must set aria-hidden='true' and focusable='false':\n"
+        + "\n".join(unhidden)
+    )
