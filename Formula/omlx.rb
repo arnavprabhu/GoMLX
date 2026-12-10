@@ -1,7 +1,7 @@
 class Omlx < Formula
   desc "LLM inference server optimized for Apple Silicon"
   homepage "https://github.com/arnavprabhu/GoMLX"
-  url "https://github.com/arnavprabhu/GoMLX/archive/refs/tags/v0.8.6rc1.tar.gz"
+  url "https://github.com/jundot/omlx/archive/refs/tags/v0.8.6rc1.tar.gz"
   sha256 "29cdb943e36971bf6db9680c9b4ce5fe6d83325dcf5bc946644c641e131f30a6"
   license "Apache-2.0"
 

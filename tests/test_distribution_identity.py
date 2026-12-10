@@ -91,8 +91,14 @@ def _strip_allowed_attribution(rel_path: str, text: str) -> str:
 
     if rel_path == "Formula/omlx.rb":
         # Preserve historical upstream issue reference comments (e.g. `# jundot/omlx#1005.`).
+        # Only exception: the published upstream v0.8.6rc1 tarball url, kept
+        # until a GoMLX release tag exists (a GoMLX tarball url would 404).
         return "\n".join(
-            line for line in text.splitlines() if not line.lstrip().startswith("#")
+            line
+            for line in text.splitlines()
+            if not line.lstrip().startswith("#")
+            and line
+            != '  url "https://github.com/jundot/omlx/archive/refs/tags/v0.8.6rc1.tar.gz"'
         )
 
     return text
@@ -196,7 +202,14 @@ class TestReadmeAndPackagingIdentity:
     def test_formula_points_to_gomlx(self):
         formula = (REPO_ROOT / "Formula" / "omlx.rb").read_text(encoding="utf-8")
         assert 'homepage "https://github.com/arnavprabhu/GoMLX"' in formula
-        assert 'url "https://github.com/arnavprabhu/GoMLX/archive/refs/tags/' in formula
+        # No GoMLX release tag exists yet, so the packaged tarball is
+        # upstream's published v0.8.6rc1, matching the formula's sha256;
+        # a GoMLX tarball url for that tag would 404. The release
+        # workflow rewrites url/sha256 on the first GoMLX release.
+        assert (
+            'url "https://github.com/jundot/omlx/archive/refs/tags/v0.8.6rc1.tar.gz"'
+            in formula
+        )
         assert (
             'head "https://github.com/arnavprabhu/GoMLX.git", branch: "main"' in formula
         )
