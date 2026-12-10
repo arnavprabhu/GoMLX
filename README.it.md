@@ -89,8 +89,8 @@ make mcp                    # Facoltativo: supporto MCP, riavvia `omlx serve` pe
 
 ```bash
 brew tap arnavprabhu/GoMLX https://github.com/arnavprabhu/GoMLX
-brew install arnavprabhu/GoMLX/omlx --with-custom-kernel   # Con i kernel personalizzati nativi (richiede Xcode completo)
-# Senza Xcode completo? brew install arnavprabhu/GoMLX/omlx installa senza i kernel
+brew install --HEAD arnavprabhu/GoMLX/omlx --with-custom-kernel   # Con i kernel personalizzati nativi (richiede Xcode completo)
+# Senza Xcode completo? brew install --HEAD arnavprabhu/GoMLX/omlx installa senza i kernel
 
 # Aggiorna all'ultima versione
 brew update && brew upgrade omlx

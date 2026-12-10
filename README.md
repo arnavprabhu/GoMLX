@@ -95,8 +95,8 @@ omlx quantize /path/to/model ~/.omlx/models/my-model-4bpw --preset v4_4bpw --hes
 
 ```bash
 brew tap arnavprabhu/GoMLX https://github.com/arnavprabhu/GoMLX
-brew install arnavprabhu/GoMLX/omlx --with-custom-kernel   # With native custom kernels (needs full Xcode)
-# No full Xcode? Run: brew install arnavprabhu/GoMLX/omlx
+brew install --HEAD arnavprabhu/GoMLX/omlx --with-custom-kernel   # With native custom kernels (needs full Xcode)
+# No full Xcode? Run: brew install --HEAD arnavprabhu/GoMLX/omlx
 omlx start
 ```
 
@@ -104,7 +104,7 @@ omlx start
 
 Build the GoMLX macOS menu-bar app directly from source with `make app`, or check [GoMLX Releases](https://github.com/arnavprabhu/GoMLX/releases) for GoMLX release artifacts.
 
-> **Tip:** Native kernels require full Xcode with Metal Toolchain (`xcodebuild -downloadComponent MetalToolchain`). Check status anytime with `python -c "from omlx.custom_kernels import native_kernel_status; print(native_kernel_status())"`.
+> **Tip:** Native kernels require full Xcode with Metal Toolchain (`xcodebuild -downloadComponent MetalToolchain`). Check status anytime with `omlx diagnose kernels`.
 
 ---
 

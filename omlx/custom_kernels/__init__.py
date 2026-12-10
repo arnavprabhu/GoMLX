@@ -5,6 +5,12 @@ from __future__ import annotations
 
 import importlib
 
+from .._distribution import (
+    HOMEBREW_KERNEL_REINSTALL_COMMAND,
+    PRODUCT_NAME,
+    RELEASES_URL,
+)
+
 NATIVE_KERNEL_PACKAGES = (
     "attention",
     "lowbit",
@@ -75,10 +81,10 @@ def kernel_recovery_guidance(install_method: str | None = None) -> dict[str, obj
     if method == "dmg":
         return {
             "install_method": "dmg",
-            "recovery_command": "open https://github.com/jundot/omlx/releases",
+            "recovery_command": f"open {RELEASES_URL}",
             "recovery_steps": [
-                "Download and reinstall the latest official oMLX.dmg (which bundles precompiled native Metal kernels).",
-                "Quit oMLX, replace /Applications/oMLX.app with the new app bundle, and relaunch.",
+                f"Download and reinstall the latest official {PRODUCT_NAME} DMG from {RELEASES_URL} (which bundles precompiled native Metal kernels).",
+                f"Quit {PRODUCT_NAME}, replace /Applications/oMLX.app with the new app bundle, and relaunch.",
                 "Verify with: omlx diagnose kernels",
             ],
         }
@@ -86,10 +92,10 @@ def kernel_recovery_guidance(install_method: str | None = None) -> dict[str, obj
     if method == "homebrew":
         return {
             "install_method": "homebrew",
-            "recovery_command": "brew reinstall jundot/omlx/omlx --with-custom-kernel",
+            "recovery_command": HOMEBREW_KERNEL_REINSTALL_COMMAND,
             "recovery_steps": [
                 "Ensure full Xcode with the Metal toolchain is installed: xcodebuild -downloadComponent MetalToolchain",
-                "Rebuild via Homebrew: brew reinstall jundot/omlx/omlx --with-custom-kernel",
+                f"Rebuild via Homebrew: {HOMEBREW_KERNEL_REINSTALL_COMMAND}",
                 "Verify with: omlx diagnose kernels",
             ],
         }
@@ -112,7 +118,7 @@ def format_kernel_recovery_hint(install_method: str | None = None) -> str:
     command = guidance["recovery_command"]
     if method == "dmg":
         return (
-            f"Reinstall the official oMLX DMG ({command}) so precompiled native Metal "
+            f"Reinstall the official {PRODUCT_NAME} DMG ({command}) so precompiled native Metal "
             "kernels are bundled, then run `omlx diagnose kernels`."
         )
     if method == "homebrew":

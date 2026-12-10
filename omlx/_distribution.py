@@ -11,6 +11,13 @@ REPO_URL = f"https://github.com/{DEFAULT_REPO_SLUG}"
 RELEASES_URL = f"{REPO_URL}/releases"
 HOMEBREW_TAP_COMMAND = f"brew tap {DEFAULT_REPO_SLUG} {REPO_URL}"
 HOMEBREW_INSTALL_COMMAND = f"brew install {DEFAULT_REPO_SLUG}/omlx"
+HOMEBREW_HEAD_INSTALL_COMMAND = f"brew install --HEAD {DEFAULT_REPO_SLUG}/omlx"
+HOMEBREW_KERNEL_INSTALL_COMMAND = (
+    f"brew install --HEAD {DEFAULT_REPO_SLUG}/omlx --with-custom-kernel"
+)
+HOMEBREW_KERNEL_REINSTALL_COMMAND = (
+    f"brew reinstall --HEAD {DEFAULT_REPO_SLUG}/omlx --with-custom-kernel"
+)
 
 RELEASE_REPO_ENV_VAR = "OMLX_RELEASES_REPO"
 
