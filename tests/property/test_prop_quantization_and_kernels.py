@@ -597,7 +597,9 @@ def test_sym_gather_qmm_nax_and_rmsnorm_a8_universal_properties(
     in_dim=st.sampled_from([128, 256]),
     num_layers=st.integers(min_value=1, max_value=3),
     hessian_refine=st.booleans(),
-    auto_preset=st.sampled_from(["auto_45", "auto_47", "auto_50", "auto_60", "v4_2bpw", "v4_4bpw"]),
+    auto_preset=st.sampled_from(
+        ["auto_45", "auto_47", "auto_50", "auto_60", "v4_2bpw", "v4_4bpw"]
+    ),
 )
 def test_sym_auto_presets_budget_monotonicity_and_streaming_delegation(
     out_dim: int,
@@ -608,6 +610,7 @@ def test_sym_auto_presets_budget_monotonicity_and_streaming_delegation(
 ) -> None:
     import json
     from unittest.mock import patch
+
     import omlx.sym_block_int as sbi
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="prop_sym_auto_"))
@@ -637,20 +640,29 @@ def test_sym_auto_presets_budget_monotonicity_and_streaming_delegation(
         )
 
         ordered = sorted(sbi._AUTO_BUDGET_BPW.items(), key=lambda item: item[1])
-        estimates = [sbi.estimate_sym_block_int(src_dir, preset=name) for name, _ in ordered]
+        estimates = [
+            sbi.estimate_sym_block_int(src_dir, preset=name) for name, _ in ordered
+        ]
         for prev_est, next_est in zip(estimates, estimates[1:]):
             assert prev_est["estimated_size_bytes"] < next_est["estimated_size_bytes"]
             assert prev_est["effective_bpw"] < next_est["effective_bpw"]
         for est in estimates:
-            assert est["memory_streaming"] == max(256 * 1024 * 1024, est["source_size_bytes"])
+            assert est["memory_streaming"] == max(
+                256 * 1024 * 1024, est["source_size_bytes"]
+            )
 
-        delegated: dict[str, object] = {}
+        delegated: dict[str, dict[str, object]] = {}
 
         def _fake_quantize_checkpoint(*args, **kwargs):
             delegated["kwargs"] = kwargs
-            return {"preset": kwargs["preset"], "hessian_refine": kwargs["hessian_refine"]}
+            return {
+                "preset": kwargs["preset"],
+                "hessian_refine": kwargs["hessian_refine"],
+            }
 
-        with patch.object(sbi, "quantize_checkpoint", side_effect=_fake_quantize_checkpoint):
+        with patch.object(
+            sbi, "quantize_checkpoint", side_effect=_fake_quantize_checkpoint
+        ):
             res = sbi.quantize_checkpoint_streaming(
                 src_dir,
                 out_dir,

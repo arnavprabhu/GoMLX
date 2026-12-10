@@ -1127,12 +1127,15 @@ def test_sym_switch_glu_decode_shares_fwht_across_up_and_gate():
         assert spy_fwht.call_count == 1
 
 
-@pytest.mark.parametrize("preset", ["auto_45", "auto_47", "auto_50", "auto_60", "v4_2bpw", "v4_4bpw"])
+@pytest.mark.parametrize(
+    "preset", ["auto_45", "auto_47", "auto_50", "auto_60", "v4_2bpw", "v4_4bpw"]
+)
 @pytest.mark.parametrize("hessian_refine", [False, True])
 def test_streaming_delegates_auto_presets_and_preserves_hessian_refine(
     tmp_path, preset, hessian_refine
 ):
     from unittest.mock import patch
+
     import omlx.sym_block_int as sbi
 
     src_dir = tmp_path / "src"
@@ -1145,7 +1148,9 @@ def test_streaming_delegates_auto_presets_and_preserves_hessian_refine(
         captured["kwargs"] = kwargs
         return {"quant_method": SYM_QUANT_METHOD, "preset": kwargs["preset"]}
 
-    with patch.object(sbi, "quantize_checkpoint", side_effect=_fake_quantize_checkpoint):
+    with patch.object(
+        sbi, "quantize_checkpoint", side_effect=_fake_quantize_checkpoint
+    ):
         result = sbi.quantize_checkpoint_streaming(
             src_dir,
             out_dir,
@@ -1168,15 +1173,20 @@ def test_streaming_delegates_auto_presets_and_preserves_hessian_refine(
     assert captured["kwargs"]["preserve_mtp"] is False
 
     # Verify quantize_checkpoint(..., streaming=True) does not recurse back for auto presets
-    with patch.object(
-        sbi, "quantize_checkpoint_streaming", side_effect=AssertionError("unexpected recursion")
+    with (
+        patch.object(
+            sbi,
+            "quantize_checkpoint_streaming",
+            side_effect=AssertionError("unexpected recursion"),
+        ),
+        pytest.raises(FileNotFoundError),
     ):
-        with pytest.raises(FileNotFoundError):
-            sbi.quantize_checkpoint(src_dir, out_dir, preset=preset, streaming=True)
+        sbi.quantize_checkpoint(src_dir, out_dir, preset=preset, streaming=True)
 
 
 def test_estimate_sym_block_int_auto_presets_monotonic_and_full_memory(tmp_path):
     from unittest.mock import patch
+
     from omlx.sym_block_int import _AUTO_BUDGET_BPW
 
     src_dir = tmp_path / "auto_est"
@@ -1194,28 +1204,45 @@ def test_estimate_sym_block_int_auto_presets_monotonic_and_full_memory(tmp_path)
         },
     )
     (src_dir / "config.json").write_text(
-        json.dumps({"model_type": "tiny_lm", "num_hidden_layers": 1, "hidden_size": 256})
+        json.dumps(
+            {"model_type": "tiny_lm", "num_hidden_layers": 1, "hidden_size": 256}
+        )
     )
 
     est_45 = estimate_sym_block_int(src_dir, preset="auto_45")
     est_50 = estimate_sym_block_int(src_dir, preset="auto_50")
     est_60 = estimate_sym_block_int(src_dir, preset="auto_60")
 
-    assert est_45["estimated_size_bytes"] < est_50["estimated_size_bytes"] < est_60["estimated_size_bytes"]
+    assert (
+        est_45["estimated_size_bytes"]
+        < est_50["estimated_size_bytes"]
+        < est_60["estimated_size_bytes"]
+    )
     assert est_45["effective_bpw"] < est_50["effective_bpw"] < est_60["effective_bpw"]
-    for preset_name, est in (("auto_45", est_45), ("auto_50", est_50), ("auto_60", est_60)):
+    for preset_name, est in (
+        ("auto_45", est_45),
+        ("auto_50", est_50),
+        ("auto_60", est_60),
+    ):
         assert est["effective_bpw"] > _AUTO_BUDGET_BPW[preset_name]
-        assert est["memory_streaming"] == max(256 * 1024 * 1024, est["source_size_bytes"])
+        assert est["memory_streaming"] == max(
+            256 * 1024 * 1024, est["source_size_bytes"]
+        )
 
     # When all tensors are converted, effective_bpw matches the target budget directly
     pure_dir = tmp_path / "auto_est_pure"
     pure_dir.mkdir()
     mx.save_safetensors(
         str(pure_dir / "model.safetensors"),
-        {"layers.0.self_attn.q_proj.weight": w_q, "layers.0.mlp.down_proj.weight": w_mlp},
+        {
+            "layers.0.self_attn.q_proj.weight": w_q,
+            "layers.0.mlp.down_proj.weight": w_mlp,
+        },
     )
     (pure_dir / "config.json").write_text(
-        json.dumps({"model_type": "tiny_lm", "num_hidden_layers": 1, "hidden_size": 256})
+        json.dumps(
+            {"model_type": "tiny_lm", "num_hidden_layers": 1, "hidden_size": 256}
+        )
     )
     for preset_name, budget in _AUTO_BUDGET_BPW.items():
         est_pure = estimate_sym_block_int(pure_dir, preset=preset_name)
@@ -1244,6 +1271,7 @@ def test_estimate_sym_block_int_auto_presets_monotonic_and_full_memory(tmp_path)
 def test_oq_manager_and_admin_api_auto_preset_task_creation(tmp_path):
     import asyncio
     from unittest.mock import patch
+
     import omlx.sym_block_int as sbi
     from omlx.admin import routes
     from omlx.admin.oq_manager import OQManager, QuantStatus
@@ -1257,7 +1285,9 @@ def test_oq_manager_and_admin_api_auto_preset_task_creation(tmp_path):
         {"layers.0.self_attn.q_proj.weight": w, "lm_head.weight": w},
     )
     (src_dir / "config.json").write_text(
-        json.dumps({"model_type": "tiny_lm", "num_hidden_layers": 1, "hidden_size": 256})
+        json.dumps(
+            {"model_type": "tiny_lm", "num_hidden_layers": 1, "hidden_size": 256}
+        )
     )
 
     delegated_calls: list[dict[str, object]] = []
@@ -1282,8 +1312,14 @@ def test_oq_manager_and_admin_api_auto_preset_task_creation(tmp_path):
             assert est["output_size_bytes"] > 0
             assert est["memory_streaming_formatted"]
 
-            with patch.object(sbi, "quantize_checkpoint", side_effect=_fake_quantize_checkpoint):
-                for preset, expected_bpw in (("auto_45", 4.5), ("auto_50", 5.0), ("auto_60", 6.0)):
+            with patch.object(
+                sbi, "quantize_checkpoint", side_effect=_fake_quantize_checkpoint
+            ):
+                for preset, expected_bpw in (
+                    ("auto_45", 4.5),
+                    ("auto_50", 5.0),
+                    ("auto_60", 6.0),
+                ):
                     req = routes.OQStartRequest(
                         model_path=str(src_dir),
                         quant_format="gomlx_sym",
@@ -1299,7 +1335,10 @@ def test_oq_manager_and_admin_api_auto_preset_task_creation(tmp_path):
                     active = mgr._active_tasks.get(resp["task"]["task_id"])
                     if active is not None:
                         await active
-                    assert mgr._tasks[resp["task"]["task_id"]].status == QuantStatus.COMPLETED
+                    assert (
+                        mgr._tasks[resp["task"]["task_id"]].status
+                        == QuantStatus.COMPLETED
+                    )
         finally:
             routes._oq_manager = prev
 
@@ -1317,7 +1356,13 @@ def test_web_ui_sym_presets_match_backend_presets():
         repo_root / "apps" / "omlx-web" / "omlx_web" / "static" / "js" / "dashboard.js"
     ).read_text(encoding="utf-8")
     models_html = (
-        repo_root / "apps" / "omlx-web" / "omlx_web" / "templates" / "dashboard" / "_models.html"
+        repo_root
+        / "apps"
+        / "omlx-web"
+        / "omlx_web"
+        / "templates"
+        / "dashboard"
+        / "_models.html"
     ).read_text(encoding="utf-8")
 
     assert "/admin/api/oq/presets" in dashboard_js

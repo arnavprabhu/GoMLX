@@ -595,7 +595,7 @@ class OQManager:
         include_quantized: bool = False,
     ) -> QuantTask:
         """Start a GoMLX Symmetric Block-Integer quantization task."""
-        from ..sym_block_int import PRESETS, _AUTO_BUDGET_BPW, _sym_eff_bits
+        from ..sym_block_int import _AUTO_BUDGET_BPW, PRESETS, _sym_eff_bits
 
         if preset not in PRESETS:
             raise ValueError(
