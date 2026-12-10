@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import mlx.core as mx
@@ -888,6 +889,10 @@ def pack_vq_weights(
             s_full = mx.repeat(cur_s, B, axis=-1)
             err = s_full * q2 - w2
             r = err @ H0 - rhs if rhs is not None else err @ H0
+            before = last = float(
+                mx.sum(err * (r - rhs if rhs is not None else r)).item()
+            )
+            base_scale = max(abs(before), float(mx.sum(err * err).item()), 1e-12)
             n_sw = 1 if (K >= 8192 and r_idx > 0) else sweeps_r0
             for _ in range(n_sw):
                 q_blks: list[mx.array] = []
@@ -926,9 +931,21 @@ def pack_vq_weights(
                     s_blks.append(ns)
                     if g % 16 == 15:
                         mx.eval(r, q_blks, i_blks, s_blks)
-                q2 = mx.concatenate(q_blks, axis=-1)
-                idx_f = mx.concatenate(i_blks, axis=-1)
-                sgn_f = mx.concatenate(s_blks, axis=-1)
+                q2_cand = mx.concatenate(q_blks, axis=-1)
+                idx_cand = mx.concatenate(i_blks, axis=-1)
+                sgn_cand = mx.concatenate(s_blks, axis=-1)
+                err_now = s_full * q2_cand - w2
+                obj = float(
+                    mx.sum(err_now * (r - rhs if rhs is not None else r)).item()
+                )
+                if not math.isfinite(obj) or obj > last:
+                    break
+                q2 = q2_cand
+                idx_f = idx_cand
+                sgn_f = sgn_cand
+                if last - obj <= 1e-4 * base_scale:
+                    break
+                last = obj
             mx.eval(q2, idx_f, sgn_f)
             if mse_clip and refit_fn is not None:
                 cur_s = refit_fn(w2, q2, cur_s, H0, scale_dtype, rhs=rhs)

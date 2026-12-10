@@ -20,7 +20,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, invariant, rule
 
-from omlx import oq
+from omlx import _sym_vq, oq, sym_block_int
 from omlx.gguf import (
     GgufError,
     _Reader,
@@ -43,10 +43,19 @@ from omlx.oq import (
 from omlx.oqh.quantize import dequantize, quantize
 from omlx.sym_block_int import (
     _AUTO_BUDGET_BPW,
+    SYM_CODEBOOKS,
+    SYM_NONUNIFORM_BITS,
+    SYM_SUPPORTED_BITS,
+    SYM_VQ_BITS,
     SymBlockLinear,
     SymSwitchLinear,
     _hessian_refine_full_gpu,
+    _hessian_refine_nonuniform_gpu,
     _is_mtp_key,
+    _nearest_lut_idx,
+    _refit_block_scales_full_h,
+    _sym_lut_array,
+    _sym_pack_words,
     _unpack_sym_codes,
     compute_block_hessian,
     estimate_sym_block_int,
@@ -678,11 +687,125 @@ def test_sym_auto_presets_budget_monotonicity_and_streaming_delegation(
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
-@settings(max_examples=12, deadline=None)
+def _unpack_nonuniform_indices_cpu(packed: mx.array, bits: int) -> np.ndarray:
+    """Pure-NumPy unpacker for non-uniform W2N/W3N/W4N/W5N uint32 packed words."""
+    w = np.array(packed, dtype=np.uint32)
+    n, n_words = w.shape
+    if bits == 2:
+        k = n_words * 16
+        out = np.empty((n, k), dtype=np.int32)
+        for grp in range(k // 16):
+            w0 = w[:, grp]
+            for t in range(4):
+                lo = (w0 >> (2 * t)) & 0x03030303
+                for c in range(4):
+                    out[:, grp * 16 + 4 * t + c] = (lo >> (8 * c)) & 0xFF
+        return out
+    if bits == 3:
+        k = (n_words // 3) * 32
+        out = np.empty((n, k), dtype=np.int32)
+        for grp in range(k // 32):
+            w0, w1, w2 = w[:, 3 * grp], w[:, 3 * grp + 1], w[:, 3 * grp + 2]
+            for odd in range(2):
+                wl = w0 if odd == 0 else w1
+                for t in range(4):
+                    lo = (wl >> (2 * t)) & 0x03030303
+                    hi = ((w2 >> (odd * 4 + t)) & 0x01010101) << 2
+                    comb = lo | hi
+                    for c in range(4):
+                        out[:, grp * 32 + odd * 16 + 4 * t + c] = (
+                            comb >> (8 * c)
+                        ) & 0xFF
+        return out
+    if bits == 14:
+        k = n_words * 8
+        out = np.empty((n, k), dtype=np.int32)
+        for grp in range(k // 16):
+            w0, w1 = w[:, 2 * grp], w[:, 2 * grp + 1]
+            for t in range(4):
+                wp = w0 if t < 2 else w1
+                lo = (wp >> (4 * (t & 1))) & 0x0F0F0F0F
+                for c in range(4):
+                    out[:, grp * 16 + 4 * t + c] = (lo >> (8 * c)) & 0xFF
+        return out
+    # bits == 5
+    k = (n_words // 5) * 32
+    out = np.empty((n, k), dtype=np.int32)
+    for grp in range(k // 32):
+        ws = [w[:, 5 * grp + j] for j in range(5)]
+        for odd in range(2):
+            for t in range(4):
+                wp = ws[odd * 2 + (0 if t < 2 else 1)]
+                lo = (wp >> (4 * (t & 1))) & 0x0F0F0F0F
+                hi = ((ws[4] >> (odd * 4 + t)) & 0x01010101) << 4
+                comb = lo | hi
+                for c in range(4):
+                    out[:, grp * 32 + odd * 16 + 4 * t + c] = (comb >> (8 * c)) & 0xFF
+    return out
+
+
+def _unpack_vq_cpu(packed: mx.array, bits: int) -> tuple[np.ndarray, np.ndarray]:
+    """Pure-NumPy unpacker returning (idx, sgn) for VQ formats W2V8/W3V4/W25V4."""
+    w = np.array(packed, dtype=np.uint32)
+    n, n_words = w.shape
+    if bits == 22:
+        n_vecs = n_words * 2
+        idx = np.empty((n, n_vecs), dtype=np.int32)
+        sgn = np.empty((n, n_vecs), dtype=np.int32)
+        oct0 = w & 0xFFFF
+        oct1 = (w >> 16) & 0xFFFF
+        idx[:, 0::2] = oct0 & 0xFF
+        sgn[:, 0::2] = (oct0 >> 8) & 0xFF
+        idx[:, 1::2] = oct1 & 0xFF
+        sgn[:, 1::2] = (oct1 >> 8) & 0xFF
+        return idx, sgn
+    if bits == 23:
+        n_pairs = n_words // 3
+        idx = np.empty((n, n_pairs * 8), dtype=np.int32)
+        sgn = np.empty((n, n_pairs * 8), dtype=np.int32)
+        for p in range(n_pairs):
+            w0, w1, w2 = w[:, 3 * p], w[:, 3 * p + 1], w[:, 3 * p + 2]
+            for odd in range(2):
+                wi = w0 if odd == 0 else w1
+                for t in range(4):
+                    idx[:, p * 8 + odd * 4 + t] = (wi >> (8 * t)) & 0xFF
+                    sgn[:, p * 8 + odd * 4 + t] = (w2 >> (odd * 16 + 4 * t)) & 0xF
+        return idx, sgn
+    # bits == 25
+    n_subs = n_words // 5
+    idx = np.empty((n, n_subs * 16), dtype=np.int32)
+    sgn = np.empty((n, n_subs * 16), dtype=np.int32)
+    for sub in range(n_subs):
+        w_hi = w[:, 5 * sub + 4]
+        for rx in range(4):
+            wr = w[:, 5 * sub + rx]
+            for t in range(4):
+                bv = (wr >> (8 * t)) & 0xFF
+                idx[:, sub * 16 + rx * 4 + t] = bv & 63
+                sgn[:, sub * 16 + rx * 4 + t] = (bv >> 6) | (
+                    ((w_hi >> (rx * 8 + 2 * t)) & 3) << 2
+                )
+    return idx, sgn
+
+
+def _dequant_vq_cpu(packed: mx.array, scales: mx.array, bits: int) -> mx.array:
+    """Reconstruct dequantized float32 matrix from VQ packed words and scales."""
+    cb, _, vdim = _sym_vq.get_vq_codebook(bits)
+    cb_np = np.array(cb, dtype=np.float32)
+    idx_np, sgn_np = _unpack_vq_cpu(packed, bits)
+    mags = cb_np[idx_np]  # [N, K//vdim, vdim]
+    shifts = np.arange(vdim, dtype=np.int32)[None, None, :]
+    neg = ((sgn_np[..., None] >> shifts) & 1) != 0
+    q_np = np.where(neg, -mags, mags).reshape(packed.shape[0], -1)
+    s_np = np.repeat(np.array(scales.astype(mx.float32)), 128, axis=-1)
+    return mx.array(q_np * s_np, dtype=mx.float32)
+
+
+@settings(max_examples=20, deadline=None)
 @given(
     n=st.sampled_from([1, 16, 64]),
     k=st.sampled_from([128, 256]),
-    bits=st.sampled_from([4, 6, 8]),
+    bits=st.sampled_from(SYM_SUPPORTED_BITS),
     use_fp16=st.booleans(),
     hadamard=st.booleans(),
     mse_clip=st.booleans(),
@@ -707,29 +830,45 @@ def test_v2_pack_sym_weights_bounds_and_underflow_properties(
     packed, scales = pack_sym_weights(
         w, bits=bits, hadamard=hadamard, mse_clip=mse_clip
     )
-    codes = _unpack_sym_codes(packed, bits)
-    mx.eval(packed, scales, codes)
+    mx.eval(packed, scales)
 
-    assert packed.shape == (n, (k * bits) // 32)
+    assert packed.shape == (n, _sym_pack_words(k, bits))
     assert scales.shape == (n, k // 128)
     assert bool(mx.all(mx.isfinite(scales)).item())
     assert float(mx.min(scales).item()) >= 0.0
-
-    qmin = -(1 << (bits - 1))
-    qmax = (1 << (bits - 1)) - 1
-    codes_np = np.array(codes)
-    assert int(codes_np.min()) >= qmin
-    assert int(codes_np.max()) <= qmax
     if scale_mag == 0.0:
         assert float(mx.max(scales).item()) == 0.0
-        assert int(np.max(np.abs(codes_np))) == 0
+
+    if bits in SYM_NONUNIFORM_BITS:
+        idx_np = _unpack_nonuniform_indices_cpu(packed, bits)
+        assert idx_np.shape == (n, k)
+        assert int(idx_np.min()) >= 0
+        assert int(idx_np.max()) <= len(SYM_CODEBOOKS[bits]) - 1
+    elif bits in SYM_VQ_BITS:
+        idx_np, sgn_np = _unpack_vq_cpu(packed, bits)
+        cb, _, vdim = _sym_vq.get_vq_codebook(bits)
+        assert idx_np.shape == (n, k // vdim)
+        assert int(idx_np.min()) >= 0
+        assert int(idx_np.max()) < int(cb.shape[0])
+        assert int(sgn_np.min()) >= 0
+        assert int(sgn_np.max()) < (1 << vdim)
+    else:
+        codes = _unpack_sym_codes(packed, bits)
+        mx.eval(codes)
+        qmin = -(1 << (bits - 1))
+        qmax = (1 << (bits - 1)) - 1
+        codes_np = np.array(codes)
+        assert int(codes_np.min()) >= qmin
+        assert int(codes_np.max()) <= qmax
+        if scale_mag == 0.0:
+            assert int(np.max(np.abs(codes_np))) == 0
 
 
-@settings(max_examples=8, deadline=None)
+@settings(max_examples=15, deadline=None)
 @given(
     n=st.sampled_from([4, 8]),
     k=st.sampled_from([128, 256]),
-    bits=st.sampled_from([4, 6, 8]),
+    bits=st.sampled_from(SYM_SUPPORTED_BITS),
     refit_scales=st.booleans(),
     seed=st.integers(min_value=1, max_value=1000),
 )
@@ -746,6 +885,112 @@ def test_full_k_gpu_hessian_refit_monotonicity_properties(
     x_cal = mx.random.normal((16, k), dtype=mx.float32)
     h_mat = (x_cal.T @ x_cal) / 16.0 + mx.eye(k, dtype=mx.float32) * 0.05
     h_3d = h_mat[None]
+    w2 = wf.reshape(n, k)
+
+    if bits in SYM_NONUNIFORM_BITS:
+        lut = _sym_lut_array(bits)
+        lut_rms = float(mx.sqrt(mx.mean(lut * lut)).item())
+        rms = mx.sqrt(mx.mean(wf * wf, axis=-1))
+        scales_f = mx.maximum(rms / lut_rms, 0.0).astype(mx.float16).astype(mx.float32)
+        inv = mx.where(scales_f > 0, 1.0 / mx.maximum(scales_f, 1e-30), 0.0)
+        idx_init = _nearest_lut_idx(wf * inv[..., None], lut)
+        e0 = w2 - lut[idx_init].reshape(n, k) * mx.repeat(scales_f, 128, axis=-1)
+        obj_before = float(mx.sum((e0 @ h_mat) * e0).item())
+
+        if mx.default_device() == mx.gpu:
+            idx_out, s_out = _hessian_refine_nonuniform_gpu(
+                wf,
+                scales_f,
+                idx_init,
+                h_3d,
+                bits,
+                mx.float16,
+                rounds=2,
+                refit_scales=refit_scales,
+            )
+        else:
+
+            def _cpu_nu_noop(*, inputs, **_kwargs):
+                u_blk = inputs[0]
+                return u_blk, mx.zeros_like(u_blk)
+
+            with patch.object(
+                sym_block_int, "_nu_code_refine_kernel", return_value=_cpu_nu_noop
+            ):
+                idx_out, s_out = _hessian_refine_nonuniform_gpu(
+                    wf,
+                    scales_f,
+                    idx_init,
+                    h_3d,
+                    bits,
+                    mx.float16,
+                    rounds=2,
+                    refit_scales=refit_scales,
+                )
+
+        mx.eval(idx_out, s_out)
+        assert bool(mx.all(mx.isfinite(s_out)).item())
+        assert float(mx.min(s_out).item()) >= 0.0
+        idx_np = np.array(idx_out)
+        assert int(idx_np.min()) >= 0
+        assert int(idx_np.max()) <= len(SYM_CODEBOOKS[bits]) - 1
+        e1 = w2 - lut[idx_out].reshape(n, k) * mx.repeat(s_out, 128, axis=-1)
+        obj_after = float(mx.sum((e1 @ h_mat) * e1).item())
+        assert obj_after <= obj_before + 1e-3
+        return
+
+    if bits in SYM_VQ_BITS:
+        chan_weights = mx.maximum(mx.diagonal(h_mat), 1e-12).reshape(1, g, 128)
+        packed0, s0 = _sym_vq.pack_vq_weights(
+            wf,
+            bits,
+            mx.float16,
+            mse_clip=refit_scales,
+            hessian=None,
+            is_full_gram=False,
+            chan_weights=chan_weights,
+        )
+        dq0 = _dequant_vq_cpu(packed0, s0, bits)
+        e0 = w2 - dq0
+        obj_before = float(mx.sum((e0 @ h_mat) * e0).item())
+
+        if mx.default_device() == mx.gpu:
+            packed1, s1 = _sym_vq.pack_vq_weights(
+                wf,
+                bits,
+                mx.float16,
+                mse_clip=refit_scales,
+                hessian=h_3d,
+                is_full_gram=True,
+                chan_weights=chan_weights,
+                refit_fn=_refit_block_scales_full_h,
+            )
+        else:
+
+            def _cpu_vq_noop(*, inputs, **_kwargs):
+                q_blk, i_blk, s_blk = inputs[0], inputs[1], inputs[2]
+                return q_blk, mx.zeros_like(q_blk), i_blk, s_blk
+
+            with patch.object(_sym_vq, "_vq_cd_kernel", return_value=_cpu_vq_noop):
+                packed1, s1 = _sym_vq.pack_vq_weights(
+                    wf,
+                    bits,
+                    mx.float16,
+                    mse_clip=refit_scales,
+                    hessian=h_3d,
+                    is_full_gram=True,
+                    chan_weights=chan_weights,
+                    refit_fn=_refit_block_scales_full_h,
+                )
+
+        mx.eval(packed1, s1)
+        assert bool(mx.all(mx.isfinite(s1)).item())
+        assert float(mx.min(s1).item()) >= 0.0
+        dq1 = _dequant_vq_cpu(packed1, s1, bits)
+        e1 = w2 - dq1
+        obj_after = float(mx.sum((e1 @ h_mat) * e1).item())
+        assert obj_after <= obj_before + 1e-3
+        return
 
     qmin = -(1 << (bits - 1))
     qmax = (1 << (bits - 1)) - 1
@@ -760,7 +1005,6 @@ def test_full_k_gpu_hessian_refit_monotonicity_properties(
         mx.int32
     )
 
-    w2 = wf.reshape(n, k)
     e0 = w2 - q_init.reshape(n, k).astype(mx.float32) * mx.repeat(
         scales_f, 128, axis=-1
     )

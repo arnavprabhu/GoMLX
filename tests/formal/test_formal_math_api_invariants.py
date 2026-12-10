@@ -716,6 +716,58 @@ def test_inv_q23_full_h_scale_refit_and_knapsack_budget_invariants():
         mutated_violation=mut_violation_b,
     )
 
+    # (b2) V4 multi-tier 2-layer knapsack with fractional W25V4 (2.5 bpw = 5 half-bits).
+    # Half-bit tiers: 4 (W2V8=2.0), 5 (W25V4=2.5), 6 (W3V4=3.0), 8 (W4N=4.0),
+    # 10 (W5N=5.0), 12 (W6S=6.0), 16 (W8S=8.0). Exact integer half-bit accounting
+    # ensures zero drift between 22->25->23 (4->5->6) and direct 22->23 (4->6).
+    v4_hb_tiers = (4, 5, 6, 8, 10, 12, 16)
+
+    def build_v4_knapsack(enforce_budget: bool):
+        e0_sz, e1_sz, budget_bytes = z3.Ints(
+            f"v4_e0_{enforce_budget} v4_e1_{enforce_budget} v4_bbytes_{enforce_budget}"
+        )
+        premises = [e0_sz >= 1, e1_sz >= 1, budget_bytes >= 0]
+        budget_hb = budget_bytes * 16
+
+        hb0 = z3.IntVal(4)
+        hb1 = z3.IntVal(4)
+        used_hb = z3.IntVal(0)
+        for step in range(2):
+            pick = z3.Int(f"v4_pick_{enforce_budget}_{step}")
+            nxt_hb = z3.Int(f"v4_nxt_hb_{enforce_budget}_{step}")
+            premises.append(z3.Or(pick == 0, pick == 1))
+            premises.append(z3.Or(*[nxt_hb == t for t in v4_hb_tiers[1:]]))
+            cur_hb = z3.If(pick == 0, hb0, hb1)
+            elems = z3.If(pick == 0, e0_sz, e1_sz)
+            cost_hb = (nxt_hb - cur_hb) * elems
+            budget_ok = (
+                used_hb + cost_hb <= budget_hb if enforce_budget else z3.BoolVal(True)
+            )
+            take = z3.And(nxt_hb > cur_hb, budget_ok)
+            hb0 = z3.If(z3.And(take, pick == 0), nxt_hb, hb0)
+            hb1 = z3.If(z3.And(take, pick == 1), nxt_hb, hb1)
+            used_hb = z3.If(take, used_hb + cost_hb, used_hb)
+
+        expected_used_hb = (hb0 - 4) * e0_sz + (hb1 - 4) * e1_sz
+        violation = z3.Or(
+            used_hb < 0,
+            used_hb > budget_hb,
+            used_hb != expected_used_hb,
+            z3.Not(z3.Or(*[hb0 == t for t in v4_hb_tiers])),
+            z3.Not(z3.Or(*[hb1 == t for t in v4_hb_tiers])),
+        )
+        return premises, violation
+
+    v4_premises, v4_violation = build_v4_knapsack(enforce_budget=True)
+    v4_mut_premises, v4_mut_violation = build_v4_knapsack(enforce_budget=False)
+    assert_proven_invariant(
+        name="INV-Q23-v4-knapsack-budget",
+        premises=v4_premises,
+        violation=v4_violation,
+        mutated_premises=v4_mut_premises,
+        mutated_violation=v4_mut_violation,
+    )
+
     # Witness: direct 4->8 upgrade is selected when errs[6] >= errs[4] and errs[8] < errs[4].
     s3 = z3.Solver()
     err4, err6, err8, elems_r, budget_r = z3.Reals("err4 err6 err8 elems_r budget_r")
@@ -800,6 +852,47 @@ def test_inv_q24_direct_gptaq_foldable_norm_and_multistep_knapsack():
         premises=premises_k,
         violation=_knapsack_step_violation(enforce_budget=True),
         mutated_violation=_knapsack_step_violation(enforce_budget=False),
+    )
+
+    # (d) V4 multi-tier fractional W25V4 (2.5 bpw = 5 half-bits) knapsack budget conservation
+    # and exact path-independence between 22->25->23 (4->5->6) and direct 22->23 (4->6).
+    v4_hb_tiers = (4, 5, 6, 8, 10, 12, 16)
+    used_hb, elems_v4, budget_hb, cur_hb, nxt_hb = z3.Ints(
+        "used_hb_q24 elems_v4_q24 budget_hb_q24 cur_hb_q24 nxt_hb_q24"
+    )
+    premises_v4 = [
+        used_hb >= 0,
+        budget_hb >= 0,
+        used_hb <= budget_hb,
+        elems_v4 >= 1,
+        z3.Or(*[cur_hb == t for t in v4_hb_tiers]),
+        z3.Or(*[nxt_hb == t for t in v4_hb_tiers]),
+        nxt_hb > cur_hb,
+    ]
+    cost_hb = (nxt_hb - cur_hb) * elems_v4
+    # Exact half-bit additivity for fractional W25V4 step: (5-4)*e + (6-5)*e == (6-4)*e.
+    step_22_25 = (5 - 4) * elems_v4
+    step_25_23 = (6 - 5) * elems_v4
+    direct_22_23 = (6 - 4) * elems_v4
+
+    def _v4_knapsack_step_violation(enforce_budget: bool) -> z3.BoolRef:
+        can_upgrade = (
+            used_hb + cost_hb <= budget_hb if enforce_budget else z3.BoolVal(True)
+        )
+        next_hb = z3.If(can_upgrade, nxt_hb, cur_hb)
+        next_used_hb = z3.If(can_upgrade, used_hb + cost_hb, used_hb)
+        return z3.Or(
+            next_used_hb > budget_hb,
+            next_used_hb < 0,
+            z3.Not(z3.Or(*[next_hb == t for t in v4_hb_tiers])),
+            step_22_25 + step_25_23 != direct_22_23,
+        )
+
+    assert_proven_invariant(
+        name="INV-Q24-v4-fractional-knapsack-budget",
+        premises=premises_v4,
+        violation=_v4_knapsack_step_violation(enforce_budget=True),
+        mutated_violation=_v4_knapsack_step_violation(enforce_budget=False),
     )
 
 
@@ -1933,7 +2026,7 @@ def test_inv_a17_reasoning_effort_harmony_normalization():
 
 
 def test_inv_q25_v4_nonuniform_and_vq_bitpacking_bijectivity():
-    """INV-Q25: W2N, W3N, W5N, W2V8, W25V4, W3V4 pack <-> Metal decode bijectivity."""
+    """INV-Q25: W2N, W3N, W4N, W5N, W2V8, W25V4, W3V4 pack <-> Metal decode bijectivity."""
     # 1. W2N (bits=2): 16 codes in [0, 3] -> 1 uint32 + SWAR LUT {-10, -3, 3, 10}
     u2 = [z3.BitVec(f"u2_{i}", 32) for i in range(16)]
     premises_2 = [z3.ULE(x, 3) for x in u2]
@@ -2006,6 +2099,31 @@ def test_inv_q25_v4_nonuniform_and_vq_bitpacking_bijectivity():
         premises=premises_3,
         violation=z3.Or(*mismatches_3),
         mutated_violation=z3.Or(*mismatches_3_bad),
+    )
+
+    # 2b. W4N (bits=14): 16 codes in [0, 15] -> 2 uint32 words (w0, w1)
+    u14 = [z3.BitVec(f"u14_{i}", 32) for i in range(16)]
+    premises_14 = [z3.ULE(x, 15) for x in u14]
+    b0_14 = [u14[c] | (u14[4 + c] << 4) for c in range(4)]
+    b1_14 = [u14[8 + c] | (u14[12 + c] << 4) for c in range(4)]
+    w0_14 = b0_14[0] | (b0_14[1] << 8) | (b0_14[2] << 16) | (b0_14[3] << 24)
+    w1_14 = b1_14[0] | (b1_14[1] << 8) | (b1_14[2] << 16) | (b1_14[3] << 24)
+    mismatches_14 = []
+    mismatches_14_bad = []
+    for t in range(4):
+        wp = w0_14 if t < 2 else w1_14
+        lo = z3.LShR(wp, 4 * (t & 1)) & 0x0F0F0F0F
+        lo_bad = z3.LShR(wp, 4 * (t & 1)) & 0x07070707
+        for c in range(4):
+            dec = z3.ZeroExt(24, z3.Extract(8 * c + 7, 8 * c, lo))
+            dec_bad = z3.ZeroExt(24, z3.Extract(8 * c + 7, 8 * c, lo_bad))
+            mismatches_14.append(dec != u14[4 * t + c])
+            mismatches_14_bad.append(dec_bad != u14[4 * t + c])
+    assert_proven_invariant(
+        name="INV-Q25-W4N",
+        premises=premises_14,
+        violation=z3.Or(*mismatches_14),
+        mutated_violation=z3.Or(*mismatches_14_bad),
     )
 
     # 3. W5N (bits=5): 32 codes in [0, 31] -> 5 uint32 words (w0..w4)
@@ -2329,10 +2447,22 @@ def test_bug_q9_and_inv_q28_estimate_u32_logical_params_and_auto_bpw():
     m_pre = assert_sat_counterexample(s_pre, "BUG-Q9-prefix")
     assert eval_int(m_pre, u32_words_per_row) < eval_int(m_pre, in_d)
 
-    # (b) Post-fix INV-Q28: for every supported group size and auto_* budget BPW,
-    #     scales_cols * gs == in_d and auto_bytes * 8 == elems * target_bpw exactly.
+    # (b) Post-fix INV-Q28: for every supported group size and all 6 _AUTO_BUDGET_BPW
+    #     presets (auto_45=4.50, auto_47=4.71, auto_50=5.00, auto_60=6.00,
+    #     v4_2bpw=2.45, v4_4bpw=4.125), scales_cols * gs == in_d and rounded auto_bytes
+    #     stays within 0.5 byte of total_elems * target_bpw / 8 (exact when divisible).
+    auto_budget_presets = (
+        ("auto_45", 9, 2),  # 4.50 bpw
+        ("auto_47", 471, 100),  # 4.71 bpw
+        ("auto_50", 5, 1),  # 5.00 bpw
+        ("auto_60", 6, 1),  # 6.00 bpw
+        ("v4_2bpw", 49, 20),  # 2.45 bpw
+        ("v4_4bpw", 33, 8),  # 4.125 bpw
+    )
     for gs in (32, 64, 128):
-        for bpw_num in (9, 10, 12):  # 4.50, 5.00, 6.00 expressed as bpw * 2
+        for preset_name, bpw_num, bpw_den in auto_budget_presets:
+            denom = 8 * bpw_den
+            half = denom // 2
             in_p, total_elems = z3.Ints("in_p total_elems")
             premises = [
                 in_p >= 128,
@@ -2342,21 +2472,34 @@ def test_bug_q9_and_inv_q28_estimate_u32_logical_params_and_auto_bpw():
             ]
             scales_cols = in_p / gs
             computed_in = scales_cols * gs
-            auto_bytes = (total_elems * bpw_num) / 16
+            auto_bytes = (total_elems * bpw_num + half) / denom
+            err_scaled = auto_bytes * denom - total_elems * bpw_num
+            exact_div = (128 * bpw_num) % denom == 0
+            budget_violation = (
+                err_scaled != 0
+                if exact_div
+                else z3.Or(err_scaled < -half, err_scaled > half)
+            )
             violation = z3.Or(
                 computed_in != in_p,
-                auto_bytes * 16 != total_elems * bpw_num,
+                budget_violation,
             )
             # Mutation: pre-fix U32 word count at twice the group size (half the
-            # logical elements, BUG-Q9) and non-budget bytes ignoring auto_* BPW.
+            # logical elements, BUG-Q9) and non-budget bytes off by 2x.
             mut_computed_in = (in_p / (2 * gs)) * gs
-            mut_auto_bytes = (total_elems * bpw_num) / 8
+            mut_auto_bytes = (total_elems * bpw_num) / half
+            mut_err_scaled = mut_auto_bytes * denom - total_elems * bpw_num
+            mut_budget_violation = (
+                mut_err_scaled != 0
+                if exact_div
+                else z3.Or(mut_err_scaled < -half, mut_err_scaled > half)
+            )
             mutated_violation = z3.Or(
                 mut_computed_in != in_p,
-                mut_auto_bytes * 16 != total_elems * bpw_num,
+                mut_budget_violation,
             )
             assert_proven_invariant(
-                name=f"INV-Q28-gs{gs}-bpw{bpw_num}",
+                name=f"INV-Q28-gs{gs}-{preset_name}",
                 premises=premises,
                 violation=violation,
                 mutated_violation=mutated_violation,
