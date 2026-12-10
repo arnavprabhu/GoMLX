@@ -70,6 +70,7 @@
         width: 0 !important;
         min-width: 0 !important;
         overflow: hidden;
+        visibility: hidden;
     }
 
     .sidebar-transition {
@@ -623,7 +624,8 @@
         z-index: 1;
     }
 
-    .code-block-wrapper:hover .code-btn-row {
+    .code-block-wrapper:hover .code-btn-row,
+    .code-block-wrapper:focus-within .code-btn-row {
         opacity: 1;
     }
 
@@ -733,6 +735,7 @@
     }
 
     .user-message:hover .user-message-actions,
+    .user-message:focus-within .user-message-actions,
     .user-message-actions.user-message-actions--visible {
         opacity: 1;
     }
@@ -913,7 +916,6 @@
 
     .input-container textarea:focus {
         box-shadow: none !important;
-        outline: none !important;
     }
 
     .input-container textarea::placeholder {
@@ -1118,10 +1120,6 @@
         appearance: none;
     }
 
-    .reasoning-slider input[type="range"]:focus {
-        outline: none !important;
-    }
-
     .reasoning-slider input[type="range"]::-webkit-slider-runnable-track {
         height: var(--t);
         background: transparent;
@@ -1203,6 +1201,7 @@
 
         .sidebar-hidden {
             transform: translateX(-100%);
+            visibility: hidden;
         }
 
         .sidebar-overlay {
@@ -1303,6 +1302,7 @@
         width: 0 !important;
         min-width: 0 !important;
         overflow: hidden;
+        visibility: hidden;
         border-left: none !important;
     }
 
@@ -1321,6 +1321,7 @@
 
         .right-sidebar-hidden {
             transform: translateX(100%);
+            visibility: hidden;
             border-left: none !important;
         }
 
@@ -1431,9 +1432,14 @@
     <div class="sidebar-overlay" :class="{ 'hidden': !sidebarOpen }" @click="sidebarOpen = false" x-cloak></div>
 
     <!-- Sidebar -->
-    <nav aria-label="{{ t('chat.sidebar_nav_label') }}"
+    <nav x-ref="leftDrawer" aria-label="{{ t('chat.sidebar_nav_label') }}"
         class="sidebar-width h-full bg-surface border-r border-line flex flex-col sidebar-transition"
-        :class="{ 'sidebar-hidden': !sidebarOpen }">
+        :class="{ 'sidebar-hidden': !sidebarOpen }"
+        :inert="!sidebarOpen"
+        :role="leftDrawerOverlay ? 'dialog' : null"
+        :aria-modal="leftDrawerOverlay ? 'true' : null"
+        :tabindex="leftDrawerOverlay ? -1 : null"
+        @keydown.tab="leftDrawerOverlay && trapDialogFocus($event)">
         <!-- Sidebar Header -->
         <div class="p-4 border-b border-line flex-shrink-0">
             <div class="flex items-center justify-between">
@@ -1591,7 +1597,7 @@
     <main id="main-content" tabindex="-1" class="flex-1 flex flex-col bg-surface overflow-hidden min-w-0 relative focus:outline-none">
         <h1 class="sr-only" x-text="activeChatHeading()">{{ t('chat.welcome_heading') }}</h1>
         <!-- Floating Sidebar Toggles -->
-        <button type="button" @click="sidebarOpen = true"
+        <button type="button" @click="openLeftDrawer()"
             class="absolute p-1.5 bg-surface hover:bg-surface-muted rounded-lg border border-line z-[100] shadow-sm"
             style="top: 1rem; left: 1rem; color: var(--text-primary);"
             aria-label="{{ t('chat.open_sidebar') }}"
@@ -2674,6 +2680,7 @@
     <!-- Right Sidebar -->
     <div x-ref="rightDrawer" class="right-sidebar-width h-full bg-surface border-l border-line flex flex-col right-sidebar-transition"
         :class="{ 'right-sidebar-hidden': !rightSidebarOpen }"
+        :inert="!rightSidebarOpen"
         :role="drawerOverlay ? 'dialog' : null"
         :aria-modal="drawerOverlay ? 'true' : null"
         :tabindex="drawerOverlay ? -1 : null"
@@ -3123,8 +3130,9 @@
     const PROMPT_PROFILES_STORAGE_KEY = 'omlx_chat_prompt_profiles';
     const CUSTOM_PROFILE_OPTION = '__custom__';
 
-    // Opener of the right drawer. A DOM node, so kept out of reactive Alpine state.
+    // Openers of the drawers. DOM nodes, so kept out of reactive Alpine state.
     let drawerReturnFocus = null;
+    let leftDrawerReturnFocus = null;
 
     function resolveChatUntitledLabel() {
         if (typeof window.t === 'function') {
@@ -3283,7 +3291,8 @@
             // Right Sidebar State
             rightSidebarOpen: false,
             showRightToggle: true,
-            // Same breakpoint as the max-width: 1024px block that floats the panel.
+            // Same breakpoints as the responsive rules that float the sidebars.
+            leftDrawerOverlay: window.innerWidth < 768,
             drawerOverlay: window.innerWidth <= 1024,
             modelSettingsDirty: false,
             speculativeEngine: 'none',
@@ -4779,7 +4788,10 @@
             if (val) {
                 this.showLeftToggle = false;
             } else {
-                this._sidebarShowTimer = setTimeout(() => { this.showLeftToggle = true; }, 260);
+                this._sidebarShowTimer = setTimeout(() => {
+                    this.showLeftToggle = true;
+                    this.$nextTick(() => requestAnimationFrame(() => this.restoreLeftDrawerFocus()));
+                }, 260);
             }
         });
 
@@ -4800,6 +4812,7 @@
             clearTimeout(this._timelineResizeTimer);
             this._timelineResizeTimer = setTimeout(() => {
                 this.computeTimelineDots();
+                this.leftDrawerOverlay = window.innerWidth < 768;
                 this.drawerOverlay = window.innerWidth <= 1024;
             }, 200);
         });
@@ -8592,6 +8605,10 @@
                 this.rightSidebarOpen = false;
                 return;
             }
+            if (this.sidebarOpen && this.leftDrawerOverlay && !e.defaultPrevented) {
+                this.sidebarOpen = false;
+                return;
+            }
             if (!this._isTypingTarget(e) && this.isCurrentChatStreaming()) {
                 this.stopStreaming();
             }
@@ -8604,7 +8621,27 @@
         }
     },
 
-    // ===== Right drawer =====
+    // ===== Side drawers =====
+
+    openLeftDrawer() {
+        leftDrawerReturnFocus = document.activeElement;
+        this.sidebarOpen = true;
+        this.$nextTick(() => {
+            const panel = this.$refs.leftDrawer;
+            if (panel && this.leftDrawerOverlay) panel.focus();
+        });
+    },
+
+    restoreLeftDrawerFocus() {
+        const opener = leftDrawerReturnFocus;
+        leftDrawerReturnFocus = null;
+        const active = document.activeElement;
+        const panel = this.$refs.leftDrawer;
+        if (opener && opener.isConnected
+            && (!active || active === document.body || (panel && panel.contains(active)))) {
+            opener.focus();
+        }
+    },
 
     openRightDrawer() {
         drawerReturnFocus = document.activeElement;

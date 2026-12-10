@@ -155,27 +155,18 @@ class _InteractiveControlParser(HTMLParser):
 
 
 def test_interactive_controls_never_suppress_keyboard_focus_outline():
-    # The chat composer textarea is the one deliberate exception: it is
-    # borderless inside .input-container, whose :focus-within border is the
-    # focus indicator, so its own outline stays suppressed on purpose.
-    composer_wrapper = re.search(
-        r"\.input-container:focus-within\s*\{([^}]*)\}", CHAT, re.DOTALL
-    )
-    assert composer_wrapper is not None
-    assert "border-color:" in composer_wrapper.group(1)
+    # Neither the chat composer textarea nor the reasoning range slider may
+    # override theme.css's :focus-visible outline with outline: none !important.
     composer_focus = re.search(
         r"\.input-container textarea:focus\s*\{([^}]*)\}", CHAT, re.DOTALL
     )
     assert composer_focus is not None
-    assert "outline: none !important;" in composer_focus.group(1)
-    # The reasoning slider likewise trades the outline for its thumb ring.
-    range_focus = re.search(
-        r'\.reasoning-slider input\[type="range"\]:focus\s*\{([^}]*)\}',
+    assert "outline: none" not in composer_focus.group(1)
+    assert not re.search(
+        r'\.reasoning-slider input\[type="range"\]:focus\s*\{[^}]*outline:\s*none',
         CHAT,
         re.DOTALL,
     )
-    assert range_focus is not None
-    assert "outline: none !important;" in range_focus.group(1)
 
     violations = []
     for page in PAGES:
