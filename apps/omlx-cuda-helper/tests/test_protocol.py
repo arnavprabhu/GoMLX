@@ -12,6 +12,9 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
+from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,6 +23,7 @@ import numpy as np
 import pytest
 from omlx_cuda_helper import families, gpus
 from omlx_cuda_helper.control import ControlServer
+from omlx_cuda_helper.discovery import Discovery, _InviteRateLimiter
 from omlx_cuda_helper.files import ModelStore
 from omlx_cuda_helper.pairing import Joiner, PairingError
 from omlx_cuda_helper.state import State
@@ -343,3 +347,216 @@ def test_a_just_paired_helper_gets_time_to_take_its_key(monkeypatch):
     finally:
         control.stop()
         shutil.rmtree(root, ignore_errors=True)
+
+
+def _post_json(url: str, payload: dict) -> tuple[int, dict[str, str]]:
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=5.0) as response:
+            response.read()
+            return response.status, dict(response.headers.items())
+    except urllib.error.HTTPError as error:
+        error.read()
+        return error.code, dict(error.headers.items())
+
+
+def test_invite_endpoint_rate_limits_validates_and_protects_active_session(tmp_path):
+    state = State(tmp_path / "helper", name="nvidia1")
+    cancelled: list[str] = []
+    pair_requests: list[str] = []
+
+    def fake_http(url: str, body=None, timeout: float = 5.0):
+        if url.endswith("/node_id"):
+            if ":18001/" in url:
+                return {"node_id": "legit-host"}
+            return {"node_id": "probe-peer"}
+        if url.endswith("/pair/request"):
+            pair_requests.append(url)
+            return {"ok": True}
+        if url.endswith("/pair/request/cancel"):
+            cancelled.append(url)
+            return {"ok": True}
+        if "/pair/status/" in url:
+            return {"state": "awaiting_approval"}
+        raise AssertionError(f"unexpected url: {url}")
+
+    joiner = Joiner(state, lambda: CAPS, 8765, http=fake_http, poll_seconds=0.05)
+
+    def on_invite(node_id: str, address: str, port: int | None) -> None:
+        if port is None:
+            return
+        with suppress(PairingError):
+            joiner.join(address, port, node_id)
+
+    discovery = Discovery(
+        state,
+        caps=lambda: CAPS,
+        addresses=lambda: ["127.0.0.1"],
+        control_port=lambda: 8851,
+        on_invite=on_invite,
+        bind="127.0.0.1",
+        http_port=0,
+    )
+    discovery.start(mdns=False)
+    try:
+        # Discovery identity probe continues working normally.
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{discovery.http_port}/api/cluster/node_id", timeout=5.0
+        ) as resp:
+            assert resp.status == 200
+            assert json.loads(resp.read())["node_id"] == state.node_id
+
+        joiner.join("127.0.0.1", 18001, node_id="legit-host")
+        legit_attempt = joiner._attempt
+        assert legit_attempt is not None
+
+        invite_url = f"http://127.0.0.1:{discovery.http_port}/api/cluster/pair/invited"
+        results = [
+            _post_json(invite_url, {"node_id": "probe-peer", "http_port": 18002})
+            for _ in range(12)
+        ]
+        statuses = [status for status, _ in results]
+        throttled = [(status, hdrs) for status, hdrs in results if status == 429]
+        assert len(throttled) == 8
+        assert statuses[4:] == [429] * 8
+        assert all(hdrs.get("Retry-After") == "1" for _, hdrs in throttled)
+
+        # Out-of-range ports and malformed fields always return HTTP 422.
+        for bad_payload in (
+            {"node_id": "probe-bad-port", "http_port": 99999},
+            {"node_id": "probe-bad-port", "http_port": 0},
+            {"node_id": "probe-bad-port", "http_port": -1},
+            {"node_id": "probe-bad-port", "http_port": True},
+            {"node_id": "probe-bad-port", "http_port": "8000"},
+            {"node_id": "", "http_port": 8000},
+            {"node_id": "   ", "http_port": 8000},
+            {"node_id": "x" * 256, "http_port": 8000},
+            {"node_id": 123, "http_port": 8000},
+        ):
+            status, _ = _post_json(invite_url, bad_payload)
+            assert status == 422
+
+        # Wait for any accepted invite thread to release its lock.
+        _wait(lambda: not discovery._invite_lock.locked())
+        assert cancelled == []
+        assert pair_requests == ["http://127.0.0.1:18001/api/cluster/pair/request"]
+        assert joiner._attempt is legit_attempt
+        assert not legit_attempt["stop"].is_set()
+    finally:
+        joiner.cancel()
+        discovery.stop()
+
+
+def test_invite_endpoint_serializes_concurrent_invites(tmp_path):
+    state = State(tmp_path / "helper", name="nvidia1")
+    entered = threading.Event()
+    release = threading.Event()
+    calls: list[tuple[str, str, int | None]] = []
+
+    def on_invite(node_id: str, address: str, port: int | None) -> None:
+        calls.append((node_id, address, port))
+        entered.set()
+        release.wait(timeout=5.0)
+
+    discovery = Discovery(
+        state,
+        caps=lambda: CAPS,
+        addresses=lambda: ["127.0.0.1"],
+        control_port=lambda: 8851,
+        on_invite=on_invite,
+        bind="127.0.0.1",
+        http_port=0,
+    )
+    discovery.start(mdns=False)
+    try:
+        invite_url = f"http://127.0.0.1:{discovery.http_port}/api/cluster/pair/invited"
+        status1, _ = _post_json(invite_url, {"node_id": "host-1", "http_port": 8000})
+        assert status1 == 202
+        assert entered.wait(timeout=5.0)
+
+        status2, _ = _post_json(invite_url, {"node_id": "host-2", "http_port": 8001})
+        assert status2 == 409
+        assert len(calls) == 1
+
+        release.set()
+        _wait(lambda: not discovery._invite_lock.locked())
+
+        status3, _ = _post_json(invite_url, {"node_id": "host-3", "http_port": 8002})
+        assert status3 == 202
+        _wait(lambda: len(calls) == 2 and not discovery._invite_lock.locked())
+        assert calls == [("host-1", "127.0.0.1", 8000), ("host-3", "127.0.0.1", 8002)]
+    finally:
+        release.set()
+        discovery.stop()
+
+
+def test_invite_rate_limiter_bounds_ip_table():
+    limiter = _InviteRateLimiter(rate_per_second=0.5, burst=4, max_keys=8)
+    for i in range(50):
+        assert limiter.allow(f"192.0.2.{i}", now=100.0 + i * 0.01)
+        assert len(limiter._buckets) <= 8
+
+
+def test_joiner_protects_active_attempt_and_allows_refresh_or_expiry(tmp_path):
+    state = State(tmp_path / "helper", name="nvidia1")
+    cancelled: list[str] = []
+    requests_sent: list[str] = []
+
+    def fake_http(url: str, body=None, timeout: float = 5.0):
+        if url.endswith("/node_id"):
+            if "192.0.2.1:8000" in url:
+                return {"node_id": "host-a"}
+            if "192.0.2.2:8000" in url:
+                return {"node_id": "host-a"}
+            return {"node_id": "host-b"}
+        if url.endswith("/pair/request"):
+            requests_sent.append(url)
+            return {"ok": True}
+        if url.endswith("/pair/request/cancel"):
+            cancelled.append(url)
+            return {"ok": True}
+        if "/pair/status/" in url:
+            return {"state": "awaiting_approval"}
+        raise AssertionError(f"unexpected url: {url}")
+
+    joiner = Joiner(state, lambda: CAPS, 8765, http=fake_http, poll_seconds=0.05)
+    try:
+        joiner.join("192.0.2.1", 8000, node_id="host-a")
+        first = joiner._attempt
+        assert first is not None
+
+        # Different address (even with same node_id) cannot cancel active attempt.
+        with pytest.raises(PairingError, match="already in progress"):
+            joiner.join("192.0.2.2", 8000, node_id="host-a")
+        # Same address with different node_id cannot cancel active attempt.
+        with pytest.raises(PairingError, match="already in progress"):
+            joiner.join("192.0.2.1", 8001, node_id="host-b")
+        assert joiner._attempt is first
+        assert cancelled == []
+
+        # Same coordinator (same address and host_node_id) can refresh its code.
+        joiner.join("192.0.2.1", 8000, node_id="host-a")
+        second = joiner._attempt
+        assert second is not None and second is not first
+        assert first["stop"].is_set()
+        assert len(cancelled) == 1
+
+        # Once expired, a new host can start pairing.
+        second["expires"] = time.monotonic() - 1.0
+        joiner.join("192.0.2.3", 8002, node_id="host-b")
+        third = joiner._attempt
+        assert third is not None and third["host_node_id"] == "host-b"
+        assert second["stop"].is_set()
+        assert len(cancelled) == 2
+        assert requests_sent == [
+            "http://192.0.2.1:8000/api/cluster/pair/request",
+            "http://192.0.2.1:8000/api/cluster/pair/request",
+            "http://192.0.2.3:8002/api/cluster/pair/request",
+        ]
+    finally:
+        joiner.cancel()

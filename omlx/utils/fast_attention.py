@@ -26,7 +26,7 @@ floating-point summation order).
 from __future__ import annotations
 
 import threading
-from functools import lru_cache
+from functools import cache, lru_cache
 from typing import Optional
 
 import mlx.core as mx
@@ -43,7 +43,7 @@ def _nax_available() -> bool:
         return False
 
 
-@lru_cache(maxsize=None)
+@cache
 def _native_mixed_dims_supported(qk_dim: int, v_dim: int) -> bool:
     """True when MLX's fused prefill kernel accepts ``qk_dim``/``v_dim`` directly."""
     try:

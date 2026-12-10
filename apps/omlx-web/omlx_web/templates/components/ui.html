@@ -40,12 +40,25 @@
 </button>
 {%- endmacro %}
 
+{% macro modal_dialog(show_expr, close_expr, aria_labelledby='', aria_label='', aria_describedby='', role='', z_cls='z-50', extra_cls='overflow-y-auto', backdrop_cls='bg-black/50', backdrop_style='', attrs='') -%}
+<dialog x-effect="syncModalDialog($el, Boolean({{ show_expr }}))" x-cloak
+        tabindex="-1"
+        class="dashboard-dialog fixed inset-0 {{ z_cls }}{% if extra_cls %} {{ extra_cls }}{% endif %}"
+        {% if role %}role="{{ role }}"{% endif %}
+        aria-modal="true"
+        {% if aria_labelledby %}aria-labelledby="{{ aria_labelledby }}"{% endif %}
+        {% if aria_label %}aria-label="{{ aria_label }}"{% endif %}
+        {% if aria_describedby %}aria-describedby="{{ aria_describedby }}"{% endif %}
+        @keydown.tab="trapDialogFocus($event)"
+        @cancel.prevent="{{ close_expr }}"
+        {% if attrs %}{{ attrs | safe }}{% endif %}>
+    {% if backdrop_cls or backdrop_style %}<div class="fixed inset-0{% if backdrop_cls %} {{ backdrop_cls }}{% endif %}"{% if backdrop_style %} style="{{ backdrop_style }}"{% endif %} @click="{{ close_expr }}"></div>{% endif %}
+    {{ caller() }}
+</dialog>
+{%- endmacro %}
+
 {% macro confirm_dialog(show_expr, cancel_fn, confirm_fn, title_id, msg_id, title_key, msg_key, confirm_key) -%}
-<dialog x-effect="{{ show_expr }} ? $el.showModal() : $el.close()" x-cloak
-        class="dashboard-dialog fixed inset-0 z-[60] overflow-y-auto"
-        aria-modal="true" aria-labelledby="{{ title_id }}" aria-describedby="{{ msg_id }}"
-        @keydown.tab="trapDialogFocus($event)" @cancel.prevent="{{ cancel_fn }}">
-    <div class="fixed inset-0 bg-black/50" @click="{{ cancel_fn }}"></div>
+{% call modal_dialog(show_expr, cancel_fn, aria_labelledby=title_id, aria_describedby=msg_id, z_cls='z-[60]') %}
     <div class="flex min-h-full items-center justify-center p-4">
         <div class="relative bg-white rounded-2xl shadow-2xl w-full max-w-md p-6" @click.stop>
             <h4 id="{{ title_id }}" class="text-lg font-bold text-neutral-900 mb-3">{{ t(title_key) }}</h4>
@@ -58,7 +71,7 @@
             </div>
         </div>
     </div>
-</dialog>
+{% endcall %}
 {%- endmacro %}
 
 {% macro dropdown_panel(show_expr, extra_cls='left-1/2 -translate-x-1/2 w-44', id_attr='') -%}
@@ -137,4 +150,12 @@
     </div>
     {{ switch(expr, click_expr or (expr ~ ' = !' ~ expr), disabled_expr=disabled_expr, extra_cls=extra_cls, title_expr=title_expr, aria_label=aria_label or t(title_key)) }}
 </div>
+{%- endmacro %}
+
+{#- Persistent live-region wrapper around an Alpine x-show status or error banner.
+    The outer region stays mounted so screen readers announce updates reliably. -#}
+{% macro status_banner(show_expr, kind='status', cls='', transitions=False, attrs='', wrapper_cls='', wrapper_attrs='', tag='div') -%}
+<{{ tag }}{% if wrapper_cls %} class="{{ wrapper_cls }}"{% endif %}{% if wrapper_attrs %} {{ wrapper_attrs | safe }}{% endif %} role="{{ 'alert' if kind == 'alert' else 'status' }}" aria-live="{{ 'assertive' if kind == 'alert' else 'polite' }}" aria-atomic="true">
+    <{{ tag }} x-show="{{ show_expr }}" x-cloak{% if transitions %} x-transition:enter="transition ease-out duration-200" x-transition:leave="transition ease-in duration-150"{% endif %}{% if cls %} class="{{ cls }}"{% endif %}{% if attrs %} {{ attrs | safe }}{% endif %}>{{ caller() }}</{{ tag }}>
+</{{ tag }}>
 {%- endmacro %}

@@ -27,10 +27,10 @@ from mlx_vlm.models.mla import MultiLinear
 from mlx_vlm.models.switch_layers import SwitchGLU
 
 from ...custom_kernels.attention import fast as attention_fast
-from ...custom_kernels.nax import is_nax_available
 from ...custom_kernels.quant_matmul import fast as quant_fast
 from ...custom_kernels.sparse_index import fast as index_fast
 from .. import fp4_expert_rows
+from .._shared_metal import nax_available
 from ..deepseek_v4.sparse_attention_nax import sparse_topk_attention_nax
 from ..deepseek_v4.verify_attention import rowwise_gemm
 from ..deepseek_v4.verify_qmv import exact_verify_multi_qmv
@@ -683,7 +683,7 @@ class Indexer(nn.Module):
 
     @staticmethod
     def _scores(q, keys, weights, before):
-        if is_nax_available():
+        if nax_available():
             out = indexer_scores_nax(
                 q[0].swapaxes(0, 1), keys[0, 0], weights[0], before, keys.shape[2], 1
             )

@@ -6,6 +6,7 @@ from threading import local
 
 import mlx.core as mx
 
+from .._shared_metal import gpu_arch_name
 from . import exact
 
 _state = local()
@@ -22,7 +23,7 @@ def armed() -> bool:
 
 @cache
 def _supported_gpu() -> bool:
-    return mx.device_info().get("architecture") in ("applegpu_g17s", "applegpu_g17d")
+    return gpu_arch_name() in ("applegpu_g17s", "applegpu_g17d")
 
 
 def short_gpu_verify(rows: int) -> bool:

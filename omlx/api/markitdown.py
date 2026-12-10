@@ -731,8 +731,6 @@ def _iter_file_part_dicts(content: Any) -> list[dict[str, Any]]:
 def _part_to_dict(part: Any) -> dict[str, Any]:
     if hasattr(part, "model_dump"):
         return part.model_dump(exclude_none=True)
-    if hasattr(part, "dict"):
-        return part.dict(exclude_none=True)
     return part if isinstance(part, dict) else {}
 
 
