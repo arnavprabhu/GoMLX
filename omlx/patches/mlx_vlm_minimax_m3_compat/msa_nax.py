@@ -25,12 +25,13 @@ and projection outputs of the model.
 from __future__ import annotations
 
 import functools
-from typing import Optional
 
 import mlx.core as mx
 
 from omlx.patches._shared_metal import (
     MPP_METAL_HEADER as _HEADER,
+)
+from omlx.patches._shared_metal import (
     build_nax_dsplit_attention,
     nax_available,
 )
@@ -221,7 +222,7 @@ _ATTN_SOURCE = build_nax_dsplit_attention(
 )
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _scores_kernel():
     return mx.fast.metal_kernel(
         name="omlx_minimax_msa_block_scores_nax",
@@ -233,7 +234,7 @@ def _scores_kernel():
     )
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _attn_kernel():
     return mx.fast.metal_kernel(
         name="omlx_minimax_msa_attention_nax",
@@ -252,7 +253,7 @@ def _rows_aligned(x: mx.array) -> bool:
 
 def block_scores(
     idx_queries: mx.array, idx_keys: mx.array, q_start: int, scale: float
-) -> Optional[mx.array]:
+) -> mx.array | None:
     """Masked block max scores ``[1, H, L, num_blocks]`` (fp32, -inf where no
     key of the block is visible) for ``idx_queries`` [1, H, L, 128] at
     absolute rows ``q_start ..`` and ``idx_keys`` [1, 1, S, 128]; None when
@@ -287,7 +288,7 @@ def sparse_attention(
     *,
     q_start: int,
     scale: float,
-) -> Optional[mx.array]:
+) -> mx.array | None:
     """MSA prefill attention for ``queries`` [1, 64, L, 128] at absolute rows
     ``q_start ..`` over ``keys``/``values`` [1, 4, S, 128] and the ascending,
     -1 padded block lists ``q2k`` [4, L, 16]. Keys at or past S are never

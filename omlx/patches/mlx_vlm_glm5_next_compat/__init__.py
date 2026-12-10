@@ -3,18 +3,26 @@
 
 from __future__ import annotations
 
-import importlib
 import logging
-import sys
 from pathlib import Path
 
-from .._shared_layers import prepend_vendor_paths
+from .._shared_layers import register_vendored_package
 
 logger = logging.getLogger(__name__)
 
 PR_URL = "https://github.com/Blaizzy/mlx-vlm/pull/2030"
 PR_MERGE_SHA = "fa27a9a692770c39fdf57b9a985fad084a90aec2"
 _VENDOR_MLX_VLM = Path(__file__).resolve().parent / "vendor" / "mlx_vlm"
+_GOMLX_SUBMODULES = {
+    f"mlx_vlm.models.glm5_next.{name}": f"omlx.patches.mlx_vlm_glm5_next_compat.{name}"
+    for name in (
+        "gated_delta",
+        "hc_prefill",
+        "linear",
+        "small_indexer",
+        "sparse_mla_decode",
+    )
+}
 _APPLIED = False
 
 
@@ -31,25 +39,14 @@ def apply_mlx_vlm_glm5_next_compat_patch() -> bool:
         from omlx.patches.deepseek_v4 import apply_pooling_cache_support
 
         apply_pooling_cache_support()
-        prepend_vendor_paths(mlx_vlm, mlx_vlm.models, _VENDOR_MLX_VLM)
-        # Discovery may import upstream first; reload from the vendor path.
-        for name in [
-            n
-            for n in list(sys.modules)
-            if n == "mlx_vlm.models.glm5_next"
-            or n.startswith("mlx_vlm.models.glm5_next.")
-        ]:
-            del sys.modules[name]
-        importlib.import_module("mlx_vlm.models.glm5_next")
-        language = importlib.import_module("mlx_vlm.models.glm5_next.language")
-        if not str(Path(language.__file__).resolve()).startswith(
-            str(_VENDOR_MLX_VLM.resolve())
-        ):
-            logger.error(
-                "GLM-5.3 compat patch did not take effect: language.py resolves to %s",
-                language.__file__,
-            )
-            return False
+        register_vendored_package(
+            "mlx_vlm.models.glm5_next",
+            _VENDOR_MLX_VLM,
+            mlx_vlm_pkg=mlx_vlm,
+            mlx_vlm_models_pkg=mlx_vlm.models,
+            verify_submodule="mlx_vlm.models.glm5_next.language",
+            submodule_aliases=_GOMLX_SUBMODULES,
+        )
 
         # mlx-vlm has no glm5_next entry in MODEL_CONFIG, so get_message_json()
         # raises "Unsupported model: glm5_next" on every turn that carries no

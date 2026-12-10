@@ -1019,8 +1019,6 @@ def stage_files_from_source(
     scp destination address the peer's real directory.
     """
 
-    import time
-    from concurrent.futures import ThreadPoolExecutor
 
     # model_path is the coordinator's own absolute form. On a remote source
     # whose macOS account differs it names nothing, so resolve the ~-form in
@@ -1269,8 +1267,6 @@ def stage_remote_files(
     an empty directory and re-copies everything.
     """
 
-    import time
-    from concurrent.futures import ThreadPoolExecutor
 
     source = Path(model_path).expanduser()
     destination_dir = destination_dir or str(source)

@@ -26,9 +26,9 @@ from functools import cache
 
 import mlx.core as mx
 
-from . import decode_nax as DN
+from . import decode_nax as dn
 
-_HEADER = "#include <metal_simdgroup_matrix>\n" + DN.ACT_QUANT_HEADER + r"""
+_HEADER = "#include <metal_simdgroup_matrix>\n" + dn.ACT_QUANT_HEADER + r"""
 template <int K, int ROWS, int NB, typename W, typename S, typename X>
 inline void fp8_rows_nb(W w, S s, uint row0, X x, uint XS, uint lane, thread float* acc) {
     static_assert(K % 32 == 0, "K must be a multiple of the 32-wide scale groups");
@@ -690,7 +690,7 @@ _DOWN_S_NB_MMA = r"""
 # (BatchGenerator decode, M3 Ultra, 1017 weights: B=2 -8%, B=4 +4%, B=8 +31% on matrices).
 MMA_MIN_BATCH = 4
 
-MXFP8 = DN.MXFP8
+MXFP8 = dn.MXFP8
 MXFP4 = ("mxfp4", 4, 32)
 
 
@@ -772,7 +772,7 @@ def format_macros(roles):
     return "\n".join(lines) + "\n"
 
 
-format_tag = DN.format_tag
+format_tag = dn.format_tag
 
 
 def _biases(p):
@@ -880,9 +880,9 @@ def fused_decode_moe_nb(moe, x, config, mma=None):
     dim, inter, ne, topk = config.dim, config.moe_inter_dim, config.n_routed_experts, config.n_activated_experts
     use_nax = (
         mma
-        and nb <= DN.MAX_ROWS
-        and DN.nax_enabled()
-        and all(DN.format_supported(formats[i], o, n) for i, o, n in ((3, inter, dim), (4, inter, dim), (5, dim, inter)))
+        and nb <= dn.MAX_ROWS
+        and dn.nax_enabled()
+        and all(dn.format_supported(formats[i], o, n) for i, o, n in ((3, inter, dim), (4, inter, dim), (5, dim, inter)))
     )
     e, s = moe.experts, moe.shared_experts
     rot_x, rot_h = _oqh_io(formats)
@@ -899,9 +899,9 @@ def fused_decode_moe_nb(moe, x, config, mma=None):
             grid=(nb * topk * 256, inter // 32, 1), threadgroup=(256, 1, 1),
             output_shapes=[(nb * topk * inter,), (nb * topk,), (nb * topk,)] + [(nb * topk * inter,)] * rot_h,
             output_dtypes=[mx.float32, mx.int32, mx.float32] + [mx.bfloat16] * rot_h)
-        hqs = DN.shared_up_nax(xq.reshape(nb, dim), s, lim, config)
+        hqs = dn.shared_up_nax(xq.reshape(nb, dim), s, lim, config)
         partial = _run_routed_down(down_r, hq, idx, e, hb, topk, dim, inter, nb)
-        out = DN.shared_down_nax(hqs, partial, s, config)
+        out = dn.shared_down_nax(hqs, partial, s, config)
         return out.reshape(nb, dim), idx.reshape(nb, topk), w.reshape(nb, topk)
     up_k, down_r, down_s = _kernels_nb(mma, formats)
     scores, xq = _gate(moe, x, config)

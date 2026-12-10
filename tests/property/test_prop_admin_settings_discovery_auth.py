@@ -3,21 +3,24 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import shutil
 import sys
 import tempfile
 import time
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from hypothesis import given, settings, strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, invariant, rule
 
 from omlx import cli
-from omlx.admin import auth, benchmark
+from omlx.admin import auth, benchmark, model_recommender
 from omlx.admin.auth import (
     KEY_FAILURES_PER_LOCKOUT,
     KEY_FIRST_LOCKOUT_SECONDS,
@@ -35,11 +38,14 @@ from omlx.admin.benchmark import (
     VALID_BATCH_SIZES,
     VALID_PROMPT_LENGTHS,
     BenchmarkRequest,
+    BenchmarkRun,
+    _sanitize_upload_error,
     add_to_queue,
     cleanup_old_runs,
     clear_queue,
     create_run,
     get_queue,
+    run_benchmark,
 )
 from omlx.admin.hf_downloader import DownloadStatus, DownloadTask, _SpeedMeter
 from omlx.admin.routes import _normalize_profile_settings
@@ -571,3 +577,245 @@ def test_splash_sparse_kv_memory_setting_validation(sparse_kv_gb: float | None) 
     errors = gs.validate()
     has_sparse_error = any("splash_sparse_kv_memory_gb" in e for e in errors)
     assert has_sparse_error is (sparse_kv_gb is not None and sparse_kv_gb <= 0)
+
+
+@settings(max_examples=25)
+@given(
+    num_layers=st.integers(min_value=4, max_value=24),
+    num_experts=st.sampled_from([8, 16, 32, 64]),
+    top_k=st.sampled_from([2, 4]),
+    width=st.sampled_from([512, 1024, 2048]),
+    passes=st.integers(min_value=1, max_value=4),
+    swa_heads=st.sampled_from([2, 4, 8]),
+    swa_dim=st.sampled_from([64, 128]),
+    window_size=st.sampled_from([256, 512, 1024]),
+)
+def test_model_recommender_inkling2_moe_loop_and_sliding_kv_invariants(
+    num_layers: int,
+    num_experts: int,
+    top_k: int,
+    width: int,
+    passes: int,
+    swa_heads: int,
+    swa_dim: int,
+    window_size: int,
+) -> None:
+    hidden = 1024
+    moe_layer_freq = [0 if i == 0 else 1 for i in range(num_layers)]
+    core_start = 1
+    core_end = num_layers - 1
+    local_layer_ids = [i for i in range(num_layers) if i % 2 == 0]
+    total_params = 40_000_000_000
+
+    config: dict[str, object] = {
+        "model_type": "inkling2",
+        "num_hidden_layers": num_layers,
+        "hidden_size": hidden,
+        "intermediate_size": width,
+        "num_local_experts": num_experts,
+        "num_experts_per_tok": top_k,
+        "moe_layer_freq": moe_layer_freq,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 4,
+        "head_dim": 128,
+        "local_layer_ids": local_layer_ids,
+        "swa_num_key_value_heads": swa_heads,
+        "swa_head_dim": swa_dim,
+        "sliding_window_size": window_size,
+        "loop_config": {
+            "core_start": core_start,
+            "core_end": core_end,
+            "num_passes": passes,
+        },
+    }
+
+    # active_params uses intermediate_size fallback and moe_layer_freq
+    active = model_recommender.active_params(config, total_params)
+    assert 1 <= active < total_params
+    config_with_explicit_moe_width = {**config, "moe_intermediate_size": width}
+    assert model_recommender.active_params(config_with_explicit_moe_width, total_params) == active
+
+    # _loop_factor scales proportionally with extra looped core passes
+    lf = model_recommender._loop_factor(config)
+    expected_lf = (
+        1.0
+        if passes <= 1 or core_end <= core_start
+        else (num_layers + (passes - 1) * (core_end - core_start)) / num_layers
+    )
+    assert math.isclose(lf, expected_lf, rel_tol=1e-9)
+
+    # kv_cache_cost prices sliding_attention layers using swa_heads/swa_dim/sliding_window_size
+    # and multiplies looped core layers by passes
+    per_token, fixed = model_recommender.kv_cache_cost(config)
+    base_types = [
+        "sliding_attention" if i in set(local_layer_ids) else "full_attention"
+        for i in range(num_layers)
+    ]
+    expanded_types = (
+        base_types[:core_start]
+        + base_types[core_start:core_end] * passes
+        + base_types[core_end:]
+        if passes > 1 and core_end > core_start
+        else base_types
+    )
+    n_sliding = sum(1 for t in expanded_types if t == "sliding_attention")
+    n_full = sum(1 for t in expanded_types if t == "full_attention")
+    assert fixed == n_sliding * window_size * swa_heads * swa_dim * 4
+    assert per_token == n_full * 4 * 128 * 4
+
+    # dense_equivalent_params scales monotonically with loop_factor
+    fam_plain = model_recommender.Family(
+        name="inkling2-test",
+        model_type="inkling2",
+        total_params=total_params,
+        active_params=active,
+        kv_bytes_per_token=per_token,
+        kv_fixed_bytes=fixed,
+        max_context=32768,
+        vision=False,
+        audio=False,
+        downloads=100,
+        loop_factor=1.0,
+    )
+    fam_looped = model_recommender.Family(
+        name="inkling2-test",
+        model_type="inkling2",
+        total_params=total_params,
+        active_params=active,
+        kv_bytes_per_token=per_token,
+        kv_fixed_bytes=fixed,
+        max_context=32768,
+        vision=False,
+        audio=False,
+        downloads=100,
+        loop_factor=lf,
+    )
+    assert model_recommender.dense_equivalent_params(fam_looped) >= model_recommender.dense_equivalent_params(fam_plain)
+
+
+@settings(max_examples=25)
+@given(
+    status_code=st.sampled_from([403, 503]),
+    trigger=st.sampled_from(["header", "just_a_moment", "cf_chl"]),
+    ray_id=st.one_of(
+        st.none(),
+        st.just(""),
+        st.text(alphabet="0123456789abcdef-", min_size=4, max_size=24),
+    ),
+)
+def test_benchmark_cloudflare_challenge_network_notice_and_ray_id(
+    status_code: int,
+    trigger: str,
+    ray_id: str | None,
+) -> None:
+    headers: dict[str, str] = {}
+    body = "<html>blocked</html>"
+    if trigger == "header":
+        headers["cf-mitigated"] = "challenge"
+    elif trigger == "just_a_moment":
+        body = "<html><title>Just a moment...</title></html>"
+    else:
+        body = "<html><script src='/cdn-cgi/challenge-platform/cf-chl'></script></html>"
+    if ray_id is not None:
+        headers["cf-ray"] = ray_id
+
+    resp = SimpleNamespace(status_code=status_code, headers=headers, text=body)
+    msg = _sanitize_upload_error(resp)
+    assert f"HTTP {status_code}" in msg
+    assert "network" in msg.lower()
+    assert "retrying will not help" in msg.lower()
+    if ray_id:
+        assert f"Ray ID {ray_id}" in msg
+    else:
+        assert "Ray ID" not in msg
+
+
+@settings(max_examples=12)
+@given(
+    drafter_attr=st.sampled_from(["dflash_drafter", "vlm_mtp_drafter"]),
+    draft_name=st.text(
+        alphabet="abcdefghijklmnopqrstuvwxyz0123456789_-",
+        min_size=1,
+        max_size=16,
+    ),
+    trailing_slash=st.booleans(),
+)
+def test_benchmark_run_releases_drafter_objects_before_unload(
+    drafter_attr: str,
+    draft_name: str,
+    trailing_slash: bool,
+) -> None:
+    class _Drafter:
+        def __init__(self, path: str) -> None:
+            self.source_path = path
+
+    class _FakeTokenizer:
+        def encode(self, _text: str) -> list[int]:
+            return list(range(2048))
+
+        def decode(self, _tokens: list[int]) -> str:
+            return "prompt"
+
+    class _FakeEngine:
+        tokenizer = _FakeTokenizer()
+        _engine = None
+
+        async def stream_generate(self, **_kwargs: object):
+            yield SimpleNamespace(
+                completion_tokens=1,
+                prompt_tokens=1024,
+                cached_tokens=0,
+                new_text="x",
+                finished=True,
+                finish_reason="length",
+            )
+
+    source_path = f"/models/{draft_name}/" if trailing_slash else f"/models/{draft_name}"
+    engine = _FakeEngine()
+    drafter_obj = _Drafter(source_path)
+    setattr(engine, drafter_attr, drafter_obj)
+    drafter_ref = weakref.ref(drafter_obj)
+    del drafter_obj
+
+    retained_during_unload: list[bool] = []
+
+    class _FakePool:
+        def __init__(self) -> None:
+            settings_obj = (
+                SimpleNamespace(dflash_enabled=True, dflash_draft_model=draft_name)
+                if drafter_attr == "dflash_drafter"
+                else SimpleNamespace(vlm_mtp_enabled=True, vlm_mtp_draft_model=draft_name)
+            )
+            self._settings_manager = SimpleNamespace(get_settings=lambda _mid: settings_obj)
+
+        def get_loaded_model_ids(self) -> list[str]:
+            return []
+
+        def get_entry(self, _model_id: str) -> SimpleNamespace:
+            return SimpleNamespace(config_model_type="llama")
+
+        async def get_engine(self, _model_id: str, force_lm: bool = False, runtime_settings: object = None) -> _FakeEngine:
+            return engine
+
+        async def _unload_engine(self, _model_id: str) -> None:
+            setattr(engine, drafter_attr, None)
+            retained_during_unload.append(drafter_ref() is not None)
+
+    run = BenchmarkRun(
+        bench_id="bench-prop-unload",
+        request=BenchmarkRequest(
+            model_id="test-model",
+            prompt_lengths=[1024],
+            generation_length=1,
+        ),
+    )
+
+    async def _exec() -> None:
+        with patch("omlx.admin.benchmark._upload_to_omlx_ai", AsyncMock()):
+            await run_benchmark(run, _FakePool())
+
+    asyncio.run(_exec())
+    assert run.status == "completed"
+    assert retained_during_unload == [False]
+    features_event = next(e for e in run.events if e["type"] == "features")
+    assert features_event["drafter"] == draft_name
