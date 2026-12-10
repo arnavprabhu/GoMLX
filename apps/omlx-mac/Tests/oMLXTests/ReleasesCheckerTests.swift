@@ -127,7 +127,7 @@ final class ReleasesCheckerTests: XCTestCase {
             tagName: tag,
             name: tag,
             body: nil,
-            htmlURL: URL(string: "https://github.com/jundot/omlx/releases/tag/\(tag)")!,
+            htmlURL: URL(string: "https://github.com/arnavprabhu/GoMLX/releases/tag/\(tag)")!,
             prerelease: prerelease,
             draft: draft,
             assets: []
@@ -192,5 +192,57 @@ final class UpdateControllerPrefsTests: XCTestCase {
 
         controller.backgroundDownload = false
         XCTAssertFalse(UpdateController(storeURL: current, currentVersion: "0.0.0").backgroundDownload)
+    }
+
+    func testFreshInstallDefaultsAutoUpdateOffWithoutSigningTeamID() {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("omlx-update-defaults-\(UUID().uuidString)")
+        let missing = dir.appendingPathComponent("update-prefs.json")
+
+        let unsignedController = UpdateController(
+            storeURL: missing,
+            currentVersion: "0.0.0",
+            signedUpdatesEnabled: false
+        )
+        XCTAssertFalse(unsignedController.autoCheck)
+        XCTAssertFalse(unsignedController.backgroundDownload)
+
+        let signedController = UpdateController(
+            storeURL: missing,
+            currentVersion: "0.0.0",
+            signedUpdatesEnabled: true
+        )
+        XCTAssertTrue(signedController.autoCheck)
+        XCTAssertTrue(signedController.backgroundDownload)
+    }
+
+    func testDistributionConfigReadsInfoPlistAndFailsClosedWithoutTeamID() {
+        let emptyInfo: [String: Any] = [
+            DistributionConfig.productNameInfoKey: "$(OMLX_PRODUCT_NAME)",
+            DistributionConfig.githubRepoInfoKey: "",
+            DistributionConfig.releaseSigningTeamIDInfoKey: "",
+        ]
+        XCTAssertEqual(DistributionConfig.productName(info: emptyInfo), "GoMLX")
+        XCTAssertEqual(DistributionConfig.githubRepo(info: emptyInfo), "arnavprabhu/GoMLX")
+        XCTAssertEqual(
+            DistributionConfig.releasesAPIURL(info: emptyInfo).absoluteString,
+            "https://api.github.com/repos/arnavprabhu/GoMLX/releases?per_page=20"
+        )
+        XCTAssertFalse(DistributionConfig.hasReleaseSigningTeamID(info: emptyInfo))
+        XCTAssertNil(DistributionConfig.releaseRequirement(info: emptyInfo))
+
+        let signedInfo: [String: Any] = [
+            DistributionConfig.productNameInfoKey: "GoMLX Custom",
+            DistributionConfig.githubRepoInfoKey: "custom/fork",
+            DistributionConfig.releaseSigningTeamIDInfoKey: "TEAM123456",
+            "CFBundleIdentifier": "app.omlx",
+        ]
+        XCTAssertEqual(DistributionConfig.productName(info: signedInfo), "GoMLX Custom")
+        XCTAssertEqual(DistributionConfig.githubRepo(info: signedInfo), "custom/fork")
+        XCTAssertTrue(DistributionConfig.hasReleaseSigningTeamID(info: signedInfo))
+        XCTAssertEqual(
+            DistributionConfig.releaseRequirement(info: signedInfo),
+            #"=anchor apple generic and identifier "app.omlx" and certificate leaf[subject.OU] = "TEAM123456""#
+        )
     }
 }

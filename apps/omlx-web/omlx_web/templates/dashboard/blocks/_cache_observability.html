@@ -1,4 +1,4 @@
-{% macro cache_tier_gauge(tier_key, pct_expr, stats_text, count_expr, confirm_var, clear_fn, tooltip_attr, confirm_body, show_expr='', nowrap=false) %}
+{% macro cache_tier_gauge(tier_key, pct_expr, stats_text, count_expr, confirm_var, clear_fn, label_text, confirm_body, show_expr='', nowrap=false, label_expr='') %}
 <div{% if show_expr %} x-show="{{ show_expr }}"{% endif %} class="flex {{ 'items-center gap-2' if nowrap else 'flex-wrap items-center gap-2 min-w-0' }}">
     <span class="text-xs text-neutral-400{% if not nowrap %} shrink-0{% endif %}">{{ t(tier_key) }}</span>
     <div class="w-20 h-2 rounded-full overflow-hidden gauge-track{% if not nowrap %} shrink-0{% endif %}">
@@ -8,10 +8,10 @@
     <span class="text-xs font-medium text-neutral-500 {{ 'whitespace-nowrap' if nowrap else 'min-w-0 break-words' }}"
           x-text="{{ stats_text }}"></span>
     <div class="flex items-center gap-1.5">
-        <button x-show="!{{ confirm_var }} && ({{ count_expr }}) > 0"
+        <button type="button" x-show="!{{ confirm_var }} && ({{ count_expr }}) > 0"
                 @click="{{ confirm_var }} = true"
                 class="p-1 text-neutral-400 hover:text-red-500 hover:bg-neutral-200 rounded-lg transition-all"
-                {{ tooltip_attr | safe }}>
+                {% if label_expr %}:title="{{ label_expr }}" :aria-label="{{ label_expr }}"{% else %}title="{{ label_text }}" aria-label="{{ label_text }}"{% endif %}>
             <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
         </button>
         <div x-show="{{ confirm_var }}" x-cloak class="flex items-center gap-1.5">
@@ -30,8 +30,8 @@
 {% endmacro %}
 {% set mem_stats = "formatSizeBytes(stats.runtime_cache.hot_cache_size_bytes) + ' / ' + formatSizeBytes(stats.runtime_cache.hot_cache_max_bytes) + ' · ' + (stats.runtime_cache.hot_cache_entries || 0) + ' entries'" %}
 {% set ssd_stats = "formatSizeBytes(stats.runtime_cache?.total_size_bytes || 0) + ' / ' + formatSizeBytes(stats.runtime_cache?.disk_max_bytes || 0) + ' · ' + formatNumber(stats.runtime_cache?.total_num_files || 0) + ' files'" %}
-{% set mem_tip = 'title="' ~ t('status.runtime_cache.clear_memory_tooltip') ~ '"' %}
-{% set ssd_tip = ':title="window.t(\'status.clear_ssd_cache_tooltip\')"' %}
+{% set mem_tip = t('status.runtime_cache.clear_memory_tooltip') %}
+{% set ssd_tip_expr = "window.t('status.clear_ssd_cache_tooltip')" %}
 {% set mem_confirm = '<span class="text-xs text-red-600">' ~ t('status.runtime_cache.clear_memory_confirm') ~ '</span>' %}
 {% set ssd_confirm = '<span class="text-xs text-red-600" x-text="window.t(\'status.clear_ssd_cache_confirm\')"></span>' %}
 <!-- Runtime Cache Observability / 运行时缓存可观测性 -->
@@ -43,7 +43,7 @@
         </div>
         <div class="flex flex-col gap-2 min-w-0">
             {{ cache_tier_gauge('status.runtime_cache.tier_memory', 'runtimeHotCachePercent', mem_stats, 'stats.runtime_cache?.hot_cache_entries || 0', 'showClearHotCacheConfirm', 'clearHotCache', mem_tip, mem_confirm, show_expr='stats.runtime_cache?.hot_cache_max_bytes > 0 && stats.runtime_cache?.models?.length > 0') }}
-            {{ cache_tier_gauge('status.runtime_cache.tier_ssd', 'runtimeSsdCachePercent', ssd_stats, 'stats.runtime_cache?.total_num_files || 0', 'showClearSsdCacheConfirm', 'clearSsdCache', ssd_tip, ssd_confirm) }}
+            {{ cache_tier_gauge('status.runtime_cache.tier_ssd', 'runtimeSsdCachePercent', ssd_stats, 'stats.runtime_cache?.total_num_files || 0', 'showClearSsdCacheConfirm', 'clearSsdCache', '', ssd_confirm, label_expr=ssd_tip_expr) }}
         </div>
     </div>
     <div class="hidden lg:flex items-center justify-between px-6 py-4 bg-neutral-100 border-b border-neutral-200">
@@ -54,7 +54,7 @@
         <div class="flex items-center gap-2">
             {{ cache_tier_gauge('status.runtime_cache.tier_memory', 'runtimeHotCachePercent', mem_stats, 'stats.runtime_cache?.hot_cache_entries || 0', 'showClearHotCacheConfirm', 'clearHotCache', mem_tip, mem_confirm, show_expr='stats.runtime_cache?.hot_cache_max_bytes > 0 && stats.runtime_cache?.models?.length > 0', nowrap=true) }}
             <span x-show="stats.runtime_cache?.hot_cache_max_bytes > 0 && stats.runtime_cache?.models?.length > 0" class="text-neutral-300 text-xs select-none">|</span>
-            {{ cache_tier_gauge('status.runtime_cache.tier_ssd', 'runtimeSsdCachePercent', ssd_stats, 'stats.runtime_cache?.total_num_files || 0', 'showClearSsdCacheConfirm', 'clearSsdCache', ssd_tip, ssd_confirm, nowrap=true) }}
+            {{ cache_tier_gauge('status.runtime_cache.tier_ssd', 'runtimeSsdCachePercent', ssd_stats, 'stats.runtime_cache?.total_num_files || 0', 'showClearSsdCacheConfirm', 'clearSsdCache', '', ssd_confirm, nowrap=true, label_expr=ssd_tip_expr) }}
         </div>
     </div>
     <div class="px-6 py-4 space-y-3">

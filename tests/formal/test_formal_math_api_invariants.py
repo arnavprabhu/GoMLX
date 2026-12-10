@@ -23,7 +23,7 @@ from tests.formal._z3_helpers import (
 
 
 def test_inv_q1_sym_block_int_bitpacking_bijectivity():
-    """INV-Q1: W4S and W6S pack_sym_weights <-> sym_decode_quad bijectivity for 16 elements."""
+    """INV-Q1: W4S, W6S, and W8S pack_sym_weights <-> decode bijectivity for 16 elements."""
     # W4S: 16 signed codes in [-8, 7] -> (w0, w1) -> 4 char4 quads
     q4 = [z3.BitVec(f"q4_{i}", 32) for i in range(16)]
     premises_4 = [z3.And(x >= -8, x <= 7) for x in q4]
@@ -86,32 +86,62 @@ def test_inv_q1_sym_block_int_bitpacking_bijectivity():
         mutated_violation=z3.Or(*mut_mismatches_6),
     )
 
+    # W8S: 16 signed two's-complement codes in [-128, 127] -> 4 uint32 words -> 16 int8 codes
+    q8 = [z3.BitVec(f"q8_{i}", 32) for i in range(16)]
+    premises_8 = [z3.And(x >= -128, x <= 127) for x in q8]
+
+    mismatches_8 = []
+    mut_mismatches_8 = []
+    for t in range(4):
+        b = [z3.Extract(7, 0, q8[4 * t + c]) for c in range(4)]
+        wt = z3.Concat(b[3], b[2], b[1], b[0])
+        for c in range(4):
+            decoded = z3.SignExt(24, z3.Extract(8 * c + 7, 8 * c, wt))
+            mut_decoded = z3.ZeroExt(24, z3.Extract(8 * c + 7, 8 * c, wt))
+            mismatches_8.append(decoded != q8[4 * t + c])
+            mut_mismatches_8.append(mut_decoded != q8[4 * t + c])
+    assert_proven_invariant(
+        name="INV-Q1-W8S",
+        premises=premises_8,
+        violation=z3.Or(*mismatches_8),
+        mutated_violation=z3.Or(*mut_mismatches_8),
+    )
+
 
 def test_inv_q2_sym_scale_nonneg_zero_guard_and_symmetry():
-    """INV-Q2: Symmetric scale >= 0, zero-block guard produces 0 scale/inv/q, symmetric range."""
+    """INV-Q2: v2 scale >= 0, zero-block & fp16-underflow zero-guard, and [qmin, qmax] bounds."""
     v = [z3.Real(f"v_{i}") for i in range(4)]
-    qmax = z3.Int("qmax")
-    premises = [z3.Or(qmax == 7, qmax == 31, qmax == 127)]
+    qmin, qmax = z3.Ints("qmin qmax")
 
     amax = z3_abs(v[0])
     for x in v[1:]:
         amax = z3_max(amax, z3_abs(x))
-
     all_zero = z3.And(*[x == 0 for x in v])
 
+    # Model float16/bfloat16 scale rounding, including underflow to 0 when amax > 0.
+    scale_raw = z3.If(amax > 0, amax / z3.ToReal(qmax), z3.RealVal(0))
+    scale_rt = z3.Real("scale_rt")
+    premises = [
+        z3.Or(
+            z3.And(qmin == -8, qmax == 7),
+            z3.And(qmin == -32, qmax == 31),
+            z3.And(qmin == -128, qmax == 127),
+        ),
+        scale_rt >= 0,
+        z3.Implies(scale_raw == 0, scale_rt == 0),
+    ]
+
     def build_violation(guard_zero: bool):
-        scale = (
-            z3.If(amax > 0, amax / z3.ToReal(qmax), z3.RealVal(0))
-            if guard_zero
-            else amax / z3.ToReal(qmax) + z3.RealVal(1)
-        )
-        inv = z3.If(scale > 0, z3.RealVal(1) / scale, z3.RealVal(0))
-        q_real = [z3_clamp(x * inv, -z3.ToReal(qmax), z3.ToReal(qmax)) for x in v]
+        scale_eff = scale_rt if guard_zero else scale_rt + z3.RealVal(1)
+        inv = z3.If(scale_eff > 0, z3.RealVal(1) / scale_eff, z3.RealVal(0))
+        q_real = [z3_clamp(x * inv, z3.ToReal(qmin), z3.ToReal(qmax)) for x in v]
         return z3.Or(
-            scale < 0,
-            z3.And(all_zero, z3.Or(scale != 0, inv != 0, *[qr != 0 for qr in q_real])),
-            z3.And(z3.Not(all_zero), scale <= 0),
-            *[z3.Or(qr < -z3.ToReal(qmax), qr > z3.ToReal(qmax)) for qr in q_real],
+            scale_eff < 0,
+            z3.And(
+                all_zero, z3.Or(scale_eff != 0, inv != 0, *[qr != 0 for qr in q_real])
+            ),
+            z3.And(scale_eff == 0, z3.Or(inv != 0, *[qr != 0 for qr in q_real])),
+            *[z3.Or(qr < z3.ToReal(qmin), qr > z3.ToReal(qmax)) for qr in q_real],
         )
 
     assert_proven_invariant(
@@ -640,45 +670,39 @@ def test_inv_q23_full_h_scale_refit_and_knapsack_budget_invariants():
         mutated_premises=[*psd_premises, ds != 0],
     )
 
-    # (b) Multi-layer sensitivity knapsack loop (N=4 layers, two +2-bit upgrade passes 4 -> 6 -> 8):
-    # Each upgrade of layer i costs elems[i] / 4 bytes; total extra bytes must match sum and <= budget.
-    N_layers = 4
-
+    # (b) Multi-step 2-layer knapsack budget conservation covering 4->6, 6->8, and direct 4->8 jumps.
     def build_knapsack(enforce_budget: bool):
-        budget = z3.Int(f"budget_{enforce_budget}")
-        elems = [z3.Int(f"elems_{enforce_budget}_{i}") for i in range(N_layers)]
-        want_up1 = [z3.Bool(f"up1_{enforce_budget}_{i}") for i in range(N_layers)]
-        want_up2 = [z3.Bool(f"up2_{enforce_budget}_{i}") for i in range(N_layers)]
+        k0, k1, budget = z3.Ints(
+            f"k0_{enforce_budget} k1_{enforce_budget} budget_{enforce_budget}"
+        )
+        premises = [k0 >= 1, k1 >= 1, budget >= 0]
+        e0_sz = 128 * k0
+        e1_sz = 128 * k1
 
-        premises = [budget >= 0]
-        for i in range(N_layers):
-            premises.extend([elems[i] >= 128, elems[i] % 4 == 0])
-
+        b0 = z3.IntVal(4)
+        b1 = z3.IntVal(4)
         used = z3.IntVal(0)
-        b_final = []
-        for i in range(N_layers):
-            cost = elems[i] / 4
-            # Pass 1: 4 -> 6
-            take1 = z3.And(want_up1[i], used + cost <= budget if enforce_budget else z3.BoolVal(True))
-            b1 = z3.If(take1, 6, 4)
-            used = z3.If(take1, used + cost, used)
-            # Pass 2: 6 -> 8
-            take2 = z3.And(
-                b1 == 6,
-                want_up2[i],
-                used + cost <= budget if enforce_budget else z3.BoolVal(True),
-            )
-            b2 = z3.If(take2, 8, b1)
-            used = z3.If(take2, used + cost, used)
-            b_final.append(b2)
+        for step in range(2):
+            pick = z3.Int(f"pick_{enforce_budget}_{step}")
+            nxt_b = z3.Int(f"nxt_b_{enforce_budget}_{step}")
+            premises.append(z3.Or(pick == 0, pick == 1))
+            premises.append(z3.Or(nxt_b == 6, nxt_b == 8))
+            cur_b = z3.If(pick == 0, b0, b1)
+            elems = z3.If(pick == 0, e0_sz, e1_sz)
+            cost = ((nxt_b - cur_b) * elems) / 8
+            budget_ok = used + cost <= budget if enforce_budget else z3.BoolVal(True)
+            take = z3.And(nxt_b > cur_b, budget_ok)
+            b0 = z3.If(z3.And(take, pick == 0), nxt_b, b0)
+            b1 = z3.If(z3.And(take, pick == 1), nxt_b, b1)
+            used = z3.If(take, used + cost, used)
 
-        expected_extra = z3.Sum([((b_final[i] - 4) / 2) * (elems[i] / 4) for i in range(N_layers)])
-        bad_bits = [z3.Not(z3.Or(b == 4, b == 6, b == 8)) for b in b_final]
+        expected_used = ((b0 - 4) * e0_sz + (b1 - 4) * e1_sz) / 8
         violation = z3.Or(
             used < 0,
             used > budget,
-            used != expected_extra,
-            *bad_bits,
+            used != expected_used,
+            z3.Not(z3.Or(b0 == 4, b0 == 6, b0 == 8)),
+            z3.Not(z3.Or(b1 == 4, b1 == 6, b1 == 8)),
         )
         return premises, violation
 
@@ -691,6 +715,19 @@ def test_inv_q23_full_h_scale_refit_and_knapsack_budget_invariants():
         mutated_premises=mut_premises_b,
         mutated_violation=mut_violation_b,
     )
+
+    # Witness: direct 4->8 upgrade is selected when errs[6] >= errs[4] and errs[8] < errs[4].
+    s3 = z3.Solver()
+    err4, err6, err8, elems_r, budget_r = z3.Reals("err4 err6 err8 elems_r budget_r")
+    s3.add(
+        elems_r == 128, budget_r == 64, err4 > 0, err6 >= err4, err8 >= 0, err8 < err4
+    )
+    cost46 = (2 * elems_r) / 8
+    cost48 = (4 * elems_r) / 8
+    ratio46 = (err4 - err6) / cost46
+    ratio48 = (err4 - err8) / cost48
+    s3.add(cost48 <= budget_r, ratio46 <= 0, ratio48 > 0)
+    assert_sat_counterexample(s3, "INV-Q23-knapsack-4to8-jump")
 
 
 def test_inv_q24_direct_gptaq_foldable_norm_and_multistep_knapsack():

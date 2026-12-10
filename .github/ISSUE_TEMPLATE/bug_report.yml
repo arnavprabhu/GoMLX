@@ -1,10 +1,10 @@
 name: Bug report
-description: Something in oMLX isn't working as expected.
+description: Something in GoMLX isn't working as expected.
 body:
   - type: markdown
     attributes:
       value: |
-        Please search existing issues first. Questions go to [Q&A](https://github.com/jundot/omlx/discussions/categories/q-a) and feature requests go to [Ideas](https://github.com/jundot/omlx/discussions/categories/ideas).
+        Please search existing issues first. Questions go to [Q&A](https://github.com/arnavprabhu/GoMLX/discussions/categories/q-a) and feature requests go to [Ideas](https://github.com/arnavprabhu/GoMLX/discussions/categories/ideas).
   - type: input
     id: version
     attributes:
