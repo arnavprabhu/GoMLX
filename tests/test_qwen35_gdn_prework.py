@@ -1805,3 +1805,258 @@ def test_qwen4_batched_decode_engages_above_16_rows(monkeypatch, qwen4_verify, r
         cache,
         mx.bfloat16,
     )
+
+
+def _make_cpu_qwen4_gdn(backend: str, hidden: int = 512, hk: int = 2, hv: int = 8):
+    """Build a minimal Qwen4ExpGatedDeltaNet-typed module for CPU plan/routing tests."""
+    from omlx.sym_block_int import SymBlockLinear
+
+    dk, dv = 128, 128
+    c_dim = 2 * hk * dk + hv * dv
+    val_dim = hv * dv
+    dtype = mx.bfloat16
+
+    class Qwen4ExpGatedDeltaNet(nn.Module):
+        pass
+
+    Qwen4ExpGatedDeltaNet.__module__ = "mlx_vlm.models.qwen4_exp.language"
+    mod = Qwen4ExpGatedDeltaNet()
+    mod.eval()
+    mod.hidden_size = hidden
+    mod.num_k_heads = hk
+    mod.num_v_heads = hv
+    mod.head_k_dim = dk
+    mod.head_v_dim = dv
+    mod.conv_dim = c_dim
+    mod.value_dim = val_dim
+    mod.conv_kernel_size = 4
+    mod.conv1d = SimpleNamespace(
+        weight=mx.zeros((c_dim, 4, 1), dtype=dtype), bias=None
+    )
+    mod.norm = SimpleNamespace(
+        weight=mx.ones((dv,), dtype=dtype), eps=1e-6, activation="sigmoid"
+    )
+    mod.A_log = mx.zeros((hv,), dtype=dtype)
+    mod.dt_bias = mx.zeros((hv,), dtype=dtype)
+
+    if backend == "symblock":
+        mod.in_proj_qkv = SymBlockLinear(hidden, c_dim, bits=6, hadamard=True, dtype=dtype)
+        mod.in_proj_z = SymBlockLinear(hidden, val_dim, bits=6, hadamard=True, dtype=dtype)
+        mod.in_proj_b = nn.Linear(hidden, hv, bias=False)
+        mod.in_proj_b.weight = mx.zeros((hv, hidden), dtype=dtype)
+        mod.in_proj_a = nn.Linear(hidden, hv, bias=False)
+        mod.in_proj_a.weight = mx.zeros((hv, hidden), dtype=dtype)
+        mod.out_proj = SymBlockLinear(val_dim, hidden, bits=6, hadamard=True, dtype=dtype)
+    elif backend == "dense":
+        for name, out_d, in_d in (
+            ("in_proj_qkv", c_dim, hidden),
+            ("in_proj_z", val_dim, hidden),
+            ("in_proj_b", hv, hidden),
+            ("in_proj_a", hv, hidden),
+            ("out_proj", hidden, val_dim),
+        ):
+            lin = nn.Linear(in_d, out_d, bias=False)
+            lin.weight = mx.zeros((out_d, in_d), dtype=dtype)
+            setattr(mod, name, lin)
+    elif backend == "quantized":
+        for name, out_d, in_d in (
+            ("in_proj_qkv", c_dim, hidden),
+            ("in_proj_z", val_dim, hidden),
+            ("in_proj_b", hv, hidden),
+            ("in_proj_a", hv, hidden),
+            ("out_proj", hidden, val_dim),
+        ):
+            lin = nn.Linear(in_d, out_d, bias=False)
+            lin.weight = mx.zeros((out_d, in_d), dtype=dtype)
+            qlin = nn.QuantizedLinear.from_linear(lin, group_size=64, bits=4)
+            qlin.scales = qlin.scales.astype(dtype)
+            qlin.biases = qlin.biases.astype(dtype)
+            setattr(mod, name, qlin)
+    else:
+        raise ValueError(backend)
+    return mod
+
+
+@pytest.mark.parametrize("backend", ["symblock", "dense", "quantized"])
+def test_build_qwen4_verify_plan_returns_14_tuple_for_all_backends(backend):
+    mod = _make_cpu_qwen4_gdn(backend)
+    plan = prework_mod._build_qwen4_verify_plan(mod)
+    assert plan is not None
+    assert len(plan) == 14
+    in_rows, out_rows = plan[0], plan[1]
+    in_batch, out_batch = plan[12], plan[13]
+    assert callable(in_rows) and callable(out_rows)
+    assert callable(in_batch) and callable(out_batch)
+    if backend == "symblock":
+        assert in_batch is in_rows
+        assert out_batch is out_rows
+
+
+def test_ultra_without_nax_delegates_to_verify_qmm_is_nax_available(monkeypatch):
+    from omlx.patches import qwen35_verify_qmm
+
+    monkeypatch.setattr(prework_mod, "gpu_arch_class", lambda: "d")
+    monkeypatch.setattr(qwen35_verify_qmm, "is_nax_available", lambda: False)
+    assert prework_mod._ultra_without_nax() is True
+
+    monkeypatch.setattr(qwen35_verify_qmm, "is_nax_available", lambda: True)
+    assert prework_mod._ultra_without_nax() is False
+
+    monkeypatch.setattr(prework_mod, "gpu_arch_class", lambda: "s")
+    monkeypatch.setattr(qwen35_verify_qmm, "is_nax_available", lambda: False)
+    assert prework_mod._ultra_without_nax() is False
+
+
+def test_build_qwen4_step_source_single_template_preserves_macros():
+    dec = prework_mod._build_qwen4_step_source("decode")
+    ver = prework_mod._build_qwen4_step_source("verify")
+    aft = prework_mod._build_qwen4_step_source("state_after")
+    assert dec == prework_mod._QWEN4_DECODE_STEP_SOURCE
+    assert ver == prework_mod._QWEN4_VERIFY_STEP_SOURCE
+    assert aft == prework_mod._QWEN4_VERIFY_STATE_AFTER_SOURCE
+    assert "OMLX_QWEN4_GBETA(" in dec
+    assert "OMLX_QWEN4_GBETA(" in ver
+    assert "OMLX_QWEN4_GBETA(" in aft
+    assert "OMLX_QWEN4_NORM_GATE_STORE(" in dec
+    assert "OMLX_QWEN4_NORM_GATE_STORE(" in ver
+    assert "OMLX_QWEN4_NORM_GATE_STORE(" not in aft
+    assert "keeps[b]" in aft
+    assert "threadgroup_position_in_grid.z / uint(HV)" in ver
+    assert "threadgroup_position_in_grid.z / uint(HV)" in aft
+    assert "logical_head" in prework_mod._GDN_HEAD_ROUTING
+    with pytest.raises(ValueError, match="Unsupported Qwen4 step mode"):
+        prework_mod._build_qwen4_step_source("invalid")
+
+
+def test_qwen4_verify_batched_routing_and_per_row_deferred_commit(monkeypatch):
+    from omlx.patches import qwen35_gdn_verify_fused
+
+    mod = _make_cpu_qwen4_gdn("dense")
+    plan = prework_mod._build_qwen4_verify_plan(mod)
+    assert plan is not None and len(plan) == 14
+
+    batch, steps = 3, 4
+    inputs = mx.zeros((batch, steps, mod.hidden_size), dtype=mx.bfloat16)
+    conv_start = mx.zeros((batch, 3, mod.conv_dim), dtype=mx.bfloat16)
+    state_start = mx.zeros((batch, mod.num_v_heads, 128, 128), dtype=mx.float32)
+
+    class _FakeCache:
+        def __init__(self):
+            self.slots = [conv_start, state_start]
+            self.windows = []
+            self._speculation = {"length": steps, "records": {}}
+
+        def __getitem__(self, idx):
+            return self.slots[idx]
+
+        def __setitem__(self, idx, val):
+            self.slots[idx] = val
+
+        def record_speculative_window(self, idx, window, width):
+            self.windows.append((idx, window.shape, width))
+
+        def record_speculative_states(self, idx, states, final):
+            self._speculation["records"][idx] = ("states", states, final)
+
+    cache = _FakeCache()
+    assert prework_mod._qwen4_verify_state_eligible(mod, inputs, cache, mx.bfloat16)
+    over = mx.zeros(
+        (prework_mod._QWEN4_BATCH_DECODE_MAX_ROWS + 1, steps, mod.hidden_size),
+        dtype=mx.bfloat16,
+    )
+    assert not prework_mod._qwen4_verify_state_eligible(mod, over, cache, mx.bfloat16)
+
+    called = []
+    fake_final = mx.ones_like(state_start)
+    fake_gated = mx.zeros((batch, steps, mod.value_dim), dtype=mx.bfloat16)
+    fake_window = mx.zeros((batch, 3 + steps, mod.conv_dim), dtype=mx.bfloat16)
+
+    def fake_step(proj, conv_s, *_args):
+        called.append(("step", proj.shape))
+        return conv_s, fake_window, None, fake_final, fake_gated
+
+    def fake_after(proj, _conv_s, _cw, _qs, _al, _dt, _st, keeps, *_args):
+        called.append(("after", list(keeps)))
+        return mx.full(state_start.shape, 2.0, dtype=mx.float32)
+
+    monkeypatch.setattr(qwen35_gdn_verify_fused, "_PATCHED", True)
+    monkeypatch.setattr(prework_mod, "qwen4_verify_step_fused", fake_step)
+    monkeypatch.setattr(prework_mod, "qwen4_verify_state_after_batch", fake_after)
+
+    out = prework_mod._qwen4_verify(plan, inputs, cache, row_exact=False)
+    assert out.shape == (batch, steps, mod.hidden_size)
+    assert ("step", (batch, steps, mod.conv_dim + mod.value_dim + 2 * mod.num_v_heads)) in called
+
+    rec = cache._speculation["records"][1]
+    assert rec[0] == "deferred"
+    # Heterogeneous per-row lengths route to qwen4_verify_state_after_batch.
+    qwen35_gdn_verify_fused._commit_deferred(cache, 1, rec, [0, 2, 4])
+    assert ("after", [0, 2, 4]) in called
+    # All-zero restores start; all-full keeps final without invoking resolver.
+    before = len(called)
+    qwen35_gdn_verify_fused._commit_deferred(cache, 1, rec, [0, 0, 0])
+    assert cache[1] is state_start
+    qwen35_gdn_verify_fused._commit_deferred(cache, 1, rec, [steps, steps, steps])
+    assert cache[1] is fake_final
+    assert len(called) == before
+
+
+def test_qwen4_verify_hot_paths_have_no_gpu_syncs():
+    import ast
+    import inspect
+    import textwrap
+
+    from omlx.patches import qwen35_gdn_verify_fused
+
+    for fn in (
+        prework_mod._build_qwen4_verify_plan,
+        prework_mod._qwen4_verify,
+        prework_mod.qwen4_verify_step_fused,
+        prework_mod.qwen4_verify_state_after_batch,
+        qwen35_gdn_verify_fused._commit_deferred,
+    ):
+        tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute):
+                assert node.attr not in ("eval", "item"), f"GPU sync in {fn.__name__}"
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("batch,steps", [(2, 4), (3, 5)])
+def test_qwen4_batched_verify_and_state_after_match_serial_b1(batch, steps):
+    mx.random.seed(71 + batch * steps)
+    conv_w = (mx.random.normal((C, 4, 1)) * 0.3).astype(mx.bfloat16)
+    q_scale = mx.array(DK**-0.5, dtype=mx.bfloat16)
+    A_log = (mx.random.normal((HV,)) * 0.5).astype(mx.bfloat16)
+    dt_bias = (mx.random.normal((HV,)) * 0.5).astype(mx.bfloat16)
+    norm_w = (1 + mx.random.normal((DV,)) * 0.1).astype(mx.bfloat16)
+    eps = mx.array(1e-6, dtype=mx.float32)
+    conv_state = (mx.random.normal((batch, 3, C)) * 0.5).astype(mx.bfloat16)
+    state = mx.random.normal((batch, HV, DV, DK)) * 0.1
+    proj = (mx.random.normal((batch, steps, P)) * 0.8).astype(mx.bfloat16)
+
+    conv_out, window, history, final, out = prework_mod.qwen4_verify_step_fused(
+        proj, conv_state, conv_w, q_scale, A_log, dt_bias, state, norm_w, eps, HK, HV, DK, DV
+    )
+    keeps = [b % (steps + 1) for b in range(batch)]
+    rolled = prework_mod.qwen4_verify_state_after_batch(
+        proj, conv_state, conv_w, q_scale, A_log, dt_bias, state, keeps, HK, HV, DK, DV
+    )
+    for b in range(batch):
+        sl = slice(b, b + 1)
+        b_conv, b_win, b_hist, b_fin, b_out = prework_mod.qwen4_verify_step_fused(
+            proj[sl], conv_state[sl], conv_w, q_scale, A_log, dt_bias, state[sl],
+            norm_w, eps, HK, HV, DK, DV,
+        )
+        assert _same(b_conv, conv_out[sl])
+        assert _same(b_win, window[sl])
+        assert _same(b_hist, history[sl])
+        assert _same(b_fin, final[sl])
+        assert _same(b_out, out[sl])
+        k = keeps[b]
+        want_state = (
+            state[sl]
+            if k == 0
+            else (b_fin if k == steps else b_hist[:, k - 1])
+        )
+        assert _same(want_state, rolled[sl]), (b, k)
