@@ -1210,6 +1210,106 @@ class TestOQPreflightGuardrails:
         finally:
             admin_routes._oq_manager = prev_mgr
 
+    def test_quant_preflight_module_imports_without_mlx_or_admin(self):
+        import subprocess
+        import sys
+
+        code = (
+            "import sys; import omlx.quant_preflight; "
+            "assert 'mlx' not in sys.modules; "
+            "assert 'mlx.core' not in sys.modules; "
+            "assert 'omlx.admin' not in sys.modules"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", code],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert result.returncode == 0, result.stderr
+
+    def test_validate_quant_preflight_surface_guidance_and_typed_error(
+        self, tmp_path, monkeypatch
+    ):
+        from omlx.quant_preflight import PreflightError, validate_quant_preflight
+
+        monkeypatch.setattr(
+            shutil,
+            "disk_usage",
+            lambda _p: shutil._ntuple_diskusage(
+                total=50_000_000_000, used=10_000_000_000, free=40_000_000_000
+            ),
+        )
+        monkeypatch.setattr(
+            "omlx.utils.psutil_compat.virtual_memory",
+            lambda: SimpleNamespace(available=2_000_000_000),
+        )
+
+        with pytest.raises(PreflightError) as web_exc:
+            validate_quant_preflight(
+                tmp_path,
+                1_000_000_000,
+                8_000_000_000,
+                memory_mode="full_model",
+                surface="web",
+            )
+        assert isinstance(web_exc.value, ValueError)
+        assert web_exc.value.reason == "ram"
+        assert "allow_low_memory=true" in str(web_exc.value)
+
+        with pytest.raises(PreflightError) as cli_stream_exc:
+            validate_quant_preflight(
+                tmp_path,
+                1_000_000_000,
+                8_000_000_000,
+                memory_mode="full_model",
+                surface="cli",
+                can_stream=True,
+            )
+        assert "--streaming" in str(cli_stream_exc.value)
+        assert "--allow-low-memory" in str(cli_stream_exc.value)
+
+        with pytest.raises(PreflightError) as cli_nostream_exc:
+            validate_quant_preflight(
+                tmp_path,
+                1_000_000_000,
+                8_000_000_000,
+                memory_mode="full_model",
+                surface="cli",
+                can_stream=False,
+            )
+        assert "--streaming" not in str(cli_nostream_exc.value)
+        assert "--allow-low-memory" in str(cli_nostream_exc.value)
+
+    def test_estimate_sym_block_int_streaming_false_and_target_bpw(self, tmp_path):
+        from omlx.sym_block_int import estimate_sym_block_int
+
+        model_dir = tmp_path / "mini-model"
+        model_dir.mkdir()
+        (model_dir / "config.json").write_text('{"model_type": "llama"}\n')
+        shard = model_dir / "model.safetensors"
+        self._write_minimal_safetensors(
+            shard,
+            {
+                "model.layers.0.self_attn.q_proj.weight": ("BF16", [128, 128]),
+                "model.layers.0.mlp.down_proj.weight": ("BF16", [128, 128]),
+            },
+        )
+        source_bytes = shard.stat().st_size
+
+        est_stream = estimate_sym_block_int(model_dir, "w6s", streaming=True)
+        assert est_stream["memory_mode"] == "streaming"
+
+        est_full = estimate_sym_block_int(model_dir, "w6s", streaming=False)
+        assert est_full["memory_mode"] == "full_model"
+        assert est_full["memory_streaming"] == max(256 * 1024 * 1024, source_bytes)
+
+        est_bpw = estimate_sym_block_int(
+            model_dir, "w6s", streaming=True, target_bpw=4.5
+        )
+        assert est_bpw["memory_mode"] == "full_model"
+        assert est_bpw["memory_streaming"] == max(256 * 1024 * 1024, source_bytes)
+
 
 class TestQuantOptionDefaults:
     def test_defaults_shared_across_request_and_task(self):
