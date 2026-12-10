@@ -1103,3 +1103,126 @@ class TestRealtimeWebSocketAuth:
         assert _verify_ws_api_key(ws, "wrong-key") is False
         assert _verify_ws_api_key(ws, "inert-configured-key") is True
 
+
+class TestWebSearchLocalOrigin:
+    """Web search/fetch routes and /v1/messages web_search_* require local origin without a key."""
+
+    _LOCAL_URL = "http://127.0.0.1:8000"
+    _MESSAGES_PAYLOAD = {
+        "model": "test-model",
+        "max_tokens": 64,
+        "tools": [{"type": "web_search_20250305", "name": "web_search"}],
+        "messages": [
+            {
+                "role": "user",
+                "content": "Perform a web search for the query: canary",
+            }
+        ],
+    }
+
+    @pytest.fixture(params=["no_key", "skip_auth"])
+    def loopback_server(self, request, monkeypatch, tmp_path):
+        from unittest.mock import AsyncMock
+        from omlx.api import anthropic_web_search, websearch_routes
+
+        settings = GlobalSettings(base_path=tmp_path)
+        settings.server.host = "127.0.0.1"
+        if request.param == "no_key":
+            api_key = None
+            settings.auth.api_key = None
+            settings.auth.skip_api_key_verification = False
+        else:
+            api_key = "management-key"
+            settings.auth.api_key = api_key
+            settings.auth.skip_api_key_verification = True
+
+        monkeypatch.setattr(server._server_state, "global_settings", settings)
+        monkeypatch.setattr(server._server_state, "api_key", api_key)
+        monkeypatch.setattr(server._server_state, "bind_host", "127.0.0.1")
+        monkeypatch.setattr(websearch_routes, "_get_global_settings", lambda: settings)
+
+        search_mock = AsyncMock(
+            return_value={
+                "ok": True,
+                "provider": "searxng",
+                "results": [
+                    {
+                        "title": "Canary",
+                        "url": "https://example.com/canary",
+                        "snippet": "ok",
+                    }
+                ],
+            }
+        )
+        fetch_mock = AsyncMock(
+            return_value={"ok": True, "url": "https://example.com/", "content": "ok"}
+        )
+        monkeypatch.setattr(websearch_routes, "run_web_search", search_mock)
+        monkeypatch.setattr(websearch_routes, "run_fetch_url", fetch_mock)
+        monkeypatch.setattr(anthropic_web_search, "run_web_search", search_mock)
+
+        client = TestClient(
+            server.app, base_url=self._LOCAL_URL, client=("127.0.0.1", 50000)
+        )
+        return client, search_mock, fetch_mock
+
+    @pytest.mark.parametrize(
+        "headers",
+        [
+            {"Origin": "https://untrusted.example"},
+            {"Host": "attacker.example:8000"},
+        ],
+        ids=["cross_site_origin", "dns_rebinding_host"],
+    )
+    @pytest.mark.parametrize(
+        "path,payload",
+        [
+            ("/v1/web/search", {"query": "canary"}),
+            ("/v1/web/fetch", {"url": "http://127.0.0.1:1/"}),
+            ("/v1/messages", _MESSAGES_PAYLOAD),
+        ],
+        ids=["web_search", "web_fetch", "anthropic_web_search"],
+    )
+    def test_rejects_non_local_origin(
+        self, loopback_server, headers, path, payload
+    ):
+        client, search_mock, fetch_mock = loopback_server
+        resp = client.post(path, headers=headers, json=payload)
+        assert resp.status_code == 401
+        assert resp.json()["error"]["message"] == "API key required"
+        assert search_mock.await_count == 0
+        assert fetch_mock.await_count == 0
+
+    @pytest.mark.parametrize(
+        "headers",
+        [
+            {"Origin": "http://127.0.0.1:8000"},
+            {},
+        ],
+        ids=["same_origin", "headerless_local"],
+    )
+    def test_allows_local_requests(self, loopback_server, headers):
+        client, search_mock, fetch_mock = loopback_server
+
+        search_resp = client.post(
+            "/v1/web/search", headers=headers, json={"query": "canary"}
+        )
+        assert search_resp.status_code == 200
+        assert search_resp.json()["ok"] is True
+
+        fetch_resp = client.post(
+            "/v1/web/fetch", headers=headers, json={"url": "https://example.com/"}
+        )
+        assert fetch_resp.status_code == 200
+        assert fetch_resp.json()["ok"] is True
+
+        msg_resp = client.post(
+            "/v1/messages", headers=headers, json=self._MESSAGES_PAYLOAD
+        )
+        assert msg_resp.status_code == 200
+        body = msg_resp.json()
+        assert body["type"] == "message"
+        assert body["usage"]["server_tool_use"]["web_search_requests"] == 1
+        assert search_mock.await_count == 2
+        assert fetch_mock.await_count == 1
+
