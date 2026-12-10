@@ -20,7 +20,7 @@ import gc
 import logging
 import os
 import tempfile
-from typing import Any, Dict, Optional
+from typing import Any, Dict
 
 import mlx.core as mx
 import numpy as np
