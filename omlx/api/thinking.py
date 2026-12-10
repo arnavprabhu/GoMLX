@@ -374,6 +374,21 @@ class ThinkingParser:
         if not text:
             return ("", "")
 
+        if self._tags_done:
+            self._content_emitted = True
+            return ("", text)
+
+        if not self._buffer and "<" not in text:
+            if not self._text_seen and not text.isspace():
+                self._text_seen = True
+            if self._in_thinking:
+                self._thinking_accumulated.append(text)
+                return (text, "")
+            if self._leading_only and self._text_seen:
+                self._tags_done = True
+            self._content_emitted = True
+            return ("", text)
+
         # Prepend any buffered partial tag content
         text = self._buffer + text
         self._buffer = ""
@@ -427,15 +442,21 @@ class ThinkingParser:
                         self._tags_done = True
                 i += 1
             else:
-                if not text[i].isspace():
+                next_lt = text.find("<", i)
+                if next_lt == -1:
+                    segment = text[i:]
+                    i = len(text)
+                else:
+                    segment = text[i:next_lt]
+                    i = next_lt
+                if not self._text_seen and not segment.isspace():
                     self._text_seen = True
                 if self._in_thinking:
-                    thinking_out.append(text[i])
+                    thinking_out.append(segment)
                 else:
-                    content_out.append(text[i])
+                    content_out.append(segment)
                     if self._leading_only and self._text_seen:
                         self._tags_done = True
-                i += 1
 
         thinking_delta = "".join(thinking_out)
         content_delta = "".join(content_out)
@@ -545,8 +566,10 @@ class ThinkingBudgetProcessor:
         trailing_token_ids: Optional[List[int]] = None,
         token_to_piece: Optional[Callable[[int], str | bytes | None]] = None,
         start_in_thinking: bool = True,
+        think_start_token_ids: Optional[List[int]] = None,
     ):
-        self._think_end_ids = think_end_token_ids
+        self._think_end_ids = list(think_end_token_ids)
+        self._leading_len = len(leading_token_ids) if leading_token_ids else 0
         # Full force sequence: \n + </think> + \n\n (matches training pattern)
         self._force_sequence = (
             (leading_token_ids or [])
@@ -554,7 +577,17 @@ class ThinkingBudgetProcessor:
             + (trailing_token_ids or [])
         )
         self._budget = budget
-        self._think_start_id = think_start_token_id
+        if think_start_token_ids:
+            self._think_start_ids: List[int] = list(think_start_token_ids)
+        elif think_start_token_id is not None:
+            self._think_start_ids = [think_start_token_id]
+        else:
+            self._think_start_ids = []
+        self._think_start_id = (
+            self._think_start_ids[0]
+            if len(self._think_start_ids) == 1
+            else think_start_token_id
+        )
         self._token_to_piece = token_to_piece
 
         # State
@@ -567,6 +600,8 @@ class ThinkingBudgetProcessor:
         self._first_call: bool = True
         # Sliding window for multi-token end detection
         self._recent_tokens: List[int] = []
+        # Sliding window for multi-token start detection
+        self._recent_start_tokens: List[int] = []
         self._last_token_utf8_complete: bool = True
         self._pending_utf8: bytes = b""
 
@@ -601,25 +636,44 @@ class ThinkingBudgetProcessor:
             if self._thinking_tokens >= self._budget:
                 if self._last_token_utf8_complete:
                     self._forcing = True
-                    self._force_idx = 0
+                    self._force_idx = self._start_forcing_idx()
                     self._recent_tokens = []
                     return self._force_next_token(logits, mx)
                 self._waiting_utf8 = True
-                self._recent_tokens = []
 
         return logits
+
+    def _matched_end_prefix_len(self) -> int:
+        """Longest suffix of _recent_tokens matching a proper prefix of _think_end_ids."""
+        end_len = len(self._think_end_ids)
+        if end_len <= 1 or not self._recent_tokens:
+            return 0
+        max_k = min(len(self._recent_tokens), end_len - 1)
+        for k in range(max_k, 0, -1):
+            if self._recent_tokens[-k:] == self._think_end_ids[:k]:
+                return k
+        return 0
+
+    def _start_forcing_idx(self) -> int:
+        """Initial _force_idx, skipping any already-emitted close-tag prefix."""
+        matched = self._matched_end_prefix_len()
+        if matched > 0:
+            return self._leading_len + matched
+        return 0
+
+    def _matches_think_start(self, token_id: int) -> bool:
+        if not self._think_start_ids:
+            return False
+        if len(self._think_start_ids) == 1:
+            return token_id == self._think_start_ids[0]
+        self._recent_start_tokens.append(token_id)
+        if len(self._recent_start_tokens) > len(self._think_start_ids):
+            self._recent_start_tokens.pop(0)
+        return self._recent_start_tokens == self._think_start_ids
 
     def _update_state(self, token_id: int) -> None:
         """Update thinking state based on the last generated token."""
         self._last_token_utf8_complete = self._is_utf8_complete(token_id)
-
-        if self._done:
-            if self._think_start_id and token_id == self._think_start_id:
-                self._in_thinking = True
-                self._done = False
-                self._thinking_tokens = 0
-                self._recent_tokens = []
-            return
 
         if self._forcing:
             self._force_idx += 1
@@ -627,13 +681,25 @@ class ThinkingBudgetProcessor:
                 self._in_thinking = False
                 self._forcing = False
                 self._done = True
+                self._recent_start_tokens = []
+            return
+
+        if not self._in_thinking:
+            if self._matches_think_start(token_id):
+                self._in_thinking = True
+                self._done = False
+                self._thinking_tokens = 0
+                self._recent_tokens = []
+                self._recent_start_tokens = []
             return
 
         # Detect natural close-think via sliding window
         if len(self._think_end_ids) == 1:
             if token_id == self._think_end_ids[0]:
                 self._in_thinking = False
+                self._waiting_utf8 = False
                 self._done = True
+                self._recent_start_tokens = []
                 return
         else:
             self._recent_tokens.append(token_id)
@@ -641,23 +707,19 @@ class ThinkingBudgetProcessor:
                 self._recent_tokens.pop(0)
             if self._recent_tokens == self._think_end_ids:
                 self._in_thinking = False
+                self._waiting_utf8 = False
                 self._done = True
+                self._recent_tokens = []
+                self._recent_start_tokens = []
                 return
 
         if self._waiting_utf8:
             if self._last_token_utf8_complete:
                 self._waiting_utf8 = False
                 self._forcing = True
-                self._force_idx = 0
+                self._force_idx = self._start_forcing_idx()
                 self._recent_tokens = []
             return
-
-        # Detect re-entry into thinking (rare but possible)
-        if not self._in_thinking and self._think_start_id and token_id == self._think_start_id:
-            self._in_thinking = True
-            self._done = False
-            self._thinking_tokens = 0
-            self._recent_tokens = []
 
     def _is_utf8_complete(self, token_id: int) -> bool:
         """Best-effort UTF-8 boundary check for accepted token bytes."""
@@ -711,6 +773,7 @@ class ThinkingBudgetProcessor:
         "_done",
         "_first_call",
         "_recent_tokens",
+        "_recent_start_tokens",
         "_last_token_utf8_complete",
         "_pending_utf8",
         "_accepted_up_to",
@@ -745,7 +808,7 @@ class ThinkingBudgetProcessor:
         """Whether the next ``positions`` calls leave every logit unchanged."""
         if self._forcing or self._waiting_utf8:
             return False
-        if self._done:
-            # A re-entry into thinking restarts the count at zero.
+        if self._done or not self._in_thinking:
+            # Entering or re-entering thinking restarts the count at zero.
             return positions < self._budget
         return self._thinking_tokens + positions < self._budget

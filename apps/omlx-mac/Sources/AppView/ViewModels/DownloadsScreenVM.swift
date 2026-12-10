@@ -8,7 +8,7 @@ final class DownloadsScreenVM {
     /// Currently selected download source. Drives which form, task list,
     /// and recommended set the view shows. Switching the source kicks a
     /// fresh load of that source's tasks + recommended on first activation.
-    var source: DownloadSource = .hf {
+    var source: DownloadSource = .recommended {
         didSet { sourceDidChange() }
     }
 
@@ -77,6 +77,12 @@ final class DownloadsScreenVM {
     @ObservationIgnored
     private var lastMsSearchQuery: String = ""
 
+    // MARK: - Hardware-aware recommendations state
+
+    private(set) var hardwareRecommendations: HFRecommendationsResponse?
+    private(set) var hardwareRecommendationsLoading: Bool = false
+    private(set) var hardwareRecommendationsError: String?
+
     // MARK: - Cross-source
 
     private(set) var isStarting: Bool = false
@@ -93,12 +99,12 @@ final class DownloadsScreenVM {
     /// Open the model-card sheet for a row. Source is resolved from the
     /// active tab — `.hf` rows always belong to the HF tab and vice versa.
     func showModelCard(repoId: String) {
-        let resolvedSource: ModelCardSource = (source == .hf) ? .huggingFace : .modelScope
+        let resolvedSource: ModelCardSource = (source == .ms) ? .modelScope : .huggingFace
         modelCardTarget = ModelCardTarget(repoId: repoId, source: resolvedSource)
     }
 
     /// Hugging Face downloads pick their files in the model-card sheet
-    /// first; ModelScope downloads start right away.
+    /// first; Recommended and ModelScope downloads start right away.
     func requestDownload(repo: String? = nil, client: OMLXClient) {
         guard source == .hf else {
             startDownload(repo: repo, client: client)
@@ -148,15 +154,17 @@ final class DownloadsScreenVM {
     @ObservationIgnored
     private var pollTask: Task<Void, Never>?
     @ObservationIgnored
+    private var hasLoadedHardwareRecommendations = false
+    @ObservationIgnored
     private var hasLoadedHFRecommended = false
     @ObservationIgnored
     private var hasLoadedMSRecommended = false
 
     var activeTasks: [HFTaskDTO] {
-        (source == .hf ? tasks : msTasks).filter { $0.isActive }
+        (source == .ms ? msTasks : tasks).filter { $0.isActive }
     }
     var terminalTasks: [HFTaskDTO] {
-        (source == .hf ? tasks : msTasks).filter { !$0.isActive }
+        (source == .ms ? msTasks : tasks).filter { !$0.isActive }
     }
 
     func start(client: OMLXClient) async {
@@ -188,6 +196,11 @@ final class DownloadsScreenVM {
 
     private func loadActiveRecommendedIfNeeded(client: OMLXClient) async {
         switch source {
+        case .recommended:
+            if !hasLoadedHardwareRecommendations {
+                hasLoadedHardwareRecommendations = true
+                await loadHardwareRecommendations(client: client)
+            }
         case .hf:
             if !hasLoadedHFRecommended {
                 hasLoadedHFRecommended = true
@@ -198,6 +211,18 @@ final class DownloadsScreenVM {
                 hasLoadedMSRecommended = true
                 await loadRecommended(client: client)
             }
+        }
+    }
+
+    func loadHardwareRecommendations(client: OMLXClient) async {
+        self.hardwareRecommendationsLoading = true
+        defer { self.hardwareRecommendationsLoading = false }
+        do {
+            self.hardwareRecommendations = try await client.getHFRecommendations()
+            self.hardwareRecommendationsError = nil
+            self.lastError = nil
+        } catch {
+            self.hardwareRecommendationsError = error.omlxDescription
         }
     }
 
@@ -400,7 +425,7 @@ final class DownloadsScreenVM {
     /// suggested-models grid pass a repo id without having to first stuff
     /// it into the input box.
     func startDownload(repo: String? = nil, files: [String]? = nil, client: OMLXClient) {
-        let target = (repo ?? (source == .hf ? repoText : msRepoText))
+        let target = (repo ?? (source == .ms ? msRepoText : repoText))
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !target.isEmpty else { return }
         isStarting = true
@@ -409,7 +434,7 @@ final class DownloadsScreenVM {
             defer { Task { @MainActor in self?.isStarting = false } }
             do {
                 switch activeSource {
-                case .hf:
+                case .recommended, .hf:
                     _ = try await client.startHFDownload(repoId: target, files: files)
                     if self?.repoText.trimmingCharacters(in: .whitespacesAndNewlines)
                         .caseInsensitiveCompare(target) == .orderedSame {
@@ -432,7 +457,7 @@ final class DownloadsScreenVM {
         Task { [weak self] in
             do {
                 switch activeSource {
-                case .hf: _ = try await client.cancelHFDownload(taskId: taskId)
+                case .recommended, .hf: _ = try await client.cancelHFDownload(taskId: taskId)
                 case .ms: _ = try await client.cancelMSDownload(taskId: taskId)
                 }
                 await self?.refreshTasks()
@@ -448,7 +473,7 @@ final class DownloadsScreenVM {
         Task { [weak self] in
             do {
                 switch activeSource {
-                case .hf: _ = try await client.retryHFDownload(taskId: taskId)
+                case .recommended, .hf: _ = try await client.retryHFDownload(taskId: taskId)
                 case .ms: _ = try await client.retryMSDownload(taskId: taskId)
                 }
                 await self?.refreshTasks()
@@ -464,7 +489,7 @@ final class DownloadsScreenVM {
         Task { [weak self] in
             do {
                 switch activeSource {
-                case .hf: _ = try await client.removeHFTask(taskId: taskId)
+                case .recommended, .hf: _ = try await client.removeHFTask(taskId: taskId)
                 case .ms: _ = try await client.removeMSTask(taskId: taskId)
                 }
                 await self?.refreshTasks()
@@ -482,6 +507,9 @@ final class DownloadsScreenVM {
             // Trending-first, then popular, deduped by repoId. Mirrors how
             // the original dashboard surfaces both lists side-by-side.
             switch source {
+            case .recommended:
+                await loadHardwareRecommendations(client: client)
+                return
             case .hf:
                 let resp = try await client.getHFRecommended(modelFormat: hfModelFormat)
                 self.recommended = Self.merge(trending: resp.trending, popular: resp.popular)
@@ -510,7 +538,7 @@ final class DownloadsScreenVM {
         guard let client else { return }
         do {
             switch source {
-            case .hf: self.tasks   = try await client.listHFTasks().tasks
+            case .recommended, .hf: self.tasks = try await client.listHFTasks().tasks
             case .ms: self.msTasks = try await client.listMSTasks().tasks
             }
             self.lastError = nil

@@ -349,7 +349,7 @@ def test_qwen35_qmm_routing_uses_stock_nax_availability(
 
     monkeypatch.setattr(q4patch, "_qmm_supports_group_size", lambda _gs: True)
     monkeypatch.setattr(q4patch, "_native_qmm_for_bits", lambda _bits: object())
-    monkeypatch.setattr(q4patch, "is_nax_available", lambda: nax_available)
+    monkeypatch.setattr(q4patch, "nax_available", lambda: nax_available)
     monkeypatch.setattr(
         fast,
         "nax_qmm_kernels_built",

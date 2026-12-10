@@ -15,8 +15,6 @@ import pytest
 import z3
 
 from omlx import oq
-from omlx.api.adapters.anthropic import AnthropicAdapter
-from omlx.api.adapters.base import StreamChunk
 from omlx.api.anthropic_models import AnthropicMessage, MessagesRequest
 from omlx.api.thinking import ThinkingParser, extract_thinking
 from omlx.api.tool_calling import ToolCallStreamFilter, _repair_json_value
@@ -113,6 +111,29 @@ def test_live_bug_03_enforcer_watermark_ordering():
         f"hard={enforcer._hard_threshold}"
     )
 
+    # Tiny hard_threshold in (0, 1e-6): pre-fix max(1e-6, hard - 0.01) inverted soft > hard.
+    s_tiny = z3.Solver()
+    hard_tiny = z3.Real("hard_tiny")
+    soft_tiny = z3.Real("soft_tiny")
+    s_tiny.add(hard_tiny > 0, hard_tiny < z3.RealVal("1e-6"), soft_tiny > hard_tiny, soft_tiny <= 1)
+    s_tiny.add(z3_max(z3.RealVal("1e-6"), hard_tiny - z3.RealVal("0.01")) > hard_tiny)
+    m_tiny = assert_sat_counterexample(s_tiny, "BUG-03-tiny-hard-live-synth")
+    hard_val = m_tiny.eval(hard_tiny, model_completion=True).as_fraction()
+    soft_val = m_tiny.eval(soft_tiny, model_completion=True).as_fraction()
+    hard_f = float(hard_val.numerator) / float(hard_val.denominator)
+    soft_f = float(soft_val.numerator) / float(soft_val.denominator)
+
+    enforcer_tiny = ProcessMemoryEnforcer(
+        pool,
+        memory_guard_tier="balanced",
+        soft_threshold=soft_f,
+        hard_threshold=hard_f,
+    )
+    assert 0 < enforcer_tiny._soft_threshold <= enforcer_tiny._hard_threshold <= 1.0, (
+        f"INV-MEM-03 unfixed for tiny hard_threshold={hard_f}: "
+        f"soft={enforcer_tiny._soft_threshold} > hard={enforcer_tiny._hard_threshold}"
+    )
+
 
 def test_live_bug_04_shared_hot_cache_budget():
     """BUG-04 live: SharedHotCacheBudget must never exceed max_bytes or evict valid blocks for oversized inserts."""
@@ -153,6 +174,35 @@ def test_live_bug_04_shared_hot_cache_budget():
     assert fit_budget.total_bytes == 60 <= max_bytes
     assert (owner, b"new") not in fit_victims
     assert fit_victims == [(owner, b"old")]
+
+    # 4) Fitting child block preserves prefix-chain reachability:
+    #    - When only its ancestor is cached, evict the tail (b2) so root b1 stays reachable.
+    #    - When an unrelated older leaf exists, evict that leaf and keep chain b1 -> b2.
+    child_budget = SharedHotCacheBudget(max_bytes)
+    child_budget.put(owner, b"b1", 60, parent_hash=None)
+    child_victims = child_budget.put(owner, b"b2", 60, parent_hash=b"b1")
+    assert child_budget.total_bytes == 60 <= max_bytes
+    assert child_victims == [(owner, b"b2")]
+
+    chain_budget = SharedHotCacheBudget(max_bytes)
+    chain_budget.put(owner, b"unrelated", 50, parent_hash=None)
+    chain_budget.put(owner, b"b1", 40, parent_hash=None)
+    chain_victims = chain_budget.put(owner, b"b2", 40, parent_hash=b"b1")
+    assert chain_budget.total_bytes == 80 <= max_bytes
+    assert (owner, b"b2") not in chain_victims
+    assert chain_victims == [(owner, b"unrelated")]
+
+    # 5) Multi-owner colliding block_hash must evict the other owner's entry to stay within max_bytes
+    other_owner = SimpleNamespace(
+        _hot_cache_remove=lambda h, update_budget=True: None,
+        _handle_hot_cache_eviction=lambda h, e: None,
+    )
+    multi_budget = SharedHotCacheBudget(max_bytes)
+    multi_budget.put(owner, b"shared", 60, parent_hash=None)
+    multi_victims = multi_budget.put(other_owner, b"shared", 60, parent_hash=None)
+    assert multi_budget.total_bytes == 60 <= max_bytes
+    assert (other_owner, b"shared") not in multi_victims
+    assert multi_victims == [(owner, b"shared")]
 
 
 def test_live_bug_05_guard_prefill_chunk_small_chunk():
@@ -448,41 +498,75 @@ def test_live_bug_a4_stop_string_on_closing_think_token():
 
 
 def test_live_bug_a5_anthropic_adapter_stream_blocks():
-    """BUG-A5 live: AnthropicAdapter.format_stream_chunk must not put input_json_delta on text block 0."""
-    adapter = AnthropicAdapter()
-    req = MessagesRequest(
-        model="claude-3-sonnet",
-        max_tokens=128,
-        messages=[AnthropicMessage(role="user", content="hi")],
-    )
-    chunk = StreamChunk(
-        is_first=True,
-        is_last=True,
-        text="",
-        reasoning_content="think",
-        tool_call_delta={"index": 0, "id": "call_1", "name": "fn", "arguments": "{}"},
-        finish_reason="tool_calls",
-        completion_tokens=5,
-    )
-    sse = adapter.format_stream_chunk(chunk, req)
-    # Parse SSE data payloads
-    payloads = []
-    for line in sse.splitlines():
-        if line.startswith("data: "):
-            payloads.append(json.loads(line[6:]))
+    """BUG-A5 live: stream_anthropic_messages must emit matching block and delta types."""
+    from omlx.server import stream_anthropic_messages
 
-    starts = {p["index"]: p["content_block"]["type"] for p in payloads if p.get("type") == "content_block_start"}
-    deltas = [(p["index"], p["delta"]["type"]) for p in payloads if p.get("type") == "content_block_delta"]
-    for idx, dtype in deltas:
-        btype = starts.get(idx)
-        expected_dtype = {
-            "text": "text_delta",
-            "thinking": "thinking_delta",
-            "tool_use": "input_json_delta",
-        }.get(btype)
-        assert dtype == expected_dtype, (
-            f"BUG-A5 unfixed: block {idx} ({btype}) emitted {dtype} (expected {expected_dtype})"
+    async def _run():
+        async def fake_stream_chat(**kwargs):
+            yield SimpleNamespace(
+                new_text="<think>think</think>",
+                new_token_ids=[1, 2],
+                prompt_tokens=5,
+                completion_tokens=5,
+                cached_tokens=0,
+                finished=True,
+                finish_reason="tool_calls",
+                tool_calls=[{"id": "call_1", "name": "fn", "arguments": "{}"}],
+                error_code=None,
+                error_message=None,
+            )
+
+        engine = SimpleNamespace(
+            tokenizer=None,
+            stream_chat=fake_stream_chat,
         )
+        req = MessagesRequest(
+            model="claude-3-sonnet",
+            max_tokens=128,
+            messages=[AnthropicMessage(role="user", content="hi")],
+        )
+        frames = [
+            frame
+            async for frame in stream_anthropic_messages(
+                engine,
+                [{"role": "user", "content": "hi"}],
+                req,
+            )
+        ]
+        payloads = []
+        for frame in frames:
+            for line in frame.splitlines():
+                if line.startswith("data: "):
+                    payloads.append(json.loads(line[6:]))
+
+        starts = {
+            p["index"]: p["content_block"]["type"]
+            for p in payloads
+            if p.get("type") == "content_block_start"
+        }
+        deltas = [
+            (p["index"], p["delta"]["type"])
+            for p in payloads
+            if p.get("type") == "content_block_delta"
+        ]
+        assert sorted(starts.keys()) == list(range(len(starts)))
+        assert "thinking" in starts.values()
+        assert "tool_use" in starts.values()
+        assert deltas
+        for idx, dtype in deltas:
+            btype = starts.get(idx)
+            expected_dtype = {
+                "text": "text_delta",
+                "thinking": "thinking_delta",
+                "tool_use": "input_json_delta",
+            }.get(btype)
+            assert dtype == expected_dtype, (
+                f"BUG-A5 unfixed: block {idx} ({btype}) emitted {dtype} (expected {expected_dtype})"
+            )
+        message_deltas = [p for p in payloads if p.get("type") == "message_delta"]
+        assert message_deltas and message_deltas[-1]["delta"]["stop_reason"] == "tool_use"
+
+    asyncio.run(_run())
 
 
 def test_live_bug_a6_responses_api_delta_done_consistency():
@@ -565,6 +649,67 @@ def test_live_inv_auth_01_local_origin_and_cross_site_lockout():
     assert auth._client_key(cross_origin) == "cross-site"
     assert auth.is_local_origin(dns_rebound) is False
     assert auth._client_key(dns_rebound) == "cross-site"
+
+
+def test_live_inv_eng_04_prefill_headroom_eviction_ladder_return():
+    """Live conformance for INV-ENG-04: insufficient_headroom returns True when a non-eviction rung frees memory."""
+    from collections import OrderedDict
+    from unittest.mock import AsyncMock
+
+    import omlx.engine_pool as engine_pool_mod
+    from omlx.engine_pool import EnginePool
+
+    # Synthesize counterexample: no model evicted, non-eviction rung frees memory.
+    s = z3.Solver()
+    evicted_any, hot_rel = z3.Bools("evicted_any hot_rel")
+    s.add(z3.Not(evicted_any), hot_rel)
+    assert_sat_counterexample(s, "INV-ENG-04-live-synth")
+
+    gb = 1024**3
+
+    def _make_stub_pool(*, hot_gain: int) -> EnginePool:
+        pool = EnginePool.__new__(EnginePool)
+        pool._lock = asyncio.Lock()
+        pool._prefill_headroom_recurring = OrderedDict()
+        pool._current_model_memory = 45 * gb
+        pool._scheduler_config = SimpleNamespace(hot_cache_budget=None)
+        pool._hot_cache_bytes = lambda: 0
+        pool._reclaim_pooled_buffers_for_prefill = AsyncMock(return_value=0)
+        pool._release_offload_slots_for_headroom = AsyncMock(return_value=0)
+        pool._release_hot_cache_for_prefill = AsyncMock(return_value=hot_gain)
+        pool._find_lru_prefill_eviction_victim = lambda exclude_model_id: None
+        pool._release_ane_prefill_for_headroom = AsyncMock(return_value=0)
+        pool._unload_engine = AsyncMock()
+        return pool
+
+    req = SimpleNamespace(
+        request_id="inv-eng-04-req",
+        target_cap_bytes=40 * gb,
+        predicted_transient_bytes=10 * gb,
+        reason="prefill_preflight",
+    )
+
+    async def _run():
+        # Non-eviction rung frees 2GB of hot cache, but 45 + 10 > 42 stays insufficient.
+        pool_with_action = _make_stub_pool(hot_gain=2 * gb)
+        # No rung frees memory and headroom stays insufficient.
+        pool_no_action = _make_stub_pool(hot_gain=0)
+        with (
+            patch.object(engine_pool_mod.mx, "get_active_memory", return_value=0),
+            patch.object(engine_pool_mod.mx, "get_cache_memory", return_value=0),
+            patch.object(engine_pool_mod, "_settled_phys_footprint", return_value=45 * gb),
+        ):
+            acted = await pool_with_action._evict_idle_lru_for_prefill("target", req)
+            idle = await pool_no_action._evict_idle_lru_for_prefill("target", req)
+        return acted, idle
+
+    acted, idle = asyncio.run(_run())
+    assert acted is True, (
+        "INV-ENG-04 unfixed: insufficient_headroom returned False after hot-cache release"
+    )
+    assert idle is False, (
+        "INV-ENG-04 regression: insufficient_headroom returned True when no rung freed memory"
+    )
 
 
 def test_live_inv_q19_q20_sym_gather_rmsnorm_and_hessian():
@@ -675,3 +820,230 @@ def test_live_inv_q21_q22_sym_moe_nax_verify8_and_rmsnorm_a8():
             / mx.sqrt(mx.mean(ref.astype(mx.float32) ** 2))
         )
         assert rel < 0.02
+
+
+def test_live_inv_q24_direct_gptaq_foldable_norm_and_yaqa_knapsack():
+    """Live conformance for INV-Q24 (direct-gradient GPTAQ, foldable RMSNorm, multi-step knapsack)."""
+    from omlx.custom_kernels.quant_matmul import fast
+    from omlx.sym_block_int import (
+        _shrink_sym_gram,
+        _solve_bit_knapsack,
+        pack_sym_weights,
+    )
+
+    if not fast.sym_int_available():
+        pytest.skip("sym_int native kernels unavailable")
+
+    mx.random.seed(2027)
+    N, K = 64, 256
+    w = mx.random.normal((N, K)).astype(mx.bfloat16) * 0.05
+    x_b = mx.random.normal((96, K)).astype(mx.float32)
+    x_q = x_b + 0.1 * mx.random.normal((96, K)).astype(mx.float32)
+    xb_r = mx.hadamard_transform(x_b.reshape(96, 2, 128)).reshape(96, K)
+    xq_r = mx.hadamard_transform(x_q.reshape(96, 2, 128)).reshape(96, K)
+    h_qq = (xq_r.T @ xq_r) / 96.0
+    h_qb = (xq_r.T @ xb_r) / 96.0
+    h_reg = _shrink_sym_gram(h_qq, 1.0)
+    w_rot = mx.hadamard_transform(w.astype(mx.float32).reshape(N, 2, 128)).reshape(N, K)
+    asym_rhs = 0.5 * (w_rot @ (h_qb.T - h_qq))
+
+    pw0, sc0 = pack_sym_weights(w, 4, hadamard=True, mse_clip=True)
+    pw1, sc1 = pack_sym_weights(
+        w, 4, hadamard=True, mse_clip=True, hessian=h_reg, asym_rhs=asym_rhs
+    )
+    d0 = fast.sym_dequant(pw0, sc0, 4).astype(mx.float32) - w_rot
+    d1 = fast.sym_dequant(pw1, sc1, 4).astype(mx.float32) - w_rot
+    obj0 = float(mx.sum(d0 * (d0 @ h_reg[0] - 2.0 * asym_rhs)).item())
+    obj1 = float(mx.sum(d1 * (d1 @ h_reg[0] - 2.0 * asym_rhs)).item())
+    assert obj1 <= obj0 + 1e-5
+
+    # Multi-step knapsack budget conservation
+    sens = {
+        f"l{i}": ({4: float(i + 1), 6: float(i) * 0.5, 8: 0.0}, 1024 * (i + 1))
+        for i in range(6)
+    }
+    plan = _solve_bit_knapsack(sens, target_bpw=4.71)
+    assert set(plan.values()).issubset({4, 6, 8})
+    total_elems = sum(e for _, e in sens.values())
+    used = sum((plan[k] - 4) * e // 8 for k, (_, e) in sens.items())
+    assert used <= int(((4.71 - 4.125) * total_elems) / 8.0)
+
+
+def test_live_inv_q25_v4_nonuniform_and_vq_kernels_and_monotonic_cd():
+    """Live conformance for INV-Q25: W2N/W3N/W4N/W5N/W2V8/W25V4/W3V4 Metal kernels & CD descent."""
+    from omlx.custom_kernels.quant_matmul import fast
+    from omlx.sym_block_int import (
+        SymBlockLinear,
+        SymSwitchLinear,
+        _shrink_sym_gram,
+        pack_sym_weights,
+    )
+
+    if not fast.sym_int_available():
+        pytest.skip("sym_int native kernels unavailable")
+
+    mx.random.seed(2028)
+    N, K = 64, 256
+    w = mx.random.normal((N, K)).astype(mx.bfloat16) * 0.04
+    x_dec = mx.random.normal((1, K)).astype(mx.bfloat16)
+    x_pre = mx.random.normal((32, K)).astype(mx.bfloat16)
+    x_cal = mx.random.normal((96, K)).astype(mx.float32)
+    xr = mx.hadamard_transform(x_cal.reshape(96, 2, 128)).reshape(96, K)
+    h_reg = _shrink_sym_gram((xr.T @ xr) / 96.0, 1.0)
+    w_rot = mx.hadamard_transform(w.astype(mx.float32).reshape(N, 2, 128)).reshape(N, K)
+
+    for bits in (2, 3, 5, 14, 22, 23, 25):
+        pw0, sc0 = pack_sym_weights(
+            w, bits, hadamard=True, mse_clip=True, scale_dtype=mx.float16
+        )
+        pw1, sc1 = pack_sym_weights(
+            w, bits, hadamard=True, mse_clip=True, hessian=h_reg, scale_dtype=mx.float16
+        )
+        assert sc1.dtype == mx.float16
+        d0 = fast.sym_dequant(pw0, sc0, bits).astype(mx.float32) - w_rot
+        d1 = fast.sym_dequant(pw1, sc1, bits).astype(mx.float32) - w_rot
+        obj0 = float(mx.sum(d0 * (d0 @ h_reg[0])).item())
+        obj1 = float(mx.sum(d1 * (d1 @ h_reg[0])).item())
+        assert obj1 <= obj0 + 1e-4, f"bits={bits}: CD increased objective {obj1} > {obj0}"
+
+        # Live SymBlockLinear preserves bf16 activations with fp16 scales on decode & NAX prefill
+        lin = SymBlockLinear(K, N, bits=bits, hadamard=True, dtype=mx.float16)
+        lin.weight = pw1
+        lin.scales = sc1
+        y_dec = lin(x_dec)
+        y_pre = lin(x_pre)
+        mx.eval(y_dec, y_pre)
+        assert y_dec.dtype == mx.bfloat16
+        assert y_pre.dtype == mx.bfloat16
+        dq = mx.hadamard_transform(
+            fast.sym_dequant(pw1, sc1, bits).astype(mx.float32).reshape(N, 2, 128)
+        ).reshape(N, K)
+        ref_dec = (x_dec.astype(mx.float32) @ dq.T).astype(mx.bfloat16)
+        assert float(mx.max(mx.abs(y_dec.astype(mx.float32) - ref_dec.astype(mx.float32))).item()) < 0.05
+
+        # Live MoE SymSwitchLinear gather_qmm_nax on bf16 activations + fp16 scales
+        sw = SymSwitchLinear(K, N, 2, bits=bits, hadamard=True, dtype=mx.float16)
+        sw.weight = mx.stack([pw1, pw1], axis=0)
+        sw.scales = mx.stack([sc1, sc1], axis=0)
+        xe = mx.random.normal((36, 1, 1, K)).astype(mx.bfloat16)
+        inds = mx.array([[0, 1]] * 36, dtype=mx.uint32)
+        ye = sw(xe, inds, sorted_indices=False)
+        mx.eval(ye)
+        assert ye.dtype == mx.bfloat16
+        assert ye.shape == (36, 2, 1, N)
+
+
+def test_live_inv_srv_01_non_diffusion_decode_speed_denominator():
+    """INV-SRV-01 live: Z3-synthesized timings verify _record_generation_metrics uses gen_duration."""
+    from omlx.server import _record_generation_metrics
+    from omlx.server_metrics import reset_server_metrics
+
+    s = z3.Solver()
+    prefill_ms, decode_ms, tokens = z3.Ints("prefill_ms decode_ms tokens")
+    s.add(prefill_ms >= 500, prefill_ms <= 5000)
+    s.add(decode_ms >= 100, decode_ms <= 2000)
+    s.add(tokens >= 10, tokens <= 500)
+    m = assert_sat_counterexample(s, "INV-SRV-01-live-synth")
+
+    prefill_s = eval_int(m, prefill_ms) / 1000.0
+    decode_s = eval_int(m, decode_ms) / 1000.0
+    comp_tokens = eval_int(m, tokens)
+    start_t = 500.0
+    first_t = start_t + prefill_s
+    end_t = first_t + decode_s
+
+    reset_server_metrics()
+    with patch("omlx.server.time.perf_counter", return_value=end_t):
+        total_dur, _pf, gen_dur, ttft, tps = _record_generation_metrics(
+            SimpleNamespace(is_diffusion_model=False),
+            prompt_tokens=100,
+            completion_tokens=comp_tokens,
+            cached_tokens=0,
+            start_time=start_t,
+            first_token_time=first_t,
+            resolved_model="live-llm",
+        )
+    assert ttft == pytest.approx(prefill_s)
+    assert gen_dur == pytest.approx(decode_s)
+    assert tps == pytest.approx(comp_tokens / decode_s)
+    assert tps > comp_tokens / total_dur
+
+
+def test_live_inv_srv_02_responses_tool_only_stream_ttft():
+    """INV-SRV-02 live: Z3-synthesized tool-only Responses stream records accurate first_token_time."""
+    from omlx.api.responses_models import ResponsesRequest
+    from omlx.server import stream_responses_api
+    from omlx.server_metrics import reset_server_metrics
+
+    s = z3.Solver()
+    prefill_ms, tail_ms = z3.Ints("prefill_ms tail_ms")
+    s.add(prefill_ms >= 100, prefill_ms <= 3000)
+    s.add(tail_ms >= 200, tail_ms <= 4000)
+    m = assert_sat_counterexample(s, "INV-SRV-02-live-synth")
+
+    start_t = 200.0
+    first_tok_at = start_t + eval_int(m, prefill_ms) / 1000.0
+    end_t = first_tok_at + eval_int(m, tail_ms) / 1000.0
+
+    recorded: list[dict] = []
+
+    def fake_record(*args, **kwargs):
+        recorded.append(kwargs)
+        ft = kwargs["first_token_time"]
+        ttft = (ft - start_t) if ft is not None else (end_t - start_t)
+        return (end_t - start_t, ttft, end_t - (ft or start_t), ttft, 10.0)
+
+    tool_chunk = SimpleNamespace(
+        new_text="",
+        text="",
+        tool_calls=[
+            SimpleNamespace(id="call_z3", name="lookup", arguments='{"q":"test"}')
+        ],
+        prompt_tokens=64,
+        completion_tokens=8,
+        cached_tokens=0,
+        finish_reason="tool_calls",
+        finished=True,
+        first_token_at=first_tok_at,
+        generated_at=first_tok_at + 0.05,
+    )
+
+    class _Engine:
+        model_name = "live-llm"
+        model_type = "llama"
+        is_diffusion_model = False
+        supports_native_response_format = False
+        tokenizer = SimpleNamespace(
+            think_start=None,
+            think_end=None,
+            tool_call_start=None,
+            tool_call_end=None,
+        )
+
+        async def stream_chat(self, **kwargs):
+            yield tool_chunk
+
+    reset_server_metrics()
+    req = ResponsesRequest(model="live-llm", input="run tool", stream=True)
+
+    async def _run():
+        with (
+            patch("omlx.server._record_generation_metrics", side_effect=fake_record),
+            patch("omlx.server.time.perf_counter", return_value=end_t),
+        ):
+            return [
+                ev
+                async for ev in stream_responses_api(
+                    _Engine(),
+                    [{"role": "user", "content": "run tool"}],
+                    req,
+                    "live-llm",
+                    start_t,
+                )
+            ]
+
+    events = asyncio.run(_run())
+    assert events
+    assert len(recorded) == 1
+    assert recorded[0]["first_token_time"] == pytest.approx(first_tok_at)
+    assert recorded[0]["first_token_time"] - start_t < end_t - start_t

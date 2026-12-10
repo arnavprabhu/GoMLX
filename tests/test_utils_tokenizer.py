@@ -715,6 +715,103 @@ def test_reused_prefix_matches_a_full_encode(byte_bpe_tokenizer, monkeypatch):
     assert cache.reused > 150
 
 
+@pytest.mark.parametrize(
+    ("a", "b", "expected"),
+    [
+        ("", "", 0),
+        ("", "abc", 0),
+        ("abc", "", 0),
+        ("x", "y", 0),
+        ("xabc", "yabc", 0),
+        ("abc", "abc", 3),
+        ("a" * 5_000, "a" * 5_000, 5_000),
+        ("abc", "abcdef", 3),
+        ("abcdef", "abc", 3),
+        ("ab", "ac", 1),
+        ("abcdef", "abcXef", 3),
+        ("abcdef", "abcdeX", 5),
+        ("日本語😀üabc", "日本語😀üxyz", 5),
+        ("日本語😀", "日本語😀追加", 4),
+        ("日本語😀追加", "日本語😀", 4),
+        ("日本語😀", "日本語😢", 3),
+    ],
+)
+def test_shared_chars_edge_cases(a, b, expected):
+    assert prefix_tokens.PrefixTokenCache._shared_chars(a, b) == expected
+
+
+def test_prefix_cache_prunes_uncompetitive_entries(byte_bpe_tokenizer, monkeypatch):
+    monkeypatch.setattr(prefix_tokens, "MIN_CHARS", 2_000)
+    cache = prefix_token_cache_for(byte_bpe_tokenizer)
+    assert cache is not None
+    doc = _prefix_text(13, 12_000)
+
+    other_first = "Z" if doc[0] != "Z" else "A"
+    cache.encode(other_first + doc[1:10_000])
+    cache.encode(doc[:1_000])
+    cache.encode(doc[:5_000])
+    cache.encode(doc[:10_000])
+    reused_before = cache.reused
+
+    checked: list[int] = []
+    real_shared = prefix_tokens.PrefixTokenCache._shared_chars
+
+    def spy_shared(a: str, b: str) -> int:
+        checked.append(len(a))
+        return real_shared(a, b)
+
+    monkeypatch.setattr(cache, "_shared_chars", spy_shared)
+
+    appended = doc[:10_000] + " appended tail"
+    assert cache.encode(appended) == _full_encode(byte_bpe_tokenizer, appended)
+    assert checked == [10_000]
+    assert cache.reused == reused_before + 1
+
+    checked.clear()
+    shorter_query = doc[:8_000]
+    assert cache.encode(shorter_query) == _full_encode(
+        byte_bpe_tokenizer, shorter_query
+    )
+    assert checked == [len(appended)]
+    assert cache.reused == reused_before + 2
+
+    cache2 = prefix_token_cache_for(byte_bpe_tokenizer)
+    assert cache2 is not None
+    cache2.encode(doc[:6_000] + "B" * 4_000)
+    cache2.encode(doc[:6_000] + "A" * 4_000)
+    reused2_before = cache2.reused
+    checked2: list[int] = []
+
+    def spy_shared2(a: str, b: str) -> int:
+        checked2.append(len(a))
+        return real_shared(a, b)
+
+    monkeypatch.setattr(cache2, "_shared_chars", spy_shared2)
+    diverged = doc[:6_000] + "C" * 4_000
+    assert cache2.encode(diverged) == _full_encode(byte_bpe_tokenizer, diverged)
+    assert checked2 == [10_000]
+    assert cache2.reused == reused2_before + 1
+
+
+def test_prefix_cache_tie_breaking_keeps_newest_entry(byte_bpe_tokenizer, monkeypatch):
+    monkeypatch.setattr(prefix_tokens, "MIN_CHARS", 2_000)
+    cache = prefix_token_cache_for(byte_bpe_tokenizer)
+    assert cache is not None
+    doc = _prefix_text(21, 10_000)
+
+    cache.encode(doc[:6_000] + "X" * 1_000)
+    cache.encode(doc[:6_000] + "Y" * 1_000)
+    reused_before, full_before = cache.reused, cache.full
+
+    old_text, old_ids, old_offsets = cache._items[1]
+    cache._items[1] = (old_text, [i + 1 for i in old_ids], old_offsets)
+
+    query = doc[:6_000] + "Z" * 1_000
+    assert cache.encode(query) == _full_encode(byte_bpe_tokenizer, query)
+    assert cache.reused == reused_before + 1
+    assert cache.full == full_before
+
+
 def test_a_mismatched_margin_falls_back_to_a_full_encode(
     byte_bpe_tokenizer, monkeypatch
 ):
