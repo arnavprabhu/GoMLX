@@ -955,6 +955,11 @@ class LoggingSettings:
         )
 
 
+SUPPORTED_UI_LANGUAGES: frozenset[str] = frozenset(
+    {"cs", "de", "en", "es", "fr", "it", "ja", "ko", "pt-BR", "ru", "zh", "zh-TW"}
+)
+
+
 @dataclass
 class UISettings:
     """Admin UI settings."""
@@ -977,10 +982,16 @@ class UISettings:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> UISettings:
         """Create from dictionary."""
+        raw_language = data.get("language", "en")
+        language = (
+            raw_language
+            if isinstance(raw_language, str) and raw_language in SUPPORTED_UI_LANGUAGES
+            else "en"
+        )
         layout = data.get("dashboard_layout")
         theme = data.get("custom_theme")
         return cls(
-            language=data.get("language", "en"),
+            language=language,
             dashboard_layout=layout if isinstance(layout, dict) else None,
             custom_theme=theme if isinstance(theme, dict) else None,
         )

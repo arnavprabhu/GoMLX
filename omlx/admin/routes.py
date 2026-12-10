@@ -121,6 +121,7 @@ from ..settings import (
     SPLASH_ACTIVATIONS,
     SPLASH_KV_FORMATS,
     SPLASH_MAX_CONCURRENT_REQUESTS,
+    SUPPORTED_UI_LANGUAGES,
     ConcurrentPriority,
     SubKeyEntry,
     burst_decode_env,
@@ -1859,7 +1860,7 @@ def configured_ui_language() -> str:
     """Return the dashboard language, or English when settings are unavailable."""
     try:
         settings = _get_global_settings() if _get_global_settings else None
-        if settings:
+        if settings and settings.ui.language in SUPPORTED_UI_LANGUAGES:
             return settings.ui.language
     except Exception:
         pass
@@ -5393,6 +5394,18 @@ async def update_global_settings(
                 "API key verification cannot be skipped while the running server "
                 "is bound to a non-loopback host. Save a loopback host and restart "
                 "the server first."
+            ),
+        )
+
+    if (
+        request.ui_language is not None
+        and request.ui_language not in SUPPORTED_UI_LANGUAGES
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Invalid ui_language: {request.ui_language!r} "
+                f"(must be one of {sorted(SUPPORTED_UI_LANGUAGES)})"
             ),
         )
 
