@@ -2010,6 +2010,70 @@ def test_restored_tq_prefix_dense_dtype_follows_quantized_embedding(restored_pre
     assert decode_cache[0] is restored
 
 
+def test_turboquant_sdpa_hook_preserves_per_package_originals(monkeypatch):
+    import sys
+    import types
+
+    from omlx.patches import turboquant_attention as tq_attn
+
+    calls = []
+
+    def lm_orig(queries, keys, values, cache, scale, mask=None, sinks=None):
+        calls.append(("mlx_lm", queries))
+        return "lm_result"
+
+    def vlm_orig(queries, keys, values, cache, scale, mask=None, sinks=None):
+        calls.append(("mlx_vlm", queries))
+        return "vlm_result"
+
+    lm_base = types.ModuleType("mlx_lm.models.base")
+    lm_base.scaled_dot_product_attention = lm_orig
+    lm_models = types.ModuleType("mlx_lm.models")
+    lm_models.base = lm_base
+    lm_pkg = types.ModuleType("mlx_lm")
+    lm_pkg.models = lm_models
+
+    vlm_base = types.ModuleType("mlx_vlm.models.base")
+    vlm_base.scaled_dot_product_attention = vlm_orig
+    vlm_models = types.ModuleType("mlx_vlm.models")
+    vlm_models.base = vlm_base
+    vlm_pkg = types.ModuleType("mlx_vlm")
+    vlm_pkg.models = vlm_models
+
+    for name, mod in [
+        ("mlx_lm", lm_pkg),
+        ("mlx_lm.models", lm_models),
+        ("mlx_lm.models.base", lm_base),
+        ("mlx_vlm", vlm_pkg),
+        ("mlx_vlm.models", vlm_models),
+        ("mlx_vlm.models.base", vlm_base),
+    ]:
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    monkeypatch.setattr(tq_attn, "_PATCHED", False)
+    monkeypatch.setattr(tq_attn, "_patch_update_eval_policy", lambda: None)
+    monkeypatch.setattr(tq_attn, "_patch_vlm_target_verify_attention", lambda: None)
+
+    assert tq_attn.apply_turboquant_attention_patch() is True
+    assert lm_base.scaled_dot_product_attention is not lm_orig
+    assert vlm_base.scaled_dot_product_attention is not vlm_orig
+    assert lm_base.scaled_dot_product_attention is not vlm_base.scaled_dot_product_attention
+
+    assert (
+        lm_base.scaled_dot_product_attention(
+            "q_lm", None, None, cache=None, scale=1.0, mask=None
+        )
+        == "lm_result"
+    )
+    assert (
+        vlm_base.scaled_dot_product_attention(
+            "q_vlm", None, None, cache=None, scale=1.0, mask=None
+        )
+        == "vlm_result"
+    )
+    assert calls == [("mlx_lm", "q_lm"), ("mlx_vlm", "q_vlm")]
+
+
 def _make_multilayer_restored_tq_cache(num_tq_layers: int) -> list:
     """Build ``num_tq_layers`` restored TurboQuant layers plus a trailing plain KV layer."""
     kv = _restore_kv(list(range(_RESTORE_PREFIX)))

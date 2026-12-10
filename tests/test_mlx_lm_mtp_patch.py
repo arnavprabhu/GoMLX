@@ -6628,7 +6628,7 @@ def test_verify_qmm_routes_batched_rows_through_mma_kernel(
 
     qwen35_verify_qmm.apply_verify_qmm_patch()
     monkeypatch.setattr(qwen35_verify_qmm, "_is_armed", lambda: True)
-    monkeypatch.setattr(qwen35_verify_qmm, "is_nax_available", lambda: False)
+    monkeypatch.setattr(qwen35_verify_qmm, "nax_available", lambda: False)
     monkeypatch.setattr(qwen35_verify_qmm, "_MIN_MMA_ROUTE_N", 256)
     monkeypatch.setattr(qwen35_verify_qmm, "_MIN_ROUTE_N", 256)
     routed = []
@@ -6679,7 +6679,7 @@ def _batched_decode_spy(monkeypatch, nax=False, bits=4, out=288):
     """
     monkeypatch.setattr(nn.QuantizedLinear, "__call__", _stock_quantized_linear_call)
     monkeypatch.setattr(batched_decode_qmm, "_PATCHED", False)
-    monkeypatch.setattr(qwen35_verify_qmm, "is_nax_available", lambda: nax)
+    monkeypatch.setattr(qwen35_verify_qmm, "nax_available", lambda: nax)
     monkeypatch.setattr(qwen35_verify_qmm, "_MIN_ROUTE_N", 256)
     monkeypatch.setattr(qwen35_verify_qmm, "_MIN_SG8_ROUTE_N", 256)
     monkeypatch.setattr(qwen35_verify_qmm, "_MIN_MMA_ROUTE_N", 256)
@@ -7016,7 +7016,7 @@ def test_dense_rescore_falls_back_on_cpu(monkeypatch):
     ids = mx.array([[0, 7, 1024, 65535]], dtype=mx.int32)
     mx.eval(h_row, ids)
 
-    monkeypatch.setattr(bg, "_DENSE_RESCORE_KERNEL", None)
+    monkeypatch.delitem(bg._KERNELS, "omlx_mtp_dense_lm_head_rescore", raising=False)
 
     def _forbid_metal(*args, **kwargs):
         raise AssertionError("metal_kernel must not be invoked when default device is cpu")
