@@ -260,12 +260,7 @@
 
                         <!-- Download Form Section -->
                         <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden mb-6">
-                            <div class="flex items-center justify-between px-4 sm:px-6 py-4 bg-neutral-100 border-b border-neutral-200">
-                                <div class="flex items-center gap-3">
-                                    <i data-lucide="cloud-download" class="w-4 h-4 text-neutral-500"></i>
-                                    <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('models.downloader.download_section') }}</span>
-                                </div>
-                            </div>
+                            {{ ui.section_head('cloud-download', 'models.downloader.download_section') }}
                             <div class="px-6 py-5">
                                 <div class="flex flex-col sm:flex-row sm:items-end gap-4">
                                     <div class="flex-1">
@@ -678,12 +673,7 @@
                         {% macro download_queue(tasks_expr, title_expr, copy_expr, cancel_fn, retry_fn, remove_fn, progress_el='') %}
                         <template x-if="{{ tasks_expr }}.length > 0">
                             <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden mb-6">
-                                <div class="flex items-center justify-between px-4 sm:px-6 py-4 bg-neutral-100 border-b border-neutral-200">
-                                    <div class="flex items-center gap-3">
-                                        <i data-lucide="list" class="w-4 h-4 text-neutral-500"></i>
-                                        <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('models.queue.section_label') }}</span>
-                                    </div>
-                                </div>
+                                {{ ui.section_head('list', 'models.queue.section_label') }}
                                 <div class="divide-y divide-neutral-100">
                                     <template x-for="task in {{ tasks_expr }}" :key="task.task_id">
                                         <div class="px-6 py-4">
@@ -773,12 +763,7 @@
                                 <div>
                                     <!-- MS Download Form -->
                                     <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden mb-6">
-                                        <div class="flex items-center justify-between px-4 sm:px-6 py-4 bg-neutral-100 border-b border-neutral-200">
-                                            <div class="flex items-center gap-3">
-                                                <i data-lucide="cloud-download" class="w-4 h-4 text-neutral-500"></i>
-                                                <span class="text-xs font-bold uppercase tracking-wider text-neutral-600" x-text="window.t('models.downloader.ms_download_section')"></span>
-                                            </div>
-                                        </div>
+                                        {{ ui.section_head('cloud-download', 'models.downloader.ms_download_section') }}
                                         <div class="px-6 py-5">
                                             <div class="flex flex-col sm:flex-row sm:items-end gap-4">
                                                 <div class="flex-1">
