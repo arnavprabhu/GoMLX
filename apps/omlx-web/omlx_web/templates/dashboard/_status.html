@@ -1,3 +1,4 @@
+{% import "components/ui.html" as ui %}
 {% set dashboard_blocks = [
     ('serving_stats', '_serving_stats.html'),
     ('usage_history', '_usage_history.html'),
@@ -171,6 +172,7 @@
                     </div>
 
                     <!-- Layout toolbar (edit mode). The entry button lives in the navbar. -->
+                    {% call ui.status_banner('dashAnnouncement', kind='status', wrapper_cls='sr-only', attrs='x-text="dashAnnouncement"') %}{% endcall %}
                     <div x-show="dashEditing" x-cloak class="flex flex-wrap items-center justify-end gap-2 mb-4">
                         <template x-if="dashEditing">
                             <div class="flex flex-wrap items-center gap-2">
@@ -215,8 +217,15 @@
                         <div class="contents" x-show="!dashPlaced('{{ block_id }}')">
                             <div class="dash-tray-pill grid-stack-item" gs-w="12" gs-h="1" gs-min-w="6" data-block="{{ block_id }}">
                                 <div class="grid-stack-item-content dash-tray-pill-content">
-                                    <i data-lucide="grip-vertical" class="w-3.5 h-3.5"></i>
+                                    <i data-lucide="grip-vertical" class="w-3.5 h-3.5" aria-hidden="true"></i>
                                     <span>{{ t('status.layout.block.' ~ block_id) }}</span>
+                                    <button type="button" class="dash-tray-add"
+                                        @mousedown.stop
+                                        @click.stop="dashAddBlock('{{ block_id }}')"
+                                        title="{{ t('status.layout.add_block') | replace('{block}', t('status.layout.block.' ~ block_id)) }}"
+                                        aria-label="{{ t('status.layout.add_block') | replace('{block}', t('status.layout.block.' ~ block_id)) }}">
+                                        <i data-lucide="plus" class="w-3.5 h-3.5" aria-hidden="true"></i>
+                                    </button>
                                 </div>
                             </div>
                         </div>
@@ -234,60 +243,74 @@
                                 <div class="dash-block-inner">
                                     <div class="dash-block-chrome" x-show="dashEditing" x-cloak>
                                         <div class="dash-block-handle">
-                                            <i data-lucide="grip-horizontal" class="w-4 h-4"></i>
+                                            <i data-lucide="grip-horizontal" class="w-4 h-4" aria-hidden="true"></i>
                                             <span>{{ t('status.layout.block.' ~ block_id) }}</span>
                                         </div>
-                                        {% if block_id == 'serving_stats' %}
-                                        <div class="relative" @click.outside="dashTilePickerOpen = false" @keydown.escape="dashTilePickerOpen = false">
-                                            <button type="button" class="dash-block-remove"
-                                                @click="dashTilePickerOpen = !dashTilePickerOpen"
-                                                :class="dashTilePickerOpen ? 'dash-block-remove--active' : ''"
-                                                :title="window.t('status.layout.tiles')"
-                                                :aria-label="window.t('status.layout.tiles')"
-                                                :aria-expanded="dashTilePickerOpen">
-                                                <i data-lucide="sliders-horizontal" class="w-3.5 h-3.5"></i>
-                                            </button>
-                                            <template x-if="dashEditing && dashTilePickerOpen">
-                                                <div class="dash-tile-picker absolute right-0 top-full mt-2 w-64 z-20 bg-white rounded-xl shadow-lg border border-neutral-200 p-2">
-                                                    <div class="flex items-center justify-between px-2 pt-1">
-                                                        <span class="text-xs font-semibold text-neutral-700">{{ t('status.layout.tiles') }}</span>
-                                                        <span class="text-xs text-neutral-400 tabular-nums" x-text="dashDraft.servingTiles.length + '/' + DashboardLayout.SERVING_TILE_MAX"></span>
+                                        <div class="dash-block-actions">
+                                            {{ ui.icon_button('arrow-up', "dashMoveBlock('" ~ block_id ~ "', 'up')", aria_label=t('status.layout.move_up'), title=t('status.layout.move_up'), cls='dash-block-action', icon_cls='w-3.5 h-3.5', disabled_expr="!dashCanMoveBlock('" ~ block_id ~ "', 'up')", attrs='data-dash-action="move-up"') }}
+                                            {{ ui.icon_button('arrow-down', "dashMoveBlock('" ~ block_id ~ "', 'down')", aria_label=t('status.layout.move_down'), title=t('status.layout.move_down'), cls='dash-block-action', icon_cls='w-3.5 h-3.5', disabled_expr="!dashCanMoveBlock('" ~ block_id ~ "', 'down')", attrs='data-dash-action="move-down"') }}
+                                            {{ ui.icon_button('arrow-left', "dashMoveBlock('" ~ block_id ~ "', 'left')", aria_label=t('status.layout.move_left'), title=t('status.layout.move_left'), cls='dash-block-action', icon_cls='w-3.5 h-3.5', disabled_expr="!dashCanMoveBlock('" ~ block_id ~ "', 'left')", attrs='data-dash-action="move-left"') }}
+                                            {{ ui.icon_button('arrow-right', "dashMoveBlock('" ~ block_id ~ "', 'right')", aria_label=t('status.layout.move_right'), title=t('status.layout.move_right'), cls='dash-block-action', icon_cls='w-3.5 h-3.5', disabled_expr="!dashCanMoveBlock('" ~ block_id ~ "', 'right')", attrs='data-dash-action="move-right"') }}
+                                            <span class="dash-block-divider" aria-hidden="true"></span>
+                                            {{ ui.icon_button('minus', "dashResizeBlock('" ~ block_id ~ "', -6)", aria_label=t('status.layout.narrower'), title=t('status.layout.narrower'), cls='dash-block-action', icon_cls='w-3.5 h-3.5', disabled_expr="!dashCanResizeBlock('" ~ block_id ~ "', -6)", attrs='data-dash-action="narrower"') }}
+                                            {{ ui.icon_button('plus', "dashResizeBlock('" ~ block_id ~ "', 6)", aria_label=t('status.layout.wider'), title=t('status.layout.wider'), cls='dash-block-action', icon_cls='w-3.5 h-3.5', disabled_expr="!dashCanResizeBlock('" ~ block_id ~ "', 6)", attrs='data-dash-action="wider"') }}
+                                            <span class="dash-block-divider" aria-hidden="true"></span>
+                                            {% if block_id == 'serving_stats' %}
+                                            <div class="relative" @click.outside="dashTilePickerOpen = false" @keydown.escape="dashTilePickerOpen = false">
+                                                <button type="button" class="dash-block-remove"
+                                                    @click="dashTilePickerOpen = !dashTilePickerOpen"
+                                                    :class="dashTilePickerOpen ? 'dash-block-remove--active' : ''"
+                                                    :title="window.t('status.layout.tiles')"
+                                                    :aria-label="window.t('status.layout.tiles')"
+                                                    :aria-expanded="dashTilePickerOpen">
+                                                    <i data-lucide="sliders-horizontal" class="w-3.5 h-3.5" aria-hidden="true"></i>
+                                                </button>
+                                                <template x-if="dashEditing && dashTilePickerOpen">
+                                                    <div class="dash-tile-picker absolute right-0 top-full mt-2 w-64 z-20 bg-white rounded-xl shadow-lg border border-neutral-200 p-2">
+                                                        <div class="flex items-center justify-between px-2 pt-1">
+                                                            <span class="text-xs font-semibold text-neutral-700">{{ t('status.layout.tiles') }}</span>
+                                                            <span class="text-xs text-neutral-400 tabular-nums" x-text="dashDraft.servingTiles.length + '/' + DashboardLayout.SERVING_TILE_MAX"></span>
+                                                        </div>
+                                                        <p class="px-2 pb-2 text-xs leading-snug font-normal text-neutral-400">{{ t('status.layout.tiles_hint') }}</p>
+                                                        <ul>
+                                                            <template x-for="(id, idx) in dashDraft.servingTileOrder" :key="id">
+                                                                <li class="flex items-center gap-2 px-2 py-1.5 rounded-lg hover:bg-neutral-50"
+                                                                    :class="dashTileDragId === id ? 'opacity-40' : ''"
+                                                                    @dragover.prevent="dashTileDragOver(id)"
+                                                                    @drop.prevent
+                                                                    @dragend="dashTileDragEnd()">
+                                                                    <span class="dash-tile-grip" draggable="true"
+                                                                        @dragstart="dashTileDragStart(id, $event)"
+                                                                        :title="window.t('status.layout.tile_drag')">
+                                                                        <i data-lucide="grip-vertical" class="w-3.5 h-3.5" aria-hidden="true"></i>
+                                                                    </span>
+                                                                    <label class="flex items-center gap-2 flex-1 min-w-0 text-xs font-medium text-neutral-700"
+                                                                        :class="dashTileLocked(id) && !dashTileChecked(id) ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'">
+                                                                        <input type="checkbox" class="rounded border-neutral-300"
+                                                                            :checked="dashTileChecked(id)"
+                                                                            :disabled="dashTileLocked(id)"
+                                                                            @change="toggleDashTile(id)">
+                                                                        <span class="truncate" x-text="dashTileLabel(id)"></span>
+                                                                    </label>
+                                                                    <div class="dash-tile-actions">
+                                                                        {{ ui.icon_button('arrow-up', 'dashMoveTile(id, -1)', aria_label=t('status.layout.tile_move_up'), title=t('status.layout.tile_move_up'), cls='dash-tile-action', icon_cls='w-3.5 h-3.5', disabled_expr='idx === 0', attrs=':data-dash-tile-move="id + \':up\'"') }}
+                                                                        {{ ui.icon_button('arrow-down', 'dashMoveTile(id, 1)', aria_label=t('status.layout.tile_move_down'), title=t('status.layout.tile_move_down'), cls='dash-tile-action', icon_cls='w-3.5 h-3.5', disabled_expr='idx === dashDraft.servingTileOrder.length - 1', attrs=':data-dash-tile-move="id + \':down\'"') }}
+                                                                    </div>
+                                                                </li>
+                                                            </template>
+                                                        </ul>
                                                     </div>
-                                                    <p class="px-2 pb-2 text-xs leading-snug font-normal text-neutral-400">{{ t('status.layout.tiles_hint') }}</p>
-                                                    <ul>
-                                                        <template x-for="id in dashDraft.servingTileOrder" :key="id">
-                                                            <li class="flex items-center gap-2 px-2 py-1.5 rounded-lg hover:bg-neutral-50"
-                                                                :class="dashTileDragId === id ? 'opacity-40' : ''"
-                                                                @dragover.prevent="dashTileDragOver(id)"
-                                                                @drop.prevent
-                                                                @dragend="dashTileDragEnd()">
-                                                                <span class="dash-tile-grip" draggable="true"
-                                                                    @dragstart="dashTileDragStart(id, $event)"
-                                                                    :title="window.t('status.layout.tile_drag')"
-                                                                    :aria-label="window.t('status.layout.tile_drag')">
-                                                                    <i data-lucide="grip-vertical" class="w-3.5 h-3.5"></i>
-                                                                </span>
-                                                                <label class="flex items-center gap-2 flex-1 min-w-0 text-xs font-medium text-neutral-700"
-                                                                    :class="dashTileLocked(id) && !dashTileChecked(id) ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'">
-                                                                    <input type="checkbox" class="rounded border-neutral-300"
-                                                                        :checked="dashTileChecked(id)"
-                                                                        :disabled="dashTileLocked(id)"
-                                                                        @change="toggleDashTile(id)">
-                                                                    <span class="truncate" x-text="dashTileLabel(id)"></span>
-                                                                </label>
-                                                            </li>
-                                                        </template>
-                                                    </ul>
-                                                </div>
-                                            </template>
+                                                </template>
+                                            </div>
+                                            {% endif %}
+                                            <button type="button" class="dash-block-remove"
+                                                @click="dashRemoveBlock('{{ block_id }}')"
+                                                :title="window.t('status.layout.remove')"
+                                                :aria-label="window.t('status.layout.remove')"
+                                                data-dash-action="remove">
+                                                <i data-lucide="x" class="w-3.5 h-3.5" aria-hidden="true"></i>
+                                            </button>
                                         </div>
-                                        {% endif %}
-                                        <button type="button" class="dash-block-remove"
-                                            @click="dashRemoveBlock('{{ block_id }}')"
-                                            :title="window.t('status.layout.remove')"
-                                            :aria-label="window.t('status.layout.remove')">
-                                            <i data-lucide="x" class="w-3.5 h-3.5"></i>
-                                        </button>
                                     </div>
                                     <div class="dash-block-body">
                                         {% include 'dashboard/blocks/' ~ partial %}

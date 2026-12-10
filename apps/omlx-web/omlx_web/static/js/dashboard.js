@@ -485,6 +485,8 @@
             dashEditAvailable: true,
             dashTilePickerOpen: false,
             dashTileDragId: null,
+            dashLayoutRevision: 0,
+            dashAnnouncement: '',
             selectedStatsModel: '',
             showClearStatsConfirm: false,
             showClearAlltimeConfirm: false,
@@ -4683,6 +4685,52 @@
             dashTileDragEnd() {
                 this.dashTileDragId = null;
             },
+            _dashAnnounce(message) {
+                if (!message) return;
+                if (this.dashAnnouncement === message && typeof this.$nextTick === 'function') {
+                    this.dashAnnouncement = '';
+                    this.$nextTick(() => { this.dashAnnouncement = message; });
+                    return;
+                }
+                this.dashAnnouncement = message;
+            },
+            _dashFocusAction(el, preferredAction, fallbackAction) {
+                if (!el || typeof this.$nextTick !== 'function') return;
+                this.$nextTick(() => {
+                    const pick = action => el.querySelector(`[data-dash-action="${action}"]:not([disabled])`);
+                    const target = pick(preferredAction)
+                        || (fallbackAction ? pick(fallbackAction) : null)
+                        || el.querySelector('.dash-block-actions button:not([disabled])');
+                    target?.focus?.();
+                });
+            },
+            dashMoveTile(id, delta) {
+                const order = this.dashDraft?.servingTileOrder;
+                if (!this.dashEditing || !order || !delta) return;
+                const index = order.indexOf(id);
+                const target = index + delta;
+                if (index < 0 || target < 0 || target >= order.length) return;
+                const next = [...order];
+                [next[index], next[target]] = [next[target], next[index]];
+                this.dashDraft.servingTileOrder = next;
+                this._dashAnnounce(
+                    window.t('status.layout.announce_tile_moved')
+                        .replace('{tile}', this.dashTileLabel(id))
+                        .replace('{position}', String(target + 1))
+                        .replace('{total}', String(next.length)),
+                );
+                if (typeof this.$nextTick === 'function') {
+                    const dir = delta < 0 ? 'up' : 'down';
+                    const opposite = delta < 0 ? 'down' : 'up';
+                    this.$nextTick(() => {
+                        const picker = this.$refs.dashGrid?.querySelector('.dash-tile-picker');
+                        if (!picker) return;
+                        const btn = picker.querySelector(`[data-dash-tile-move="${id}:${dir}"]:not([disabled])`)
+                            || picker.querySelector(`[data-dash-tile-move="${id}:${opposite}"]:not([disabled])`);
+                        btn?.focus?.();
+                    });
+                }
+            },
             _dashBlockEl(id) {
                 return this.$refs.dashGrid?.querySelector(`.dash-block[data-block="${id}"]`) || null;
             },
@@ -4717,7 +4765,10 @@
                     },
                 }, el);
                 dashGrid.on('dropped', (event, previous, node) => this._onDashTrayDrop(node));
-                dashGrid.on('dragstop resizestop', () => this.refitDashboardBlocks());
+                dashGrid.on('dragstop resizestop', () => {
+                    this.dashLayoutRevision += 1;
+                    this.refitDashboardBlocks();
+                });
                 GridStack.setupDragIn('.dash-tray-pill', { appendTo: 'body', helper: 'clone' });
                 if (typeof ResizeObserver !== 'undefined') {
                     dashObserver = new ResizeObserver(() => this.refitDashboardBlocks());
@@ -4753,6 +4804,7 @@
             _dashPark(el) {
                 dashGrid.removeWidget(el, false, false);
                 el.classList.add('dash-block-parked');
+                this.dashLayoutRevision += 1;
             },
             _dashPlace(id, pos) {
                 const lib = this._dashLayoutLib();
@@ -4762,7 +4814,129 @@
                 dashGrid.makeWidget(el, { id, x: pos.x, y: pos.y, w: pos.w, h: 1, minW: lib.MIN_W });
                 dashGrid.resizeToContent(el);
                 if (!this.dashPlacedIds.includes(id)) this.dashPlacedIds = [...this.dashPlacedIds, id];
+                this.dashLayoutRevision += 1;
                 return el;
+            },
+            _dashBlockPos(id) {
+                const lib = this._dashLayoutLib();
+                const node = this._dashBlockEl(id)?.gridstackNode;
+                if (!node || !lib) return null;
+                return {
+                    x: node.x ?? 0,
+                    y: node.y ?? 0,
+                    w: node.w ?? lib.COLUMNS,
+                    h: node.h ?? 1,
+                };
+            },
+            dashCanMoveBlock(id, direction) {
+                void this.dashLayoutRevision;
+                const lib = this._dashLayoutLib();
+                if (!this.dashEditing || !dashGrid || !lib) return false;
+                const pos = this._dashBlockPos(id);
+                if (!pos) return false;
+                if (direction === 'left') return pos.x > 0;
+                if (direction === 'right') return pos.x + pos.w < lib.COLUMNS;
+                if (direction === 'up') return pos.y > 0;
+                if (direction === 'down') {
+                    const others = dashGrid.getGridItems()
+                        .map(item => item.gridstackNode)
+                        .filter(node => node && node.id !== id);
+                    return others.some(node => (node.y ?? 0) >= pos.y);
+                }
+                return false;
+            },
+            dashCanResizeBlock(id, deltaW) {
+                void this.dashLayoutRevision;
+                const lib = this._dashLayoutLib();
+                if (!this.dashEditing || !dashGrid || !lib || !deltaW) return false;
+                const pos = this._dashBlockPos(id);
+                if (!pos) return false;
+                return deltaW < 0 ? pos.w > lib.MIN_W : pos.w < lib.COLUMNS;
+            },
+            dashAddBlock(id) {
+                const lib = this._dashLayoutLib();
+                if (!dashGrid || !lib || !this.dashEditing || !lib.BLOCK_IDS.includes(id)) return;
+                if (this.dashPlaced(id) || this._dashBlockEl(id)?.gridstackNode) return;
+                const nextY = dashGrid.getGridItems().reduce(
+                    (max, item) => Math.max(max, (item.gridstackNode?.y || 0) + (item.gridstackNode?.h || 1)),
+                    0,
+                );
+                const el = this._dashPlace(id, { x: 0, y: nextY, w: lib.COLUMNS });
+                if (!el) return;
+                this.refitDashboardBlocks();
+                this._dashAnnounce(
+                    window.t('status.layout.announce_added')
+                        .replace('{block}', window.t(`status.layout.block.${id}`)),
+                );
+                this._dashFocusAction(el, 'move-up', 'remove');
+            },
+            dashMoveBlock(id, direction) {
+                const lib = this._dashLayoutLib();
+                const el = this._dashBlockEl(id);
+                if (!dashGrid || !lib || !this.dashEditing || !el?.gridstackNode) return;
+                if (!this.dashCanMoveBlock(id, direction)) return;
+                const STEP = 6;
+                const pos = this._dashBlockPos(id);
+                const others = dashGrid.getGridItems()
+                    .map(item => item.gridstackNode)
+                    .filter(node => node && node.id !== id);
+                let nextX = pos.x;
+                let nextY = pos.y;
+                if (direction === 'left') {
+                    nextX = Math.max(0, pos.x - STEP);
+                } else if (direction === 'right') {
+                    nextX = Math.min(lib.COLUMNS - pos.w, pos.x + STEP);
+                } else if (direction === 'up') {
+                    const above = others.filter(node => (node.y ?? 0) < pos.y);
+                    nextY = above.length ? Math.max(...above.map(node => node.y ?? 0)) : 0;
+                } else if (direction === 'down') {
+                    const below = others.filter(node => (node.y ?? 0) > pos.y);
+                    if (below.length) {
+                        const nextRowY = Math.min(...below.map(node => node.y ?? 0));
+                        const nextRowBottom = Math.max(
+                            ...below
+                                .filter(node => (node.y ?? 0) === nextRowY)
+                                .map(node => (node.y ?? 0) + (node.h || 1)),
+                        );
+                        nextY = nextRowBottom;
+                    } else {
+                        const sameRow = others.filter(node => (node.y ?? 0) === pos.y);
+                        nextY = pos.y + Math.max(pos.h, ...sameRow.map(node => node.h || 1));
+                    }
+                }
+                dashGrid.update(el, { x: nextX, y: nextY });
+                dashGrid.compact();
+                this.dashLayoutRevision += 1;
+                this.refitDashboardBlocks();
+                this._dashAnnounce(
+                    window.t('status.layout.announce_moved')
+                        .replace('{block}', window.t(`status.layout.block.${id}`))
+                        .replace('{direction}', window.t(`status.layout.dir_${direction}`)),
+                );
+                const opposites = { up: 'down', down: 'up', left: 'right', right: 'left' };
+                this._dashFocusAction(el, `move-${direction}`, `move-${opposites[direction]}`);
+            },
+            dashResizeBlock(id, deltaW) {
+                const lib = this._dashLayoutLib();
+                const el = this._dashBlockEl(id);
+                if (!dashGrid || !lib || !this.dashEditing || !el?.gridstackNode) return;
+                if (!this.dashCanResizeBlock(id, deltaW)) return;
+                const pos = this._dashBlockPos(id);
+                const nextW = Math.min(lib.COLUMNS, Math.max(lib.MIN_W, pos.w + deltaW));
+                const nextX = Math.min(lib.COLUMNS - nextW, Math.max(0, pos.x));
+                dashGrid.update(el, { x: nextX, w: nextW });
+                dashGrid.compact();
+                this.dashLayoutRevision += 1;
+                this.refitDashboardBlocks();
+                this._dashAnnounce(
+                    window.t('status.layout.announce_resized')
+                        .replace('{block}', window.t(`status.layout.block.${id}`))
+                        .replace('{width}', String(nextW))
+                        .replace('{columns}', String(lib.COLUMNS)),
+                );
+                const preferred = deltaW < 0 ? 'narrower' : 'wider';
+                const fallback = deltaW < 0 ? 'wider' : 'narrower';
+                this._dashFocusAction(el, preferred, fallback);
             },
             applyDashboardLayout(layout) {
                 const lib = this._dashLayoutLib();
@@ -4826,8 +5000,10 @@
                     ...this._dashServingTileDraft(this.dashLayout.serving_stats_tiles),
                 };
                 this.dashSaveError = '';
+                this.dashAnnouncement = '';
                 this.dashTilePickerOpen = false;
                 this.dashEditing = true;
+                this.dashLayoutRevision += 1;
                 dashGrid.enable();
                 this._dashAfterLayoutChange();
             },
@@ -4836,6 +5012,7 @@
                 this.dashEditing = false;
                 this.dashDraft = null;
                 this.dashSaveError = '';
+                this.dashAnnouncement = '';
                 this.dashTilePickerOpen = false;
                 if (dashGrid) {
                     dashGrid.disable();
