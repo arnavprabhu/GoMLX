@@ -25,10 +25,12 @@
 </button>
 {%- endmacro %}
 
-{% macro switch(expr, click_expr, disabled_expr='', active_class='bg-black', focus_ring='focus:ring-black', extra_cls='', aria_label='', title_expr='') -%}
+{% macro switch(expr, click_expr, disabled_expr='', active_class='bg-black', focus_ring='focus:ring-black', extra_cls='', aria_label='', aria_labelledby='', id_attr='', title_expr='') -%}
 <button type="button"
+        {% if id_attr %}id="{{ id_attr }}"{% endif %}
         @click="{{ click_expr }}"
         {% if aria_label %}aria-label="{{ aria_label }}"{% endif %}
+        {% if aria_labelledby %}aria-labelledby="{{ aria_labelledby }}"{% endif %}
         {% if disabled_expr %}:disabled="{{ disabled_expr }}"{% endif %}
         {% if title_expr %}:title="{{ title_expr }}"{% endif %}
         {% if disabled_expr %}:class="[({{ expr }}) ? '{{ active_class }}' : 'bg-neutral-200', ({{ disabled_expr }}) ? 'opacity-40 cursor-not-allowed' : '']"{% else %}:class="({{ expr }}) ? '{{ active_class }}' : 'bg-neutral-200'"{% endif %}
@@ -40,12 +42,25 @@
 </button>
 {%- endmacro %}
 
+{% macro modal_dialog(show_expr, close_expr, aria_labelledby='', aria_label='', aria_describedby='', role='', z_cls='z-50', extra_cls='overflow-y-auto', backdrop_cls='bg-black/50', backdrop_style='', attrs='') -%}
+<dialog x-effect="syncModalDialog($el, Boolean({{ show_expr }}))" x-cloak
+        tabindex="-1"
+        class="dashboard-dialog fixed inset-0 {{ z_cls }}{% if extra_cls %} {{ extra_cls }}{% endif %}"
+        {% if role %}role="{{ role }}"{% endif %}
+        aria-modal="true"
+        {% if aria_labelledby %}aria-labelledby="{{ aria_labelledby }}"{% endif %}
+        {% if aria_label %}aria-label="{{ aria_label }}"{% endif %}
+        {% if aria_describedby %}aria-describedby="{{ aria_describedby }}"{% endif %}
+        @keydown.tab="trapDialogFocus($event)"
+        @cancel.prevent="{{ close_expr }}"
+        {% if attrs %}{{ attrs | safe }}{% endif %}>
+    {% if backdrop_cls or backdrop_style %}<div class="fixed inset-0{% if backdrop_cls %} {{ backdrop_cls }}{% endif %}"{% if backdrop_style %} style="{{ backdrop_style }}"{% endif %} @click="{{ close_expr }}"></div>{% endif %}
+    {{ caller() }}
+</dialog>
+{%- endmacro %}
+
 {% macro confirm_dialog(show_expr, cancel_fn, confirm_fn, title_id, msg_id, title_key, msg_key, confirm_key) -%}
-<dialog x-effect="{{ show_expr }} ? $el.showModal() : $el.close()" x-cloak
-        class="dashboard-dialog fixed inset-0 z-[60] overflow-y-auto"
-        aria-modal="true" aria-labelledby="{{ title_id }}" aria-describedby="{{ msg_id }}"
-        @keydown.tab="trapDialogFocus($event)" @cancel.prevent="{{ cancel_fn }}">
-    <div class="fixed inset-0 bg-black/50" @click="{{ cancel_fn }}"></div>
+{% call modal_dialog(show_expr, cancel_fn, aria_labelledby=title_id, aria_describedby=msg_id, z_cls='z-[60]') %}
     <div class="flex min-h-full items-center justify-center p-4">
         <div class="relative bg-white rounded-2xl shadow-2xl w-full max-w-md p-6" @click.stop>
             <h4 id="{{ title_id }}" class="text-lg font-bold text-neutral-900 mb-3">{{ t(title_key) }}</h4>
@@ -58,7 +73,7 @@
             </div>
         </div>
     </div>
-</dialog>
+{% endcall %}
 {%- endmacro %}
 
 {% macro dropdown_panel(show_expr, extra_cls='left-1/2 -translate-x-1/2 w-44', id_attr='') -%}
@@ -88,21 +103,25 @@
 </th>
 {%- endmacro %}
 
-{% macro setting_row(label_key, hint_key='', row_cls='px-4 sm:px-6 py-4', gap='gap-3') -%}
+{% macro setting_row(label_key, hint_key='', row_cls='px-4 sm:px-6 py-4', gap='gap-3', input_id='', link_label=True) -%}
+{% set ctrl_id = input_id or ('setting-' ~ label_key|replace('.', '-')) -%}
+{% set lbl_id = ctrl_id ~ '-label' -%}
 <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between {{ gap }} {{ row_cls }}">
     <div>
-        <label class="text-sm text-neutral-700">{{ t(label_key) }}</label>
+        <label id="{{ lbl_id }}"{% if link_label %} for="{{ ctrl_id }}"{% endif %} class="text-sm text-neutral-700">{{ t(label_key) }}</label>
         {% if hint_key %}<p class="text-xs text-neutral-400 mt-0.5">{{ t(hint_key) }}</p>{% endif %}
     </div>
-    {{ caller() }}
+    {% if caller.arguments %}{{ caller(ctrl_id, lbl_id) }}{% else %}{{ caller() }}{% endif %}
 </div>
 {%- endmacro %}
 
-{% macro external_endpoint_fields() -%}
-{% for field in [('url', 'externalBaseUrl', 'bench.config.external_base_url', 'https://api.openai.com/v1', ''), ('password', 'externalApiKey', 'bench.config.external_api_key', '', 'autocomplete="off"'), ('text', 'externalModel', 'bench.config.external_model', 'gpt-4o-mini', '')] %}
+{% macro external_endpoint_fields(prefix='external') -%}
+{% for field in [('url', 'externalBaseUrl', 'bench.config.external_base_url', 'https://api.openai.com/v1', '', 'base-url'), ('password', 'externalApiKey', 'bench.config.external_api_key', '', 'autocomplete="off"', 'api-key'), ('text', 'externalModel', 'bench.config.external_model', 'gpt-4o-mini', '', 'model')] %}
+{% set field_id = prefix ~ '-' ~ field[5] %}
 <div>
-    <label class="block text-xs font-medium text-neutral-600 mb-1">{{ t(field[2]) }}</label>
-    <input type="{{ field[0] }}"
+    <label for="{{ field_id }}" class="block text-xs font-medium text-neutral-600 mb-1">{{ t(field[2]) }}</label>
+    <input id="{{ field_id }}"
+           type="{{ field[0] }}"
            {{ field[4] | safe }}
            x-model="{{ field[1] }}"
            @change="saveExternalEndpoint()"
@@ -123,19 +142,20 @@
 </div>
 {%- endmacro %}
 
-{% macro setting_switch(label_key, expr, hint_key='', click_expr='', row_cls='px-4 sm:px-6 py-4', gap='gap-2', extra_cls='', disabled_expr='') -%}
-{% call setting_row(label_key, hint_key, row_cls=row_cls, gap=gap) %}
-    {{ switch(expr, click_expr or (expr ~ ' = !' ~ expr), disabled_expr=disabled_expr, extra_cls=extra_cls) }}
+{% macro setting_switch(label_key, expr, hint_key='', click_expr='', row_cls='px-4 sm:px-6 py-4', gap='gap-2', extra_cls='', disabled_expr='', input_id='') -%}
+{% call(ctrl_id, lbl_id) setting_row(label_key, hint_key, row_cls=row_cls, gap=gap, input_id=input_id) %}
+    {{ switch(expr, click_expr or (expr ~ ' = !' ~ expr), disabled_expr=disabled_expr, extra_cls=extra_cls, id_attr=ctrl_id, aria_labelledby=lbl_id) }}
 {% endcall %}
 {%- endmacro %}
 
-{% macro modal_switch(title_key, hint_key, expr, click_expr='', disabled_expr='', extra_cls='flex-shrink-0 mt-0.5', title_expr='', aria_label='') -%}
+{% macro modal_switch(title_key, hint_key, expr, click_expr='', disabled_expr='', extra_cls='flex-shrink-0 mt-0.5', title_expr='', aria_label='', id_attr='') -%}
+{% set lbl_id = (id_attr or ('modal-switch-' ~ title_key|replace('.', '-'))) ~ '-label' -%}
 <div class="flex items-start justify-between gap-3">
     <div class="min-w-0">
-        <span class="text-sm font-medium text-neutral-700">{{ t(title_key) }}</span>
+        <span id="{{ lbl_id }}" class="text-sm font-medium text-neutral-700">{{ t(title_key) }}</span>
         <p class="text-xs text-neutral-500 mt-0.5">{{ t(hint_key) }}</p>
     </div>
-    {{ switch(expr, click_expr or (expr ~ ' = !' ~ expr), disabled_expr=disabled_expr, extra_cls=extra_cls, title_expr=title_expr, aria_label=aria_label) }}
+    {{ switch(expr, click_expr or (expr ~ ' = !' ~ expr), disabled_expr=disabled_expr, extra_cls=extra_cls, title_expr=title_expr, aria_label=aria_label, aria_labelledby='' if aria_label else lbl_id) }}
 </div>
 {%- endmacro %}
 
@@ -179,4 +199,12 @@
         </div>
     </div>
 </template>
+{%- endmacro %}
+
+{#- Persistent live-region wrapper around an Alpine x-show status or error banner.
+    The outer region stays mounted so screen readers announce updates reliably. -#}
+{% macro status_banner(show_expr, kind='status', cls='', transitions=False, attrs='', wrapper_cls='', wrapper_attrs='', tag='div') -%}
+<{{ tag }}{% if wrapper_cls %} class="{{ wrapper_cls }}"{% endif %}{% if wrapper_attrs %} {{ wrapper_attrs | safe }}{% endif %} role="{{ 'alert' if kind == 'alert' else 'status' }}" aria-live="{{ 'assertive' if kind == 'alert' else 'polite' }}" aria-atomic="true">
+    <{{ tag }} x-show="{{ show_expr }}" x-cloak{% if transitions %} x-transition:enter="transition ease-out duration-200" x-transition:leave="transition ease-in duration-150"{% endif %}{% if cls %} class="{{ cls }}"{% endif %}{% if attrs %} {{ attrs | safe }}{% endif %}>{{ caller() }}</{{ tag }}>
+</{{ tag }}>
 {%- endmacro %}

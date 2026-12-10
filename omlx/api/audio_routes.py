@@ -37,7 +37,6 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from PIL import Image
 
 from ..engine.audio_utils import wav_bytes_to_pcm_frames, wav_header
-from ..engine.lfm3_speech import SPEECH_MODEL_TYPES, VOICES
 from ..engine.realtime_voice import (
     SAMPLE_RATE,
     RealtimeVoiceError,
@@ -46,16 +45,36 @@ from ..engine.realtime_voice import (
     pcm16_bytes,
 )
 from ..engine.tts import MING3_VOICES, is_ming3_config
-from ..engine.vlm import (
-    VLMBatchedEngine,
-    realtime_voice_capabilities,
-    realtime_voice_instructions,
-    realtime_voice_names,
-)
 from ..exceptions import InvalidRequestError, ModelNotFoundError
 from ..server_metrics import get_server_metrics
 from ..utils import gpu_power, macos_say
 from .audio_models import AudioSpeechRequest, AudioTranscriptionResponse
+
+import importlib
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "SPEECH_MODEL_TYPES": ("..engine.lfm3_speech", "SPEECH_MODEL_TYPES"),
+    "VOICES": ("..engine.lfm3_speech", "VOICES"),
+    "VLMBatchedEngine": ("..engine.vlm", "VLMBatchedEngine"),
+    "realtime_voice_capabilities": ("..engine.vlm", "realtime_voice_capabilities"),
+    "realtime_voice_instructions": ("..engine.vlm", "realtime_voice_instructions"),
+    "realtime_voice_names": ("..engine.vlm", "realtime_voice_names"),
+}
+
+
+def _lazy_import(name: str):
+    if name in globals():
+        return globals()[name]
+    mod_name, attr_name = _LAZY_EXPORTS[name]
+    val = getattr(importlib.import_module(mod_name, __package__), attr_name)
+    globals()[name] = val
+    return val
+
+
+def __getattr__(name: str):
+    if name in _LAZY_EXPORTS:
+        return _lazy_import(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 logger = logging.getLogger(__name__)
 
@@ -746,7 +765,21 @@ async def create_transcription(
 
 def _lfm3_speech(engine):
     """Return the speech service of an LFM3-Audio or LFM3-Omni engine, or None."""
-    return engine.speech if isinstance(engine, VLMBatchedEngine) else None
+    return engine.speech if isinstance(engine, _lazy_import("VLMBatchedEngine")) else None
+
+
+def _rejects_ws_origin(websocket: WebSocket) -> bool:
+    from omlx.admin.auth import is_local_origin
+    from omlx.server import (
+        _accepts_requests_without_key,
+        allows_unauthenticated_inference,
+    )
+
+    return (
+        not allows_unauthenticated_inference()
+        and _accepts_requests_without_key()
+        and not is_local_origin(websocket)
+    )
 
 
 def _verify_ws_api_key(websocket: WebSocket, api_key: Optional[str]) -> bool:
@@ -755,20 +788,23 @@ def _verify_ws_api_key(websocket: WebSocket, api_key: Optional[str]) -> bool:
     WebSocket connections from browsers cannot carry an Authorization
     header, so the key arrives inside the {"type": "start"} message.
     """
-    from omlx.server import _server_state, allows_unauthenticated_inference
+    from omlx.admin.auth import check_api_key, is_local_origin, verify_any_api_key
+    from omlx.server import (
+        _accepts_requests_without_key,
+        _server_state,
+        allows_unauthenticated_inference,
+    )
 
     if allows_unauthenticated_inference():
         return True
+    if _accepts_requests_without_key() and is_local_origin(websocket):
+        return True
     if _server_state.api_key is None:
-        return True
-    gs = _server_state.global_settings
-    if gs is not None and gs.auth.skip_api_key_verification:
-        return True
+        return False
     if not api_key or not isinstance(api_key, str):
         return False
 
-    from omlx.admin.auth import check_api_key, verify_any_api_key
-
+    gs = _server_state.global_settings
     sub_keys = gs.auth.sub_keys if gs is not None else []
     return check_api_key(
         websocket,
@@ -788,6 +824,9 @@ async def realtime_transcription(websocket: WebSocket) -> None:
       client → {"type": "stop"} (or closes the socket to abandon)
       server → remaining deltas, then {"type": "transcript.done", "text": ...}
     """
+    if _rejects_ws_origin(websocket):
+        await websocket.close(code=1008)
+        return
     await websocket.accept()
 
     async def _reject(detail: str, close_code: int = 1008) -> None:
@@ -1093,6 +1132,9 @@ async def realtime_voice(websocket: WebSocket, model: str | None = None) -> None
     with ``response.create``. There is no server turn detection; barge-in is
     ``response.cancel`` followed by ``conversation.item.truncate``.
     """
+    if _rejects_ws_origin(websocket):
+        await websocket.close(code=1008)
+        return
     offered = websocket.scope.get("subprotocols") or []
     await websocket.accept(subprotocol="realtime" if "realtime" in offered else None)
     send_lock = asyncio.Lock()
@@ -1168,7 +1210,7 @@ async def realtime_voice(websocket: WebSocket, model: str | None = None) -> None
     gpu_limit = None
     try:
         if (
-            not isinstance(engine, VLMBatchedEngine)
+            not isinstance(engine, _lazy_import("VLMBatchedEngine"))
             or not engine.supports_realtime_voice
         ):
             await reject(
@@ -1567,9 +1609,9 @@ async def list_model_voices(model: Optional[str] = None, realtime: bool = False)
             config = {}
         return {
             "model": resolved,
-            "voices": realtime_voice_names(config),
-            "instructions": realtime_voice_instructions(config),
-            "capabilities": realtime_voice_capabilities(config),
+            "voices": _lazy_import("realtime_voice_names")(config),
+            "instructions": _lazy_import("realtime_voice_instructions")(config),
+            "capabilities": _lazy_import("realtime_voice_capabilities")(config),
         }
     voices_dir = model_dir / "voices"
     if voices_dir.is_dir():
@@ -1585,8 +1627,8 @@ async def list_model_voices(model: Optional[str] = None, realtime: bool = False)
             config = {}
         talker = config.get("talker_config") or {}
         spk = talker.get("spk_id") or config.get("spk_id") or {}
-        if config.get("model_type") in SPEECH_MODEL_TYPES:
-            voices = list(VOICES)
+        if config.get("model_type") in _lazy_import("SPEECH_MODEL_TYPES"):
+            voices = list(_lazy_import("VOICES"))
         elif is_ming3_config(config):
             voices = list(MING3_VOICES)
         elif isinstance(spk, dict):

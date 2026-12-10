@@ -17,15 +17,15 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from omlx.patches import row_exact_qmv
-from omlx.patches.mlx_vlm_minimax_m3_compat import a8
-
-from . import decode_kernels
 from omlx.patches.deepseek_v4.verify_qmv import (
     dense_eligible,
     exact_rows_qmv,
     exact_verify_gemv,
 )
+from omlx.patches.mlx_vlm_minimax_m3_compat import a8
 from omlx.patches.qwen35_verify_qmm import is_row_exact_armed
+
+from . import decode_kernels
 
 MAX_ROWS = 8
 # Up to this many rows keep their inputs in registers. Longer calls read them

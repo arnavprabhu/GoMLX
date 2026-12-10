@@ -25,8 +25,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from transformers.utils.chat_template_utils import render_jinja_template
-
 from . import gguf
 from .model_settings import QWEN4_EXP_MODEL_TYPES
 from .patches.inkling2 import INKLING2_MODEL_TYPES
@@ -384,9 +382,37 @@ def _build_audio_detection_sets():
         return _stt, _tts, _sts
 
 
-AUDIO_STT_MODEL_TYPES, AUDIO_TTS_MODEL_TYPES, AUDIO_STS_MODEL_TYPES = (
-    _build_audio_detection_sets()
+_AUDIO_DETECTION_SET_NAMES = (
+    "AUDIO_STT_MODEL_TYPES",
+    "AUDIO_TTS_MODEL_TYPES",
+    "AUDIO_STS_MODEL_TYPES",
 )
+
+
+def _get_audio_detection_sets() -> tuple[set[str], set[str], set[str]]:
+    g = globals()
+    if all(name in g for name in _AUDIO_DETECTION_SET_NAMES):
+        return (
+            g["AUDIO_STT_MODEL_TYPES"],
+            g["AUDIO_TTS_MODEL_TYPES"],
+            g["AUDIO_STS_MODEL_TYPES"],
+        )
+    stt, tts, sts = _build_audio_detection_sets()
+    g.setdefault("AUDIO_STT_MODEL_TYPES", stt)
+    g.setdefault("AUDIO_TTS_MODEL_TYPES", tts)
+    g.setdefault("AUDIO_STS_MODEL_TYPES", sts)
+    return (
+        g["AUDIO_STT_MODEL_TYPES"],
+        g["AUDIO_TTS_MODEL_TYPES"],
+        g["AUDIO_STS_MODEL_TYPES"],
+    )
+
+
+def __getattr__(name: str) -> Any:
+    if name in _AUDIO_DETECTION_SET_NAMES:
+        _get_audio_detection_sets()
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 # Architecture-based detection — these are checked before model_type and
 # are always static because architecture strings are stable identifiers.
@@ -924,11 +950,12 @@ def detect_model_type(model_path: Path, *, config: Any = _MISSING) -> ModelType:
     # model_type check (dynamically loaded from mlx-audio when available).
     # Check TTS before STT because some model_type values (e.g. "vibevoice")
     # appear in both sets — TTS is the more common category for these.
-    if normalized_type in AUDIO_TTS_MODEL_TYPES or model_type in AUDIO_TTS_MODEL_TYPES:
+    audio_stt_types, audio_tts_types, audio_sts_types = _get_audio_detection_sets()
+    if normalized_type in audio_tts_types or model_type in audio_tts_types:
         return "audio_tts"
-    if normalized_type in AUDIO_STT_MODEL_TYPES or model_type in AUDIO_STT_MODEL_TYPES:
+    if normalized_type in audio_stt_types or model_type in audio_stt_types:
         return "audio_stt"
-    if normalized_type in AUDIO_STS_MODEL_TYPES or model_type in AUDIO_STS_MODEL_TYPES:
+    if normalized_type in audio_sts_types or model_type in audio_sts_types:
         return "audio_sts"
     # mlx-audio LFM STS may use an "lfm*" model_type without a known architecture
     # string yet. Liquid LFM *text* checkpoints share that prefix — disambiguate
@@ -1010,7 +1037,12 @@ def detect_thinking_default(
 
 
 def _render_generation_prompt(template_text: str, **kwargs) -> str:
-    rendered, _ = render_jinja_template(
+    render_fn = globals().get("render_jinja_template")
+    if render_fn is None:
+        from transformers.utils.chat_template_utils import (
+            render_jinja_template as render_fn,
+        )
+    rendered, _ = render_fn(
         conversations=[[{"role": "user", "content": "Hello"}]],
         chat_template=template_text,
         add_generation_prompt=True,

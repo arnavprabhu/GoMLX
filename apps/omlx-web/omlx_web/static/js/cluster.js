@@ -3839,6 +3839,9 @@ function clusterWizard() {
         notify(type, message, timeoutMs = 6000) {
             const id = ++this.toastSeq;
             this.toasts.push({ id, type, message });
+            if (typeof window.omlxAnnounce === 'function') {
+                window.omlxAnnounce(message, type === 'error' ? 'assertive' : 'polite');
+            }
             setTimeout(() => {
                 this.toasts = this.toasts.filter((toast) => toast.id !== id);
             }, timeoutMs);
@@ -3935,6 +3938,9 @@ function clusterWizard() {
         copyCudaGuide(command, key) {
             const done = () => {
                 this.cudaGuideCopied = key;
+                if (typeof window.omlxAnnounce === 'function') {
+                    window.omlxAnnounce(window.t('cluster.common.copied'), 'polite');
+                }
                 setTimeout(() => {
                     if (this.cudaGuideCopied === key) this.cudaGuideCopied = '';
                 }, 2000);
@@ -3950,6 +3956,9 @@ function clusterWizard() {
             const command = 'brew install jundot/omlx/omlx';
             const done = () => {
                 this.installCommandCopied = true;
+                if (typeof window.omlxAnnounce === 'function') {
+                    window.omlxAnnounce(window.t('cluster.common.copied'), 'polite');
+                }
                 setTimeout(() => (this.installCommandCopied = false), 2000);
             };
             if (navigator.clipboard?.writeText) {
