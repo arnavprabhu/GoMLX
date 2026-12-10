@@ -7,6 +7,7 @@ import importlib
 import json
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -17,7 +18,60 @@ _PROP_DIR = Path(__file__).resolve().parent
 _REPO_ROOT = _PROP_DIR.parents[1]
 _MANIFEST_PATH = _PROP_DIR / "bug_catalog_manifest.json"
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
-_FIX_COMMIT_RE = re.compile(r"^fix(\([^)]*\))?!?:", re.IGNORECASE)
+_FIX_SUBJECT_RE = re.compile(r"^fix(\([^)]*\))?!?:", re.IGNORECASE)
+
+
+def _git_stdout(*args: str) -> str:
+    result = subprocess.run(
+        ["git", *args],
+        cwd=_REPO_ROOT,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=True,
+    )
+    return result.stdout
+
+
+def _assert_not_shallow_repo() -> None:
+    is_shallow = _git_stdout("rev-parse", "--is-shallow-repository").strip()
+    assert is_shallow == "false", (
+        "Shallow git checkout detected; bug catalog coverage requires full history. "
+        "Run `git fetch --unshallow` and re-run pytest."
+    )
+
+
+def _require_full_git_repo() -> None:
+    if not (_REPO_ROOT / ".git").exists():
+        pytest.skip("Git repository metadata (.git) is not available")
+    try:
+        res = subprocess.run(
+            ["git", "rev-parse", "--is-shallow-repository"],
+            cwd=_REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except FileNotFoundError:
+        pytest.skip("git executable is not available")
+    if res.returncode != 0:
+        pytest.skip(f"Unable to query git repository: {res.stderr.strip()}")
+    if res.stdout.strip().lower() == "true":
+        pytest.skip("Skipping full-history manifest check in shallow clone")
+
+
+def _fix_commits_in_head() -> list[tuple[str, str]]:
+    _assert_not_shallow_repo()
+    log_output = _git_stdout("log", "--format=%H %s", "HEAD")
+    fix_commits: list[tuple[str, str]] = []
+    for line in log_output.splitlines():
+        if not line:
+            continue
+        sha, _, subject = line.partition(" ")
+        if _FIX_SUBJECT_RE.match(subject):
+            fix_commits.append((sha, subject))
+    return fix_commits
 
 
 def _resolve_node_target(node_id: str) -> tuple[object, object]:
@@ -51,38 +105,29 @@ def _is_real_hypothesis_target(mod: object, obj: object, node_id: str) -> bool:
     return is_hypothesis_test(obj)
 
 
-def _require_full_git_repo() -> None:
-    if not (_REPO_ROOT / ".git").exists():
-        pytest.skip("Git repository metadata (.git) is not available")
-    try:
-        res = subprocess.run(
-            ["git", "rev-parse", "--is-shallow-repository"],
-            cwd=_REPO_ROOT,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-    except FileNotFoundError:
-        pytest.skip("git executable is not available")
-    if res.returncode != 0:
-        pytest.skip(f"Unable to query git repository: {res.stderr.strip()}")
-    if res.stdout.strip().lower() == "true":
-        pytest.skip("Skipping full-history manifest check in shallow clone")
-
-
-def test_bug_catalog_manifest_covers_all_commits_and_families() -> None:
+def test_bug_catalog_manifest_covers_all_fix_commits_and_families() -> None:
     manifest = json.loads(_MANIFEST_PATH.read_text(encoding="utf-8"))
     metadata = manifest["metadata"]
     families = manifest["families"]
     commits = manifest["commits"]
 
-    assert commits, "Manifest commits map must not be empty"
-    assert families, "Manifest families map must not be empty"
-
     subsystems = {entry["subsystem"] for entry in families.values()}
+    assert len(commits) > 0
+    assert len(families) > 0
+    assert len(subsystems) > 0
     assert metadata["total_commits"] == len(commits)
     assert metadata["total_families"] == len(families)
     assert metadata["total_subsystems"] == len(subsystems)
+
+    unmapped = [
+        (sha, subject)
+        for sha, subject in _fix_commits_in_head()
+        if sha not in commits
+    ]
+    assert not unmapped, (
+        f"Found {len(unmapped)} unmapped fix commit(s) in HEAD:\n"
+        + "\n".join(f"  {sha} {subject}" for sha, subject in unmapped)
+    )
 
     seen_families: set[str] = set()
     referenced_node_ids: set[str] = set()
@@ -119,19 +164,11 @@ def test_bug_catalog_manifest_covers_all_git_fix_commits() -> None:
     _require_full_git_repo()
     commits = json.loads(_MANIFEST_PATH.read_text(encoding="utf-8"))["commits"]
 
-    res = subprocess.run(
-        ["git", "log", "--format=%H %s"],
-        cwd=_REPO_ROOT,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=True,
-    )
+    log_output = _git_stdout("log", "--format=%H %s")
     unmapped: list[tuple[str, str]] = []
-    for line in res.stdout.splitlines():
+    for line in log_output.splitlines():
         sha, _, subject = line.partition(" ")
-        if _FIX_COMMIT_RE.match(subject) and sha not in commits:
+        if _FIX_SUBJECT_RE.match(subject) and sha not in commits:
             unmapped.append((sha, subject))
 
     assert not unmapped, (
@@ -144,14 +181,7 @@ def test_bug_catalog_manifest_has_no_phantom_shas() -> None:
     _require_full_git_repo()
     commits = json.loads(_MANIFEST_PATH.read_text(encoding="utf-8"))["commits"]
 
-    res = subprocess.run(
-        ["git", "rev-list", "--all"],
-        cwd=_REPO_ROOT,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    all_shas = set(res.stdout.splitlines())
+    all_shas = set(_git_stdout("rev-list", "--all").splitlines())
     phantom_shas = sorted(sha for sha in commits if sha not in all_shas)
 
     assert not phantom_shas, (
@@ -159,3 +189,17 @@ def test_bug_catalog_manifest_has_no_phantom_shas() -> None:
         "absent from git rev-list --all:\n"
         + "\n".join(f"  {sha}" for sha in phantom_shas)
     )
+
+
+def test_catalog_coverage_fails_on_shallow_checkout(monkeypatch) -> None:
+    monkeypatch.setattr(
+        sys.modules[__name__],
+        "_git_stdout",
+        lambda *args: "true\n" if args == ("rev-parse", "--is-shallow-repository") else "",
+    )
+    try:
+        _assert_not_shallow_repo()
+    except AssertionError as exc:
+        assert "git fetch --unshallow" in str(exc)
+    else:
+        raise AssertionError("Expected shallow repository check to fail")

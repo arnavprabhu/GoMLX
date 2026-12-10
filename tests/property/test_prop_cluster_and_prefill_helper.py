@@ -6,10 +6,12 @@ from __future__ import annotations
 import hmac
 import math
 import secrets
+import signal
 import socket
 import tempfile
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -40,7 +42,9 @@ from omlx.cluster.jaccl_lease import (
     JacclCommunicatorBusyError,
     acquire_jaccl_communicator_lease,
 )
+from omlx.cluster.launch import DistributedJobSupervisor
 from omlx.cluster.liveness import check_peers
+from omlx.engine.distributed import DistributedBatchedEngine
 from omlx.cluster.planner import (
     ModelLayout,
     NodeBudget,
@@ -234,6 +238,60 @@ class JacclLeaseStateMachine(RuleBasedStateMachine):
 
 
 TestJacclLeaseStateMachine = JacclLeaseStateMachine.TestCase
+
+
+@settings(max_examples=25)
+@given(
+    phase=st.sampled_from(["ready", "starting", "stopping", "stopped", "failed"]),
+    returncode=st.one_of(
+        st.none(),
+        st.sampled_from([0, -signal.SIGTERM, -signal.SIGKILL, 1, 75]),
+    ),
+    explicit_failure=st.one_of(st.none(), st.just("rank 0 crashed")),
+)
+def test_distributed_supervisor_and_engine_ignore_exit_during_stopping(
+    phase: str,
+    returncode: int | None,
+    explicit_failure: str | None,
+) -> None:
+    supervisor = object.__new__(DistributedJobSupervisor)
+    supervisor.deployment = SimpleNamespace(
+        deployment_id="dep-prop", world_size=2, plan_hash="abc123"
+    )
+    supervisor.port = 8000
+    supervisor.process = SimpleNamespace(poll=lambda: returncode, pid=12345)
+    supervisor._phase = phase
+    supervisor._stderr = []
+    supervisor.rank_ready_events = {}
+    supervisor._failure_reason = lambda: explicit_failure
+    supervisor._runtime_failure_reason = lambda: f"distributed job exited with code {returncode}"
+
+    sup_status = supervisor.status()
+    if phase == "stopping" and explicit_failure is None:
+        assert sup_status.phase == "stopping"
+        assert sup_status.failure_reason is None
+    elif phase != "stopped" and (explicit_failure or (returncode is not None and phase != "stopping")):
+        assert sup_status.phase == "failed"
+
+    engine = object.__new__(DistributedBatchedEngine)
+    engine._runtime_failed_reason = None
+    engine._runtime_failed_logged = False
+    engine._supervisor = SimpleNamespace(
+        status=lambda: SimpleNamespace(
+            phase=phase,
+            returncode=returncode,
+            failure_reason=explicit_failure,
+        )
+    )
+    engine._mark_runtime_failed = lambda reason: setattr(engine, "_runtime_failed_reason", reason)
+
+    got_reason = engine.runtime_failed_reason
+    if explicit_failure is not None:
+        assert got_reason == explicit_failure
+    elif returncode is not None and phase != "stopping":
+        assert got_reason == f"distributed job exited with code {returncode}"
+    else:
+        assert got_reason is None
 
 
 # ---------------------------------------------------------------------------

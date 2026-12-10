@@ -33,9 +33,9 @@ from __future__ import annotations
 import logging
 
 import mlx.core as mx
+import mlx.nn as nn
 
 from omlx.patches._shared_metal import read_quantized_primitives
-import mlx.nn as nn
 
 logger = logging.getLogger(__name__)
 

@@ -15,7 +15,7 @@ pytestmark = pytest.mark.skipif(not mx.metal.is_available(), reason="requires Me
 
 @pytest.fixture
 def qmv_only(monkeypatch):
-    monkeypatch.setattr(qwen35_verify_qmm, "is_nax_available", lambda: False)
+    monkeypatch.setattr(qwen35_verify_qmm, "nax_available", lambda: False)
     monkeypatch.setattr(m1_verify_qmv, "enabled", lambda: True)
     # Pin the 5-16 row MMA route off so the sg8/qmv boundaries stay visible
     # (the MMA tests below cover it).
@@ -26,7 +26,7 @@ def qmv_only(monkeypatch):
 
 @pytest.fixture
 def qmv_off(monkeypatch):
-    monkeypatch.setattr(qwen35_verify_qmm, "is_nax_available", lambda: False)
+    monkeypatch.setattr(qwen35_verify_qmm, "nax_available", lambda: False)
     monkeypatch.setattr(m1_verify_qmv, "enabled", lambda: False)
 
 
@@ -106,7 +106,7 @@ def test_qmv_gate_follows_the_gpu_generation(monkeypatch):
 
 def test_tensor_unit_single_projection_takes_sg8_from_six_rows(qmv_off, monkeypatch):
     monkeypatch.setattr(m1_verify_mma, "enabled", lambda: False)
-    monkeypatch.setattr(qwen35_verify_qmm, "is_nax_available", lambda: True)
+    monkeypatch.setattr(qwen35_verify_qmm, "nax_available", lambda: True)
     route = qwen35_verify_qmm._verify_route
     assert [route(r, 6144, 5120, 5, 64, mx.bfloat16) for r in (4, 5, 6)] == [
         None,

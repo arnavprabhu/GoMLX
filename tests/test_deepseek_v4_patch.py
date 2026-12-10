@@ -2273,13 +2273,13 @@ class TestNaxMoEStockRouting:
 
         # Pin detection off so the block-kernel tests behave identically on
         # M5-family machines; each test overrides what it needs.
-        monkeypatch.setattr(sl, "is_nax_available", lambda: False)
+        monkeypatch.setattr(sl, "nax_available", lambda: False)
         yield
 
     def test_prefers_stock_for_prefill_route_counts_only(self, monkeypatch):
         from omlx.patches.deepseek_v4 import switch_layers as sl
 
-        monkeypatch.setattr(sl, "is_nax_available", lambda: True)
+        monkeypatch.setattr(sl, "nax_available", lambda: True)
         assert not sl._nax_prefers_stock(8)
         assert not sl._nax_prefers_stock(sl._NAX_STOCK_MIN_ROUTES - 1)
         assert sl._nax_prefers_stock(sl._NAX_STOCK_MIN_ROUTES)
