@@ -63,21 +63,18 @@ def test_dashboard_wires_snapshot_actions():
     modal = (
         root / "omlx_web/templates/dashboard/_modal_model_settings.html"
     ).read_text()
-    apply_modal = (
-        root / "omlx_web/templates/dashboard/_modal_settings_apply.html"
-    ).read_text()
     dashboard = (root / "omlx_web/templates/dashboard.html").read_text()
     en = json.loads((root / "omlx_web/i18n/en.json").read_text())
     ko = json.loads((root / "omlx_web/i18n/ko.json").read_text())
 
-    assert "dashboard/_modal_settings_apply.html" in dashboard
+    assert "dashboard/_modal_settings_apply.html" not in dashboard
     for mode in ("reset", "optimal", "recipe"):
         assert f"openSettingsApply('{mode}')" in modal
     assert "/settings/${path}`" in js
     assert "_settingsActionRequest('POST', 'reset')" in js
     assert "_settingsActionRequest('GET', 'optimal')" in js
     assert "_settingsActionRequest('POST', 'recipe'" in js
-    assert "applyOptimalCandidate(item.benchmark_id)" in apply_modal
+    assert "applyOptimalCandidate(item.benchmark_id)" in modal
     assert "by_pp" in js and "by_tg" in js
     for key in (
         "modal.model_settings.actions.reset_confirm",

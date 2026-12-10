@@ -1167,3 +1167,93 @@ class TestGoMLXSupport:
             and mid_fit.max_context == 16384
             and not mid_fit.comfortable
         )
+
+
+class TestUsableMemoryBudgetSerialization:
+    def test_active_memory_budget_reports_metal_and_static_binding(self, monkeypatch):
+        from types import SimpleNamespace
+
+        # 32 GB Mac with 75% (24 GB) Metal wired cap under balanced tier -> metal binds.
+        monkeypatch.setattr(rec._settings, "get_system_memory", lambda: 32 * 1024**3)
+        monkeypatch.setattr(rec, "get_effective_metal_cap_bytes", lambda: 24 * 1024**3)
+        mem_balanced = SimpleNamespace(
+            memory_guard_tier="balanced",
+            prefill_memory_guard=True,
+            memory_guard_custom_ceiling_gb=0,
+        )
+        budget, binding = rec.active_memory_budget(mem_balanced)
+        expected = rec.budget_for(
+            rec.memory_inputs(mem_balanced), "balanced", 24 * 1024**3
+        )
+        assert budget == expected
+        assert binding == "metal"
+
+        # Raising Metal cap above static ceiling makes static memory guard bind.
+        monkeypatch.setattr(rec, "get_effective_metal_cap_bytes", lambda: 30 * 1024**3)
+        budget_balanced_uncapped, binding_balanced_uncapped = rec.active_memory_budget(
+            mem_balanced
+        )
+        mem_safe = SimpleNamespace(
+            memory_guard_tier="safe",
+            prefill_memory_guard=True,
+            memory_guard_custom_ceiling_gb=0,
+        )
+        budget_safe, binding_safe = rec.active_memory_budget(mem_safe)
+        expected_safe = rec.budget_for(
+            rec.memory_inputs(mem_safe), "safe", 30 * 1024**3
+        )
+        assert budget_safe == expected_safe
+        assert binding_balanced_uncapped == "static"
+        assert binding_safe == "static"
+        assert budget_safe.usable < budget_balanced_uncapped.usable
+
+    def test_global_settings_response_serializes_usable_memory_fields(
+        self, monkeypatch
+    ):
+        from omlx.admin import routes
+        from omlx.settings import GlobalSettings
+
+        monkeypatch.setattr(rec._settings, "get_system_memory", lambda: 32 * 1024**3)
+        monkeypatch.setattr(rec, "get_effective_metal_cap_bytes", lambda: 24 * 1024**3)
+        settings = GlobalSettings()
+        settings.memory.memory_guard_tier = "balanced"
+        settings.memory.prefill_memory_guard = True
+
+        payload = routes._global_settings_response(settings)
+        expected_budget, expected_binding = rec.active_memory_budget(settings.memory)
+        system = payload["system"]
+        assert system["usable_memory_bytes"] == expected_budget.usable
+        assert system["usable_memory_formatted"] == routes.format_size(
+            expected_budget.usable
+        )
+        assert system["memory_ceiling_bytes"] == expected_budget.ceiling
+        assert system["memory_binding_limit"] == expected_binding
+
+    @pytest.mark.asyncio
+    async def test_hf_and_ms_recommended_use_usable_memory_bytes(self, monkeypatch):
+        from omlx.admin import routes
+        from omlx.admin.hf_downloader import HFDownloader
+        from omlx.admin.ms_downloader import MSDownloader
+        from omlx.settings import GlobalSettings
+
+        monkeypatch.setattr(rec._settings, "get_system_memory", lambda: 32 * 1024**3)
+        monkeypatch.setattr(rec, "get_effective_metal_cap_bytes", lambda: 24 * 1024**3)
+        settings = GlobalSettings()
+        settings.memory.memory_guard_tier = "balanced"
+        settings.memory.prefill_memory_guard = True
+        expected_usable, _ = rec.active_memory_budget(settings.memory)
+
+        monkeypatch.setattr(routes, "_get_global_settings", lambda: settings)
+        monkeypatch.setattr(routes, "_hf_downloader", object())
+        monkeypatch.setattr(routes, "_ms_downloader", object())
+
+        hf_mock = AsyncMock(return_value={"trending": [], "popular": []})
+        ms_mock = AsyncMock(return_value={"trending": [], "popular": []})
+        monkeypatch.setattr(HFDownloader, "get_recommended_models", hf_mock)
+        monkeypatch.setattr(MSDownloader, "get_recommended_models", ms_mock)
+
+        await routes.get_recommended_models(is_admin=True)
+        await routes.get_ms_recommended_models(is_admin=True)
+
+        assert hf_mock.await_args.kwargs["max_memory_bytes"] == expected_usable.usable
+        assert ms_mock.await_args.kwargs["max_memory_bytes"] == expected_usable.usable

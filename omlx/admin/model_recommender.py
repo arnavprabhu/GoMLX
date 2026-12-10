@@ -325,6 +325,15 @@ def memory_inputs(memory_settings: Any) -> MemoryInputs:
     )
 
 
+def active_memory_budget(memory_settings: Any) -> tuple[Budget, str]:
+    """Return the active (Budget, binding_limit) for the current memory settings."""
+    memory = memory_inputs(memory_settings)
+    budget = budget_for(memory, memory.tier, memory.metal_cap)
+    static = _static_ceiling(memory, memory.tier)
+    metal_binds = memory.guard_enabled and 0 < budget.metal_cap < static
+    return budget, "metal" if metal_binds else "static"
+
+
 def memory_scenarios(memory: MemoryInputs) -> dict[str, Budget]:
     """Budgets now, with the aggressive tier, with a raised wired limit, and both."""
 

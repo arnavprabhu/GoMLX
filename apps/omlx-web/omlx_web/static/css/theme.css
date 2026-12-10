@@ -358,3 +358,15 @@ select:not([multiple]):not([size]):not(.select-chevron-custom) {
 [data-theme="dark"] select:not([multiple]):not([size]):not(.select-chevron-custom) {
     background-image: url("data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='16'%20height='16'%20viewBox='0%200%2024%2024'%20fill='none'%20stroke='%23a1a1aa'%20stroke-width='2'%20stroke-linecap='round'%20stroke-linejoin='round'%3E%3Cpath%20d='m6%209%206%206%206-6'/%3E%3C/svg%3E");
 }
+
+/* Unified keyboard focus indicator (WCAG 2.4.7, 1.4.11, 2.4.11).
+   !important so the keyboard outline outranks Tailwind's .focus\:outline-none:focus
+   utility, whose higher specificity would otherwise always win. */
+:focus:not(:focus-visible) {
+    outline: none;
+}
+:focus-visible {
+    outline: 2px solid var(--focus-ring-color) !important;
+    outline-offset: 2px;
+    scroll-margin-top: calc(var(--dashboard-topbar-height, 5rem) + var(--dashboard-subtabs-height, 0px) + 1rem);
+}
