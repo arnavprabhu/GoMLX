@@ -459,7 +459,16 @@ def _shared_gate_up_kernel():
     return get_or_compile_kernel(
         _KERNEL_CACHE,
         "glm5_moe_shared_gate_up_swiglu",
-        ["x", "limit", "sh_gate_w", "sh_gate_s", "sh_gate_b", "sh_up_w", "sh_up_s", "sh_up_b"],
+        [
+            "x",
+            "limit",
+            "sh_gate_w",
+            "sh_gate_s",
+            "sh_gate_b",
+            "sh_up_w",
+            "sh_up_s",
+            "sh_up_b",
+        ],
         ["out"],
         _SHARED_GATE_UP_SOURCE,
         header=_QMV_HEADER,

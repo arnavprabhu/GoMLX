@@ -55,7 +55,9 @@ def _is_local_nax_wrapper(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
     # Pattern 1: try/except wrapping is_nax_available (returning or assigning False).
     for node in ast.walk(fn):
         if isinstance(node, ast.Try):
-            try_calls = {_call_name(n) for n in ast.walk(node) if isinstance(n, ast.Call)}
+            try_calls = {
+                _call_name(n) for n in ast.walk(node) if isinstance(n, ast.Call)
+            }
             if "is_nax_available" in try_calls:
                 return True
 
@@ -67,10 +69,7 @@ def _is_local_nax_wrapper(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
         + (1 if fn.args.vararg else 0)
         + (1 if fn.args.kwarg else 0)
     )
-    if total_args == 0 and call_names <= {"is_nax_available", "bool"}:
-        return True
-
-    return False
+    return total_args == 0 and call_names <= {"is_nax_available", "bool"}
 
 
 def _find_local_nax_wrappers(source: str, rel_path: str) -> list[tuple[str, int, str]]:
@@ -79,9 +78,10 @@ def _find_local_nax_wrappers(source: str, rel_path: str) -> list[tuple[str, int,
     tree = ast.parse(source, filename=rel_path)
     hits = []
     for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            if _is_local_nax_wrapper(node):
-                hits.append((rel_path, node.lineno, node.name))
+        if isinstance(
+            node, (ast.FunctionDef, ast.AsyncFunctionDef)
+        ) and _is_local_nax_wrapper(node):
+            hits.append((rel_path, node.lineno, node.name))
     return hits
 
 
@@ -98,13 +98,14 @@ def _find_manual_sdpa_assignments(source: str, rel_path: str) -> list[tuple[str,
                     and target.attr == "scaled_dot_product_attention"
                 ):
                     hits.append((rel_path, node.lineno))
-        elif isinstance(node, ast.Call) and _call_name(node) == "setattr":
-            if (
-                len(node.args) >= 2
-                and isinstance(node.args[1], ast.Constant)
-                and node.args[1].value == "scaled_dot_product_attention"
-            ):
-                hits.append((rel_path, node.lineno))
+        elif (
+            isinstance(node, ast.Call)
+            and _call_name(node) == "setattr"
+            and len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant)
+            and node.args[1].value == "scaled_dot_product_attention"
+        ):
+            hits.append((rel_path, node.lineno))
     return hits
 
 
@@ -117,7 +118,9 @@ def test_no_inline_mpp_headers_in_patches():
     violations = []
     for path, rel_path in _iter_patch_files():
         violations.extend(_find_inline_mpp_headers(path.read_text(), rel_path))
-    assert violations == [], f"Inline MPP headers found outside _shared_metal.py: {violations}"
+    assert (
+        violations == []
+    ), f"Inline MPP headers found outside _shared_metal.py: {violations}"
 
 
 def test_no_local_nax_available_wrappers_in_patches():
@@ -131,13 +134,17 @@ def test_no_manual_sdpa_monkeypatching_in_patches():
     violations = []
     for path, rel_path in _iter_patch_files():
         violations.extend(_find_manual_sdpa_assignments(path.read_text(), rel_path))
-    assert violations == [], f"Direct scaled_dot_product_attention assignment found: {violations}"
+    assert (
+        violations == []
+    ), f"Direct scaled_dot_product_attention assignment found: {violations}"
 
 
 def test_ast_guardrails_catch_synthetic_bypasses():
     fake_path = "omlx/patches/synthetic_bypass.py"
 
-    mpp_src = '_H = "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>"\n'
+    mpp_src = (
+        '_H = "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>"\n'
+    )
     assert _find_inline_mpp_headers(mpp_src, fake_path) == [(fake_path, 1)]
 
     nax_try_src = (
@@ -150,17 +157,18 @@ def test_ast_guardrails_catch_synthetic_bypasses():
     )
     assert _find_local_nax_wrappers(nax_try_src, fake_path) == [(fake_path, 1, "check")]
 
-    nax_zero_arg_src = (
-        "def _on_nax():\n"
-        "    return bool(is_nax_available())\n"
-    )
-    assert _find_local_nax_wrappers(nax_zero_arg_src, fake_path) == [(fake_path, 1, "_on_nax")]
+    nax_zero_arg_src = "def _on_nax():\n" "    return bool(is_nax_available())\n"
+    assert _find_local_nax_wrappers(nax_zero_arg_src, fake_path) == [
+        (fake_path, 1, "_on_nax")
+    ]
 
     sdpa_attr_src = "mlx_base.scaled_dot_product_attention = patched\n"
     assert _find_manual_sdpa_assignments(sdpa_attr_src, fake_path) == [(fake_path, 1)]
 
     sdpa_setattr_src = 'setattr(mod, "scaled_dot_product_attention", patched)\n'
-    assert _find_manual_sdpa_assignments(sdpa_setattr_src, fake_path) == [(fake_path, 1)]
+    assert _find_manual_sdpa_assignments(sdpa_setattr_src, fake_path) == [
+        (fake_path, 1)
+    ]
 
 
 @pytest.mark.parametrize("rel_path", MIGRATED_METAL_KERNEL_FILES)
@@ -171,11 +179,16 @@ def test_migrated_files_use_get_or_compile_kernel(rel_path):
     helper_calls = 0
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
-            if isinstance(node.func, ast.Attribute) and node.func.attr == "metal_kernel":
+            if (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr == "metal_kernel"
+            ):
                 direct_calls.append(node.lineno)
             elif _call_name(node) == "get_or_compile_kernel":
                 helper_calls += 1
-    assert direct_calls == [], f"{rel_path} still calls metal_kernel directly at {direct_calls}"
+    assert (
+        direct_calls == []
+    ), f"{rel_path} still calls metal_kernel directly at {direct_calls}"
     assert helper_calls > 0, f"{rel_path} does not call get_or_compile_kernel"
 
 
@@ -318,11 +331,15 @@ def test_turboquant_install_sdpa_hook_preserves_vlm_delegate(monkeypatch):
         )
 
         assert (
-            fake_mlx_lm_base.scaled_dot_product_attention("q_lm", "k", "v", None, 0.5, None)
+            fake_mlx_lm_base.scaled_dot_product_attention(
+                "q_lm", "k", "v", None, 0.5, None
+            )
             == "lm-result"
         )
         assert (
-            fake_mlx_vlm_base.scaled_dot_product_attention("q_vlm", "k", "v", None, 0.25, None)
+            fake_mlx_vlm_base.scaled_dot_product_attention(
+                "q_vlm", "k", "v", None, 0.25, None
+            )
             == "vlm-result"
         )
         assert lm_calls == [("q_lm", 0.5)]
