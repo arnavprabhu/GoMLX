@@ -1081,6 +1081,35 @@ def test_sym_full_gram_cd_refit_and_sensitivity_planner():
     assert plan["w_sensitive"] > plan["w_easy"]
 
 
+def test_unpack_sym_codes_rejects_unsupported_bits_and_planner_skips_them():
+    from omlx.sym_block_int import _unpack_sym_codes, plan_sym_bits_by_sensitivity
+
+    packed = mx.zeros((2, 4), dtype=mx.uint32)
+    for bits in (2, 3, 5, 14):
+        with pytest.raises(ValueError, match=f"unsupported bits={bits}"):
+            _unpack_sym_codes(packed, bits)
+    assert _unpack_sym_codes(mx.zeros((1, 4), dtype=mx.uint32), 4).shape == (1, 32)
+
+    class _TinyModel(nn.Module):
+        def __init__(self, switch_bits: int):
+            super().__init__()
+            self.dense = nn.Linear(128, 4, bias=False)
+            self.switch = SymSwitchLinear(
+                128, 4, 2, bits=switch_bits, hadamard=False, dtype=mx.bfloat16
+            )
+
+    h_id = mx.eye(128, dtype=mx.float32)[None]
+    for switch_bits in (3, 5):
+        plan = plan_sym_bits_by_sensitivity(
+            _TinyModel(switch_bits),
+            {"dense": h_id, "switch": h_id},
+            target_bpw=5.0,
+            hadamard=False,
+        )
+        assert set(plan) == {"dense"}
+        assert plan["dense"] in (4, 6, 8)
+
+
 @requires_sym_kernels
 def test_sym_switch_glu_decode_shares_fwht_across_up_and_gate():
     from unittest.mock import patch
