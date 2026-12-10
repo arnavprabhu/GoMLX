@@ -2077,11 +2077,14 @@ def _strip_synthetic_think_prefix(chunk_text: str, think_tag: str) -> str:
 
 def _resolve_thinking_budget(request, model_id: str | None) -> int | None:
     """Resolve thinking budget: request param > model settings > None."""
+    thinking = getattr(request, "thinking", None)
+    if getattr(thinking, "type", None) == "disabled":
+        return None
     # Check request-level override (OpenAI format)
     req_budget = getattr(request, "thinking_budget", None)
     # For Anthropic: check thinking.budget_tokens
-    if req_budget is None and hasattr(request, "thinking") and request.thinking:
-        req_budget = getattr(request.thinking, "budget_tokens", None)
+    if req_budget is None and thinking:
+        req_budget = getattr(thinking, "budget_tokens", None)
     if req_budget is not None:
         return req_budget
     ms = get_model_settings_for_request(model_id)
@@ -5497,12 +5500,11 @@ def _merge_chat_template_kwargs(
     # kwarg is True.  Set it before grammar compilation, which reads the
     # thinking state to build the reasoning phase.
     thinking_budget = _resolve_thinking_budget(request, request.model)
-    if (
-        thinking_budget is not None
-        and thinking_budget > 0
-        and "enable_thinking" not in merged_ct_kwargs
-    ):
-        merged_ct_kwargs["enable_thinking"] = True
+    if thinking_budget is not None and "enable_thinking" not in merged_ct_kwargs:
+        if thinking_budget > 0:
+            merged_ct_kwargs["enable_thinking"] = True
+        elif thinking_budget == 0:
+            merged_ct_kwargs["enable_thinking"] = False
     return merged_ct_kwargs, thinking_budget
 
 
@@ -8062,16 +8064,15 @@ async def _prepare_anthropic_prompt(
     # Detect and strip partial mode at the API boundary — exactly once.
     is_partial = detect_and_strip_partial(messages)
 
-    # Auto-set enable_thinking in chat template kwargs when a positive thinking
-    # budget is active but enable_thinking was not already set (e.g. via
-    # the Anthropic thinking.type field above or model settings).
+    # Auto-set enable_thinking in chat template kwargs when a thinking budget
+    # is active but enable_thinking was not already set (e.g. via the
+    # Anthropic thinking.type field above or model settings).
     thinking_budget = _resolve_thinking_budget(request, request.model)
-    if (
-        thinking_budget is not None
-        and thinking_budget > 0
-        and "enable_thinking" not in merged_ct_kwargs
-    ):
-        merged_ct_kwargs["enable_thinking"] = True
+    if thinking_budget is not None and "enable_thinking" not in merged_ct_kwargs:
+        if thinking_budget > 0:
+            merged_ct_kwargs["enable_thinking"] = True
+        elif thinking_budget == 0:
+            merged_ct_kwargs["enable_thinking"] = False
 
     _apply_preserve_thinking_default(resolved_model, merged_ct_kwargs)
 
