@@ -82,6 +82,11 @@ make install                # Installs server + web UI + native M5 NAX kernels (
 # Start the server (OpenAI & Anthropic APIs on http://localhost:8000, Web UI at /admin)
 omlx serve --model-dir ~/.omlx/models
 
+# Manage and chat with models over the running server API
+omlx pull mlx-community/Qwen3-8B-4bit
+omlx ls
+omlx run Qwen3-8B-4bit "Hello!"
+
 # Quantize any local BF16/FP16 model into GoMLX format
 omlx quantize /path/to/model ~/.omlx/models/my-model-4bpw --preset v4_4bpw --hessian-refine
 ```
@@ -182,7 +187,19 @@ omlx serve --model-dir ~/models --paged-ssd-cache-dir ~/.omlx/cache
 omlx serve --model-dir ~/models --host 0.0.0.0 --api-key SECRET
 omlx serve --model-dir ~/models --mcp-config mcp.json        # MCP tools
 omlx quantize /src /dst --preset v4_4bpw --hessian-refine    # GoMLX V4 quantization
+
+# Model management over the running server API (all accept --host, --port, --api-key)
+omlx ls                                                      # List discovered models (--json)
+omlx ps                                                      # Show loaded models & active requests (--json)
+omlx pull mlx-community/Qwen3-8B-4bit                        # Download from HuggingFace (--source ms for ModelScope)
+omlx load Qwen3-8B-4bit                                      # Load a model into memory
+omlx unload Qwen3-8B-4bit                                    # Unload a model from memory
+omlx rm Qwen3-8B-4bit --yes                                  # Delete a model from disk via the server
+omlx run Qwen3-8B-4bit                                       # Interactive streaming chat (/clear, /exit)
+omlx run Qwen3-8B-4bit "Summarize this"                      # One-shot prompt (also supports piped stdin)
 ```
+
+> **Local browser auth:** Unauthenticated loopback access only allows non-browser local requests (no `Origin` header) and same-origin requests from the server's own host and port; third-party browser UIs running on a different origin or local port (such as `http://localhost:3000`) must configure and send an API key.
 
 ### Build & Test (`make`)
 

@@ -190,22 +190,30 @@ class TestPostCommitPrefillMemorySurface:
 
 
 class TestJsonResponseOrKeepaliveFastPath:
-    """Regression for the bug where a request aborted mid-prefill by the
-    memory guard still reported HTTP 200: ``_with_json_keepalive`` yields a
-    keepalive space (committing the ASGI response to whatever status
-    ``StreamingResponse`` was built with, always 200) before it knows the
-    wrapped task will fail. ``_json_response_or_keepalive`` races the task
-    against a short grace period so fast failures -- the common case for a
-    memory-guard rejection -- get a real status code instead.
+    """Verify ``_json_response_or_keepalive`` in both default ``"off"`` mode
+    and opt-in ``"space"`` keepalive mode.
     """
 
     class _Request:
         async def is_disconnected(self):
             return False
 
-    @pytest.mark.asyncio
-    async def test_fast_failure_returns_400_not_200(self):
+    @staticmethod
+    def _enable_space_mode(monkeypatch):
+        from omlx.settings import GlobalSettings
         import omlx.server as srv
+
+        settings = GlobalSettings()
+        settings.server.json_keepalive_mode = "space"
+        monkeypatch.setattr(srv._server_state, "global_settings", settings)
+
+    @pytest.mark.asyncio
+    async def test_fast_failure_returns_400_not_200(self, monkeypatch):
+        import json
+
+        import omlx.server as srv
+
+        self._enable_space_mode(monkeypatch)
 
         async def _raise_fast():
             raise PrefillMemoryExceededError(
@@ -217,8 +225,6 @@ class TestJsonResponseOrKeepaliveFastPath:
 
         resp = await srv._json_response_or_keepalive(self._Request(), _raise_fast())
         assert resp.status_code == 400
-        import json
-
         body = json.loads(resp.body)
         assert body["error"]["code"] == "prefill_memory_exceeded"
         assert body["error"]["estimated_bytes"] == 123
@@ -237,8 +243,12 @@ class TestJsonResponseOrKeepaliveFastPath:
         assert resp.body == b'{"ok": true}'
 
     @pytest.mark.asyncio
-    async def test_fast_failure_releases_lease(self):
+    @pytest.mark.parametrize("mode", ["off", "space"])
+    async def test_fast_failure_releases_lease(self, mode, monkeypatch):
         import omlx.server as srv
+
+        if mode == "space":
+            self._enable_space_mode(monkeypatch)
 
         released = []
 
@@ -252,20 +262,29 @@ class TestJsonResponseOrKeepaliveFastPath:
                 request_id="req-lease",
             )
 
-        resp = await srv._json_response_or_keepalive(
-            self._Request(), _raise_fast(), lease=_FakeLease()
-        )
-        assert resp.status_code == 400
+        if mode == "off":
+            with pytest.raises(PrefillMemoryExceededError):
+                await srv._json_response_or_keepalive(
+                    self._Request(), _raise_fast(), lease=_FakeLease()
+                )
+        else:
+            resp = await srv._json_response_or_keepalive(
+                self._Request(), _raise_fast(), lease=_FakeLease()
+            )
+            assert resp.status_code == 400
         assert released == [True]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", ["off", "space"])
     async def test_grace_period_cancellation_drains_task_before_releasing_lease(
-        self, monkeypatch
+        self, mode, monkeypatch
     ):
         import asyncio
 
         import omlx.server as srv
 
+        if mode == "space":
+            self._enable_space_mode(monkeypatch)
         monkeypatch.setattr(srv, "_JSON_KEEPALIVE_GRACE_S", 10.0)
         started = asyncio.Event()
         child_cancelled = asyncio.Event()
@@ -303,6 +322,7 @@ class TestJsonResponseOrKeepaliveFastPath:
 
         import omlx.server as srv
 
+        self._enable_space_mode(monkeypatch)
         monkeypatch.setattr(srv, "_JSON_KEEPALIVE_GRACE_S", 0.01)
 
         async def _raise_slow():
@@ -314,10 +334,210 @@ class TestJsonResponseOrKeepaliveFastPath:
 
         resp = await srv._json_response_or_keepalive(self._Request(), _raise_slow())
         assert isinstance(resp, srv.StreamingResponse)
-        # A task still running past the grace period necessarily commits to
-        # 200 once the stream starts -- this is the acknowledged, unfixable
-        # remainder of the bug for genuinely long-running failures.
         assert resp.status_code == 200
+
+    @pytest.mark.asyncio
+    async def test_off_mode_disconnect_cancels_task_and_releases_lease(
+        self, monkeypatch
+    ):
+        import asyncio
+
+        import omlx.server as srv
+
+        started = asyncio.Event()
+        child_cancelled = asyncio.Event()
+        released = []
+
+        class _DisconnectingRequest:
+            def __init__(self):
+                self.checks = 0
+
+            async def is_disconnected(self):
+                self.checks += 1
+                return self.checks >= 1
+
+        class _FakeLease:
+            async def release(self):
+                released.append(True)
+
+        async def _slow_work():
+            started.set()
+            try:
+                await asyncio.sleep(10)
+                return '{"ok": true}'
+            except asyncio.CancelledError:
+                child_cancelled.set()
+                raise
+
+        orig_guard = srv._run_with_disconnect_guard
+
+        async def _fast_poll_guard(http_request, coro):
+            return await orig_guard(http_request, coro, poll_interval=0.01)
+
+        monkeypatch.setattr(srv, "_run_with_disconnect_guard", _fast_poll_guard)
+
+        resp = await srv._json_response_or_keepalive(
+            _DisconnectingRequest(), _slow_work(), lease=_FakeLease()
+        )
+        assert started.is_set()
+        assert child_cancelled.is_set()
+        assert released == [True]
+        assert resp.body == b""
+
+    @pytest.mark.parametrize(
+        ("exc_factory", "expected_status", "expected_code"),
+        [
+            (
+                lambda: PrefillMemoryAbortedError(
+                    message="aborted mid-prefill",
+                    request_id="req-abort",
+                    estimated_bytes=2048,
+                    limit_bytes=1024,
+                ),
+                400,
+                "prefill_memory_aborted",
+            ),
+            (
+                lambda: __import__(
+                    "omlx.exceptions", fromlist=["RequestAbortedError"]
+                ).RequestAbortedError("model unloading"),
+                409,
+                None,
+            ),
+            (
+                lambda: __import__(
+                    "omlx.server", fromlist=["_ToolCallGenerationError"]
+                )._ToolCallGenerationError(
+                    {"message": "bad tool call", "code": "invalid_tool_call"}
+                ),
+                500,
+                "invalid_tool_call",
+            ),
+            (
+                lambda: __import__("fastapi", fromlist=["HTTPException"]).HTTPException(
+                    status_code=500, detail="upstream failure"
+                ),
+                500,
+                None,
+            ),
+        ],
+    )
+    def test_off_mode_late_errors_return_real_http_status(
+        self, exc_factory, expected_status, expected_code, monkeypatch
+    ):
+        import asyncio
+        from fastapi import FastAPI, HTTPException, Request
+        from fastapi.testclient import TestClient
+
+        import omlx.server as srv
+        from omlx.exceptions import RequestAbortedError
+
+        monkeypatch.setattr(srv, "_JSON_KEEPALIVE_GRACE_S", 0.01)
+
+        test_app = FastAPI()
+        test_app.add_exception_handler(
+            PrefillMemoryExceededError, srv.prefill_memory_exceeded_handler
+        )
+        test_app.add_exception_handler(
+            RequestAbortedError, srv.request_aborted_handler
+        )
+        test_app.add_exception_handler(HTTPException, srv.http_exception_handler)
+
+        @test_app.post("/v1/chat/completions")
+        async def _chat(request: Request):
+            async def _late_fail():
+                await asyncio.sleep(0.03)
+                raise exc_factory()
+
+            return await srv._json_response_or_keepalive(request, _late_fail())
+
+        with TestClient(test_app) as client:
+            resp = client.post("/v1/chat/completions")
+
+        assert resp.status_code == expected_status
+        body = resp.json()
+        assert body["error"]["code"] == expected_code
+        if expected_code == "prefill_memory_aborted":
+            assert body["error"]["omlx_code"] == "prefill_memory_aborted"
+            assert body["error"]["estimated_bytes"] == 2048
+            assert body["error"]["limit_bytes"] == 1024
+
+    @pytest.mark.parametrize("mode", ["off", "space"])
+    @pytest.mark.parametrize("status_code", [409, 500])
+    def test_v1_messages_late_errors_include_anthropic_wrapper(
+        self, mode, status_code, monkeypatch
+    ):
+        import asyncio
+        from fastapi import FastAPI, HTTPException, Request
+        from fastapi.testclient import TestClient
+
+        import omlx.server as srv
+        from omlx.exceptions import RequestAbortedError
+
+        if mode == "space":
+            self._enable_space_mode(monkeypatch)
+        monkeypatch.setattr(srv, "_JSON_KEEPALIVE_GRACE_S", 0.01)
+
+        test_app = FastAPI()
+        test_app.add_exception_handler(
+            RequestAbortedError, srv.request_aborted_handler
+        )
+        test_app.add_exception_handler(HTTPException, srv.http_exception_handler)
+
+        @test_app.post("/v1/messages")
+        async def _messages(request: Request):
+            async def _late_fail():
+                await asyncio.sleep(0.03)
+                if status_code == 409:
+                    raise RequestAbortedError("model unloading")
+                raise HTTPException(status_code=500, detail="boom")
+
+            return await srv._json_response_or_keepalive(request, _late_fail())
+
+        with TestClient(test_app) as client:
+            resp = client.post("/v1/messages")
+
+        assert resp.status_code == (200 if mode == "space" else status_code)
+        body = resp.json()
+        assert body["type"] == "error"
+        if status_code >= 500:
+            assert body["error"]["type"] == "api_error"
+        else:
+            assert body["error"]["type"] == "invalid_request_error"
+
+    @pytest.mark.asyncio
+    async def test_admin_settings_api_updates_json_keepalive_mode(self, monkeypatch):
+        from fastapi import HTTPException
+
+        from omlx.admin import routes as admin_routes
+        from omlx.settings import GlobalSettings
+
+        settings = GlobalSettings()
+        monkeypatch.setattr(
+            admin_routes, "_get_global_settings", lambda: settings
+        )
+        monkeypatch.setattr(settings, "save", lambda: None)
+
+        resp = await admin_routes.update_global_settings(
+            admin_routes.GlobalSettingsRequest(json_keepalive_mode="space"),
+            is_admin=True,
+        )
+        assert resp["success"] is True
+        assert settings.server.json_keepalive_mode == "space"
+        assert "json_keepalive_mode" in resp["runtime_applied"]
+        assert (
+            admin_routes._global_settings_response(settings)["server"][
+                "json_keepalive_mode"
+            ]
+            == "space"
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            await admin_routes.update_global_settings(
+                admin_routes.GlobalSettingsRequest(json_keepalive_mode="invalid"),
+                is_admin=True,
+            )
+        assert exc_info.value.status_code == 400
 
 
 class TestResponsesEndpointReaches400:

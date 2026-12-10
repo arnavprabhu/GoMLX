@@ -128,6 +128,33 @@ final class MenubarMetricTests: XCTestCase {
         XCTAssertTrue(warning.contains("lowbit, sparse_index"))
     }
 
+    func testCustomKernelsDecodesHealthEnvelopeFromAdminStats() throws {
+        let stats = try decodeStats(
+            """
+            {
+              "custom_kernels": {
+                "status": "degraded",
+                "all_available": false,
+                "available_count": 1,
+                "total_count": 3,
+                "packages": {
+                  "sparse_index": {"available": false, "import_error": "No module named '_ext'"},
+                  "attention": {"available": true, "import_error": null},
+                  "lowbit": {"available": false, "import_error": "No module named '_ext'"}
+                },
+                "missing_packages": ["lowbit", "sparse_index"]
+              }
+            }
+            """
+        )
+        XCTAssertEqual(stats.missingNativeKernels, ["lowbit", "sparse_index"])
+        XCTAssertEqual(stats.activeNativeKernelCount, 1)
+        XCTAssertEqual(stats.totalNativeKernelCount, 3)
+        let warning = try XCTUnwrap(MenubarController.nativeKernelWarningText(for: stats))
+        XCTAssertTrue(warning.contains("1/3"))
+        XCTAssertTrue(warning.contains("lowbit, sparse_index"))
+    }
+
     // MARK: - History ring buffer
 
     func testHistoryAppendCapsAtCapacityDroppingOldest() {

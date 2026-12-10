@@ -515,3 +515,78 @@ class TestParseToolCallsFromTokens:
         )
         assert tool_calls == []
         assert "maybe I should read the file" in analysis_text
+
+
+class TestAnalysisToolCallStreaming:
+    """Analysis-channel tool calls stay buffered and preserve stop signals."""
+
+    def test_analysis_tool_call_not_streamed_and_preserves_call_stop(
+        self, parser, encoding
+    ):
+        tokens = encoding.encode(
+            "<|channel|>analysis<|message|>Now need files.<|end|>"
+            "<|start|>assistant<|channel|>analysis to=functions.read code"
+            '<|message|>{"filePath": "/tmp/x.py", "offset": 1}<|call|>',
+            allowed_special="all",
+        )
+        control_texts = []
+        streamed_tokens = []
+        visible_tokens = []
+        stop_flags = []
+        for t in tokens:
+            ctrl, stream_tok, vis_tok, is_stop = parser.process_token(t)
+            if ctrl:
+                control_texts.append(ctrl)
+            if stream_tok is not None:
+                streamed_tokens.append(stream_tok)
+            if vis_tok is not None:
+                visible_tokens.append(vis_tok)
+            stop_flags.append(is_stop)
+
+        streamed_text = encoding.decode(streamed_tokens)
+        assert streamed_text == "Now need files."
+        assert "filePath" not in streamed_text
+        assert visible_tokens == []
+        assert control_texts == ["<think>\n", "</think>\n"]
+        assert stop_flags[-1] is True
+        assert not any(stop_flags[:-1])
+        assert parser.get_tool_calls() == [
+            {"name": "read", "arguments": '{"filePath": "/tmp/x.py", "offset": 1}'}
+        ]
+
+    def test_first_message_analysis_tool_call_never_opens_think_tag(
+        self, parser, encoding
+    ):
+        tokens = encoding.encode(
+            "<|channel|>analysis to=functions.read"
+            '<|message|>{"path": "a.py"}<|call|>',
+            allowed_special="all",
+        )
+        results = [parser.process_token(t) for t in tokens]
+        assert all(ctrl == "" for ctrl, _, _, _ in results)
+        assert all(st is None for _, st, _, _ in results)
+        assert all(vt is None for _, _, vt, _ in results)
+        assert results[-1][3] is True
+        assert parser.finalize() == ""
+        assert parser.get_tool_calls() == [
+            {"name": "read", "arguments": '{"path": "a.py"}'}
+        ]
+
+    def test_analysis_tool_call_return_stop_preserved(self, parser, encoding):
+        tokens = encoding.encode(
+            "<|channel|>analysis to=functions.read"
+            '<|message|>{"path": "a.py"}<|return|>',
+            allowed_special="all",
+        )
+        results = [parser.process_token(t) for t in tokens]
+        assert results[-1][3] is True
+
+    def test_regular_analysis_call_token_preserves_stop(self, parser, encoding):
+        tokens = encoding.encode(
+            "<|channel|>analysis<|message|>thinking<|call|>",
+            allowed_special="all",
+        )
+        results = [parser.process_token(t) for t in tokens]
+        assert results[-1][0] == "</think>\n"
+        assert results[-1][3] is True
+

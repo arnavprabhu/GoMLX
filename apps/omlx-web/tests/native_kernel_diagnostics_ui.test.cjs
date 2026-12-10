@@ -12,80 +12,59 @@ const engineTemplate = fs.readFileSync(path.join(webRoot, 'templates/dashboard/b
 const enI18n = JSON.parse(fs.readFileSync(path.join(webRoot, 'i18n/en.json'), 'utf8'));
 
 function makeApp() {
-    return vm.runInNewContext(dashboardJs + '\n dashboard;', {
+    let copied = null;
+    const app = vm.runInNewContext(dashboardJs + '\n dashboard;', {
         localStorage: { getItem: () => null },
         window: { t: key => enI18n[key] || key },
         console: { error() {} },
+        setTimeout: () => 0,
         URL,
     })();
+    app.copyToClipboard = (text) => { copied = text; };
+    app._getCopied = () => copied;
+    return app;
 }
 
-test('hides banner and kernel summary when custom_kernels is absent (older server)', () => {
+test('initializes custom_kernels as null and banner undismissed for older servers', () => {
     const app = makeApp();
     assert.equal(app.stats.custom_kernels, null);
-    assert.equal(app.kernelStatusSummary(), null);
-    assert.equal(app.showKernelWarningBanner(), false);
-    assert.equal(app.kernelWarningTitle(), '');
-    assert.equal(app.kernelWarningMissingText(), '');
-    assert.equal(app.kernelActiveCountText(), '');
+    assert.equal(app.kernelWarningDismissed, false);
+    assert.equal(app.kernelFixCopied, false);
 });
 
-test('hides banner and reports 5/5 active when all native kernels are available', () => {
+test('copyKernelRecoveryCommand copies recovery_command and flips kernelFixCopied', () => {
     const app = makeApp();
     app.stats.custom_kernels = {
-        attention: { available: true, import_error: null },
-        lowbit: { available: true, import_error: null },
-        oqh: { available: true, import_error: null },
-        quant_matmul: { available: true, import_error: null },
-        sparse_index: { available: true, import_error: null },
+        status: 'unavailable',
+        all_available: false,
+        available_count: 0,
+        total_count: 5,
+        missing_packages: ['attention', 'lowbit', 'oqh', 'quant_matmul', 'sparse_index'],
+        affected_model_families: ['GLM-5.2', 'MiniMax M3', 'Qwen3.5'],
+        recovery_command: 'OMLX_WITH_CUSTOM_KERNEL=1 pip install --no-build-isolation -e .',
+        packages: {
+            attention: { available: false, import_error: 'No module named _ext' },
+        },
     };
-    const summary = app.kernelStatusSummary();
-    assert.deepEqual(JSON.parse(JSON.stringify(summary)), {
-        active: 5,
-        total: 5,
-        missing: [],
-        hasMissing: false,
-    });
-    assert.equal(app.showKernelWarningBanner(), false);
-    assert.equal(app.kernelActiveCountText(), '5/5 active');
-});
 
-test('shows dismissible warning banner and missing list when native kernels are missing', () => {
-    const app = makeApp();
-    app.stats.custom_kernels = {
-        attention: { available: false, import_error: 'No module named _ext' },
-        lowbit: { available: false, import_error: 'No module named _ext' },
-        oqh: { available: true, import_error: null },
-        quant_matmul: { available: false, import_error: 'No module named _ext' },
-        sparse_index: { available: false, import_error: 'No module named _ext' },
-    };
-    const summary = app.kernelStatusSummary();
-    assert.deepEqual(JSON.parse(JSON.stringify(summary)), {
-        active: 1,
-        total: 5,
-        missing: ['attention', 'lowbit', 'quant_matmul', 'sparse_index'],
-        hasMissing: true,
-    });
-    assert.equal(app.showKernelWarningBanner(), true);
-    assert.equal(app.kernelWarningTitle(), 'Native Metal kernels missing (1/5 active)');
+    app.copyKernelRecoveryCommand();
     assert.equal(
-        app.kernelWarningMissingText(),
-        'Missing: attention, lowbit, quant_matmul, sparse_index'
+        app._getCopied(),
+        'OMLX_WITH_CUSTOM_KERNEL=1 pip install --no-build-isolation -e .'
     );
-    assert.equal(app.kernelActiveCountText(), '1/5 active');
+    assert.equal(app.kernelFixCopied, true);
 
     app.kernelWarningDismissed = true;
-    assert.equal(app.showKernelWarningBanner(), false);
+    assert.equal(app.kernelWarningDismissed, true);
 });
 
-test('templates and en.json wire banner, recovery commands, and Engine Versions row', () => {
-    assert.match(statusTemplate, /id="kernel-warning-banner"/);
-    assert.match(statusTemplate, /showKernelWarningBanner\(\)/);
-    assert.match(statusTemplate, /omlx diagnose kernels/);
-    assert.match(statusTemplate, /make kernels/);
+test('templates and en.json wire banner, copyable recovery command, and Engine Versions section', () => {
+    assert.match(statusTemplate, /data-testid="kernel-warning-banner"/);
+    assert.match(statusTemplate, /stats\.custom_kernels && !stats\.custom_kernels\.all_available && !kernelWarningDismissed/);
+    assert.match(statusTemplate, /copyKernelRecoveryCommand\(\)/);
     assert.match(statusTemplate, /kernelWarningDismissed = true/);
-    assert.match(engineTemplate, /kernelStatusSummary\(\)/);
-    assert.match(engineTemplate, /kernelActiveCountText\(\)/);
-    assert.equal(enI18n['status.engines.native_kernels'], 'Native Kernels');
-    assert.equal(enI18n['status.engines.native_kernels_active'], '{active}/{total} active');
+    assert.match(engineTemplate, /data-testid="engine-native-kernels"/);
+    assert.match(engineTemplate, /stats\.custom_kernels\.packages/);
+    assert.equal(enI18n['status.kernels.section_label'], 'Native Metal Kernels');
+    assert.equal(enI18n['status.kernels.active_count'], '{available}/{total} active');
 });

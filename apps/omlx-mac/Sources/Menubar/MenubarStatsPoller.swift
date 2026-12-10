@@ -57,6 +57,26 @@ final class MenubarStatsPoller {
             case customKernels    = "custom_kernels"
         }
 
+        private struct CustomKernelHealthEnvelope: Decodable {
+            let packages: [String: CustomKernelStatus]
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            totalPromptTokens = try container.decodeIfPresent(Int.self, forKey: .totalPromptTokens)
+            totalCachedTokens = try container.decodeIfPresent(Int.self, forKey: .totalCachedTokens)
+            cacheEfficiency = try container.decodeIfPresent(Double.self, forKey: .cacheEfficiency)
+            avgPrefillTps = try container.decodeIfPresent(Double.self, forKey: .avgPrefillTps)
+            avgGenerationTps = try container.decodeIfPresent(Double.self, forKey: .avgGenerationTps)
+            totalRequests = try container.decodeIfPresent(Int.self, forKey: .totalRequests)
+            activeModels = try container.decodeIfPresent(ActiveModels.self, forKey: .activeModels)
+            if let envelope = try? container.decodeIfPresent(CustomKernelHealthEnvelope.self, forKey: .customKernels) {
+                customKernels = envelope.packages
+            } else {
+                customKernels = try container.decodeIfPresent([String: CustomKernelStatus].self, forKey: .customKernels)
+            }
+        }
+
         struct CustomKernelStatus: Codable, Sendable, Equatable {
             let available: Bool
             let importError: String?

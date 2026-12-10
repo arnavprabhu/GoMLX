@@ -23,13 +23,31 @@
                 </div>
             </div>
         </template>
-        <div x-show="kernelStatusSummary()" x-cloak class="flex items-center justify-between px-6 py-4">
-            <label class="text-sm text-neutral-700 font-medium">{{ t('status.engines.native_kernels') }}</label>
-            <div class="flex items-center gap-2">
-                <code class="px-3 py-1.5 rounded-lg text-sm font-mono"
-                      :class="kernelStatusSummary()?.hasMissing ? 'bg-amber-50 border border-amber-200 text-amber-900' : 'bg-neutral-50 text-neutral-700'"
-                      x-text="kernelActiveCountText()"></code>
+    </div>
+    <!-- Native Metal Kernels status -->
+    <template x-if="stats.custom_kernels">
+        <div class="border-t border-neutral-200" data-testid="engine-native-kernels">
+            <div class="flex items-center justify-between px-6 py-3 bg-neutral-50 border-b border-neutral-100">
+                <span class="text-xs font-semibold uppercase tracking-wider text-neutral-600">{{ t('status.kernels.section_label') }}</span>
+                <span class="badge gap-1"
+                      :class="stats.custom_kernels.all_available ? 'bg-green-50 text-green-700 border-green-200' : 'bg-amber-50 text-amber-700 border-amber-200'"
+                      data-testid="engine-native-kernels-summary">
+                    <span class="w-1.5 h-1.5 rounded-full"
+                          :class="stats.custom_kernels.all_available ? 'bg-green-500' : 'bg-amber-600'"></span>
+                    <span x-text="window.t('status.kernels.active_count').replace('{available}', stats.custom_kernels.available_count ?? 0).replace('{total}', stats.custom_kernels.total_count ?? 5)"></span>
+                </span>
+            </div>
+            <div class="divide-y divide-neutral-100">
+                <template x-for="[pkgName, pkg] in Object.entries(stats.custom_kernels.packages || {})" :key="pkgName">
+                    <div class="flex items-center justify-between px-6 py-2.5">
+                        <code class="text-xs font-mono text-neutral-700" x-text="pkgName"></code>
+                        <span class="px-2.5 py-0.5 rounded-full text-xs font-medium border"
+                              :class="pkg.available ? 'bg-green-50 text-green-700 border-green-200' : 'bg-amber-50 text-amber-700 border-amber-200'"
+                              :title="pkg.import_error || ''"
+                              x-text="pkg.available ? window.t('status.kernels.status_ok') : window.t('status.kernels.status_missing')"></span>
+                    </div>
+                </template>
             </div>
         </div>
-    </div>
+    </template>
 </div>

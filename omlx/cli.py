@@ -61,6 +61,7 @@ def _has_cli_overrides(args) -> bool:
         "host",
         "log_level",
         "sse_keepalive_mode",
+        "json_keepalive_mode",
         "max_audio_upload_size",
         "max_image_upload_size",
         "max_image_side_length",
@@ -263,6 +264,8 @@ def serve_command(args):
     else:
         print(f"\033[33m└─ Version: {__version__}\033[0m")
     print()
+
+    _print_startup_kernel_warning()
 
     # Initialize global settings first (to get log_level from file if not specified)
     settings = init_settings(base_path=args.base_path, cli_args=args)
@@ -546,21 +549,6 @@ def serve_command(args):
             global_settings=settings,
         )
         latest_transformers(settings.base_path).finish_boot()
-
-        from .custom_kernels import native_kernel_status
-
-        kernel_status = native_kernel_status()
-        missing_kernels = [
-            name for name, info in kernel_status.items() if not info.get("available")
-        ]
-        if missing_kernels:
-            active_count = len(kernel_status) - len(missing_kernels)
-            print(
-                f"Warning: Native Metal kernels missing ({active_count}/{len(kernel_status)} active): "
-                f"{', '.join(missing_kernels)}. "
-                "GLM-5.2, MiniMax M3, and Qwen3.5 may fall back to slower generic paths (up to 30x slower prefill). "
-                "Run 'omlx diagnose kernels' for details, 'make kernels' to rebuild, or install the official DMG."
-            )
 
         for h in http_hosts:
             print(f"Starting server at http://{bracket_host(h)}:{settings.server.port}")
@@ -1059,35 +1047,140 @@ def diagnose_menubar() -> int:
     return 0
 
 
-def diagnose_kernels() -> int:
-    """Inspect native custom Metal kernel availability and print recovery steps."""
-    from .custom_kernels import native_kernel_status
+def _print_startup_kernel_warning() -> None:
+    """Print a non-blocking startup warning when any native Metal kernel is unavailable."""
+    try:
+        from .custom_kernels import native_kernel_health
 
-    status = native_kernel_status()
-    missing = [name for name, info in status.items() if not info.get("available")]
-    active = len(status) - len(missing)
+        health = native_kernel_health()
+    except Exception:  # noqa: BLE001 - preflight must never block server startup
+        return
 
-    print(f"Native Metal kernels ({active}/{len(status)} active):")
-    for name, info in status.items():
-        if info.get("available"):
-            print(f"  [ok] {name}")
+    if health.get("all_available"):
+        return
+
+    missing = health.get("missing_packages") or []
+    families = health.get("affected_model_families") or []
+    recovery_cmd = health.get("recovery_command") or ""
+    install_method = health.get("install_method") or "pip"
+
+    print(
+        "\033[33m⚠ Native Metal custom kernels are missing "
+        f"({health.get('available_count', 0)}/{health.get('total_count', 0)} active)\033[0m"
+    )
+    if missing:
+        print(f"  Missing packages: {', '.join(missing)}")
+    if families:
+        print(f"  Affected families: {', '.join(families)} (up to 30x slower fallback; sym_block_int disabled)")
+    if recovery_cmd:
+        print(f"  Fix ({install_method}): {recovery_cmd}")
+    print("  Details: omlx diagnose kernels")
+    print()
+
+
+def _probe_metal_toolchain() -> dict[str, object]:
+    """Probe whether the Metal compiler is available via `xcrun -f metal`."""
+    import subprocess
+
+    try:
+        proc = subprocess.run(
+            ["xcrun", "-f", "metal"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+    except FileNotFoundError:
+        return {
+            "available": False,
+            "path": None,
+            "error": "xcrun not found (Xcode / macOS Metal toolchain unavailable)",
+        }
+    except subprocess.TimeoutExpired:
+        return {
+            "available": False,
+            "path": None,
+            "error": "xcrun -f metal timed out",
+        }
+    except OSError as exc:
+        return {
+            "available": False,
+            "path": None,
+            "error": str(exc),
+        }
+
+    stdout = (proc.stdout or "").strip()
+    stderr = (proc.stderr or "").strip()
+    if proc.returncode == 0 and stdout:
+        return {
+            "available": True,
+            "path": stdout,
+            "error": None,
+        }
+    return {
+        "available": False,
+        "path": None,
+        "error": stderr or f"xcrun -f metal exited with code {proc.returncode}",
+    }
+
+
+def diagnose_kernels(as_json: bool = False) -> int:
+    """Check native Metal kernel availability, Metal toolchain presence, and print recovery steps."""
+    import json
+
+    from .custom_kernels import NATIVE_KERNEL_PACKAGES, native_kernel_health
+
+    health = native_kernel_health()
+    metal = _probe_metal_toolchain()
+
+    report = {
+        **health,
+        "metal_toolchain": metal,
+    }
+
+    if as_json:
+        print(json.dumps(report, indent=2))
+        return 0 if health["all_available"] else 1
+
+    print("oMLX native Metal kernel diagnostics")
+    print(
+        f"Status:          {health['status']} "
+        f"({health['available_count']}/{health['total_count']} packages active)"
+    )
+    print(f"Install method:  {health['install_method']}")
+    if metal["available"]:
+        print(f"Metal toolchain: OK ({metal['path']})")
+    else:
+        print(f"Metal toolchain: MISSING ({metal['error']})")
+    print()
+    print("Kernel packages:")
+    packages = health.get("packages") or {}
+    for name in NATIVE_KERNEL_PACKAGES:
+        pkg = packages.get(name) or {}
+        if pkg.get("available"):
+            print(f"  [OK]      {name}")
         else:
-            err = info.get("import_error") or "unavailable"
-            print(f"  [missing] {name}: {err}")
+            err = pkg.get("import_error") or "unavailable"
+            print(f"  [MISSING] {name} — {err}")
 
-    if not missing:
-        print("All native Metal kernels are available.")
-        return 0
+    if not health["all_available"]:
+        print()
+        families = health.get("affected_model_families") or []
+        if families:
+            print(f"Affected model families: {', '.join(families)}")
+        print(f"Recovery command ({health['install_method']}):")
+        print(f"  {health['recovery_command']}")
+        steps = health.get("recovery_steps") or []
+        if steps:
+            print()
+            print("Next steps:")
+            for idx, step in enumerate(steps, 1):
+                print(f"  {idx}. {step}")
+        return 1
 
     print()
-    print(
-        f"Missing native kernels: {', '.join(missing)}. "
-        "GLM-5.2, MiniMax M3, and Qwen3.5 will fall back to slower generic paths (up to 30x slower prefill)."
-    )
-    print("Recovery steps:")
-    print("  1. Rebuild from source (requires full Xcode): make kernels")
-    print("  2. Or install the official DMG with prebuilt native kernels")
-    return 1
+    print("All native Metal custom kernel packages are active.")
+    return 0
 
 
 def diagnose_command(args) -> int:
@@ -1096,7 +1189,7 @@ def diagnose_command(args) -> int:
     if target == "menubar":
         return diagnose_menubar()
     if target == "kernels":
-        return diagnose_kernels()
+        return diagnose_kernels(as_json=bool(getattr(args, "json", False)))
     print(f"Unknown diagnose target: {target}")
     print("Available: menubar, kernels")
     return 1
@@ -1356,6 +1449,9 @@ def main():
         epilog="""
 Examples:
   omlx serve --model-dir ~/.omlx/models --port 8000
+  omlx pull mlx-community/Qwen3-8B-4bit
+  omlx ls
+  omlx run Qwen3-8B-4bit "Hello!"
   omlx quantize ~/.omlx/models/my-model ~/.omlx/models/my-model-w6s --preset w6s
   omlx launch codex --model qwen3.5
         """,
@@ -1442,6 +1538,16 @@ Example directory structure:
         "protocol-aware no-op events compatible with strict clients like "
         "OpenClaw / WorkBuddy; 'comment' emits the legacy ': keep-alive' SSE "
         "comment; 'off' disables keepalive entirely",
+    )
+    serve_parser.add_argument(
+        "--json-keepalive-mode",
+        type=str,
+        choices=["off", "space"],
+        default=None,
+        help="Non-streaming JSON keepalive mode (default: off). 'off' returns "
+        "plain JSON responses with real HTTP status codes; 'space' streams "
+        "leading whitespace after the grace period for proxies with short "
+        "read timeouts",
     )
     serve_parser.add_argument(
         "--max-audio-upload-size",
@@ -1727,8 +1833,14 @@ Example directory structure:
         choices=["menubar", "kernels"],
         help=(
             "What to diagnose. 'menubar' checks Tahoe ControlCenter visibility; "
-            "'kernels' checks native Metal kernel availability."
+            "'kernels' checks native Metal custom kernels and toolchain."
         ),
+    )
+    diagnose_parser.add_argument(
+        "--json",
+        action="store_true",
+        default=False,
+        help="Emit machine-readable JSON (for 'kernels' target)",
     )
 
     # Cluster diagnostics and planning for the first implementation slice.
@@ -1942,6 +2054,140 @@ Example directory structure:
         help="Drop multi-token prediction (MTP) head weights instead of keeping them",
     )
 
+    def _add_connection_args(subparser: argparse.ArgumentParser) -> None:
+        subparser.add_argument(
+            "--host",
+            type=str,
+            default=None,
+            help="oMLX server host (default: OMLX_HOST, settings, or 127.0.0.1)",
+        )
+        subparser.add_argument(
+            "--port",
+            type=int,
+            default=None,
+            help="oMLX server port (default: OMLX_PORT, settings, or 8000)",
+        )
+        subparser.add_argument(
+            "--api-key",
+            type=str,
+            default=None,
+            help="API key for oMLX server authentication (default: OMLX_API_KEY or settings)",
+        )
+
+    ls_parser = subparsers.add_parser(
+        "ls",
+        help="List discovered models on the running oMLX server",
+        description="List discovered models with format, size, and load state.",
+    )
+    ls_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON",
+    )
+    _add_connection_args(ls_parser)
+
+    ps_parser = subparsers.add_parser(
+        "ps",
+        help="List currently loaded or loading models and active requests",
+        description="Display loaded or loading models, memory usage, and active request counts.",
+    )
+    ps_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON",
+    )
+    _add_connection_args(ps_parser)
+
+    pull_parser = subparsers.add_parser(
+        "pull",
+        help="Download a model from HuggingFace or ModelScope via the server",
+        description="Start a model download on the running server and display live progress.",
+    )
+    pull_parser.add_argument(
+        "repo_id",
+        type=str,
+        help="Repository ID to download (e.g. mlx-community/Qwen3-8B-4bit)",
+    )
+    pull_parser.add_argument(
+        "--source",
+        choices=["hf", "ms"],
+        default="hf",
+        help="Download source: hf (HuggingFace, default) or ms (ModelScope)",
+    )
+    pull_parser.add_argument(
+        "--token",
+        type=str,
+        default="",
+        help="Optional HuggingFace or ModelScope access token",
+    )
+    _add_connection_args(pull_parser)
+
+    load_parser = subparsers.add_parser(
+        "load",
+        help="Load a model into server memory",
+        description="Manually load a discovered model into memory on the running server.",
+    )
+    load_parser.add_argument(
+        "model_id",
+        type=str,
+        help="Model ID to load",
+    )
+    _add_connection_args(load_parser)
+
+    unload_parser = subparsers.add_parser(
+        "unload",
+        help="Unload a model from server memory",
+        description="Manually unload a loaded model from memory on the running server.",
+    )
+    unload_parser.add_argument(
+        "model_id",
+        type=str,
+        help="Model ID to unload",
+    )
+    _add_connection_args(unload_parser)
+
+    rm_parser = subparsers.add_parser(
+        "rm",
+        help="Remove a downloaded model from disk via the server",
+        description="Cancel active downloads, unload if loaded, and delete a model from disk.",
+    )
+    rm_parser.add_argument(
+        "model_id",
+        type=str,
+        help="Model ID to remove",
+    )
+    rm_parser.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        help="Skip confirmation prompt",
+    )
+    _add_connection_args(rm_parser)
+
+    run_parser = subparsers.add_parser(
+        "run",
+        help="Run a one-shot prompt or interactive chat against a model",
+        description="Stream chat completions from a model in one-shot or interactive REPL mode.",
+    )
+    run_parser.add_argument(
+        "model_id",
+        type=str,
+        help="Model ID to run",
+    )
+    run_parser.add_argument(
+        "prompt",
+        nargs="?",
+        default=None,
+        help="Optional prompt for one-shot mode (omit for interactive chat)",
+    )
+    run_parser.add_argument(
+        "--system",
+        type=str,
+        default=None,
+        help="Optional system prompt",
+    )
+    _add_connection_args(run_parser)
+
     # Split launch's forwarding separator before argparse. parse_known_args()
     # inconsistently retains it when known options precede it, and stripping it
     # afterward cannot distinguish it from a separator intended for the tool.
@@ -1976,6 +2222,27 @@ Example directory structure:
             sys.exit(diagnose_command(args))
         elif args.command == "cluster":
             sys.exit(cluster_command(args))
+        elif args.command in {"ls", "ps", "pull", "load", "unload", "rm", "run"}:
+            from .cli_models import (
+                load_command,
+                ls_command,
+                ps_command,
+                pull_command,
+                rm_command,
+                run_command,
+                unload_command,
+            )
+
+            handlers = {
+                "ls": ls_command,
+                "ps": ps_command,
+                "pull": pull_command,
+                "load": load_command,
+                "unload": unload_command,
+                "rm": rm_command,
+                "run": run_command,
+            }
+            sys.exit(handlers[args.command](args))
         elif args.command == "quantize":
             sys.exit(quantize_command(args))
         else:

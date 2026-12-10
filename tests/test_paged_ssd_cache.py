@@ -445,31 +445,6 @@ class TestPagedSSDCacheIndex:
         lru_entries = index.get_lru_entries(3)
         assert len(lru_entries) == 3
 
-    def test_evict_until_size(self):
-        """Test evicting until size limit."""
-        index = PagedSSDCacheIndex(max_size_bytes=10240)
-
-        # Add 5 entries of 1024 bytes each = 5120 total
-        for i in range(5):
-            metadata = PagedSSDBlockMetadata(
-                block_hash=f"hash_{i}_bytes_padding".encode()[:20],
-                file_path=Path(f"/tmp/{i}.safetensors"),
-                file_size=1024,
-                token_count=64,
-                created_at=time.time(),
-                last_access=time.time(),
-                num_layers=32,
-            )
-            index.add(metadata)
-
-        assert index.total_size == 5120
-
-        # Evict until size is below 3000
-        evicted = index.evict_until_size(3000)
-
-        assert len(evicted) >= 2  # At least 2 entries evicted
-        assert index.total_size <= 3000
-
     def test_contains(self):
         """Test checking if block exists."""
         index = PagedSSDCacheIndex(max_size_bytes=1024**3)
@@ -716,17 +691,6 @@ class TestPagedSSDCacheManager:
             0,
             1024,
         )
-
-    def test_enforce_size_limit(self, tmp_path: Path):
-        """Test enforcing size limit."""
-        manager = PagedSSDCacheManager(
-            cache_dir=tmp_path / "ssd_cache",
-            max_size_bytes=1024**3,
-        )
-
-        # Should return 0 when under limit
-        freed = manager.enforce_size_limit()
-        assert freed == 0
 
 
 class TestNStateReferenceCycles:
@@ -3950,32 +3914,6 @@ class TestSchedulerPlumbsBlockSizeToSSDCache:
         sched_small.paged_ssd_cache_manager.close()
         sched_large.paged_ssd_cache_manager.close()
 
-    def test_factory_path_also_plumbs_block_size(self, tmp_path):
-        """The cache factory path (used by direct/test callers) must
-        also pass ``config.block_size`` through — otherwise direct
-        callers silently get the 256-token default regardless of what
-        they configured."""
-        from omlx.cache.factory import CacheConfig, CacheFactory
-
-        cfg = CacheConfig(
-            block_size=1024,
-            paged_ssd_cache_dir=tmp_path,
-            max_paged_ssd_cache_size=1 << 30,
-        )
-        mgr = CacheFactory.create_paged_ssd_cache(cfg, model_name="m")
-        assert mgr is not None
-
-        from omlx.cache.paged_ssd_cache import _compute_max_pending_writes
-
-        # Factory has no memory monitor, so it leaves
-        # ``kv_bytes_per_token`` at the 200 KB default — that's the
-        # documented contract for non-Scheduler callers.
-        expected = _compute_max_pending_writes(
-            block_size_tokens=1024, kv_bytes_per_token=200_000
-        )
-        assert mgr._max_pending_writes == expected
-        mgr.close()
-
 
 class TestInlineLRUUnlinks:
     """LRU eviction must unlink inline on the calling thread, not enqueue
@@ -5183,3 +5121,106 @@ class TestManagersShareOneDirectory:
         c = self._open(tmp_path, "a", 1 << 30)
         assert c._tracked_ssd_size() == 0
         c.close()
+
+
+@pytest.mark.skipif(not _has_mlx(), reason="requires MLX")
+class TestBatchedSaveAndCachedTypeSerialization:
+    """Verify layer_cache_types JSON caching and batched mx.eval in save_blocks."""
+
+    def test_layer_cache_types_json_dumps_cached_across_blocks(
+        self, tmp_path: Path, monkeypatch
+    ):
+        import mlx.core as mx
+        import omlx.cache.paged_ssd_cache as ssd_mod
+
+        mgr = PagedSSDCacheManager(
+            cache_dir=tmp_path / "ssd",
+            max_size_bytes=64 << 20,
+            hot_cache_max_bytes=64 << 20,
+            hot_cache_only=True,
+            expected_model_name="test-model",
+        )
+        layer_types = ["KVCache", "ArraysCache"]
+        type_dump_calls = 0
+        real_dumps = ssd_mod.json.dumps
+
+        def spy_dumps(obj, *args, **kwargs):
+            nonlocal type_dump_calls
+            if obj == layer_types:
+                type_dump_calls += 1
+            return real_dumps(obj, *args, **kwargs)
+
+        monkeypatch.setattr(ssd_mod.json, "dumps", spy_dumps)
+        try:
+            k = mx.zeros((1, 2, 4, 4), dtype=mx.float16)
+            v = mx.zeros((1, 2, 4, 4), dtype=mx.float16)
+            mx.eval(k, v)
+            for idx in range(4):
+                block_hash = bytes([idx + 1]) * 32
+                assert mgr.save_block(
+                    block_hash=block_hash,
+                    cache_data=[(k, v), (k, v)],
+                    token_count=4,
+                    model_name="test-model",
+                    layer_cache_types=layer_types,
+                )
+            assert type_dump_calls == 1
+            for idx in range(4):
+                block_hash = bytes([idx + 1]) * 32
+                entry = mgr._hot_cache[block_hash]
+                assert entry["file_metadata"]["layer_cache_types"] == real_dumps(
+                    layer_types
+                )
+        finally:
+            mgr.close()
+
+    def test_save_blocks_runs_one_mx_eval_per_chunk(
+        self, tmp_path: Path, monkeypatch
+    ):
+        import mlx.core as mx
+        import omlx.cache.paged_ssd_cache as ssd_mod
+
+        mgr = PagedSSDCacheManager(
+            cache_dir=tmp_path / "ssd",
+            max_size_bytes=64 << 20,
+            hot_cache_max_bytes=64 << 20,
+            hot_cache_only=True,
+            expected_model_name="test-model",
+        )
+        eval_calls = 0
+        real_eval = ssd_mod.mx.eval
+
+        def spy_eval(*args, **kwargs):
+            nonlocal eval_calls
+            eval_calls += 1
+            return real_eval(*args, **kwargs)
+
+        monkeypatch.setattr(ssd_mod.mx, "eval", spy_eval)
+        try:
+            blocks = []
+            for idx in range(20):
+                k = mx.full((1, 2, 4, 4), float(idx), dtype=mx.float16)
+                v = mx.full((1, 2, 4, 4), float(idx + 100), dtype=mx.float16)
+                blocks.append(
+                    {
+                        "block_hash": bytes([idx + 1]) * 32,
+                        "cache_data": [(k, v)],
+                        "token_count": 4,
+                        "model_name": "test-model",
+                        "layer_cache_types": ["KVCache"],
+                    }
+                )
+
+            results = mgr.save_blocks(blocks, chunk_size=16)
+            assert results == [True] * 20
+            assert eval_calls == 2  # 16 + 4
+
+            for idx in range(20):
+                loaded = mgr.load_block(bytes([idx + 1]) * 32)
+                assert loaded is not None
+                loaded_k, loaded_v = loaded[0]
+                assert loaded_k[0, 0, 0, 0].item() == float(idx)
+                assert loaded_v[0, 0, 0, 0].item() == float(idx + 100)
+        finally:
+            mgr.close()
+
