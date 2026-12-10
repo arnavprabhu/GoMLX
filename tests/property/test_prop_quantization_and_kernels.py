@@ -16,7 +16,8 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 import pytest
-from hypothesis import given, settings, strategies as st
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from omlx import oq
 from omlx.gguf import (
@@ -39,7 +40,6 @@ from omlx.oq import (
     validate_gemma4_assistant_pair,
 )
 from omlx.oqh.quantize import dequantize, quantize
-from omlx import oq
 from omlx.sym_block_int import (
     SymBlockLinear,
     SymSwitchLinear,
@@ -50,7 +50,6 @@ from omlx.sym_block_int import (
     pack_sym_weights,
     plan_sym_bits_by_sensitivity,
 )
-
 
 # ---------------------------------------------------------------------------
 # Family 8.1: oQ/oQh/SymBlock Quantization Plan, Sanitization & MTP Merge
@@ -616,7 +615,9 @@ def test_v2_pack_sym_weights_bounds_and_underflow_properties(
     else:
         w = (mx.random.normal((n, k), dtype=mx.float32) * scale_mag).astype(dtype)
 
-    packed, scales = pack_sym_weights(w, bits=bits, hadamard=hadamard, mse_clip=mse_clip)
+    packed, scales = pack_sym_weights(
+        w, bits=bits, hadamard=hadamard, mse_clip=mse_clip
+    )
     codes = _unpack_sym_codes(packed, bits)
     mx.eval(packed, scales, codes)
 
@@ -652,27 +653,43 @@ def test_full_k_gpu_hessian_refit_monotonicity_properties(
 ) -> None:
     mx.random.seed(seed)
     g = k // 128
-    wf = (mx.random.normal((n, g, 128), dtype=mx.float32) * 0.2)
+    wf = mx.random.normal((n, g, 128), dtype=mx.float32) * 0.2
     x_cal = mx.random.normal((16, k), dtype=mx.float32)
     h_mat = (x_cal.T @ x_cal) / 16.0 + mx.eye(k, dtype=mx.float32) * 0.05
-    H = h_mat[None]
+    h_3d = h_mat[None]
 
     qmin = -(1 << (bits - 1))
     qmax = (1 << (bits - 1)) - 1
     amax = mx.max(mx.abs(wf), axis=-1)
-    scales_f = mx.where(amax > 0, amax / float(qmax), 0.0).astype(mx.bfloat16).astype(mx.float32)
+    scales_f = (
+        mx.where(amax > 0, amax / float(qmax), 0.0)
+        .astype(mx.bfloat16)
+        .astype(mx.float32)
+    )
     inv = mx.where(scales_f > 0, 1.0 / mx.maximum(scales_f, 1e-30), 0.0)
-    q_init = mx.clip(mx.round(wf * inv[..., None]), float(qmin), float(qmax)).astype(mx.int32)
+    q_init = mx.clip(mx.round(wf * inv[..., None]), float(qmin), float(qmax)).astype(
+        mx.int32
+    )
 
     w2 = wf.reshape(n, k)
-    e0 = w2 - q_init.reshape(n, k).astype(mx.float32) * mx.repeat(scales_f, 128, axis=-1)
+    e0 = w2 - q_init.reshape(n, k).astype(mx.float32) * mx.repeat(
+        scales_f, 128, axis=-1
+    )
     obj_before = float(mx.sum((e0 @ h_mat) * e0).item())
 
     if mx.default_device() == mx.gpu:
         q_out, s_out = _hessian_refine_full_gpu(
-            wf, scales_f, q_init, H, bits, mx.bfloat16, rounds=2, refit_scales=refit_scales
+            wf,
+            scales_f,
+            q_init,
+            h_3d,
+            bits,
+            mx.bfloat16,
+            rounds=2,
+            refit_scales=refit_scales,
         )
     else:
+
         def _cpu_noop_refine(w3, u3, s64, b64, h, b, gs):
             err = mx.repeat(s64, gs, axis=-1) * u3 + mx.repeat(b64, gs, axis=-1) - w3
             obj = float(mx.sum(err * (err @ h)).item())
@@ -687,7 +704,14 @@ def test_full_k_gpu_hessian_refit_monotonicity_properties(
             patch.object(oq, "_code_refine_kernel", return_value=_cpu_noop_kernel),
         ):
             q_out, s_out = _hessian_refine_full_gpu(
-                wf, scales_f, q_init, H, bits, mx.bfloat16, rounds=2, refit_scales=refit_scales
+                wf,
+                scales_f,
+                q_init,
+                h_3d,
+                bits,
+                mx.bfloat16,
+                rounds=2,
+                refit_scales=refit_scales,
             )
 
     mx.eval(q_out, s_out)
@@ -727,14 +751,16 @@ def test_plan_sym_bits_by_sensitivity_budget_and_switch_properties(
             super().__init__()
             self.l0 = nn.Linear(k, 8, bias=False)
             self.l1 = nn.Linear(k, 16, bias=False)
-            self.sw = SwitchLinear(mx.random.normal((n_experts, 8, k), dtype=mx.bfloat16) * 0.2)
+            self.sw = SwitchLinear(
+                mx.random.normal((n_experts, 8, k), dtype=mx.bfloat16) * 0.2
+            )
 
     mx.random.seed(seed)
     model = _PropMoE()
     model.l0.weight = mx.random.normal((8, k), dtype=mx.bfloat16) * 0.3
     model.l1.weight = mx.random.normal((16, k), dtype=mx.bfloat16) * 0.05
-    H = mx.eye(k, dtype=mx.float32)[None]
-    hessians = {"l0": H, "l1": H, "sw": H}
+    h_eye = mx.eye(k, dtype=mx.float32)[None]
+    hessians = {"l0": h_eye, "l1": h_eye, "sw": h_eye}
 
     plan = plan_sym_bits_by_sensitivity(model, hessians, target_bpw, hadamard=hadamard)
     assert set(plan.keys()) == {"l0", "l1", "sw"}

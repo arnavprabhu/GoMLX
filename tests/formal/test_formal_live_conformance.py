@@ -854,14 +854,18 @@ def test_live_v2_packer_bounds_w8s_bijectivity_and_zero_dim_rejection():
         if qmm_fast.sym_int_available():
             dq = qmm_fast.sym_dequant(packed, scales, bits).astype(mx.float32)
             mx.eval(dq)
-            np.testing.assert_allclose(np.array(dq), expected.astype(np.float32), atol=1e-2)
+            np.testing.assert_allclose(
+                np.array(dq), expected.astype(np.float32), atol=1e-2
+            )
 
         # Verify qmin endpoint (e.g., -8, -32, -128) packs and unpacks losslessly.
         q_exact = mx.array(vals.astype(np.int32)[None, :], dtype=mx.int32)
         w_qmin = (q_exact.astype(mx.float32) * (1.0 - 1e-3)).astype(mx.float16)
         # With mse_clip=False, amax = |qmin|*(1-1e-3), scale = amax/qmax, so -|qmin|*(1-1e-3)/scale = -qmax;
         # use bfloat16/float16 with mse_clip=True on W4S/W6S or exact packing test for qmin in W8S.
-        p_neg, s_neg = pack_sym_weights(w_qmin, bits, hadamard=False, mse_clip=(bits < 8))
+        p_neg, s_neg = pack_sym_weights(
+            w_qmin, bits, hadamard=False, mse_clip=(bits < 8)
+        )
         c_neg = _unpack_sym_codes(p_neg, bits)
         mx.eval(p_neg, s_neg, c_neg)
         c_np = np.array(c_neg)
@@ -904,13 +908,22 @@ def test_live_inv_q23_hessian_rollback_knapsack_and_stacked_input_dims():
     wf = mx.zeros((4, 1, 128), dtype=mx.float32)
     scales_f = mx.ones((4, 1), dtype=mx.float32)
     q_init = mx.ones((4, 1, 128), dtype=mx.int32)
-    H = mx.eye(128, dtype=mx.float32)[None]
+    h_eye = mx.eye(128, dtype=mx.float32)[None]
     bad_u3 = mx.full((1, 4, 128), 15.0, dtype=mx.float32)
 
     for bad_after in (10.0, float("nan"), float("inf")):
-        with patch.object(oq, "_refine_code_block", return_value=(bad_u3, 1.0, bad_after)):
+        with patch.object(
+            oq, "_refine_code_block", return_value=(bad_u3, 1.0, bad_after)
+        ):
             q_out, s_out = _hessian_refine_full_gpu(
-                wf, scales_f, q_init, H, bits=4, scale_dtype=mx.float16, rounds=1, refit_scales=False
+                wf,
+                scales_f,
+                q_init,
+                h_eye,
+                bits=4,
+                scale_dtype=mx.float16,
+                rounds=1,
+                refit_scales=False,
             )
             mx.eval(q_out, s_out)
             np.testing.assert_array_equal(np.array(q_out), np.array(q_init))
@@ -922,7 +935,14 @@ def test_live_inv_q23_hessian_rollback_knapsack_and_stacked_input_dims():
     u3_ident = (q_ones.astype(mx.float32) - (-8.0)).reshape(1, 2, 128)
     with patch.object(oq, "_refine_code_block", return_value=(u3_ident, 1.0, 1.0)):
         _, s_refit = _hessian_refine_full_gpu(
-            wf_huge, scales_small, q_ones, H, bits=4, scale_dtype=mx.float16, rounds=1, refit_scales=True
+            wf_huge,
+            scales_small,
+            q_ones,
+            h_eye,
+            bits=4,
+            scale_dtype=mx.float16,
+            rounds=1,
+            refit_scales=True,
         )
         mx.eval(s_refit)
         assert bool(mx.all(mx.isfinite(s_refit)).item())
@@ -940,7 +960,9 @@ def test_live_inv_q23_hessian_rollback_knapsack_and_stacked_input_dims():
             self.spike = nn.Linear(128, 4, bias=False)
             self.flat = nn.Linear(128, 4, bias=False)
             self.experts = SwitchLinear(mx.ones((2, 4, 128), dtype=mx.bfloat16) * 0.1)
-            self.sym_experts = SymSwitchLinear(128, 4, 2, bits=4, hadamard=False, dtype=mx.bfloat16)
+            self.sym_experts = SymSwitchLinear(
+                128, 4, 2, bits=4, hadamard=False, dtype=mx.bfloat16
+            )
 
     model = _TinyMoEModel()
     # Build a single-element spike per row so rms*0.10 (6-bit) clips more severely than rms*0.35 (4-bit),
@@ -949,20 +971,24 @@ def test_live_inv_q23_hessian_rollback_knapsack_and_stacked_input_dims():
     spike_np[:, 0] = 10.0
     model.spike.weight = mx.array(spike_np, dtype=mx.bfloat16)
     model.flat.weight = mx.zeros((4, 128), dtype=mx.bfloat16)
-    H_id = mx.eye(128, dtype=mx.float32)[None]
+    h_id = mx.eye(128, dtype=mx.float32)[None]
     hessians = {
-        "spike": H_id,
-        "flat": H_id,
-        "experts": H_id,
-        "sym_experts": H_id,
+        "spike": h_id,
+        "flat": h_id,
+        "experts": h_id,
+        "sym_experts": h_id,
     }
     # At target_bpw <= 4.125, every layer stays at 4 bits.
-    plan_min = plan_sym_bits_by_sensitivity(model, hessians, target_bpw=4.125, hadamard=False)
+    plan_min = plan_sym_bits_by_sensitivity(
+        model, hessians, target_bpw=4.125, hadamard=False
+    )
     assert set(plan_min.keys()) == {"spike", "flat", "experts", "sym_experts"}
     assert all(b == 4 for b in plan_min.values())
 
     # With budget sufficient for a 4->8 jump on spike, spike upgrades directly to 8 bits.
-    plan_hi = plan_sym_bits_by_sensitivity(model, hessians, target_bpw=5.5, hadamard=False)
+    plan_hi = plan_sym_bits_by_sensitivity(
+        model, hessians, target_bpw=5.5, hadamard=False
+    )
     assert plan_hi["spike"] == 8
     assert "experts" in plan_hi and "sym_experts" in plan_hi
 
@@ -2296,4 +2322,3 @@ def test_live_inv_gdn_02_verify_metal_state_offset_and_keep_bounds():
 
     max_win_idx = ((b_val - 1) * (3 + s_val) + (3 + s_val - 1)) * c_dim + (c_dim - 1)
     assert 0 <= max_win_idx < win_cap
-

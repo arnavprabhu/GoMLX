@@ -137,7 +137,9 @@ def test_inv_q2_sym_scale_nonneg_zero_guard_and_symmetry():
         q_real = [z3_clamp(x * inv, z3.ToReal(qmin), z3.ToReal(qmax)) for x in v]
         return z3.Or(
             scale_eff < 0,
-            z3.And(all_zero, z3.Or(scale_eff != 0, inv != 0, *[qr != 0 for qr in q_real])),
+            z3.And(
+                all_zero, z3.Or(scale_eff != 0, inv != 0, *[qr != 0 for qr in q_real])
+            ),
             z3.And(scale_eff == 0, z3.Or(inv != 0, *[qr != 0 for qr in q_real])),
             *[z3.Or(qr < z3.ToReal(qmin), qr > z3.ToReal(qmax)) for qr in q_real],
         )
@@ -670,7 +672,9 @@ def test_inv_q23_full_h_scale_refit_and_knapsack_budget_invariants():
 
     # (b) Multi-step 2-layer knapsack budget conservation covering 4->6, 6->8, and direct 4->8 jumps.
     def build_knapsack(enforce_budget: bool):
-        k0, k1, budget = z3.Ints(f"k0_{enforce_budget} k1_{enforce_budget} budget_{enforce_budget}")
+        k0, k1, budget = z3.Ints(
+            f"k0_{enforce_budget} k1_{enforce_budget} budget_{enforce_budget}"
+        )
         premises = [k0 >= 1, k1 >= 1, budget >= 0]
         e0_sz = 128 * k0
         e1_sz = 128 * k1
@@ -715,7 +719,9 @@ def test_inv_q23_full_h_scale_refit_and_knapsack_budget_invariants():
     # Witness: direct 4->8 upgrade is selected when errs[6] >= errs[4] and errs[8] < errs[4].
     s3 = z3.Solver()
     err4, err6, err8, elems_r, budget_r = z3.Reals("err4 err6 err8 elems_r budget_r")
-    s3.add(elems_r == 128, budget_r == 64, err4 > 0, err6 >= err4, err8 >= 0, err8 < err4)
+    s3.add(
+        elems_r == 128, budget_r == 64, err4 > 0, err6 >= err4, err8 >= 0, err8 < err4
+    )
     cost46 = (2 * elems_r) / 8
     cost48 = (4 * elems_r) / 8
     ratio46 = (err4 - err6) / cost46

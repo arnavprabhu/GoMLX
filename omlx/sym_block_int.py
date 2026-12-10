@@ -2924,7 +2924,11 @@ def _unpack_sym_codes(packed: mx.array, bits: int) -> mx.array:
         return packed.view(mx.int8).reshape(*lead, k).astype(mx.int32)
     if bits == 4:
         k = int(packed.shape[-1]) * 8
-        b = packed.reshape(*lead, k // 16, 2).view(mx.uint8).reshape(*lead, k // 16, 2, 4)
+        b = (
+            packed.reshape(*lead, k // 16, 2)
+            .view(mx.uint8)
+            .reshape(*lead, k // 16, 2, 4)
+        )
         u0 = (b[..., 0, :] & 0xF).astype(mx.int32) - 8
         u1 = ((b[..., 0, :] >> 4) & 0xF).astype(mx.int32) - 8
         u2 = (b[..., 1, :] & 0xF).astype(mx.int32) - 8
@@ -3060,10 +3064,16 @@ def plan_sym_bits_by_sensitivity(
             w = mod.weight
             dt = w.dtype if w.dtype in (mx.float16, mx.bfloat16) else mx.bfloat16
         elif isinstance(mod, SymSwitchLinear):
-            dt = mod.scales.dtype if mod.scales.dtype in (mx.float16, mx.bfloat16) else mx.bfloat16
+            dt = (
+                mod.scales.dtype
+                if mod.scales.dtype in (mx.float16, mx.bfloat16)
+                else mx.bfloat16
+            )
             if mod.weight.dtype == mx.uint32:
                 q = _unpack_sym_codes(mod.weight, mod.bits).astype(mx.float32)
-                w = q * mx.repeat(mod.scales.astype(mx.float32), SYM_GROUP_SIZE, axis=-1)
+                w = q * mx.repeat(
+                    mod.scales.astype(mx.float32), SYM_GROUP_SIZE, axis=-1
+                )
                 need_hadamard = bool(hadamard) != bool(mod.hadamard)
             else:
                 w = mod.weight
@@ -3072,12 +3082,20 @@ def plan_sym_bits_by_sensitivity(
                 w = mx.dequantize(
                     mod.weight,
                     mod.scales,
-                    mod.get("biases") if hasattr(mod, "get") else getattr(mod, "biases", None),
+                    (
+                        mod.get("biases")
+                        if hasattr(mod, "get")
+                        else getattr(mod, "biases", None)
+                    ),
                     group_size=mod.group_size,
                     bits=mod.bits,
                     mode=getattr(mod, "mode", "affine"),
                 )
-                dt = mod.scales.dtype if mod.scales.dtype in (mx.float16, mx.bfloat16) else mx.bfloat16
+                dt = (
+                    mod.scales.dtype
+                    if mod.scales.dtype in (mx.float16, mx.bfloat16)
+                    else mx.bfloat16
+                )
             elif hasattr(mod, "weight") and mod.weight.ndim == 3:
                 w = mod.weight
                 dt = w.dtype if w.dtype in (mx.float16, mx.bfloat16) else mx.bfloat16
@@ -3087,38 +3105,37 @@ def plan_sym_bits_by_sensitivity(
             continue
 
         if w.ndim == 3:
-            E, N, K = int(w.shape[0]), int(w.shape[1]), int(w.shape[2])
-            rows = E * N
+            n_exp, n_out, k_in = int(w.shape[0]), int(w.shape[1]), int(w.shape[2])
+            rows = n_exp * n_out
         elif w.ndim == 2:
-            E = 1
-            N, K = int(w.shape[0]), int(w.shape[1])
-            rows = N
+            n_exp = 1
+            n_out, k_in = int(w.shape[0]), int(w.shape[1])
+            rows = n_out
         else:
             continue
-        if rows <= 0 or K <= 0 or K % SYM_GROUP_SIZE != 0:
+        if rows <= 0 or k_in <= 0 or k_in % SYM_GROUP_SIZE != 0:
             continue
-        G = K // SYM_GROUP_SIZE
-        wf = w.astype(mx.float32).reshape(rows, G, SYM_GROUP_SIZE)
+        n_grp = k_in // SYM_GROUP_SIZE
+        wf = w.astype(mx.float32).reshape(rows, n_grp, SYM_GROUP_SIZE)
         if need_hadamard:
             wf = mx.hadamard_transform(wf)
-        H = hessians[path]
-        if H.ndim == 2 or (H.ndim == 3 and H.shape[0] == 1):
+        h_mat = hessians[path]
+        if h_mat.ndim == 2 or (h_mat.ndim == 3 and h_mat.shape[0] == 1):
             h_diag = (
-                mx.maximum(mx.diagonal(H[0] if H.ndim == 3 else H), 1e-12)
+                mx.maximum(mx.diagonal(h_mat[0] if h_mat.ndim == 3 else h_mat), 1e-12)
                 .astype(mx.float32)
-                .reshape(1, G, SYM_GROUP_SIZE)
+                .reshape(1, n_grp, SYM_GROUP_SIZE)
             )
-        elif w.ndim == 3 and H.ndim == 3 and H.shape == (E, K, K):
-            h_diag = (
-                mx.maximum(mx.diagonal(H.astype(mx.float32), axis1=-2, axis2=-1), 1e-12)
-                .reshape(E, 1, G, SYM_GROUP_SIZE)
-            )
-            h_diag = mx.broadcast_to(h_diag, (E, N, G, SYM_GROUP_SIZE)).reshape(
-                rows, G, SYM_GROUP_SIZE
-            )
+        elif w.ndim == 3 and h_mat.ndim == 3 and h_mat.shape == (n_exp, k_in, k_in):
+            h_diag = mx.maximum(
+                mx.diagonal(h_mat.astype(mx.float32), axis1=-2, axis2=-1), 1e-12
+            ).reshape(n_exp, 1, n_grp, SYM_GROUP_SIZE)
+            h_diag = mx.broadcast_to(
+                h_diag, (n_exp, n_out, n_grp, SYM_GROUP_SIZE)
+            ).reshape(rows, n_grp, SYM_GROUP_SIZE)
         else:
             h_diag = mx.maximum(
-                mx.diagonal(H.astype(mx.float32), axis1=-2, axis2=-1), 1e-12
+                mx.diagonal(h_mat.astype(mx.float32), axis1=-2, axis2=-1), 1e-12
             )[None]
         sig = max(float(mx.sum((wf * wf) * h_diag).item()), 1e-12)
         amax = mx.max(mx.abs(wf), axis=-1)
