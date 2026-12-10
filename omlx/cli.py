@@ -61,6 +61,7 @@ def _has_cli_overrides(args) -> bool:
         "host",
         "log_level",
         "sse_keepalive_mode",
+        "json_keepalive_mode",
         "max_audio_upload_size",
         "max_image_upload_size",
         "max_image_side_length",
@@ -263,6 +264,8 @@ def serve_command(args):
     else:
         print(f"\033[33m└─ Version: {__version__}\033[0m")
     print()
+
+    _print_startup_kernel_warning()
 
     # Initialize global settings first (to get log_level from file if not specified)
     settings = init_settings(base_path=args.base_path, cli_args=args)
@@ -1044,13 +1047,151 @@ def diagnose_menubar() -> int:
     return 0
 
 
+def _print_startup_kernel_warning() -> None:
+    """Print a non-blocking startup warning when any native Metal kernel is unavailable."""
+    try:
+        from .custom_kernels import native_kernel_health
+
+        health = native_kernel_health()
+    except Exception:  # noqa: BLE001 - preflight must never block server startup
+        return
+
+    if health.get("all_available"):
+        return
+
+    missing = health.get("missing_packages") or []
+    families = health.get("affected_model_families") or []
+    recovery_cmd = health.get("recovery_command") or ""
+    install_method = health.get("install_method") or "pip"
+
+    print(
+        "\033[33m⚠ Native Metal custom kernels are missing "
+        f"({health.get('available_count', 0)}/{health.get('total_count', 0)} active)\033[0m"
+    )
+    if missing:
+        print(f"  Missing packages: {', '.join(missing)}")
+    if families:
+        print(f"  Affected families: {', '.join(families)} (up to 30x slower fallback; sym_block_int disabled)")
+    if recovery_cmd:
+        print(f"  Fix ({install_method}): {recovery_cmd}")
+    print("  Details: omlx diagnose kernels")
+    print()
+
+
+def _probe_metal_toolchain() -> dict[str, object]:
+    """Probe whether the Metal compiler is available via `xcrun -f metal`."""
+    import subprocess
+
+    try:
+        proc = subprocess.run(
+            ["xcrun", "-f", "metal"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+    except FileNotFoundError:
+        return {
+            "available": False,
+            "path": None,
+            "error": "xcrun not found (Xcode / macOS Metal toolchain unavailable)",
+        }
+    except subprocess.TimeoutExpired:
+        return {
+            "available": False,
+            "path": None,
+            "error": "xcrun -f metal timed out",
+        }
+    except OSError as exc:
+        return {
+            "available": False,
+            "path": None,
+            "error": str(exc),
+        }
+
+    stdout = (proc.stdout or "").strip()
+    stderr = (proc.stderr or "").strip()
+    if proc.returncode == 0 and stdout:
+        return {
+            "available": True,
+            "path": stdout,
+            "error": None,
+        }
+    return {
+        "available": False,
+        "path": None,
+        "error": stderr or f"xcrun -f metal exited with code {proc.returncode}",
+    }
+
+
+def diagnose_kernels(as_json: bool = False) -> int:
+    """Check native Metal kernel availability, Metal toolchain presence, and print recovery steps."""
+    import json
+
+    from .custom_kernels import NATIVE_KERNEL_PACKAGES, native_kernel_health
+
+    health = native_kernel_health()
+    metal = _probe_metal_toolchain()
+
+    report = {
+        **health,
+        "metal_toolchain": metal,
+    }
+
+    if as_json:
+        print(json.dumps(report, indent=2))
+        return 0 if health["all_available"] else 1
+
+    print("oMLX native Metal kernel diagnostics")
+    print(
+        f"Status:          {health['status']} "
+        f"({health['available_count']}/{health['total_count']} packages active)"
+    )
+    print(f"Install method:  {health['install_method']}")
+    if metal["available"]:
+        print(f"Metal toolchain: OK ({metal['path']})")
+    else:
+        print(f"Metal toolchain: MISSING ({metal['error']})")
+    print()
+    print("Kernel packages:")
+    packages = health.get("packages") or {}
+    for name in NATIVE_KERNEL_PACKAGES:
+        pkg = packages.get(name) or {}
+        if pkg.get("available"):
+            print(f"  [OK]      {name}")
+        else:
+            err = pkg.get("import_error") or "unavailable"
+            print(f"  [MISSING] {name} — {err}")
+
+    if not health["all_available"]:
+        print()
+        families = health.get("affected_model_families") or []
+        if families:
+            print(f"Affected model families: {', '.join(families)}")
+        print(f"Recovery command ({health['install_method']}):")
+        print(f"  {health['recovery_command']}")
+        steps = health.get("recovery_steps") or []
+        if steps:
+            print()
+            print("Next steps:")
+            for idx, step in enumerate(steps, 1):
+                print(f"  {idx}. {step}")
+        return 1
+
+    print()
+    print("All native Metal custom kernel packages are active.")
+    return 0
+
+
 def diagnose_command(args) -> int:
     """Dispatch 'omlx diagnose <target>' to the appropriate subcommand."""
     target = getattr(args, "target", None)
     if target == "menubar":
         return diagnose_menubar()
+    if target == "kernels":
+        return diagnose_kernels(as_json=bool(getattr(args, "json", False)))
     print(f"Unknown diagnose target: {target}")
-    print("Available: menubar")
+    print("Available: menubar, kernels")
     return 1
 
 
@@ -1220,13 +1361,95 @@ def cluster_command(args) -> int:
     return 2
 
 
+def _format_quantize_preset_epilog() -> str:
+    from .sym_block_int import PRESET_METADATA, PRESETS
+
+    lines = ["Presets:"]
+    width = max(len(name) for name in PRESETS)
+    for name in PRESETS:
+        meta = PRESET_METADATA[name]
+        suffix = " [requires calibration]" if meta["requires_calibration"] else ""
+        lines.append(f"  {name:<{width}}  {meta['description']}{suffix}")
+    lines.append("")
+    lines.append("Examples:")
+    lines.append("  omlx quantize ~/.omlx/models/my-model ~/.omlx/models/my-model-w6s --preset w6s")
+    lines.append("  omlx quantize ~/.omlx/models/my-model ~/.omlx/models/my-model-auto50 --preset auto_50")
+    return "\n".join(lines)
+
+
+def quantize_command(args: argparse.Namespace) -> int:
+    """Validate inputs, run GoMLX quantization with live progress, and print a summary."""
+    model_dir = Path(args.model_path)
+    if not model_dir.exists() or not model_dir.is_dir():
+        print(
+            f"Error: Source model directory not found: {model_dir}\n"
+            "Provide a valid local model directory containing config.json.",
+            file=sys.stderr,
+        )
+        return 1
+    if not (model_dir / "config.json").is_file():
+        print(
+            f"Error: Missing config.json in {model_dir}\n"
+            "Provide a valid local model directory containing config.json and safetensors weights.",
+            file=sys.stderr,
+        )
+        return 1
+
+    is_tty = sys.stdout.isatty()
+    wrote_tty_line = False
+
+    def _progress_cb(phase: str, pct: float, detail: str = "") -> None:
+        nonlocal wrote_tty_line
+        text = f"[{pct:5.1f}%] {phase}: {detail}" if detail else f"[{pct:5.1f}%] {phase}"
+        if is_tty:
+            sys.stdout.write(f"\r\x1b[K{text}")
+            sys.stdout.flush()
+            wrote_tty_line = True
+        else:
+            print(text, flush=True)
+
+    try:
+        from .sym_block_int import quantize_checkpoint
+
+        qcfg = quantize_checkpoint(
+            args.model_path,
+            args.output_dir,
+            preset=args.preset,
+            hadamard=not args.no_hadamard,
+            mse_clip=not args.no_mse_clip,
+            include_quantized=args.include_quantized,
+            quantize_experts=args.quantize_experts,
+            hessian_refine=args.hessian_refine,
+            target_bpw=getattr(args, "target_bpw", None),
+            streaming=args.streaming,
+            preserve_mtp=not args.no_preserve_mtp,
+            progress_cb=_progress_cb,
+        )
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        if wrote_tty_line:
+            print(flush=True)
+        print(f"Error: Quantization failed: {exc}", file=sys.stderr)
+        return 1
+
+    if wrote_tty_line:
+        print(flush=True)
+    sw_count = len(qcfg.get("switch_layers") or {})
+    print(
+        f"Quantized {len(qcfg['layers'])} linear + {sw_count} switch layers "
+        f"({args.preset}, hadamard={qcfg['hadamard']}, mse_clip={qcfg['mse_clip']}) "
+        f"-> {args.output_dir}"
+    )
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="omlx: Production-ready LLM server for Apple Silicon",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  omlx serve mlx-community/Llama-3.2-3B-Instruct-4bit --port 8000
+  omlx serve --model-dir ~/.omlx/models --port 8000
+  omlx quantize ~/.omlx/models/my-model ~/.omlx/models/my-model-w6s --preset w6s
   omlx launch codex --model qwen3.5
         """,
     )
@@ -1312,6 +1535,16 @@ Example directory structure:
         "protocol-aware no-op events compatible with strict clients like "
         "OpenClaw / WorkBuddy; 'comment' emits the legacy ': keep-alive' SSE "
         "comment; 'off' disables keepalive entirely",
+    )
+    serve_parser.add_argument(
+        "--json-keepalive-mode",
+        type=str,
+        choices=["off", "space"],
+        default=None,
+        help="Non-streaming JSON keepalive mode (default: off). 'off' returns "
+        "plain JSON responses with real HTTP status codes; 'space' streams "
+        "leading whitespace after the grace period for proxies with short "
+        "read timeouts",
     )
     serve_parser.add_argument(
         "--max-audio-upload-size",
@@ -1594,8 +1827,17 @@ Example directory structure:
     diagnose_parser.add_argument(
         "target",
         type=str,
-        choices=["menubar"],
-        help="What to diagnose. 'menubar' checks Tahoe ControlCenter visibility.",
+        choices=["menubar", "kernels"],
+        help=(
+            "What to diagnose. 'menubar' checks Tahoe ControlCenter visibility; "
+            "'kernels' checks native Metal custom kernels and toolchain."
+        ),
+    )
+    diagnose_parser.add_argument(
+        "--json",
+        action="store_true",
+        default=False,
+        help="Emit machine-readable JSON (for 'kernels' target)",
     )
 
     # Cluster diagnostics and planning for the first implementation slice.
@@ -1728,22 +1970,28 @@ Example directory structure:
 
     quantize_parser = subparsers.add_parser(
         "quantize",
-        help="Quantize a local model into GoMLX Symmetric Block-Integer (M5 NAX)",
+        help="Quantize a local model into GoMLX symmetric block-integer format",
+        description="Compress a local model checkpoint into GoMLX symmetric block-integer format.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     quantize_parser.add_argument(
         "model_path",
-        help="Path to the source BF16/FP16/MLX model directory",
+        help="Path to the source model directory containing config.json and safetensors weights",
     )
     quantize_parser.add_argument(
         "output_dir",
-        help="Directory to write the quantized GoMLX checkpoint",
+        help="Directory where the quantized checkpoint will be written",
     )
     quantize_parser.add_argument(
         "--preset",
         choices=(
             "w8s",
             "w6s",
+            "w5n",
             "w4s",
+            "w4n",
+            "w3n",
+            "w2n",
             "hybrid_w6_w4",
             "hybrid_w8_w4",
             "moe_w6_w4",
@@ -1751,52 +1999,64 @@ Example directory structure:
             "dense_w6s",
             "dense_w8s",
             "auto_45",
+            "auto_47",
             "auto_50",
             "auto_60",
+            "v4_2bpw",
+            "v4_4bpw",
+            "v4_8bpw",
         ),
         default="w6s",
-        help="Quantization preset (default: w6s)",
+        help="Quality-vs-size quantization preset (default: w6s; see Presets below)",
     )
     quantize_parser.add_argument(
         "--no-hadamard",
         action="store_true",
-        help="Disable block-Hadamard (FWHT-128) outlier smoothing",
+        help="Disable block-Hadamard outlier smoothing before quantization",
     )
     quantize_parser.add_argument(
         "--no-mse-clip",
         action="store_true",
-        help="Disable per-block MSE-optimal clipping for W4S/W6S",
+        help="Disable per-block optimal clipping for 4-bit and 6-bit weights",
     )
     quantize_parser.add_argument(
         "--include-quantized",
         action="store_true",
-        help="Also re-pack existing QuantizedLinear layers into SymBlockLinear",
+        help="Also re-quantize layers that are already MLX-quantized in the source model",
     )
     quantize_parser.add_argument(
         "--quantize-experts",
         action="store_true",
-        help="Also convert routed MoE SwitchLinear layers into SymSwitchLinear",
+        help="Also quantize routed Mixture-of-Experts (MoE) expert weights",
     )
     quantize_parser.add_argument(
         "--hessian-refine",
         action="store_true",
-        help="Run calibration Hessian collection and coordinate-descent rounding refinement",
+        help="Run calibration passes to refine weight rounding for higher accuracy",
+    )
+    quantize_parser.add_argument(
+        "--target-bpw",
+        type=float,
+        default=None,
+        help="Adaptive YAQA Fisher bit-budget target in bits-per-weight (e.g. 4.5, 4.71, 5.2)",
     )
     quantize_parser.add_argument(
         "--streaming",
         action="store_true",
-        help="Stream safetensors shards directly without loading the full model into RAM",
+        help="Stream weight shards directly from disk to minimize peak RAM usage",
     )
     quantize_parser.add_argument(
         "--no-preserve-mtp",
         action="store_true",
-        help="Drop source MTP speculative head weights instead of preserving them",
+        help="Drop multi-token prediction (MTP) head weights instead of keeping them",
     )
 
     # Split launch's forwarding separator before argparse. parse_known_args()
     # inconsistently retains it when known options precede it, and stripping it
     # afterward cannot distinguish it from a separator intended for the tool.
     argv = sys.argv[1:]
+    if argv[:1] == ["quantize"]:
+        quantize_parser.epilog = _format_quantize_preset_epilog()
     if argv[:1] == ["launch"] and "--" in argv[2:]:
         separator_index = argv.index("--", 2)
         args, extra_args = parser.parse_known_args(argv[:separator_index])
@@ -1826,26 +2086,7 @@ Example directory structure:
         elif args.command == "cluster":
             sys.exit(cluster_command(args))
         elif args.command == "quantize":
-            from .sym_block_int import quantize_checkpoint
-
-            qcfg = quantize_checkpoint(
-                args.model_path,
-                args.output_dir,
-                preset=args.preset,
-                hadamard=not args.no_hadamard,
-                mse_clip=not args.no_mse_clip,
-                include_quantized=args.include_quantized,
-                quantize_experts=args.quantize_experts,
-                hessian_refine=args.hessian_refine,
-                streaming=args.streaming,
-                preserve_mtp=not args.no_preserve_mtp,
-            )
-            sw_count = len(qcfg.get("switch_layers") or {})
-            print(
-                f"Quantized {len(qcfg['layers'])} linear + {sw_count} switch layers "
-                f"({args.preset}, hadamard={qcfg['hadamard']}, mse_clip={qcfg['mse_clip']}) "
-                f"-> {args.output_dir}"
-            )
+            sys.exit(quantize_command(args))
         else:
             parser.print_help()
             sys.exit(1)

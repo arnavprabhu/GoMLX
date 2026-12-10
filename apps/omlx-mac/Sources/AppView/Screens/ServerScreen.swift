@@ -16,6 +16,11 @@ struct ServerScreen: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            ErrorBanner(
+                message: vm.lastError,
+                onRetry: { Task { await vm.load(client: services.client) } },
+                onDismiss: { vm.lastError = nil }
+            )
             ServerHeroCard(vm: vm)
 
             SectionHeader(String(localized: "server.section.network",
@@ -215,8 +220,7 @@ struct ServerScreen: View {
             FooterBar(
                 hint: String(localized: "server.footer.hint",
                              defaultValue: "Listen Address, Log Level, and SSE Keep-Alive Mode apply the moment you change them. The rest (port, default profile, storage, aliases) commits when you click Apply. Port and storage changes take effect after a server restart.",
-                             comment: "Hint footer text under the Server screen explaining which controls apply immediately vs. via the Apply button"),
-                error: vm.lastError
+                             comment: "Hint footer text under the Server screen explaining which controls apply immediately vs. via the Apply button")
             ) {
                 Button(String(localized: "settings.button.reset_defaults",
                               defaultValue: "Reset Defaults",

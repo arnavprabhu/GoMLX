@@ -134,16 +134,22 @@ def select_fused(
     *,
     post_softcap: float | None = None,
     valid_vocab_size: int | None = None,
-    full_vocab_size: int | None = None,
+    rows=None,
 ) -> list[tuple]:
-    """``select_sampled`` in one launch with sparse q over the candidates."""
+    """``select_sampled`` in one launch with sparse q over the candidates.
+
+    With ``rows`` (a ``vocabulary.Selection``), ``logits`` holds those head
+    rows alone and the candidates are mapped back to token ids.
+    """
     batch, length, vocab = logits.shape
-    vocab_out = int(full_vocab_size) if full_vocab_size is not None else vocab
     search_logits = (
         logits[..., :valid_vocab_size] if valid_vocab_size is not None else logits
     )
     candidates = top_k_indices(search_logits, selector.top_k).astype(mx.int32)
     unary = mx.take_along_axis(search_logits, candidates, axis=-1)
+    if rows is not None:
+        candidates = mx.take(rows.ids, candidates)
+        vocab = rows.vocab
     projected = selector.hidden_projection(hidden)
     cap = float(post_softcap or 0.0)
     params = mx.array(
@@ -187,7 +193,7 @@ def select_fused(
             (
                 []
                 if sampler is None
-                else bg.SparseDraftQ(candidates[index], logq[index], vocab_out)
+                else bg.SparseDraftQ(candidates[index], logq[index], vocab)
             ),
         )
         for index, sampler in enumerate(samplers)
@@ -209,7 +215,6 @@ def select_sampled(
     *,
     post_softcap: float | None = None,
     valid_vocab_size: int | None = None,
-    full_vocab_size: int | None = None,
 ) -> list[tuple]:
     """DFlash2 selector path with per-row sampling over the candidate set.
 
@@ -219,7 +224,6 @@ def select_sampled(
     candidate scores and expose that sparse distribution as q.
     """
     batch, length, vocab = logits.shape
-    vocab_out = int(full_vocab_size) if full_vocab_size is not None else vocab
     search_logits = (
         logits[..., :valid_vocab_size] if valid_vocab_size is not None else logits
     )
@@ -255,7 +259,7 @@ def select_sampled(
         if not densities[index]:
             continue
         rows = mx.concatenate(densities[index])  # (length, top_k)
-        q = mx.full((length, vocab_out), -float("inf"), dtype=mx.float32)
+        q = mx.full((length, vocab), -float("inf"), dtype=mx.float32)
         q = mx.put_along_axis(q, candidates[index], rows, axis=-1)
         accept[index] = [q[position] for position in range(length)]
     return [
