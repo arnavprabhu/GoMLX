@@ -72,24 +72,24 @@ def test_formal_invariant_registry_complete_and_paired() -> None:
     metadata = registry["metadata"]
     invariants = registry["invariants"]
 
-    assert metadata["total_runtime_invariants"] == 37
+    assert metadata["total_runtime_invariants"] == 39
     assert metadata["total_math_api_invariants"] == 43
     assert metadata["total_quantization_invariants"] == 26
     assert metadata["total_api_invariants"] == 17
-    assert metadata["total_invariants"] == 80
-    assert len(invariants) == 80
+    assert metadata["total_invariants"] == 82
+    assert len(invariants) == 82
 
     runtime_ids = [k for k, v in invariants.items() if v["category"] == "runtime"]
     quant_ids = [k for k, v in invariants.items() if v["category"] == "quantization"]
     api_ids = [k for k, v in invariants.items() if v["category"] == "api"]
-    assert len(runtime_ids) == 37
+    assert len(runtime_ids) == 39
     assert len(quant_ids) == 26
     assert len(api_ids) == 17
 
     discovered_proof_nodes: set[str] = set()
     for pf in _PROOF_FILES:
         discovered_proof_nodes |= _collect_top_level_test_nodes(pf)
-    assert len(discovered_proof_nodes) == 80
+    assert len(discovered_proof_nodes) == 82
 
     registered_proof_nodes: set[str] = set()
     for inv_id, spec in invariants.items():

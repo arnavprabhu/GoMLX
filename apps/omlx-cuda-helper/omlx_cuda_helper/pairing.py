@@ -90,7 +90,7 @@ def _http(url: str, body: dict[str, Any] | None = None, timeout: float = 5.0) ->
 
 
 class Joiner:
-    """At most one join attempt at a time; a new one withdraws the old."""
+    """At most one join attempt at a time; another host cannot cancel an active one."""
 
     def __init__(
         self,
@@ -106,8 +106,36 @@ class Joiner:
         self._lock = threading.Lock()
         self._attempt: dict[str, Any] | None = None
 
+    def _cancel_attempt(self, attempt: dict[str, Any]) -> None:
+        attempt["stop"].set()
+        with suppress(OSError, ValueError):
+            self._http(
+                f"{attempt['base']}/pair/request/cancel",
+                {"node_id": self.state.node_id, "token": attempt["cancel"]},
+                5.0,
+            )
+
+    def _active_attempt(self) -> dict[str, Any] | None:
+        expired: dict[str, Any] | None = None
+        with self._lock:
+            attempt = self._attempt
+            if attempt is None:
+                return None
+            if time.monotonic() > attempt["expires"]:
+                expired, self._attempt = attempt, None
+            else:
+                return attempt
+        self._cancel_attempt(expired)
+        return None
+
     def join(self, address: str, port: int, node_id: str | None = None) -> None:
         """Ask the host at *address* to pair, then wait for its approval."""
+        active = self._active_attempt()
+        if active is not None and (
+            active["address"] != address
+            or (node_id is not None and active["host_node_id"] != node_id)
+        ):
+            raise PairingError("another pairing attempt is already in progress")
         host = f"[{address}]" if ":" in address else address
         base = f"http://{host}:{port}/api/cluster"
         try:
@@ -118,12 +146,20 @@ class Joiner:
             ) from error
         if node_id is not None and found.get("node_id") != node_id:
             raise PairingError(f"{address}:{port} is not the oMLX that sent the invite")
+        host_node_id = str(found.get("node_id") or "")
+        active = self._active_attempt()
+        if active is not None and (
+            active["address"] != address
+            or not host_node_id
+            or active["host_node_id"] != host_node_id
+        ):
+            raise PairingError("another pairing attempt is already in progress")
         code = f"{secrets.randbelow(10**6):06d}"
         salt = secrets.token_bytes(16)
         cancel = secrets.token_hex(32)
         attempt = {
             "base": base,
-            "host_node_id": str(found.get("node_id") or ""),
+            "host_node_id": host_node_id,
             "address": address,
             "port": port,
             "code": code,
@@ -131,7 +167,19 @@ class Joiner:
             "expires": time.monotonic() + CODE_TTL_SECONDS,
             "stop": threading.Event(),
         }
-        self.cancel()
+        to_cancel: dict[str, Any] | None = None
+        with self._lock:
+            current = self._attempt
+            if current is not None:
+                if time.monotonic() <= current["expires"] and (
+                    current["address"] != address
+                    or not host_node_id
+                    or current["host_node_id"] != host_node_id
+                ):
+                    raise PairingError("another pairing attempt is already in progress")
+                to_cancel, self._attempt = current, None
+        if to_cancel is not None:
+            self._cancel_attempt(to_cancel)
         try:
             self._http(
                 f"{base}/pair/request",
@@ -165,15 +213,8 @@ class Joiner:
     def cancel(self) -> None:
         with self._lock:
             attempt, self._attempt = self._attempt, None
-        if attempt is None:
-            return
-        attempt["stop"].set()
-        with suppress(OSError, ValueError):
-            self._http(
-                f"{attempt['base']}/pair/request/cancel",
-                {"node_id": self.state.node_id, "token": attempt["cancel"]},
-                5.0,
-            )
+        if attempt is not None:
+            self._cancel_attempt(attempt)
 
     def _wait(self, attempt: dict[str, Any]) -> None:
         url = f"{attempt['base']}/pair/status/{self.state.node_id}"

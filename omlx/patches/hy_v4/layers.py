@@ -18,8 +18,8 @@ from mlx_lm.models.mla import MultiLinear
 from mlx_vlm.models.base import create_attention_mask
 
 from ...custom_kernels.attention import fast as attn_fast
-from ...custom_kernels.nax import is_nax_available
 from ...oqh.modules import exact_rows as oqh_exact_rows
+from .._shared_metal import nax_available
 from ..deepseek_v4.switch_layers import SwitchGLU, _sort_threshold
 from ..glm_moe_dsa.sparse_mla_nax import sparse_mla_attention_nax
 from . import exact, indexing, verify_dispatch
@@ -38,7 +38,7 @@ _VERIFY_ROWS = 16
 
 @functools.cache
 def _nax_host() -> bool:
-    return bool(is_nax_available())
+    return nax_available()
 
 
 def _nax_attention(queries, keys, values, scale, mask, sinks):

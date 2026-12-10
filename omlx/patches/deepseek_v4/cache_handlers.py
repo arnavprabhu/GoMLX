@@ -50,9 +50,6 @@ class _BasePoolingCacheHandler(CacheTypeHandler):
             return int(pooled.shape[1])
         return 0
 
-    def slice_state(self, state: dict[str, Any], start_idx: int, end_idx: int) -> dict[str, Any] | None:
-        return {**state, "is_full_state": True}
-
     def concatenate_states(self, states: list[dict[str, Any]]) -> dict[str, Any]:
         return states[-1] if states else {}
 

@@ -997,18 +997,36 @@ def test_bug_03_and_inv_mem_03_watermark_ordering_and_hysteresis():
     s_pre.add(ceil_p == 1000, soft_p == 960, hard_p == 950)
     s_pre.add(cur_p >= hard_p, z3.Not(cur_p > soft_p))
 
-    # Post-fix INV-MEM-03: clamp eff_soft_thr = min(soft_thr, hard_thr)
+    # Also verify pre-fix clamp max(1e-6, hard_thr - 0.01) inverts when 0 < hard_thr < 1e-6
+    s_pre_tiny = z3.Solver()
+    hard_tiny = z3.Real("hard_tiny")
+    soft_tiny = z3.Real("soft_tiny")
+    s_pre_tiny.add(hard_tiny > 0, hard_tiny <= 1, soft_tiny > hard_tiny)
+    clamped_pre = z3_max(z3.RealVal("1e-6"), hard_tiny - z3.RealVal("0.01"))
+    s_pre_tiny.add(clamped_pre > hard_tiny)
+    assert_sat_counterexample(s_pre_tiny, "BUG-03-tiny-hard-clamp-inversion")
+
+    # Post-fix INV-MEM-03: clamp soft = min(hard, max(1e-6, hard - 0.01)) when soft > hard
     ceil = z3.Int("ceil")
     soft_thr = z3.Real("soft_thr")
     hard_thr = z3.Real("hard_thr")
     cur = z3.Int("cur")
 
     premises = [ceil > 0, cur >= 0, soft_thr > 0, hard_thr > 0, hard_thr <= 1]
-    eff_soft_thr = z3_min(soft_thr, hard_thr)
+    eff_soft_thr = z3.If(
+        soft_thr > hard_thr,
+        z3_min(hard_thr, z3_max(z3.RealVal("1e-6"), hard_thr - z3.RealVal("0.01"))),
+        soft_thr,
+    )
     soft = z3.ToInt(z3.ToReal(ceil) * eff_soft_thr)
     hard = z3.ToInt(z3.ToReal(ceil) * hard_thr)
 
+    # State partition & hysteresis check:
+    # 1. 0 < eff_soft_thr <= hard_thr <= 1 and 0 <= soft <= hard <= ceil
+    # 2. If cur >= hard and soft < hard, then cur > soft (eviction loop makes progress!)
     violation = z3.Or(
+        eff_soft_thr <= 0,
+        eff_soft_thr > hard_thr,
         soft < 0,
         soft > hard,
         hard > ceil,
@@ -1756,4 +1774,167 @@ def test_inv_srv_02_responses_tool_only_stream_ttft_bounds():
         premises=premises,
         violation=build_violation(trigger_on_tool_or_tokens=True),
         mutated_violation=build_violation(trigger_on_tool_or_tokens=False),
+    )
+# ---------------------------------------------------------------------------
+# 6. Qwen4 Batched GDN Verify Dispatch & Metal Bounds (INV-GDN-01 .. INV-GDN-02)
+# ---------------------------------------------------------------------------
+
+
+def test_inv_gdn_01_verify_14_tuple_dispatch_completeness():
+    """INV-GDN-01: Every eligible (backend, B, S, row_exact) routes to a valid 14-tuple plan."""
+    # Backend: 0=SymBlockLinear, 1=nn.Linear, 2=nn.QuantizedLinear
+    backend = z3.Int("backend")
+    batch = z3.Int("batch")
+    steps = z3.Int("steps")
+    row_exact_armed = z3.Bool("row_exact_armed")
+
+    premises = [
+        backend >= 0,
+        backend <= 2,
+        batch >= 1,
+        batch <= 64,
+        steps >= 1,
+        steps <= 16,
+    ]
+
+    def build_violation(*, include_symblock_batch_pair: bool):
+        plan_len = z3.If(
+            backend == 0,
+            14 if include_symblock_batch_pair else 12,
+            z3.If(backend == 1, 14, 14),
+        )
+        has_in_rows = z3.BoolVal(True)
+        has_out_rows = z3.BoolVal(True)
+        has_in_batch = z3.BoolVal(True) if include_symblock_batch_pair else (backend != 0)
+        has_out_batch = z3.BoolVal(True) if include_symblock_batch_pair else (backend != 0)
+
+        row_exact = z3.Or(z3.And(batch == 1, steps == 1), row_exact_armed)
+        gate_engaged = z3.Or(batch > 1, row_exact)
+
+        proj_valid = z3.If(
+            row_exact,
+            z3.And(has_in_rows, has_out_rows),
+            z3.And(has_in_batch, has_out_batch),
+        )
+
+        return z3.Or(
+            plan_len != 14,
+            z3.And(gate_engaged, z3.Not(proj_valid)),
+            z3.And(batch == 1, steps > 1, z3.Not(row_exact_armed), gate_engaged),
+            z3.And(batch > 1, z3.Not(gate_engaged)),
+        )
+
+    assert_proven_invariant(
+        name="INV-GDN-01",
+        premises=premises,
+        violation=build_violation(include_symblock_batch_pair=True),
+        mutated_violation=build_violation(include_symblock_batch_pair=False),
+    )
+
+
+def test_inv_gdn_02_verify_metal_state_offset_and_keep_bounds():
+    """INV-GDN-02: Batched verify & state_after Metal indices stay in bounds for 0 <= keep <= S."""
+    B = z3.Int("B")
+    S = z3.Int("S")
+    HK = z3.Int("HK")
+    HV = z3.Int("HV")
+    DK = z3.Int("DK")
+    DV = z3.Int("DV")
+    b = z3.Int("b")
+    hv = z3.Int("hv")
+    dv_idx = z3.Int("dv_idx")
+    lane_in_row = z3.Int("lane_in_row")
+    i = z3.Int("i")
+    keep = z3.Int("keep")
+    t = z3.Int("t")
+    tap = z3.Int("tap")
+    ch = z3.Int("ch")
+
+    C = 2 * HK * DK + HV * DV
+    P = C + HV * DV + 2 * HV
+    values_per_lane = DK / 4  # 32
+
+    base_premises = [
+        B >= 1,
+        B <= 64,
+        S >= 1,
+        S <= 16,
+        HK >= 1,
+        HK <= 32,
+        HV >= HK,
+        HV <= 64,
+        HV % HK == 0,
+        DK == 128,
+        DV == 128,
+        b >= 0,
+        b < B,
+        hv >= 0,
+        hv < HV,
+        dv_idx >= 0,
+        dv_idx < DV,
+        lane_in_row >= 0,
+        lane_in_row < 4,
+        i >= 0,
+        i < values_per_lane,
+        keep >= 0,
+        tap >= 0,
+        tap < 3,
+        ch >= 0,
+        ch < C,
+    ]
+    premises = base_premises + [keep <= S]
+    mutated_premises = base_premises + [keep <= S + 1]
+
+    # 1. State buffer [B, HV, DV, DK]
+    head_offset = (hv * DV + dv_idx) * DK + lane_in_row * values_per_lane
+    state_offset = b * (HV * DV * DK) + head_offset
+    state_idx = state_offset + i
+    state_cap = B * HV * DV * DK
+
+    # 2. History states buffer [B, S - 1, HV, DV, DK] when S > 1 and t + 1 < S
+    hist_idx = (b * (S - 1) + t) * (HV * DV * DK) + head_offset + i
+    hist_cap = B * (S - 1) * HV * DV * DK
+    hist_oob = z3.And(
+        S > 1,
+        t >= 0,
+        t + 1 < S,
+        z3.Or(hist_idx < 0, hist_idx >= hist_cap),
+    )
+
+    # 3. Projection & conv_state access for active step 0 <= t < keep (state_after)
+    src = t + tap
+    conv_idx = (b * 3 + src) * C + ch
+    conv_cap = B * 3 * C
+    proj_tap_idx = (b * S + (src - 3)) * P + ch
+    proj_cur_idx = (b * S + t) * P + ch
+    proj_cap = B * S * P
+    active_step = z3.And(t >= 0, t < keep)
+    step_oob = z3.And(
+        active_step,
+        z3.Or(
+            z3.And(src < 3, z3.Or(conv_idx < 0, conv_idx >= conv_cap)),
+            z3.And(src >= 3, z3.Or(proj_tap_idx < 0, proj_tap_idx >= proj_cap)),
+            proj_cur_idx < 0,
+            proj_cur_idx >= proj_cap,
+            t >= S,
+        ),
+    )
+
+    # 4. Rollback window [B, 3 + S, C] for 0 <= t < S
+    win_idx = (b * (3 + S) + (3 + t)) * C + ch
+    win_cap = B * (3 + S) * C
+    win_oob = z3.And(t >= 0, t < S, z3.Or(win_idx < 0, win_idx >= win_cap))
+
+    violation = z3.Or(
+        state_idx < 0,
+        state_idx >= state_cap,
+        hist_oob,
+        step_oob,
+        win_oob,
+    )
+    assert_proven_invariant(
+        name="INV-GDN-02",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mutated_premises,
     )

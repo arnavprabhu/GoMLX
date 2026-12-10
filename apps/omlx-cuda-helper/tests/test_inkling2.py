@@ -15,7 +15,7 @@ mx = pytest.importorskip("mlx.core")
 from omlx_cuda_helper.families import inkling2  # noqa: E402
 from omlx_cuda_helper.families.inkling2 import kernels  # noqa: E402
 from omlx_cuda_helper.families.inkling2.layers import Config  # noqa: E402
-from omlx_cuda_helper.families.inkling2.stage import load_stage  # noqa: E402
+from omlx_cuda_helper.families.inkling2.stage import Stage as load_stage  # noqa: E402
 
 # Recorded by tests/fixtures/record_prefill_contract.py in the oMLX tree.
 FIXTURE = Path(__file__).parents[3] / "tests/fixtures/prefill_contract/inkling2"

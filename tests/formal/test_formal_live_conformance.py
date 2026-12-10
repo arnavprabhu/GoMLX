@@ -15,8 +15,6 @@ import pytest
 import z3
 
 from omlx import oq
-from omlx.api.adapters.anthropic import AnthropicAdapter
-from omlx.api.adapters.base import StreamChunk
 from omlx.api.anthropic_models import AnthropicMessage, MessagesRequest
 from omlx.api.thinking import ThinkingParser, extract_thinking
 from omlx.api.tool_calling import ToolCallStreamFilter, _repair_json_value
@@ -113,6 +111,29 @@ def test_live_bug_03_enforcer_watermark_ordering():
         f"hard={enforcer._hard_threshold}"
     )
 
+    # Tiny hard_threshold in (0, 1e-6): pre-fix max(1e-6, hard - 0.01) inverted soft > hard.
+    s_tiny = z3.Solver()
+    hard_tiny = z3.Real("hard_tiny")
+    soft_tiny = z3.Real("soft_tiny")
+    s_tiny.add(hard_tiny > 0, hard_tiny < z3.RealVal("1e-6"), soft_tiny > hard_tiny, soft_tiny <= 1)
+    s_tiny.add(z3_max(z3.RealVal("1e-6"), hard_tiny - z3.RealVal("0.01")) > hard_tiny)
+    m_tiny = assert_sat_counterexample(s_tiny, "BUG-03-tiny-hard-live-synth")
+    hard_val = m_tiny.eval(hard_tiny, model_completion=True).as_fraction()
+    soft_val = m_tiny.eval(soft_tiny, model_completion=True).as_fraction()
+    hard_f = float(hard_val.numerator) / float(hard_val.denominator)
+    soft_f = float(soft_val.numerator) / float(soft_val.denominator)
+
+    enforcer_tiny = ProcessMemoryEnforcer(
+        pool,
+        memory_guard_tier="balanced",
+        soft_threshold=soft_f,
+        hard_threshold=hard_f,
+    )
+    assert 0 < enforcer_tiny._soft_threshold <= enforcer_tiny._hard_threshold <= 1.0, (
+        f"INV-MEM-03 unfixed for tiny hard_threshold={hard_f}: "
+        f"soft={enforcer_tiny._soft_threshold} > hard={enforcer_tiny._hard_threshold}"
+    )
+
 
 def test_live_bug_04_shared_hot_cache_budget():
     """BUG-04 live: SharedHotCacheBudget must never exceed max_bytes or evict valid blocks for oversized inserts."""
@@ -153,6 +174,35 @@ def test_live_bug_04_shared_hot_cache_budget():
     assert fit_budget.total_bytes == 60 <= max_bytes
     assert (owner, b"new") not in fit_victims
     assert fit_victims == [(owner, b"old")]
+
+    # 4) Fitting child block preserves prefix-chain reachability:
+    #    - When only its ancestor is cached, evict the tail (b2) so root b1 stays reachable.
+    #    - When an unrelated older leaf exists, evict that leaf and keep chain b1 -> b2.
+    child_budget = SharedHotCacheBudget(max_bytes)
+    child_budget.put(owner, b"b1", 60, parent_hash=None)
+    child_victims = child_budget.put(owner, b"b2", 60, parent_hash=b"b1")
+    assert child_budget.total_bytes == 60 <= max_bytes
+    assert child_victims == [(owner, b"b2")]
+
+    chain_budget = SharedHotCacheBudget(max_bytes)
+    chain_budget.put(owner, b"unrelated", 50, parent_hash=None)
+    chain_budget.put(owner, b"b1", 40, parent_hash=None)
+    chain_victims = chain_budget.put(owner, b"b2", 40, parent_hash=b"b1")
+    assert chain_budget.total_bytes == 80 <= max_bytes
+    assert (owner, b"b2") not in chain_victims
+    assert chain_victims == [(owner, b"unrelated")]
+
+    # 5) Multi-owner colliding block_hash must evict the other owner's entry to stay within max_bytes
+    other_owner = SimpleNamespace(
+        _hot_cache_remove=lambda h, update_budget=True: None,
+        _handle_hot_cache_eviction=lambda h, e: None,
+    )
+    multi_budget = SharedHotCacheBudget(max_bytes)
+    multi_budget.put(owner, b"shared", 60, parent_hash=None)
+    multi_victims = multi_budget.put(other_owner, b"shared", 60, parent_hash=None)
+    assert multi_budget.total_bytes == 60 <= max_bytes
+    assert (other_owner, b"shared") not in multi_victims
+    assert multi_victims == [(owner, b"shared")]
 
 
 def test_live_bug_05_guard_prefill_chunk_small_chunk():
@@ -448,41 +498,75 @@ def test_live_bug_a4_stop_string_on_closing_think_token():
 
 
 def test_live_bug_a5_anthropic_adapter_stream_blocks():
-    """BUG-A5 live: AnthropicAdapter.format_stream_chunk must not put input_json_delta on text block 0."""
-    adapter = AnthropicAdapter()
-    req = MessagesRequest(
-        model="claude-3-sonnet",
-        max_tokens=128,
-        messages=[AnthropicMessage(role="user", content="hi")],
-    )
-    chunk = StreamChunk(
-        is_first=True,
-        is_last=True,
-        text="",
-        reasoning_content="think",
-        tool_call_delta={"index": 0, "id": "call_1", "name": "fn", "arguments": "{}"},
-        finish_reason="tool_calls",
-        completion_tokens=5,
-    )
-    sse = adapter.format_stream_chunk(chunk, req)
-    # Parse SSE data payloads
-    payloads = []
-    for line in sse.splitlines():
-        if line.startswith("data: "):
-            payloads.append(json.loads(line[6:]))
+    """BUG-A5 live: stream_anthropic_messages must emit matching block and delta types."""
+    from omlx.server import stream_anthropic_messages
 
-    starts = {p["index"]: p["content_block"]["type"] for p in payloads if p.get("type") == "content_block_start"}
-    deltas = [(p["index"], p["delta"]["type"]) for p in payloads if p.get("type") == "content_block_delta"]
-    for idx, dtype in deltas:
-        btype = starts.get(idx)
-        expected_dtype = {
-            "text": "text_delta",
-            "thinking": "thinking_delta",
-            "tool_use": "input_json_delta",
-        }.get(btype)
-        assert dtype == expected_dtype, (
-            f"BUG-A5 unfixed: block {idx} ({btype}) emitted {dtype} (expected {expected_dtype})"
+    async def _run():
+        async def fake_stream_chat(**kwargs):
+            yield SimpleNamespace(
+                new_text="<think>think</think>",
+                new_token_ids=[1, 2],
+                prompt_tokens=5,
+                completion_tokens=5,
+                cached_tokens=0,
+                finished=True,
+                finish_reason="tool_calls",
+                tool_calls=[{"id": "call_1", "name": "fn", "arguments": "{}"}],
+                error_code=None,
+                error_message=None,
+            )
+
+        engine = SimpleNamespace(
+            tokenizer=None,
+            stream_chat=fake_stream_chat,
         )
+        req = MessagesRequest(
+            model="claude-3-sonnet",
+            max_tokens=128,
+            messages=[AnthropicMessage(role="user", content="hi")],
+        )
+        frames = [
+            frame
+            async for frame in stream_anthropic_messages(
+                engine,
+                [{"role": "user", "content": "hi"}],
+                req,
+            )
+        ]
+        payloads = []
+        for frame in frames:
+            for line in frame.splitlines():
+                if line.startswith("data: "):
+                    payloads.append(json.loads(line[6:]))
+
+        starts = {
+            p["index"]: p["content_block"]["type"]
+            for p in payloads
+            if p.get("type") == "content_block_start"
+        }
+        deltas = [
+            (p["index"], p["delta"]["type"])
+            for p in payloads
+            if p.get("type") == "content_block_delta"
+        ]
+        assert sorted(starts.keys()) == list(range(len(starts)))
+        assert "thinking" in starts.values()
+        assert "tool_use" in starts.values()
+        assert deltas
+        for idx, dtype in deltas:
+            btype = starts.get(idx)
+            expected_dtype = {
+                "text": "text_delta",
+                "thinking": "thinking_delta",
+                "tool_use": "input_json_delta",
+            }.get(btype)
+            assert dtype == expected_dtype, (
+                f"BUG-A5 unfixed: block {idx} ({btype}) emitted {dtype} (expected {expected_dtype})"
+            )
+        message_deltas = [p for p in payloads if p.get("type") == "message_delta"]
+        assert message_deltas and message_deltas[-1]["delta"]["stop_reason"] == "tool_use"
+
+    asyncio.run(_run())
 
 
 def test_live_bug_a6_responses_api_delta_done_consistency():
@@ -565,6 +649,67 @@ def test_live_inv_auth_01_local_origin_and_cross_site_lockout():
     assert auth._client_key(cross_origin) == "cross-site"
     assert auth.is_local_origin(dns_rebound) is False
     assert auth._client_key(dns_rebound) == "cross-site"
+
+
+def test_live_inv_eng_04_prefill_headroom_eviction_ladder_return():
+    """Live conformance for INV-ENG-04: insufficient_headroom returns True when a non-eviction rung frees memory."""
+    from collections import OrderedDict
+    from unittest.mock import AsyncMock
+
+    import omlx.engine_pool as engine_pool_mod
+    from omlx.engine_pool import EnginePool
+
+    # Synthesize counterexample: no model evicted, non-eviction rung frees memory.
+    s = z3.Solver()
+    evicted_any, hot_rel = z3.Bools("evicted_any hot_rel")
+    s.add(z3.Not(evicted_any), hot_rel)
+    assert_sat_counterexample(s, "INV-ENG-04-live-synth")
+
+    gb = 1024**3
+
+    def _make_stub_pool(*, hot_gain: int) -> EnginePool:
+        pool = EnginePool.__new__(EnginePool)
+        pool._lock = asyncio.Lock()
+        pool._prefill_headroom_recurring = OrderedDict()
+        pool._current_model_memory = 45 * gb
+        pool._scheduler_config = SimpleNamespace(hot_cache_budget=None)
+        pool._hot_cache_bytes = lambda: 0
+        pool._reclaim_pooled_buffers_for_prefill = AsyncMock(return_value=0)
+        pool._release_offload_slots_for_headroom = AsyncMock(return_value=0)
+        pool._release_hot_cache_for_prefill = AsyncMock(return_value=hot_gain)
+        pool._find_lru_prefill_eviction_victim = lambda exclude_model_id: None
+        pool._release_ane_prefill_for_headroom = AsyncMock(return_value=0)
+        pool._unload_engine = AsyncMock()
+        return pool
+
+    req = SimpleNamespace(
+        request_id="inv-eng-04-req",
+        target_cap_bytes=40 * gb,
+        predicted_transient_bytes=10 * gb,
+        reason="prefill_preflight",
+    )
+
+    async def _run():
+        # Non-eviction rung frees 2GB of hot cache, but 45 + 10 > 42 stays insufficient.
+        pool_with_action = _make_stub_pool(hot_gain=2 * gb)
+        # No rung frees memory and headroom stays insufficient.
+        pool_no_action = _make_stub_pool(hot_gain=0)
+        with (
+            patch.object(engine_pool_mod.mx, "get_active_memory", return_value=0),
+            patch.object(engine_pool_mod.mx, "get_cache_memory", return_value=0),
+            patch.object(engine_pool_mod, "_settled_phys_footprint", return_value=45 * gb),
+        ):
+            acted = await pool_with_action._evict_idle_lru_for_prefill("target", req)
+            idle = await pool_no_action._evict_idle_lru_for_prefill("target", req)
+        return acted, idle
+
+    acted, idle = asyncio.run(_run())
+    assert acted is True, (
+        "INV-ENG-04 unfixed: insufficient_headroom returned False after hot-cache release"
+    )
+    assert idle is False, (
+        "INV-ENG-04 regression: insufficient_headroom returned True when no rung freed memory"
+    )
 
 
 def test_live_inv_q19_q20_sym_gather_rmsnorm_and_hessian():
@@ -1326,49 +1471,6 @@ def test_live_inv_eng_03_preload_admission_ceiling_refusal(tmp_path):
     asyncio.run(_run())
 
 
-def test_live_inv_eng_04_prefill_headroom_eviction_ladder_return():
-    """Live conformance for INV-ENG-04: _evict_idle_lru_for_prefill returns True when any rung frees headroom."""
-    from unittest.mock import AsyncMock
-    from omlx.engine_pool import EngineEntry, EnginePool
-    from omlx.scheduler import PrefillEvictionRequest
-
-    async def _run():
-        gb = 1024 ** 3
-        pool = EnginePool()
-        pool._entries = {
-            "target": EngineEntry(
-                model_id="target", model_path="/t", model_type="llm", engine_type="batched",
-                estimated_size=25 * gb, engine=SimpleNamespace(),
-            )
-        }
-        pool._current_model_memory = 25 * gb
-        pool._unload_engine = AsyncMock()
-        # Hot cache releases 2 GiB (not enough to satisfy 15 GiB shortfall -> insufficient_headroom exit!)
-        pool._release_offload_slots_for_headroom = AsyncMock(return_value=0)
-        pool._release_hot_cache_for_prefill = AsyncMock(return_value=2 * gb)
-        pool._reclaim_pooled_buffers_for_prefill = AsyncMock(return_value=0)
-        pool._release_ane_prefill_for_headroom = AsyncMock(return_value=0)
-
-        req = PrefillEvictionRequest(
-            request_id="inv-eng-04",
-            model_id="target",
-            current_bytes=45 * gb,
-            target_cap_bytes=40 * gb,
-            predicted_transient_bytes=10 * gb,
-            requested_tokens=2048,
-            reason="prefill_safety_cap",
-        )
-        with (
-            patch("omlx.engine_pool.mx.get_active_memory", return_value=0),
-            patch("omlx.engine_pool.mx.get_cache_memory", return_value=0),
-            patch("omlx.engine_pool.get_phys_footprint", return_value=45 * gb),
-        ):
-            acted = await pool._evict_idle_lru_for_prefill("target", req)
-        assert acted is True, "INV-ENG-04 unfixed: hot_cache_released=True returned False on insufficient_headroom"
-
-    asyncio.run(_run())
-
-
 # ---------------------------------------------------------------------------
 # Runtime Live Conformance: Cluster Planner (INV-CLU-01 .. INV-CLU-02)
 # ---------------------------------------------------------------------------
@@ -1889,3 +1991,159 @@ def test_live_inv_srv_02_responses_tool_only_stream_ttft():
     assert len(recorded) == 1
     assert recorded[0]["first_token_time"] == pytest.approx(first_tok_at)
     assert recorded[0]["first_token_time"] - start_t < end_t - start_t
+
+
+def test_live_inv_gdn_01_verify_14_tuple_dispatch_completeness():
+    """INV-GDN-01 live: _build_qwen4_verify_plan returns a valid 14-tuple for all 3 backends."""
+    from omlx.patches import qwen35_gdn_prework as prework_mod
+    from omlx.sym_block_int import SymBlockLinear
+
+    def _make_mod(backend_name: str, hidden: int = 512, hk: int = 2, hv: int = 8):
+        dk, dv = 128, 128
+        c_dim = 2 * hk * dk + hv * dv
+        val_dim = hv * dv
+        dtype = mx.bfloat16
+
+        class Qwen4ExpGatedDeltaNet(nn.Module):
+            pass
+
+        Qwen4ExpGatedDeltaNet.__module__ = "mlx_vlm.models.qwen4_exp.language"
+        mod = Qwen4ExpGatedDeltaNet()
+        mod.eval()
+        mod.hidden_size = hidden
+        mod.num_k_heads = hk
+        mod.num_v_heads = hv
+        mod.head_k_dim = dk
+        mod.head_v_dim = dv
+        mod.conv_dim = c_dim
+        mod.value_dim = val_dim
+        mod.conv_kernel_size = 4
+        mod.conv1d = SimpleNamespace(
+            weight=mx.zeros((c_dim, 4, 1), dtype=dtype), bias=None
+        )
+        mod.norm = SimpleNamespace(
+            weight=mx.ones((dv,), dtype=dtype), eps=1e-6, activation="sigmoid"
+        )
+        mod.A_log = mx.zeros((hv,), dtype=dtype)
+        mod.dt_bias = mx.zeros((hv,), dtype=dtype)
+
+        if backend_name == "symblock":
+            mod.in_proj_qkv = SymBlockLinear(hidden, c_dim, bits=6, hadamard=True, dtype=dtype)
+            mod.in_proj_z = SymBlockLinear(hidden, val_dim, bits=6, hadamard=True, dtype=dtype)
+            mod.in_proj_b = nn.Linear(hidden, hv, bias=False)
+            mod.in_proj_b.weight = mx.zeros((hv, hidden), dtype=dtype)
+            mod.in_proj_a = nn.Linear(hidden, hv, bias=False)
+            mod.in_proj_a.weight = mx.zeros((hv, hidden), dtype=dtype)
+            mod.out_proj = SymBlockLinear(val_dim, hidden, bits=6, hadamard=True, dtype=dtype)
+        elif backend_name == "dense":
+            for name, out_d, in_d in (
+                ("in_proj_qkv", c_dim, hidden),
+                ("in_proj_z", val_dim, hidden),
+                ("in_proj_b", hv, hidden),
+                ("in_proj_a", hv, hidden),
+                ("out_proj", hidden, val_dim),
+            ):
+                lin = nn.Linear(in_d, out_d, bias=False)
+                lin.weight = mx.zeros((out_d, in_d), dtype=dtype)
+                setattr(mod, name, lin)
+        else:
+            for name, out_d, in_d in (
+                ("in_proj_qkv", c_dim, hidden),
+                ("in_proj_z", val_dim, hidden),
+                ("in_proj_b", hv, hidden),
+                ("in_proj_a", hv, hidden),
+                ("out_proj", hidden, val_dim),
+            ):
+                lin = nn.Linear(in_d, out_d, bias=False)
+                lin.weight = mx.zeros((out_d, in_d), dtype=dtype)
+                qlin = nn.QuantizedLinear.from_linear(lin, group_size=64, bits=4)
+                qlin.scales = qlin.scales.astype(dtype)
+                qlin.biases = qlin.biases.astype(dtype)
+                setattr(mod, name, qlin)
+        return mod
+
+    for backend_name in ("symblock", "dense", "quantized"):
+        mod = _make_mod(backend_name)
+        plan = prework_mod._build_qwen4_verify_plan(mod)
+        assert plan is not None and len(plan) == 14
+        in_rows, out_rows = plan[0], plan[1]
+        in_batch, out_batch = plan[12], plan[13]
+        assert callable(in_rows) and callable(out_rows)
+        assert callable(in_batch) and callable(out_batch)
+        if backend_name == "symblock":
+            assert in_batch is in_rows
+            assert out_batch is out_rows
+
+
+def test_live_inv_gdn_02_verify_metal_state_offset_and_keep_bounds():
+    """INV-GDN-02 live: Qwen4 GDN geometry, state shape, and keep-bounded Metal offsets stay in bounds."""
+    from omlx.patches import qwen35_gdn_prework as prework_mod
+
+    s = z3.Solver()
+    B, S, HK, HV, keep = z3.Ints("B S HK HV keep")
+    s.add(B >= 2, B <= 8, S >= 2, S <= 8, HK == 2, HV == 8, keep >= 0, keep <= S)
+    m = assert_sat_counterexample(s, "INV-GDN-02-live-synth")
+    b_val = eval_int(m, B)
+    s_val = eval_int(m, S)
+    hk_val = eval_int(m, HK)
+    hv_val = eval_int(m, HV)
+    keep_val = eval_int(m, keep)
+    dk_val, dv_val = 128, 128
+    c_dim = 2 * hk_val * dk_val + hv_val * dv_val
+    p_dim = c_dim + hv_val * dv_val + 2 * hv_val
+
+    dtype = mx.bfloat16
+
+    class Qwen4ExpGatedDeltaNet(nn.Module):
+        pass
+
+    Qwen4ExpGatedDeltaNet.__module__ = "mlx_vlm.models.qwen4_exp.language"
+    mod = Qwen4ExpGatedDeltaNet()
+    mod.eval()
+    mod.num_k_heads = hk_val
+    mod.num_v_heads = hv_val
+    mod.head_k_dim = dk_val
+    mod.head_v_dim = dv_val
+    mod.conv_dim = c_dim
+    mod.value_dim = hv_val * dv_val
+    mod.conv_kernel_size = 4
+    mod.conv1d = SimpleNamespace(weight=mx.zeros((c_dim, 4, 1), dtype=dtype), bias=None)
+    mod.norm = SimpleNamespace(
+        weight=mx.ones((dv_val,), dtype=dtype), eps=1e-6, activation="sigmoid"
+    )
+    mod.A_log = mx.zeros((hv_val,), dtype=dtype)
+    mod.dt_bias = mx.zeros((hv_val,), dtype=dtype)
+    assert prework_mod._qwen4_gdn_geometry_ok(mod)
+    assert prework_mod._qwen4_state_shape(mod, b_val) == (b_val, hv_val, dv_val, dk_val)
+
+    # Verify Metal source preserves bounded keep loop and state offset layout
+    verify_src = prework_mod._build_qwen4_step_source("verify")
+    assert "state_offset" in verify_src
+    assert "keeps" in prework_mod._QWEN4_VERIFY_STATE_AFTER_SOURCE
+
+    # Check boundary indices for the synthesized (B, S, HK, HV, keep)
+    state_cap = b_val * hv_val * dv_val * dk_val
+    hist_cap = b_val * (s_val - 1) * hv_val * dv_val * dk_val
+    conv_cap = b_val * 3 * c_dim
+    proj_cap = b_val * s_val * p_dim
+    win_cap = b_val * (3 + s_val) * c_dim
+
+    max_head_offset = ((hv_val - 1) * dv_val + (dv_val - 1)) * dk_val + 3 * (dk_val // 4)
+    max_state_idx = (b_val - 1) * (hv_val * dv_val * dk_val) + max_head_offset + (dk_val // 4 - 1)
+    assert 0 <= max_state_idx < state_cap
+
+    max_hist_idx = ((b_val - 1) * (s_val - 1) + (s_val - 2)) * (hv_val * dv_val * dk_val) + max_head_offset + (dk_val // 4 - 1)
+    assert 0 <= max_hist_idx < hist_cap
+
+    for t in range(keep_val):
+        assert 0 <= ((b_val - 1) * s_val + t) * p_dim + (c_dim - 1) < proj_cap
+        for tap in range(3):
+            src = t + tap
+            if src < 3:
+                assert 0 <= ((b_val - 1) * 3 + src) * c_dim + (c_dim - 1) < conv_cap
+            else:
+                assert 0 <= ((b_val - 1) * s_val + (src - 3)) * p_dim + (c_dim - 1) < proj_cap
+
+    max_win_idx = ((b_val - 1) * (3 + s_val) + (3 + s_val - 1)) * c_dim + (c_dim - 1)
+    assert 0 <= max_win_idx < win_cap
+
