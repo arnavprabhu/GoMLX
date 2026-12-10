@@ -640,6 +640,7 @@
             // oQ / GoMLX Quantizer state
             quantFormat: 'oq',
             symPreset: 'w6s',
+            symPresets: [],
             symHadamard: true,
             symMseClip: true,
             symQuantizeExperts: false,
@@ -8104,11 +8105,27 @@
             // =================================================================
 
             async loadOQModels() {
+                if (this.symPresets.length === 0) {
+                    this.loadSymPresets();
+                }
                 const { ok, data } = await this._apiJson('/admin/api/oq/models', { redirectOn401: false });
                 if (ok) {
                     this.oqModels = data.models || [];
                     this.oqAllModels = data.all_models || [];
                     this.oqModelsLoaded = true;
+                }
+            },
+
+            async loadSymPresets() {
+                const { ok, data } = await this._apiJson('/admin/api/oq/presets', { redirectOn401: false });
+                if (ok && Array.isArray(data.presets)) {
+                    this.symPresets = data.presets;
+                    if (
+                        this.symPresets.length > 0 &&
+                        !this.symPresets.some(p => p.id === this.symPreset)
+                    ) {
+                        this.symPreset = this.symPresets[0].id;
+                    }
                 }
             },
 
@@ -8120,18 +8137,8 @@
             },
 
             symPresetLabel(preset) {
-                const labels = {
-                    w6s: 'GoMLX W6S (Beats FP8)',
-                    w8s: 'GoMLX W8S (Max Quality)',
-                    hybrid_w6_w4: 'GoMLX Hybrid W6/W4',
-                    hybrid_w8_w4: 'GoMLX Hybrid W8/W4',
-                    moe_w6_w4: 'GoMLX MoE W6/W4 (Switch)',
-                    moe_w8_w4: 'GoMLX MoE W8/W4 (Switch)',
-                    w4s: 'GoMLX W4S (Fastest)',
-                    dense_w6s: 'GoMLX Dense W6S (Hybrid MoE)',
-                    dense_w8s: 'GoMLX Dense W8S (Hybrid MoE)',
-                };
-                return labels[preset] || preset;
+                const match = this.symPresets.find(p => p.id === preset);
+                return match ? match.label : preset;
             },
 
             symSelectedModelHasExperts() {
