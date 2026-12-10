@@ -1851,7 +1851,24 @@ class TestEnginePoolAsync:
             )
 
         assert load.call_args.args[0] == pool.get_entry("model-b").model_path
+        assert load.call_args.kwargs["quant_enabled"] is True
         engine.set_dflash_drafter.assert_called_once_with(load.return_value)
+
+    def test_dflash_drafter_estimate_shrinks_only_a_draft_that_load_quantizes(
+        self, tmp_path
+    ):
+        pool = _make_pool()
+        (tmp_path / "model.safetensors").write_bytes(bytes(1_000_000))
+
+        def estimate(config, **fields):
+            (tmp_path / "config.json").write_text(json.dumps(config))
+            return pool._dflash_drafter_estimated_bytes(
+                str(tmp_path), ModelSettings(**fields)
+            )
+
+        full = estimate({}, dflash_draft_quant_enabled=False)
+        assert estimate({}) == full - 660_000
+        assert estimate({"quantization": {"bits": 4, "group_size": 64}}) == full
 
     @pytest.mark.asyncio
     async def test_runtime_settings_reload_rejected_while_leased(
@@ -3839,7 +3856,7 @@ class TestEnginePoolPrefillEviction:
             second = await pool._evict_idle_lru_for_prefill("target", req)
 
         assert first is False
-        assert second is expected_fit
+        assert second is True
         if expected_fit:
             pool._reclaim_pooled_buffers_for_prefill.assert_not_awaited()
         else:
@@ -6033,3 +6050,58 @@ class TestIsMetalOutOfMemory:
         outer.__cause__ = oom
 
         assert is_metal_out_of_memory(outer) is True
+
+
+@pytest.mark.asyncio
+async def test_single_model_mode_evicts_idle_loaded_model_before_loading(small_mock_model_dir):
+    """When single_model_mode is True, loading model-b evicts idle model-a even under ceiling."""
+    pool = _make_pool(ceiling=100 * 1024**3)
+    pool.single_model_mode = True
+    pool.discover_models(str(small_mock_model_dir))
+
+    entry_a = pool._entries["model-a"]
+    entry_a.engine = MagicMock(spec=[])
+    entry_a.engine.stop = AsyncMock()
+    entry_a.engine.has_active_requests = MagicMock(return_value=False)
+    entry_a.last_access = 100.0
+    pool._current_model_memory = entry_a.estimated_size
+
+    loaded_b = MagicMock(spec=[])
+    loaded_b.stop = AsyncMock()
+    loaded_b.has_active_requests = MagicMock(return_value=False)
+
+    async def fake_load(model_id, force_lm=False, runtime_settings=None):
+        pool._entries[model_id].engine = loaded_b
+
+    pool._load_engine = AsyncMock(side_effect=fake_load)
+
+    engine = await pool.get_engine("model-b")
+    assert engine is loaded_b
+    assert pool._entries["model-a"].engine is None
+    assert pool._entries["model-b"].engine is loaded_b
+
+
+def test_init_server_propagates_single_model_mode(tmp_path, monkeypatch):
+    """init_server applies global_settings.model.single_model_mode to EnginePool."""
+    from omlx.server import _server_state, app, init_server
+    from omlx.settings import GlobalSettings
+
+    models_dir = tmp_path / "models"
+    models_dir.mkdir()
+    gs = GlobalSettings(base_path=tmp_path)
+    gs.model.single_model_mode = True
+
+    old_pool = _server_state.engine_pool
+    old_settings = _server_state.global_settings
+    old_mw_stack = app.middleware_stack
+    old_user_mw = list(app.user_middleware)
+    app.middleware_stack = None
+    try:
+        init_server(model_dirs=str(models_dir), global_settings=gs)
+        assert _server_state.engine_pool is not None
+        assert _server_state.engine_pool.single_model_mode is True
+    finally:
+        _server_state.engine_pool = old_pool
+        _server_state.global_settings = old_settings
+        app.user_middleware[:] = old_user_mw
+        app.middleware_stack = old_mw_stack

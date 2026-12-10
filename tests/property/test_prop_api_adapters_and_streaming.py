@@ -42,6 +42,7 @@ from omlx.api.responses_utils import (
     split_namespace_tool_name,
 )
 from omlx.api.utils import (
+    _LONE_SURROGATE_RE,
     clean_output_text,
     find_lone_surrogate,
     prepare_system_messages_for_template,
@@ -161,6 +162,35 @@ def test_find_lone_surrogate_and_prepare_system_messages(
     )
     assert isinstance(out, list) and len(out) >= 2
     assert clean_output_text("hello") == "hello"
+
+
+@given(
+    ascii_text=st.text(
+        alphabet=st.characters(min_codepoint=0, max_codepoint=127),
+        min_size=0,
+        max_size=64,
+    ),
+    mixed=st.text(
+        alphabet=st.characters(blacklist_categories=()),
+        min_size=0,
+        max_size=32,
+    ),
+    surrogate_cp=st.one_of(st.none(), st.integers(min_value=0xD800, max_value=0xDFFF)),
+)
+def test_find_lone_surrogate_ascii_fast_path_matches_regex(
+    ascii_text: str,
+    mixed: str,
+    surrogate_cp: int | None,
+) -> None:
+    assert find_lone_surrogate(ascii_text) is None
+    assert find_lone_surrogate({"messages": [{"content": (ascii_text, [ascii_text])}]}) is None
+
+    candidate = mixed if surrogate_cp is None else f"{ascii_text}{mixed}{chr(surrogate_cp)}"
+    has_surrogate = _LONE_SURROGATE_RE.search(candidate) is not None
+    assert find_lone_surrogate(candidate) == ("body" if has_surrogate else None)
+    assert find_lone_surrogate({"messages": [{"content": (ascii_text, candidate)}]}) == (
+        "messages[0].content[1]" if has_surrogate else None
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -397,3 +427,45 @@ def test_sse_keepalive_chunk_framing_and_model_metadata(
         payload = json.loads(frame[len("data: ") : -2])
         assert payload["id"] == rid
         assert payload["model"] == model
+
+
+@given(
+    prefill_ms=st.integers(min_value=1, max_value=5000),
+    decode_ms=st.integers(min_value=1, max_value=5000),
+    completion_tokens=st.integers(min_value=1, max_value=4096),
+    is_diffusion=st.booleans(),
+)
+def test_generation_metrics_decode_speed_denominator_invariants(
+    prefill_ms: int,
+    decode_ms: int,
+    completion_tokens: int,
+    is_diffusion: bool,
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from omlx.server import _record_generation_metrics
+    from omlx.server_metrics import reset_server_metrics
+
+    reset_server_metrics()
+    start_time = 1000.0
+    first_token_time = start_time + prefill_ms / 1000.0
+    end_time = first_token_time + decode_ms / 1000.0
+    engine = SimpleNamespace(is_diffusion_model=is_diffusion)
+
+    with patch("omlx.server.time.perf_counter", return_value=end_time):
+        total_dur, _prefill, gen_dur, ttft, tps = _record_generation_metrics(
+            engine,
+            prompt_tokens=128,
+            completion_tokens=completion_tokens,
+            cached_tokens=0,
+            start_time=start_time,
+            first_token_time=first_token_time,
+            resolved_model="prop-model",
+        )
+
+    expected_denom = total_dur if is_diffusion else gen_dur
+    assert math.isclose(ttft, prefill_ms / 1000.0, rel_tol=1e-9, abs_tol=1e-9)
+    assert math.isclose(tps, completion_tokens / expected_denom, rel_tol=1e-9, abs_tol=1e-9)
+    if not is_diffusion:
+        assert tps > completion_tokens / total_dur

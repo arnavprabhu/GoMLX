@@ -43,7 +43,7 @@ _CHECKED: dict[tuple, bool] = {}
 def _stock_qmv_nax(K: int, N: int, bits: int) -> bool:
     # mlx: use_qmv_mma, the affine shapes qmv_nax reads at 6 to 16 rows
     return (
-        qwen35_verify_qmm.is_nax_available()
+        qwen35_verify_qmm.nax_available()
         and bits != 2
         and K >= 1024
         and K % 128 == 0

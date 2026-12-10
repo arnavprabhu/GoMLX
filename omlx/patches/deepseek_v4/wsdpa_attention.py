@@ -18,6 +18,7 @@ import logging
 
 import mlx.core as mx
 
+from .._shared_metal import get_or_compile_kernel
 from .sparse_attention_nax import sparse_topk_attention_nax
 
 logger = logging.getLogger(__name__)
@@ -110,26 +111,22 @@ def _build_kernel(topk: bool):
     global _broken
     if _broken:
         return None
-    if topk not in _KERNELS:
-        try:
-            _KERNELS[topk] = mx.fast.metal_kernel(
-                name="dsv4_wsdpa_topk" if topk else "dsv4_wsdpa",
-                input_names=(
-                    ["q", "kv", "pooled", "topk", "sinks", "params", "scalep"]
-                    if topk
-                    else ["q", "kv", "pooled", "sinks", "params", "scalep"]
-                ),
-                output_names=["out"],
-                source=_build_source(topk),
-                header=_HEADER,
-            )
-        except Exception:
-            _broken = True
-            logger.warning(
-                "DSV4 wsdpa kernel setup failed; using stock attention", exc_info=True
-            )
-            return None
-    return _KERNELS[topk]
+    name = "dsv4_wsdpa_topk" if topk else "dsv4_wsdpa"
+    inputs = (
+        ["q", "kv", "pooled", "topk", "sinks", "params", "scalep"]
+        if topk
+        else ["q", "kv", "pooled", "sinks", "params", "scalep"]
+    )
+    try:
+        return get_or_compile_kernel(
+            _KERNELS, name, inputs, ["out"], lambda: _build_source(topk), _HEADER
+        )
+    except Exception:
+        _broken = True
+        logger.warning(
+            "DSV4 wsdpa kernel setup failed; using stock attention", exc_info=True
+        )
+        return None
 
 
 def _get_kernel():
