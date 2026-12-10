@@ -18,7 +18,12 @@ import numpy as np
 from ... import checkpoint
 from ...tensors import Linear, from_host, load, to_host
 from ...wire import HostArray
-from .._stage_base import BaseStage, two_pass_warm
+from .._stage_base import (
+    BaseStage,
+    capture_window,
+    materialize_layer,
+    two_pass_warm,
+)
 from . import ROOT, Config, kernels, read_config, sparse
 
 logger = logging.getLogger("omlx_cuda_helper.minimax_m3_vl")
@@ -498,7 +503,7 @@ class _Layer:
         return h, rows
 
 
-class MiniMaxStage(BaseStage):
+class Stage(BaseStage):
     def __init__(self, model_dir: str, first: int, last: int):
         self.first, self.last = first, last
         self.device = mx.device_info().get("device_name", "GPU")
@@ -518,11 +523,9 @@ class MiniMaxStage(BaseStage):
         def load_layer(index: int) -> _Layer:
             prefix = f"{ROOT}layers.{index}."
             wanted = [n for n in names if n.startswith(prefix)]
-            layer = _Layer(load(model_dir, wanted), index, config, cfg)
-            mx.eval(layer.parameters())
-            # The packed arrays of the unpacked linears are no longer needed.
-            mx.clear_cache()
-            return layer
+            return materialize_layer(
+                lambda: _Layer(load(model_dir, wanted), index, config, cfg)
+            )
 
         self._load_layer, self._cfg = load_layer, cfg
         self.layers = [load_layer(index) for index in range(first, last)]
@@ -646,7 +649,7 @@ class MiniMaxStage(BaseStage):
             h = self.embedding(mx.array(tokens))[None]
         else:
             h = from_host(boundary["h"])
-        length = h.shape[1]
+        keep = capture_window(capture, start, h.shape[1])
         out: Arrays = {}
         state: Arrays = {}
         for layer, cache in zip(self.layers, job):
@@ -657,11 +660,7 @@ class MiniMaxStage(BaseStage):
             state[f"{i}.k"], state[f"{i}.v"] = to_host(keys), to_host(values)
             if index is not None:
                 state[f"{i}.ik"] = to_host(index)
-            if capture and i in capture["layers"] and start + length > capture["from"]:
-                out[f"cap.{i}"] = to_host(h[:, max(0, capture["from"] - start) :])
+            if keep and i in keep:
+                out[f"cap.{i}"] = to_host(h[:, keep[i] :])
         out["h"] = to_host(h)
         return out, state
-
-
-def load_stage(model_dir: str, first: int, last: int) -> MiniMaxStage:
-    return MiniMaxStage(model_dir, first, last)
