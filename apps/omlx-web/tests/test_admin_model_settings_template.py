@@ -1048,7 +1048,7 @@ def _render_dashboard_partial(name: str) -> str:
     env.globals["static"] = lambda p: f"/static/{p}"
     source = (templates_dir / "dashboard" / name).read_text()
     wrapped = '{% import "components/ui.html" as ui %}\n' + source
-    return env.from_string(wrapped).render(version="0.0.0")
+    return str(env.from_string(wrapped).render(version="0.0.0"))
 
 
 def test_dashboard_templates_render_symblock_org_drafts_and_ui_switches():
@@ -1068,17 +1068,13 @@ def test_dashboard_templates_render_symblock_org_drafts_and_ui_switches():
         Path(__file__).resolve().parents[1]
         / "omlx_web/templates/dashboard/_settings.html"
     ).read_text()
+    assert "ui.setting_row('settings.resource.single_model_mode'" in settings_src
     assert (
-        "ui.setting_row('settings.resource.single_model_mode'" in settings_src
-    )
-    assert (
-        "ui.setting_row('settings.integrations.splash.strict_thinking'"
-        in settings_src
+        "ui.setting_row('settings.integrations.splash.strict_thinking'" in settings_src
     )
     assert "ui.switch('globalSettings.model.single_model_mode'" in settings_src
     assert (
-        "ui.switch('globalSettings.integrations.splash_strict_thinking'"
-        in settings_src
+        "ui.switch('globalSettings.integrations.splash_strict_thinking'" in settings_src
     )
 
     settings_rendered = _render_dashboard_partial("_settings.html")
@@ -1091,4 +1087,3 @@ def test_dashboard_templates_render_symblock_org_drafts_and_ui_switches():
     assert "modal.model_settings.dflash_draft_quant" in modal_rendered
     assert "modal.model_settings.dflash_conflict_mtp" in modal_rendered
     assert "modal.model_settings.dflash_conflict_vlm_mtp" in modal_rendered
-

@@ -1164,9 +1164,7 @@ class IntegrationSettings:
             web_search_ddgs_backends=data.get("web_search_ddgs_backends", ""),
             web_search_max_results=data.get("web_search_max_results", 3),
             web_search_content_mode=data.get("web_search_content_mode", "snippet"),
-            web_search_content_truncate=data.get(
-                "web_search_content_truncate", True
-            ),
+            web_search_content_truncate=data.get("web_search_content_truncate", True),
             web_search_content_max_chars=data.get(
                 "web_search_content_max_chars", 20000
             ),

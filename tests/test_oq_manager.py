@@ -981,9 +981,7 @@ async def test_qwen4_preserve_ngram_table_reaches_export(tmp_path, monkeypatch):
 
     monkeypatch.setattr("omlx.oq.quantize_oq_streaming", _fake_quantize)
     manager = OQManager(model_dirs=[str(tmp_path)])
-    task = await manager.start_quantization(
-        str(source), 4, preserve_ngram_table=True
-    )
+    task = await manager.start_quantization(str(source), 4, preserve_ngram_table=True)
     await manager._active_tasks[task.task_id]
 
     assert task.status is QuantStatus.COMPLETED
@@ -1266,4 +1264,3 @@ class TestOQPathConfinement:
         )
         assert resp.status_code == 200
         assert resp.json()["model_path"] == str(snapshot.resolve())
-
