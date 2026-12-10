@@ -18,7 +18,7 @@ import numpy as np
 from ... import checkpoint
 from ...tensors import from_host, load, to_host
 from ...wire import HostArray
-from .._stage_base import BaseStage, device_name, two_pass_warm
+from .._stage_base import BaseStage, device_name, materialize_layer, two_pass_warm
 from . import ngram, quant, resident
 from .config import Config, load_config
 from .layers import COMPRESSED, INDEX_KEYS, PARTIAL_GATE, PARTIAL_KV, Block
@@ -65,8 +65,10 @@ class Stage(BaseStage):
                 for name in index
                 if resident(name) and checkpoint.layer_of(name) == layer
             ]
-            block = Block(load(model_dir, names), layer, config)
-            mx.eval(block.parameters())
+            block = materialize_layer(
+                lambda: Block(load(model_dir, names), layer, config),
+                clear_cache=False,
+            )
             block.check_kernels()
             return block
 
@@ -243,7 +245,3 @@ class Stage(BaseStage):
         for slot, make in empty.items():
             if cache[slot] is None:
                 cache[slot] = make()
-
-
-def load_stage(model_dir: str | Path, first: int, last: int) -> Stage:
-    return Stage(model_dir, first, last)

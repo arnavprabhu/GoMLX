@@ -28,6 +28,7 @@ from functools import cache
 
 import mlx.core as mx
 
+from .._shared_metal import gpu_arch_generation
 from ..moe_verify_gather import qmv_fast_layout
 
 # Lightning MTP verifies up to 16 rows.
@@ -202,9 +203,8 @@ _SOURCE = r"""
 
 @cache
 def _threadgroup_table() -> bool:
-    arch = mx.device_info().get("architecture", "")
-    digits = "".join(c for c in arch.rsplit("_g", 1)[-1] if c.isdigit())
-    return bool(digits) and int(digits) <= 14
+    gen = gpu_arch_generation()
+    return gen is not None and gen <= 14
 
 
 @cache

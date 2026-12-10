@@ -37,6 +37,8 @@ final class AppServices: NSObject {
     var requestedServerAnchor: ServerAnchor?
     /// Quits and reopens oMLX. Set by AppDelegate.
     @ObservationIgnored var relaunchApp: @MainActor () -> Void = {}
+    /// Opens the first-run Welcome wizard. Set by AppDelegate.
+    @ObservationIgnored var openWelcome: @MainActor () -> Void = {}
 
     let client: OMLXClient
     let updates: UpdateController
