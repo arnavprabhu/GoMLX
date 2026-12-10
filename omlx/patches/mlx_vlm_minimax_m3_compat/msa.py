@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+
 import mlx.core as mx
 
 from omlx.patches._shared_metal import read_mlx_headers
@@ -331,13 +332,13 @@ def _select_msa_topk_from_block_scores(
     init_blocks: int,
     local_blocks: int,
 ) -> mx.array:
-    B, H_idx, L, num_blocks = block_scores.shape
+    batch, h_idx, seq_len, num_blocks = block_scores.shape
     neg = mx.array(-float("inf"), dtype=mx.float32)
-    qpos = mx.arange(q_start, q_start + L)
+    qpos = mx.arange(q_start, q_start + seq_len)
     blocks = mx.arange(num_blocks)
     cur_block = qpos // block_size
     valid_blocks = blocks[None, None, None, :] <= cur_block[None, None, :, None]
-    valid_blocks = mx.broadcast_to(valid_blocks, (B, H_idx, L, num_blocks))
+    valid_blocks = mx.broadcast_to(valid_blocks, (batch, h_idx, seq_len, num_blocks))
 
     selected_scores = mx.where(valid_blocks, block_scores, neg)
     if init_blocks > 0:
@@ -376,7 +377,7 @@ def _build_grouped_msa_topk_native(
     topk: int,
     init_blocks: int,
     local_blocks: int,
-) -> Optional[mx.array]:
+) -> mx.array | None:
     if not _has_minimax_fast_symbol("msa_block_topk"):
         return None
     if not mx.metal.is_available():
@@ -470,7 +471,7 @@ def build_grouped_msa_topk(
     init_blocks: int,
     local_blocks: int,
     *,
-    block_chunk_size: Optional[int] = None,
+    block_chunk_size: int | None = None,
 ) -> mx.array:
     """MiniMax MSA q2k block top-k per KV group, ``[B, H_kv, L, topK]``.
 
@@ -508,14 +509,14 @@ def build_grouped_msa_topk(
     if native is not None:
         return native
 
-    B, H_idx, L, _ = idx_queries.shape
+    batch, h_idx, seq_len, _ = idx_queries.shape
     total_len = idx_keys.shape[2]
     num_blocks = (total_len + block_size - 1) // block_size
     chunk = block_chunk_size or num_blocks
     neg = mx.array(-float("inf"), dtype=mx.float32)
 
     q = idx_queries.astype(mx.float32)
-    qpos = mx.arange(q_start, q_start + L)
+    qpos = mx.arange(q_start, q_start + seq_len)
     block_score_chunks = []
     for block_start in range(0, num_blocks, chunk):
         blocks_in_chunk = min(chunk, num_blocks - block_start)
@@ -536,7 +537,7 @@ def build_grouped_msa_topk(
             )
             scores = mx.concatenate([scores, pad_values], axis=-1)
 
-        scores = scores.reshape(B, H_idx, L, blocks_in_chunk, block_size)
+        scores = scores.reshape(batch, h_idx, seq_len, blocks_in_chunk, block_size)
         block_score_chunks.append(mx.max(scores, axis=-1))
 
     block_scores = mx.concatenate(block_score_chunks, axis=-1)
@@ -558,7 +559,7 @@ def build_k2q_csr_b1(
     total_k: int,
     block_size: int,
     with_split_counts: bool = True,
-) -> tuple[mx.array, mx.array, Optional[mx.array]]:
+) -> tuple[mx.array, mx.array, mx.array | None]:
     """Official-style k2q CSR metadata for the B=1 prefill path.
 
     ``q2k_indices [H_kv, total_q, topK]`` holds batch-local KV block indices
@@ -921,7 +922,7 @@ _MSA_SMALL_L_SELECT = mx.fast.metal_kernel(
 _SELECT_MAX_BLOCKS = 4096
 
 
-def small_l_select_blocks(negated: mx.array, k: int) -> Optional[mx.array]:
+def small_l_select_blocks(negated: mx.array, k: int) -> mx.array | None:
     """``mx.argpartition(negated, kth=k - 1, axis=-1)[..., :k]`` as int32 in
     one launch, or None when not covered."""
     num_blocks = negated.shape[-1]
@@ -944,7 +945,7 @@ def small_l_select_blocks(negated: mx.array, k: int) -> Optional[mx.array]:
     )[0]
 
 
-def _row_pad(left_padding: Optional[mx.array], batch: int, dummy: mx.array):
+def _row_pad(left_padding: mx.array | None, batch: int, dummy: mx.array):
     # Kernels read the padding only when HAS_PAD is set; without it any
     # existing int32 array fills the slot and no zeros array is built.
     if left_padding is None:
@@ -956,26 +957,26 @@ def small_l_block_scores(
     idx_queries: mx.array,
     idx_keys: mx.array,
     qpos: mx.array,
-    left_padding: Optional[mx.array],
+    left_padding: mx.array | None,
     block_size: int,
     init_blocks: int,
     local_blocks: int,
-) -> Optional[mx.array]:
+) -> mx.array | None:
     """Negated forced block scores ``[B, H_idx, L, num_blocks]``, or None.
 
     Blocks after the query's current block score ``-inf``; the local blocks
     score ``1e29`` and init blocks ``1e30``, matching the selection rule. The
     result is negated, ready for an ascending ``argpartition``.
     """
-    B, H, L, D = idx_queries.shape
+    batch, heads, seq_len, head_dim = idx_queries.shape
     if (
         not mx.metal.is_available()
-        or L > SMALL_L_BLOCK_SCORES_MAX_QUERIES
+        or seq_len > SMALL_L_BLOCK_SCORES_MAX_QUERIES
         or idx_keys.shape[1] != 1
         or block_size % 32
         or block_size > 1024
-        or D % 32
-        or H * L * D * idx_queries.dtype.size > 16384
+        or head_dim % 32
+        or heads * seq_len * head_dim * idx_queries.dtype.size > 16384
     ):
         return None
     total_len = idx_keys.shape[2]
@@ -986,22 +987,22 @@ def small_l_block_scores(
             mx.contiguous(idx_queries),
             idx_keys,
             qpos,
-            _row_pad(left_padding, B, qpos),
+            _row_pad(left_padding, batch, qpos),
             mx.array([total_len, num_blocks], dtype=mx.int32),
         ],
         template=[
             ("T", idx_queries.dtype),
-            ("H", H),
-            ("L", L),
-            ("D", D),
+            ("H", heads),
+            ("L", seq_len),
+            ("D", head_dim),
             ("BLOCK", block_size),
             ("INIT_BLOCKS", init_blocks),
             ("LOCAL_BLOCKS", local_blocks),
             ("HAS_PAD", left_padding is not None),
         ],
-        grid=(num_blocks * block_size, B, 1),
+        grid=(num_blocks * block_size, batch, 1),
         threadgroup=(block_size, 1, 1),
-        output_shapes=[(B, H, L, num_blocks)],
+        output_shapes=[(batch, heads, seq_len, num_blocks)],
         output_dtypes=[mx.float32],
     )[0]
 
@@ -1251,52 +1252,52 @@ def small_l_sparse_attention(
     values: mx.array,
     block_ids: mx.array,
     qpos: mx.array,
-    left_padding: Optional[mx.array],
+    left_padding: mx.array | None,
     block_size: int,
     scale: float,
-    valid_keys: Optional[mx.array] = None,
-) -> Optional[mx.array]:
+    valid_keys: mx.array | None = None,
+) -> mx.array | None:
     """``[B, H, L, D]`` sparse attention over each query's own blocks, or None.
 
     ``block_ids`` is ``[B, H_kv, L, topk]`` (or one shared index head) in the
     row's own positions. Keys after the query position, outside the row or
     dropped by the ``[B, 1, L, S]`` ``valid_keys`` mask are skipped.
     """
-    B, H, L, D = queries.shape
-    _, H_kv, total_len, _ = keys.shape
+    batch, heads, seq_len, head_dim = queries.shape
+    _, h_kv, total_len, _ = keys.shape
     topk = block_ids.shape[-1]
     if (
         not mx.metal.is_available()
-        or L > SMALL_L_BLOCK_SCORES_MAX_QUERIES
-        or block_ids.shape[1] not in (1, H_kv)
-        or H % H_kv
+        or seq_len > SMALL_L_BLOCK_SCORES_MAX_QUERIES
+        or block_ids.shape[1] not in (1, h_kv)
+        or heads % h_kv
         or block_size % 32
         or block_size > 1024
-        or D % 32
-        or (H // H_kv) * (D + block_size) * 4 > 24576
+        or head_dim % 32
+        or (heads // h_kv) * (head_dim + block_size) * 4 > 24576
     ):
         return None
-    G = H // H_kv
-    if block_ids.shape[1] != H_kv:
-        block_ids = mx.broadcast_to(block_ids, (B, H_kv, L, topk))
+    group_size = heads // h_kv
+    if block_ids.shape[1] != h_kv:
+        block_ids = mx.broadcast_to(block_ids, (batch, h_kv, seq_len, topk))
     block_ids = mx.contiguous(block_ids.astype(mx.int32))
     qpos = mx.contiguous(qpos.astype(mx.int32))
     if valid_keys is not None:
-        valid_keys = mx.broadcast_to(valid_keys, (B, 1, L, total_len))
+        valid_keys = mx.broadcast_to(valid_keys, (batch, 1, seq_len, total_len))
     template = [
         ("T", queries.dtype),
-        ("H_KV", H_kv),
-        ("G", G),
-        ("L", L),
-        ("D", D),
+        ("H_KV", h_kv),
+        ("G", group_size),
+        ("L", seq_len),
+        ("D", head_dim),
         ("BLOCK", block_size),
         ("TOPK", topk),
         ("HAS_MASK", valid_keys is not None),
         ("HAS_PAD", left_padding is not None),
     ]
-    gt = min(G, _SMALL_L_HEADS_PER_THREADGROUP)
-    if G % gt:
-        gt = G
+    gt = min(group_size, _SMALL_L_HEADS_PER_THREADGROUP)
+    if group_size % gt:
+        gt = group_size
     hpt = _SMALL_L_HEADS_PER_THREAD
     if gt % hpt or block_size * (gt // hpt) > 1024:
         hpt = gt
@@ -1305,14 +1306,17 @@ def small_l_sparse_attention(
     # every thread the same share of each chunk's loads.
     chunk = _SMALL_L_VALUE_CHUNK
     stage = (
-        block_size == D
+        block_size == head_dim
         and values.dtype.size == 2
         and block_size % chunk == 0
-        and (chunk * D // 8) % threads == 0
-        and gt * (D + block_size) * 4 + block_size * 4 + gt * 8 + chunk * D * 2
+        and (chunk * head_dim // 8) % threads == 0
+        and gt * (head_dim + block_size) * 4
+        + block_size * 4
+        + gt * 8
+        + chunk * head_dim * 2
         <= 32768
     )
-    rows = B * H_kv * L * topk * G
+    rows = batch * h_kv * seq_len * topk * group_size
     part_o, part_m, part_l = _MSA_SMALL_L_PARTIALS(
         inputs=[
             mx.contiguous(queries),
@@ -1320,23 +1324,23 @@ def small_l_sparse_attention(
             values,
             block_ids,
             qpos,
-            _row_pad(left_padding, B, qpos),
+            _row_pad(left_padding, batch, qpos),
             mx.array([total_len], dtype=mx.int32),
             mx.array([scale], dtype=mx.float32),
             qpos if valid_keys is None else valid_keys,
         ],
         template=template
         + [("HPT", hpt), ("GT", gt), ("CH", chunk), ("STAGE_V", stage)],
-        grid=(topk * threads, H_kv * L * (G // gt), B),
+        grid=(topk * threads, h_kv * seq_len * (group_size // gt), batch),
         threadgroup=(threads, 1, 1),
-        output_shapes=[(rows, D), (rows,), (rows,)],
+        output_shapes=[(rows, head_dim), (rows,), (rows,)],
         output_dtypes=[mx.float32, mx.float32, mx.float32],
     )
     return _MSA_SMALL_L_COMBINE(
         inputs=[part_o, part_m, part_l],
         template=template,
-        grid=(D, H * L, B),
-        threadgroup=(min(D, 256), 1, 1),
-        output_shapes=[(B, H, L, D)],
+        grid=(head_dim, heads * seq_len, batch),
+        threadgroup=(min(head_dim, 256), 1, 1),
+        output_shapes=[(batch, heads, seq_len, head_dim)],
         output_dtypes=[queries.dtype],
     )[0]
