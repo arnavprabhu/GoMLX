@@ -6,6 +6,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
+import time
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -13,7 +15,8 @@ from unittest.mock import MagicMock, patch
 import mlx.core as mx
 import numpy as np
 import pytest
-from hypothesis import assume, given, settings, strategies as st
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from hypothesis.stateful import Bundle, RuleBasedStateMachine, invariant, rule
 from PIL import Image
 
@@ -24,19 +27,23 @@ from omlx.engine.splash import (
     resolve_splash_target,
     splash_family,
 )
-from omlx.engine.stt import RealtimeTranscriptionSession, STTEngine, _WhisperRealtimeBackend
+from omlx.engine.stt import (
+    RealtimeTranscriptionSession,
+    STTEngine,
+    _WhisperRealtimeBackend,
+)
 from omlx.engine_core import _EngineTeardown
 from omlx.engine_pool import EngineEntry, EnginePool, build_claude_tier_aliases
 from omlx.exceptions import InvalidRequestError
 from omlx.model_settings import ModelSettings
+from omlx.patches.mlx_lm_mtp import batch_generator as mtp_bg
+from omlx.patches.mlx_lm_mtp import fused_batch as mtp_fused_batch
 from omlx.patches.mlx_lm_mtp.batch_generator import (
     _MTP_REENTRY_INITIAL_COOLDOWN_TOKENS,
     _MTP_REENTRY_MAX_COOLDOWN_TOKENS,
     _DepthController,
     _MtpParkState,
 )
-from omlx.patches.mlx_lm_mtp import batch_generator as mtp_bg
-from omlx.patches.mlx_lm_mtp import fused_batch as mtp_fused_batch
 from omlx.patches.mlx_lm_mtp.prompt_priming import _head_cache_arrays
 from omlx.patches.mlx_vlm_mtp._qwen35_vlm_shared import make_mtp_mlp
 from omlx.specprefill.draft import _last_reachable_boundary
@@ -141,16 +148,54 @@ def test_vlm_image_data_uri_validation_and_per_image_hashes(
 # ---------------------------------------------------------------------------
 
 
+class _FakePoolEngine:
+    """Minimal async-stoppable fake engine for EnginePool stateful tests."""
+
+    def __init__(self) -> None:
+        self.stopped = False
+
+    async def stop(self) -> None:
+        self.stopped = True
+
+    def has_active_requests(self) -> bool:
+        return False
+
+
 class EnginePoolResidencyStateMachine(RuleBasedStateMachine):
     models = Bundle("models")
 
     def __init__(self) -> None:
         super().__init__()
+        self.loop = asyncio.new_event_loop()
         self.pool = EnginePool()
+        self._patch_stack = ExitStack()
+
+        async def _noop_metal_clear_cache(_model_id: str) -> None:
+            return None
+
+        self._patch_stack.enter_context(
+            patch.object(
+                self.pool, "_metal_sync_clear_cache", new=_noop_metal_clear_cache
+            )
+        )
+        self._patch_stack.enter_context(
+            patch("omlx.engine_pool.mx.get_active_memory", return_value=0)
+        )
+        self._patch_stack.enter_context(
+            patch("omlx.engine_pool.get_phys_footprint", return_value=0)
+        )
         self.seq = 0
         self.resident: dict[str, int] = {}
         self.in_use: dict[str, int] = {}
         self.pinned: set[str] = set()
+        self.engines: dict[str, _FakePoolEngine] = {}
+
+    def teardown(self) -> None:
+        try:
+            self.loop.run_until_complete(self.pool._drain_lease_release_tasks())
+        finally:
+            self._patch_stack.close()
+            self.loop.close()
 
     @rule(
         target=models,
@@ -160,54 +205,114 @@ class EnginePoolResidencyStateMachine(RuleBasedStateMachine):
     def load_model(self, size: int, pin: bool) -> str:
         self.seq += 1
         mid = f"model-{self.seq}"
+        engine = _FakePoolEngine()
         entry = EngineEntry(
             model_id=mid,
             model_path=f"/tmp/fake/{mid}",
             model_type="llm",
             engine_type="batched",
             estimated_size=size,
-            engine=SimpleNamespace(unload=lambda: None),
+            engine=engine,
             is_pinned=pin,
-            last_access=float(self.seq),
+            last_access=time.time(),
         )
         self.pool._entries[mid] = entry
         self.pool._current_model_memory += size
         self.resident[mid] = size
         self.in_use[mid] = 0
+        self.engines[mid] = engine
         if pin:
             self.pinned.add(mid)
         return mid
 
     @rule(mid=models)
     def begin_request(self, mid: str) -> None:
-        entry = self.pool._entries.get(mid)
-        if entry is not None and entry.engine is not None:
-            entry.in_use += 1
+        if mid in self.resident:
+            engine = self.loop.run_until_complete(
+                self.pool.get_engine(mid, _lease=True)
+            )
+            assert engine is self.engines[mid]
             self.in_use[mid] += 1
 
     @rule(mid=models)
     def end_request(self, mid: str) -> None:
-        entry = self.pool._entries.get(mid)
-        if entry is not None and entry.in_use > 0:
-            entry.in_use -= 1
+        self.loop.run_until_complete(self.pool.release_engine(mid))
+        if self.in_use.get(mid, 0) > 0:
             self.in_use[mid] -= 1
 
     @rule(mid=models)
     def unload_idle_model(self, mid: str) -> None:
+        before_mem = self.pool._current_model_memory
         entry = self.pool._entries.get(mid)
-        if entry is not None and entry.in_use == 0 and not entry.is_pinned:
-            self.pool._current_model_memory -= self.resident.pop(mid, 0)
+        before_engine = entry.engine if entry is not None else None
+        unloaded = self.loop.run_until_complete(self.pool.unload_if_idle_unpinned(mid))
+        should_unload = (
+            mid in self.resident
+            and self.in_use.get(mid, 0) == 0
+            and mid not in self.pinned
+        )
+        assert unloaded is should_unload
+        if should_unload:
+            assert isinstance(before_engine, _FakePoolEngine)
+            assert before_engine.stopped is True
+            assert entry is not None and entry.engine is None
+            self.resident.pop(mid, None)
             self.in_use.pop(mid, None)
-            self.pool._entries.pop(mid, None)
+        else:
+            assert self.pool._current_model_memory == before_mem
+            if mid in self.resident:
+                assert entry is not None and entry.engine is before_engine
+
+    @rule(exclude_mid=models)
+    def check_prefill_eviction_victim(self, exclude_mid: str) -> None:
+        victim = self.pool._find_lru_prefill_eviction_victim(
+            exclude_model_id=exclude_mid
+        )
+        eligible = [
+            m
+            for m in self.resident
+            if m != exclude_mid and m not in self.pinned and self.in_use.get(m, 0) == 0
+        ]
+        if not eligible:
+            assert victim is None
+        else:
+            expected = min(
+                eligible, key=lambda m: (self.pool._entries[m].last_access, m)
+            )
+            assert victim == expected
+            assert victim != exclude_mid
+            assert victim not in self.pinned
+            assert self.in_use.get(victim, 0) == 0
 
     @invariant()
     def check_residency_and_leases(self) -> None:
+        assert set(self.pool.get_loaded_model_ids()) == set(self.resident.keys())
         assert self.pool._current_model_memory == sum(self.resident.values())
         for mid, entry in self.pool._entries.items():
-            assert entry.in_use == self.in_use.get(mid, 0)
-            assert entry.in_use >= 0
-            if mid in self.pinned:
-                assert entry.is_pinned
+            if mid in self.resident:
+                assert entry.engine is not None
+                assert entry.in_use == self.in_use[mid]
+                assert entry.in_use >= 0
+                assert entry.is_pinned == (mid in self.pinned)
+            else:
+                assert entry.engine is None
+                assert entry.in_use == 0
+
+        victim = self.pool._find_lru_victim()
+        eligible = [
+            m
+            for m in self.resident
+            if m not in self.pinned and self.in_use.get(m, 0) == 0
+        ]
+        if not eligible:
+            assert victim is None
+        else:
+            expected = min(
+                eligible, key=lambda m: (self.pool._entries[m].last_access, m)
+            )
+            assert victim == expected
+            assert victim not in self.pinned
+            assert self.in_use.get(victim, 0) == 0
 
 
 TestEnginePoolResidencyStateMachine = EnginePoolResidencyStateMachine.TestCase
