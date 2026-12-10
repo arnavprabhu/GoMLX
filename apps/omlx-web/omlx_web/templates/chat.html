@@ -2305,6 +2305,7 @@
                                 <div x-show="!img.base64"
                                     class="h-16 w-16 rounded-lg border border-line bg-surface-muted animate-pulse"></div>
                                 <img x-show="img.base64" :src="img.base64"
+                                    :alt="imagePreviewAlt(img, idx)"
                                     class="h-16 w-16 object-cover rounded-lg border border-line">
                                 <button type="button" @click="removeImage(idx)"
                                     class="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full flex items-center justify-center bg-surface-alt border border-line-strong text-fg-tertiary cursor-pointer transition-all opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 hover:bg-surface-muted hover:text-fg"
@@ -5232,7 +5233,8 @@
         if (this.imageLimitReached()) return;
 
         const id = `img_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-        this.uploadImages.push({ id, base64: null, _pending: true });
+        const name = typeof file.name === 'string' ? file.name.trim() : '';
+        this.uploadImages.push({ id, name, base64: null, _pending: true });
 
         const reader = new FileReader();
         reader.onload = (e) => {
@@ -5247,6 +5249,14 @@
             window.omlxToast?.('error', window.t('chat.error.image_load_failed'));
         };
         reader.readAsDataURL(file);
+    },
+
+    imagePreviewAlt(img, idx) {
+        const name = typeof img?.name === 'string' ? img.name.trim() : '';
+        if (name) {
+            return window.t('chat.image_preview_named').replace('{name}', name);
+        }
+        return window.t('chat.image_preview_numbered').replace('{index}', String((idx ?? 0) + 1));
     },
 
     removeImage(index) {

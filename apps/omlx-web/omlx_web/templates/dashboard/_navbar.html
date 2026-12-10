@@ -13,8 +13,14 @@
                        class="relative inline-flex items-center min-h-6 min-w-6 text-caption text-neutral-500 dark:text-neutral-400 leading-none hover:text-neutral-700 dark:hover:text-neutral-300"
                        @mouseenter="versionHover = true" @mouseleave="versionHover = false">
                         v{{ version }}
-                        <span x-show="updateAvailable" x-cloak
-                              class="inline-block w-1.5 h-1.5 bg-green-500 rounded-full ml-0.5 align-middle"></span>
+                        {{ ui.status_indicator(
+                            label=t('navbar.update_badge'),
+                            icon='arrow-up-circle',
+                            show_expr='updateAvailable',
+                            cls='inline-flex items-center gap-0.5 ml-1.5 px-1.5 py-0.5 rounded-full text-caption font-medium leading-none bg-green-50 text-green-700 border border-green-200 whitespace-nowrap',
+                            icon_cls='w-3 h-3 flex-shrink-0',
+                            title_expr="latestVersion ? window.t('navbar.update_available').replace('{version}', latestVersion) : window.t('navbar.update_badge')"
+                        ) }}
                         <span x-show="versionHover" x-cloak
                               class="absolute left-1/2 -translate-x-1/2 top-full mt-1 px-2 py-1 text-caption text-white bg-neutral-800 rounded whitespace-nowrap z-50"
                               x-text="updateAvailable && latestVersion
@@ -362,7 +368,13 @@
                         >
                             <i data-lucide="palette" class="w-3.5 h-3.5"></i>
                             <span class="flex-1">{{ t('navbar.theme.customize') }}</span>
-                            <span x-show="customThemeActive" x-cloak class="w-1.5 h-1.5 rounded-full bg-emerald-500" aria-hidden="true"></span>
+                            {{ ui.status_indicator(
+                                label=t('navbar.theme.custom_active'),
+                                icon='check',
+                                show_expr='customThemeActive',
+                                cls='inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full text-caption font-medium leading-none bg-emerald-50 text-emerald-700 border border-emerald-200 whitespace-nowrap',
+                                icon_cls='w-3 h-3 flex-shrink-0'
+                            ) }}
                         </button>
                     {% endcall %}
                 </div>
@@ -494,7 +506,13 @@
                 >
                     <i data-lucide="palette" class="w-4 h-4"></i>
                     <span class="flex-1 text-left">{{ t('navbar.theme.customize') }}</span>
-                    <span x-show="customThemeActive" x-cloak class="w-1.5 h-1.5 rounded-full bg-emerald-500" aria-hidden="true"></span>
+                    {{ ui.status_indicator(
+                        label=t('navbar.theme.custom_active'),
+                        icon='check',
+                        show_expr='customThemeActive',
+                        cls='inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full text-caption font-medium leading-none bg-emerald-50 text-emerald-700 border border-emerald-200 whitespace-nowrap',
+                        icon_cls='w-3 h-3 flex-shrink-0'
+                    ) }}
                 </button>
             </div>
         </div>

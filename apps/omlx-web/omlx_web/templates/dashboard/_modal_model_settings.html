@@ -1458,9 +1458,14 @@
                                                   class="badge bg-white/70"
                                                   :class="p.has_engine_fields ? 'text-amber-700' : 'text-emerald-700'">API</span>
                                             <span x-text="p.display_name || p.name"></span>
-                                            <span x-show="activeProfileName === p.name && profilesDrift"
-                                                  class="w-1.5 h-1.5 rounded-full bg-white"
-                                                  :title="t('modal.model_settings.profiles.drift_hint')"></span>
+                                            {{ ui.status_indicator(
+                                                label=t('modal.model_settings.profiles.drift_badge'),
+                                                icon='pencil',
+                                                show_expr='activeProfileName === p.name && profilesDrift',
+                                                cls='inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full text-caption font-medium leading-none bg-white/20 text-white border border-white/30 whitespace-nowrap',
+                                                icon_cls='w-3 h-3 flex-shrink-0',
+                                                title_expr="t('modal.model_settings.profiles.drift_hint')"
+                                            ) }}
                                         </button>
                                         <button type="button"
                                                 @click="editingProfile = p.name; p._editDisplayName = p.display_name || p.name; p._editApiName = p.api_name || p.name; p._editDescription = p.description || ''; p._editExposeAsModel = !!p.expose_as_model; profileError = ''"

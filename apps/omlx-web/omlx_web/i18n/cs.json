@@ -2353,5 +2353,16 @@
   "chat.open_sidebar": "Otevřít postranní panel",
   "navbar.mobile_menu": "Přepnout navigační nabídku",
   "settings.model.remove_directory": "Odebrat adresář",
-  "modal.model_settings.remove_kwarg": "Odebrat parametr"
+  "modal.model_settings.remove_kwarg": "Odebrat parametr",
+  "navbar.update_badge": "Aktualizace",
+  "navbar.theme.custom_active": "Aktivní",
+  "modal.model_settings.profiles.drift_badge": "Změněno",
+  "status.active_models.state_active": "Aktivní",
+  "status.active_models.state_slow": "Pomalé",
+  "status.active_models.state_stalled": "Zaseknuté",
+  "models.recommend.smarts_meter_value": "{value} z {max}",
+  "models.recommend.speed_meter_value": "{label}, {value} z {max}",
+  "chat.image_preview_named": "Přiložený obrázek: {name}",
+  "chat.image_preview_numbered": "Přiložený obrázek {index}",
+  "usage.hourly_bar_label": "{hour} · {tokens} tokenů"
 }

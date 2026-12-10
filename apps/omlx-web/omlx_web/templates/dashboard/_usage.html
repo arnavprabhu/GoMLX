@@ -85,11 +85,12 @@
                             <span>{{ t('usage.trend') }}</span>
                             <span class="tabular-nums" x-show="hourlyPeak() > 0" x-text="hourlyPeak().toLocaleString()"></span>
                         </div>
-                        <div class="heat-strip mb-2">
-                            <span></span>
+                        <div class="heat-strip mb-2" role="group" aria-label="{{ t('usage.trend') }}">
+                            <span aria-hidden="true"></span>
                             <template x-for="(total, hour) in hourlyTotals()" :key="hour">
-                                <span class="heat-strip__bar" :style="hourlyBarStyle(total)"
-                                      :title="String(hour).padStart(2, '0') + ':00 · ' + total.toLocaleString() + ' tokens'"></span>
+                                <span class="heat-strip__bar" role="img" :style="hourlyBarStyle(total)"
+                                      :aria-label="window.t('usage.hourly_bar_label').replace('{hour}', String(hour).padStart(2, '0') + ':00').replace('{tokens}', total.toLocaleString())"
+                                      :title="window.t('usage.hourly_bar_label').replace('{hour}', String(hour).padStart(2, '0') + ':00').replace('{tokens}', total.toLocaleString())"></span>
                             </template>
                         </div>
                         <div style="display:grid;grid-template-columns:90px repeat(24,minmax(0,1fr));gap:3px" class="text-xs text-neutral-500 mb-1">

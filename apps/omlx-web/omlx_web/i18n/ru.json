@@ -1565,5 +1565,16 @@
   "chat.open_sidebar": "Открыть боковую панель",
   "navbar.mobile_menu": "Переключить меню навигации",
   "settings.model.remove_directory": "Удалить каталог",
-  "modal.model_settings.remove_kwarg": "Удалить параметр"
+  "modal.model_settings.remove_kwarg": "Удалить параметр",
+  "navbar.update_badge": "Обновление",
+  "navbar.theme.custom_active": "Активна",
+  "modal.model_settings.profiles.drift_badge": "Изменено",
+  "status.active_models.state_active": "Активно",
+  "status.active_models.state_slow": "Медленно",
+  "status.active_models.state_stalled": "Зависло",
+  "models.recommend.smarts_meter_value": "{value} из {max}",
+  "models.recommend.speed_meter_value": "{label}, {value} из {max}",
+  "chat.image_preview_named": "Прикреплённое изображение: {name}",
+  "chat.image_preview_numbered": "Прикреплённое изображение {index}",
+  "usage.hourly_bar_label": "{hour} · {tokens} токенов"
 }
