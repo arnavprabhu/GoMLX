@@ -4,7 +4,10 @@ import SwiftUI
 @Observable
 final class ModelsScreenVM {
     private(set) var allModels: [ModelDTO] = []
-    var lastError: String?
+    /// Top-level error for list fetches and non-load/unload library actions.
+    var pollError: String?
+    /// Per-model load/unload errors keyed by model ID, preserved across 2 s polls.
+    private(set) var actionErrors: [String: ModelActionError] = [:]
     /// Library row the user just clicked "trash" on; non-nil drives the
     /// confirmation dialog. Cleared on cancel or after delete completes.
     var pendingRemoveID: String?
@@ -99,27 +102,59 @@ final class ModelsScreenVM {
         pollTask = nil
     }
 
+    func actionError(for id: String) -> ModelActionError? {
+        actionErrors[id]
+    }
+
+    func dismissActionError(for id: String) {
+        actionErrors.removeValue(forKey: id)
+    }
+
+    func retryAction(for id: String, client: OMLXClient) {
+        let failedAction = actionErrors.removeValue(forKey: id)?.action ?? .load
+        switch failedAction {
+        case .load:
+            load(id: id, client: client)
+        case .unload:
+            unload(id: id, client: client)
+        }
+    }
+
     func load(id: String, client: OMLXClient) {
+        actionErrors.removeValue(forKey: id)
         Task { [weak self] in
-            do {
-                _ = try await client.loadModel(id: id)
-                await self?.refresh()
-            } catch {
-                guard let self else { return }
-                self.lastError = error.omlxDescription
-            }
+            await self?.performLoad(id: id, client: client)
         }
     }
 
     func unload(id: String, client: OMLXClient) {
+        actionErrors.removeValue(forKey: id)
         Task { [weak self] in
-            do {
-                _ = try await client.unloadModel(id: id)
-                await self?.refresh()
-            } catch {
-                guard let self else { return }
-                self.lastError = error.omlxDescription
-            }
+            await self?.performUnload(id: id, client: client)
+        }
+    }
+
+    func performLoad(id: String, client: OMLXClient) async {
+        self.client = client
+        actionErrors.removeValue(forKey: id)
+        do {
+            _ = try await client.loadModel(id: id)
+            actionErrors.removeValue(forKey: id)
+            await refresh(client: client)
+        } catch {
+            actionErrors[id] = ModelActionError(action: .load, message: error.omlxDescription)
+        }
+    }
+
+    func performUnload(id: String, client: OMLXClient) async {
+        self.client = client
+        actionErrors.removeValue(forKey: id)
+        do {
+            _ = try await client.unloadModel(id: id)
+            actionErrors.removeValue(forKey: id)
+            await refresh(client: client)
+        } catch {
+            actionErrors[id] = ModelActionError(action: .unload, message: error.omlxDescription)
         }
     }
 
@@ -129,10 +164,10 @@ final class ModelsScreenVM {
                 var patch = ModelSettingsPatch()
                 patch.isFavorite = favorite
                 _ = try await client.updateModelSettings(id: id, patch: patch)
-                await self?.refresh()
+                await self?.refresh(client: client)
             } catch {
                 guard let self else { return }
-                self.lastError = error.omlxDescription
+                self.pollError = error.omlxDescription
             }
         }
     }
@@ -144,22 +179,25 @@ final class ModelsScreenVM {
             defer { Task { @MainActor [weak self] in self?.deletingID = nil } }
             do {
                 _ = try await client.deleteHFModel(modelName: id)
-                await self?.refresh()
-                self?.lastError = nil
+                self?.actionErrors.removeValue(forKey: id)
+                await self?.refresh(client: client)
+                self?.pollError = nil
             } catch {
                 guard let self else { return }
-                self.lastError = error.omlxDescription
+                self.pollError = error.omlxDescription
             }
         }
     }
 
-    private func refresh() async {
-        guard let client else { return }
+    func refresh(client overrideClient: OMLXClient? = nil) async {
+        guard let activeClient = overrideClient ?? client else { return }
         do {
-            self.allModels = sortModelsByName(try await client.listModels().models)
-            self.lastError = nil
+            let models = sortModelsByName(try await activeClient.listModels().models)
+            self.allModels = models
+            self.pollError = nil
+            self.actionErrors = ModelActionError.reconcile(self.actionErrors, against: models)
         } catch {
-            self.lastError = error.omlxDescription
+            self.pollError = error.omlxDescription
         }
     }
 

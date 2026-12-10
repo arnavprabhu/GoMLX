@@ -112,6 +112,53 @@ final class MenubarControllerModelsTests: XCTestCase {
         )
     }
 
+    // MARK: - reconcileActionErrors & formattedErrorMenuTitle
+
+    func testReconcileActionErrorsKeepsUnresolvedLoadAndUnloadErrors() {
+        let models = [
+            makeModel("a", loaded: false),
+            makeModel("b", loaded: true),
+        ]
+        let errors: [String: ModelActionError] = [
+            "a": ModelActionError(action: .load, message: "Out of memory"),
+            "b": ModelActionError(action: .unload, message: "Busy"),
+        ]
+        XCTAssertEqual(
+            MenubarController.reconcileActionErrors(errors, against: models),
+            errors
+        )
+    }
+
+    func testReconcileActionErrorsDropsResolvedAndUnknownModels() {
+        let models = [
+            makeModel("a", loaded: true),
+            makeModel("b", loaded: false),
+        ]
+        let errors: [String: ModelActionError] = [
+            "a": ModelActionError(action: .load, message: "Out of memory"),
+            "b": ModelActionError(action: .unload, message: "Busy"),
+            "missing": ModelActionError(action: .load, message: "Gone"),
+        ]
+        XCTAssertEqual(
+            MenubarController.reconcileActionErrors(errors, against: models),
+            [:]
+        )
+    }
+
+    func testFormattedErrorMenuTitleNormalizesWhitespaceAndTruncates() {
+        let loadErr = ModelActionError(action: .load, message: "Insufficient\n  memory")
+        XCTAssertEqual(
+            MenubarController.formattedErrorMenuTitle(for: loadErr, maxLength: 64),
+            "Load failed: Insufficient memory"
+        )
+
+        let unloadErr = ModelActionError(action: .unload, message: String(repeating: "x", count: 80))
+        let truncated = MenubarController.formattedErrorMenuTitle(for: unloadErr, maxLength: 24)
+        XCTAssertEqual(truncated.count, 24)
+        XCTAssertTrue(truncated.hasPrefix("Unload failed: "))
+        XCTAssertTrue(truncated.hasSuffix("…"))
+    }
+
     // MARK: - visibleMenuModels
 
     func testVisibleMenuModelsDropsVirtualEntries() {

@@ -88,3 +88,217 @@ final class ModelsScreenSortingTests: XCTestCase {
         return try decoder.decode(ModelDTO.self, from: JSONSerialization.data(withJSONObject: json))
     }
 }
+
+@MainActor
+final class ModelsScreenVMTests: XCTestCase {
+    nonisolated override func tearDown() {
+        ModelsScreenStubURLProtocol.reset()
+        super.tearDown()
+    }
+
+    private func makeClient() -> OMLXClient {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ModelsScreenStubURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        return OMLXClient(host: "127.0.0.1", port: 8000, apiKey: nil, session: session)
+    }
+
+    func testFailedLoadPersistsAcrossRefreshesUntilLoadedOrDismissed() async {
+        ModelsScreenStubURLProtocol.setModelsJSON(#"""
+        {"models":[
+          {"id":"llama-70b","loaded":false,"is_loading":false,"estimated_size":1000},
+          {"id":"qwen-14b","loaded":false,"is_loading":false,"estimated_size":500}
+        ]}
+        """#)
+        ModelsScreenStubURLProtocol.setLoadResult(
+            id: "llama-70b",
+            status: 500,
+            body: #"{"detail":"Insufficient unified memory"}"#
+        )
+        ModelsScreenStubURLProtocol.setLoadResult(
+            id: "qwen-14b",
+            status: 503,
+            body: #"{"detail":"Engine busy"}"#
+        )
+
+        let client = makeClient()
+        let vm = ModelsScreenVM()
+
+        await vm.refresh(client: client)
+        await vm.performLoad(id: "llama-70b", client: client)
+        await vm.performLoad(id: "qwen-14b", client: client)
+
+        XCTAssertNil(vm.pollError)
+        XCTAssertEqual(vm.actionError(for: "llama-70b")?.action, .load)
+        XCTAssertTrue(vm.actionError(for: "llama-70b")?.message.contains("Insufficient unified memory") == true)
+        XCTAssertEqual(vm.actionError(for: "qwen-14b")?.action, .load)
+        XCTAssertTrue(vm.actionError(for: "qwen-14b")?.message.contains("Engine busy") == true)
+
+        // Subsequent 2-second poll refreshes must preserve unresolved row errors.
+        await vm.refresh(client: client)
+        XCTAssertNil(vm.pollError)
+        XCTAssertNotNil(vm.actionError(for: "llama-70b"))
+        XCTAssertNotNil(vm.actionError(for: "qwen-14b"))
+
+        // Poll failures populate pollError without erasing per-model errors.
+        ModelsScreenStubURLProtocol.setListStatus(502)
+        await vm.refresh(client: client)
+        XCTAssertNotNil(vm.pollError)
+        XCTAssertNotNil(vm.actionError(for: "llama-70b"))
+        XCTAssertNotNil(vm.actionError(for: "qwen-14b"))
+
+        // Dismiss clears only the targeted model.
+        vm.dismissActionError(for: "qwen-14b")
+        XCTAssertNil(vm.actionError(for: "qwen-14b"))
+        XCTAssertNotNil(vm.actionError(for: "llama-70b"))
+
+        // Once the server reports the model loaded, refresh clears its load error automatically.
+        ModelsScreenStubURLProtocol.setListStatus(200)
+        ModelsScreenStubURLProtocol.setModelsJSON(#"""
+        {"models":[
+          {"id":"llama-70b","loaded":true,"is_loading":false,"estimated_size":1000},
+          {"id":"qwen-14b","loaded":false,"is_loading":false,"estimated_size":500}
+        ]}
+        """#)
+        await vm.refresh(client: client)
+        XCTAssertNil(vm.pollError)
+        XCTAssertNil(vm.actionError(for: "llama-70b"))
+    }
+
+    func testFailedUnloadPersistsAcrossRefreshesUntilUnloaded() async {
+        ModelsScreenStubURLProtocol.setModelsJSON(#"""
+        {"models":[
+          {"id":"qwen-32b","loaded":true,"is_loading":false,"estimated_size":1000}
+        ]}
+        """#)
+        ModelsScreenStubURLProtocol.setUnloadResult(
+            id: "qwen-32b",
+            status: 500,
+            body: #"{"detail":"Unload timed out"}"#
+        )
+
+        let client = makeClient()
+        let vm = ModelsScreenVM()
+
+        await vm.refresh(client: client)
+        await vm.performUnload(id: "qwen-32b", client: client)
+
+        XCTAssertEqual(vm.actionError(for: "qwen-32b")?.action, .unload)
+        XCTAssertTrue(vm.actionError(for: "qwen-32b")?.message.contains("Unload timed out") == true)
+
+        // Still loaded on next poll -> error remains visible.
+        await vm.refresh(client: client)
+        XCTAssertEqual(vm.actionError(for: "qwen-32b")?.action, .unload)
+
+        // Server reports unloaded -> error clears automatically.
+        ModelsScreenStubURLProtocol.setModelsJSON(#"""
+        {"models":[
+          {"id":"qwen-32b","loaded":false,"is_loading":false,"estimated_size":1000}
+        ]}
+        """#)
+        await vm.refresh(client: client)
+        XCTAssertNil(vm.actionError(for: "qwen-32b"))
+    }
+}
+
+private final class ModelsScreenStubState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var modelsJSON: String = #"{"models":[]}"#
+    private var listStatus: Int = 200
+    private var loadResults: [String: (status: Int, body: String)] = [:]
+    private var unloadResults: [String: (status: Int, body: String)] = [:]
+
+    func reset() {
+        lock.withLock {
+            modelsJSON = #"{"models":[]}"#
+            listStatus = 200
+            loadResults = [:]
+            unloadResults = [:]
+        }
+    }
+
+    func setModelsJSON(_ json: String) {
+        lock.withLock { modelsJSON = json }
+    }
+
+    func setListStatus(_ status: Int) {
+        lock.withLock { listStatus = status }
+    }
+
+    func setLoadResult(id: String, status: Int, body: String) {
+        lock.withLock { loadResults[id] = (status, body) }
+    }
+
+    func setUnloadResult(id: String, status: Int, body: String) {
+        lock.withLock { unloadResults[id] = (status, body) }
+    }
+
+    func response(for path: String) -> (Int, Data) {
+        lock.withLock {
+            if path == "/admin/api/models" {
+                if listStatus != 200 {
+                    return (listStatus, Data(#"{"detail":"Server unavailable"}"#.utf8))
+                }
+                return (200, Data(modelsJSON.utf8))
+            }
+            if path.hasPrefix("/admin/api/models/") && path.hasSuffix("/load") {
+                let id = String(path.dropFirst("/admin/api/models/".count).dropLast("/load".count))
+                if let result = loadResults[id] {
+                    return (result.status, Data(result.body.utf8))
+                }
+                return (200, Data(#"{"status":"ok"}"#.utf8))
+            }
+            if path.hasPrefix("/admin/api/models/") && path.hasSuffix("/unload") {
+                let id = String(path.dropFirst("/admin/api/models/".count).dropLast("/unload".count))
+                if let result = unloadResults[id] {
+                    return (result.status, Data(result.body.utf8))
+                }
+                return (200, Data(#"{"status":"ok"}"#.utf8))
+            }
+            return (404, Data())
+        }
+    }
+}
+
+private final class ModelsScreenStubURLProtocol: URLProtocol, @unchecked Sendable {
+    private static let state = ModelsScreenStubState()
+
+    static func reset() {
+        state.reset()
+    }
+
+    static func setModelsJSON(_ json: String) {
+        state.setModelsJSON(json)
+    }
+
+    static func setListStatus(_ status: Int) {
+        state.setListStatus(status)
+    }
+
+    static func setLoadResult(id: String, status: Int, body: String) {
+        state.setLoadResult(id: id, status: status, body: body)
+    }
+
+    static func setUnloadResult(id: String, status: Int, body: String) {
+        state.setUnloadResult(id: id, status: status, body: body)
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let path = request.url?.path ?? ""
+        let (status, body) = Self.state.response(for: path)
+        let response = HTTPURLResponse(
+            url: request.url!,
+            statusCode: status,
+            httpVersion: nil,
+            headerFields: nil
+        )!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: body)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
