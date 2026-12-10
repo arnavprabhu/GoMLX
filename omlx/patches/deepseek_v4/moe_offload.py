@@ -7,7 +7,6 @@ import logging
 from pathlib import Path
 
 import mlx.core as mx
-import mlx.nn as nn
 
 from ...custom_kernels.quant_matmul import fast as quant_fast
 from ..moe_expert_offload import CheckpointExpertStore, _GLUStoreView
