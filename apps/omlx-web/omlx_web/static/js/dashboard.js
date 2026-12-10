@@ -525,6 +525,7 @@
 
             // HF Downloader state
             hfRepoId: '',
+            hfToken: '',
             hfDownloading: false,
             hfTasks: [],
             hfModels: [],
@@ -582,6 +583,7 @@
             hfModelDetail: null,
             hfModelDetailLoading: false,
             hfDetailTab: 'card',
+            hfSaveTokenToSettings: false,
             // File name -> picked for download, for the detail modal's Files tab.
             hfSelectedFiles: {},
 
@@ -691,6 +693,7 @@
             uploadModalRepoId: '',
             uploadReadmeSource: '',
             uploadAutoReadme: true,
+            uploadRedownloadNotice: false,
             uploadPrivate: false,
             uploadStarting: false,
 
@@ -1080,10 +1083,6 @@
                 this.modelsDropdown = this.settingsDropdown = this.benchDropdown = false;
                 tabs[next].focus();
                 tabs[next].click();
-            },
-
-            trapDialogFocus(event) {
-                window.omlxCommon.trapDialogFocus(event);
             },
 
             setSettingsTab(tab) {
@@ -7905,6 +7904,7 @@
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({
                             repo_id: repoId,
+                            hf_token: this.hfToken.trim(),
                             files,
                         }),
                         signal: controller.signal,
@@ -8559,21 +8559,24 @@
                 setTimeout(() => { this[field] = ''; }, 5000);
             },
 
-            async _fetchHubJson(url, { timeoutMs = 20000, errorField = 'hfError', fallbackErrorKey, timeoutKey, connectKey, onError } = {}) {
+            async _fetchHubJson(url, { timeoutMs = 20000, errorField = 'hfError', fallbackErrorKey, timeoutKey, connectKey, headers, onError } = {}) {
                 const controller = new AbortController();
                 const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
                 const report = onError || ((msg) => this.setTimedError(errorField, msg));
                 try {
-                    const response = await fetch(url, { signal: controller.signal });
+                    const response = await fetch(url, {
+                        signal: controller.signal,
+                        ...(headers ? { headers } : {}),
+                    });
                     if (response.ok) return await response.json();
                     if (response.status === 401) {
                         window.location.href = '/admin';
                         return null;
                     }
                     const data = await response.json().catch(() => ({}));
-                    report(data.detail || window.t(fallbackErrorKey));
+                    report(data.detail || window.t(fallbackErrorKey), response.status);
                 } catch (err) {
-                    report(err.name === 'AbortError' ? window.t(timeoutKey) : window.t(connectKey));
+                    report(err.name === 'AbortError' ? window.t(timeoutKey) : window.t(connectKey), 0);
                     console.error(`Request failed (${url}):`, err);
                 } finally {
                     clearTimeout(timeoutId);
@@ -9072,7 +9075,14 @@
                 this.hfModelDetail = null;
                 this.hfDetailTab = tab;
                 this.hfSelectedFiles = {};
-                const unavailable = (message) => {
+                const unavailable = (message, status) => {
+                    if (status === 403) {
+                        this.hfDetailTab = 'files';
+                        this.hfModelDetail = { repo_id: repoId, files: [], tags: [], layout: 'other',
+                                               downloads: 0, likes: 0, download_all_size: 0,
+                                               unavailable: message, gated: true };
+                        return;
+                    }
                     if (tab !== 'files') {
                         this.setTimedError('hfError', message);
                         return;
@@ -9083,11 +9093,13 @@
                 };
                 try {
                     const params = new URLSearchParams({ repo_id: repoId });
+                    const token = this.hfToken.trim();
                     const data = await this._fetchHubJson(`/admin/api/hf/model-info?${params}`, {
                         timeoutMs: 15000,
                         fallbackErrorKey: 'js.error.fetch_model_info_failed',
                         timeoutKey: 'js.error.hf_timeout',
                         connectKey: 'js.error.hf_connect_failed',
+                        headers: token ? { 'x-hf-token': token } : undefined,
                         onError: unavailable,
                     });
                     if (data) {
@@ -9099,9 +9111,21 @@
                 }
             },
 
+            async retryGatedModelDetail() {
+                const repoId = this.hfModelDetail?.repo_id;
+                const token = this.hfToken.trim();
+                if (!repoId || !token) return;
+                await this.openModelDetail(repoId, 'files');
+                if (this.hfModelDetail && !this.hfModelDetail.gated && !this.hfModelDetail.unavailable && this.hfSaveTokenToSettings) {
+                    await this.saveHfToken(token);
+                    this.hfSaveTokenToSettings = false;
+                }
+            },
+
             closeModelDetail() {
                 this.hfModelDetail = null;
                 this.hfModelDetailLoading = false;
+                this.hfSaveTokenToSettings = false;
                 this.msModelDetail = null;
                 this.msModelDetailLoading = false;
             },

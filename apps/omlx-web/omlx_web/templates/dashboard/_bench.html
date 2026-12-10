@@ -553,13 +553,7 @@
                 </div>
 
                 <!-- Benchmark run confirmation (every bench unloads the resident models) -->
-                <dialog x-effect="benchConfirm ? $el.showModal() : $el.close()" x-cloak
-                        class="dashboard-dialog fixed inset-0 z-[60] overflow-y-auto"
-                        role="alertdialog" aria-modal="true"
-                        aria-labelledby="bench-confirm-title" aria-describedby="bench-confirm-body"
-                        @keydown.tab="trapDialogFocus($event)"
-                        @cancel.prevent="benchConfirm = null">
-                    <div class="fixed inset-0 bg-black/50" @click="benchConfirm = null"></div>
+                {% call ui.modal_dialog('benchConfirm', 'benchConfirm = null', aria_labelledby='bench-confirm-title', aria_describedby='bench-confirm-body', role='alertdialog', z_cls='z-[60]') %}
                     <div class="flex min-h-full items-center justify-center p-4">
                         <div class="relative bg-white rounded-2xl shadow-2xl w-full max-w-md p-6 text-center" @click.stop>
                             <div class="mx-auto mb-4 w-12 h-12 rounded-full bg-amber-50 text-amber-700 flex items-center justify-center">
@@ -580,7 +574,7 @@
                             </div>
                         </div>
                     </div>
-                </dialog>
+                {% endcall %}
 
                 <!-- Accuracy tab -->
                 {% include "dashboard/_bench_accuracy.html" %}
