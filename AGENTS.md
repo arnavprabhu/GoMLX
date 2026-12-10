@@ -46,6 +46,7 @@ Every change in GoMLX should advance four core engineering priorities:
 - After editing C++/Metal/header files under `omlx/custom_kernels/`, rebuild the native extensions (`OMLX_WITH_CUSTOM_KERNEL=1 python setup.py build_ext --inplace` or `make dev`), verify live Metal execution, and remove intermediate `build/temp.*` directories while keeping built `.so`/`.metallib` binaries.
 - `python -m pytest tests/test_<area>.py` runs the tests for the code you changed. Run those first, then `python -m pytest tests/formal/`, `python -m pytest tests/property/`, and `python -m pytest`. The default run skips tests marked `slow` and `integration`. Full verification requires the `test` group (`pytest-asyncio`, `hypothesis`, `z3-solver`), optional `mcp`, and the `--no-deps` grammar pins (installed by `make dev-no-kernels` or the CI commands above).
 - `make lint`, `make format-check`, and `make typecheck` run the diff-scoped Ruff, Black, and Mypy checks enforced by CI (checking newly added Python files in full and modified lines in existing files). Pass `FILES="path/to/file.py"` to check specific files in full.
+- `make check-guardrails` runs the local governance guardrails (deleted-file denylist, inline suppression and `OMLX_*` flag ratchets, protected-capability notices, plus diff-scoped Ruff and Mypy).
 - `make web` rebuilds the web UI CSS and normalizes the translation files. Run it after you edit a template, JavaScript or `apps/omlx-web/omlx_web/i18n/en.json`.
 - `make app` builds the macOS app. Run it when you change `apps/omlx-mac/`.
 
@@ -90,7 +91,7 @@ Every change in GoMLX should advance four core engineering priorities:
 - Put normal imports at the top of the file (with optional dependencies inside `try` and `except ImportError`). For heavy startup-sensitive modules (`mlx_vlm`, `mlx_audio`, `torch`, `transformers`, `turboquant_kv`), use PEP 562 module `__getattr__` or explicit lazy loaders so cold imports stay fast.
 - Validate input where it enters, such as an API request, a config file or the CLI. Inside, do not check again. Write no `None` check, `hasattr` or `getattr` default for a value the caller always sets.
 - Do not catch an exception to hide it. Write no `except: pass`, and no `except Exception` around code that cannot raise.
-- Do not use `# noqa`, `# type: ignore`, `cast` or `Any` to get a line you wrote past the linter or the type checker. Fix the line.
+- Do not use `# noqa`, `# ruff: noqa`, `# type: ignore`, `# pyright: ignore`, `# fmt: off`, `# fmt: skip`, `cast` or `Any` to get a line you wrote past the linter, formatter, or type checker. Fix the line.
 - Return early instead of nesting.
 - Do not add a wrapper with one caller, a helper that only forwards a call, or a second copy of a helper that exists.
 - When you replace an internal function, move its callers and delete the old one. Leave no compatibility layer and no parallel old and new path.
