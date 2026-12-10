@@ -1,7 +1,12 @@
 """oQh format: kernels, quantizer, planner pricing, load hook and producer fusion."""
 
+import ast
 import gc
 import json
+import os
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -16,7 +21,9 @@ from omlx.oqh import format as fmt  # noqa: E402
 from omlx.oqh import quantize, targets  # noqa: E402
 from omlx.oqh.loading import install_load_hook  # noqa: E402
 
-pytestmark = pytest.mark.skipif(not fast.has_native(), reason="oQh kernels not built")
+_requires_native = pytest.mark.skipif(
+    not fast.has_native(), reason="oQh kernels not built"
+)
 
 
 def _rel(a, b):
@@ -28,6 +35,7 @@ def _signs(key, n):
     return mx.array(fmt.make_signs(key, n)).astype(mx.float32)
 
 
+@_requires_native
 @pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 8])
 def test_matmuls_match_the_dequantized_weight(bits):
     rows, cols, experts = 64, 512, 3
@@ -87,6 +95,7 @@ def test_matmuls_match_the_dequantized_weight(bits):
     assert mx.array_equal(paired, mx.concatenate(single, -1))
 
 
+@_requires_native
 def test_decode_batches_take_the_batched_affine_kernels():
     from omlx.oqh.modules import OqhLinear
     from omlx.patches import batched_decode_qmm
@@ -132,6 +141,7 @@ def _switch(experts, rows, cols, key, seed, group_size=None):
     return m
 
 
+@_requires_native
 def test_gather_gemv_rows_match_one_row_decode():
     m = _switch(8, 64, 512, "s", 0)
     x = mx.random.normal((3, 1, 1, 1, 512)).astype(mx.bfloat16)
@@ -146,6 +156,7 @@ def test_gather_gemv_rows_match_one_row_decode():
     assert mx.array_equal(verify.reshape(batched.shape), batched)
 
 
+@_requires_native
 def test_sorted_small_route_sets_use_the_gather_gemv():
     m = _switch(128, 512, 1024, "s", 1)
     idx = mx.sort(mx.random.randint(0, 128, (40,))).astype(mx.uint32)
@@ -160,6 +171,7 @@ def test_sorted_small_route_sets_use_the_gather_gemv():
     assert mx.get_peak_memory() - base < 4 * out.nbytes
 
 
+@_requires_native
 def test_fused_switch_glu_serves_mlx_vlm_and_weighted_sum_callers():
     from mlx_vlm.models.switch_layers import SwitchGLU
 
@@ -185,6 +197,7 @@ def test_fused_switch_glu_serves_mlx_vlm_and_weighted_sum_callers():
         assert _rel(got + shared, want) < 0.03
 
 
+@_requires_native
 @pytest.mark.parametrize("group_size", [None, 128], ids=["row", "group"])
 def test_tensor_parallel_split_keeps_blocks_and_row_scales(group_size):
     from types import SimpleNamespace
@@ -227,6 +240,7 @@ def test_tensor_parallel_split_keeps_blocks_and_row_scales(group_size):
     assert _rel(parts[0] + parts[1], want) < 0.02
 
 
+@_requires_native
 def test_planner_limits_oqh_tensor_parallel():
     from omlx.cluster import planner
 
@@ -240,6 +254,7 @@ def test_planner_limits_oqh_tensor_parallel():
     )
 
 
+@_requires_native
 def test_quantize_beats_row_rounding_under_the_gram():
     rows, cols = 64, 512
     mx.random.seed(0)
@@ -252,6 +267,7 @@ def test_quantize_beats_row_rounding_under_the_gram():
     assert after < 0.95 * before
 
 
+@_requires_native
 @pytest.mark.parametrize("block", [128, 256])
 def test_producers_match_the_reference(block):
     dim = 1024
@@ -291,6 +307,7 @@ def test_producers_match_the_reference(block):
     )
 
 
+@_requires_native
 def test_memo_lives_as_long_as_the_plain_array():
     from omlx.oqh import modules
 
@@ -302,6 +319,7 @@ def test_memo_lives_as_long_as_the_plain_array():
     assert not any(k == 7 for _, _, k in modules._MEMO.entries)
 
 
+@_requires_native
 def test_targets_and_row_parallel_blocks():
     assert targets.QWEN.is_target(
         "language_model.model.layers.3.mlp.switch_mlp.down_proj"
@@ -324,6 +342,7 @@ def test_targets_and_row_parallel_blocks():
     )
 
 
+@_requires_native
 def test_oqh_refuses_unsupported_models_and_levels(tmp_path):
     from omlx import oq
 
@@ -336,6 +355,7 @@ def test_oqh_refuses_unsupported_models_and_levels(tmp_path):
         oq.quantize_oq_streaming(str(tmp_path), str(tmp_path / "out"), 4, hadamard=True)
 
 
+@_requires_native
 def test_reinvest_keeps_the_affine_size_and_widths():
     shapes = {
         f"model.layers.{i}.{name}": shape
@@ -371,6 +391,7 @@ def test_reinvest_keeps_the_affine_size_and_widths():
     assert sum(grouped.values()) < sum(plan.values())
 
 
+@_requires_native
 def test_reinvest_raises_gate_and_up_together():
     shapes = {
         "model.layers.0.mlp.gate_proj": (1024, 512),
@@ -461,6 +482,7 @@ def _tiny_qwen(tmp_path, moe: bool, group_size=None):
     return path, ref, len(entries)
 
 
+@_requires_native
 @pytest.mark.parametrize("group_size", [None, 128], ids=["row", "group"])
 @pytest.mark.parametrize("moe", [False, True], ids=["dense", "moe"])
 def test_load_hook_serves_the_checkpoint_with_fusion(tmp_path, moe, group_size):
@@ -518,6 +540,7 @@ def test_load_hook_serves_the_checkpoint_with_fusion(tmp_path, moe, group_size):
     assert _rel(mlp(h), rows) < 0.03
 
 
+@_requires_native
 def test_lora_adapter_runs_on_fused_oqh_layers(tmp_path):
     """Wrapped oQh projections leave the fused MLP and match the float twin."""
     path, ref, _ = _tiny_qwen(tmp_path, False)
@@ -594,6 +617,7 @@ def _tiny_qwen4_exp(tmp_path, monkeypatch):
     return source, tokens
 
 
+@_requires_native
 @pytest.mark.parametrize("streamed", [True, False])
 def test_qwen4_exp_final_mixer_and_head_imatrix(tmp_path, monkeypatch, streamed):
     from omlx import oq
@@ -626,6 +650,7 @@ def _tiny_qwen4_final_mixer():
     return Qwen4ExpGatedResidual(cfg.text_config, use_combine=False)
 
 
+@_requires_native
 def test_qwen4_exp_imatrix_keeps_mixer_when_head_capture_is_skipped():
     from omlx import oq
 
@@ -650,6 +675,7 @@ def test_qwen4_exp_imatrix_keeps_mixer_when_head_capture_is_skipped():
         collector.restore(root)
 
 
+@_requires_native
 def test_qwen4_exp_refine_without_head_spec_still_processes_mixer():
     from omlx import oq
 
@@ -696,6 +722,7 @@ def test_qwen4_exp_refine_without_head_spec_still_processes_mixer():
     assert writes == ([down] if stats["tensors"] else [])
 
 
+@_requires_native
 @pytest.mark.parametrize("level", [3.5, 4])
 def test_qwen4_exp_experts_round_trip(tmp_path, monkeypatch, level):
     from mlx.utils import tree_flatten
@@ -827,6 +854,7 @@ def _tiny_glm5_next(tmp_path, monkeypatch):
     return source, tokens
 
 
+@_requires_native
 @pytest.mark.parametrize("level", [3.5, 4], ids=["row", "group"])
 def test_glm5_next_experts_round_trip(tmp_path, monkeypatch, level):
     from mlx.utils import tree_flatten
@@ -907,6 +935,7 @@ def test_glm5_next_experts_round_trip(tmp_path, monkeypatch, level):
         assert mx.array_equal(rows[:, i : i + 1], one)
 
 
+@_requires_native
 @pytest.mark.parametrize("group_size", [None, 128], ids=["row", "group"])
 def test_glm5_next_fused_decode_kernels_read_oqh_experts(group_size):
     from omlx.oqh import runtime
@@ -998,6 +1027,7 @@ def _tiny_hy_v4(tmp_path, monkeypatch, kind):
     return source, tokens
 
 
+@_requires_native
 @pytest.mark.parametrize("kind", ["hy4", "flash"])
 def test_hy_v4_experts_round_trip(tmp_path, monkeypatch, kind):
     from mlx.utils import tree_flatten
@@ -1061,6 +1091,7 @@ def test_hy_v4_experts_round_trip(tmp_path, monkeypatch, kind):
     assert _rel(oqh_model(tokens).logits, want) < 0.03
 
 
+@_requires_native
 def test_deepseek_v41_oqh_experts_export_and_load(tmp_path, monkeypatch):
     from omlx import oq
     from omlx.oqh.modules import OqhSwitchLinear
@@ -1138,6 +1169,7 @@ def test_deepseek_v41_oqh_experts_export_and_load(tmp_path, monkeypatch):
         reference.close()
 
 
+@_requires_native
 def test_deepseek_v41_oqh_stages_match_one_forward(tmp_path, monkeypatch):
     """Rows carried across stages give the experts of one forward over all layers."""
     from omlx import oq
@@ -1179,6 +1211,7 @@ def test_deepseek_v41_oqh_stages_match_one_forward(tmp_path, monkeypatch):
         assert mx.array_equal(value, outputs[1][key]), key
 
 
+@_requires_native
 def test_deepseek_v41_tensor_split_keeps_oqh_blocks():
     from omlx.patches.deepseek_v41.config import TensorSplit
     from omlx.patches.deepseek_v41.loading import tensor_slice
@@ -1205,3 +1238,91 @@ def test_deepseek_v41_tensor_split_keeps_oqh_blocks():
     )
     with pytest.raises(ValueError):
         tensor_slice(f"{down}.oqh_signs", signs, 0, 2, TensorSplit((1, 1), (15, 1)))
+
+
+def test_oqh_format_version_stays_v1_and_refuses_v2():
+    from omlx.oqh.loading import require_native
+
+    assert fmt.CONFIG_KEY == "omlx_oqh"
+    assert fmt.FORMAT_VERSION == 1
+    assert fmt.oqh_paths({"omlx_oqh": {"version": 2, "tensors": {"a": {}}}}) == {}
+
+    require_native({})
+    with pytest.raises(ValueError) as exc_info:
+        require_native({"omlx_oqh": {"version": 2}})
+    message = str(exc_info.value)
+    assert "version 2" in message
+    assert "oQh v1" in message
+    assert "GoMLX SymBlock" in message
+
+
+def _module_level_imports(tree: ast.Module) -> list[str]:
+    names: list[str] = []
+
+    def _visit(stmts: list[ast.stmt]) -> None:
+        for node in stmts:
+            if isinstance(node, ast.Import):
+                names.extend(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                names.append(node.module)
+            elif isinstance(
+                node,
+                (
+                    ast.If,
+                    ast.For,
+                    ast.AsyncFor,
+                    ast.While,
+                    ast.With,
+                    ast.AsyncWith,
+                ),
+            ):
+                _visit(node.body)
+                _visit(getattr(node, "orelse", []))
+            elif isinstance(node, ast.Try):
+                _visit(node.body)
+                for handler in node.handlers:
+                    _visit(handler.body)
+                _visit(node.orelse)
+                _visit(node.finalbody)
+
+    _visit(tree.body)
+    return names
+
+
+def test_oqh_policy_guards_no_eager_mlx_vlm_or_trellis():
+    repo_root = Path(__file__).resolve().parent.parent
+    trellis_dir = repo_root / "omlx" / "custom_kernels" / "trellis"
+    assert (
+        not trellis_dir.exists()
+    ), "omlx/custom_kernels/trellis/ is excluded under GoMLX's SymBlock-primary policy"
+
+    oqh_dir = repo_root / "omlx" / "oqh"
+    eager_vlm_files = []
+    for path in sorted(oqh_dir.glob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        imports = _module_level_imports(tree)
+        if any(name == "mlx_vlm" or name.startswith("mlx_vlm.") for name in imports):
+            eager_vlm_files.append(path.name)
+    assert eager_vlm_files == [], f"Eager mlx_vlm import in omlx/oqh: {eager_vlm_files}"
+
+    env = dict(os.environ)
+    pythonpath = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = (
+        f"{repo_root}{os.pathsep}{pythonpath}" if pythonpath else str(repo_root)
+    )
+    script = (
+        "import sys; "
+        "import omlx.oqh.format, omlx.oqh.loading, omlx.oqh.modules, "
+        "omlx.oqh.runtime, omlx.oqh.targets; "
+        "loaded = [m for m in sys.modules if m == 'mlx_vlm' or m.startswith('mlx_vlm.')]; "
+        "assert not loaded, f'mlx_vlm loaded at import time: {loaded}'"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
