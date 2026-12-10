@@ -1017,3 +1017,18 @@ def test_chat_request_top_logprobs_requires_logprobs():
     assert request.logprobs is True
     request = ChatCompletionRequest(model="m", messages=messages, logprobs=None)
     assert not request.logprobs
+
+
+@pytest.mark.parametrize("cfg_scale", [None, 0, 0.0, 1.0, 2.5])
+def test_audio_speech_request_accepts_valid_cfg_scale(cfg_scale):
+    req = AudioSpeechRequest(model="ming3", input="hi", cfg_scale=cfg_scale)
+    assert req.cfg_scale == cfg_scale
+
+
+@pytest.mark.parametrize(
+    "cfg_scale", [-0.01, -1.0, float("nan"), float("inf"), float("-inf")]
+)
+def test_audio_speech_request_rejects_invalid_cfg_scale(cfg_scale):
+    with pytest.raises(ValidationError):
+        AudioSpeechRequest(model="ming3", input="hi", cfg_scale=cfg_scale)
+

@@ -832,6 +832,7 @@ class GlobalSettingsRequest(BaseModel):
     model_dir: str | None = None  # Deprecated: kept for backward compatibility
     model_fallback: bool | None = None
     hide_helper_models: bool | None = None
+    single_model_mode: bool | None = None
 
     # Memory enforcement
     memory_prefill_memory_guard: bool | None = None
@@ -5018,6 +5019,7 @@ def _global_settings_response(global_settings):
             ],
             "model_fallback": global_settings.model.model_fallback,
             "hide_helper_models": global_settings.model.hide_helper_models,
+            "single_model_mode": global_settings.model.single_model_mode,
         },
         "memory": _copy_attrs(
             global_settings.memory,
@@ -5410,6 +5412,12 @@ async def update_global_settings(
             )
             if runtime_name:
                 runtime_applied.append(runtime_name)
+
+    if request.single_model_mode is not None:
+        global_settings.model.single_model_mode = request.single_model_mode
+        if _server_state.engine_pool is not None:
+            _server_state.engine_pool.single_model_mode = request.single_model_mode
+        runtime_applied.append("single_model_mode")
 
     if request.log_level is not None:
         global_settings.server.log_level = request.log_level
@@ -9379,6 +9387,7 @@ async def check_update(
 def _build_sym_preset_manifest() -> list[dict[str, object]]:
     """Build the GoMLX SymBlock preset manifest directly from sym_block_int constants."""
     from ..sym_block_int import (
+        PRESET_METADATA,
         PRESETS,
         _AUTO_BUDGET_BPW,
         _DENSE_ONLY_PRESETS,
@@ -9395,9 +9404,11 @@ def _build_sym_preset_manifest() -> list[dict[str, object]]:
         dense_bits, mlp_bits = PRESETS[preset_id]
         is_dense_only = preset_id in _DENSE_ONLY_PRESETS
         is_moe_preset = preset_id in _MOE_EXPERT_PRESETS
+        meta = PRESET_METADATA.get(preset_id, {})
         manifest.append(
             {
                 "id": preset_id,
+                "label": meta.get("label", preset_id),
                 "i18n_key": f"models.oq.sym_preset.{preset_id}",
                 "source_pool": "mlx_quantized" if is_dense_only else "full_precision",
                 "dense_bits": dense_bits,
@@ -9427,6 +9438,23 @@ async def list_oq_models(is_admin: bool = Depends(require_admin)):
         "all_models": all_models,
         "sym_presets": _build_sym_preset_manifest(),
     }
+
+
+@router.get("/api/oq/presets")
+async def list_oq_presets(is_admin: bool = Depends(require_admin)):
+    """Return canonical GoMLX symmetric block-integer quantization preset metadata."""
+    from ..sym_block_int import PRESET_METADATA, PRESETS
+
+    presets = [
+        {
+            "id": preset_id,
+            "dense_bits": PRESETS[preset_id][0],
+            "mlp_bits": PRESETS[preset_id][1],
+            **PRESET_METADATA[preset_id],
+        }
+        for preset_id in PRESETS
+    ]
+    return {"presets": presets}
 
 
 @router.get("/api/oq/estimate")

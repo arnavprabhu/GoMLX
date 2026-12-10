@@ -2554,5 +2554,13 @@
   "models.oq.about_table_sym_affine": "対称ブロック量子化（アダマール平滑化・クリッピング最適化対応）",
   "models.oq.about_table_sym_use": "FP8 に匹敵する高精度な 6ビット・4ビットモデル",
   "models.oq.about_sym_heading": "GoMLX SymBlock の特徴",
-  "models.oq.about_sym_body": "GoMLX SymBlock はゼロ点を使わない対称ブロック形式で重みを保存します。アダマール重み平滑化、ブロックごとのクリッピング最適化、キャリブレーション丸め補正により、6ビットや4ビットでも高い精度を維持します。ハイブリッド Dense プリセットを使えば、既存の MLX 量子化 MoE モデルの密層のみをアップグレードすることもできます。"
+  "models.oq.about_sym_body": "GoMLX SymBlock はゼロ点を使わない対称ブロック形式で重みを保存します。アダマール重み平滑化、ブロックごとのクリッピング最適化、キャリブレーション丸め補正により、6ビットや4ビットでも高い精度を維持します。ハイブリッド Dense プリセットを使えば、既存の MLX 量子化 MoE モデルの密層のみをアップグレードすることもできます。",
+  "models.oq.sym_preset.w5n": "W5N — 高品質・非均一量子化（5ビット）",
+  "models.oq.sym_preset.w4n": "W4N — コンパクト・非均一量子化（4ビット）",
+  "models.oq.sym_preset.w3n": "W3N — 超軽量・非均一量子化（3ビット）",
+  "models.oq.sym_preset.w2n": "W2N — 極限圧縮（2ビット）",
+  "models.oq.sym_preset.auto_47": "Auto 4.7 bpw — 重みあたり目標 4.7 ビット",
+  "models.oq.sym_preset.v4_2bpw": "V4 約2.5 bpw — 超軽量・混合精度",
+  "models.oq.sym_preset.v4_4bpw": "V4 約4.1 bpw — コンパクト・混合精度",
+  "models.oq.sym_preset.v4_8bpw": "V4 8ビット — 最高品質"
 }

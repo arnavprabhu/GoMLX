@@ -8112,6 +8112,22 @@
                     }
                     this.oqModelsLoaded = true;
                 }
+                if (this.symPresets.length === 0) {
+                    await this.loadSymPresets();
+                }
+                if (this.symPresets.length === 0) {
+                    this.symPresets = this.symPresetList();
+                }
+            },
+
+            async loadSymPresets() {
+                const { ok, data } = await this._apiJson('/admin/api/oq/presets', { redirectOn401: false });
+                if (ok && Array.isArray(data.presets) && data.presets.length > 0) {
+                    this.symPresets = data.presets;
+                    if (!this.symPresets.some(p => p.id === this.symPreset)) {
+                        this.symPreset = this.symPresets[0].id;
+                    }
+                }
             },
 
             symPresetList() {
@@ -8121,7 +8137,11 @@
                 return [
                     { id: 'w6s', i18n_key: 'models.oq.sym_preset.w6s', source_pool: 'full_precision', dense_bits: 6, mlp_bits: 6, target_bpw: null, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
                     { id: 'w8s', i18n_key: 'models.oq.sym_preset.w8s', source_pool: 'full_precision', dense_bits: 8, mlp_bits: 8, target_bpw: null, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
+                    { id: 'w5n', i18n_key: 'models.oq.sym_preset.w5n', source_pool: 'full_precision', dense_bits: 5, mlp_bits: 5, target_bpw: null, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
                     { id: 'w4s', i18n_key: 'models.oq.sym_preset.w4s', source_pool: 'full_precision', dense_bits: 4, mlp_bits: 4, target_bpw: null, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
+                    { id: 'w4n', i18n_key: 'models.oq.sym_preset.w4n', source_pool: 'full_precision', dense_bits: 14, mlp_bits: 14, target_bpw: null, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
+                    { id: 'w3n', i18n_key: 'models.oq.sym_preset.w3n', source_pool: 'full_precision', dense_bits: 3, mlp_bits: 3, target_bpw: null, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
+                    { id: 'w2n', i18n_key: 'models.oq.sym_preset.w2n', source_pool: 'full_precision', dense_bits: 2, mlp_bits: 2, target_bpw: null, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
                     { id: 'hybrid_w6_w4', i18n_key: 'models.oq.sym_preset.hybrid_w6_w4', source_pool: 'full_precision', dense_bits: 6, mlp_bits: 4, target_bpw: null, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
                     { id: 'hybrid_w8_w4', i18n_key: 'models.oq.sym_preset.hybrid_w8_w4', source_pool: 'full_precision', dense_bits: 8, mlp_bits: 4, target_bpw: null, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
                     { id: 'moe_w6_w4', i18n_key: 'models.oq.sym_preset.moe_w6_w4', source_pool: 'full_precision', dense_bits: 6, mlp_bits: 4, target_bpw: null, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: true, hessian_refine: false, include_quantized: false } },
@@ -8129,8 +8149,12 @@
                     { id: 'dense_w6s', i18n_key: 'models.oq.sym_preset.dense_w6s', source_pool: 'mlx_quantized', dense_bits: 6, mlp_bits: 6, target_bpw: null, supports_experts: false, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: true } },
                     { id: 'dense_w8s', i18n_key: 'models.oq.sym_preset.dense_w8s', source_pool: 'mlx_quantized', dense_bits: 8, mlp_bits: 8, target_bpw: null, supports_experts: false, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: true } },
                     { id: 'auto_45', i18n_key: 'models.oq.sym_preset.auto_45', source_pool: 'full_precision', dense_bits: 6, mlp_bits: 4, target_bpw: 4.5, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
+                    { id: 'auto_47', i18n_key: 'models.oq.sym_preset.auto_47', source_pool: 'full_precision', dense_bits: 6, mlp_bits: 4, target_bpw: 4.71, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
                     { id: 'auto_50', i18n_key: 'models.oq.sym_preset.auto_50', source_pool: 'full_precision', dense_bits: 6, mlp_bits: 4, target_bpw: 5.0, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
                     { id: 'auto_60', i18n_key: 'models.oq.sym_preset.auto_60', source_pool: 'full_precision', dense_bits: 6, mlp_bits: 6, target_bpw: 6.0, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
+                    { id: 'v4_2bpw', i18n_key: 'models.oq.sym_preset.v4_2bpw', source_pool: 'full_precision', dense_bits: 3, mlp_bits: 2, target_bpw: 2.45, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
+                    { id: 'v4_4bpw', i18n_key: 'models.oq.sym_preset.v4_4bpw', source_pool: 'full_precision', dense_bits: 6, mlp_bits: 14, target_bpw: 4.125, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
+                    { id: 'v4_8bpw', i18n_key: 'models.oq.sym_preset.v4_8bpw', source_pool: 'full_precision', dense_bits: 8, mlp_bits: 8, target_bpw: null, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
                 ];
             },
 
@@ -8140,11 +8164,16 @@
             },
 
             symPresetIsHybrid(presetId = this.symPreset) {
-                return this.symPresetMeta(presetId)?.source_pool === 'mlx_quantized';
+                const meta = this.symPresetMeta(presetId);
+                return meta?.source_pool === 'mlx_quantized' || meta?.target_model_type === 'mlx_moe';
             },
 
             symSelectedPresetSupportsExperts() {
-                return this.symPresetMeta(this.symPreset)?.supports_experts !== false;
+                const meta = this.symPresetMeta(this.symPreset);
+                if (meta && typeof meta.supports_experts === 'boolean') {
+                    return meta.supports_experts;
+                }
+                return !this.symPresetIsHybrid(this.symPreset);
             },
 
             onSymPresetChange() {
@@ -8162,6 +8191,17 @@
                 return this.oqModels;
             },
 
+            symPresetLabel(preset) {
+                const match = this.symPresetList().find(p => p.id === preset);
+                if (!match) return preset;
+                if (match.i18n_key) {
+                    const translated = window.t(match.i18n_key);
+                    if (translated && translated !== match.i18n_key) {
+                        return translated;
+                    }
+                }
+                return match.label || (match.i18n_key ? window.t(match.i18n_key) : preset);
+            },
             symSelectedModelHasExperts() {
                 const m = this.symSourceModels().find(x => x.path === this.oqSelectedModelPath);
                 return Boolean(m && (m.num_experts || 0) > 0);

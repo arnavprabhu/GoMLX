@@ -2554,5 +2554,13 @@
   "models.oq.about_table_sym_affine": "對稱分區塊量化，可選 Hadamard 平滑與分區塊裁剪",
   "models.oq.about_table_sym_use": "媲美 FP8 品質的高精度 6 位元與 4 位元模型",
   "models.oq.about_sym_heading": "GoMLX SymBlock 帶來的功能",
-  "models.oq.about_sym_body": "GoMLX SymBlock 以無零點的對稱區塊儲存權重。可選的 Hadamard 權重平滑、分區塊裁剪最佳化與校準捨入微調可在 6 位元與 4 位元精度下維持準確度。混合稠密預設也能直接升級現有 MLX 量化 MoE 模型的稠密層。"
+  "models.oq.about_sym_body": "GoMLX SymBlock 以無零點的對稱區塊儲存權重。可選的 Hadamard 權重平滑、分區塊裁剪最佳化與校準捨入微調可在 6 位元與 4 位元精度下維持準確度。混合稠密預設也能直接升級現有 MLX 量化 MoE 模型的稠密層。",
+  "models.oq.sym_preset.w5n": "W5N — 高品質非均勻量化（5位元）",
+  "models.oq.sym_preset.w4n": "W4N — 精簡型非均勻量化（4位元）",
+  "models.oq.sym_preset.w3n": "W3N — 超精簡非均勻量化（3位元）",
+  "models.oq.sym_preset.w2n": "W2N — 極限壓縮（2位元）",
+  "models.oq.sym_preset.auto_47": "Auto 4.7 bpw — 目標每權重 4.7 位元",
+  "models.oq.sym_preset.v4_2bpw": "V4 約 2.5 bpw — 超精簡混合精度",
+  "models.oq.sym_preset.v4_4bpw": "V4 約 4.1 bpw — 精簡混合精度",
+  "models.oq.sym_preset.v4_8bpw": "V4 8位元 — 最高品質"
 }

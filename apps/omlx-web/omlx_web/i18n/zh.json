@@ -2554,5 +2554,13 @@
   "models.oq.about_table_sym_affine": "对称分块量化，可选 Hadamard 平滑与分块裁剪",
   "models.oq.about_table_sym_use": "媲美 FP8 精度的高质量 6 位和 4 位模型",
   "models.oq.about_sym_heading": "GoMLX SymBlock 的优势",
-  "models.oq.about_sym_body": "GoMLX SymBlock 使用无零点的对称分块存储权重。可选的 Hadamard 权重平滑、分块裁剪优化和校准舍入微调可在 6 位和 4 位精度下保持高准确度。混合稠密预设还可以直接升级现有 MLX 量化 MoE 模型的稠密层。"
+  "models.oq.about_sym_body": "GoMLX SymBlock 使用无零点的对称分块存储权重。可选的 Hadamard 权重平滑、分块裁剪优化和校准舍入微调可在 6 位和 4 位精度下保持高准确度。混合稠密预设还可以直接升级现有 MLX 量化 MoE 模型的稠密层。",
+  "models.oq.sym_preset.w5n": "W5N — 高质量非均匀量化（5位）",
+  "models.oq.sym_preset.w4n": "W4N — 紧凑型非均匀量化（4位）",
+  "models.oq.sym_preset.w3n": "W3N — 超紧凑非均匀量化（3位）",
+  "models.oq.sym_preset.w2n": "W2N — 极限压缩（2位）",
+  "models.oq.sym_preset.auto_47": "Auto 4.7 bpw — 目标每权重 4.7 位",
+  "models.oq.sym_preset.v4_2bpw": "V4 约 2.5 bpw — 超紧凑混合精度",
+  "models.oq.sym_preset.v4_4bpw": "V4 约 4.1 bpw — 紧凑混合精度",
+  "models.oq.sym_preset.v4_8bpw": "V4 8位 — 最高质量"
 }

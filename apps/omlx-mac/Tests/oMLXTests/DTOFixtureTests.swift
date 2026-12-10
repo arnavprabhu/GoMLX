@@ -184,7 +184,7 @@ final class DTOFixtureTests: XCTestCase {
         """
         let legacyDecoded = try Self.makeDecoder().decode(OQModelsResponse.self, from: Data(legacy.utf8))
         XCTAssertNil(legacyDecoded.symPresets)
-        XCTAssertEqual(OQSymPresetInfo.fallbackManifest.count, 12)
+        XCTAssertEqual(OQSymPresetInfo.fallbackManifest.count, 20)
     }
 
     // MARK: - Stats

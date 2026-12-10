@@ -2554,5 +2554,13 @@
   "models.oq.about_table_sym_affine": "Symmetric block quantization with optional Hadamard smoothing and clipping",
   "models.oq.about_table_sym_use": "High-accuracy 6-bit and 4-bit builds that rival FP8 quality",
   "models.oq.about_sym_heading": "What GoMLX SymBlock adds",
-  "models.oq.about_sym_body": "GoMLX SymBlock stores weights in symmetric blocks without zero-points. Optional Hadamard weight smoothing, per-block clipping optimization, and calibration rounding refinement preserve accuracy at 6-bit and 4-bit precision. Hybrid Dense presets can also upgrade the dense layers of an existing MLX-quantized MoE model."
+  "models.oq.about_sym_body": "GoMLX SymBlock stores weights in symmetric blocks without zero-points. Optional Hadamard weight smoothing, per-block clipping optimization, and calibration rounding refinement preserve accuracy at 6-bit and 4-bit precision. Hybrid Dense presets can also upgrade the dense layers of an existing MLX-quantized MoE model.",
+  "models.oq.sym_preset.w5n": "W5N — High quality non-uniform (5-bit)",
+  "models.oq.sym_preset.w4n": "W4N — Compact non-uniform (4-bit)",
+  "models.oq.sym_preset.w3n": "W3N — Ultra-compact non-uniform (3-bit)",
+  "models.oq.sym_preset.w2n": "W2N — Extreme compression (2-bit)",
+  "models.oq.sym_preset.auto_47": "Auto 4.7 bpw — Target 4.7 bits per weight",
+  "models.oq.sym_preset.v4_2bpw": "V4 ~2.5 bpw — Ultra-compact mixed precision",
+  "models.oq.sym_preset.v4_4bpw": "V4 ~4.1 bpw — Compact mixed precision",
+  "models.oq.sym_preset.v4_8bpw": "V4 8-bit — Maximum quality"
 }

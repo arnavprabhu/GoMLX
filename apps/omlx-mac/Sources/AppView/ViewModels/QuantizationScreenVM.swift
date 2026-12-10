@@ -102,9 +102,25 @@ final class QuantizationScreenVM {
             return String(localized: "quant.sym.preset.w8s",
                           defaultValue: "W8S — Near-lossless (8-bit)",
                           comment: "GoMLX SymBlock preset picker option")
+        case "w5n":
+            return String(localized: "quant.sym.preset.w5n",
+                          defaultValue: "W5N — High quality non-uniform (5-bit)",
+                          comment: "GoMLX SymBlock preset picker option")
         case "w4s":
             return String(localized: "quant.sym.preset.w4s",
                           defaultValue: "W4S — Compact footprint (4-bit)",
+                          comment: "GoMLX SymBlock preset picker option")
+        case "w4n":
+            return String(localized: "quant.sym.preset.w4n",
+                          defaultValue: "W4N — Compact non-uniform (4-bit)",
+                          comment: "GoMLX SymBlock preset picker option")
+        case "w3n":
+            return String(localized: "quant.sym.preset.w3n",
+                          defaultValue: "W3N — Ultra-compact non-uniform (3-bit)",
+                          comment: "GoMLX SymBlock preset picker option")
+        case "w2n":
+            return String(localized: "quant.sym.preset.w2n",
+                          defaultValue: "W2N — Extreme compression (2-bit)",
                           comment: "GoMLX SymBlock preset picker option")
         case "hybrid_w6_w4":
             return String(localized: "quant.sym.preset.hybrid_w6_w4",
@@ -134,6 +150,10 @@ final class QuantizationScreenVM {
             return String(localized: "quant.sym.preset.auto_45",
                           defaultValue: "Auto 4.5 bpw — Target 4.5 bits per weight",
                           comment: "GoMLX SymBlock preset picker option")
+        case "auto_47":
+            return String(localized: "quant.sym.preset.auto_47",
+                          defaultValue: "Auto 4.7 bpw — Target 4.7 bits per weight",
+                          comment: "GoMLX SymBlock preset picker option")
         case "auto_50":
             return String(localized: "quant.sym.preset.auto_50",
                           defaultValue: "Auto 5.0 bpw — Target 5.0 bits per weight",
@@ -141,6 +161,18 @@ final class QuantizationScreenVM {
         case "auto_60":
             return String(localized: "quant.sym.preset.auto_60",
                           defaultValue: "Auto 6.0 bpw — Target 6.0 bits per weight",
+                          comment: "GoMLX SymBlock preset picker option")
+        case "v4_2bpw":
+            return String(localized: "quant.sym.preset.v4_2bpw",
+                          defaultValue: "V4 ~2.5 bpw — Ultra-compact mixed precision",
+                          comment: "GoMLX SymBlock preset picker option")
+        case "v4_4bpw":
+            return String(localized: "quant.sym.preset.v4_4bpw",
+                          defaultValue: "V4 ~4.1 bpw — Compact mixed precision",
+                          comment: "GoMLX SymBlock preset picker option")
+        case "v4_8bpw":
+            return String(localized: "quant.sym.preset.v4_8bpw",
+                          defaultValue: "V4 8-bit — Maximum quality",
                           comment: "GoMLX SymBlock preset picker option")
         default:
             return preset.id

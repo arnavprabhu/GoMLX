@@ -2554,5 +2554,13 @@
   "models.oq.about_table_sym_affine": "아다마르 평활화 및 클리핑 최적화를 지원하는 대칭 블록 양자화",
   "models.oq.about_table_sym_use": "FP8 수준에 견주는 고정밀 6비트 및 4비트 모델",
   "models.oq.about_sym_heading": "GoMLX SymBlock의 특징",
-  "models.oq.about_sym_body": "GoMLX SymBlock은 제로포인트 없이 대칭 블록 단위로 가중치를 저장합니다. 선택적 아다마르 가중치 평활화, 블록별 클리핑 최적화, 보정 반올림 정밀화를 통해 6비트와 4비트에서도 높은 정확도를 유지합니다. 하이브리드 Dense 프리셋은 기존 MLX 양자화 MoE 모델의 밀집 레이어만 업그레이드할 수도 있습니다."
+  "models.oq.about_sym_body": "GoMLX SymBlock은 제로포인트 없이 대칭 블록 단위로 가중치를 저장합니다. 선택적 아다마르 가중치 평활화, 블록별 클리핑 최적화, 보정 반올림 정밀화를 통해 6비트와 4비트에서도 높은 정확도를 유지합니다. 하이브리드 Dense 프리셋은 기존 MLX 양자화 MoE 모델의 밀집 레이어만 업그레이드할 수도 있습니다.",
+  "models.oq.sym_preset.w5n": "W5N — 고품질 비균일 양자화(5비트)",
+  "models.oq.sym_preset.w4n": "W4N — 컴팩트 비균일 양자화(4비트)",
+  "models.oq.sym_preset.w3n": "W3N — 초경량 비균일 양자화(3비트)",
+  "models.oq.sym_preset.w2n": "W2N — 초고압축(2비트)",
+  "models.oq.sym_preset.auto_47": "Auto 4.7 bpw — 가중치당 목표 4.7비트",
+  "models.oq.sym_preset.v4_2bpw": "V4 약 2.5 bpw — 초경량 혼합 정밀도",
+  "models.oq.sym_preset.v4_4bpw": "V4 약 4.1 bpw — 컴팩트 혼합 정밀도",
+  "models.oq.sym_preset.v4_8bpw": "V4 8비트 — 최고 품질"
 }

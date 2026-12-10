@@ -1119,8 +1119,8 @@
                                         <select x-model="symPreset"
                                                 @change="onSymPresetChange()"
                                                 class="w-full px-4 py-2.5 bg-white border border-neutral-300 rounded-lg text-sm text-neutral-900 focus:outline-none focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
-                                            <template x-for="preset in symPresetList()" :key="preset.id">
-                                                <option :value="preset.id" x-text="window.t(preset.i18n_key)" :selected="preset.id === symPreset"></option>
+                                            <template x-for="preset in symPresets" :key="preset.id">
+                                                <option :value="preset.id" x-text="symPresetLabel(preset.id)" :selected="preset.id === symPreset"></option>
                                             </template>
                                         </select>
                                     </div>

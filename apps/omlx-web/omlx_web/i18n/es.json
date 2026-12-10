@@ -2554,5 +2554,13 @@
   "models.oq.about_table_sym_affine": "Cuantización simétrica por bloques con suavizado Hadamard y recorte opcionales",
   "models.oq.about_table_sym_use": "Modelos de 6 y 4 bits de alta precisión comparables a FP8",
   "models.oq.about_sym_heading": "Qué aporta GoMLX SymBlock",
-  "models.oq.about_sym_body": "GoMLX SymBlock almacena los pesos en bloques simétricos sin punto cero. El suavizado de pesos Hadamard, la optimización de recorte por bloque y el refinamiento de redondeo por calibración preservan la precisión en 6 y 4 bits. Los preajustes híbridos Dense también permiten mejorar las capas densas de un modelo MoE ya cuantizado con MLX."
+  "models.oq.about_sym_body": "GoMLX SymBlock almacena los pesos en bloques simétricos sin punto cero. El suavizado de pesos Hadamard, la optimización de recorte por bloque y el refinamiento de redondeo por calibración preservan la precisión en 6 y 4 bits. Los preajustes híbridos Dense también permiten mejorar las capas densas de un modelo MoE ya cuantizado con MLX.",
+  "models.oq.sym_preset.w5n": "W5N — Alta calidad no uniforme (5 bits)",
+  "models.oq.sym_preset.w4n": "W4N — Compacto no uniforme (4 bits)",
+  "models.oq.sym_preset.w3n": "W3N — Ultracompacto no uniforme (3 bits)",
+  "models.oq.sym_preset.w2n": "W2N — Compresión extrema (2 bits)",
+  "models.oq.sym_preset.auto_47": "Auto 4,7 bpw — Objetivo 4,7 bits por peso",
+  "models.oq.sym_preset.v4_2bpw": "V4 ~2,5 bpw — Precisión mixta ultracompacta",
+  "models.oq.sym_preset.v4_4bpw": "V4 ~4,1 bpw — Precisión mixta compacta",
+  "models.oq.sym_preset.v4_8bpw": "V4 8 bits — Calidad máxima"
 }

@@ -2554,5 +2554,13 @@
   "models.oq.about_table_sym_affine": "Symetrická bloková kvantizace s volitelným Hadamardovým vyhlazováním a ořezem",
   "models.oq.about_table_sym_use": "Vysoce přesné 6bitové a 4bitové sestavy srovnatelné s FP8",
   "models.oq.about_sym_heading": "Co přináší GoMLX SymBlock",
-  "models.oq.about_sym_body": "GoMLX SymBlock ukládá váhy v symetrických blocích bez nulového bodu. Volitelné Hadamardovo vyhlazování vah, optimalizace ořezu po blocích a kalibrační zpřesnění zaokrouhlování zachovávají přesnost při 6bitové i 4bitové kvantizaci. Hybridní předvolby Dense dokážou také vylepšit husté vrstvy existujícího MLX-kvantizovaného MoE modelu."
+  "models.oq.about_sym_body": "GoMLX SymBlock ukládá váhy v symetrických blocích bez nulového bodu. Volitelné Hadamardovo vyhlazování vah, optimalizace ořezu po blocích a kalibrační zpřesnění zaokrouhlování zachovávají přesnost při 6bitové i 4bitové kvantizaci. Hybridní předvolby Dense dokážou také vylepšit husté vrstvy existujícího MLX-kvantizovaného MoE modelu.",
+  "models.oq.sym_preset.w5n": "W5N — Vysoká kvalita, nerovnoměrná (5 bitů)",
+  "models.oq.sym_preset.w4n": "W4N — Kompaktní, nerovnoměrná (4 bity)",
+  "models.oq.sym_preset.w3n": "W3N — Velmi kompaktní, nerovnoměrná (3 bity)",
+  "models.oq.sym_preset.w2n": "W2N — Extrémní komprese (2 bity)",
+  "models.oq.sym_preset.auto_47": "Auto 4,7 bpw — Cíl 4,7 bitu na váhu",
+  "models.oq.sym_preset.v4_2bpw": "V4 ~2,5 bpw — Velmi kompaktní smíšená přesnost",
+  "models.oq.sym_preset.v4_4bpw": "V4 ~4,1 bpw — Kompaktní smíšená přesnost",
+  "models.oq.sym_preset.v4_8bpw": "V4 8 bitů — Maximální kvalita"
 }

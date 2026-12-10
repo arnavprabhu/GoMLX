@@ -29,14 +29,14 @@ function createDashboard(translations = {}) {
 test('loadOQModels populates symPresets from server manifest and falls back for older servers', async () => {
     const { app } = createDashboard();
 
-    // Older server without sym_presets
+    // Older server without sym_presets or /api/oq/presets
     app._apiJson = async () => ({
         ok: true,
         data: { models: [{ path: '/fp/a', name: 'A', num_experts: 0 }], all_models: [] },
     });
     await app.loadOQModels();
-    assert.equal(app.symPresets.length, 0);
-    assert.equal(app.symPresetList().length, 12);
+    assert.equal(app.symPresets.length, 20);
+    assert.equal(app.symPresetList().length, 20);
     assert.equal(app.symPresetList()[0].id, 'w6s');
 
     // New server with sym_presets manifest
@@ -136,12 +136,13 @@ test('templates and dashboard.js have zero hardcoded English presets and wire em
 
     assert.equal(html.includes('W6S — Beats FP8'), false);
     assert.equal(html.includes('SymSwitchLinear'), false);
-    assert.equal(html.includes('x-for="preset in symPresetList()"'), true);
+    assert.equal(html.includes('x-for="preset in symPresets"'), true);
+    assert.equal(html.includes('symPresetLabel(preset.id)'), true);
     assert.equal(html.includes('symSelectedModelHasExperts()'), true);
     assert.equal(html.includes('symSourceModels().length === 0'), true);
     assert.equal(html.includes('models.oq.no_mlx_quantized_models'), true);
     assert.equal(html.includes('models.oq.about_sym_heading'), true);
-    assert.equal(js.includes('symPresetLabel('), false);
+    assert.equal(js.includes('GoMLX W6S (Beats FP8)'), false);
 });
 
 test('all 12 locales have plain-language translated SymBlock strings with zero kernel jargon', () => {
@@ -161,7 +162,11 @@ test('all 12 locales have plain-language translated SymBlock strings with zero k
         'models.oq.sym_hessian_help',
         'models.oq.sym_preset.w6s',
         'models.oq.sym_preset.w8s',
+        'models.oq.sym_preset.w5n',
         'models.oq.sym_preset.w4s',
+        'models.oq.sym_preset.w4n',
+        'models.oq.sym_preset.w3n',
+        'models.oq.sym_preset.w2n',
         'models.oq.sym_preset.hybrid_w6_w4',
         'models.oq.sym_preset.hybrid_w8_w4',
         'models.oq.sym_preset.moe_w6_w4',
@@ -169,8 +174,12 @@ test('all 12 locales have plain-language translated SymBlock strings with zero k
         'models.oq.sym_preset.dense_w6s',
         'models.oq.sym_preset.dense_w8s',
         'models.oq.sym_preset.auto_45',
+        'models.oq.sym_preset.auto_47',
         'models.oq.sym_preset.auto_50',
         'models.oq.sym_preset.auto_60',
+        'models.oq.sym_preset.v4_2bpw',
+        'models.oq.sym_preset.v4_4bpw',
+        'models.oq.sym_preset.v4_8bpw',
         'models.oq.no_mlx_quantized_models',
         'models.oq.about_subtitle',
         'models.oq.about_table_sym_bit',
@@ -214,7 +223,7 @@ test('fallback manifests in dashboard.js and OQDTO.swift match PRESETS in sym_bl
     const presetsMatch = symPy.match(/PRESETS:\s*dict\[str,\s*tuple\[int,\s*int\]\]\s*=\s*\{([\s\S]*?)\}/);
     assert.ok(presetsMatch, 'PRESETS dict not found in sym_block_int.py');
     const backendIds = [...presetsMatch[1].matchAll(/"([a-z0-9_]+)"\s*:/g)].map(m => m[1]);
-    assert.equal(backendIds.length, 12);
+    assert.equal(backendIds.length, 20);
 
     const { app } = createDashboard();
     const jsIds = app.symPresetList().map(p => p.id);
