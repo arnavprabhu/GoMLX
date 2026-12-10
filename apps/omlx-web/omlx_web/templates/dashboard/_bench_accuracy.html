@@ -5,8 +5,8 @@
                     <div class="mb-8">
                         <div class="flex items-center justify-between">
                             <div>
-                                <h2 class="text-xs font-bold uppercase tracking-widest text-neutral-400 mb-2">{{ t('acc_bench.section_label') }}</h2>
-                                <h3 class="text-2xl font-bold tracking-tight text-neutral-900">{{ t('acc_bench.heading') }}</h3>
+                                <p class="text-xs font-bold uppercase tracking-widest text-neutral-400 mb-2">{{ t('acc_bench.section_label') }}</p>
+                                <h2 class="text-2xl font-bold tracking-tight text-neutral-900">{{ t('acc_bench.heading') }}</h2>
                             </div>
                         </div>
                         <p class="text-sm text-neutral-500 mt-2">{{ t('acc_bench.description') }}</p>
@@ -329,7 +329,7 @@
                                         </div>
                                         <div>
                                             <div class="flex items-center gap-2">
-                                                <h4 class="text-sm font-semibold text-neutral-900" x-text="r.benchmark.toUpperCase()"></h4>
+                                                <h3 class="text-sm font-semibold text-neutral-900" x-text="r.benchmark.toUpperCase()"></h3>
                                                 <span class="badge text-neutral-400 bg-neutral-100" x-text="r.model_id"></span>
                                                 <template x-if="r.thinking_used">
                                                     <span class="badge text-purple-600 bg-purple-50">{{ t('acc_bench.results.thinking_badge') }}</span>

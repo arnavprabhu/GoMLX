@@ -2573,5 +2573,8 @@
   "acc_bench.progress.cancelled": "Accuracy benchmark cancelled",
   "chat.messages_log_label": "Chat messages",
   "chat.status.completed": "Response completed",
-  "chat.status.stopped": "Response stopped"
+  "chat.status.stopped": "Response stopped",
+  "a11y.skip_to_main": "跳至主要內容",
+  "navbar.primary_nav_label": "主導覽",
+  "chat.sidebar_nav_label": "聊天記錄"
 }
