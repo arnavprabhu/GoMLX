@@ -415,4 +415,3 @@ def test_staged_excludes_vendor_files(tmp_path: Path) -> None:
 
     rc = check_static.main(["--check", "all", "--staged", "--repo-root", str(repo)])
     assert rc == 0
-

@@ -616,4 +616,3 @@ def test_staged_mode_new_file_checks_all_lines(tmp_path: Path) -> None:
     assert result.failed
     assert len(result.suppression_violations) == 1
     assert len(result.flag_violations) == 1
-
