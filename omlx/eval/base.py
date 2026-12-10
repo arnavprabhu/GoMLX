@@ -144,7 +144,7 @@ class BaseBenchmark(ABC):
             re.IGNORECASE,
         )
         if boxed_matches:
-            return boxed_matches[-1].upper()
+            return str(boxed_matches[-1]).upper()
 
         # 2. Explicit "answer is X" / "answer: X" cues, including markdown bold/code.
         answer_patterns = re.findall(
@@ -155,7 +155,7 @@ class BaseBenchmark(ABC):
             re.IGNORECASE,
         )
         if answer_patterns:
-            return answer_patterns[-1].upper()
+            return str(answer_patterns[-1]).upper()
 
         # 3. Leading standalone or labeled letter (e.g. "B", "B.", "(B)", "**C**:").
         leading_match = re.match(
@@ -170,13 +170,13 @@ class BaseBenchmark(ABC):
         # lowercase articles like "a" do not shadow an uppercase choice letter.
         upper_matches = re.findall(r"\b([" + pattern_letters + r"])\b", text)
         if upper_matches:
-            return upper_matches[-1]
+            return str(upper_matches[-1])
 
         # 5. Case-insensitive word-boundary fallback.
         response_upper = text.upper()
         all_matches = re.findall(r"\b([" + pattern_letters + r"])\b", response_upper)
         if all_matches:
-            return all_matches[-1]
+            return str(all_matches[-1])
 
         # 6. First-character fallback.
         if text[0].upper() in valid_upper:
@@ -187,12 +187,12 @@ class BaseBenchmark(ABC):
         # re.ASCII limits word characters to ASCII letters, digits and _.
         ascii_upper = re.findall(r"\b([" + pattern_letters + r"])\b", text, re.ASCII)
         if ascii_upper:
-            return ascii_upper[-1]
+            return str(ascii_upper[-1])
         ascii_matches = re.findall(
             r"\b([" + pattern_letters + r"])\b", response_upper, re.ASCII
         )
         if ascii_matches:
-            return ascii_matches[-1]
+            return str(ascii_matches[-1])
 
         return ""
 

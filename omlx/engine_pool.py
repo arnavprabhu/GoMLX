@@ -2146,7 +2146,7 @@ class EnginePool:
                 if profile_source is not None:
                     return profile_source
             alias_match = settings_manager.get_model_id_for_alias(model_id_or_alias)
-            if alias_match is not None:
+            if isinstance(alias_match, str):
                 return alias_match
 
         # Claude Desktop tier aliases are derived at runtime and resolve only
@@ -2166,7 +2166,7 @@ class EnginePool:
                 return ci_match
             if settings_manager is not None:
                 alias_match = settings_manager.get_model_id_for_alias(stripped)
-                if alias_match is not None:
+                if isinstance(alias_match, str):
                     return alias_match
             if claude_tier_aliases:
                 tier_target = claude_tier_aliases.get(stripped)

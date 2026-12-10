@@ -72,7 +72,10 @@ class TestMMLU:
 
     def test_extract_answer_boxed_and_markdown_cues(self):
         assert self.bench.extract_answer(r"Therefore $\boxed{C}$.", {}) == "C"
-        assert self.bench.extract_answer(r"Wait \boxed{A}, actually \boxed{\text{D}}", {}) == "D"
+        assert (
+            self.bench.extract_answer(r"Wait \boxed{A}, actually \boxed{\text{D}}", {})
+            == "D"
+        )
         assert self.bench.extract_answer("The answer is **B**.", {}) == "B"
         assert self.bench.extract_answer("**Answer:** C (not A)", {}) == "C"
         assert self.bench.extract_answer("Final Answer: **(D)**", {}) == "D"

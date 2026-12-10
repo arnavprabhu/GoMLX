@@ -1260,7 +1260,7 @@ class ModelSettingsManager:
                 if settings.is_pinned
             ]
 
-    def get_model_id_for_alias(self, alias: str) -> Optional[str]:
+    def get_model_id_for_alias(self, alias: str) -> str | None:
         """Return the physical model ID mapped to ``alias``, or None."""
         if not alias:
             return None

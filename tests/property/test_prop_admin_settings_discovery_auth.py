@@ -57,8 +57,6 @@ from omlx.model_discovery import (
     is_ernie5_5_release_config,
 )
 from omlx.model_settings import (
-    ModelSettings as PerModelSettings,
-    ModelSettingsManager,
     resolve_lora_conflicts,
     resolve_qwen35_prefill_conflicts,
     resolve_vlm_mtp_conflicts,
@@ -67,6 +65,7 @@ from omlx.model_settings import (
 from omlx.settings import GlobalSettings, ModelSettings, ServerSettings, SubKeyEntry
 from omlx.usage_history import UsageHistory
 
+
 # ---------------------------------------------------------------------------
 # Family 10.1: Admin Routes, Model Profiles, Recipes & Usage Metrics
 # ---------------------------------------------------------------------------
@@ -74,12 +73,8 @@ from omlx.usage_history import UsageHistory
 
 @settings(max_examples=20)
 @given(
-    temperature=st.floats(
-        min_value=0.0, max_value=2.0, allow_nan=False, allow_infinity=False
-    ),
-    top_p=st.floats(
-        min_value=0.01, max_value=1.0, allow_nan=False, allow_infinity=False
-    ),
+    temperature=st.floats(min_value=0.0, max_value=2.0, allow_nan=False, allow_infinity=False),
+    top_p=st.floats(min_value=0.01, max_value=1.0, allow_nan=False, allow_infinity=False),
     max_tokens=st.integers(min_value=1, max_value=65536),
     prompt_tokens=st.integers(min_value=0, max_value=10000),
     completion_tokens=st.integers(min_value=0, max_value=10000),
@@ -174,9 +169,7 @@ def test_settings_persistence_and_conflict_resolution_idempotence(
     ms_rt = ModelSettings.from_dict(ms.to_dict())
     assert ms_rt.model_dir == "/nonexistent/a"
     assert ms_rt.model_dirs == ["/nonexistent/a", "/nonexistent/b"]
-    ms_single = ModelSettings.from_dict(
-        ModelSettings(model_dir="/nonexistent/root").to_dict()
-    )
+    ms_single = ModelSettings.from_dict(ModelSettings(model_dir="/nonexistent/root").to_dict())
     assert ms_single.model_dir == "/nonexistent/root"
 
     payload: dict = {
@@ -205,9 +198,7 @@ def test_settings_persistence_and_conflict_resolution_idempotence(
     r_qwen, _ = resolve_qwen35_prefill_conflicts(payload)
     r_qwen2, c_qwen2 = resolve_qwen35_prefill_conflicts(r_qwen)
     assert r_qwen2 == r_qwen and c_qwen2 == []
-    assert not (
-        r_qwen.get("a8_prefill_enabled") and r_qwen.get("qwen35_ane_prefill_enabled")
-    )
+    assert not (r_qwen.get("a8_prefill_enabled") and r_qwen.get("qwen35_ane_prefill_enabled"))
 
     # KV compression validator enforces valid schemes and bit widths
     valid_combo = (
@@ -246,9 +237,7 @@ class DownloadMeterStateMachine(RuleBasedStateMachine):
 
     @rule(
         delta=st.integers(min_value=0, max_value=500_000),
-        dt=st.floats(
-            min_value=0.05, max_value=1.0, allow_nan=False, allow_infinity=False
-        ),
+        dt=st.floats(min_value=0.05, max_value=1.0, allow_nan=False, allow_infinity=False),
     )
     def advance_chunk(self, delta: int, dt: float) -> None:
         if self.task.status != DownloadStatus.DOWNLOADING:
@@ -355,9 +344,7 @@ def test_benchmark_request_validation_queue_and_cleanup_invariants(
 @settings(max_examples=20)
 @given(
     model_type=st.sampled_from(["llama", "qwen3_5", "gemma4", "ernie5_5_moe"]),
-    shard_sizes=st.lists(
-        st.integers(min_value=1024, max_value=65536), min_size=1, max_size=4
-    ),
+    shard_sizes=st.lists(st.integers(min_value=1024, max_value=65536), min_size=1, max_size=4),
     bad_ref_bytes=st.binary(min_size=1, max_size=32),
     thinking_default=st.booleans(),
 )
@@ -383,10 +370,7 @@ def test_model_discovery_corrupt_refs_size_and_type_invariants(
         }
         if model_type == "ernie5_5_moe":
             cfg["architectures"] = ["Ernie4_5_MoeForCausalLM"]
-            cfg["quantization_config"] = {
-                "quant_method": "fp8",
-                "weight_block_size": [128, 128],
-            }
+            cfg["quantization_config"] = {"quant_method": "fp8", "weight_block_size": [128, 128]}
             assert is_ernie5_5_release_config(cfg) is True
 
         (model_dir / "config.json").write_text(json.dumps(cfg))
@@ -394,9 +378,7 @@ def test_model_discovery_corrupt_refs_size_and_type_invariants(
             (model_dir / f"model-{i:05d}.safetensors").write_bytes(b"0" * sz)
 
         if thinking_default:
-            (model_dir / "chat_template.jinja").write_text(
-                "{% if enable_thinking is defined %}{% endif %}"
-            )
+            (model_dir / "chat_template.jinja").write_text("{% if enable_thinking is defined %}{% endif %}")
 
         detected = detect_model_type(model_dir, config=cfg)
         assert detected == ("vlm" if model_type == "ernie5_5_moe" else "llm")
@@ -512,9 +494,7 @@ def test_auth_key_validation_session_signing_and_remote_lockout_invariants(
     sub_entries = [SubKeyEntry(key=sub_key, name="ci-sub")]
     assert verify_any_api_key(sub_key, "main-master-key", sub_entries) is True
     assert verify_any_api_key("main-master-key", "main-master-key", sub_entries) is True
-    assert (
-        verify_any_api_key("wrong-" + sub_key, "main-master-key", sub_entries) is False
-    )
+    assert verify_any_api_key("wrong-" + sub_key, "main-master-key", sub_entries) is False
     assert compare_keys(sub_key, sub_key) is True
 
     # Session tokens verify when intact and reject bit-flipped tokens
@@ -588,9 +568,7 @@ def test_auth_key_validation_session_signing_and_remote_lockout_invariants(
 @given(
     sparse_kv_gb=st.one_of(
         st.none(),
-        st.floats(
-            min_value=-100.0, max_value=512.0, allow_nan=False, allow_infinity=False
-        ),
+        st.floats(min_value=-100.0, max_value=512.0, allow_nan=False, allow_infinity=False),
     )
 )
 def test_splash_sparse_kv_memory_setting_validation(sparse_kv_gb: float | None) -> None:
@@ -655,10 +633,7 @@ def test_model_recommender_inkling2_moe_loop_and_sliding_kv_invariants(
     active = model_recommender.active_params(config, total_params)
     assert 1 <= active < total_params
     config_with_explicit_moe_width = {**config, "moe_intermediate_size": width}
-    assert (
-        model_recommender.active_params(config_with_explicit_moe_width, total_params)
-        == active
-    )
+    assert model_recommender.active_params(config_with_explicit_moe_width, total_params) == active
 
     # _loop_factor scales proportionally with extra looped core passes
     lf = model_recommender._loop_factor(config)
@@ -715,9 +690,7 @@ def test_model_recommender_inkling2_moe_loop_and_sliding_kv_invariants(
         downloads=100,
         loop_factor=lf,
     )
-    assert model_recommender.dense_equivalent_params(
-        fam_looped
-    ) >= model_recommender.dense_equivalent_params(fam_plain)
+    assert model_recommender.dense_equivalent_params(fam_looped) >= model_recommender.dense_equivalent_params(fam_plain)
 
 
 @settings(max_examples=25)
@@ -797,9 +770,7 @@ def test_benchmark_run_releases_drafter_objects_before_unload(
                 finish_reason="length",
             )
 
-    source_path = (
-        f"/models/{draft_name}/" if trailing_slash else f"/models/{draft_name}"
-    )
+    source_path = f"/models/{draft_name}/" if trailing_slash else f"/models/{draft_name}"
     engine = _FakeEngine()
     drafter_obj = _Drafter(source_path)
     setattr(engine, drafter_attr, drafter_obj)
@@ -813,13 +784,9 @@ def test_benchmark_run_releases_drafter_objects_before_unload(
             settings_obj = (
                 SimpleNamespace(dflash_enabled=True, dflash_draft_model=draft_name)
                 if drafter_attr == "dflash_drafter"
-                else SimpleNamespace(
-                    vlm_mtp_enabled=True, vlm_mtp_draft_model=draft_name
-                )
+                else SimpleNamespace(vlm_mtp_enabled=True, vlm_mtp_draft_model=draft_name)
             )
-            self._settings_manager = SimpleNamespace(
-                get_settings=lambda _mid: settings_obj
-            )
+            self._settings_manager = SimpleNamespace(get_settings=lambda _mid: settings_obj)
 
         def get_loaded_model_ids(self) -> list[str]:
             return []
@@ -827,12 +794,7 @@ def test_benchmark_run_releases_drafter_objects_before_unload(
         def get_entry(self, _model_id: str) -> SimpleNamespace:
             return SimpleNamespace(config_model_type="llama")
 
-        async def get_engine(
-            self,
-            _model_id: str,
-            force_lm: bool = False,
-            runtime_settings: object = None,
-        ) -> _FakeEngine:
+        async def get_engine(self, _model_id: str, force_lm: bool = False, runtime_settings: object = None) -> _FakeEngine:
             return engine
 
         async def _unload_engine(self, _model_id: str) -> None:
@@ -878,6 +840,9 @@ def test_model_settings_manager_zero_copy_lookup_invariants(
     probe_alias: str,
 ) -> None:
     """Zero-copy alias and draft helpers match get_all_settings() without deep copying."""
+    from omlx.model_settings import ModelSettings as PerModelSettings
+    from omlx.model_settings import ModelSettingsManager
+
     with tempfile.TemporaryDirectory() as tmp:
         manager = ModelSettingsManager(base_path=Path(tmp))
         seen_aliases: set[str] = set()

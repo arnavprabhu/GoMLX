@@ -4146,8 +4146,8 @@ class TestResolveModelId:
 
         settings_manager = MagicMock()
         settings_manager.get_exposed_profile_source_model_id.return_value = None
-        settings_manager.get_model_id_for_alias.side_effect = (
-            lambda alias: "model-a" if alias == "gpt-4" else None
+        settings_manager.get_model_id_for_alias.side_effect = lambda alias: (
+            "model-a" if alias == "gpt-4" else None
         )
 
         result = pool.resolve_model_id("gpt-4", settings_manager)
@@ -4182,8 +4182,8 @@ class TestResolveModelId:
 
         settings_manager = MagicMock()
         settings_manager.get_exposed_profile_source_model_id.return_value = None
-        settings_manager.get_model_id_for_alias.side_effect = (
-            lambda alias: "model-a" if alias == "gpt-4" else None
+        settings_manager.get_model_id_for_alias.side_effect = lambda alias: (
+            "model-a" if alias == "gpt-4" else None
         )
 
         result = pool.resolve_model_id("omlx/gpt-4", settings_manager)
@@ -4233,8 +4233,8 @@ class TestResolveModelId:
         pool.discover_models(str(small_mock_model_dir))
         settings_manager = MagicMock()
         settings_manager.get_exposed_profile_source_model_id.return_value = None
-        settings_manager.get_model_id_for_alias.side_effect = (
-            lambda alias: "model-a" if alias == "claude-haiku" else None
+        settings_manager.get_model_id_for_alias.side_effect = lambda alias: (
+            "model-a" if alias == "claude-haiku" else None
         )
         tiers = {
             "claude-sonnet": "model-b",
@@ -4268,6 +4268,7 @@ class TestResolveModelId:
             assert pool.resolve_model_id("fast-alias", manager) == "model-a"
             assert pool.resolve_model_id("omlx/fast-alias", manager) == "model-a"
             assert pool.resolve_model_id("missing-alias", manager) == "missing-alias"
+
 
 class TestMemorySettleBarrier:
     """Tests for memory settle barrier in _unload_engine()."""

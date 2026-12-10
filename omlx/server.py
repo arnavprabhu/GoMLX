@@ -61,6 +61,7 @@ from typing import TYPE_CHECKING, Any, Optional, Union
 
 if TYPE_CHECKING:
     from .engine import BaseEngine, GenerationOutput
+    from .model_settings import ModelSettingsManager
 
 import anyio
 from fastapi import Depends, FastAPI, HTTPException, Response
@@ -372,7 +373,7 @@ class ServerState:
     # Bind address snapshot for security checks. Unlike GlobalSettings.server.host,
     # this remains unchanged until the process restarts on the new address.
     bind_host: str | None = None
-    settings_manager: Optional[object] = None  # ModelSettingsManager
+    settings_manager: ModelSettingsManager | None = None
     global_settings: Optional[object] = None  # GlobalSettings
     hf_downloader: Optional[object] = None  # HFDownloader
     ms_downloader: Optional[object] = None  # MSDownloader
