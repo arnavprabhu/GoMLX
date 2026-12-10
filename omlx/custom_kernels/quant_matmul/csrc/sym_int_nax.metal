@@ -13,6 +13,7 @@
 #include "mlx/backend/metal/kernels/utils.h"
 #include "mlx/backend/metal/kernels/steel/defines.h"
 #include "mlx/backend/metal/kernels/steel/gemm/nax.h"
+#include "sym_vq_tables.h"
 // clang-format on
 
 using namespace metal;
@@ -26,21 +27,101 @@ constant constexpr int kSymElemsPerFrag = 8;
 constant constexpr int kSymDestElems = 2 * kSymElemsPerFrag;
 constant constexpr int kSymGroup = 128;
 
+constant constexpr int8_t kSymNaxLut3[8] = {-35, -22, -12, -4, 4, 12, 22, 35};
+constant constexpr int8_t kSymNaxLut4[16] = {
+    -64, -48, -38, -29, -22, -16, -9, -3, 3, 9, 16, 22, 29, 38, 48, 64};
+constant constexpr int8_t kSymNaxLut5[32] = {
+    -127, -108, -95, -84, -76, -68, -60, -53,
+    -47,  -40,  -34, -28, -22, -15, -9,  -3,
+    3,    9,    15,  22,  28,  34,  40,  47,
+    53,   60,   68,  76,  84,  95,  108, 127};
+
+METAL_FUNC char4 sym_nax_lut2_swar(uint32_t u) {
+  const uint32_t shifted = (u * 7u) - ((u >> 1) & 0x01010101u);
+  return as_type<char4>(shifted) - char4(10);
+}
+METAL_FUNC char4 sym_nax_lut3_v4(uchar4 u) {
+  return char4(
+      kSymNaxLut3[u.x], kSymNaxLut3[u.y], kSymNaxLut3[u.z], kSymNaxLut3[u.w]);
+}
+METAL_FUNC char4 sym_nax_lut4_v4(uchar4 u) {
+  return char4(
+      kSymNaxLut4[u.x], kSymNaxLut4[u.y], kSymNaxLut4[u.z], kSymNaxLut4[u.w]);
+}
+METAL_FUNC char4 sym_nax_lut5_v4(uchar4 u) {
+  return char4(
+      kSymNaxLut5[u.x], kSymNaxLut5[u.y], kSymNaxLut5[u.z], kSymNaxLut5[u.w]);
+}
+
+METAL_FUNC float sym_nax_load_scale(
+    const device uint16_t* scales,
+    size_t idx,
+    int scale_fp16) {
+  const uint16_t raw = scales[idx];
+  return (scale_fp16 != 0) ? float(as_type<half>(raw))
+                           : float(as_type<bfloat>(raw));
+}
+
+METAL_FUNC char4 sym_nax_apply_sign4(char4 mag, uint sgn) {
+  return select(
+      mag,
+      -mag,
+      bool4(
+          (sgn & 1u) != 0u,
+          (sgn & 2u) != 0u,
+          (sgn & 4u) != 0u,
+          (sgn & 8u) != 0u));
+}
+
 template <int BITS>
 METAL_FUNC char4 sym_nax_decode_quad(
     uint32_t w0,
     uint32_t w1,
     uint32_t w2,
     uint32_t w3,
-    int t) {
+    int t,
+    int run_odd = 0) {
   if (BITS == 8) {
     const uint32_t w = (t == 0) ? w0 : (t == 1) ? w1 : (t == 2) ? w2 : w3;
     return as_type<char4>(w);
+  }
+  if (BITS == 2) {
+    return sym_nax_lut2_swar((w0 >> (2 * t)) & 0x03030303u);
+  }
+  if (BITS == 22) {
+    const uint32_t oct16 = (t < 2) ? (w0 & 0xffffu) : (w0 >> 16);
+    const uint idx = oct16 & 0xffu;
+    const uint sgn = (oct16 >> (8 + 4 * (t & 1))) & 0xfu;
+    const char4 mag = (t & 1) ? kSymV8LutHi[idx] : kSymV8LutLo[idx];
+    return sym_nax_apply_sign4(mag, sgn);
+  }
+  if (BITS == 25) {
+    const uint b = (w0 >> (8 * t)) & 0xffu;
+    const uint idx = b & 63u;
+    const uint sgn = (b >> 6) | (((w1 >> (run_odd * 8 + 2 * t)) & 3u) << 2);
+    return sym_nax_apply_sign4(kSymV4Lut64[idx], sgn);
+  }
+  if (BITS == 23) {
+    const uint idx = (w0 >> (8 * t)) & 0xffu;
+    const uint sgn = (w1 >> (run_odd * 16 + 4 * t)) & 0xfu;
+    return sym_nax_apply_sign4(kSymV4Lut256[idx], sgn);
+  }
+  if (BITS == 3) {
+    const uint32_t lo = (w0 >> (2 * t)) & 0x03030303u;
+    const uint32_t hi = ((w1 >> (run_odd * 4 + t)) & 0x01010101u) << 2;
+    return sym_nax_lut3_v4(as_type<uchar4>(lo | hi));
   }
   const uint32_t wp = (t < 2) ? w0 : w1;
   const uint32_t lo = (wp >> (4 * (t & 1))) & 0x0f0f0f0fu;
   if (BITS == 4) {
     return as_type<char4>(lo) - char4(8);
+  }
+  if (BITS == 14) {
+    return sym_nax_lut4_v4(as_type<uchar4>(lo));
+  }
+  if (BITS == 5) {
+    const uint32_t hi = ((w2 >> (run_odd * 4 + t)) & 0x01010101u) << 4;
+    return sym_nax_lut5_v4(as_type<uchar4>(lo | hi));
   }
   const uint32_t hi = ((w2 >> (2 * t)) & 0x03030303u) << 4;
   return as_type<char4>(lo | hi) - char4(32);
@@ -54,17 +135,28 @@ template <typename T, int BITS, int WM, int WN>
     const device int8_t* qa [[buffer(0)]],
     const device float* sa [[buffer(1)]],
     const device uint32_t* w [[buffer(2)]],
-    const device T* scales [[buffer(3)]],
+    const device uint16_t* scales [[buffer(3)]],
     device T* out [[buffer(4)]],
     const constant int& K [[buffer(5)]],
     const constant int& N [[buffer(6)]],
     const constant int& M [[buffer(7)]],
+    const constant int& scale_fp16 [[buffer(8)]],
     uint3 tid [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]]) {
   constexpr int BM = kSymFragN * WM;
   constexpr int BN = 2 * kSymFragM * WN;
-  constexpr int kRunWords = (BITS == 8) ? 4 : (BITS == 6) ? 3 : 2;
-  constexpr int kGroupWords = 8 * kRunWords;
+  constexpr int kGroupWords = (BITS == 25)
+      ? 10
+      : (BITS == 22)
+      ? 8
+      : (BITS == 23)
+      ? 12
+      : (BITS == 14)
+      ? 16
+      : 4 * BITS;
+  constexpr int kSubWords = kGroupWords / 2;
+  constexpr int kRunWords =
+      (BITS == 8) ? 4 : (BITS == 6) ? 3 : (BITS == 2 || BITS == 22) ? 1 : 2;
 
   const int groups = K / kSymGroup;
   const int sg_m = int(simd_gid) % WM;
@@ -121,11 +213,19 @@ template <typename T, int BITS, int WM, int WN>
 
   const int n_lane = n_base + y;
   const size_t w_row_words = size_t(groups) * size_t(kGroupWords);
+  const size_t w_cx_off = (BITS == 25)
+      ? size_t(0)
+      : (BITS == 3 || BITS == 23)
+      ? size_t(cx >> 1) * 3
+      : (BITS == 5)
+      ? size_t(cx >> 1) * 5
+      : size_t(cx) * size_t(kRunWords);
+  const int run_odd = cx & 1;
   const device uint32_t* w_rows[4];
   STEEL_PRAGMA_UNROLL
   for (int q = 0; q < 4; ++q) {
     const int nr = n_lane + (q & 1) * 8 + (q >> 1) * 16;
-    w_rows[q] = w + size_t(nr) * w_row_words + size_t(cx) * size_t(kRunWords);
+    w_rows[q] = w + size_t(nr) * w_row_words + w_cx_off;
   }
 
   const device int8_t* qa_rows[4];
@@ -135,7 +235,7 @@ template <typename T, int BITS, int WM, int WN>
     qa_rows[q] = qa + size_t(m) * size_t(K) + size_t(cx) * 16;
   }
 
-  const device T* srow = scales + size_t(n_lane) * size_t(groups);
+  const device uint16_t* srow = scales + size_t(n_lane) * size_t(groups);
   const size_t meta_stride8 = size_t(8) * size_t(groups);
   const size_t meta_stride16 = size_t(16) * size_t(groups);
   const bool vec_ok = (M & 3) == 0;
@@ -146,9 +246,10 @@ template <typename T, int BITS, int WM, int WN>
 
     STEEL_PRAGMA_UNROLL
     for (int sub = 0; sub < 2; ++sub) {
-      const size_t sub_w_off = g_w_off + size_t(sub) * size_t(4 * kRunWords);
+      const size_t sub_w_off = g_w_off + size_t(sub) * size_t(kSubWords);
       const size_t sub_qa_off = g_qa_off + size_t(sub) * 64;
 
+      uint wg2[4];
       uint2 wg4[4];
       uint3 wg6[4];
       uint4 wg8[4];
@@ -159,6 +260,14 @@ template <typename T, int BITS, int WM, int WN>
           wg8[q] = *reinterpret_cast<const device uint4*>(wr);
         } else if (BITS == 6) {
           wg6[q] = uint3(wr[0], wr[1], wr[2]);
+        } else if (BITS == 5) {
+          wg6[q] = uint3(wr[run_odd * 2], wr[run_odd * 2 + 1], wr[4]);
+        } else if (BITS == 2 || BITS == 22) {
+          wg2[q] = wr[0];
+        } else if (BITS == 25) {
+          wg4[q] = uint2(wr[cx], wr[4]);
+        } else if (BITS == 3 || BITS == 23) {
+          wg4[q] = uint2(wr[run_odd], wr[2]);
         } else {
           wg4[q] = *reinterpret_cast<const device uint2*>(wr);
         }
@@ -188,6 +297,24 @@ template <typename T, int BITS, int WM, int WN>
             } else if (BITS == 6) {
               quad = sym_nax_decode_quad<6>(
                   wg6[idx].x, wg6[idx].y, wg6[idx].z, 0u, t);
+            } else if (BITS == 5) {
+              quad = sym_nax_decode_quad<5>(
+                  wg6[idx].x, wg6[idx].y, wg6[idx].z, 0u, t, run_odd);
+            } else if (BITS == 2) {
+              quad = sym_nax_decode_quad<2>(wg2[idx], 0u, 0u, 0u, t);
+            } else if (BITS == 22) {
+              quad = sym_nax_decode_quad<22>(wg2[idx], 0u, 0u, 0u, t);
+            } else if (BITS == 25) {
+              quad = sym_nax_decode_quad<25>(wg4[idx].x, wg4[idx].y, 0u, 0u, t, cx);
+            } else if (BITS == 23) {
+              quad = sym_nax_decode_quad<23>(
+                  wg4[idx].x, wg4[idx].y, 0u, 0u, t, run_odd);
+            } else if (BITS == 3) {
+              quad = sym_nax_decode_quad<3>(
+                  wg4[idx].x, wg4[idx].y, 0u, 0u, t, run_odd);
+            } else if (BITS == 14) {
+              quad = sym_nax_decode_quad<14>(
+                  wg4[idx].x, wg4[idx].y, 0u, 0u, t);
             } else {
               quad = sym_nax_decode_quad<4>(wg4[idx].x, wg4[idx].y, 0u, 0u, t);
             }
@@ -238,8 +365,10 @@ template <typename T, int BITS, int WM, int WN>
     for (int i = 0; i < 2; ++i) {
       STEEL_PRAGMA_UNROLL
       for (int r = 0; r < 2; ++r) {
-        swv[i][r] = float(
-            srow[size_t(r) * meta_stride8 + size_t(i) * meta_stride16 + size_t(g)]);
+        swv[i][r] = sym_nax_load_scale(
+            srow,
+            size_t(r) * meta_stride8 + size_t(i) * meta_stride16 + size_t(g),
+            scale_fp16);
       }
     }
 
@@ -284,8 +413,22 @@ template <typename T, int BITS, int WM, int WN>
   instantiate_sym_qmm_t_nax(bits, type, 2, 2);                                \
   instantiate_sym_qmm_t_nax(bits, type, 4, 2)
 
+instantiate_sym_qmm_t_nax_tiles(2, float16_t);
+instantiate_sym_qmm_t_nax_tiles(2, bfloat16_t);
+instantiate_sym_qmm_t_nax_tiles(22, float16_t);
+instantiate_sym_qmm_t_nax_tiles(22, bfloat16_t);
+instantiate_sym_qmm_t_nax_tiles(25, float16_t);
+instantiate_sym_qmm_t_nax_tiles(25, bfloat16_t);
+instantiate_sym_qmm_t_nax_tiles(23, float16_t);
+instantiate_sym_qmm_t_nax_tiles(23, bfloat16_t);
+instantiate_sym_qmm_t_nax_tiles(3, float16_t);
+instantiate_sym_qmm_t_nax_tiles(3, bfloat16_t);
 instantiate_sym_qmm_t_nax_tiles(4, float16_t);
 instantiate_sym_qmm_t_nax_tiles(4, bfloat16_t);
+instantiate_sym_qmm_t_nax_tiles(14, float16_t);
+instantiate_sym_qmm_t_nax_tiles(14, bfloat16_t);
+instantiate_sym_qmm_t_nax_tiles(5, float16_t);
+instantiate_sym_qmm_t_nax_tiles(5, bfloat16_t);
 instantiate_sym_qmm_t_nax_tiles(6, float16_t);
 instantiate_sym_qmm_t_nax_tiles(6, bfloat16_t);
 instantiate_sym_qmm_t_nax_tiles(8, float16_t);
@@ -304,7 +447,7 @@ template <typename T, int BITS, int ORDER_MODE>
     const device int8_t* qa [[buffer(0)]],
     const device float* sa [[buffer(1)]],
     const device uint32_t* w [[buffer(2)]],
-    const device T* scales [[buffer(3)]],
+    const device uint16_t* scales [[buffer(3)]],
     const device uint4* tile_meta [[buffer(4)]],
     const device uint32_t* tile_count [[buffer(5)]],
     const device uint32_t* row_order [[buffer(6)]],
@@ -314,11 +457,22 @@ template <typename T, int BITS, int ORDER_MODE>
     const constant int& E [[buffer(10)]],
     const constant int& M_x [[buffer(11)]],
     const constant int& routes_per_x [[buffer(12)]],
+    const constant int& scale_fp16 [[buffer(13)]],
     uint3 tid [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
-  constexpr int kRunWords = (BITS == 8) ? 4 : (BITS == 6) ? 3 : 2;
-  constexpr int kGroupWords = 8 * kRunWords;
+  constexpr int kGroupWords = (BITS == 25)
+      ? 10
+      : (BITS == 22)
+      ? 8
+      : (BITS == 23)
+      ? 12
+      : (BITS == 14)
+      ? 16
+      : 4 * BITS;
+  constexpr int kSubWords = kGroupWords / 2;
+  constexpr int kRunWords =
+      (BITS == 8) ? 4 : (BITS == 6) ? 3 : (BITS == 2 || BITS == 22) ? 1 : 2;
   constexpr int BN = 2 * kSymFragM * 2; // 64 output rows per TG (wn=2)
   constexpr bool kGatherIn = (ORDER_MODE == 1) || (ORDER_MODE == 2);
   constexpr bool kScatterOut = (ORDER_MODE == 1) || (ORDER_MODE == 3);
@@ -395,12 +549,19 @@ template <typename T, int BITS, int ORDER_MODE>
   const int n_lane = n_base + y;
   const size_t w_row_words = size_t(groups) * size_t(kGroupWords);
   const size_t w_expert_base = size_t(expert) * size_t(N) * w_row_words;
+  const size_t w_cx_off = (BITS == 25)
+      ? size_t(0)
+      : (BITS == 3 || BITS == 23)
+      ? size_t(cx >> 1) * 3
+      : (BITS == 5)
+      ? size_t(cx >> 1) * 5
+      : size_t(cx) * size_t(kRunWords);
+  const int run_odd = cx & 1;
   const device uint32_t* w_rows[4];
   STEEL_PRAGMA_UNROLL
   for (int q = 0; q < 4; ++q) {
     const int nr = n_lane + (q & 1) * 8 + (q >> 1) * 16;
-    w_rows[q] =
-        w + w_expert_base + size_t(nr) * w_row_words + size_t(cx) * size_t(kRunWords);
+    w_rows[q] = w + w_expert_base + size_t(nr) * w_row_words + w_cx_off;
   }
 
   const device int8_t* qa_rows[4];
@@ -427,7 +588,7 @@ template <typename T, int BITS, int ORDER_MODE>
     }
   }
 
-  const device T* srow =
+  const device uint16_t* srow =
       scales + (size_t(expert) * size_t(N) + size_t(n_lane)) * size_t(groups);
   const size_t meta_stride8 = size_t(8) * size_t(groups);
   const size_t meta_stride16 = size_t(16) * size_t(groups);
@@ -438,9 +599,10 @@ template <typename T, int BITS, int ORDER_MODE>
 
     STEEL_PRAGMA_UNROLL
     for (int sub = 0; sub < 2; ++sub) {
-      const size_t sub_w_off = g_w_off + size_t(sub) * size_t(4 * kRunWords);
+      const size_t sub_w_off = g_w_off + size_t(sub) * size_t(kSubWords);
       const size_t sub_qa_off = g_qa_off + size_t(sub) * 64;
 
+      uint wg2[4];
       uint2 wg4[4];
       uint3 wg6[4];
       uint4 wg8[4];
@@ -451,6 +613,14 @@ template <typename T, int BITS, int ORDER_MODE>
           wg8[q] = *reinterpret_cast<const device uint4*>(wr);
         } else if (BITS == 6) {
           wg6[q] = uint3(wr[0], wr[1], wr[2]);
+        } else if (BITS == 5) {
+          wg6[q] = uint3(wr[run_odd * 2], wr[run_odd * 2 + 1], wr[4]);
+        } else if (BITS == 2 || BITS == 22) {
+          wg2[q] = wr[0];
+        } else if (BITS == 25) {
+          wg4[q] = uint2(wr[cx], wr[4]);
+        } else if (BITS == 3 || BITS == 23) {
+          wg4[q] = uint2(wr[run_odd], wr[2]);
         } else {
           wg4[q] = *reinterpret_cast<const device uint2*>(wr);
         }
@@ -480,6 +650,24 @@ template <typename T, int BITS, int ORDER_MODE>
             } else if (BITS == 6) {
               quad = sym_nax_decode_quad<6>(
                   wg6[idx].x, wg6[idx].y, wg6[idx].z, 0u, t);
+            } else if (BITS == 5) {
+              quad = sym_nax_decode_quad<5>(
+                  wg6[idx].x, wg6[idx].y, wg6[idx].z, 0u, t, run_odd);
+            } else if (BITS == 2) {
+              quad = sym_nax_decode_quad<2>(wg2[idx], 0u, 0u, 0u, t);
+            } else if (BITS == 22) {
+              quad = sym_nax_decode_quad<22>(wg2[idx], 0u, 0u, 0u, t);
+            } else if (BITS == 25) {
+              quad = sym_nax_decode_quad<25>(wg4[idx].x, wg4[idx].y, 0u, 0u, t, cx);
+            } else if (BITS == 23) {
+              quad = sym_nax_decode_quad<23>(
+                  wg4[idx].x, wg4[idx].y, 0u, 0u, t, run_odd);
+            } else if (BITS == 3) {
+              quad = sym_nax_decode_quad<3>(
+                  wg4[idx].x, wg4[idx].y, 0u, 0u, t, run_odd);
+            } else if (BITS == 14) {
+              quad = sym_nax_decode_quad<14>(
+                  wg4[idx].x, wg4[idx].y, 0u, 0u, t);
             } else {
               quad = sym_nax_decode_quad<4>(wg4[idx].x, wg4[idx].y, 0u, 0u, t);
             }
@@ -520,9 +708,10 @@ template <typename T, int BITS, int ORDER_MODE>
     for (int i = 0; i < 2; ++i) {
       STEEL_PRAGMA_UNROLL
       for (int r = 0; r < 2; ++r) {
-        swv[i][r] = float(srow
-                              [size_t(r) * meta_stride8 +
-                               size_t(i) * meta_stride16 + size_t(g)]);
+        swv[i][r] = sym_nax_load_scale(
+            srow,
+            size_t(r) * meta_stride8 + size_t(i) * meta_stride16 + size_t(g),
+            scale_fp16);
       }
     }
 
@@ -568,8 +757,22 @@ template <typename T, int BITS, int ORDER_MODE>
   instantiate_sym_gather_qmm_nax(bits, type, 2);                              \
   instantiate_sym_gather_qmm_nax(bits, type, 3)
 
+instantiate_sym_gather_qmm_nax_all(2, float16_t);
+instantiate_sym_gather_qmm_nax_all(2, bfloat16_t);
+instantiate_sym_gather_qmm_nax_all(22, float16_t);
+instantiate_sym_gather_qmm_nax_all(22, bfloat16_t);
+instantiate_sym_gather_qmm_nax_all(25, float16_t);
+instantiate_sym_gather_qmm_nax_all(25, bfloat16_t);
+instantiate_sym_gather_qmm_nax_all(23, float16_t);
+instantiate_sym_gather_qmm_nax_all(23, bfloat16_t);
+instantiate_sym_gather_qmm_nax_all(3, float16_t);
+instantiate_sym_gather_qmm_nax_all(3, bfloat16_t);
 instantiate_sym_gather_qmm_nax_all(4, float16_t);
 instantiate_sym_gather_qmm_nax_all(4, bfloat16_t);
+instantiate_sym_gather_qmm_nax_all(14, float16_t);
+instantiate_sym_gather_qmm_nax_all(14, bfloat16_t);
+instantiate_sym_gather_qmm_nax_all(5, float16_t);
+instantiate_sym_gather_qmm_nax_all(5, bfloat16_t);
 instantiate_sym_gather_qmm_nax_all(6, float16_t);
 instantiate_sym_gather_qmm_nax_all(6, bfloat16_t);
 instantiate_sym_gather_qmm_nax_all(8, float16_t);
