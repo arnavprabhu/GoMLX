@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% import "components/ui.html" as ui %}
 
 {% block title %}{{ t('dashboard.title') }}{% endblock %}
 
@@ -58,12 +59,7 @@
     {% include "dashboard/_modal_settings_apply.html" %}
 
     <!-- HF Mirror Settings Modal -->
-    <dialog x-effect="showHfMirrorModal ? $el.showModal() : $el.close()" x-cloak
-         class="dashboard-dialog fixed inset-0 z-50 overflow-y-auto"
-         role="dialog" aria-modal="true" aria-labelledby="hf-mirror-modal-title"
-         @keydown.tab="trapDialogFocus($event)"
-         @cancel.prevent="showHfMirrorModal = false">
-        <div class="fixed inset-0 bg-black/50" @click="showHfMirrorModal = false"></div>
+    {% call ui.modal_dialog('showHfMirrorModal', 'showHfMirrorModal = false', aria_labelledby='hf-mirror-modal-title', z_cls='z-50') %}
         <div class="flex min-h-full items-center justify-center p-4">
             <div class="relative bg-white rounded-2xl shadow-2xl max-w-md w-[28rem] overflow-hidden"
                  @click.stop>
@@ -100,7 +96,7 @@
                 </div>
             </div>
         </div>
-    </dialog>
+    {% endcall %}
 
     <!-- Floating tooltip shared by preset/profile/API pills. -->
     <div x-ref="floatingTooltip" x-show="tip.visible" x-cloak x-text="tip.text"
