@@ -74,13 +74,30 @@ enum LogParser {
         return records
     }
 
+    private static func normalizedQuery(_ query: String) -> String {
+        query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    private static func matches(_ record: LogRecord, needle: String) -> Bool {
+        guard !needle.isEmpty else { return true }
+        return record.message.lowercased().contains(needle)
+            || record.module.lowercased().contains(needle)
+            || (record.level?.rawValue.lowercased().contains(needle) ?? false)
+            || record.time.lowercased().contains(needle)
+    }
+
     /// Consecutive identical records from WARNING up become one row. A hidden
     /// record ends a run.
-    static func rows(_ records: [LogRecord], minLevel: LogLevel) -> [LogRow] {
+    static func rows(_ records: [LogRecord], minLevel: LogLevel, query: String = "") -> [LogRow] {
+        let needle = normalizedQuery(query)
         var rows: [LogRow] = []
         var runOpen = false
         for record in records {
             if let level = record.level, level < minLevel {
+                runOpen = false
+                continue
+            }
+            if !matches(record, needle: needle) {
                 runOpen = false
                 continue
             }
@@ -96,15 +113,33 @@ enum LogParser {
         return rows
     }
 
-    /// The window without the records below `minLevel`. Lines before the first
-    /// header are kept.
-    static func filter(_ text: String, minLevel: LogLevel) -> String {
-        guard minLevel > .trace else { return text }
-        var visible = true
-        return text.split(separator: "\n", omittingEmptySubsequences: false).filter { line in
-            if let level = header(line)?.level { visible = level >= minLevel }
-            return visible
-        }.joined(separator: "\n")
+    /// The window without the records below `minLevel` or not matching `query`.
+    /// Lines before the first header are kept when level-only filtering is active.
+    static func filter(_ text: String, minLevel: LogLevel, query: String = "") -> String {
+        let needle = normalizedQuery(query)
+        guard minLevel > .trace || !needle.isEmpty else { return text }
+
+        var groups: [(level: LogLevel?, lines: [Substring])] = []
+        for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            if let header = header(line) {
+                groups.append((level: header.level, lines: [line]))
+            } else if !groups.isEmpty {
+                groups[groups.count - 1].lines.append(line)
+            } else {
+                groups.append((level: nil, lines: [line]))
+            }
+        }
+
+        var out: [Substring] = []
+        for group in groups {
+            if let level = group.level, level < minLevel { continue }
+            if !needle.isEmpty {
+                let joined = group.lines.joined(separator: "\n").lowercased()
+                if !joined.contains(needle) { continue }
+            }
+            out.append(contentsOf: group.lines)
+        }
+        return out.joined(separator: "\n")
     }
 
     /// The numbers in a memory-guard message, as the server wrote them.

@@ -1185,6 +1185,40 @@ def diagnose_kernels(as_json: bool = False) -> int:
     return 0
 
 
+def diagnose_bundle(
+    output: str | None = None,
+    lines: int = 2000,
+    no_logs: bool = False,
+    as_json: bool = False,
+) -> int:
+    """Export a redacted diagnostic .zip bundle with system info, kernels, settings, and logs."""
+    import json
+    from pathlib import Path
+
+    from .diagnostics import build_diagnostic_bundle, default_bundle_filename
+
+    out_path = Path(output).expanduser() if output else Path(default_bundle_filename())
+    try:
+        _, manifest = build_diagnostic_bundle(
+            output=out_path,
+            lines=lines,
+            include_logs=not no_logs,
+        )
+    except OSError as exc:
+        print(f"Failed to write diagnostic bundle: {exc}", file=sys.stderr)
+        return 1
+
+    if as_json:
+        print(json.dumps({"output": str(out_path), "manifest": manifest}, indent=2))
+        return 0
+
+    print(f"Wrote redacted diagnostic bundle to {out_path}")
+    print(f"Included files: {len(manifest['files']) + 1} (including manifest.json)")
+    if manifest.get("truncated"):
+        print("Note: log output was truncated to stay within the bundle size limit.")
+    return 0
+
+
 def diagnose_command(args) -> int:
     """Dispatch 'omlx diagnose <target>' to the appropriate subcommand."""
     target = getattr(args, "target", None)
@@ -1192,8 +1226,15 @@ def diagnose_command(args) -> int:
         return diagnose_menubar()
     if target == "kernels":
         return diagnose_kernels(as_json=bool(getattr(args, "json", False)))
+    if target == "bundle":
+        return diagnose_bundle(
+            output=getattr(args, "output", None),
+            lines=int(getattr(args, "lines", 2000)),
+            no_logs=bool(getattr(args, "no_logs", False)),
+            as_json=bool(getattr(args, "json", False)),
+        )
     print(f"Unknown diagnose target: {target}")
-    print("Available: menubar, kernels")
+    print("Available: menubar, kernels, bundle")
     return 1
 
 
@@ -1832,17 +1873,37 @@ Example directory structure:
     diagnose_parser.add_argument(
         "target",
         type=str,
-        choices=["menubar", "kernels"],
+        choices=["menubar", "kernels", "bundle"],
         help=(
             "What to diagnose. 'menubar' checks Tahoe ControlCenter visibility; "
-            "'kernels' checks native Metal custom kernels and toolchain."
+            "'kernels' checks native Metal custom kernels and toolchain; "
+            "'bundle' exports a redacted diagnostic .zip archive."
         ),
     )
     diagnose_parser.add_argument(
         "--json",
         action="store_true",
         default=False,
-        help="Emit machine-readable JSON (for 'kernels' target)",
+        help="Emit machine-readable JSON (for 'kernels' and 'bundle' targets)",
+    )
+    diagnose_parser.add_argument(
+        "-o",
+        "--output",
+        type=str,
+        default=None,
+        help="Output path for the diagnostic .zip archive (for 'bundle' target)",
+    )
+    diagnose_parser.add_argument(
+        "--lines",
+        type=int,
+        default=2000,
+        help="Maximum log lines per file to include in the bundle (1-10000, default: 2000)",
+    )
+    diagnose_parser.add_argument(
+        "--no-logs",
+        action="store_true",
+        default=False,
+        help="Exclude server log files from the diagnostic bundle",
     )
 
     # Cluster diagnostics and planning for the first implementation slice.

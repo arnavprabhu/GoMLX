@@ -6671,17 +6671,19 @@ def _get_available_log_files(log_dir: Path) -> list[str]:
 async def get_logs(
     lines: int = 100,
     file: str | None = None,
+    q: str | None = None,
     is_admin: bool = Depends(require_admin),
 ):
     """
     Get server logs.
 
     Returns the last N lines of the specified log file (or current log).
-    Supports viewing historical rotated log files.
+    Supports viewing historical rotated log files and optional substring filtering.
 
     Args:
         lines: Number of lines to return (default: 100, max: 10000).
         file: Optional specific log file name. If not specified, uses current log.
+        q: Optional case-insensitive substring filter applied to returned lines.
 
     Returns:
         JSON response with log content and metadata:
@@ -6694,6 +6696,8 @@ async def get_logs(
         HTTPException: 401 if not authenticated, 503 if server not initialized,
                       400 if invalid file name, 404 if log file not found.
     """
+    from ..diagnostics import filter_log_lines, validate_log_filename
+
     global_settings = _get_global_settings()
 
     if global_settings is None:
@@ -6709,10 +6713,11 @@ async def get_logs(
 
     # Determine which file to read
     if file:
-        # Validate file name (prevent path traversal)
-        if "/" in file or "\\" in file or ".." in file:
-            raise HTTPException(status_code=400, detail="Invalid file name")
-        log_file = log_dir / file
+        try:
+            safe_name = validate_log_filename(file, log_dir)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid file name") from None
+        log_file = log_dir / safe_name
         if not log_file.exists():
             raise HTTPException(status_code=404, detail=f"Log file not found: {file}")
     else:
@@ -6726,12 +6731,102 @@ async def get_logs(
         content = ""
         total_lines = 0
 
+    if q:
+        content = filter_log_lines(content, q)
+
     return {
         "logs": content,
         "total_lines": total_lines,
         "log_file": log_file.name,
         "available_files": available_files,
     }
+
+
+@router.get("/api/logs/download")
+async def download_log(
+    file: str | None = None,
+    redact: bool = True,
+    is_admin: bool = Depends(require_admin),
+):
+    """Download a server log file as an attachment, optionally redacted."""
+    from ..diagnostics import (
+        collect_known_secrets,
+        redact_text,
+        validate_log_filename,
+    )
+
+    global_settings = (
+        _get_global_settings() if _get_global_settings is not None else None
+    )
+    if global_settings is None:
+        raise HTTPException(status_code=503, detail="Server not initialized")
+
+    log_dir = global_settings.logging.get_log_dir(global_settings.base_path)
+
+    if file:
+        try:
+            safe_name = validate_log_filename(file, log_dir)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid file name") from None
+    else:
+        safe_name = "server.log"
+
+    log_file = log_dir / safe_name
+    if not log_file.exists():
+        raise HTTPException(status_code=404, detail=f"Log file not found: {safe_name}")
+
+    def _read_log() -> bytes:
+        text: str = log_file.read_text(encoding="utf-8", errors="replace")
+        if redact:
+            text = redact_text(text, collect_known_secrets(global_settings))
+        return text.encode("utf-8")
+
+    payload = await asyncio.to_thread(_read_log)
+    return Response(
+        content=payload,
+        media_type="text/plain; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="{safe_name}"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@router.get("/api/diagnostics/bundle")
+async def export_diagnostic_bundle(
+    lines: int = 2000,
+    include_logs: bool = True,
+    is_admin: bool = Depends(require_admin),
+):
+    """Stream a redacted diagnostic .zip archive with system, kernel, settings, and logs."""
+    import io
+
+    from fastapi.responses import StreamingResponse
+
+    from ..diagnostics import build_diagnostic_bundle, default_bundle_filename
+
+    global_settings = (
+        _get_global_settings() if _get_global_settings is not None else None
+    )
+    if global_settings is None:
+        raise HTTPException(status_code=503, detail="Server not initialized")
+
+    zip_bytes, _ = await asyncio.to_thread(
+        build_diagnostic_bundle,
+        settings=global_settings,
+        lines=lines,
+        include_logs=include_logs,
+    )
+    assert zip_bytes is not None
+    filename = default_bundle_filename()
+    return StreamingResponse(
+        io.BytesIO(zip_bytes),
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 # =============================================================================

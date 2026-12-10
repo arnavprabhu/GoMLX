@@ -10,63 +10,108 @@
 
                     <!-- Controls -->
                     <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden mb-4">
-                        <div class="flex items-center justify-between px-6 py-4 bg-neutral-100 border-b border-neutral-200">
+                        <div class="flex flex-wrap items-center justify-between gap-3 px-4 sm:px-6 py-3 bg-neutral-100 border-b border-neutral-200">
                             <div class="flex items-center gap-3">
                                 <i data-lucide="terminal" class="w-4 h-4 text-neutral-500"></i>
                                 <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('logs.viewer_label') }}</span>
                             </div>
 
-                            <!-- Auto-refresh indicator -->
-                            <div x-show="logAutoRefresh" class="flex items-center gap-2 text-sm text-green-700">
-                                <span class="w-2 h-2 bg-green-500 rounded-full animate-pulse"></span>
-                                {{ t('logs.auto_refresh') }}
+                            <div class="flex flex-wrap items-center gap-3 ml-auto">
+                                <!-- Auto-refresh indicator -->
+                                <div x-show="logAutoRefresh" class="flex items-center gap-2 text-sm text-green-700">
+                                    <span class="w-2 h-2 bg-green-500 rounded-full animate-pulse"></span>
+                                    {{ t('logs.auto_refresh') }}
+                                </div>
+
+                                <div class="flex items-center gap-2">
+                                    <button type="button"
+                                            @click="downloadLog()"
+                                            :disabled="logDownloading"
+                                            class="px-4 py-1.5 bg-white text-neutral-900 border border-neutral-300 text-xs font-medium rounded-full hover:bg-neutral-50 transition-all disabled:opacity-50">
+                                        <span>{{ t('logs.download_log') }}</span>
+                                    </button>
+                                    <button type="button"
+                                            @click="exportDiagnostics()"
+                                            :disabled="logExporting"
+                                            class="inline-flex items-center gap-1.5 px-4 py-1.5 bg-neutral-900 text-white text-xs font-medium rounded-full hover:bg-neutral-800 transition-all disabled:opacity-50">
+                                        <i data-lucide="archive" class="w-3.5 h-3.5" aria-hidden="true"></i>
+                                        <span x-show="!logExporting">{{ t('logs.export_diagnostics') }}</span>
+                                        <span x-show="logExporting" x-cloak>{{ t('logs.exporting') }}</span>
+                                    </button>
+                                </div>
                             </div>
                         </div>
 
-                        <div class="flex flex-wrap items-center gap-4 px-4 sm:px-6 py-4">
-                            <!-- Lines input -->
-                            <div class="flex items-center gap-2">
-                                <label for="logs-lines-input" class="text-sm text-neutral-600">{{ t('logs.lines_label') }}</label>
-                                <input id="logs-lines-input" type="number" x-model.number="logLines" min="10" max="10000" step="100"
-                                       class="w-24 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent">
-                            </div>
+                        <div class="flex flex-wrap items-center justify-between gap-4 px-4 sm:px-6 py-3 border-b border-neutral-200">
+                            <div class="flex flex-wrap items-center gap-4">
+                                <!-- Lines input -->
+                                <div class="flex items-center gap-2">
+                                    <label for="logs-lines-input" class="text-sm text-neutral-600">{{ t('logs.lines_label') }}</label>
+                                    <input id="logs-lines-input" type="number" x-model.number="logLines" min="10" max="10000" step="100"
+                                           class="w-24 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent">
+                                </div>
 
-                            <!-- Refresh interval input -->
-                            <div class="flex items-center gap-2">
-                                <label for="logs-refresh-interval" class="text-sm text-neutral-600">{{ t('logs.refresh_label') }}</label>
-                                <input id="logs-refresh-interval" type="number" x-model.number="logRefreshInterval" min="0" max="300" step="1"
-                                       @change="restartLogRefresh()"
-                                       class="w-20 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent">
-                                <span class="text-sm text-neutral-400">{{ t('logs.refresh_unit') }}</span>
-                            </div>
+                                <!-- Refresh interval input -->
+                                <div class="flex items-center gap-2">
+                                    <label for="logs-refresh-interval" class="text-sm text-neutral-600">{{ t('logs.refresh_label') }}</label>
+                                    <input id="logs-refresh-interval" type="number" x-model.number="logRefreshInterval" min="0" max="300" step="1"
+                                           @change="restartLogRefresh()"
+                                           class="w-20 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent">
+                                    <span class="text-sm text-neutral-400">{{ t('logs.refresh_unit') }}</span>
+                                </div>
 
-                            <!-- Log file selector -->
-                            <div class="flex items-center gap-2">
-                                <label for="logs-file-select" class="text-sm text-neutral-600">{{ t('logs.file_label') }}</label>
-                                <select id="logs-file-select" x-model="logFile" @change="changeLogFile()"
-                                        class="px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent bg-white">
-                                    <template x-for="f in logAvailableFiles" :key="f">
-                                        <option :value="f" x-text="f"></option>
-                                    </template>
-                                </select>
-                            </div>
+                                <!-- Log file selector -->
+                                <div class="flex items-center gap-2">
+                                    <label for="logs-file-select" class="text-sm text-neutral-600">{{ t('logs.file_label') }}</label>
+                                    <select id="logs-file-select" x-model="logFile" @change="changeLogFile()"
+                                            class="px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent bg-white">
+                                        <template x-for="f in logAvailableFiles" :key="f">
+                                            <option :value="f" x-text="f"></option>
+                                        </template>
+                                    </select>
+                                </div>
 
-                            <!-- Manual refresh button -->
-                            <button @click="loadLogs()"
-                                    :disabled="logLoading"
-                                    class="px-4 py-2 bg-neutral-900 text-white text-sm font-medium rounded-full hover:bg-neutral-800 transition-all disabled:opacity-50">
-                                <span x-show="!logLoading">{{ t('logs.refresh_button') }}</span>
-                                <span x-show="logLoading">{{ t('logs.loading') }}</span>
-                            </button>
+                                <!-- Manual refresh button -->
+                                <button @click="loadLogs()"
+                                        :disabled="logLoading"
+                                        class="px-4 py-2 bg-neutral-900 text-white text-sm font-medium rounded-full hover:bg-neutral-800 transition-all disabled:opacity-50">
+                                    <span x-show="!logLoading">{{ t('logs.refresh_button') }}</span>
+                                    <span x-show="logLoading">{{ t('logs.loading') }}</span>
+                                </button>
+                            </div>
 
                             <!-- Auto-scroll toggle -->
                             <div class="flex items-center gap-2">
                                 {{ ui.switch('logAutoScroll', 'logAutoScroll = !logAutoScroll', extra_cls='flex-shrink-0', id_attr='logs-auto-scroll', aria_labelledby='logs-auto-scroll-label') }}
                                 <label id="logs-auto-scroll-label" for="logs-auto-scroll" class="text-sm text-neutral-600">{{ t('logs.auto_scroll') }}</label>
                             </div>
+                        </div>
+
+                        <!-- Search & Level filter row -->
+                        <div class="flex flex-wrap items-center justify-between gap-4 px-4 sm:px-6 py-3">
+                            <!-- Keyword search input -->
+                            <div class="relative flex-1 min-w-0 max-w-md">
+                                <i data-lucide="search" class="w-4 h-4 text-neutral-400 absolute left-3 pointer-events-none" style="top: 50%; transform: translateY(-50%);" aria-hidden="true"></i>
+                                <input id="logs-search-input"
+                                       type="text"
+                                       x-model="logSearch"
+                                       @input="onLogSearchInput()"
+                                       placeholder="{{ t('logs.search_placeholder') }}"
+                                       aria-label="{{ t('logs.search_placeholder') }}"
+                                       class="w-full pl-9 pr-9 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent bg-white">
+                                <button type="button"
+                                        x-show="logSearch"
+                                        x-cloak
+                                        @click="clearLogSearch()"
+                                        aria-label="{{ t('logs.clear_search') }}"
+                                        style="top: 50%; transform: translateY(-50%);"
+                                        class="absolute right-2 p-1 text-neutral-400 hover:text-neutral-700 rounded transition-colors">
+                                    <i data-lucide="x" class="w-4 h-4" aria-hidden="true"></i>
+                                </button>
+                            </div>
 
                             <!-- Level filter -->
-                            <div class="flex items-center gap-2">
+                            <div class="flex flex-wrap items-center gap-2">
                                 <div class="flex items-center gap-1.5">
                                     <span class="text-sm text-neutral-600">{{ t('logs.level_label') }}</span>
                                     <span class="text-neutral-400 cursor-help" :title="window.t('logs.level_tooltip')">
@@ -84,7 +129,8 @@
                     <!-- Log Content -->
                     <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden">
                         <div class="flex flex-wrap items-center justify-between gap-2 px-4 py-2 bg-neutral-100 border-b border-neutral-200">
-                            <span class="text-xs text-neutral-500" x-text="window.t('logs.showing_lines').replace('{lines}', Math.min(logLines, logTotalLines)).replace('{total}', logTotalLines)"></span>
+                            <span class="text-xs text-neutral-500"
+                                  x-text="(logIsFiltered ? window.t('logs.showing_lines_filtered') : window.t('logs.showing_lines')).replace('{lines}', logShownLineCount).replace('{total}', logTotalLines)"></span>
                             <div class="flex items-center gap-3">
                                 <span class="text-xs text-neutral-500" x-text="logFile"></span>
                                 {{ ui.segmented([('table', t('logs.view.table')), ('raw', t('logs.view.raw'))],
@@ -183,9 +229,12 @@
                     </div>
 
                     <!-- Stats -->
-                    <div class="mt-4 flex items-center justify-between text-sm text-neutral-500">
-                        <span x-show="logLastUpdated" x-text="window.t('logs.last_updated').replace('{time}', logLastUpdated)"></span>
-                        <span x-show="logError" class="text-red-500" x-text="logError"></span>
+                    <div class="mt-4 flex flex-wrap items-center justify-between gap-2 text-sm text-neutral-500">
+                        <div class="flex items-center gap-4">
+                            <span x-show="logLastUpdated" x-text="window.t('logs.last_updated').replace('{time}', logLastUpdated)"></span>
+                            <span x-show="logError" class="text-red-500" x-text="logError"></span>
+                        </div>
+                        <span class="text-xs text-neutral-400">{{ t('logs.redaction_notice') }}</span>
                     </div>
                 </div>
             </div>
