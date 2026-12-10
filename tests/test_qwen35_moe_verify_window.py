@@ -437,7 +437,7 @@ def test_fp32_window_router_equals_one_row_router():
     router.router_gemv(weight.astype(mx.bfloat16))
 
     def gemv(x, rows):
-        return router._GEMV_KERNEL(
+        return router._KERNELS["omlx_qwen35_moe_router_gemv"](
             inputs=[x, weight],
             template=[("T", f32), ("K", HIDDEN), ("N", EXPERTS), ("M", rows), ("NSG", 4)],
             grid=(32, EXPERTS * rows, 1),
@@ -450,7 +450,7 @@ def test_fp32_window_router_equals_one_row_router():
     probe = mx.zeros((rows, EXPERTS), mx.bfloat16)
     router.softmax_topk_row(probe[:1], 10)
     router.softmax_topk_rows(probe, 10)
-    inds, scores = router._SOFTMAX_TOPK_ROWS_KERNEL(
+    inds, scores = router._KERNELS["omlx_qwen35_moe_router_softmax_topk_rows"](
         inputs=[logits],
         template=[("T", f32), ("NE", EXPERTS), ("K", 10)],
         grid=(32, rows, 1),
@@ -460,7 +460,7 @@ def test_fp32_window_router_equals_one_row_router():
     )
     for r in range(rows):
         logits_r = gemv(x[r], 1)[0]
-        inds_r, scores_r = router._SOFTMAX_TOPK_KERNEL(
+        inds_r, scores_r = router._KERNELS["omlx_qwen35_moe_router_softmax_topk_row"](
             inputs=[logits_r],
             template=[("T", f32), ("NE", EXPERTS), ("K", 10)],
             grid=(32, 1, 1),

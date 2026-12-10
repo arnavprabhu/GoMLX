@@ -4465,7 +4465,7 @@ def test_small_model_decode_and_verify_logits_are_bitwise_reference(monkeypatch)
     # Retain bitwise assertions for the original scorer and attention kernels.
     monkeypatch.setattr(_language(), "_SMALL_QUERY_INDEXER", False)
     used = _check_small_model()
-    attention = "dsa_gather" if dk.is_nax_available() else "dsa_decode_attention"
+    attention = "dsa_gather" if dk.nax_available() else "dsa_decode_attention"
     assert _CORE_FUSED | {attention} <= used, used
 
 

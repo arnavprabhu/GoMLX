@@ -4164,6 +4164,344 @@ class TestStreamingHelperFunctions:
         assert completed["output"][1]["type"] == "message"
         assert completed["usage"]["output_tokens_details"]["reasoning_tokens"] > 0
 
+    @pytest.mark.asyncio
+    async def test_stream_responses_api_reopens_reasoning_after_message(self):
+        """Late reasoning after message text opens a new item instead of writing to a closed one."""
+        from omlx.api.responses_models import ResponsesRequest
+        from omlx.server import stream_responses_api
+
+        engine = MockBaseEngine()
+        chunks = [
+            "<think>First thought.</think>",
+            "Hello ",
+            "<think>Second thought.</think>",
+            "world",
+        ]
+        accumulated = ""
+        outputs = []
+        for idx, chunk in enumerate(chunks):
+            accumulated += chunk
+            is_last = idx == len(chunks) - 1
+            outputs.append(
+                MockGenerationOutput(
+                    text=accumulated,
+                    new_text=chunk,
+                    prompt_tokens=3,
+                    completion_tokens=10,
+                    finished=is_last,
+                    finish_reason="stop" if is_last else None,
+                )
+            )
+        engine.set_stream_outputs(outputs)
+
+        request = ResponsesRequest(model="test-model", input="Hi", stream=True)
+        raw_events = [
+            ev
+            async for ev in stream_responses_api(
+                engine,
+                [{"role": "user", "content": "Hi"}],
+                request,
+                store_response=False,
+            )
+        ]
+        events = parse_sse_events("".join(raw_events))
+
+        closed_ids: set[str] = set()
+        opened_ids: list[tuple[int, str, str]] = []
+        done_ids: set[str] = set()
+        for ev in events:
+            ev_type = ev.get("type")
+            if ev_type == "response.output_item.added":
+                opened_ids.append(
+                    (ev["output_index"], ev["item"]["type"], ev["item"]["id"])
+                )
+            elif ev_type == "response.reasoning_summary_text.delta":
+                assert ev["item_id"] not in closed_ids
+            elif ev_type == "response.output_item.done":
+                closed_ids.add(ev["item"]["id"])
+                done_ids.add(ev["item"]["id"])
+
+        assert [(idx, typ) for idx, typ, _ in opened_ids] == [
+            (0, "reasoning"),
+            (1, "message"),
+            (2, "reasoning"),
+        ]
+        assert opened_ids[0][2] != opened_ids[2][2]
+        assert {item_id for _, _, item_id in opened_ids} == done_ids
+
+        completed = next(
+            ev["response"] for ev in events if ev.get("type") == "response.completed"
+        )
+        output = completed["output"]
+        assert [item["type"] for item in output] == [
+            "reasoning",
+            "message",
+            "reasoning",
+        ]
+        assert output[0]["id"] == opened_ids[0][2]
+        assert output[0]["summary"][0]["text"] == "First thought."
+        assert output[1]["content"][0]["text"] == "Hello world"
+        assert output[2]["id"] == opened_ids[2][2]
+        assert output[2]["summary"][0]["text"] == "Second thought."
+        assert completed["usage"]["output_tokens_details"]["reasoning_tokens"] == 4
+
+    @pytest.mark.asyncio
+    async def test_stream_responses_api_recovered_thinking_opens_fresh_item(self):
+        """Withheld thinking recovered after message streaming opens and closes a new reasoning item."""
+        from omlx.api.responses_models import ResponsesRequest
+        from omlx.server import stream_responses_api
+
+        engine = MockBaseEngine()
+        raw = "<think>Plan <tool_call> note</think>Answer"
+        engine.set_stream_outputs(
+            [
+                MockGenerationOutput(
+                    text=raw,
+                    new_text=raw,
+                    prompt_tokens=3,
+                    completion_tokens=10,
+                    finished=True,
+                    finish_reason="stop",
+                )
+            ]
+        )
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "lookup",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            }
+        ]
+        request = ResponsesRequest(model="test-model", input="Hi", stream=True)
+        raw_events = [
+            ev
+            async for ev in stream_responses_api(
+                engine,
+                [{"role": "user", "content": "Hi"}],
+                request,
+                store_response=False,
+                tools=tools,
+            )
+        ]
+        events = parse_sse_events("".join(raw_events))
+
+        closed_ids: set[str] = set()
+        opened_items: list[tuple[int, str, str]] = []
+        for ev in events:
+            ev_type = ev.get("type")
+            if ev_type == "response.output_item.added":
+                opened_items.append(
+                    (ev["output_index"], ev["item"]["type"], ev["item"]["id"])
+                )
+            elif ev_type == "response.reasoning_summary_text.delta":
+                assert ev["item_id"] not in closed_ids
+            elif ev_type == "response.output_item.done":
+                closed_ids.add(ev["item"]["id"])
+
+        assert [(idx, typ) for idx, typ, _ in opened_items] == [
+            (0, "reasoning"),
+            (1, "message"),
+            (2, "reasoning"),
+        ]
+        assert opened_items[0][2] != opened_items[2][2]
+        assert {item_id for _, _, item_id in opened_items} == closed_ids
+
+        completed = next(
+            ev["response"] for ev in events if ev.get("type") == "response.completed"
+        )
+        assert [item["type"] for item in completed["output"]] == [
+            "reasoning",
+            "message",
+            "reasoning",
+        ]
+        assert completed["output"][0]["summary"][0]["text"] == "Plan "
+        assert completed["output"][1]["content"][0]["text"] == "Answer"
+        assert completed["output"][2]["summary"][0]["text"] == "<tool_call> note"
+
+    @pytest.mark.asyncio
+    async def test_stream_responses_api_text_before_thinking_preserves_output_index_order(
+        self,
+    ):
+        """Final response output array must follow emitted SSE output_index order."""
+        from omlx.api.responses_models import ResponsesRequest
+        from omlx.server import stream_responses_api
+
+        engine = MockBaseEngine()
+        engine.set_stream_outputs(
+            [
+                MockGenerationOutput(
+                    text="Hello ",
+                    new_text="Hello ",
+                    prompt_tokens=2,
+                    completion_tokens=2,
+                    finished=False,
+                ),
+                MockGenerationOutput(
+                    text="Hello <think>Late thought.</think>",
+                    new_text="<think>Late thought.</think>",
+                    prompt_tokens=2,
+                    completion_tokens=6,
+                    finished=True,
+                    finish_reason="stop",
+                ),
+            ]
+        )
+        request = ResponsesRequest(model="test-model", input="Hi", stream=True)
+        raw_events = [
+            ev
+            async for ev in stream_responses_api(
+                engine,
+                [{"role": "user", "content": "Hi"}],
+                request,
+                store_response=False,
+            )
+        ]
+        events = parse_sse_events("".join(raw_events))
+
+        added = [
+            (ev["output_index"], ev["item"]["type"])
+            for ev in events
+            if ev.get("type") == "response.output_item.added"
+        ]
+        assert added == [(0, "message"), (1, "reasoning")]
+
+        completed = next(
+            ev["response"] for ev in events if ev.get("type") == "response.completed"
+        )
+        assert [item["type"] for item in completed["output"]] == [
+            "message",
+            "reasoning",
+        ]
+        assert completed["output"][0]["content"][0]["text"] == "Hello "
+        assert completed["output"][1]["summary"][0]["text"] == "Late thought."
+
+    @pytest.mark.asyncio
+    async def test_stream_responses_api_length_truncation_item_statuses(self):
+        """Mid-stream closed reasoning stays completed while stream-end truncated items are incomplete."""
+        from omlx.api.responses_models import ResponsesRequest
+        from omlx.server import stream_responses_api
+
+        # Case 1: reasoning closes mid-stream, message is truncated at length
+        engine = MockBaseEngine()
+        raw = "<think>Done thinking.</think>Partial answer"
+        engine.set_stream_outputs(
+            [
+                MockGenerationOutput(
+                    text=raw,
+                    new_text=raw,
+                    prompt_tokens=2,
+                    completion_tokens=5,
+                    finished=True,
+                    finish_reason="length",
+                )
+            ]
+        )
+        request = ResponsesRequest(model="test-model", input="Hi", stream=True)
+        raw_events = [
+            ev
+            async for ev in stream_responses_api(
+                engine,
+                [{"role": "user", "content": "Hi"}],
+                request,
+                store_response=False,
+            )
+        ]
+        events = parse_sse_events("".join(raw_events))
+        done_by_index = {
+            ev["output_index"]: ev["item"]
+            for ev in events
+            if ev.get("type") == "response.output_item.done"
+        }
+        assert done_by_index[0]["type"] == "reasoning"
+        assert done_by_index[0]["status"] == "completed"
+        assert done_by_index[1]["type"] == "message"
+        assert done_by_index[1]["status"] == "incomplete"
+
+        incomplete = next(
+            ev["response"] for ev in events if ev.get("type") == "response.incomplete"
+        )
+        assert incomplete["status"] == "incomplete"
+        assert [item["status"] for item in incomplete["output"]] == [
+            "completed",
+            "incomplete",
+        ]
+
+        # Case 2: reasoning itself is still open when length truncation hits
+        engine2 = MockBaseEngine()
+        raw2 = "<think>Cut off mid-thought"
+        engine2.set_stream_outputs(
+            [
+                MockGenerationOutput(
+                    text=raw2,
+                    new_text=raw2,
+                    prompt_tokens=2,
+                    completion_tokens=4,
+                    finished=True,
+                    finish_reason="length",
+                )
+            ]
+        )
+        raw_events2 = [
+            ev
+            async for ev in stream_responses_api(
+                engine2,
+                [{"role": "user", "content": "Hi"}],
+                request,
+                store_response=False,
+            )
+        ]
+        events2 = parse_sse_events("".join(raw_events2))
+        incomplete2 = next(
+            ev["response"] for ev in events2 if ev.get("type") == "response.incomplete"
+        )
+        assert [item["type"] for item in incomplete2["output"]] == [
+            "reasoning",
+            "message",
+        ]
+        assert [item["status"] for item in incomplete2["output"]] == [
+            "incomplete",
+            "incomplete",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_stream_responses_api_omits_none_fields_in_terminal_event(self):
+        """Terminal response payload must omit None-valued fields like response.created does."""
+        from omlx.api.responses_models import ResponsesRequest
+        from omlx.server import stream_responses_api
+
+        engine = MockBaseEngine()
+        engine.set_stream_outputs(
+            [
+                MockGenerationOutput(
+                    text="Hi",
+                    new_text="Hi",
+                    prompt_tokens=1,
+                    completion_tokens=1,
+                    finished=True,
+                    finish_reason="stop",
+                )
+            ]
+        )
+        request = ResponsesRequest(model="test-model", input="Hi", stream=True)
+        raw_events = [
+            ev
+            async for ev in stream_responses_api(
+                engine,
+                [{"role": "user", "content": "Hi"}],
+                request,
+                store_response=False,
+            )
+        ]
+        events = parse_sse_events("".join(raw_events))
+        completed = next(
+            ev["response"] for ev in events if ev.get("type") == "response.completed"
+        )
+        assert all(v is not None for v in completed.values())
+        for key in ("temperature", "top_p", "max_output_tokens", "previous_response_id"):
+            assert key not in completed
+
 
 class TestStreamingEdgeCases:
     """Tests for edge cases in streaming responses."""

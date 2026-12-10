@@ -231,3 +231,86 @@ def test_portable_qsa_flattened_gemm_is_exactly_the_broadcast_reference(dtype):
     actual = qsa_fast._portable_indexer_scores(queries, pooled, 128)
     mx.eval(actual, expected)
     assert mx.array_equal(actual, expected).item()
+
+
+@pytest.mark.parametrize("quantized", [False, True])
+def test_qsa_cache_at_offset_compacts_buffers_to_logical_bytes(quantized):
+    """_cache_at_offset compacts KV, raw indexer, and pooled blocks for both QSA caches."""
+    from omlx.patches.mlx_lm_mtp import prompt_priming
+
+    cache = (
+        language.QSAQuantizedKVCache(group_size=32, bits=8)
+        if quantized
+        else language.QSAKVCache()
+    )
+    total = 25
+    target = 11
+    raw = mx.arange(total * 8, dtype=mx.float32).reshape(1, total, 8)
+    kv_keys = mx.arange(total * 32, dtype=mx.float32).reshape(1, 1, total, 32)
+    kv_vals = (kv_keys + 1.0).astype(mx.float32)
+    cache.update_and_fetch(kv_keys, kv_vals)
+    cache.update_indexer(raw, mx.arange(total, dtype=mx.int32)[None])
+    pooled = cache.pooled_indexer_keys(4, lambda x: x, _identity_rope, cache_tag=cache)
+    mx.eval(pooled)
+
+    # Backing buffers are geometrically oversized (step=8192) vs logical length 25.
+    assert cache._index_keys.shape[1] == cache.index_step
+
+    snapped = prompt_priming._cache_at_offset([cache], target)
+    assert snapped is not None and len(snapped) == 1
+    snap = snapped[0]
+    assert type(snap) is type(cache)
+    assert snap.offset == target
+    assert snap._index_offset == target
+    assert snap._index_keys.shape == (1, target, 8)
+    assert snap._index_position_ids.shape == (1, target)
+    assert snap._pooled_index_offset == target // 4
+    assert snap._pooled_index_keys.shape == (1, target // 4, 8)
+
+    if quantized:
+        expected_kv = sum(x.nbytes for x in snap.keys) + sum(
+            x.nbytes for x in snap.values
+        )
+        assert all(x.shape[2] == target for x in snap.keys)
+        assert all(x.shape[2] == target for x in snap.values)
+    else:
+        expected_kv = snap.keys.nbytes + snap.values.nbytes
+        assert snap.keys.shape == (1, 1, target, 32)
+        assert snap.values.shape == (1, 1, target, 32)
+    expected_total = (
+        expected_kv
+        + snap._index_keys.nbytes
+        + snap._index_position_ids.nbytes
+        + snap._pooled_index_keys.nbytes
+    )
+    assert snap.nbytes == expected_total
+    assert snap.nbytes < cache.nbytes
+
+    mx.eval(snap.index_keys, snap.index_position_ids, snap._pooled_index_keys)
+    assert mx.array_equal(snap.index_keys, raw[:, :target]).item()
+    assert mx.array_equal(
+        snap.index_position_ids, mx.arange(target, dtype=mx.int32)[None]
+    ).item()
+    assert mx.array_equal(snap._pooled_index_keys, pooled[:, : target // 4]).item()
+
+    # Edge cases: target == 0 compacts to 0 bytes; target > offset fails closed.
+    empty_snap = prompt_priming._cache_at_offset([cache], 0)
+    assert empty_snap is not None
+    assert empty_snap[0].offset == 0
+    assert empty_snap[0].nbytes == 0
+    assert prompt_priming._cache_at_offset([cache], total + 1) is None
+
+
+def test_qsa_clone_prefix_has_no_gpu_syncs():
+    import ast
+    import inspect
+
+    for fn in (
+        language._QSAIndexerCache._omlx_clone_prefix,
+        language.QSAKVCache._clone_kv_prefix,
+        language.QSAQuantizedKVCache._clone_kv_prefix,
+    ):
+        tree = ast.parse(inspect.getsource(fn).lstrip())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute):
+                assert node.attr not in ("eval", "item"), f"GPU sync in {fn.__name__}"

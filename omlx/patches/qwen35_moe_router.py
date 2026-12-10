@@ -50,15 +50,15 @@ from functools import wraps
 
 import mlx.core as mx
 
+from ._shared_metal import get_or_compile_kernel
+
 logger = logging.getLogger(__name__)
 
-_KERNEL = None
+_KERNELS: dict[str, object] = {}
 _ENGAGED_LOGGED = False
 _MAX_ROWS = 8
-_COMBINE_KERNEL = None
 # Top-k widths whose k-sum order was checked against mlx's reduction.
 _COMBINE_TOP_K = (8, 10)
-_SOFTMAX_TOPK_KERNEL = None
 
 # MLX 0.32.2 block softmax (precise: float accumulation, 4 reads per thread)
 # of one row of NE logits. MLX runs it on NE / 4 threads, NE / 128 simdgroups;
@@ -356,15 +356,13 @@ _SOURCE = """
 
 
 def _kernel():
-    global _KERNEL
-    if _KERNEL is None:
-        _KERNEL = mx.fast.metal_kernel(
-            name="omlx_qwen35_moe_router_topk",
-            input_names=["probs"],
-            output_names=["indices", "scores"],
-            source=_SOURCE,
-        )
-    return _KERNEL
+    return get_or_compile_kernel(
+        _KERNELS,
+        "omlx_qwen35_moe_router_topk",
+        ["probs"],
+        ["indices", "scores"],
+        _SOURCE,
+    )
 
 
 def fused_router_topk(probs, top_k: int):
@@ -394,7 +392,6 @@ def fused_router_topk(probs, top_k: int):
     return inds, scores
 
 
-_GEMV_KERNEL = None
 _GEMV_SIMDGROUPS = 4
 
 # MLX 0.32.2 gemv for ``x @ W.T`` with W [N, K] row-major (the kernel MLX
@@ -465,21 +462,19 @@ def router_gemv(weight):
     Several input rows (a verify window, at most ``_MAX_ROWS``) run in one
     launch, each row with that one-row arithmetic.
     """
-    global _GEMV_KERNEL
     if weight.ndim != 2 or weight.dtype not in (mx.bfloat16, mx.float16):
         return None
     n, k = weight.shape
     if not 64 < k < 16 * n or k % 128 or n % _GEMV_SIMDGROUPS:
         return None
-    if _GEMV_KERNEL is None:
-        _GEMV_KERNEL = mx.fast.metal_kernel(
-            name="omlx_qwen35_moe_router_gemv",
-            input_names=["x", "w"],
-            output_names=["y"],
-            header=_GEMV_ROWS_HEADER,
-            source=_GEMV_SOURCE,
-        )
-    kernel = _GEMV_KERNEL
+    kernel = get_or_compile_kernel(
+        _KERNELS,
+        "omlx_qwen35_moe_router_gemv",
+        ["x", "w"],
+        ["y"],
+        _GEMV_SOURCE,
+        _GEMV_ROWS_HEADER,
+    )
 
     def launch(x):
         rows = x.size // k
@@ -534,20 +529,19 @@ def softmax_topk_row(logits, top_k: int):
     Returns None outside the layout this reproduces
     (``softmax_topk_eligible``) or for more than one row.
     """
-    global _SOFTMAX_TOPK_KERNEL
     ne = logits.shape[-1]
     if logits.size != ne or not softmax_topk_eligible(logits):
         return None
-    if _SOFTMAX_TOPK_KERNEL is None:
-        _SOFTMAX_TOPK_KERNEL = mx.fast.metal_kernel(
-            name="omlx_qwen35_moe_router_softmax_topk_row",
-            input_names=["logits"],
-            output_names=["indices", "scores"],
-            header=TOPK_HEADER,
-            source=_SOFTMAX_TOPK_SOURCE,
-        )
+    kernel = get_or_compile_kernel(
+        _KERNELS,
+        "omlx_qwen35_moe_router_softmax_topk_row",
+        ["logits"],
+        ["indices", "scores"],
+        _SOFTMAX_TOPK_SOURCE,
+        TOPK_HEADER,
+    )
     lead = logits.shape[:-1]
-    return _SOFTMAX_TOPK_KERNEL(
+    return kernel(
         inputs=[logits],
         template=[("T", logits.dtype), ("NE", ne), ("K", top_k)],
         grid=(32, 1, 1),
@@ -576,29 +570,25 @@ _SOFTMAX_TOPK_ROWS_SOURCE = (
     }
 """
 )
-_SOFTMAX_TOPK_ROWS_KERNEL = None
-
-
 def softmax_topk_rows(logits, top_k: int, max_rows: int = _MAX_ROWS):
     """``softmax_topk_row`` for each of 1..``max_rows`` rows of gate logits
     ``[..., NE]``, in one launch; None where ``softmax_topk_row`` declines."""
-    global _SOFTMAX_TOPK_ROWS_KERNEL
     ne = logits.shape[-1]
     rows = logits.size // ne
     if rows == 1:
         return softmax_topk_row(logits, top_k)
     if not softmax_topk_eligible(logits, max_rows):
         return None
-    if _SOFTMAX_TOPK_ROWS_KERNEL is None:
-        _SOFTMAX_TOPK_ROWS_KERNEL = mx.fast.metal_kernel(
-            name="omlx_qwen35_moe_router_softmax_topk_rows",
-            input_names=["logits"],
-            output_names=["indices", "scores"],
-            header=TOPK_HEADER,
-            source=_SOFTMAX_TOPK_ROWS_SOURCE,
-        )
+    kernel = get_or_compile_kernel(
+        _KERNELS,
+        "omlx_qwen35_moe_router_softmax_topk_rows",
+        ["logits"],
+        ["indices", "scores"],
+        _SOFTMAX_TOPK_ROWS_SOURCE,
+        TOPK_HEADER,
+    )
     lead = logits.shape[:-1]
-    return _SOFTMAX_TOPK_ROWS_KERNEL(
+    return kernel(
         inputs=[logits],
         template=[("T", logits.dtype), ("NE", ne), ("K", top_k)],
         grid=(32, rows, 1),
@@ -654,7 +644,6 @@ def fused_moe_combine(routed, scores, shared, gate):
     Each row is reduced in mlx's one-row col_reduce_small order. Returns None
     when the operands are outside that layout.
     """
-    global _COMBINE_KERNEL
     if routed.ndim < 2:
         return None
     shape = routed.shape
@@ -670,14 +659,14 @@ def fused_moe_combine(routed, scores, shared, gate):
         and routed.dtype in (mx.bfloat16, mx.float16)
     ):
         return None
-    if _COMBINE_KERNEL is None:
-        _COMBINE_KERNEL = mx.fast.metal_kernel(
-            name="omlx_qwen35_moe_combine_row",
-            input_names=["routed", "scores", "shared", "gate"],
-            output_names=["out"],
-            source=_COMBINE_SOURCE,
-        )
-    return _COMBINE_KERNEL(
+    kernel = get_or_compile_kernel(
+        _KERNELS,
+        "omlx_qwen35_moe_combine_row",
+        ["routed", "scores", "shared", "gate"],
+        ["out"],
+        _COMBINE_SOURCE,
+    )
+    return kernel(
         inputs=[routed, scores, shared, gate],
         template=[("T", routed.dtype), ("K", top_k), ("H", hidden)],
         grid=(hidden, 1, 1),
