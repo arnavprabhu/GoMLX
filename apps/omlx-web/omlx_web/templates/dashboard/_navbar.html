@@ -9,18 +9,20 @@
                 </a>
                 <div class="flex items-center gap-2">
                     <a href="/admin/dashboard" class="inline-flex items-center min-h-6 min-w-6 font-bold tracking-tight text-xl leading-none">{{ product_name | default('GoMLX') }}</a>
+                    {% call ui.tooltip(
+                        tip_id='navbar-version-tooltip',
+                        text_expr="updateAvailable && latestVersion ? window.t('navbar.update_available').replace('{version}', latestVersion) : window.t('navbar.go_to_github')"
+                    ) %}
                     <a :href="updateAvailable && releaseUrl ? releaseUrl : '{{ repo_url | default('https://github.com/arnavprabhu/GoMLX') }}'" target="_blank"
                        class="relative inline-flex items-center min-h-6 min-w-6 text-caption text-neutral-500 dark:text-neutral-400 leading-none hover:text-neutral-700 dark:hover:text-neutral-300"
-                       @mouseenter="versionHover = true" @mouseleave="versionHover = false">
+                       aria-describedby="navbar-version-tooltip"
+                       @focus="show()"
+                       @blur="hide()">
                         v{{ version }}
                         <span x-show="updateAvailable" x-cloak
                               class="inline-block w-1.5 h-1.5 bg-green-500 rounded-full ml-0.5 align-middle"></span>
-                        <span x-show="versionHover" x-cloak
-                              class="absolute left-1/2 -translate-x-1/2 top-full mt-1 px-2 py-1 text-caption text-white bg-neutral-800 rounded whitespace-nowrap z-50"
-                              x-text="updateAvailable && latestVersion
-                                  ? window.t('navbar.update_available').replace('{version}', latestVersion)
-                                  : window.t('navbar.go_to_github')"></span>
                     </a>
+                    {% endcall %}
                 </div>
             </div>
 
@@ -36,18 +38,15 @@
             <!-- Center Navigation -->
             <div data-nav-pill
                  class="hidden lg:flex items-center gap-1 bg-neutral-100 rounded-full p-1 absolute left-1/2 -translate-x-1/2"
-                 @keydown.escape="closeTabDropdowns(true)"
                  @focusout="if (!$el.contains($event.relatedTarget)) closeTabDropdowns(false)">
                 <div class="flex items-center gap-1"
-                     role="tablist" aria-label="{{ t('navbar.tablist_label') }}"
+                     data-nav-buttons
                      @keydown="handleMainTabKeydown($event)">
                     <button
+                        type="button"
                         @click="setMainTab('status')"
                         id="tab-status"
-                        :aria-selected="mainTab === 'status'"
-                        :tabindex="mainTab === 'status' ? 0 : -1"
-                        role="tab"
-                        aria-controls="panel-status"
+                        :aria-current="mainTab === 'status' ? 'page' : null"
                         :class="mainTab === 'status'
                             ? 'bg-white text-neutral-900 shadow-sm'
                             : 'text-neutral-600 hover:text-neutral-900'"
@@ -57,14 +56,12 @@
                         {{ t('navbar.tab.status') }}
                     </button>
                     <button
+                        type="button"
                         x-show="globalSettings.server.distributed_inference_active"
                         x-cloak
                         @click="setMainTab('cluster')"
-                        role="tab"
                         id="tab-cluster"
-                        aria-controls="panel-cluster"
-                        :aria-selected="mainTab === 'cluster'"
-                        :tabindex="mainTab === 'cluster' ? 0 : -1"
+                        :aria-current="mainTab === 'cluster' ? 'page' : null"
                         :class="mainTab === 'cluster'
                             ? 'bg-white text-neutral-900 shadow-sm'
                             : 'text-neutral-600 hover:text-neutral-900'"
@@ -74,16 +71,16 @@
                         {{ t('navbar.tab.cluster') }}
                     </button>
                     <button
+                        type="button"
                         @click="setMainTab('models')"
+                        @keydown="handleNavMenuTriggerKeydown($event, 'models')"
                         @mouseenter="openTabDropdown('models', $el)"
                         @mouseleave="scheduleCloseTabDropdown('models')"
-                        role="tab"
                         id="tab-models"
-                        aria-controls="panel-models"
-                        aria-haspopup="true"
+                        aria-controls="models-dropdown-menu"
+                        aria-haspopup="menu"
                         :aria-expanded="modelsDropdown ? 'true' : 'false'"
-                        :aria-selected="mainTab === 'models'"
-                        :tabindex="mainTab === 'models' ? 0 : -1"
+                        :aria-current="mainTab === 'models' ? 'page' : null"
                         :class="mainTab === 'models'
                             ? 'bg-white text-neutral-900 shadow-sm'
                             : 'text-neutral-600 hover:text-neutral-900'"
@@ -98,16 +95,16 @@
                               x-cloak></span>
                     </button>
                     <button
+                        type="button"
                         @click="setMainTab('settings')"
+                        @keydown="handleNavMenuTriggerKeydown($event, 'settings')"
                         @mouseenter="openTabDropdown('settings', $el)"
                         @mouseleave="scheduleCloseTabDropdown('settings')"
-                        role="tab"
                         id="tab-settings"
-                        aria-controls="panel-settings"
-                        aria-haspopup="true"
+                        aria-controls="settings-dropdown-menu"
+                        aria-haspopup="menu"
                         :aria-expanded="settingsDropdown ? 'true' : 'false'"
-                        :aria-selected="mainTab === 'settings'"
-                        :tabindex="mainTab === 'settings' ? 0 : -1"
+                        :aria-current="mainTab === 'settings' ? 'page' : null"
                         :class="mainTab === 'settings'
                             ? 'bg-white text-neutral-900 shadow-sm'
                             : 'text-neutral-600 hover:text-neutral-900'"
@@ -118,12 +115,10 @@
                         <i data-lucide="chevron-down" class="w-3 h-3 ml-0.5 opacity-50 hidden"></i>
                     </button>
                     <button
+                        type="button"
                         @click="setMainTab('logs')"
-                        role="tab"
                         id="tab-logs"
-                        aria-controls="panel-logs"
-                        :aria-selected="mainTab === 'logs'"
-                        :tabindex="mainTab === 'logs' ? 0 : -1"
+                        :aria-current="mainTab === 'logs' ? 'page' : null"
                         :class="mainTab === 'logs'
                             ? 'bg-white text-neutral-900 shadow-sm'
                             : 'text-neutral-600 hover:text-neutral-900'"
@@ -133,16 +128,16 @@
                         {{ t('navbar.tab.logs') }}
                     </button>
                     <button
+                        type="button"
                         @click="setMainTab('bench')"
+                        @keydown="handleNavMenuTriggerKeydown($event, 'bench')"
                         @mouseenter="openTabDropdown('bench', $el)"
                         @mouseleave="scheduleCloseTabDropdown('bench')"
-                        role="tab"
                         id="tab-bench"
-                        aria-controls="panel-bench"
-                        aria-haspopup="true"
+                        aria-controls="bench-dropdown-menu"
+                        aria-haspopup="menu"
                         :aria-expanded="benchDropdown ? 'true' : 'false'"
-                        :aria-selected="mainTab === 'bench'"
-                        :tabindex="mainTab === 'bench' ? 0 : -1"
+                        :aria-current="mainTab === 'bench' ? 'page' : null"
                         :class="mainTab === 'bench'
                             ? 'bg-white text-neutral-900 shadow-sm'
                             : 'text-neutral-600 hover:text-neutral-900'"
@@ -160,10 +155,13 @@
                     {{ t('navbar.tab.chat') }}
                 </a>
 
-                <!-- Sub-tab dropdown panels (siblings outside role="tablist") -->
+                <!-- Sub-view dropdown menus -->
                 <div
                     id="models-dropdown-menu"
+                    role="menu"
+                    aria-labelledby="tab-models"
                     x-show="modelsDropdown"
+                    @keydown="window.omlxMenuTooltip?.handleMenuKeydown($event, () => closeTabDropdowns(false), 'tab-models')"
                     x-transition:enter="transition ease-out duration-150"
                     x-transition:enter-start="opacity-0 translate-y-1"
                     x-transition:enter-end="opacity-100 translate-y-0"
@@ -185,6 +183,8 @@
                         ] %}
                         <button
                             type="button"
+                            role="menuitem"
+                            tabindex="-1"
                             @click="setModelsTab('{{ tab_key }}'); modelsDropdown = false;"
                             class="w-full px-4 py-2 text-left text-sm font-medium transition-colors duration-150 flex items-center gap-2 rounded-lg mx-auto"
                             :class="mainTab === 'models' && modelsTab === '{{ tab_key }}'
@@ -199,7 +199,10 @@
                 </div>
                 <div
                     id="settings-dropdown-menu"
+                    role="menu"
+                    aria-labelledby="tab-settings"
                     x-show="settingsDropdown"
+                    @keydown="window.omlxMenuTooltip?.handleMenuKeydown($event, () => closeTabDropdowns(false), 'tab-settings')"
                     x-transition:enter="transition ease-out duration-150"
                     x-transition:enter-start="opacity-0 translate-y-1"
                     x-transition:enter-end="opacity-100 translate-y-0"
@@ -221,6 +224,8 @@
                         ] %}
                         <button
                             type="button"
+                            role="menuitem"
+                            tabindex="-1"
                             @click="setSettingsTab('{{ tab_key }}'); settingsDropdown = false"
                             class="w-full px-4 py-2 text-left text-sm font-medium transition-colors duration-150 flex items-center gap-2 rounded-lg mx-auto"
                             :class="mainTab === 'settings' && activeTab === '{{ tab_key }}'
@@ -235,7 +240,10 @@
                 </div>
                 <div
                     id="bench-dropdown-menu"
+                    role="menu"
+                    aria-labelledby="tab-bench"
                     x-show="benchDropdown"
+                    @keydown="window.omlxMenuTooltip?.handleMenuKeydown($event, () => closeTabDropdowns(false), 'tab-bench')"
                     x-transition:enter="transition ease-out duration-150"
                     x-transition:enter-start="opacity-0 translate-y-1"
                     x-transition:enter-end="opacity-100 translate-y-0"
@@ -251,6 +259,8 @@
                     <div class="bg-white rounded-xl shadow-lg border border-neutral-200 py-1.5">
                         <button
                             type="button"
+                            role="menuitem"
+                            tabindex="-1"
                             @click="setBenchTab('throughput'); benchDropdown = false;"
                             class="w-full px-4 py-2 text-left text-sm font-medium transition-colors duration-150 flex items-center gap-2 rounded-lg mx-auto"
                             :class="mainTab === 'bench' && benchTab === 'throughput'
@@ -262,6 +272,8 @@
                         </button>
                         <button
                             type="button"
+                            role="menuitem"
+                            tabindex="-1"
                             @click="setBenchTab('accuracy'); benchDropdown = false;"
                             class="w-full px-4 py-2 text-left text-sm font-medium transition-colors duration-150 flex items-center gap-2 rounded-lg mx-auto"
                             :class="mainTab === 'bench' && benchTab === 'accuracy'
@@ -273,6 +285,8 @@
                         </button>
                         <button
                             type="button"
+                            role="menuitem"
+                            tabindex="-1"
                             @click="setBenchTab('context'); benchDropdown = false;"
                             class="w-full px-4 py-2 text-left text-sm font-medium transition-colors duration-150 flex items-center gap-2 rounded-lg mx-auto"
                             :class="mainTab === 'bench' && benchTab === 'context'
@@ -289,28 +303,35 @@
             <!-- Right: Customize Dashboard + Theme Select + Logout -->
             <div class="hidden lg:flex items-center gap-2 ml-auto">
                 <!-- Customize Dashboard (status tab, view mode only) -->
-                <button type="button"
-                        x-show="mainTab === 'status' && !dashEditing && dashEditAvailable"
-                        x-cloak
-                        @click="startDashboardEdit()"
-                        class="nav-tooltip p-2 rounded-full transition-all duration-200 cursor-pointer"
-                        :class="activeTheme === 'dark'
-                            ? 'text-amber-400 hover:bg-neutral-700'
-                            : 'text-neutral-500 hover:text-neutral-900 hover:bg-neutral-100'"
-                        :data-tooltip="window.t('status.layout.customize')"
-                        :aria-label="window.t('status.layout.customize')">
-                    <i data-lucide="settings-2" class="w-4 h-4"></i>
-                </button>
+                <div x-show="mainTab === 'status' && !dashEditing && dashEditAvailable" x-cloak class="inline-flex">
+                    {% call ui.tooltip(
+                        tip_id='nav-customize-tooltip',
+                        text_expr="window.t('status.layout.customize')",
+                        panel_cls='left-1/2 -translate-x-1/2 top-full mt-1.5 px-2 py-1 text-caption font-medium text-white bg-neutral-800 rounded whitespace-nowrap z-[60]'
+                    ) %}
+                    <button type="button"
+                            @click="startDashboardEdit()"
+                            @focus="show()"
+                            @blur="hide()"
+                            aria-describedby="nav-customize-tooltip"
+                            class="p-2 rounded-full transition-all duration-200 cursor-pointer"
+                            :class="activeTheme === 'dark'
+                                ? 'text-amber-400 hover:bg-neutral-700'
+                                : 'text-neutral-500 hover:text-neutral-900 hover:bg-neutral-100'"
+                            :aria-label="window.t('status.layout.customize')">
+                        <i data-lucide="settings-2" class="w-4 h-4"></i>
+                    </button>
+                    {% endcall %}
+                </div>
                 <!-- Theme Select -->
                 <div class="relative"
-                     @mouseenter="themeDropdown = true"
-                     @mouseleave="themeDropdown = false"
-                     @focusin="themeDropdown = true"
-                     @focusout="if (!$el.contains($event.relatedTarget)) themeDropdown = false"
-                     @keydown.escape="themeDropdown = false">
+                     @click.outside="closeThemeDropdown(false)"
+                     @focusout="if (!$el.contains($event.relatedTarget)) closeThemeDropdown(false)">
                     <button type="button"
-                            @click="themeDropdown = true"
-                            aria-haspopup="true"
+                            id="dashboard-theme-trigger"
+                            @click="toggleThemeDropdown()"
+                            @keydown="handleThemeMenuTriggerKeydown($event)"
+                            aria-haspopup="menu"
                             aria-controls="dashboard-theme-menu"
                             :aria-expanded="themeDropdown ? 'true' : 'false'"
                             class="p-2 rounded-full transition-all duration-200 cursor-pointer"
@@ -323,14 +344,17 @@
                         <i data-lucide="sun" class="w-4 h-4" x-show="theme === 'light'"></i>
                         <i data-lucide="moon" class="w-4 h-4" x-show="theme === 'dark'"></i>
                     </button>
-                    {% call ui.dropdown_panel("themeDropdown", "right-0 w-64", "dashboard-theme-menu") %}
+                    {% call ui.dropdown_panel("themeDropdown", "right-0 w-64", "dashboard-theme-menu", close_expr="closeThemeDropdown(false)", trigger_id="dashboard-theme-trigger") %}
                         {% for mode, icon, label_key in [
                             ('auto', 'sun-moon', 'navbar.theme.auto'),
                             ('light', 'sun', 'navbar.theme.light_mode'),
                             ('dark', 'moon', 'navbar.theme.dark_mode'),
                         ] %}
                         <button
-                            @click="setTheme('{{ mode }}'); themeDropdown = false"
+                            type="button"
+                            role="menuitem"
+                            tabindex="-1"
+                            @click="setTheme('{{ mode }}'); closeThemeDropdown(false)"
                             class="w-full px-4 py-2 text-left text-sm font-medium transition-colors duration-150 flex items-center gap-2 rounded-lg mx-auto"
                             :class="theme === '{{ mode }}'
                                 ? 'text-neutral-900 bg-neutral-100'
@@ -340,11 +364,13 @@
                             {{ t(label_key) }}
                         </button>
                         {% endfor %}
-                        <div class="border-t border-neutral-100 my-1.5"></div>
+                        <div role="separator" class="border-t border-neutral-100 my-1.5"></div>
                         <button
                             type="button"
+                            role="menuitemcheckbox"
+                            tabindex="-1"
                             @click="setEnhancedReadability(!enhancedReadability)"
-                            :aria-pressed="enhancedReadability ? 'true' : 'false'"
+                            :aria-checked="enhancedReadability ? 'true' : 'false'"
                             :title="window.t('chat.enhanced_readability_desc')"
                             class="w-full px-4 py-2 text-left text-sm font-medium transition-colors duration-150 flex items-center gap-2 rounded-lg mx-auto"
                             :class="enhancedReadability
@@ -357,7 +383,9 @@
                         </button>
                         <button
                             type="button"
-                            @click="openCustomThemeSettings(); themeDropdown = false"
+                            role="menuitem"
+                            tabindex="-1"
+                            @click="openCustomThemeSettings(); closeThemeDropdown(false)"
                             class="w-full px-4 py-2 text-left text-sm font-medium transition-colors duration-150 flex items-center gap-2 rounded-lg mx-auto text-neutral-600 hover:text-neutral-900 hover:bg-neutral-50"
                         >
                             <i data-lucide="palette" class="w-3.5 h-3.5"></i>

@@ -213,7 +213,7 @@ def keyboard_page():
         page.route("**/*", _route_static_and_html(rendered))
         page.goto("http://omlx.test/admin/dashboard")
         playwright.expect(page.locator("#tab-models")).to_have_attribute(
-            "aria-selected", "true"
+            "aria-current", "page"
         )
         yield page, playwright.expect
         browser.close()
@@ -223,52 +223,219 @@ def keyboard_page():
 @pytest.mark.integration
 def test_dashboard_tab_keyboard_navigation(keyboard_page):
     page, expect = keyboard_page
-    tabs = page.get_by_role("tablist")
-    assert tabs.evaluate("""el => {
-        const interactive = Array.from(el.querySelectorAll('a, button'));
-        return interactive.length > 0 && interactive.every(node => node.getAttribute('role') === 'tab');
-    }""")
-    assert tabs.locator('a[href="/admin/chat"]').count() == 0
-    assert tabs.locator("#models-dropdown-menu, #settings-dropdown-menu, #bench-dropdown-menu").count() == 0
+    nav_pill = page.locator("[data-nav-pill]")
+    # Zero mixed role="tab" + aria-haspopup conflicts in navbar
+    assert page.locator('nav [role="tab"][aria-haspopup]').count() == 0
+    assert nav_pill.locator('[role="tablist"]').count() == 0
+    assert nav_pill.locator('[role="tab"]').count() == 0
+
+    expect(page.locator("#tab-models")).to_have_attribute("aria-current", "page")
+    expect(page.locator("#tab-models")).to_have_attribute(
+        "aria-controls", "models-dropdown-menu"
+    )
+    expect(page.locator("#tab-settings")).to_have_attribute(
+        "aria-controls", "settings-dropdown-menu"
+    )
+    expect(page.locator("#tab-bench")).to_have_attribute(
+        "aria-controls", "bench-dropdown-menu"
+    )
+
+    # Verify Enter, Space, and ArrowDown open each dropdown, focus first menuitem,
+    # ArrowDown/ArrowUp/Home/End navigate, and Escape closes + restores focus.
+    for trigger_id, menu_id in (
+        ("tab-models", "models-dropdown-menu"),
+        ("tab-settings", "settings-dropdown-menu"),
+        ("tab-bench", "bench-dropdown-menu"),
+    ):
+        trigger = page.locator(f"#{trigger_id}")
+        menu = page.locator(f"#{menu_id}")
+        items = menu.locator('[role="menuitem"]')
+        expect(menu).to_have_attribute("role", "menu")
+        for key in ("Enter", "Space", "ArrowDown"):
+            trigger.focus()
+            expect(trigger).to_have_attribute("aria-expanded", "false")
+            page.keyboard.press(key)
+            expect(menu).to_be_visible()
+            expect(trigger).to_have_attribute("aria-expanded", "true")
+            expect(items.first).to_be_focused()
+            page.keyboard.press("ArrowDown")
+            expect(items.nth(1)).to_be_focused()
+            page.keyboard.press("End")
+            expect(items.last).to_be_focused()
+            page.keyboard.press("Home")
+            expect(items.first).to_be_focused()
+            page.keyboard.press("ArrowUp")
+            expect(items.last).to_be_focused()
+            page.keyboard.press("Escape")
+            expect(menu).not_to_be_visible()
+            expect(trigger).to_have_attribute("aria-expanded", "false")
+            expect(trigger).to_be_focused()
+
+    # Hover-opened menu dismisses on Escape without moving focus.
     page.locator("#tab-status").focus()
-    page.keyboard.press("ArrowRight")
-    expect(page.locator("#tab-models")).to_be_focused()
-    expect(page.locator("#tab-models")).to_have_attribute("aria-selected", "true")
-    expect(page.locator("#tab-models")).to_have_attribute("aria-expanded", "false")
-    expect(page.locator("#models-dropdown-menu")).not_to_be_visible()
-    assert page.evaluate(
-        "Alpine.$data(document.querySelector('[x-data=\"dashboard()\"]')).modelsDropdown"
-    ) is False
-    expect(tabs.locator('[tabindex="0"]')).to_have_count(1)
-    page.keyboard.press("ArrowDown")
+    page.locator("#tab-models").hover()
     expect(page.locator("#models-dropdown-menu")).to_be_visible()
-    expect(page.locator("#tab-models")).to_have_attribute("aria-expanded", "true")
-    expect(page.locator("#models-dropdown-menu button").first).to_be_focused()
     page.keyboard.press("Escape")
     expect(page.locator("#models-dropdown-menu")).not_to_be_visible()
-    expect(page.locator("#tab-models")).to_be_focused()
-    page.keyboard.press("End")
-    expect(page.locator("#tab-bench")).to_be_focused()
-    expect(page.locator("#bench-dropdown-menu")).not_to_be_visible()
-    page.keyboard.press("ArrowRight")
     expect(page.locator("#tab-status")).to_be_focused()
-    page.keyboard.press("ArrowLeft")
-    expect(page.locator("#tab-bench")).to_be_focused()
-    page.keyboard.press("Home")
-    page.keyboard.press("ArrowRight")
-    page.keyboard.press("Tab")
-    assert page.evaluate("document.activeElement.getAttribute('role')") != "tab"
-    page.keyboard.press("Shift+Tab")
-    expect(page.locator("#tab-models")).to_be_focused()
+
+    # Theme menu: focus/Tab does not open automatically; click toggles;
+    # Enter/Space/ArrowDown open and focus first menuitem; Escape restores focus.
+    theme_trigger = page.locator("#dashboard-theme-trigger")
+    theme_menu = page.locator("#dashboard-theme-menu")
+    theme_trigger.focus()
+    expect(theme_menu).not_to_be_visible()
+    expect(theme_trigger).to_have_attribute("aria-expanded", "false")
+
+    theme_trigger.click()
+    expect(theme_menu).to_be_visible()
+    expect(theme_trigger).to_have_attribute("aria-expanded", "true")
+    theme_trigger.click()
+    expect(theme_menu).not_to_be_visible()
+
+    for key in ("Enter", "Space", "ArrowDown"):
+        theme_trigger.focus()
+        page.keyboard.press(key)
+        expect(theme_menu).to_be_visible()
+        expect(theme_menu.locator('[role="menuitem"]').first).to_be_focused()
+        readability = theme_menu.locator('[role="menuitemcheckbox"]')
+        expect(readability).to_have_attribute("aria-checked", "false")
+        page.keyboard.press("Escape")
+        expect(theme_menu).not_to_be_visible()
+        expect(theme_trigger).to_be_focused()
+
+    # Cluster button becomes visible and navigable when distributed inference is active.
     page.evaluate("""() => {
         Alpine.$data(document.querySelector('[x-data="dashboard()"]'))
             .globalSettings.server.distributed_inference_active = true;
     }""")
     expect(page.locator("#tab-cluster")).to_be_visible()
-    page.keyboard.press("Home")
-    page.keyboard.press("ArrowRight")
-    expect(page.locator("#tab-cluster")).to_be_focused()
+    page.locator("#tab-cluster").click()
     expect(page.locator("#panel-cluster")).to_be_visible()
+    expect(page.locator("#tab-cluster")).to_have_attribute("aria-current", "page")
+
+
+@pytest.mark.integration
+def test_dashboard_tooltips_focus_hover_and_escape(keyboard_page):
+    page, expect = keyboard_page
+
+    # Navbar version link tooltip opens on focus, is hoverable, and closes on Escape without moving focus.
+    version_link = page.locator('nav a[aria-describedby="navbar-version-tooltip"]')
+    version_tip = page.locator("#navbar-version-tooltip")
+    expect(version_tip).to_have_attribute("role", "tooltip")
+    version_link.focus()
+    expect(version_tip).to_be_visible()
+    version_tip.hover()
+    expect(version_tip).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(version_tip).not_to_be_visible()
+    expect(version_link).to_be_focused()
+
+    # Logs level info button tooltip opens on focus and closes on Escape.
+    page.locator("#tab-logs").click()
+    logs_btn = page.locator('button[aria-describedby="logs-level-tooltip"]')
+    logs_tip = page.locator("#logs-level-tooltip")
+    expect(logs_tip).to_have_attribute("role", "tooltip")
+    logs_btn.focus()
+    expect(logs_tip).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(logs_tip).not_to_be_visible()
+    expect(logs_btn).to_be_focused()
+
+    # Floating tooltip in model settings modal: focus opens, pointer hover keeps open,
+    # and Escape dismisses tooltip WITHOUT closing the open modal dialog.
+    page.locator("#tab-models").click()
+    page.locator('button[\\@click="openModelSettingsFromManager(model.name)"]').click()
+    model_dialog = page.get_by_role("dialog", name="sample-model", exact=True)
+    expect(model_dialog).to_be_visible()
+    model_dialog.locator('button[\\@click="togglePresetsDrawer()"]').click()
+    drawer = model_dialog.locator("#ms-presets-drawer")
+    drawer.locator("button[\\@click=\"setScope('preset')\"]").click()
+    refresh_btn = drawer.locator('button[\\@click="refreshPresets()"]:visible')
+    refresh_btn.focus()
+    floating_tip = page.locator("#dashboard-floating-tooltip")
+    expect(floating_tip).to_have_attribute("role", "tooltip")
+    expect(floating_tip).to_be_visible()
+    expect(refresh_btn).to_have_attribute(
+        "aria-describedby", "dashboard-floating-tooltip"
+    )
+    floating_tip.hover()
+    expect(floating_tip).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(floating_tip).not_to_be_visible()
+    expect(model_dialog).to_be_visible()
+    expect(refresh_btn).to_be_focused()
+    page.keyboard.press("Escape")
+    expect(model_dialog).not_to_be_visible()
+
+    # Settings badges (sym_block_badge, GGUF, helper, hidden, API profile) are keyboard focusable.
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="dashboard()"]'));
+        app.models = [{
+            id: 'sample-gguf',
+            display_name: 'sample-gguf',
+            model_format: 'gguf',
+            is_helper: true,
+            is_hidden: true,
+            sym_block: { bits: 6, group_size: 128, fwht: 128 },
+            exposed_profiles: [{ name: 'fast', api_name: 'fast-api', description: 'Fast profile' }],
+            settings: {},
+        }];
+        app.setSettingsTab('models');
+    }""")
+    gguf_badge = page.locator("#panel-settings span.badge", has_text="GGUF").first
+    expect(gguf_badge).to_have_attribute("tabindex", "0")
+    gguf_badge.focus()
+    expect(floating_tip).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(floating_tip).not_to_be_visible()
+    expect(gguf_badge).to_be_focused()
+
+
+@pytest.mark.integration
+def test_chat_tooltips_focus_hover_and_escape(chat_page):
+    page, expect = chat_page
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data]'));
+        app.apiKeySet = true;
+        app.sidebarOpen = true;
+    }""")
+
+    # Chat version link tooltip
+    version_link = page.locator('a[aria-describedby="chat-version-tooltip"]')
+    version_tip = page.locator("#chat-version-tooltip")
+    expect(version_tip).to_have_attribute("role", "tooltip")
+    version_link.focus()
+    expect(version_tip).to_be_visible()
+    version_tip.hover()
+    expect(version_tip).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(version_tip).not_to_be_visible()
+    expect(version_link).to_be_focused()
+
+    # Chat context capsule tooltip
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data]'));
+        app.currentModel = 'sample-model';
+        app.messages = [
+            { id: 'm1', role: 'user', content: 'Hello world', usage: { prompt_tokens: 120, completion_tokens: 80 } }
+        ];
+        app.contextTokensUsed = () => 200;
+        app.contextWindowForCurrentModel = () => 4096;
+        app.contextUsagePercent = () => 5;
+    }""")
+    ctx_trigger = page.locator('[aria-describedby="chat-context-tooltip"]')
+    ctx_tip = page.locator("#chat-context-tooltip")
+    expect(ctx_trigger).to_be_visible()
+    expect(ctx_trigger).to_have_attribute("tabindex", "0")
+    expect(ctx_tip).to_have_attribute("role", "tooltip")
+    ctx_trigger.focus()
+    expect(ctx_tip).to_be_visible()
+    ctx_tip.hover()
+    expect(ctx_tip).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(ctx_tip).not_to_be_visible()
+    expect(ctx_trigger).to_be_focused()
 
 
 @pytest.mark.integration

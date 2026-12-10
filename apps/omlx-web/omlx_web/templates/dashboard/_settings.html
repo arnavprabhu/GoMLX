@@ -1,5 +1,5 @@
 {% import "components/ui.html" as ui %}
-            <div x-show="mainTab === 'settings'" x-cloak role="tabpanel" id="panel-settings" aria-labelledby="tab-settings">
+            <div x-show="mainTab === 'settings'" x-cloak id="panel-settings">
             <div class="page-tabs mb-6 animate-fade-in-up" :class="activeTab === 'global' ? 'page-tabs--settings-rail' : ''">
                 {{ ui.segmented([('global', t('settings.tab.global')), ('models', t('settings.tab.models')), ('integrations', t('settings.tab.integrations')), ('theme', t('settings.tab.theme'))],
                                 'activeTab', "setSettingsTab('{value}')", aria_label=t('navbar.tab.settings')) }}
@@ -1460,24 +1460,36 @@
                                                   x-text="model.settings?.model_alias"></span>
                                             {{ ui.sym_block_badge('model.sym_block') }}
                                             <template x-for="engine in (model.external_engines || []).filter(e => e.compatible)" :key="engine.id">
-                                                <span class="badge bg-neutral-100 text-neutral-600 border-neutral-200"
+                                                <span tabindex="0"
+                                                      class="badge bg-neutral-100 text-neutral-600 border-neutral-200"
                                                       @mouseenter="showTip($event.currentTarget, window.t('settings.models.table.external_engine_tooltip').replace('{engine}', engine.label))"
                                                       @mouseleave="hideTip()"
+                                                      @focus="showTip($event.currentTarget, window.t('settings.models.table.external_engine_tooltip').replace('{engine}', engine.label))"
+                                                      @blur="hideTip(true)"
                                                       x-text="engine.label"></span>
                                             </template>
                                             <span x-show="model.model_format === 'gguf'" x-cloak
+                                                  tabindex="0"
                                                   class="badge bg-neutral-100 text-neutral-500 border-neutral-200"
                                                   @mouseenter="showTip($event.currentTarget, window.t('settings.models.table.gguf_tooltip'))"
-                                                  @mouseleave="hideTip()">GGUF</span>
+                                                  @mouseleave="hideTip()"
+                                                  @focus="showTip($event.currentTarget, window.t('settings.models.table.gguf_tooltip'))"
+                                                  @blur="hideTip(true)">GGUF</span>
                                             <span x-show="model.is_helper" x-cloak
+                                                  tabindex="0"
                                                   class="badge bg-amber-50 text-amber-700 border-amber-200"
                                                   @mouseenter="showTip($event.currentTarget, window.t('settings.models.table.helper_tooltip'))"
                                                   @mouseleave="hideTip()"
+                                                  @focus="showTip($event.currentTarget, window.t('settings.models.table.helper_tooltip'))"
+                                                  @blur="hideTip(true)"
                                                   x-text="window.t('settings.models.table.helper_badge')"></span>
                                             <span x-show="model.is_hidden" x-cloak
+                                                  tabindex="0"
                                                   class="badge bg-neutral-100 text-neutral-500 border-neutral-200"
                                                   @mouseenter="showTip($event.currentTarget, window.t('settings.models.table.hidden_tooltip'))"
                                                   @mouseleave="hideTip()"
+                                                  @focus="showTip($event.currentTarget, window.t('settings.models.table.hidden_tooltip'))"
+                                                  @blur="hideTip(true)"
                                                   x-text="window.t('settings.models.table.hidden_badge')"></span>
                                             <button type="button" x-data="{ copied: false }"
                                                     @click.stop="copyToClipboard(apiModelName(model.id)); copied = true; setTimeout(() => copied = false, 2000)"
@@ -1642,9 +1654,12 @@
                                         <div class="ml-11 flex flex-wrap gap-2">
                                             <!-- 1. API-exposed profile pills -->
                                             <template x-for="profile in (model.exposed_profiles || [])" :key="profile.name">
-                                                <span class="badge gap-1 bg-emerald-50 text-emerald-700 border-emerald-200"
+                                                <span tabindex="0"
+                                                      class="badge gap-1 bg-emerald-50 text-emerald-700 border-emerald-200"
                                                       @mouseenter="showTip($event.currentTarget, profileTooltip(profile))"
-                                                      @mouseleave="hideTip()">
+                                                      @mouseleave="hideTip()"
+                                                      @focus="showTip($event.currentTarget, profileTooltip(profile))"
+                                                      @blur="hideTip(true)">
                                                     <span class="badge bg-white/70"
                                                           :class="profile.has_engine_fields ? 'text-amber-700' : 'text-emerald-700'">API</span>
                                                     <span x-text="profile.api_name || profile.name"></span>

@@ -94,10 +94,13 @@
 {% endcall %}
 {%- endmacro %}
 
-{% macro dropdown_panel(show_expr, extra_cls='left-1/2 -translate-x-1/2 w-44', id_attr='') -%}
+{% macro dropdown_panel(show_expr, extra_cls='left-1/2 -translate-x-1/2 w-44', id_attr='', close_expr='', trigger_id='', aria_labelledby='', attrs='') -%}
 <div
     {% if id_attr %}id="{{ id_attr }}"{% endif %}
+    role="menu"
+    {% if aria_labelledby %}aria-labelledby="{{ aria_labelledby }}"{% elif trigger_id %}aria-labelledby="{{ trigger_id }}"{% endif %}
     x-show="{{ show_expr }}"
+    @keydown="window.omlxMenuTooltip?.handleMenuKeydown($event, () => { {{ close_expr or (show_expr ~ ' = false') }} }, {{ ("'" ~ trigger_id ~ "'") if trigger_id else 'null' }})"
     x-transition:enter="transition ease-out duration-150"
     x-transition:enter-start="opacity-0 translate-y-1"
     x-transition:enter-end="opacity-100 translate-y-0"
@@ -105,8 +108,25 @@
     x-transition:leave-start="opacity-100 translate-y-0"
     x-transition:leave-end="opacity-0 translate-y-1"
     class="absolute {{ extra_cls }} mt-1.5 bg-white rounded-xl shadow-lg border border-neutral-200 py-1.5 z-[60]"
-    x-cloak
+    x-cloak{% if attrs %} {{ attrs | safe }}{% endif %}
 >{{ caller() }}</div>
+{%- endmacro %}
+
+{% macro tooltip(tip_id='', text_expr='', text='', panel_cls='left-1/2 -translate-x-1/2 top-full mt-1 px-2 py-1 text-caption text-white bg-neutral-800 rounded whitespace-nowrap z-50', panel_style='', wrapper_cls='relative inline-flex items-center') -%}
+<span class="{{ wrapper_cls }}"
+      x-data="omlxTooltip({{ ("'" ~ tip_id ~ "'") if tip_id else "''" }})"
+      @mouseenter="show()"
+      @mouseleave="scheduleHide()">
+    {{ caller() }}
+    <span {% if tip_id %}id="{{ tip_id }}"{% else %}:id="tipId"{% endif %}
+          role="tooltip"
+          x-show="open"
+          x-cloak
+          @mouseenter="cancelHide()"
+          @mouseleave="scheduleHide()"
+          class="absolute {{ panel_cls }}"{% if panel_style %} style="{{ panel_style }}"{% endif %}{% if text_expr %}
+          x-text="{{ text_expr }}"{% endif %}>{% if text %}{{ text }}{% endif %}</span>
+</span>
 {%- endmacro %}
 
 {% macro sort_th(col, label, th_cls='max-md:hidden px-4 py-3 text-left') -%}
@@ -191,17 +211,21 @@
 {% macro sym_block_badge(sym_expr) -%}
 <template x-if="{{ sym_expr }}">
     <span class="inline-flex items-center gap-1 flex-shrink-0">
-        <span class="badge bg-indigo-50 text-indigo-700 border-indigo-200 whitespace-nowrap"
+        <span tabindex="0"
+              class="badge bg-indigo-50 text-indigo-700 border-indigo-200 whitespace-nowrap"
               @mouseenter="showTip($event.currentTarget, symBlockTooltip({{ sym_expr }}))"
               @mouseleave="hideTip()"
               @focus="showTip($event.currentTarget, symBlockTooltip({{ sym_expr }}))"
-              @blur="hideTip()"
+              @blur="hideTip(true)"
               :title="symBlockTooltip({{ sym_expr }})"
               x-text="symBlockBadgeLabel({{ sym_expr }})"></span>
         <span x-show="symBlockHadamardLabel({{ sym_expr }})" x-cloak
+              tabindex="0"
               class="hidden md:inline-flex badge bg-neutral-100 text-neutral-600 border-neutral-200 whitespace-nowrap"
               @mouseenter="showTip($event.currentTarget, symBlockTooltip({{ sym_expr }}))"
               @mouseleave="hideTip()"
+              @focus="showTip($event.currentTarget, symBlockTooltip({{ sym_expr }}))"
+              @blur="hideTip(true)"
               :title="symBlockTooltip({{ sym_expr }})"
               x-text="symBlockHadamardLabel({{ sym_expr }})"></span>
     </span>
