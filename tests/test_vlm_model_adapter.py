@@ -917,6 +917,35 @@ class TestPerRequestMRoPEDecode:
         adapter(mx.zeros((1, 1), dtype=mx.int32), cache=[cache_layer])
         assert vlm.language_model.call_args.kwargs["position_ids"].shape == (3, 1, 1)
 
+    def test_qwen4_step_rope_deltas_keeps_rank_two_positions_for_registered_uid(
+        self, monkeypatch
+    ):
+        """A batch-one UID registered in _uid_rope_deltas keeps canonical rank-2 positions."""
+        import mlx.core as mx
+
+        import omlx.models.vlm as vlm_module
+        from omlx.models.vlm import VLMModelAdapter
+
+        monkeypatch.setattr(vlm_module, "_step_text_positions_min_context", lambda: 0)
+        vlm = self._make_qwen4_mrope_vlm_model()
+        adapter = VLMModelAdapter(vlm)
+        adapter.register_rope_delta(11, -4.0)
+        cache_layer = MagicMock()
+        cache_layer.offset = 64
+
+        adapter.set_step_rope_deltas(mx.array([-4.0]), uids=[11])
+        assert adapter._qwen4_step_text_positions is True
+        adapter(mx.zeros((1, 3), dtype=mx.int32), cache=[cache_layer])
+        position_ids = vlm.language_model.call_args.kwargs["position_ids"]
+        assert position_ids.shape == (1, 3)
+        assert position_ids.tolist() == [[60, 61, 62]]
+
+        adapter.set_step_rope_deltas(mx.array([-4.0, 0.0]), uids=[11, 12])
+        assert adapter._qwen4_step_text_positions is False
+        adapter.unregister_rope_delta(11)
+        adapter.set_step_rope_deltas(mx.array([-4.0]), uids=[11])
+        assert adapter._qwen4_step_text_positions is False
+
 
 class TestLogitsExtraction:
     """Tests for LanguageModelOutput.logits extraction."""

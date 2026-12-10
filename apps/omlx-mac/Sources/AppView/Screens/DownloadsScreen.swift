@@ -14,10 +14,13 @@ import SwiftUI
 /// Active downloader source. Mirrors the HTML admin's `downloaderSource`
 /// state at `apps/omlx-web/omlx_web/static/js/dashboard.js:266`.
 enum DownloadSource: String, CaseIterable, Hashable, Sendable {
-    case hf, ms
+    case recommended, hf, ms
 
     var label: String {
         switch self {
+        case .recommended: return String(localized: "downloads.source.recommended",
+                                         defaultValue: "Recommended",
+                                         comment: "Source selector option label for hardware-aware recommendations")
         case .hf: return String(localized: "downloads.source.hf",
                                 defaultValue: "Hugging Face",
                                 comment: "Source selector option label for Hugging Face")
@@ -65,7 +68,7 @@ struct DownloadsScreen: View {
                     vm.updateSearch(query: vm.repoText, client: services.client)
                     Task { await vm.loadRecommended(client: services.client) }
                 }
-            } else {
+            } else if vm.source == .ms {
                 AddFromMSSection(
                     repoText: $vm.msRepoText,
                     isStarting: vm.isStarting,
@@ -102,15 +105,27 @@ struct DownloadsScreen: View {
                 onShowCard: { repo in vm.showModelCard(repoId: repo) }
             )
 
-            SuggestedSection(
-                models: vm.sortedRecommended,
-                sort: $vm.recommendedSort,
-                format: vm.source == .hf ? $vm.hfModelFormat : nil,
-                isLoading: vm.recommendedLoading,
-                onGet: { repo in vm.requestDownload(repo: repo, client: services.client) },
-                onRefresh: { Task { await vm.loadRecommended(client: services.client) } },
-                onShowCard: { repo in vm.showModelCard(repoId: repo) }
-            )
+            if vm.source == .recommended {
+                HardwareRecommendedSection(
+                    recommendations: vm.hardwareRecommendations,
+                    isLoading: vm.hardwareRecommendationsLoading,
+                    error: vm.hardwareRecommendationsError,
+                    isStarting: vm.isStarting,
+                    onDownload: { repo in vm.startDownload(repo: repo, client: services.client) },
+                    onRefresh: { Task { await vm.loadHardwareRecommendations(client: services.client) } },
+                    onShowCard: { repo in vm.showModelCard(repoId: repo) }
+                )
+            } else {
+                SuggestedSection(
+                    models: vm.sortedRecommended,
+                    sort: $vm.recommendedSort,
+                    format: vm.source == .hf ? $vm.hfModelFormat : nil,
+                    isLoading: vm.recommendedLoading,
+                    onGet: { repo in vm.requestDownload(repo: repo, client: services.client) },
+                    onRefresh: { Task { await vm.loadRecommended(client: services.client) } },
+                    onShowCard: { repo in vm.showModelCard(repoId: repo) }
+                )
+            }
 
             FooterBar(error: vm.lastError)
         }
@@ -144,16 +159,19 @@ private struct SourceSwitcher: View {
     @Binding var source: DownloadSource
     let msAvailable: Bool
 
+    private var availableSources: [DownloadSource] {
+        msAvailable ? DownloadSource.allCases : [.recommended, .hf]
+    }
+
     var body: some View {
         VStack(spacing: 6) {
             Segmented(
                 selection: $source,
-                options: DownloadSource.allCases.map { ($0, $0.label) }
+                options: availableSources.map { ($0, $0.label) }
             )
-            .disabled(!msAvailable)
             // A fixed frame makes the picker split the width into equal
             // tab-sized segments instead of hugging the labels.
-            .frame(width: 280)
+            .frame(width: msAvailable ? 360 : 280)
             if !msAvailable {
                 Text(String(localized: "downloads.source.ms_unavailable",
                             defaultValue: "ModelScope SDK unavailable in this build",
@@ -795,6 +813,302 @@ private struct CompletedTasksSection: View {
                 }
             }
         }
+    }
+}
+
+// MARK: - Hardware-aware recommendations
+
+private struct HardwareRecommendedSection: View {
+    let recommendations: HFRecommendationsResponse?
+    let isLoading: Bool
+    let error: String?
+    let isStarting: Bool
+    let onDownload: (String) -> Void
+    let onRefresh: () -> Void
+    let onShowCard: (String) -> Void
+
+    @Environment(\.omlxTheme) private var theme
+
+    var body: some View {
+        if isLoading && recommendations == nil {
+            SectionHeader(String(localized: "downloads.recommended.title",
+                                  defaultValue: "Recommended for this Mac",
+                                  comment: "Section heading for hardware-aware recommendations"))
+            ListGroup {
+                FreeRow(isLast: true) {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text(String(localized: "downloads.recommended.loading",
+                                    defaultValue: "Checking which models fit this Mac…",
+                                    comment: "Placeholder shown while hardware-aware recommendations are fetching"))
+                            .font(.omlxText(DesignTokens.FontSize.callout))
+                            .foregroundStyle(theme.textSecondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 14)
+                }
+            }
+        } else if let error, recommendations == nil {
+            SectionHeader(String(localized: "downloads.recommended.title",
+                                  defaultValue: "Recommended for this Mac",
+                                  comment: "Section heading for hardware-aware recommendations"))
+            ListGroup {
+                FreeRow(isLast: true) {
+                    VStack(spacing: 8) {
+                        Text(error)
+                            .font(.omlxText(DesignTokens.FontSize.callout))
+                            .foregroundStyle(theme.textSecondary)
+                        Button(String(localized: "downloads.recommended.retry",
+                                      defaultValue: "Try again",
+                                      comment: "Retry button when loading hardware recommendations fails")) {
+                            onRefresh()
+                        }
+                        .buttonStyle(.omlx(.normal, size: .small))
+                    }
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 14)
+                }
+            }
+        } else if let rec = recommendations {
+            macSummarySection(rec)
+
+            recommendationGroup(
+                title: String(localized: "downloads.recommended.best.title",
+                              defaultValue: "Best for your Mac",
+                              comment: "Recommended section heading for best-fit models"),
+                subtitle: String(localized: "downloads.recommended.best.subtitle",
+                                 defaultValue: "Fits current memory limits with room for long chats",
+                                 comment: "Subtitle for the Best for your Mac section"),
+                items: rec.sections.best,
+                emptyMessage: String(localized: "downloads.recommended.best.empty",
+                                     defaultValue: "No models fit with the current memory limits.",
+                                     comment: "Empty state when no model fits the current Mac budget")
+            )
+
+            if !rec.sections.bigger.isEmpty {
+                recommendationGroup(
+                    title: String(localized: "downloads.recommended.bigger.title",
+                                  defaultValue: "Bigger model, fewer bits",
+                                  comment: "Recommended section heading for larger lower-bit models"),
+                    subtitle: nil,
+                    items: rec.sections.bigger,
+                    emptyMessage: nil
+                )
+            }
+
+            if !rec.sections.precise.isEmpty {
+                recommendationGroup(
+                    title: String(localized: "downloads.recommended.precise.title",
+                                  defaultValue: "Same model, more bits",
+                                  comment: "Recommended section heading for higher-precision builds"),
+                    subtitle: nil,
+                    items: rec.sections.precise,
+                    emptyMessage: nil
+                )
+            }
+
+            if !rec.sections.faster.isEmpty {
+                recommendationGroup(
+                    title: String(localized: "downloads.recommended.faster.title",
+                                  defaultValue: "Faster, but less capable",
+                                  comment: "Recommended section heading for smaller faster models"),
+                    subtitle: nil,
+                    items: rec.sections.faster,
+                    emptyMessage: nil
+                )
+            }
+
+            if !rec.sections.unlock.isEmpty {
+                recommendationGroup(
+                    title: String(localized: "downloads.recommended.unlock.title",
+                                  defaultValue: "Unlock bigger models",
+                                  comment: "Recommended section heading for models unlocked by raising memory limits"),
+                    subtitle: String(localized: "downloads.recommended.unlock.subtitle",
+                                     defaultValue: "Fits after raising memory guard or GPU wired limit",
+                                     comment: "Subtitle for Unlock bigger models section"),
+                    items: rec.sections.unlock,
+                    emptyMessage: nil
+                )
+            }
+
+            if let authors = rec.authors, !authors.isEmpty {
+                Text(authors.map { "huggingface.co/\($0)" }.joined(separator: " · "))
+                    .font(.omlxText(10.5))
+                    .foregroundStyle(theme.textTertiary)
+                    .padding(.horizontal, 18)
+                    .padding(.top, 10)
+                    .padding(.bottom, 4)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func macSummarySection(_ rec: HFRecommendationsResponse) -> some View {
+        SectionHeader(
+            String(localized: "downloads.recommended.your_mac",
+                   defaultValue: "Your Mac",
+                   comment: "Section heading for the Mac hardware and memory summary"),
+            subtitle: rec.stale == true
+                ? String(localized: "downloads.recommended.stale",
+                         defaultValue: "Showing cached catalog",
+                         comment: "Subtitle when hardware recommendations fell back to cached catalog")
+                : nil
+        ) {
+            Button {
+                onRefresh()
+            } label: {
+                Image(systemName: "arrow.clockwise")
+            }
+            .buttonStyle(.omlx(.normal, size: .small))
+            .disabled(isLoading)
+        }
+
+        ListGroup {
+            FreeRow(isLast: true) {
+                HStack(spacing: 12) {
+                    ModelIconTile(systemSymbol: "cpu")
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(chipLine(rec.device))
+                            .font(.omlxText(DesignTokens.FontSize.body, weight: .semibold))
+                            .foregroundStyle(theme.text)
+                        Text(memoryLine(rec))
+                            .font(.omlxMono(DesignTokens.FontSize.subheadline))
+                            .foregroundStyle(theme.textSecondary)
+                    }
+                    Spacer(minLength: 8)
+                    VStack(alignment: .trailing, spacing: 2) {
+                        Text(formatBytes(rec.memory.scenarios.now.usableBytes))
+                            .font(.omlxMono(DesignTokens.FontSize.body, weight: .semibold))
+                            .foregroundStyle(theme.text)
+                        Text(String(localized: "downloads.recommended.usable",
+                                    defaultValue: "usable for models + chat",
+                                    comment: "Caption beneath usable memory bytes on Your Mac card"))
+                            .font(.omlxText(DesignTokens.FontSize.caption))
+                            .foregroundStyle(theme.textTertiary)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func recommendationGroup(
+        title: String,
+        subtitle: String?,
+        items: [RecommendationItemDTO],
+        emptyMessage: String?
+    ) -> some View {
+        SectionHeader(title, subtitle: subtitle)
+        ListGroup {
+            if items.isEmpty, let emptyMessage {
+                FreeRow(isLast: true) {
+                    Text(emptyMessage)
+                        .font(.omlxText(DesignTokens.FontSize.callout))
+                        .foregroundStyle(theme.textTertiary)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(.vertical, 12)
+                }
+            } else {
+                ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
+                    FreeRow(isLast: idx == items.count - 1) {
+                        HStack(spacing: 10) {
+                            ModelIconTile(systemSymbol: item.isGoMLX ? "bolt.fill" : "cpu")
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text(item.name)
+                                        .font(.omlxText(DesignTokens.FontSize.body, weight: .medium))
+                                        .foregroundStyle(theme.text)
+                                        .lineLimit(1)
+                                    quantBadge(item.displayQuantLabel, isGoMLX: item.isGoMLX)
+                                    if item.isGoMLX {
+                                        quantBadge("GoMLX NAX", isGoMLX: true, accent: theme.blueDot)
+                                    }
+                                    if item.vision {
+                                        quantBadge("Vision", isGoMLX: false)
+                                    }
+                                    if item.mtp {
+                                        quantBadge("MTP", isGoMLX: false)
+                                    }
+                                }
+                                Text(itemDetailLine(item))
+                                    .font(.omlxMono(DesignTokens.FontSize.subheadline))
+                                    .foregroundStyle(theme.textSecondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            Spacer(minLength: 8)
+                            Button {
+                                onShowCard(item.repoId)
+                            } label: {
+                                Image(systemName: "info.circle")
+                                    .font(.system(size: 11))
+                            }
+                            .buttonStyle(.omlx(.plain, size: .small))
+                            .help(String(localized: "downloads.button.show_card",
+                                         defaultValue: "View model card",
+                                         comment: "Tooltip on the info button that opens a model's README sheet"))
+                            Button {
+                                onDownload(item.repoId)
+                            } label: {
+                                Label(String(localized: "downloads.suggested.get",
+                                             defaultValue: "Get",
+                                             comment: "Compact button label that starts downloading a suggested model"),
+                                      systemImage: "icloud.and.arrow.down")
+                                    .labelStyle(.titleAndIcon)
+                            }
+                            .buttonStyle(.omlx(.normal, size: .small))
+                            .disabled(isStarting)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func quantBadge(_ label: String, isGoMLX: Bool, accent: Color? = nil) -> some View {
+        let color = accent ?? (isGoMLX ? theme.greenDot : theme.textSecondary)
+        let bg = accent.map { $0.opacity(0.14) }
+            ?? (isGoMLX ? theme.greenDot.opacity(0.14) : theme.controlBg)
+        return Text(label)
+            .font(.omlxText(DesignTokens.FontSize.caption, weight: .medium))
+            .foregroundStyle(color)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1.5)
+            .background(Capsule().fill(bg))
+    }
+
+    private func chipLine(_ device: RecommendationDeviceDTO) -> String {
+        if let cores = device.gpuCores {
+            return "\(device.chip) · \(cores)-core GPU"
+        }
+        return device.chip
+    }
+
+    private func memoryLine(_ rec: HFRecommendationsResponse) -> String {
+        let total = formatBytes(rec.memory.totalBytes)
+        return "\(total) unified · \(rec.device.bandwidthGbps) GB/s · Guard: \(rec.memory.tier)"
+    }
+
+    private func formatContext(_ tokens: Int) -> String {
+        if tokens >= 1024 {
+            return "\(tokens / 1024)K"
+        }
+        return "\(tokens)"
+    }
+
+    private func itemDetailLine(_ item: RecommendationItemDTO) -> String {
+        let paramsB = Double(item.totalParams) / 1e9
+        let paramsText = paramsB >= 10 ? String(format: "%.0fB", paramsB) : String(format: "%.1fB", paramsB)
+        var parts = [
+            item.moe ? "MoE \(paramsText)" : "Dense \(paramsText)",
+            formatBytes(item.residentBytes),
+            "~\(formatContext(item.maxContext)) ctx",
+            String(format: "~%.0f tok/s", item.tokensPerSecond),
+        ]
+        if item.downloads > 0 {
+            parts.append("\(CountFormat.count(item.downloads)) ↓")
+        }
+        return parts.joined(separator: " · ")
     }
 }
 
