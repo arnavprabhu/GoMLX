@@ -1011,6 +1011,7 @@ def test_admin_api_list_oq_presets():
         assert item["requires_calibration"] is (item["id"] in _AUTO_BUDGET_BPW)
 
 
+@requires_sym_kernels
 def test_pack_sym_weights_direct_gradient_asymmetric_gptaq_monotonic():
     """Direct-gradient asym_rhs lowers the exact GPTAQ objective without matrix inversion."""
     mx.random.seed(7)
@@ -1095,6 +1096,7 @@ def test_foldable_rmsnorm_scaling_preserves_output_and_skips_high_bits():
     assert rel_err < 0.015
 
 
+@requires_sym_kernels
 def test_yaqa_fisher_knapsack_and_quantize_model_gptaq_end_to_end():
     """YAQA Fisher knapsack + 4-stage quantize_model_gptaq convert a mini decoder cleanly."""
     mx.random.seed(23)
