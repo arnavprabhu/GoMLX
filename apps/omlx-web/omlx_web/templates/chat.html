@@ -2060,44 +2060,48 @@
                         </div>
 
                         <!-- Inline Error Card -->
-                        {% call ui.status_banner("msg.role === 'assistant' && !msg._toolRound && msg._ui !== false && Boolean(msg._error)", kind='alert', cls='chat-error-card', attrs='x-data="{ detailsOpen: false }" data-chat-error-card :class="{ \'mt-3\': hasPartialAssistantContent(msg) }"') %}
-                            <div class="chat-error-card-header">
-                                <div class="chat-error-card-title">
-                                    <i data-lucide="alert-circle" class="w-4 h-4 chat-error-card-icon"></i>
-                                    <span>{{ t('chat.error_card.title') }}</span>
+                        {% call ui.status_banner("msg.role === 'assistant' && !msg._toolRound && msg._ui !== false && Boolean(msg._error)", kind='alert', attrs='x-data="{ detailsOpen: false }"') %}
+                            <div class="chat-error-card"
+                                data-chat-error-card
+                                :class="{ 'mt-3': hasPartialAssistantContent(msg) }">
+                                <div class="chat-error-card-header">
+                                    <div class="chat-error-card-title">
+                                        <i data-lucide="alert-circle" class="w-4 h-4 chat-error-card-icon"></i>
+                                        <span>{{ t('chat.error_card.title') }}</span>
+                                    </div>
+                                    <div class="chat-error-card-meta">
+                                        <span class="chat-error-card-model" x-text="variantModelLabel(msg)"></span>
+                                        <span x-show="errorBadgeLabel(msg._error)"
+                                            class="chat-error-card-badge"
+                                            x-text="errorBadgeLabel(msg._error)"></span>
+                                    </div>
                                 </div>
-                                <div class="chat-error-card-meta">
-                                    <span class="chat-error-card-model" x-text="variantModelLabel(msg)"></span>
-                                    <span x-show="errorBadgeLabel(msg._error)"
-                                        class="chat-error-card-badge"
-                                        x-text="errorBadgeLabel(msg._error)"></span>
+                                <p class="chat-error-card-message" data-chat-error-message x-text="msg._error?.message || ''"></p>
+                                <pre x-show="detailsOpen && msg._error?.raw" class="chat-error-card-details" data-chat-error-details x-text="msg._error?.raw || ''"></pre>
+                                <div class="chat-error-card-actions">
+                                    <button type="button"
+                                        class="chat-error-btn-retry"
+                                        data-chat-error-retry
+                                        :disabled="Boolean(msg._transcription) || isCurrentChatStreaming()"
+                                        :title="msg._transcription ? window.t('chat.error_card.retry_disabled_audio') : window.t('chat.error_card.retry')"
+                                        @click="retryFailedMessage(index)">
+                                        <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>
+                                        <span>{{ t('chat.error_card.retry') }}</span>
+                                    </button>
+                                    <button type="button"
+                                        class="chat-error-btn-dismiss"
+                                        :disabled="isCurrentChatStreaming()"
+                                        @click="dismissErrorMessage(index)">
+                                        {{ t('chat.error_card.dismiss') }}
+                                    </button>
+                                    <button type="button"
+                                        x-show="Boolean(msg._error?.raw)"
+                                        class="chat-error-btn-details"
+                                        data-chat-error-details-toggle
+                                        @click="detailsOpen = !detailsOpen"
+                                        x-text="detailsOpen ? window.t('chat.error_card.hide_details') : window.t('chat.error_card.show_details')">
+                                    </button>
                                 </div>
-                            </div>
-                            <p class="chat-error-card-message" data-chat-error-message x-text="msg._error?.message || ''"></p>
-                            <pre x-show="detailsOpen && msg._error?.raw" class="chat-error-card-details" data-chat-error-details x-text="msg._error?.raw || ''"></pre>
-                            <div class="chat-error-card-actions">
-                                <button type="button"
-                                    class="chat-error-btn-retry"
-                                    data-chat-error-retry
-                                    :disabled="Boolean(msg._transcription) || isCurrentChatStreaming()"
-                                    :title="msg._transcription ? window.t('chat.error_card.retry_disabled_audio') : window.t('chat.error_card.retry')"
-                                    @click="retryFailedMessage(index)">
-                                    <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>
-                                    <span>{{ t('chat.error_card.retry') }}</span>
-                                </button>
-                                <button type="button"
-                                    class="chat-error-btn-dismiss"
-                                    :disabled="isCurrentChatStreaming()"
-                                    @click="dismissErrorMessage(index)">
-                                    {{ t('chat.error_card.dismiss') }}
-                                </button>
-                                <button type="button"
-                                    x-show="Boolean(msg._error?.raw)"
-                                    class="chat-error-btn-details"
-                                    data-chat-error-details-toggle
-                                    @click="detailsOpen = !detailsOpen"
-                                    x-text="detailsOpen ? window.t('chat.error_card.hide_details') : window.t('chat.error_card.show_details')">
-                                </button>
                             </div>
                         {% endcall %}
                     </div>
