@@ -358,6 +358,9 @@ class TestLaunchCommandOptions:
         assert result.returncode == 0
         assert "--host" in result.stdout
         assert "--port" in result.stdout
+        assert "OMLX_HOST" in result.stdout
+        assert "OMLX_PORT" in result.stdout
+        assert "OMLX_API_KEY" in result.stdout
 
     def test_launch_has_model_option(self):
         """Test that launch command has --model option."""
@@ -1073,6 +1076,393 @@ class TestLaunchCommandFunction:
         requests_get.assert_not_called()
         integration.launch.assert_not_called()
         assert "not enabled" in capsys.readouterr().out
+
+    def test_launch_command_checks_installed_before_server_requests(
+        self, capsys, monkeypatch
+    ):
+        from omlx.cli import launch_command
+
+        monkeypatch.delenv("OMLX_HOST", raising=False)
+        monkeypatch.delenv("OMLX_PORT", raising=False)
+        monkeypatch.delenv("OMLX_API_KEY", raising=False)
+
+        integration = MagicMock()
+        integration.display_name = "OpenCode"
+        integration.install_hint = "brew install opencode"
+        integration.is_installed.return_value = False
+
+        settings = SimpleNamespace(
+            server=SimpleNamespace(host="127.0.0.1", port=8000),
+            tls=SimpleNamespace(enabled=False),
+            auth=SimpleNamespace(api_key=""),
+            claude_code=None,
+        )
+        args = argparse.Namespace(
+            tool="opencode",
+            host=None,
+            port=None,
+            api_key=None,
+            model=None,
+            tools_profile="coding",
+        )
+        requests_get = MagicMock()
+
+        with (
+            patch("requests.get", requests_get),
+            patch("omlx.integrations.get_integration", return_value=integration),
+            patch("omlx.settings.GlobalSettings.load", return_value=settings),
+            pytest.raises(SystemExit) as exc,
+        ):
+            launch_command(args)
+
+        assert exc.value.code == 1
+        requests_get.assert_not_called()
+        integration.select_model.assert_not_called()
+        integration.launch.assert_not_called()
+        output = capsys.readouterr().out
+        assert "OpenCode is not installed." in output
+        assert "brew install opencode" in output
+
+    def test_launch_command_surfaces_401_auth_error_without_leaking_key(
+        self, capsys, monkeypatch
+    ):
+        from omlx.cli import launch_command
+
+        monkeypatch.delenv("OMLX_HOST", raising=False)
+        monkeypatch.delenv("OMLX_PORT", raising=False)
+        monkeypatch.delenv("OMLX_API_KEY", raising=False)
+
+        integration = MagicMock()
+        integration.display_name = "Claude Code"
+        integration.is_installed.return_value = True
+        integration.requires_model_selection = True
+
+        health_response = MagicMock()
+        health_response.status_code = 200
+        health_response.json.return_value = {"status": "ok"}
+
+        status_response = MagicMock()
+        status_response.status_code = 401
+        status_response.json.return_value = {"detail": "Invalid API key"}
+
+        models_response = MagicMock()
+        models_response.status_code = 401
+        models_response.json.return_value = {"detail": "Invalid API key"}
+
+        settings = SimpleNamespace(
+            server=SimpleNamespace(host="127.0.0.1", port=8000),
+            tls=SimpleNamespace(enabled=False),
+            auth=SimpleNamespace(api_key=""),
+            claude_code=None,
+        )
+        secret_key = "super-secret-wrong-key"
+        args = argparse.Namespace(
+            tool="claude",
+            host=None,
+            port=None,
+            api_key=secret_key,
+            model=None,
+            tools_profile="coding",
+            opus_model=None,
+            sonnet_model=None,
+            haiku_model=None,
+        )
+
+        with (
+            patch(
+                "requests.get",
+                side_effect=[health_response, status_response, models_response],
+            ),
+            patch("omlx.integrations.get_integration", return_value=integration),
+            patch("omlx.settings.GlobalSettings.load", return_value=settings),
+            pytest.raises(SystemExit) as exc,
+        ):
+            launch_command(args)
+
+        assert exc.value.code == 1
+        integration.launch.assert_not_called()
+        captured = capsys.readouterr()
+        assert "HTTP 401" in captured.err
+        assert "--api-key" in captured.err
+        assert "OMLX_API_KEY" in captured.err
+        assert "No models available" not in captured.out
+        assert "No models available" not in captured.err
+        assert secret_key not in captured.out
+        assert secret_key not in captured.err
+
+    def test_launch_command_surfaces_500_and_timeout_on_models(
+        self, capsys, monkeypatch
+    ):
+        import requests
+
+        from omlx.cli import launch_command
+
+        monkeypatch.delenv("OMLX_HOST", raising=False)
+        monkeypatch.delenv("OMLX_PORT", raising=False)
+        monkeypatch.delenv("OMLX_API_KEY", raising=False)
+
+        integration = MagicMock()
+        integration.display_name = "Claude Code"
+        integration.is_installed.return_value = True
+        integration.requires_model_selection = True
+
+        settings = SimpleNamespace(
+            server=SimpleNamespace(host="127.0.0.1", port=8000),
+            tls=SimpleNamespace(enabled=False),
+            auth=SimpleNamespace(api_key=""),
+            claude_code=None,
+        )
+        args = argparse.Namespace(
+            tool="claude",
+            host=None,
+            port=None,
+            api_key=None,
+            model=None,
+            tools_profile="coding",
+            opus_model=None,
+            sonnet_model=None,
+            haiku_model=None,
+        )
+
+        health_ok = MagicMock(status_code=200)
+        health_ok.json.return_value = {"status": "ok"}
+        status_ok = MagicMock(status_code=200)
+        status_ok.json.return_value = {"models": []}
+        models_500 = MagicMock(status_code=500)
+        models_500.json.return_value = {"detail": "backend exploded"}
+
+        with (
+            patch("requests.get", side_effect=[health_ok, status_ok, models_500]),
+            patch("omlx.integrations.get_integration", return_value=integration),
+            patch("omlx.settings.GlobalSettings.load", return_value=settings),
+            pytest.raises(SystemExit) as exc,
+        ):
+            launch_command(args)
+
+        assert exc.value.code == 1
+        captured = capsys.readouterr()
+        assert "HTTP 500" in captured.err
+        assert "backend exploded" in captured.err
+        assert "No models available" not in captured.out
+        assert "No models available" not in captured.err
+
+        with (
+            patch(
+                "requests.get",
+                side_effect=[
+                    health_ok,
+                    status_ok,
+                    requests.Timeout("timed out"),
+                ],
+            ),
+            patch("omlx.integrations.get_integration", return_value=integration),
+            patch("omlx.settings.GlobalSettings.load", return_value=settings),
+            pytest.raises(SystemExit) as exc,
+        ):
+            launch_command(args)
+
+        assert exc.value.code == 1
+        captured = capsys.readouterr()
+        assert "Cannot connect to oMLX server" in captured.err
+        assert "No models available" not in captured.out
+        assert "No models available" not in captured.err
+
+    def test_launch_command_reports_no_models_only_when_empty_200(
+        self, capsys, monkeypatch
+    ):
+        from omlx.cli import launch_command
+
+        monkeypatch.delenv("OMLX_HOST", raising=False)
+        monkeypatch.delenv("OMLX_PORT", raising=False)
+        monkeypatch.delenv("OMLX_API_KEY", raising=False)
+
+        integration = MagicMock()
+        integration.display_name = "Claude Code"
+        integration.is_installed.return_value = True
+        integration.requires_model_selection = True
+
+        health_ok = MagicMock(status_code=200)
+        health_ok.json.return_value = {"status": "ok"}
+        status_ok = MagicMock(status_code=200)
+        status_ok.json.return_value = {"models": []}
+        models_empty = MagicMock(status_code=200)
+        models_empty.json.return_value = {"data": []}
+
+        settings = SimpleNamespace(
+            server=SimpleNamespace(host="127.0.0.1", port=8000),
+            tls=SimpleNamespace(enabled=False),
+            auth=SimpleNamespace(api_key=""),
+            claude_code=None,
+        )
+        args = argparse.Namespace(
+            tool="claude",
+            host=None,
+            port=None,
+            api_key=None,
+            model=None,
+            tools_profile="coding",
+            opus_model=None,
+            sonnet_model=None,
+            haiku_model=None,
+        )
+
+        with (
+            patch("requests.get", side_effect=[health_ok, status_ok, models_empty]),
+            patch("omlx.integrations.get_integration", return_value=integration),
+            patch("omlx.settings.GlobalSettings.load", return_value=settings),
+            pytest.raises(SystemExit) as exc,
+        ):
+            launch_command(args)
+
+        assert exc.value.code == 1
+        assert "No models available. Load a model first." in capsys.readouterr().out
+
+    @pytest.mark.parametrize(
+        ("cli_host", "env_host", "expected_base_url", "expected_host", "expected_port"),
+        [
+            ("192.168.1.99", None, "http://192.168.1.99:8000", "192.168.1.99", 8000),
+            (None, "192.168.1.50", "http://192.168.1.50:8000", "192.168.1.50", 8000),
+            (
+                "https://gpu-box.local:8443",
+                None,
+                "https://gpu-box.local:8443",
+                "gpu-box.local",
+                8443,
+            ),
+            (
+                None,
+                "https://gpu-box.local",
+                "https://gpu-box.local",
+                "gpu-box.local",
+                443,
+            ),
+        ],
+    )
+    def test_launch_command_preserves_explicit_remote_host_and_https_under_tls(
+        self,
+        monkeypatch,
+        cli_host,
+        env_host,
+        expected_base_url,
+        expected_host,
+        expected_port,
+    ):
+        from omlx.cli import launch_command
+
+        monkeypatch.delenv("OMLX_HOST", raising=False)
+        monkeypatch.delenv("OMLX_PORT", raising=False)
+        monkeypatch.delenv("OMLX_API_KEY", raising=False)
+        if env_host is not None:
+            monkeypatch.setenv("OMLX_HOST", env_host)
+
+        integration = MagicMock()
+        integration.display_name = "Codex"
+        integration.is_installed.return_value = True
+        integration.requires_model_selection = False
+
+        health_ok = MagicMock(status_code=200)
+        health_ok.json.return_value = {"status": "ok"}
+        status_ok = MagicMock(status_code=200)
+        status_ok.json.return_value = {"models": []}
+
+        settings = SimpleNamespace(
+            server=SimpleNamespace(host="127.0.0.1", port=8000),
+            tls=SimpleNamespace(enabled=True),
+            auth=SimpleNamespace(api_key=""),
+            claude_code=None,
+            integrations=SimpleNamespace(codex_model=""),
+        )
+        args = argparse.Namespace(
+            tool="codex",
+            host=cli_host,
+            port=None,
+            api_key="test-key",
+            model="qwen3.5",
+            tools_profile="coding",
+        )
+
+        with (
+            patch("requests.get", side_effect=[health_ok, status_ok]) as mock_get,
+            patch("omlx.integrations.get_integration", return_value=integration),
+            patch("omlx.settings.GlobalSettings.load", return_value=settings),
+        ):
+            launch_command(args)
+
+        called_urls = [call.args[0] for call in mock_get.call_args_list]
+        assert called_urls == [
+            f"{expected_base_url}/health",
+            f"{expected_base_url}/v1/models/status",
+        ]
+        ctx = integration.launch.call_args.args[0]
+        assert ctx.host == expected_host
+        assert ctx.port == expected_port
+        assert ctx.base_url == expected_base_url
+        assert ctx.openai_base_url == f"{expected_base_url}/v1"
+
+    def test_launch_command_propagates_https_context_to_all_eleven_integrations(
+        self, monkeypatch
+    ):
+        from omlx.cli import launch_command
+        from omlx.integrations import INTEGRATIONS
+
+        monkeypatch.delenv("OMLX_HOST", raising=False)
+        monkeypatch.delenv("OMLX_PORT", raising=False)
+        monkeypatch.delenv("OMLX_API_KEY", raising=False)
+
+        assert len(INTEGRATIONS) == 11
+
+        settings = SimpleNamespace(
+            server=SimpleNamespace(host="127.0.0.1", port=8000),
+            tls=SimpleNamespace(enabled=True),
+            auth=SimpleNamespace(api_key=""),
+            claude_code=SimpleNamespace(
+                desktop_enabled=True,
+                opus_model=None,
+                sonnet_model=None,
+                haiku_model=None,
+            ),
+            integrations=SimpleNamespace(),
+        )
+
+        for tool_name, real_integration in INTEGRATIONS.items():
+            health_ok = MagicMock(status_code=200)
+            health_ok.json.return_value = {"status": "ok"}
+            status_ok = MagicMock(status_code=200)
+            status_ok.json.return_value = {
+                "models": [
+                    {
+                        "id": "qwen3.5",
+                        "model_type": "llm",
+                        "max_context_window": 131072,
+                    }
+                ]
+            }
+            args = argparse.Namespace(
+                tool=tool_name,
+                host="https://gpu-box.local:8443",
+                port=None,
+                api_key="test-key",
+                model="qwen3.5",
+                tools_profile="coding",
+                opus_model=None,
+                sonnet_model=None,
+                haiku_model=None,
+                cross_session=False,
+            )
+            with (
+                patch("requests.get", side_effect=[health_ok, status_ok]),
+                patch("omlx.settings.GlobalSettings.load", return_value=settings),
+                patch.object(real_integration, "is_installed", return_value=True),
+                patch.object(real_integration, "launch") as mock_launch,
+            ):
+                launch_command(args)
+
+            mock_launch.assert_called_once()
+            ctx = mock_launch.call_args.args[0]
+            assert ctx.base_url == "https://gpu-box.local:8443"
+            assert ctx.openai_base_url == "https://gpu-box.local:8443/v1"
+            assert ctx.host == "gpu-box.local"
+            assert ctx.port == 8443
 
 
 class TestLaunchArgvParsing:
