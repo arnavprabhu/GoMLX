@@ -1424,7 +1424,8 @@
     <div class="sidebar-overlay" :class="{ 'hidden': !sidebarOpen }" @click="sidebarOpen = false" x-cloak></div>
 
     <!-- Sidebar -->
-    <div class="sidebar-width h-full bg-surface border-r border-line flex flex-col sidebar-transition"
+    <nav aria-label="{{ t('chat.sidebar_nav_label') }}"
+        class="sidebar-width h-full bg-surface border-r border-line flex flex-col sidebar-transition"
         :class="{ 'sidebar-hidden': !sidebarOpen }">
         <!-- Sidebar Header -->
         <div class="p-4 border-b border-line flex-shrink-0">
@@ -1577,10 +1578,11 @@
                 {{ t('chat.chat_settings') }}
             </button>
         </div>
-    </div>
+    </nav>
 
     <!-- Main Content -->
-    <div class="flex-1 flex flex-col bg-surface overflow-hidden min-w-0 relative">
+    <main id="main-content" tabindex="-1" class="flex-1 flex flex-col bg-surface overflow-hidden min-w-0 relative focus:outline-none">
+        <h1 class="sr-only" x-text="activeChatHeading()">{{ t('chat.welcome_heading') }}</h1>
         <!-- Floating Sidebar Toggles -->
         <button @click="sidebarOpen = true"
             class="absolute p-1.5 bg-surface hover:bg-surface-muted rounded-lg border border-line z-[100] shadow-sm"
@@ -1631,7 +1633,7 @@
                             class="w-[60px] h-[60px]">
                         <img x-show="activeTheme === 'dark'" src="/admin/static/navbar-logo-dark.svg" alt="oMLX"
                             class="w-[60px] h-[60px]" x-cloak>
-                        <h1 class="text-2xl font-bold">{{ t('chat.welcome_heading') }}</h1>
+                        <h2 class="text-2xl font-bold">{{ t('chat.welcome_heading') }}</h2>
                     </div>
                     <!-- Diagnostic empty or error state when no chat models loaded -->
                     <div x-show="modelsLoadState === 'empty' || modelsLoadState === 'error'" x-cloak
@@ -2625,7 +2627,7 @@
                     x-text="window.t('chat.context_pending')"></div>
             </div>
         </div>
-    </div>
+    </main>
 
     <!-- Right Sidebar Overlay (mobile) -->
     <div class="right-sidebar-overlay" :class="{ 'hidden': !rightSidebarOpen }" @click="rightSidebarOpen = false"
@@ -3549,6 +3551,14 @@
                     return this.untitledChatTitle();
                 }
                 return title || this.untitledChatTitle();
+            },
+
+            activeChatHeading() {
+                if (this.messages.length > 0 && this.currentChatId) {
+                    const current = this.chatHistory.find(c => c.id === this.currentChatId);
+                    if (current) return this.displayChatTitle(current);
+                }
+                return window.t('chat.welcome_heading');
             },
 
             isPlaceholderChatTitle(title) {
