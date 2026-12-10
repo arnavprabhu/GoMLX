@@ -117,12 +117,6 @@
             box-shadow: 0 20px 40px -10px rgb(var(--palette-black) / 0.1);
         }
 
-        /* Input focus ring */
-        input:focus, select:focus, textarea:focus {
-            outline: none;
-            box-shadow: 0 0 0 2px rgb(var(--palette-black) / 0.1);
-        }
-
         dialog.dashboard-dialog {
             margin: 0;
             padding: 0;
@@ -235,13 +229,6 @@
             color: var(--text-primary) !important;
         }
         [data-enhanced-readability] ::placeholder { color: var(--text-primary) !important; opacity: 1 !important; }
-        /* Keyboard focus ring. Text fields and selects are excluded: browsers
-           match :focus-visible on them for mouse focus too, and they already
-           show focus with their own border or shadow. */
-        [data-enhanced-readability] :focus-visible:not(textarea, select, input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [type="submit"])) {
-            outline: 2px solid var(--focus-ring-color) !important;
-            outline-offset: 2px;
-        }
         /* Font-size floor: lift all <12px text to 12px. KaTeX is intentionally
            excluded (its font-size stays untouched, preserving 1.21em scaling).
            Tailwind arbitrary-value classes MUST use the escaped form

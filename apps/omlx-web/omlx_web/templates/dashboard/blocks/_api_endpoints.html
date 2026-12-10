@@ -9,7 +9,7 @@
             <label for="server-alias-select" class="text-xs font-medium uppercase tracking-wider text-neutral-500">{{ t('status.api.host') }}</label>
             <select id="server-alias-select"
                     x-model="selectedAlias"
-                    class="min-w-0 text-xs font-mono bg-white border border-neutral-300 rounded-lg px-2 py-1 text-neutral-700 focus:outline-none focus:ring-2 focus:ring-neutral-400">
+                    class="min-w-0 text-xs font-mono bg-white border border-neutral-300 rounded-lg px-2 py-1 text-neutral-700 focus:ring-2 focus:ring-neutral-400">
                 <template x-for="alias in serverAliases" :key="alias">
                     <option :value="alias" x-text="alias"></option>
                 </template>

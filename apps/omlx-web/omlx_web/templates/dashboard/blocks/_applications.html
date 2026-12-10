@@ -1,7 +1,7 @@
 {% macro copy_button(command) %}
 <button type="button" x-data="{ copied: false }"
         @click="copyToClipboard({{ command }}); copied = true; setTimeout(() => copied = false, 2000)"
-        class="shrink-0 rounded-md p-1.5 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-neutral-900"
+        class="shrink-0 rounded-md p-1.5 transition-colors"
         :class="copied ? 'text-green-600' : 'text-neutral-400 hover:bg-neutral-100 hover:text-neutral-700'"
         :title="window.t('status.integrations.copy_command_tooltip')"
         :aria-label="window.t('status.integrations.copy_command_tooltip')">
@@ -22,7 +22,7 @@
         @click="tool = tool === '{{ tool }}' ? null : '{{ tool }}'"
         :aria-expanded="tool === '{{ tool }}' ? 'true' : 'false'"
         :class="tool === '{{ tool }}' ? 'border-neutral-300 bg-neutral-100' : 'border-transparent hover:border-neutral-200 hover:bg-neutral-50'"
-        class="flex flex-col items-center gap-2 rounded-xl border px-1.5 py-2.5 focus:outline-none focus-visible:ring-2 focus-visible:ring-neutral-900">
+        class="flex flex-col items-center gap-2 rounded-xl border px-1.5 py-2.5">
     <span class="grid h-9 w-9 place-items-center overflow-hidden rounded-lg bg-white ring-1 ring-neutral-900/5">
         <img src="/admin/static/img/integrations/{{ icon }}" alt="" class="h-full w-full {{ fit }}">
     </span>
@@ -194,7 +194,7 @@
                     <select id="openclaw-tools-profile"
                             x-model="globalSettings.integrations.openclaw_tools_profile"
                             @change="saveIntegrationSettings()"
-                            class="text-xs border border-neutral-200 rounded-lg px-2 py-1 text-neutral-600 bg-white focus:outline-none focus:ring-1 focus:ring-neutral-300">
+                            class="text-xs border border-neutral-200 rounded-lg px-2 py-1 text-neutral-600 bg-white">
                         <option value="minimal">{{ t('status.integrations.tools_profile_minimal') }}</option>
                         <option value="coding">{{ t('status.integrations.tools_profile_coding') }}</option>
                         <option value="messaging">{{ t('status.integrations.tools_profile_messaging') }}</option>

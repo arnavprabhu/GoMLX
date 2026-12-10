@@ -1063,7 +1063,7 @@
                                     <div class="flex-1">
                                         <label for="models-oq-select-model" class="block text-xs font-medium text-neutral-500 uppercase tracking-wider mb-1.5">{{ t('models.oq.select_model') }} <span class="normal-case font-normal" x-text="quantFormat === 'gomlx_sym' && symPresetIsHybrid(symPreset) ? t('models.oq.sym_mlx_quantized_only') : t('models.oq.full_precision_only')"></span></label>
                                         <select id="models-oq-select-model" x-model="oqSelectedModelPath"
-                                                class="w-full px-4 py-2.5 bg-white border border-neutral-300 rounded-lg text-sm text-neutral-900 focus:outline-none focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
+                                                class="w-full px-4 py-2.5 bg-white border border-neutral-300 rounded-lg text-sm text-neutral-900 focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
                                             <option value="">{{ t('models.oq.select_placeholder') }}</option>
                                             <template x-for="m in (quantFormat === 'gomlx_sym' ? symSourceModels() : oqModels)" :key="m.path">
                                                 <option :value="m.path" x-text="(m.source_repo_id || m.name) + ' (' + m.size_formatted + ')'"></option>
@@ -1084,7 +1084,7 @@
                                             </div>
                                         </div>
                                         <select id="models-oq-sensitivity-model" x-model="oqSensitivityModelPath"
-                                                class="w-full px-4 py-2.5 bg-white border border-neutral-300 rounded-lg text-sm text-neutral-900 focus:outline-none focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
+                                                class="w-full px-4 py-2.5 bg-white border border-neutral-300 rounded-lg text-sm text-neutral-900 focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
                                             <option value="">{{ t('models.oq.sensitivity_none') }}</option>
                                             <template x-for="m in oqSensitivityModelCandidates()" :key="m.path">
                                                 <option :value="m.path" x-text="m.name + ' (' + m.size_formatted + ')'"></option>
@@ -1095,7 +1095,7 @@
                                     <div class="w-40 shrink-0" x-show="quantFormat === 'oq'">
                                         <label for="models-oq-level" class="block text-xs font-medium text-neutral-500 uppercase tracking-wider mb-1.5">{{ t('models.oq.level') }}</label>
                                         <select id="models-oq-level" x-model.number="oqLevel"
-                                                class="w-full px-4 py-2.5 bg-white border border-neutral-300 rounded-lg text-sm text-neutral-900 focus:outline-none focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
+                                                class="w-full px-4 py-2.5 bg-white border border-neutral-300 rounded-lg text-sm text-neutral-900 focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
                                             <template x-for="level in oqAvailableLevels()" :key="level">
                                                 <option :value="level" x-text="oqLevelLabel(level)" :selected="level === oqLevel"></option>
                                             </template>
@@ -1106,7 +1106,7 @@
                                         <label for="models-sym-preset" class="block text-xs font-medium text-neutral-500 uppercase tracking-wider mb-1.5">{{ t('models.oq.sym_preset') }}</label>
                                         <select id="models-sym-preset" x-model="symPreset"
                                                 @change="onSymPresetChange()"
-                                                class="w-full px-4 py-2.5 bg-white border border-neutral-300 rounded-lg text-sm text-neutral-900 focus:outline-none focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
+                                                class="w-full px-4 py-2.5 bg-white border border-neutral-300 rounded-lg text-sm text-neutral-900 focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
                                             <template x-for="preset in symPresets" :key="preset.id">
                                                 <option :value="preset.id" x-text="symPresetLabel(preset.id)" :selected="preset.id === symPreset"></option>
                                             </template>
@@ -1190,7 +1190,7 @@
                                             <input id="models-oq-imatrix-cache-path" type="text"
                                                    x-model="oqeImatrixCachePath"
                                                    :placeholder="t('models.oq.imatrix_cache_path_placeholder')"
-                                                   class="w-full px-4 py-2.5 bg-white border border-neutral-300 rounded-lg text-sm text-neutral-900 focus:outline-none focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
+                                                   class="w-full px-4 py-2.5 bg-white border border-neutral-300 rounded-lg text-sm text-neutral-900 focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
                                         </div>
                                         <div class="flex items-center justify-between">
                                             <div class="flex-1 min-w-0 pr-3">
@@ -1248,7 +1248,7 @@
                                             <select x-model="oqMtpAssistantPath"
                                                     aria-label="{{ t('models.oq.combine_mtp_donor') }}"
                                                     :aria-label="oqSelectedModelType() === 'gemma4' ? window.t('models.oq.combine_assistant') : window.t('models.oq.combine_mtp_donor')"
-                                                    class="mt-2 w-full px-3 py-2 text-sm border border-neutral-200 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-black/10">
+                                                    class="mt-2 w-full px-3 py-2 text-sm border border-neutral-200 rounded-lg bg-white focus:ring-2 focus:ring-black/10">
                                                 <option value="">{{ t('models.oq.combine_assistant_none') }}</option>
                                                 <template x-for="m in oqMtpAssistantCandidates()" :key="m.path">
                                                     <option :value="m.path" x-text="m.name + ' (' + m.size_formatted + ')'"></option>
@@ -1858,7 +1858,7 @@
                                                                                x-model="hfToken"
                                                                                @keydown.enter="retryGatedModelDetail()"
                                                                                placeholder="{{ t('models.downloader.hf_token_placeholder') }}"
-                                                                               class="flex-1 px-3.5 py-2 bg-white border border-neutral-300 rounded-lg font-mono text-xs text-neutral-900 placeholder:text-neutral-400 focus:outline-none focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
+                                                                               class="flex-1 px-3.5 py-2 bg-white border border-neutral-300 rounded-lg font-mono text-xs text-neutral-900 placeholder:text-neutral-400 focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
                                                                         <button type="button"
                                                                                 @click="retryGatedModelDetail()"
                                                                                 :disabled="hfModelDetailLoading || !hfToken.trim()"
