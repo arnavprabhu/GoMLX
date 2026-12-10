@@ -138,6 +138,129 @@ _DEFAULT_GPTAQ_SHRINK: dict[int, float] = {
     8: 3.0,
 }
 
+PRESET_METADATA: dict[str, dict[str, Any]] = {
+    "w8s": {
+        "label": "W8S - Max Quality (8-bit)",
+        "description": "8-bit across all layers for highest accuracy and prefill speed",
+        "target_model_type": "general",
+        "requires_calibration": False,
+    },
+    "w6s": {
+        "label": "W6S - Balanced (6-bit)",
+        "description": "6-bit across all layers; near-FP8 quality with ~25% smaller size",
+        "target_model_type": "general",
+        "requires_calibration": False,
+    },
+    "w5n": {
+        "label": "W5N - High Quality Non-Uniform (5-bit)",
+        "description": "5-bit non-uniform quantization across all layers for strong quality and speed",
+        "target_model_type": "general",
+        "requires_calibration": False,
+    },
+    "w4s": {
+        "label": "W4S - Compact & Fast (4-bit)",
+        "description": "4-bit across all layers for smallest footprint and fastest decode",
+        "target_model_type": "general",
+        "requires_calibration": False,
+    },
+    "w4n": {
+        "label": "W4N - Compact Non-Uniform (4-bit)",
+        "description": "4-bit non-uniform quantization across all layers for higher accuracy than uniform 4-bit",
+        "target_model_type": "general",
+        "requires_calibration": False,
+    },
+    "w3n": {
+        "label": "W3N - Ultra-Compact Non-Uniform (3-bit)",
+        "description": "3-bit non-uniform quantization across all layers for a very small memory footprint",
+        "target_model_type": "general",
+        "requires_calibration": False,
+    },
+    "w2n": {
+        "label": "W2N - Extreme Compression (2-bit)",
+        "description": "2-bit non-uniform quantization across all layers for minimum model size",
+        "target_model_type": "general",
+        "requires_calibration": False,
+    },
+    "hybrid_w6_w4": {
+        "label": "Hybrid W6/W4 (6b Attn, 4b MLP)",
+        "description": "Keeps attention layers at 6-bit while compressing MLP layers to 4-bit",
+        "target_model_type": "general",
+        "requires_calibration": False,
+    },
+    "hybrid_w8_w4": {
+        "label": "Hybrid W8/W4 (8b Attn, 4b MLP)",
+        "description": "Keeps attention layers at 8-bit while compressing MLP layers to 4-bit",
+        "target_model_type": "general",
+        "requires_calibration": False,
+    },
+    "moe_w6_w4": {
+        "label": "MoE W6/W4 (6b Shared, 4b Experts)",
+        "description": "6-bit for attention and shared layers, 4-bit for routed MoE experts",
+        "target_model_type": "moe",
+        "requires_calibration": False,
+    },
+    "moe_w8_w4": {
+        "label": "MoE W8/W4 (8b Shared, 4b Experts)",
+        "description": "8-bit for attention and shared layers, 4-bit for routed MoE experts",
+        "target_model_type": "moe",
+        "requires_calibration": False,
+    },
+    "dense_w6s": {
+        "label": "Dense W6S (MLX MoE)",
+        "description": "Quantizes dense layers to 6-bit while keeping existing MLX MoE experts",
+        "target_model_type": "mlx_moe",
+        "requires_calibration": False,
+    },
+    "dense_w8s": {
+        "label": "Dense W8S (MLX MoE)",
+        "description": "Quantizes dense layers to 8-bit while keeping existing MLX MoE experts",
+        "target_model_type": "mlx_moe",
+        "requires_calibration": False,
+    },
+    "auto_45": {
+        "label": "Auto 4.5 bpw (Calibrated)",
+        "description": "Calibrates layer sensitivity to allocate 4/6/8-bit layers at ~4.5 bpw",
+        "target_model_type": "general",
+        "requires_calibration": True,
+    },
+    "auto_47": {
+        "label": "Auto 4.7 bpw (Calibrated)",
+        "description": "Calibrates layer sensitivity to allocate 4/6/8-bit layers at ~4.7 bpw",
+        "target_model_type": "general",
+        "requires_calibration": True,
+    },
+    "auto_50": {
+        "label": "Auto 5.0 bpw (Calibrated)",
+        "description": "Calibrates layer sensitivity to allocate 4/6/8-bit layers at ~5.0 bpw",
+        "target_model_type": "general",
+        "requires_calibration": True,
+    },
+    "auto_60": {
+        "label": "Auto 6.0 bpw (Calibrated)",
+        "description": "Calibrates layer sensitivity to allocate 4/6/8-bit layers at ~6.0 bpw",
+        "target_model_type": "general",
+        "requires_calibration": True,
+    },
+    "v4_2bpw": {
+        "label": "V4 Ultra-Compact ~2.5 bpw (Calibrated)",
+        "description": "Calibrates layer sensitivity across 2-to-8-bit non-uniform tiers at ~2.45 bpw",
+        "target_model_type": "general",
+        "requires_calibration": True,
+    },
+    "v4_4bpw": {
+        "label": "V4 Compact ~4.1 bpw (Calibrated)",
+        "description": "Calibrates layer sensitivity across 3-to-8-bit non-uniform tiers at ~4.1 bpw",
+        "target_model_type": "general",
+        "requires_calibration": True,
+    },
+    "v4_8bpw": {
+        "label": "V4 Max Quality (8-bit)",
+        "description": "V4 8-bit quantization across all layers with FP16 scales for peak accuracy",
+        "target_model_type": "general",
+        "requires_calibration": False,
+    },
+}
+
 
 class _SymRotMemo(threading.local):
     def __init__(self) -> None:
@@ -3532,7 +3655,7 @@ def quantize_checkpoint_streaming(
     max_shard_bytes: int = 4_500_000_000,
 ) -> dict[str, Any]:
     """Stream safetensors shards into a ``gomlx_sym_block_int`` checkpoint without full-model RAM."""
-    if hessian_refine:
+    if hessian_refine or preset in _AUTO_BUDGET_BPW:
         return quantize_checkpoint(
             src_dir,
             out_dir,
@@ -3542,7 +3665,7 @@ def quantize_checkpoint_streaming(
             is_vlm=is_vlm,
             include_quantized=include_quantized,
             quantize_experts=quantize_experts,
-            hessian_refine=True,
+            hessian_refine=hessian_refine,
             preserve_mtp=preserve_mtp,
             progress_cb=progress_cb,
             max_shard_bytes=max_shard_bytes,
@@ -3899,7 +4022,7 @@ def quantize_checkpoint(
             mse_clip=mse_clip,
             include_quantized=include_quantized,
             quantize_experts=quantize_experts,
-            hessians=hessians,
+            hessians=hessians if hessian_refine else None,
             bit_plan=bit_plan,
         )
     if resolved_bpw is not None:

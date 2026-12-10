@@ -897,6 +897,121 @@ def test_sym_switch_glu_decode_shares_fwht_across_up_and_gate():
         assert spy_fwht.call_count == 1
 
 
+def test_preset_metadata_matches_presets_and_has_no_jargon():
+    from omlx.sym_block_int import _AUTO_BUDGET_BPW, PRESET_METADATA, PRESETS
+
+    assert tuple(PRESET_METADATA.keys()) == tuple(PRESETS.keys())
+    assert len(PRESET_METADATA) == len(PRESETS) == 20
+    forbidden = ("GS=128", "SymSwitchLinear", "SymBlockLinear", "QuantizedLinear", "SwitchLinear", "FWHT-128")
+    for preset_id, meta in PRESET_METADATA.items():
+        assert isinstance(meta["label"], str) and meta["label"]
+        assert isinstance(meta["description"], str) and meta["description"]
+        assert meta["target_model_type"] in ("general", "moe", "mlx_moe")
+        assert meta["requires_calibration"] is (preset_id in _AUTO_BUDGET_BPW)
+        combined = f"{meta['label']} {meta['description']}"
+        for term in forbidden:
+            assert term not in combined
+
+
+@pytest.mark.parametrize("preset", ["auto_45", "auto_50", "auto_60"])
+def test_streaming_delegates_auto_presets_preserving_hessian_refine(tmp_path, preset):
+    from unittest.mock import MagicMock, patch
+    from omlx import sym_block_int
+
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    (src_dir / "config.json").write_text(json.dumps({"model_type": "llama"}))
+    out_dir = tmp_path / "out"
+
+    fake_model = MagicMock()
+    fake_tok = MagicMock()
+    fake_hessians = {"layers.0.self_attn.q_proj": mx.ones((1, 128, 128))}
+    fake_plan = {"layers.0.self_attn.q_proj": 6}
+
+    with (
+        patch("mlx_lm.load", return_value=(fake_model, fake_tok)),
+        patch.object(sym_block_int, "_locate_decoder_layers", return_value=None),
+        patch.object(sym_block_int, "collect_sym_layer_hessians", return_value=fake_hessians) as mock_collect,
+        patch.object(sym_block_int, "plan_sym_bits_by_sensitivity", return_value=fake_plan) as mock_plan,
+        patch.object(
+            sym_block_int,
+            "convert_model_to_sym_block_int",
+            return_value={"layers": {}, "hadamard": True, "mse_clip": True},
+        ) as mock_convert,
+        patch.object(sym_block_int, "save_sym_block_int_checkpoint") as mock_save,
+    ):
+        qcfg = sym_block_int.quantize_checkpoint_streaming(
+            src_dir,
+            out_dir,
+            preset=preset,
+            is_vlm=False,
+            hessian_refine=False,
+        )
+
+    assert qcfg["is_vlm"] is False
+    mock_collect.assert_called_once()
+    mock_plan.assert_called_once_with(
+        fake_model, fake_hessians, sym_block_int._AUTO_BUDGET_BPW[preset], hadamard=True
+    )
+    assert mock_convert.call_args.kwargs["bit_plan"] == fake_plan
+    assert mock_convert.call_args.kwargs["hessians"] is None
+    mock_save.assert_called_once()
+
+
+@pytest.mark.parametrize("preset", ["auto_45", "auto_50", "auto_60"])
+def test_oq_manager_auto_preset_delegates_to_quantize_checkpoint(tmp_path, preset):
+    import asyncio
+    from unittest.mock import patch
+    from omlx import sym_block_int
+    from omlx.admin.oq_manager import OQManager, QuantStatus
+
+    src_dir = tmp_path / f"Tiny-{preset}"
+    src_dir.mkdir()
+    (src_dir / "config.json").write_text(json.dumps({"model_type": "llama"}))
+    (src_dir / "model.safetensors").write_bytes(b"\x00" * 64)
+
+    captured: dict[str, object] = {}
+
+    def _fake_quantize_checkpoint(s_dir, o_dir, **kwargs):
+        captured["preset"] = kwargs["preset"]
+        captured["hessian_refine"] = kwargs["hessian_refine"]
+        Path(o_dir).mkdir(parents=True, exist_ok=True)
+        (Path(o_dir) / "config.json").write_text(json.dumps({"quantization_config": {"preset": preset}}))
+        return {"layers": {}, "hadamard": True, "mse_clip": True}
+
+    async def _run():
+        mgr = OQManager([str(tmp_path)])
+        with patch.object(sym_block_int, "quantize_checkpoint", side_effect=_fake_quantize_checkpoint):
+            task = await mgr.start_sym_quantization(
+                str(src_dir), preset=preset, hessian_refine=False
+            )
+            active = mgr._active_tasks.get(task.task_id)
+            if active is not None:
+                await active
+            assert task.status == QuantStatus.COMPLETED
+
+    asyncio.run(_run())
+    assert captured == {"preset": preset, "hessian_refine": False}
+
+
+def test_admin_api_list_oq_presets():
+    import asyncio
+    from omlx.admin import routes
+    from omlx.sym_block_int import _AUTO_BUDGET_BPW, PRESET_METADATA, PRESETS
+
+    resp = asyncio.run(routes.list_oq_presets(is_admin=True))
+    presets = resp["presets"]
+    assert [p["id"] for p in presets] == list(PRESETS.keys())
+    assert len(presets) == len(PRESETS) == 20
+    for item in presets:
+        meta = PRESET_METADATA[item["id"]]
+        assert item["label"] == meta["label"]
+        assert item["description"] == meta["description"]
+        assert item["target_model_type"] == meta["target_model_type"]
+        assert item["requires_calibration"] is (item["id"] in _AUTO_BUDGET_BPW)
+
+
+@requires_sym_kernels
 def test_pack_sym_weights_direct_gradient_asymmetric_gptaq_monotonic():
     """Direct-gradient asym_rhs lowers the exact GPTAQ objective without matrix inversion."""
     mx.random.seed(7)
@@ -981,6 +1096,7 @@ def test_foldable_rmsnorm_scaling_preserves_output_and_skips_high_bits():
     assert rel_err < 0.015
 
 
+@requires_sym_kernels
 def test_yaqa_fisher_knapsack_and_quantize_model_gptaq_end_to_end():
     """YAQA Fisher knapsack + 4-stage quantize_model_gptaq convert a mini decoder cleanly."""
     mx.random.seed(23)

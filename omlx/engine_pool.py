@@ -443,6 +443,7 @@ class EnginePool:
     def __init__(
         self,
         scheduler_config: SchedulerConfig | None = None,
+        single_model_mode: bool = False,
     ):
         """
         Initialize the engine pool.
@@ -480,6 +481,7 @@ class EnginePool:
         self._settings_manager: object | None = None  # Set by server
         self._cluster_registry: ClusterRegistry | None = None  # Set by server
         self._suppress_ttl: bool = False  # Suppress TTL during benchmarks
+        self.single_model_mode: bool = bool(single_model_mode)
         # Requests whose prefill already got a pooled-buffer reclaim pass.
         # Prefill continuously refills MLX's buffer cache, so the reclaim
         # rung can "succeed" marginally on every pass of a long prompt while
@@ -3069,6 +3071,14 @@ class EnginePool:
                 base_size=admission_size,
             )
             admission_kind = "local shard" if deployment is not None else "model"
+
+            if self.single_model_mode:
+                while (victim := self._find_lru_victim()) is not None:
+                    logger.info(
+                        f"Single-model mode: evicting '{victim}' before loading '{model_id}'"
+                    )
+                    await self._unload_engine(victim)
+                    unloaded_for_admission = True
 
             ceiling = self._current_ceiling()
             best_effort = False

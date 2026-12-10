@@ -102,9 +102,14 @@ omlx quantize /path/to/model ~/.omlx/models/my-model-4bpw --preset v4_4bpw --hes
 
 ## Benchmarks (Apple M5 Pro, 64 GB)
 
-**Quick guide to the columns:** **Read (Prefill)** = how fast prompts/files load (`tok/s`, higher is faster). **Type (Decode)** = streaming answer speed (`tok/s`, higher is faster). **Match (Top-1%)** = how often the quantized model picks the exact same next word as uncompressed BF16 (higher is sharper). **KL** = distribution drift vs BF16 (lower is closer to lossless).
+<p align="center">
+  <img src="docs/images/pareto_benchmarks.svg" alt="GoMLX Pareto Frontier on Apple M5 Pro" width="100%">
+</p>
 
-### `LFM3-1.7B` — GoMLX vs MLX Formats
+<details>
+<summary><b>Full Benchmark Tables &amp; Engine Speedups (Server, 128K Recall, Runtime &amp; Cache)</b></summary>
+
+#### `LFM3-1.7B` — GoMLX vs MLX Formats
 
 | Model | Match ↑ | Read (4K) ↑ | Type ↑ | Size ↓ |
 |---|---:|---:|---:|---:|
@@ -115,7 +120,7 @@ omlx quantize /path/to/model ~/.omlx/models/my-model-4bpw --preset v4_4bpw --hes
 | **GoMLX `Hybrid W6/W4`** | **96.0%** | **9,079 tok/s** (`+30%`) | **146.2 tok/s** (`+30%`) | **1.39 GB** (`-32%`) |
 | MLX `Q4` (`GS=64`) | 94.0% | 7,409 tok/s | 161.3 tok/s | 1.35 GB |
 
-### `Qwen4-35B-A3B` — 4-bpw Quality & Speed (2,040 held-out tokens)
+#### `Qwen4-35B-A3B` — 4-bpw Quality & Speed (2,040 held-out tokens)
 
 | Model | Size ↓ | KL ↓ | Match ↑ | Read ↑ | Type ↑ |
 |---|---:|---:|---:|---:|---:|
@@ -124,9 +129,6 @@ omlx quantize /path/to/model ~/.omlx/models/my-model-4bpw --preset v4_4bpw --hes
 | `oQ4h-fp16-mtp` | 36.08 GB | 0.0433 | 92.2% | 2,001 tok/s | 62.8 tok/s |
 | `oQ4e-mtp` | 35.22 GB | 0.0508 | 91.5% | 2,003 tok/s | 62.6 tok/s |
 | MLX `Q4` (`GS=64`) | 33.79 GB | 0.1229 | 85.9% | 1,761 tok/s | 66.3 tok/s |
-
-<details>
-<summary><b>More Benchmarks &amp; Engine Speedups (Server, 128K Recall, Runtime &amp; Cache)</b></summary>
 
 #### `Qwen4-35B-A3B` Live Server (64 GB M5 Pro)
 

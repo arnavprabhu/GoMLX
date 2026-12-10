@@ -489,6 +489,60 @@ class TestAnthropicCountTokensMatchesMessages:
         resp = client_with_mcp.post("/v1/messages", json={**body, "max_tokens": 16})
         assert resp.status_code == 400
         assert "Chat template error" in resp.text
-        resp = client_with_mcp.post("/v1/messages/count_tokens", json=body)
+        resp = client_with_mcp.post("/v1/messages/count_tokens", json={**body})
         assert resp.status_code == 400
         assert "Chat template error" in resp.text
+
+
+class TestResponsesToolsWithStructuredOutput:
+    """Verify /v1/responses resolves tools before structured output preparation."""
+
+    def test_responses_with_tools_and_json_schema_preserves_description_and_allows_tools(
+        self, client_with_mcp, engine
+    ):
+        resp = client_with_mcp.post(
+            "/v1/responses",
+            json={
+                "model": "test-model",
+                "input": "Check the stock price and summarize as JSON.",
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "get_stock",
+                        "description": "Look up a stock ticker",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"ticker": {"type": "string"}},
+                            "required": ["ticker"],
+                        },
+                    }
+                ],
+                "text": {
+                    "format": {
+                        "type": "json_schema",
+                        "name": "stock_summary",
+                        "description": "Final stock summary payload",
+                        "schema": {
+                            "type": "object",
+                            "properties": {"price": {"type": "number"}},
+                            "required": ["price"],
+                        },
+                        "strict": True,
+                    }
+                },
+            },
+        )
+        assert resp.status_code == 200
+        assert engine.recorded_chat_kwargs, "engine.chat was not called"
+        call = engine.recorded_chat_kwargs[-1]
+        # Tools were resolved and passed to the engine.
+        tool_names = {t["function"]["name"] for t in (call.get("tools") or [])}
+        assert "get_stock" in tool_names
+        # Fallback JSON instruction was injected with tools_available=True and description preserved.
+        assert engine.recorded_count_calls, "engine.count_chat_tokens was not called"
+        messages = engine.recorded_count_calls[-1]["messages"]
+        system_msgs = [m for m in messages if m.get("role") == "system"]
+        assert system_msgs
+        sys_text = system_msgs[0]["content"]
+        assert "Final stock summary payload" in sys_text
+        assert "tools" in sys_text.lower()

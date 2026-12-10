@@ -2031,7 +2031,7 @@ class TestCLIModelCommands:
         for cmd in ("ls", "ps", "pull", "load", "unload", "rm", "run"):
             assert cmd in result.stdout
         assert "omlx serve mlx-community/Llama-3.2-3B-Instruct-4bit" not in result.stdout
-        assert "omlx serve --model-dir ~/models --port 8000" in result.stdout
+        assert "omlx serve --model-dir ~/.omlx/models --port 8000" in result.stdout
         assert "omlx pull mlx-community/Qwen3-8B-4bit" in result.stdout
         assert "omlx ls" in result.stdout
         assert 'omlx run Qwen3-8B-4bit "Hello!"' in result.stdout
@@ -2548,4 +2548,223 @@ class TestCLIModelCommandsEndToEnd:
         assert chat_posts[-1]["messages"] == [
             {"role": "user", "content": "summarize this piped input"}
         ]
+
+
+class TestCLIQuantizeAndHelpOverhaul:
+    """Tests for top-level epilog examples, quantize help, validation, and progress."""
+
+    def test_main_help_examples_parse_without_error(self):
+        import re
+        import shlex
+
+        result = subprocess.run(
+            [sys.executable, "-m", "omlx.cli", "--help"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert result.returncode == 0
+        examples = [
+            line.strip()
+            for line in result.stdout.splitlines()
+            if re.match(r"^\s*omlx\s+", line)
+        ]
+        assert any("omlx serve --model-dir" in ex for ex in examples)
+        assert any("omlx quantize " in ex for ex in examples)
+
+        from omlx import cli
+
+        for example in examples:
+            tokens = shlex.split(example)[1:]
+            cmd = tokens[0]
+            with (
+                patch.object(sys, "argv", ["omlx", *tokens]),
+                patch.object(cli, "serve_command") as mock_serve,
+                patch.object(cli, "quantize_command", return_value=0) as mock_quant,
+                patch.object(cli, "launch_command") as mock_launch,
+                patch("omlx.cli_models.pull_command", return_value=0) as mock_pull,
+                patch("omlx.cli_models.ls_command", return_value=0) as mock_ls,
+                patch("omlx.cli_models.run_command", return_value=0) as mock_run,
+            ):
+                if cmd in ("quantize", "pull", "ls", "run"):
+                    with pytest.raises(SystemExit) as exc:
+                        cli.main()
+                    assert exc.value.code == 0
+                    {
+                        "quantize": mock_quant,
+                        "pull": mock_pull,
+                        "ls": mock_ls,
+                        "run": mock_run,
+                    }[cmd].assert_called_once()
+                else:
+                    cli.main()
+                    if cmd == "serve":
+                        mock_serve.assert_called_once()
+                    elif cmd == "launch":
+                        mock_launch.assert_called_once()
+
+    def test_quantize_help_plain_english_and_all_presets(self):
+        from omlx.sym_block_int import PRESET_METADATA, PRESETS
+
+        result = subprocess.run(
+            [sys.executable, "-m", "omlx.cli", "quantize", "--help"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert result.returncode == 0
+        out = result.stdout
+        for forbidden in (
+            "QuantizedLinear",
+            "SymBlockLinear",
+            "SwitchLinear",
+            "SymSwitchLinear",
+            "FWHT-128",
+        ):
+            assert forbidden not in out
+
+        for preset_name in PRESETS:
+            assert preset_name in out
+            assert PRESET_METADATA[preset_name]["description"] in out
+
+    def test_quantize_missing_directory_exits_nonzero_without_traceback(self, tmp_path):
+        from omlx.cli import quantize_command
+
+        missing = tmp_path / "does-not-exist"
+        args = argparse.Namespace(
+            model_path=str(missing),
+            output_dir=str(tmp_path / "out"),
+            preset="w6s",
+            no_hadamard=False,
+            no_mse_clip=False,
+            include_quantized=False,
+            quantize_experts=False,
+            hessian_refine=False,
+            streaming=False,
+            no_preserve_mtp=False,
+        )
+        code_result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "omlx.cli",
+                "quantize",
+                str(missing),
+                str(tmp_path / "out"),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert code_result.returncode != 0
+        assert "Traceback" not in code_result.stderr
+        assert "not found" in code_result.stderr.lower()
+        assert quantize_command(args) == 1
+
+    def test_quantize_missing_config_json_exits_nonzero_without_traceback(self, tmp_path):
+        src = tmp_path / "empty-model"
+        src.mkdir()
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "omlx.cli",
+                "quantize",
+                str(src),
+                str(tmp_path / "out"),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert result.returncode != 0
+        assert "Traceback" not in result.stderr
+        assert "config.json" in result.stderr
+
+    def test_quantize_command_emits_non_tty_progress_and_summary(self, tmp_path, capsys):
+        from omlx import sym_block_int
+        from omlx.cli import quantize_command
+
+        src = tmp_path / "src-model"
+        src.mkdir()
+        (src / "config.json").write_text('{"model_type": "llama"}\n')
+        out_dir = tmp_path / "out-model"
+
+        def _fake_quantize(src_dir, dst_dir, **kwargs):
+            cb = kwargs["progress_cb"]
+            assert callable(cb)
+            cb("loading", 5.0, "Loading source model...")
+            cb("calibrating", 25.0, "Calibration sample 1/4")
+            cb("quantizing", 60.0, "Packing auto_50 weights...")
+            cb("saving", 95.0, "Writing checkpoint shards...")
+            return {
+                "layers": {"layers.0.self_attn.q_proj": {"bits": 6}},
+                "switch_layers": {},
+                "hadamard": True,
+                "mse_clip": True,
+            }
+
+        args = argparse.Namespace(
+            model_path=str(src),
+            output_dir=str(out_dir),
+            preset="auto_50",
+            no_hadamard=False,
+            no_mse_clip=False,
+            include_quantized=False,
+            quantize_experts=False,
+            hessian_refine=False,
+            streaming=False,
+            no_preserve_mtp=False,
+        )
+        with (
+            patch.object(sym_block_int, "quantize_checkpoint", side_effect=_fake_quantize),
+            patch.object(sys.stdout, "isatty", return_value=False),
+        ):
+            rc = quantize_command(args)
+
+        assert rc == 0
+        captured = capsys.readouterr()
+        assert "\r" not in captured.out
+        assert "\x1b[" not in captured.out
+        lines = captured.out.strip().splitlines()
+        assert len(lines) == 5
+        assert "loading" in lines[0] and "5.0%" in lines[0]
+        assert "calibrating" in lines[1] and "25.0%" in lines[1]
+        assert "quantizing" in lines[2] and "60.0%" in lines[2]
+        assert "saving" in lines[3] and "95.0%" in lines[3]
+        assert lines[4].startswith("Quantized 1 linear + 0 switch layers")
+
+    @pytest.mark.parametrize(
+        "exc",
+        [
+            FileNotFoundError("missing shard"),
+            ValueError("No safetensors weights found"),
+            OSError("disk full"),
+        ],
+    )
+    def test_quantize_command_catches_expected_errors(self, tmp_path, capsys, exc):
+        from omlx import sym_block_int
+        from omlx.cli import quantize_command
+
+        src = tmp_path / "src-model"
+        src.mkdir()
+        (src / "config.json").write_text('{"model_type": "llama"}\n')
+        args = argparse.Namespace(
+            model_path=str(src),
+            output_dir=str(tmp_path / "out-model"),
+            preset="w6s",
+            no_hadamard=False,
+            no_mse_clip=False,
+            include_quantized=False,
+            quantize_experts=False,
+            hessian_refine=False,
+            streaming=False,
+            no_preserve_mtp=False,
+        )
+        with patch.object(sym_block_int, "quantize_checkpoint", side_effect=exc):
+            rc = quantize_command(args)
+        assert rc == 1
+        err = capsys.readouterr().err
+        assert "Traceback" not in err
+        assert str(exc) in err
 
