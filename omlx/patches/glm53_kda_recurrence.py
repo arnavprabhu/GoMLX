@@ -643,7 +643,7 @@ def _percore_kernel(tb: int, max_rows: int):
     )
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _percore_launchable(tb: int, max_rows: int, dtype, Dk: int, Dv: int, H: int, ntg: int) -> bool:
     """Whether this GPU runs the per-core kernel with ``max_rows * 8`` threads.
 

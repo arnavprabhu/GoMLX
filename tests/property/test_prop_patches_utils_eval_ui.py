@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import base64
+import importlib.util
 import json
+import plistlib
 import re
 import shutil
 import sys
@@ -12,6 +14,7 @@ import tempfile
 import tomllib
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import mlx.core as mx
 import pytest
@@ -177,6 +180,133 @@ def test_qwen35_yarn_factor_and_config_injection_invariants(
     finally:
         set_context_window(tmp_dir, None)
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+@settings(max_examples=25)
+@given(
+    global_mask=st.lists(st.booleans(), min_size=2, max_size=16).filter(
+        lambda mask: any(mask) and not all(mask)
+    ),
+    kv_format=st.sampled_from(["bf16", "int8"]),
+)
+def test_qwen4_global_attention_layer_type_parity(
+    global_mask: list[bool],
+    kv_format: str,
+) -> None:
+    from omlx.engine.splash import _kv_bytes_per_token
+    from omlx.memory_monitor import make_prefill_memory_profile
+    from omlx.model_settings import GLOBAL_ATTENTION_LAYER_TYPES
+    from omlx.oq import _global_attention_layers
+    from omlx.patches.mlx_vlm_qwen4_exp_compat import apply_mlx_vlm_qwen4_exp_compat_patch
+
+    apply_mlx_vlm_qwen4_exp_compat_patch()
+    from mlx_vlm.models.qwen4_exp.config import TextConfig
+
+    num_layers = len(global_mask)
+    expected_indices = {i for i, is_global in enumerate(global_mask) if is_global}
+    expected_qsa_count = len(expected_indices)
+    expected_normalized = [
+        "qwen_sparse_attention" if is_global else "linear_attention"
+        for is_global in global_mask
+    ]
+    first_linear_one_indexed = next(
+        i + 1 for i, is_global in enumerate(global_mask) if not is_global
+    )
+
+    kv_results: list[int] = []
+    profile_counts: list[int] = []
+    oq_indices: list[set[int]] = []
+
+    for global_kind in sorted(GLOBAL_ATTENTION_LAYER_TYPES):
+        schedule = [
+            global_kind if is_global else "linear_attention" for is_global in global_mask
+        ]
+        params = {
+            "model_type": "qwen4_exp_text",
+            "hidden_size": 32,
+            "num_hidden_layers": num_layers,
+            "num_attention_heads": 4,
+            "linear_num_value_heads": 4,
+            "linear_num_key_heads": 2,
+            "linear_key_head_dim": 8,
+            "linear_value_head_dim": 8,
+            "linear_conv_kernel_dim": 3,
+            "num_experts": 4,
+            "num_experts_per_tok": 2,
+            "shared_expert_intermediate_size": 16,
+            "moe_intermediate_size": 16,
+            "rms_norm_eps": 1e-6,
+            "vocab_size": 64,
+            "num_key_value_heads": 2,
+            "max_position_embeddings": 128,
+            "hc_count": 2,
+            "hc_lowrank": 8,
+            "head_dim": 8,
+            "layer_types": list(schedule),
+            "full_attention_interval": 4,
+            "ple_layer_ids": [first_linear_one_indexed],
+            "ple_embed_dim": 32,
+            "ple_conv_kernel_size": 3,
+            "ngram_size": 3,
+            "heads_per_ngram": 2,
+            "ngram_vocab_size_base": 17,
+            "make_ngram_vocab_size_divisible_by": 4,
+            "split_ngram_parts": 4,
+            "indexer_n_heads": 2,
+            "indexer_kv_heads": 1,
+            "indexer_head_dim": 8,
+            "indexer_budget": 8,
+            "indexer_compress_ratio": 2,
+            "eos_token_id": 1,
+            "rope_parameters": {
+                "rope_type": "default",
+                "mrope_section": [2, 1, 1],
+                "rope_theta": 10_000,
+                "partial_rotary_factor": 1.0,
+            },
+        }
+        direct = TextConfig(**params)
+        from_dict = TextConfig.from_dict(params)
+        assert direct.layer_types == expected_normalized
+        assert from_dict.layer_types == expected_normalized
+
+        profile = make_prefill_memory_profile(
+            SimpleNamespace(
+                model_type="qwen4_exp",
+                num_hidden_layers=num_layers,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                head_dim=8,
+                indexer_n_heads=2,
+                indexer_head_dim=8,
+                indexer_budget=8,
+                indexer_compress_ratio=2,
+                full_attention_interval=4,
+                layer_types=schedule,
+            ),
+            compute_dtype_size=2,
+        )
+        assert profile is not None
+        profile_counts.append(profile.qsa_layers)
+
+        kv_results.append(
+            _kv_bytes_per_token(
+                {
+                    "model_type": "qwen4_exp_text",
+                    "num_hidden_layers": num_layers,
+                    "full_attention_interval": 4,
+                    "num_key_value_heads": 2,
+                    "head_dim": 8,
+                    "layer_types": schedule,
+                },
+                kv_format,
+            )
+        )
+        oq_indices.append(_global_attention_layers({"layer_types": schedule}))
+
+    assert profile_counts == [expected_qsa_count] * len(GLOBAL_ATTENTION_LAYER_TYPES)
+    assert len(set(kv_results)) == 1
+    assert all(indices == expected_indices for indices in oq_indices)
 
 
 # ---------------------------------------------------------------------------
@@ -538,6 +668,51 @@ def test_macos_update_channel_normalization_and_updater_sources(
     assert "RENAME_SWAP" in installer_swift
 
 
+@settings(max_examples=25)
+@given(
+    year=st.integers(min_value=2000, max_value=2099),
+    month=st.integers(min_value=1, max_value=12),
+    day=st.integers(min_value=1, max_value=28),
+    hour=st.integers(min_value=0, max_value=23),
+    minute=st.integers(min_value=0, max_value=59),
+    second=st.integers(min_value=0, max_value=59),
+    decoy=st.sampled_from([
+        "old",
+        "2025-pre-upgrade",
+        "2026-12-6-143015",
+        "2026-12-06-143015.log",
+        "2026-12-06-14301",
+        "2026-12-06-1430159",
+        "backup-2026-12-06-143015",
+    ]),
+)
+def test_macos_server_log_rotation_sources_and_timestamp_regex_invariants(
+    year: int,
+    month: int,
+    day: int,
+    hour: int,
+    minute: int,
+    second: int,
+    decoy: str,
+) -> None:
+    server_swift = (
+        _REPO_ROOT / "apps/omlx-mac/Sources/Server/ServerProcess.swift"
+    ).read_text(encoding="utf-8")
+    rotate_call_idx = server_swift.find("ServerLogRotation.rotateIfNeeded(at: logURL)")
+    create_call_idx = server_swift.find("createFile(atPath: logURL.path")
+    assert rotate_call_idx > 0
+    assert create_call_idx > rotate_call_idx
+    assert "static let archiveLimit = 7" in server_swift
+    assert "guard size > 0 else { return }" in server_swift
+
+    pattern_match = re.search(r'pattern:\s*"([^"]+)"', server_swift)
+    assert pattern_match is not None
+    stamp_re = re.compile(pattern_match.group(1))
+    valid_stamp = f"{year:04d}-{month:02d}-{day:02d}-{hour:02d}{minute:02d}{second:02d}"
+    assert stamp_re.match(valid_stamp) is not None
+    assert stamp_re.match(decoy) is None
+
+
 # ---------------------------------------------------------------------------
 # Family 13.3: Packaging, Build, Bundle & Dependency Constraints
 # ---------------------------------------------------------------------------
@@ -560,6 +735,84 @@ def test_packaging_pyproject_venvstacks_and_formula_consistency(dep_idx: int) ->
     assert venvstacks["runtimes"][0]["python_implementation"].startswith("cpython@3.11")
     assert "macosx_arm64" in venvstacks["frameworks"][0]["platforms"]
     assert "class Omlx" in formula_text
+
+
+@settings(max_examples=20)
+@given(
+    current_major=st.integers(min_value=13, max_value=26),
+    current_minor=st.integers(min_value=0, max_value=6),
+    mlx_tags=st.lists(
+        st.tuples(
+            st.integers(min_value=13, max_value=28),
+            st.integers(min_value=0, max_value=6),
+        ),
+        min_size=1,
+        max_size=3,
+    ),
+    metal_tags=st.lists(
+        st.tuples(
+            st.integers(min_value=13, max_value=28),
+            st.integers(min_value=0, max_value=6),
+        ),
+        min_size=1,
+        max_size=3,
+    ),
+)
+def test_sync_bundle_min_macos_version_monotonic_ceiling_invariants(
+    current_major: int,
+    current_minor: int,
+    mlx_tags: list[tuple[int, int]],
+    metal_tags: list[tuple[int, int]],
+) -> None:
+    build_path = _REPO_ROOT / "packaging/build.py"
+    spec = importlib.util.spec_from_file_location("omlx_packaging_build", build_path)
+    assert spec is not None and spec.loader is not None
+    build_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(build_mod)
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="omlx_prop_min_macos_"))
+    try:
+        for dist_name, prefix, tags in (
+            ("mlx-0.32.5", "cp311-cp311", mlx_tags),
+            ("mlx_metal-0.32.5", "py3-none", metal_tags),
+        ):
+            dist_info = tmp_dir / f"{dist_name}.dist-info"
+            dist_info.mkdir()
+            tag_lines = "\n".join(
+                f"Tag: {prefix}-macosx_{maj}_{mn}_arm64" for maj, mn in tags
+            )
+            (dist_info / "WHEEL").write_text(
+                f"Wheel-Version: 1.0\n{tag_lines}\n", encoding="utf-8"
+            )
+        info_plist = tmp_dir / "Info.plist"
+        current_str = f"{current_major}.{current_minor}"
+        info_plist.write_bytes(plistlib.dumps({"LSMinimumSystemVersion": current_str}))
+
+        def _fake_plistbuddy(cmd: list[str], **_kwargs: object) -> SimpleNamespace:
+            assert cmd[0] == "/usr/libexec/PlistBuddy"
+            assert cmd[1] == "-c"
+            assert cmd[2].startswith("Set :LSMinimumSystemVersion ")
+            new_ver = cmd[2].split(" ", 2)[2]
+            plist_path = Path(cmd[3])
+            data = plistlib.loads(plist_path.read_bytes())
+            data["LSMinimumSystemVersion"] = new_ver
+            plist_path.write_bytes(plistlib.dumps(data))
+            return SimpleNamespace(returncode=0)
+
+        with patch.object(build_mod.subprocess, "run", side_effect=_fake_plistbuddy):
+            resolved = build_mod.sync_bundle_min_macos_version(info_plist, tmp_dir)
+
+        expected_tuple = max(
+            (current_major, current_minor),
+            min(mlx_tags),
+            min(metal_tags),
+        )
+        expected_str = f"{expected_tuple[0]}.{expected_tuple[1]}"
+        assert resolved == expected_str
+        assert plistlib.loads(info_plist.read_bytes())["LSMinimumSystemVersion"] == expected_str
+        assert tuple(int(p) for p in resolved.split(".")) >= (current_major, current_minor)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------

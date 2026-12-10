@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from functools import lru_cache
+from functools import cache
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -80,7 +80,7 @@ def _gather_sort(x, indices):
     return x[row_map], indices, inv_order
 
 
-@lru_cache(maxsize=None)
+@cache
 def _mxfp4_block_builder(num_experts: int, bm: int):
     source = r"""
         const uint expert = thread_index_in_threadgroup;

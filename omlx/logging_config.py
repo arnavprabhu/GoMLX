@@ -12,7 +12,6 @@ This module provides centralized logging configuration with support for:
 
 import logging
 import os
-import sys
 from contextvars import ContextVar
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
@@ -41,7 +40,7 @@ class AdminStatsAccessFilter(logging.Filter):
 
     def filter(self, record: logging.LogRecord) -> bool:
         msg = record.getMessage()
-        if "/admin/api/stats" in msg or "/admin/api/usage" in msg:
+        if "/admin/api/stats" in msg or "/admin/api/activity" in msg or "/admin/api/usage" in msg:
             return False
         if "/admin/api/login" in msg:
             return False

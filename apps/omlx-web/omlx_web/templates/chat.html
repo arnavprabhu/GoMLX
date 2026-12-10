@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% import "components/ui.html" as ui %}
 
 {% block title %}{{ t('chat.title') }}{% endblock %}
 
@@ -201,6 +202,162 @@
         border: 1px solid var(--border-faint);
         border-radius: 16px;
         max-width: 768px;
+    }
+
+    .chat-error-card {
+        background: var(--danger-soft);
+        border: 1px solid var(--danger-line);
+        border-radius: 14px;
+        max-width: 768px;
+        padding: 16px 20px;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+    }
+
+    .chat-error-card-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        flex-wrap: wrap;
+    }
+
+    .chat-error-card-title {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        font-size: 14px;
+        font-weight: 600;
+        color: var(--danger-text);
+    }
+
+    .chat-error-card-icon {
+        color: var(--danger);
+        flex-shrink: 0;
+    }
+
+    .chat-error-card-meta {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+    }
+
+    .chat-error-card-model {
+        font-size: 12px;
+        font-weight: 500;
+        color: var(--text-secondary);
+    }
+
+    .chat-error-card-badge {
+        display: inline-flex;
+        align-items: center;
+        padding: 2px 8px;
+        border-radius: 6px;
+        font-size: 11px;
+        font-weight: 500;
+        line-height: 16px;
+        background: rgb(var(--palette-red-500) / 0.12);
+        border: 1px solid var(--danger-line);
+        color: var(--danger-text);
+    }
+
+    .chat-error-card-message {
+        margin: 0;
+        font-size: 14px;
+        line-height: 1.55;
+        color: var(--danger-text);
+        word-break: break-word;
+    }
+
+    .chat-error-card-details {
+        margin: 0;
+        border-radius: 8px;
+        background: var(--bg-primary);
+        border: 1px solid var(--danger-line);
+        padding: 8px 12px;
+        font-size: 12px;
+        line-height: 1.5;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        color: var(--text-secondary);
+        overflow-x: auto;
+        white-space: pre-wrap;
+        word-break: break-word;
+        max-height: 240px;
+        overflow-y: auto;
+    }
+
+    .chat-error-card-actions {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 10px;
+        padding-top: 2px;
+    }
+
+    .chat-error-btn-retry {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 6px 14px;
+        border-radius: 8px;
+        border: none;
+        background: var(--btn-primary);
+        color: var(--btn-primary-text);
+        font-size: 13px;
+        font-weight: 500;
+        cursor: pointer;
+        transition: opacity 0.15s ease, background 0.15s ease;
+    }
+
+    .chat-error-btn-retry:hover:not(:disabled) {
+        background: var(--btn-primary-hover);
+    }
+
+    .chat-error-btn-retry:disabled {
+        opacity: 0.45;
+        cursor: not-allowed;
+    }
+
+    .chat-error-btn-dismiss {
+        display: inline-flex;
+        align-items: center;
+        padding: 6px 14px;
+        border-radius: 8px;
+        border: 1px solid var(--border-normal);
+        background: var(--bg-primary);
+        color: var(--text-primary);
+        font-size: 13px;
+        font-weight: 500;
+        cursor: pointer;
+        transition: background 0.15s ease;
+    }
+
+    .chat-error-btn-dismiss:hover:not(:disabled) {
+        background: var(--bg-tertiary);
+    }
+
+    .chat-error-btn-dismiss:disabled {
+        opacity: 0.5;
+        cursor: not-allowed;
+    }
+
+    .chat-error-btn-details {
+        display: inline-flex;
+        align-items: center;
+        padding: 4px 6px;
+        border: none;
+        background: transparent;
+        color: var(--text-secondary);
+        font-size: 12px;
+        font-weight: 500;
+        cursor: pointer;
+        transition: color 0.15s ease;
+    }
+
+    .chat-error-btn-details:hover {
+        color: var(--text-primary);
     }
 
     .message-header {
@@ -575,8 +732,34 @@
         transition: all 0.15s;
     }
 
-    .user-message:hover .user-message-actions {
+    .user-message:hover .user-message-actions,
+    .user-message-actions.user-message-actions--visible {
         opacity: 1;
+    }
+
+    .user-message-resend-btn {
+        height: 28px;
+        padding: 0 10px;
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        border-radius: 6px;
+        border: 1px solid var(--border-normal);
+        background: var(--bg-primary);
+        color: var(--text-primary);
+        font-size: 12px;
+        font-weight: 500;
+        cursor: pointer;
+        transition: background 0.15s ease, color 0.15s ease;
+    }
+
+    .user-message-resend-btn:hover:not(:disabled) {
+        background: var(--bg-tertiary);
+    }
+
+    .user-message-resend-btn:disabled {
+        opacity: 0.5;
+        cursor: not-allowed;
     }
 
     .user-message-action-btn:hover {
@@ -780,6 +963,13 @@
     .composer-pill--active,
     .composer-pill--active:hover {
         color: var(--timeline-accent);
+    }
+
+    .composer-pill--muted {
+        height: auto;
+        padding: 0.25rem 0.625rem;
+        color: var(--text-tertiary);
+        cursor: default;
     }
 
     .composer-toolbar,
@@ -990,11 +1180,6 @@
     .reasoning-slider-label.is-current {
         font-weight: 600;
         color: var(--text-primary);
-    }
-
-    /* API Key Modal */
-    .api-key-modal.hidden {
-        display: none;
     }
 
     /* Drag and drop state */
@@ -1215,28 +1400,35 @@
 <div class="chat-shell flex overflow-hidden" x-data="chatApp()"
     @keydown.window="handleGlobalKeydown($event)">
     <!-- API Key Modal -->
-    <div class="api-key-modal fixed inset-0 bg-black/50 flex items-center justify-center z-[1000]"
-        :class="{ 'hidden': apiKeySet }" x-cloak>
-        <div class="bg-surface rounded-2xl p-8 max-w-[400px] w-[90%] shadow-2xl">
-            <h2 class="text-xl font-bold mb-2">{{ t('login.login.label_api_key') }}</h2>
-            <p class="text-sm text-fg-tertiary mb-4">{{ t('chat.api_key_prompt') }}</p>
-            <input type="password" x-model="apiKeyInput" @keydown.enter="saveApiKey"
-                placeholder="{{ t('chat.api_key_placeholder') }}"
-                class="w-full px-4 py-3 border border-line rounded-xl mb-4 focus:outline-none focus:border-line-strong"
-                style="background: var(--bg-primary); color: var(--text-primary);">
-            <button @click="saveApiKey"
-                class="w-full bg-accent text-accent-fg px-6 py-3 rounded-xl font-medium transition-all hover:bg-accent-hover disabled:opacity-50 disabled:cursor-not-allowed"
-                :disabled="!apiKeyInput.trim()">
-                {{ t('chat.api_key_continue') }}
-            </button>
+    {% call ui.modal_dialog('!apiKeySet && !apiKeyDismissed', 'apiKeyDismissed = true', aria_labelledby='api-key-modal-title', z_cls='z-[1000]') %}
+        <div class="flex min-h-full items-center justify-center p-4">
+            <div class="relative bg-surface rounded-2xl p-8 max-w-[400px] w-[90%] shadow-2xl" @click.stop>
+                <h2 id="api-key-modal-title" class="text-xl font-bold mb-2">{{ t('login.login.label_api_key') }}</h2>
+                <p class="text-sm text-fg-tertiary mb-4">{{ t('chat.api_key_prompt') }}</p>
+                <div x-show="apiKeyError" x-cloak role="alert"
+                    class="mb-4 px-3.5 py-2.5 rounded-xl border text-sm"
+                    style="background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text);"
+                    x-text="apiKeyError"></div>
+                <input type="password" x-model="apiKeyInput" @input="apiKeyError = ''" autofocus @keydown.enter="saveApiKey"
+                    aria-label="{{ t('login.login.label_api_key') }}"
+                    placeholder="{{ t('chat.api_key_placeholder') }}"
+                    class="w-full px-4 py-3 border border-line rounded-xl mb-4 focus:outline-none focus:border-line-strong"
+                    style="background: var(--bg-primary); color: var(--text-primary);">
+                <button type="button" @click="saveApiKey"
+                    class="w-full bg-accent text-accent-fg px-6 py-3 rounded-xl font-medium transition-all hover:bg-accent-hover disabled:opacity-50 disabled:cursor-not-allowed"
+                    :disabled="!apiKeyInput.trim()">
+                    {{ t('chat.api_key_continue') }}
+                </button>
+            </div>
         </div>
-    </div>
+    {% endcall %}
 
     <!-- Sidebar Overlay (mobile) -->
     <div class="sidebar-overlay" :class="{ 'hidden': !sidebarOpen }" @click="sidebarOpen = false" x-cloak></div>
 
     <!-- Sidebar -->
-    <div class="sidebar-width h-full bg-surface border-r border-line flex flex-col sidebar-transition"
+    <nav aria-label="{{ t('chat.sidebar_nav_label') }}"
+        class="sidebar-width h-full bg-surface border-r border-line flex flex-col sidebar-transition"
         :class="{ 'sidebar-hidden': !sidebarOpen }">
         <!-- Sidebar Header -->
         <div class="p-4 border-b border-line flex-shrink-0">
@@ -1248,10 +1440,10 @@
                         <img x-show="activeTheme === 'dark'" src="/admin/static/navbar-logo-dark.svg" alt="oMLX"
                             class="w-[30px] h-[30px]" x-cloak>
                     </a>
-                    <div class="flex flex-col gap-0">
-                        <a href="/admin/dashboard" class="font-semibold leading-tight" title="{{ t('chat.go_to_admin') }}">{{ t('chat.brand') }}</a>
+                    <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                        <a href="/admin/dashboard" class="inline-flex items-center min-h-6 min-w-6 font-semibold leading-tight" title="{{ t('chat.go_to_admin') }}">{{ t('chat.brand') }}</a>
                         <a :href="updateAvailable && releaseUrl ? releaseUrl : 'https://github.com/jundot/omlx'" target="_blank"
-                           class="relative text-caption leading-none hover:opacity-80 transition-opacity"
+                           class="relative inline-flex items-center min-h-6 min-w-6 text-caption leading-none hover:opacity-80 transition-opacity"
                            style="color: var(--text-muted);"
                            @mouseenter="versionHover = true" @mouseleave="versionHover = false">
                             v{{ version }}
@@ -1285,11 +1477,12 @@
             <div x-show="chatHistory.length > 0" class="relative">
                 <i data-lucide="search" class="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" style="color: var(--text-tertiary);"></i>
                 <input type="text" x-model="chatSearchQuery" :placeholder="window.t('chat.search_chats_placeholder')"
+                    aria-label="{{ t('chat.search_chats_placeholder') }}"
                     x-ref="chatSearchInput"
                     class="w-full pl-9 pr-9 py-1.5 text-xs border border-line rounded-lg bg-surface-muted focus:outline-none focus:border-line-strong"
                     style="color: var(--text-primary);">
                 <button x-show="chatSearchQuery" @click="chatSearchQuery = ''"
-                    class="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 rounded hover:bg-surface-alt"
+                    class="absolute right-1.5 top-1/2 -translate-y-1/2 min-w-6 min-h-6 flex items-center justify-center p-0.5 rounded hover:bg-surface-alt"
                     :title="window.t('chat.clear_search')">
                     <i data-lucide="x" class="w-3 h-3" style="color: var(--text-tertiary);"></i>
                 </button>
@@ -1307,25 +1500,29 @@
                 <div class="group flex items-center gap-2 px-3 py-1.5 rounded-lg hover:bg-surface-muted mb-0.5"
                     :class="{ 'bg-surface-muted': currentChatId === chat.id }">
                     <button type="button" x-show="isChatStreaming(chat.id)" @click="stopChatStreaming(chat.id)"
-                        class="w-2 h-2 rounded-full flex-shrink-0 animate-pulse p-0 border-0 cursor-pointer"
-                        style="background: var(--timeline-accent);" title="{{ t('chat.stop_generating_tooltip') }}"
-                        aria-label="{{ t('chat.stop_generating_tooltip') }}"></button>
+                        class="min-w-6 min-h-6 flex items-center justify-center rounded-full flex-shrink-0 p-0 border-0 cursor-pointer hover:bg-surface-alt"
+                        title="{{ t('chat.stop_generating_tooltip') }}"
+                        aria-label="{{ t('chat.stop_generating_tooltip') }}">
+                        <span aria-hidden="true" class="w-2 h-2 rounded-full animate-pulse"
+                            style="background: var(--timeline-accent);"></span>
+                    </button>
                     <template x-if="renamingChatId === chat.id">
                         <div class="flex items-center gap-1 flex-1 min-w-0">
                             <input x-model="renameDraft" x-ref="renameInput"
+                                aria-label="{{ t('chat.rename_tooltip') }}"
                                 @keydown.enter.prevent="saveRenamedChat(chat.id)"
                                 @keydown.escape.prevent="cancelRenamingChat()"
                                 class="flex-1 min-w-0 text-sm px-2 py-1 rounded-md border border-line focus:outline-none focus:border-line-strong"
                                 style="background: var(--bg-primary); color: var(--text-primary);"
                                 x-init="$nextTick(() => { $el.focus(); $el.select(); })">
                             <button type="button" @click="saveRenamedChat(chat.id)"
-                                class="p-1 hover:bg-surface-alt rounded transition-colors"
+                                class="min-w-6 min-h-6 flex items-center justify-center p-1 hover:bg-surface-alt rounded transition-colors"
                                 :title="window.t('chat.rename_save_tooltip')"
                                 :aria-label="window.t('chat.rename_save_tooltip')">
                                 <i data-lucide="check" class="w-3 h-3" style="color: var(--success, rgb(var(--palette-green-600)));"></i>
                             </button>
                             <button type="button" @click="cancelRenamingChat()"
-                                class="p-1 hover:bg-surface-alt rounded transition-colors"
+                                class="min-w-6 min-h-6 flex items-center justify-center p-1 hover:bg-surface-alt rounded transition-colors"
                                 :title="window.t('chat.rename_cancel_tooltip')"
                                 :aria-label="window.t('chat.rename_cancel_tooltip')">
                                 <i data-lucide="x" class="w-3 h-3" style="color: var(--text-muted);"></i>
@@ -1333,7 +1530,7 @@
                         </div>
                     </template>
                     <template x-if="renamingChatId !== chat.id">
-                        <div class="flex items-center gap-0 flex-1 min-w-0">
+                        <div class="flex items-center gap-1 flex-1 min-w-0">
                             <button type="button" @click="loadChat(chat.id)"
                                 :aria-current="currentChatId === chat.id ? 'page' : null"
                                 class="flex items-center gap-0 flex-1 min-w-0 text-left bg-transparent border-0 p-0 cursor-pointer rounded">
@@ -1344,7 +1541,7 @@
                                     x-text="displayChatTitle(chat)"></span>
                             </button>
                             <button type="button" @click="togglePinChat(chat.id)"
-                                class="p-1 hover:bg-surface-alt rounded transition-opacity"
+                                class="min-w-6 min-h-6 flex items-center justify-center p-1 hover:bg-surface-alt rounded transition-opacity"
                                 :class="chat.pinned ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'"
                                 :title="chat.pinned ? window.t('chat.unpin_chat') : window.t('chat.pin_chat')"
                                 :aria-label="chat.pinned ? window.t('chat.unpin_chat') : window.t('chat.pin_chat')">
@@ -1355,7 +1552,7 @@
                                 @click.outside="if (chatMenuId === chat.id) chatMenuId = null"
                                 @keydown.escape="if (chatMenuId === chat.id) { chatMenuId = null; $event.stopPropagation(); }">
                                 <button type="button" @click="toggleChatMenu(chat.id, $el)"
-                                    class="p-1 hover:bg-surface-alt rounded transition-opacity"
+                                    class="min-w-6 min-h-6 flex items-center justify-center p-1 hover:bg-surface-alt rounded transition-opacity"
                                     :class="chatMenuId === chat.id ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'"
                                     title="{{ t('chat.more_actions_tooltip') }}" aria-label="{{ t('chat.more_actions_tooltip') }}"
                                     :aria-expanded="chatMenuId === chat.id ? 'true' : 'false'">
@@ -1386,16 +1583,17 @@
 
         <!-- Sidebar Footer -->
         <div class="p-2 border-t border-line flex-shrink-0">
-            <button @click="showChatSettingsModal = true"
+            <button type="button" @click="rightSidebarTab = 'chat'; openRightDrawer()"
                 class="w-full flex items-center gap-1.5 px-2 py-1 text-xs text-fg-tertiary hover:bg-surface-muted rounded">
                 <i data-lucide="settings" class="w-3 h-3"></i>
                 {{ t('chat.chat_settings') }}
             </button>
         </div>
-    </div>
+    </nav>
 
     <!-- Main Content -->
-    <div class="flex-1 flex flex-col bg-surface overflow-hidden min-w-0 relative">
+    <main id="main-content" tabindex="-1" class="flex-1 flex flex-col bg-surface overflow-hidden min-w-0 relative focus:outline-none">
+        <h1 class="sr-only" x-text="activeChatHeading()">{{ t('chat.welcome_heading') }}</h1>
         <!-- Floating Sidebar Toggles -->
         <button @click="sidebarOpen = true"
             class="absolute p-1.5 bg-surface hover:bg-surface-muted rounded-lg border border-line z-[100] shadow-sm"
@@ -1404,11 +1602,12 @@
             <i data-lucide="menu" class="w-5 h-5"></i>
         </button>
 
-        <button @click="openRightDrawer()" class="absolute p-1.5 bg-surface hover:bg-surface-muted rounded-lg border border-line z-[100] shadow-sm"
+        <button type="button" @click="openRightDrawer()" class="absolute p-1.5 bg-surface hover:bg-surface-muted rounded-lg border border-line z-[100] shadow-sm"
             style="top: 1rem; right: 1rem; color: var(--text-primary);"
             :title="window.t('chat.show_settings_tooltip')"
+            :aria-label="window.t('chat.show_settings_tooltip')"
             x-show="showRightToggle">
-            <i data-lucide="settings" class="w-5 h-5"></i>
+            <i data-lucide="panel-right" class="w-5 h-5"></i>
         </button>
 
         <button @click="toggleTemporaryChat()" :disabled="messages.length > 0"
@@ -1435,21 +1634,50 @@
                 <span class="max-md:hidden">{{ t('chat.temporary_chat_notice') }}</span>
             </div>
             <!-- Messages Container -->
-            <div class="absolute inset-0 overflow-y-auto overflow-x-hidden custom-scrollbar" id="messagesContainer">
+            <div class="absolute inset-0 overflow-y-auto overflow-x-hidden custom-scrollbar" id="messagesContainer"
+                 role="log" aria-live="off" aria-label="{{ t('chat.messages_log_label') }}">
             <!-- Welcome Screen -->
             <div x-show="messages.length === 0" class="h-full flex items-center justify-center" x-cloak>
-                <div class="text-center max-w-lg px-4">
-                    <div class="flex items-center justify-center gap-3 mb-4">
+                <div class="text-center max-w-lg w-full px-4">
+                    <div class="flex items-center justify-center gap-3 mb-5">
                         <img x-show="activeTheme === 'light'" src="/admin/static/navbar-logo-light.svg" alt="oMLX"
                             class="w-[60px] h-[60px]">
                         <img x-show="activeTheme === 'dark'" src="/admin/static/navbar-logo-dark.svg" alt="oMLX"
                             class="w-[60px] h-[60px]" x-cloak>
-                        <h1 class="text-2xl font-bold">{{ t('chat.welcome_heading') }}</h1>
+                        <h2 class="text-2xl font-bold">{{ t('chat.welcome_heading') }}</h2>
                     </div>
-                    <p class="text-fg-tertiary mb-6 whitespace-pre-line">{{ t('chat.welcome_description') }}</p>
-                    <div class="p-4 bg-surface-alt rounded-xl text-sm text-fg-secondary">
-                        <i data-lucide="shield-check" class="w-4 h-4 inline mr-1"></i>
-                        {{ t('chat.welcome_privacy') }}
+                    <!-- Diagnostic empty or error state when no chat models loaded -->
+                    <div x-show="modelsLoadState === 'empty' || modelsLoadState === 'error'" x-cloak
+                        class="w-full max-w-[460px] mx-auto bg-surface-alt border border-line rounded-xl p-6 flex flex-col items-center text-center"
+                        role="status">
+                        <div class="w-10 h-10 rounded-lg bg-surface border border-line flex items-center justify-center mb-3.5 text-fg-secondary">
+                            <i x-show="modelsLoadState === 'empty'" data-lucide="package" class="w-5 h-5"></i>
+                            <i x-show="modelsLoadState === 'error'" data-lucide="alert-circle" class="w-5 h-5" style="color: var(--danger-text);"></i>
+                        </div>
+                        <h2 class="text-base font-semibold mb-1.5" style="color: var(--text-primary);"
+                            x-text="modelsLoadState === 'error' ? window.t('chat.models_error_title') : window.t('chat.models_empty_title')"></h2>
+                        <p class="text-sm text-fg-secondary mb-5"
+                            x-text="modelsLoadState === 'error'
+                                ? (modelsLoadError || window.t('chat.models_error_description'))
+                                : (hasOnlyNonChatModels ? window.t('chat.models_empty_non_chat_description') : window.t('chat.models_empty_description'))"></p>
+                        <div class="flex items-center justify-center gap-2.5 flex-wrap">
+                            <a href="/admin/dashboard?tab=models&modelsTab=downloader"
+                                class="inline-flex items-center justify-center bg-accent text-accent-fg hover:bg-accent-hover rounded-lg px-4 py-2 text-sm font-medium transition-colors">
+                                {{ t('chat.models_open_models') }}
+                            </a>
+                            <button type="button" @click="retryLoadModels()" :disabled="modelsLoadState === 'loading'"
+                                class="inline-flex items-center justify-center bg-surface text-fg border border-line hover:bg-surface-muted rounded-lg px-4 py-2 text-sm font-medium transition-colors disabled:opacity-50">
+                                {{ t('chat.models_retry') }}
+                            </button>
+                        </div>
+                    </div>
+                    <!-- Default welcome copy when models are ready or loading -->
+                    <div x-show="modelsLoadState !== 'empty' && modelsLoadState !== 'error'">
+                        <p class="text-fg-tertiary mb-6 whitespace-pre-line">{{ t('chat.welcome_description') }}</p>
+                        <div class="p-4 bg-surface-alt rounded-xl text-sm text-fg-secondary">
+                            <i data-lucide="shield-check" class="w-4 h-4 inline mr-1"></i>
+                            {{ t('chat.welcome_privacy') }}
+                        </div>
                     </div>
                 </div>
             </div>
@@ -1462,7 +1690,17 @@
                         <!-- User Message -->
                         <div x-show="msg.role === 'user'" class="flex justify-end">
                             <div class="user-message" :class="{ 'is-editing': editingIndex === index }">
-                                <div x-show="editingIndex !== index" class="user-message-actions" x-data="{ contextOpen: false }">
+                                <div x-show="editingIndex !== index" class="user-message-actions"
+                                    :class="{ 'user-message-actions--visible': canResendUserMessage(index) }"
+                                    x-data="{ contextOpen: false }">
+                                    <button x-show="canResendUserMessage(index)"
+                                        @click="resendUserMessage(index)"
+                                        type="button"
+                                        class="user-message-resend-btn"
+                                        title="{{ t('chat.resend_tooltip') }}">
+                                        <i data-lucide="rotate-cw" class="w-3.5 h-3.5"></i>
+                                        <span>{{ t('chat.resend') }}</span>
+                                    </button>
                                     <button @click="copyMessage(msg.content)" class="user-message-action-btn"
                                         title="{{ t('chat.copy_tooltip') }}">
                                         <i data-lucide="copy" class="w-4 h-4"></i>
@@ -1590,6 +1828,7 @@
                                             </template>
                                         </div>
                                         <textarea x-model="editContent"
+                                            aria-label="{{ t('chat.input_placeholder') }}"
                                             @keydown.enter.ctrl="if (!$event.isComposing && $event.keyCode !== 229) saveEdit(index)"
                                             @keydown.escape="cancelEdit" class="inline-edit-textarea"
                                             x-init="$nextTick(() => { $el.focus(); $el.setSelectionRange($el.value.length, $el.value.length); })"></textarea>
@@ -1699,8 +1938,10 @@
                                         class="text-sm hover:underline break-all" style="color: var(--text-primary);"
                                         x-text="msg._web?.url"></a>
                                 </div>
-                                <div x-show="msg._web && !msg._web.ok" class="mt-1.5 text-xs"
-                                    style="color: var(--text-danger);" x-text="msg._web?.error"></div>
+                                <div role="alert" aria-live="assertive" aria-atomic="true">
+                                    <div x-show="msg._web && !msg._web.ok" class="mt-1.5 text-xs"
+                                        style="color: var(--text-danger);" x-text="msg._web?.error"></div>
+                                </div>
                             </div>
                         </div>
 
@@ -1727,7 +1968,7 @@
                         </div>
 
                         <!-- Assistant Message -->
-                        <div x-show="msg.role === 'assistant' && !msg._toolRound && msg._ui !== false" class="assistant-message">
+                        <div x-show="msg.role === 'assistant' && !msg._toolRound && msg._ui !== false && (!msg._error || hasPartialAssistantContent(msg))" class="assistant-message">
                             <div class="message-header">
                                 <div class="flex items-center gap-2 text-sm font-medium"
                                     style="color: var(--text-primary);">
@@ -1822,6 +2063,50 @@
                             <div class="message-body markdown-content" data-math-pending="true"
                                 :data-math-version="typeof msg.content === 'string' ? String(msg.content.length) : '0'"
                                 x-html="renderMarkdown(msg.content)"></div>
+                        </div>
+
+                        <!-- Inline Error Card -->
+                        <div x-show="msg.role === 'assistant' && !msg._toolRound && msg._ui !== false && Boolean(msg._error)"
+                            x-data="{ detailsOpen: false }"
+                            class="chat-error-card"
+                            :class="{ 'mt-3': hasPartialAssistantContent(msg) }"
+                            role="alert">
+                            <div class="chat-error-card-header">
+                                <div class="chat-error-card-title">
+                                    <i data-lucide="alert-circle" class="w-4 h-4 chat-error-card-icon"></i>
+                                    <span>{{ t('chat.error_card.title') }}</span>
+                                </div>
+                                <div class="chat-error-card-meta">
+                                    <span class="chat-error-card-model" x-text="variantModelLabel(msg)"></span>
+                                    <span x-show="errorBadgeLabel(msg._error)"
+                                        class="chat-error-card-badge"
+                                        x-text="errorBadgeLabel(msg._error)"></span>
+                                </div>
+                            </div>
+                            <p class="chat-error-card-message" x-text="msg._error?.message || ''"></p>
+                            <pre x-show="detailsOpen && msg._error?.raw" class="chat-error-card-details" x-text="msg._error?.raw || ''"></pre>
+                            <div class="chat-error-card-actions">
+                                <button type="button"
+                                    class="chat-error-btn-retry"
+                                    :disabled="Boolean(msg._transcription) || isCurrentChatStreaming()"
+                                    :title="msg._transcription ? window.t('chat.error_card.retry_disabled_audio') : window.t('chat.error_card.retry')"
+                                    @click="retryFailedMessage(index)">
+                                    <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>
+                                    <span>{{ t('chat.error_card.retry') }}</span>
+                                </button>
+                                <button type="button"
+                                    class="chat-error-btn-dismiss"
+                                    :disabled="isCurrentChatStreaming()"
+                                    @click="dismissErrorMessage(index)">
+                                    {{ t('chat.error_card.dismiss') }}
+                                </button>
+                                <button type="button"
+                                    x-show="Boolean(msg._error?.raw)"
+                                    class="chat-error-btn-details"
+                                    @click="detailsOpen = !detailsOpen"
+                                    x-text="detailsOpen ? window.t('chat.error_card.hide_details') : window.t('chat.error_card.show_details')">
+                                </button>
+                            </div>
                         </div>
                     </div>
                 </template>
@@ -1930,9 +2215,11 @@
                             <div class="thinking-content markdown-content thinking-markdown"
                                 :class="{ collapsed: !currentStream()?.streamingThinkingOpen }" data-math-pending="true"
                                 :data-math-version="String((currentStream()?.streamingThinking || '').length)"
+                                aria-live="off"
                                 x-html="renderMarkdown(currentStream()?.streamingThinking || '')"></div>
                         </div>
                         <div x-show="currentStream()?.streamingContent" class="markdown-content" x-ref="streamingOutput"
+                            aria-live="off"
                             x-effect="currentStream()?.isStreaming && updateStreamingDOM(currentStream()?.streamingContent)"></div>
                     </div>
                 </div>
@@ -1988,18 +2275,23 @@
                     @dragleave.prevent="isDragOver = false" @drop.prevent="isDragOver = false; handleDrop($event)">
                     <!-- Hidden file input for image upload (multiple) -->
                     <input type="file" id="imageInput" accept="image/*" multiple x-ref="imageInput"
+                        aria-label="{{ t('chat.upload_image') }}"
                         @change="handleImageSelect($event)" class="hidden">
                     <input type="file" id="documentInput" accept=".pdf,.docx,.pptx,.txt,.md,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.presentationml.presentation,text/plain,text/markdown,text/x-markdown" multiple x-ref="documentInput"
+                        aria-label="{{ t('chat.upload_document') }}"
                         @change="handleDocumentSelect($event)" class="hidden">
                     <input type="file" id="audioInput" accept="audio/*,video/*,.wav,.mp3,.m4a,.flac,.ogg,.opus,.aac,.mp4,.mkv,.mov,.m4v,.webm,.avi" x-ref="audioInput"
+                        aria-label="{{ t('chat.upload_audio') }}"
                         @change="handleAudioSelect($event)" class="hidden">
 
                     <!-- Many-images context warning (non-blocking) -->
-                    <div x-show="uploadImages.length >= 12" x-cloak
-                        class="mx-2 mt-2 px-2.5 py-1.5 rounded-lg text-xs flex items-center gap-1.5 border"
-                        style="color: var(--text-secondary); background-color: var(--bg-tertiary); border-color: var(--border-faint);">
-                        <i data-lucide="alert-triangle" class="w-3.5 h-3.5 flex-shrink-0" style="color: var(--text-tertiary);"></i>
-                        <span><span x-text="uploadImages.length"></span> <span x-text="window.t('chat.many_images_warning')"></span></span>
+                    <div role="status" aria-live="polite" aria-atomic="true">
+                        <div x-show="uploadImages.length >= 12" x-cloak
+                            class="mx-2 mt-2 px-2.5 py-1.5 rounded-lg text-xs flex items-center gap-1.5 border"
+                            style="color: var(--text-secondary); background-color: var(--bg-tertiary); border-color: var(--border-faint);">
+                            <i data-lucide="alert-triangle" class="w-3.5 h-3.5 flex-shrink-0" style="color: var(--text-tertiary);"></i>
+                            <span><span x-text="uploadImages.length"></span> <span x-text="window.t('chat.many_images_warning')"></span></span>
+                        </div>
                     </div>
 
                     <!-- Image preview area (multi-image) -->
@@ -2046,6 +2338,7 @@
                     </div>
 
                     <textarea x-ref="messageInput" x-model="inputMessage"
+                        aria-label="{{ t('chat.input_placeholder') }}"
                         autocomplete="off" autocorrect="off"
                         @keydown.enter="onComposerEnter($event)"
                         @input="autoResize($event.target)" @paste="handlePaste($event)"
@@ -2121,7 +2414,7 @@
                                 <!-- Active profile -->
                                 <div class="space-y-1">
                                     <div class="flex items-center justify-between">
-                                        <label class="text-caption font-bold uppercase tracking-wider"
+                                        <label for="chat-active-profile-select" class="text-caption font-bold uppercase tracking-wider"
                                             style="color: var(--text-secondary);">{{ t('chat.active_profile') }}</label>
                                         <button @click="open = false; rightSidebarTab = 'profile'; openRightDrawer()"
                                             class="text-caption hover:underline" style="color: var(--text-tertiary);">
@@ -2129,7 +2422,7 @@
                                         </button>
                                     </div>
                                     <div class="relative">
-                                        <select @change="selectProfileOption($event.target.value)"
+                                        <select id="chat-active-profile-select" @change="selectProfileOption($event.target.value)"
                                             class="select-chevron-custom w-full px-3 py-2 text-xs border border-line rounded-lg font-medium cursor-pointer appearance-none focus:outline-none focus:border-line-strong transition-colors bg-surface-muted hover:bg-surface-alt"
                                             style="color: var(--text-primary);">
                                             <template x-for="p in promptProfiles" :key="p.name">
@@ -2151,6 +2444,7 @@
                                             <label class="text-caption font-bold uppercase tracking-wider block"
                                                 style="color: var(--text-secondary);" x-text="f.label"></label>
                                             <input x-show="samplingMode() === 'custom'" type="number"
+                                                :aria-label="f.label"
                                                 x-model.number="modelSettings[f.key]" @input="onModelSettingsChange()"
                                                 :step="f.step" :min="f.min" :max="f.max" :placeholder="samplingPlaceholder(f.key)"
                                                 class="w-full px-3 py-2 text-xs border border-line rounded-lg focus:outline-none focus:border-line-strong bg-surface-muted"
@@ -2206,6 +2500,13 @@
                             </div>
                         </div>
 
+                        <!-- Muted model status pill when no chat model is loaded -->
+                        <span x-show="!currentModel || availableModels.length === 0" x-cloak
+                            class="composer-pill composer-pill--muted border border-line bg-surface-alt pointer-events-none select-none"
+                            role="status"
+                            x-text="modelsLoadState === 'loading' ? window.t('chat.composer.loading_models') : window.t('chat.composer.no_model_loaded')">
+                        </span>
+
                         <!-- Reasoning level -->
                         <div x-show="currentModel && reasoningStops().length > 0" x-cloak
                             class="composer-menu flex-shrink-0" x-data="{ open: false, advanced: false }"
@@ -2239,7 +2540,7 @@
                                         :max="reasoningStops().length - 1"
                                         :value="reasoningSliderIndex()"
                                         @input="setReasoningLevel(reasoningStops()[$event.target.valueAsNumber])"
-                                        :aria-label="window.t('chat.reasoning.label')"
+                                        aria-label="{{ t('chat.reasoning.label') }}"
                                         :aria-valuetext="reasoningLevelLabel(reasoningLevel())">
                                 </div>
                                 <div class="reasoning-slider-labels mt-1.5" :style="reasoningSliderStyle()">
@@ -2264,6 +2565,7 @@
                                     </button>
                                     <div x-show="thinkingModeValue() === 'on_limit'" class="flex items-center gap-2">
                                         <input type="number"
+                                            aria-label="{{ t('chat.reasoning.budget') }}"
                                             :value="modelSettings.thinking_budget_tokens ?? ''"
                                             @keydown.arrow-up.prevent="stepThinkingBudgetTokens(1)"
                                             @keydown.arrow-down.prevent="stepThinkingBudgetTokens(-1)"
@@ -2353,7 +2655,7 @@
                     x-text="window.t('chat.context_pending')"></div>
             </div>
         </div>
-    </div>
+    </main>
 
     <!-- Right Sidebar Overlay (mobile) -->
     <div class="right-sidebar-overlay" :class="{ 'hidden': !rightSidebarOpen }" @click="rightSidebarOpen = false"
@@ -2455,6 +2757,7 @@
                             <template x-if="editingPromptProfileName && activePromptProfile === p.name">
                                 <div class="flex items-center gap-2 px-3 py-1">
                                     <input x-model="newProfileNameDraft"
+                                        aria-label="{{ t('chat.profile_rename_tooltip') }}"
                                         @keydown.enter.prevent="commitRenamingPromptProfile()"
                                         @keydown.escape.prevent="cancelRenamingPromptProfile()"
                                         @click.stop
@@ -2494,9 +2797,9 @@
 
                 <!-- Prompt textarea -->
                 <div class="space-y-1">
-                    <label class="text-caption font-bold uppercase tracking-wider block"
+                    <label for="chat-system-prompt" class="text-caption font-bold uppercase tracking-wider block"
                         style="color: var(--text-secondary);">{{ t('chat.prompt_content_label') }}</label>
-                    <textarea x-model="systemPrompt" rows="5"
+                    <textarea id="chat-system-prompt" x-model="systemPrompt" rows="5"
                         @input="updateProfileDirty(); const s = getChatSession(currentChatId, true); if (s) s.systemPrompt = systemPrompt;"
                         placeholder="{{ t('chat.prompt_content_placeholder') }}"
                         class="w-full px-3 py-2 text-xs border border-line rounded-xl focus:outline-none focus:border-line-strong transition-all resize-y bg-surface-muted"
@@ -2513,11 +2816,13 @@
                                 <label class="text-caption font-bold uppercase tracking-wider block"
                                     style="color: var(--text-secondary);" x-text="f.label"></label>
                                 <input x-show="samplingMode() === 'custom'" type="number"
+                                    :aria-label="f.label"
                                     x-model.number="modelSettings[f.key]" @input="onModelSettingsChange()"
                                     :step="f.step" :min="f.min" :max="f.max" :placeholder="samplingPlaceholder(f.key)"
                                     class="w-full px-3 py-2 text-xs border border-line rounded-lg focus:outline-none focus:border-line-strong bg-surface-muted"
                                     style="color: var(--text-primary);">
                                 <input x-show="samplingMode() === 'profile'" type="number"
+                                    :aria-label="f.label"
                                     x-model.number="profileParamsDraft[f.key]" @input="updateProfileDirty()"
                                     :step="f.step" :min="f.min" :max="f.max" :placeholder="samplingPlaceholder(f.key)"
                                     class="w-full px-3 py-2 text-xs border border-line rounded-lg focus:outline-none focus:border-line-strong bg-surface-muted"
@@ -2566,18 +2871,18 @@
                         style="color: var(--text-secondary);">{{ t('chat.attachments') }}</label>
                     <div class="grid grid-cols-2 gap-3">
                         <div class="space-y-1">
-                            <label class="text-caption font-bold uppercase tracking-wider"
+                            <label for="chat-max-images" class="text-caption font-bold uppercase tracking-wider"
                                 style="color: var(--text-secondary);">{{ t('chat.max_images') }}</label>
-                            <input type="number" min="0" step="1" x-model.number="chatSettings.maxImages"
+                            <input id="chat-max-images" type="number" min="0" step="1" x-model.number="chatSettings.maxImages"
                                 @change="saveChatSettings()"
                                 class="w-full px-3 py-2 text-xs border border-line rounded-xl focus:outline-none focus:border-line-strong bg-surface-muted"
                                 style="color: var(--text-primary);">
                             <p class="text-caption" style="color: var(--text-tertiary);">{{ t('chat.unlimited_hint') }}</p>
                         </div>
                         <div class="space-y-1">
-                            <label class="text-caption font-bold uppercase tracking-wider"
+                            <label for="chat-max-image-size" class="text-caption font-bold uppercase tracking-wider"
                                 style="color: var(--text-secondary);">{{ t('chat.max_image_size') }}</label>
-                            <input type="number" min="1" step="1" x-model.number="chatSettings.maxImageSizeMb"
+                            <input id="chat-max-image-size" type="number" min="1" step="1" x-model.number="chatSettings.maxImageSizeMb"
                                 @change="saveChatSettings()"
                                 class="w-full px-3 py-2 text-xs border border-line rounded-xl focus:outline-none focus:border-line-strong bg-surface-muted"
                                 style="color: var(--text-primary);">
@@ -2589,22 +2894,35 @@
                 <div class="space-y-2">
                     <label class="text-caption font-bold uppercase tracking-wider block"
                         style="color: var(--text-secondary);">{{ t('chat.appearance') }}</label>
-                    <div class="p-3 bg-surface-muted rounded-xl border border-line">
-                        <div class="svg-allow-row">
-                            <div class="svg-allow-label">
-                                <i data-lucide="wand-sparkles" class="w-4 h-4 shrink-0" style="color: var(--text-tertiary);"></i>
-                                <span class="text-xs font-medium truncate" style="color: var(--text-primary);"
-                                    x-text="window.t('chat.allow_svg')"></span>
-                            </div>
-                            <button type="button" role="switch" class="svg-allow-switch"
-                                :class="{ 'is-on': allowSvg }"
-                                :aria-checked="allowSvg ? 'true' : 'false'"
-                                :aria-label="window.t('chat.allow_svg')"
-                                @click="setAllowSvg(!allowSvg)">
-                                <span class="svg-allow-switch-knob" aria-hidden="true"></span>
-                            </button>
+                    <div class="p-3 bg-surface-muted rounded-xl border border-line space-y-3">
+                        <div class="flex items-center justify-between gap-3">
+                            <label class="text-xs font-medium" style="color: var(--text-primary);"
+                                for="chat-theme-select">{{ t('chat.theme_label') }}</label>
+                            <select id="chat-theme-select" @change="setTheme($event.target.value)" x-model="theme"
+                                class="px-2.5 py-1.5 text-xs border border-line rounded-lg focus:outline-none focus:border-line-strong bg-surface"
+                                style="color: var(--text-primary);">
+                                <option value="auto">{{ t('navbar.theme.auto') }}</option>
+                                <option value="light">{{ t('navbar.theme.light_mode') }}</option>
+                                <option value="dark">{{ t('navbar.theme.dark_mode') }}</option>
+                            </select>
                         </div>
-                        <p class="svg-allow-warning" x-text="window.t('chat.allow_svg_warning')"></p>
+                        <div class="pt-3 border-t border-line">
+                            <div class="svg-allow-row">
+                                <div class="svg-allow-label">
+                                    <i data-lucide="wand-sparkles" class="w-4 h-4 shrink-0" style="color: var(--text-tertiary);"></i>
+                                    <span class="text-xs font-medium truncate" style="color: var(--text-primary);"
+                                        x-text="window.t('chat.allow_svg')"></span>
+                                </div>
+                                <button type="button" role="switch" class="svg-allow-switch"
+                                    :class="{ 'is-on': allowSvg }"
+                                    :aria-checked="allowSvg ? 'true' : 'false'"
+                                    :aria-label="window.t('chat.allow_svg')"
+                                    @click="setAllowSvg(!allowSvg)">
+                                    <span class="svg-allow-switch-knob" aria-hidden="true"></span>
+                                </button>
+                            </div>
+                            <p class="svg-allow-warning" x-text="window.t('chat.allow_svg_warning')"></p>
+                        </div>
                     </div>
                 </div>
 
@@ -2621,7 +2939,7 @@
                             <button type="button" role="switch" class="svg-allow-switch"
                                 :class="{ 'is-on': chatSettings.showScrollButton }"
                                 :aria-checked="chatSettings.showScrollButton ? 'true' : 'false'"
-                                :aria-label="window.t('chat.show_jump_button')"
+                                aria-label="{{ t('chat.show_jump_button') }}"
                                 @click="chatSettings.showScrollButton = !chatSettings.showScrollButton; saveChatSettings()">
                                 <span class="svg-allow-switch-knob" aria-hidden="true"></span>
                             </button>
@@ -2630,7 +2948,7 @@
                         <div class="pt-3 border-t border-line space-y-1.5">
                             <div class="flex items-center justify-between gap-3">
                                 <label class="text-xs font-medium" style="color: var(--text-primary);"
-                                    for="max-tool-rounds" x-text="window.t('chat.max_tool_rounds')"></label>
+                                    for="max-tool-rounds" x-text="window.t('chat.max_tool_rounds')">{{ t('chat.max_tool_rounds') }}</label>
                                 <input id="max-tool-rounds" type="number" min="1" max="100" step="1"
                                     x-model.number="chatSettings.maxToolRounds"
                                     @change="chatSettings.maxToolRounds = normalizeMaxToolRounds(chatSettings.maxToolRounds); saveChatSettings()"
@@ -2640,6 +2958,34 @@
                             <p class="text-caption" style="color: var(--text-tertiary);"
                                 x-text="window.t('chat.max_tool_rounds_hint')"></p>
                         </div>
+                    </div>
+                </div>
+
+                <!-- Chat History -->
+                <div class="space-y-2">
+                    <label class="text-caption font-bold uppercase tracking-wider block"
+                        style="color: var(--text-secondary);">{{ t('chat.chat_history_label') }}</label>
+                    <input type="file" accept=".json,application/json" x-ref="importChatsInput"
+                        aria-label="{{ t('chat.import_chats') }}"
+                        @change="importChats($event)" class="hidden">
+                    <div class="bg-surface-muted rounded-xl border border-line divide-y divide-line overflow-hidden">
+                        <button type="button" @click="downloadChats()"
+                            class="w-full flex items-center justify-between px-3 py-2 text-xs font-medium hover:bg-surface-alt transition-colors"
+                            style="color: var(--text-primary);">
+                            <span>{{ t('chat.download_chats') }}</span>
+                            <i data-lucide="download" class="w-3.5 h-3.5" style="color: var(--text-tertiary);"></i>
+                        </button>
+                        <button type="button" @click="$refs.importChatsInput.click()"
+                            class="w-full flex items-center justify-between px-3 py-2 text-xs font-medium hover:bg-surface-alt transition-colors"
+                            style="color: var(--text-primary);">
+                            <span>{{ t('chat.import_chats') }}</span>
+                            <i data-lucide="upload" class="w-3.5 h-3.5" style="color: var(--text-tertiary);"></i>
+                        </button>
+                        <button type="button" @click="clearAllHistory()" x-show="chatHistory.length > 0"
+                            class="w-full flex items-center justify-between px-3 py-2 text-xs font-medium text-danger hover:bg-danger-bg transition-colors">
+                            <span>{{ t('chat.clear_all_history') }}</span>
+                            <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
+                        </button>
                     </div>
                 </div>
 
@@ -2697,85 +3043,25 @@
     </div>
 
     <!-- Image Modal -->
-    <div x-show="imageModal.show" x-cloak class="image-modal" @click="closeImageModal()"
-        @keydown.escape.window="closeImageModal()">
-        <button class="image-modal-close" @click="closeImageModal()">
-            <i data-lucide="x" class="w-5 h-5"></i>
-        </button>
-        <img :src="imageModal.src" @click.stop :alt="window.t('chat.image_preview')" x-show="imageModal.src">
-    </div>
-
-    <!-- Chat Settings Modal -->
-    <div x-show="showChatSettingsModal" x-cloak
-        class="fixed inset-0 z-50 overflow-y-auto"
-        @keydown.escape.window="showChatSettingsModal = false"
-        x-transition:enter="transition ease-out duration-200"
-        x-transition:enter-start="opacity-0" x-transition:enter-end="opacity-100"
-        x-transition:leave="transition ease-in duration-150"
-        x-transition:leave-start="opacity-100" x-transition:leave-end="opacity-0">
-        <div class="fixed inset-0 bg-black/50" @click="showChatSettingsModal = false"></div>
-        <div class="flex min-h-full items-center justify-center p-4">
-            <div class="relative bg-surface rounded-2xl shadow-2xl w-full max-w-md p-6" @click.stop
-                x-transition:enter="transition ease-out duration-200"
-                x-transition:enter-start="opacity-0 scale-95" x-transition:enter-end="opacity-100 scale-100"
-                x-transition:leave="transition ease-in duration-150"
-                x-transition:leave-start="opacity-100 scale-100" x-transition:leave-end="opacity-0 scale-95">
-                <div class="flex items-center justify-between mb-6">
-                    <h3 class="text-lg font-bold" style="color: var(--text-primary);">{{ t('chat.chat_settings') }}</h3>
-                    <button @click="showChatSettingsModal = false"
-                        class="p-2 hover:bg-surface-muted rounded-full transition-colors">
-                        <i data-lucide="x" class="w-5 h-5" style="color: var(--text-tertiary);"></i>
-                    </button>
-                </div>
-                <div class="mb-6">
-                    <label class="block text-xs font-bold uppercase tracking-wider text-fg-tertiary mb-2">{{ t('chat.theme_label') }}</label>
-                    <select @change="setTheme($event.target.value)" x-model="theme"
-                        class="w-full px-3 py-2 border border-line rounded-xl text-sm focus:outline-none focus:border-line-strong"
-                        style="background-color: var(--bg-primary); color: var(--text-primary);">
-                        <option value="auto">{{ t('navbar.theme.auto') }}</option>
-                        <option value="light">{{ t('navbar.theme.light_mode') }}</option>
-                        <option value="dark">{{ t('navbar.theme.dark_mode') }}</option>
-                    </select>
-                </div>
-                <div class="pt-4 border-t border-line">
-                    <h4 class="text-xs font-bold uppercase tracking-wider text-fg-tertiary mb-2">{{ t('chat.chat_history_label') }}</h4>
-                    <div class="space-y-1">
-                        <button @click="downloadChats()"
-                            class="w-full flex items-center gap-2 px-3 py-2 text-sm hover:bg-surface-muted rounded-lg"
-                            style="color: var(--text-primary);">
-                            <i data-lucide="download" class="w-4 h-4"></i>
-                            {{ t('chat.download_chats') }}
-                        </button>
-                        <input type="file" accept=".json,application/json" x-ref="importChatsInput"
-                            @change="importChats($event)" class="hidden">
-                        <button @click="$refs.importChatsInput.click()"
-                            class="w-full flex items-center gap-2 px-3 py-2 text-sm hover:bg-surface-muted rounded-lg"
-                            style="color: var(--text-primary);">
-                            <i data-lucide="upload" class="w-4 h-4"></i>
-                            {{ t('chat.import_chats') }}
-                        </button>
-                        <button @click="clearAllHistory()" x-show="chatHistory.length > 0"
-                            class="w-full flex items-center gap-2 px-3 py-2 text-sm text-danger hover:bg-danger-bg rounded-lg">
-                            <i data-lucide="trash-2" class="w-4 h-4"></i>
-                            {{ t('chat.clear_all_history') }}
-                        </button>
-                    </div>
-                </div>
-            </div>
+    {% call ui.modal_dialog('imageModal.show', 'closeImageModal()', aria_label=t('chat.image_preview'), z_cls='z-[9999]', extra_cls='', backdrop_cls='') %}
+        <div class="image-modal" @click="closeImageModal()">
+            <button type="button" class="image-modal-close" @click="closeImageModal()" aria-label="{{ t('models.detail.close') }}">
+                <i data-lucide="x" class="w-5 h-5"></i>
+            </button>
+            <img :src="imageModal.src" @click.stop :alt="window.t('chat.image_preview')" x-show="imageModal.src">
         </div>
-    </div>
+    {% endcall %}
 
     <!-- Keyboard Shortcuts Help -->
-    <div x-show="showShortcutsHelp" x-cloak x-transition.opacity
-        class="fixed inset-0 z-[200] flex items-center justify-center px-4"
-        style="background-color: rgb(var(--palette-black) / 0.6);" @click="showShortcutsHelp = false">
-        <div class="w-full max-w-sm rounded-2xl border border-line bg-surface shadow-2xl overflow-hidden" @click.stop>
-            <div class="flex items-center justify-between px-5 py-3.5 border-b border-line">
-                <h3 class="text-sm font-bold" style="color: var(--text-primary);">{{ t('chat.keyboard_shortcuts') }}</h3>
-                <button @click="showShortcutsHelp = false" class="p-1.5 -mr-1.5 hover:bg-surface-muted rounded-lg transition-colors">
-                    <i data-lucide="x" class="w-4 h-4" style="color: var(--text-tertiary);"></i>
-                </button>
-            </div>
+    {% call ui.modal_dialog('showShortcutsHelp', 'showShortcutsHelp = false', aria_labelledby='chat-shortcuts-modal-title', z_cls='z-[200]', backdrop_cls='', backdrop_style='background-color: rgb(var(--palette-black) / 0.6);') %}
+        <div class="flex min-h-full items-center justify-center px-4">
+            <div class="relative w-full max-w-sm rounded-2xl border border-line bg-surface shadow-2xl overflow-hidden" @click.stop>
+                <div class="flex items-center justify-between px-5 py-3.5 border-b border-line">
+                    <h3 id="chat-shortcuts-modal-title" class="text-sm font-bold" style="color: var(--text-primary);">{{ t('chat.keyboard_shortcuts') }}</h3>
+                    <button type="button" @click="showShortcutsHelp = false" aria-label="{{ t('models.detail.close') }}" class="p-1.5 -mr-1.5 hover:bg-surface-muted rounded-lg transition-colors">
+                        <i data-lucide="x" class="w-4 h-4" style="color: var(--text-tertiary);"></i>
+                    </button>
+                </div>
             <div class="px-5 py-4 space-y-3 text-sm" style="color: var(--text-primary);">
                 <div class="flex items-center justify-between gap-4">
                     <span>{{ t('chat.shortcut_send') }}</span>
@@ -2794,8 +3080,9 @@
                     <kbd class="text-xs px-2 py-1 rounded-md border border-line bg-surface-muted flex-shrink-0">?</kbd>
                 </div>
             </div>
+            </div>
         </div>
-    </div>
+    {% endcall %}
 
 </div>
 {% endblock %}
@@ -2846,8 +3133,15 @@
     function chatApp() {
         return {
             // API Key
-            apiKeySet: false,
+            apiKeySet: Boolean({{ keyless_allowed | default(false) | tojson }} || {{ api_key | default('') | tojson }} || localStorage.getItem(API_KEY_STORAGE_KEY)),
+            apiKeyDismissed: false,
             apiKeyInput: '',
+            apiKeyError: '',
+
+            // Models Load State
+            modelsLoadState: 'idle',
+            modelsLoadError: '',
+            hasOnlyNonChatModels: false,
 
             // UI State
             // Touch/coarse-pointer devices (phones, tablets) — NOT just narrow windows.
@@ -2855,7 +3149,6 @@
             isMobile: !!(window.matchMedia && window.matchMedia('(pointer: coarse)').matches),
             sidebarOpen: window.innerWidth >= 768,
             showLeftToggle: window.innerWidth < 768,
-            showChatSettingsModal: false,
             theme: localStorage.getItem(THEME_STORAGE_KEY) || 'auto',
             allowSvg: localStorage.getItem(ALLOW_SVG_STORAGE_KEY) === 'true',
             chatSettings: (() => {
@@ -2996,6 +3289,8 @@
                 total_time: 0
             },
             statsInterval: null,
+            _statsPollInFlight: false,
+            _statsPollingActive: false,
 
             // Update check state
             updateAvailable: false,
@@ -3294,6 +3589,14 @@
                 return title || this.untitledChatTitle();
             },
 
+            activeChatHeading() {
+                if (this.messages.length > 0 && this.currentChatId) {
+                    const current = this.chatHistory.find(c => c.id === this.currentChatId);
+                    if (current) return this.displayChatTitle(current);
+                }
+                return window.t('chat.welcome_heading');
+            },
+
             isPlaceholderChatTitle(title) {
                 if (!title || !String(title).trim()) return true;
                 const normalized = String(title).trim();
@@ -3457,15 +3760,107 @@
                 return segments.length ? segments : [turnMessages];
             },
 
+            hasPartialAssistantContent(msg) {
+                if (!msg) return false;
+                const hasText = typeof msg.content === 'string' && msg.content.trim().length > 0;
+                return hasText || this.hasVisibleThinking(msg._thinking);
+            },
+
+            isErrorOnlyMessage(msg) {
+                return Boolean(msg?._error && !this.hasPartialAssistantContent(msg));
+            },
+
+            errorBadgeLabel(err) {
+                if (!err) return '';
+                if (err.status != null && err.status !== '') {
+                    return window.t('chat.error_card.http_badge').replace('{status}', String(err.status));
+                }
+                return err.omlxCode || err.code || '';
+            },
+
+            parseStructuredError(rawInput, status = null, opts = {}) {
+                const rawText = typeof opts.rawText === 'string'
+                    ? opts.rawText
+                    : (typeof rawInput === 'string' ? rawInput : null);
+                let payload = null;
+                if (rawInput && typeof rawInput === 'object') {
+                    payload = rawInput;
+                } else if (typeof rawInput === 'string' && rawInput.trim()) {
+                    try {
+                        const parsed = JSON.parse(rawInput);
+                        if (parsed && typeof parsed === 'object') payload = parsed;
+                    } catch (e) { }
+                }
+
+                const errObj = payload?.error && typeof payload.error === 'object' ? payload.error : null;
+                const detail = payload?.detail;
+                const detailText = typeof detail === 'string'
+                    ? detail
+                    : (detail != null ? JSON.stringify(detail) : null);
+
+                const parsedMessage = (typeof errObj?.message === 'string' && errObj.message.trim())
+                    || (typeof detailText === 'string' && detailText.trim())
+                    || (typeof payload?.message === 'string' && payload.message.trim())
+                    || (typeof opts.fallbackMessage === 'string' && opts.fallbackMessage.trim())
+                    || (typeof rawText === 'string' && rawText.trim())
+                    || (status != null ? `HTTP ${status}` : 'Request failed');
+
+                const omlxCode = typeof errObj?.omlx_code === 'string' && errObj.omlx_code
+                    ? errObj.omlx_code
+                    : null;
+                const code = omlxCode
+                    || (errObj?.code != null && String(errObj.code))
+                    || (payload?.code != null && String(payload.code))
+                    || null;
+                const type = (typeof errObj?.type === 'string' && errObj.type)
+                    || (typeof payload?.type === 'string' && payload.type)
+                    || null;
+
+                let raw = null;
+                if (payload) {
+                    raw = JSON.stringify(payload, null, 2);
+                } else if (typeof rawText === 'string' && rawText.trim() && rawText.trim() !== parsedMessage.trim()) {
+                    raw = rawText.trim();
+                }
+
+                return {
+                    message: parsedMessage,
+                    status: typeof status === 'number' ? status : null,
+                    code,
+                    omlxCode,
+                    type,
+                    raw,
+                };
+            },
+
+            createStructuredError(rawInput, status = null, opts = {}) {
+                const structured = this.parseStructuredError(rawInput, status, opts);
+                const err = new Error(structured.message);
+                err._structuredError = structured;
+                return err;
+            },
+
+            extractStructuredError(error) {
+                if (error?._structuredError && typeof error._structuredError === 'object') {
+                    return { ...error._structuredError };
+                }
+                const message = typeof error?.message === 'string' && error.message.trim()
+                    ? error.message.trim()
+                    : String(error || 'Request failed');
+                return this.parseStructuredError(message, null);
+            },
+
             getActiveVariantChain(turnMessages, activeVariantId) {
                 if (!turnMessages.length) return [];
                 const segments = this.splitTurnSegments(turnMessages);
-                if (segments.length <= 1) return turnMessages;
+                const isFailedSegment = seg => seg.some(m => Boolean(m._error));
+                const validSegments = segments.filter(s => !isFailedSegment(s));
+                if (!validSegments.length) return [];
                 if (activeVariantId) {
-                    const match = segments.find(s => s.some(m => m.id === activeVariantId));
+                    const match = validSegments.find(s => s.some(m => m.id === activeVariantId));
                     if (match) return match;
                 }
-                return segments[segments.length - 1];
+                return validSegments[validSegments.length - 1];
             },
 
             getVariantChainFrom(turnMessages, variantId) {
@@ -3521,9 +3916,29 @@
                 const variants = [];
                 for (let i = userIndex + 1; i < messages.length && messages[i].role !== 'user'; i++) {
                     const m = messages[i];
-                    if (m.role === 'assistant' && m._ui !== false) variants.push(m);
+                    if (m.role === 'assistant' && m._ui !== false && !this.isErrorOnlyMessage(m)) {
+                        variants.push(m);
+                    }
                 }
                 return variants;
+            },
+
+            hasNonErrorAssistantReply(messages, userIndex) {
+                if (!messages[userIndex] || messages[userIndex].role !== 'user') return false;
+                for (let i = userIndex + 1; i < messages.length && messages[i].role !== 'user'; i++) {
+                    const m = messages[i];
+                    if (m.role === 'assistant' && m._ui !== false && !m._error) {
+                        return true;
+                    }
+                }
+                return false;
+            },
+
+            canResendUserMessage(index) {
+                if (this.isCurrentChatStreaming()) return false;
+                const msg = this.messages[index];
+                if (!msg || msg.role !== 'user' || msg._audio) return false;
+                return !this.hasNonErrorAssistantReply(this.messages, index);
             },
 
             getTurnVariantsForUser(userIndex) {
@@ -3932,7 +4347,7 @@
                     messages, systemPrompt, variantUserIndex
                 );
                 const out = this.getApiTurnMessages(messages, excludeVariantsAtUserIndex, regenChainId)
-                    .filter(msg => ['user', 'assistant', 'tool', 'system'].includes(msg.role))
+                    .filter(msg => ['user', 'assistant', 'tool', 'system'].includes(msg.role) && !msg._error)
                     .map(msg => {
                         const m = { role: msg.role, content: this.buildContentForApi(msg.content) };
                         if (this.hasVisibleThinking(msg.reasoning_content)) {
@@ -4013,7 +4428,7 @@
                     statusTimelineVisible: false,
                     _statusStart: 0,
                     _toolTimers: {},
-                    _prefillInterval: null,
+                    _prefillPolling: false,
                     targetMessageId: null,
                     replacingVariantsAt: null,
                     _statsRequestId: null,
@@ -4244,12 +4659,7 @@
 
             ensureStatsPollingForCurrentChat() {
                 if (!this.isCurrentChatStreaming()) return;
-                if (this.statsInterval) {
-                    this.fetchStats();
-                    return;
-                }
-                this.fetchStats();
-                this.statsInterval = setInterval(() => this.fetchStats(), 200);
+                this.startStatsPolling(this.currentChatId, { resetRecentStats: false });
             },
 
             toggleCurrentStreamTimeline() {
@@ -4268,10 +4678,7 @@
 
             resetStreamSession(stream, { preserveStatusLog = false, preserveFinalContent = false } = {}) {
                 if (!stream) return;
-                if (stream._prefillInterval) {
-                    clearInterval(stream._prefillInterval);
-                    stream._prefillInterval = null;
-                }
+                stream._prefillPolling = false;
                 stream.isStreaming = false;
                 stream.streamingContent = '';
                 stream.abortController = null;
@@ -4320,15 +4727,20 @@
         this.loadPromptProfiles();
         this.resetProfileParamsDraft();
         this.$watch('activePromptProfile', () => this.resetProfileParamsDraft());
+        this.$watch('apiKeySet', (v) => { if (!v) this.apiKeyDismissed = false; });
 
                 const serverApiKey = {{ api_key | tojson }};
+        const apiKeyConfigured = {{ api_key_configured | default(false) | tojson }};
+        const keylessAllowed = {{ keyless_allowed | default(false) | tojson }};
 
         if (serverApiKey) {
             localStorage.setItem(API_KEY_STORAGE_KEY, serverApiKey);
+        } else if (keylessAllowed && !apiKeyConfigured) {
+            localStorage.removeItem(API_KEY_STORAGE_KEY);
         }
 
         const storedKey = localStorage.getItem(API_KEY_STORAGE_KEY);
-        if (storedKey) {
+        if (keylessAllowed || serverApiKey || storedKey) {
             this.apiKeySet = true;
             await this.loadModels();
             if (this.currentModel) {
@@ -4387,6 +4799,16 @@
         // Refresh model list when returning to chat (e.g. after HF download on dashboard).
         this._modelsVisibilityTimer = null;
         document.addEventListener('visibilitychange', () => {
+            if (document.hidden) {
+                if (this.statsInterval) {
+                    clearTimeout(this.statsInterval);
+                    this.statsInterval = null;
+                }
+                return;
+            }
+            if (document.visibilityState === 'visible' && this.anyChatStreaming()) {
+                this.startStatsPolling(this.currentChatId, { resetRecentStats: false });
+            }
             if (document.visibilityState !== 'visible' || !this.apiKeySet) return;
             clearTimeout(this._modelsVisibilityTimer);
             this._modelsVisibilityTimer = setTimeout(async () => {
@@ -4408,7 +4830,7 @@
             async fetchModelTypes() {
         try {
             const resp = await fetch('/v1/models/status', {
-                headers: { 'Authorization': `Bearer ${this.getApiKey()}` }
+                headers: this.authHeaders()
             });
             if (!resp.ok) return;
             const data = await resp.json();
@@ -4471,7 +4893,7 @@
             async fetchMcpTools() {
         try {
             const resp = await fetch('/v1/mcp/tools', {
-                headers: { 'Authorization': `Bearer ${this.getApiKey()}` }
+                headers: this.authHeaders()
             });
             if (!resp.ok) return;
             const data = await resp.json();
@@ -4666,15 +5088,16 @@
 
     startPrefillPolling(chatId) {
         const stream = this.getStreamSession(chatId, true);
-        this.stopPrefillPolling(chatId);
-        stream._prefillInterval = setInterval(() => this._pollPrefill(chatId), 500);
+        stream._prefillPolling = true;
+        if (!this._statsPollingActive) {
+            this.startStatsPolling(chatId, { resetRecentStats: false });
+        }
     },
 
     stopPrefillPolling(chatId) {
         const stream = this.getStreamSession(chatId, false);
-        if (stream?._prefillInterval) {
-            clearInterval(stream._prefillInterval);
-            stream._prefillInterval = null;
+        if (stream) {
+            stream._prefillPolling = false;
         }
     },
 
@@ -4704,48 +5127,39 @@
         };
     },
 
-            async _pollPrefill(chatId) {
-        const stream = this.getStreamSession(chatId, false);
-        if (!stream?.isStreaming) return;
+    _updatePrefillStatus(chatId, stream, data) {
+        if (!stream?.isStreaming || !stream._prefillPolling) return;
         const session = this.getChatSession(chatId, false);
         const modelId = stream.sourceModel || session?.model;
         if (!modelId) return;
-        try {
-            const resp = await fetch('/admin/api/stats', { credentials: 'same-origin' });
-            if (!resp.ok) return;
-            const data = await resp.json();
-            if (this.anyChatStreaming()) {
-                this.claimStatsRequests(data);
-            }
-            const models = data.active_models?.models || [];
-            const gatewayId = this.resolveGatewayModelId(modelId);
-            const model = models.find(m => m.id === gatewayId || m.id === modelId);
-            if (stream.engineStatus?.icon === 'wrench') return; // don't overwrite tool status
-            if (model?.is_loading || (!model && models.some(m => m.is_loading))) {
-                this.setEngineStatus(chatId, { text: window.t('chat.status.loading_model') });
-            } else if (model?.prefilling?.length > 0) {
-                const p = (stream._statsRequestId
-                    ? model.prefilling.find(entry => entry.request_id === stream._statsRequestId)
-                    : null) || model.prefilling[0];
-                if (p.total > 0) {
-                    const pct = Math.round(p.processed / p.total * 100);
-                    if (pct >= 100) {
-                        stream.engineStatus = { text: window.t('chat.status.generating') }; // prefill done, now generating
-                    } else {
-                        const speed = p.speed > 0 ? ` · ${Math.round(p.speed)} ${window.t('chat.stats.tokens_per_second_suffix')}` : '';
-                        stream.engineStatus = {
-                            text: window.t('chat.status.prefilling_percent')
-                                .replace('{percent}', pct)
-                                .replace('{speed}', speed)
-                        };
-                    }
+        const models = data.active_models?.models || [];
+        const gatewayId = this.resolveGatewayModelId(modelId);
+        const model = models.find(m => m.id === gatewayId || m.id === modelId);
+        if (stream.engineStatus?.icon === 'wrench') return;
+        if (model?.is_loading || (!model && models.some(m => m.is_loading))) {
+            this.setEngineStatus(chatId, { text: window.t('chat.status.loading_model') });
+        } else if (model?.prefilling?.length > 0) {
+            const p = (stream._statsRequestId
+                ? model.prefilling.find(entry => entry.request_id === stream._statsRequestId)
+                : null) || model.prefilling[0];
+            if (p.total > 0) {
+                const pct = Math.round(p.processed / p.total * 100);
+                if (pct >= 100) {
+                    stream.engineStatus = { text: window.t('chat.status.generating') };
                 } else {
-                    stream.engineStatus = { text: window.t('chat.status.prefilling') };
+                    const speed = p.speed > 0 ? ` · ${Math.round(p.speed)} ${window.t('chat.stats.tokens_per_second_suffix')}` : '';
+                    stream.engineStatus = {
+                        text: window.t('chat.status.prefilling_percent')
+                            .replace('{percent}', pct)
+                            .replace('{speed}', speed)
+                    };
                 }
-            } else if (model?.generating?.length > 0) {
-                this.setEngineStatus(chatId, { text: window.t('chat.status.generating') });
+            } else {
+                stream.engineStatus = { text: window.t('chat.status.prefilling') };
             }
-        } catch (e) { /* ignore poll errors */ }
+        } else if (model?.generating?.length > 0) {
+            this.setEngineStatus(chatId, { text: window.t('chat.status.generating') });
+        }
     },
 
     // ===== Image Modal Functions =====
@@ -5128,6 +5542,7 @@
 
     async saveApiKey() {
         if (!this.apiKeyInput.trim()) return;
+        this.apiKeyError = '';
         localStorage.setItem(API_KEY_STORAGE_KEY, this.apiKeyInput.trim());
         this.apiKeySet = true;
         this.apiKeyInput = '';
@@ -5139,11 +5554,28 @@
         } catch (e) {
             console.error('Failed to load models after saving API key:', e);
         }
-        this.loadChatHistory();
+        if (this.apiKeySet) {
+            this.loadChatHistory();
+            this.fetchMcpTools();
+        }
     },
 
     getApiKey() {
         return localStorage.getItem(API_KEY_STORAGE_KEY) || '';
+    },
+
+    authHeaders(extra = {}) {
+        const key = this.getApiKey();
+        return key
+            ? { ...extra, 'Authorization': `Bearer ${key}` }
+            : { ...extra };
+    },
+
+    async retryLoadModels() {
+        await this.loadModels();
+        if (this.currentModel) {
+            await this.loadModelCapabilities(this.currentModel);
+        }
     },
 
     combineAbortSignals(signals) {
@@ -5181,11 +5613,12 @@
     },
 
             async loadModels() {
+        this.modelsLoadState = 'loading';
+        this.modelsLoadError = '';
+        this.hasOnlyNonChatModels = false;
         try {
             this._adminModelsList = null;
-            const apiHeaders = this.getApiKey()
-                ? { 'Authorization': `Bearer ${this.getApiKey()}` }
-                : {};
+            const apiHeaders = this.authHeaders();
             // Fetch models, admin model list, active cluster handles, server
             // health, and integration settings in parallel.
             const [
@@ -5207,14 +5640,18 @@
 
             if (!modelsResponse.ok) {
                 if (modelsResponse.status === 401) {
-                    alert(window.t('chat.error.incorrect_api_key'));
                     localStorage.removeItem(API_KEY_STORAGE_KEY);
                     this.apiKeySet = false;
+                    this.apiKeyError = window.t('chat.error.incorrect_api_key');
+                    this.modelsLoadState = 'idle';
+                    this.modelsLoadError = '';
                     this.messages = [];
                     this.currentChatId = null;
                     return;
                 }
-                throw new Error('Failed to load models');
+                throw new Error(
+                    window.t('chat.models_error_status').replace('{status}', String(modelsResponse.status))
+                );
             }
 
             // Fetch model types first (needed for filtering and VLM detection)
@@ -5295,9 +5732,15 @@
                 defaultModel = healthData.default_model;
             }
 
+            this.hasOnlyNonChatModels = this.availableModels.length === 0 && allModels.length > 0;
             this.reconcileCurrentModelAfterLoad(defaultModel);
+            this.modelsLoadState = this.availableModels.length > 0 ? 'ready' : 'empty';
         } catch (error) {
             console.error('Error loading models:', error);
+            this.availableModels = [];
+            this.reconcileCurrentModelAfterLoad(null);
+            this.modelsLoadState = 'error';
+            this.modelsLoadError = error?.message || window.t('chat.models_error_description');
         }
     },
 
@@ -5423,10 +5866,16 @@
         }, 400);
     },
 
-    // Poll stats during generation (per-stream request_id claims avoid bleed across chats/models)
+    // Poll activity during generation (per-stream request_id claims avoid bleed across chats/models)
     async fetchStats() {
+        if (document.hidden || this._statsPollInFlight) return;
+        if (this.statsInterval) {
+            clearTimeout(this.statsInterval);
+            this.statsInterval = null;
+        }
+        this._statsPollInFlight = true;
         try {
-            const resp = await fetch('/admin/api/stats', { credentials: 'same-origin' });
+            const resp = await fetch('/admin/api/activity', { credentials: 'same-origin' });
             if (!resp.ok) return;
             const data = await resp.json();
 
@@ -5436,6 +5885,9 @@
 
             for (const [chatId, stream] of Object.entries(this.streamSessions)) {
                 if (!stream?.isStreaming) continue;
+                if (stream._prefillPolling) {
+                    this._updatePrefillStatus(chatId, stream, data);
+                }
                 stream._liveFooterStats = this.computeLiveFooterStats(chatId, stream, data);
                 // Cache the context-token count against the correct chat as soon as it
                 // is known (i.e. once prefill lands), so a chat cut off mid-stream keeps it.
@@ -5451,15 +5903,17 @@
                 : this.computeLiveFooterStats(this.currentChatId, stream, data);
         } catch (e) {
             console.error('Failed to fetch stats:', e);
+        } finally {
+            this._statsPollInFlight = false;
+            if (this._statsPollingActive && !document.hidden) {
+                this.statsInterval = setTimeout(() => this.fetchStats(), 200);
+            }
         }
     },
 
-    startStatsPolling(chatId = this.currentChatId) {
-        if (!this.statsInterval) {
-            this.statsInterval = setInterval(() => this.fetchStats(), 200);
-        }
-        this.fetchStats();
-        if (chatId === this.currentChatId) {
+    startStatsPolling(chatId = this.currentChatId, { resetRecentStats = true } = {}) {
+        this._statsPollingActive = true;
+        if (resetRecentStats && chatId === this.currentChatId) {
             this.recentStats = {
                 avg_prefill_tps: 0,
                 avg_generation_tps: 0,
@@ -5470,11 +5924,13 @@
                 total_tokens: 0,
             };
         }
+        this.fetchStats();
     },
 
     stopStatsPolling() {
+        this._statsPollingActive = false;
         if (this.statsInterval) {
-            clearInterval(this.statsInterval);
+            clearTimeout(this.statsInterval);
             this.statsInterval = null;
         }
     },
@@ -6276,23 +6732,28 @@
             const response = await fetch('/v1/audio/transcriptions', {
                 method: 'POST',
                 // No Content-Type header: the browser must set the multipart boundary
-                headers: { 'Authorization': `Bearer ${this.getApiKey()}` },
+                headers: this.authHeaders(),
                 body: form,
                 signal: stream.abortController.signal,
             });
             if (!response.ok) {
                 if (response.status === 404) {
-                    throw new Error(window.t('chat.error.asr_not_available'));
+                    throw this.createStructuredError(
+                        window.t('chat.error.asr_not_available'),
+                        response.status
+                    );
                 }
                 const errorText = await response.text();
+                let payload = null;
                 let detail = null;
                 try {
-                    const payload = JSON.parse(errorText);
+                    payload = JSON.parse(errorText);
                     detail = payload?.error?.message || payload?.detail;
                 } catch (e) { }
-                throw new Error(
-                    (typeof detail === 'string' && detail) || errorText || `Error: ${response.status}`
-                );
+                throw this.createStructuredError(payload || errorText, response.status, {
+                    fallbackMessage: typeof detail === 'string' && detail ? detail : null,
+                    rawText: errorText,
+                });
             }
 
             const reader = response.body.getReader();
@@ -6310,6 +6771,9 @@
                     if (line.trim() === 'data: [DONE]') continue;
                     let data;
                     try { data = JSON.parse(line.slice(6)); } catch (e) { continue; }
+                    if (data?.error) {
+                        throw this.createStructuredError(data, data.error?.status ?? null);
+                    }
                     if (data.type === 'transcript.text.delta' && data.delta) {
                         if (firstDelta) {
                             firstDelta = false;
@@ -6355,8 +6819,10 @@
                 chatSession.messages.push({
                     id: stream.targetMessageId,
                     role: 'assistant',
-                    content: `Error: ${error.message}`,
+                    content: stream.streamingContent || '',
                     model: requestModel,
+                    _transcription: true,
+                    _error: this.extractStructuredError(error),
                     _perfVisible: false,
                 });
                 this.saveCurrentChat(chatId, chatSession.messages, chatSession.model, chatSession.systemPrompt);
@@ -6807,23 +7273,23 @@
         const requestBody = this.buildChatCompletionBody(chatSession.messages, context, depth);
         stream._toolRoundContent = '';
         this.setEngineStatus(context.chatId, { text: window.t('chat.status.starting') });
+        if (depth === 0 && this.currentChatId === context.chatId && typeof window.omlxAnnounce === 'function') {
+            window.omlxAnnounce(window.t('chat.status.starting'), 'polite');
+        }
         stream._promptProgress = null;
         this.startPrefillPolling(context.chatId);
 
         try {
             const response = await fetch('/v1/chat/completions', {
                 method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'Authorization': `Bearer ${this.getApiKey()}`
-                },
+                headers: this.authHeaders({ 'Content-Type': 'application/json' }),
                 body: JSON.stringify(requestBody),
                 signal: stream.abortController.signal
             });
 
             if (!response.ok) {
                 const errorText = await response.text();
-                throw new Error(errorText || `Error: ${response.status}`);
+                throw this.createStructuredError(errorText, response.status);
             }
 
             const reader = response.body.getReader();
@@ -6847,8 +7313,17 @@
                     if (line.trim() === '' || line.trim() === 'data: [DONE]') continue;
 
                     if (line.startsWith('data: ')) {
+                        let data;
                         try {
-                            const data = JSON.parse(line.slice(6));
+                            data = JSON.parse(line.slice(6));
+                        } catch (e) {
+                            console.error('Error parsing SSE:', e);
+                            continue;
+                        }
+                        if (data?.error) {
+                            throw this.createStructuredError(data, data.error?.status ?? null);
+                        }
+                        try {
                             if (data.prompt_progress) {
                                 this.applyPromptProgress(context.chatId, data.prompt_progress);
                                 continue;
@@ -7021,6 +7496,18 @@
 
                 // Record per-tool start times for elapsed tracking
                 toolCalls.forEach((tc) => { stream._toolTimers[tc.function.name] = Date.now(); });
+                if (this.currentChatId === context.chatId && typeof window.omlxAnnounce === 'function') {
+                    const toolNames = toolCalls.map(tc => tc.function?.name).filter(Boolean);
+                    const uniqueTools = [...new Set(toolNames)];
+                    const toolLabel = this.builtinToolStatusLabel(toolNames)
+                        || (uniqueTools.length > 3
+                            ? window.t('chat.status.calling_tools_more')
+                                .replace('{tools}', uniqueTools.slice(0, 2).join(', '))
+                                .replace('{count}', uniqueTools.length - 2)
+                            : window.t('chat.status.calling_tools')
+                                .replace('{tools}', uniqueTools.join(', ')));
+                    if (toolLabel) window.omlxAnnounce(toolLabel, 'polite');
+                }
 
                 // Execute all tools in parallel
                 const results = await Promise.all(toolCalls.map(async (tc, i) => {
@@ -7038,7 +7525,7 @@
                         try {
                             execResp = await fetch(webRoute || '/v1/mcp/execute', {
                                 method: 'POST',
-                                headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${this.getApiKey()}` },
+                                headers: this.authHeaders({ 'Content-Type': 'application/json' }),
                                 body: JSON.stringify(webRoute ? args : { tool_name: toolName, arguments: args }),
                                 signal: combinedSignal,
                             });
@@ -7113,11 +7600,17 @@
             this._pushAssistantMessage(
                 context, chatSession, requestModel, stream, stream.streamingContent || ''
             );
+            if (this.currentChatId === context.chatId && typeof window.omlxAnnounce === 'function') {
+                window.omlxAnnounce(window.t('chat.status.completed'), 'polite');
+            }
 
         } catch (error) {
             console.log('[streamResponse] catch error:', error.name, error.message);
             if (error.name === 'AbortError') {
                 console.log('[streamResponse] AbortError caught - stream stopped by user');
+                if (this.currentChatId === context.chatId && typeof window.omlxAnnounce === 'function') {
+                    window.omlxAnnounce(window.t('chat.status.stopped'), 'polite');
+                }
                 // Reset thinking state (reasoning now lives in streamingThinking, not streamingContent)
                 if (stream.thinkingState.isInThinking) {
                     stream.thinkingState.isInThinking = false;
@@ -7135,21 +7628,24 @@
                 console.error('Streaming error:', error);
                 // The stream can die with tokens already on screen — a backgrounded
                 // WebKit tab kills the fetch ("TypeError: Load failed"). Keep that
-                // text, as the Stop path does, instead of replacing it with the
-                // error line alone. Appending the error keeps the failure visible.
+                // text separate from the structured error card metadata.
                 const partialContent = (stream._toolRoundContent || '') + (stream.streamingContent || '');
                 const errMsg = {
                     id: stream.targetMessageId || this.newMessageId(),
                     role: 'assistant',
-                    content: partialContent ? `${partialContent}\n\nError: ${error.message}` : `Error: ${error.message}`,
+                    content: partialContent,
                     reasoning_content: this.hasVisibleThinking(stream.streamingThinking) ? stream.streamingThinking : null,
                     model: requestModel,
                     meta: this.captureGenerationContext(requestModel, context.systemPrompt, context._profile, context._generationOverride),
+                    _error: this.extractStructuredError(error),
                     _perfVisible: false,
                     _thinkingOpen: false,
                 };
                 this.attachThinkingToAssistantMessage(errMsg, stream.streamingThinking);
                 this._pushAssistantMessage(context, chatSession, requestModel, stream, errMsg);
+                if (this.currentChatId === context.chatId && typeof window.omlxAnnounce === 'function') {
+                    window.omlxAnnounce(error.message || 'Error', 'assertive');
+                }
             }
         } finally {
             // Attach performance timeline and thinking to the final assistant message, once per prompt
@@ -7286,30 +7782,133 @@
         }, 0);
     },
 
-    _copyFallback(text) {
-        const textarea = document.createElement('textarea');
-        textarea.value = text;
-        textarea.style.position = 'fixed';
-        textarea.style.opacity = '0';
-        document.body.appendChild(textarea);
-        textarea.select();
-        try {
-            document.execCommand('copy');
-        } catch (err) {
-            console.error('Failed to copy:', err);
+    _removeTurnErrorSegment(session, userIdx, messageId) {
+        if (userIdx < 0 || !session?.messages[userIdx]) return false;
+        const turnMsgs = [];
+        for (let i = userIdx + 1; i < session.messages.length && session.messages[i].role !== 'user'; i++) {
+            turnMsgs.push(session.messages[i]);
         }
-        document.body.removeChild(textarea);
+        const segment = this.splitTurnSegments(turnMsgs).find(s => s.some(m => m.id === messageId));
+        const removeIds = new Set(segment ? segment.map(m => m.id) : [messageId]);
+        session.messages = session.messages.filter(m => !removeIds.has(m.id));
+
+        const user = session.messages[userIdx];
+        if (user) {
+            const remaining = this.getTurnVariantsAt(session.messages, userIdx);
+            if (remaining.length) {
+                const activeId = user._activeVariantId;
+                const next = remaining.find(v => v.id === activeId) || remaining[remaining.length - 1];
+                user._activeVariantId = next.id;
+                this.applyVariantStats(next);
+            } else {
+                delete user._activeVariantId;
+            }
+        }
+        return true;
+    },
+
+    dismissErrorMessage(index) {
+        if (this.isCurrentChatStreaming()) return;
+        const session = this.getChatSession(this.currentChatId, true);
+        if (!session) return;
+        const msg = session.messages[index];
+        if (!msg || !msg._error) return;
+
+        const userIdx = this.findUserIndexForMessage(session.messages, index);
+        if (userIdx >= 0) {
+            this._removeTurnErrorSegment(session, userIdx, msg.id);
+        } else {
+            session.messages = session.messages.filter((_, i) => i !== index);
+        }
+        this.messages = session.messages;
+        this.syncFooterStatsFromMessages(session.messages);
+        this.saveCurrentChat(this.currentChatId);
+        this.scheduleEnhanceMessages();
+    },
+
+    async retryFailedMessage(index) {
+        if (this.isCurrentChatStreaming()) return;
+        const session = this.getChatSession(this.currentChatId, true);
+        if (!session) return;
+        const origMsg = session.messages[index];
+        if (!origMsg || origMsg.role !== 'assistant' || !origMsg._error) return;
+        if (origMsg._transcription) return;
+
+        const userIdx = this.findUserIndexForMessage(session.messages, index);
+        if (userIdx < 0) return;
+
+        this._removeTurnErrorSegment(session, userIdx, origMsg.id);
+        const profileToUse = this.resolveStreamProfile(null, session);
+        this.messages = session.messages;
+        this.saveCurrentChat(this.currentChatId);
+        this.scheduleEnhanceMessages();
+
+        await this.streamResponse({
+            chatId: this.currentChatId,
+            model: this.currentModel,
+            systemPrompt: this.systemPrompt,
+            _profile: profileToUse,
+            _variantUserIndex: userIdx,
+            _excludeVariantsAtUserIndex: this.getTurnVariantsAt(session.messages, userIdx).length > 0
+                ? userIdx : null,
+        }, 0);
+    },
+
+    async resendUserMessage(index) {
+        if (this.isCurrentChatStreaming()) return;
+        const session = this.getChatSession(this.currentChatId, true);
+        if (!session) return;
+        const userMsg = session.messages[index];
+        if (!userMsg || userMsg.role !== 'user' || userMsg._audio) return;
+        if (this.hasNonErrorAssistantReply(session.messages, index)) return;
+
+        // Remove any prior error entries attached to this user turn before resending.
+        const errorIds = [];
+        for (let i = index + 1; i < session.messages.length && session.messages[i].role !== 'user'; i++) {
+            if (session.messages[i]._error) errorIds.push(session.messages[i].id);
+        }
+        for (const errId of errorIds) {
+            this._removeTurnErrorSegment(session, index, errId);
+        }
+
+        const profileToUse = this.resolveStreamProfile(null, session);
+        this.messages = session.messages;
+        this.saveCurrentChat(this.currentChatId);
+        this.scheduleEnhanceMessages();
+
+        await this.streamResponse({
+            chatId: this.currentChatId,
+            model: this.currentModel,
+            systemPrompt: this.systemPrompt,
+            _profile: profileToUse,
+            _variantUserIndex: index,
+            _excludeVariantsAtUserIndex: null,
+        }, 0);
+    },
+
+    _copyFallback(text) {
+        window.omlxCommon.copyFallback(text);
     },
 
     _copyText(text) {
+        const announce = () => {
+            if (typeof window.omlxAnnounce === 'function') {
+                window.omlxAnnounce(window.t('cluster.common.copied'), 'polite');
+            }
+        };
         return new Promise((resolve) => {
             if (navigator.clipboard && window.isSecureContext) {
-                navigator.clipboard.writeText(text).then(resolve).catch(() => {
+                navigator.clipboard.writeText(text).then(() => {
+                    announce();
+                    resolve();
+                }).catch(() => {
                     this._copyFallback(text);
+                    announce();
                     resolve();
                 });
             } else {
                 this._copyFallback(text);
+                announce();
                 resolve();
             }
         });
@@ -7979,21 +8578,6 @@
         }
     },
 
-    trapDialogFocus(event) {
-        const container = event.currentTarget;
-        const controls = Array.from(container.querySelectorAll(
-            'a[href], button, input, select, textarea, [tabindex]'
-        )).filter(el => el.tabIndex >= 0 && !el.matches(':disabled')
-            && el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden');
-        const index = controls.indexOf(document.activeElement);
-        if (!controls.length || index < 0
-            || (event.shiftKey ? index <= 0 : index === controls.length - 1)) {
-            event.preventDefault();
-            const target = event.shiftKey ? controls.at(-1) : controls[0];
-            (target || container).focus();
-        }
-    },
-
     // Enter sends; Shift+Enter makes a newline. On touch devices Enter always makes a
     // newline (send via the button). Skip while an IME is composing (isComposing / keyCode 229).
     onComposerEnter(e) {
@@ -8375,27 +8959,15 @@
     },
 
     setTheme(theme) {
-        this.theme = theme;
-        localStorage.setItem(THEME_STORAGE_KEY, this.theme);
-        this.applyTheme();
+        window.omlxCommon.setTheme(this, theme, THEME_STORAGE_KEY);
     },
 
-    async checkForUpdate() {
-        try {
-            const resp = await fetch('/admin/api/update-check');
-            if (resp.ok) {
-                const data = await resp.json();
-                this.updateAvailable = data.update_available;
-                this.latestVersion = data.latest_version;
-                this.releaseUrl = data.release_url;
-            }
-        } catch (e) {
-            // Silently ignore - not critical
-        }
+    checkForUpdate() {
+        return window.omlxCommon.checkForUpdate(this);
     },
 
     startUpdateCheckTimer() {
-        this._updateCheckTimer = setInterval(() => this.checkForUpdate(), 3600000);
+        window.omlxCommon.startUpdateCheckTimer(this);
     },
 
     _finishThinkingState(chatId, stream, includeTokens = false) {
@@ -8420,29 +8992,7 @@
     },
 
     applyTheme() {
-        // Clean up existing listener
-        if (this.systemThemeListener) {
-            window.matchMedia('(prefers-color-scheme: dark)').removeEventListener('change', this.systemThemeListener);
-            this.systemThemeListener = null;
-        }
-
-        if (this.theme === 'auto') {
-            // Detect system theme
-            const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-            this.activeTheme = prefersDark ? 'dark' : 'light';
-
-            // Add listener for system theme changes
-            this.systemThemeListener = (e) => {
-                this.activeTheme = e.matches ? 'dark' : 'light';
-                this._applyActiveThemeDom();
-            };
-            window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', this.systemThemeListener);
-        } else {
-            // Use explicit theme
-            this.activeTheme = this.theme;
-        }
-
-        this._applyActiveThemeDom();
+        window.omlxCommon.applyTheme(this, () => this._applyActiveThemeDom());
     }
         };
     }

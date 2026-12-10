@@ -27,21 +27,17 @@ import numpy as np
 from ...patches.mlx_lm_mtp import prompt_priming
 from ...patches.mlx_vlm_qwen4_exp_compat import configure_qwen4_exp_runtime
 from ...patches.moe_gate_up_fusion import apply_moe_gate_up_fusion
-from ...patches.qwen35_fa256_attention import apply_qwen35_fa256_attention_patch
-from ...patches.qwen35_gdn_chunked import apply_qwen35_gdn_prefill_patch
-from ...patches.qwen35_gdn_prework import apply_qwen35_gdn_prework_patch
-from ...patches.qwen35_oq_a8 import apply_qwen35_oq_a8_patch
-from ...patches.qwen35_q4_mlp import (
-    apply_qwen35_q4_mlp_patch,
-    apply_qwen35_q4_prefill_linear_patch,
-)
-from ...patches.sdpa256_attention import apply_sdpa256_attention_patch
-from ...utils.model_loading import (
-    expand_per_layer_quant_keys,
-    maybe_apply_pre_load_patches,
-)
+from ...utils.model_loading import maybe_apply_pre_load_patches
 from .. import wire
-from ..adapter import Arrays, Capture, HostArrays, StageAdapter, language_tensor
+from ..adapter import (
+    Arrays,
+    Capture,
+    HostArrays,
+    StageAdapter,
+    expanded_vlm_load_config,
+    language_tensor,
+)
+from .qwen3_5 import apply_qwen35_prefill_patches
 
 _WARM = object()
 
@@ -267,43 +263,18 @@ class Qwen4ExpAdapter(StageAdapter):
                     table.dims, table.weight_scale.dtype
                 )
 
-    @contextmanager
-    def use_first(self, lm: Any, k: int):
-        layers = _layers(lm)
-        lm.model.layers = layers[:k]
-        try:
-            yield
-        finally:
-            lm.model.layers = layers
-
     def load_first(self, path: str, k: int, a8_min_tokens: int | None = None) -> Any:
         maybe_apply_pre_load_patches(path, None, for_vlm=True)
         # Resident tables open no PLE files; keep_first drops the table.
         configure_qwen4_exp_runtime(path, "resident")
         model_module = importlib.import_module("mlx_vlm.models.qwen4_exp.qwen4_exp")
-        load_config = vlm_utils.load_config
-
-        def expanded(model_path: Any, **kwargs: Any) -> dict:
-            return expand_per_layer_quant_keys(load_config(model_path, **kwargs))
-
-        vlm_utils.load_config = expanded
-        try:
-            with _no_ple_fuse(model_module):
-                model = vlm_utils.load_model(Path(path), lazy=True, strict=False)
-        finally:
-            vlm_utils.load_config = load_config
+        with expanded_vlm_load_config(), _no_ple_fuse(model_module):
+            model = vlm_utils.load_model(Path(path), lazy=True, strict=False)
         lm = model.language_model
         self.keep_first(lm, k)
         apply_moe_gate_up_fusion(lm)
         # The server's engine start installs these prefill kernels.
-        apply_sdpa256_attention_patch()
-        apply_qwen35_fa256_attention_patch()
-        apply_qwen35_gdn_prework_patch()
-        apply_qwen35_gdn_prefill_patch()
-        apply_qwen35_q4_mlp_patch()
-        apply_qwen35_q4_prefill_linear_patch(model)
-        if a8_min_tokens is not None:
-            apply_qwen35_oq_a8_patch(model, min_tokens=a8_min_tokens)
+        apply_qwen35_prefill_patches(model, a8_min_tokens=a8_min_tokens)
         mx.eval(lm.parameters())
         return lm
 
@@ -372,17 +343,14 @@ class Qwen4ExpAdapter(StageAdapter):
         mx.eval(h, list(state.values()))
         return {"h": h}, state
 
-    def run_rest(
+    def _run_rest(
         self,
-        prefill: Callable[..., Any],
         lm: Any,
         cache: list,
         tokens: mx.array,
         k: int,
         boundary: Arrays,
-        state: Arrays,
-        capture: Capture | None = None,
-        **kwargs: Any,
+        capture: Capture | None,
     ) -> Any:
         h = _run_layers(lm, boundary["h"], tokens, _layers(lm)[k:], cache[k:])
         host_ref = getattr(lm.model, "_omlx_mtp_prime_host", None)
@@ -417,6 +385,3 @@ class Qwen4ExpAdapter(StageAdapter):
             state.update(_cache_state(i, cache[i], 0))
         mx.eval(list(state.values()))
         return state
-
-    def load_prefix(self, cache: list, state: Arrays) -> None:
-        self.apply_state(cache, len(cache), state)
