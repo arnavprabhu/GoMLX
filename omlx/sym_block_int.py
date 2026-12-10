@@ -2823,6 +2823,11 @@ def estimate_sym_block_int(
             total_params += n
 
     effective_bpw = round((est_bytes * 8.0) / max(1, total_params), 2)
+    memory_streaming = (
+        max(256 * 1024 * 1024, source_bytes)
+        if auto_bpw is not None
+        else max(256 * 1024 * 1024, int(est_bytes * 0.15))
+    )
     return {
         "preset": preset,
         "effective_bpw": effective_bpw,
@@ -2830,7 +2835,7 @@ def estimate_sym_block_int(
         "source_size_bytes": source_bytes,
         "converted_tensors": len(plans),
         "total_tensors": total_tensors,
-        "memory_streaming": max(256 * 1024 * 1024, int(est_bytes * 0.15)),
+        "memory_streaming": memory_streaming,
     }
 
 

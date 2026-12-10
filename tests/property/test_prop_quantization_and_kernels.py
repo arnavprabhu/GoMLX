@@ -596,6 +596,90 @@ def test_sym_gather_qmm_nax_and_rmsnorm_a8_universal_properties(
 
 @settings(max_examples=12, deadline=None)
 @given(
+    out_dim=st.sampled_from([128, 256]),
+    in_dim=st.sampled_from([128, 256]),
+    num_layers=st.integers(min_value=1, max_value=3),
+    hessian_refine=st.booleans(),
+    auto_preset=st.sampled_from(
+        ["auto_45", "auto_47", "auto_50", "auto_60", "v4_2bpw", "v4_4bpw"]
+    ),
+)
+def test_sym_auto_presets_budget_monotonicity_and_streaming_delegation(
+    out_dim: int,
+    in_dim: int,
+    num_layers: int,
+    hessian_refine: bool,
+    auto_preset: str,
+) -> None:
+    import json
+    from unittest.mock import patch
+
+    import omlx.sym_block_int as sbi
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="prop_sym_auto_"))
+    try:
+        src_dir = tmp_dir / "src"
+        out_dir = tmp_dir / "out"
+        src_dir.mkdir()
+        tensors: dict[str, mx.array] = {}
+        for idx in range(num_layers):
+            tensors[f"layers.{idx}.self_attn.q_proj.weight"] = mx.zeros(
+                (out_dim, in_dim), dtype=mx.bfloat16
+            )
+            tensors[f"layers.{idx}.mlp.down_proj.weight"] = mx.zeros(
+                (out_dim, in_dim), dtype=mx.bfloat16
+            )
+        tensors["lm_head.weight"] = mx.zeros((64, in_dim), dtype=mx.bfloat16)
+        mx.eval(*tensors.values())
+        mx.save_safetensors(str(src_dir / "model.safetensors"), tensors)
+        (src_dir / "config.json").write_text(
+            json.dumps(
+                {
+                    "model_type": "tiny_lm",
+                    "num_hidden_layers": num_layers,
+                    "hidden_size": in_dim,
+                }
+            )
+        )
+
+        ordered = sorted(sbi._AUTO_BUDGET_BPW.items(), key=lambda item: item[1])
+        estimates = [
+            sbi.estimate_sym_block_int(src_dir, preset=name) for name, _ in ordered
+        ]
+        for prev_est, next_est in zip(estimates, estimates[1:]):
+            assert prev_est["estimated_size_bytes"] < next_est["estimated_size_bytes"]
+            assert prev_est["effective_bpw"] < next_est["effective_bpw"]
+        for est in estimates:
+            assert est["memory_streaming"] == max(
+                256 * 1024 * 1024, est["source_size_bytes"]
+            )
+
+        delegated: dict[str, dict[str, object]] = {}
+
+        def _fake_quantize_checkpoint(*args, **kwargs):
+            delegated["kwargs"] = kwargs
+            return {
+                "preset": kwargs["preset"],
+                "hessian_refine": kwargs["hessian_refine"],
+            }
+
+        with patch.object(
+            sbi, "quantize_checkpoint", side_effect=_fake_quantize_checkpoint
+        ):
+            res = sbi.quantize_checkpoint_streaming(
+                src_dir,
+                out_dir,
+                preset=auto_preset,
+                hessian_refine=hessian_refine,
+            )
+        assert res["preset"] == auto_preset
+        assert delegated["kwargs"]["hessian_refine"] is hessian_refine
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+@settings(max_examples=12, deadline=None)
+@given(
     n=st.sampled_from([1, 16, 64]),
     k=st.sampled_from([128, 256]),
     bits=st.sampled_from([4, 6, 8]),
@@ -783,7 +867,9 @@ def test_plan_sym_bits_by_sensitivity_budget_and_switch_properties(
 
 @settings(max_examples=20, deadline=None)
 @given(
-    target_bpw=st.floats(min_value=4.0, max_value=8.5, allow_nan=False, allow_infinity=False),
+    target_bpw=st.floats(
+        min_value=4.0, max_value=8.5, allow_nan=False, allow_infinity=False
+    ),
     n_layers=st.integers(min_value=1, max_value=8),
     seed=st.integers(min_value=0, max_value=10_000),
 )
