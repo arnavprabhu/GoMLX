@@ -11,8 +11,8 @@ import os
 import shlex
 import subprocess
 import time
-from collections.abc import AsyncIterator, Callable
-from contextlib import suppress
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from contextlib import aclosing, suppress
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -33,7 +33,7 @@ from ..cluster.liveness import (
     marker_owner_is_live,
     read_marker,
 )
-from ..exceptions import InvalidRequestError
+from ..exceptions import DistributedInferenceError, InvalidRequestError
 from ..model_settings import a8_prefill_on, ced_prefill_on
 from ..patches.deepseek_v41.processing import (
     install_tokenizer_protocol as install_deepseek_v41_tokenizer_protocol,
@@ -194,10 +194,6 @@ def _with_model_prefill(
         a8_prefill_min_tokens=int(min_tokens or 128),
     )
     return replace(deployment, execution=execution)
-
-
-class DistributedInferenceError(RuntimeError):
-    """A bounded error surfaced when the private rank-zero backend fails."""
 
 
 class DistributedRequestAborted(DistributedInferenceError):  # noqa: N818
@@ -1293,7 +1289,7 @@ raise SystemExit(2)
         error_prefix: str,
         parse_choice: Callable[[dict[str, Any]], tuple[str, str | None]],
         finalize: Callable[[str | None], tuple[str, str, list[dict[str, Any]] | None]],
-    ) -> AsyncIterator[GenerationOutput]:
+    ) -> AsyncGenerator[GenerationOutput, None]:
         if not self._loaded:
             await self.start()
         client = self._ensure_available()
@@ -1640,30 +1636,33 @@ raise SystemExit(2)
             final_reason = "tool_calls" if tool_calls else (finish_reason or "stop")
             return "", final_reason, tool_calls
 
-        async for output in DistributedBatchedEngine._stream_backend_sse(
-            self,
-            path="/v1/chat/completions",
-            requested_id=requested_id,
-            build_payload=lambda: self._chat_payload(
-                messages=messages,
-                tools=tools,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                top_p=top_p,
-                top_k=top_k,
-                min_p=min_p,
-                repetition_penalty=repetition_penalty,
-                presence_penalty=presence_penalty,
-                stop=stop,
-                stream=True,
-                kwargs=kwargs,
-            ),
-            initial_prompt_tokens=0,
-            error_prefix="chat ",
-            parse_choice=parse_choice,
-            finalize=finalize,
-        ):
-            yield output
+        async with aclosing(
+            DistributedBatchedEngine._stream_backend_sse(
+                self,
+                path="/v1/chat/completions",
+                requested_id=requested_id,
+                build_payload=lambda: self._chat_payload(
+                    messages=messages,
+                    tools=tools,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    top_p=top_p,
+                    top_k=top_k,
+                    min_p=min_p,
+                    repetition_penalty=repetition_penalty,
+                    presence_penalty=presence_penalty,
+                    stop=stop,
+                    stream=True,
+                    kwargs=kwargs,
+                ),
+                initial_prompt_tokens=0,
+                error_prefix="chat ",
+                parse_choice=parse_choice,
+                finalize=finalize,
+            )
+        ) as outputs:
+            async for output in outputs:
+                yield output
 
     async def generate(
         self,
@@ -1749,29 +1748,32 @@ raise SystemExit(2)
         ) -> tuple[str, str, list[dict[str, Any]] | None]:
             return pending_final_text, finish_reason or "stop", None
 
-        async for output in DistributedBatchedEngine._stream_backend_sse(
-            self,
-            path="/v1/completions",
-            requested_id=requested_id,
-            build_payload=lambda: self._completion_payload(
-                prompt=prompt,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                top_p=top_p,
-                top_k=top_k,
-                min_p=min_p,
-                repetition_penalty=repetition_penalty,
-                presence_penalty=presence_penalty,
-                stop=stop,
-                stream=True,
-                kwargs=kwargs,
-            ),
-            initial_prompt_tokens=lambda: len(self._tokenizer.encode(prompt)),
-            error_prefix="",
-            parse_choice=parse_choice,
-            finalize=finalize,
-        ):
-            yield output
+        async with aclosing(
+            DistributedBatchedEngine._stream_backend_sse(
+                self,
+                path="/v1/completions",
+                requested_id=requested_id,
+                build_payload=lambda: self._completion_payload(
+                    prompt=prompt,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    top_p=top_p,
+                    top_k=top_k,
+                    min_p=min_p,
+                    repetition_penalty=repetition_penalty,
+                    presence_penalty=presence_penalty,
+                    stop=stop,
+                    stream=True,
+                    kwargs=kwargs,
+                ),
+                initial_prompt_tokens=lambda: len(self._tokenizer.encode(prompt)),
+                error_prefix="",
+                parse_choice=parse_choice,
+                finalize=finalize,
+            )
+        ) as outputs:
+            async for output in outputs:
+                yield output
 
     async def _record_strategy_benchmark(
         self,

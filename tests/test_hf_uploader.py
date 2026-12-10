@@ -163,7 +163,10 @@ class TestGenerateModelCard:
             f"> **Updated {date.today().isoformat()}:** Re-quantized with "
             f"oMLX v{__version__}. Please re-download if you have an earlier copy."
         ) in card
-        assert f"(oMLX v{__version__}) mixed-precision quantization." in card
+        assert (
+            "This model was quantized using [oQ](https://github.com/arnavprabhu/GoMLX) "
+            f"(GoMLX v{__version__}) mixed-precision quantization."
+        ) in card
         rows = {line.split(" | ")[0]: line for line in card.splitlines()}
         # 4096 weights in 2048 packed bytes plus a BF16 scale and bias per row.
         assert rows["| Affine 4-bit, group 64"].endswith("| 4.50 |")
@@ -869,3 +872,215 @@ class TestHFUploaderReadme:
         assert task.status == UploadStatus.COMPLETED
         api.return_value.upload_folder.assert_called_once()
         assert readme.read_bytes() == original
+
+
+class TestHFUploaderPathConfinement:
+    """Verify upload routes and HFUploader confine model and README paths."""
+
+    @staticmethod
+    def _make_client():
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        async def _fake_require_admin():
+            return True
+
+        app = FastAPI()
+        app.include_router(admin_routes.router)
+        app.dependency_overrides[admin_routes.require_admin] = _fake_require_admin
+        return TestClient(app)
+
+    @staticmethod
+    def _write_model(path: Path, *, readme: str | None = None) -> Path:
+        path.mkdir(parents=True, exist_ok=True)
+        (path / "config.json").write_text(json.dumps({"model_type": "llama"}))
+        _write_safetensors_stub(path / "model.safetensors", 1024)
+        if readme is not None:
+            (path / "README.md").write_text(readme)
+        return path
+
+    def test_upload_start_rejects_unconfined_paths(self, tmp_path, monkeypatch):
+        model_dir = tmp_path / "models"
+        model_dir.mkdir()
+        (model_dir / "config.json").write_text(json.dumps({"model_type": "llama"}))
+        valid_model = self._write_model(model_dir / "Valid-oQ4")
+        outside_dir = self._write_model(tmp_path / "outside-model")
+        outside_readme_dir = self._write_model(
+            tmp_path / "outside-readme", readme="# Outside Secret\n"
+        )
+        outside_secret = tmp_path / "secret.txt"
+        outside_secret.write_text("top-secret")
+
+        symlink_model = model_dir / "Symlink-oQ4"
+        symlink_model.symlink_to(outside_dir)
+
+        symlink_readme_dir = self._write_model(model_dir / "Symlink-Readme")
+        (symlink_readme_dir / "README.md").symlink_to(outside_secret)
+
+        traversal_path = str(model_dir / "Valid-oQ4" / ".." / ".." / "outside-model")
+
+        uploader = HFUploader(model_dirs=[str(model_dir)])
+        monkeypatch.setattr(admin_routes, "_hf_uploader", uploader)
+        client = self._make_client()
+
+        resp1 = client.post(
+            "/admin/api/upload/start",
+            json={
+                "model_path": str(outside_dir),
+                "repo_id": "test-owner/canary-outside-model",
+                "hf_token": "hf_dummy_token",
+                "readme_source_path": str(outside_readme_dir),
+                "auto_readme": False,
+            },
+        )
+        resp2 = client.post(
+            "/admin/api/upload/start",
+            json={
+                "model_path": str(valid_model),
+                "repo_id": "test-owner/canary-outside-readme",
+                "hf_token": "hf_dummy_token",
+                "readme_source_path": str(outside_readme_dir),
+                "auto_readme": False,
+            },
+        )
+        resp_traversal = client.post(
+            "/admin/api/upload/start",
+            json={
+                "model_path": traversal_path,
+                "repo_id": "test-owner/canary-traversal",
+                "hf_token": "hf_dummy_token",
+                "auto_readme": False,
+            },
+        )
+        resp_root = client.post(
+            "/admin/api/upload/start",
+            json={
+                "model_path": str(model_dir),
+                "repo_id": "test-owner/canary-root",
+                "hf_token": "hf_dummy_token",
+                "auto_readme": False,
+            },
+        )
+        resp_symlink_model = client.post(
+            "/admin/api/upload/start",
+            json={
+                "model_path": str(symlink_model),
+                "repo_id": "test-owner/canary-symlink-model",
+                "hf_token": "hf_dummy_token",
+                "auto_readme": False,
+            },
+        )
+        resp_symlink_readme = client.post(
+            "/admin/api/upload/start",
+            json={
+                "model_path": str(valid_model),
+                "repo_id": "test-owner/canary-symlink-readme",
+                "hf_token": "hf_dummy_token",
+                "readme_source_path": str(symlink_readme_dir),
+                "auto_readme": False,
+            },
+        )
+
+        assert resp1.status_code == 400
+        assert resp2.status_code == 400
+        assert resp_traversal.status_code == 400
+        assert resp_root.status_code == 400
+        assert resp_symlink_model.status_code == 400
+        assert resp_symlink_readme.status_code == 400
+        assert uploader.get_tasks() == []
+
+        empty_uploader = HFUploader(model_dirs=[])
+        monkeypatch.setattr(admin_routes, "_hf_uploader", empty_uploader)
+        resp_empty = client.post(
+            "/admin/api/upload/start",
+            json={
+                "model_path": str(valid_model),
+                "repo_id": "test-owner/canary-empty",
+                "hf_token": "hf_dummy_token",
+                "auto_readme": False,
+            },
+        )
+        assert resp_empty.status_code == 400
+        assert empty_uploader.get_tasks() == []
+
+    @pytest.mark.asyncio
+    async def test_run_upload_rejects_readme_symlink_escape_after_queueing(
+        self, tmp_path
+    ):
+        model_dir = tmp_path / "models"
+        model_dir.mkdir()
+        valid_model = self._write_model(model_dir / "Valid-oQ4")
+        readme_source = self._write_model(model_dir / "ReadmeSource")
+        outside_secret = tmp_path / "secret.md"
+        outside_secret.write_text("exfiltrated")
+
+        uploader = HFUploader(model_dirs=[str(model_dir)])
+
+        def _swap_readme(**kwargs):
+            (readme_source / "README.md").symlink_to(outside_secret)
+
+        with patch("huggingface_hub.HfApi") as mock_api:
+            mock_api.return_value.create_repo.side_effect = _swap_readme
+            task = await uploader.start_upload(
+                model_path=str(valid_model),
+                repo_id="test-owner/swap-readme",
+                token="hf_dummy_token",
+                readme_source_path=str(readme_source),
+                auto_readme=False,
+            )
+            await uploader._active_tasks[task.task_id]
+
+        assert task.status == UploadStatus.FAILED
+        mock_api.return_value.upload_folder.assert_not_called()
+
+    def test_upload_allows_hf_cache_snapshot_with_internal_blob_symlink(
+        self, tmp_path, monkeypatch
+    ):
+        import threading
+
+        hf_cache = tmp_path / "hf_cache"
+        repo_dir = hf_cache / "models--Org--Llama-3B-oQ4"
+        blobs = repo_dir / "blobs"
+        snapshot = repo_dir / "snapshots" / "abc123"
+        blobs.mkdir(parents=True)
+        snapshot.mkdir(parents=True)
+
+        readme_blob = blobs / "deadbeef"
+        readme_blob.write_text("# HF Cache Model Card\n")
+        (snapshot / "README.md").symlink_to(
+            os.path.relpath(readme_blob, snapshot)
+        )
+        (snapshot / "config.json").write_text(json.dumps({"model_type": "llama"}))
+        _write_safetensors_stub(snapshot / "model.safetensors", 1024)
+
+        uploader = HFUploader(model_dirs=[str(hf_cache)])
+        monkeypatch.setattr(admin_routes, "_hf_uploader", uploader)
+        client = self._make_client()
+
+        uploaded_readmes = []
+        upload_called = threading.Event()
+
+        def _fake_upload(**kwargs):
+            uploaded_readmes.append(
+                (Path(kwargs["folder_path"]) / "README.md").read_text()
+            )
+            upload_called.set()
+
+        with patch("huggingface_hub.HfApi") as mock_api:
+            mock_api.return_value.create_repo.return_value = None
+            mock_api.return_value.upload_folder.side_effect = _fake_upload
+            resp = client.post(
+                "/admin/api/upload/start",
+                json={
+                    "model_path": str(snapshot),
+                    "repo_id": "test-owner/Llama-3B-oQ4",
+                    "hf_token": "hf_dummy_token",
+                    "readme_source_path": str(snapshot),
+                    "auto_readme": False,
+                },
+            )
+            assert resp.status_code == 200
+            assert upload_called.wait(timeout=5.0)
+
+        assert uploaded_readmes == ["# HF Cache Model Card\n"]
+

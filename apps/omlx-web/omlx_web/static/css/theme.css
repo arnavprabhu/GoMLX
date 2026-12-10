@@ -22,7 +22,7 @@
     --palette-neutral-950: 10 10 10;
 
     /* Neutral utility channels; the dark values are in dashboard.css. */
-    --text-scale-300: var(--palette-neutral-300);
+    --text-scale-300: var(--palette-neutral-450);
     --text-scale-400: var(--palette-neutral-450);
     --text-scale-500: var(--palette-neutral-450);
     --text-scale-600: var(--palette-neutral-600);
@@ -69,6 +69,7 @@
     --palette-slate-300: 203 213 225;
     --palette-slate-400: 148 163 184;
     --palette-slate-500: 100 116 139;
+    --palette-slate-550: 92 107 128;
     --palette-slate-600: 71 85 105;
     --palette-slate-800: 30 41 59;
     --palette-slate-900: 15 23 42;
@@ -264,8 +265,8 @@
     --bg-tertiary: rgb(var(--palette-neutral-100));
     --text-primary: rgb(var(--palette-slate-900));
     --text-secondary: rgb(var(--palette-slate-600));
-    --text-tertiary: rgb(var(--palette-slate-500));
-    --text-muted: rgb(var(--palette-slate-400));
+    --text-tertiary: rgb(var(--palette-slate-550));
+    --text-muted: rgb(var(--palette-slate-550));
     --border-faint: rgb(var(--palette-slate-200));
     --border-normal: rgb(var(--palette-slate-300));
     --code-bg: rgb(var(--palette-neutral-100));
@@ -273,9 +274,9 @@
     --btn-primary: rgb(var(--palette-neutral-900));
     --btn-primary-hover: rgb(var(--palette-neutral-800));
     --btn-primary-text: rgb(var(--palette-white));
-    --text-danger: rgb(var(--palette-red-500));
+    --text-danger: rgb(var(--palette-red-700));
     --bg-danger-hover: rgb(var(--palette-red-500) / 0.1);
-    --timeline-accent: rgb(var(--palette-blue-500));
+    --timeline-accent: rgb(var(--palette-blue-600));
     --focus-ring-color: rgb(var(--palette-neutral-900));
     --switch-on: rgb(var(--palette-black));
     /* Status roles. `--<role>-text` is text on the soft fill, unlike
@@ -356,4 +357,16 @@ select:not([multiple]):not([size]):not(.select-chevron-custom) {
 }
 [data-theme="dark"] select:not([multiple]):not([size]):not(.select-chevron-custom) {
     background-image: url("data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='16'%20height='16'%20viewBox='0%200%2024%2024'%20fill='none'%20stroke='%23a1a1aa'%20stroke-width='2'%20stroke-linecap='round'%20stroke-linejoin='round'%3E%3Cpath%20d='m6%209%206%206%206-6'/%3E%3C/svg%3E");
+}
+
+/* Unified keyboard focus indicator (WCAG 2.4.7, 1.4.11, 2.4.11).
+   !important so the keyboard outline outranks Tailwind's .focus\:outline-none:focus
+   utility, whose higher specificity would otherwise always win. */
+:focus:not(:focus-visible) {
+    outline: none;
+}
+:focus-visible {
+    outline: 2px solid var(--focus-ring-color) !important;
+    outline-offset: 2px;
+    scroll-margin-top: calc(var(--dashboard-topbar-height, 5rem) + var(--dashboard-subtabs-height, 0px) + 1rem);
 }

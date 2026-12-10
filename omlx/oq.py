@@ -73,7 +73,11 @@ from omlx.model_discovery import (
     _has_vision_subconfig,
     decision_kind,
 )
-from omlx.model_settings import QWEN4_EXP_MODEL_TYPES, is_qwen4_exp_model_type
+from omlx.model_settings import (
+    GLOBAL_ATTENTION_LAYER_TYPES,
+    QWEN4_EXP_MODEL_TYPES,
+    is_qwen4_exp_model_type,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1014,7 +1018,7 @@ def _global_attention_layers(config: dict) -> set[int]:
     layer_types = config.get("layer_types") or text_config.get("layer_types") or []
     if len(set(layer_types)) < 2:
         return set()
-    return {i for i, kind in enumerate(layer_types) if kind == "full_attention"}
+    return {i for i, kind in enumerate(layer_types) if kind in GLOBAL_ATTENTION_LAYER_TYPES}
 
 
 def _is_always_on_tensor(path: str, config: dict) -> bool:
@@ -3117,7 +3121,7 @@ def _estimate_mtp_donor_bytes(source: Path, config: dict, donor: Path) -> int:
 
 def estimate_bpw_and_size(
     model_path: str,
-    oq_level: int,
+    oq_level: float,
     group_size: int = 64,
     preserve_mtp: bool = False,
     preserve_ngram_table: bool = False,

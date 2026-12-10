@@ -7,7 +7,7 @@ cache types across layers (e.g., Qwen3-Next with ArraysCache + KVCache).
 """
 
 from dataclasses import dataclass, field
-from typing import Any, List, Optional, Tuple
+from typing import Any, List
 import logging
 
 from .type_handlers import CacheType, CacheTypeHandler
@@ -227,43 +227,6 @@ class ModelCacheConfig:
             List of class name strings
         """
         return [cfg.class_name for cfg in self.layer_configs]
-
-    def get_meta_states(self, cache_list: List[Any]) -> List[Tuple]:
-        """Extract meta_states from cache objects.
-
-        For CacheList layers, the meta_state is a composite:
-        ([class_names], [sub_meta_states]).
-
-        Args:
-            cache_list: List of cache objects
-
-        Returns:
-            List of meta_state tuples
-        """
-        meta_states = []
-        for idx, cache_obj in enumerate(cache_list):
-            if idx < len(self.layer_configs):
-                handler = self.layer_configs[idx].handler
-
-                if self.layer_configs[idx].cache_type == CacheType.CACHE_LIST:
-                    # CacheList: extract composite meta_state from sub-caches
-                    state = handler.extract_state(cache_obj)
-                    meta_state = (
-                        state.get("sub_class_names", []),
-                        state.get("sub_meta_states", []),
-                    )
-                    meta_states.append(meta_state)
-                else:
-                    state = handler.extract_state(cache_obj)
-                    meta_state = state.get("meta_state", ())
-                    if not meta_state:
-                        # Try to extract offset at minimum
-                        offset = state.get("offset", 0)
-                        meta_state = (offset,)
-                    meta_states.append(meta_state)
-            else:
-                meta_states.append(())
-        return meta_states
 
     def supports_full_block_slicing(self) -> bool:
         """Check if all layers support block slicing.

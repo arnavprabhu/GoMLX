@@ -41,16 +41,19 @@ Every change in GoMLX should advance four core engineering priorities:
 
 ## Commands
 
-- `make dev` installs the server, the web UI and the dev tools, then builds the native custom kernels. On a Mac without full Xcode, use `make dev-no-kernels`.
+- `make dev` installs the server, the web UI, the dev/test tools (`--group dev`), and the pinned grammar packages (`--no-deps`), then builds the native custom kernels. On a Mac without full Xcode, use `make dev-no-kernels`. To match CI without extra dev tools, run `python -m pip install -e ".[mcp]" --group test` and install `[project.optional-dependencies].grammar` with `--no-deps`.
+- `make hooks` installs the git pre-commit hooks from `.pre-commit-config.yaml` (run once after `make dev` or `make dev-no-kernels`). Hooks run automatically on staged files during `git commit`. Run `pre-commit run` to check staged files manually or `make pre-commit` (`pre-commit run --all-files`) to check all tracked files.
 - After editing C++/Metal/header files under `omlx/custom_kernels/`, rebuild the native extensions (`OMLX_WITH_CUSTOM_KERNEL=1 python setup.py build_ext --inplace` or `make dev`), verify live Metal execution, and remove intermediate `build/temp.*` directories while keeping built `.so`/`.metallib` binaries.
-- `python -m pytest tests/test_<area>.py` runs the tests for the code you changed. Run those first, then `python -m pytest tests/formal/`, `python -m pytest tests/property/`, and `python -m pytest`. The default run skips tests marked `slow` and `integration`. Full verification requires `pytest-asyncio`, `hypothesis`, `z3-solver`, and optional `mcp`.
+- `python -m pytest tests/test_<area>.py` runs the tests for the code you changed. Run those first, then `python -m pytest tests/formal/`, `python -m pytest tests/property/`, and `python -m pytest`. The default run skips tests marked `slow` and `integration`. Full verification requires the `test` group (`pytest-asyncio`, `hypothesis`, `z3-solver`), optional `mcp`, and the `--no-deps` grammar pins (installed by `make dev-no-kernels` or the CI commands above).
+- `make lint`, `make format-check`, and `make typecheck` run the diff-scoped Ruff, Black, and Mypy checks enforced by CI (checking newly added Python files in full and modified lines in existing files). Pass `FILES="path/to/file.py"` to check specific files in full.
 - `make web` rebuilds the web UI CSS and normalizes the translation files. Run it after you edit a template, JavaScript or `apps/omlx-web/omlx_web/i18n/en.json`.
 - `make app` builds the macOS app. Run it when you change `apps/omlx-mac/`.
 
 ## Layout
 
 - `omlx/` is the server package. It runs without `apps/` and then serves the API only.
-- `omlx/sym_block_int.py`, `omlx/affine4.py`, `omlx/turboquant_kv.py`, `omlx/oq.py`, and `omlx/custom_kernels/` hold GoMLX quantization formats and native C++/Metal/NAX kernels.
+- `omlx/sym_block_int.py`, `omlx/affine4.py`, `omlx/turboquant_kv.py`, `omlx/oq.py`, and `omlx/custom_kernels/` hold GoMLX quantization formats and native C++/Metal/NAX kernels. GoMLX SymBlock (`omlx/sym_block_int.py` and `omlx/custom_kernels/quant_matmul/`) is the primary quantization stack.
+- `omlx/oqh/` supports oQh format version 1 (`FORMAT_VERSION = 1`) only. Upstream `jundot/omlx` oQh v2 trellis commits (`d9ee525c`, `1179a5a5`, `337b3d96`, `2797855e`, `58f6304d`) and `omlx/custom_kernels/trellis/` are intentionally excluded. Future upstream syncs must cherry-pick non-trellis commits onto GoMLX `main` rather than merging oQh v2 trellis changes.
 - `omlx/patches/` holds runtime patches for the pinned `mlx-lm` and `mlx-vlm` (shared kernel and layer helpers live in `_shared_metal.py` and `_shared_layers.py`). Prefer thin monkey-patches over vendored file forks.
 - `apps/omlx-web/` is the web UI. It reaches the server only through the admin API.
 - `apps/omlx-mac/` is the SwiftUI app. It starts the server as a subprocess and uses the same admin API.

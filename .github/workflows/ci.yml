@@ -17,8 +17,80 @@ permissions:
   contents: read
 
 jobs:
+  governance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Install static analysis tools
+        run: python -m pip install --upgrade pip && python -m pip install "ruff>=0.1.0" "mypy>=1.0.0"
+
+      - name: Run governance guardrails
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            BASE_REF="$PR_BASE_SHA"
+          elif [ "$EVENT_NAME" = "push" ] && [ -n "$PUSH_BEFORE_SHA" ] && [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+            BASE_REF="$PUSH_BEFORE_SHA"
+          else
+            BASE_REF="HEAD~1"
+          fi
+          python .github/scripts/check_guardrails.py \
+            --base "$BASE_REF" \
+            --head HEAD \
+            --summary-file "$GITHUB_STEP_SUMMARY"
+
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install static analysis tools
+        run: |
+          python -m pip install --upgrade pip
+          python -c "import subprocess, sys, tomllib; groups = tomllib.load(open('pyproject.toml', 'rb'))['dependency-groups']; reqs = [r for g in ('dev', 'test') for r in groups[g] if isinstance(r, str) and r.split('>')[0].split('<')[0].split('=')[0].strip() in {'black', 'ruff', 'mypy', 'pytest'}]; subprocess.check_call([sys.executable, '-m', 'pip', 'install', *reqs])"
+
+      - name: Test static check runner
+        run: python -m pytest -o addopts="" --noconftest -v tests/test_check_static.py
+
+      - name: Run diff-scoped Ruff, Black, and Mypy
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            BASE_SHA="$PR_BASE_SHA"
+          elif [ "$EVENT_NAME" = "push" ]; then
+            BASE_SHA="$PUSH_BEFORE_SHA"
+          else
+            BASE_SHA="HEAD~1"
+          fi
+          python scripts/check_static.py --check all --base "$BASE_SHA" --head HEAD
+
   test:
     runs-on: macos-15
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -29,7 +101,9 @@ jobs:
           || fromJSON('["3.11"]') }}
 
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
 
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -40,13 +114,15 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e ".[mcp]"
-          # pytest 9.2 ignores xdist 3.8's loadgroup node id suffix, so the gpu group runs in parallel.
-          python -m pip install "pytest<9.2" pytest-asyncio pytest-xdist
+          python -m pip install -e ".[mcp]" --group test
+          python -c "import subprocess, sys, tomllib; reqs = tomllib.load(open('pyproject.toml', 'rb'))['project']['optional-dependencies']['grammar']; subprocess.check_call([sys.executable, '-m', 'pip', 'install', '--no-deps', *reqs])"
 
       # xdist workers share one Harmony vocab cache file. Parallel cold downloads can read it half written.
       - name: Warm the Harmony vocab cache
         run: python -c "from openai_harmony import load_harmony_encoding; load_harmony_encoding('HarmonyGptOss')"
+
+      - name: Verify property bug catalog coverage
+        run: python -m pytest tests/property/test_catalog_coverage.py
 
       - name: Run unit tests
         run: >-
@@ -83,7 +159,7 @@ jobs:
 
       - name: Upload test results
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-results-py${{ matrix.python-version }}
           path: test-results.xml
@@ -91,10 +167,11 @@ jobs:
 
   mac-app-build:
     runs-on: macos-26
+    timeout-minutes: 30
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Build and test the macOS app
         # The percentage-label assertions expect US formatting.

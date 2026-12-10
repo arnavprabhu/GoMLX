@@ -35,6 +35,7 @@ import mlx.core as mx
 from ..custom_kernels.nax_skinny_qmm import gpu_cores
 from ..utils.hardware import get_apple_gpu_generation
 from . import qwen35_verify_qmm
+from ._shared_metal import get_or_compile_kernel
 
 logger = logging.getLogger(__name__)
 
@@ -231,31 +232,27 @@ _NORM_GATE = f"""
 
 
 def _kernel(main: bool, replay: bool):
-    key = (main, replay)
-    kernel = _KERNELS.get(key)
-    if kernel is not None:
-        return kernel
+    name = "omlx_gdn_verify" + ("_main" if main else "") + ("_replay" if replay else "")
     inputs = ["state_in", "A_log", "dt_bias"]
     outputs = []
-    body = _PROLOGUE
     if replay:
         inputs += ["pk", "pv", "pa", "pb", "keep_rows"]
         outputs.append("state_out")
-        body += _REPLAY
     if main:
         inputs += ["q", "k", "v", "a", "b"]
         outputs.insert(0, "y")
-        body += _MAIN
-    name = "omlx_gdn_verify" + ("_main" if main else "") + ("_replay" if replay else "")
-    kernel = mx.fast.metal_kernel(
-        name=name,
-        input_names=inputs,
-        output_names=outputs,
-        source=body,
-        header=_HELPERS + _GDN_STEP_DEF,
+
+    def _build_body() -> str:
+        body = _PROLOGUE
+        if replay:
+            body += _REPLAY
+        if main:
+            body += _MAIN
+        return body
+
+    return get_or_compile_kernel(
+        _KERNELS, name, inputs, outputs, _build_body, _HELPERS + _GDN_STEP_DEF
     )
-    _KERNELS[key] = kernel
-    return kernel
 
 
 @cache
@@ -476,53 +473,42 @@ _MEGA_REPLAY_PARTS = {
 
 
 def _mega_kernel(replay: bool, eps: float):
-    key = ("mega", replay, float(eps))
-    kernel = _KERNELS.get(key)
-    if kernel is not None:
-        return kernel
-    inputs = ["state_in", "A_log", "dt_bias"]
-    outputs = ["out", "xs"]
-    body = _MEGA_BODY
-    for marker, part in _MEGA_REPLAY_PARTS.items():
-        body = body.replace(marker, part if replay else "")
-    if replay:
-        inputs += ["pk", "pv", "pa", "pb", "keep_rows"]
-        outputs.append("state_out")
-    inputs += ["q", "k", "v", "a", "b", "z", "norm_w"]
-    body = body.replace("SIGMOID_EXP", _sigmoid_exp()).replace(
-        "EPS", f"{float(eps)!r}f"
-    )
     name = (
         "omlx_gdn_verify_mega"
         + ("_replay" if replay else "")
         + "_eps"
         + f"{eps:.0e}".replace("-", "m")
     )
-    kernel = mx.fast.metal_kernel(
-        name=name,
-        input_names=inputs,
-        output_names=outputs,
-        source=body,
-        header=_HELPERS + _GDN_STEP_DEF,
+    inputs = ["state_in", "A_log", "dt_bias"]
+    outputs = ["out", "xs"]
+    if replay:
+        inputs += ["pk", "pv", "pa", "pb", "keep_rows"]
+        outputs.append("state_out")
+    inputs += ["q", "k", "v", "a", "b", "z", "norm_w"]
+
+    def _build_body() -> str:
+        body = _MEGA_BODY
+        for marker, part in _MEGA_REPLAY_PARTS.items():
+            body = body.replace(marker, part if replay else "")
+        return body.replace("SIGMOID_EXP", _sigmoid_exp()).replace(
+            "EPS", f"{float(eps)!r}f"
+        )
+
+    return get_or_compile_kernel(
+        _KERNELS, name, inputs, outputs, _build_body, _HELPERS + _GDN_STEP_DEF
     )
-    _KERNELS[key] = kernel
-    return kernel
 
 
 def _norm_gate_kernel(eps: float):
-    key = ("norm_gate", float(eps))
-    kernel = _KERNELS.get(key)
-    if kernel is None:
-        kernel = mx.fast.metal_kernel(
-            name="omlx_gdn_norm_gate_eps" + f"{eps:.0e}".replace("-", "m"),
-            input_names=["y", "z", "norm_w"],
-            output_names=["out", "xs"],
-            source=_NORM_GATE.replace("EPS", f"{float(eps)!r}f").replace(
-                "SIGMOID_EXP", _sigmoid_exp()
-            ),
-        )
-        _KERNELS[key] = kernel
-    return kernel
+    return get_or_compile_kernel(
+        _KERNELS,
+        "omlx_gdn_norm_gate_eps" + f"{eps:.0e}".replace("-", "m"),
+        ["y", "z", "norm_w"],
+        ["out", "xs"],
+        lambda: _NORM_GATE.replace("EPS", f"{float(eps)!r}f").replace(
+            "SIGMOID_EXP", _sigmoid_exp()
+        ),
+    )
 
 
 def _geometry(layer, batch):
@@ -752,15 +738,14 @@ def record_deferred_states(cache, index, start, final, length, resolve):
 
 def _commit_deferred(cache, index, record, lengths):
     _, start, final, length, resolve = record
-    if len(set(lengths)) != 1:
-        raise ValueError("Deferred recurrent states commit one shared length.")
-    keep = lengths[0]
-    if keep == 0:
+    if all(value == 0 for value in lengths):
         cache[index] = start
-    elif keep == length:
+    elif all(value == length for value in lengths):
         cache[index] = final
+    elif len(set(lengths)) == 1:
+        cache[index] = resolve(lengths[0])
     else:
-        cache[index] = resolve(keep)
+        cache[index] = resolve(lengths)
 
 
 def apply_arrays_cache_replay_patch() -> bool:

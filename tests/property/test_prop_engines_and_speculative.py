@@ -8,8 +8,9 @@ import base64
 import io
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
+import mlx.core as mx
 import numpy as np
 import pytest
 from hypothesis import assume, given, settings, strategies as st
@@ -34,6 +35,8 @@ from omlx.patches.mlx_lm_mtp.batch_generator import (
     _DepthController,
     _MtpParkState,
 )
+from omlx.patches.mlx_lm_mtp import batch_generator as mtp_bg
+from omlx.patches.mlx_lm_mtp import fused_batch as mtp_fused_batch
 from omlx.patches.mlx_lm_mtp.prompt_priming import _head_cache_arrays
 from omlx.patches.mlx_vlm_mtp._qwen35_vlm_shared import make_mtp_mlp
 from omlx.specprefill.draft import _last_reachable_boundary
@@ -426,11 +429,23 @@ class RealtimeTranscriptionStateMachine(RuleBasedStateMachine):
 TestRealtimeTranscriptionStateMachine = RealtimeTranscriptionStateMachine.TestCase
 
 
-@given(n_bytes=st.integers(min_value=1, max_value=63).filter(lambda n: n % 2 == 1))
-def test_realtime_feed_pcm16_odd_byte_chunk_does_not_crash(n_bytes: int) -> None:
+@given(
+    n_bytes=st.integers(min_value=1, max_value=63).filter(lambda n: n % 2 == 1),
+    n_bytes_2=st.integers(min_value=1, max_value=63).filter(lambda n: n % 2 == 1),
+)
+def test_realtime_feed_pcm16_odd_byte_chunk_does_not_crash(
+    n_bytes: int,
+    n_bytes_2: int,
+) -> None:
     backend = _WhisperRealtimeBackend(model=None)
     session = RealtimeTranscriptionSession(MagicMock(spec=STTEngine), backend, "act-odd")
     session.feed_pcm16(b"\x01" * n_bytes)
+    assert len(session._pcm_remainder) == 1
+    assert sum(len(x) for x in backend._buffer) == n_bytes // 2
+
+    session.feed_pcm16(b"\x02" * n_bytes_2)
+    assert session._pcm_remainder == b""
+    assert sum(len(x) for x in backend._buffer) == (n_bytes + n_bytes_2) // 2
 
 
 # ---------------------------------------------------------------------------
@@ -634,3 +649,332 @@ def test_mtp_num_experts_factory_and_head_cache_arrays_invariants(
     collected = _head_cache_arrays([container])
     assert len(collected) == 1 + n_tuple_arrays
     assert all(isinstance(arr, mx.array) for arr in collected)
+
+
+@settings(max_examples=20)
+@given(
+    initial_dirs=st.lists(
+        st.text(alphabet="abcdef0123456789", min_size=1, max_size=6),
+        min_size=1,
+        max_size=3,
+        unique=True,
+    ),
+    updated_dirs=st.lists(
+        st.text(alphabet="ghijkl0123456789", min_size=1, max_size=6),
+        min_size=1,
+        max_size=3,
+        unique=True,
+    ),
+    pass_single_str=st.booleans(),
+    pinned=st.lists(
+        st.text(alphabet="mnopqr0123456789", min_size=1, max_size=6),
+        min_size=0,
+        max_size=2,
+        unique=True,
+    ),
+)
+def test_engine_pool_discover_models_rescans_current_directories(
+    initial_dirs: list[str],
+    updated_dirs: list[str],
+    pass_single_str: bool,
+    pinned: list[str],
+) -> None:
+    scanned_calls: list[list[Path]] = []
+
+    def _fake_discover(dirs, _gguf_root, _adapters):
+        scanned_calls.append(list(dirs))
+        return {}
+
+    pool = EnginePool()
+    with patch("omlx.model_discovery.discover_models_from_dirs", side_effect=_fake_discover):
+        first_arg = initial_dirs[0] if pass_single_str else initial_dirs
+        pool.discover_models(first_arg)
+        expected_first = [Path(initial_dirs[0])] if pass_single_str else [Path(d) for d in initial_dirs]
+        assert pool._model_dirs == expected_first
+
+        pool.discover_models(updated_dirs)
+        expected_updated = [Path(d) for d in updated_dirs]
+        assert pool._model_dirs == expected_updated
+
+        pool.discover_models(pinned_models=pinned)
+        assert pool._model_dirs == expected_updated
+        assert scanned_calls == [expected_first, expected_updated, expected_updated]
+
+
+@settings(max_examples=20)
+@given(
+    n_rows=st.integers(min_value=2, max_value=4),
+    n_active_jobs=st.integers(min_value=0, max_value=4),
+    predrafted=st.booleans(),
+)
+def test_mtp_fused_batch_skips_batched_draft_when_no_row_has_draft_job(
+    n_rows: int,
+    n_active_jobs: int,
+    predrafted: bool,
+) -> None:
+    active_jobs = min(n_active_jobs, n_rows)
+    draft_calls: list[list[object]] = []
+    discard_calls: list[int] = []
+
+    class _FakeDrafter:
+        context_copy = False
+
+        def draft(self, jobs: list[object]) -> None:
+            if not jobs:
+                raise ValueError("max() arg is an empty sequence")
+            draft_calls.append(list(jobs))
+
+        def predraft_batch(self, _items: list[object]) -> bool:
+            return predrafted
+
+        def adopt_predraft_batch(self, _states: list[object], _counts: list[int]) -> None:
+            pass
+
+        def discard_predraft(self) -> None:
+            discard_calls.append(1)
+
+    drafter = _FakeDrafter()
+    model = SimpleNamespace(_omlx_drafter=drafter)
+    batch = SimpleNamespace(
+        model=model,
+        prompt_cache=None,
+        _token_context=[[] for _ in range(n_rows)],
+        _omlx_mtp_batch_state=SimpleNamespace(),
+    )
+    rows = []
+    for i in range(n_rows):
+        row = SimpleNamespace(prompt_cache=[], _token_context=[[i]])
+        state = SimpleNamespace(
+            uid=i + 1,
+            next_main=mx.array([1], dtype=mx.int32),
+            drafts=mx.array([2], dtype=mx.int32),
+            copy_drafts=False,
+            boundary_emit_pending=False,
+        )
+        rows.append((i, row, state))
+
+    fake_cache = [SimpleNamespace(extract=lambda _idx: SimpleNamespace())]
+    logits = mx.zeros((n_rows, 2, 4), dtype=mx.float32)
+    hidden = mx.zeros((n_rows, 2, 4), dtype=mx.float32)
+    captured = [mx.zeros((n_rows, 2, 4), dtype=mx.float32)]
+
+    emitted = 0
+
+    def _fake_verify_cycle(row, state, **kwargs):
+        nonlocal emitted
+        jobs = kwargs.get("draft_jobs")
+        if jobs is not None and emitted < active_jobs:
+            emitted += 1
+            jobs.append((row, state, [mx.zeros((1, 1, 4))], mx.array([1]), None))
+        row.prompt_cache = []
+
+    replacements: dict[int, object] = {}
+    with (
+        patch.object(mtp_bg, "_merge_row_caches", return_value=fake_cache),
+        patch.object(mtp_bg, "_set_batched_mrope_deltas"),
+        patch.object(mtp_bg, "_set_singleton_mrope_delta"),
+        patch.object(mtp_bg, "_drafter_capture_ids", return_value=[]),
+        patch.object(mtp_bg, "_call_backbone_captured", return_value=(logits, hidden, None, captured)),
+        patch.object(mtp_bg, "_is_greedy", return_value=True),
+        patch.object(mtp_bg, "_proc_list", return_value=None),
+        patch.object(mtp_bg, "_run_verify_cycle_chain", side_effect=_fake_verify_cycle),
+        patch.object(mtp_bg, "_clear_rollback"),
+        patch.object(mtp_fused_batch, "_predraft_rows", return_value=predrafted),
+    ):
+        mtp_fused_batch._advance_group(batch, depth=1, rows=rows, replacements=replacements, cache=None)
+
+    if active_jobs == 0:
+        assert draft_calls == []
+        assert len(discard_calls) == (1 if predrafted else 0)
+    else:
+        if not predrafted:
+            assert len(draft_calls) == 1
+            assert len(draft_calls[0]) == active_jobs
+
+
+@settings(max_examples=25)
+@given(
+    with_vocabulary=st.booleans(),
+    with_argmax=st.booleans(),
+    block_size=st.integers(min_value=2, max_value=8),
+)
+def test_dflash_detach_releases_target_references_for_gc(
+    with_vocabulary: bool,
+    with_argmax: bool,
+    block_size: int,
+) -> None:
+    import gc
+    import weakref
+
+    from omlx.speculative import dflash as dd
+
+    class _TargetLanguageModel:
+        def __init__(self) -> None:
+            self.embed_tokens = object()
+            self.lm_head = object()
+
+        def speculative_argmax_from_hidden(self, hidden):
+            return hidden
+
+    lm = _TargetLanguageModel()
+    lm_ref = weakref.ref(lm)
+    draft_model = SimpleNamespace(
+        config=SimpleNamespace(target_layer_ids=[0], is_causal=True, sliding_window=64),
+        layers=[SimpleNamespace(self_attn=SimpleNamespace(causal=True))],
+        embed_tokens=lm.embed_tokens,
+        lm_head=lm.lm_head,
+        argmax_from_hidden=lm.speculative_argmax_from_hidden if with_argmax else None,
+    )
+    vocab = SimpleNamespace(head=lm.lm_head) if with_vocabulary else None
+    drafter = dd.DFlashDrafter(
+        draft_model, block_size=block_size, source_path="prop-tiny", vocabulary=vocab
+    )
+    host = SimpleNamespace(_omlx_drafter=drafter, _omlx_mtp_decode_enabled=True)
+    del lm, vocab
+
+    returned = dd.detach_drafter(host)
+    assert returned is drafter
+    assert host._omlx_drafter is None
+    assert host._omlx_mtp_decode_enabled is False
+    assert drafter.model.embed_tokens is None
+    assert drafter.model.lm_head is None
+    assert drafter.model.argmax_from_hidden is None
+    assert drafter.vocabulary is None
+
+    gc.collect()
+    assert lm_ref() is None
+
+
+@settings(max_examples=25)
+@given(
+    latin_blocks=st.integers(min_value=8, max_value=14),
+    cjk_blocks=st.integers(min_value=8, max_value=12),
+    hangul_count=st.integers(min_value=64, max_value=512),
+    added_count=st.integers(min_value=1, max_value=256),
+    query_mode=st.sampled_from(["latin_only", "latin_and_hangul", "oob", "empty"]),
+)
+def test_dflash_draft_vocabulary_segment_selection_invariants(
+    latin_blocks: int,
+    cjk_blocks: int,
+    hangul_count: int,
+    added_count: int,
+    query_mode: str,
+) -> None:
+    import mlx.core as mx
+    import mlx.nn as nn
+
+    from omlx.speculative.dflash import vocabulary
+
+    block = vocabulary._SCAN_BLOCK_TOKENS
+    latin_len = latin_blocks * block
+    cjk_len = cjk_blocks * block
+    # Interleave hangul and thai in the scattered region so neither forms a range.
+    scattered_pairs = max(hangul_count, 64)
+    scripts: list[str | None] = (
+        ["latin"] * latin_len
+        + ["cjk"] * cjk_len
+        + ["hangul", "thai"] * scattered_pairs
+        + [None] * added_count
+    )
+    first_added = len(scripts) - added_count
+    segments, segment_of, always = vocabulary.plan_segments(scripts, first_added)
+
+    assert segments
+    assert segments[0].start == 0
+    assert always[0] == 0
+    assert len(segment_of) == len(scripts)
+
+    # Every segment's token_ids must map back to its own segment index and be pairwise disjoint.
+    seen_ids: set[int] = set()
+    for seg_idx, seg in enumerate(segments):
+        ids = seg.token_ids.tolist()
+        assert len(ids) == seg.rows
+        assert (segment_of[seg.token_ids] == seg_idx).all()
+        assert seen_ids.isdisjoint(ids)
+        seen_ids.update(ids)
+
+    head = nn.QuantizedLinear(64, len(scripts), bias=False, group_size=64, bits=4)
+    vocab = vocabulary.DraftVocabulary(head, segments, segment_of, always)
+
+    if query_mode == "empty":
+        assert vocab.select([[], []]) is None
+    elif query_mode == "oob":
+        assert vocab.select([[len(scripts)]]) is None
+        assert vocab.select([[-1]]) is None
+    elif query_mode == "latin_only":
+        sel = vocab.select([[0, latin_len - 1]])
+        assert sel is not None
+        assert sel.vocab == len(scripts)
+        assert sel.rows < len(scripts)
+        assert (sel.rows + sel.pad) % vocabulary._LOGIT_WIDTH_STEP == 0
+        # CJK range must not be included when only latin tokens were seen.
+        cjk_probe = latin_len + block
+        assert cjk_probe not in set(sel.ids[: sel.rows].tolist())
+    elif query_mode == "latin_and_hangul":
+        hangul_id = latin_len + cjk_len
+        sel = vocab.select([[0], [hangul_id]])
+        assert sel is not None
+        selected_set = set(sel.ids[: sel.rows].tolist())
+        assert 0 in selected_set
+        assert hangul_id in selected_set
+        assert (latin_len + block) not in selected_set
+
+    # Non-QuantizedLinear (e.g. SymBlockLinear / nn.Module) and biased heads must return None.
+    class _StubHead(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.weight = mx.zeros((len(scripts), 64), dtype=mx.float16)
+
+    assert vocabulary.DraftVocabulary.build(_StubHead(), None) is None
+    biased_head = nn.QuantizedLinear(64, len(scripts), bias=True, group_size=64, bits=4)
+    assert vocabulary.DraftVocabulary.build(biased_head, None) is None
+
+
+@settings(max_examples=40)
+@given(
+    cfg_scale=st.one_of(
+        st.none(),
+        st.floats(min_value=0.0, max_value=100.0, allow_nan=False, allow_infinity=False),
+    ),
+    accepts_cfg=st.booleans(),
+    stream=st.booleans(),
+)
+def test_tts_cfg_scale_validation_and_build_generate_kwargs_gating(
+    cfg_scale: float | None,
+    accepts_cfg: bool,
+    stream: bool,
+) -> None:
+    import inspect
+
+    from omlx.api.audio_models import AudioSpeechRequest
+    from omlx.engine.tts import TTSEngine
+
+    req = AudioSpeechRequest(model="ming3", input="hello", cfg_scale=cfg_scale)
+    assert req.cfg_scale == cfg_scale
+
+    params = [
+        inspect.Parameter("text", inspect.Parameter.POSITIONAL_OR_KEYWORD),
+        inspect.Parameter("verbose", inspect.Parameter.POSITIONAL_OR_KEYWORD, default=False),
+    ]
+    if accepts_cfg:
+        params.append(
+            inspect.Parameter("cfg_scale", inspect.Parameter.KEYWORD_ONLY, default=2.0)
+        )
+
+    def _gen(**_kw):
+        return []
+
+    _gen.__signature__ = inspect.Signature(parameters=params)
+    model = SimpleNamespace(generate=_gen)
+    engine = TTSEngine("ming3")
+
+    gen_kwargs = engine._build_generate_kwargs(
+        model,
+        req.input,
+        cfg_scale=req.cfg_scale,
+        stream=stream,
+    )
+    if cfg_scale is not None and accepts_cfg:
+        assert gen_kwargs["cfg_scale"] == cfg_scale
+    else:
+        assert "cfg_scale" not in gen_kwargs

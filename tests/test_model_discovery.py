@@ -2874,3 +2874,35 @@ def test_splash_package_is_skipped_with_its_replacement(tmp_path, caplog):
 
     assert discover_models(tmp_path, tmp_path / "gguf") == {}
     assert "mlx-community/Qwen3.8-27B-4bit holds the same weights" in caplog.text
+
+
+def test_discover_populates_sym_block_metadata(tmp_path):
+    sym_dir = tmp_path / "LFM3-1.7B-GoMLX-W6S"
+    sym_dir.mkdir()
+    (sym_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "llama",
+                "quantization_config": {
+                    "quant_method": "gomlx_sym_block_int",
+                    "preset": "w6s",
+                    "hadamard": True,
+                    "group_size": 128,
+                },
+            }
+        )
+    )
+    (sym_dir / "model.safetensors").write_bytes(b"0" * 1000)
+
+    plain_dir = tmp_path / "Plain-Llama"
+    plain_dir.mkdir()
+    (plain_dir / "config.json").write_text(json.dumps({"model_type": "llama"}))
+    (plain_dir / "model.safetensors").write_bytes(b"0" * 1000)
+
+    models = discover_models(tmp_path)
+    assert models["LFM3-1.7B-GoMLX-W6S"].sym_block == {
+        "preset": "w6s",
+        "hadamard": True,
+        "group_size": 128,
+    }
+    assert models["Plain-Llama"].sym_block is None
