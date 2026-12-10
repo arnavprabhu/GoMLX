@@ -120,6 +120,42 @@ class TestProtectedPages:
         resp = client.get("/admin/chat", headers=HTML)
         assert resp.status_code == 200
         assert f'const serverApiKey = "{MAIN_KEY}";' in resp.text
+        assert "const apiKeyConfigured = true;" in resp.text
+        assert "const keylessAllowed = false;" in resp.text
+
+    def test_chat_keyless_loopback_without_api_key(self, web, monkeypatch):
+        client, settings = web
+        settings.auth.api_key = None
+        settings.auth.skip_api_key_verification = True
+        monkeypatch.setattr(server._server_state, "api_key", None)
+        resp = client.get("http://127.0.0.1:8000/admin/chat", headers=HTML)
+        assert resp.status_code == 200
+        assert 'const serverApiKey = "";' in resp.text
+        assert "const apiKeyConfigured = false;" in resp.text
+        assert "const keylessAllowed = true;" in resp.text
+
+    def test_chat_keyless_loopback_with_skip_verification(self, web):
+        client, settings = web
+        settings.auth.skip_api_key_verification = True
+        resp = client.get("http://127.0.0.1:8000/admin/chat", headers=HTML)
+        assert resp.status_code == 200
+        assert f'const serverApiKey = "{MAIN_KEY}";' in resp.text
+        assert "const apiKeyConfigured = true;" in resp.text
+        assert "const keylessAllowed = true;" in resp.text
+
+    def test_chat_non_loopback_disables_keyless(self, web, monkeypatch):
+        client, settings = web
+        settings.auth.skip_api_key_verification = True
+        monkeypatch.setattr(server._server_state, "bind_host", "0.0.0.0")
+        _login(client)
+        resp = client.get("/admin/chat", headers=HTML)
+        assert resp.status_code == 200
+        assert "const apiKeyConfigured = true;" in resp.text
+        assert "const keylessAllowed = false;" in resp.text
+
+    def test_web_ui_host_wires_accepts_keyless_api(self):
+        assert webui._host is not None
+        assert webui._host.accepts_keyless_api is server._accepts_requests_without_key
 
     def test_language_change_applies_to_next_render(self, web):
         client, _ = web
