@@ -2397,5 +2397,12 @@
   "chat.open_sidebar": "Seitenleiste öffnen",
   "navbar.mobile_menu": "Navigationsmenü umschalten",
   "settings.model.remove_directory": "Verzeichnis entfernen",
-  "modal.model_settings.remove_kwarg": "Parameter entfernen"
+  "modal.model_settings.remove_kwarg": "Parameter entfernen",
+  "models.downloader.source_label": "Modell-Downloadquelle",
+  "models.detail.tabs_label": "Modelldetail-Bereiche",
+  "cluster.plan.node_role_label": "Knotenrolle",
+  "status.scope_label": "Bereich der Betriebsstatistiken",
+  "modal.model_settings.profiles.scope_label": "Profilbereich",
+  "chat.response_variants_label": "Antwortvarianten",
+  "chat.settings_tabs_label": "Einstellungsbereich-Tabs"
 }

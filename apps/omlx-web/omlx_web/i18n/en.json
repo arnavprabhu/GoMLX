@@ -2733,5 +2733,12 @@
   "chat.open_sidebar": "Open sidebar",
   "navbar.mobile_menu": "Toggle navigation menu",
   "settings.model.remove_directory": "Remove directory",
-  "modal.model_settings.remove_kwarg": "Remove parameter"
+  "modal.model_settings.remove_kwarg": "Remove parameter",
+  "models.downloader.source_label": "Model download source",
+  "models.detail.tabs_label": "Model detail sections",
+  "cluster.plan.node_role_label": "Node role",
+  "status.scope_label": "Serving statistics scope",
+  "modal.model_settings.profiles.scope_label": "Profile scope",
+  "chat.response_variants_label": "Response variants",
+  "chat.settings_tabs_label": "Settings panel tabs"
 }

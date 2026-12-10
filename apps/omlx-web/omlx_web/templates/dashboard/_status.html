@@ -1,3 +1,4 @@
+{% import "components/ui.html" as ui %}
 {% set dashboard_blocks = [
     ('serving_stats', '_serving_stats.html'),
     ('usage_history', '_usage_history.html'),
@@ -174,16 +175,17 @@
                     <div x-show="dashEditing" x-cloak class="flex flex-wrap items-center justify-end gap-2 mb-4">
                         <template x-if="dashEditing">
                             <div class="flex flex-wrap items-center gap-2">
-                                <span class="text-xs font-medium text-neutral-500">{{ t('status.layout.width') }}</span>
-                                <div class="segmented segmented--sm">
+                                <span id="status-layout-width-label" class="text-xs font-medium text-neutral-500">{{ t('status.layout.width') }}</span>
+                                {% call ui.segmented_group(aria_labelledby='status-layout-width-label', size='sm') %}
                                     <template x-for="opt in dashWidthOptions" :key="opt.id">
                                         <button type="button"
                                             @click="setDashboardWidth(opt.id)"
                                             :class="dashDraft.width === opt.id ? 'segmented__item--active' : ''"
+                                            :aria-pressed="dashDraft.width === opt.id ? 'true' : 'false'"
                                             class="segmented__item"
                                             x-text="opt.label"></button>
                                     </template>
-                                </div>
+                                {% endcall %}
                                 <button type="button"
                                     @click="resetDashboardLayout()"
                                     class="px-3 py-1.5 text-xs font-medium rounded-full border border-neutral-200 text-neutral-600 hover:bg-neutral-50 transition-colors">

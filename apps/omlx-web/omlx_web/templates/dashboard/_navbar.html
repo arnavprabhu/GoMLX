@@ -330,7 +330,9 @@
                             ('dark', 'moon', 'navbar.theme.dark_mode'),
                         ] %}
                         <button
+                            type="button"
                             @click="setTheme('{{ mode }}'); themeDropdown = false"
+                            :aria-pressed="theme === '{{ mode }}' ? 'true' : 'false'"
                             class="w-full px-4 py-2 text-left text-sm font-medium transition-colors duration-150 flex items-center gap-2 rounded-lg mx-auto"
                             :class="theme === '{{ mode }}'
                                 ? 'text-neutral-900 bg-neutral-100'
@@ -389,21 +391,24 @@
              x-transition:leave-end="opacity-0 -translate-y-2"
              class="lg:hidden border-t border-neutral-100 px-4 pt-3 pb-2">
             <div class="max-w-7xl mx-auto space-y-1">
-                <button @click="setMainTab('status'); mobileMenuOpen = false"
+                <button type="button" @click="setMainTab('status'); mobileMenuOpen = false"
+                        :aria-current="mainTab === 'status' ? 'page' : 'false'"
                         :class="mainTab === 'status' ? 'bg-neutral-100 text-neutral-900' : 'text-neutral-600'"
                         class="w-full px-4 py-2.5 rounded-xl text-sm font-medium transition-all flex items-center gap-2">
                     <i data-lucide="bar-chart-3" class="w-4 h-4"></i>
                     {{ t('navbar.tab.status') }}
                 </button>
-                <button x-show="globalSettings.server.distributed_inference_active"
+                <button type="button" x-show="globalSettings.server.distributed_inference_active"
                         x-cloak
                         @click="setMainTab('cluster'); mobileMenuOpen = false"
+                        :aria-current="mainTab === 'cluster' ? 'page' : 'false'"
                         :class="mainTab === 'cluster' ? 'bg-neutral-100 text-neutral-900' : 'text-neutral-600'"
                         class="w-full px-4 py-2.5 rounded-xl text-sm font-medium transition-all flex items-center gap-2">
                     <i data-lucide="network" class="w-4 h-4"></i>
                     {{ t('navbar.tab.cluster') }}
                 </button>
-                <button @click="setMainTab('models'); mobileMenuOpen = false"
+                <button type="button" @click="setMainTab('models'); mobileMenuOpen = false"
+                        :aria-current="mainTab === 'models' ? 'page' : 'false'"
                         :class="mainTab === 'models' ? 'bg-neutral-100 text-neutral-900' : 'text-neutral-600'"
                         class="w-full px-4 py-2.5 rounded-xl text-sm font-medium transition-all flex items-center gap-2">
                     <i data-lucide="hard-drive-download" class="w-4 h-4"></i>
@@ -413,19 +418,22 @@
                           class="w-4 h-4 bg-neutral-900 text-white text-caption font-bold rounded-full flex items-center justify-center"
                           x-cloak></span>
                 </button>
-                <button @click="setMainTab('settings'); mobileMenuOpen = false"
+                <button type="button" @click="setMainTab('settings'); mobileMenuOpen = false"
+                        :aria-current="mainTab === 'settings' ? 'page' : 'false'"
                         :class="mainTab === 'settings' ? 'bg-neutral-100 text-neutral-900' : 'text-neutral-600'"
                         class="w-full px-4 py-2.5 rounded-xl text-sm font-medium transition-all flex items-center gap-2">
                     <i data-lucide="settings" class="w-4 h-4"></i>
                     {{ t('navbar.tab.settings') }}
                 </button>
-                <button @click="setMainTab('logs'); mobileMenuOpen = false"
+                <button type="button" @click="setMainTab('logs'); mobileMenuOpen = false"
+                        :aria-current="mainTab === 'logs' ? 'page' : 'false'"
                         :class="mainTab === 'logs' ? 'bg-neutral-100 text-neutral-900' : 'text-neutral-600'"
                         class="w-full px-4 py-2.5 rounded-xl text-sm font-medium transition-all flex items-center gap-2">
                     <i data-lucide="scroll-text" class="w-4 h-4"></i>
                     {{ t('navbar.tab.logs') }}
                 </button>
-                <button @click="setMainTab('bench'); mobileMenuOpen = false"
+                <button type="button" @click="setMainTab('bench'); mobileMenuOpen = false"
+                        :aria-current="mainTab === 'bench' ? 'page' : 'false'"
                         :class="mainTab === 'bench' ? 'bg-neutral-100 text-neutral-900' : 'text-neutral-600'"
                         class="w-full px-4 py-2.5 rounded-xl text-sm font-medium transition-all flex items-center gap-2">
                     <i data-lucide="gauge" class="w-4 h-4"></i>
@@ -436,7 +444,7 @@
                     <i data-lucide="message-circle" class="w-4 h-4"></i>
                     {{ t('navbar.tab.chat') }}
                 </a>
-                <button x-show="mainTab === 'status' && !dashEditing && dashEditAvailable"
+                <button type="button" x-show="mainTab === 'status' && !dashEditing && dashEditAvailable"
                         x-cloak
                         @click="startDashboardEdit(); mobileMenuOpen = false"
                         class="w-full px-4 py-2.5 rounded-xl text-sm font-medium transition-all flex items-center gap-2 text-neutral-600 hover:text-neutral-900 hover:bg-neutral-50">
@@ -444,8 +452,9 @@
                     {{ t('status.layout.customize') }}
                 </button>
                 <div class="border-t border-neutral-100 pt-2 mt-2 flex items-center justify-between px-2">
-                    <div class="flex items-center gap-1">
+                    <div class="flex items-center gap-1" role="group" aria-label="{{ t('chat.theme_label') }}">
                         <button type="button" @click="setTheme('auto')"
+                                :aria-pressed="theme === 'auto' ? 'true' : 'false'"
                                 class="p-2 rounded-full transition-all duration-200"
                                 :class="theme === 'auto' ? 'text-amber-400 bg-neutral-100' : 'text-neutral-500 hover:text-neutral-900 hover:bg-neutral-100'"
                                 :title="window.t('navbar.theme.auto')"
@@ -453,6 +462,7 @@
                             <i data-lucide="sun-moon" class="w-4 h-4"></i>
                         </button>
                         <button type="button" @click="setTheme('light')"
+                                :aria-pressed="theme === 'light' ? 'true' : 'false'"
                                 class="p-2 rounded-full transition-all duration-200"
                                 :class="theme === 'light' ? 'text-amber-400 bg-neutral-100' : 'text-neutral-500 hover:text-neutral-900 hover:bg-neutral-100'"
                                 :title="window.t('navbar.theme.light_mode')"
@@ -460,6 +470,7 @@
                             <i data-lucide="sun" class="w-4 h-4"></i>
                         </button>
                         <button type="button" @click="setTheme('dark')"
+                                :aria-pressed="theme === 'dark' ? 'true' : 'false'"
                                 class="p-2 rounded-full transition-all duration-200"
                                 :class="theme === 'dark' ? 'text-amber-400 bg-neutral-100' : 'text-neutral-500 hover:text-neutral-900 hover:bg-neutral-100'"
                                 :title="window.t('navbar.theme.dark_mode')"

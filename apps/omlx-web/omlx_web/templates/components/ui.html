@@ -3,15 +3,32 @@
 
 {#- Segmented control. `items` is a list of (value, label) pairs, `active` the
     Alpine expression holding the current value, and `setter` the expression
-    that selects a value ({value} is substituted). -#}
-{% macro segmented(items, active, setter, aria_label=None, attrs='') -%}
-<div class="segmented" role="group"{% if aria_label %} aria-label="{{ aria_label }}"{% endif %} {{ attrs | safe }}>
+    that selects a value ({value} is substituted). Requires `aria_label` or
+    `aria_labelledby`. -#}
+{% macro segmented(items, active, setter, aria_label='', aria_labelledby='', size='', extra_cls='', item_cls='', disabled_expr='', active_expr='', attrs='') -%}
+{%- if not (aria_label | default('', true) | trim) and not (aria_labelledby | default('', true) | trim) -%}
+    {{ missing_aria_label_on_segmented() }}
+{%- endif -%}
+<div class="segmented{% if size == 'sm' %} segmented--sm{% elif size %} {{ size }}{% endif %}{% if extra_cls %} {{ extra_cls }}{% endif %}" role="group"{% if aria_label %} aria-label="{{ aria_label }}"{% endif %}{% if aria_labelledby %} aria-labelledby="{{ aria_labelledby }}"{% endif %}{% if attrs %} {{ attrs | safe }}{% endif %}>
     {%- for value, label in items %}
-    <button type="button" class="segmented__item"
-            :class="{{ active }} === '{{ value }}' ? 'segmented__item--active' : ''"
-            :aria-pressed="{{ active }} === '{{ value }}' ? 'true' : 'false'"
+    {%- set is_active = (active_expr | replace('{value}', value)) if active_expr else (active ~ " === '" ~ value ~ "'") %}
+    <button type="button" class="segmented__item{% if item_cls %} {{ item_cls }}{% endif %}"
+            {% if disabled_expr %}:disabled="{{ disabled_expr }}"{% endif %}
+            :class="{{ is_active }} ? 'segmented__item--active' : ''"
+            :aria-pressed="{{ is_active }} ? 'true' : 'false'"
             @click="{{ setter | replace('{value}', value) }}">{{ label }}</button>
     {%- endfor %}
+</div>
+{%- endmacro %}
+
+{#- Call-block segmented control wrapper for dynamic x-for lists or options with
+    icons/badges. Requires `aria_label`, `aria_labelledby`, or `aria_label_expr`. -#}
+{% macro segmented_group(aria_label='', aria_labelledby='', aria_label_expr='', size='', extra_cls='', attrs='') -%}
+{%- if not (aria_label | default('', true) | trim) and not (aria_labelledby | default('', true) | trim) and not (aria_label_expr | default('', true) | trim) -%}
+    {{ missing_aria_label_on_segmented_group() }}
+{%- endif -%}
+<div class="segmented{% if size == 'sm' %} segmented--sm{% elif size %} {{ size }}{% endif %}{% if extra_cls %} {{ extra_cls }}{% endif %}" role="group"{% if aria_label %} aria-label="{{ aria_label }}"{% endif %}{% if aria_labelledby %} aria-labelledby="{{ aria_labelledby }}"{% endif %}{% if aria_label_expr %} :aria-label="{{ aria_label_expr }}"{% endif %}{% if attrs %} {{ attrs | safe }}{% endif %}>
+    {{ caller() }}
 </div>
 {%- endmacro %}
 
@@ -58,6 +75,44 @@
     <span :class="({{ expr }}) ? 'translate-x-5' : 'translate-x-0'"
           class="block w-5 h-5 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"></span>
 </button>
+{%- endmacro %}
+
+{#- Inline button row with a decorative .composer-switch track. Exposes
+    role="switch" and :aria-checked on the interactive button. -#}
+{% macro inline_switch(expr, click_expr, cls='', disabled_expr='', show_expr='', title='', title_expr='', aria_label='', aria_label_expr='', style='', attrs='') -%}
+<button type="button"
+        role="switch"
+        :aria-checked="({{ expr }}) ? 'true' : 'false'"
+        @click="{{ click_expr }}"
+        {% if show_expr %}x-show="{{ show_expr }}"{% endif %}
+        {% if disabled_expr %}:disabled="{{ disabled_expr }}"{% endif %}
+        {% if title %}title="{{ title }}"{% endif %}
+        {% if title_expr %}:title="{{ title_expr }}"{% endif %}
+        {% if aria_label %}aria-label="{{ aria_label }}"{% endif %}
+        {% if aria_label_expr %}:aria-label="{{ aria_label_expr }}"{% endif %}
+        {% if style %}style="{{ style }}"{% endif %}
+        {% if cls %}class="{{ cls }}"{% endif %}{% if attrs %} {{ attrs | safe }}{% endif %}>
+    {{ caller() }}
+    <span class="composer-switch" :class="{ 'is-on': {{ expr }} }" aria-hidden="true"></span>
+</button>
+{%- endmacro %}
+
+{#- Disclosure toggle button exposing :aria-expanded and optional aria-controls. -#}
+{% macro disclosure_button(expanded_expr, click_expr, cls='', controls='', show_expr='', disabled_expr='', title='', title_expr='', aria_label='', aria_label_expr='', style='', style_expr='', x_text='', attrs='') -%}
+<button type="button"
+        @click="{{ click_expr }}"
+        :aria-expanded="({{ expanded_expr }}) ? 'true' : 'false'"
+        {% if controls %}aria-controls="{{ controls }}"{% endif %}
+        {% if show_expr %}x-show="{{ show_expr }}"{% endif %}
+        {% if disabled_expr %}:disabled="{{ disabled_expr }}"{% endif %}
+        {% if cls %}class="{{ cls }}"{% endif %}
+        {% if style %}style="{{ style }}"{% endif %}
+        {% if style_expr %}:style="{{ style_expr }}"{% endif %}
+        {% if title %}title="{{ title }}"{% endif %}
+        {% if title_expr %}:title="{{ title_expr }}"{% endif %}
+        {% if aria_label %}aria-label="{{ aria_label }}"{% endif %}
+        {% if aria_label_expr %}:aria-label="{{ aria_label_expr }}"{% endif %}
+        {% if x_text %}x-text="{{ x_text }}"{% endif %}{% if attrs %} {{ attrs | safe }}{% endif %}>{% if caller is defined %}{{ caller() }}{% endif %}</button>
 {%- endmacro %}
 
 {% macro modal_dialog(show_expr, close_expr, aria_labelledby='', aria_label='', aria_describedby='', role='', z_cls='z-50', extra_cls='overflow-y-auto', backdrop_cls='bg-black/50', backdrop_style='', attrs='') -%}
