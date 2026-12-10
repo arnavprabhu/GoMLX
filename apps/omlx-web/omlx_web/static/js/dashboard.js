@@ -177,6 +177,8 @@
             activeTab: 'global',
             settingsDropdown: false,
             themeDropdown: false,
+            tabDropdownLeft: { models: 0, settings: 0, bench: 0 },
+            _tabDropdownCloseTimer: null,
 
             // Global settings
             globalSettings: {
@@ -1069,9 +1071,80 @@
                 this.syncTabStateToUrl();
             },
 
+            activeMainTabTitle() {
+                const keys = {
+                    status: 'navbar.tab.status',
+                    cluster: 'navbar.tab.cluster',
+                    models: 'navbar.tab.models',
+                    settings: 'navbar.tab.settings',
+                    logs: 'navbar.tab.logs',
+                    bench: 'navbar.tab.bench',
+                };
+                return window.t(keys[this.mainTab] || 'navbar.tab.status');
+            },
+
+            openTabDropdown(name, triggerEl, focusFirst = false) {
+                this.cancelCloseTabDropdown();
+                const pill = triggerEl?.closest('[data-nav-pill]');
+                if (pill && triggerEl) {
+                    const pillRect = pill.getBoundingClientRect();
+                    const triggerRect = triggerEl.getBoundingClientRect();
+                    this.tabDropdownLeft[name] = triggerRect.left - pillRect.left + triggerRect.width / 2;
+                }
+                this.modelsDropdown = name === 'models';
+                this.settingsDropdown = name === 'settings';
+                this.benchDropdown = name === 'bench';
+                if (focusFirst) {
+                    this.$nextTick(() => {
+                        requestAnimationFrame(() => {
+                            const firstItem = document.querySelector(`#${name}-dropdown-menu button`);
+                            if (firstItem) firstItem.focus();
+                        });
+                    });
+                }
+            },
+
+            scheduleCloseTabDropdown(name) {
+                this.cancelCloseTabDropdown();
+                this._tabDropdownCloseTimer = setTimeout(() => {
+                    this[`${name}Dropdown`] = false;
+                }, 120);
+            },
+
+            cancelCloseTabDropdown() {
+                if (this._tabDropdownCloseTimer) {
+                    clearTimeout(this._tabDropdownCloseTimer);
+                    this._tabDropdownCloseTimer = null;
+                }
+            },
+
+            closeTabDropdowns(restoreFocus = false) {
+                this.cancelCloseTabDropdown();
+                const openName = this.modelsDropdown ? 'models'
+                    : this.settingsDropdown ? 'settings'
+                    : this.benchDropdown ? 'bench' : null;
+                this.modelsDropdown = this.settingsDropdown = this.benchDropdown = false;
+                if (restoreFocus && openName) {
+                    const trigger = document.getElementById(`tab-${openName}`);
+                    if (trigger) trigger.focus();
+                }
+            },
+
             handleMainTabKeydown(event) {
                 if (!event.target.matches('[role="tab"]')
                     || event.altKey || event.ctrlKey || event.metaKey) return;
+                if (event.key === 'ArrowDown') {
+                    const dropdownTabs = {
+                        'tab-models': 'models',
+                        'tab-settings': 'settings',
+                        'tab-bench': 'bench',
+                    };
+                    const dropdownName = dropdownTabs[event.target.id];
+                    if (!dropdownName) return;
+                    event.preventDefault();
+                    this.openTabDropdown(dropdownName, event.target, true);
+                    return;
+                }
                 if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
                 const tabs = Array.from(event.currentTarget.querySelectorAll('[role="tab"]'))
                     .filter(tab => !tab.disabled && tab.getClientRects().length);
@@ -1082,7 +1155,7 @@
                 if (event.key === 'Home') next = 0;
                 else if (event.key === 'End') next = tabs.length - 1;
                 else next = (index + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
-                this.modelsDropdown = this.settingsDropdown = this.benchDropdown = false;
+                this.closeTabDropdowns(false);
                 tabs[next].focus();
                 tabs[next].click();
             },

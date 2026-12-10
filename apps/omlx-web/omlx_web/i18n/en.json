@@ -2611,5 +2611,8 @@
   "chat.toast.history_quota_exceeded": "Chat history is too large for browser storage and could not be saved.",
   "chat.toast.history_save_failed": "Failed to save chat history to browser storage.",
   "chat.confirm_delete_chat_title": "Delete chat",
-  "chat.confirm_clear_all_title": "Clear chat history"
+  "chat.confirm_clear_all_title": "Clear chat history",
+  "a11y.skip_to_main": "Skip to main content",
+  "navbar.primary_nav_label": "Primary navigation",
+  "chat.sidebar_nav_label": "Chat history"
 }
