@@ -1375,6 +1375,71 @@ def test_inv_auth_01_local_origin_and_cross_site_lockout():
     assert_unsat(s, "INV-AUTH-01")
 
 
+def test_inv_srv_01_non_diffusion_decode_speed_denominator():
+    """INV-SRV-01: Non-diffusion routes always compute decode speed from gen_duration."""
+    s = z3.Solver()
+    is_diffusion = z3.Bool("is_diffusion")
+    start_t = z3.Real("start_t")
+    first_t = z3.Real("first_t")
+    end_t = z3.Real("end_t")
+    completion_tokens = z3.Int("completion_tokens")
+
+    s.add(
+        start_t >= 0,
+        first_t > start_t,
+        end_t > first_t,
+        completion_tokens >= 1,
+    )
+    total_duration = end_t - start_t
+    gen_duration = z3.If(is_diffusion, total_duration, end_t - first_t)
+    speed_duration = z3.If(is_diffusion, total_duration, gen_duration)
+    tokens_per_sec = z3.ToReal(completion_tokens) / speed_duration
+
+    violation = z3.Or(
+        z3.And(z3.Not(is_diffusion), speed_duration != end_t - first_t),
+        z3.And(z3.Not(is_diffusion), tokens_per_sec <= z3.ToReal(completion_tokens) / total_duration),
+        z3.And(is_diffusion, speed_duration != total_duration),
+    )
+    s.add(violation)
+    assert_unsat(s, "INV-SRV-01")
+
+
+def test_inv_srv_02_responses_tool_only_stream_ttft_bounds():
+    """INV-SRV-02: Tool-only Responses streams record first_token_time and accurate TTFT < total_duration."""
+    s = z3.Solver()
+    start_t = z3.Real("start_t")
+    first_tok_at = z3.Real("first_tok_at")
+    end_t = z3.Real("end_t")
+    has_new_text = z3.Bool("has_new_text")
+    has_tool_calls = z3.Bool("has_tool_calls")
+    completion_tokens = z3.Int("completion_tokens")
+    has_first_tok_at = z3.Bool("has_first_tok_at")
+
+    s.add(
+        start_t >= 0,
+        first_tok_at >= start_t,
+        first_tok_at < end_t,
+        completion_tokens >= 0,
+        z3.Not(has_new_text),
+        z3.Or(has_tool_calls, completion_tokens > 0),
+        has_first_tok_at,
+    )
+
+    triggered = z3.Or(has_new_text, has_tool_calls, completion_tokens > 0)
+    recorded_first_t = z3.If(triggered, z3.If(has_first_tok_at, first_tok_at, end_t), end_t)
+    ttft = recorded_first_t - start_t
+    total_duration = end_t - start_t
+
+    violation = z3.Or(
+        z3.Not(triggered),
+        ttft < 0,
+        ttft >= total_duration,
+        ttft != first_tok_at - start_t,
+    )
+    s.add(violation)
+    assert_unsat(s, "INV-SRV-02")
+
+
 # ---------------------------------------------------------------------------
 # 6. Qwen4 Batched GDN Verify Dispatch & Metal Bounds (INV-GDN-01 .. INV-GDN-02)
 # ---------------------------------------------------------------------------
