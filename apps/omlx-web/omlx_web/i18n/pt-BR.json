@@ -1179,6 +1179,7 @@
   "chat.welcome_heading": "Converse com o oMLX",
   "chat.welcome_description": "Inicie uma conversa com seus modelos MLX locais.\nSelecione um modelo abaixo para começar.",
   "chat.welcome_privacy": "Todas as conversas são executadas localmente no seu dispositivo.",
+  "chat.models_retry": "Retry",
   "chat.input_placeholder": "Digite uma mensagem... (Shift+Enter para nova linha)",
   "chat.input_placeholder_mobile": "Digite uma mensagem...",
   "chat.edit_cancel": "Cancelar",

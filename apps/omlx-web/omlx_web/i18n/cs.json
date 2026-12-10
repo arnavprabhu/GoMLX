@@ -1941,6 +1941,7 @@
   "chat.welcome_heading": "Chatujte s oMLX",
   "chat.welcome_description": "Začněte konverzaci se svými lokálními MLX modely.\nVyberte model níže a začněte.",
   "chat.welcome_privacy": "Veškeré konverzace běží lokálně na vašem zařízení.",
+  "chat.models_retry": "Retry",
   "chat.input_placeholder": "Napište zprávu… (Shift+Enter pro nový řádek)",
   "chat.input_placeholder_mobile": "Napište zprávu…",
   "chat.edit_cancel": "Zrušit",

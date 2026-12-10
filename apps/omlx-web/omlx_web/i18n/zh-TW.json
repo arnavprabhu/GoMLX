@@ -1244,6 +1244,7 @@
   "chat.welcome_heading": "與 oMLX 聊天",
   "chat.welcome_description": "開始與你本機的 MLX 模型對話。\n請在下方選擇模型。",
   "chat.welcome_privacy": "所有對話均在本機設備上執行。",
+  "chat.models_retry": "Retry",
   "chat.input_placeholder": "輸入訊息...（Shift+Enter 換行）",
   "chat.input_placeholder_mobile": "輸入訊息...",
   "chat.edit_cancel": "取消",

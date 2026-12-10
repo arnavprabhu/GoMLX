@@ -19,8 +19,8 @@
                         <div class="px-6 py-5 space-y-5">
                             <!-- Model Selector -->
                             <div>
-                                <label class="block text-sm font-medium text-neutral-700 mb-2">{{ t('acc_bench.config.model') }}</label>
-                                <select x-model="accModelId"
+                                <label for="acc-bench-model-select" class="block text-sm font-medium text-neutral-700 mb-2">{{ t('acc_bench.config.model') }}</label>
+                                <select id="acc-bench-model-select" x-model="accModelId"
                                         @change="const sel = models.find(m => m.id === accModelId); if (sel) { const s = sel.settings || {}; accEnableThinking = s.enable_thinking != null ? s.enable_thinking : (sel.thinking_default || false); }"
                                         :disabled="accExternalEnabled"
                                         class="w-full max-w-md px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent bg-white disabled:opacity-50">
@@ -33,9 +33,9 @@
 
                             <!-- Thinking Mode -->
                             <div>
-                                <label class="block text-sm font-medium text-neutral-700 mb-2">{{ t('acc_bench.config.thinking') }}</label>
+                                <label id="acc-bench-thinking-label" for="acc-bench-thinking" class="block text-sm font-medium text-neutral-700 mb-2">{{ t('acc_bench.config.thinking') }}</label>
                                 <div class="flex items-center gap-3">
-                                    {{ ui.switch('accEnableThinking', 'if (!accExternalEnabled) accEnableThinking = !accEnableThinking', disabled_expr='accExternalEnabled') }}
+                                    {{ ui.switch('accEnableThinking', 'if (!accExternalEnabled) accEnableThinking = !accEnableThinking', disabled_expr='accExternalEnabled', id_attr='acc-bench-thinking', aria_labelledby='acc-bench-thinking-label') }}
                                     <span class="text-sm text-neutral-600" x-text="accEnableThinking ? window.t('acc_bench.config.thinking_on') : window.t('acc_bench.config.thinking_off')"></span>
                                 </div>
                                 <p class="text-xs text-neutral-400 mt-1.5">{{ t('acc_bench.config.thinking_hint') }}</p>
@@ -72,17 +72,17 @@
                                 <div x-show="accAdvancedOptionsOpen" x-cloak class="mt-3 space-y-5">
                                     <!-- Sampling -->
                                     <div>
-                                        <label class="block text-sm font-medium text-neutral-700 mb-2">{{ t('acc_bench.config.sampling') }}</label>
+                                        <label id="acc-bench-sampling-label" for="acc-bench-sampling" class="block text-sm font-medium text-neutral-700 mb-2">{{ t('acc_bench.config.sampling') }}</label>
                                         <div class="flex items-center gap-3">
-                                            {{ ui.switch("accSamplingProfile === 'model_settings'", "accSamplingProfile = accSamplingProfile === 'model_settings' ? 'deterministic' : 'model_settings'") }}
+                                            {{ ui.switch("accSamplingProfile === 'model_settings'", "accSamplingProfile = accSamplingProfile === 'model_settings' ? 'deterministic' : 'model_settings'", id_attr='acc-bench-sampling', aria_labelledby='acc-bench-sampling-label') }}
                                             <span class="text-sm text-neutral-600" x-text="accSamplingProfile === 'model_settings' ? window.t('acc_bench.config.sampling_model') : window.t('acc_bench.config.sampling_deterministic')"></span>
                                         </div>
                                         <p class="text-xs text-neutral-400 mt-1.5">{{ t('acc_bench.config.sampling_hint') }}</p>
                                     </div>
                                     <!-- Per-question max_tokens floor (local runs) -->
                                     <div x-show="!accExternalEnabled">
-                                        <label class="block text-sm font-medium text-neutral-700 mb-2">{{ t('acc_bench.config.max_tokens') }}</label>
-                                        <input type="number"
+                                        <label for="acc-bench-max-tokens" class="block text-sm font-medium text-neutral-700 mb-2">{{ t('acc_bench.config.max_tokens') }}</label>
+                                        <input id="acc-bench-max-tokens" type="number"
                                                min="1" step="1"
                                                x-model="accMaxTokens"
                                                @input="accError = ''"
@@ -102,10 +102,10 @@
                                             </span>
                                         </label>
                                         <div x-show="accExternalEnabled" x-cloak class="mt-3 space-y-3 pl-6">
-                                            {{ ui.external_endpoint_fields() }}
+                                            {{ ui.external_endpoint_fields('accuracy-external') }}
                                             <div>
-                                                <label class="block text-xs font-medium text-neutral-600 mb-1">{{ t('acc_bench.config.external_extra_body') }}</label>
-                                                <textarea x-model="accExternalExtraBody"
+                                                <label for="acc-external-extra-body" class="block text-xs font-medium text-neutral-600 mb-1">{{ t('acc_bench.config.external_extra_body') }}</label>
+                                                <textarea id="acc-external-extra-body" x-model="accExternalExtraBody"
                                                           @input="accError = ''"
                                                           rows="4"
                                                           spellcheck="false"
@@ -114,8 +114,8 @@
                                                 <p class="text-xs text-neutral-400 mt-1.5">{{ t('acc_bench.config.external_extra_body_hint') }}</p>
                                             </div>
                                             <div>
-                                                <label class="block text-xs font-medium text-neutral-600 mb-1">{{ t('acc_bench.config.external_max_tokens') }}</label>
-                                                <input type="number"
+                                                <label for="acc-external-max-tokens" class="block text-xs font-medium text-neutral-600 mb-1">{{ t('acc_bench.config.external_max_tokens') }}</label>
+                                                <input id="acc-external-max-tokens" type="number"
                                                        min="1" step="1"
                                                        x-model="accExternalMaxTokens"
                                                        @change="saveAccExternalMaxTokens()"
@@ -176,6 +176,7 @@
                                                             <div class="text-caption mb-3 opacity-70" x-text="b.desc"></div>
                                                             <!-- Sample size selector -->
                                                             <select x-model.number="accSampleSizes[b.key]"
+                                                                    :aria-label="b.label + ' ' + window.t('acc_bench.config.samples_unit')"
                                                                     x-init="$nextTick(() => $el.value = accSampleSizes[b.key])"
                                                                     @click.stop
                                                                     :disabled="!accBenchmarks[b.key]"
@@ -509,6 +510,7 @@
                         </button>
                         <div x-show="accShowText" x-transition class="relative">
                             <textarea id="accTextarea" readonly
+                                      aria-label="{{ t('bench.results.text_export.section_label') }}"
                                       class="w-full h-96 px-4 py-3 text-xs font-mono bg-neutral-50 border border-neutral-200 rounded-lg resize-y focus:outline-none"
                                       x-text="accBuildText()"></textarea>
                             <button @click="accCopyText()"

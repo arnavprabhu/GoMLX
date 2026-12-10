@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import base64
+import importlib.util
 import json
+import plistlib
 import re
 import shutil
 import sys
@@ -12,6 +14,7 @@ import tempfile
 import tomllib
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import mlx.core as mx
 import pytest
@@ -669,6 +672,51 @@ def test_macos_update_channel_normalization_and_updater_sources(
     assert "RENAME_SWAP" in installer_swift
 
 
+@settings(max_examples=25)
+@given(
+    year=st.integers(min_value=2000, max_value=2099),
+    month=st.integers(min_value=1, max_value=12),
+    day=st.integers(min_value=1, max_value=28),
+    hour=st.integers(min_value=0, max_value=23),
+    minute=st.integers(min_value=0, max_value=59),
+    second=st.integers(min_value=0, max_value=59),
+    decoy=st.sampled_from([
+        "old",
+        "2025-pre-upgrade",
+        "2026-12-6-143015",
+        "2026-12-06-143015.log",
+        "2026-12-06-14301",
+        "2026-12-06-1430159",
+        "backup-2026-12-06-143015",
+    ]),
+)
+def test_macos_server_log_rotation_sources_and_timestamp_regex_invariants(
+    year: int,
+    month: int,
+    day: int,
+    hour: int,
+    minute: int,
+    second: int,
+    decoy: str,
+) -> None:
+    server_swift = (
+        _REPO_ROOT / "apps/omlx-mac/Sources/Server/ServerProcess.swift"
+    ).read_text(encoding="utf-8")
+    rotate_call_idx = server_swift.find("ServerLogRotation.rotateIfNeeded(at: logURL)")
+    create_call_idx = server_swift.find("createFile(atPath: logURL.path")
+    assert rotate_call_idx > 0
+    assert create_call_idx > rotate_call_idx
+    assert "static let archiveLimit = 7" in server_swift
+    assert "guard size > 0 else { return }" in server_swift
+
+    pattern_match = re.search(r'pattern:\s*"([^"]+)"', server_swift)
+    assert pattern_match is not None
+    stamp_re = re.compile(pattern_match.group(1))
+    valid_stamp = f"{year:04d}-{month:02d}-{day:02d}-{hour:02d}{minute:02d}{second:02d}"
+    assert stamp_re.match(valid_stamp) is not None
+    assert stamp_re.match(decoy) is None
+
+
 # ---------------------------------------------------------------------------
 # Family 13.3: Packaging, Build, Bundle & Dependency Constraints
 # ---------------------------------------------------------------------------
@@ -691,6 +739,84 @@ def test_packaging_pyproject_venvstacks_and_formula_consistency(dep_idx: int) ->
     assert venvstacks["runtimes"][0]["python_implementation"].startswith("cpython@3.11")
     assert "macosx_arm64" in venvstacks["frameworks"][0]["platforms"]
     assert "class Omlx" in formula_text
+
+
+@settings(max_examples=20)
+@given(
+    current_major=st.integers(min_value=13, max_value=26),
+    current_minor=st.integers(min_value=0, max_value=6),
+    mlx_tags=st.lists(
+        st.tuples(
+            st.integers(min_value=13, max_value=28),
+            st.integers(min_value=0, max_value=6),
+        ),
+        min_size=1,
+        max_size=3,
+    ),
+    metal_tags=st.lists(
+        st.tuples(
+            st.integers(min_value=13, max_value=28),
+            st.integers(min_value=0, max_value=6),
+        ),
+        min_size=1,
+        max_size=3,
+    ),
+)
+def test_sync_bundle_min_macos_version_monotonic_ceiling_invariants(
+    current_major: int,
+    current_minor: int,
+    mlx_tags: list[tuple[int, int]],
+    metal_tags: list[tuple[int, int]],
+) -> None:
+    build_path = _REPO_ROOT / "packaging/build.py"
+    spec = importlib.util.spec_from_file_location("omlx_packaging_build", build_path)
+    assert spec is not None and spec.loader is not None
+    build_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(build_mod)
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="omlx_prop_min_macos_"))
+    try:
+        for dist_name, prefix, tags in (
+            ("mlx-0.32.5", "cp311-cp311", mlx_tags),
+            ("mlx_metal-0.32.5", "py3-none", metal_tags),
+        ):
+            dist_info = tmp_dir / f"{dist_name}.dist-info"
+            dist_info.mkdir()
+            tag_lines = "\n".join(
+                f"Tag: {prefix}-macosx_{maj}_{mn}_arm64" for maj, mn in tags
+            )
+            (dist_info / "WHEEL").write_text(
+                f"Wheel-Version: 1.0\n{tag_lines}\n", encoding="utf-8"
+            )
+        info_plist = tmp_dir / "Info.plist"
+        current_str = f"{current_major}.{current_minor}"
+        info_plist.write_bytes(plistlib.dumps({"LSMinimumSystemVersion": current_str}))
+
+        def _fake_plistbuddy(cmd: list[str], **_kwargs: object) -> SimpleNamespace:
+            assert cmd[0] == "/usr/libexec/PlistBuddy"
+            assert cmd[1] == "-c"
+            assert cmd[2].startswith("Set :LSMinimumSystemVersion ")
+            new_ver = cmd[2].split(" ", 2)[2]
+            plist_path = Path(cmd[3])
+            data = plistlib.loads(plist_path.read_bytes())
+            data["LSMinimumSystemVersion"] = new_ver
+            plist_path.write_bytes(plistlib.dumps(data))
+            return SimpleNamespace(returncode=0)
+
+        with patch.object(build_mod.subprocess, "run", side_effect=_fake_plistbuddy):
+            resolved = build_mod.sync_bundle_min_macos_version(info_plist, tmp_dir)
+
+        expected_tuple = max(
+            (current_major, current_minor),
+            min(mlx_tags),
+            min(metal_tags),
+        )
+        expected_str = f"{expected_tuple[0]}.{expected_tuple[1]}"
+        assert resolved == expected_str
+        assert plistlib.loads(info_plist.read_bytes())["LSMinimumSystemVersion"] == expected_str
+        assert tuple(int(p) for p in resolved.split(".")) >= (current_major, current_minor)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------

@@ -27,6 +27,7 @@ class WebUIHost:
     main_api_key: Callable[[], str | None]
     # Saved color token overrides, painted with the first frame of every page.
     custom_theme: Callable[[], dict | None] = lambda: None
+    accepts_keyless_api: Callable[[], bool] = lambda: False
 
 
 router = APIRouter(prefix="/admin", tags=["admin"])
@@ -237,7 +238,15 @@ async def chat_page(request: Request, is_admin: bool = Depends(require_admin)):
     """
     _sync_locale()
     api_key = _host.main_api_key()
-    return templates.TemplateResponse(request, "chat.html", {"api_key": api_key or ""})
+    return templates.TemplateResponse(
+        request,
+        "chat.html",
+        {
+            "api_key": api_key or "",
+            "api_key_configured": bool(api_key),
+            "keyless_allowed": bool(_host.accepts_keyless_api()),
+        },
+    )
 
 
 @router.get("/static/{path:path}")

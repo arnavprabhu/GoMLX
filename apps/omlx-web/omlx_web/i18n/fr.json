@@ -1106,6 +1106,7 @@
   "chat.welcome_heading": "Chatter avec oMLX",
   "chat.welcome_description": "Démarrez une conversation avec vos modèles MLX locaux.\nSélectionnez un modèle ci-dessous pour commencer.",
   "chat.welcome_privacy": "Toutes les conversations s'exécutent localement sur votre appareil.",
+  "chat.models_retry": "Retry",
   "chat.input_placeholder": "Tapez un message... (Maj+Entrée pour une nouvelle ligne)",
   "chat.input_placeholder_mobile": "Tapez un message...",
   "chat.edit_cancel": "Annuler",
