@@ -87,6 +87,10 @@ final class DownloadsScreenVM {
 
     // MARK: - Cross-source
 
+    /// Usable memory budget and active guard tier loaded from
+    /// `/admin/api/global-settings`. Shared across search autocomplete,
+    /// Suggested Models, and `ModelCardSheet` with zero extra HTTP requests.
+    private(set) var memoryFitBudget: MemoryFitBudget?
     private(set) var isStarting: Bool = false
     private(set) var recommendedLoading: Bool = false
     var recommendedSort: SuggestedSort = .downloads
@@ -254,14 +258,15 @@ final class DownloadsScreenVM {
     }
 
     private func refreshMirrors(client: OMLXClient) async {
-        // Load both mirror endpoints once so the inactive source's form
-        // reads correctly the moment the user switches.
+        // Load both mirror endpoints and the usable memory budget once so the
+        // inactive source's form and memory-fit badges read correctly immediately.
         do {
             let settings = try await client.getGlobalSettings()
             self.mirrorEndpoint = settings.huggingface?.endpoint ?? ""
             self.msMirrorEndpoint = settings.modelscope?.endpoint ?? ""
+            self.memoryFitBudget = MemoryFitBudget(settings: settings)
         } catch {
-            // Non-fatal — leave mirrors as defaults.
+            // Non-fatal — leave mirrors as defaults and badges hidden.
         }
     }
 

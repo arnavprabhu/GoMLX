@@ -26,6 +26,9 @@ struct ModelCardDTO: Decodable, Equatable, Sendable {
     /// display-ready — never reformat client-side.
     let paramsFormatted: String?
 
+    /// Total weight size on disk in bytes, when reported by the upstream API.
+    var size: Int64? = nil
+
     /// Server-formatted total weight size on disk, e.g. "4.2 GB".
     let sizeFormatted: String?
 
