@@ -37,6 +37,7 @@ See [Development](../README.md#development) for the other `make` targets and app
 - Keep each PR focused on one problem or coherent feature. Include the settings, API, and UI integration it needs, but separate unrelated changes. For stacked PRs, explain the dependency and merge order.
 - Fix the underlying problem and reuse existing code paths. Preserve supported behavior; explain any compatibility changes or performance tradeoffs.
 - Format the lines you change with Black and follow the Ruff configuration. Keep unrelated formatting and development artifacts out of the diff. Preserve third-party license notices and use Apache-2.0 SPDX headers for new original code.
+- GoMLX keeps SymBlock (`omlx/sym_block_int.py` and `omlx/custom_kernels/quant_matmul/`) as its primary quantization stack and supports oQh format version 1 only. Do not merge upstream `jundot/omlx` oQh v2 trellis commits (`d9ee525c`, `1179a5a5`, `337b3d96`, `2797855e`, `58f6304d`) or introduce `omlx/custom_kernels/trellis/`. When syncing upstream `jundot/omlx` fixes, cherry-pick individual non-trellis commits onto GoMLX `main` (skipping the excluded oQh v2 commits) and run `python -m pytest tests/test_oqh.py`.
 
 ## Test Your Change
 
