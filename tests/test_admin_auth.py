@@ -8,12 +8,13 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
 
-import omlx.server  # noqa: F401 — ensure server module is imported first
 import omlx.admin.auth as admin_auth
 import omlx.admin.routes as admin_routes
-
+import omlx.server  # noqa: F401 — ensure server module is imported first
+from omlx.settings import GlobalSettings
 
 _LOOPBACK_REQUEST = SimpleNamespace(
     client=SimpleNamespace(host="127.0.0.1"),
@@ -341,6 +342,286 @@ class TestRememberMe:
     def test_session_max_age_constant(self):
         """SESSION_MAX_AGE should be 24 hours."""
         assert admin_auth.SESSION_MAX_AGE == 86400  # 24 * 60 * 60
+
+
+class TestSessionApiKeyBinding:
+    """Tests binding admin session tokens to the active main API key."""
+
+    def test_token_invalidated_when_api_key_changes_with_same_secret(self, monkeypatch):
+        """Changing global_settings.auth.api_key invalidates tokens even with same SECRET_KEY."""
+        gs = _mock_global_settings(api_key="initial-key-1234")
+        monkeypatch.setattr(admin_auth, "_get_global_settings", lambda: gs)
+        monkeypatch.setattr(admin_auth, "_serializer", admin_auth._serializer)
+        monkeypatch.setattr(admin_auth, "SECRET_KEY", admin_auth.SECRET_KEY)
+        monkeypatch.delenv("OMLX_SECRET_KEY", raising=False)
+        admin_auth.init_auth("fixed-signing-secret")
+
+        short_token = admin_auth.create_session_token(remember=False)
+        long_token = admin_auth.create_session_token(remember=True)
+        assert admin_auth.verify_session_token(short_token) is True
+        assert admin_auth.verify_session_token(long_token) is True
+
+        gs.auth.api_key = "rotated-key-5678"
+        assert admin_auth.verify_session_token(short_token) is False
+        assert admin_auth.verify_session_token(long_token) is False
+
+    def test_token_invalidated_when_api_key_cleared(self, monkeypatch):
+        """Clearing global_settings.auth.api_key invalidates previously issued tokens."""
+        gs = _mock_global_settings(api_key="initial-key-1234")
+        monkeypatch.setattr(admin_auth, "_get_global_settings", lambda: gs)
+        monkeypatch.setattr(admin_auth, "_serializer", admin_auth._serializer)
+        monkeypatch.setattr(admin_auth, "SECRET_KEY", admin_auth.SECRET_KEY)
+        monkeypatch.delenv("OMLX_SECRET_KEY", raising=False)
+        admin_auth.init_auth("fixed-signing-secret")
+
+        token = admin_auth.create_session_token(remember=True)
+        assert admin_auth.verify_session_token(token) is True
+
+        gs.auth.api_key = None
+        assert admin_auth.verify_session_token(token) is False
+
+    def test_legacy_token_without_key_tag_is_rejected(self, monkeypatch):
+        """Pre-fix tokens omitting key_tag must be rejected."""
+        gs = _mock_global_settings(api_key="initial-key-1234")
+        monkeypatch.setattr(admin_auth, "_get_global_settings", lambda: gs)
+        monkeypatch.setattr(admin_auth, "_serializer", admin_auth._serializer)
+        monkeypatch.setattr(admin_auth, "SECRET_KEY", admin_auth.SECRET_KEY)
+        monkeypatch.delenv("OMLX_SECRET_KEY", raising=False)
+        admin_auth.init_auth("fixed-signing-secret")
+
+        legacy_token = admin_auth._serializer.dumps({"admin": True, "remember": True})
+        assert admin_auth.verify_session_token(legacy_token) is False
+
+    def test_token_with_mismatched_key_tag_is_rejected(self, monkeypatch):
+        """Tokens with a wrong key_tag must be rejected."""
+        gs = _mock_global_settings(api_key="initial-key-1234")
+        monkeypatch.setattr(admin_auth, "_get_global_settings", lambda: gs)
+        monkeypatch.setattr(admin_auth, "_serializer", admin_auth._serializer)
+        monkeypatch.setattr(admin_auth, "SECRET_KEY", admin_auth.SECRET_KEY)
+        monkeypatch.delenv("OMLX_SECRET_KEY", raising=False)
+        admin_auth.init_auth("fixed-signing-secret")
+
+        bad_token = admin_auth._serializer.dumps(
+            {"admin": True, "remember": False, "key_tag": "0" * 64}
+        )
+        assert admin_auth.verify_session_token(bad_token) is False
+
+
+class TestApiKeyRotationSessionInvalidation:
+    """Route-level tests for session invalidation when rotating the main API key."""
+
+    @staticmethod
+    def _build_app(monkeypatch, initial_key: str = "initial-key-1234"):
+        gs = GlobalSettings()
+        gs.server.host = "127.0.0.1"
+        gs.auth.api_key = initial_key
+        gs.auth.secret_key = "initial-secret-key-0123456789abcdef"
+
+        monkeypatch.setattr(admin_auth, "_serializer", admin_auth._serializer)
+        monkeypatch.setattr(admin_auth, "SECRET_KEY", admin_auth.SECRET_KEY)
+        monkeypatch.setattr(
+            admin_auth, "_get_global_settings", admin_auth._get_global_settings
+        )
+        monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: gs)
+        monkeypatch.setattr(
+            admin_routes, "_save_global_settings_async", _make_async_return(None)
+        )
+        monkeypatch.setattr(omlx.server._server_state, "api_key", initial_key)
+        admin_auth.init_auth(gs.auth.secret_key, lambda: gs)
+
+        app = FastAPI()
+        app.include_router(admin_routes.router)
+        return app, gs
+
+    @pytest.mark.parametrize("remember", [False, True])
+    def test_bearer_rotation_invalidates_prior_session_cookie(
+        self, monkeypatch, remember: bool
+    ):
+        """Rotating API key via Bearer token revokes pre-rotation session cookies."""
+        monkeypatch.delenv("OMLX_SECRET_KEY", raising=False)
+        initial_key = "initial-key-1234"
+        rotated_key = "rotated-key-5678"
+        app, gs = self._build_app(monkeypatch, initial_key=initial_key)
+        initial_secret = gs.auth.secret_key
+
+        client = TestClient(app)
+        login_resp = client.post(
+            "/admin/api/login",
+            json={"api_key": initial_key, "remember": remember},
+        )
+        assert login_resp.status_code == 200
+        old_cookie = login_resp.cookies.get(admin_auth.SESSION_COOKIE_NAME)
+        assert old_cookie
+
+        bearer_client = TestClient(app)
+        rotate_resp = bearer_client.post(
+            "/admin/api/global-settings",
+            json={"api_key": rotated_key},
+            headers={"Authorization": f"Bearer {initial_key}"},
+        )
+        assert rotate_resp.status_code == 200
+        assert gs.auth.api_key == rotated_key
+        assert gs.auth.secret_key != initial_secret
+        assert admin_auth.SESSION_COOKIE_NAME not in rotate_resp.cookies
+
+        stale_client = TestClient(app)
+        stale_client.cookies.set(admin_auth.SESSION_COOKIE_NAME, old_cookie)
+        reveal_resp = stale_client.post("/admin/api/auth/api-key")
+        assert reveal_resp.status_code == 401
+
+    @pytest.mark.parametrize("remember", [False, True])
+    def test_rotation_invalidates_cookie_even_when_env_secret_pinned(
+        self, monkeypatch, remember: bool
+    ):
+        """Pre-rotation cookies are rejected even when OMLX_SECRET_KEY is pinned."""
+        monkeypatch.setenv("OMLX_SECRET_KEY", "pinned-env-secret-key")
+        initial_key = "initial-key-1234"
+        rotated_key = "rotated-key-5678"
+        app, _gs = self._build_app(monkeypatch, initial_key=initial_key)
+        assert admin_auth.SECRET_KEY == "pinned-env-secret-key"
+
+        client = TestClient(app)
+        login_resp = client.post(
+            "/admin/api/login",
+            json={"api_key": initial_key, "remember": remember},
+        )
+        assert login_resp.status_code == 200
+        old_cookie = login_resp.cookies.get(admin_auth.SESSION_COOKIE_NAME)
+        assert old_cookie
+
+        rotate_resp = client.post(
+            "/admin/api/global-settings",
+            json={"api_key": rotated_key},
+            headers={"Authorization": f"Bearer {initial_key}"},
+        )
+        assert rotate_resp.status_code == 200
+        assert admin_auth.SECRET_KEY == "pinned-env-secret-key"
+
+        stale_client = TestClient(app)
+        stale_client.cookies.set(admin_auth.SESSION_COOKIE_NAME, old_cookie)
+        reveal_resp = stale_client.post("/admin/api/auth/api-key")
+        assert reveal_resp.status_code == 401
+
+    @pytest.mark.parametrize("remember", [False, True])
+    def test_cookie_rotation_refreshes_caller_and_revokes_other_sessions(
+        self, monkeypatch, remember: bool
+    ):
+        """Cookie-authenticated rotation issues a fresh cookie to caller and revokes others."""
+        monkeypatch.delenv("OMLX_SECRET_KEY", raising=False)
+        initial_key = "initial-key-1234"
+        rotated_key = "rotated-key-5678"
+        app, _gs = self._build_app(monkeypatch, initial_key=initial_key)
+
+        admin_a = TestClient(app)
+        login_a = admin_a.post(
+            "/admin/api/login",
+            json={"api_key": initial_key, "remember": remember},
+        )
+        assert login_a.status_code == 200
+        old_cookie_a = login_a.cookies.get(admin_auth.SESSION_COOKIE_NAME)
+        assert old_cookie_a
+
+        admin_b = TestClient(app)
+        login_b = admin_b.post(
+            "/admin/api/login",
+            json={"api_key": initial_key, "remember": True},
+        )
+        assert login_b.status_code == 200
+        old_cookie_b = login_b.cookies.get(admin_auth.SESSION_COOKIE_NAME)
+        assert old_cookie_b
+
+        rotate_resp = admin_a.post(
+            "/admin/api/global-settings",
+            json={"api_key": rotated_key},
+        )
+        assert rotate_resp.status_code == 200
+
+        refreshed_cookie = rotate_resp.cookies.get(admin_auth.SESSION_COOKIE_NAME)
+        assert refreshed_cookie
+        assert refreshed_cookie != old_cookie_a
+
+        expected_max_age = (
+            admin_auth.REMEMBER_ME_MAX_AGE if remember else admin_auth.SESSION_MAX_AGE
+        )
+        set_cookie_header = rotate_resp.headers.get("set-cookie", "")
+        assert f"Max-Age={expected_max_age}" in set_cookie_header
+
+        # Caller's refreshed cookie continues to work
+        reveal_a = admin_a.post("/admin/api/auth/api-key")
+        assert reveal_a.status_code == 200
+        assert reveal_a.json() == {"api_key": rotated_key}
+
+        # Caller's pre-rotation cookie is rejected
+        stale_a = TestClient(app)
+        stale_a.cookies.set(admin_auth.SESSION_COOKIE_NAME, old_cookie_a)
+        assert stale_a.post("/admin/api/auth/api-key").status_code == 401
+
+        # Other admin's pre-rotation cookie is rejected
+        assert admin_b.post("/admin/api/auth/api-key").status_code == 401
+
+    def test_save_failure_rolls_back_api_key_and_secret_key(self, monkeypatch):
+        """Failed settings save rolls back api_key and secret_key and keeps prior cookies valid."""
+        monkeypatch.delenv("OMLX_SECRET_KEY", raising=False)
+        initial_key = "initial-key-1234"
+        rotated_key = "rotated-key-5678"
+        app, gs = self._build_app(monkeypatch, initial_key=initial_key)
+        initial_secret = gs.auth.secret_key
+
+        client = TestClient(app)
+        login_resp = client.post(
+            "/admin/api/login",
+            json={"api_key": initial_key, "remember": False},
+        )
+        assert login_resp.status_code == 200
+
+        async def _fail_save(_settings):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(admin_routes, "_save_global_settings_async", _fail_save)
+
+        rotate_resp = client.post(
+            "/admin/api/global-settings",
+            json={"api_key": rotated_key},
+        )
+        assert rotate_resp.status_code == 500
+        assert gs.auth.api_key == initial_key
+        assert gs.auth.secret_key == initial_secret
+        assert omlx.server._server_state.api_key == initial_key
+        assert admin_auth.SESSION_COOKIE_NAME not in rotate_resp.cookies
+
+        reveal_resp = client.post("/admin/api/auth/api-key")
+        assert reveal_resp.status_code == 200
+        assert reveal_resp.json() == {"api_key": initial_key}
+
+    def test_unchanged_api_key_does_not_invalidate_sessions(self, monkeypatch):
+        """Saving the same API key leaves secret_key and existing sessions untouched."""
+        monkeypatch.delenv("OMLX_SECRET_KEY", raising=False)
+        initial_key = "initial-key-1234"
+        app, gs = self._build_app(monkeypatch, initial_key=initial_key)
+        initial_secret = gs.auth.secret_key
+
+        client = TestClient(app)
+        login_resp = client.post(
+            "/admin/api/login",
+            json={"api_key": initial_key, "remember": False},
+        )
+        assert login_resp.status_code == 200
+        old_cookie = login_resp.cookies.get(admin_auth.SESSION_COOKIE_NAME)
+        assert old_cookie
+
+        save_resp = client.post(
+            "/admin/api/global-settings",
+            json={"api_key": initial_key},
+            headers={"Authorization": f"Bearer {initial_key}"},
+        )
+        assert save_resp.status_code == 200
+        assert gs.auth.secret_key == initial_secret
+
+        check_client = TestClient(app)
+        check_client.cookies.set(admin_auth.SESSION_COOKIE_NAME, old_cookie)
+        reveal_resp = check_client.post("/admin/api/auth/api-key")
+        assert reveal_resp.status_code == 200
+        assert reveal_resp.json() == {"api_key": initial_key}
 
 
 # =============================================================================

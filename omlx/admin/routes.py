@@ -17,6 +17,7 @@ import logging
 import math
 import os
 import re
+import secrets
 import shlex
 import shutil
 import signal
@@ -89,22 +90,22 @@ from ..model_profiles import (
 )
 from ..model_settings import (
     MAX_LIGHTNING_MTP_DRAFT_TOKENS,
+    MOE_OFFLOAD_MTP_MODEL_TYPES,
     ModelSettings,
     ModelSettingsManager,
     ane_prefill_backend,
     ane_prefill_fraction,
+    is_qwen4_exp_model_type,
     lora_adapter_conflict,
+    merge_chat_template_kwargs,
+    oq_a8_model_supported,
     resolve_lora_conflicts,
     resolve_qwen35_prefill_conflicts,
     resolve_vlm_mtp_conflicts,
     specprefill_draft,
     validate_ane_prefill,
-    validate_moe_expert_offload,
-    MOE_OFFLOAD_MTP_MODEL_TYPES,
-    is_qwen4_exp_model_type,
-    merge_chat_template_kwargs,
-    oq_a8_model_supported,
     validate_kv_compression_settings,
+    validate_moe_expert_offload,
 )
 from ..oqh.format import is_oqh_checkpoint, is_oqh_config
 from ..patches.deepseek_v41.encoding import REASONING_EFFORT_MAPPINGS
@@ -112,11 +113,10 @@ from ..patches.inkling2 import INKLING2_MODEL_TYPES
 from ..patches.k2_horizon import REASONING_EFFORTS
 from ..patches.moe_offload_compat import moe_offload_compatibility
 from ..prefill_helper.adapters import adapter_for_model as stage_adapter_for
-from ..prefill_helper.routes import helper_status as prefill_helper_status
 from ..prefill_helper.manager import release_helper as release_prefill_helper
+from ..prefill_helper.routes import helper_status as prefill_helper_status
 from ..prefill_helper.routes import prepare_unloaded as prepare_prefill_helper
 from ..request import live_decode_rate
-from ..torch_runtime import latest_transformers, torch_runtime
 from ..settings import (
     BURST_DECODE_MODES,
     SPLASH_ACTIVATIONS,
@@ -127,8 +127,8 @@ from ..settings import (
     SubKeyEntry,
     burst_decode_env,
 )
+from ..torch_runtime import latest_transformers, torch_runtime
 from ..utils import gpu_power
-from ._path_confinement import resolve_confined_model_path
 from ..utils.fatal import is_command_buffer_error
 from ..utils.hardware import (
     compute_owner_hash,
@@ -153,13 +153,17 @@ from ..websearch import (
 )
 from ..websearch import SUPPORTED_PROVIDERS as SUPPORTED_WEB_SEARCH_PROVIDERS
 from . import model_recommender
+from ._path_confinement import resolve_confined_model_path
 from .auth import (
     REMEMBER_ME_MAX_AGE,
+    SESSION_COOKIE_NAME,
     SESSION_MAX_AGE,
     KeyLockout,
     check_api_key,
     compare_keys,
     create_session_token,
+    get_session_remember,
+    init_auth,
     is_local_origin,
     require_admin,
     validate_api_key,
@@ -2477,7 +2481,7 @@ async def login(request: LoginRequest, response: Response, http_request: Request
         )
 
     # Create session token and set cookie
-    token = create_session_token(remember=request.remember)
+    token = create_session_token(remember=request.remember, api_key=server_api_key)
     cookie_max_age = REMEMBER_ME_MAX_AGE if request.remember else SESSION_MAX_AGE
     response.set_cookie(
         key="omlx_admin_session",
@@ -2555,7 +2559,7 @@ async def setup_api_key(
 
     logger.info("API key configured via initial setup")
 
-    token = create_session_token()
+    token = create_session_token(api_key=request.api_key)
     response.set_cookie(
         key="omlx_admin_session",
         value=token,
@@ -2629,7 +2633,7 @@ async def auto_login(
     if not key_ok:
         return RedirectResponse(url="/admin", status_code=302)
 
-    token = create_session_token()
+    token = create_session_token(api_key=server_api_key)
     response = RedirectResponse(url=redirect, status_code=302)
     response.set_cookie(
         key="omlx_admin_session",
@@ -5740,10 +5744,24 @@ _GLOBAL_INTEGRATION_TRANSFORMS: tuple[tuple[str, Any], ...] = (
 )
 
 
+def _inject_response(response: Response) -> Response:
+    return response
+
+
+def _inject_request(http_request: Request) -> Request:
+    return http_request
+
+
+_RESPONSE_DEP = Depends(_inject_response)
+_REQUEST_DEP = Depends(_inject_request)
+
+
 @router.post("/api/global-settings")
 async def update_global_settings(
     request: GlobalSettingsRequest,
     is_admin: bool = Depends(require_admin),
+    response: Response | None = _RESPONSE_DEP,
+    http_request: Request | None = _REQUEST_DEP,
 ):
     """Update global server settings."""
     global_settings = _get_global_settings()
@@ -6378,7 +6396,21 @@ async def update_global_settings(
     if "idle_timeout_seconds" in sent:
         global_settings.idle_timeout.idle_timeout_seconds = request.idle_timeout_seconds
         runtime_applied.append("idle_timeout_seconds")
+    previous_api_key = global_settings.auth.api_key
+    previous_server_api_key = getattr(_server_state, "api_key", None)
+    previous_secret_key = global_settings.auth.secret_key
+    new_secret_key: str | None = None
+    caller_session_remember: bool | None = None
+    api_key_changed = False
     if request.api_key is not None:
+        api_key_changed = previous_api_key is None or not compare_keys(
+            request.api_key, previous_api_key
+        )
+        if api_key_changed:
+            if http_request is not None and hasattr(http_request, "cookies"):
+                caller_session_remember = get_session_remember(http_request)
+            new_secret_key = secrets.token_hex(32)
+            global_settings.auth.secret_key = new_secret_key
         global_settings.auth.api_key = request.api_key
         _server_state.api_key = request.api_key
         runtime_applied.append("api_key")
@@ -6405,6 +6437,10 @@ async def update_global_settings(
             global_settings.scheduler.max_concurrent_requests = (
                 previous_max_concurrent_requests
             )
+        if api_key_changed:
+            global_settings.auth.api_key = previous_api_key
+            _server_state.api_key = previous_server_api_key
+            global_settings.auth.secret_key = previous_secret_key
 
     errors = global_settings.validate()
     if errors:
@@ -6415,6 +6451,28 @@ async def update_global_settings(
     except Exception as e:
         _rollback_pending()
         raise HTTPException(status_code=500, detail=f"Failed to save settings: {e}")
+
+    if api_key_changed and new_secret_key is not None:
+        init_auth(new_secret_key)
+        if (
+            caller_session_remember is not None
+            and response is not None
+            and hasattr(response, "set_cookie")
+        ):
+            refreshed_token = create_session_token(
+                remember=caller_session_remember,
+                api_key=request.api_key,
+            )
+            cookie_max_age = (
+                REMEMBER_ME_MAX_AGE if caller_session_remember else SESSION_MAX_AGE
+            )
+            response.set_cookie(
+                key=SESSION_COOKIE_NAME,
+                value=refreshed_token,
+                httponly=True,
+                samesite="lax",
+                max_age=cookie_max_age,
+            )
 
     if pending_max_concurrent_requests is not None:
         if pool is not None:
