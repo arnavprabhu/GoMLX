@@ -390,6 +390,34 @@ def test_dashboard_modal_keyboard_navigation(keyboard_page, viewport):
     drawer_toggle.click()
     drawer = model.locator("#ms-presets-drawer")
     expect(drawer).to_be_visible()
+    drawer_close = drawer.locator('button[\\@click="closePresetsDrawer()"]')
+    expect(drawer_close).to_be_focused()
+    body = model.locator('[x-ref="modelSettingsBody"]')
+    if viewport[0] <= 900:
+        expect(body).to_have_js_property("inert", True)
+        expect(drawer).to_have_attribute("role", "dialog")
+        expect(drawer).to_have_attribute("aria-modal", "true")
+        expect(drawer).to_have_attribute("tabindex", "-1")
+        drawer_controls = drawer.locator("button:visible:enabled")
+        drawer_first = drawer_controls.first
+        drawer_last = drawer_controls.last
+        drawer_last.focus()
+        page.keyboard.press("Tab")
+        expect(drawer_first).to_be_focused()
+        page.keyboard.press("Shift+Tab")
+        expect(drawer_last).to_be_focused()
+    else:
+        expect(body).to_have_js_property("inert", False)
+        assert drawer.get_attribute("role") is None
+        assert drawer.get_attribute("aria-modal") is None
+        body_input = body.locator("input:visible:enabled").first
+        body_input.focus()
+        expect(body_input).to_be_focused()
+        page.set_viewport_size({"width": 800, "height": 900})
+        expect(body).to_have_js_property("inert", True)
+        expect(drawer_close).to_be_focused()
+        page.set_viewport_size(dict(zip(("width", "height"), viewport)))
+        expect(body).to_have_js_property("inert", False)
     drawer.locator("button[\\@click=\"setScope('preset')\"]").click()
     drawer.locator('button[\\@click="refreshPresets()"]:visible').hover()
     tooltip = page.locator('[x-ref="floatingTooltip"]')
@@ -415,8 +443,14 @@ def test_dashboard_modal_keyboard_navigation(keyboard_page, viewport):
     expect(flow.locator("textarea:not([readonly])")).to_be_visible()
     page.keyboard.press("Escape")
     expect(flow).not_to_be_visible()
+    expect(drawer).to_be_visible()
     expect(model).to_be_visible()
     expect(recipe).to_be_focused()
+    page.keyboard.press("Escape")
+    expect(drawer).not_to_be_visible()
+    expect(model).to_be_visible()
+    expect(drawer_toggle).to_be_focused()
+    assert body.get_attribute("inert") is None
     page.keyboard.press("Escape")
     expect(model).not_to_be_visible()
     expect(opener).to_be_focused()

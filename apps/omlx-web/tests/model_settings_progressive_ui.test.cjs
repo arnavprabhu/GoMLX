@@ -206,24 +206,62 @@ function loadDashboard() {
         assert.equal(app.dashboardStatusBanner.message, 'js.info.model_settings_auto_unloaded');
     }
 
-    // 7. Escape key respects loading phase, then closes inline snapshot flow, then closes modal
+    // 7. Escape key respects loading phase, then closes snapshot flow, then presets drawer, then modal,
+    // and drawer open/close manages focus without stealing focus when closing the whole modal
     {
-        const { app } = loadDashboard();
+        const { app, context, focusedIds } = loadDashboard();
+        assert.equal(app.presetsDrawerOverlay, false, 'presetsDrawerOverlay defaults to false without matchMedia');
+
+        const toggleBtn = { id: 'presets-toggle', isConnected: true, focus() { focusedIds.push(this.id); } };
+        const drawerCloseBtn = {
+            id: 'presets-drawer-close',
+            disabled: false,
+            tabIndex: 0,
+            matches: () => false,
+            getClientRects: () => [{ width: 24, height: 24 }],
+            focus() { focusedIds.push(this.id); },
+        };
+        const drawerEl = context.document.getElementById('ms-presets-drawer');
+        drawerEl.querySelectorAll = () => [drawerCloseBtn];
+        app.$refs = { presetsDrawerToggle: toggleBtn };
+
         app.showModelSettingsModal = true;
-        app.presetsDrawerOpen = true;
+        context.document.activeElement = toggleBtn;
+        app.togglePresetsDrawer();
+        assert.equal(app.presetsDrawerOpen, true);
+        assert.equal(focusedIds[focusedIds.length - 1], 'presets-drawer-close', 'Opening drawer moves focus into drawer');
+
         app.settingsApply = { open: true, mode: 'recipe', phase: 'loading', recipeText: '', result: null, candidates: null, error: '' };
 
         app.handleModelSettingsEscape();
         assert.equal(app.settingsApply.open, true, 'Escape during loading must not dismiss snapshot flow');
+        assert.equal(app.presetsDrawerOpen, true);
         assert.equal(app.showModelSettingsModal, true);
 
         app.settingsApply.phase = 'input';
         app.handleModelSettingsEscape();
-        assert.equal(app.settingsApply.open, false, 'Escape dismisses active snapshot flow first');
+        assert.equal(app.settingsApply.open, false, 'First Escape dismisses active snapshot flow');
+        assert.equal(app.presetsDrawerOpen, true, 'Drawer stays open after dismissing snapshot flow');
         assert.equal(app.showModelSettingsModal, true, 'Modal stays open after dismissing snapshot flow');
 
         app.handleModelSettingsEscape();
-        assert.equal(app.showModelSettingsModal, false, 'Second Escape closes modal');
+        assert.equal(app.presetsDrawerOpen, false, 'Second Escape closes presets drawer');
+        assert.equal(app.showModelSettingsModal, true, 'Modal stays open after closing presets drawer');
+        assert.equal(focusedIds[focusedIds.length - 1], 'presets-toggle', 'Closing drawer restores focus to toggle button');
+
+        app.handleModelSettingsEscape();
+        assert.equal(app.showModelSettingsModal, false, 'Third Escape closes modal');
+
+        // Closing the whole modal directly while drawer is open must not steal focus back to drawer toggle
+        const countBefore = focusedIds.length;
+        app.showModelSettingsModal = true;
+        context.document.activeElement = toggleBtn;
+        app.togglePresetsDrawer();
+        assert.equal(focusedIds.length, countBefore + 1);
+        app.closeModelSettings();
+        assert.equal(app.presetsDrawerOpen, false);
+        assert.equal(app.showModelSettingsModal, false);
+        assert.equal(focusedIds.length, countBefore + 1, 'closeModelSettings must not focus drawer toggle');
     }
 
     console.log('Progressive model settings modal UI checks passed');
