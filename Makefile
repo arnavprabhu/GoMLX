@@ -9,7 +9,7 @@ GRAMMAR_DEPS = $(shell $(PYTHON) -c "import tomllib; \
 	reqs = tomllib.load(open('pyproject.toml', 'rb'))['project']['optional-dependencies']['grammar']; \
 	print(' '.join(repr(r) for r in reqs))")
 
-.PHONY: install install-no-kernels mcp dev dev-no-kernels hooks lint kernels clean-kernels web app
+.PHONY: install install-no-kernels mcp dev dev-no-kernels hooks pre-commit kernels clean-kernels lint format-check typecheck web app
 
 # Editable install of the server and the web UI, then the native custom kernels.
 install: install-no-kernels
@@ -37,7 +37,7 @@ hooks:
 	$(PYTHON) -m pre_commit install
 
 # Run all pre-commit hooks across the repository.
-lint:
+pre-commit:
 	$(PYTHON) -m pre_commit run --all-files
 
 # Rebuild every native custom kernel in place from scratch, then check that each one loads.
@@ -53,6 +53,19 @@ kernels: clean-kernels
 clean-kernels:
 	rm -f omlx/custom_kernels/*/*.so omlx/custom_kernels/*/*.dylib omlx/custom_kernels/*/*.metallib
 	rm -rf build/temp.*/omlx.custom_kernels.* build/lib*/omlx/custom_kernels
+
+# Diff-scoped static checks matching CI. Pass FILES="path ..." for full checks on specific files,
+# or BASE=<ref> to override the git diff base.
+STATIC_ARGS = $(if $(BASE),--base $(BASE),) $(FILES)
+
+lint:
+	$(PYTHON) scripts/check_static.py --check ruff $(STATIC_ARGS)
+
+format-check:
+	$(PYTHON) scripts/check_static.py --check black $(STATIC_ARGS)
+
+typecheck:
+	$(PYTHON) scripts/check_static.py --check mypy $(STATIC_ARGS)
 
 # Rebuild the web UI CSS and normalize its translation files.
 web:
