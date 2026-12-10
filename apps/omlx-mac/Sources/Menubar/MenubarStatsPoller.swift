@@ -23,9 +23,27 @@ final class MenubarStatsPoller {
         var avgGenerationTps: Double?
         var totalRequests: Int?
         var activeModels: ActiveModels?
+        var customKernels: [String: CustomKernelStatus]?
 
         var liveActivity: LiveActivity? {
             LiveActivity(activeModels: activeModels)
+        }
+
+        var missingNativeKernels: [String] {
+            guard let customKernels else { return [] }
+            return customKernels
+                .filter { !$0.value.available }
+                .map(\.key)
+                .sorted()
+        }
+
+        var activeNativeKernelCount: Int {
+            guard let customKernels else { return 0 }
+            return customKernels.values.filter(\.available).count
+        }
+
+        var totalNativeKernelCount: Int {
+            customKernels?.count ?? 0
         }
 
         enum CodingKeys: String, CodingKey {
@@ -36,6 +54,37 @@ final class MenubarStatsPoller {
             case avgGenerationTps = "avg_generation_tps"
             case totalRequests    = "total_requests"
             case activeModels     = "active_models"
+            case customKernels    = "custom_kernels"
+        }
+
+        private struct CustomKernelHealthEnvelope: Decodable {
+            let packages: [String: CustomKernelStatus]
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            totalPromptTokens = try container.decodeIfPresent(Int.self, forKey: .totalPromptTokens)
+            totalCachedTokens = try container.decodeIfPresent(Int.self, forKey: .totalCachedTokens)
+            cacheEfficiency = try container.decodeIfPresent(Double.self, forKey: .cacheEfficiency)
+            avgPrefillTps = try container.decodeIfPresent(Double.self, forKey: .avgPrefillTps)
+            avgGenerationTps = try container.decodeIfPresent(Double.self, forKey: .avgGenerationTps)
+            totalRequests = try container.decodeIfPresent(Int.self, forKey: .totalRequests)
+            activeModels = try container.decodeIfPresent(ActiveModels.self, forKey: .activeModels)
+            if let envelope = try? container.decodeIfPresent(CustomKernelHealthEnvelope.self, forKey: .customKernels) {
+                customKernels = envelope.packages
+            } else {
+                customKernels = try container.decodeIfPresent([String: CustomKernelStatus].self, forKey: .customKernels)
+            }
+        }
+
+        struct CustomKernelStatus: Codable, Sendable, Equatable {
+            let available: Bool
+            let importError: String?
+
+            enum CodingKeys: String, CodingKey {
+                case available
+                case importError = "import_error"
+            }
         }
 
         struct ActiveModels: Codable, Sendable, Equatable {

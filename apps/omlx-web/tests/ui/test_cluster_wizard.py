@@ -217,12 +217,13 @@ def test_errors_are_toasts_and_banners_never_modals():
     template = _read(TEMPLATE)
     javascript = _read(JAVASCRIPT)
 
-    assert "data-cluster-toasts" in template
+    assert "data-cluster-toasts" not in template
     assert "data-cluster-error" in template
     # No modal overlay primitives anywhere in the cluster partial.
     assert "fixed inset-0" not in template
     assert "x-model" not in template or "showModal" not in template
     assert "notify(type, message" in javascript
+    assert "window.omlxToast(" in javascript
 
 
 def test_version_mismatch_banner_is_actionable_and_keeps_the_device():

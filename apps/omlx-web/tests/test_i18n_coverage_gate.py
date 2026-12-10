@@ -211,7 +211,7 @@ def test_audited_templates_and_scripts_have_no_hardcoded_english_regressions():
         "'GoMLX Dense W8S (Hybrid MoE)'",
     ):
         assert forbidden not in dashboard_js, f"Hardcoded {forbidden!r} in dashboard.js"
-    assert "this.symPresets.find(" in dashboard_js
+    assert "this.symPresetList().find(" in dashboard_js
 
     chat_html = (TEMPLATES_DIR / "chat.html").read_text(encoding="utf-8")
     for forbidden in (
@@ -235,6 +235,7 @@ def _render_settings_for_locale(lang: str) -> str:
     prev_t = webui.templates.env.globals["t"]
     prev_data = webui.templates.env.globals["locale_data"]
     prev_lang = webui.templates.env.globals["current_lang"]
+    assert isinstance(prev_lang, str)
     try:
         locale = webui._load_locale(lang)
         webui.templates.env.globals["t"] = webui._make_t(locale)

@@ -479,6 +479,7 @@ class DiscoveredModel:
     is_helper: bool = False  # Speculative-decoding drafter (dFlash/Assistant/MTP)
     model_format: str | None = None  # "gguf": served by an external engine only
     source_path: str | None = None  # The GGUF file a generated folder links to
+    sym_block: dict[str, Any] | None = None  # GoMLX SymBlock quantization metadata
 
 
 @dataclass(frozen=True)
@@ -1785,6 +1786,30 @@ def is_gomlx_sym_block_int_config(config: dict) -> bool:
     return isinstance(qcfg, dict) and str(qcfg.get("quant_method") or "").lower() == "gomlx_sym_block_int"
 
 
+def extract_gomlx_sym_block_metadata(config: dict) -> dict[str, Any] | None:
+    """Extract compact GoMLX SymBlock preset and kernel metadata from config.json."""
+    if not isinstance(config, dict) or not is_gomlx_sym_block_int_config(config):
+        return None
+    qcfg = config["quantization_config"]
+    raw_preset = qcfg.get("preset")
+    preset = (
+        str(raw_preset).strip()
+        if raw_preset is not None and str(raw_preset).strip()
+        else None
+    )
+    raw_gs = qcfg.get("group_size")
+    group_size = (
+        raw_gs
+        if isinstance(raw_gs, int) and not isinstance(raw_gs, bool) and raw_gs > 0
+        else 128
+    )
+    return {
+        "preset": preset,
+        "hadamard": bool(qcfg.get("hadamard", False)),
+        "group_size": group_size,
+    }
+
+
 def _is_hf_cache_mlx_compatible(model_dir: Path, source_repo_id: str) -> bool:
     """Heuristic for HF cache entries that can be loaded without conversion."""
     if not _is_model_dir(model_dir):
@@ -2017,6 +2042,7 @@ def _register_model(
             source_type=source_type,
             source_repo_id=source_repo_id,
             is_helper=is_helper,
+            sym_block=extract_gomlx_sym_block_metadata(_config),
         )
 
         size_gb = estimated_size / (1024**3)

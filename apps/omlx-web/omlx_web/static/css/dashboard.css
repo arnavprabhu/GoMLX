@@ -110,7 +110,6 @@
     [data-theme="dark"] input:not([type="range"]):focus,
     [data-theme="dark"] select:focus,
     [data-theme="dark"] textarea:not(.bg-neutral-900):focus {
-        box-shadow: 0 0 0 2px rgb(var(--palette-white) / 0.1) !important;
         border-color: var(--border-normal) !important;
     }
     [data-theme="dark"] select option {
@@ -487,21 +486,30 @@
         font-weight: 600;
         background-color: var(--bg-tertiary);
     }
-    /* Model settings modal: the rail sticks inside the scrolling modal body. */
-    .model-settings-layout {
-        display: grid;
-        grid-template-columns: 12.5rem minmax(0, 1fr);
-        gap: 1.5rem;
-        align-items: start;
+    /* Model settings modal: inline slide-over drawer (split >= 900px, overlay < 900px). */
+    .ms-modal-shell {
+        max-width: 62rem;
     }
-    .model-settings-layout > .settings-rail {
-        top: 0;
-        max-height: none;
+    .ms-drawer {
+        width: 22rem;
+        flex-shrink: 0;
+        border-left: 1px solid var(--border-faint);
+        background-color: var(--bg-secondary);
+        overflow-y: auto;
     }
     @media (max-width: 900px) {
         .settings-layout { grid-template-columns: minmax(0, 1fr); }
         .settings-rail { display: none; }
-        .model-settings-layout { grid-template-columns: minmax(0, 1fr); }
+        .ms-drawer {
+            position: absolute;
+            inset: 0 0 0 auto;
+            width: min(22rem, 100%);
+            z-index: 20;
+            box-shadow: -8px 0 24px rgb(var(--palette-black) / 0.14);
+        }
+        [data-theme="dark"] .ms-drawer {
+            box-shadow: -8px 0 24px rgb(var(--palette-black) / 0.45);
+        }
     }
 
     /* === Log viewer: record table === */

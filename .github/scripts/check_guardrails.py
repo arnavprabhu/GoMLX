@@ -1,0 +1,640 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""PR and local governance guardrails for GoMLX."""
+
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import importlib.util
+import io
+import json
+import re
+import shutil
+import subprocess
+import sys
+import tokenize
+from dataclasses import dataclass, field
+from pathlib import Path
+
+_ZERO_SHA = "0" * 40
+_ENV_FLAG_PREFIX = "OMLX" + "_"
+_ENV_FLAG_RE = re.compile(r"\b" + _ENV_FLAG_PREFIX + r"[A-Z0-9_]+\b")
+_SUPPRESSION_RE = re.compile(
+    r"#\s*(?:" + "no" + "qa" + r"|" + "type:" + r"\s*" + "ignore" + r")\b",
+    re.IGNORECASE,
+)
+_HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+_MYPY_ERROR_RE = re.compile(
+    r"^(?P<path>.+?):(?P<line>\d+):(?:\d+:)?\s*error:\s*(?P<msg>.+)$"
+)
+
+
+@dataclass
+class Policy:
+    """Checked-in governance rules loaded from .github/governance_policy.json."""
+
+    production_roots: tuple[str, ...]
+    deleted_files_denylist: frozenset[str]
+    legacy_flags: frozenset[str]
+    protected_capabilities: dict[str, tuple[str, ...]]
+
+
+@dataclass
+class DiffData:
+    """Changed files and added lines computed from git."""
+
+    changed_files: dict[str, str] = field(default_factory=dict)
+    added_lines: dict[str, dict[int, str]] = field(default_factory=dict)
+
+
+@dataclass
+class CheckResult:
+    """Aggregated findings from a governance check run."""
+
+    denylist_violations: list[str] = field(default_factory=list)
+    suppression_violations: list[str] = field(default_factory=list)
+    flag_violations: list[str] = field(default_factory=list)
+    ruff_violations: list[str] = field(default_factory=list)
+    mypy_violations: list[str] = field(default_factory=list)
+    protected_impacts: list[tuple[str, str, str]] = field(default_factory=list)
+
+    @property
+    def failed(self) -> bool:
+        return bool(
+            self.denylist_violations
+            or self.suppression_violations
+            or self.flag_violations
+            or self.ruff_violations
+            or self.mypy_violations
+        )
+
+
+def load_policy(policy_path: Path) -> Policy:
+    """Load governance policy from JSON."""
+    raw = json.loads(policy_path.read_text(encoding="utf-8"))
+    protected = {
+        name: tuple(patterns)
+        for name, patterns in raw["protected_capabilities"].items()
+    }
+    return Policy(
+        production_roots=tuple(raw["production_roots"]),
+        deleted_files_denylist=frozenset(raw["deleted_files_denylist"]),
+        legacy_flags=frozenset(raw["legacy_omlx_flags"]),
+        protected_capabilities=protected,
+    )
+
+
+def match_capability_pattern(path: str, pattern: str) -> bool:
+    """Match a repo-relative POSIX path against a capability glob pattern."""
+    if pattern.endswith("/**"):
+        prefix = pattern[:-3].rstrip("/")
+        return path == prefix or path.startswith(prefix + "/")
+    return fnmatch.fnmatch(path, pattern)
+
+
+def classify_protected_capabilities(
+    path: str,
+    protected_capabilities: dict[str, tuple[str, ...]],
+) -> list[str]:
+    """Return sorted capability names whose patterns match path."""
+    matched: list[str] = []
+    for capability, patterns in protected_capabilities.items():
+        if any(match_capability_pattern(path, pat) for pat in patterns):
+            matched.append(capability)
+    return matched
+
+
+def _run_git(
+    repo_root: Path, *args: str, check: bool = True
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", *args],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=check,
+    )
+
+
+def _git_ref_exists(repo_root: Path, ref: str) -> bool:
+    if not ref or ref == _ZERO_SHA:
+        return False
+    proc = _run_git(
+        repo_root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", check=False
+    )
+    return proc.returncode == 0
+
+
+def _rev_parse(repo_root: Path, ref: str) -> str | None:
+    proc = _run_git(
+        repo_root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", check=False
+    )
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.strip() or None
+
+
+def _parents(repo_root: Path, ref: str) -> list[str]:
+    proc = _run_git(repo_root, "rev-list", "--parents", "-n", "1", ref, check=False)
+    if proc.returncode != 0:
+        return []
+    parts = proc.stdout.split()
+    return parts[1:] if parts else []
+
+
+def _is_ancestor(repo_root: Path, ancestor: str, descendant: str) -> bool:
+    proc = _run_git(
+        repo_root, "merge-base", "--is-ancestor", ancestor, descendant, check=False
+    )
+    return proc.returncode == 0
+
+
+def _branch_base(repo_root: Path, target: str) -> str | None:
+    """Merge-base of target with main/origin/main, skipping the target itself."""
+    target_sha = _rev_parse(repo_root, target)
+    for candidate in ("main", "origin/main"):
+        candidate_sha = _rev_parse(repo_root, candidate)
+        if candidate_sha is None or candidate_sha == target_sha:
+            continue
+        mb = _run_git(repo_root, "merge-base", candidate, target, check=False)
+        if mb.returncode == 0 and mb.stdout.strip():
+            return mb.stdout.strip()
+    return None
+
+
+def _resolve_base_ref(
+    repo_root: Path, base: str | None, head: str | None
+) -> tuple[str | None, bool]:
+    """Return (resolved_base_commit, include_working_tree)."""
+    target = head or "HEAD"
+    include_working_tree = head is None
+
+    if base and base != "auto" and base != _ZERO_SHA:
+        if not _git_ref_exists(repo_root, base):
+            raise RuntimeError(f"Base ref not found in git history: {base}")
+        mb = _run_git(repo_root, "merge-base", base, target, check=False)
+        if mb.returncode != 0 or not mb.stdout.strip():
+            return base, include_working_tree
+        resolved = mb.stdout.strip()
+        if len(_parents(repo_root, target)) >= 2:
+            # Tree-diffing a merge commit against a stale ancestor base
+            # sweeps in every change merged in from the base branch.
+            # Advance to the base-branch merge-base when one was merged in.
+            advanced = _branch_base(repo_root, target)
+            if (
+                advanced is not None
+                and advanced != resolved
+                and _is_ancestor(repo_root, resolved, advanced)
+            ):
+                resolved = advanced
+        return resolved, include_working_tree
+
+    if include_working_tree:
+        branch = _run_git(
+            repo_root, "rev-parse", "--abbrev-ref", "HEAD", check=False
+        ).stdout.strip()
+        if branch == "main":
+            return "HEAD", True
+
+    branch_base = _branch_base(repo_root, target)
+    if branch_base is not None:
+        return branch_base, include_working_tree
+
+    if include_working_tree and _git_ref_exists(repo_root, "HEAD"):
+        return "HEAD", True
+    parents = _parents(repo_root, target)
+    if parents:
+        return parents[0], include_working_tree
+    return None, include_working_tree
+
+
+def _normalize_status(code: str) -> str:
+    if code.startswith("A"):
+        return "added"
+    if code.startswith("D"):
+        return "deleted"
+    if code.startswith("R"):
+        return "renamed"
+    if code.startswith("C"):
+        return "copied"
+    return "modified"
+
+
+def _parse_name_status(output: str) -> dict[str, str]:
+    changed: dict[str, str] = {}
+    for line in output.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("\t")
+        code = parts[0]
+        if code.startswith(("R", "C")) and len(parts) >= 3:
+            old_path = parts[1]
+            new_path = parts[2]
+            changed[old_path] = "deleted"
+            changed[new_path] = _normalize_status(code)
+        elif len(parts) >= 2:
+            changed[parts[1]] = _normalize_status(code)
+    return changed
+
+
+def _parse_unified_diff(diff_text: str) -> dict[str, dict[int, str]]:
+    added: dict[str, dict[int, str]] = {}
+    current_file: str | None = None
+    new_line = 0
+    for line in diff_text.splitlines():
+        if line.startswith("+++ "):
+            target = line[4:].strip()
+            if target == "/dev/null":
+                current_file = None
+            elif target.startswith("b/"):
+                current_file = target[2:]
+            else:
+                current_file = target
+            continue
+        if line.startswith("--- ") or line.startswith("diff --git "):
+            continue
+        if current_file is None:
+            continue
+        hunk = _HUNK_RE.match(line)
+        if hunk:
+            new_line = int(hunk.group(1))
+            continue
+        if line.startswith("+"):
+            added.setdefault(current_file, {})[new_line] = line[1:]
+            new_line += 1
+        elif not line.startswith("-") and not line.startswith("\\"):
+            new_line += 1
+    return added
+
+
+def collect_diff(repo_root: Path, base: str | None, head: str | None) -> DiffData:
+    """Collect changed file statuses and added lines from git."""
+    resolved_base, include_working_tree = _resolve_base_ref(repo_root, base, head)
+    diff_data = DiffData()
+
+    if resolved_base is not None:
+        range_args = (
+            [resolved_base] if include_working_tree else [resolved_base, head or "HEAD"]
+        )
+        status_proc = _run_git(
+            repo_root, "diff", "--name-status", "--no-color", *range_args
+        )
+        diff_data.changed_files.update(_parse_name_status(status_proc.stdout))
+
+        patch_proc = _run_git(
+            repo_root, "diff", "--unified=0", "--no-color", *range_args
+        )
+        diff_data.added_lines.update(_parse_unified_diff(patch_proc.stdout))
+
+    if include_working_tree:
+        untracked_proc = _run_git(
+            repo_root,
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            check=False,
+        )
+        for rel in untracked_proc.stdout.splitlines():
+            rel = rel.strip()
+            if not rel:
+                continue
+            full_path = repo_root / rel
+            if not full_path.is_file():
+                continue
+            diff_data.changed_files[rel] = "added"
+            if rel.endswith(".py"):
+                content = full_path.read_text(encoding="utf-8", errors="replace")
+                diff_data.added_lines[rel] = {
+                    idx: text for idx, text in enumerate(content.splitlines(), start=1)
+                }
+
+    return diff_data
+
+
+def _is_production_python(path: str, production_roots: tuple[str, ...]) -> bool:
+    if not path.endswith(".py"):
+        return False
+    return any(path.startswith(root.rstrip("/") + "/") for root in production_roots)
+
+
+def _comment_lines_matching_suppression(file_path: Path) -> set[int] | None:
+    """Return 1-based line numbers containing suppression comments using Python's tokenizer."""
+    try:
+        source = file_path.read_text(encoding="utf-8")
+        matched: set[int] = set()
+        tokens = tokenize.generate_tokens(io.StringIO(source).readline)
+        for tok_type, tok_str, start, _, _ in tokens:
+            if tok_type == tokenize.COMMENT and _SUPPRESSION_RE.search(tok_str):
+                matched.add(start[0])
+        return matched
+    except (OSError, tokenize.TokenError, IndentationError):
+        return None
+
+
+def _check_denylist(repo_root: Path, policy: Policy, diff_data: DiffData) -> list[str]:
+    violations: set[str] = set()
+    for rel, status in diff_data.changed_files.items():
+        if status != "deleted" and rel in policy.deleted_files_denylist:
+            violations.add(rel)
+    for denied in policy.deleted_files_denylist:
+        if (repo_root / denied).exists():
+            violations.add(denied)
+    return [
+        f"{path}: reintroduced file deleted in commit cf7d927d"
+        for path in sorted(violations)
+    ]
+
+
+def _check_ratchets(
+    repo_root: Path,
+    policy: Policy,
+    diff_data: DiffData,
+) -> tuple[list[str], list[str]]:
+    suppression_violations: list[str] = []
+    flag_violations: list[str] = []
+
+    for rel in sorted(diff_data.added_lines):
+        if not _is_production_python(rel, policy.production_roots):
+            continue
+        line_map = diff_data.added_lines[rel]
+        if not line_map:
+            continue
+
+        comment_suppression_lines = _comment_lines_matching_suppression(repo_root / rel)
+        for lineno in sorted(line_map):
+            text = line_map[lineno]
+            if comment_suppression_lines is not None:
+                if lineno in comment_suppression_lines:
+                    suppression_violations.append(
+                        f"{rel}:{lineno}: new inline lint/type suppression is not allowed: {text.strip()}"
+                    )
+            elif _SUPPRESSION_RE.search(text):
+                suppression_violations.append(
+                    f"{rel}:{lineno}: new inline lint/type suppression is not allowed: {text.strip()}"
+                )
+
+            for flag in sorted(set(_ENV_FLAG_RE.findall(text))):
+                if flag not in policy.legacy_flags:
+                    flag_violations.append(
+                        f"{rel}:{lineno}: new {_ENV_FLAG_PREFIX}* flag '{flag}' is outside the legacy baseline"
+                    )
+
+    return suppression_violations, flag_violations
+
+
+def _tool_argv(name: str) -> list[str] | None:
+    if shutil.which(name) is not None:
+        return [name]
+    if importlib.util.find_spec(name) is not None:
+        return [sys.executable, "-m", name]
+    return None
+
+
+def _check_ruff(repo_root: Path, diff_data: DiffData) -> list[str]:
+    py_files = sorted(
+        rel
+        for rel, status in diff_data.changed_files.items()
+        if status != "deleted" and rel.endswith(".py") and (repo_root / rel).is_file()
+    )
+    if not py_files:
+        return []
+    tool = _tool_argv("ruff")
+    if tool is None:
+        return ["ruff is not installed; install dev tools with `pip install ruff mypy`"]
+
+    proc = subprocess.run(
+        [
+            *tool,
+            "check",
+            "--output-format",
+            "json",
+            "--no-fix",
+            "--force-exclude",
+            *py_files,
+        ],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    raw = proc.stdout.strip()
+    if not raw:
+        if proc.returncode not in (0, 1):
+            return [f"ruff failed (exit {proc.returncode}): {proc.stderr.strip()}"]
+        return []
+
+    diagnostics = json.loads(raw)
+    violations: list[str] = []
+    for diag in diagnostics:
+        filename = diag.get("filename", "")
+        try:
+            rel = Path(filename).resolve().relative_to(repo_root.resolve()).as_posix()
+        except ValueError:
+            rel = Path(filename).as_posix()
+        location = diag.get("location") or {}
+        row = int(location.get("row", 0))
+        col = int(location.get("column", 0))
+        if row in diff_data.added_lines.get(rel, {}):
+            code = diag.get("code", "RUFF")
+            message = diag.get("message", "")
+            violations.append(f"{rel}:{row}:{col}: {code} {message}")
+    return sorted(violations)
+
+
+def _check_mypy(repo_root: Path, diff_data: DiffData) -> list[str]:
+    py_files = sorted(
+        rel
+        for rel, status in diff_data.changed_files.items()
+        if status != "deleted" and rel.endswith(".py") and (repo_root / rel).is_file()
+    )
+    if not py_files:
+        return []
+    tool = _tool_argv("mypy")
+    if tool is None:
+        return ["mypy is not installed; install dev tools with `pip install ruff mypy`"]
+
+    proc = subprocess.run(
+        [
+            *tool,
+            "--follow-imports=silent",
+            "--show-error-codes",
+            "--no-error-summary",
+            "--no-color-output",
+            *py_files,
+        ],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    violations: list[str] = []
+    for line in proc.stdout.splitlines():
+        match = _MYPY_ERROR_RE.match(line.strip())
+        if not match:
+            continue
+        raw_path = match.group("path")
+        try:
+            rel = (
+                (repo_root / raw_path)
+                .resolve()
+                .relative_to(repo_root.resolve())
+                .as_posix()
+            )
+        except ValueError:
+            rel = Path(raw_path).as_posix()
+        lineno = int(match.group("line"))
+        if lineno in diff_data.added_lines.get(rel, {}):
+            violations.append(f"{rel}:{lineno}: error: {match.group('msg')}")
+
+    if not violations and proc.returncode not in (0, 1):
+        return [f"mypy failed (exit {proc.returncode}): {proc.stderr.strip()}"]
+    return sorted(violations)
+
+
+def _check_protected_capabilities(
+    policy: Policy,
+    diff_data: DiffData,
+) -> list[tuple[str, str, str]]:
+    impacts: list[tuple[str, str, str]] = []
+    for rel in sorted(diff_data.changed_files):
+        status = diff_data.changed_files[rel]
+        for capability in classify_protected_capabilities(
+            rel, policy.protected_capabilities
+        ):
+            impacts.append((capability, status, rel))
+    return impacts
+
+
+def run_checks(
+    repo_root: Path,
+    policy: Policy,
+    *,
+    base: str | None = None,
+    head: str | None = None,
+    skip_tools: bool = False,
+) -> CheckResult:
+    """Run all governance checks and return structured findings."""
+    diff_data = collect_diff(repo_root, base, head)
+    result = CheckResult()
+    result.denylist_violations = _check_denylist(repo_root, policy, diff_data)
+    result.suppression_violations, result.flag_violations = _check_ratchets(
+        repo_root, policy, diff_data
+    )
+    if not skip_tools:
+        result.ruff_violations = _check_ruff(repo_root, diff_data)
+        result.mypy_violations = _check_mypy(repo_root, diff_data)
+    result.protected_impacts = _check_protected_capabilities(policy, diff_data)
+    return result
+
+
+def format_markdown_summary(result: CheckResult) -> str:
+    """Render a Markdown governance summary suitable for GITHUB_STEP_SUMMARY."""
+    lines = ["## GoMLX Governance Guardrails", ""]
+    status_rows = [
+        ("Deleted-file denylist (`cf7d927d`)", len(result.denylist_violations)),
+        ("Inline suppression ratchet", len(result.suppression_violations)),
+        (f"New `{_ENV_FLAG_PREFIX}*` flag ratchet", len(result.flag_violations)),
+        ("Diff-scoped `ruff`", len(result.ruff_violations)),
+        ("Diff-scoped `mypy`", len(result.mypy_violations)),
+    ]
+    lines.append("| Check | Status | Findings |")
+    lines.append("| --- | --- | ---: |")
+    for label, count in status_rows:
+        state = "PASS" if count == 0 else "FAIL"
+        lines.append(f"| {label} | {state} | {count} |")
+
+    if result.protected_impacts:
+        lines.extend(
+            [
+                "",
+                "### Protected Capability Impact (Review Notice)",
+                "",
+                "This change touches protected GoMLX capability surfaces. Verify Apple Silicon performance and invariants before merging.",
+                "",
+                "| Capability | Status | File |",
+                "| --- | --- | --- |",
+            ]
+        )
+        for capability, status, rel in result.protected_impacts:
+            lines.append(f"| {capability} | `{status}` | `{rel}` |")
+
+    all_errors = (
+        result.denylist_violations
+        + result.suppression_violations
+        + result.flag_violations
+        + result.ruff_violations
+        + result.mypy_violations
+    )
+    if all_errors:
+        lines.extend(["", "### Failures", ""])
+        for err in all_errors:
+            lines.append(f"- `{err}`")
+
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _print_console_report(result: CheckResult) -> None:
+    if result.protected_impacts:
+        print("Protected capability impact notice:")
+        for capability, status, rel in result.protected_impacts:
+            print(f"  [{capability}] ({status}) {rel}")
+
+    sections = [
+        ("Deleted-file denylist violations", result.denylist_violations),
+        ("Inline suppression ratchet violations", result.suppression_violations),
+        (f"New {_ENV_FLAG_PREFIX}* flag violations", result.flag_violations),
+        ("Diff-scoped ruff violations", result.ruff_violations),
+        ("Diff-scoped mypy violations", result.mypy_violations),
+    ]
+    for title, items in sections:
+        if not items:
+            continue
+        print(f"\n{title}:", file=sys.stderr)
+        for item in items:
+            print(f"  {item}", file=sys.stderr)
+
+    if not result.failed:
+        print("All GoMLX governance guardrails passed.")
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint for GoMLX governance checks."""
+    parser = argparse.ArgumentParser(description="Run GoMLX governance guardrails.")
+    parser.add_argument("--repo-root", type=Path, default=Path.cwd())
+    parser.add_argument("--policy", type=Path, default=None)
+    parser.add_argument("--base", default="auto", help="Base git ref for diff checks.")
+    parser.add_argument(
+        "--head", default=None, help="Head git ref (omit for working tree)."
+    )
+    parser.add_argument("--summary-file", type=Path, default=None)
+    parser.add_argument(
+        "--skip-tools", action="store_true", help="Skip ruff and mypy checks."
+    )
+    args = parser.parse_args(argv)
+
+    repo_root = args.repo_root.resolve()
+    policy_path = args.policy or (repo_root / ".github" / "governance_policy.json")
+    policy = load_policy(policy_path)
+
+    result = run_checks(
+        repo_root,
+        policy,
+        base=args.base,
+        head=args.head,
+        skip_tools=args.skip_tools,
+    )
+    _print_console_report(result)
+
+    if args.summary_file is not None:
+        summary = format_markdown_summary(result)
+        args.summary_file.parent.mkdir(parents=True, exist_ok=True)
+        with args.summary_file.open("a", encoding="utf-8") as handle:
+            handle.write(summary)
+
+    return 1 if result.failed else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

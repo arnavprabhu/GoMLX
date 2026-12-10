@@ -47,6 +47,7 @@
             document.execCommand('copy');
         } catch (err) {
             console.error('Failed to copy:', err);
+            window.omlxToast?.('error', window.t?.('js.error.copy_failed') || 'Failed to copy to clipboard.');
         }
         document.body.removeChild(textarea);
     }
