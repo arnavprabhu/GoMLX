@@ -837,7 +837,9 @@ class TestUsableMemoryBudgetSerialization:
             memory_guard_custom_ceiling_gb=0,
         )
         budget, binding = rec.active_memory_budget(mem_balanced)
-        expected = rec.budget_for(rec.memory_inputs(mem_balanced), "balanced", 24 * 1024**3)
+        expected = rec.budget_for(
+            rec.memory_inputs(mem_balanced), "balanced", 24 * 1024**3
+        )
         assert budget == expected
         assert binding == "metal"
 
@@ -852,13 +854,17 @@ class TestUsableMemoryBudgetSerialization:
             memory_guard_custom_ceiling_gb=0,
         )
         budget_safe, binding_safe = rec.active_memory_budget(mem_safe)
-        expected_safe = rec.budget_for(rec.memory_inputs(mem_safe), "safe", 30 * 1024**3)
+        expected_safe = rec.budget_for(
+            rec.memory_inputs(mem_safe), "safe", 30 * 1024**3
+        )
         assert budget_safe == expected_safe
         assert binding_balanced_uncapped == "static"
         assert binding_safe == "static"
         assert budget_safe.usable < budget_balanced_uncapped.usable
 
-    def test_global_settings_response_serializes_usable_memory_fields(self, monkeypatch):
+    def test_global_settings_response_serializes_usable_memory_fields(
+        self, monkeypatch
+    ):
         from omlx.admin import routes
         from omlx.settings import GlobalSettings
 
@@ -872,7 +878,9 @@ class TestUsableMemoryBudgetSerialization:
         expected_budget, expected_binding = rec.active_memory_budget(settings.memory)
         system = payload["system"]
         assert system["usable_memory_bytes"] == expected_budget.usable
-        assert system["usable_memory_formatted"] == routes.format_size(expected_budget.usable)
+        assert system["usable_memory_formatted"] == routes.format_size(
+            expected_budget.usable
+        )
         assert system["memory_ceiling_bytes"] == expected_budget.ceiling
         assert system["memory_binding_limit"] == expected_binding
 

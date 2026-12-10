@@ -5375,7 +5375,8 @@ def _global_settings_response(global_settings):
         "server": server_dict,
         "model": {
             "model_dirs": [
-                str(d) for d in global_settings.model.get_model_dirs(global_settings.base_path)
+                str(d)
+                for d in global_settings.model.get_model_dirs(global_settings.base_path)
             ],
             "model_dir": str(
                 global_settings.model.get_model_dir(global_settings.base_path)
@@ -5389,13 +5390,21 @@ def _global_settings_response(global_settings):
         },
         "memory": _copy_attrs(
             global_settings.memory,
-            ("prefill_memory_guard", "memory_guard_tier", "memory_guard_custom_ceiling_gb"),
+            (
+                "prefill_memory_guard",
+                "memory_guard_tier",
+                "memory_guard_custom_ceiling_gb",
+            ),
         ),
         "scheduler": _copy_attrs(
             global_settings.scheduler,
             (
-                "max_concurrent_requests", "embedding_batch_size", "chunked_prefill",
-                "prefill_priority", "concurrent_priority", "decode_fairness",
+                "max_concurrent_requests",
+                "embedding_batch_size",
+                "chunked_prefill",
+                "prefill_priority",
+                "concurrent_priority",
+                "decode_fairness",
             ),
         ),
         "cache": cache_dict,
@@ -5418,8 +5427,13 @@ def _global_settings_response(global_settings):
         "sampling": _copy_attrs(
             global_settings.sampling,
             (
-                "max_context_window", "max_context_window_policy", "max_tokens",
-                "temperature", "top_p", "top_k", "repetition_penalty",
+                "max_context_window",
+                "max_context_window_policy",
+                "max_tokens",
+                "temperature",
+                "top_p",
+                "top_k",
+                "repetition_penalty",
             ),
         ),
         "auth": {
@@ -5435,19 +5449,38 @@ def _global_settings_response(global_settings):
         "integrations": _copy_attrs(
             global_settings.integrations,
             (
-                "codex_model", "opencode_model", "openclaw_model", "hermes_model",
-                "pi_model", "vibe_model", "copilot_model", "dsh_model",
-                "openclaw_tools_profile", "markitdown_enabled", "markitdown_expose_model",
-                "markitdown_max_file_size_mb", "markitdown_max_files_per_request",
-                "markitdown_pdf_processing_engine", "macos_say_enabled",
-                "web_search_provider", "web_search_brave_api_key",
-                "web_search_searxng_url", "web_search_ddgs_backends",
-                "web_search_max_results", "web_search_content_mode",
-                "web_search_content_truncate", "web_search_content_max_chars",
-                "splash_path", "splash_kv_format", "splash_activations",
-                "splash_max_memory_gb", "splash_ssd_cache_gb",
-                "splash_sparse_kv_memory_gb", "splash_ane_prefill",
-                "splash_max_concurrent_requests", "transformers_engine_enabled",
+                "codex_model",
+                "opencode_model",
+                "openclaw_model",
+                "hermes_model",
+                "pi_model",
+                "vibe_model",
+                "copilot_model",
+                "dsh_model",
+                "openclaw_tools_profile",
+                "markitdown_enabled",
+                "markitdown_expose_model",
+                "markitdown_max_file_size_mb",
+                "markitdown_max_files_per_request",
+                "markitdown_pdf_processing_engine",
+                "macos_say_enabled",
+                "web_search_provider",
+                "web_search_brave_api_key",
+                "web_search_searxng_url",
+                "web_search_ddgs_backends",
+                "web_search_max_results",
+                "web_search_content_mode",
+                "web_search_content_truncate",
+                "web_search_content_max_chars",
+                "splash_path",
+                "splash_kv_format",
+                "splash_activations",
+                "splash_max_memory_gb",
+                "splash_ssd_cache_gb",
+                "splash_sparse_kv_memory_gb",
+                "splash_ane_prefill",
+                "splash_max_concurrent_requests",
+                "transformers_engine_enabled",
                 "latest_transformers_enabled",
             ),
         ),
@@ -5460,7 +5493,9 @@ def _global_settings_response(global_settings):
             "total_memory": memory_info["total_formatted"],
             "auto_model_memory": memory_info["auto_limit_formatted"],
             "usable_memory_bytes": budget.usable,
-            "usable_memory_formatted": format_size(budget.usable) if budget.usable > 0 else "",
+            "usable_memory_formatted": (
+                format_size(budget.usable) if budget.usable > 0 else ""
+            ),
             "memory_ceiling_bytes": budget.ceiling,
             "memory_binding_limit": memory_binding_limit,
             **{
