@@ -129,5 +129,78 @@
       "omlx/sym_block_int.py",
       "omlx/admin/**"
     ]
+  },
+  "excluded_upstream_paths": [
+    "omlx/custom_kernels/trellis/**",
+    "omlx/oqh/trellis.py",
+    "apps/omlx-cuda-helper/omlx_cuda_helper/trellis*.py"
+  ],
+  "excluded_upstream_commits": {
+    "58f6304d": "oQh v2 trellis decode kernel optimization (excluded per AGENTS.md)",
+    "1179a5a5": "CUDA helper support for oQh v2 trellis checkpoints (excluded per AGENTS.md)",
+    "19338430": "oQh v2 bit-width cap (excluded per AGENTS.md)",
+    "d9ee525c": "oQh v2 trellis-coded quantization format (excluded per AGENTS.md)",
+    "337b3d96": "oQh v2 trellis search across paired CUDA helpers (excluded per AGENTS.md)",
+    "2797855e": "oQh v2 build shard resume (excluded per AGENTS.md)",
+    "9e339e05": "oQh v2 spare byte allocation for 8-bit blocks (excluded per AGENTS.md)",
+    "11abaca8": "oQh v2 build support for Inkling 2 Mini (excluded per AGENTS.md)"
+  },
+  "adapted_upstream_commits": {
+    "d2bd8298": {
+      "local_commit": "d8fa4aa5",
+      "pr": 9
+    },
+    "c9450a3d": {
+      "local_commit": "ba63b9a5",
+      "pr": 65
+    },
+    "d045cbd5": {
+      "local_commit": "512ecb51",
+      "pr": 83
+    },
+    "6d1dfbbd": {
+      "local_commit": "1a901b67",
+      "pr": 108
+    },
+    "3d6b3621": {
+      "local_commit": "1a901b67",
+      "pr": 108
+    },
+    "87ac7e8d": {
+      "local_commit": "742b8f96",
+      "pr": 109
+    },
+    "f7d853bf": {
+      "local_commit": "742b8f96",
+      "pr": 109
+    },
+    "0ee97dfd": {
+      "local_commit": "524d3d01",
+      "pr": 110
+    },
+    "8d24377b": {
+      "local_commit": "524d3d01",
+      "pr": 110
+    },
+    "7b47c975": {
+      "local_commit": "524d3d01",
+      "pr": 110
+    },
+    "856eca72": {
+      "local_commit": "14c54110",
+      "pr": 111
+    },
+    "c8268827": {
+      "local_commit": "14c54110",
+      "pr": 111
+    },
+    "2ba5ead8": {
+      "local_commit": "14c54110",
+      "pr": 111
+    },
+    "2684c252": {
+      "local_commit": "14c54110",
+      "pr": 111
+    }
   }
 }

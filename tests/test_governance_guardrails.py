@@ -11,6 +11,8 @@ import sys
 from pathlib import Path
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -480,3 +482,301 @@ def test_protected_capability_classification(path: str, expected: list[str]) -> 
         _GUARDRAILS.classify_protected_capabilities(path, policy.protected_capabilities)
         == expected
     )
+
+
+def test_governance_policy_exclusion_and_adaptation_rules(tmp_path: Path) -> None:
+    policy = _GUARDRAILS.load_policy(_POLICY_PATH)
+
+    assert policy.excluded_upstream_paths == (
+        "omlx/custom_kernels/trellis/**",
+        "omlx/oqh/trellis.py",
+        "apps/omlx-cuda-helper/omlx_cuda_helper/trellis*.py",
+    )
+
+    expected_excluded_shas = {
+        "58f6304d",
+        "1179a5a5",
+        "19338430",
+        "d9ee525c",
+        "337b3d96",
+        "2797855e",
+        "9e339e05",
+        "11abaca8",
+    }
+    assert set(policy.excluded_upstream_commits.keys()) == expected_excluded_shas
+    assert all(reason.strip() for reason in policy.excluded_upstream_commits.values())
+
+    expected_adapted = {
+        "d2bd8298": ("d8fa4aa5", 9),
+        "c9450a3d": ("ba63b9a5", 65),
+        "d045cbd5": ("512ecb51", 83),
+        "6d1dfbbd": ("1a901b67", 108),
+        "3d6b3621": ("1a901b67", 108),
+        "87ac7e8d": ("742b8f96", 109),
+        "f7d853bf": ("742b8f96", 109),
+        "0ee97dfd": ("524d3d01", 110),
+        "8d24377b": ("524d3d01", 110),
+        "7b47c975": ("524d3d01", 110),
+        "856eca72": ("14c54110", 111),
+        "c8268827": ("14c54110", 111),
+        "2ba5ead8": ("14c54110", 111),
+        "2684c252": ("14c54110", 111),
+    }
+    assert {
+        sha: (record.local_commit, record.pr)
+        for sha, record in policy.adapted_upstream_commits.items()
+    } == expected_adapted
+
+    legacy_policy_path = tmp_path / "legacy_policy.json"
+    legacy_policy_path.write_text(
+        json.dumps(
+            {
+                "production_roots": ["omlx"],
+                "deleted_files_denylist": [],
+                "legacy_omlx_flags": [],
+                "protected_capabilities": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    legacy_policy = _GUARDRAILS.load_policy(legacy_policy_path)
+    assert legacy_policy.excluded_upstream_paths == ()
+    assert legacy_policy.excluded_upstream_commits == {}
+    assert legacy_policy.adapted_upstream_commits == {}
+
+
+def test_upstream_drift_excludes_unlisted_trellis_paths(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path, {"README.md": "base\n", "omlx/oq.py": "OQ = 1\n"})
+    _git(repo, "checkout", "-b", "upstream-main")
+
+    trellis_kernel = repo / "omlx/custom_kernels/trellis/new_kernel.py"
+    trellis_kernel.parent.mkdir(parents=True, exist_ok=True)
+    trellis_kernel.write_text("KERNEL = 1\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "upstream adds trellis kernel")
+
+    trellis_oqh = repo / "omlx/oqh/trellis.py"
+    trellis_oqh.parent.mkdir(parents=True, exist_ok=True)
+    trellis_oqh.write_text("TRELLIS = 1\n", encoding="utf-8")
+    (repo / "omlx/oq.py").write_text("OQ = 2\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "upstream touches oqh trellis and oq.py")
+
+    cuda_trellis = repo / "apps/omlx-cuda-helper/omlx_cuda_helper/trellis_helper.py"
+    cuda_trellis.parent.mkdir(parents=True, exist_ok=True)
+    cuda_trellis.write_text("HELPER = 1\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "upstream touches cuda helper trellis")
+
+    _git(repo, "checkout", "main")
+
+    policy = _GUARDRAILS.load_policy(_POLICY_PATH)
+    commits = _DRIFT.collect_upstream_drift(
+        repo,
+        policy,
+        local_ref="HEAD",
+        upstream_ref="upstream-main",
+    )
+
+    assert len(commits) == 3
+    for commit in commits:
+        assert commit.category == "excluded"
+        assert commit.denylist_hits == []
+        assert commit.protected_hits == []
+        assert commit.excluded_paths
+
+    report = _DRIFT.format_drift_report(commits)
+    assert "| Actionable commits | 0 |" in report
+    assert "| Excluded commits | 3 |" in report
+    assert "| Adapted commits | 0 |" in report
+    assert "### Protected Capability Overlaps" not in report
+    assert "No actionable upstream commits found." in report
+    assert "### Excluded Upstream Commits" in report
+    assert "`omlx/custom_kernels/trellis/new_kernel.py`" in report
+    assert "`omlx/oqh/trellis.py`" in report
+
+
+def test_upstream_drift_precedence_and_sha_prefix_matching(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path, {"README.md": "base\n", "omlx/oq.py": "OQ = 1\n"})
+    _git(repo, "checkout", "-b", "upstream-main")
+
+    vendored_rel = (
+        "omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/"
+        "mlx_vlm/models/qwen4_exp/config.py"
+    )
+    vendored_path = repo / vendored_rel
+    vendored_path.parent.mkdir(parents=True, exist_ok=True)
+    vendored_path.write_text("CONFIG = True\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "upstream touches denylisted vendored file")
+    adapted_sha = _git(repo, "rev-parse", "HEAD")
+
+    (repo / "omlx/oq.py").write_text("OQ = 2\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "upstream touches protected oq.py")
+    excluded_sha = _git(repo, "rev-parse", "HEAD")
+
+    (repo / "README.md").write_text("base\nactionable\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "upstream actionable readme change")
+
+    _git(repo, "checkout", "main")
+
+    base_policy = _GUARDRAILS.load_policy(_POLICY_PATH)
+    policy = _GUARDRAILS.Policy(
+        production_roots=base_policy.production_roots,
+        deleted_files_denylist=base_policy.deleted_files_denylist,
+        legacy_flags=base_policy.legacy_flags,
+        protected_capabilities=base_policy.protected_capabilities,
+        excluded_upstream_paths=base_policy.excluded_upstream_paths,
+        excluded_upstream_commits={
+            excluded_sha[:8].upper(): "excluded by SHA prefix",
+            adapted_sha[:8]: "adapted must take precedence over excluded",
+        },
+        adapted_upstream_commits={
+            adapted_sha[:8].upper(): _GUARDRAILS.AdaptedCommit(
+                local_commit="512ecb51",
+                pr=83,
+            )
+        },
+    )
+
+    commits = _DRIFT.collect_upstream_drift(
+        repo,
+        policy,
+        local_ref="HEAD",
+        upstream_ref="upstream-main",
+    )
+    by_subject = {c.subject: c for c in commits}
+
+    adapted_commit = by_subject["upstream touches denylisted vendored file"]
+    assert adapted_commit.category == "adapted"
+    assert adapted_commit.denylist_hits == []
+    assert adapted_commit.protected_hits == []
+    assert adapted_commit.adapted == _GUARDRAILS.AdaptedCommit(
+        local_commit="512ecb51", pr=83
+    )
+
+    excluded_commit = by_subject["upstream touches protected oq.py"]
+    assert excluded_commit.category == "excluded"
+    assert excluded_commit.denylist_hits == []
+    assert excluded_commit.protected_hits == []
+    assert excluded_commit.exclusion_reason == "excluded by SHA prefix"
+
+    actionable_commit = by_subject["upstream actionable readme change"]
+    assert actionable_commit.category == "actionable"
+
+    report = _DRIFT.format_drift_report(commits)
+    assert "| Unmerged commits | 3 |" in report
+    assert "| Actionable commits | 1 |" in report
+    assert "| Excluded commits | 1 |" in report
+    assert "| Adapted commits | 1 |" in report
+    assert (
+        "| Commits colliding with deleted vendored/denylisted paths (`cf7d927d`) | 0 |"
+        in report
+    )
+    assert "### Deleted-File Denylist Collisions" not in report
+    assert "### Protected Capability Overlaps" not in report
+    assert "### Excluded Upstream Commits" in report
+    assert "excluded by SHA prefix" in report
+    assert "### Adapted Upstream Commits" in report
+    assert "`512ecb51`" in report
+    assert "| #83 |" in report
+
+
+_SAMPLE_PATHS = (
+    "README.md",
+    "omlx/server.py",
+    "omlx/oq.py",
+    "omlx/admin/routes.py",
+    "omlx/custom_kernels/trellis/new_kernel.py",
+    "omlx/oqh/trellis.py",
+    "apps/omlx-cuda-helper/omlx_cuda_helper/trellis_search.py",
+    "omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp/config.py",
+)
+
+_HEX_SHA_STRATEGY = st.text(alphabet="0123456789abcdef", min_size=40, max_size=40)
+
+
+@settings(max_examples=50, deadline=None)
+@given(
+    commits_spec=st.lists(
+        st.tuples(
+            _HEX_SHA_STRATEGY,
+            st.lists(st.sampled_from(_SAMPLE_PATHS), min_size=1, max_size=4),
+            st.booleans(),
+            st.booleans(),
+        ),
+        min_size=0,
+        max_size=15,
+        unique_by=lambda item: item[0][:8],
+    )
+)
+def test_upstream_drift_partitioning_property(
+    commits_spec: list[tuple[str, list[str], bool, bool]],
+) -> None:
+    base_policy = _GUARDRAILS.load_policy(_POLICY_PATH)
+    adapted_map: dict[str, object] = {}
+    excluded_map: dict[str, str] = {}
+    for idx, (sha, _files, mark_adapted, mark_excluded) in enumerate(commits_spec):
+        if mark_adapted:
+            adapted_map[sha[:8]] = _GUARDRAILS.AdaptedCommit(
+                local_commit=f"{idx:08x}",
+                pr=100 + idx,
+            )
+        if mark_excluded:
+            excluded_map[sha[:8]] = "synthetic exclusion"
+
+    policy = _GUARDRAILS.Policy(
+        production_roots=base_policy.production_roots,
+        deleted_files_denylist=base_policy.deleted_files_denylist,
+        legacy_flags=base_policy.legacy_flags,
+        protected_capabilities=base_policy.protected_capabilities,
+        excluded_upstream_paths=base_policy.excluded_upstream_paths,
+        excluded_upstream_commits=excluded_map,
+        adapted_upstream_commits=adapted_map,
+    )
+
+    classified = [
+        _DRIFT.classify_upstream_commit(
+            sha=sha,
+            short_sha=sha[:8],
+            date="2026-12-10",
+            subject=f"commit {idx}",
+            files=files,
+            policy=policy,
+        )
+        for idx, (sha, files, _mark_adapted, _mark_excluded) in enumerate(commits_spec)
+    ]
+
+    valid_buckets = {"actionable", "excluded", "adapted"}
+    bucket_counts = {"actionable": 0, "excluded": 0, "adapted": 0}
+    for (_sha, files, mark_adapted, mark_excluded), commit in zip(
+        commits_spec, classified, strict=True
+    ):
+        assert commit.category in valid_buckets
+        bucket_counts[commit.category] += 1
+
+        path_excluded = any(
+            _GUARDRAILS.match_capability_pattern(rel, pat)
+            for rel in files
+            for pat in policy.excluded_upstream_paths
+        )
+        if mark_adapted:
+            assert commit.category == "adapted"
+            assert commit.denylist_hits == []
+            assert commit.protected_hits == []
+        elif mark_excluded or path_excluded:
+            assert commit.category == "excluded"
+            assert commit.denylist_hits == []
+            assert commit.protected_hits == []
+        else:
+            assert commit.category == "actionable"
+
+    assert sum(bucket_counts.values()) == len(commits_spec)
+
+    report = _DRIFT.format_drift_report(classified)
+    assert f"| Unmerged commits | {len(commits_spec)} |" in report
+    assert f"| Actionable commits | {bucket_counts['actionable']} |" in report
+    assert f"| Excluded commits | {bucket_counts['excluded']} |" in report
+    assert f"| Adapted commits | {bucket_counts['adapted']} |" in report
