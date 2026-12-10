@@ -113,6 +113,23 @@ def test_governance_policy_matches_expected_baselines() -> None:
         "SymBlock",
     }
 
+    assert policy["duplicate_window_lines"] == 12
+    excluded = policy["excluded_path_patterns"]
+    assert "**/tests/**" in excluded
+    assert "**/Tests/**" in excluded
+    assert "**/vendor/**" in excluded
+    assert "**/*.min.js" in excluded
+    assert "**/*.min.css" in excluded
+    assert "apps/omlx-web" in policy["web_ui_roots"]
+    loc_budgets = policy["loc_budgets"]
+    assert loc_budgets["production_python"]["warn_net_loc"] > 0
+    assert (
+        loc_budgets["production_python"]["max_net_loc"]
+        >= loc_budgets["production_python"]["warn_net_loc"]
+    )
+    assert loc_budgets["web_ui"]["warn_net_loc"] > 0
+    assert loc_budgets["web_ui"]["max_net_loc"] >= loc_budgets["web_ui"]["warn_net_loc"]
+
 
 def test_governance_scripts_contain_no_suppressions_or_flags() -> None:
     noqa_token = "#" + " noqa"
@@ -480,3 +497,346 @@ def test_protected_capability_classification(path: str, expected: list[str]) -> 
         _GUARDRAILS.classify_protected_capabilities(path, policy.protected_capabilities)
         == expected
     )
+
+
+def _sample_block(prefix: str = "step", count: int = 12) -> str:
+    """Return a deterministic block of `count` normalized Python statements."""
+    lines = [f"def run_{prefix}(value: int) -> int:"]
+    for idx in range(1, count - 1):
+        lines.append(f"    value = value + {idx}")
+    lines.append("    return value")
+    return "\n".join(lines) + "\n"
+
+
+def test_duplicate_ratchet_blocks_new_12_line_clone_with_line_numbers(
+    tmp_path: Path,
+) -> None:
+    shared_body = (
+        "def compute_score(items: list[int]) -> int:\n"
+        "    total = 0\n"
+        "    for idx, val in enumerate(items):\n"
+        "        adjusted = val * 2\n"
+        "        if adjusted > 10:\n"
+        "            adjusted -= 3\n"
+        "        else:\n"
+        "            adjusted += 1\n"
+        "        bucket = adjusted + idx\n"
+        "        total += bucket\n"
+        "    normalized = total // max(len(items), 1)\n"
+        "    return normalized\n"
+    )
+    repo = _init_repo(tmp_path, {"omlx/original.py": shared_body})
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    (repo / "omlx/copied.py").write_text(
+        "# Leading comment ignored by normalization\n\n" + shared_body,
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "add duplicated function")
+
+    policy = _GUARDRAILS.load_policy(_POLICY_PATH)
+    result = _GUARDRAILS.run_checks(
+        repo, policy, base=base_sha, head="HEAD", skip_tools=True
+    )
+
+    assert result.failed
+    assert len(result.duplicate_violations) == 1
+    violation = result.duplicate_violations[0]
+    assert "omlx/copied.py:3-14:" in violation
+    assert "omlx/original.py:1-12" in violation
+    assert "12 normalized lines" in violation
+
+
+def test_duplicate_ratchet_grandfathers_untouched_legacy_clones(tmp_path: Path) -> None:
+    legacy_clone = (
+        "def legacy_logic(items: list[int]) -> int:\n"
+        "    total = 0\n"
+        "    for idx, val in enumerate(items):\n"
+        "        adjusted = val * 2\n"
+        "        if adjusted > 10:\n"
+        "            adjusted -= 3\n"
+        "        else:\n"
+        "            adjusted += 1\n"
+        "        bucket = adjusted + idx\n"
+        "        total += bucket\n"
+        "    normalized = total // max(len(items), 1)\n"
+        "    return normalized\n"
+    )
+    repo = _init_repo(
+        tmp_path,
+        {
+            "omlx/legacy_a.py": legacy_clone,
+            "omlx/legacy_b.py": (
+                legacy_clone + "\ndef unrelated(x: int) -> int:\n    return x\n"
+            ),
+        },
+    )
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    (repo / "omlx/legacy_b.py").write_text(
+        legacy_clone + "\ndef unrelated(x: int) -> int:\n    return x + 42\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "edit unrelated function in file with legacy clone")
+
+    policy = _GUARDRAILS.load_policy(_POLICY_PATH)
+    result = _GUARDRAILS.run_checks(
+        repo, policy, base=base_sha, head="HEAD", skip_tools=True
+    )
+
+    assert not result.failed
+    assert result.duplicate_violations == []
+
+
+def test_duplicate_and_loc_exclude_tests_vendor_and_minified_assets(
+    tmp_path: Path,
+) -> None:
+    shared_body = _sample_block("shared", 12)
+    repo = _init_repo(tmp_path, {"omlx/core.py": shared_body})
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    # Duplicate code in tests/ and vendor/ must be excluded from both clone and LOC checks
+    for rel in (
+        "apps/omlx-web/tests/test_dup.py",
+        "apps/omlx-mac/Tests/test_dup.py",
+        "omlx/patches/demo/vendor/dup.py",
+    ):
+        path = repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(shared_body, encoding="utf-8")
+
+    # Minified and vendored web UI assets must be excluded from web UI LOC
+    for rel in (
+        "apps/omlx-web/omlx_web/static/js/lib.min.js",
+        "apps/omlx-web/omlx_web/static/css/lib.min.css",
+        "apps/omlx-web/omlx_web/static/css/tailwind.css",
+    ):
+        path = repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("line\n" * 50, encoding="utf-8")
+
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "touch excluded test, vendor, and minified paths")
+
+    policy = _GUARDRAILS.load_policy(_POLICY_PATH)
+    result = _GUARDRAILS.run_checks(
+        repo, policy, base=base_sha, head="HEAD", skip_tools=True
+    )
+
+    assert not result.failed
+    assert result.duplicate_violations == []
+    assert result.loc_summary.production_python.added == 0
+    assert result.loc_summary.production_python.deleted == 0
+    assert result.loc_summary.web_ui.added == 0
+    assert result.loc_summary.web_ui.deleted == 0
+
+
+def test_merge_commit_scope_excludes_merged_main_clones_and_loc(tmp_path: Path) -> None:
+    shared_body = _sample_block("merged", 12)
+    repo = _init_repo(
+        tmp_path,
+        {
+            "omlx/base_mod.py": shared_body,
+            "omlx/feature_mod.py": "VALUE = 1\n",
+        },
+    )
+    initial_sha = _git(repo, "rev-parse", "HEAD")
+
+    _git(repo, "checkout", "-b", "feature")
+    (repo / "omlx/feature_mod.py").write_text(
+        "VALUE = 1\nEXTRA = 2\n", encoding="utf-8"
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "small feature edit")
+
+    _git(repo, "checkout", "main")
+    (repo / "omlx/main_clone.py").write_text(shared_body, encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "main adds duplicate block")
+
+    _git(repo, "checkout", "feature")
+    _git(repo, "merge", "--no-edit", "main")
+
+    policy = _GUARDRAILS.load_policy(_POLICY_PATH)
+    result = _GUARDRAILS.run_checks(
+        repo, policy, base=initial_sha, head="HEAD", skip_tools=True
+    )
+
+    assert not result.failed
+    assert result.duplicate_violations == []
+    assert result.loc_summary.production_python.added == 1
+    assert result.loc_summary.production_python.deleted == 0
+    assert result.loc_summary.production_python.net == 1
+
+
+def test_net_loc_summary_and_budget_thresholds(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _init_repo(
+        tmp_path,
+        {
+            "omlx/mod.py": "a = 1\nb = 2\n",
+            "apps/omlx-web/omlx_web/static/js/app.js": "const x = 1;\nconst y = 2;\n",
+        },
+    )
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    # Production Python: +12 / -1 -> net +11
+    (repo / "omlx/mod.py").write_text(
+        "a = 1\n" + "".join(f"v{i} = {i}\n" for i in range(12)),
+        encoding="utf-8",
+    )
+    # Non-vendored Web UI: +4 / -1 -> net +3
+    (repo / "apps/omlx-web/omlx_web/static/js/app.js").write_text(
+        "const x = 1;\nconst a = 2;\nconst b = 3;\nconst c = 4;\nconst d = 5;\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "grow python and web ui")
+
+    base_policy = _GUARDRAILS.load_policy(_POLICY_PATH)
+
+    # 1. Warning threshold exceeded (warn=10, max=20): passes with review notice
+    warn_policy = _GUARDRAILS.Policy(
+        production_roots=base_policy.production_roots,
+        deleted_files_denylist=base_policy.deleted_files_denylist,
+        legacy_flags=base_policy.legacy_flags,
+        protected_capabilities=base_policy.protected_capabilities,
+        duplicate_window_lines=base_policy.duplicate_window_lines,
+        excluded_path_patterns=base_policy.excluded_path_patterns,
+        web_ui_roots=base_policy.web_ui_roots,
+        web_ui_extensions=base_policy.web_ui_extensions,
+        python_loc_budget=_GUARDRAILS.LocBudget(warn_net_loc=10, max_net_loc=20),
+        web_ui_loc_budget=_GUARDRAILS.LocBudget(warn_net_loc=10, max_net_loc=20),
+        loc_budget_exemption_markers=base_policy.loc_budget_exemption_markers,
+    )
+    warn_result = _GUARDRAILS.run_checks(
+        repo, warn_policy, base=base_sha, head="HEAD", skip_tools=True
+    )
+    assert not warn_result.failed
+    assert warn_result.loc_summary.production_python.added == 12
+    assert warn_result.loc_summary.production_python.deleted == 1
+    assert warn_result.loc_summary.production_python.net == 11
+    assert warn_result.loc_summary.web_ui.added == 4
+    assert warn_result.loc_summary.web_ui.deleted == 1
+    assert warn_result.loc_summary.web_ui.net == 3
+    assert warn_result.loc_summary.production_python_status == "WARN"
+    assert warn_result.loc_summary.web_ui_status == "PASS"
+    assert len(warn_result.loc_budget_notices) == 1
+
+    md = _GUARDRAILS.format_markdown_summary(warn_result)
+    assert "### Net LOC Summary" in md
+    assert "| Production Python | +12 | -1 | +11 | WARN |" in md
+    assert "| Web UI (non-vendored) | +4 | -1 | +3 | PASS |" in md
+    assert "### Net LOC Budget Notice" in md
+
+    _GUARDRAILS._print_console_report(warn_result)
+    console = capsys.readouterr().out
+    assert "Net LOC summary:" in console
+    assert "Production Python: +12 / -1 (net +11) [WARN]" in console
+    assert "Web UI (non-vendored): +4 / -1 (net +3) [PASS]" in console
+
+    # 2. Hard cap exceeded (warn=5, max=10): fails without exemption
+    cap_policy = _GUARDRAILS.Policy(
+        production_roots=base_policy.production_roots,
+        deleted_files_denylist=base_policy.deleted_files_denylist,
+        legacy_flags=base_policy.legacy_flags,
+        protected_capabilities=base_policy.protected_capabilities,
+        duplicate_window_lines=base_policy.duplicate_window_lines,
+        excluded_path_patterns=base_policy.excluded_path_patterns,
+        web_ui_roots=base_policy.web_ui_roots,
+        web_ui_extensions=base_policy.web_ui_extensions,
+        python_loc_budget=_GUARDRAILS.LocBudget(warn_net_loc=5, max_net_loc=10),
+        web_ui_loc_budget=_GUARDRAILS.LocBudget(warn_net_loc=5, max_net_loc=10),
+        loc_budget_exemption_markers=base_policy.loc_budget_exemption_markers,
+    )
+    cap_result = _GUARDRAILS.run_checks(
+        repo, cap_policy, base=base_sha, head="HEAD", skip_tools=True
+    )
+    assert cap_result.failed
+    assert cap_result.loc_summary.production_python_status == "FAIL"
+    assert len(cap_result.loc_budget_violations) == 1
+    assert "exceeds hard cap (+10)" in cap_result.loc_budget_violations[0]
+
+    # 3. Hard cap exempted via explicit flag: passes with notice
+    exempt_flag_result = _GUARDRAILS.run_checks(
+        repo,
+        cap_policy,
+        base=base_sha,
+        head="HEAD",
+        skip_tools=True,
+        loc_budget_exempt=True,
+    )
+    assert not exempt_flag_result.failed
+    assert exempt_flag_result.loc_summary.production_python_status == "EXEMPT"
+    assert len(exempt_flag_result.loc_budget_notices) == 1
+
+    # 4. Hard cap exempted via commit message marker: passes with notice
+    (repo / "omlx/mod.py").write_text(
+        "a = 1\n" + "".join(f"v{i} = {i}\n" for i in range(13)),
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(
+        repo,
+        "commit",
+        "-m",
+        "extend module\n\nLOC-Budget-Exempt: cohesive feature implementation",
+    )
+    exempt_marker_result = _GUARDRAILS.run_checks(
+        repo, cap_policy, base=base_sha, head="HEAD", skip_tools=True
+    )
+    assert not exempt_marker_result.failed
+    assert exempt_marker_result.loc_summary.production_python_status == "EXEMPT"
+
+
+def test_upstream_drift_reports_per_commit_and_total_net_loc(tmp_path: Path) -> None:
+    repo = _init_repo(
+        tmp_path,
+        {
+            "omlx/mod.py": "a = 1\nb = 2\nc = 3\n",
+        },
+    )
+    _git(repo, "checkout", "-b", "upstream-main")
+
+    # Commit 1: +3 / -0 (net +3)
+    (repo / "omlx/mod.py").write_text(
+        "a = 1\nb = 2\nc = 3\nd = 4\ne = 5\nf = 6\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "upstream adds 3 lines")
+
+    # Commit 2: +0 / -2 (net -2)
+    (repo / "omlx/mod.py").write_text(
+        "a = 1\nb = 2\nc = 3\nd = 4\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "upstream removes 2 lines")
+
+    _git(repo, "checkout", "main")
+
+    policy = _GUARDRAILS.load_policy(_POLICY_PATH)
+    commits = _DRIFT.collect_upstream_drift(
+        repo,
+        policy,
+        local_ref="HEAD",
+        upstream_ref="upstream-main",
+    )
+
+    assert len(commits) == 2
+    by_subject = {c.subject: c for c in commits}
+    assert by_subject["upstream adds 3 lines"].added_lines == 3
+    assert by_subject["upstream adds 3 lines"].deleted_lines == 0
+    assert by_subject["upstream adds 3 lines"].net_loc == 3
+    assert by_subject["upstream removes 2 lines"].added_lines == 0
+    assert by_subject["upstream removes 2 lines"].deleted_lines == 2
+    assert by_subject["upstream removes 2 lines"].net_loc == -2
+
+    report = _DRIFT.format_drift_report(commits)
+    assert "| Total LOC delta (added / deleted / net) | +3 / -2 (+1) |" in report
+    assert "| +3 (+3/-0) |" in report
+    assert "| -2 (+0/-2) |" in report
