@@ -2447,6 +2447,7 @@ class TestNativeResponseFormat:
         def install(engine):
             engine.model_type = "qwen3_5"
             engine.is_diffusion_model = False
+            engine.message_extractor = None
             engine.start = AsyncMock()
             engine.count_chat_tokens.return_value = 10
             pool = MagicMock()

@@ -216,6 +216,7 @@ class ServerSettings:
     cors_origins: list[str] = field(default_factory=lambda: ["*"])
     server_aliases: list[str] = field(default_factory=list)
     sse_keepalive_mode: str = "chunk"
+    json_keepalive_mode: str = "off"
     auto_start_on_launch: bool = True
     burst_decode_mode: str = DEFAULT_BURST_DECODE_MODE
     preserve_mid_system_cache: bool = True
@@ -275,6 +276,7 @@ class ServerSettings:
             cors_origins=data.get("cors_origins", ["*"]),
             server_aliases=data.get("server_aliases", []),
             sse_keepalive_mode=data.get("sse_keepalive_mode", "chunk"),
+            json_keepalive_mode=data.get("json_keepalive_mode", "off"),
             auto_start_on_launch=data.get("auto_start_on_launch", True),
             burst_decode_mode=data.get("burst_decode_mode", DEFAULT_BURST_DECODE_MODE),
             preserve_mid_system_cache=data.get("preserve_mid_system_cache", True),
@@ -303,6 +305,7 @@ class ModelSettings:
     hide_helper_models: bool = (
         False  # Hide dFlash/Assistant/Draft helper models from /v1/models
     )
+    single_model_mode: bool = False  # Evict other idle models before loading a new one
 
     def get_model_dirs(self, base_path: Path) -> list[Path]:
         """
@@ -339,6 +342,7 @@ class ModelSettings:
             "model_dir": self.model_dirs[0] if self.model_dirs else self.model_dir,
             "model_fallback": self.model_fallback,
             "hide_helper_models": self.hide_helper_models,
+            "single_model_mode": self.single_model_mode,
         }
 
     @classmethod
@@ -353,6 +357,7 @@ class ModelSettings:
             model_dir=data.get("model_dir"),
             model_fallback=data.get("model_fallback", False),
             hide_helper_models=data.get("hide_helper_models", False),
+            single_model_mode=data.get("single_model_mode", False),
         )
 
 
@@ -952,6 +957,11 @@ class LoggingSettings:
         )
 
 
+SUPPORTED_UI_LANGUAGES: frozenset[str] = frozenset(
+    {"cs", "de", "en", "es", "fr", "it", "ja", "ko", "pt-BR", "ru", "zh", "zh-TW"}
+)
+
+
 @dataclass
 class UISettings:
     """Admin UI settings."""
@@ -974,10 +984,16 @@ class UISettings:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> UISettings:
         """Create from dictionary."""
+        raw_language = data.get("language", "en")
+        language = (
+            raw_language
+            if isinstance(raw_language, str) and raw_language in SUPPORTED_UI_LANGUAGES
+            else "en"
+        )
         layout = data.get("dashboard_layout")
         theme = data.get("custom_theme")
         return cls(
-            language=data.get("language", "en"),
+            language=language,
             dashboard_layout=layout if isinstance(layout, dict) else None,
             custom_theme=theme if isinstance(theme, dict) else None,
         )
@@ -1526,6 +1542,8 @@ class GlobalSettings:
             self.server.log_level = args.log_level
         if hasattr(args, "sse_keepalive_mode") and args.sse_keepalive_mode is not None:
             self.server.sse_keepalive_mode = args.sse_keepalive_mode
+        if hasattr(args, "json_keepalive_mode") and args.json_keepalive_mode is not None:
+            self.server.json_keepalive_mode = args.json_keepalive_mode
         if (
             hasattr(args, "max_audio_upload_size")
             and args.max_audio_upload_size is not None
@@ -1892,6 +1910,13 @@ class GlobalSettings:
             errors.append(
                 f"Invalid sse_keepalive_mode: {self.server.sse_keepalive_mode} "
                 f"(must be one of {valid_keepalive_modes})"
+            )
+
+        valid_json_keepalive_modes = {"off", "space"}
+        if self.server.json_keepalive_mode not in valid_json_keepalive_modes:
+            errors.append(
+                f"Invalid json_keepalive_mode: {self.server.json_keepalive_mode} "
+                f"(must be one of {valid_json_keepalive_modes})"
             )
 
         try:
