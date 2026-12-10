@@ -540,11 +540,9 @@ def test_status_banners_and_inline_errors_use_persistent_live_regions():
             "ui.status_banner('uploadError'",
             "ui.status_banner('uploadSuccess'",
         ],
-        "omlx_web/templates/dashboard/_modal_settings_apply.html": [
-            'ui.status_banner("settingsApply.phase === \'error\'"',
-        ],
         "omlx_web/templates/dashboard/_modal_model_settings.html": [
             "ui.status_banner('profileError'",
+            "ui.status_banner(\"settingsApply.phase === 'error'\"",
         ],
         "omlx_web/templates/dashboard/_bench.html": ["ui.status_banner('benchError'"],
         "omlx_web/templates/dashboard/_bench_context.html": [
