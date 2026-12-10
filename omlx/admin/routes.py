@@ -832,6 +832,7 @@ class GlobalSettingsRequest(BaseModel):
     model_dir: str | None = None  # Deprecated: kept for backward compatibility
     model_fallback: bool | None = None
     hide_helper_models: bool | None = None
+    single_model_mode: bool | None = None
 
     # Memory enforcement
     memory_prefill_memory_guard: bool | None = None
@@ -5032,6 +5033,7 @@ def _global_settings_response(global_settings):
             ],
             "model_fallback": global_settings.model.model_fallback,
             "hide_helper_models": global_settings.model.hide_helper_models,
+            "single_model_mode": global_settings.model.single_model_mode,
         },
         "memory": _copy_attrs(
             global_settings.memory,
@@ -5428,6 +5430,12 @@ async def update_global_settings(
             )
             if runtime_name:
                 runtime_applied.append(runtime_name)
+
+    if request.single_model_mode is not None:
+        global_settings.model.single_model_mode = request.single_model_mode
+        if _server_state.engine_pool is not None:
+            _server_state.engine_pool.single_model_mode = request.single_model_mode
+        runtime_applied.append("single_model_mode")
 
     if request.log_level is not None:
         global_settings.server.log_level = request.log_level
@@ -6908,6 +6916,7 @@ async def get_server_stats(
         port = global_settings.tls.port
     api_key_set = bool(global_settings and global_settings.auth.api_key)
 
+    from ..custom_kernels import native_kernel_health
     from ..utils.install import get_cli_prefix
 
     # Build active_models data for the dashboard card.
@@ -6925,6 +6934,7 @@ async def get_server_stats(
         "api_key_set": api_key_set,
         "cli_prefix": get_cli_prefix(),
         "engines": _get_engine_info(),
+        "custom_kernels": native_kernel_health(),
         "active_models": active_models_data,
         "runtime_cache": runtime_cache_data,
     }
@@ -9401,6 +9411,23 @@ async def list_oq_models(is_admin: bool = Depends(require_admin)):
         raise HTTPException(status_code=503, detail="oQ quantizer not initialized")
     source_models, all_models = await _oq_manager.list_quantizable_models()
     return {"models": source_models, "all_models": all_models}
+
+
+@router.get("/api/oq/presets")
+async def list_oq_presets(is_admin: bool = Depends(require_admin)):
+    """Return canonical GoMLX symmetric block-integer quantization preset metadata."""
+    from ..sym_block_int import PRESET_METADATA, PRESETS
+
+    presets = [
+        {
+            "id": preset_id,
+            "dense_bits": PRESETS[preset_id][0],
+            "mlp_bits": PRESETS[preset_id][1],
+            **PRESET_METADATA[preset_id],
+        }
+        for preset_id in PRESETS
+    ]
+    return {"presets": presets}
 
 
 @router.get("/api/oq/estimate")

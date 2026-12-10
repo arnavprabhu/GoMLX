@@ -17,7 +17,7 @@ import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, NamedTuple
 
 from huggingface_hub import HfApi, get_session, hf_hub_url
 from huggingface_hub.utils import build_hf_headers, hf_raise_for_status
@@ -32,7 +32,12 @@ from ..process_memory_enforcer import (
     get_iogpu_wired_limit_bytes,
     tier_reserve_bytes,
 )
-from ..utils.hardware import get_chip_name, get_gpu_core_count, parse_chip_info
+from ..utils.hardware import (
+    get_apple_gpu_generation,
+    get_chip_name,
+    get_gpu_core_count,
+    parse_chip_info,
+)
 from .hf_downloader import (
     _HF_API_TIMEOUT,
     _blob_bytes_for_repos,
@@ -43,11 +48,33 @@ from .hf_downloader import (
 
 logger = logging.getLogger(__name__)
 
-RECOMMENDATION_AUTHORS = ("mlx-community", "Jundot")
+RECOMMENDATION_AUTHORS = ("arnavprabhu", "mlx-community", "Jundot")
 _CURATED_AUTHOR = "Jundot"
+_CURATED_AUTHORS = frozenset({"arnavprabhu", "Jundot"})
+_GOMLX_AUTHOR = "arnavprabhu"
+
+
+@dataclass(frozen=True)
+class _QuantSpec:
+    level: float
+    retention: float
+    nax: bool
+
+
+_GOMLX_VARIANTS: dict[str, _QuantSpec] = {
+    "W8S": _QuantSpec(level=8.0, retention=1.00, nax=True),
+    "W6S": _QuantSpec(level=6.0, retention=0.99, nax=True),
+    "W4S": _QuantSpec(level=4.0, retention=0.96, nax=True),
+    "W8S-Q4": _QuantSpec(level=4.0, retention=0.97, nax=True),
+    "Hybrid-W6-W4": _QuantSpec(level=5.0, retention=0.97, nax=True),
+}
 
 _BUILD_NAME = re.compile(
     r"^(?P<family>.+)-oQ(?P<level>\d+(?:\.\d+)?)e(?P<fp16>-fp16)?(?P<mtp>-mtp)?$"
+)
+_GOMLX_BUILD_NAME = re.compile(
+    r"^(?P<family>.+)-GoMLX-(?P<variant>W8S-Q4|Hybrid-W6-W4|W8S|W6S|W4S)"
+    r"(?P<fp16>-fp16)?(?P<mtp>-mtp)?$"
 )
 # Share of a model's quality an oQe level keeps, by level.
 _RETENTION = {
@@ -111,6 +138,13 @@ _BANDWIDTH_GBPS = {
     ("M4", "Pro"): 273,
     ("M4", "Max"): 546,
     ("M5", ""): 153,
+    ("M5", "Pro"): 307,
+    ("M5", "Max"): 614,
+    ("M5", "Ultra"): 1228,
+    ("M6", ""): 170,
+    ("M6", "Pro"): 341,
+    ("M6", "Max"): 682,
+    ("M6", "Ultra"): 1365,
 }
 _VARIANT_BANDWIDTH_SCALE = {"": 1, "Pro": 2, "Max": 4, "Ultra": 8}
 # Chips without native bf16 run the -fp16 builds faster.
@@ -120,6 +154,18 @@ _CATALOG_TTL = 3600.0
 _INCOMPLETE_CATALOG_TTL = 60.0
 _FAMILY_FETCH_CONCURRENCY = 8
 _SHARD_FETCH_CONCURRENCY = 8
+
+
+class ParsedBuild(NamedTuple):
+    """Parsed metadata from a GoMLX or oQ repository name."""
+
+    family: str
+    level: float
+    fp16: bool
+    mtp: bool
+    quant_label: str
+    quant_family: str
+    nax: bool
 
 
 @dataclass(frozen=True)
@@ -133,6 +179,10 @@ class Build:
     file_bytes: int
     # N-gram / Engram lookup tables the runtime can leave on SSD.
     table_bytes: int = 0
+    quant_label: str = ""
+    quant_family: str = "oq"
+    nax: bool = False
+    retention: float | None = None
 
 
 @dataclass(frozen=True)
@@ -280,7 +330,9 @@ def evaluate(
     family: Family, build: Build, budget: Budget, bandwidth_gbps: float
 ) -> Fit | None:
     """Price one build against a budget. None when it cannot hold 8K tokens."""
-    retention = _RETENTION.get(build.level)
+    retention = (
+        build.retention if build.retention is not None else _RETENTION.get(build.level)
+    )
     if retention is None or build.file_bytes <= 0:
         return None
     resident = int(build.file_bytes * _WEIGHT_OVERHEAD)
@@ -333,37 +385,65 @@ def speed_level(tps: float) -> int:
 
 
 def _builds_for_chip(family: Family, prefer_fp16: bool) -> list[Build]:
-    """One build per level: Lightning MTP first, fp16 only where it is faster."""
-    chosen: dict[float, Build] = {}
+    """One build per (level, quant_family): Lightning MTP first, fp16 only where faster."""
+    chosen: dict[tuple[float, str], Build] = {}
     for build in family.builds:
-        current = chosen.get(build.level)
+        bucket = (build.level, build.quant_family)
+        current = chosen.get(bucket)
         key = (build.fp16 == prefer_fp16, build.mtp)
         if current is None or key > (current.fp16 == prefer_fp16, current.mtp):
-            chosen[build.level] = build
+            chosen[bucket] = build
     return list(chosen.values())
 
 
-def _by_smarts(fit: Fit) -> tuple[float, float]:
-    return (-fit.smarts, -fit.tokens_per_second)
+def _by_smarts(fit: Fit, prefer_nax: bool = False) -> tuple[float, float, int]:
+    return (
+        -fit.smarts,
+        -fit.tokens_per_second,
+        0 if (prefer_nax and fit.build.nax) else 1,
+    )
 
 
-def _best_per_family(fits: list[Fit]) -> list[Fit]:
+def _best_per_family(fits: list[Fit], prefer_nax: bool = False) -> list[Fit]:
     best: dict[str, Fit] = {}
     for fit in fits:
         current = best.get(fit.family.name)
-        if current is None or _by_smarts(fit) < _by_smarts(current):
+        if current is None or _by_smarts(fit, prefer_nax) < _by_smarts(
+            current, prefer_nax
+        ):
             best[fit.family.name] = fit
     return list(best.values())
 
 
-def rank(fits: list[Fit]) -> list[Fit]:
+def _nax_priority(fit: Fit, group: list[Fit], prefer_nax: bool) -> int:
+    if not (prefer_nax and fit.build.nax):
+        return 1
+    oq_peers = [other for other in group if other.build.quant_family != "gomlx"]
+    if not oq_peers:
+        return 0
+    best_oq = min(oq_peers, key=_by_smarts)
+    if (
+        fit.smarts >= best_oq.smarts
+        and fit.tokens_per_second >= best_oq.tokens_per_second
+    ):
+        return 0
+    return 1
+
+
+def rank(fits: list[Fit], prefer_nax: bool = False) -> list[Fit]:
     """Smartest first; within 15% of a group leader, most downloaded first."""
-    rest = sorted(fits, key=_by_smarts)
+    rest = sorted(fits, key=lambda fit: _by_smarts(fit, prefer_nax))
     ordered: list[Fit] = []
     while rest:
         leader = rest[0].smarts
         group = [fit for fit in rest if leader - fit.smarts <= _SIMILAR_SMARTS]
-        group.sort(key=lambda fit: (-fit.family.downloads, *_by_smarts(fit)))
+        group.sort(
+            key=lambda fit: (
+                _nax_priority(fit, group, prefer_nax),
+                -fit.family.downloads,
+                *_by_smarts(fit, prefer_nax),
+            )
+        )
         ordered.extend(group)
         taken = {id(fit) for fit in group}
         rest = [fit for fit in rest if id(fit) not in taken]
@@ -387,13 +467,17 @@ def build_sections(
     scenarios: dict[str, Budget],
     bandwidth_gbps: float,
     prefer_fp16: bool,
+    prefer_nax: bool = False,
 ) -> dict[str, list[dict]]:
     """Group the builds that load into the Recommended tab's sections."""
     fits = _evaluate_all(families, scenarios["now"], bandwidth_gbps, prefer_fp16)
     comfortable = [fit for fit in fits if fit.comfortable]
 
     best = rank(
-        _best_per_family([f for f in comfortable if f.build.level == _BASE_LEVEL])
+        _best_per_family(
+            [f for f in comfortable if f.build.level == _BASE_LEVEL], prefer_nax
+        ),
+        prefer_nax,
     )[:_SECTION_SIZE]
     if len(best) < _SECTION_SIZE:
         taken = {fit.family.name for fit in best}
@@ -403,11 +487,13 @@ def build_sections(
                     f
                     for f in fits
                     if f.build.level == _BASE_LEVEL and f.family.name not in taken
-                ]
-            )
+                ],
+                prefer_nax,
+            ),
+            prefer_nax,
         )[: _SECTION_SIZE - len(best)]
     if not best:
-        best = rank(_best_per_family(fits))[:_SECTION_SIZE]
+        best = rank(_best_per_family(fits, prefer_nax), prefer_nax)[:_SECTION_SIZE]
     if not best:
         return {"best": [], "bigger": [], "precise": [], "faster": [], "unlock": []}
 
@@ -421,7 +507,9 @@ def build_sections(
         and fit.tokens_per_second >= lead.tokens_per_second
     ]
     if dominant:
-        best = rank(_best_per_family(dominant + best))[:_SECTION_SIZE]
+        best = rank(_best_per_family(dominant + best, prefer_nax), prefer_nax)[
+            :_SECTION_SIZE
+        ]
         lead = best[0]
 
     best_names = {fit.family.name for fit in best}
@@ -437,8 +525,10 @@ def build_sections(
                 and fit.build.level < _BASE_LEVEL
                 and dense_equivalent_params(fit.family) > top_size
                 and fit.smarts > top_smarts
-            ]
-        )
+            ],
+            prefer_nax,
+        ),
+        prefer_nax,
     )[:_SMARTER_GROUP_SIZE]
     precise = rank(
         _best_per_family(
@@ -446,8 +536,10 @@ def build_sections(
                 fit
                 for fit in comfortable
                 if fit.family.name in best_names and fit.build.level > _BASE_LEVEL
-            ]
-        )
+            ],
+            prefer_nax,
+        ),
+        prefer_nax,
     )[:_SMARTER_GROUP_SIZE]
     shown = best_names | {fit.family.name for fit in bigger}
     # Faster means a smaller model, not a squeezed build of a bigger one.
@@ -460,12 +552,14 @@ def build_sections(
                 and fit.build.level >= _BASE_LEVEL
                 and fit.smarts < top_smarts
                 and fit.tokens_per_second >= lead.tokens_per_second * _FASTER_MIN_RATIO
-            ]
-        )
+            ],
+            prefer_nax,
+        ),
+        prefer_nax,
     )[:_SECTION_SIZE]
 
     unlock = _unlock_section(
-        families, scenarios, bandwidth_gbps, prefer_fp16, fits, best
+        families, scenarios, bandwidth_gbps, prefer_fp16, fits, best, prefer_nax
     )
 
     best_by_family = {fit.family.name: fit for fit in best}
@@ -487,6 +581,7 @@ def _unlock_section(
     prefer_fp16: bool,
     fits_now: list[Fit],
     best: list[Fit],
+    prefer_nax: bool = False,
 ) -> list[dict]:
     """Builds that only load after raising the memory guard and/or wired limit."""
     both = scenarios["both"]
@@ -514,7 +609,9 @@ def _unlock_section(
     ]
     rows = [
         {**_serialize(fit, best[0]), "kind": "fits", "needs": needs(fit, _comfortable)}
-        for fit in rank(_best_per_family(candidates))[:_SECTION_SIZE]
+        for fit in rank(_best_per_family(candidates, prefer_nax), prefer_nax)[
+            :_SECTION_SIZE
+        ]
     ]
     for fit in best:
         if not fit.table_on_ssd:
@@ -552,6 +649,9 @@ def _serialize(fit: Fit, base: Fit) -> dict:
         "name": family.name,
         "model_type": family.model_type,
         "level": build.level,
+        "quant_label": build.quant_label or f"oQ{build.level:g}e",
+        "quant_family": build.quant_family,
+        "nax": build.nax,
         "fp16": build.fp16,
         "mtp": build.mtp,
         "vision": family.vision,
@@ -588,13 +688,22 @@ def _gpu_cores() -> int | None:
     return get_gpu_core_count()
 
 
+def _is_nax_generation(generation: str) -> bool:
+    return (
+        generation.startswith("M")
+        and generation[1:].isdigit()
+        and int(generation[1:]) >= 5
+    )
+
+
 def device_info() -> dict:
     chip = get_chip_name()
     generation, variant = parse_chip_info(chip)
     bandwidth = _BANDWIDTH_GBPS.get((generation, variant))
     if bandwidth is None:
-        base = _BANDWIDTH_GBPS.get((generation, ""), _BANDWIDTH_GBPS[("M5", "")])
+        base = _BANDWIDTH_GBPS.get((generation, ""), _BANDWIDTH_GBPS[("M6", "")])
         bandwidth = base * _VARIANT_BANDWIDTH_SCALE.get(variant, 1)
+    supports_nax = _is_nax_generation(generation) or get_apple_gpu_generation() >= 17
     return {
         "chip": chip,
         "generation": generation,
@@ -603,6 +712,7 @@ def device_info() -> dict:
         "memory_bytes": int(_settings.get_system_memory()),
         "bandwidth_gbps": bandwidth,
         "prefers_fp16": generation in _FP16_CHIPS,
+        "supports_nax": supports_nax,
     }
 
 
@@ -611,16 +721,34 @@ def device_info() -> dict:
 # =============================================================================
 
 
-def parse_build_name(repo_id: str) -> tuple[str, float, bool, bool] | None:
-    """(family, level, fp16, mtp) from `owner/<family>-oQ<level>e[-fp16][-mtp]`."""
-    match = _BUILD_NAME.match(repo_id.split("/", 1)[-1])
+def parse_build_name(repo_id: str) -> ParsedBuild | None:
+    """Parse `<family>-GoMLX-<variant>` or `<family>-oQ<level>e[-fp16][-mtp]`."""
+    repo_name = repo_id.split("/", 1)[-1]
+    gomlx_match = _GOMLX_BUILD_NAME.match(repo_name)
+    if gomlx_match is not None:
+        variant = gomlx_match["variant"]
+        spec = _GOMLX_VARIANTS[variant]
+        return ParsedBuild(
+            family=gomlx_match["family"],
+            level=spec.level,
+            fp16=bool(gomlx_match["fp16"]),
+            mtp=bool(gomlx_match["mtp"]),
+            quant_label=variant,
+            quant_family="gomlx",
+            nax=spec.nax,
+        )
+    match = _BUILD_NAME.match(repo_name)
     if match is None:
         return None
-    return (
-        match["family"],
-        float(match["level"]),
-        bool(match["fp16"]),
-        bool(match["mtp"]),
+    level = float(match["level"])
+    return ParsedBuild(
+        family=match["family"],
+        level=level,
+        fp16=bool(match["fp16"]),
+        mtp=bool(match["mtp"]),
+        quant_label=f"oQ{level:g}e",
+        quant_family="oq",
+        nax=False,
     )
 
 
@@ -853,12 +981,37 @@ def _assemble_family(
     if total <= 0:
         return None
     per_token, fixed = kv_cache_cost(config)
-    builds = tuple(
-        Build(row.id, level, fp16, mtp, int(sizes[row.id]), tables[row.id])
-        for row, (_, level, fp16, mtp) in rows
-        if sizes.get(row.id, 0) > 0 and row.id in tables
-    )
-    if not builds:
+    builds = []
+    for row, parsed in rows:
+        if sizes.get(row.id, 0) <= 0 or row.id not in tables:
+            continue
+        if isinstance(parsed, ParsedBuild):
+            retention = (
+                _GOMLX_VARIANTS[parsed.quant_label].retention
+                if parsed.quant_family == "gomlx"
+                else None
+            )
+            builds.append(
+                Build(
+                    row.id,
+                    parsed.level,
+                    parsed.fp16,
+                    parsed.mtp,
+                    int(sizes[row.id]),
+                    tables[row.id],
+                    quant_label=parsed.quant_label,
+                    quant_family=parsed.quant_family,
+                    nax=parsed.nax,
+                    retention=retention,
+                )
+            )
+        else:
+            _, level, fp16, mtp = parsed
+            builds.append(
+                Build(row.id, level, fp16, mtp, int(sizes[row.id]), tables[row.id])
+            )
+    builds_tuple = tuple(builds)
+    if not builds_tuple:
         return None
     max_context = _config_int(
         config, "max_position_embeddings", 0, maximum=100_000_000
@@ -874,7 +1027,7 @@ def _assemble_family(
         vision=isinstance(config.get("vision_config"), dict),
         audio=isinstance(config.get("audio_config"), dict),
         downloads=sum(int(getattr(row, "downloads", 0) or 0) for row, _ in rows),
-        builds=builds,
+        builds=builds_tuple,
         loop_factor=_loop_factor(config),
     )
 
@@ -884,8 +1037,24 @@ def _first_commit_author(api: HfApi, repo_id: str) -> str:
     return (commits[-1].authors or [""])[0] if commits else ""
 
 
+def _is_curated_repo(repo_id: str) -> bool:
+    return repo_id.split("/", 1)[0] in _CURATED_AUTHORS
+
+
+def _list_kwargs_for_author(author: str) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {
+        "author": author,
+        "sort": "downloads",
+        "limit": 1000,
+        "expand": _LIST_EXPAND,
+    }
+    if author != _GOMLX_AUTHOR:
+        kwargs["search"] = "oQ"
+    return kwargs
+
+
 async def _fetch_families(authors: tuple[str, ...]) -> tuple[list[Family], bool]:
-    """List the authors' oQ builds and resolve each family. Returns (families, complete)."""
+    """List the authors' GoMLX and oQ builds and resolve each family."""
     api, endpoint = _get_hf_api()
     listings = await asyncio.gather(
         *(
@@ -893,13 +1062,7 @@ async def _fetch_families(authors: tuple[str, ...]) -> tuple[list[Family], bool]
                 asyncio.to_thread(
                     _list_models_stale_token_fallback,
                     api,
-                    {
-                        "author": author,
-                        "search": "oQ",
-                        "sort": "downloads",
-                        "limit": 1000,
-                        "expand": _LIST_EXPAND,
-                    },
+                    _list_kwargs_for_author(author),
                 ),
                 timeout=_HF_API_TIMEOUT,
             )
@@ -911,7 +1074,7 @@ async def _fetch_families(authors: tuple[str, ...]) -> tuple[list[Family], bool]
     failed: list[BaseException] = []
     for author, listing in zip(authors, listings):
         if isinstance(listing, BaseException):
-            logger.warning("Could not list oQ builds from %s: %s", author, listing)
+            logger.warning("Could not list model builds from %s: %s", author, listing)
             failed.append(listing)
         else:
             rows += listing[0]
@@ -922,7 +1085,7 @@ async def _fetch_families(authors: tuple[str, ...]) -> tuple[list[Family], bool]
     shared = [
         row.id
         for row in rows
-        if not row.id.startswith(f"{_CURATED_AUTHOR}/")
+        if not _is_curated_repo(row.id)
         and row.id not in _uploaders
         and parse_build_name(row.id) is not None
     ]
@@ -943,18 +1106,20 @@ async def _fetch_families(authors: tuple[str, ...]) -> tuple[list[Family], bool]
     groups: dict[str, list[tuple[Any, tuple]]] = {}
     for row in rows:
         if (
-            not row.id.startswith(f"{_CURATED_AUTHOR}/")
-            and _uploaders.get(row.id) != _CURATED_AUTHOR
+            not _is_curated_repo(row.id)
+            and _uploaders.get(row.id) not in _CURATED_AUTHORS
         ):
             continue
         parsed = parse_build_name(row.id)
-        if parsed is None or parsed[1] not in _RETENTION:
+        if parsed is None:
+            continue
+        if parsed.quant_family == "oq" and parsed.level not in _RETENTION:
             continue
         if _EXCLUDED_TAGS & set(getattr(row, "tags", None) or ()):
             continue
         if getattr(row, "pipeline_tag", None) not in _CHAT_PIPELINES:
             continue
-        groups.setdefault(parsed[0], []).append((row, parsed))
+        groups.setdefault(parsed.family, []).append((row, parsed))
 
     # Separate slots, so slow table reads do not hold back the family configs.
     config_slots = asyncio.Semaphore(_FAMILY_FETCH_CONCURRENCY)
@@ -1071,7 +1236,11 @@ async def recommendations(memory_settings: Any) -> dict:
     now = scenarios["now"]
     static = _static_ceiling(memory, memory.tier)
     sections = build_sections(
-        families, scenarios, device["bandwidth_gbps"], device["prefers_fp16"]
+        families,
+        scenarios,
+        device["bandwidth_gbps"],
+        device["prefers_fp16"],
+        prefer_nax=device["supports_nax"],
     )
     metal_binds = memory.guard_enabled and 0 < now.metal_cap < static
     return {

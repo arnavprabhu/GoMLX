@@ -650,6 +650,179 @@ class TestCatalog:
         again, _, stale = await rec.load_families()
         assert again == families and stale
 
+    @pytest.mark.asyncio
+    async def test_fetch_includes_arnavprabhu_gomlx_checkpoints(self, monkeypatch):
+        dense = {"num_hidden_layers": 16, "num_key_value_heads": 4, "head_dim": 64}
+        rows = [
+            row("arnavprabhu/Qwen4-35B-A3B-GoMLX-W8S-Q4", downloads=120, total=35e9),
+            row("arnavprabhu/LFM3-1.7B-GoMLX-W6S", downloads=80, total=1.7e9),
+            row("arnavprabhu/LFM3-1.7B-GoMLX-W8S", downloads=60, total=1.7e9),
+            row("arnavprabhu/LFM3-1.7B-GoMLX-Hybrid-W6-W4", downloads=40, total=1.7e9),
+            row("Jundot/Qwen3.8-27B-oQ4e-mtp", downloads=500, total=27e9),
+        ]
+        sizes = {
+            "arnavprabhu/Qwen4-35B-A3B-GoMLX-W8S-Q4": int(35.1e9),
+            "arnavprabhu/LFM3-1.7B-GoMLX-W6S": int(1.65e9),
+            "arnavprabhu/LFM3-1.7B-GoMLX-W8S": int(2.01e9),
+            "arnavprabhu/LFM3-1.7B-GoMLX-Hybrid-W6-W4": int(1.39e9),
+            "Jundot/Qwen3.8-27B-oQ4e-mtp": int(16.97e9),
+        }
+        facts = {r.id: {"config": dense, "model_type": "qwen3_5"} for r in rows}
+        self._patch_hub(monkeypatch, rows, sizes, facts)
+
+        families, complete = await rec._fetch_families(rec.RECOMMENDATION_AUTHORS)
+
+        assert complete
+        by_name = {f.name: f for f in families}
+        assert {"Qwen4-35B-A3B", "LFM3-1.7B", "Qwen3.8-27B"} == set(by_name)
+        lfm = by_name["LFM3-1.7B"]
+        assert {b.quant_label for b in lfm.builds} == {"W6S", "W8S", "Hybrid-W6-W4"}
+        assert all(b.quant_family == "gomlx" and b.nax for b in lfm.builds)
+
+
+class TestGoMLXSupport:
+    @pytest.mark.parametrize(
+        "repo_id, expected_family, expected_label, expected_family_kind, expected_nax",
+        [
+            (
+                "arnavprabhu/Qwen4-35B-A3B-GoMLX-W8S-Q4",
+                "Qwen4-35B-A3B",
+                "W8S-Q4",
+                "gomlx",
+                True,
+            ),
+            (
+                "arnavprabhu/LFM3-1.7B-GoMLX-W6S",
+                "LFM3-1.7B",
+                "W6S",
+                "gomlx",
+                True,
+            ),
+            (
+                "arnavprabhu/LFM3-1.7B-GoMLX-W8S",
+                "LFM3-1.7B",
+                "W8S",
+                "gomlx",
+                True,
+            ),
+            (
+                "arnavprabhu/LFM3-1.7B-GoMLX-Hybrid-W6-W4",
+                "LFM3-1.7B",
+                "Hybrid-W6-W4",
+                "gomlx",
+                True,
+            ),
+            (
+                "arnavprabhu/Demo-7B-GoMLX-W4S",
+                "Demo-7B",
+                "W4S",
+                "gomlx",
+                True,
+            ),
+            (
+                "Jundot/Qwen3.8-27B-oQ4e-mtp",
+                "Qwen3.8-27B",
+                "oQ4e",
+                "oq",
+                False,
+            ),
+            (
+                "Jundot/Qwen3.8-27B-oQ3.5e-fp16-mtp",
+                "Qwen3.8-27B",
+                "oQ3.5e",
+                "oq",
+                False,
+            ),
+        ],
+    )
+    def test_parse_build_name_gomlx_and_oq(
+        self,
+        repo_id,
+        expected_family,
+        expected_label,
+        expected_family_kind,
+        expected_nax,
+    ):
+        parsed = rec.parse_build_name(repo_id)
+        assert parsed is not None
+        assert parsed.family == expected_family
+        assert parsed.quant_label == expected_label
+        assert parsed.quant_family == expected_family_kind
+        assert parsed.nax is expected_nax
+
+    @pytest.mark.parametrize(
+        "chip, expected_bw, expected_nax",
+        [
+            ("Apple M5", 153, True),
+            ("Apple M5 Pro", 307, True),
+            ("Apple M5 Max", 614, True),
+            ("Apple M5 Ultra", 1228, True),
+            ("Apple M6", 170, True),
+            ("Apple M6 Pro", 341, True),
+            ("Apple M6 Max", 682, True),
+            ("Apple M6 Ultra", 1365, True),
+            ("Apple M4 Max", 546, False),
+            ("Apple M7 Pro", 340, True),
+        ],
+    )
+    def test_device_info_m5_m6_bandwidth_and_nax(
+        self, monkeypatch, chip, expected_bw, expected_nax
+    ):
+        monkeypatch.setattr(rec, "get_chip_name", lambda: chip)
+        monkeypatch.setattr(rec, "_gpu_cores", lambda: 20)
+        monkeypatch.setattr(rec, "get_apple_gpu_generation", lambda: 0)
+        monkeypatch.setattr(omlx.settings, "get_system_memory", lambda: 64 * GiB)
+
+        info = rec.device_info()
+        assert info["bandwidth_gbps"] == expected_bw
+        assert info["supports_nax"] is expected_nax
+
+    def test_nax_priority_and_serialized_quant_fields(self, monkeypatch):
+        gomlx_build = Build(
+            "arnavprabhu/Qwen4-35B-A3B-GoMLX-W8S-Q4",
+            4.0,
+            False,
+            False,
+            int(21.0e9),
+            quant_label="W8S-Q4",
+            quant_family="gomlx",
+            nax=True,
+            retention=0.97,
+        )
+        oq_build = Build(
+            "Jundot/Qwen4-35B-A3B-oQ4e",
+            4.0,
+            False,
+            False,
+            int(21.0e9),
+            quant_label="oQ4e",
+            quant_family="oq",
+            nax=False,
+        )
+        family = Family(
+            name="Qwen4-35B-A3B",
+            model_type="qwen3_5_moe",
+            total_params=int(35e9),
+            active_params=int(3e9),
+            kv_bytes_per_token=20 * 1024,
+            kv_fixed_bytes=0,
+            max_context=262144,
+            vision=True,
+            audio=False,
+            downloads=100,
+            builds=(oq_build, gomlx_build),
+        )
+        scenarios = rec.memory_scenarios(mac(monkeypatch, 64))
+        sections = rec.build_sections(
+            [family], scenarios, bandwidth_gbps=307, prefer_fp16=False, prefer_nax=True
+        )
+        top = sections["best"][0]
+        assert top["repo_id"] == "arnavprabhu/Qwen4-35B-A3B-GoMLX-W8S-Q4"
+        assert top["quant_label"] == "W8S-Q4"
+        assert top["quant_family"] == "gomlx"
+        assert top["nax"] is True
+        assert top["level"] == 4.0
+
 
 class TestUsableMemoryBudgetSerialization:
     def test_active_memory_budget_reports_metal_and_static_binding(self, monkeypatch):

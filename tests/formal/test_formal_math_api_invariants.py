@@ -553,6 +553,64 @@ def test_inv_q23_full_h_scale_refit_and_knapsack_budget_invariants():
     assert_unsat(s2, "INV-Q23-knapsack-budget")
 
 
+def test_inv_q24_direct_gptaq_foldable_norm_and_multistep_knapsack():
+    """INV-Q24: Direct-gradient GPTAQ monotonicity, foldable RMSNorm equivalence, and multi-step knapsack."""
+    # (a) Direct-gradient asymmetric GPTAQ CD step monotonicity:
+    # For f(D) = Tr(D H D^T) - 2 Tr(D R^T) with gradient r = D H - R,
+    # a single coordinate update D_j -> D_j + delta changes f by delta * (H_jj * delta + 2 * r_j).
+    # Accepting iff d_obj < 0 strictly lowers f(D) without inverting H.
+    s = z3.Solver()
+    d0, delta, h_jj, rhs_j = z3.Reals("d0 delta h_jj rhs_j")
+    s.add(h_jj > 0)
+    f_before = h_jj * d0 * d0 - 2 * rhs_j * d0
+    r_j = h_jj * d0 - rhs_j
+    f_after = h_jj * (d0 + delta) * (d0 + delta) - 2 * rhs_j * (d0 + delta)
+    d_obj = delta * (h_jj * delta + 2 * r_j)
+    # Prove exact algebraic equality of d_obj and strict descent when d_obj < 0.
+    s.add(
+        z3.Or(
+            f_after - f_before != d_obj,
+            z3.And(d_obj < 0, f_after >= f_before),
+        )
+    )
+    assert_unsat(s, "INV-Q24-direct-gptaq-mono")
+
+    # (b) Foldable RMSNorm diagonal scaling exactness:
+    # For any s in [0.25, 4.0], (W * s) * ((gamma / s) * x_hat) == W * (gamma * x_hat).
+    s2 = z3.Solver()
+    w, gamma, x_hat, scale = z3.Reals("w gamma x_hat scale")
+    s2.add(scale >= z3.Q(1, 4), scale <= 4)
+    lhs = (w * scale) * ((gamma / scale) * x_hat)
+    rhs = w * (gamma * x_hat)
+    s2.add(lhs != rhs)
+    assert_unsat(s2, "INV-Q24-foldable-norm-equiv")
+
+    # (c) Multi-step rate-distortion knapsack (4->6, 6->8, and direct 4->8) budget conservation:
+    s3 = z3.Solver()
+    used, elems, budget, cur_b, step_bits = z3.Ints("used elems budget cur_b step_bits")
+    s3.add(
+        used >= 0,
+        budget >= 0,
+        used <= budget,
+        elems > 0,
+        elems % 128 == 0,
+        z3.Or(cur_b == 4, cur_b == 6, cur_b == 8),
+        z3.Or(step_bits == 2, step_bits == 4),
+    )
+    cost = (elems * step_bits) / 8
+    can_upgrade = z3.And(cur_b + step_bits <= 8, used + cost <= budget)
+    next_b = z3.If(can_upgrade, cur_b + step_bits, cur_b)
+    next_used = z3.If(can_upgrade, used + cost, used)
+    s3.add(
+        z3.Or(
+            next_used > budget,
+            next_used < 0,
+            z3.Not(z3.Or(next_b == 4, next_b == 6, next_b == 8)),
+        )
+    )
+    assert_unsat(s3, "INV-Q24-multistep-knapsack-budget")
+
+
 def test_inv_q6_affine_twos_complement_sign_extension_bijectivity():
     """INV-Q6: ((uint32(c) & mask) ^ sign) - sign == c for 4-bit and 8-bit affine codes."""
     for bits in (4, 8):
@@ -1523,3 +1581,179 @@ def test_inv_a17_reasoning_effort_harmony_normalization():
     )
     s.add(violation)
     assert_unsat(s, "INV-A17")
+
+
+def test_inv_q25_v4_nonuniform_and_vq_bitpacking_bijectivity():
+    """INV-Q25: W2N, W3N, W5N, W2V8, W25V4, W3V4 pack <-> Metal decode bijectivity."""
+    # 1. W2N (bits=2): 16 codes in [0, 3] -> 1 uint32 + SWAR LUT {-10, -3, 3, 10}
+    s2 = z3.Solver()
+    u2 = [z3.BitVec(f"u2_{i}", 32) for i in range(16)]
+    for x in u2:
+        s2.add(z3.ULE(x, 3))
+    b2 = [u2[c] | (u2[4 + c] << 2) | (u2[8 + c] << 4) | (u2[12 + c] << 6) for c in range(4)]
+    w0_2 = b2[0] | (b2[1] << 8) | (b2[2] << 16) | (b2[3] << 24)
+    lut2 = [z3.BitVecVal(v, 32) for v in (-10, -3, 3, 10)]
+    mismatches_2 = []
+    for t in range(4):
+        packed = z3.LShR(w0_2, 2 * t) & 0x03030303
+        shifted = (packed * 7) - (z3.LShR(packed, 1) & 0x01010101)
+        for c in range(4):
+            dec = z3.SignExt(24, z3.Extract(8 * c + 7, 8 * c, shifted)) - 10
+            orig = u2[4 * t + c]
+            expected = z3.If(
+                orig == 0,
+                lut2[0],
+                z3.If(orig == 1, lut2[1], z3.If(orig == 2, lut2[2], lut2[3])),
+            )
+            mismatches_2.append(dec != expected)
+    s2.add(z3.Or(*mismatches_2))
+    assert_unsat(s2, "INV-Q25-W2N")
+
+    # 2. W3N (bits=3): 32 codes in [0, 7] -> 3 uint32 words (w0, w1, w2)
+    s3 = z3.Solver()
+    u3 = [z3.BitVec(f"u3_{i}", 32) for i in range(32)]
+    for x in u3:
+        s3.add(z3.ULE(x, 7))
+    lo3 = [x & 3 for x in u3]
+    hi3 = [z3.LShR(x, 2) & 1 for x in u3]
+    b0_3 = [lo3[c] | (lo3[4 + c] << 2) | (lo3[8 + c] << 4) | (lo3[12 + c] << 6) for c in range(4)]
+    b1_3 = [
+        lo3[16 + c] | (lo3[20 + c] << 2) | (lo3[24 + c] << 4) | (lo3[28 + c] << 6)
+        for c in range(4)
+    ]
+    b2_3 = [
+        hi3[c]
+        | (hi3[4 + c] << 1)
+        | (hi3[8 + c] << 2)
+        | (hi3[12 + c] << 3)
+        | (hi3[16 + c] << 4)
+        | (hi3[20 + c] << 5)
+        | (hi3[24 + c] << 6)
+        | (hi3[28 + c] << 7)
+        for c in range(4)
+    ]
+    w0_3 = b0_3[0] | (b0_3[1] << 8) | (b0_3[2] << 16) | (b0_3[3] << 24)
+    w1_3 = b1_3[0] | (b1_3[1] << 8) | (b1_3[2] << 16) | (b1_3[3] << 24)
+    w2_3 = b2_3[0] | (b2_3[1] << 8) | (b2_3[2] << 16) | (b2_3[3] << 24)
+    mismatches_3 = []
+    for odd in range(2):
+        wl = w0_3 if odd == 0 else w1_3
+        for t in range(4):
+            lo = z3.LShR(wl, 2 * t) & 0x03030303
+            hi = (z3.LShR(w2_3, odd * 4 + t) & 0x01010101) << 2
+            comb = lo | hi
+            for c in range(4):
+                dec = z3.ZeroExt(24, z3.Extract(8 * c + 7, 8 * c, comb))
+                mismatches_3.append(dec != u3[odd * 16 + 4 * t + c])
+    s3.add(z3.Or(*mismatches_3))
+    assert_unsat(s3, "INV-Q25-W3N")
+
+    # 3. W5N (bits=5): 32 codes in [0, 31] -> 5 uint32 words (w0..w4)
+    s5 = z3.Solver()
+    u5 = [z3.BitVec(f"u5_{i}", 32) for i in range(32)]
+    for x in u5:
+        s5.add(z3.ULE(x, 31))
+    lo5 = [x & 0xF for x in u5]
+    hi5 = [z3.LShR(x, 4) & 1 for x in u5]
+    b0_5 = [lo5[c] | (lo5[4 + c] << 4) for c in range(4)]
+    b1_5 = [lo5[8 + c] | (lo5[12 + c] << 4) for c in range(4)]
+    b2_5 = [lo5[16 + c] | (lo5[20 + c] << 4) for c in range(4)]
+    b3_5 = [lo5[24 + c] | (lo5[28 + c] << 4) for c in range(4)]
+    b4_5 = [
+        hi5[c]
+        | (hi5[4 + c] << 1)
+        | (hi5[8 + c] << 2)
+        | (hi5[12 + c] << 3)
+        | (hi5[16 + c] << 4)
+        | (hi5[20 + c] << 5)
+        | (hi5[24 + c] << 6)
+        | (hi5[28 + c] << 7)
+        for c in range(4)
+    ]
+    ws5 = [
+        b[0] | (b[1] << 8) | (b[2] << 16) | (b[3] << 24)
+        for b in (b0_5, b1_5, b2_5, b3_5, b4_5)
+    ]
+    mismatches_5 = []
+    for odd in range(2):
+        for t in range(4):
+            wp = ws5[odd * 2 + (0 if t < 2 else 1)]
+            lo = z3.LShR(wp, 4 * (t & 1)) & 0x0F0F0F0F
+            hi = (z3.LShR(ws5[4], odd * 4 + t) & 0x01010101) << 4
+            comb = lo | hi
+            for c in range(4):
+                dec = z3.ZeroExt(24, z3.Extract(8 * c + 7, 8 * c, comb))
+                mismatches_5.append(dec != u5[odd * 16 + 4 * t + c])
+    s5.add(z3.Or(*mismatches_5))
+    assert_unsat(s5, "INV-Q25-W5N")
+
+    # 4. W2V8 (bits=22): 2 octets (idx in [0,255], sgn in [0,255]) -> 1 uint32
+    sv22 = z3.Solver()
+    i22 = [z3.BitVec(f"i22_{k}", 32) for k in range(2)]
+    g22 = [z3.BitVec(f"g22_{k}", 32) for k in range(2)]
+    for k in range(2):
+        sv22.add(z3.ULE(i22[k], 255), z3.ULE(g22[k], 255))
+    w22 = (i22[0] | (g22[0] << 8)) | ((i22[1] | (g22[1] << 8)) << 16)
+    mm22 = []
+    for t in range(4):
+        oct16 = (w22 & 0xFFFF) if t < 2 else z3.LShR(w22, 16)
+        d_idx = oct16 & 0xFF
+        d_sgn = z3.LShR(oct16, 8 + 4 * (t & 1)) & 0xF
+        mm22.append(d_idx != i22[t >> 1])
+        mm22.append(d_sgn != (z3.LShR(g22[t >> 1], 4 * (t & 1)) & 0xF))
+    sv22.add(z3.Or(*mm22))
+    assert_unsat(sv22, "INV-Q25-W2V8")
+
+    # 5. W25V4 (bits=25): 16 quads (idx in [0,63], sgn in [0,15]) -> 5 uint32 words
+    sv25 = z3.Solver()
+    i25 = [z3.BitVec(f"i25_{k}", 32) for k in range(16)]
+    g25 = [z3.BitVec(f"g25_{k}", 32) for k in range(16)]
+    for k in range(16):
+        sv25.add(z3.ULE(i25[k], 63), z3.ULE(g25[k], 15))
+    w_runs = []
+    hi_bytes = []
+    for rx in range(4):
+        bs = [i25[rx * 4 + t] | ((g25[rx * 4 + t] & 3) << 6) for t in range(4)]
+        w_runs.append(bs[0] | (bs[1] << 8) | (bs[2] << 16) | (bs[3] << 24))
+        h2 = [z3.LShR(g25[rx * 4 + t], 2) & 3 for t in range(4)]
+        hi_bytes.append(h2[0] | (h2[1] << 2) | (h2[2] << 4) | (h2[3] << 6))
+    w_hi25 = hi_bytes[0] | (hi_bytes[1] << 8) | (hi_bytes[2] << 16) | (hi_bytes[3] << 24)
+    mm25 = []
+    for rx in range(4):
+        for t in range(4):
+            bv = z3.LShR(w_runs[rx], 8 * t) & 0xFF
+            d_idx = bv & 63
+            d_sgn = z3.LShR(bv, 6) | ((z3.LShR(w_hi25, rx * 8 + 2 * t) & 3) << 2)
+            mm25.append(d_idx != i25[rx * 4 + t])
+            mm25.append(d_sgn != g25[rx * 4 + t])
+    sv25.add(z3.Or(*mm25))
+    assert_unsat(sv25, "INV-Q25-W25V4")
+
+    # 6. W3V4 (bits=23): 8 quads (idx in [0,255], sgn in [0,15]) -> 3 uint32 words
+    sv23 = z3.Solver()
+    i23 = [z3.BitVec(f"i23_{k}", 32) for k in range(8)]
+    g23 = [z3.BitVec(f"g23_{k}", 32) for k in range(8)]
+    for k in range(8):
+        sv23.add(z3.ULE(i23[k], 255), z3.ULE(g23[k], 15))
+    w0_23 = i23[0] | (i23[1] << 8) | (i23[2] << 16) | (i23[3] << 24)
+    w1_23 = i23[4] | (i23[5] << 8) | (i23[6] << 16) | (i23[7] << 24)
+    w2_23 = (
+        g23[0]
+        | (g23[1] << 4)
+        | (g23[2] << 8)
+        | (g23[3] << 12)
+        | (g23[4] << 16)
+        | (g23[5] << 20)
+        | (g23[6] << 24)
+        | (g23[7] << 28)
+    )
+    mm23 = []
+    for odd in range(2):
+        w_idx = w0_23 if odd == 0 else w1_23
+        for t in range(4):
+            d_idx = z3.LShR(w_idx, 8 * t) & 0xFF
+            d_sgn = z3.LShR(w2_23, odd * 16 + 4 * t) & 0xF
+            mm23.append(d_idx != i23[odd * 4 + t])
+            mm23.append(d_sgn != g23[odd * 4 + t])
+    sv23.add(z3.Or(*mm23))
+    assert_unsat(sv23, "INV-Q25-W3V4")

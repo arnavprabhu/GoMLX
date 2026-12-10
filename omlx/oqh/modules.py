@@ -15,7 +15,6 @@ import weakref
 
 import mlx.core as mx
 import mlx.nn as nn
-from mlx_vlm.speculative.ops.linear import _target_verify_linear
 
 from ..custom_kernels.oqh import fast
 from ..patches import m5_gather_qmm
@@ -332,7 +331,12 @@ class OqhAffineLinear(_Rotating):
     def matmul_rotated(self, x: mx.array) -> mx.array:
         ql = self._affine()
         # Row-exact forwards give verify rows the one-row affine arithmetic.
-        y = _target_verify_linear(ql, x) if _EXACT.depth else ql(x)
+        if _EXACT.depth:
+            from mlx_vlm.speculative.ops.linear import _target_verify_linear
+
+            y = _target_verify_linear(ql, x)
+        else:
+            y = ql(x)
         if "bias" in self:
             y = y + self["bias"]
         return y
