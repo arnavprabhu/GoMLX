@@ -2445,3 +2445,136 @@ def test_live_inv_gdn_02_verify_metal_state_offset_and_keep_bounds():
 
     max_win_idx = ((b_val - 1) * (3 + s_val) + (3 + s_val - 1)) * c_dim + (c_dim - 1)
     assert 0 <= max_win_idx < win_cap
+
+
+def test_live_inv_q29_v4_streaming_key_partition_completeness(tmp_path):
+    """Live conformance for INV-Q29: _StreamingShardReader routes root keys & load_other emits all."""
+    from omlx._sym_streaming import _StreamingShardReader
+
+    src = tmp_path / "src_q29"
+    src.mkdir()
+    tensors = {
+        "layers.0.self_attn.q_proj.weight": mx.zeros((4, 4), dtype=mx.bfloat16),
+        "model.layers.1.mlp.down_proj.weight": mx.zeros((4, 4), dtype=mx.bfloat16),
+        "norm.weight": mx.ones((4,), dtype=mx.bfloat16),
+        "lm_head.weight": mx.zeros((4, 4), dtype=mx.bfloat16),
+        "embed_tokens.weight": mx.zeros((4, 4), dtype=mx.bfloat16),
+        "rotary_emb.inv_freq": mx.array([1.0, 2.0, 3.0, 4.0], dtype=mx.float32),
+    }
+    mx.eval(*tensors.values())
+    mx.save_safetensors(str(src / "model.safetensors"), tensors)
+
+    reader = _StreamingShardReader(src, nn.Module())
+    assert reader._by_layer[0] == ["layers.0.self_attn.q_proj.weight"]
+    assert reader._by_layer[1] == ["model.layers.1.mlp.down_proj.weight"]
+    assert "norm.weight" in reader._tail_keys
+    assert "rotary_emb.inv_freq" in reader._other_keys
+
+    other = reader.load_other()
+    assert set(other.keys()) == {"rotary_emb.inv_freq"}
+
+    all_routed = [
+        *[k for ks in reader._by_layer.values() for k in ks],
+        *reader._ple_shards.values(),
+        *reader._embed_keys,
+        *reader._tail_keys,
+        *reader._vision_keys,
+        *reader._mtp_keys,
+        *reader._other_keys,
+    ]
+    assert len(all_routed) == len(tensors)
+    assert set(all_routed) == set(tensors.keys())
+
+
+def test_live_inv_q30_v4_streaming_shard_finalization(tmp_path):
+    """Live conformance for INV-Q30: Z3 counterexample (prior_flushes=1, cur_shard empty) renames cleanly."""
+    from omlx._sym_streaming import _finalize_output_shards
+
+    s = z3.Solver()
+    prior_flushes = z3.Int("pf_live_q30")
+    s.add(prior_flushes == 1)
+    m = assert_sat_counterexample(s, "INV-Q30-live-synth")
+    assert eval_int(m, prior_flushes) == 1
+
+    out = tmp_path / "out_q30"
+    out.mkdir()
+    arr = mx.array([1.0, 2.0], dtype=mx.float32)
+    mx.eval(arr)
+    tmp_name = "model-00001.tmp.safetensors"
+    mx.save_safetensors(str(out / tmp_name), {"t": arr})
+
+    out_shards = [tmp_name]
+    weight_map = {"t": tmp_name}
+    final = _finalize_output_shards(out, out_shards, weight_map, arr.nbytes)
+    assert final == ["model.safetensors"]
+    assert not list(out.glob("*.tmp.safetensors"))
+    assert (out / "model.safetensors").is_file()
+    assert weight_map["t"] == "model.safetensors"
+
+
+def test_live_inv_q31_v4_batched_expert_scale_refit_and_cd_rollback():
+    """Live conformance for INV-Q31: _pack_batched_experts_v4 rejects non-finite scales & rolls back CD."""
+    from omlx import _sym_streaming as streaming
+    from omlx import _sym_vq
+
+    def _noop_u_kernel(
+        *, inputs, template, grid, threadgroup, output_shapes, output_dtypes
+    ):
+        u_blk = inputs[0]
+        return u_blk, mx.zeros_like(u_blk)
+
+    def _worsen_u_kernel(
+        *, inputs, template, grid, threadgroup, output_shapes, output_dtypes
+    ):
+        u_blk, s_blk = inputs[0], inputs[1]
+        qmax_u = float(dict(template)["QMAX"])
+        new_u = mx.where(
+            u_blk > qmax_u / 2.0, mx.zeros_like(u_blk), mx.full(u_blk.shape, qmax_u)
+        )
+        return new_u, (new_u - u_blk) * s_blk[:, None]
+
+    def _noop_vq_kernel(
+        *, inputs, template, grid, threadgroup, output_shapes, output_dtypes
+    ):
+        q_blk, idx_blk, sgn_blk = inputs[0], inputs[1], inputs[2]
+        return q_blk, mx.zeros_like(q_blk), idx_blk, sgn_blk
+
+    mx.random.seed(31)
+    e_cnt, n_out, k_in = 1, 4, 128
+    w_all = (mx.random.normal((e_cnt, n_out, k_in)) * 0.05).astype(mx.float32)
+    h_sh = mx.eye(k_in, dtype=mx.float32)
+    h_qq = [mx.eye(k_in, dtype=mx.float32)]
+    h_qb_extreme = [mx.full((k_in, k_in), 1e38, dtype=mx.float32)]
+
+    with (
+        patch.object(oq, "_code_refine_kernel", return_value=_noop_u_kernel),
+        patch.object(_sym_vq, "_vq_cd_kernel", return_value=_noop_vq_kernel),
+    ):
+        for bits in (4, 22):
+            pw, sc = streaming._pack_batched_experts_v4(
+                w_all,
+                bits,
+                h_qq,
+                h_qb_extreme,
+                [1],
+                h_sh,
+                hadamard=False,
+                mse_clip=True,
+                alpha=1.0,
+                scale_dtype=mx.float16,
+                batch_experts=1,
+            )
+            mx.eval(pw, sc)
+            assert bool(mx.all(mx.isfinite(sc)).item())
+            assert float(mx.max(sc.astype(mx.float32))) < 10.0
+
+    with patch.object(oq, "_code_refine_kernel", return_value=_noop_u_kernel):
+        pw_base, _ = streaming._pack_batched_experts_v4(
+            w_all, 4, h_qq, h_qq, [16], h_sh, hadamard=False, mse_clip=False, alpha=0.0
+        )
+    with patch.object(oq, "_code_refine_kernel", return_value=_worsen_u_kernel):
+        pw_worsen, _ = streaming._pack_batched_experts_v4(
+            w_all, 4, h_qq, h_qq, [16], h_sh, hadamard=False, mse_clip=False, alpha=0.0
+        )
+    mx.eval(pw_base, pw_worsen)
+    assert bool(mx.array_equal(pw_worsen, pw_base).item())

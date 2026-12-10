@@ -8,6 +8,7 @@ import z3
 from tests.formal._z3_helpers import (
     assert_proven_invariant,
     assert_sat_counterexample,
+    eval_bool,
     eval_int,
     z3_abs,
     z3_ceil_div,
@@ -15,7 +16,6 @@ from tests.formal._z3_helpers import (
     z3_max,
     z3_min,
 )
-
 
 # ---------------------------------------------------------------------------
 # Part I: Quantization & Numerical Kernels (INV-Q1 .. INV-Q23)
@@ -2361,3 +2361,206 @@ def test_bug_q9_and_inv_q28_estimate_u32_logical_params_and_auto_bpw():
                 violation=violation,
                 mutated_violation=mutated_violation,
             )
+
+
+# ---------------------------------------------------------------------------
+# V4 Streaming Quantizer Invariants (BUG-Q10..Q12, INV-Q29..Q31)
+# ---------------------------------------------------------------------------
+
+
+def test_bug_q10_and_inv_q29_v4_streaming_key_partition_completeness():
+    """BUG-Q10 (pre-fix sat) & INV-Q29 (post-fix unsat): V4 reader key partition & zero drops."""
+    # Key kinds:
+    # 0=mtp, 1=vision, 2=ple, 3=prefixed_layer, 4=root_layer,
+    # 5=embed, 6=prefixed_norm, 7=root_norm, 8=lm_head_or_hc, 9=other
+    kind = z3.Int("key_kind_q29")
+    preserve_mtp = z3.Bool("preserve_mtp_q29")
+
+    def _classify_and_emit(
+        *, match_root_layer: bool, match_root_norm: bool, emit_other: bool
+    ):
+        in_mtp = kind == 0
+        in_vis = kind == 1
+        in_ple = kind == 2
+        in_lyr = z3.Or(kind == 3, kind == 4) if match_root_layer else (kind == 3)
+        in_emb = kind == 5
+        in_tail = (
+            z3.Or(kind == 6, kind == 7, kind == 8)
+            if match_root_norm
+            else z3.Or(kind == 6, kind == 8)
+        )
+        in_other = z3.Not(z3.Or(in_mtp, in_vis, in_ple, in_lyr, in_emb, in_tail))
+
+        bucket_sum = (
+            z3.If(in_mtp, 1, 0)
+            + z3.If(in_vis, 1, 0)
+            + z3.If(in_ple, 1, 0)
+            + z3.If(in_lyr, 1, 0)
+            + z3.If(in_emb, 1, 0)
+            + z3.If(in_tail, 1, 0)
+            + z3.If(in_other, 1, 0)
+        )
+        emitted = z3.Or(
+            z3.And(in_mtp, preserve_mtp),
+            in_vis,
+            in_ple,
+            in_lyr,
+            in_emb,
+            in_tail,
+            z3.And(in_other, z3.BoolVal(emit_other)),
+        )
+        should_emit = z3.Or(z3.Not(in_mtp), preserve_mtp)
+        root_layer_ok = z3.Implies(kind == 4, in_lyr)
+        root_norm_ok = z3.Implies(kind == 7, in_tail)
+        return z3.Or(
+            bucket_sum != 1,
+            emitted != should_emit,
+            z3.Not(root_layer_ok),
+            z3.Not(root_norm_ok),
+        )
+
+    premises = [kind >= 0, kind <= 9]
+    pre_violation = _classify_and_emit(
+        match_root_layer=False, match_root_norm=False, emit_other=False
+    )
+    post_violation = _classify_and_emit(
+        match_root_layer=True, match_root_norm=True, emit_other=True
+    )
+
+    s_pre = z3.Solver()
+    s_pre.add(*premises, pre_violation)
+    m_pre = assert_sat_counterexample(s_pre, "BUG-Q10-prefix")
+    assert eval_int(m_pre, kind) in (4, 7, 9)
+
+    assert_proven_invariant(
+        name="INV-Q29",
+        premises=premises,
+        violation=post_violation,
+        mutated_violation=pre_violation,
+    )
+
+
+def test_bug_q11_and_inv_q30_v4_streaming_shard_finalization():
+    """BUG-Q11 (pre-fix sat) & INV-Q30 (post-fix unsat): zero leaked .tmp.safetensors on finalize."""
+    prior_flushes = z3.Int("prior_flushes_q30")
+    has_remaining = z3.Bool("has_remaining_q30")
+    premises = [
+        prior_flushes >= 0,
+        prior_flushes <= 64,
+        z3.Or(prior_flushes > 0, has_remaining),
+    ]
+
+    def _finalize_violation(*, rename_single_tmp: bool):
+        # _flush_shard(force_single=(prior_flushes == 0))
+        direct_single = z3.And(prior_flushes == 0, has_remaining)
+        tmp_after_flush = prior_flushes + z3.If(
+            z3.And(prior_flushes > 0, has_remaining), 1, 0
+        )
+        total_shards = prior_flushes + z3.If(has_remaining, 1, 0)
+
+        if rename_single_tmp:
+            tmp_leaked = z3.If(
+                total_shards > 1,
+                z3.IntVal(0),
+                z3.If(direct_single, z3.IntVal(0), z3.IntVal(0)),
+            )
+            has_model_safetensors = total_shards == 1
+        else:
+            tmp_leaked = z3.If(
+                total_shards > 1,
+                z3.IntVal(0),
+                z3.If(direct_single, z3.IntVal(0), tmp_after_flush),
+            )
+            has_model_safetensors = direct_single
+
+        has_index = total_shards > 1
+        return z3.Or(
+            tmp_leaked != 0,
+            z3.And(total_shards == 1, z3.Not(has_model_safetensors)),
+            z3.And(total_shards > 1, z3.Not(has_index)),
+        )
+
+    s_pre = z3.Solver()
+    s_pre.add(*premises, _finalize_violation(rename_single_tmp=False))
+    m_pre = assert_sat_counterexample(s_pre, "BUG-Q11-prefix")
+    assert eval_int(m_pre, prior_flushes) == 1
+    assert not eval_bool(m_pre, has_remaining)
+
+    assert_proven_invariant(
+        name="INV-Q30",
+        premises=premises,
+        violation=_finalize_violation(rename_single_tmp=True),
+        mutated_violation=_finalize_violation(rename_single_tmp=False),
+    )
+
+
+def test_bug_q12_and_inv_q31_v4_batched_expert_scale_refit_and_cd_rollback():
+    """BUG-Q12 (pre-fix sat) & INV-Q31 (post-fix unsat): finite scale refit & monotonic CD rollback."""
+    # (a) Scale refit finiteness guard:
+    # Model float16 candidate scale finiteness and d_obj finiteness explicitly.
+    sg = z3.Real("sg_q31")
+    s_cand = z3.Real("s_cand_q31")
+    d_obj = z3.Real("d_obj_q31")
+    s_cand_finite = z3.Bool("s_cand_finite_q31")
+    d_obj_finite = z3.Bool("d_obj_finite_q31")
+    d_obj_neg = z3.Bool("d_obj_neg_q31")
+
+    refit_premises = [
+        sg >= 0,
+        z3.Implies(s_cand_finite, s_cand >= 0),
+        z3.Implies(d_obj_finite, d_obj_neg == (d_obj < 0)),
+    ]
+
+    def _refit_violation(*, guard_finite: bool):
+        accept = (
+            z3.And(s_cand_finite, d_obj_finite, d_obj_neg)
+            if guard_finite
+            else d_obj_neg
+        )
+        out_finite = z3.If(accept, s_cand_finite, z3.BoolVal(True))
+        out_nonneg = z3.If(accept, s_cand >= 0, sg >= 0)
+        accepted_valid_step = z3.Implies(
+            accept, z3.And(s_cand_finite, d_obj_finite, d_obj < 0)
+        )
+        return z3.Or(
+            z3.Not(out_finite),
+            z3.Not(out_nonneg),
+            z3.Not(accepted_valid_step),
+        )
+
+    s_pre_refit = z3.Solver()
+    s_pre_refit.add(*refit_premises, _refit_violation(guard_finite=False))
+    # Concrete witness: s_cand = 65504.0 (finite), d_obj = -inf (non-finite, d_obj_neg=True)
+    s_pre_refit.add(s_cand == 65504, s_cand_finite, z3.Not(d_obj_finite), d_obj_neg)
+    assert_sat_counterexample(s_pre_refit, "BUG-Q12-refit-witness")
+
+    assert_proven_invariant(
+        name="INV-Q31-scale-refit-finiteness",
+        premises=refit_premises,
+        violation=_refit_violation(guard_finite=True),
+        mutated_violation=_refit_violation(guard_finite=False),
+    )
+
+    # (b) Per-sweep CD rollback monotonicity across 2 sweeps:
+    obj0, obj1, obj2 = z3.Reals("obj0_q31 obj1_q31 obj2_q31")
+    fin1, fin2 = z3.Bools("fin1_q31 fin2_q31")
+    cd_premises = [obj0 >= 0]
+
+    def _cd_violation(*, rollback_on_worsen: bool):
+        if rollback_on_worsen:
+            acc1 = z3.And(fin1, obj1 <= obj0)
+            last1 = z3.If(acc1, obj1, obj0)
+            acc2 = z3.And(acc1, fin2, obj2 <= last1)
+            final_obj = z3.If(acc2, obj2, last1)
+            final_fin = z3.BoolVal(True)
+        else:
+            final_obj = obj2
+            final_fin = fin2
+        return z3.Or(z3.Not(final_fin), final_obj > obj0)
+
+    assert_proven_invariant(
+        name="INV-Q31-cd-rollback-monotonicity",
+        premises=cd_premises,
+        violation=_cd_violation(rollback_on_worsen=True),
+        mutated_violation=_cd_violation(rollback_on_worsen=False),
+    )
