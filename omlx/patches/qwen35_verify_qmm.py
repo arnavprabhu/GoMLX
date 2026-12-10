@@ -79,13 +79,13 @@ import threading
 from functools import wraps
 
 from omlx.custom_kernels import nax_skinny_qmm
-from omlx.custom_kernels.nax import is_nax_available
 
 from . import m1_verify_mma, m1_verify_qmv
+from ._shared_metal import get_or_compile_kernel, nax_available
 
 logger = logging.getLogger(__name__)
 
-_KERNEL_CACHE: dict = {}
+_KERNELS: dict[str, object] = {}
 _ROUTE_ARMED = threading.local()
 
 _MSG_NSG = 8  # simdgroups per threadgroup for the msg (lm_head) kernel
@@ -157,9 +157,10 @@ def _fma_block(m: int, bits: int) -> str:
 def _build_msg_kernel(m: int, bits: int, group_size: int, dtype, nsg: int):
     import mlx.core as mx
 
-    key = ("msg", m, bits, group_size, dtype, nsg)
-    if key in _KERNEL_CACHE:
-        return _KERNEL_CACHE[key]
+    dtype_tag = {mx.bfloat16: "bf16", mx.float16: "fp16"}.get(dtype, "unk")
+    name = f"omlx_vk_m{m}_q{bits}_nsg{nsg}_gs{group_size}_{dtype_tag}"
+    if name in _KERNELS:
+        return _KERNELS[name]
 
     xloads = "\n            ".join(
         f"Vec8 v{r} = xv[({r} * K + k_base) / 8];" for r in range(m)
@@ -257,15 +258,13 @@ def _build_msg_kernel(m: int, bits: int, group_size: int, dtype, nsg: int):
         }}
     """
 
-    dtype_tag = {mx.bfloat16: "bf16", mx.float16: "fp16"}.get(dtype, "unk")
-    kernel = mx.fast.metal_kernel(
-        name=f"omlx_vk_m{m}_q{bits}_nsg{nsg}_gs{group_size}_{dtype_tag}",
-        input_names=["x", "w_q", "scales", "biases", "K_size", "N_size"],
-        output_names=["y"],
-        source=source,
+    return get_or_compile_kernel(
+        _KERNELS,
+        name,
+        ["x", "w_q", "scales", "biases", "K_size", "N_size"],
+        ["y"],
+        source,
     )
-    _KERNEL_CACHE[key] = kernel
-    return kernel
 
 
 # ---------------------------------------------------------------------------
@@ -338,9 +337,10 @@ def _pack_block(m: int, bits: int, sfx: str) -> str:
 def _build_ksplit_kernel(m: int, bits: int, group_size: int, dtype, *, k_parts: int):
     import mlx.core as mx
 
-    key = ("ksplit", m, bits, group_size, dtype, k_parts)
-    if key in _KERNEL_CACHE:
-        return _KERNEL_CACHE[key]
+    dtype_tag = {mx.bfloat16: "bf16", mx.float16: "fp16"}.get(dtype, "unk")
+    name = f"omlx_vk_ks_m{m}_q{bits}_kp{k_parts}_gs{group_size}_{dtype_tag}"
+    if name in _KERNELS:
+        return _KERNELS[name]
 
     n_acc = 4 * m
     loop = f"""
@@ -405,15 +405,13 @@ def _build_ksplit_kernel(m: int, bits: int, group_size: int, dtype, *, k_parts: 
         }}
     """
 
-    dtype_tag = {mx.bfloat16: "bf16", mx.float16: "fp16"}.get(dtype, "unk")
-    kernel = mx.fast.metal_kernel(
-        name=f"omlx_vk_ks_m{m}_q{bits}_kp{k_parts}_gs{group_size}_{dtype_tag}",
-        input_names=["x", "w_q", "scales", "biases", "K_size", "N_size"],
-        output_names=["y"],
-        source=source,
+    return get_or_compile_kernel(
+        _KERNELS,
+        name,
+        ["x", "w_q", "scales", "biases", "K_size", "N_size"],
+        ["y"],
+        source,
     )
-    _KERNEL_CACHE[key] = kernel
-    return kernel
 
 
 # ---------------------------------------------------------------------------
@@ -439,9 +437,10 @@ def _build_mma_kernel(
     """
     import mlx.core as mx
 
-    key = ("mma", row_tiles, int(k_val), group_size, dtype, bits)
-    if key in _KERNEL_CACHE:
-        return _KERNEL_CACHE[key]
+    dtype_tag = {mx.bfloat16: "bf16", mx.float16: "fp16"}.get(dtype, "unk")
+    name = f"omlx_vk_mma_rt{row_tiles}_k{int(k_val)}_q{bits}_gs{group_size}_{dtype_tag}"
+    if name in _KERNELS:
+        return _KERNELS[name]
 
     if bits == 4:
         # One uint32 holds the pack's eight nibbles.
@@ -565,16 +564,13 @@ def _build_mma_kernel(
         }}
     """
 
-    dtype_tag = {mx.bfloat16: "bf16", mx.float16: "fp16"}.get(dtype, "unk")
-    kernel = mx.fast.metal_kernel(
-        name=f"omlx_vk_mma_rt{row_tiles}_k{int(k_val)}_q{bits}_gs{group_size}_"
-        f"{dtype_tag}",
-        input_names=["x", "w_q", "scales", "biases", "N_size"],
-        output_names=["y"],
-        source=source,
+    return get_or_compile_kernel(
+        _KERNELS,
+        name,
+        ["x", "w_q", "scales", "biases", "N_size"],
+        ["y"],
+        source,
     )
-    _KERNEL_CACHE[key] = kernel
-    return kernel
 
 
 # ---------------------------------------------------------------------------
@@ -780,26 +776,22 @@ def _with_group_sums(source: str) -> str:
 
 
 def _build_sg8_kernel(mats: int = 1, sums: bool = False, half: bool = False):
-    import mlx.core as mx
+    name = (
+        f"omlx_vk_sg8_m{mats}"
+        + ("_xs" if sums else "")
+        + ("_fp16" if half else "")
+    )
+    inputs = ["x", "w_q", "scales", "biases"]
+    if mats == 2:
+        inputs += ["w_q2", "scales2", "biases2"]
+    if sums:
+        inputs.append("xs")
 
-    key = ("sg8", mats, sums, half)
-    if key not in _KERNEL_CACHE:
-        inputs = ["x", "w_q", "scales", "biases"]
-        if mats == 2:
-            inputs += ["w_q2", "scales2", "biases2"]
+    def _build_source() -> str:
         source = _sg8_source(mats, half)
-        if sums:
-            inputs.append("xs")
-            source = _with_group_sums(source)
-        _KERNEL_CACHE[key] = mx.fast.metal_kernel(
-            name=f"omlx_vk_sg8_m{mats}"
-            + ("_xs" if sums else "")
-            + ("_fp16" if half else ""),
-            input_names=inputs,
-            output_names=["y"],
-            source=source,
-        )
-    return _KERNEL_CACHE[key]
+        return _with_group_sums(source) if sums else source
+
+    return get_or_compile_kernel(_KERNELS, name, inputs, ["y"], _build_source)
 
 
 def _sg8_geometry(K: int, N: int) -> tuple[int, int]:
@@ -917,16 +909,16 @@ def group_sums(x):
     """Per-64 sums of a row-major ``(..., K)`` input, as ``(rows, K / 64)``."""
     import mlx.core as mx
 
-    if "group_sums" not in _KERNEL_CACHE:
-        _KERNEL_CACHE["group_sums"] = mx.fast.metal_kernel(
-            name="omlx_verify_group_sums",
-            input_names=["x"],
-            output_names=["xs"],
-            source=_GROUP_SUMS_SOURCE,
-        )
+    kernel = get_or_compile_kernel(
+        _KERNELS,
+        "omlx_verify_group_sums",
+        ["x"],
+        ["xs"],
+        _GROUP_SUMS_SOURCE,
+    )
     K = int(x.shape[-1])
     rows = x.size // K
-    (sums,) = _KERNEL_CACHE["group_sums"](
+    (sums,) = kernel(
         inputs=[x],
         template=[("T", x.dtype)],
         grid=(rows * K // 64, 1, 1),
@@ -973,7 +965,7 @@ def mma_eligible(M: int, K: int, N: int, bits: int, group_size: int, dtype) -> b
         and int(group_size) in (32, 64, 128)
         and dtype in (mx.bfloat16, mx.float16)
         # Above 24 rows stock qmm fills its 32-row tile and wins.
-        and 7 <= int(M) <= (_NAX_MMA_MAX_ROWS if is_nax_available() else 24)
+        and 7 <= int(M) <= (_NAX_MMA_MAX_ROWS if nax_available() else 24)
         and int(K) % (_MMA_BK * _MMA_NSG) == 0
         and int(N) % _MMA_BN == 0
         and int(N) >= _MIN_MMA_ROUTE_N
@@ -1236,24 +1228,29 @@ def vk_group_sg8(x2, linears, sums=None):
     if sums is not None and int(linears[0].group_size) != _SUM_GROUP:
         sums = None
     half = x2.dtype == mx.float16
-    key = ("sg8_group", ns, bits, sums is not None, half)
-    if key not in _KERNEL_CACHE:
-        inputs = ["x"]
-        for i in range(len(ns)):
-            inputs += [f"w{i}", f"s{i}", f"b{i}"]
+    name = (
+        "omlx_vk_sg8_group_"
+        + "_".join(f"{n}q{b}" for n, b in zip(ns, bits))
+        + ("_xs" if sums is not None else "")
+        + ("_fp16" if half else "")
+    )
+    inputs = ["x"]
+    for i in range(len(ns)):
+        inputs += [f"w{i}", f"s{i}", f"b{i}"]
+    if sums is not None:
+        inputs.append("xs")
+
+    def _build_source() -> str:
         source = _sg8_group_source(ns, bits, half)
-        if sums is not None:
-            inputs.append("xs")
-            source = _with_group_sums(source)
-        _KERNEL_CACHE[key] = mx.fast.metal_kernel(
-            name="omlx_vk_sg8_group_"
-            + "_".join(f"{n}q{b}" for n, b in zip(ns, bits))
-            + ("_xs" if sums is not None else "")
-            + ("_fp16" if half else ""),
-            input_names=inputs,
-            output_names=[f"y{i}" for i in range(len(ns))],
-            source=source,
-        )
+        return _with_group_sums(source) if sums is not None else source
+
+    kernel = get_or_compile_kernel(
+        _KERNELS,
+        name,
+        inputs,
+        [f"y{i}" for i in range(len(ns))],
+        _build_source,
+    )
     M = int(x2.shape[0])
     K = int(x2.shape[1])
     first = linears[0]
@@ -1262,7 +1259,7 @@ def vk_group_sg8(x2, linears, sums=None):
         args += [linear.weight, linear.scales, linear.biases]
     if sums is not None:
         args.append(sums)
-    return _KERNEL_CACHE[key](
+    return kernel(
         inputs=args,
         template=[
             ("T", x2.dtype),
@@ -1419,16 +1416,16 @@ def add_rms_norm(a, b, norm):
     separate MLX ops bit for bit, the sums are per 64 normed values."""
     import mlx.core as mx
 
-    if "add_rms" not in _KERNEL_CACHE:
-        _KERNEL_CACHE["add_rms"] = mx.fast.metal_kernel(
-            name="omlx_verify_add_rms",
-            input_names=["a", "b", "w", "eps"],
-            output_names=["s_out", "n_out", "xs_out"],
-            source=_ADD_RMS_SOURCE,
-        )
+    kernel = get_or_compile_kernel(
+        _KERNELS,
+        "omlx_verify_add_rms",
+        ["a", "b", "w", "eps"],
+        ["s_out", "n_out", "xs_out"],
+        _ADD_RMS_SOURCE,
+    )
     D = int(a.shape[-1])
     rows = a.size // D
-    return _KERNEL_CACHE["add_rms"](
+    return kernel(
         inputs=[a, b, norm.weight, mx.array([norm.eps], dtype=mx.float32)],
         template=[("T", a.dtype), ("D", D)],
         grid=(1024 * rows, 1, 1),
@@ -1564,7 +1561,7 @@ def skinny_eligible(M: int, K: int, N: int, bits: int, group_size: int, dtype) -
         and int(K) % 64 == 0
         and int(N) % 32 == 0
         and int(N) >= 1024
-        and is_nax_available()
+        and nax_available()
     ):
         return False
     return int(M) > _NAX_MMA_MAX_ROWS or mma_eligible(M, K, N, bits, group_size, dtype)
@@ -1577,7 +1574,7 @@ def _verify_route(rows: int, K: int, N: int, bits: int, group_size: int, dtype):
     if m1:
         return m1
     if sg8_eligible(rows, K, N, bits, group_size, dtype):
-        if rows < _SG8_SINGLE_MIN_ROWS_NAX and is_nax_available():
+        if rows < _SG8_SINGLE_MIN_ROWS_NAX and nax_available():
             return None
         return "sg8"
     if skinny_eligible(rows, K, N, bits, group_size, dtype):
@@ -1688,7 +1685,7 @@ def apply_verify_qmm_patch() -> bool:
     _QL_PATCHED = True
     logger.info(
         "MTP verify qmm patch applied (rows 2..6 split-K, 7..8 sg8, 9..24 mma%s%s)",
-        "; NAX: skinny 9..48" if is_nax_available() else "",
+        "; NAX: skinny 9..48" if nax_available() else "",
         "; M1: qmv 2..4 (6/8-bit 3..4), mma 5..16" if m1_verify_qmv.enabled() else "",
     )
     return True

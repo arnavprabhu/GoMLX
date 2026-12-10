@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from functools import lru_cache
+from functools import cache
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -18,7 +18,7 @@ from mlx_lm.models.switch_layers import (
     _scatter_unsort,
 )
 from omlx.custom_kernels.quant_matmul import fast as quant_fast
-from omlx.custom_kernels.nax import is_nax_available
+from omlx.patches._shared_metal import nax_available
 from omlx.patches.m5_gather_qmm import fused_gate_up_activation
 from omlx.patches.m5_gather_qmm_nax import split_affine_swiglu
 from omlx.patches.moe_routes import sort_routes
@@ -45,7 +45,7 @@ _NAX_STOCK_MIN_ROUTES = 1024
 
 
 def _nax_prefers_stock(num_routes: int) -> bool:
-    return num_routes >= _NAX_STOCK_MIN_ROUTES and is_nax_available()
+    return num_routes >= _NAX_STOCK_MIN_ROUTES and nax_available()
 
 
 def _sort_threshold(*projections) -> int:
@@ -80,7 +80,7 @@ def _gather_sort(x, indices):
     return x[row_map], indices, inv_order
 
 
-@lru_cache(maxsize=None)
+@cache
 def _mxfp4_block_builder(num_experts: int, bm: int):
     source = r"""
         const uint expert = thread_index_in_threadgroup;
