@@ -6664,9 +6664,6 @@ class Scheduler:
         drafter = _block_drafter_for(self.model)
         if drafter is None or getattr(request, "vlm_extra_keys_for_cache", None):
             return
-        observe = getattr(drafter, "observe_prompt_tokens", None)
-        if callable(observe):
-            observe(request.request_id, request.prompt_token_ids)
         if cached > max(len(request.prompt_token_ids) - drafter.window, 0):
             drafter.prepare_request(
                 request.request_id, request.prompt_token_ids, cached
