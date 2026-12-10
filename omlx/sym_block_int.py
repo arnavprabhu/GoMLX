@@ -3152,8 +3152,10 @@ def plan_sym_bits_by_sensitivity(
                 s = mx.where(amax > 0, amax / qmax, 0.0).astype(dt).astype(mx.float32)
             inv = mx.where(s > 0, 1.0 / mx.maximum(s, 1e-30), 0.0)
             q = mx.clip(mx.round(wf * inv[..., None]), qmin, qmax)
-            errs[b] = float(mx.sum(((wf - q * s[..., None]) ** 2) * h_diag).item()) / sig
-        sens[path] = (errs, rows * K)
+            errs[b] = (
+                float(mx.sum(((wf - q * s[..., None]) ** 2) * h_diag).item()) / sig
+            )
+        sens[path] = (errs, rows * k_in)
     return _solve_bit_knapsack(sens, target_bpw)
 
 
