@@ -24,10 +24,9 @@ from ..model_settings import (
     validate_ane_prefill,
 )
 from ..oqh.format import is_oqh_checkpoint
-from ..patches.mlx_lm_mtp import drafter_target
 from ..specprefill.draft import attach_specprefill_draft
-from ..speculative.dflash import attach_drafter, detach_drafter
-from ..utils.prefix_tokens import encode_prompt, prefix_token_cache_for
+from ..speculative.dflash import detach_drafter
+from ..utils.prefix_tokens import prefix_token_cache_for
 from ..utils.tokenizer import get_tokenizer_config, is_mimo_tool_template
 from .base import (
     GenerationOutput,
@@ -382,35 +381,6 @@ class BatchedEngine(_BatchedEngineBase):
         self._loaded = True
         logger.info(f"BatchedEngine loaded: {self._model_name}")
 
-    def _dflash_host(self) -> Any:
-        return getattr(self._model, "language_model", self._model)
-
-    def prepare_dflash_target(self) -> Any:
-        """Return the model a DFlash drafter binds to, ready for captures.
-
-        Plain-attention models without speculative rollback (Qwen3, Laguna)
-        gain layer captures and rollback here, before the drafter binds.
-        """
-        if not hasattr(self._dflash_host(), "rollback_speculative_cache"):
-            drafter_target.apply(self._dflash_host())
-        return self._model
-
-    def set_dflash_drafter(self, drafter: Any) -> None:
-        """Attach a DFlash block drafter to the Lightning MTP decode path."""
-        attach_drafter(self._dflash_host(), drafter)
-        self._dflash_drafter = drafter
-        logger.info(
-            "DFlash drafter attached to engine: %s (kind=%s, block=%d, layers=%s)",
-            self._model_name,
-            drafter.kind,
-            drafter.block_size,
-            drafter.target_layer_ids,
-        )
-
-    @property
-    def dflash_drafter(self) -> Any | None:
-        return self._dflash_drafter
-
     async def stop(self) -> None:
         """Stop the engine and cleanup resources."""
         cancelled = False
@@ -428,7 +398,7 @@ class BatchedEngine(_BatchedEngineBase):
         # depend on a later GC pass to reclaim the ANE allocation.
         self._release_ane_on_stop(self._model)
         if self._dflash_drafter is not None and self._model is not None:
-            detach_drafter(self._dflash_host())
+            detach_drafter(self._dflash_target_host())
         _clear_teardown_references(
             self,
             none_attrs=(
@@ -463,18 +433,10 @@ class BatchedEngine(_BatchedEngineBase):
             if tools and self.grammar_compiler is not None:
                 validate_tool_prefix(messages, tools, is_partial)
 
-    def count_chat_tokens(
-        self,
-        messages: list[dict[str, Any]],
-        tools: list[dict] | None = None,
-        chat_template_kwargs: dict[str, Any] | None = None,
-        is_partial: bool | None = None,
-    ) -> int:
-        """Count prompt tokens for chat messages after applying chat template."""
-        _, token_ids = self.prepare_chat_prompt(
-            messages, tools, chat_template_kwargs, is_partial
-        )
-        return len(token_ids)
+    def _prepare_chat_prompt_messages(
+        self, messages: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        return self._preprocess_messages(messages)
 
     async def tokenize_chat(
         self,
@@ -497,67 +459,15 @@ class BatchedEngine(_BatchedEngineBase):
         )
         return token_ids
 
-    def prepare_chat_prompt(
+    def _render_specprefill_non_system_prompt(
         self,
-        messages: list[dict[str, Any]],
-        tools: list[dict] | None = None,
-        chat_template_kwargs: dict[str, Any] | None = None,
-        is_partial: bool | None = None,
-        add_generation_prompt: bool | None = None,
-        add_special_tokens: bool | None = None,
-    ) -> tuple[str, list[int]]:
-        """Render and tokenize a chat prompt for reuse within one request."""
-        messages = self._preprocess_messages(messages)
-        template_tools = convert_tools_for_template(tools) if tools else None
-        prompt = self._apply_chat_template(
-            messages,
-            template_tools,
-            chat_template_kwargs=chat_template_kwargs,
-            is_partial=is_partial,
-            add_generation_prompt=add_generation_prompt,
-        )
-        if add_special_tokens is None:
-            return prompt, encode_prompt(
-                self._tokenizer, getattr(self, "_prefix_tokens", None), prompt
-            )
-        return prompt, list(
-            self._tokenizer.encode(prompt, add_special_tokens=add_special_tokens)
-        )
-
-    def _inject_specprefill_system_end(
-        self,
-        messages: list[dict[str, Any]],
-        prompt: str,
+        non_system: list[dict[str, Any]],
         template_tools: Any,
         ct_kwargs: dict[str, Any] | None,
-        kwargs: dict[str, Any],
-        full_prompt_token_count: int | None = None,
-    ) -> None:
-        """Compute the system-prompt token boundary and add it to ``kwargs``."""
-        enabled = kwargs.get("specprefill")
-        if enabled is None:
-            enabled = getattr(self._model_settings, "specprefill_enabled", False)
-        if not enabled:
-            return
-        non_system = [
-            m for m in messages if m.get("role") not in ("system", "developer")
-        ]
-        if len(non_system) < len(messages) and non_system:
-            try:
-                non_system_prompt = self._apply_chat_template(
-                    non_system, template_tools, chat_template_kwargs=ct_kwargs
-                )
-                full_tokens = (
-                    full_prompt_token_count
-                    if full_prompt_token_count is not None
-                    else len(self._tokenizer.encode(prompt))
-                )
-                non_system_tokens = len(self._tokenizer.encode(non_system_prompt))
-                system_end = full_tokens - non_system_tokens
-                if system_end > 0:
-                    kwargs["specprefill_system_end"] = system_end
-            except Exception as e:
-                logger.debug(f"SpecPrefill: system_end calc failed: {e}")
+    ) -> str:
+        return self._apply_chat_template(
+            non_system, template_tools, chat_template_kwargs=ct_kwargs
+        )
 
     async def generate(
         self,
@@ -673,9 +583,9 @@ class BatchedEngine(_BatchedEngineBase):
         self._inject_specprefill_system_end(
             messages,
             prompt,
-            template_tools,
-            ct_kwargs,
             kwargs,
+            template_tools=template_tools,
+            ct_kwargs=ct_kwargs,
             full_prompt_token_count=len(prepared[1]) if prepared is not None else None,
         )
         self._populate_chat_prompt_metadata(

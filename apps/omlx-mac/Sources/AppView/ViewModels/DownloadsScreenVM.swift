@@ -8,7 +8,7 @@ final class DownloadsScreenVM {
     /// Currently selected download source. Drives which form, task list,
     /// and recommended set the view shows. Switching the source kicks a
     /// fresh load of that source's tasks + recommended on first activation.
-    var source: DownloadSource = .hf {
+    var source: DownloadSource = .recommended {
         didSet { sourceDidChange() }
     }
 
@@ -49,6 +49,7 @@ final class DownloadsScreenVM {
     /// dismisses the dropdown with Esc.
     private(set) var searchResults: [HFModelInfo] = []
     private(set) var searchLoading: Bool = false
+    private(set) var searchError: String?
     var searchDismissed: Bool = false
     @ObservationIgnored
     private var searchTask: Task<Void, Never>?
@@ -71,18 +72,51 @@ final class DownloadsScreenVM {
 
     private(set) var msSearchResults: [MSModelInfo] = []
     private(set) var msSearchLoading: Bool = false
+    private(set) var msSearchError: String?
     var msSearchDismissed: Bool = false
     @ObservationIgnored
     private var msSearchTask: Task<Void, Never>?
     @ObservationIgnored
     private var lastMsSearchQuery: String = ""
 
+    // MARK: - Hardware-aware recommendations state
+
+    private(set) var hardwareRecommendations: HFRecommendationsResponse?
+    private(set) var hardwareRecommendationsLoading: Bool = false
+    private(set) var hardwareRecommendationsError: String?
+
     // MARK: - Cross-source
 
     private(set) var isStarting: Bool = false
     private(set) var recommendedLoading: Bool = false
     var recommendedSort: SuggestedSort = .downloads
-    var lastError: String?
+    var actionError: String?
+    var pollError: String?
+    @ObservationIgnored
+    private var lastFailedAction: (@MainActor (OMLXClient) -> Void)?
+
+    /// Top-of-screen banner error. Action errors take priority over transient
+    /// polling errors and stay visible across 500 ms polls until retried or dismissed.
+    var displayedError: String? { actionError ?? pollError }
+
+    func dismissError() {
+        actionError = nil
+        pollError = nil
+        lastFailedAction = nil
+    }
+
+    func retryLastError(client: OMLXClient) {
+        if let retry = lastFailedAction {
+            actionError = nil
+            lastFailedAction = nil
+            retry(client)
+        } else if pollError != nil {
+            pollError = nil
+            Task { [weak self] in
+                await self?.refreshTasks()
+            }
+        }
+    }
 
     /// Target for the model-card sheet. Non-nil while the sheet is open;
     /// `ModelCardSheet` updates it back to nil on dismiss via `.sheet(item:)`.
@@ -93,12 +127,12 @@ final class DownloadsScreenVM {
     /// Open the model-card sheet for a row. Source is resolved from the
     /// active tab — `.hf` rows always belong to the HF tab and vice versa.
     func showModelCard(repoId: String) {
-        let resolvedSource: ModelCardSource = (source == .hf) ? .huggingFace : .modelScope
+        let resolvedSource: ModelCardSource = (source == .ms) ? .modelScope : .huggingFace
         modelCardTarget = ModelCardTarget(repoId: repoId, source: resolvedSource)
     }
 
     /// Hugging Face downloads pick their files in the model-card sheet
-    /// first; ModelScope downloads start right away.
+    /// first; Recommended and ModelScope downloads start right away.
     func requestDownload(repo: String? = nil, client: OMLXClient) {
         guard source == .hf else {
             startDownload(repo: repo, client: client)
@@ -148,15 +182,17 @@ final class DownloadsScreenVM {
     @ObservationIgnored
     private var pollTask: Task<Void, Never>?
     @ObservationIgnored
+    private var hasLoadedHardwareRecommendations = false
+    @ObservationIgnored
     private var hasLoadedHFRecommended = false
     @ObservationIgnored
     private var hasLoadedMSRecommended = false
 
     var activeTasks: [HFTaskDTO] {
-        (source == .hf ? tasks : msTasks).filter { $0.isActive }
+        (source == .ms ? msTasks : tasks).filter { $0.isActive }
     }
     var terminalTasks: [HFTaskDTO] {
-        (source == .hf ? tasks : msTasks).filter { !$0.isActive }
+        (source == .ms ? msTasks : tasks).filter { !$0.isActive }
     }
 
     func start(client: OMLXClient) async {
@@ -188,6 +224,11 @@ final class DownloadsScreenVM {
 
     private func loadActiveRecommendedIfNeeded(client: OMLXClient) async {
         switch source {
+        case .recommended:
+            if !hasLoadedHardwareRecommendations {
+                hasLoadedHardwareRecommendations = true
+                await loadHardwareRecommendations(client: client)
+            }
         case .hf:
             if !hasLoadedHFRecommended {
                 hasLoadedHFRecommended = true
@@ -198,6 +239,17 @@ final class DownloadsScreenVM {
                 hasLoadedMSRecommended = true
                 await loadRecommended(client: client)
             }
+        }
+    }
+
+    func loadHardwareRecommendations(client: OMLXClient) async {
+        self.hardwareRecommendationsLoading = true
+        defer { self.hardwareRecommendationsLoading = false }
+        do {
+            self.hardwareRecommendations = try await client.getHFRecommendations()
+            self.hardwareRecommendationsError = nil
+        } catch {
+            self.hardwareRecommendationsError = error.omlxDescription
         }
     }
 
@@ -239,9 +291,15 @@ final class DownloadsScreenVM {
                 self.mirrorEndpoint = draft
                 self.isEditingMirror = false
                 self.mirrorDraft = ""
-                self.lastError = nil
+                self.actionError = nil
+                self.lastFailedAction = nil
             } catch {
-                self.lastError = error.omlxDescription
+                self.actionError = error.omlxDescription
+                self.lastFailedAction = { [weak self] client in
+                    guard let self else { return }
+                    self.mirrorDraft = draft
+                    self.saveMirror(client: client)
+                }
             }
         }
     }
@@ -264,9 +322,15 @@ final class DownloadsScreenVM {
                 self.msMirrorEndpoint = draft
                 self.isEditingMsMirror = false
                 self.msMirrorDraft = ""
-                self.lastError = nil
+                self.actionError = nil
+                self.lastFailedAction = nil
             } catch {
-                self.lastError = error.omlxDescription
+                self.actionError = error.omlxDescription
+                self.lastFailedAction = { [weak self] client in
+                    guard let self else { return }
+                    self.msMirrorDraft = draft
+                    self.saveMsMirror(client: client)
+                }
             }
         }
     }
@@ -288,18 +352,20 @@ final class DownloadsScreenVM {
         if q.isEmpty {
             searchResults = []
             searchLoading = false
+            searchError = nil
             searchDismissed = false
             lastSearchQuery = ""
             return
         }
-        if q == lastSearchQuery && !searchResults.isEmpty {
+        if q == lastSearchQuery && !searchResults.isEmpty && searchError == nil {
             return
         }
         if q.count < 2 {
-            // Too short to be useful — wait for more characters.
+            searchError = nil
             return
         }
         searchDismissed = false
+        searchError = nil
         searchTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(300))
             if Task.isCancelled { return }
@@ -312,16 +378,22 @@ final class DownloadsScreenVM {
                 )
                 if Task.isCancelled { return }
                 self.searchResults = resp.models
+                self.searchError = nil
                 self.lastSearchQuery = q
             } catch is CancellationError {
                 return
             } catch {
-                // Treat search failures as soft — keep the input usable for
-                // direct repo-id paste, just don't surface the error in the
-                // download lastError slot.
                 self.searchResults = []
+                self.searchError = error.omlxDescription
             }
         }
+    }
+
+    func retrySearch(client: OMLXClient) {
+        lastSearchQuery = ""
+        searchError = nil
+        searchDismissed = false
+        updateSearch(query: repoText, client: client)
     }
 
     func pickSearchResult(_ model: HFModelInfo) {
@@ -330,12 +402,14 @@ final class DownloadsScreenVM {
         // string — store it as the satisfied query.
         lastSearchQuery = model.repoId
         searchResults = []
+        searchError = nil
         searchDismissed = true
     }
 
     func dismissSearch() {
         searchTask?.cancel()
         searchResults = []
+        searchError = nil
         searchDismissed = true
     }
 
@@ -349,13 +423,18 @@ final class DownloadsScreenVM {
         if q.isEmpty {
             msSearchResults = []
             msSearchLoading = false
+            msSearchError = nil
             msSearchDismissed = false
             lastMsSearchQuery = ""
             return
         }
-        if q == lastMsSearchQuery && !msSearchResults.isEmpty { return }
-        if q.count < 2 { return }
+        if q == lastMsSearchQuery && !msSearchResults.isEmpty && msSearchError == nil { return }
+        if q.count < 2 {
+            msSearchError = nil
+            return
+        }
         msSearchDismissed = false
+        msSearchError = nil
         msSearchTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(300))
             if Task.isCancelled { return }
@@ -366,26 +445,36 @@ final class DownloadsScreenVM {
                 let resp = try await client.searchMSModels(query: q, limit: 20)
                 if Task.isCancelled { return }
                 self.msSearchResults = resp.models
+                self.msSearchError = nil
                 self.lastMsSearchQuery = q
             } catch is CancellationError {
                 return
             } catch {
-                // Soft fail — keep input usable for direct repo-id paste.
                 self.msSearchResults = []
+                self.msSearchError = error.omlxDescription
             }
         }
+    }
+
+    func retryMsSearch(client: OMLXClient) {
+        lastMsSearchQuery = ""
+        msSearchError = nil
+        msSearchDismissed = false
+        updateMsSearch(query: msRepoText, client: client)
     }
 
     func pickMsSearchResult(_ model: MSModelInfo) {
         msRepoText = model.repoId
         lastMsSearchQuery = model.repoId
         msSearchResults = []
+        msSearchError = nil
         msSearchDismissed = true
     }
 
     func dismissMsSearch() {
         msSearchTask?.cancel()
         msSearchResults = []
+        msSearchError = nil
         msSearchDismissed = true
     }
 
@@ -400,7 +489,7 @@ final class DownloadsScreenVM {
     /// suggested-models grid pass a repo id without having to first stuff
     /// it into the input box.
     func startDownload(repo: String? = nil, files: [String]? = nil, client: OMLXClient) {
-        let target = (repo ?? (source == .hf ? repoText : msRepoText))
+        let target = (repo ?? (source == .ms ? msRepoText : repoText))
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !target.isEmpty else { return }
         isStarting = true
@@ -409,7 +498,7 @@ final class DownloadsScreenVM {
             defer { Task { @MainActor in self?.isStarting = false } }
             do {
                 switch activeSource {
-                case .hf:
+                case .recommended, .hf:
                     _ = try await client.startHFDownload(repoId: target, files: files)
                     if self?.repoText.trimmingCharacters(in: .whitespacesAndNewlines)
                         .caseInsensitiveCompare(target) == .orderedSame {
@@ -419,10 +508,15 @@ final class DownloadsScreenVM {
                     _ = try await client.startMSDownload(modelId: target)
                     if repo == nil { self?.msRepoText = "" }
                 }
+                self?.actionError = nil
+                self?.lastFailedAction = nil
                 await self?.refreshTasks()
             } catch {
                 guard let self else { return }
-                self.lastError = error.omlxDescription
+                self.actionError = error.omlxDescription
+                self.lastFailedAction = { [weak self] client in
+                    self?.startDownload(repo: target, files: files, client: client)
+                }
             }
         }
     }
@@ -432,13 +526,18 @@ final class DownloadsScreenVM {
         Task { [weak self] in
             do {
                 switch activeSource {
-                case .hf: _ = try await client.cancelHFDownload(taskId: taskId)
+                case .recommended, .hf: _ = try await client.cancelHFDownload(taskId: taskId)
                 case .ms: _ = try await client.cancelMSDownload(taskId: taskId)
                 }
+                self?.actionError = nil
+                self?.lastFailedAction = nil
                 await self?.refreshTasks()
             } catch {
                 guard let self else { return }
-                self.lastError = error.omlxDescription
+                self.actionError = error.omlxDescription
+                self.lastFailedAction = { [weak self] client in
+                    self?.cancel(taskId: taskId, client: client)
+                }
             }
         }
     }
@@ -448,13 +547,18 @@ final class DownloadsScreenVM {
         Task { [weak self] in
             do {
                 switch activeSource {
-                case .hf: _ = try await client.retryHFDownload(taskId: taskId)
+                case .recommended, .hf: _ = try await client.retryHFDownload(taskId: taskId)
                 case .ms: _ = try await client.retryMSDownload(taskId: taskId)
                 }
+                self?.actionError = nil
+                self?.lastFailedAction = nil
                 await self?.refreshTasks()
             } catch {
                 guard let self else { return }
-                self.lastError = error.omlxDescription
+                self.actionError = error.omlxDescription
+                self.lastFailedAction = { [weak self] client in
+                    self?.retry(taskId: taskId, client: client)
+                }
             }
         }
     }
@@ -464,13 +568,18 @@ final class DownloadsScreenVM {
         Task { [weak self] in
             do {
                 switch activeSource {
-                case .hf: _ = try await client.removeHFTask(taskId: taskId)
+                case .recommended, .hf: _ = try await client.removeHFTask(taskId: taskId)
                 case .ms: _ = try await client.removeMSTask(taskId: taskId)
                 }
+                self?.actionError = nil
+                self?.lastFailedAction = nil
                 await self?.refreshTasks()
             } catch {
                 guard let self else { return }
-                self.lastError = error.omlxDescription
+                self.actionError = error.omlxDescription
+                self.lastFailedAction = { [weak self] client in
+                    self?.remove(taskId: taskId, client: client)
+                }
             }
         }
     }
@@ -482,6 +591,9 @@ final class DownloadsScreenVM {
             // Trending-first, then popular, deduped by repoId. Mirrors how
             // the original dashboard surfaces both lists side-by-side.
             switch source {
+            case .recommended:
+                await loadHardwareRecommendations(client: client)
+                return
             case .hf:
                 let resp = try await client.getHFRecommended(modelFormat: hfModelFormat)
                 self.recommended = Self.merge(trending: resp.trending, popular: resp.popular)
@@ -489,11 +601,15 @@ final class DownloadsScreenVM {
                 let resp = try await client.getMSRecommended()
                 self.msRecommended = Self.merge(trending: resp.trending, popular: resp.popular)
             }
-            self.lastError = nil
+            self.actionError = nil
+            self.lastFailedAction = nil
         } catch {
             // 502/504 are common (mirror unreachable, dev offline). Surface
             // but keep UI usable.
-            self.lastError = error.omlxDescription
+            self.actionError = error.omlxDescription
+            self.lastFailedAction = { [weak self] client in
+                Task { await self?.loadRecommended(client: client) }
+            }
         }
     }
 
@@ -510,12 +626,12 @@ final class DownloadsScreenVM {
         guard let client else { return }
         do {
             switch source {
-            case .hf: self.tasks   = try await client.listHFTasks().tasks
+            case .recommended, .hf: self.tasks = try await client.listHFTasks().tasks
             case .ms: self.msTasks = try await client.listMSTasks().tasks
             }
-            self.lastError = nil
+            self.pollError = nil
         } catch {
-            self.lastError = error.omlxDescription
+            self.pollError = error.omlxDescription
         }
     }
 

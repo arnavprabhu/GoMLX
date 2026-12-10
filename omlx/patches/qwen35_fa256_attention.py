@@ -23,9 +23,8 @@ import time
 import mlx.core as mx
 
 from omlx.custom_kernels.attention import fast as _attention_fast
-from omlx.custom_kernels.nax import is_nax_available
 
-from ._shared_metal import install_sdpa_hook
+from ._shared_metal import install_sdpa_hook, nax_available
 
 logger = logging.getLogger(__name__)
 
@@ -325,7 +324,7 @@ def apply_qwen35_fa256_attention_patch(min_kv_len: int | None = None) -> bool:
     global _PATCHED, _M1_WORK_SCALE
     if _PATCHED:
         return True
-    if is_nax_available():
+    if nax_available():
         # MLX 0.32.2 selects its native split-D fused kernel for NAX
         # head-dim-256 causal prefills with at least 1024 queries. It beats
         # this pre-NAX steel kernel, so intercepting it would regress prefill.

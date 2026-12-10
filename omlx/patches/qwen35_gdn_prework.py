@@ -47,7 +47,8 @@ from ..sym_block_int import (
     sym_block_shared_call,
     sym_block_stacked_call,
 )
-from . import qwen35_gdn_verify_fused, row_exact_gemv
+from . import qwen35_gdn_verify_fused, qwen35_verify_qmm, row_exact_gemv
+from ._shared_metal import get_or_compile_kernel, gpu_arch_class
 from .module_cache import cached_per_module, stacked_weights
 from .qwen35_oq_a8 import oq_a8_shared_linears
 from .qwen35_verify_qmm import is_row_exact_armed
@@ -57,13 +58,9 @@ logger = logging.getLogger(__name__)
 
 _PATCHED = False
 _ENGAGED_LOGGED = False
-_KERNEL = None
-_QWEN4_DECODE_KERNEL = None
-_QWEN4_NORM_GATE_KERNEL = None
-_QWEN4_DECODE_STEP_KERNEL = None
+_KERNELS: dict[str, object] = {}
 _QWEN4_DECODE_ENGAGED_LOGGED = False
 _QWEN35_DECODE_ENGAGED_LOGGED = False
-_QWEN4_PREFILL_KERNELS = None
 # Qwen4 GDN layers run fused in the dtype of their float weights.
 _COMPUTE_DTYPES = (mx.bfloat16, mx.float16)
 _QWEN4_PREFILL_ENGAGED_LOGGED = False
@@ -89,7 +86,7 @@ _QWEN4_BATCH_ROW_EXACT_ROWS = 3
 # layer, written on every verify and read only on a partial accept): a commit
 # keeping m of S rows reruns the fused step on the first m rows.
 _QWEN4_VERIFY_DEFERRED_STATES = True
-_QWEN4_VERIFY_STEP_KERNELS: dict = {}
+_QWEN4_VERIFY_STATE_AFTER_KERNEL = None
 _QWEN4_VERIFY_ENGAGED_LOGGED = False
 # The fused verify's norm-gate stage runs step t on simdgroup t of its
 # head_v_dim // 8 = 16 simdgroups, so a window holds at most 16 rows.
@@ -394,53 +391,32 @@ _QWEN4_NORM_GATE_SOURCE = _QWEN4_NORM_GATE_MACRO + """
 # Every value takes the three-launch path's arithmetic in the same order;
 # only where the intermediates live changes (threadgroup memory instead of
 # q/k/v/g/beta/y device buffers).
-def _build_qwen4_step_source(verify: bool) -> str:
-    """Build fused GDN prework+recurrence+normgate source for single-step or S-step verify."""
-    step_sz = "S" if verify else "1"
-    loop_hdr = "    for (uint t = 0; t < uint(S); ++t) {" if verify else ""
-    t_idx = "t" if verify else "0"
-    if verify:
-        extra_decls = """
-    constexpr uint simdgroups = uint(DV) / 8;
-    constexpr uint z_off = uint(C);
-    constexpr uint b_off = z_off + uint(HV) * uint(DV);
-    constexpr uint a_off = b_off + uint(HV);
-    constexpr uint P = a_off + uint(HV);
-    const int state_offset = (int(hv) * DV + dv_idx) * DK + lane_in_row * values_per_lane;
-    float state[values_per_lane];
-    for (int i = 0; i < values_per_lane; ++i) state[i] = static_cast<float>(state_in[state_offset + i]);"""
-        pre_hdr = "    for (uint task = sg; task < 3 * uint(S); task += simdgroups) {\n        const uint t = task / 3;\n        const bool is_q = task % 3 == 0, is_k = task % 3 == 1;"
-        conv_loop = """
-            for (uint tap = 0; tap < 3; ++tap) {
-                const uint src = t + tap;
-                const T xv = src < 3 ? conv_state[src * uint(C) + channel] : proj[(src - 3) * P + channel];
-                acc += float(xv) * float(conv_w[channel * 4 + tap]);
-            }
-            const T x_t = proj[t * P + channel];
-            acc += float(x_t) * float(conv_w[channel * 4 + 3]);"""
-        conv_write = """
-            if (write_conv) {
-                window[(3 + t) * uint(C) + channel] = x_t;
-                if (t == 0) {
-                    for (uint row = 0; row < 3; ++row) {
-                        window[row * uint(C) + channel] = conv_state[row * uint(C) + channel];
-                        const uint src = uint(S) + row;
-                        conv_out[row * uint(C) + channel] = src < 3 ? conv_state[src * uint(C) + channel] : proj[(src - 3) * P + channel];
-                    }
-                }
-            }"""
-        gate_hdr = "    if (sg == simdgroups - 1 && lane < uint(S)) {\n        const uint t = lane;\n        const uint head = hv;\n        const T bv = proj[t * P + b_off + head];"
-        a_expr = "proj[t * P + a_off + head]"
-        state_store = """__STATES__
-    }
-    for (int i = 0; i < values_per_lane; ++i) state_out[state_offset + i] = static_cast<float>(state[i]);"""
-        out_hdr = """
-    if (sg < uint(S)) {
-        const uint t = sg;
-        uint base = (t * uint(HV) + hv) * uint(DV) + lane * 4;
-        uint z_base = t * P + z_off + hv * uint(DV) + lane * 4;"""
-        z_expr = "proj[z_base + i]"
-    else:
+def _build_qwen4_step_source(mode: str) -> str:
+    """Build fused GDN prework+recurrence(+normgate) source for decode, batched verify, or state_after."""
+    if mode not in ("decode", "verify", "state_after"):
+        raise ValueError(f"Unsupported Qwen4 step mode: {mode!r}")
+    is_decode = mode == "decode"
+    is_state_after = mode == "state_after"
+
+    step_sz = "1" if is_decode else "S"
+    t_idx = "0" if is_decode else "t"
+    loop_hdr = (
+        ""
+        if is_decode
+        else (
+            "    for (uint t = 0; t < keep; ++t) {"
+            if is_state_after
+            else "    for (uint t = 0; t < uint(S); ++t) {"
+        )
+    )
+    if is_decode:
+        head_decls = (
+            "    const uint hv = threadgroup_position_in_grid.z, hk = hv / uint(HV / HK);"
+        )
+        tg_decls = (
+            f"    threadgroup T tq[{step_sz} * DK], tk[{step_sz} * DK],"
+            f" tv[{step_sz} * DV], ty[{step_sz} * DV];"
+        )
         extra_decls = """
     auto i_state = state_in + (int(hv) * DV + dv_idx) * DK + lane_in_row * values_per_lane;
     auto o_state = state_out + (int(hv) * DV + dv_idx) * DK + lane_in_row * values_per_lane;
@@ -457,18 +433,157 @@ def _build_qwen4_step_source(verify: bool) -> str:
                 conv_out[uint(C) + channel] = conv_state[2 * uint(C) + channel];
                 conv_out[2 * uint(C) + channel] = qkv[channel];
             }"""
-        gate_hdr = "    } else if (sg == 3 && lane == 0) {\n        const uint head = hv;\n        const T bv = b_in[head];"
-        a_expr = "a_in[head]"
+        qk_store = """
+            for (uint i = 0; i < 4; ++i) {
+                const T l2 = T(float(activated[i]) * float(inv));
+                if (is_q) tq[0 * DK + lane * 4 + i] = T(float(l2) * float(q_scale));
+                else tk[0 * DK + lane * 4 + i] = l2;
+            }"""
+        gate_hdr = """    } else if (sg == 3 && lane == 0) {
+        const uint head = hv;
+        OMLX_QWEN4_GBETA(b_in[head], a_in[head], tg_beta[0], tg_g[0])
+    }"""
+        q_ptr_decl = (
+            "        const threadgroup T* q_ = tq + 0 * DK + lane_in_row * values_per_lane;"
+        )
+        state_update_tail = """        for (int pb = 0; pb < partials_per_lane; ++pb) {
+          float acc = 0.0f;
+          for (int i = 0; i < 4; ++i) {
+            int e = pb * 4 + i;
+            state[e] = state[e] + static_cast<float>(k_[e]) * delta;
+            acc += state[e] * static_cast<float>(q_[e]);
+          }
+          part[pb] = acc;
+        }
+        float row_out = ((part[0] + part[1]) + (part[2] + part[3])) + ((part[4] + part[5]) + (part[6] + part[7]));
+        row_out += simd_shuffle_xor(row_out, 1);
+        row_out += simd_shuffle_xor(row_out, 2);
+        if (lane_in_row == 0) ty[0 * DV + dv_idx] = static_cast<T>(row_out);"""
         state_store = "    for (int i = 0; i < values_per_lane; ++i) o_state[i] = static_cast<float>(state[i]);"
-        out_hdr = """
+        out_stage = """    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0) {
-        uint base = hv * uint(DV) + lane * 4;"""
-        z_expr = "z[base + i]"
+        uint base = hv * uint(DV) + lane * 4;
+        OMLX_QWEN4_NORM_GATE_STORE(ty[0 * DV + lane * 4 + i], z[base + i], out[base + i])
+    }"""
+    else:
+        head_decls = """    const uint b = threadgroup_position_in_grid.z / uint(HV);
+    const uint hv = threadgroup_position_in_grid.z % uint(HV);
+    const uint hk = hv / uint(HV / HK);"""
+        tg_decls = (
+            f"    threadgroup T tk[{step_sz} * DK], tv[{step_sz} * DV];"
+            if is_state_after
+            else f"    threadgroup T tq[{step_sz} * DK], tk[{step_sz} * DK], tv[{step_sz} * DV], ty[{step_sz} * DV];"
+        )
+        keep_decl = "\n    const uint keep = uint(keeps[b]);" if is_state_after else ""
+        window_decls = (
+            ""
+            if is_state_after
+            else """
+    device T* conv_out_b = conv_out + b * 3 * uint(C);
+    device T* window_b = window + b * (3 + uint(S)) * uint(C);"""
+        )
+        extra_decls = f"""
+    constexpr uint simdgroups = uint(DV) / 8;
+    constexpr uint z_off = uint(C);
+    constexpr uint b_off = z_off + uint(HV) * uint(DV);
+    constexpr uint a_off = b_off + uint(HV);
+    constexpr uint P = a_off + uint(HV);{keep_decl}
+    const device T* proj_b = proj + b * uint(S) * P;
+    const device T* conv_b = conv_state + b * 3 * uint(C);{window_decls}
+    const int head_offset = (int(hv) * DV + dv_idx) * DK + lane_in_row * values_per_lane;
+    const int state_offset = int(b) * (HV * DV * DK) + head_offset;
+    float state[values_per_lane];
+    for (int i = 0; i < values_per_lane; ++i) state[i] = static_cast<float>(state_in[state_offset + i]);"""
+        if is_state_after:
+            pre_hdr = (
+                "    for (uint task = sg; task < 2 * keep; task += simdgroups) {\n"
+                "        const uint t = task / 2;\n"
+                "        const bool is_q = false, is_k = task % 2 == 0;"
+            )
+            conv_write = ""
+            qk_store = """
+            for (uint i = 0; i < 4; ++i) {
+                tk[t * DK + lane * 4 + i] = T(float(activated[i]) * float(inv));
+            }"""
+            gate_bound = "keep"
+            q_ptr_decl = ""
+            state_update_tail = """        for (int pb = 0; pb < partials_per_lane; ++pb) {
+          for (int i = 0; i < 4; ++i) {
+            int e = pb * 4 + i;
+            state[e] = state[e] + static_cast<float>(k_[e]) * delta;
+          }
+        }"""
+            state_store = """    }
+    for (int i = 0; i < values_per_lane; ++i) state_out[state_offset + i] = static_cast<float>(state[i]);"""
+            out_stage = ""
+        else:
+            pre_hdr = (
+                "    for (uint task = sg; task < 3 * uint(S); task += simdgroups) {\n"
+                "        const uint t = task / 3;\n"
+                "        const bool is_q = task % 3 == 0, is_k = task % 3 == 1;"
+            )
+            conv_write = """
+            if (write_conv) {
+                window_b[(3 + t) * uint(C) + channel] = x_t;
+                if (t == 0) {
+                    for (uint row = 0; row < 3; ++row) {
+                        window_b[row * uint(C) + channel] = conv_b[row * uint(C) + channel];
+                        const uint src = uint(S) + row;
+                        conv_out_b[row * uint(C) + channel] = src < 3 ? conv_b[src * uint(C) + channel] : proj_b[(src - 3) * P + channel];
+                    }
+                }
+            }"""
+            qk_store = """
+            for (uint i = 0; i < 4; ++i) {
+                const T l2 = T(float(activated[i]) * float(inv));
+                if (is_q) tq[t * DK + lane * 4 + i] = T(float(l2) * float(q_scale));
+                else tk[t * DK + lane * 4 + i] = l2;
+            }"""
+            gate_bound = "uint(S)"
+            q_ptr_decl = (
+                "        const threadgroup T* q_ = tq + t * DK + lane_in_row * values_per_lane;"
+            )
+            state_update_tail = """        for (int pb = 0; pb < partials_per_lane; ++pb) {
+          float acc = 0.0f;
+          for (int i = 0; i < 4; ++i) {
+            int e = pb * 4 + i;
+            state[e] = state[e] + static_cast<float>(k_[e]) * delta;
+            acc += state[e] * static_cast<float>(q_[e]);
+          }
+          part[pb] = acc;
+        }
+        float row_out = ((part[0] + part[1]) + (part[2] + part[3])) + ((part[4] + part[5]) + (part[6] + part[7]));
+        row_out += simd_shuffle_xor(row_out, 1);
+        row_out += simd_shuffle_xor(row_out, 2);
+        if (lane_in_row == 0) ty[t * DV + dv_idx] = static_cast<T>(row_out);"""
+            state_store = """__STATES__
+    }
+    for (int i = 0; i < values_per_lane; ++i) state_out[state_offset + i] = static_cast<float>(state[i]);"""
+            out_stage = """    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg < uint(S)) {
+        const uint t = sg;
+        uint base = ((b * uint(S) + t) * uint(HV) + hv) * uint(DV) + lane * 4;
+        uint z_base = t * P + z_off + hv * uint(DV) + lane * 4;
+        OMLX_QWEN4_NORM_GATE_STORE(ty[t * DV + lane * 4 + i], proj_b[z_base + i], out[base + i])
+    }"""
+        conv_loop = """
+            for (uint tap = 0; tap < 3; ++tap) {
+                const uint src = t + tap;
+                const T xv = src < 3 ? conv_b[src * uint(C) + channel] : proj_b[(src - 3) * P + channel];
+                acc += float(xv) * float(conv_w[channel * 4 + tap]);
+            }
+            const T x_t = proj_b[t * P + channel];
+            acc += float(x_t) * float(conv_w[channel * 4 + 3]);"""
+        gate_hdr = f"""    if (sg == simdgroups - 1 && lane < {gate_bound}) {{
+        const uint t = lane;
+        const uint head = hv;
+        OMLX_QWEN4_GBETA(proj_b[t * P + b_off + head], proj_b[t * P + a_off + head], tg_beta[t], tg_g[t])
+    }}"""
 
     return f"""
     const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
-    const uint hv = threadgroup_position_in_grid.z, hk = hv / uint(HV / HK);
-    threadgroup T tq[{step_sz} * DK], tk[{step_sz} * DK], tv[{step_sz} * DV], ty[{step_sz} * DV];
+{head_decls}
+{tg_decls}
     threadgroup float tg_g[{step_sz}];
     threadgroup T tg_beta[{step_sz}];
     constexpr int lanes_per_row = 4, rows_per_simdgroup = 32 / lanes_per_row;
@@ -499,28 +614,16 @@ def _build_qwen4_step_source(verify: bool) -> str:
         if (is_q || is_k) {{
             float tv_sum = omlx_l2_row_sum(l2acc);
             const T eps_l2 = T(float(T(tv_sum)) + float(T(1e-6f)));
-            const T inv = T(metal::precise::rsqrt(float(eps_l2)));
-            for (uint i = 0; i < 4; ++i) {{
-                const T l2 = T(float(activated[i]) * float(inv));
-                if (is_q) tq[{t_idx} * DK + lane * 4 + i] = T(float(l2) * float(q_scale));
-                else tk[{t_idx} * DK + lane * 4 + i] = l2;
-            }}
+            const T inv = T(metal::precise::rsqrt(float(eps_l2)));{qk_store}
         }} else {{
             for (uint i = 0; i < 4; ++i) tv[{t_idx} * DV + lane * 4 + i] = activated[i];
         }}
-    {'}' if verify else ''}
+    {'' if is_decode else '}'}
 {gate_hdr}
-        const auto by = 1 / (1 + metal::precise::exp(metal::abs(bv)));
-        tg_beta[{t_idx}] = T((bv < T(0)) ? by : 1 - by);
-        const T apd = T(float({a_expr}) + float(dt_bias[head]));
-        const T sp = omlx_softplus(apd);
-        float ea = metal::precise::exp(float(A_log[head]));
-        tg_g[{t_idx}] = metal::precise::exp(-(ea * float(sp)));
-    }}
     threadgroup_barrier(mem_flags::mem_threadgroup);
 {loop_hdr}
         float gt = static_cast<float>(tg_g[{t_idx}]);
-        const threadgroup T* q_ = tq + {t_idx} * DK + lane_in_row * values_per_lane;
+{q_ptr_decl}
         const threadgroup T* k_ = tk + {t_idx} * DK + lane_in_row * values_per_lane;
         float part[partials_per_lane];
         for (int pb = 0; pb < partials_per_lane; ++pb) {{
@@ -536,34 +639,20 @@ def _build_qwen4_step_source(verify: bool) -> str:
         kv_mem += simd_shuffle_xor(kv_mem, 1);
         kv_mem += simd_shuffle_xor(kv_mem, 2);
         auto delta = (static_cast<float>(tv[{t_idx} * DV + dv_idx]) - kv_mem) * static_cast<float>(tg_beta[{t_idx}]);
-        for (int pb = 0; pb < partials_per_lane; ++pb) {{
-          float acc = 0.0f;
-          for (int i = 0; i < 4; ++i) {{
-            int e = pb * 4 + i;
-            state[e] = state[e] + static_cast<float>(k_[e]) * delta;
-            acc += state[e] * static_cast<float>(q_[e]);
-          }}
-          part[pb] = acc;
-        }}
-        float row_out = ((part[0] + part[1]) + (part[2] + part[3])) + ((part[4] + part[5]) + (part[6] + part[7]));
-        row_out += simd_shuffle_xor(row_out, 1);
-        row_out += simd_shuffle_xor(row_out, 2);
-        if (lane_in_row == 0) ty[{t_idx} * DV + dv_idx] = static_cast<T>(row_out);
+{state_update_tail}
 {state_store}
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-{out_hdr}
-        OMLX_QWEN4_NORM_GATE_STORE(ty[{t_idx} * DV + lane * 4 + i], {z_expr}, out[base + i])
-    }}
+{out_stage}
 """
 
 
-_QWEN4_DECODE_STEP_SOURCE = _build_qwen4_step_source(False)
-_QWEN4_VERIFY_STEP_SOURCE = _build_qwen4_step_source(True)
+_QWEN4_DECODE_STEP_SOURCE = _build_qwen4_step_source("decode")
+_QWEN4_VERIFY_STEP_SOURCE = _build_qwen4_step_source("verify")
+_QWEN4_VERIFY_STATE_AFTER_SOURCE = _build_qwen4_step_source("state_after")
 
-# The state after step t < S - 1, [1, S - 1, HV, DV, DK] (S > 1 only).
+# The state after step t < S - 1, [B, S - 1, HV, DV, DK] (S > 1 only).
 _QWEN4_VERIFY_STATES_WRITE = """
         if (t + 1 < uint(S)) {
-          auto t_state = states + int(t) * (HV * DV * DK) + state_offset;
+          auto t_state = states + (int(b) * (S - 1) + int(t)) * (HV * DV * DK) + head_offset;
           for (int i = 0; i < values_per_lane; ++i) {
             t_state[i] = static_cast<float>(state[i]);
           }
@@ -572,16 +661,14 @@ _QWEN4_VERIFY_STATES_WRITE = """
 
 
 def _kernel():
-    global _KERNEL
-    if _KERNEL is None:
-        _KERNEL = mx.fast.metal_kernel(
-            name="omlx_qwen35_gdn_prework",
-            input_names=["qkv", "conv_state", "conv_w", "q_scale", "k_scale"],
-            output_names=["q_out", "k_out", "v_out", "conv_out"],
-            header=_L2_SUM_HEADER,
-            source=_SOURCE,
-        )
-    return _KERNEL
+    return get_or_compile_kernel(
+        _KERNELS,
+        "omlx_qwen35_gdn_prework",
+        ["qkv", "conv_state", "conv_w", "q_scale", "k_scale"],
+        ["q_out", "k_out", "v_out", "conv_out"],
+        _SOURCE,
+        _L2_SUM_HEADER,
+    )
 
 
 def gdn_prework_fused(
@@ -622,32 +709,30 @@ def gdn_prework_fused(
 
 
 def _qwen4_decode_kernel():
-    global _QWEN4_DECODE_KERNEL
-    if _QWEN4_DECODE_KERNEL is None:
-        _QWEN4_DECODE_KERNEL = mx.fast.metal_kernel(
-            name="omlx_qwen4_gdn_decode_prework",
-            input_names=[
-                "qkv",
-                "conv_state",
-                "conv_w",
-                "q_scale",
-                "b_in",
-                "a_in",
-                "A_log",
-                "dt_bias",
-            ],
-            output_names=[
-                "q_out",
-                "k_out",
-                "v_out",
-                "conv_out",
-                "g_out",
-                "beta_out",
-            ],
-            header=_QWEN4_DECODE_HEADER,
-            source=_QWEN4_DECODE_SOURCE,
-        )
-    return _QWEN4_DECODE_KERNEL
+    return get_or_compile_kernel(
+        _KERNELS,
+        "omlx_qwen4_gdn_decode_prework",
+        [
+            "qkv",
+            "conv_state",
+            "conv_w",
+            "q_scale",
+            "b_in",
+            "a_in",
+            "A_log",
+            "dt_bias",
+        ],
+        [
+            "q_out",
+            "k_out",
+            "v_out",
+            "conv_out",
+            "g_out",
+            "beta_out",
+        ],
+        _QWEN4_DECODE_SOURCE,
+        _QWEN4_DECODE_HEADER,
+    )
 
 
 def qwen4_decode_prework_fused(
@@ -737,31 +822,30 @@ def _qwen4_prefill_norm_gate_source() -> str:
 
 
 def _qwen4_prefill_kernels():
-    global _QWEN4_PREFILL_KERNELS
-    if _QWEN4_PREFILL_KERNELS is None:
-        _QWEN4_PREFILL_KERNELS = (
-            mx.fast.metal_kernel(
-                name="omlx_qwen4_gdn_prefill_prework",
-                input_names=[
-                    "qkv",
-                    "conv_state",
-                    "conv_w",
-                    "q_scale",
-                    "k_scale",
-                    "s_len",
-                ],
-                output_names=["q_out", "k_out", "v_out", "conv_out"],
-                header=_L2_SUM_HEADER,
-                source=_qwen4_prefill_prework_source(),
-            ),
-            mx.fast.metal_kernel(
-                name="omlx_qwen4_gdn_prefill_norm_gate",
-                input_names=["y", "z", "norm_w", "eps"],
-                output_names=["out"],
-                source=_qwen4_prefill_norm_gate_source(),
-            ),
-        )
-    return _QWEN4_PREFILL_KERNELS
+    return (
+        get_or_compile_kernel(
+            _KERNELS,
+            "omlx_qwen4_gdn_prefill_prework",
+            [
+                "qkv",
+                "conv_state",
+                "conv_w",
+                "q_scale",
+                "k_scale",
+                "s_len",
+            ],
+            ["q_out", "k_out", "v_out", "conv_out"],
+            _qwen4_prefill_prework_source,
+            _L2_SUM_HEADER,
+        ),
+        get_or_compile_kernel(
+            _KERNELS,
+            "omlx_qwen4_gdn_prefill_norm_gate",
+            ["y", "z", "norm_w", "eps"],
+            ["out"],
+            _qwen4_prefill_norm_gate_source,
+        ),
+    )
 
 
 def _qwen4_prefill_eligible(module, inputs, mask, cache) -> bool:
@@ -883,15 +967,13 @@ def _qwen4_prefill(module, inputs, cache):
 
 
 def _qwen4_norm_gate_kernel():
-    global _QWEN4_NORM_GATE_KERNEL
-    if _QWEN4_NORM_GATE_KERNEL is None:
-        _QWEN4_NORM_GATE_KERNEL = mx.fast.metal_kernel(
-            name="omlx_qwen4_gdn_decode_norm_gate",
-            input_names=["y", "z", "norm_w", "eps"],
-            output_names=["out"],
-            source=_QWEN4_NORM_GATE_SOURCE,
-        )
-    return _QWEN4_NORM_GATE_KERNEL
+    return get_or_compile_kernel(
+        _KERNELS,
+        "omlx_qwen4_gdn_decode_norm_gate",
+        ["y", "z", "norm_w", "eps"],
+        ["out"],
+        _QWEN4_NORM_GATE_SOURCE,
+    )
 
 
 def qwen4_decode_norm_gate_fused(y, z, norm_w, *, hv, dv, eps):
@@ -924,29 +1006,27 @@ def _qwen4_decode_recurrence(q, k, v, g, beta, state):
 
 
 def _qwen4_decode_step_kernel():
-    global _QWEN4_DECODE_STEP_KERNEL
-    if _QWEN4_DECODE_STEP_KERNEL is None:
-        _QWEN4_DECODE_STEP_KERNEL = mx.fast.metal_kernel(
-            name="omlx_qwen4_gdn_decode_step",
-            input_names=[
-                "qkv",
-                "z",
-                "b_in",
-                "a_in",
-                "conv_state",
-                "conv_w",
-                "q_scale",
-                "A_log",
-                "dt_bias",
-                "state_in",
-                "norm_w",
-                "eps",
-            ],
-            output_names=["conv_out", "state_out", "out"],
-            header=_QWEN4_DECODE_HEADER,
-            source=_QWEN4_DECODE_STEP_SOURCE,
-        )
-    return _QWEN4_DECODE_STEP_KERNEL
+    return get_or_compile_kernel(
+        _KERNELS,
+        "omlx_qwen4_gdn_decode_step",
+        [
+            "qkv",
+            "z",
+            "b_in",
+            "a_in",
+            "conv_state",
+            "conv_w",
+            "q_scale",
+            "A_log",
+            "dt_bias",
+            "state_in",
+            "norm_w",
+            "eps",
+        ],
+        ["conv_out", "state_out", "out"],
+        _QWEN4_DECODE_STEP_SOURCE,
+        _QWEN4_DECODE_HEADER,
+    )
 
 
 def _launch_qwen4_decode_step(
@@ -1020,62 +1100,58 @@ _QWEN4_BATCH_DECODE_STEP_SOURCE = (
     }
 """
 )
-_QWEN4_BATCH_DECODE_STEP_KERNEL = None
-
-
 def qwen4_batch_decode_step_fused(
     qkv, z, b, a, conv_state, conv_w, q_scale, A_log, dt_bias, state, norm_w, eps,
     hk, hv, dk, dv,
 ):
     """``qwen4_decode_step_fused`` for each of B rows ([B, 1, ...] inputs and
     [B, ...] states) in one launch."""
-    global _QWEN4_BATCH_DECODE_STEP_KERNEL
-    if _QWEN4_BATCH_DECODE_STEP_KERNEL is None:
-        _QWEN4_BATCH_DECODE_STEP_KERNEL = mx.fast.metal_kernel(
-            name="omlx_qwen4_gdn_batch_decode_step",
-            input_names=[
-                "qkv", "z", "b_in", "a_in", "conv_state", "conv_w", "q_scale",
-                "A_log", "dt_bias", "state_in", "norm_w", "eps",
-            ],
-            output_names=["conv_out", "state_out", "out"],
-            header=_QWEN4_DECODE_HEADER,
-            source=_QWEN4_BATCH_DECODE_STEP_SOURCE,
-        )
+    kernel = get_or_compile_kernel(
+        _KERNELS,
+        "omlx_qwen4_gdn_batch_decode_step",
+        [
+            "qkv", "z", "b_in", "a_in", "conv_state", "conv_w", "q_scale",
+            "A_log", "dt_bias", "state_in", "norm_w", "eps",
+        ],
+        ["conv_out", "state_out", "out"],
+        _QWEN4_BATCH_DECODE_STEP_SOURCE,
+        _QWEN4_DECODE_HEADER,
+    )
     return _launch_qwen4_decode_step(
-        _QWEN4_BATCH_DECODE_STEP_KERNEL, qkv.shape[0], qkv, z, b, a, conv_state, conv_w, q_scale,
+        kernel, qkv.shape[0], qkv, z, b, a, conv_state, conv_w, q_scale,
         A_log, dt_bias, state, norm_w, eps, hk, hv, dk, dv,
     )
 
 
 def _qwen4_verify_step_kernel(states: bool):
-    kernel = _QWEN4_VERIFY_STEP_KERNELS.get(states)
-    if kernel is None:
-        kernel = _QWEN4_VERIFY_STEP_KERNELS[states] = mx.fast.metal_kernel(
-            name="omlx_qwen4_gdn_verify_step" + ("_states" if states else ""),
-            input_names=[
-                "proj",
-                "conv_state",
-                "conv_w",
-                "q_scale",
-                "A_log",
-                "dt_bias",
-                "state_in",
-                "norm_w",
-                "eps",
-            ],
-            output_names=["conv_out", "window", "state_out"]
-            + (["states"] if states else [])
-            + ["out"],
-            header=_QWEN4_DECODE_HEADER,
-            source=_QWEN4_VERIFY_STEP_SOURCE.replace(
-                "__STATES__", _QWEN4_VERIFY_STATES_WRITE if states else ""
-            ),
-        )
-    return kernel
+    return get_or_compile_kernel(
+        _KERNELS,
+        "omlx_qwen4_gdn_verify_step" + ("_states" if states else ""),
+        [
+            "proj",
+            "conv_state",
+            "conv_w",
+            "q_scale",
+            "A_log",
+            "dt_bias",
+            "state_in",
+            "norm_w",
+            "eps",
+        ],
+        ["conv_out", "window", "state_out"]
+        + (["states"] if states else [])
+        + ["out"],
+        lambda: _QWEN4_VERIFY_STEP_SOURCE.replace(
+            "__STATES__", _QWEN4_VERIFY_STATES_WRITE if states else ""
+        ),
+        _QWEN4_DECODE_HEADER,
+    )
 
 
 @functools.cache
-def _qwen4_verify_step_launch(steps, dtype, state_dtype, c_dim, hk, hv, dk, dv, history=True):
+def _qwen4_verify_step_launch(
+    batch, steps, dtype, state_dtype, c_dim, hk, hv, dk, dv, history=True
+):
     """Launch parameters of ``qwen4_verify_step_fused`` for one block shape."""
     history = history and steps > 1
     rows = dv // 8
@@ -1089,11 +1165,11 @@ def _qwen4_verify_step_launch(steps, dtype, state_dtype, c_dim, hk, hv, dk, dv, 
             ("C", c_dim),
             ("S", steps),
         ],
-        "grid": (32, rows, hv),
+        "grid": (32, rows, hv * batch),
         "threadgroup": (32, rows, 1),
-        "output_shapes": [(1, 3, c_dim), (1, 3 + steps, c_dim), (1, hv, dv, dk)]
-        + ([(1, steps - 1, hv, dv, dk)] if history else [])
-        + [(1, steps, hv * dv)],
+        "output_shapes": [(batch, 3, c_dim), (batch, 3 + steps, c_dim), (batch, hv, dv, dk)]
+        + ([(batch, steps - 1, hv, dv, dk)] if history else [])
+        + [(batch, steps, hv * dv)],
         "output_dtypes": [dtype, dtype, state_dtype]
         + ([state_dtype] if history else [])
         + [dtype],
@@ -1104,19 +1180,18 @@ def qwen4_verify_step_fused(
     proj, conv_state, conv_w, q_scale, A_log, dt_bias, state, norm_w, eps, hk, hv, dk, dv,
     history=True,
 ):
-    """``S = proj.shape[1]`` decode steps from (conv_state, state) in one launch
-    (B = 1, dk = dv = 128, a 4-tap convolution: conv_state [1, 3, C]).
+    """``S = proj.shape[1]`` decode steps for ``B = proj.shape[0]`` rows from
+    (conv_state, state) in one launch (dk = dv = 128, 4-tap convolution).
 
-    Row t of ``proj`` is the stacked in-projection [qkv | z | b | a] of step t.
-    Returns (next conv state, rollback window [1, 3 + S, C] = [conv_state; qkv
-    rows], the states after steps 0..S-2 [1, S-1, hv, dv, dk] or None at S = 1
-    or without ``history``, the state after step S-1, gated output [1, S,
-    hv*dv]); step t's values are bit-identical to the (t+1)-th of S chained
-    ``qwen4_decode_step_fused`` calls.
+    Row (b, t) of ``proj`` is the stacked in-projection [qkv | z | b | a] of
+    step t. Returns (next conv state, rollback window [B, 3 + S, C] =
+    [conv_state; qkv rows], the states after steps 0..S-2 [B, S-1, hv, dv, dk]
+    or None at S = 1 or without ``history``, the state after step S-1, gated
+    output [B, S, hv*dv]); each batch row b is bit-identical to B = 1.
     """
-    steps = proj.shape[1]
+    batch, steps = proj.shape[0], proj.shape[1]
     kernel, launch = _qwen4_verify_step_launch(
-        steps, proj.dtype, state.dtype, conv_state.shape[-1], hk, hv, dk, dv, history
+        batch, steps, proj.dtype, state.dtype, conv_state.shape[-1], hk, hv, dk, dv, history
     )
     outputs = kernel(
         inputs=[proj, conv_state, conv_w, q_scale, A_log, dt_bias, state, norm_w, eps],
@@ -1127,6 +1202,65 @@ def qwen4_verify_step_fused(
         return conv_out, window, states, state_out, out
     conv_out, window, state_out, out = outputs
     return conv_out, window, None, state_out, out
+
+
+def _qwen4_verify_state_after_kernel():
+    global _QWEN4_VERIFY_STATE_AFTER_KERNEL
+    if _QWEN4_VERIFY_STATE_AFTER_KERNEL is None:
+        _QWEN4_VERIFY_STATE_AFTER_KERNEL = mx.fast.metal_kernel(
+            name="omlx_qwen4_gdn_verify_state_after",
+            input_names=[
+                "proj",
+                "conv_state",
+                "conv_w",
+                "A_log",
+                "dt_bias",
+                "state_in",
+                "keeps",
+            ],
+            output_names=["state_out"],
+            header=_QWEN4_DECODE_HEADER,
+            source=_QWEN4_VERIFY_STATE_AFTER_SOURCE,
+        )
+    return _QWEN4_VERIFY_STATE_AFTER_KERNEL
+
+
+@functools.cache
+def _qwen4_verify_state_after_launch(
+    batch, steps, dtype, state_dtype, c_dim, hk, hv, dk, dv
+):
+    rows = dv // 8
+    return _qwen4_verify_state_after_kernel(), {
+        "template": [
+            ("T", dtype),
+            ("HK", hk),
+            ("HV", hv),
+            ("DK", dk),
+            ("DV", dv),
+            ("C", c_dim),
+            ("S", steps),
+        ],
+        "grid": (32, rows, hv * batch),
+        "threadgroup": (32, rows, 1),
+        "output_shapes": [(batch, hv, dv, dk)],
+        "output_dtypes": [state_dtype],
+    }
+
+
+def qwen4_verify_state_after_batch(
+    proj, conv_state, conv_w, q_scale, A_log, dt_bias, state, keeps, hk, hv, dk, dv
+):
+    """Recompute each batch row's recurrent state after ``keeps[b]`` steps (0 <= keeps[b] <= S)."""
+    del q_scale
+    batch, steps = proj.shape[0], proj.shape[1]
+    keeps_arr = keeps if isinstance(keeps, mx.array) else mx.array(keeps, dtype=mx.int32)
+    kernel, launch = _qwen4_verify_state_after_launch(
+        batch, steps, proj.dtype, state.dtype, conv_state.shape[-1], hk, hv, dk, dv
+    )
+    return kernel(
+        inputs=[proj, conv_state, conv_w, A_log, dt_bias, state, keeps_arr],
+        **launch,
+    )[0]
 
 
 _ALLOWED_BITS = frozenset({2, 3, 4, 5, 6, 8})
@@ -1513,6 +1647,74 @@ def _qwen4_verify_out_tile_8bit(rows):
     return _QWEN4_VERIFY_OUT_TILES_8BIT.get(rows) or _qwen4_verify_out_geometry(rows)
 
 
+def _ultra_without_nax() -> bool:
+    return gpu_arch_class() == "d" and not qwen35_verify_qmm.nax_available()
+
+
+def _quant_batch_verify_proj(weight, scales, biases, bits, group_size, mode, use_verify_qmm):
+    n_dim = int(scales.shape[0])
+    if use_verify_qmm:
+        stub = type(
+            "_QStub",
+            (),
+            {
+                "weight": weight,
+                "scales": scales,
+                "biases": biases,
+                "bits": bits,
+                "group_size": group_size,
+            },
+        )()
+
+        def run(x):
+            batch_sz, seq_len, k_dim = x.shape
+            rows_n = batch_sz * seq_len
+            route = qwen35_verify_qmm._verify_route(
+                rows_n, k_dim, n_dim, bits, group_size, x.dtype
+            )
+            if route is not None:
+                routed = qwen35_verify_qmm.run_route(
+                    stub, x.reshape(rows_n, k_dim), route
+                )
+                if routed is not None:
+                    return routed.reshape(batch_sz, seq_len, n_dim)
+            return mx.quantized_matmul(
+                x,
+                weight,
+                scales=scales,
+                biases=biases,
+                transpose=True,
+                group_size=group_size,
+                bits=bits,
+                mode=mode,
+            )
+
+        return run
+
+    def run(x):
+        return mx.quantized_matmul(
+            x,
+            weight,
+            scales=scales,
+            biases=biases,
+            transpose=True,
+            group_size=group_size,
+            bits=bits,
+            mode=mode,
+        )
+
+    return run
+
+
+def _dense_batch_verify_proj(weight):
+    weight_t = weight.swapaxes(-1, -2)
+
+    def run(x):
+        return mx.matmul(x, weight_t)
+
+    return run
+
+
 def _build_qwen4_verify_plan(module):
     if not _qwen4_decode_static_check(module):
         return None
@@ -1558,12 +1760,16 @@ def _build_qwen4_verify_plan(module):
                 return mx.concatenate([qkvz, in_b(x), in_a(x)], axis=-1)
 
             out_rows = out
+            in_batch = in_rows
+            out_batch = out_rows
         else:
             dense_fused = _one_row_fused_dense_projections(projections, dtype)
             if dense_fused is None or type(out) is not nn.Linear:
                 return None
             in_rows = _dense_verify_proj(dense_fused[0])
             out_rows = _dense_verify_proj(out.weight)
+            in_batch = _dense_batch_verify_proj(dense_fused[0])
+            out_batch = _dense_batch_verify_proj(out.weight)
     else:
         if not isinstance(out, nn.QuantizedLinear):
             return None
@@ -1594,6 +1800,19 @@ def _build_qwen4_verify_plan(module):
         )
         if in_rows is None or out_rows is None:
             return None
+        use_verify_qmm = _ultra_without_nax()
+        in_batch = _quant_batch_verify_proj(
+            weights, scales, biases, bits, group_size, mode, use_verify_qmm
+        )
+        out_batch = _quant_batch_verify_proj(
+            out.weight,
+            out.scales,
+            out.biases,
+            out.bits,
+            out.group_size,
+            out.mode,
+            use_verify_qmm,
+        )
     return (
         in_rows,
         out_rows,
@@ -1607,6 +1826,8 @@ def _build_qwen4_verify_plan(module):
         module.num_v_heads,
         module.head_k_dim,
         module.head_v_dim,
+        in_batch,
+        out_batch,
     )
 
 
@@ -1618,18 +1839,18 @@ def _qwen4_verify_plan(module):
 
 
 def _qwen4_verify_state_eligible(module, inputs, cache, dtype) -> bool:
-    """B1 ``dtype`` rows against a canonical conv and recurrent state."""
+    """Batched ``dtype`` rows against canonical conv and recurrent states."""
     if not (
         isinstance(inputs, mx.array)
         and inputs.ndim == 3
-        and inputs.shape[0] == 1
+        and 1 <= inputs.shape[0] <= _QWEN4_BATCH_DECODE_MAX_ROWS
         and inputs.dtype == dtype
     ):
         return False
-    return _qwen4_states_ok(module, cache, 1, dtype)
+    return _qwen4_states_ok(module, cache, inputs.shape[0], dtype)
 
 
-def _qwen4_verify(plan, inputs, cache):
+def _qwen4_verify(plan, inputs, cache, *, row_exact: bool = True):
     """Fused verify rows on a cached plan: bit-identical outputs, next states
     and committed rollback states (the conv window, and the per-step
     recurrent states or their deferred recomputation) to the per-op verify
@@ -1647,8 +1868,10 @@ def _qwen4_verify(plan, inputs, cache):
         hv,
         dk,
         dv,
+        in_batch,
+        out_batch,
     ) = plan
-    proj = in_rows(inputs)
+    proj = in_rows(inputs) if row_exact else in_batch(inputs)
     steps = proj.shape[1]
     conv_start, start = cache[0], cache[1]
     deferred = (
@@ -1673,21 +1896,23 @@ def _qwen4_verify(plan, inputs, cache):
     else:
         cache.record_speculative_states(1, states, state)
     cache[1] = state
-    return out_rows(gated)
+    return out_rows(gated) if row_exact else out_batch(gated)
 
 
 def _qwen4_state_after(
     proj, conv_state, conv_w, q_scale, A_log, dt_bias, state, norm_w, eps, hk, hv, dk, dv,
     keep,
 ):
-    """The recurrent state after the first ``keep`` rows of a verify block:
-    the fused step on those rows, whose last state is the block's state
-    after row ``keep - 1`` bit for bit (row t's arithmetic does not depend
-    on the block length)."""
-    return qwen4_verify_step_fused(
-        proj[:, :keep], conv_state, conv_w, q_scale, A_log, dt_bias, state, norm_w,
-        eps, hk, hv, dk, dv, False,
-    )[3]
+    """The recurrent state after the first ``keep`` rows (or per-row ``keep``
+    sequence) of a verify block."""
+    if isinstance(keep, int):
+        return qwen4_verify_step_fused(
+            proj[:, :keep], conv_state, conv_w, q_scale, A_log, dt_bias, state, norm_w,
+            eps, hk, hv, dk, dv, False,
+        )[3]
+    return qwen4_verify_state_after_batch(
+        proj, conv_state, conv_w, q_scale, A_log, dt_bias, state, keep, hk, hv, dk, dv,
+    )
 
 
 def _qwen4_batch_decode_state_eligible(module, inputs, cache, dtype) -> bool:
@@ -2066,6 +2291,8 @@ def apply_qwen35_gdn_prework_patch() -> bool:
         # the verifier's do at one row and in the armed row-exact mode. The
         # plan pins the layer geometry and weights, the state gate the inputs
         # and both cache states.
+        batch = inputs.shape[0]
+        row_exact = (batch == 1 and length == 1) or is_row_exact_armed()
         if (
             l2_norm
             and _QWEN4_VERIFY_FUSED
@@ -2074,21 +2301,25 @@ def apply_qwen35_gdn_prework_patch() -> bool:
             and cache.is_speculating
             and cache.lengths is None
             and 1 <= length <= _QWEN4_VERIFY_MAX_ROWS
-            and (length == 1 or is_row_exact_armed())
+            and (batch > 1 or row_exact)
         ):
             plan = _qwen4_verify_plan(layer)
             # plan[2] is conv_w, which holds the layer's compute dtype.
             if plan is not None and _qwen4_verify_state_eligible(
                 layer, inputs, cache, plan[2].dtype
             ):
-                result = _qwen4_verify(plan, inputs, cache)
+                result = _qwen4_verify(plan, inputs, cache, row_exact=row_exact)
                 if hasattr(cache, "advance"):
                     cache.advance(length)
                     q35._qwen3_5_advance_lengths_info(cache, length)
                 global _QWEN4_VERIFY_ENGAGED_LOGGED
                 if not _QWEN4_VERIFY_ENGAGED_LOGGED:
                     _QWEN4_VERIFY_ENGAGED_LOGGED = True
-                    logger.info("[gdn-prework] Qwen4 fused verify engaged (S=%d)", length)
+                    logger.info(
+                        "[gdn-prework] Qwen4 fused verify engaged (B=%d, S=%d)",
+                        batch,
+                        length,
+                    )
                 return result
         # Qwen4 one-row MTP steps take the fused prework too, so their q/k/v
         # match the fused B1/T1 decode kernel (same L2 arithmetic).

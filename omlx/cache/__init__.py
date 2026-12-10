@@ -51,12 +51,6 @@ from .vision_feature_cache import (
     VisionFeatureSSDEntry,
 )
 
-# Managers
-from .recovery import CacheRecoveryManager
-
-# Factory
-from .factory import CacheConfig, CacheFactory
-
 # Type handlers
 from .type_handlers import (
     CacheType,
@@ -107,11 +101,6 @@ __all__ = [
     # Vision feature cache
     "VisionFeatureSSDCache",
     "VisionFeatureSSDEntry",
-    # Managers
-    "CacheRecoveryManager",
-    # Factory
-    "CacheConfig",
-    "CacheFactory",
     # Type handlers
     "CacheType",
     "CacheTypeHandler",
