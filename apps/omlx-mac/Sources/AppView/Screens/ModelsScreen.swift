@@ -19,6 +19,12 @@ struct ModelsScreen: View {
     var body: some View {
         @Bindable var vm = vm
         VStack(alignment: .leading, spacing: 0) {
+            ErrorBanner(
+                message: vm.lastError,
+                onRetry: { Task { await vm.start(client: services.client) } },
+                onDismiss: { vm.lastError = nil }
+            )
+
             ActiveModelsSection(
                 models: vm.activeModels,
                 onUnload: { id in vm.unload(id: id, client: services.client) }
@@ -36,8 +42,6 @@ struct ModelsScreen: View {
                 onRequestRemove: { id in vm.pendingRemoveID = id },
                 onToggleFavorite: { id, fav in vm.setFavorite(id: id, favorite: fav, client: services.client) }
             )
-
-            FooterBar(error: vm.lastError)
         }
         .task { await vm.start(client: services.client) }
         .onDisappear { vm.stop() }

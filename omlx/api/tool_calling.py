@@ -724,8 +724,9 @@ def _xml_element_value_end(text: str, start: int, close_tag: str, next_open: str
     """End index of an XML value, tolerating ``close_tag`` inside the value.
 
     The value really ends at the ``close_tag`` whose next non-space token is
-    either ``next_open`` (another sibling element) or the end of the enclosing
-    text. Copies sitting inside the value are followed by neither, so they are
+    either ``next_open`` (another sibling element), ``</function>`` closing
+    the enclosing function block, or the end of the enclosing text. Copies
+    sitting inside the value are followed by none of these, so they are
     skipped. Falls back to the first ``close_tag`` when nothing matches, which
     is the historical behaviour, and to ``len(text)`` when there is none.
     """
@@ -738,7 +739,51 @@ def _xml_element_value_end(text: str, start: int, close_tag: str, next_open: str
         after = _skip_ws(text, close + len(close_tag))
         if after >= len(text) or text.startswith(next_open, after):
             return close
+        if text.startswith(_XML_FUNCTION_CLOSE, after):
+            after_func = _skip_ws(text, after + len(_XML_FUNCTION_CLOSE))
+            if after_func >= len(text) or text.startswith(
+                _XML_FUNCTION_OPEN, after_func
+            ):
+                return close
         search = close + len(close_tag)
+
+
+_XML_FUNCTION_OPEN_RE = re.compile(r"<function=([\w.-]+)>")
+
+
+def _strip_xml_param_newlines(value: str) -> str:
+    if value.startswith("\r\n"):
+        value = value[2:]
+    elif value.startswith("\n"):
+        value = value[1:]
+    if value.endswith("\r\n"):
+        value = value[:-2]
+    elif value.endswith("\n"):
+        value = value[:-1]
+    return value
+
+
+def _iter_xml_function_blocks(text: str) -> Iterator[Tuple[str, str]]:
+    pos = _skip_ws(text, 0)
+    while pos < len(text):
+        open_match = _XML_FUNCTION_OPEN_RE.match(text, pos)
+        if not open_match:
+            return
+        boundary = _XmlFunctionBoundary(loose_lookahead=_XML_LOOSE_CLOSE_LOOKAHEAD)
+        end = boundary.feed(text, open_match.start() + len(_XML_FUNCTION_OPEN))
+        if end is None:
+            end = boundary.loose_end
+        if end is None:
+            func_close = text.rfind(_XML_FUNCTION_CLOSE, open_match.end())
+            if func_close < open_match.end():
+                return
+            yield open_match.group(1), text[open_match.end() : func_close]
+            return
+        yield (
+            open_match.group(1),
+            text[open_match.end() : end - len(_XML_FUNCTION_CLOSE)],
+        )
+        pos = _skip_ws(text, end)
 
 
 # Preserve existing word-character names, including leading digits and Unicode,
@@ -773,7 +818,9 @@ def _iter_xml_parameters(params_text: str) -> Iterator[Tuple[str, str]]:
         value_end = _xml_element_value_end(
             params_text, match.end(), _XML_PARAMETER_CLOSE, _XML_PARAMETER_OPEN
         )
-        yield match.group(1), params_text[match.end() : value_end].strip()
+        yield match.group(1), _strip_xml_param_newlines(
+            params_text[match.end() : value_end]
+        )
         pos = value_end + len(_XML_PARAMETER_CLOSE)
 
 
@@ -798,7 +845,11 @@ def _iter_attr_xml_parameters(params_text: str) -> Iterator[Tuple[str, str]]:
     the argument carries the literal value, verbatim.
     """
     for match in _ATTR_PARAM_RE.finditer(params_text):
-        value = match.group(3) if match.group(3) is not None else match.group(4).strip()
+        value = (
+            match.group(3)
+            if match.group(3) is not None
+            else _strip_xml_param_newlines(match.group(4))
+        )
         yield match.group(2), value
 
 
@@ -881,12 +932,12 @@ def _find_marker_span_end(
     exists.  Every other case falls back to the historical first-match
     behaviour, so this can only change outputs that are broken today.
     """
-    if end_marker == "</function>":
+    if end_marker in ("</function>", "</invoke>"):
         cursor = payload_start
         n = len(text)
         while cursor < n:
             cdata_start = text.find("<![CDATA[", cursor)
-            close_tag = text.find("</function>", cursor)
+            close_tag = text.find(end_marker, cursor)
             if close_tag < 0:
                 return None
             if cdata_start >= 0 and cdata_start < close_tag:
@@ -895,7 +946,7 @@ def _find_marker_span_end(
                     return None
                 cursor = cdata_end + len("]]>")
                 continue
-            return close_tag, close_tag + len("</function>")
+            return close_tag, close_tag + len(end_marker)
         return None
 
     plain = text.find(end_marker, payload_start)
@@ -994,26 +1045,21 @@ def _parse_xml_tool_calls(
             pass
 
         # Qwen/Llama format: <function=name><parameter=key>value</parameter></function>
-        # Bounded by rfind rather than a non-greedy match: the payload is already
-        # delimited, so the element closes at the LAST </function>, and a literal
-        # copy inside a parameter value must not end it early (#2507).
-        # Preserve existing names while accepting hyphens and dots; this parser
-        # does not impose an ASCII-only first-character restriction.
-        func_open = re.match(r"<function=([\w.-]+)>", content)
-        func_close = content.rfind(_XML_FUNCTION_CLOSE)
-        if func_open and func_close >= func_open.end():
-            func_name = func_open.group(1)
-            params_text = repair_parameter_open_tags(
-                content[func_open.end() : func_close]
-            )
-            props = _tool_param_properties(func_name, tools)
-            arguments = {}
-            for key, val in _iter_xml_parameters(params_text):
-                arguments[key] = _coerce_param_value(val, key, props, func_name)
-            _built = _build_tool_call(func_name, arguments)
-            if _built is not None:
-                tool_calls.append(_built)
-            continue
+        if _XML_FUNCTION_OPEN_RE.match(content):
+            blocks = list(_iter_xml_function_blocks(content))
+            if blocks:
+                for func_name, raw_body in blocks:
+                    params_text = repair_parameter_open_tags(raw_body)
+                    props = _tool_param_properties(func_name, tools)
+                    arguments = {}
+                    for key, val in _iter_xml_parameters(params_text):
+                        arguments[key] = _coerce_param_value(
+                            val, key, props, func_name
+                        )
+                    _built = _build_tool_call(func_name, arguments)
+                    if _built is not None:
+                        tool_calls.append(_built)
+                continue
 
         # Attribute style: <function name="name"><param name="key">value</param></function>
         # (MiniCPM5 family, #3429). Uses _find_attr_function_span so a literal
@@ -1104,7 +1150,7 @@ def _parse_namespaced_tool_calls(
                 r'<parameter\s+name="([^"]+)">(.*?)</parameter>', params_text, re.DOTALL
             ):
                 key = pm.group(1)
-                val = pm.group(2).strip()
+                val = _strip_xml_param_newlines(pm.group(2))
                 arguments[key] = _coerce_param_value(val, key, props, func_name)
             _built = _build_tool_call(func_name, arguments)
             if _built is not None:
@@ -2075,6 +2121,40 @@ def parse_tool_calls(
     return cleaned_text, tool_calls
 
 
+def _strip_thinking_blocks(text: str, tokenizer: Any = None) -> str:
+    think_start = (
+        getattr(tokenizer, "think_start", None) if tokenizer is not None else None
+    )
+    think_end = getattr(tokenizer, "think_end", None) if tokenizer is not None else None
+    custom_tags = (
+        isinstance(think_start, str)
+        and isinstance(think_end, str)
+        and bool(think_start)
+        and bool(think_end)
+        and (think_start, think_end) != ("<think>", "</think>")
+    )
+    if leading_thinking_only(tokenizer):
+        if custom_tags and text.lstrip().startswith(think_start):
+            body = text.lstrip()[len(think_start) :]
+            end = body.find(think_end)
+            return body[end + len(think_end) :].strip() if end >= 0 else body.strip()
+        return extract_thinking(text, leading_only=True)[1].strip()
+    cleaned = re.sub(
+        r"<(think|mm:think|think:opensource)>.*?</\1>",
+        "",
+        text,
+        flags=re.DOTALL,
+    )
+    if custom_tags:
+        cleaned = re.sub(
+            re.escape(think_start) + r".*?" + re.escape(think_end),
+            "",
+            cleaned,
+            flags=re.DOTALL,
+        )
+    return cleaned.strip()
+
+
 def _parse_tool_calls_impl(
     text: str,
     tokenizer: Any,
@@ -2082,16 +2162,7 @@ def _parse_tool_calls_impl(
     parse_errors: Optional[List[str]] = None,
 ) -> Tuple[str, Optional[List[ToolCall]]]:
     """parse_tool_calls body, pre-remap. See the public wrapper's docstring."""
-    cleaned_text = text
-
-    # Remove thinking tags if present (reasoning models)
-    if leading_thinking_only(tokenizer):
-        # Only a leading block is thinking; later tags are answer text.
-        cleaned_text = extract_thinking(cleaned_text, leading_only=True)[1].strip()
-    else:
-        cleaned_text = re.sub(
-            r"<think>.*?</think>", "", cleaned_text, flags=re.DOTALL
-        ).strip()
+    cleaned_text = _strip_thinking_blocks(text, tokenizer)
 
     bare_invoke = is_mimo_tool_template(getattr(tokenizer, "chat_template", None))
     attr_open_re = _ATTR_ELEMENT_OPEN_RE if bare_invoke else _ATTR_FUNCTION_OPEN_RE
@@ -2139,36 +2210,56 @@ def _parse_tool_calls_impl(
                 # Paired markers (e.g. <tool_call>...</tool_call>).  Span-based
                 # rather than a non-greedy regex so an argument containing a
                 # literal close marker does not truncate the payload (#2507).
-                matches = _marker_payloads(text, tool_call_start, tool_call_end)
+                matches = _marker_payloads(cleaned_text, tool_call_start, tool_call_end)
             else:
                 # One-sided marker (e.g. Mistral/Devstral "[TOOL_CALLS]"):
                 # split on the start marker and parse each segment.
                 # The model emits: [TOOL_CALLS]name[ARGS]{...}[TOOL_CALLS]name2[ARGS]{...}
-                parts = re.split(start_escaped, text)
+                parts = re.split(start_escaped, cleaned_text)
                 # First part is pre-marker text, rest are tool call segments
                 matches = [p for p in parts[1:] if p.strip()]
 
+            is_qwen3_coder = getattr(tool_parser, "__module__", None) in (
+                "mlx_lm.tool_parsers.qwen3_coder",
+                "mlx_vlm.tools.parsers.qwen3_coder",
+            )
             for match in matches:
                 match = repair_parameter_open_tags(match)
                 try:
-                    parsed = tool_parser(match.strip(), tools)
-                    # MiniMax M2 parser returns a list when a single
-                    # <minimax:tool_call> block contains multiple <invoke>s.
-                    items = parsed if isinstance(parsed, list) else [parsed]
-                    for p in items:
+                    function_blocks = (
+                        list(_iter_xml_function_blocks(match)) if is_qwen3_coder else []
+                    )
+                    if is_qwen3_coder and len(function_blocks) > 1:
+                        paired_items = []
+                        for block_name, block_body in function_blocks:
+                            block_payload = (
+                                f"<function={block_name}>{block_body}</function>"
+                            )
+                            parsed_block = tool_parser(block_payload, tools)
+                            block_items = (
+                                parsed_block
+                                if isinstance(parsed_block, list)
+                                else [parsed_block]
+                            )
+                            for p in block_items:
+                                paired_items.append((p, block_body))
+                    else:
+                        parsed = tool_parser(match.strip(), tools)
+                        # MiniMax M2 parser returns a list when a single
+                        # <minimax:tool_call> block contains multiple <invoke>s.
+                        items = parsed if isinstance(parsed, list) else [parsed]
+                        single_body = (
+                            function_blocks[0][1] if function_blocks else match
+                        )
+                        paired_items = [(p, single_body) for p in items]
+
+                    for p, block_body in paired_items:
                         name = p.get("name", "")
                         arguments = p.get("arguments", {})
-                        if (
-                            getattr(tool_parser, "__module__", None)
-                            in (
-                                "mlx_lm.tool_parsers.qwen3_coder",
-                                "mlx_vlm.tools.parsers.qwen3_coder",
-                            )
-                            and isinstance(arguments, dict)
-                        ):
+                        if is_qwen3_coder and isinstance(arguments, dict):
                             props = _tool_param_properties(name, tools)
                             # Use XML values to avoid decoding parsed strings twice.
-                            for key, val in _iter_xml_parameters(match):
+                            for key, val in _iter_xml_parameters(block_body):
                                 spec = props.get(key)
                                 if not isinstance(spec, dict):
                                     continue
@@ -2282,7 +2373,9 @@ def _parse_tool_calls_impl(
             if (
                 parse_errors is not None
                 and matches
-                and text.rstrip().endswith(tool_call_end or matches[-1].rstrip())
+                and cleaned_text.rstrip().endswith(
+                    tool_call_end or matches[-1].rstrip()
+                )
                 and _opens_call(matches[-1], tools)
             ):
                 parse_errors.append("malformed")
@@ -2743,12 +2836,29 @@ class ToolCallStreamFilter:
             marker = ""
         if marker_end is None:
             marker_end = ""
+        tool_parser = getattr(tokenizer, "tool_parser", None)
+        tool_parser_module = getattr(tool_parser, "__module__", "")
+        chat_template = getattr(tokenizer, "chat_template", None)
+        supports_xml_function = (
+            (isinstance(tool_parser, str) and "qwen3_coder" in tool_parser)
+            or (
+                isinstance(tool_parser_module, str)
+                and "qwen3_coder" in tool_parser_module
+            )
+            or (
+                isinstance(chat_template, str)
+                and _XML_FUNCTION_OPEN in chat_template
+            )
+            or not marker
+            or marker == "<tool_call>"
+        )
         self._marker_pairs: List[Tuple[str, str]] = [
             ("]<]minimax[>[<tool_call>", "]<]minimax[>[</tool_call>"),
             ("<|tool_call_start|>", "<|tool_call_end|>"),
             ("<tool_call>", "</tool_call>"),
-            (_XML_FUNCTION_OPEN, _XML_FUNCTION_CLOSE),
         ]
+        if supports_xml_function:
+            self._marker_pairs.append((_XML_FUNCTION_OPEN, _XML_FUNCTION_CLOSE))
         self._suppress_after_markers: List[str] = []
         if tools:
             if isinstance(tools, (set, frozenset)):
@@ -2759,9 +2869,7 @@ class ToolCallStreamFilter:
                 self._registered_tool_names = _extract_tool_names(tools)
         else:
             self._registered_tool_names = set()
-        self._bare_invoke = is_mimo_tool_template(
-            getattr(tokenizer, "chat_template", None)
-        )
+        self._bare_invoke = is_mimo_tool_template(chat_template)
         self._attr_func_in_cdata = False
         if marker:
             if marker_end:
@@ -2898,15 +3006,17 @@ class ToolCallStreamFilter:
             return False
         if self._opens_payload_at(tail, 0):
             return True
-        start = len(self._opener_at(tail, 0))
+        opener = self._opener_at(tail, 0)
+        start = len(opener)
         # A declared tool name is call evidence only in call position, right
         # after the opener (`<tool_call>write(...`, `<tool_call>name\n<arg_key>`,
         # MiniCPM5 `<function name="write">`).
         # Coding-agent tool names are common words (read, write, edit, bash):
         # anywhere else they are prose, and counting them failed quoted markers.
-        for name in self._registered_tool_names:
-            if re.match(rf"\s*[\"']?{re.escape(name)}(?![\w-])", tail[start:]):
-                return True
+        if opener != _XML_FUNCTION_OPEN:
+            for name in self._registered_tool_names:
+                if re.match(rf"\s*[\"']?{re.escape(name)}(?![\w-])", tail[start:]):
+                    return True
         # One forward cursor per marker keeps marker-heavy tails linear.
         cursors = {
             marker: tail.find(marker, start)
@@ -3616,9 +3726,41 @@ class ToolCallStreamFilter:
         way as a truncated call, so the text after the marker decides.
         """
         opener = self._opener_at(text, index)
-        if opener == _XML_FUNCTION_OPEN:
-            return True
         pos = index + len(opener)
+        if opener == _XML_FUNCTION_OPEN:
+            gt_idx = text.find(">", pos)
+            if gt_idx < 0:
+                partial = text[pos:]
+                if any(ch.isspace() for ch in partial) or "<" in partial:
+                    return False
+                if self._registered_tool_names:
+                    return any(
+                        name.startswith(partial)
+                        for name in self._registered_tool_names
+                    )
+                return True
+            func_name = text[pos:gt_idx]
+            if (
+                not func_name
+                or any(ch.isspace() for ch in func_name)
+                or "<" in func_name
+            ):
+                return False
+            if (
+                self._registered_tool_names
+                and func_name not in self._registered_tool_names
+            ):
+                return False
+            after = _skip_ws(text, gt_idx + 1)
+            if after >= len(text):
+                return True
+            tail_after = text[after:]
+            return (
+                text.startswith(_XML_PARAMETER_OPEN, after)
+                or _XML_PARAMETER_OPEN.startswith(tail_after)
+                or text.startswith(_XML_FUNCTION_CLOSE, after)
+                or _XML_FUNCTION_CLOSE.startswith(tail_after)
+            )
         while pos < len(text) and text[pos].isspace():
             pos += 1
         if pos >= len(text) or text[pos] in "<{[":
@@ -3661,7 +3803,7 @@ class ToolCallStreamFilter:
             # falls back to the historical first close marker.  Keeping the
             # two paths identical means the content shown at EOF always
             # matches what the final parse extracts.
-            if marker == _XML_FUNCTION_CLOSE:
+            if start_marker == _XML_FUNCTION_OPEN:
                 end = _naked_function_end(candidate, pos)
                 found = None if end is None else (end - len(marker), end)
             else:
@@ -3680,7 +3822,7 @@ class ToolCallStreamFilter:
                 break
             pos = found[1]
             self._record_completed_envelope(candidate[env_start:pos])
-            if marker == _XML_FUNCTION_CLOSE:
+            if start_marker == _XML_FUNCTION_OPEN:
                 # A complete naked call reaches EOF recovery when its value held
                 # an unclosed `<parameter=`, so the depth scan never closed it
                 # live. Swallow the orphan wrapper close it may carry, as the
@@ -3707,6 +3849,7 @@ class ToolCallStreamFilter:
                 env_start = idx
                 pos = idx + consume_len
                 if close is not None:
+                    start_marker = candidate[idx : idx + consume_len]
                     marker = close
                     entered_envelope = True
                     break

@@ -411,6 +411,7 @@
                 port: 8000,
                 api_key_set: false,
                 engines: {},
+                custom_kernels: null,
                 active_models: {
                     models: [],
                     model_memory_used: 0,
@@ -597,6 +598,10 @@
             onboardingStartedEmpty: false,
             onboardingDismissed: false,
             onboardingReadyDismissed: false,
+
+            // Native Metal kernel warning banner (dismissible per session).
+            kernelWarningDismissed: false,
+            kernelFixCopied: false,
 
             // ModelScope Downloader state
             downloaderSource: 'hf',
@@ -1078,17 +1083,7 @@
             },
 
             trapDialogFocus(event) {
-                const dialog = event.currentTarget;
-                const controls = Array.from(dialog.querySelectorAll(
-                    'a[href], button, input, select, textarea, [tabindex]'
-                )).filter(el => el.tabIndex >= 0 && !el.matches(':disabled')
-                    && el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden');
-                const index = controls.indexOf(document.activeElement);
-                if (!controls.length || (event.shiftKey ? index <= 0 : index === controls.length - 1)) {
-                    event.preventDefault();
-                    const target = event.shiftKey ? controls.at(-1) : controls[0];
-                    (target || dialog.querySelector('[autofocus]')).focus();
-                }
+                window.omlxCommon.trapDialogFocus(event);
             },
 
             setSettingsTab(tab) {
@@ -1237,22 +1232,12 @@
                 this.setModelsTab('downloader');
             },
 
-           async checkForUpdate() {
-                try {
-                    const resp = await fetch('/admin/api/update-check');
-                    if (resp.ok) {
-                        const data = await resp.json();
-                        this.updateAvailable = data.update_available;
-                        this.latestVersion = data.latest_version;
-                        this.releaseUrl = data.release_url;
-                    }
-                } catch (e) {
-                    // Silently ignore - not critical
-                }
+            checkForUpdate() {
+                return window.omlxCommon.checkForUpdate(this);
             },
 
             startUpdateCheckTimer() {
-                this._updateCheckTimer = setInterval(() => this.checkForUpdate(), 3600000);
+                window.omlxCommon.startUpdateCheckTimer(this);
             },
 
             stopUpdateCheckTimer() {
@@ -2277,7 +2262,7 @@
                     specprefill_threshold: s.specprefill_threshold || null,
                     dflash_enabled: s.dflash_enabled || false,
                     dflash_draft_model: s.dflash_draft_model || '',
-                    dflash_draft_quant_enabled: s.dflash_draft_quant_enabled || false,
+                    dflash_draft_quant_enabled: s.dflash_draft_quant_enabled !== false,
                     dflash_draft_quant_weight_bits: s.dflash_draft_quant_weight_bits || 4,
                     dflash_draft_quant_group_size: s.dflash_draft_quant_group_size || 64,
                     dflash_draft_window_size: s.dflash_draft_window_size ?? null,
@@ -3556,7 +3541,7 @@
                         : null,
                     dflash_enabled: ms.dflash_enabled,
                     dflash_draft_model: ms.dflash_draft_model || null,
-                    dflash_draft_quant_enabled: ms.dflash_enabled && !!ms.dflash_draft_quant_enabled,
+                    dflash_draft_quant_enabled: ms.dflash_enabled ? !!ms.dflash_draft_quant_enabled : null,
                     dflash_draft_quant_weight_bits: ms.dflash_enabled && ms.dflash_draft_quant_enabled
                         ? parseInt(ms.dflash_draft_quant_weight_bits)
                         : null,
@@ -3645,7 +3630,7 @@
                         external_engine: null,
                         dflash_enabled: false,
                         dflash_draft_model: null,
-                        dflash_draft_quant_enabled: false,
+                        dflash_draft_quant_enabled: null,
                         dflash_draft_quant_weight_bits: null,
                         dflash_draft_quant_group_size: null,
                         dflash_draft_window_size: null,
@@ -3959,9 +3944,9 @@
                         this.modelSettings.specprefill_threshold = null;
                         this.modelSettings.dflash_enabled = false;
                         this.modelSettings.dflash_draft_model = null;
-                        this.modelSettings.dflash_draft_quant_enabled = false;
-                        this.modelSettings.dflash_draft_quant_weight_bits = null;
-                        this.modelSettings.dflash_draft_quant_group_size = null;
+                        this.modelSettings.dflash_draft_quant_enabled = true;
+                        this.modelSettings.dflash_draft_quant_weight_bits = 4;
+                        this.modelSettings.dflash_draft_quant_group_size = 64;
                         this.modelSettings.dflash_draft_window_size = null;
                         this.modelSettings.dflash_block_size = null;
                         this.modelSettings.dflash_verify_mode = 'adaptive';
@@ -5253,13 +5238,30 @@
             },
 
             copyToClipboard(text) {
+                const announce = () => {
+                    if (typeof window.omlxAnnounce === 'function') {
+                        window.omlxAnnounce(window.t('cluster.common.copied'), 'polite');
+                    }
+                };
                 if (navigator.clipboard && window.isSecureContext) {
-                    navigator.clipboard.writeText(text).catch(() => {
+                    navigator.clipboard.writeText(text).then(announce).catch(() => {
                         this._copyFallback(text);
+                        announce();
                     });
                 } else {
                     this._copyFallback(text);
+                    announce();
                 }
+            },
+
+            copyKernelRecoveryCommand() {
+                const cmd = this.stats.custom_kernels?.recovery_command;
+                if (!cmd) return;
+                this.copyToClipboard(cmd);
+                this.kernelFixCopied = true;
+                setTimeout(() => {
+                    this.kernelFixCopied = false;
+                }, 2000);
             },
 
             // Name clients send for a model: its alias when set, as /v1/models lists it.
@@ -5268,18 +5270,7 @@
             },
 
             _copyFallback(text) {
-                const textarea = document.createElement('textarea');
-                textarea.value = text;
-                textarea.style.position = 'fixed';
-                textarea.style.opacity = '0';
-                document.body.appendChild(textarea);
-                textarea.select();
-                try {
-                    document.execCommand('copy');
-                } catch (err) {
-                    console.error('Failed to copy:', err);
-                }
-                document.body.removeChild(textarea);
+                window.omlxCommon.copyFallback(text);
             },
 
             async logout() {
@@ -5469,6 +5460,9 @@
                     return;
                 }
                 this.benchBenchId = res.data.bench_id;
+                if (typeof window.omlxAnnounce === 'function') {
+                    window.omlxAnnounce(window.t('bench.progress.starting'), 'polite');
+                }
                 this.connectBenchSSE(res.data.bench_id);
             },
 
@@ -5597,6 +5591,9 @@
                             this.benchRunning = false;
                             this.benchProgress = null;
                             close();
+                            if (typeof window.omlxAnnounce === 'function') {
+                                window.omlxAnnounce(window.t('bench.progress.completed'), 'polite');
+                            }
                             this._benchFollowQueue();
                         } else if (data.type === 'upload_skipped') {
                             this.benchUploadSkipped = {
@@ -5607,6 +5604,9 @@
                             this.benchRunning = false;
                             this.benchProgress = null;
                             close();
+                            if (typeof window.omlxAnnounce === 'function') {
+                                window.omlxAnnounce(window.t('bench.progress.completed'), 'polite');
+                            }
                             this.loadModels();
                             this._benchFollowQueue();
                         } else if (data.type === 'error') {
@@ -5633,6 +5633,9 @@
                 try {
                     await fetch(`/admin/api/bench/${this.benchBenchId}/cancel`, { method: 'POST' });
                     this.benchQueue = [];
+                    if (typeof window.omlxAnnounce === 'function') {
+                        window.omlxAnnounce(window.t('bench.progress.cancelled'), 'polite');
+                    }
                 } catch (err) {
                     console.error('Failed to cancel benchmark:', err);
                 }
@@ -5658,6 +5661,9 @@
                     return;
                 }
                 this.ctxBenchBenchId = res.data.bench_id;
+                if (typeof window.omlxAnnounce === 'function') {
+                    window.omlxAnnounce(window.t('ctx_bench.progress.starting'), 'polite');
+                }
                 this.connectContextBenchSSE(res.data.bench_id);
             },
 
@@ -5678,6 +5684,9 @@
                             this.ctxBenchRunning = false;
                             this.ctxBenchProgress = null;
                             close();
+                            if (typeof window.omlxAnnounce === 'function') {
+                                window.omlxAnnounce(window.t('ctx_bench.progress.completed'), 'polite');
+                            }
                             // The applied setting changed the model row.
                             this.loadModels();
                         } else if (data.type === 'error') {
@@ -5701,6 +5710,9 @@
             async cancelContextBenchmark() {
                 if (!this.ctxBenchBenchId) return;
                 await this._apiJson(`/admin/api/bench/context/${this.ctxBenchBenchId}/cancel`, { method: 'POST', redirectOn401: false });
+                if (typeof window.omlxAnnounce === 'function') {
+                    window.omlxAnnounce(window.t('ctx_bench.progress.cancelled'), 'polite');
+                }
                 // SSE handler will update state when the error event arrives
             },
 
@@ -5951,6 +5963,9 @@
             benchCopyText(text = this.benchBuildText(), key = true) {
                 const onSuccess = () => {
                     this.benchCopied = key;
+                    if (typeof window.omlxAnnounce === 'function') {
+                        window.omlxAnnounce(window.t('bench.results.text_export.copied'), 'polite');
+                    }
                     setTimeout(() => { this.benchCopied = false; }, 2000);
                 };
                 if (navigator.clipboard && window.isSecureContext) {
@@ -6269,6 +6284,9 @@
                     // Connect SSE to current run
                     if (data.current_bench_id) {
                         this.accCurrentBenchId = data.current_bench_id;
+                        if (typeof window.omlxAnnounce === 'function') {
+                            window.omlxAnnounce(window.t('acc_bench.progress.starting'), 'polite');
+                        }
                         this.connectAccSSE(data.current_bench_id);
                     }
                 } catch (err) {
@@ -6329,6 +6347,9 @@
                             case 'done':
                                 this.accProgress = null;
                                 close();
+                                if (typeof window.omlxAnnounce === 'function') {
+                                    window.omlxAnnounce(window.t('acc_bench.progress.completed'), 'polite');
+                                }
                                 // Check for next in queue
                                 this._pollForNextRun();
                                 break;
@@ -6393,6 +6414,9 @@
                 if (this.accEventSource) {
                     this.accEventSource.close();
                     this.accEventSource = null;
+                }
+                if (typeof window.omlxAnnounce === 'function') {
+                    window.omlxAnnounce(window.t('acc_bench.progress.cancelled'), 'polite');
                 }
             },
 
@@ -6522,6 +6546,9 @@
                 const text = this.accBuildText();
                 const onSuccess = () => {
                     this.accCopied = true;
+                    if (typeof window.omlxAnnounce === 'function') {
+                        window.omlxAnnounce(window.t('bench.results.text_export.copied'), 'polite');
+                    }
                     setTimeout(() => { this.accCopied = false; }, 2000);
                 };
                 if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -7005,6 +7032,9 @@
                 if (!text) return;
                 const onSuccess = () => {
                     this.wiredLimitCopied = true;
+                    if (typeof window.omlxAnnounce === 'function') {
+                        window.omlxAnnounce(window.t('cluster.common.copied'), 'polite');
+                    }
                     setTimeout(() => { this.wiredLimitCopied = false; }, 2000);
                 };
                 if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -7379,9 +7409,7 @@
 
             // Theme select
             setTheme(theme) {
-                this.theme = theme;
-                localStorage.setItem(THEME_STORAGE_KEY, this.theme);
-                this.applyTheme();
+                window.omlxCommon.setTheme(this, theme, THEME_STORAGE_KEY);
             },
 
             setEnhancedReadability(enabled) {
@@ -7655,6 +7683,9 @@
                 try {
                     await navigator.clipboard.writeText(this.customThemeJson);
                     this.customThemeJsonCopied = true;
+                    if (typeof window.omlxAnnounce === 'function') {
+                        window.omlxAnnounce(window.t('settings.theme.json.copied'), 'polite');
+                    }
                     clearTimeout(this._customThemeJsonCopiedTimer);
                     this._customThemeJsonCopiedTimer = setTimeout(() => { this.customThemeJsonCopied = false; }, 2000);
                 } catch (error) {
@@ -7760,29 +7791,7 @@
             },
 
             applyTheme() {
-                // Clean up existing listener
-                if (this.systemThemeListener) {
-                    window.matchMedia('(prefers-color-scheme: dark)').removeEventListener('change', this.systemThemeListener);
-                    this.systemThemeListener = null;
-                }
-
-                if (this.theme === 'auto') {
-                    // Detect system theme
-                    const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-                    this.activeTheme = prefersDark ? 'dark' : 'light';
-                    document.documentElement.setAttribute('data-theme', this.activeTheme);
-
-                    // Add listener for system theme changes
-                    this.systemThemeListener = (e) => {
-                        this.activeTheme = e.matches ? 'dark' : 'light';
-                        document.documentElement.setAttribute('data-theme', this.activeTheme);
-                    };
-                    window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', this.systemThemeListener);
-                } else {
-                    // Use explicit theme
-                    this.activeTheme = this.theme;
-                    document.documentElement.setAttribute('data-theme', this.activeTheme);
-                }
+                window.omlxCommon.applyTheme(this);
             },
 
             // =================================================================
@@ -8762,7 +8771,7 @@
                 const smartest = Math.max(...best.map(b => b.smarts), -Infinity);
                 const names = this.recommendations.sections.unlock
                     .filter(u => u.kind === 'fits' && u.smarts > smartest && !best.some(b => b.name === u.name))
-                    .map(u => `${u.name} oQ${u.level}e`);
+                    .map(u => `${u.name} ${u.quant_label || ('oQ' + u.level + 'e')}`);
                 if (!names.length) return window.t('models.recommend.bigger.empty');
                 return window.t('models.recommend.bigger.empty_unlock').replace('{models}', names.join(', '));
             },

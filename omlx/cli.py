@@ -61,6 +61,7 @@ def _has_cli_overrides(args) -> bool:
         "host",
         "log_level",
         "sse_keepalive_mode",
+        "json_keepalive_mode",
         "max_audio_upload_size",
         "max_image_upload_size",
         "max_image_side_length",
@@ -263,6 +264,8 @@ def serve_command(args):
     else:
         print(f"\033[33m└─ Version: {__version__}\033[0m")
     print()
+
+    _print_startup_kernel_warning()
 
     # Initialize global settings first (to get log_level from file if not specified)
     settings = init_settings(base_path=args.base_path, cli_args=args)
@@ -1044,13 +1047,151 @@ def diagnose_menubar() -> int:
     return 0
 
 
+def _print_startup_kernel_warning() -> None:
+    """Print a non-blocking startup warning when any native Metal kernel is unavailable."""
+    try:
+        from .custom_kernels import native_kernel_health
+
+        health = native_kernel_health()
+    except Exception:  # noqa: BLE001 - preflight must never block server startup
+        return
+
+    if health.get("all_available"):
+        return
+
+    missing = health.get("missing_packages") or []
+    families = health.get("affected_model_families") or []
+    recovery_cmd = health.get("recovery_command") or ""
+    install_method = health.get("install_method") or "pip"
+
+    print(
+        "\033[33m⚠ Native Metal custom kernels are missing "
+        f"({health.get('available_count', 0)}/{health.get('total_count', 0)} active)\033[0m"
+    )
+    if missing:
+        print(f"  Missing packages: {', '.join(missing)}")
+    if families:
+        print(f"  Affected families: {', '.join(families)} (up to 30x slower fallback; sym_block_int disabled)")
+    if recovery_cmd:
+        print(f"  Fix ({install_method}): {recovery_cmd}")
+    print("  Details: omlx diagnose kernels")
+    print()
+
+
+def _probe_metal_toolchain() -> dict[str, object]:
+    """Probe whether the Metal compiler is available via `xcrun -f metal`."""
+    import subprocess
+
+    try:
+        proc = subprocess.run(
+            ["xcrun", "-f", "metal"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+    except FileNotFoundError:
+        return {
+            "available": False,
+            "path": None,
+            "error": "xcrun not found (Xcode / macOS Metal toolchain unavailable)",
+        }
+    except subprocess.TimeoutExpired:
+        return {
+            "available": False,
+            "path": None,
+            "error": "xcrun -f metal timed out",
+        }
+    except OSError as exc:
+        return {
+            "available": False,
+            "path": None,
+            "error": str(exc),
+        }
+
+    stdout = (proc.stdout or "").strip()
+    stderr = (proc.stderr or "").strip()
+    if proc.returncode == 0 and stdout:
+        return {
+            "available": True,
+            "path": stdout,
+            "error": None,
+        }
+    return {
+        "available": False,
+        "path": None,
+        "error": stderr or f"xcrun -f metal exited with code {proc.returncode}",
+    }
+
+
+def diagnose_kernels(as_json: bool = False) -> int:
+    """Check native Metal kernel availability, Metal toolchain presence, and print recovery steps."""
+    import json
+
+    from .custom_kernels import NATIVE_KERNEL_PACKAGES, native_kernel_health
+
+    health = native_kernel_health()
+    metal = _probe_metal_toolchain()
+
+    report = {
+        **health,
+        "metal_toolchain": metal,
+    }
+
+    if as_json:
+        print(json.dumps(report, indent=2))
+        return 0 if health["all_available"] else 1
+
+    print("oMLX native Metal kernel diagnostics")
+    print(
+        f"Status:          {health['status']} "
+        f"({health['available_count']}/{health['total_count']} packages active)"
+    )
+    print(f"Install method:  {health['install_method']}")
+    if metal["available"]:
+        print(f"Metal toolchain: OK ({metal['path']})")
+    else:
+        print(f"Metal toolchain: MISSING ({metal['error']})")
+    print()
+    print("Kernel packages:")
+    packages = health.get("packages") or {}
+    for name in NATIVE_KERNEL_PACKAGES:
+        pkg = packages.get(name) or {}
+        if pkg.get("available"):
+            print(f"  [OK]      {name}")
+        else:
+            err = pkg.get("import_error") or "unavailable"
+            print(f"  [MISSING] {name} — {err}")
+
+    if not health["all_available"]:
+        print()
+        families = health.get("affected_model_families") or []
+        if families:
+            print(f"Affected model families: {', '.join(families)}")
+        print(f"Recovery command ({health['install_method']}):")
+        print(f"  {health['recovery_command']}")
+        steps = health.get("recovery_steps") or []
+        if steps:
+            print()
+            print("Next steps:")
+            for idx, step in enumerate(steps, 1):
+                print(f"  {idx}. {step}")
+        return 1
+
+    print()
+    print("All native Metal custom kernel packages are active.")
+    return 0
+
+
 def diagnose_command(args) -> int:
     """Dispatch 'omlx diagnose <target>' to the appropriate subcommand."""
     target = getattr(args, "target", None)
     if target == "menubar":
         return diagnose_menubar()
+    if target == "kernels":
+        return diagnose_kernels(as_json=bool(getattr(args, "json", False)))
     print(f"Unknown diagnose target: {target}")
-    print("Available: menubar")
+    print("Available: menubar, kernels")
     return 1
 
 
@@ -1399,6 +1540,16 @@ Example directory structure:
         "comment; 'off' disables keepalive entirely",
     )
     serve_parser.add_argument(
+        "--json-keepalive-mode",
+        type=str,
+        choices=["off", "space"],
+        default=None,
+        help="Non-streaming JSON keepalive mode (default: off). 'off' returns "
+        "plain JSON responses with real HTTP status codes; 'space' streams "
+        "leading whitespace after the grace period for proxies with short "
+        "read timeouts",
+    )
+    serve_parser.add_argument(
         "--max-audio-upload-size",
         type=str,
         default=None,
@@ -1679,8 +1830,17 @@ Example directory structure:
     diagnose_parser.add_argument(
         "target",
         type=str,
-        choices=["menubar"],
-        help="What to diagnose. 'menubar' checks Tahoe ControlCenter visibility.",
+        choices=["menubar", "kernels"],
+        help=(
+            "What to diagnose. 'menubar' checks Tahoe ControlCenter visibility; "
+            "'kernels' checks native Metal custom kernels and toolchain."
+        ),
+    )
+    diagnose_parser.add_argument(
+        "--json",
+        action="store_true",
+        default=False,
+        help="Emit machine-readable JSON (for 'kernels' target)",
     )
 
     # Cluster diagnostics and planning for the first implementation slice.

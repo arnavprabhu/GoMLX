@@ -199,6 +199,8 @@ omlx run Qwen3-8B-4bit                                       # Interactive strea
 omlx run Qwen3-8B-4bit "Summarize this"                      # One-shot prompt (also supports piped stdin)
 ```
 
+> **Local browser auth:** Unauthenticated loopback access only allows non-browser local requests (no `Origin` header) and same-origin requests from the server's own host and port; third-party browser UIs running on a different origin or local port (such as `http://localhost:3000`) must configure and send an API key.
+
 ### Build & Test (`make`)
 
 | Command | Action |

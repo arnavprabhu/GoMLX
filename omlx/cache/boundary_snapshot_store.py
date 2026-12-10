@@ -24,6 +24,7 @@ import shutil
 import threading
 import time
 import uuid
+from collections import deque
 from collections.abc import Callable
 from contextlib import contextmanager, suppress
 from functools import lru_cache
@@ -52,6 +53,7 @@ logger = logging.getLogger(__name__)
 _MAX_PENDING_WRITES = 128
 _DEFAULT_PENDING_MAX_BYTES = 512 * 1024 * 1024
 _PENDING_RESERVATION_TIMEOUT_S = 2.0
+_CLEANUP_WAKEUP = object()
 _GDN_SIDECAR_FORMAT_VERSION = "2"
 _GDN_STATE_DTYPES = frozenset(
     {"fp32", "bf16", "int8", "rht_int8", "rht_int16"}
@@ -131,16 +133,7 @@ class BoundarySnapshotSSDStore:
         ``base_dir/_boundary_snapshots/<session_id>/<opaque_request_dir>/``.
     """
 
-    # Timeouts applied when acquiring _writer_busy from each cleanup
-    # path. cleanup_request is called from the scheduler's abort hot
-    # path (~3 sites) and must yield faster than cleanup_all, which
-    # also runs at startup / reset where blocking longer is tolerable
-    # in exchange for a stronger orphan-avoidance guarantee. The
-    # worst-case impact on the timeout fallback is identical in both
-    # paths — an orphan file in the recreated dir until the next
-    # constructor cleanup — so the only knob is per-call latency.
     _CLEANUP_ALL_TIMEOUT_S = 5.0
-    _CLEANUP_REQUEST_TIMEOUT_S = 2.0
 
     def __init__(
         self,
@@ -188,6 +181,11 @@ class BoundarySnapshotSSDStore:
         self._pending_bytes = 0
         self._pending_peak_bytes = 0
         self._backpressure_ms = 0.0
+        # Guarded by _pending_lock: generation counters prevent stale queued
+        # cleanups from deleting snapshots after request_id reuse.
+        self._request_generations: dict[str, int] = {}
+        self._touched_requests: set[str] = set()
+        self._pending_cleanups: deque[tuple[str, int, tuple[Path, ...]]] = deque()
 
         # Cancelled requests with remaining queue item counts. Writer
         # thread decrements on each skip; entry is deleted when count
@@ -346,6 +344,10 @@ class BoundarySnapshotSSDStore:
                 # still locked.  cleanup_request takes the same lock before
                 # deciding which writes to cancel, so it cannot remove the
                 # marker and then race this registration.
+                self._touched_requests.add(request_id)
+                self._request_generations[request_id] = (
+                    self._request_generations.get(request_id, 0) + 1
+                )
                 with self._registry_lock:
                     self._file_registry.setdefault(request_id, {})[
                         token_count
@@ -418,7 +420,13 @@ class BoundarySnapshotSSDStore:
                         )
                         return None
 
-        # Slow path: read from disk.
+        # Slow path: gate disk read on _file_registry so cleaned requests
+        # return None before background rmtree finishes.
+        with self._registry_lock:
+            req_files = self._file_registry.get(request_id)
+            if not req_files or token_count not in req_files:
+                return None
+
         if not file_path.is_file():
             return None
 
@@ -509,6 +517,11 @@ class BoundarySnapshotSSDStore:
                     return None
                 self._pending_cond.wait(timeout=remaining)
 
+        with self._registry_lock:
+            req_files = self._file_registry.get(request_id)
+            if not req_files or token_count not in req_files:
+                return None
+
         if (
             not self._is_safe_snapshot_path(file_path)
             or file_path.is_symlink()
@@ -518,10 +531,11 @@ class BoundarySnapshotSSDStore:
 
         with self._registry_lock:
             req_files = self._file_registry.get(request_id)
-            if req_files is not None:
-                req_files.pop(token_count, None)
-                if not req_files:
-                    self._file_registry.pop(request_id, None)
+            if req_files is None or token_count not in req_files:
+                return None
+            req_files.pop(token_count, None)
+            if not req_files:
+                self._file_registry.pop(request_id, None)
 
         # Move out of the request directory before returning ownership.
         # cleanup_request() removes that directory recursively, so registry
@@ -618,62 +632,14 @@ class BoundarySnapshotSSDStore:
         return False
 
     def cleanup_request(self, request_id: str) -> None:
-        """Delete all snapshot files and pending writes for a request.
+        """Cancel pending writes and queue directory removal for a request.
 
+        Returns immediately after updating in-memory state so callers on the
+        inference thread never block on writer I/O or ``shutil.rmtree``.
         Caller must guarantee no async store_cache worker is still reading
-        snapshots for this request — concurrent ``rmtree`` here would race
-        the worker's :meth:`load` calls and silently strip block storage.
-        :class:`omlx.scheduler.Scheduler` defers this call until the
-        ``store_future`` for ``request_id`` is done.
-
-        Acquires ``_writer_busy`` after marking the request cancelled so
-        the writer thread can finish any item it is mid-processing first.
-        Without this barrier the writer can pull an item, ``mkdir`` the
-        request directory, write its temp file, then ``os.rename`` it
-        into the final path *after* we have rmtree'd — leaving an
-        orphaned file behind. The ``_cancelled_requests`` counter (held
-        under ``_cancelled_lock``) catches the late-rename case if
-        ``_writer_busy.acquire`` times out.
-
-        Bounded with a timeout so a stuck I/O on the writer thread
-        cannot deadlock request abort paths (called from scheduler's
-        hot path at ~3 sites).
-
-        The cancelled-counter is bumped additively and only when at
-        least one pending item exists for the rid — see the inline
-        comment at the bump site for the two distinct bugs that
-        rules out (stale ``rid: 0`` after a timeout for an empty
-        cleanup, and overwrites racing with re-entrant cleanup_request
-        calls for the same rid).
+        snapshots for this request.
         """
-        # Atomically: count pending items for this rid, drop them, mark
-        # the rid cancelled. Holding both locks during the snapshot is
-        # required to keep the counter consistent with what the writer
-        # will see — a save() call from another thread cannot interleave
-        # an enqueue between our count and our cancellation mark.
-        #
-        # The bump is additive (``get + count``) and skipped entirely
-        # when ``count == 0``. Both rules close real bugs:
-        #   * Skip-on-zero: cleanup_request("X") for an rid with no
-        #     pending items previously wrote ``cancelled[X] = 0`` then
-        #     popped it on the acquired path. On the timeout fallback
-        #     the pop never runs and the ``X: 0`` entry lingers for
-        #     the process lifetime — every subsequent save() under
-        #     that rid (or any later reuse of the same string) is
-        #     discarded by the writer's ``_is_cancelled`` gates,
-        #     which check key membership not value > 0. The counter
-        #     must only exist when there is at least one in-flight
-        #     item to drain it.
-        #   * Additive: a re-entrant cleanup_request("X") for an rid
-        #     that already has an in-flight cancellation must NOT
-        #     overwrite the previous count. The writer's
-        #     ``cleared_by_cleanup`` branch + ``_writer_busy`` lock
-        #     together close the file-write race today, but the
-        #     per-item dec_cancelled bookkeeping still has to balance.
-        #     Overwriting drops the remaining decs on the floor; on
-        #     the next ``save()`` under the same rid the writer would
-        #     see a non-zero counter from the earlier batch and
-        #     silently discard the new item.
+        should_wake = False
         with self._pending_cond:
             keys_to_remove = [k for k in self._pending_writes if k[0] == request_id]
             count = len(keys_to_remove)
@@ -686,49 +652,29 @@ class BoundarySnapshotSSDStore:
                     self._cancelled_requests[request_id] = (
                         self._cancelled_requests.get(request_id, 0) + count
                     )
+            with self._registry_lock:
+                removed_files = self._file_registry.pop(request_id, None)
 
-        # Remove from registry.
-        with self._registry_lock:
-            self._file_registry.pop(request_id, None)
-
-        # Wait briefly for the writer to finish any item it had already
-        # pulled. If it's genuinely stuck (slow disk, dead thread) fall
-        # back to the cancelled-counter rescue rather than blocking the
-        # caller.
-        acquired = self._writer_busy.acquire(
-            timeout=self._CLEANUP_REQUEST_TIMEOUT_S
-        )
-        try:
-            # Remove files.
-            req_dir = self._request_dir(request_id)
-            if self._is_safe_snapshot_path(req_dir) and req_dir.exists():
-                try:
-                    shutil.rmtree(req_dir)
-                except Exception as e:
-                    logger.debug(
-                        "Failed to clean up snapshots for %s: %s", request_id, e
-                    )
-        finally:
-            if acquired:
-                self._writer_busy.release()
-                # Counter entry has done its job — we own the lock so all
-                # _is_cancelled-gated work has either run or skipped. Drop
-                # the counter so a future racing save() can't leave it
-                # elevated forever. CRITICAL: only pop on the acquired
-                # path. On timeout the writer is still mid-item and may
-                # not yet have consulted ``_is_cancelled``; popping here
-                # would defeat the late-rename rescue that the docstring
-                # advertises as the timeout-fallback safety net.
-                with self._cancelled_lock:
-                    self._cancelled_requests.pop(request_id, None)
-            else:
-                logger.warning(
-                    "cleanup_request(%s): writer thread did not yield "
-                    "within %.1fs; relying on cancelled-counter rescue "
-                    "for late-rename safety",
-                    request_id,
-                    self._CLEANUP_REQUEST_TIMEOUT_S,
+            was_touched = (
+                request_id in self._touched_requests
+                or count > 0
+                or removed_files is not None
+            )
+            if was_touched:
+                self._touched_requests.discard(request_id)
+                generation = self._request_generations.get(request_id, 0) + 1
+                self._request_generations[request_id] = generation
+                stale_paths = (
+                    tuple(removed_files.values()) if removed_files else ()
                 )
+                self._pending_cleanups.append(
+                    (request_id, generation, stale_paths)
+                )
+                should_wake = True
+
+        if should_wake:
+            with suppress(queue.Full):
+                self._write_queue.put_nowait(_CLEANUP_WAKEUP)
 
     def cleanup_all(self) -> None:
         """Delete all snapshot files for this store session.
@@ -767,6 +713,8 @@ class BoundarySnapshotSSDStore:
                             "cleanup_all: dropped writer-sentinel on Full"
                         )
                     break
+                if item is _CLEANUP_WAKEUP:
+                    continue
                 drained_items.append(item)
             except queue.Empty:
                 break
@@ -823,6 +771,19 @@ class BoundarySnapshotSSDStore:
                         "Failed to clean up all boundary snapshots: %s", e
                     )
             self._snapshot_dir.mkdir(parents=True, exist_ok=True)
+            with self._pending_lock:
+                self._pending_cleanups.clear()
+                with self._registry_lock:
+                    active_rids = set(self._file_registry)
+                active_rids.update(k[0] for k in self._pending_writes)
+                if active_rids:
+                    self._touched_requests.intersection_update(active_rids)
+                    for rid in list(self._request_generations):
+                        if rid not in active_rids:
+                            self._request_generations.pop(rid, None)
+                else:
+                    self._touched_requests.clear()
+                    self._request_generations.clear()
         finally:
             if acquired:
                 self._writer_busy.release()
@@ -1049,10 +1010,15 @@ class BoundarySnapshotSSDStore:
             try:
                 item = self._write_queue.get(timeout=1.0)
             except queue.Empty:
+                self._drain_pending_cleanups()
                 continue
 
             if item is None:  # Sentinel
                 break
+
+            if item is _CLEANUP_WAKEUP:
+                self._drain_pending_cleanups()
+                continue
 
             # Hold _writer_busy for the entire item's lifetime so
             # cleanup_all() can serialize with us — otherwise it can
@@ -1068,6 +1034,56 @@ class BoundarySnapshotSSDStore:
                 # can pin a whole boundary snapshot after pending_writes was
                 # cleaned up.
                 item = None
+
+            self._drain_pending_cleanups()
+
+        self._drain_pending_cleanups()
+
+    def _drain_pending_cleanups(self) -> None:
+        with self._pending_lock:
+            if not self._pending_cleanups:
+                return
+        with self._writer_busy:
+            while True:
+                with self._pending_lock:
+                    if not self._pending_cleanups:
+                        return
+                    request_id, generation, stale_paths = (
+                        self._pending_cleanups.popleft()
+                    )
+                    is_current = (
+                        self._request_generations.get(request_id) == generation
+                    )
+                    if not is_current and stale_paths:
+                        with self._registry_lock:
+                            active_paths = set(
+                                self._file_registry.get(request_id, {}).values()
+                            )
+                        stale_to_unlink = [
+                            p for p in stale_paths if p not in active_paths
+                        ]
+                    else:
+                        stale_to_unlink = []
+
+                if is_current:
+                    req_dir = self._request_dir(request_id)
+                    if self._is_safe_snapshot_path(req_dir) and req_dir.exists():
+                        try:
+                            shutil.rmtree(req_dir)
+                        except Exception as e:
+                            logger.debug(
+                                "Failed to clean up snapshots for %s: %s",
+                                request_id,
+                                e,
+                            )
+                    with self._pending_lock:
+                        if self._request_generations.get(request_id) == generation:
+                            self._request_generations.pop(request_id, None)
+                else:
+                    for path in stale_to_unlink:
+                        if self._is_safe_snapshot_path(path) and path.is_file():
+                            with suppress(OSError):
+                                path.unlink()
 
     def _process_write_item(self, item) -> None:
         """Process one (pw_key, pending, file_path) queue item.

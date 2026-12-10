@@ -47,9 +47,12 @@ import struct
 import mlx.core as mx
 
 from ..utils.hardware import get_apple_gpu_generation, get_gpu_core_count
+from ._shared_metal import MPP_HEADER, get_or_compile_kernel, gpu_arch_class
 from .qwen35_verify_qmm import is_row_exact_armed
 
 logger = logging.getLogger(__name__)
+
+_KERNELS: dict[str, object] = {}
 
 _PATCHED = False
 _ENGAGED_LOGGED: set[int] = set()
@@ -93,20 +96,12 @@ def _chunked_causal_sdpa(queries, keys, values, scale, limit: int):
     return mx.concatenate(outs, axis=-2)
 
 
-@functools.lru_cache(maxsize=None)
-def _gpu_class() -> str:
-    try:
-        return str(mx.device_info().get("architecture", ""))[-1:]
-    except Exception:
-        return ""
-
-
 def _vector_plan(key_len: int, gqa_factor: int, rows: int) -> tuple:
     """MLX 0.32's vector-SDPA kernel plan for ``rows`` query rows over
     ``key_len`` keys (any head dim): one pass, or two passes with this many
     key partitions. A row's arithmetic depends on the plan, not on the rows
     sharing the call."""
-    devc = _gpu_class()
+    devc = gpu_arch_class()
     if not ((devc in ("d", "s") and key_len >= 1024) or (gqa_factor > 1 and key_len >= 4096)):
         return (1,)
     n_simds = gqa_factor * rows
@@ -353,29 +348,30 @@ def _build_split_combine_source(mode: str) -> str:
 
 _WIDE_COMBINE = _build_split_combine_source("wide")
 
-_WIDE_KERNELS: dict = {}
 _WIDE_MAX_ROWS = 8
 _WIDE_MIN_ROWS = 4
 
 
 def _wide_kernels():
-    if not _WIDE_KERNELS:
-        _WIDE_KERNELS["partial"] = mx.fast.metal_kernel(
-            name="omlx_verify_attn_wide_partial",
-            input_names=["q", "k", "v", "params"],
-            output_names=["o_part", "ml_part"],
-            source=_WIDE_PARTIAL,
+    return {
+        "partial": get_or_compile_kernel(
+            _KERNELS,
+            "omlx_verify_attn_wide_partial",
+            ["q", "k", "v", "params"],
+            ["o_part", "ml_part"],
+            _WIDE_PARTIAL,
             # Keys and values are strided cache views; the kernel reads their
             # strides instead of copying them.
             ensure_row_contiguous=False,
-        )
-        _WIDE_KERNELS["combine"] = mx.fast.metal_kernel(
-            name="omlx_verify_attn_wide_combine",
-            input_names=["o_part", "ml_part", "params"],
-            output_names=["out"],
-            source=_WIDE_COMBINE,
-        )
-    return _WIDE_KERNELS
+        ),
+        "combine": get_or_compile_kernel(
+            _KERNELS,
+            "omlx_verify_attn_wide_combine",
+            ["o_part", "ml_part", "params"],
+            ["out"],
+            _WIDE_COMBINE,
+        ),
+    }
 
 
 def _wide_causal_sdpa(queries, keys, values, scale):
@@ -423,11 +419,6 @@ def _wide_causal_sdpa(queries, keys, values, scale):
 # Verify blocks through Metal 4 tensor ops: one threadgroup per KV head and
 # key split holds the rows of every query head in its group (M = 8 x G), so
 # each 64-key block is read once for the whole group.
-_GQA_HEADER = """
-#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
-using namespace mpp::tensor_ops;
-"""
-
 _GQA_PARTIAL = """
     constexpr int D = 256;
     constexpr int N = 64;
@@ -546,7 +537,6 @@ _GQA_PARTIAL = """
 
 _GQA_COMBINE = _build_split_combine_source("gqa")
 
-_GQA_KERNELS: dict = {}
 _GQA_MAX_GROUP = 8
 _GQA_MIN_KEYS = 64
 
@@ -630,23 +620,24 @@ def _gqa_causal_sdpa(queries, keys, values, scale):
     n_splits = -(-kv_len // chunk)
     scale_bits = struct.unpack("<I", struct.pack("<f", float(scale)))[0]
     params = mx.array([kv_len, q_len, chunk, n_splits, scale_bits], dtype=mx.uint32)
-    if not _GQA_KERNELS:
-        _GQA_KERNELS["partial"] = mx.fast.metal_kernel(
-            name="omlx_verify_attn_gqa_partial",
-            input_names=["q", "k", "v", "params"],
-            output_names=["o_part", "ml_part"],
-            source=_GQA_PARTIAL,
-            header=_GQA_HEADER,
-            ensure_row_contiguous=False,
-        )
-        _GQA_KERNELS["combine"] = mx.fast.metal_kernel(
-            name="omlx_verify_attn_gqa_combine",
-            input_names=["o_part", "ml_part", "params"],
-            output_names=["out"],
-            source=_GQA_COMBINE,
-        )
+    partial_kernel = get_or_compile_kernel(
+        _KERNELS,
+        "omlx_verify_attn_gqa_partial",
+        ["q", "k", "v", "params"],
+        ["o_part", "ml_part"],
+        _GQA_PARTIAL,
+        MPP_HEADER,
+        ensure_row_contiguous=False,
+    )
+    combine_kernel = get_or_compile_kernel(
+        _KERNELS,
+        "omlx_verify_attn_gqa_combine",
+        ["o_part", "ml_part", "params"],
+        ["out"],
+        _GQA_COMBINE,
+    )
     template = [("T_", queries.dtype), ("G", group), ("KVH", kv_heads)]
-    o_part, ml_part = _GQA_KERNELS["partial"](
+    o_part, ml_part = partial_kernel(
         inputs=[fused, keys, values, params],
         template=template,
         grid=(kv_heads * 256, n_splits, 1),
@@ -657,7 +648,7 @@ def _gqa_causal_sdpa(queries, keys, values, scale):
         ],
         output_dtypes=[mx.float32, mx.float32],
     )
-    (out,) = _GQA_KERNELS["combine"](
+    (out,) = combine_kernel(
         inputs=[o_part, ml_part, params],
         template=template,
         grid=(256, _WIDE_MAX_ROWS * group, kv_heads),
@@ -778,25 +769,26 @@ _DECODE_COMBINE = _build_split_combine_source("decode")
 
 # Keys per split; measured best on M3 Ultra from 2k to 64k keys.
 _DECODE_CHUNK = 512
-_DECODE_KERNELS: dict = {}
 
 
 def _decode_kernels():
-    if not _DECODE_KERNELS:
-        _DECODE_KERNELS["partial"] = mx.fast.metal_kernel(
-            name="omlx_chain_attn_partial",
-            input_names=["q", "k", "v", "kt", "vt", "params"],
-            output_names=["o_part", "ml_part"],
-            source=_DECODE_PARTIAL,
+    return {
+        "partial": get_or_compile_kernel(
+            _KERNELS,
+            "omlx_chain_attn_partial",
+            ["q", "k", "v", "kt", "vt", "params"],
+            ["o_part", "ml_part"],
+            _DECODE_PARTIAL,
             ensure_row_contiguous=False,
-        )
-        _DECODE_KERNELS["combine"] = mx.fast.metal_kernel(
-            name="omlx_chain_attn_combine",
-            input_names=["o_part", "ml_part", "params"],
-            output_names=["out"],
-            source=_DECODE_COMBINE,
-        )
-    return _DECODE_KERNELS
+        ),
+        "combine": get_or_compile_kernel(
+            _KERNELS,
+            "omlx_chain_attn_combine",
+            ["o_part", "ml_part", "params"],
+            ["out"],
+            _DECODE_COMBINE,
+        ),
+    }
 
 
 def prefix_tail_attention(queries, keys, values, tail_keys, tail_values, scale):

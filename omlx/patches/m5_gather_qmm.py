@@ -49,9 +49,8 @@ import logging
 
 import mlx.core as mx
 
-from omlx.custom_kernels.nax import is_nax_available
-
 from . import m5_gather_qmm_nax as _nax
+from ._shared_metal import nax_available
 from .moe_routes import sort_routes
 
 logger = logging.getLogger(__name__)
@@ -151,10 +150,7 @@ def _needs_reroute(x, args, kwargs) -> bool:
 def _on_nax_host() -> bool:
     global _nax_host
     if _nax_host is None:
-        try:
-            _nax_host = bool(is_nax_available())
-        except Exception:  # noqa: BLE001
-            _nax_host = False
+        _nax_host = nax_available()
     return _nax_host
 
 
