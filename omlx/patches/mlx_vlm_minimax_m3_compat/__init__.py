@@ -17,12 +17,25 @@ from functools import wraps
 from pathlib import Path
 from typing import Any
 
-from .._shared_layers import patch_prompt_utils_get_message_json
+from .._shared_layers import (
+    patch_prompt_utils_get_message_json,
+    register_vendored_package,
+)
 from .virtual_nvfp4 import has_nvfp4_routed_experts
 
 logger = logging.getLogger(__name__)
 
 _VENDOR_MLX_VLM = Path(__file__).resolve().parent / "vendor" / "mlx_vlm"
+_GOMLX_SUBMODULES = {
+    f"mlx_vlm.models.minimax_m3_vl.{name}": f"omlx.patches.mlx_vlm_minimax_m3_compat.{name}"
+    for name in (
+        "decode_kernels",
+        "moe_rows",
+        "msa",
+        "msa_nax",
+        "qmv_rows",
+    )
+}
 _MINIMAX_MODEL_TYPES = {"minimax_m3", "minimax_m3_vl"}
 _MINIMAX_ARCHITECTURES = {
     "MiniMaxM3ForCausalLM",
@@ -42,7 +55,6 @@ def apply_mlx_vlm_minimax_m3_compat_patch() -> bool:
         return False
 
     try:
-        _install_vendor_namespace()
         _import_vendor_modules()
 
         import mlx_vlm.prompt_utils as prompt_utils
@@ -63,27 +75,9 @@ def is_applied() -> bool:
     return _APPLIED
 
 
-def _install_vendor_namespace() -> None:
-    import mlx_vlm
-    import mlx_vlm.models
-    import mlx_vlm.tools.parsers
-
-    _append_package_path(mlx_vlm, _VENDOR_MLX_VLM)
-    _append_package_path(mlx_vlm.models, _VENDOR_MLX_VLM / "models")
-    _append_package_path(mlx_vlm.tools.parsers, _VENDOR_MLX_VLM / "tool_parsers")
-
-
-def _append_package_path(package: Any, path: Path) -> None:
-    package_path = getattr(package, "__path__", None)
-    if package_path is None:
-        return
-    path_str = str(path)
-    if path_str not in package_path:
-        package_path.insert(0, path_str)
-
-
 def _patch_upstream_minimax_modules() -> None:
     import mlx.core as mx
+
     from .virtual_nvfp4 import MLX_NVFP4_GLOBAL_SCALE
 
     cfg_mod = importlib.import_module("mlx_vlm.models.minimax_m3_vl.config")
@@ -211,10 +205,22 @@ def _patch_upstream_minimax_modules() -> None:
 
 
 def _import_vendor_modules() -> None:
+    import mlx_vlm
+    import mlx_vlm.models
+    import mlx_vlm.tools.parsers
+
+    register_vendored_package(
+        "mlx_vlm.models.minimax_m3_vl",
+        _VENDOR_MLX_VLM,
+        mlx_vlm_pkg=mlx_vlm,
+        mlx_vlm_models_pkg=mlx_vlm.models,
+        verify_submodule="mlx_vlm.models.minimax_m3_vl.language",
+        submodule_aliases=_GOMLX_SUBMODULES,
+        extra_package_paths=((mlx_vlm.tools.parsers, _VENDOR_MLX_VLM / "tool_parsers"),),
+    )
     _patch_upstream_minimax_modules()
     for module_name in (
         "mlx_vlm.models.minimax_m3_vl.processing_minimax_m3_vl",
-        "mlx_vlm.models.minimax_m3_vl",
         "mlx_vlm.models.minimax_m3",
         "mlx_vlm.tools.parsers.minimax_m3",
     ):
