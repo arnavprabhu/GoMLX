@@ -40,7 +40,7 @@ def test_all_modals_use_native_dialog_macro_and_shared_focus_helper():
     env.globals.update(
         t=lambda key: locale.get(key, key),
         static=lambda path: f"/admin/static/{path}",
-        locale_json=json.dumps(locale),
+        locale_data=locale,
         current_lang="en",
         version="test",
         custom_theme=lambda: {},
