@@ -165,91 +165,15 @@ def _register_mtp_block(dsv4: Any) -> None:
 
 
 def _patch_deepseek_v4_model_call(dsv4: Any) -> None:
-    """Replace ``DeepseekV4Model.__call__`` to optionally return the raw 4D hidden."""
+    """Ensure ``DeepseekV4Model.__call__`` exposes hidden-state tap flags."""
     cls = dsv4.DeepseekV4Model
     if _is_our_method(cls, "__call__", "_omlx_mtp_call_marker"):
         return
-
-    import mlx.core as mx
-    from mlx_lm.models.base import create_attention_mask
-
-    CacheList = dsv4.CacheList
-    _materialize_cache_arrays = dsv4._materialize_cache_arrays
-
-    def __call__(
-        self,
-        inputs,
-        cache=None,
-        return_raw_hidden: bool = False,
-        return_dspark_hidden: bool = False,
-    ):
-        h = self.embed_tokens(inputs)
-        h = mx.broadcast_to(
-            h[:, :, None, :],
-            (h.shape[0], h.shape[1], self.args.hc_mult, h.shape[2]),
+    if not getattr(cls, "_omlx_native_raw_hidden", False):
+        raise RuntimeError(
+            "DeepseekV4Model.__call__ does not support native hidden-state taps"
         )
-        h = mx.contiguous(h)
-
-        pipeline_rank = self.pipeline_rank
-        pipeline_size = self.pipeline_size
-
-        if cache is None:
-            cache = [None] * len(self.pipeline_layers)
-
-        first_cache = cache[0]
-        mask_cache = (
-            first_cache[0] if isinstance(first_cache, CacheList) else first_cache
-        )
-        mask = create_attention_mask(
-            h[:, :, 0, :],
-            mask_cache,
-            window_size=self.args.sliding_window,
-            return_array=True,
-        )
-
-        if pipeline_rank < pipeline_size - 1:
-            h = mx.distributed.recv_like(h, (pipeline_rank + 1))
-
-        target_ids = tuple(getattr(self.args, "dspark_target_layer_ids", ()) or ())
-        target_id_set = set(target_ids)
-        dspark_hidden = {}
-        for layer_idx, (layer, layer_cache) in enumerate(
-            zip(self.pipeline_layers, cache)
-        ):
-            h = layer(h, mask, layer_cache, inputs, _standard_mask=True)
-            if return_dspark_hidden and layer_idx in target_id_set:
-                dspark_hidden[layer_idx] = h.mean(axis=2)
-
-        _materialize_cache_arrays(cache)
-
-        if pipeline_rank != 0:
-            h = mx.distributed.send(h, (pipeline_rank - 1) % pipeline_size)
-            cache_item = cache[-1]
-            if isinstance(cache_item, CacheList):
-                cache_item = cache_item[0]
-            if cache_item is not None:
-                cache_item.keys = mx.depends(cache_item.keys, h)
-
-        if pipeline_size > 1:
-            h = mx.distributed.all_gather(h)[: h.shape[0]]
-
-        out = self.norm(self.hc_head(h))
-        if return_dspark_hidden:
-            if len(dspark_hidden) != len(target_ids):
-                raise RuntimeError(
-                    "DeepSeek DSpark target tap mismatch: "
-                    f"captured={len(dspark_hidden)}, expected={len(target_ids)}"
-                )
-            return out, mx.concatenate(
-                [dspark_hidden[layer_idx] for layer_idx in target_ids],
-                axis=-1,
-            )
-        if return_raw_hidden:
-            return out, h
-        return out
-
-    __call__._omlx_mtp_call_marker = True
-    cls.__call__ = __call__
+    cls.__call__._omlx_mtp_call_marker = True
 
 
 # ---------------------------------------------------------------------------

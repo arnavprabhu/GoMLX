@@ -277,17 +277,21 @@ override-dependencies = [
 [tool.black]
 line-length = 88
 target-version = ["py311", "py312", "py313"]
+extend-exclude = "^/omlx/patches/[^/]+/vendor/"
 
 [tool.ruff]
 line-length = 88
+# Only upstream-derived mlx-vlm model files remain under patches/*/vendor;
+# GoMLX-authored kernel and sparse-attention modules live outside vendor/ and are linted.
+extend-exclude = ["omlx/patches/*/vendor"]
+
+[tool.ruff.lint]
 select = ["E", "F", "W", "I", "N", "UP", "B", "SIM"]
 ignore = ["E501", "B905"]
-# Vendored upstream files (mlx-vlm copies under patches) keep their
-# original formatting for pin-bump diffability.
-extend-exclude = ["omlx/patches/*/vendor"]
 
 [tool.mypy]
 python_version = "3.11"
 warn_return_any = true
 warn_unused_configs = true
 ignore_missing_imports = true
+exclude = ["^omlx/patches/[^/]+/vendor/"]

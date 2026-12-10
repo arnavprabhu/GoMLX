@@ -6,7 +6,6 @@ import logging
 import random
 from pathlib import Path
 from typing import Any
-from collections.abc import Callable
 
 from .base import BaseBenchmark
 from .datasets import deterministic_sample, load_jsonl, stratified_sample

@@ -7,10 +7,10 @@ import importlib
 import importlib.util
 import logging
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from collections.abc import Callable
 
 logger = logging.getLogger(__name__)
 
@@ -102,6 +102,120 @@ def prepend_vendor_paths(mlx_vlm_pkg: Any, mlx_vlm_models_pkg: Any, vendor_vlm_d
     """Prepend a compat package's vendor tree to ``mlx_vlm`` and ``mlx_vlm.models``."""
     append_package_path(mlx_vlm_pkg, vendor_vlm_dir)
     append_package_path(mlx_vlm_models_pkg, vendor_vlm_dir / "models")
+
+
+def register_module_alias(
+    qualname: str,
+    module: Any,
+    *,
+    warn_replace: bool = True,
+) -> Any:
+    """Install ``module`` at ``sys.modules[qualname]`` and evict stale submodules."""
+    existing = sys.modules.get(qualname)
+    prefix = f"{qualname}."
+    if existing is not None and existing is not module:
+        if warn_replace:
+            logger.warning(
+                "Replacing %s (%s) with %s",
+                qualname,
+                getattr(existing, "__file__", "?"),
+                getattr(module, "__file__", "?"),
+            )
+        for name in [n for n in list(sys.modules) if n.startswith(prefix)]:
+            sys.modules.pop(name, None)
+
+    sys.modules[qualname] = module
+    if "." in qualname:
+        parent_name, leaf = qualname.rsplit(".", 1)
+        parent = sys.modules.get(parent_name)
+        if parent is not None:
+            setattr(parent, leaf, module)
+
+    active = sys.modules.get(qualname)
+    if active is not module:
+        raise RuntimeError(
+            f"Module alias {qualname} failed to install {getattr(module, '__file__', '?')} (got {active!r})"
+        )
+    return module
+
+
+def _module_is_under(module: Any, resolved_root: Path) -> bool:
+    module_file = getattr(module, "__file__", None)
+    if not module_file:
+        return False
+    try:
+        return Path(module_file).resolve().is_relative_to(resolved_root)
+    except (OSError, ValueError):
+        return False
+
+
+def register_vendored_package(
+    qualname: str,
+    vendor_root: Path,
+    *,
+    mlx_vlm_pkg: Any,
+    mlx_vlm_models_pkg: Any,
+    verify_submodule: str | None = None,
+    submodule_aliases: dict[str, str] | None = None,
+    extra_package_paths: tuple[tuple[Any, Path], ...] = (),
+) -> Any:
+    """Deterministically load ``qualname`` from ``vendor_root`` and verify its path.
+
+    Replaces any pre-imported upstream module under ``qualname`` (and its
+    submodules) with a warning, binds GoMLX-owned ``submodule_aliases`` before
+    importing so relative imports resolve to the canonical linted modules, and
+    verifies the active module path is inside ``vendor_root``.
+    """
+    resolved_root = vendor_root.resolve()
+    prepend_vendor_paths(mlx_vlm_pkg, mlx_vlm_models_pkg, vendor_root)
+    for pkg, path in extra_package_paths:
+        append_package_path(pkg, path)
+
+    alias_modules: dict[str, Any] = {}
+    if submodule_aliases:
+        for alias_qualname, target_qualname in submodule_aliases.items():
+            alias_modules[alias_qualname] = importlib.import_module(target_qualname)
+
+    prefix = f"{qualname}."
+    existing_pkg = sys.modules.get(qualname)
+    existing_check = sys.modules.get(verify_submodule) if verify_submodule else None
+    stale_pkg = existing_pkg is not None and not _module_is_under(existing_pkg, resolved_root)
+    stale_check = existing_check is not None and not _module_is_under(existing_check, resolved_root)
+
+    if stale_pkg or stale_check:
+        stale_mod = existing_pkg if stale_pkg else existing_check
+        logger.warning(
+            "Replacing %s (%s) with vendored package under %s",
+            qualname,
+            getattr(stale_mod, "__file__", "?"),
+            resolved_root,
+        )
+        for name in [n for n in list(sys.modules) if n == qualname or n.startswith(prefix)]:
+            sys.modules.pop(name, None)
+        leaf = qualname.rsplit(".", 1)[-1]
+        if getattr(mlx_vlm_models_pkg, leaf, None) is existing_pkg:
+            delattr(mlx_vlm_models_pkg, leaf)
+        importlib.invalidate_caches()
+
+    for alias_qualname, alias_mod in alias_modules.items():
+        sys.modules[alias_qualname] = alias_mod
+
+    pkg = importlib.import_module(qualname)
+    leaf = qualname.rsplit(".", 1)[-1]
+    setattr(mlx_vlm_models_pkg, leaf, pkg)
+    for alias_qualname, alias_mod in alias_modules.items():
+        if alias_qualname.startswith(prefix):
+            sub_leaf = alias_qualname[len(prefix) :]
+            if "." not in sub_leaf:
+                setattr(pkg, sub_leaf, alias_mod)
+
+    check_mod = importlib.import_module(verify_submodule) if verify_submodule else pkg
+    if not _module_is_under(check_mod, resolved_root):
+        raise RuntimeError(
+            f"Vendored package {qualname} did not take effect: "
+            f"{check_mod.__name__} resolves to {getattr(check_mod, '__file__', None)}"
+        )
+    return pkg
 
 
 def patch_prompt_utils_get_message_json(

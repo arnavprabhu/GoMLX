@@ -12,7 +12,6 @@ This module provides centralized logging configuration with support for:
 
 import logging
 import os
-import sys
 from contextvars import ContextVar
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path

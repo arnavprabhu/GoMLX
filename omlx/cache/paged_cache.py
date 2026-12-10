@@ -35,7 +35,7 @@ from dataclasses import dataclass, field
 from typing import Any, NewType
 
 from .interface import CacheManager
-from .stats import BaseCacheStats, PagedCacheStats
+from .stats import PagedCacheStats
 
 logger = logging.getLogger(__name__)
 

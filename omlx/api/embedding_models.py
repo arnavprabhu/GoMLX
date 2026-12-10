@@ -6,8 +6,6 @@ These models define the request and response schemas for:
 - /v1/embeddings endpoint
 """
 
-import time
-import uuid
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator

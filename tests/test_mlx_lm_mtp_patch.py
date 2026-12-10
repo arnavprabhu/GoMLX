@@ -903,10 +903,23 @@ class TestDeepseekV4Model:
     def test_mtp_patch_materializes_backbone_and_mtp_cache(self):
         """DeepSeek-V4 MTP override must keep the base Metal leak fix."""
         import inspect
+        import sys
+
+        try:
+            from omlx.patches.deepseek_v4 import apply_deepseek_v4_patch
+        except ImportError:
+            pytest.skip("omlx.patches.deepseek_v4 not importable")
+        # apply_deepseek_v4_patch() returns False when already applied, so
+        # gate on sys.modules registration instead of its return value.
+        apply_deepseek_v4_patch()
+        if sys.modules.get("mlx_lm.models.deepseek_v4") is None:
+            pytest.skip("DeepSeek-V4 base patch refused to apply in this env")
 
         from omlx.patches.mlx_lm_mtp import deepseek_v4_model
 
-        call_source = inspect.getsource(deepseek_v4_model._patch_deepseek_v4_model_call)
+        assert deepseek_v4_model.apply() is True
+        dsv4 = sys.modules["mlx_lm.models.deepseek_v4"]
+        call_source = inspect.getsource(dsv4.DeepseekV4Model.__call__)
         model_source = inspect.getsource(deepseek_v4_model._patch_model)
 
         assert "materialize_cache_arrays(cache)" in call_source

@@ -2058,7 +2058,15 @@ class DeepseekV4Model(PipelineMixin, nn.Module):
         self.norm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.hc_head = HyperHead(config)
 
-    def __call__(self, inputs: mx.array, cache: Any | None = None) -> mx.array:
+    _omlx_native_raw_hidden = True
+
+    def __call__(
+        self,
+        inputs: mx.array,
+        cache: Any | None = None,
+        return_raw_hidden: bool = False,
+        return_dspark_hidden: bool = False,
+    ):
         h = self.embed_tokens(inputs)
         h = mx.broadcast_to(
             h[:, :, None, :],
@@ -2086,9 +2094,20 @@ class DeepseekV4Model(PipelineMixin, nn.Module):
         if pipeline_rank < pipeline_size - 1:
             h = mx.distributed.recv_like(h, (pipeline_rank + 1))
 
-        for layer, layer_cache in zip(self.pipeline_layers, cache):
+        target_ids = (
+            tuple(getattr(self.args, "dspark_target_layer_ids", ()) or ())
+            if return_dspark_hidden
+            else ()
+        )
+        target_id_set = set(target_ids)
+        dspark_hidden = {}
+        for layer_idx, (layer, layer_cache) in enumerate(
+            zip(self.pipeline_layers, cache)
+        ):
             # This mask was created above from the model's own cache/window.
             h = layer(h, mask, layer_cache, inputs, _standard_mask=True)
+            if return_dspark_hidden and layer_idx in target_id_set:
+                dspark_hidden[layer_idx] = h.mean(axis=2)
 
         _materialize_cache_arrays(cache)
 
@@ -2103,7 +2122,20 @@ class DeepseekV4Model(PipelineMixin, nn.Module):
         if pipeline_size > 1:
             h = mx.distributed.all_gather(h)[: h.shape[0]]
 
-        return self.norm(self.hc_head(h))
+        out = self.norm(self.hc_head(h))
+        if return_dspark_hidden:
+            if len(dspark_hidden) != len(target_ids):
+                raise RuntimeError(
+                    "DeepSeek DSpark target tap mismatch: "
+                    f"captured={len(dspark_hidden)}, expected={len(target_ids)}"
+                )
+            return out, mx.concatenate(
+                [dspark_hidden[layer_idx] for layer_idx in target_ids],
+                axis=-1,
+            )
+        if return_raw_hidden:
+            return out, h
+        return out
 
 
 class Model(nn.Module):
