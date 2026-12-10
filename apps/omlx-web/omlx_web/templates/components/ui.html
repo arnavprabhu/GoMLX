@@ -237,3 +237,11 @@
     <{{ tag }} x-show="{{ show_expr }}" x-cloak{% if transitions %} x-transition:enter="transition ease-out duration-200" x-transition:leave="transition ease-in duration-150"{% endif %}{% if cls %} class="{{ cls }}"{% endif %}{% if attrs %} {{ attrs | safe }}{% endif %}>{{ caller() }}</{{ tag }}>
 </{{ tag }}>
 {%- endmacro %}
+
+{#- Accessible progress bar with ARIA range attributes.
+    Pass valuenow_expr evaluating to a 0-100 number or null for indeterminate bars. -#}
+{% macro progress_bar(width_expr, aria_label='', aria_label_expr='', valuenow_expr='', track_cls='w-full bg-neutral-100 rounded-full h-1.5 overflow-hidden', fill_cls='h-full bg-neutral-900 rounded-full transition-all duration-500', fill_class_expr='', track_attrs='', show_expr='') -%}
+<div{% if show_expr %} x-show="{{ show_expr }}" x-cloak{% endif %} class="{{ track_cls }}" role="progressbar" aria-valuemin="0" aria-valuemax="100"{% if valuenow_expr %} :aria-valuenow="{{ valuenow_expr }}"{% endif %}{% if aria_label_expr %} :aria-label="{{ aria_label_expr }}"{% elif aria_label %} aria-label="{{ aria_label }}"{% endif %}{% if track_attrs %} {{ track_attrs | safe }}{% endif %}>
+    <div class="{{ fill_cls }}"{% if fill_class_expr %} :class="{{ fill_class_expr }}"{% endif %} :style="'width: ' + ({{ width_expr }}) + '%'"></div>
+</div>
+{%- endmacro %}

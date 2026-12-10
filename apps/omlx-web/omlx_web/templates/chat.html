@@ -1409,10 +1409,7 @@
             <div class="relative bg-surface rounded-2xl p-8 max-w-[400px] w-[90%] shadow-2xl" @click.stop>
                 <h2 id="api-key-modal-title" class="text-xl font-bold mb-2">{{ t('login.login.label_api_key') }}</h2>
                 <p class="text-sm text-fg-tertiary mb-4">{{ t('chat.api_key_prompt') }}</p>
-                <div x-show="apiKeyError" x-cloak role="alert"
-                    class="mb-4 px-3.5 py-2.5 rounded-xl border text-sm"
-                    style="background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text);"
-                    x-text="apiKeyError"></div>
+                {% call ui.status_banner('apiKeyError', kind='alert', cls='mb-4 px-3.5 py-2.5 rounded-xl border text-sm', attrs='style="background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text);" x-text="apiKeyError"') %}{% endcall %}
                 <input type="password" x-model="apiKeyInput" @input="apiKeyError = ''" autofocus @keydown.enter="saveApiKey"
                     aria-label="{{ t('login.login.label_api_key') }}"
                     placeholder="{{ t('chat.api_key_placeholder') }}"
@@ -1623,13 +1620,11 @@
 
         <!-- Messages area with rail -->
         <div class="flex-1 min-h-0 relative">
-            <div x-show="isTemporaryChat()" x-cloak
-                class="absolute left-1/2 -translate-x-1/2 z-20 flex items-center gap-1.5 px-3 py-1 bg-surface-alt border border-line rounded-full text-xs text-fg-secondary whitespace-nowrap shadow-sm pointer-events-none"
-                style="top: 1rem;" role="status">
+            {% call ui.status_banner('isTemporaryChat()', kind='status', cls='absolute left-1/2 -translate-x-1/2 z-20 flex items-center gap-1.5 px-3 py-1 bg-surface-alt border border-line rounded-full text-xs text-fg-secondary whitespace-nowrap shadow-sm pointer-events-none', attrs='style="top: 1rem;"') %}
                 <i data-lucide="message-square-dashed" class="w-3.5 h-3.5"></i>
                 <span class="md:hidden">{{ t('chat.temporary_chat') }}</span>
                 <span class="max-md:hidden">{{ t('chat.temporary_chat_notice') }}</span>
-            </div>
+            {% endcall %}
             <!-- Messages Container -->
             <div class="absolute inset-0 overflow-y-auto overflow-x-hidden custom-scrollbar" id="messagesContainer"
                  role="log" aria-live="off" aria-label="{{ t('chat.messages_log_label') }}">
@@ -1644,9 +1639,7 @@
                         <h2 class="text-2xl font-bold">{{ t('chat.welcome_heading') }}</h2>
                     </div>
                     <!-- Diagnostic empty or error state when no chat models loaded -->
-                    <div x-show="modelsLoadState === 'empty' || modelsLoadState === 'error'" x-cloak
-                        class="w-full max-w-[460px] mx-auto bg-surface-alt border border-line rounded-xl p-6 flex flex-col items-center text-center"
-                        role="status">
+                    {% call ui.status_banner("modelsLoadState === 'empty' || modelsLoadState === 'error'", kind='status', cls='w-full max-w-[460px] mx-auto bg-surface-alt border border-line rounded-xl p-6 flex flex-col items-center text-center') %}
                         <div class="w-10 h-10 rounded-lg bg-surface border border-line flex items-center justify-center mb-3.5 text-fg-secondary">
                             <i x-show="modelsLoadState === 'empty'" data-lucide="package" class="w-5 h-5"></i>
                             <i x-show="modelsLoadState === 'error'" data-lucide="alert-circle" class="w-5 h-5" style="color: var(--danger-text);"></i>
@@ -1667,7 +1660,7 @@
                                 {{ t('chat.models_retry') }}
                             </button>
                         </div>
-                    </div>
+                    {% endcall %}
                     <!-- Default welcome copy when models are ready or loading -->
                     <div x-show="modelsLoadState !== 'empty' && modelsLoadState !== 'error'">
                         <p class="text-fg-tertiary mb-6 whitespace-pre-line">{{ t('chat.welcome_description') }}</p>
@@ -2067,12 +2060,7 @@
                         </div>
 
                         <!-- Inline Error Card -->
-                        <div x-show="msg.role === 'assistant' && !msg._toolRound && msg._ui !== false && Boolean(msg._error)"
-                            x-data="{ detailsOpen: false }"
-                            class="chat-error-card"
-                            data-chat-error-card
-                            :class="{ 'mt-3': hasPartialAssistantContent(msg) }"
-                            role="alert">
+                        {% call ui.status_banner("msg.role === 'assistant' && !msg._toolRound && msg._ui !== false && Boolean(msg._error)", kind='alert', cls='chat-error-card', attrs='x-data="{ detailsOpen: false }" data-chat-error-card :class="{ \'mt-3\': hasPartialAssistantContent(msg) }"') %}
                             <div class="chat-error-card-header">
                                 <div class="chat-error-card-title">
                                     <i data-lucide="alert-circle" class="w-4 h-4 chat-error-card-icon"></i>
@@ -2111,7 +2099,7 @@
                                     x-text="detailsOpen ? window.t('chat.error_card.hide_details') : window.t('chat.error_card.show_details')">
                                 </button>
                             </div>
-                        </div>
+                        {% endcall %}
                     </div>
                 </template>
 
@@ -2508,11 +2496,7 @@
                         </div>
 
                         <!-- Muted model status pill when no chat model is loaded -->
-                        <span x-show="!currentModel || availableModels.length === 0" x-cloak
-                            class="composer-pill composer-pill--muted border border-line bg-surface-alt pointer-events-none select-none"
-                            role="status"
-                            x-text="modelsLoadState === 'loading' ? window.t('chat.composer.loading_models') : window.t('chat.composer.no_model_loaded')">
-                        </span>
+                        {% call ui.status_banner('!currentModel || availableModels.length === 0', kind='status', cls='composer-pill composer-pill--muted border border-line bg-surface-alt pointer-events-none select-none', attrs="x-text=\"modelsLoadState === 'loading' ? window.t('chat.composer.loading_models') : window.t('chat.composer.no_model_loaded')\"", tag='span') %}{% endcall %}
 
                         <!-- Reasoning level -->
                         <div x-show="currentModel && reasoningStops().length > 0" x-cloak
@@ -8809,6 +8793,9 @@
                 e.stopPropagation();
                 this._copyText(codeBlock.textContent).then(() => {
                     copyBtn.innerHTML = copyIcon + ' Copied!';
+                    if (typeof window.omlxAnnounce === 'function') {
+                        window.omlxAnnounce(window.t('cluster.common.copied') || 'Copied!', 'polite');
+                    }
                     setTimeout(() => copyBtn.innerHTML = copyIcon + ' Copy', 2000);
                 });
             };

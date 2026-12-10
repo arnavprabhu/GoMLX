@@ -1,3 +1,4 @@
+{% import "components/ui.html" as ui %}
 {% set dashboard_blocks = [
     ('serving_stats', '_serving_stats.html'),
     ('usage_history', '_usage_history.html'),
@@ -109,8 +110,7 @@
                     </template>
 
                     <!-- Stale metrics banner when stats polling loses connection -->
-                    <div x-show="statsStale" x-cloak role="alert" data-stale-metrics-banner
-                         class="mb-4 rounded-2xl border border-amber-200 bg-amber-50 px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
+                    {% call ui.status_banner('statsStale', kind='alert', cls='mb-4 rounded-2xl border border-amber-200 bg-amber-50 px-5 py-3.5 flex flex-wrap items-center justify-between gap-3', attrs='data-stale-metrics-banner') %}
                         <div class="flex items-center gap-3 min-w-0 text-amber-800">
                             <i data-lucide="triangle-alert" class="w-4 h-4 flex-shrink-0"></i>
                             <div class="min-w-0">
@@ -123,7 +123,7 @@
                             <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>
                             <span>{{ t('status.stale_metrics.retry') }}</span>
                         </button>
-                    </div>
+                    {% endcall %}
 
                     <!-- Server status header: identity, uptime and the two lifecycle actions. -->
                     <div class="bg-white rounded-2xl border border-neutral-200 mb-6">
@@ -164,10 +164,7 @@
                             </div>
                         </div>
                         <!-- Restart failures stay visible here until the next attempt -->
-                        <p x-show="restartServer.status === 'error' || restartServer.status === 'unsupported'" x-cloak
-                           class="px-6 pb-4 -mt-2 text-xs"
-                           :class="restartServer.status === 'error' ? 'text-red-600' : 'text-amber-700'"
-                           x-text="restartServer.message"></p>
+                        {% call ui.status_banner("restartServer.status === 'error' || restartServer.status === 'unsupported'", kind='alert', cls='px-6 pb-4 -mt-2 text-xs', attrs=":class=\"restartServer.status === 'error' ? 'text-red-600' : 'text-amber-700'\" x-text=\"restartServer.message\"") %}{% endcall %}
                     </div>
 
                     <!-- Layout toolbar (edit mode). The entry button lives in the navbar. -->
@@ -200,7 +197,7 @@
                                     :disabled="dashSaving"
                                     class="px-3 py-1.5 text-xs font-medium rounded-full bg-neutral-900 text-white hover:bg-neutral-800 transition-colors disabled:opacity-50"
                                     x-text="dashSaving ? window.t('status.layout.saving') : window.t('status.layout.save')"></button>
-                                <span x-show="dashSaveError" x-text="dashSaveError" class="basis-full text-right text-xs text-red-600"></span>
+                                {% call ui.status_banner('dashSaveError', kind='alert', wrapper_cls='basis-full text-right', cls='text-xs text-red-600', attrs='x-text="dashSaveError"', tag='span') %}{% endcall %}
                             </div>
                         </template>
                     </div>
