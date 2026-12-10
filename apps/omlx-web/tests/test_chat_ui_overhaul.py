@@ -58,7 +58,7 @@ def test_regeneration_model_override_reaches_the_request():
     regenerate = _section(
         html,
         "async regenerateMessage(index, opts = {})",
-        "_copyFallback(text)",
+        "_copyText(text)",
     )
 
     assert "if (!context._modelOverride)" in stream
@@ -221,7 +221,7 @@ def test_regenerate_with_model_switches_the_chat_model():
     regenerate = _section(
         _template(),
         "async regenerateMessage(index, opts = {})",
-        "_copyFallback(text)",
+        "_copyText(text)",
     )
 
     assert "if (opts.model) await this.selectModel(opts.model);" in regenerate

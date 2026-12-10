@@ -88,65 +88,108 @@ function loadCommon(overrides = {}) {
     };
 }
 
-function makeControl(id) {
-    return {
-        id,
-        tabIndex: 0,
-        focused: false,
-        matches: () => false,
-        getClientRects: () => [{ width: 10, height: 10 }],
-        focus() { this.focused = true; },
-    };
-}
+test('window.omlxCommon does not export trapDialogFocus', () => {
+    const { common } = loadCommon();
+    assert.equal(Object.prototype.hasOwnProperty.call(common, 'trapDialogFocus'), false);
+});
 
-test('trapDialogFocus wraps forward and backward and supports autofocus and container fallbacks', () => {
-    const { common, document } = loadCommon();
-    const first = makeControl('first');
-    const last = makeControl('last');
-    const container = {
-        focused: false,
-        focus() { this.focused = true; },
-        querySelectorAll: () => [first, last],
-        querySelector: () => null,
-    };
+test('copyText writes via navigator.clipboard in secure contexts and announces translated key', async () => {
+    const written = [];
+    const announced = [];
+    const { common, document } = loadCommon({
+        window: {
+            isSecureContext: true,
+            t: (key) => `tr:${key}`,
+            omlxAnnounce: (msg, politeness) => announced.push([msg, politeness]),
+        },
+        navigator: {
+            clipboard: {
+                writeText: async (text) => { written.push(text); },
+            },
+        },
+    });
 
-    // Wrap forward from last -> first
-    document.activeElement = last;
-    let prevented = false;
-    common.trapDialogFocus({ currentTarget: container, shiftKey: false, preventDefault() { prevented = true; } });
-    assert.equal(prevented, true);
-    assert.equal(first.focused, true);
+    const ok = await common.copyText('hello-secure', { announceKey: 'cluster.common.copied' });
+    assert.equal(ok, true);
+    assert.deepEqual(written, ['hello-secure']);
+    assert.deepEqual(announced, [['tr:cluster.common.copied', 'polite']]);
+    assert.equal(document._lastCommand, undefined);
 
-    // Wrap backward from first -> last
-    first.focused = false;
-    document.activeElement = first;
-    prevented = false;
-    common.trapDialogFocus({ currentTarget: container, shiftKey: true, preventDefault() { prevented = true; } });
-    assert.equal(prevented, true);
-    assert.equal(last.focused, true);
+    const okSilent = await common.copyText('quiet-copy');
+    assert.equal(okSilent, true);
+    assert.deepEqual(written, ['hello-secure', 'quiet-copy']);
+    assert.equal(announced.length, 1);
+});
 
-    // Fallback to [autofocus] when no focusable controls exist
-    const autoEl = makeControl('auto');
-    const emptyWithAuto = {
-        focused: false,
-        focus() { this.focused = true; },
-        querySelectorAll: () => [],
-        querySelector: (sel) => (sel === '[autofocus]' ? autoEl : null),
-    };
-    document.activeElement = null;
-    common.trapDialogFocus({ currentTarget: emptyWithAuto, shiftKey: false, preventDefault() {} });
-    assert.equal(autoEl.focused, true);
-    assert.equal(emptyWithAuto.focused, false);
+test('copyText falls back to copyFallback when clipboard rejects or is unavailable', async () => {
+    const announced = [];
+    const rejected = loadCommon({
+        window: {
+            isSecureContext: true,
+            t: (key) => `tr:${key}`,
+            omlxAnnounce: (msg, politeness) => announced.push([msg, politeness]),
+        },
+        navigator: {
+            clipboard: {
+                writeText: async () => { throw new Error('denied'); },
+            },
+        },
+    });
 
-    // Fallback to container when neither controls nor [autofocus] exist
-    const emptyPlain = {
-        focused: false,
-        focus() { this.focused = true; },
-        querySelectorAll: () => [],
-        querySelector: () => null,
-    };
-    common.trapDialogFocus({ currentTarget: emptyPlain, shiftKey: false, preventDefault() {} });
-    assert.equal(emptyPlain.focused, true);
+    const okRejected = await rejected.common.copyText('fallback-after-reject', {
+        announceKey: 'cluster.common.copied',
+    });
+    assert.equal(okRejected, true);
+    assert.equal(rejected.document._lastCommand, 'copy');
+    assert.equal(rejected.document.body.children.length, 0);
+    assert.deepEqual(announced, [['tr:cluster.common.copied', 'polite']]);
+
+    const insecure = loadCommon({
+        window: {
+            isSecureContext: false,
+            t: (key) => `tr:${key}`,
+            omlxAnnounce: (msg, politeness) => announced.push([msg, politeness]),
+        },
+    });
+
+    const okInsecure = await insecure.common.copyText('fallback-insecure', {
+        announceKey: 'bench.results.text_export.copied',
+    });
+    assert.equal(okInsecure, true);
+    assert.equal(insecure.document._lastCommand, 'copy');
+    assert.equal(insecure.document.body.children.length, 0);
+    assert.deepEqual(announced[1], ['tr:bench.results.text_export.copied', 'polite']);
+});
+
+test('copyText supports custom fallback callbacks and skips announce when fallback returns false', async () => {
+    const announced = [];
+    const fallbackArgs = [];
+    const { common, document } = loadCommon({
+        window: {
+            isSecureContext: false,
+            t: (key) => `tr:${key}`,
+            omlxAnnounce: (msg, politeness) => announced.push([msg, politeness]),
+        },
+    });
+
+    const okCustom = await common.copyText('custom-ok', {
+        announceKey: 'bench.results.text_export.copied',
+        fallback: (text) => {
+            fallbackArgs.push(text);
+            return true;
+        },
+    });
+    assert.equal(okCustom, true);
+    assert.deepEqual(fallbackArgs, ['custom-ok']);
+    assert.equal(document._lastCommand, undefined);
+    assert.deepEqual(announced, [['tr:bench.results.text_export.copied', 'polite']]);
+
+    const okFailed = await common.copyText('custom-missing', {
+        announceKey: 'bench.results.text_export.copied',
+        fallback: () => false,
+    });
+    assert.equal(okFailed, false);
+    assert.equal(announced.length, 1);
 });
 
 test('setTheme and applyTheme handle explicit themes, auto listener, and optional onApply callback', () => {

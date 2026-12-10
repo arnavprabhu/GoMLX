@@ -7914,31 +7914,9 @@
         }, 0);
     },
 
-    _copyFallback(text) {
-        window.omlxCommon.copyFallback(text);
-    },
-
     _copyText(text) {
-        const announce = () => {
-            if (typeof window.omlxAnnounce === 'function') {
-                window.omlxAnnounce(window.t('cluster.common.copied'), 'polite');
-            }
-        };
-        return new Promise((resolve) => {
-            if (navigator.clipboard && window.isSecureContext) {
-                navigator.clipboard.writeText(text).then(() => {
-                    announce();
-                    resolve();
-                }).catch(() => {
-                    this._copyFallback(text);
-                    announce();
-                    resolve();
-                });
-            } else {
-                this._copyFallback(text);
-                announce();
-                resolve();
-            }
+        return window.omlxCommon.copyText(text, {
+            announceKey: 'cluster.common.copied',
         });
     },
 
