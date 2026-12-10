@@ -19481,6 +19481,42 @@
         }
       }
     },
+    "menubar.stats.native_kernels_missing" : {
+      "comment" : "Warning row inside the Serving Stats submenu when native Metal kernels are unavailable",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "⚠ Native Kernels: %lld/%lld aktiv (fehlt: %@)"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "⚠ Native Kernels: %lld/%lld active (missing: %@)"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "⚠ Kernel nativi: %lld/%lld attivi (mancanti: %@)"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "⚠ Нативные ядра: %lld/%lld активно (отсутствуют: %@)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "⚠ 原生内核：%lld/%lld 已激活（缺失：%@）"
+          }
+        }
+      }
+    },
     "menubar.stats.no_api_key" : {
       "comment" : "Disabled placeholder in the All-Time section of the Serving Stats submenu when no API key is configured",
       "extractionState" : "manual",

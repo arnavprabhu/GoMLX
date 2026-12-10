@@ -169,14 +169,15 @@ from .auth import (
     web_ui_enabled,
 )
 from .benchmark import (
-    _UPLOADED_SETTING_FIELDS,
     OMLX_AI_API_URL,
     OMLX_AI_BEST_URL,
+    UPLOADED_SETTING_FIELDS,
     _sanitize_upload_error,
     _upload_model_name,
 )
 from .benchmark import get_queue as get_throughput_queue
 from .hf_downloader import MODEL_FORMATS, _is_repo_id
+from .oq_manager import QUANT_DEFAULTS, default_hadamard_for_format
 from .recipe import (
     ALL_FIELDS,
     DEFAULTS,
@@ -1055,28 +1056,28 @@ class OQStartRequest(BaseModel):
     """Request model for starting an oQ or GoMLX SymBlock quantization task."""
 
     model_path: str
-    quant_format: str = "oq"
-    oq_level: float = 4.0
-    group_size: int = 64
-    sensitivity_model_path: str = ""
-    text_only: bool = False
-    dtype: str = "bfloat16"
-    preserve_mtp: bool = False
-    auto_proxy_sensitivity: bool = True
-    enhanced: bool = False
-    imatrix_cache_path: str = ""
-    imatrix_reuse_cache: bool = True
-    imatrix_strict: bool = False
-    imatrix_num_samples: int = 128
-    imatrix_seq_length: int = 512
-    mtp_assistant_model_path: str = ""
-    preserve_ngram_table: bool = False
-    hadamard: bool = False
-    sym_preset: str = "w6s"
-    sym_mse_clip: bool = True
-    sym_quantize_experts: bool = False
-    sym_hessian_refine: bool = False
-    sym_include_quantized: bool = False
+    quant_format: str = QUANT_DEFAULTS.quant_format
+    oq_level: float = QUANT_DEFAULTS.oq_level
+    group_size: int = QUANT_DEFAULTS.group_size
+    sensitivity_model_path: str = QUANT_DEFAULTS.sensitivity_model_path
+    text_only: bool = QUANT_DEFAULTS.text_only
+    dtype: str = QUANT_DEFAULTS.dtype
+    preserve_mtp: bool = QUANT_DEFAULTS.preserve_mtp
+    auto_proxy_sensitivity: bool = QUANT_DEFAULTS.auto_proxy_sensitivity
+    enhanced: bool = QUANT_DEFAULTS.enhanced
+    imatrix_cache_path: str = QUANT_DEFAULTS.imatrix_cache_path
+    imatrix_reuse_cache: bool = QUANT_DEFAULTS.imatrix_reuse_cache
+    imatrix_strict: bool = QUANT_DEFAULTS.imatrix_strict
+    imatrix_num_samples: int = QUANT_DEFAULTS.imatrix_num_samples
+    imatrix_seq_length: int = QUANT_DEFAULTS.imatrix_seq_length
+    mtp_assistant_model_path: str = QUANT_DEFAULTS.mtp_assistant_model_path
+    preserve_ngram_table: bool = QUANT_DEFAULTS.preserve_ngram_table
+    hadamard: bool | None = None
+    sym_preset: str = QUANT_DEFAULTS.sym_preset
+    sym_mse_clip: bool = QUANT_DEFAULTS.sym_mse_clip
+    sym_quantize_experts: bool = QUANT_DEFAULTS.sym_quantize_experts
+    sym_hessian_refine: bool = QUANT_DEFAULTS.sym_hessian_refine
+    sym_include_quantized: bool = QUANT_DEFAULTS.sym_include_quantized
 
 
 class HFUploadRequest(BaseModel):
@@ -4614,7 +4615,7 @@ async def _apply_settings_snapshot(
                 continue
             cleaned = drop_group(cleaned, group)
             skipped.append({"feature": group.name, "reason": reason})
-        scope = recipe_scope(cleaned, _UPLOADED_SETTING_FIELDS)
+        scope = recipe_scope(cleaned, UPLOADED_SETTING_FIELDS)
 
     current = mgr.get_settings(model_id).to_dict()
     candidate = build_candidate(current, cleaned, scope)
@@ -5305,10 +5306,24 @@ def _copy_attrs(obj, attrs: tuple[str, ...], defaults: dict[str, Any] | None = N
     return out
 
 
+def _recommended_max_memory_bytes() -> int:
+    global_settings = _get_global_settings() if _get_global_settings else None
+    budget, _ = model_recommender.active_memory_budget(
+        getattr(global_settings, "memory", None)
+    )
+    if budget.usable > 0:
+        return budget.usable
+    total_bytes = get_system_memory_info()["total_bytes"]
+    return int(total_bytes * 0.75) if total_bytes > 0 else 16 * 1024**3
+
+
 def _global_settings_response(global_settings):
     from ..settings import get_auto_ssd_cache_size
 
     memory_info = get_system_memory_info()
+    budget, memory_binding_limit = model_recommender.active_memory_budget(
+        getattr(global_settings, "memory", None)
+    )
     cache_dir = global_settings.cache.ssd_cache_dir or str(
         global_settings.cache.get_ssd_cache_dir(global_settings.base_path)
     )
@@ -5361,7 +5376,8 @@ def _global_settings_response(global_settings):
         "server": server_dict,
         "model": {
             "model_dirs": [
-                str(d) for d in global_settings.model.get_model_dirs(global_settings.base_path)
+                str(d)
+                for d in global_settings.model.get_model_dirs(global_settings.base_path)
             ],
             "model_dir": str(
                 global_settings.model.get_model_dir(global_settings.base_path)
@@ -5375,13 +5391,21 @@ def _global_settings_response(global_settings):
         },
         "memory": _copy_attrs(
             global_settings.memory,
-            ("prefill_memory_guard", "memory_guard_tier", "memory_guard_custom_ceiling_gb"),
+            (
+                "prefill_memory_guard",
+                "memory_guard_tier",
+                "memory_guard_custom_ceiling_gb",
+            ),
         ),
         "scheduler": _copy_attrs(
             global_settings.scheduler,
             (
-                "max_concurrent_requests", "embedding_batch_size", "chunked_prefill",
-                "prefill_priority", "concurrent_priority", "decode_fairness",
+                "max_concurrent_requests",
+                "embedding_batch_size",
+                "chunked_prefill",
+                "prefill_priority",
+                "concurrent_priority",
+                "decode_fairness",
             ),
         ),
         "cache": cache_dict,
@@ -5404,8 +5428,13 @@ def _global_settings_response(global_settings):
         "sampling": _copy_attrs(
             global_settings.sampling,
             (
-                "max_context_window", "max_context_window_policy", "max_tokens",
-                "temperature", "top_p", "top_k", "repetition_penalty",
+                "max_context_window",
+                "max_context_window_policy",
+                "max_tokens",
+                "temperature",
+                "top_p",
+                "top_k",
+                "repetition_penalty",
             ),
         ),
         "auth": {
@@ -5421,19 +5450,38 @@ def _global_settings_response(global_settings):
         "integrations": _copy_attrs(
             global_settings.integrations,
             (
-                "codex_model", "opencode_model", "openclaw_model", "hermes_model",
-                "pi_model", "vibe_model", "copilot_model", "dsh_model",
-                "openclaw_tools_profile", "markitdown_enabled", "markitdown_expose_model",
-                "markitdown_max_file_size_mb", "markitdown_max_files_per_request",
-                "markitdown_pdf_processing_engine", "macos_say_enabled",
-                "web_search_provider", "web_search_brave_api_key",
-                "web_search_searxng_url", "web_search_ddgs_backends",
-                "web_search_max_results", "web_search_content_mode",
-                "web_search_content_truncate", "web_search_content_max_chars",
-                "splash_path", "splash_kv_format", "splash_activations",
-                "splash_max_memory_gb", "splash_ssd_cache_gb",
-                "splash_sparse_kv_memory_gb", "splash_ane_prefill",
-                "splash_max_concurrent_requests", "transformers_engine_enabled",
+                "codex_model",
+                "opencode_model",
+                "openclaw_model",
+                "hermes_model",
+                "pi_model",
+                "vibe_model",
+                "copilot_model",
+                "dsh_model",
+                "openclaw_tools_profile",
+                "markitdown_enabled",
+                "markitdown_expose_model",
+                "markitdown_max_file_size_mb",
+                "markitdown_max_files_per_request",
+                "markitdown_pdf_processing_engine",
+                "macos_say_enabled",
+                "web_search_provider",
+                "web_search_brave_api_key",
+                "web_search_searxng_url",
+                "web_search_ddgs_backends",
+                "web_search_max_results",
+                "web_search_content_mode",
+                "web_search_content_truncate",
+                "web_search_content_max_chars",
+                "splash_path",
+                "splash_kv_format",
+                "splash_activations",
+                "splash_max_memory_gb",
+                "splash_ssd_cache_gb",
+                "splash_sparse_kv_memory_gb",
+                "splash_ane_prefill",
+                "splash_max_concurrent_requests",
+                "transformers_engine_enabled",
                 "latest_transformers_enabled",
             ),
         ),
@@ -5445,6 +5493,12 @@ def _global_settings_response(global_settings):
             "total_memory_bytes": memory_info["total_bytes"],
             "total_memory": memory_info["total_formatted"],
             "auto_model_memory": memory_info["auto_limit_formatted"],
+            "usable_memory_bytes": budget.usable,
+            "usable_memory_formatted": (
+                format_size(budget.usable) if budget.usable > 0 else ""
+            ),
+            "memory_ceiling_bytes": budget.ceiling,
+            "memory_binding_limit": memory_binding_limit,
             **{
                 k: memory_info[k]
                 for k in (
@@ -8383,7 +8437,7 @@ async def get_recommended_models(
     """Get recommended models filtered by system memory."""
     _require_downloader(_hf_downloader, "Downloader not initialized")
     resolved_format = _hf_model_format(model_format, mlx_only)
-    max_memory = get_system_memory_info()["total_bytes"] or 16 * 1024**3
+    max_memory = _recommended_max_memory_bytes()
     from .hf_downloader import HFDownloader
 
     return await _hub_call(
@@ -8988,7 +9042,7 @@ async def get_ms_recommended_models(
 ):
     """Get recommended models from ModelScope filtered by system memory."""
     _require_downloader(_ms_downloader, _MS_NOT_INIT)
-    max_memory = get_system_memory_info()["total_bytes"] or 16 * 1024**3
+    max_memory = _recommended_max_memory_bytes()
     from .ms_downloader import MSDownloader
 
     return await _hub_call(
@@ -9842,13 +9896,60 @@ async def check_update(
 # =============================================================================
 
 
+def _build_sym_preset_manifest() -> list[dict[str, object]]:
+    """Build the GoMLX SymBlock preset manifest directly from sym_block_int constants."""
+    from ..sym_block_int import (
+        PRESET_METADATA,
+        PRESETS,
+        _AUTO_BUDGET_BPW,
+        _DENSE_ONLY_PRESETS,
+        _MOE_EXPERT_PRESETS,
+    )
+
+    ordered_ids = (
+        ["w6s", *[preset_id for preset_id in PRESETS if preset_id != "w6s"]]
+        if "w6s" in PRESETS
+        else list(PRESETS)
+    )
+    manifest: list[dict[str, object]] = []
+    for preset_id in ordered_ids:
+        dense_bits, mlp_bits = PRESETS[preset_id]
+        is_dense_only = preset_id in _DENSE_ONLY_PRESETS
+        is_moe_preset = preset_id in _MOE_EXPERT_PRESETS
+        meta = PRESET_METADATA.get(preset_id, {})
+        manifest.append(
+            {
+                "id": preset_id,
+                "label": meta.get("label", preset_id),
+                "i18n_key": f"models.oq.sym_preset.{preset_id}",
+                "source_pool": "mlx_quantized" if is_dense_only else "full_precision",
+                "dense_bits": dense_bits,
+                "mlp_bits": mlp_bits,
+                "target_bpw": _AUTO_BUDGET_BPW.get(preset_id),
+                "supports_experts": not is_dense_only,
+                "defaults": {
+                    "hadamard": True,
+                    "mse_clip": True,
+                    "quantize_experts": is_moe_preset,
+                    "hessian_refine": False,
+                    "include_quantized": is_dense_only,
+                },
+            }
+        )
+    return manifest
+
+
 @router.get("/api/oq/models")
 async def list_oq_models(is_admin: bool = Depends(require_admin)):
     """List non-quantized models available for oQ quantization."""
     if _oq_manager is None:
         raise HTTPException(status_code=503, detail="oQ quantizer not initialized")
     source_models, all_models = await _oq_manager.list_quantizable_models()
-    return {"models": source_models, "all_models": all_models}
+    return {
+        "models": source_models,
+        "all_models": all_models,
+        "sym_presets": _build_sym_preset_manifest(),
+    }
 
 
 @router.get("/api/oq/presets")
@@ -9881,16 +9982,16 @@ def _get_configured_model_dirs() -> list[Path]:
 @router.get("/api/oq/estimate")
 async def estimate_oq(
     model_path: str,
-    oq_level: float = 4.0,
-    quant_format: str = "oq",
-    sym_preset: str = "w6s",
-    sym_quantize_experts: bool = False,
-    sym_include_quantized: bool = False,
-    preserve_mtp: bool = False,
-    preserve_ngram_table: bool = False,
-    text_only: bool = False,
-    dtype: str = "bfloat16",
-    mtp_assistant_model_path: str = "",
+    oq_level: float = QUANT_DEFAULTS.oq_level,
+    quant_format: str = QUANT_DEFAULTS.quant_format,
+    sym_preset: str = QUANT_DEFAULTS.sym_preset,
+    sym_quantize_experts: bool = QUANT_DEFAULTS.sym_quantize_experts,
+    sym_include_quantized: bool = QUANT_DEFAULTS.sym_include_quantized,
+    preserve_mtp: bool = QUANT_DEFAULTS.preserve_mtp,
+    preserve_ngram_table: bool = QUANT_DEFAULTS.preserve_ngram_table,
+    text_only: bool = QUANT_DEFAULTS.text_only,
+    dtype: str = QUANT_DEFAULTS.dtype,
+    mtp_assistant_model_path: str = QUANT_DEFAULTS.mtp_assistant_model_path,
     is_admin: bool = Depends(require_admin),
 ):
     """Estimate effective bpw and output size for a model at given oQ or GoMLX preset."""
@@ -9966,6 +10067,12 @@ async def start_oq_quantization(
     if _oq_manager is None:
         raise HTTPException(status_code=503, detail="oQ quantizer not initialized")
 
+    hadamard = (
+        default_hadamard_for_format(request.quant_format)
+        if request.hadamard is None
+        else request.hadamard
+    )
+
     if request.quant_format == "gomlx_sym":
         from ..sym_block_int import PRESETS
 
@@ -9978,7 +10085,7 @@ async def start_oq_quantization(
             task = await _oq_manager.start_sym_quantization(
                 model_path=request.model_path,
                 preset=request.sym_preset,
-                hadamard=request.hadamard,
+                hadamard=hadamard,
                 mse_clip=request.sym_mse_clip,
                 quantize_experts=request.sym_quantize_experts,
                 hessian_refine=request.sym_hessian_refine,
@@ -10069,7 +10176,7 @@ async def start_oq_quantization(
             imatrix_seq_length=request.imatrix_seq_length,
             mtp_assistant_model_path=request.mtp_assistant_model_path,
             preserve_ngram_table=request.preserve_ngram_table,
-            hadamard=request.hadamard,
+            hadamard=hadamard,
             trust_remote_code=trust_remote_code,
         )
         return {"success": True, "task": task.to_dict()}

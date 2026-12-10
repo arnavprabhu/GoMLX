@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Formal Z3 SMT verification & counterexample suite for 41 math, kernel & API invariants."""
+"""Formal Z3 SMT verification & counterexample suite for 44 math, kernel & API invariants."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ from tests.formal._z3_helpers import (
 
 
 def test_inv_q1_sym_block_int_bitpacking_bijectivity():
-    """INV-Q1: W4S and W6S pack_sym_weights <-> sym_decode_quad bijectivity for 16 elements."""
+    """INV-Q1: W4S, W6S, and W8S pack_sym_weights <-> decode bijectivity for 16 elements."""
     # W4S: 16 signed codes in [-8, 7] -> (w0, w1) -> 4 char4 quads
     q4 = [z3.BitVec(f"q4_{i}", 32) for i in range(16)]
     premises_4 = [z3.And(x >= -8, x <= 7) for x in q4]
@@ -86,32 +86,62 @@ def test_inv_q1_sym_block_int_bitpacking_bijectivity():
         mutated_violation=z3.Or(*mut_mismatches_6),
     )
 
+    # W8S: 16 signed two's-complement codes in [-128, 127] -> 4 uint32 words -> 16 int8 codes
+    q8 = [z3.BitVec(f"q8_{i}", 32) for i in range(16)]
+    premises_8 = [z3.And(x >= -128, x <= 127) for x in q8]
+
+    mismatches_8 = []
+    mut_mismatches_8 = []
+    for t in range(4):
+        b = [z3.Extract(7, 0, q8[4 * t + c]) for c in range(4)]
+        wt = z3.Concat(b[3], b[2], b[1], b[0])
+        for c in range(4):
+            decoded = z3.SignExt(24, z3.Extract(8 * c + 7, 8 * c, wt))
+            mut_decoded = z3.ZeroExt(24, z3.Extract(8 * c + 7, 8 * c, wt))
+            mismatches_8.append(decoded != q8[4 * t + c])
+            mut_mismatches_8.append(mut_decoded != q8[4 * t + c])
+    assert_proven_invariant(
+        name="INV-Q1-W8S",
+        premises=premises_8,
+        violation=z3.Or(*mismatches_8),
+        mutated_violation=z3.Or(*mut_mismatches_8),
+    )
+
 
 def test_inv_q2_sym_scale_nonneg_zero_guard_and_symmetry():
-    """INV-Q2: Symmetric scale >= 0, zero-block guard produces 0 scale/inv/q, symmetric range."""
+    """INV-Q2: v2 scale >= 0, zero-block & fp16-underflow zero-guard, and [qmin, qmax] bounds."""
     v = [z3.Real(f"v_{i}") for i in range(4)]
-    qmax = z3.Int("qmax")
-    premises = [z3.Or(qmax == 7, qmax == 31, qmax == 127)]
+    qmin, qmax = z3.Ints("qmin qmax")
 
     amax = z3_abs(v[0])
     for x in v[1:]:
         amax = z3_max(amax, z3_abs(x))
-
     all_zero = z3.And(*[x == 0 for x in v])
 
+    # Model float16/bfloat16 scale rounding, including underflow to 0 when amax > 0.
+    scale_raw = z3.If(amax > 0, amax / z3.ToReal(qmax), z3.RealVal(0))
+    scale_rt = z3.Real("scale_rt")
+    premises = [
+        z3.Or(
+            z3.And(qmin == -8, qmax == 7),
+            z3.And(qmin == -32, qmax == 31),
+            z3.And(qmin == -128, qmax == 127),
+        ),
+        scale_rt >= 0,
+        z3.Implies(scale_raw == 0, scale_rt == 0),
+    ]
+
     def build_violation(guard_zero: bool):
-        scale = (
-            z3.If(amax > 0, amax / z3.ToReal(qmax), z3.RealVal(0))
-            if guard_zero
-            else amax / z3.ToReal(qmax) + z3.RealVal(1)
-        )
-        inv = z3.If(scale > 0, z3.RealVal(1) / scale, z3.RealVal(0))
-        q_real = [z3_clamp(x * inv, -z3.ToReal(qmax), z3.ToReal(qmax)) for x in v]
+        scale_eff = scale_rt if guard_zero else scale_rt + z3.RealVal(1)
+        inv = z3.If(scale_eff > 0, z3.RealVal(1) / scale_eff, z3.RealVal(0))
+        q_real = [z3_clamp(x * inv, z3.ToReal(qmin), z3.ToReal(qmax)) for x in v]
         return z3.Or(
-            scale < 0,
-            z3.And(all_zero, z3.Or(scale != 0, inv != 0, *[qr != 0 for qr in q_real])),
-            z3.And(z3.Not(all_zero), scale <= 0),
-            *[z3.Or(qr < -z3.ToReal(qmax), qr > z3.ToReal(qmax)) for qr in q_real],
+            scale_eff < 0,
+            z3.And(
+                all_zero, z3.Or(scale_eff != 0, inv != 0, *[qr != 0 for qr in q_real])
+            ),
+            z3.And(scale_eff == 0, z3.Or(inv != 0, *[qr != 0 for qr in q_real])),
+            *[z3.Or(qr < z3.ToReal(qmin), qr > z3.ToReal(qmax)) for qr in q_real],
         )
 
     assert_proven_invariant(
@@ -640,45 +670,39 @@ def test_inv_q23_full_h_scale_refit_and_knapsack_budget_invariants():
         mutated_premises=[*psd_premises, ds != 0],
     )
 
-    # (b) Multi-layer sensitivity knapsack loop (N=4 layers, two +2-bit upgrade passes 4 -> 6 -> 8):
-    # Each upgrade of layer i costs elems[i] / 4 bytes; total extra bytes must match sum and <= budget.
-    N_layers = 4
-
+    # (b) Multi-step 2-layer knapsack budget conservation covering 4->6, 6->8, and direct 4->8 jumps.
     def build_knapsack(enforce_budget: bool):
-        budget = z3.Int(f"budget_{enforce_budget}")
-        elems = [z3.Int(f"elems_{enforce_budget}_{i}") for i in range(N_layers)]
-        want_up1 = [z3.Bool(f"up1_{enforce_budget}_{i}") for i in range(N_layers)]
-        want_up2 = [z3.Bool(f"up2_{enforce_budget}_{i}") for i in range(N_layers)]
+        k0, k1, budget = z3.Ints(
+            f"k0_{enforce_budget} k1_{enforce_budget} budget_{enforce_budget}"
+        )
+        premises = [k0 >= 1, k1 >= 1, budget >= 0]
+        e0_sz = 128 * k0
+        e1_sz = 128 * k1
 
-        premises = [budget >= 0]
-        for i in range(N_layers):
-            premises.extend([elems[i] >= 128, elems[i] % 4 == 0])
-
+        b0 = z3.IntVal(4)
+        b1 = z3.IntVal(4)
         used = z3.IntVal(0)
-        b_final = []
-        for i in range(N_layers):
-            cost = elems[i] / 4
-            # Pass 1: 4 -> 6
-            take1 = z3.And(want_up1[i], used + cost <= budget if enforce_budget else z3.BoolVal(True))
-            b1 = z3.If(take1, 6, 4)
-            used = z3.If(take1, used + cost, used)
-            # Pass 2: 6 -> 8
-            take2 = z3.And(
-                b1 == 6,
-                want_up2[i],
-                used + cost <= budget if enforce_budget else z3.BoolVal(True),
-            )
-            b2 = z3.If(take2, 8, b1)
-            used = z3.If(take2, used + cost, used)
-            b_final.append(b2)
+        for step in range(2):
+            pick = z3.Int(f"pick_{enforce_budget}_{step}")
+            nxt_b = z3.Int(f"nxt_b_{enforce_budget}_{step}")
+            premises.append(z3.Or(pick == 0, pick == 1))
+            premises.append(z3.Or(nxt_b == 6, nxt_b == 8))
+            cur_b = z3.If(pick == 0, b0, b1)
+            elems = z3.If(pick == 0, e0_sz, e1_sz)
+            cost = ((nxt_b - cur_b) * elems) / 8
+            budget_ok = used + cost <= budget if enforce_budget else z3.BoolVal(True)
+            take = z3.And(nxt_b > cur_b, budget_ok)
+            b0 = z3.If(z3.And(take, pick == 0), nxt_b, b0)
+            b1 = z3.If(z3.And(take, pick == 1), nxt_b, b1)
+            used = z3.If(take, used + cost, used)
 
-        expected_extra = z3.Sum([((b_final[i] - 4) / 2) * (elems[i] / 4) for i in range(N_layers)])
-        bad_bits = [z3.Not(z3.Or(b == 4, b == 6, b == 8)) for b in b_final]
+        expected_used = ((b0 - 4) * e0_sz + (b1 - 4) * e1_sz) / 8
         violation = z3.Or(
             used < 0,
             used > budget,
-            used != expected_extra,
-            *bad_bits,
+            used != expected_used,
+            z3.Not(z3.Or(b0 == 4, b0 == 6, b0 == 8)),
+            z3.Not(z3.Or(b1 == 4, b1 == 6, b1 == 8)),
         )
         return premises, violation
 
@@ -691,6 +715,19 @@ def test_inv_q23_full_h_scale_refit_and_knapsack_budget_invariants():
         mutated_premises=mut_premises_b,
         mutated_violation=mut_violation_b,
     )
+
+    # Witness: direct 4->8 upgrade is selected when errs[6] >= errs[4] and errs[8] < errs[4].
+    s3 = z3.Solver()
+    err4, err6, err8, elems_r, budget_r = z3.Reals("err4 err6 err8 elems_r budget_r")
+    s3.add(
+        elems_r == 128, budget_r == 64, err4 > 0, err6 >= err4, err8 >= 0, err8 < err4
+    )
+    cost46 = (2 * elems_r) / 8
+    cost48 = (4 * elems_r) / 8
+    ratio46 = (err4 - err6) / cost46
+    ratio48 = (err4 - err8) / cost48
+    s3.add(cost48 <= budget_r, ratio46 <= 0, ratio48 > 0)
+    assert_sat_counterexample(s3, "INV-Q23-knapsack-4to8-jump")
 
 
 def test_inv_q24_direct_gptaq_foldable_norm_and_multistep_knapsack():
@@ -2109,3 +2146,218 @@ def test_inv_q25_v4_nonuniform_and_vq_bitpacking_bijectivity():
         violation=z3.Or(*mm23),
         mutated_violation=z3.Or(*mm23_bad),
     )
+
+
+# ---------------------------------------------------------------------------
+# Streaming Quantizer Invariants (BUG-Q7..Q9, INV-Q26..Q28)
+# ---------------------------------------------------------------------------
+
+
+def test_bug_q7_and_inv_q26_streaming_deferred_mlx_order_invariance():
+    """BUG-Q7 (pre-fix sat) & INV-Q26 (post-fix unsat): deferred MLX key order invariance."""
+    # Component codes: 0 = weight, 1 = scales, 2 = biases (optional for non-affine)
+    # (a) Pre-fix BUG-Q7: eager packing on weight pops deferred_mlx[pfx] without recording
+    #     packed_mlx, so a later scales/biases key re-inserts an orphaned entry lacking weight.
+    s_pre = z3.Solver()
+    pos_w, pos_s, pos_b = z3.Ints("pos_w pos_s pos_b")
+    same_shard_ws, same_shard_wb = z3.Bools("same_shard_ws same_shard_wb")
+    is_affine, has_biases = z3.Bools("is_affine has_biases")
+    s_pre.add(pos_w >= 0, pos_w <= 2, pos_s >= 0, pos_s <= 2, pos_b >= 0, pos_b <= 2)
+    s_pre.add(z3.Distinct(pos_w, pos_s, pos_b))
+
+    # Simulate 3-step arrival order in pre-fix code (without packed_mlx guard)
+    def _sim_deferred(use_packed_guard: bool, p_w, p_s, p_b, ss_ws, ss_wb, aff, has_b):
+        in_def_w = z3.BoolVal(False)
+        in_def_s = z3.BoolVal(False)
+        in_def_b = z3.BoolVal(False)
+        packed = z3.BoolVal(False)
+        pack_count = z3.IntVal(0)
+        for step in range(3):
+            is_w = p_w == step
+            is_s = p_s == step
+            is_b = z3.And(has_b, p_b == step)
+
+            skip_w = z3.And(z3.BoolVal(use_packed_guard), packed)
+            skip_sb = z3.And(z3.BoolVal(use_packed_guard), packed)
+
+            # Weight arrival (can read same-shard scales/biases eagerly)
+            w_has_w = z3.BoolVal(True)
+            w_has_s = z3.Or(in_def_s, ss_ws)
+            w_has_b = z3.Or(in_def_b, z3.And(has_b, ss_wb))
+            w_ready = z3.And(w_has_s, z3.Or(z3.Not(aff), w_has_b, z3.Not(has_b)))
+
+            # Scales arrival
+            s_has_w = in_def_w
+            s_has_s = z3.BoolVal(True)
+            s_has_b = in_def_b
+            s_ready = z3.And(
+                s_has_w, s_has_s, z3.Or(z3.Not(aff), s_has_b, z3.Not(has_b))
+            )
+
+            # Biases arrival
+            b_has_w = in_def_w
+            b_has_s = in_def_s
+            b_has_b = z3.BoolVal(True)
+            b_ready = z3.And(
+                b_has_w, b_has_s, z3.Or(z3.Not(aff), b_has_b, z3.Not(has_b))
+            )
+
+            did_pack_w = z3.And(is_w, z3.Not(skip_w), w_ready)
+            did_pack_s = z3.And(is_s, z3.Not(skip_sb), s_ready)
+            did_pack_b = z3.And(is_b, z3.Not(skip_sb), b_ready)
+            did_pack = z3.Or(did_pack_w, did_pack_s, did_pack_b)
+
+            next_w = z3.If(
+                did_pack,
+                z3.BoolVal(False),
+                z3.If(z3.And(is_w, z3.Not(skip_w)), w_has_w, in_def_w),
+            )
+            next_s = z3.If(
+                did_pack,
+                z3.BoolVal(False),
+                z3.If(
+                    z3.And(is_w, z3.Not(skip_w)),
+                    w_has_s,
+                    z3.If(z3.And(is_s, z3.Not(skip_sb)), s_has_s, in_def_s),
+                ),
+            )
+            next_b = z3.If(
+                did_pack,
+                z3.BoolVal(False),
+                z3.If(
+                    z3.And(is_w, z3.Not(skip_w)),
+                    w_has_b,
+                    z3.If(z3.And(is_b, z3.Not(skip_sb)), b_has_b, in_def_b),
+                ),
+            )
+            in_def_w, in_def_s, in_def_b = next_w, next_s, next_b
+            packed = z3.Or(packed, did_pack)
+            pack_count = pack_count + z3.If(did_pack, 1, 0)
+
+        orphaned = z3.Or(in_def_w, in_def_s, in_def_b)
+        orphan_missing_weight = z3.And(orphaned, z3.Not(in_def_w))
+        return orphaned, orphan_missing_weight, pack_count
+
+    _, pre_orphan_no_w, _ = _sim_deferred(
+        False, pos_w, pos_s, pos_b, same_shard_ws, same_shard_wb, is_affine, has_biases
+    )
+    s_pre.add(pre_orphan_no_w)
+    m_pre = assert_sat_counterexample(s_pre, "BUG-Q7-prefix")
+    # Counterexample has weight arriving before scales or biases
+    assert eval_int(m_pre, pos_w) < eval_int(m_pre, pos_s) or eval_int(
+        m_pre, pos_w
+    ) < eval_int(m_pre, pos_b)
+
+    # (b) Post-fix INV-Q26: with packed_mlx guard, every valid arrival order & shard split
+    #     packs exactly once and leaves deferred_mlx empty with zero orphaned entries.
+    pw, ps, pb = z3.Ints("pw ps pb")
+    ss_ws, ss_wb = z3.Bools("ss_ws ss_wb")
+    aff, has_b = z3.Bools("aff has_b")
+    premises_post = [
+        pw >= 0,
+        pw <= 2,
+        ps >= 0,
+        ps <= 2,
+        pb >= 0,
+        pb <= 2,
+        z3.Distinct(pw, ps, pb),
+    ]
+    post_orphaned, post_orphan_no_w, post_pack_count = _sim_deferred(
+        True, pw, ps, pb, ss_ws, ss_wb, aff, has_b
+    )
+    # Mutation: pre-fix simulation without the packed_mlx guard (BUG-Q7) orphans an entry.
+    mut_orphaned, mut_orphan_no_w, mut_pack_count = _sim_deferred(
+        False, pw, ps, pb, ss_ws, ss_wb, aff, has_b
+    )
+    assert_proven_invariant(
+        name="INV-Q26",
+        premises=premises_post,
+        violation=z3.Or(post_orphaned, post_orphan_no_w, post_pack_count != 1),
+        mutated_violation=z3.Or(mut_orphaned, mut_orphan_no_w, mut_pack_count != 1),
+    )
+
+
+def test_bug_q8_and_inv_q27_streaming_mtp_exclusion_before_planning():
+    """BUG-Q8 (pre-fix sat) & INV-Q27 (post-fix unsat): MTP tensors excluded when preserve_mtp=False."""
+    # (a) Pre-fix BUG-Q8: _plan_streaming_tensors ignores preserve_mtp, so plannable MTP
+    #     weights (in_dims % 128 == 0, out_dims >= 64) enter plans and emit before the late check.
+    s_pre = z3.Solver()
+    in_dims, out_dims = z3.Ints("in_dims out_dims")
+    is_mtp, preserve_mtp = z3.Bools("is_mtp preserve_mtp")
+    s_pre.add(in_dims > 0, in_dims % 128 == 0, out_dims >= 64)
+    s_pre.add(is_mtp, z3.Not(preserve_mtp))
+    pre_planned = z3.And(in_dims > 0, in_dims % 128 == 0, out_dims >= 64)
+    pre_emitted = z3.Or(pre_planned, z3.Not(z3.And(z3.Not(preserve_mtp), is_mtp)))
+    s_pre.add(z3.Or(pre_planned, pre_emitted))
+    m_pre = assert_sat_counterexample(s_pre, "BUG-Q8-prefix")
+    assert eval_int(m_pre, in_dims) >= 128
+    assert eval_int(m_pre, out_dims) >= 64
+
+    # (b) Post-fix INV-Q27: _plan_streaming_tensors and the shard loop gate on
+    #     (not preserve_mtp and is_mtp) before planning or packing.
+    in_d, out_d = z3.Ints("in_d out_d")
+    mtp, keep_mtp = z3.Bools("mtp keep_mtp")
+    premises = [in_d > 0, out_d > 0]
+    eligible = z3.And(in_d % 128 == 0, out_d >= 64)
+    post_planned = z3.And(eligible, z3.Or(keep_mtp, z3.Not(mtp)))
+    post_emitted = z3.And(
+        z3.Or(keep_mtp, z3.Not(mtp)), z3.Or(post_planned, z3.BoolVal(True))
+    )
+    violation = z3.And(mtp, z3.Not(keep_mtp), z3.Or(post_planned, post_emitted))
+    # Mutation: pre-fix planning/emission ignores preserve_mtp (BUG-Q8).
+    mut_planned = eligible
+    mut_emitted = z3.Or(mut_planned, z3.Not(z3.And(z3.Not(keep_mtp), mtp)))
+    mutated_violation = z3.And(mtp, z3.Not(keep_mtp), z3.Or(mut_planned, mut_emitted))
+    assert_proven_invariant(
+        name="INV-Q27",
+        premises=premises,
+        violation=violation,
+        mutated_violation=mutated_violation,
+    )
+
+
+def test_bug_q9_and_inv_q28_estimate_u32_logical_params_and_auto_bpw():
+    """BUG-Q9 (pre-fix sat) & INV-Q28 (post-fix unsat): U32 logical params & auto_* BPW budget."""
+    # (a) Pre-fix BUG-Q9: unconverted U32 weight adds uint32 word count instead of logical
+    #     elements, undercounting total_params by 32/src_bits.
+    s_pre = z3.Solver()
+    rows, in_d = z3.Ints("rows in_d")
+    s_pre.add(rows >= 64, in_d >= 128, in_d % 128 == 0)
+    # 4-bit MLX weight packs 8 elements per U32 word
+    u32_words_per_row = (in_d * 4) / 32
+    s_pre.add(u32_words_per_row != in_d)
+    m_pre = assert_sat_counterexample(s_pre, "BUG-Q9-prefix")
+    assert eval_int(m_pre, u32_words_per_row) < eval_int(m_pre, in_d)
+
+    # (b) Post-fix INV-Q28: for every supported group size and auto_* budget BPW,
+    #     scales_cols * gs == in_d and auto_bytes * 8 == elems * target_bpw exactly.
+    for gs in (32, 64, 128):
+        for bpw_num in (9, 10, 12):  # 4.50, 5.00, 6.00 expressed as bpw * 2
+            in_p, total_elems = z3.Ints("in_p total_elems")
+            premises = [
+                in_p >= 128,
+                in_p % 128 == 0,
+                total_elems >= 128,
+                total_elems % 128 == 0,
+            ]
+            scales_cols = in_p / gs
+            computed_in = scales_cols * gs
+            auto_bytes = (total_elems * bpw_num) / 16
+            violation = z3.Or(
+                computed_in != in_p,
+                auto_bytes * 16 != total_elems * bpw_num,
+            )
+            # Mutation: pre-fix U32 word count at twice the group size (half the
+            # logical elements, BUG-Q9) and non-budget bytes ignoring auto_* BPW.
+            mut_computed_in = (in_p / (2 * gs)) * gs
+            mut_auto_bytes = (total_elems * bpw_num) / 8
+            mutated_violation = z3.Or(
+                mut_computed_in != in_p,
+                mut_auto_bytes * 16 != total_elems * bpw_num,
+            )
+            assert_proven_invariant(
+                name=f"INV-Q28-gs{gs}-bpw{bpw_num}",
+                premises=premises,
+                violation=violation,
+                mutated_violation=mutated_violation,
+            )

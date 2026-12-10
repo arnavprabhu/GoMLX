@@ -25,7 +25,9 @@
             </div>
 
             <!-- Mobile hamburger button -->
-            <button @click="mobileMenuOpen = !mobileMenuOpen"
+            <button type="button" @click="mobileMenuOpen = !mobileMenuOpen"
+                    aria-label="{{ t('navbar.mobile_menu') }}"
+                    :aria-expanded="mobileMenuOpen ? 'true' : 'false'"
                     class="lg:hidden ml-auto p-2 rounded-lg text-neutral-600 hover:text-neutral-900 hover:bg-neutral-100 transition-all">
                 <i x-show="!mobileMenuOpen" data-lucide="menu" class="w-5 h-5"></i>
                 <i x-show="mobileMenuOpen" data-lucide="x" class="w-5 h-5" x-cloak></i>
@@ -315,7 +317,8 @@
                             :class="activeTheme === 'dark'
                                 ? 'text-amber-400 hover:bg-neutral-700'
                                 : 'text-neutral-500 hover:text-neutral-900 hover:bg-neutral-100'"
-                            :title="theme === 'auto' ? window.t('navbar.theme.auto') : theme === 'light' ? window.t('navbar.theme.light_mode') : window.t('navbar.theme.dark_mode')">
+                            :title="theme === 'auto' ? window.t('navbar.theme.auto') : theme === 'light' ? window.t('navbar.theme.light_mode') : window.t('navbar.theme.dark_mode')"
+                            :aria-label="theme === 'auto' ? window.t('navbar.theme.auto') : theme === 'light' ? window.t('navbar.theme.light_mode') : window.t('navbar.theme.dark_mode')">
                         <i data-lucide="sun-moon" class="w-4 h-4" x-show="theme === 'auto'"></i>
                         <i data-lucide="sun" class="w-4 h-4" x-show="theme === 'light'"></i>
                         <i data-lucide="moon" class="w-4 h-4" x-show="theme === 'dark'"></i>
@@ -442,22 +445,25 @@
                 </button>
                 <div class="border-t border-neutral-100 pt-2 mt-2 flex items-center justify-between px-2">
                     <div class="flex items-center gap-1">
-                        <button @click="setTheme('auto')"
+                        <button type="button" @click="setTheme('auto')"
                                 class="p-2 rounded-full transition-all duration-200"
                                 :class="theme === 'auto' ? 'text-amber-400 bg-neutral-100' : 'text-neutral-500 hover:text-neutral-900 hover:bg-neutral-100'"
-                                :title="window.t('navbar.theme.auto')">
+                                :title="window.t('navbar.theme.auto')"
+                                :aria-label="window.t('navbar.theme.auto')">
                             <i data-lucide="sun-moon" class="w-4 h-4"></i>
                         </button>
-                        <button @click="setTheme('light')"
+                        <button type="button" @click="setTheme('light')"
                                 class="p-2 rounded-full transition-all duration-200"
                                 :class="theme === 'light' ? 'text-amber-400 bg-neutral-100' : 'text-neutral-500 hover:text-neutral-900 hover:bg-neutral-100'"
-                                :title="window.t('navbar.theme.light_mode')">
+                                :title="window.t('navbar.theme.light_mode')"
+                                :aria-label="window.t('navbar.theme.light_mode')">
                             <i data-lucide="sun" class="w-4 h-4"></i>
                         </button>
-                        <button @click="setTheme('dark')"
+                        <button type="button" @click="setTheme('dark')"
                                 class="p-2 rounded-full transition-all duration-200"
                                 :class="theme === 'dark' ? 'text-amber-400 bg-neutral-100' : 'text-neutral-500 hover:text-neutral-900 hover:bg-neutral-100'"
-                                :title="window.t('navbar.theme.dark_mode')">
+                                :title="window.t('navbar.theme.dark_mode')"
+                                :aria-label="window.t('navbar.theme.dark_mode')">
                             <i data-lucide="moon" class="w-4 h-4"></i>
                         </button>
                     </div>

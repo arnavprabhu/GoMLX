@@ -36,9 +36,32 @@ def test_every_browse_download_button_yields_to_the_badge():
 
 
 def test_every_locale_names_the_badge():
+    required_keys = (
+        "models.browse.downloaded",
+        "models.browse.fits",
+        "models.browse.tight_fit",
+        "models.browse.wont_fit",
+        "models.browse.usable_system_suffix",
+        "models.browse.fit_tooltip_metal",
+        "models.browse.fit_tooltip_guard",
+    )
     for locale in sorted((ROOT / "omlx_web/i18n").glob("*.json")):
         data = json.loads(locale.read_text(encoding="utf-8"))
-        assert data.get("models.browse.downloaded"), locale.name
+        for key in required_keys:
+            assert data.get(key), f"{locale.name} missing {key}"
+
+
+def test_unified_fit_badges_and_usable_memory_header_in_all_browse_views():
+    html = _models_template()
+    assert "macro memory_fit_badge(" in html
+    assert "t('models.browse.fits')" in html
+    assert "t('models.browse.tight_fit')" in html
+    assert "t('models.browse.wont_fit')" in html
+    assert ':title="getMemoryFitTooltip(' in html
+    assert html.count("getBrowseMemoryLabel()") == 2
+    assert "memory_fit_badge('model.size')" in html
+    assert "memory_fit_badge('hfFileSize(file)', \"file.kind === 'gguf' && \")" in html
+    assert "show_warning=false" not in html
 
 
 def test_is_model_downloaded_needs_a_finished_local_repo():
