@@ -56,7 +56,7 @@
                                             <span x-text="row.model_id"></span>
                                             <button x-data="{ copied: false }"
                                                     @click="copyToClipboard(apiModelName(row.model_id)); copied = true; setTimeout(() => copied = false, 2000)"
-                                                    class="p-1 rounded-md transition-all flex-shrink-0"
+                                                    class="min-w-6 min-h-6 inline-flex items-center justify-center p-1 rounded-md transition-all flex-shrink-0"
                                                     :class="copied ? 'text-green-500' : 'text-neutral-300 hover:text-neutral-600 hover:bg-neutral-100'"
                                                     :title="window.t('usage.copy_model_name_tooltip')"
                                                     :aria-label="window.t('usage.copy_model_name_tooltip')">
