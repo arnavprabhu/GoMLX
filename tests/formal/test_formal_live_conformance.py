@@ -1415,8 +1415,156 @@ def test_live_inv_cac_09_safetensors_alignment_and_write_commit_ordering(tmp_pat
     assert total_size == 8 + hdr_len + payload_len
 
 
+def test_live_inv_cac_10_batched_ssd_flush_and_reverse_rollback(tmp_path, monkeypatch):
+    """Live conformance for INV-CAC-10: batched save_blocks and store_cache rollback."""
+    from omlx.cache.paged_cache import PagedCacheManager
+    from omlx.cache.paged_ssd_cache import PagedSSDCacheManager
+    from omlx.cache.prefix_cache import BlockAwarePrefixCache
+
+    # Synthesize a mid-batch failure index inside a 5-block batch via Z3.
+    s = z3.Solver()
+    batch_n, fail_i = z3.Ints("batch_n_c10 fail_i_c10")
+    s.add(batch_n == 5, fail_i >= 1, fail_i <= batch_n - 2)
+    m = assert_sat_counterexample(s, "INV-CAC-10-live-synth")
+    num_blocks = eval_int(m, batch_n)
+    fail_idx = eval_int(m, fail_i)
+    block_size = 4
+    total_tokens = num_blocks * block_size
+    tokens = list(range(total_tokens))
+
+    k = mx.zeros((1, 2, total_tokens, 4), dtype=mx.float16)
+    v = mx.zeros((1, 2, total_tokens, 4), dtype=mx.float16)
+    mx.eval(k, v)
+
+    # 1. PagedSSDCacheManager.save_blocks(..., stop_on_error=True) stops at fail_idx.
+    ssd_direct = PagedSSDCacheManager(
+        cache_dir=tmp_path / "ssd_direct",
+        max_size_bytes=64 << 20,
+        hot_cache_max_bytes=64 << 20,
+        hot_cache_only=True,
+        expected_model_name="test-model",
+    )
+    direct_calls = 0
+    real_direct_enqueue = ssd_direct._enqueue_prepared_block
+
+    def _fail_direct_enqueue(prepared, tensors_raw):
+        nonlocal direct_calls
+        direct_calls += 1
+        if direct_calls - 1 == fail_idx:
+            return False
+        return real_direct_enqueue(prepared, tensors_raw)
+
+    monkeypatch.setattr(ssd_direct, "_enqueue_prepared_block", _fail_direct_enqueue)
+    try:
+        block_specs = [
+            {
+                "block_hash": bytes([idx + 1]) * 32,
+                "cache_data": [
+                    (
+                        k[:, :, idx * block_size : (idx + 1) * block_size, :],
+                        v[:, :, idx * block_size : (idx + 1) * block_size, :],
+                    )
+                ],
+                "token_count": block_size,
+                "model_name": "test-model",
+                "layer_cache_types": ["KVCache"],
+            }
+            for idx in range(num_blocks)
+        ]
+        saved_flags = ssd_direct.save_blocks(
+            block_specs, chunk_size=num_blocks, stop_on_error=True
+        )
+        assert saved_flags == [i < fail_idx for i in range(num_blocks)]
+        assert direct_calls == fail_idx + 1
+        for idx in range(num_blocks):
+            assert ssd_direct.has_block(bytes([idx + 1]) * 32) is (idx < fail_idx)
+    finally:
+        ssd_direct.close()
+
+    # 2. store_cache rolls back block_table in reverse and discards trailing SSD blocks
+    #    on mid-batch split-GDN checkpoint failure even after save_blocks succeeds.
+    ssd_gdn = PagedSSDCacheManager(
+        cache_dir=tmp_path / "ssd_gdn",
+        max_size_bytes=64 << 20,
+        hot_cache_max_bytes=64 << 20,
+        hot_cache_only=False,
+        expected_model_name="test-model",
+        gdn_ssd_split_enabled=True,
+    )
+    paged = PagedCacheManager(
+        block_size=block_size,
+        max_blocks=32,
+        model_name="test-model",
+        initial_blocks=32,
+    )
+    fake_model = SimpleNamespace(layers=[SimpleNamespace(), SimpleNamespace()])
+    cache = BlockAwarePrefixCache(
+        model=fake_model,
+        paged_cache_manager=paged,
+        paged_ssd_cache_manager=ssd_gdn,
+        gdn_ssd_split_enabled=True,
+    )
+
+    class _BoundaryProvider(dict):
+        def commit_gdn_checkpoint(self, *args, **kwargs):
+            return True
+
+    commit_calls = 0
+
+    def _fail_at_synth_idx(*args, **kwargs):
+        nonlocal commit_calls
+        idx_now = commit_calls
+        commit_calls += 1
+        return idx_now < fail_idx
+
+    rollback_order: list[int] = []
+    real_rollback = cache._rollback_allocated_block
+
+    def _spy_rollback(block, block_table, num_toks):
+        assert block_table.block_ids[-1] == block.block_id
+        rollback_order.append(block.block_id)
+        return real_rollback(block, block_table, num_toks)
+
+    monkeypatch.setattr(cache, "_commit_split_gdn_checkpoint", _fail_at_synth_idx)
+    monkeypatch.setattr(cache, "_rollback_allocated_block", _spy_rollback)
+    arr_state = mx.zeros((1, 2, 4), dtype=mx.float16)
+    mx.eval(arr_state)
+    try:
+        table = cache.store_cache(
+            "req-live-c10",
+            tokens,
+            [
+                {
+                    "state": (k, v),
+                    "cache_type": "KVCache",
+                    "class_name": "KVCache",
+                    "meta_state": (total_tokens,),
+                },
+                {
+                    "state": (arr_state, arr_state),
+                    "cache_type": "ArraysCache",
+                    "class_name": "ArraysCache",
+                    "meta_state": (),
+                },
+            ],
+            boundary_snapshots=_BoundaryProvider(),
+        )
+        assert table is not None
+        assert len(table.block_ids) == fail_idx
+        assert table.num_tokens == fail_idx * block_size
+        assert len(rollback_order) == num_blocks - fail_idx
+        assert set(paged.allocated_blocks) == {0, *table.block_ids}
+        assert len(paged.cached_block_hash_to_block._cache) == fail_idx
+        assert len(ssd_gdn._hot_cache) == fail_idx
+        for bid in table.block_ids:
+            bhash = paged.allocated_blocks[bid].block_hash
+            assert bhash is not None and ssd_gdn.has_block(bhash)
+    finally:
+        ssd_gdn.close()
+
+
 # ---------------------------------------------------------------------------
-# Runtime Live Conformance: Memory (INV-MEM-01, 02, 04..07)
+# Runtime Live Conformance: Memory (INV-MEM-01, 02, 04..09)
 # ---------------------------------------------------------------------------
 
 
@@ -1532,6 +1680,79 @@ def test_live_inv_mem_07_sdpa_route_dispatch_and_prefill_peak_monotonicity():
     p1 = mm.estimate_prefill_peak_bytes(t1_v, t1_v)
     p2 = mm.estimate_prefill_peak_bytes(t2_v, t2_v)
     assert 0 <= p1 <= p2
+
+
+def test_live_inv_mem_09_usable_memory_budget_and_scenario_dominance(monkeypatch):
+    """Live conformance for INV-MEM-09: active_memory_budget, memory_scenarios, and _table_goes_to_ssd."""
+    from omlx.admin import model_recommender as rec
+
+    gib = 1024**3
+    # Synthesize a metal-bound balanced configuration via Z3.
+    s = z3.Solver()
+    ram_gb, cap_gb = z3.Ints("ram_gb_m9 cap_gb_m9")
+    s.add(ram_gb == 64, cap_gb >= 16, cap_gb < 56)
+    m = assert_sat_counterexample(s, "INV-MEM-09-live-synth")
+    total_ram = eval_int(m, ram_gb) * gib
+    metal_cap = eval_int(m, cap_gb) * gib
+
+    monkeypatch.setattr(rec._settings, "get_system_memory", lambda: total_ram)
+    monkeypatch.setattr(rec, "get_effective_metal_cap_bytes", lambda: metal_cap)
+
+    mem_settings = SimpleNamespace(
+        memory_guard_tier="balanced",
+        prefill_memory_guard=True,
+        memory_guard_custom_ceiling_gb=0,
+    )
+    budget, binding = rec.active_memory_budget(mem_settings)
+    assert binding == "metal"
+    assert budget.ceiling == metal_cap
+    assert 0 <= budget.usable <= budget.ceiling <= total_ram
+
+    # Raising metal_cap to static ceiling switches binding to "static".
+    static_ceil = rec._static_ceiling(rec.memory_inputs(mem_settings), "balanced")
+    monkeypatch.setattr(rec, "get_effective_metal_cap_bytes", lambda: static_ceil)
+    budget_eq, binding_eq = rec.active_memory_budget(mem_settings)
+    assert binding_eq == "static"
+    assert budget_eq.ceiling == static_ceil
+
+    # Tiny RAM clamps usable to 0 (never negative).
+    monkeypatch.setattr(rec._settings, "get_system_memory", lambda: 1 * gib)
+    monkeypatch.setattr(rec, "get_effective_metal_cap_bytes", lambda: 1 * gib)
+    budget_tiny, _ = rec.active_memory_budget(mem_settings)
+    assert budget_tiny.usable == 0
+
+    # Scenario dominance on standard tier with positive metal_cap.
+    monkeypatch.setattr(rec._settings, "get_system_memory", lambda: total_ram)
+    monkeypatch.setattr(rec, "get_effective_metal_cap_bytes", lambda: metal_cap)
+    scenarios = rec.memory_scenarios(rec.memory_inputs(mem_settings))
+    assert (
+        scenarios["now"].usable
+        <= scenarios["memory_guard"].usable
+        <= scenarios["both"].usable
+    )
+    assert (
+        scenarios["now"].usable
+        <= scenarios["wired_limit"].usable
+        <= scenarios["both"].usable
+    )
+    assert (
+        scenarios["now"].ceiling
+        <= scenarios["memory_guard"].ceiling
+        <= scenarios["both"].ceiling
+    )
+    assert (
+        scenarios["now"].ceiling
+        <= scenarios["wired_limit"].ceiling
+        <= scenarios["both"].ceiling
+    )
+
+    # _table_goes_to_ssd safety boundaries.
+    zero_budget = rec.Budget("balanced", 0, 0, 0.92, 0)
+    assert rec._table_goes_to_ssd(10 * gib, 5 * gib, zero_budget) is False
+    assert rec._table_goes_to_ssd(budget.ceiling + 1, budget.ceiling, budget) is True
+    assert (
+        rec._table_goes_to_ssd(budget.ceiling + 1, budget.ceiling + 1, budget) is False
+    )
 
 
 # ---------------------------------------------------------------------------

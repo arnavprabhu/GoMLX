@@ -7,16 +7,27 @@ import math
 import shutil
 import tempfile
 import time
+from contextlib import ExitStack
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import mlx.core as mx
 import pytest
-from hypothesis import assume, given, strategies as st
-from hypothesis.stateful import Bundle, RuleBasedStateMachine, initialize, invariant, precondition, rule
+from hypothesis import assume, given, settings
+from hypothesis import strategies as st
+from hypothesis.stateful import (
+    Bundle,
+    RuleBasedStateMachine,
+    initialize,
+    invariant,
+    precondition,
+    rule,
+)
 
 from omlx.affine4 import Affine4Codec, Affine8Codec, BatchAffine4KVCache
 from omlx.cache.boundary_snapshot_store import BoundarySnapshotSSDStore
-from omlx.cache.paged_cache import compute_block_hash
+from omlx.cache.paged_cache import PagedCacheManager, compute_block_hash
 from omlx.cache.paged_ssd_cache import (
     GDNCheckpointIndex,
     GDNCheckpointMetadata,
@@ -25,10 +36,10 @@ from omlx.cache.paged_ssd_cache import (
     PagedSSDCacheManager,
     SharedHotCacheBudget,
 )
+from omlx.cache.prefix_cache import BlockAwarePrefixCache
 from omlx.cache.vision_feature_cache import VisionFeatureSSDCache
 from omlx.patches.kv_roll import reserve_append_room
 from omlx.turboquant_kv import BatchTurboQuantKVCache
-
 
 # ---------------------------------------------------------------------------
 # Family 2.1: SSD Cache Async Write Ordering, Eviction & Corruption Recovery
@@ -543,3 +554,321 @@ def test_batch_turboquant_filter_before_first_step_preserves_non_negative_ends(
         mx.ones((1, 1, 2, 32), dtype=mx.float32),
     )
     mx.eval(out_k)
+
+
+# ---------------------------------------------------------------------------
+# Family 2.5: Batched SSD Saves & Split-GDN Mid-Batch Rollback
+# ---------------------------------------------------------------------------
+
+
+@settings(max_examples=15, deadline=None)
+@given(
+    num_blocks=st.integers(min_value=2, max_value=20),
+    fail_slot=st.integers(min_value=0, max_value=19),
+    fail_mode=st.sampled_from(
+        ["ssd_enqueue", "split_gdn_commit", "trailing_saved_flag"]
+    ),
+)
+def test_batched_ssd_save_and_split_gdn_failure_rollback(
+    num_blocks: int,
+    fail_slot: int,
+    fail_mode: str,
+) -> None:
+    """Mid-batch SSD or split-GDN failures discard trailing SSD blocks and roll back block_table in reverse."""
+    block_size = 4
+    fail_idx = fail_slot % num_blocks
+    total_tokens = num_blocks * block_size
+    tokens = list(range(total_tokens))
+    is_gdn = fail_mode == "split_gdn_commit"
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="omlx_prop_batch_ssd_"))
+    try:
+        ssd = PagedSSDCacheManager(
+            cache_dir=tmp_dir / "ssd",
+            max_size_bytes=64 << 20,
+            hot_cache_max_bytes=64 << 20,
+            hot_cache_only=not is_gdn,
+            expected_model_name="prop-batch-model",
+            gdn_ssd_split_enabled=is_gdn,
+        )
+        paged = PagedCacheManager(
+            block_size=block_size,
+            max_blocks=64,
+            model_name="prop-batch-model",
+            initial_blocks=64,
+        )
+        fake_model = SimpleNamespace(
+            layers=[SimpleNamespace() for _ in range(2 if is_gdn else 1)]
+        )
+        cache = BlockAwarePrefixCache(
+            model=fake_model,
+            paged_cache_manager=paged,
+            paged_ssd_cache_manager=ssd,
+            gdn_ssd_split_enabled=is_gdn,
+        )
+
+        rollback_calls: list[int] = []
+        real_rollback = cache._rollback_allocated_block
+
+        def _spy_rollback(block, block_table, num_toks):
+            assert block_table.block_ids[-1] == block.block_id
+            rollback_calls.append(block.block_id)
+            return real_rollback(block, block_table, num_toks)
+
+        k = mx.zeros((1, 2, total_tokens, 4), dtype=mx.float16)
+        v = mx.zeros((1, 2, total_tokens, 4), dtype=mx.float16)
+        mx.eval(k, v)
+        cache_data: list[dict] = [
+            {
+                "state": (k, v),
+                "cache_type": "KVCache",
+                "class_name": "KVCache",
+                "meta_state": (total_tokens,),
+            }
+        ]
+        boundary_snapshots = None
+        if is_gdn:
+            arr_state = mx.zeros((1, 2, 4), dtype=mx.float16)
+            mx.eval(arr_state)
+            cache_data.append(
+                {
+                    "state": (arr_state, arr_state),
+                    "cache_type": "ArraysCache",
+                    "class_name": "ArraysCache",
+                    "meta_state": (),
+                }
+            )
+
+            class _BoundaryProvider(dict):
+                def commit_gdn_checkpoint(self, *args, **kwargs):
+                    return True
+
+            boundary_snapshots = _BoundaryProvider()
+
+        try:
+            with ExitStack() as stack:
+                stack.enter_context(
+                    patch.object(cache, "_rollback_allocated_block", _spy_rollback)
+                )
+                if fail_mode == "ssd_enqueue":
+                    enqueue_seen = 0
+                    real_enqueue = ssd._enqueue_prepared_block
+
+                    def _fail_enqueue(prepared, tensors_raw):
+                        nonlocal enqueue_seen
+                        idx_now = enqueue_seen
+                        enqueue_seen += 1
+                        if idx_now == fail_idx:
+                            return False
+                        return real_enqueue(prepared, tensors_raw)
+
+                    stack.enter_context(
+                        patch.object(ssd, "_enqueue_prepared_block", _fail_enqueue)
+                    )
+                elif fail_mode == "trailing_saved_flag":
+                    seen_blocks = 0
+                    real_save_blocks = ssd.save_blocks
+
+                    def _save_with_trailing_true(
+                        blocks, chunk_size=16, stop_on_error=False
+                    ):
+                        nonlocal seen_blocks
+                        flags: list[bool] = []
+                        for local_i, spec in enumerate(blocks):
+                            if seen_blocks + local_i == fail_idx:
+                                flags.append(False)
+                            else:
+                                flags.extend(
+                                    real_save_blocks(
+                                        [spec], chunk_size=1, stop_on_error=False
+                                    )
+                                )
+                        seen_blocks += len(blocks)
+                        return flags
+
+                    stack.enter_context(
+                        patch.object(ssd, "save_blocks", _save_with_trailing_true)
+                    )
+                else:
+                    commit_seen = 0
+
+                    def _fail_commit(*args, **kwargs):
+                        nonlocal commit_seen
+                        idx_now = commit_seen
+                        commit_seen += 1
+                        return idx_now < fail_idx
+
+                    stack.enter_context(
+                        patch.object(
+                            cache, "_commit_split_gdn_checkpoint", _fail_commit
+                        )
+                    )
+
+                table = cache.store_cache(
+                    f"req-prop-{fail_mode}",
+                    tokens,
+                    cache_data,
+                    boundary_snapshots=boundary_snapshots,
+                )
+            kept_ids = list(table.block_ids) if table is not None else []
+            kept_tokens = table.num_tokens if table is not None else 0
+            assert len(kept_ids) == fail_idx
+            assert kept_tokens == fail_idx * block_size
+            assert set(paged.allocated_blocks) == {0, *kept_ids}
+            assert len(paged.cached_block_hash_to_block._cache) == fail_idx
+            assert len(ssd._hot_cache) == fail_idx
+            assert len(rollback_calls) >= 1
+
+            # Verify every committed prefix block is present on SSD and no trailing block leaked.
+            parent_hash = None
+            for idx in range(num_blocks):
+                blk_tokens = tokens[idx * block_size : (idx + 1) * block_size]
+                bhash = compute_block_hash(
+                    parent_hash, blk_tokens, model_name="prop-batch-model"
+                )
+                parent_hash = bhash
+                assert ssd.has_block(bhash) is (idx < fail_idx)
+        finally:
+            ssd.close()
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+@settings(max_examples=12, stateful_step_count=8, deadline=None)
+class BatchedSSDSaveRollbackStateMachine(RuleBasedStateMachine):
+    """Stateful fuzzing of repeated multi-block store_cache flushes with injected SSD/GDN failures."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.block_size = 4
+        self.tmp_dir = Path(tempfile.mkdtemp(prefix="omlx_prop_batch_sm_"))
+        self.ssd = PagedSSDCacheManager(
+            cache_dir=self.tmp_dir / "ssd",
+            max_size_bytes=64 << 20,
+            hot_cache_max_bytes=64 << 20,
+            hot_cache_only=False,
+            expected_model_name="prop-sm-model",
+            gdn_ssd_split_enabled=True,
+        )
+        self.paged = PagedCacheManager(
+            block_size=self.block_size,
+            max_blocks=96,
+            model_name="prop-sm-model",
+            initial_blocks=96,
+        )
+        self.cache = BlockAwarePrefixCache(
+            model=SimpleNamespace(layers=[SimpleNamespace(), SimpleNamespace()]),
+            paged_cache_manager=self.paged,
+            paged_ssd_cache_manager=self.ssd,
+            gdn_ssd_split_enabled=True,
+        )
+        self._real_enqueue = self.ssd._enqueue_prepared_block
+        self._real_rollback = self.cache._rollback_allocated_block
+        self.committed_hashes: set[bytes] = set()
+        self.rejected_hashes: set[bytes] = set()
+        self.req_seq = 0
+        self.token_base = 0
+
+    def teardown(self) -> None:
+        self.ssd.close()
+        shutil.rmtree(self.tmp_dir, ignore_errors=True)
+
+    @rule(
+        num_blocks=st.integers(min_value=1, max_value=6),
+        fail_mode=st.sampled_from(["none", "ssd_enqueue", "split_gdn"]),
+        fail_slot=st.integers(min_value=0, max_value=5),
+    )
+    def store_batch(self, num_blocks: int, fail_mode: str, fail_slot: int) -> None:
+        self.req_seq += 1
+        total_tokens = num_blocks * self.block_size
+        tokens = [self.token_base + i for i in range(total_tokens)]
+        self.token_base += 100
+
+        expected_hashes: list[bytes] = []
+        parent_hash = None
+        for idx in range(num_blocks):
+            blk_tokens = tokens[idx * self.block_size : (idx + 1) * self.block_size]
+            h = compute_block_hash(parent_hash, blk_tokens, model_name="prop-sm-model")
+            expected_hashes.append(h)
+            parent_hash = h
+
+        fail_idx = num_blocks if fail_mode == "none" else (fail_slot % num_blocks)
+
+        def _spy_rollback(block, block_table, num_toks):
+            assert block_table.block_ids[-1] == block.block_id
+            return self._real_rollback(block, block_table, num_toks)
+
+        enqueue_seen = 0
+
+        def _maybe_fail_enqueue(prepared, tensors_raw):
+            nonlocal enqueue_seen
+            idx_now = enqueue_seen
+            enqueue_seen += 1
+            if fail_mode == "ssd_enqueue" and idx_now == fail_idx:
+                return False
+            return self._real_enqueue(prepared, tensors_raw)
+
+        commit_seen = 0
+
+        def _maybe_fail_commit(*args, **kwargs):
+            nonlocal commit_seen
+            idx_now = commit_seen
+            commit_seen += 1
+            return not (fail_mode == "split_gdn" and idx_now >= fail_idx)
+
+        class _BoundaryProvider(dict):
+            def commit_gdn_checkpoint(self, *args, **kwargs):
+                return True
+
+        k = mx.zeros((1, 2, total_tokens, 4), dtype=mx.float16)
+        v = mx.zeros((1, 2, total_tokens, 4), dtype=mx.float16)
+        arr_state = mx.zeros((1, 2, 4), dtype=mx.float16)
+        mx.eval(k, v, arr_state)
+        with (
+            patch.object(self.cache, "_rollback_allocated_block", _spy_rollback),
+            patch.object(self.ssd, "_enqueue_prepared_block", _maybe_fail_enqueue),
+            patch.object(
+                self.cache, "_commit_split_gdn_checkpoint", _maybe_fail_commit
+            ),
+        ):
+            table = self.cache.store_cache(
+                f"sm-req-{self.req_seq}",
+                tokens,
+                [
+                    {
+                        "state": (k, v),
+                        "cache_type": "KVCache",
+                        "class_name": "KVCache",
+                        "meta_state": (total_tokens,),
+                    },
+                    {
+                        "state": (arr_state, arr_state),
+                        "cache_type": "ArraysCache",
+                        "class_name": "ArraysCache",
+                        "meta_state": (),
+                    },
+                ],
+                boundary_snapshots=_BoundaryProvider(),
+            )
+        kept_ids = list(table.block_ids) if table is not None else []
+        assert len(kept_ids) == fail_idx
+        self.committed_hashes.update(expected_hashes[:fail_idx])
+        self.rejected_hashes.update(expected_hashes[fail_idx:])
+
+    @invariant()
+    def check_pool_and_ssd_consistency(self) -> None:
+        st_pool = self.paged.get_stats()
+        assert st_pool.allocated_blocks + st_pool.free_blocks == st_pool.total_blocks
+        assert len(self.paged.cached_block_hash_to_block._cache) == len(
+            self.committed_hashes
+        )
+        assert len(self.ssd._hot_cache) == len(self.committed_hashes)
+        for h in self.committed_hashes:
+            assert h in self.paged.cached_block_hash_to_block._cache
+            assert self.ssd.has_block(h)
+        for h in self.rejected_hashes:
+            assert h not in self.paged.cached_block_hash_to_block._cache
+            assert not self.ssd.has_block(h)
+
+
+TestBatchedSSDSaveRollbackStateMachine = BatchedSSDSaveRollbackStateMachine.TestCase

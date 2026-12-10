@@ -13,14 +13,17 @@ import time
 import weakref
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Literal
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from hypothesis import given, settings, strategies as st
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, invariant, rule
 
 from omlx import cli
 from omlx.admin import auth, benchmark, model_recommender
+from omlx.admin import routes as admin_routes
 from omlx.admin.auth import (
     KEY_FAILURES_PER_LOCKOUT,
     KEY_FIRST_LOCKOUT_SECONDS,
@@ -64,7 +67,6 @@ from omlx.model_settings import (
 )
 from omlx.settings import GlobalSettings, ModelSettings, ServerSettings, SubKeyEntry
 from omlx.usage_history import UsageHistory
-
 
 # ---------------------------------------------------------------------------
 # Family 10.1: Admin Routes, Model Profiles, Recipes & Usage Metrics
@@ -819,3 +821,193 @@ def test_benchmark_run_releases_drafter_objects_before_unload(
     assert retained_during_unload == [False]
     features_event = next(e for e in run.events if e["type"] == "features")
     assert features_event["drafter"] == draft_name
+
+
+# ---------------------------------------------------------------------------
+# Family 10.8: Usable Memory Budgets, Scenarios & /api/settings Budget Fields
+# ---------------------------------------------------------------------------
+
+
+@settings(max_examples=60, deadline=None)
+@given(
+    total_ram_gb=st.integers(min_value=0, max_value=512),
+    tier=st.sampled_from(["safe", "balanced", "aggressive", "custom"]),
+    guard_enabled=st.booleans(),
+    custom_ceiling_gb=st.integers(min_value=0, max_value=512),
+    metal_cap_gb=st.integers(min_value=0, max_value=512),
+    resident_gb=st.integers(min_value=0, max_value=512),
+    mmap_gb=st.integers(min_value=0, max_value=512),
+)
+def test_memory_budget_and_scenarios_invariants(
+    total_ram_gb: int,
+    tier: str,
+    guard_enabled: bool,
+    custom_ceiling_gb: int,
+    metal_cap_gb: int,
+    resident_gb: int,
+    mmap_gb: int,
+) -> None:
+    """MemoryInputs, budget_for, active_memory_budget, memory_scenarios, and _table_goes_to_ssd invariants."""
+    gib = 1024**3
+    total_ram = total_ram_gb * gib
+    custom_ceiling = custom_ceiling_gb * gib
+    metal_cap = metal_cap_gb * gib
+    resident = resident_gb * gib
+    mmap = mmap_gb * gib
+
+    mem = model_recommender.MemoryInputs(
+        total_ram=total_ram,
+        tier=tier,
+        guard_enabled=guard_enabled,
+        custom_ceiling=custom_ceiling,
+        metal_cap=metal_cap,
+    )
+    static = model_recommender._static_ceiling(mem, tier)
+    budget = model_recommender.budget_for(mem, tier, metal_cap)
+
+    assert 0 <= static <= total_ram
+    assert 0 <= budget.usable <= budget.ceiling <= static <= total_ram
+
+    mem_settings = SimpleNamespace(
+        memory_guard_tier=tier,
+        prefill_memory_guard=guard_enabled,
+        memory_guard_custom_ceiling_gb=float(custom_ceiling_gb),
+    )
+    with (
+        patch.object(
+            model_recommender._settings, "get_system_memory", return_value=total_ram
+        ),
+        patch.object(
+            model_recommender, "get_effective_metal_cap_bytes", return_value=metal_cap
+        ),
+    ):
+        active_budget, binding = model_recommender.active_memory_budget(mem_settings)
+        assert active_budget == budget
+        expected_binding = (
+            "metal" if (guard_enabled and 0 < metal_cap < static) else "static"
+        )
+        assert binding == expected_binding
+        if binding == "metal":
+            assert active_budget.ceiling == metal_cap < static
+        else:
+            assert active_budget.ceiling == static
+
+        scenarios = model_recommender.memory_scenarios(mem)
+        assert set(scenarios.keys()) == {"now", "memory_guard", "wired_limit", "both"}
+        for scen_budget in scenarios.values():
+            assert 0 <= scen_budget.usable <= scen_budget.ceiling <= total_ram
+        if tier in ("safe", "balanced", "aggressive") and metal_cap > 0:
+            assert (
+                scenarios["now"].ceiling
+                <= scenarios["memory_guard"].ceiling
+                <= scenarios["both"].ceiling
+            )
+            assert (
+                scenarios["now"].ceiling
+                <= scenarios["wired_limit"].ceiling
+                <= scenarios["both"].ceiling
+            )
+            assert (
+                scenarios["now"].usable
+                <= scenarios["memory_guard"].usable
+                <= scenarios["both"].usable
+            )
+            assert (
+                scenarios["now"].usable
+                <= scenarios["wired_limit"].usable
+                <= scenarios["both"].usable
+            )
+
+    goes_ssd = model_recommender._table_goes_to_ssd(resident, mmap, budget)
+    if budget.ceiling <= 0:
+        assert goes_ssd is False
+    if goes_ssd:
+        assert mmap <= budget.ceiling
+
+
+@settings(max_examples=40, deadline=None)
+@given(
+    total_ram_gb=st.integers(min_value=0, max_value=256),
+    tier=st.sampled_from(["safe", "balanced", "aggressive", "custom"]),
+    guard_enabled=st.booleans(),
+    custom_ceiling_gb=st.floats(
+        min_value=0.0, max_value=256.0, allow_nan=False, allow_infinity=False
+    ),
+    metal_cap_gb=st.integers(min_value=0, max_value=256),
+)
+def test_admin_settings_budget_fields_and_recommended_max_memory(
+    total_ram_gb: int,
+    tier: Literal["safe", "balanced", "aggressive", "custom"],
+    guard_enabled: bool,
+    custom_ceiling_gb: float,
+    metal_cap_gb: int,
+) -> None:
+    """Fuzz /api/settings system budget fields and _recommended_max_memory_bytes without network calls."""
+    gib = 1024**3
+    total_ram = total_ram_gb * gib
+    metal_cap = metal_cap_gb * gib
+
+    gs = GlobalSettings()
+    gs.memory.memory_guard_tier = tier
+    gs.memory.prefill_memory_guard = guard_enabled
+    gs.memory.memory_guard_custom_ceiling_gb = custom_ceiling_gb
+
+    fake_mem_info = {
+        "total_bytes": total_ram,
+        "total_formatted": (
+            admin_routes.format_size(total_ram) if total_ram > 0 else "0 B"
+        ),
+        "auto_limit_formatted": "0 B",
+        "available_bytes": total_ram,
+        "omlx_phys_footprint_bytes": 0,
+        "free_memory_bytes": total_ram,
+        "inactive_memory_bytes": 0,
+        "active_memory_bytes": 0,
+        "iogpu_wired_limit_bytes": metal_cap,
+        "omlx_wired_limit_request_bytes": 0,
+        "memory_guard_preview": {},
+    }
+    fake_disk_info = {"total_bytes": 100 * gib, "total_formatted": "100.0 GB"}
+
+    with (
+        patch.object(
+            model_recommender._settings, "get_system_memory", return_value=total_ram
+        ),
+        patch.object(
+            model_recommender, "get_effective_metal_cap_bytes", return_value=metal_cap
+        ),
+        patch.object(
+            admin_routes, "get_system_memory_info", return_value=fake_mem_info
+        ),
+        patch.object(admin_routes, "get_ssd_disk_info", return_value=fake_disk_info),
+        patch.object(admin_routes, "_get_global_settings", lambda: gs),
+    ):
+        expected_budget, expected_binding = model_recommender.active_memory_budget(
+            gs.memory
+        )
+        payload = admin_routes._global_settings_response(gs)
+        system = payload["system"]
+
+        assert system["usable_memory_bytes"] == expected_budget.usable
+        assert system["memory_ceiling_bytes"] == expected_budget.ceiling
+        assert system["memory_binding_limit"] == expected_binding
+        assert system["memory_binding_limit"] in ("metal", "static")
+        assert system["usable_memory_formatted"] == (
+            admin_routes.format_size(expected_budget.usable)
+            if expected_budget.usable > 0
+            else ""
+        )
+        assert (
+            0
+            <= system["usable_memory_bytes"]
+            <= system["memory_ceiling_bytes"]
+            <= total_ram
+        )
+
+        rec_max = admin_routes._recommended_max_memory_bytes()
+        if expected_budget.usable > 0:
+            assert rec_max == expected_budget.usable
+        elif total_ram > 0:
+            assert rec_max == int(total_ram * 0.75)
+        else:
+            assert rec_max == 16 * gib
