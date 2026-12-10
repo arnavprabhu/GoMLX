@@ -693,6 +693,7 @@
             uploadModalRepoId: '',
             uploadReadmeSource: '',
             uploadAutoReadme: true,
+            uploadRedownloadNotice: false,
             uploadPrivate: false,
             uploadStarting: false,
 
@@ -1082,10 +1083,6 @@
                 this.modelsDropdown = this.settingsDropdown = this.benchDropdown = false;
                 tabs[next].focus();
                 tabs[next].click();
-            },
-
-            trapDialogFocus(event) {
-                window.omlxCommon.trapDialogFocus(event);
             },
 
             setSettingsTab(tab) {
