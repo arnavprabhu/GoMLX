@@ -2322,3 +2322,468 @@ def test_nonstream_recovery_reads_reasoning_the_prompt_opened():
     assert srv._nonstream_recovery_text(
         extraction, content, output, tok, tools, start_in_thinking=True
     ) == (None, False)
+
+
+class _PromptOpenedLeadingOnlyTokenizer:
+    name_or_path = "Qwen/Qwen3-8B"
+    think_start = "<think>"
+    think_end = "</think>"
+    think_start_id = 999
+    think_end_id = 998
+    unk_token_id = -1
+    tool_call_start = "<tool_call>"
+    tool_call_end = "</tool_call>"
+
+    def convert_tokens_to_ids(self, token: str):
+        if token == self.think_start:
+            return self.think_start_id
+        if token == self.think_end:
+            return self.think_end_id
+        return self.unk_token_id
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        ids = [101]
+        if text.rstrip().endswith(self.think_start):
+            ids.append(self.think_start_id)
+        return ids
+
+    def apply_chat_template(
+        self, messages: list[dict], tokenize: bool = False, **kwargs
+    ) -> str:
+        return "user: Hi\nassistant:<think>"
+
+
+class _StreamingPromptThinkingEngine:
+    def __init__(self, outputs: list[GenerationOutput]):
+        self.tokenizer = _PromptOpenedLeadingOnlyTokenizer()
+        self._outputs = outputs
+
+    async def stream_chat(self, messages, **kwargs):
+        for out in self._outputs:
+            yield out
+
+
+def test_resolve_stream_terminal_tool_calls_prompt_opened_discarded_tool_and_length():
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                },
+            },
+        }
+    ]
+    engine = _StreamingPromptThinkingEngine([])
+    discarded_text = (
+        'Maybe call <tool_call>{"name": "delete_everything", "arguments": {"confirm": true}}</tool_call> '
+        "No, better not.</think>Here is the safe answer."
+    )
+    last_stop = GenerationOutput(text=discarded_text, finish_reason="stop")
+
+    (
+        cleaned_text,
+        tool_calls,
+        tool_failure,
+        parse_errors,
+        cleaned_thinking,
+        regular_content,
+    ) = srv._resolve_stream_terminal_tool_calls(
+        engine,
+        last_stop,
+        discarded_text,
+        tools,
+        leading_only=True,
+        start_in_thinking=True,
+    )
+    assert not tool_calls
+    assert tool_failure is None
+    assert parse_errors == ()
+    assert cleaned_text == "Here is the safe answer."
+    assert regular_content == "Here is the safe answer."
+    assert "Here is the safe answer." not in cleaned_thinking
+    assert "<tool_call>" not in cleaned_thinking
+
+    truncated_text = "Still thinking through the steps before closing"
+    last_length = GenerationOutput(text=truncated_text, finish_reason="length")
+    (
+        trunc_text,
+        trunc_tools,
+        trunc_failure,
+        trunc_errors,
+        trunc_thinking,
+        trunc_regular,
+    ) = srv._resolve_stream_terminal_tool_calls(
+        engine,
+        last_length,
+        truncated_text,
+        tools,
+        leading_only=True,
+        start_in_thinking=True,
+    )
+    assert not trunc_tools
+    assert trunc_failure is None
+    assert trunc_errors == ()
+    assert trunc_text == ""
+    assert trunc_regular == ""
+    assert trunc_thinking == truncated_text
+
+
+def _parse_sse_json_events(chunks: list[str]) -> list[dict]:
+    parsed = []
+    for chunk in chunks:
+        for line in chunk.splitlines():
+            if line.startswith("data: "):
+                body = line[6:].strip()
+                if body and body != "[DONE]":
+                    parsed.append(json.loads(body))
+    return parsed
+
+
+@pytest.mark.asyncio
+async def test_stream_chat_completion_prompt_opened_thinking_finalization():
+    from omlx.api.openai_models import ChatCompletionRequest, Message
+
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                },
+            },
+        }
+    ]
+    discarded_reasoning = (
+        'Maybe call <tool_call>{"name": "delete_everything", "arguments": {"confirm": true}}</tool_call> '
+        "No, skip it."
+    )
+    full_text = f"{discarded_reasoning}</think>Here is the safe answer."
+    engine = _StreamingPromptThinkingEngine(
+        [
+            GenerationOutput(
+                text=discarded_reasoning,
+                new_text=discarded_reasoning,
+                completion_tokens=10,
+                finished=False,
+            ),
+            GenerationOutput(
+                text=full_text,
+                new_text="</think>Here is the safe answer.",
+                completion_tokens=16,
+                finished=True,
+                finish_reason="stop",
+            ),
+        ]
+    )
+    request = ChatCompletionRequest(
+        model="Qwen/Qwen3-8B",
+        messages=[Message(role="user", content="Hi")],
+        stream=True,
+        tools=tools,
+    )
+    chunks = [
+        chunk
+        async for chunk in srv.stream_chat_completion(
+            engine,
+            [{"role": "user", "content": "Hi"}],
+            request,
+            tools=tools,
+            response_id="cc-think-1",
+        )
+    ]
+    events = _parse_sse_json_events(chunks)
+    assert not any("error" in ev for ev in events)
+    tool_deltas = [
+        ev["choices"][0]["delta"]["tool_calls"]
+        for ev in events
+        if ev.get("choices") and ev["choices"][0].get("delta", {}).get("tool_calls")
+    ]
+    reasoning = "".join(
+        ev["choices"][0]["delta"].get("reasoning_content") or ""
+        for ev in events
+        if ev.get("choices")
+    )
+    content = "".join(
+        ev["choices"][0]["delta"].get("content") or ""
+        for ev in events
+        if ev.get("choices")
+    )
+    assert tool_deltas == []
+    assert content == "Here is the safe answer."
+    assert "No, skip it." in reasoning
+    assert "<tool_call>" not in content
+
+    truncated = "Still analyzing the problem before finishing"
+    trunc_engine = _StreamingPromptThinkingEngine(
+        [
+            GenerationOutput(
+                text=truncated,
+                new_text=truncated,
+                completion_tokens=8,
+                finished=True,
+                finish_reason="length",
+            )
+        ]
+    )
+    trunc_chunks = [
+        chunk
+        async for chunk in srv.stream_chat_completion(
+            trunc_engine,
+            [{"role": "user", "content": "Hi"}],
+            request,
+            tools=tools,
+            response_id="cc-think-2",
+        )
+    ]
+    trunc_events = _parse_sse_json_events(trunc_chunks)
+    trunc_reasoning = "".join(
+        ev["choices"][0]["delta"].get("reasoning_content") or ""
+        for ev in trunc_events
+        if ev.get("choices")
+    )
+    trunc_content = "".join(
+        ev["choices"][0]["delta"].get("content") or ""
+        for ev in trunc_events
+        if ev.get("choices")
+    )
+    assert trunc_reasoning == truncated
+    assert trunc_content == ""
+    assert trunc_events[-1]["choices"][0]["finish_reason"] == "length"
+
+
+@pytest.mark.asyncio
+async def test_stream_anthropic_messages_prompt_opened_thinking_finalization():
+    from omlx.api.anthropic_models import AnthropicMessage, MessagesRequest
+
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                },
+            },
+        }
+    ]
+    discarded_reasoning = (
+        'Maybe call <tool_call>{"name": "delete_everything", "arguments": {"confirm": true}}</tool_call> '
+        "No, skip it."
+    )
+    full_text = f"{discarded_reasoning}</think>Here is the safe answer."
+    engine = _StreamingPromptThinkingEngine(
+        [
+            GenerationOutput(
+                text=discarded_reasoning,
+                new_text=discarded_reasoning,
+                completion_tokens=10,
+                finished=False,
+            ),
+            GenerationOutput(
+                text=full_text,
+                new_text="</think>Here is the safe answer.",
+                completion_tokens=16,
+                finished=True,
+                finish_reason="stop",
+            ),
+        ]
+    )
+    request = MessagesRequest(
+        model="Qwen/Qwen3-8B",
+        max_tokens=256,
+        messages=[AnthropicMessage(role="user", content="Hi")],
+        stream=True,
+    )
+    chunks = [
+        chunk
+        async for chunk in srv.stream_anthropic_messages(
+            engine,
+            [{"role": "user", "content": "Hi"}],
+            request,
+            tools=tools,
+        )
+    ]
+    events = _parse_sse_json_events(chunks)
+    assert not any(ev.get("type") == "error" for ev in events)
+    tool_blocks = [
+        ev
+        for ev in events
+        if ev.get("type") == "content_block_start"
+        and ev.get("content_block", {}).get("type") == "tool_use"
+    ]
+    thinking = "".join(
+        ev["delta"].get("thinking", "")
+        for ev in events
+        if ev.get("type") == "content_block_delta"
+        and ev.get("delta", {}).get("type") == "thinking_delta"
+    )
+    text = "".join(
+        ev["delta"].get("text", "")
+        for ev in events
+        if ev.get("type") == "content_block_delta"
+        and ev.get("delta", {}).get("type") == "text_delta"
+    )
+    assert tool_blocks == []
+    assert text == "Here is the safe answer."
+    assert "No, skip it." in thinking
+    assert "<tool_call>" not in text
+
+    truncated = "Still analyzing the problem before finishing"
+    trunc_engine = _StreamingPromptThinkingEngine(
+        [
+            GenerationOutput(
+                text=truncated,
+                new_text=truncated,
+                completion_tokens=8,
+                finished=True,
+                finish_reason="length",
+            )
+        ]
+    )
+    trunc_chunks = [
+        chunk
+        async for chunk in srv.stream_anthropic_messages(
+            trunc_engine,
+            [{"role": "user", "content": "Hi"}],
+            request,
+            tools=tools,
+        )
+    ]
+    trunc_events = _parse_sse_json_events(trunc_chunks)
+    trunc_thinking = "".join(
+        ev["delta"].get("thinking", "")
+        for ev in trunc_events
+        if ev.get("type") == "content_block_delta"
+        and ev.get("delta", {}).get("type") == "thinking_delta"
+    )
+    trunc_text = "".join(
+        ev["delta"].get("text", "")
+        for ev in trunc_events
+        if ev.get("type") == "content_block_delta"
+        and ev.get("delta", {}).get("type") == "text_delta"
+    )
+    assert trunc_thinking == truncated
+    assert trunc_text == ""
+    message_delta = next(
+        ev for ev in trunc_events if ev.get("type") == "message_delta"
+    )
+    assert message_delta["delta"]["stop_reason"] == "max_tokens"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_tools", [True, False])
+async def test_stream_responses_api_prompt_opened_thinking_finalization(with_tools):
+    from omlx.api.responses_models import ResponsesRequest
+
+    tools = (
+        [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                    },
+                },
+            }
+        ]
+        if with_tools
+        else None
+    )
+    discarded_reasoning = (
+        'Maybe call <tool_call>{"name": "delete_everything", "arguments": {"confirm": true}}</tool_call> '
+        "No, skip it."
+    )
+    full_text = f"{discarded_reasoning}</think>Here is the safe answer."
+    engine = _StreamingPromptThinkingEngine(
+        [
+            GenerationOutput(
+                text=discarded_reasoning,
+                new_text=discarded_reasoning,
+                completion_tokens=10,
+                finished=False,
+            ),
+            GenerationOutput(
+                text=full_text,
+                new_text="</think>Here is the safe answer.",
+                completion_tokens=16,
+                finished=True,
+                finish_reason="stop",
+            ),
+        ]
+    )
+    request = ResponsesRequest(model="Qwen/Qwen3-8B", input="Hi", stream=True)
+    call_kwargs = {"store_response": False, "max_tokens": 256}
+    if tools is not None:
+        call_kwargs["tools"] = tools
+
+    chunks = [
+        chunk
+        async for chunk in srv.stream_responses_api(
+            engine,
+            [{"role": "user", "content": "Hi"}],
+            request,
+            **call_kwargs,
+        )
+    ]
+    events = _parse_sse_json_events(chunks)
+    fn_calls = [
+        ev
+        for ev in events
+        if ev.get("type") == "response.output_item.added"
+        and ev.get("item", {}).get("type") == "function_call"
+    ]
+    reasoning = "".join(
+        ev.get("delta", "")
+        for ev in events
+        if ev.get("type") == "response.reasoning_summary_text.delta"
+    )
+    done_text = next(
+        ev["text"] for ev in events if ev.get("type") == "response.output_text.done"
+    )
+    assert fn_calls == []
+    assert done_text == "Here is the safe answer."
+    assert "No, skip it." in reasoning
+    assert "<tool_call>" not in done_text
+
+    truncated = "Still analyzing the problem before finishing"
+    trunc_engine = _StreamingPromptThinkingEngine(
+        [
+            GenerationOutput(
+                text=truncated,
+                new_text=truncated,
+                completion_tokens=8,
+                finished=True,
+                finish_reason="length",
+            )
+        ]
+    )
+    trunc_chunks = [
+        chunk
+        async for chunk in srv.stream_responses_api(
+            trunc_engine,
+            [{"role": "user", "content": "Hi"}],
+            request,
+            **call_kwargs,
+        )
+    ]
+    trunc_events = _parse_sse_json_events(trunc_chunks)
+    trunc_reasoning = "".join(
+        ev.get("delta", "")
+        for ev in trunc_events
+        if ev.get("type") == "response.reasoning_summary_text.delta"
+    )
+    trunc_done_text = next(
+        ev["text"]
+        for ev in trunc_events
+        if ev.get("type") == "response.output_text.done"
+    )
+    assert trunc_reasoning == truncated
+    assert trunc_done_text == ""
