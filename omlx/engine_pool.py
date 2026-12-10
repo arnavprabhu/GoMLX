@@ -85,6 +85,7 @@ from .model_settings import (
     ModelSettings,
     a8_prefill_on,
     ced_prefill_on,
+    dflash_draft_quant_on,
     ane_prefill_backend,
     ane_prefill_fraction,
     is_qwen4_exp_model_type,
@@ -443,6 +444,7 @@ class EnginePool:
     def __init__(
         self,
         scheduler_config: SchedulerConfig | None = None,
+        single_model_mode: bool = False,
     ):
         """
         Initialize the engine pool.
@@ -480,6 +482,7 @@ class EnginePool:
         self._settings_manager: object | None = None  # Set by server
         self._cluster_registry: ClusterRegistry | None = None  # Set by server
         self._suppress_ttl: bool = False  # Suppress TTL during benchmarks
+        self.single_model_mode: bool = bool(single_model_mode)
         # Requests whose prefill already got a pooled-buffer reclaim pass.
         # Prefill continuously refills MLX's buffer cache, so the reclaim
         # rung can "succeed" marginally on every pass of a long prompt while
@@ -780,18 +783,24 @@ class EnginePool:
             )
         except OSError:
             weights = 0
-        if getattr(runtime_settings, "dflash_draft_quant_enabled", False):
+        try:
+            config = json.loads((path / "config.json").read_text())
+        except (OSError, ValueError):
+            config = {}
+        quantizes = runtime_settings is not None and dflash_draft_quant_on(
+            runtime_settings
+        )
+        if quantizes and not config.get("quantization"):
             bits = int(getattr(runtime_settings, "dflash_draft_quant_weight_bits", 0) or 4)
             # bf16 checkpoints shrink by bits/16 plus scales; the selector
             # codebooks stay unquantized, so keep a third as headroom.
             weights = int(weights * max(bits / 16 + 0.05, 0.34))
         rows = int(getattr(self._scheduler_config, "max_num_seqs", 8) or 8)
         try:
-            config = json.loads((path / "config.json").read_text())
             row_bytes = context_bytes_per_row(
                 config, getattr(runtime_settings, "dflash_draft_window_size", None)
             )
-        except (OSError, ValueError, KeyError, TypeError):
+        except (ValueError, KeyError, TypeError):
             row_bytes = 48 * 1024 * 1024
         return weights + rows * row_bytes
 
@@ -1496,11 +1505,8 @@ class EnginePool:
         add("dflash_enabled", dflash_active)
         if dflash_active:
             add("dflash_draft_model", dflash_draft)
-            add(
-                "dflash_draft_quant_enabled",
-                bool(data.get("dflash_draft_quant_enabled", False)),
-            )
-            if data.get("dflash_draft_quant_enabled", False):
+            add("dflash_draft_quant_enabled", dflash_draft_quant_on(data))
+            if dflash_draft_quant_on(data):
                 add(
                     "dflash_draft_quant_weight_bits",
                     data.get("dflash_draft_quant_weight_bits", 4),
@@ -3069,6 +3075,14 @@ class EnginePool:
                 base_size=admission_size,
             )
             admission_kind = "local shard" if deployment is not None else "model"
+
+            if self.single_model_mode:
+                while (victim := self._find_lru_victim()) is not None:
+                    logger.info(
+                        f"Single-model mode: evicting '{victim}' before loading '{model_id}'"
+                    )
+                    await self._unload_engine(victim)
+                    unloaded_for_admission = True
 
             ceiling = self._current_ceiling()
             best_effort = False
@@ -4676,9 +4690,7 @@ class EnginePool:
                         engine.prepare_dflash_target(),
                         tokenizer=engine.tokenizer,
                         block_size=getattr(model_settings, "dflash_block_size", None),
-                        quant_enabled=bool(
-                            getattr(model_settings, "dflash_draft_quant_enabled", False)
-                        ),
+                        quant_enabled=dflash_draft_quant_on(model_settings),
                         quant_bits=int(
                             getattr(model_settings, "dflash_draft_quant_weight_bits", 0)
                             or 4
