@@ -7,9 +7,12 @@ text completions, tool calling, and structured output.
 """
 
 import json
+import subprocess
+import sys
+import warnings
 
 import pytest
-from pydantic import ValidationError
+from pydantic import PydanticDeprecatedSince20, ValidationError
 
 from omlx.api.anthropic_models import MessagesRequest as AnthropicMessagesRequest
 from omlx.api.audio_models import AudioSpeechRequest
@@ -402,6 +405,30 @@ class TestResponseFormat:
         rf = ResponseFormat()
 
         assert rf.type == "text"
+
+    def test_json_schema_populate_by_name_without_deprecation_warning(self):
+        """ResponseFormatJsonSchema accepts both schema and schema_ with no v1 deprecation warning."""
+        schema = {"type": "object", "properties": {"id": {"type": "integer"}}}
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            by_alias = ResponseFormatJsonSchema(name="t", schema=schema)
+            by_name = ResponseFormatJsonSchema(name="t", schema_=schema)
+
+        assert by_alias.schema_ == schema
+        assert by_name.schema_ == schema
+        assert by_alias == by_name
+        assert not [
+            w for w in caught if issubclass(w.category, PydanticDeprecatedSince20)
+        ]
+
+        result = subprocess.run(
+            [sys.executable, "-W", "default", "-c", "import omlx.api.openai_models"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert "PydanticDeprecatedSince20" not in result.stderr
 
 
 class TestChatCompletionRequest:
@@ -1017,3 +1044,18 @@ def test_chat_request_top_logprobs_requires_logprobs():
     assert request.logprobs is True
     request = ChatCompletionRequest(model="m", messages=messages, logprobs=None)
     assert not request.logprobs
+
+
+@pytest.mark.parametrize("cfg_scale", [None, 0, 0.0, 1.0, 2.5])
+def test_audio_speech_request_accepts_valid_cfg_scale(cfg_scale):
+    req = AudioSpeechRequest(model="ming3", input="hi", cfg_scale=cfg_scale)
+    assert req.cfg_scale == cfg_scale
+
+
+@pytest.mark.parametrize(
+    "cfg_scale", [-0.01, -1.0, float("nan"), float("inf"), float("-inf")]
+)
+def test_audio_speech_request_rejects_invalid_cfg_scale(cfg_scale):
+    with pytest.raises(ValidationError):
+        AudioSpeechRequest(model="ming3", input="hi", cfg_scale=cfg_scale)
+

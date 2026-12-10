@@ -1,6 +1,9 @@
-{# Recommended source of the Model Downloader: oQ builds priced against this Mac. #}
+{# Recommended source of the Model Downloader: GoMLX and oQ builds priced against this Mac. #}
 {% macro badges(item) %}
-<span class="badge bg-neutral-50 text-neutral-700 border-neutral-200" x-text="'oQ' + {{ item }}.level + 'e'"></span>
+<span class="badge"
+      :class="{{ item }}.quant_family === 'gomlx' ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-neutral-50 text-neutral-700 border-neutral-200'"
+      x-text="{{ item }}.quant_label || ('oQ' + {{ item }}.level + 'e')"></span>
+<span x-show="{{ item }}.quant_family === 'gomlx'" class="badge bg-indigo-50 text-indigo-700 border-indigo-200">{{ t('models.recommend.badge.gomlx') }}</span>
 <span x-show="{{ item }}.vision" class="badge bg-sky-50 text-sky-700 border-sky-200">{{ t('models.recommend.badge.vision') }}</span>
 <span x-show="{{ item }}.audio" class="badge bg-sky-50 text-sky-700 border-sky-200">{{ t('models.recommend.badge.audio') }}</span>
 <span x-show="{{ item }}.mtp" class="badge bg-violet-50 text-violet-700 border-violet-200">{{ t('models.recommend.badge.mtp') }}</span>
