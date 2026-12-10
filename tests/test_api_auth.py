@@ -1040,6 +1040,70 @@ class TestLoopbackOriginEnforcement:
         assert client.post("/v1/models/nonexistent-marker/unload", headers=headers).status_code != 401
 
 
+class TestRealtimeWebSocketAuth:
+    @staticmethod
+    def _ws(url: str, headers: dict[str, str], server_host: str = "127.0.0.1"):
+        return SimpleNamespace(
+            client=SimpleNamespace(host="127.0.0.1"),
+            scope={"server": (server_host, 8000)},
+            url=URL(url),
+            headers=headers,
+        )
+
+    def test_loopback_no_key_requires_local_origin(self, monkeypatch, tmp_path):
+        settings = GlobalSettings(base_path=tmp_path)
+        settings.server.host = "127.0.0.1"
+        settings.auth.allow_unauthenticated_inference = False
+        monkeypatch.setattr(server._server_state, "global_settings", settings)
+        monkeypatch.setattr(server._server_state, "api_key", None)
+        monkeypatch.setattr(server._server_state, "bind_host", "127.0.0.1")
+
+        same_origin = self._ws(
+            "ws://127.0.0.1:8000/v1/realtime",
+            {"origin": "http://127.0.0.1:8000"},
+        )
+        no_origin = self._ws("ws://127.0.0.1:8000/v1/realtime", {})
+        cross_origin = self._ws(
+            "ws://127.0.0.1:8000/v1/realtime",
+            {"origin": "https://untrusted.example"},
+        )
+        rebound = self._ws("ws://attacker.example:8000/v1/realtime", {})
+
+        assert _verify_ws_api_key(same_origin, None) is True
+        assert _verify_ws_api_key(no_origin, None) is True
+        assert _verify_ws_api_key(cross_origin, None) is False
+        assert _verify_ws_api_key(rebound, None) is False
+
+        settings.auth.api_key = "management-key"
+        settings.auth.skip_api_key_verification = True
+        monkeypatch.setattr(server._server_state, "api_key", "management-key")
+        assert _verify_ws_api_key(same_origin, None) is True
+        assert _verify_ws_api_key(cross_origin, None) is False
+
+        settings.auth.allow_unauthenticated_inference = True
+        assert _verify_ws_api_key(cross_origin, None) is True
+
+    def test_non_loopback_fails_closed(self, monkeypatch, tmp_path):
+        settings = GlobalSettings(base_path=tmp_path)
+        settings.server.host = "0.0.0.0"
+        settings.auth.allow_unauthenticated_inference = False
+        monkeypatch.setattr(server._server_state, "global_settings", settings)
+        monkeypatch.setattr(server._server_state, "bind_host", "0.0.0.0")
+
+        ws = self._ws("ws://127.0.0.1:8000/v1/realtime", {})
+
+        monkeypatch.setattr(server._server_state, "api_key", None)
+        assert _verify_ws_api_key(ws, None) is False
+        assert _verify_ws_api_key(ws, "anything") is False
+
+        settings.auth.api_key = "inert-configured-key"
+        settings.auth.skip_api_key_verification = True
+        monkeypatch.setattr(server._server_state, "api_key", "inert-configured-key")
+        assert _verify_ws_api_key(ws, None) is False
+        assert _verify_ws_api_key(ws, "wrong-key") is False
+        assert _verify_ws_api_key(ws, "inert-configured-key") is True
+
+
 class TestWebSearchLocalOrigin:
     """Web search/fetch routes and /v1/messages web_search_* require local origin without a key."""
 
