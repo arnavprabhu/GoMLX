@@ -1483,7 +1483,7 @@ class TestTTSGenerationParams:
 
     def test_none_params_not_forwarded(self, _run_synthesize):
         """None generation params are not included in kwargs."""
-        call = _run_synthesize(["voice"])
+        call = _run_synthesize(["voice", "cfg_scale"])
         kwargs = call.kwargs if call else {}
         for key in (
             "temperature",
@@ -1491,8 +1491,72 @@ class TestTTSGenerationParams:
             "top_p",
             "repetition_penalty",
             "max_tokens",
+            "cfg_scale",
         ):
             assert key not in kwargs
+
+    @pytest.mark.parametrize("cfg_scale", [0.0, 2.5])
+    def test_cfg_scale_forwarded_when_supported(self, _run_synthesize, cfg_scale):
+        """cfg_scale is forwarded when model.generate() accepts it."""
+        call = _run_synthesize(["voice", "cfg_scale"], cfg_scale=cfg_scale)
+        kwargs = call.kwargs if call else {}
+        assert kwargs.get("cfg_scale") == cfg_scale
+
+    def test_cfg_scale_omitted_when_unsupported(self, _run_synthesize):
+        """cfg_scale is dropped when model.generate() does not accept it."""
+        call = _run_synthesize(["voice"], cfg_scale=2.5)
+        kwargs = call.kwargs if call else {}
+        assert "cfg_scale" not in kwargs
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("accepts_cfg", [True, False])
+    async def test_cfg_scale_gated_in_stream_synthesize_pcm(self, accepts_cfg):
+        """stream_synthesize_pcm gates cfg_scale on model.generate() signature."""
+        import numpy as np
+
+        from omlx.engine.tts import TTSEngine
+
+        captured: dict = {}
+
+        if accepts_cfg:
+
+            class FakeStreamModel:
+                sample_rate = 24000
+
+                def generate(
+                    self,
+                    *,
+                    text,
+                    verbose=False,
+                    stream=False,
+                    streaming_interval=0.4,
+                    cfg_scale=2.0,
+                ):
+                    captured["cfg_scale"] = cfg_scale
+                    yield SimpleNamespace(audio=np.zeros(64, dtype=np.float32))
+
+        else:
+
+            class FakeStreamModel:
+                sample_rate = 24000
+
+                def generate(
+                    self, *, text, verbose=False, stream=False, streaming_interval=0.4
+                ):
+                    captured["called"] = True
+                    yield SimpleNamespace(audio=np.zeros(64, dtype=np.float32))
+
+        engine = TTSEngine("ming3")
+        engine._model = FakeStreamModel()
+        chunks = [
+            chunk
+            async for chunk in engine.stream_synthesize_pcm("Hello", cfg_scale=1.75)
+        ]
+        assert len(chunks) == 1
+        if accepts_cfg:
+            assert captured["cfg_scale"] == 1.75
+        else:
+            assert captured == {"called": True}
 
     @pytest.fixture
     def _run_synthesize(self):
@@ -1586,6 +1650,68 @@ class TestTTSGenParamsEndpoint:
         call_kwargs = synthesize.call_args.kwargs
         assert call_kwargs.get("temperature") is None
         assert call_kwargs.get("top_k") is None
+        assert call_kwargs.get("cfg_scale") is None
+
+    def test_cfg_scale_forwarded_non_streaming(self, server_tts_client):
+        """cfg_scale reaches engine.synthesize() on non-streaming requests."""
+        client, mock_pool = server_tts_client
+        response = client.post(
+            "/v1/audio/speech",
+            json={"model": "qwen3-tts", "input": "Hello", "cfg_scale": 1.5},
+        )
+        assert response.status_code == 200
+        synthesize: AsyncMock = mock_pool.get_engine.return_value.synthesize
+        assert synthesize.call_args.kwargs.get("cfg_scale") == 1.5
+
+    def test_cfg_scale_forwarded_segmented_streaming(self, server_tts_client):
+        """cfg_scale reaches engine.synthesize() on segmented streaming requests."""
+        client, mock_pool = server_tts_client
+        response = client.post(
+            "/v1/audio/speech",
+            json={
+                "model": "qwen3-tts",
+                "input": "Hello world.",
+                "cfg_scale": 3.0,
+                "stream": True,
+            },
+        )
+        assert response.status_code == 200
+        synthesize: AsyncMock = mock_pool.get_engine.return_value.synthesize
+        assert synthesize.call_args.kwargs.get("cfg_scale") == 3.0
+
+    def test_cfg_scale_forwarded_native_streaming(self, server_tts_client):
+        """cfg_scale reaches engine.stream_synthesize_pcm() on native streaming."""
+        client, mock_pool = server_tts_client
+        engine = mock_pool.get_engine.return_value
+        engine.supports_native_tts_streaming.return_value = True
+        calls = []
+
+        async def stream_synthesize_pcm(text, **kwargs):
+            calls.append(kwargs)
+            yield 24000, 1, 2, b"\x00\x00" * 120
+
+        engine.stream_synthesize_pcm = stream_synthesize_pcm
+        response = client.post(
+            "/v1/audio/speech",
+            json={
+                "model": "qwen3-tts",
+                "input": "Hello world.",
+                "cfg_scale": 2.25,
+                "stream": True,
+            },
+        )
+        assert response.status_code == 200
+        assert calls[0]["cfg_scale"] == 2.25
+
+    def test_negative_cfg_scale_rejected(self, server_tts_client):
+        """Negative cfg_scale is rejected at API validation."""
+        client, mock_pool = server_tts_client
+        response = client.post(
+            "/v1/audio/speech",
+            json={"model": "qwen3-tts", "input": "Hello", "cfg_scale": -0.5},
+        )
+        assert response.status_code == 422
+        mock_pool.get_engine.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------
@@ -1777,8 +1903,103 @@ class TestMing3Patches:
         want = y + dts[3] * (pred + (pred - null_pred) * 2.0)
         want = want + (0.25 * sqs[3]) * sde[3]
         shift = mx.array(0.25, dtype=mx.bfloat16)
-        got = fused.cfm_final(h, dit.final_layer, y, dts, sqs, sde, shift, 3, 2.0)
+        cfg = mx.array(2.0, dtype=mx.float32)
+        got = fused.cfm_final(h, dit.final_layer, y, dts, sqs, sde, shift, 3, cfg)
         assert rel(got, want) < 2e-2
+
+    def test_pipelined_cfm_reuses_single_compiled_graph_across_cfg_values(self):
+        from omlx.patches.mlx_audio_ming3 import _STATE_ATTR, apply_ming3_patches
+
+        bm = pytest.importorskip("mlx_audio.tts.models.bailingmm.bailingmm")
+        assert apply_ming3_patches()
+        eager = bm.Model.sample._omlx_original
+        model = _tiny_ming3_model([20.0, -20.0])
+
+        for cfg in (0.5, 1.5, 2.0, 3.5):
+            mx.random.seed(0)
+            want = [
+                mx.array(latent)
+                for latent, _ in eager(
+                    model, "p", "t", max_decode_steps=2, cfg=cfg, flow_steps=3
+                )
+            ]
+            mx.random.seed(0)
+            got = [
+                mx.array(latent)
+                for latent, _ in bm.Model.sample(
+                    model, "p", "t", max_decode_steps=2, cfg=cfg, flow_steps=3
+                )
+            ]
+            assert len(got) == len(want) == 2
+            for g, w in zip(got, want):
+                assert mx.array_equal(g, w).item()
+
+        state = getattr(model, _STATE_ATTR)
+        assert list(state._cfm.keys()) == [(3, mx.bfloat16)]
+
+    def test_tiny_flow_reuses_three_branch_graphs_across_cfg_values(self, monkeypatch):
+        from omlx.patches.mlx_audio_ming3 import _STATE_ATTR, apply_ming3_patches
+
+        tiny_flow = pytest.importorskip("mlx_audio.tts.models.lingv3_tts.flow")
+        assert apply_ming3_patches()
+        mx.random.seed(5)
+        dit = {"hidden_size": 64, "depth": 2, "num_heads": 4, "mlp_ratio": 4}
+        flow = tiny_flow.FlowLoss(latent_dim=4, hidden_size=32, config=dit)
+        flow.set_dtype(mx.bfloat16)
+        hidden = mx.random.normal((1, 1, 32)).astype(mx.bfloat16)
+        history = mx.random.normal((1, 1, 4))
+        full = mx.full
+
+        for cfg in (0.0, 1e-6, 1.0, 0.5, 2.0, 3.5):
+            with monkeypatch.context() as m:
+                m.setattr(mx, "full", lambda shape, value, dtype=None: full(shape, value))
+                mx.random.seed(0)
+                want = tiny_flow.FlowLoss.sample._omlx_original(
+                    flow, hidden, history, cfg=cfg, temperature=0.5, steps=3
+                )
+            mx.random.seed(0)
+            got = tiny_flow.FlowLoss.sample(
+                flow, hidden, history, cfg=cfg, temperature=0.5, steps=3
+            )
+            assert got.dtype == want.dtype == mx.float32
+            assert mx.array_equal(got, want).item()
+
+        state = getattr(flow, _STATE_ATTR)
+        assert set(state._fns.keys()) == {
+            ("null", 3, mx.bfloat16),
+            ("cond", 3, mx.bfloat16),
+            ("both", 3, mx.bfloat16),
+        }
+
+    def test_cfm_final_passes_cfg_as_runtime_input_not_template(self, monkeypatch):
+        from omlx.patches import ming3_dit_kernels as fused
+
+        captured = {}
+
+        def fake_final(**kwargs):
+            captured.update(kwargs)
+            return [mx.zeros((1, 1, 64), dtype=mx.bfloat16)]
+
+        monkeypatch.setattr(fused, "_kernels", lambda: {"final": fake_final})
+        final_layer = SimpleNamespace(
+            norm_final=SimpleNamespace(weight=mx.zeros((1024,), dtype=mx.bfloat16)),
+            linear=SimpleNamespace(
+                weight=mx.zeros((64, 1024), dtype=mx.bfloat16),
+                bias=mx.zeros((64,), dtype=mx.bfloat16),
+            ),
+        )
+        h = mx.zeros((2, 3, 1024), dtype=mx.bfloat16)
+        y = mx.zeros((1, 1, 64), dtype=mx.bfloat16)
+        dts = mx.zeros((10,), dtype=mx.bfloat16)
+        sqs = mx.zeros((10,), dtype=mx.bfloat16)
+        sde = mx.zeros((10, 1, 1, 64), dtype=mx.bfloat16)
+        shift = mx.array(0.25, dtype=mx.bfloat16)
+        cfg = mx.array(2.75, dtype=mx.float32)
+
+        fused.cfm_final(h, final_layer, y, dts, sqs, sde, shift, 4, cfg)
+        assert captured["template"] == [("L", 3), ("S", 4)]
+        assert captured["inputs"][-1] is cfg
+        assert not hasattr(fused, "_f32_bits")
 
     def test_builtin_voice_with_instructions_is_request_error(self):
         from omlx.exceptions import InvalidRequestError

@@ -560,3 +560,64 @@ def test_packaging_pyproject_venvstacks_and_formula_consistency(dep_idx: int) ->
     assert venvstacks["runtimes"][0]["python_implementation"].startswith("cpython@3.11")
     assert "macosx_arm64" in venvstacks["frameworks"][0]["platforms"]
     assert "class Omlx" in formula_text
+
+
+@settings(max_examples=25)
+@given(
+    cfgs=st.lists(
+        st.one_of(
+            st.just(0.0),
+            st.just(1.0),
+            st.floats(min_value=0.0, max_value=1e-5, allow_nan=False, allow_infinity=False),
+            st.floats(min_value=1e-4, max_value=20.0, allow_nan=False, allow_infinity=False),
+        ),
+        min_size=1,
+        max_size=12,
+    ),
+    steps=st.integers(min_value=1, max_value=16),
+)
+def test_ming3_and_tiny_flow_cache_cardinality_and_graph_reuse(
+    cfgs: list[float],
+    steps: int,
+) -> None:
+    from omlx.patches.mlx_audio_ming3 import _Ming3State, _TinyFlowState
+
+    ming3_builds: list[tuple] = []
+    ming3_state = _Ming3State.__new__(_Ming3State)
+    ming3_state._cfm = {}
+
+    def _fake_build_cfm(step_count, dtype):
+        token = ("cfm", step_count, dtype, len(ming3_builds))
+        ming3_builds.append(token)
+        return token
+
+    ming3_state._build_cfm = _fake_build_cfm
+
+    cfm_fns = [ming3_state.cfm(steps, mx.bfloat16) for _ in cfgs]
+    assert len(ming3_builds) == 1
+    assert len(ming3_state._cfm) == 1
+    assert all(fn == cfm_fns[0] for fn in cfm_fns)
+
+    tiny_builds: list[tuple] = []
+    tiny_state = _TinyFlowState.__new__(_TinyFlowState)
+    tiny_state._fns = {}
+
+    def _fake_build_tiny(branch, step_count, dtype):
+        token = ("tiny", branch, step_count, dtype, len(tiny_builds))
+        tiny_builds.append(token)
+        return token
+
+    tiny_state._build = _fake_build_tiny
+
+    expected_branches = set()
+    for cfg in cfgs:
+        expected_branch = "cond" if cfg == 1 else "null" if cfg < 1e-5 else "both"
+        expected_branches.add(expected_branch)
+        fn = tiny_state.sampler(cfg, steps, mx.bfloat16)
+        assert fn[1] == expected_branch
+
+    assert len(tiny_state._fns) == len(expected_branches) <= 3
+    assert len(tiny_builds) == len(expected_branches)
+    assert set(tiny_state._fns.keys()) == {
+        (branch, steps, mx.bfloat16) for branch in expected_branches
+    }
