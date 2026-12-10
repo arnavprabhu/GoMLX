@@ -104,7 +104,7 @@ vm.runInContext(fs.readFileSync(path.join(root, 'omlx_web/static/js/dashboard.js
     await app.saveModelSettings();
     assert.equal(payload[fraction], 0.35, 'the hint applies its percent as the resident fraction');
     assert.ok(offload.includes('x-effect="loadMoeOffloadFit()"'));
-    assert.match(offload, /<input type="number" min="5" max="95" step="any" inputmode="decimal"/);
+    assert.match(offload, /<input[^>]*type="number" min="5" max="95" step="any" inputmode="decimal"/);
     assert.ok(offload.includes('@input="onMoeExpertOffloadResidentPercent()"'));
     assert.ok(offload.includes('@blur="onMoeExpertOffloadResidentBlur()"'));
     console.log('PASS: offload save/reopen, spec toggle exclusion and fractional resident percentage');

@@ -1902,7 +1902,7 @@
                                             : window.t('chat.web_card.searched')"></span>
                                     <span x-show="msg._web?.query" class="truncate"
                                         style="color: var(--text-tertiary);"
-                                        x-text="'“' + msg._web.query + '”'"></span>
+                                        x-text="msg._web?.query ? ('“' + msg._web.query + '”') : ''"></span>
                                 </div>
                                 <div x-show="msg._web?.results?.length" class="mt-2 flex flex-col gap-1">
                                     <template x-for="(r, ri) in (msg._web?.results || [])" :key="ri">
@@ -2048,6 +2048,7 @@
                         <div x-show="msg.role === 'assistant' && !msg._toolRound && msg._ui !== false && Boolean(msg._error)"
                             x-data="{ detailsOpen: false }"
                             class="chat-error-card"
+                            data-chat-error-card
                             :class="{ 'mt-3': hasPartialAssistantContent(msg) }"
                             role="alert">
                             <div class="chat-error-card-header">
@@ -2062,11 +2063,12 @@
                                         x-text="errorBadgeLabel(msg._error)"></span>
                                 </div>
                             </div>
-                            <p class="chat-error-card-message" x-text="msg._error?.message || ''"></p>
-                            <pre x-show="detailsOpen && msg._error?.raw" class="chat-error-card-details" x-text="msg._error?.raw || ''"></pre>
+                            <p class="chat-error-card-message" data-chat-error-message x-text="msg._error?.message || ''"></p>
+                            <pre x-show="detailsOpen && msg._error?.raw" class="chat-error-card-details" data-chat-error-details x-text="msg._error?.raw || ''"></pre>
                             <div class="chat-error-card-actions">
                                 <button type="button"
                                     class="chat-error-btn-retry"
+                                    data-chat-error-retry
                                     :disabled="Boolean(msg._transcription) || isCurrentChatStreaming()"
                                     :title="msg._transcription ? window.t('chat.error_card.retry_disabled_audio') : window.t('chat.error_card.retry')"
                                     @click="retryFailedMessage(index)">
@@ -2082,6 +2084,7 @@
                                 <button type="button"
                                     x-show="Boolean(msg._error?.raw)"
                                     class="chat-error-btn-details"
+                                    data-chat-error-details-toggle
                                     @click="detailsOpen = !detailsOpen"
                                     x-text="detailsOpen ? window.t('chat.error_card.hide_details') : window.t('chat.error_card.show_details')">
                                 </button>
@@ -5142,15 +5145,25 @@
     handleDrop(event) {
         const files = event.dataTransfer?.files;
         if (!files) return;
+        let unsupported = false;
         Array.from(files).forEach(file => {
             if (this.hasAsrSupport()) {
-                if (this.isSupportedAudioFile(file)) this.loadAudioFile(file);
+                if (this.isSupportedAudioFile(file)) {
+                    this.loadAudioFile(file);
+                } else {
+                    unsupported = true;
+                }
             } else if (this.hasVisionSupport() && file.type.startsWith('image/')) {
                 this.loadImageFile(file);
             } else if (this.hasDocumentSupport() && this.isSupportedDocumentFile(file)) {
                 this.loadDocumentFile(file);
+            } else {
+                unsupported = true;
             }
         });
+        if (unsupported) {
+            window.omlxToast?.('warning', window.t('chat.toast.unsupported_drop'));
+        }
     },
 
     handleImageSelect(event) {
@@ -5164,13 +5177,13 @@
 
     loadImageFile(file) {
         if (!file.type.startsWith('image/')) {
-            alert(window.t('chat.error.invalid_image_type'));
+            window.omlxToast?.('warning', window.t('chat.error.invalid_image_type'));
             return;
         }
 
         const maxSize = (this.chatSettings.maxImageSizeMb || 10) * 1024 * 1024;
         if (file.size > maxSize) {
-            alert(window.t('chat.error.image_too_large')
+            window.omlxToast?.('warning', window.t('chat.error.image_too_large')
                 .replace('{max}', this.chatSettings.maxImageSizeMb || 10));
             return;
         }
@@ -5190,7 +5203,7 @@
         reader.onerror = () => {
             const idx = this.uploadImages.findIndex(img => img.id === id);
             if (idx >= 0) this.uploadImages.splice(idx, 1);
-            alert(window.t('chat.error.image_load_failed'));
+            window.omlxToast?.('error', window.t('chat.error.image_load_failed'));
         };
         reader.readAsDataURL(file);
     },
@@ -5224,19 +5237,19 @@
 
     loadDocumentFile(file) {
         if (!this.isSupportedDocumentFile(file)) {
-            alert(window.t('chat.error.invalid_document_type'));
+            window.omlxToast?.('warning', window.t('chat.error.invalid_document_type'));
             return;
         }
 
         const maxFiles = this.markitdownSettings.max_files_per_request || 5;
         if (this.uploadDocuments.length >= maxFiles) {
-            alert(window.t('chat.error.too_many_documents'));
+            window.omlxToast?.('warning', window.t('chat.error.too_many_documents'));
             return;
         }
 
         const maxSize = (this.markitdownSettings.max_file_size_mb || 25) * 1024 * 1024;
         if (file.size > maxSize) {
-            alert(window.t('chat.error.document_too_large'));
+            window.omlxToast?.('warning', window.t('chat.error.document_too_large'));
             return;
         }
 
@@ -5259,7 +5272,7 @@
         reader.onerror = () => {
             const idx = this.uploadDocuments.findIndex(doc => doc.id === id);
             if (idx >= 0) this.uploadDocuments.splice(idx, 1);
-            alert(window.t('chat.error.document_load_failed'));
+            window.omlxToast?.('error', window.t('chat.error.document_load_failed'));
         };
         reader.readAsDataURL(file);
     },
@@ -5288,7 +5301,7 @@
 
     loadAudioFile(file) {
         if (!this.isSupportedAudioFile(file)) {
-            alert(window.t('chat.error.invalid_audio_type'));
+            window.omlxToast?.('warning', window.t('chat.error.invalid_audio_type'));
             return;
         }
         const id = `aud_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -5313,12 +5326,16 @@
     },
 
     handlePaste(event) {
-        if (!this.hasVisionSupport()) return;
         const items = event.clipboardData?.items;
         if (!items) return;
 
         for (const item of items) {
             if (item.type.startsWith('image/')) {
+                if (!this.hasVisionSupport()) {
+                    event.preventDefault();
+                    window.omlxToast?.('warning', window.t('chat.toast.image_paste_unsupported'));
+                    return;
+                }
                 const file = item.getAsFile();
                 if (file) {
                     this.loadImageFile(file);
@@ -5437,7 +5454,7 @@
         // localStorage can hold an older snapshot after a quota failure.
         const chats = this.chatHistory || [];
         if (!chats.length) {
-            alert(window.t('chat.no_chats_to_export'));
+            if (typeof window !== 'undefined') window.omlxToast?.('info', window.t('chat.no_chats_to_export'));
             return;
         }
         try {
@@ -5453,6 +5470,7 @@
             URL.revokeObjectURL(url);
         } catch (e) {
             console.error('Failed to download chats:', e);
+            if (typeof window !== 'undefined') window.omlxToast?.('error', window.t('chat.error.export_failed'));
         }
     },
 
@@ -5467,14 +5485,14 @@
             try {
                 imported = JSON.parse(e.target.result);
             } catch {
-                alert(window.t('chat.error.import_invalid'));
+                window.omlxToast?.('error', window.t('chat.error.import_invalid'));
                 return;
             }
             const valid = Array.isArray(imported)
                 ? imported.filter(c => c && typeof c.id === 'string' && c.id && Array.isArray(c.messages))
                 : [];
             if (!valid.length) {
-                alert(window.t('chat.error.import_invalid'));
+                window.omlxToast?.('error', window.t('chat.error.import_invalid'));
                 return;
             }
             const ts = (c) => {
@@ -5498,9 +5516,9 @@
                 .sort((a, b) => ts(b) - ts(a))
                 .slice(0, MAX_CHAT_HISTORY_SIZE);
             this.saveChatHistory();
-            alert(window.t('chat.import_success').replace('{count}', changed.size));
+            window.omlxToast?.('success', window.t('chat.import_success').replace('{count}', changed.size));
         };
-        reader.onerror = () => alert(window.t('chat.error.import_invalid'));
+        reader.onerror = () => window.omlxToast?.('error', window.t('chat.error.import_invalid'));
         reader.readAsText(file);
     },
 
@@ -5604,6 +5622,7 @@
 
             if (!modelsResponse.ok) {
                 if (modelsResponse.status === 401) {
+                    window.omlxToast?.('error', window.t('chat.error.incorrect_api_key'));
                     localStorage.removeItem(API_KEY_STORAGE_KEY);
                     this.apiKeySet = false;
                     this.apiKeyError = window.t('chat.error.incorrect_api_key');
@@ -6213,6 +6232,7 @@
         } catch (e) {
             if (e?.name !== 'QuotaExceededError' && !/quota/i.test(String(e?.message || ''))) {
                 console.error('Failed to save chat history:', e);
+                if (typeof window !== 'undefined') window.omlxToast?.('error', window.t('chat.toast.history_save_failed'), { dedupeKey: 'chat-history-save-error' });
                 return;
             }
             while (toStore.length > 1) {
@@ -6220,15 +6240,18 @@
                 try {
                     persist();
                     console.warn('Chat history trimmed to fit localStorage quota');
+                    if (typeof window !== 'undefined') window.omlxToast?.('warning', window.t('chat.toast.history_trimmed'), { dedupeKey: 'chat-history-trimmed' });
                     return;
                 } catch (retryErr) {
                     if (retryErr?.name !== 'QuotaExceededError' && !/quota/i.test(String(retryErr?.message || ''))) {
                         console.error('Failed to save trimmed chat history:', retryErr);
+                        if (typeof window !== 'undefined') window.omlxToast?.('error', window.t('chat.toast.history_save_failed'), { dedupeKey: 'chat-history-save-error' });
                         return;
                     }
                 }
             }
             console.error('Chat history too large for localStorage even after trimming');
+            if (typeof window !== 'undefined') window.omlxToast?.('error', window.t('chat.toast.history_quota_exceeded'), { dedupeKey: 'chat-history-quota' });
         }
     },
 
@@ -6842,7 +6865,7 @@
             // Requires a secure context (https or localhost)
             mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
         } catch (e) {
-            alert(window.t('chat.error.mic_unavailable'));
+            window.omlxToast?.('error', window.t('chat.error.mic_unavailable'));
             return;
         }
 
@@ -7883,7 +7906,9 @@
         const text = typeof content === 'string'
             ? this.normalizeCopyText(this.extractThinking(raw).cleanText)
             : this.normalizeCopyText(raw);
-        this._copyText(text);
+        this._copyText(text).then(() => {
+            window.omlxToast?.('success', window.t('chat.toast.copied'));
+        });
     },
 
     copyMarkdown(msg) {
@@ -7892,11 +7917,15 @@
             const hasImages = Array.isArray(msg?.content)
                 && msg.content.some(p => p.type === 'image_url');
             if (hasImages) {
-                this._copyText(this.getTextContent(msg.content));
+                this._copyText(this.getTextContent(msg.content)).then(() => {
+                    window.omlxToast?.('success', window.t('chat.toast.copied'));
+                });
             }
             return;
         }
-        this._copyText(text);
+        this._copyText(text).then(() => {
+            window.omlxToast?.('success', window.t('chat.toast.copied'));
+        });
     },
 
     deleteMessage(index) {
@@ -8168,7 +8197,15 @@
 
     // Delete chat
     async deleteChat(chatId, { skipConfirm = false } = {}) {
-        if (!skipConfirm && !confirm(window.t('chat.confirm_delete_chat'))) return;
+        if (!skipConfirm) {
+            const confirmed = await window.omlxConfirm({
+                title: window.t('chat.confirm_delete_chat_title'),
+                message: window.t('chat.confirm_delete_chat'),
+                confirmLabel: window.t('feedback.confirm.delete'),
+                variant: 'danger',
+            });
+            if (!confirmed) return;
+        }
 
         this.cancelStreamTransport(this.getStreamSession(chatId, false));
         delete this.streamSessions[chatId];
@@ -8212,7 +8249,13 @@
 
     // Clear all history
     async clearAllHistory() {
-        if (!confirm(window.t('chat.confirm_clear_all'))) return;
+        const confirmed = await window.omlxConfirm({
+            title: window.t('chat.confirm_clear_all_title'),
+            message: window.t('chat.confirm_clear_all'),
+            confirmLabel: window.t('feedback.confirm.clear'),
+            variant: 'danger',
+        });
+        if (!confirmed) return;
 
         this.stopAllStreams();
         this.chatHistory = [];
