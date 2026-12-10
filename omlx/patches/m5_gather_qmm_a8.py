@@ -73,6 +73,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from . import m5_gather_qmm_nax as _nax
+from ._shared_metal import get_or_compile_kernel
 from .m5_gather_qmm import _swiglu_limit
 from .mlx_lm_mtp.batch_generator import _mtp_language_model, _mtp_module
 from .moe_expert_offload import OffloadSwitchGLU
@@ -108,7 +109,7 @@ _BM = 32
 _BM_SPLIT_SWIGLU = 64
 
 _lock = threading.RLock()
-_kernel = None
+_KERNELS: dict[str, object] = {}
 _kernel_failed = False
 
 _A8_HEADER_TEMPLATE = r"""
@@ -743,12 +744,14 @@ _A8_SOURCE = """
 
 def _get_kernel():
     """Build (once) the A8 gather kernel object, or None."""
-    global _kernel, _kernel_failed
-    if _kernel is not None or _kernel_failed:
-        return _kernel
+    global _kernel_failed
+    kernel = _KERNELS.get("omlx_a8_gather")
+    if kernel is not None or _kernel_failed:
+        return kernel
     with _lock:
-        if _kernel is not None or _kernel_failed:
-            return _kernel
+        kernel = _KERNELS.get("omlx_a8_gather")
+        if kernel is not None or _kernel_failed:
+            return kernel
         mlx_src = _nax._read_mlx_headers(
             _nax._MLX_MM_HEADERS + _nax._MLX_OPS_HEADERS
         )
@@ -757,9 +760,10 @@ def _get_kernel():
             logger.warning("mlx kernel headers not found; A8 gather disabled")
             return None
         try:
-            _kernel = mx.fast.metal_kernel(
-                name="omlx_a8_gather",
-                input_names=[
+            return get_or_compile_kernel(
+                _KERNELS,
+                "omlx_a8_gather",
+                [
                     "qa",
                     "sa",
                     "ra",
@@ -778,15 +782,14 @@ def _get_kernel():
                     "params",
                     "limit",
                 ],
-                output_names=["out"],
-                header=mlx_src + _A8_HEADER,
-                source=_A8_SOURCE,
+                ["out"],
+                _A8_SOURCE,
+                mlx_src + _A8_HEADER,
             )
         except Exception:  # noqa: BLE001
             _kernel_failed = True
             logger.warning("A8 gather kernel failed to build", exc_info=True)
             return None
-        return _kernel
 
 
 def supports(
@@ -1221,25 +1224,22 @@ _MXFP8_TO_INT8_SOURCE = """
     s8[gid] = uchar(clamp(int(scales[gid]) + emax - 13, 0, 254));
 """
 
-_mx8_kernel = None
-
-
 def mxfp8_to_int8(w, scales):
     """INT8 codes and E8M0 scales (``w8``, ``s8``) of an MXFP8 weight, same
     shapes as ``w`` / ``scales``. The codes are exact down to three binades
     below each group's largest exponent."""
-    global _mx8_kernel
-    if _mx8_kernel is None:
+    kernel = _KERNELS.get("omlx_mxfp8_to_int8")
+    if kernel is None:
         with _lock:
-            if _mx8_kernel is None:
-                _mx8_kernel = mx.fast.metal_kernel(
-                    name="omlx_mxfp8_to_int8",
-                    input_names=["w", "scales", "params"],
-                    output_names=["w8", "s8"],
-                    source=_MXFP8_TO_INT8_SOURCE,
-                )
+            kernel = get_or_compile_kernel(
+                _KERNELS,
+                "omlx_mxfp8_to_int8",
+                ["w", "scales", "params"],
+                ["w8", "s8"],
+                _MXFP8_TO_INT8_SOURCE,
+            )
     total = int(scales.size)
-    return _mx8_kernel(
+    return kernel(
         inputs=[w, scales, mx.array([total], dtype=mx.int32)],
         grid=(total, 1, 1),
         threadgroup=(min(256, total), 1, 1),

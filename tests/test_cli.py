@@ -1685,6 +1685,7 @@ class TestHasCliOverrides:
         ("field", "value"),
         [
             ("sse_keepalive_mode", "off"),
+            ("json_keepalive_mode", "space"),
             ("max_audio_upload_size", "250MB"),
             ("max_concurrent_requests", 2),
             ("paged_ssd_cache_dir", "/tmp/cache"),
@@ -1701,6 +1702,29 @@ class TestHasCliOverrides:
         from omlx.cli import _has_cli_overrides
 
         assert _has_cli_overrides(self._make_args(**{field: value})) is True
+
+    def test_json_keepalive_mode_cli_flag_overrides_settings(self, monkeypatch):
+        import sys
+
+        import omlx.cli as cli_mod
+        from omlx.settings import GlobalSettings
+
+        captured = {}
+
+        def _fake_serve(args):
+            captured["args"] = args
+
+        monkeypatch.setattr(cli_mod, "serve_command", _fake_serve)
+        monkeypatch.setattr(
+            sys, "argv", ["omlx", "serve", "--json-keepalive-mode", "space"]
+        )
+        cli_mod.main()
+
+        args = captured["args"]
+        assert args.json_keepalive_mode == "space"
+        settings = GlobalSettings()
+        settings._apply_cli_overrides(args)
+        assert settings.server.json_keepalive_mode == "space"
 
     def test_api_key_alone_is_not_persisted(self):
         """A command-line secret must not be written to settings.json."""
@@ -2015,3 +2039,775 @@ class TestSavedNetworkAuthMigration:
         assert self.path.read_bytes() == before
         assert settings.server.host == "0.0.0.0"
         assert settings.validate() == []
+
+
+class TestCLIModelCommands:
+    """Tests for model management subcommands, parsing, connection resolution, and error mapping."""
+
+    def test_main_help_lists_model_commands_and_valid_epilog(self):
+        result = subprocess.run(
+            [sys.executable, "-m", "omlx.cli", "--help"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert result.returncode == 0
+        for cmd in ("ls", "ps", "pull", "load", "unload", "rm", "run"):
+            assert cmd in result.stdout
+        assert "omlx serve mlx-community/Llama-3.2-3B-Instruct-4bit" not in result.stdout
+        assert "omlx serve --model-dir ~/.omlx/models --port 8000" in result.stdout
+        assert "omlx pull mlx-community/Qwen3-8B-4bit" in result.stdout
+        assert "omlx ls" in result.stdout
+        assert 'omlx run Qwen3-8B-4bit "Hello!"' in result.stdout
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["serve", "--model-dir", "/tmp/models", "--port", "8000"],
+            ["pull", "mlx-community/Qwen3-8B-4bit"],
+            ["ls"],
+            ["run", "Qwen3-8B-4bit", "Hello!"],
+            ["launch", "codex", "--model", "qwen3.5"],
+        ],
+    )
+    def test_epilog_examples_parse_without_error(self, argv):
+        from omlx import cli
+
+        called = {}
+
+        def _fake_handler(name):
+            def _fn(args, **kwargs):
+                called["name"] = name
+                called["args"] = args
+                return 0
+
+            return _fn
+
+        with (
+            patch.object(sys, "argv", ["omlx", *argv]),
+            patch.object(cli, "serve_command", _fake_handler("serve")),
+            patch.object(cli, "launch_command", _fake_handler("launch")),
+            patch("omlx.cli_models.pull_command", _fake_handler("pull")),
+            patch("omlx.cli_models.ls_command", _fake_handler("ls")),
+            patch("omlx.cli_models.run_command", _fake_handler("run")),
+        ):
+            try:
+                cli.main()
+            except SystemExit as exc:
+                assert exc.code == 0
+        assert called["name"] == argv[0]
+
+    @pytest.mark.parametrize(
+        ("argv", "expected_attrs"),
+        [
+            (["ls", "--json", "--host", "10.0.0.2", "--port", "9000", "--api-key", "k"], {"command": "ls", "json": True, "host": "10.0.0.2", "port": 9000, "api_key": "k"}),
+            (["ps", "--json"], {"command": "ps", "json": True}),
+            (["pull", "mlx-community/Qwen3-8B-4bit", "--source", "ms", "--token", "tok"], {"command": "pull", "repo_id": "mlx-community/Qwen3-8B-4bit", "source": "ms", "token": "tok"}),
+            (["load", "Qwen3-8B-4bit"], {"command": "load", "model_id": "Qwen3-8B-4bit"}),
+            (["unload", "Qwen3-8B-4bit"], {"command": "unload", "model_id": "Qwen3-8B-4bit"}),
+            (["rm", "Qwen3-8B-4bit", "-y"], {"command": "rm", "model_id": "Qwen3-8B-4bit", "yes": True}),
+            (["run", "Qwen3-8B-4bit", "Hi", "--system", "Be brief"], {"command": "run", "model_id": "Qwen3-8B-4bit", "prompt": "Hi", "system": "Be brief"}),
+        ],
+    )
+    def test_model_subcommand_argument_parsing(self, argv, expected_attrs):
+        from omlx import cli
+
+        captured = {}
+
+        def _capture(args):
+            captured["args"] = args
+            return 0
+
+        with (
+            patch.object(sys, "argv", ["omlx", *argv]),
+            patch("omlx.cli_models.ls_command", _capture),
+            patch("omlx.cli_models.ps_command", _capture),
+            patch("omlx.cli_models.pull_command", _capture),
+            patch("omlx.cli_models.load_command", _capture),
+            patch("omlx.cli_models.unload_command", _capture),
+            patch("omlx.cli_models.rm_command", _capture),
+            patch("omlx.cli_models.run_command", _capture),
+        ):
+            with pytest.raises(SystemExit) as exc:
+                cli.main()
+            assert exc.value.code == 0
+
+        parsed = captured["args"]
+        for key, val in expected_attrs.items():
+            assert getattr(parsed, key) == val
+
+    def test_resolve_connection_precedence_and_tls_loopback(self, monkeypatch):
+        from omlx.cli_models import resolve_connection
+
+        monkeypatch.delenv("OMLX_HOST", raising=False)
+        monkeypatch.delenv("OMLX_PORT", raising=False)
+        monkeypatch.delenv("OMLX_API_KEY", raising=False)
+
+        fake_settings = SimpleNamespace(
+            server=SimpleNamespace(host="0.0.0.0,::1", port=8123),
+            auth=SimpleNamespace(api_key="settings-key"),
+            tls=SimpleNamespace(enabled=False),
+        )
+        with patch("omlx.cli_models.GlobalSettings.load", return_value=fake_settings):
+            # Wildcard bind falls back to 127.0.0.1
+            url, key = resolve_connection(SimpleNamespace(host=None, port=None, api_key=None))
+            assert url == "http://127.0.0.1:8123"
+            assert key == "settings-key"
+
+            # Env vars override settings
+            monkeypatch.setenv("OMLX_HOST", "::1")
+            monkeypatch.setenv("OMLX_PORT", "9001")
+            monkeypatch.setenv("OMLX_API_KEY", "env-key")
+            url, key = resolve_connection(SimpleNamespace(host=None, port=None, api_key=None))
+            assert url == "http://[::1]:9001"
+            assert key == "env-key"
+
+            # CLI args override env vars
+            url, key = resolve_connection(
+                SimpleNamespace(host="10.0.0.9", port=7777, api_key="cli-key")
+            )
+            assert url == "http://10.0.0.9:7777"
+            assert key == "cli-key"
+
+        # Local TLS enabled without explicit host forces loopback HTTP
+        tls_settings = SimpleNamespace(
+            server=SimpleNamespace(host="192.168.1.20", port=8000),
+            auth=SimpleNamespace(api_key=""),
+            tls=SimpleNamespace(enabled=True),
+        )
+        monkeypatch.delenv("OMLX_HOST", raising=False)
+        monkeypatch.delenv("OMLX_PORT", raising=False)
+        monkeypatch.delenv("OMLX_API_KEY", raising=False)
+        with patch("omlx.cli_models.GlobalSettings.load", return_value=tls_settings):
+            url, _ = resolve_connection(SimpleNamespace(host=None, port=None, api_key=None))
+            assert url == "http://127.0.0.1:8000"
+            # Explicit remote host is respected even if local TLS is enabled
+            url, _ = resolve_connection(
+                SimpleNamespace(host="192.168.1.99", port=8000, api_key=None)
+            )
+            assert url == "http://192.168.1.99:8000"
+
+    def test_unreachable_server_prints_guidance_and_hides_api_key(self, capsys):
+        from omlx.cli_models import ls_command
+
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        unused_port = sock.getsockname()[1]
+        sock.close()
+
+        secret = "super-secret-token-xyz"
+        args = SimpleNamespace(
+            host="127.0.0.1", port=unused_port, api_key=secret, json=False
+        )
+        rc = ls_command(args)
+        captured = capsys.readouterr()
+        assert rc == 1
+        assert "omlx start" in captured.err
+        assert "omlx serve" in captured.err
+        assert secret not in captured.out
+        assert secret not in captured.err
+
+
+class TestCLIModelCommandsEndToEnd:
+    """End-to-end CLI model command tests against a local mock HTTP server."""
+
+    @pytest.fixture
+    def mock_server(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        state = {
+            "api_key": "test-secret-key",
+            "requests": [],
+            "pull_polls": 0,
+            "pull_status_sequence": [
+                {"task_id": "t-1", "repo_id": "mlx-community/Qwen3-8B-4bit", "status": "downloading", "progress": 50.0, "total_size": 1000, "downloaded_size": 500},
+                {"task_id": "t-1", "repo_id": "mlx-community/Qwen3-8B-4bit", "status": "completed", "progress": 100.0, "total_size": 1000, "downloaded_size": 1000},
+            ],
+            "unload_queued": False,
+            "load_error": None,
+            "cancelled_tasks": [],
+            "deleted_models": [],
+            "chat_chunks": ["Hello", " world!"],
+            "health_loading": False,
+        }
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def _send_json(self, code, payload):
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _check_auth(self):
+                expected = state["api_key"]
+                if not expected:
+                    return True
+                if self.headers.get("Authorization") != f"Bearer {expected}":
+                    self._send_json(401, {"detail": "Admin authentication required"})
+                    return False
+                return True
+
+            def _read_json(self):
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                if length <= 0:
+                    return {}
+                return json.loads(self.rfile.read(length).decode("utf-8"))
+
+            def do_GET(self):
+                state["requests"].append(("GET", self.path, self.headers.get("Authorization")))
+                if self.path == "/health":
+                    if state["health_loading"]:
+                        self._send_json(503, {"status": "loading"})
+                    else:
+                        self._send_json(200, {"status": "ok"})
+                    return
+                if not self._check_auth():
+                    return
+                if self.path == "/admin/api/models":
+                    self._send_json(
+                        200,
+                        {
+                            "models": [
+                                {
+                                    "id": "Qwen3-8B-4bit",
+                                    "model_format": "mlx",
+                                    "estimated_size": 4_500_000_000,
+                                    "estimated_size_formatted": "4.19GB",
+                                    "actual_size": 4_600_000_000,
+                                    "actual_size_formatted": "4.28GB",
+                                    "loaded": True,
+                                    "is_loading": False,
+                                    "pinned": False,
+                                },
+                                {
+                                    "id": "Llama-3-8B",
+                                    "model_format": "gguf",
+                                    "estimated_size": 5_000_000_000,
+                                    "estimated_size_formatted": "4.66GB",
+                                    "actual_size": 0,
+                                    "actual_size_formatted": None,
+                                    "loaded": False,
+                                    "is_loading": False,
+                                    "pinned": False,
+                                },
+                            ]
+                        },
+                    )
+                    return
+                if self.path == "/admin/api/activity":
+                    self._send_json(
+                        200,
+                        {
+                            "active_models": {
+                                "models": [
+                                    {
+                                        "id": "Qwen3-8B-4bit",
+                                        "is_loading": False,
+                                        "actual_size_formatted": "4.28GB",
+                                        "estimated_size_formatted": "4.19GB",
+                                        "active_requests": 2,
+                                        "waiting_requests": 1,
+                                    }
+                                ],
+                                "model_memory_used": 4 * 1024**3,
+                                "model_memory_max": 16 * 1024**3,
+                                "total_active_requests": 2,
+                                "total_waiting_requests": 1,
+                            }
+                        },
+                    )
+                    return
+                if self.path in ("/admin/api/hf/tasks", "/admin/api/ms/tasks"):
+                    seq = state["pull_status_sequence"]
+                    idx = min(state["pull_polls"], len(seq) - 1)
+                    state["pull_polls"] += 1
+                    self._send_json(200, {"tasks": [seq[idx]]})
+                    return
+                self._send_json(404, {"detail": "Not found"})
+
+            def do_POST(self):
+                body = self._read_json()
+                state["requests"].append(("POST", self.path, body))
+                if not self._check_auth():
+                    return
+                if self.path in ("/admin/api/hf/download", "/admin/api/ms/download"):
+                    task = state["pull_status_sequence"][0]
+                    self._send_json(200, {"success": True, "task": task})
+                    return
+                if self.path.startswith(("/admin/api/hf/cancel/", "/admin/api/ms/cancel/")):
+                    task_id = self.path.rsplit("/", 1)[-1]
+                    state["cancelled_tasks"].append(task_id)
+                    self._send_json(200, {"success": True})
+                    return
+                if self.path.startswith("/admin/api/models/") and self.path.endswith("/load"):
+                    if state["load_error"] is not None:
+                        code, detail = state["load_error"]
+                        self._send_json(code, {"detail": detail})
+                        return
+                    self._send_json(200, {"status": "ok", "message": "Loaded model"})
+                    return
+                if self.path.startswith("/admin/api/models/") and self.path.endswith("/unload"):
+                    if state["unload_queued"]:
+                        self._send_json(
+                            202,
+                            {"status": "unloading", "message": "Aborting active requests before unloading"},
+                        )
+                        return
+                    self._send_json(200, {"status": "ok", "message": "Unloaded model"})
+                    return
+                if self.path == "/v1/chat/completions":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    self.wfile.write(b": keep-alive\n\n")
+                    for chunk in state["chat_chunks"]:
+                        event = {"choices": [{"delta": {"content": chunk}}]}
+                        self.wfile.write(f"data: {json.dumps(event)}\n\n".encode())
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                    return
+                self._send_json(404, {"detail": "Not found"})
+
+            def do_DELETE(self):
+                state["requests"].append(("DELETE", self.path, self.headers.get("Authorization")))
+                if not self._check_auth():
+                    return
+                if self.path.startswith("/admin/api/hf/models/"):
+                    model_name = self.path.split("/admin/api/hf/models/", 1)[1]
+                    state["deleted_models"].append(model_name)
+                    self._send_json(200, {"success": True, "message": f"Model '{model_name}' deleted"})
+                    return
+                self._send_json(404, {"detail": "Model not found"})
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield port, state
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_ls_table_and_json(self, mock_server, capsys):
+        from omlx.cli_models import ls_command
+
+        port, _ = mock_server
+        args = SimpleNamespace(host="127.0.0.1", port=port, api_key="test-secret-key", json=False)
+        assert ls_command(args) == 0
+        out = capsys.readouterr().out
+        assert "Qwen3-8B-4bit" in out
+        assert "4.28GB" in out
+        assert "loaded" in out
+        assert "Llama-3-8B" in out
+        assert "unloaded" in out
+
+        args_json = SimpleNamespace(host="127.0.0.1", port=port, api_key="test-secret-key", json=True)
+        assert ls_command(args_json) == 0
+        parsed = json.loads(capsys.readouterr().out)
+        assert len(parsed["models"]) == 2
+        assert parsed["models"][0]["id"] == "Qwen3-8B-4bit"
+
+    def test_ls_succeeds_when_health_reports_loading_503(self, mock_server, capsys):
+        from omlx.cli_models import CLIModelClient, ls_command
+
+        port, state = mock_server
+        state["health_loading"] = True
+
+        client = CLIModelClient(f"http://127.0.0.1:{port}", api_key="test-secret-key")
+        assert client.check_health() == {"status": "loading"}
+
+        args = SimpleNamespace(host="127.0.0.1", port=port, api_key="test-secret-key", json=False)
+        assert ls_command(args) == 0
+        out = capsys.readouterr().out
+        assert "Qwen3-8B-4bit" in out
+        assert "Llama-3-8B" in out
+
+    def test_ps_table_and_json(self, mock_server, capsys):
+        from omlx.cli_models import ps_command
+
+        port, _ = mock_server
+        args = SimpleNamespace(host="127.0.0.1", port=port, api_key="test-secret-key", json=False)
+        assert ps_command(args) == 0
+        out = capsys.readouterr().out
+        assert "Qwen3-8B-4bit" in out
+        assert "4.00GB / 16.00GB" in out
+        assert "Active requests: 2" in out
+
+        args_json = SimpleNamespace(host="127.0.0.1", port=port, api_key="test-secret-key", json=True)
+        assert ps_command(args_json) == 0
+        parsed = json.loads(capsys.readouterr().out)
+        assert parsed["active_models"]["total_active_requests"] == 2
+
+    def test_load_unload_url_encoding_and_error_codes(self, mock_server, capsys):
+        from omlx.cli_models import load_command, unload_command
+
+        port, state = mock_server
+        # URL encoding of slash in model_id
+        args = SimpleNamespace(host="127.0.0.1", port=port, api_key="test-secret-key", model_id="org/my model")
+        assert load_command(args) == 0
+        assert ("POST", "/admin/api/models/org%2Fmy%20model/load", {}) in state["requests"]
+
+        # 507 Insufficient memory
+        state["load_error"] = (507, "Model too large for ceiling")
+        assert load_command(args) == 1
+        err = capsys.readouterr().err
+        assert "507" in err
+        assert "Model too large" in err
+
+        # 401 Auth error never leaks API key
+        wrong_key = "wrong-secret-999"
+        bad_auth_args = SimpleNamespace(host="127.0.0.1", port=port, api_key=wrong_key, model_id="m")
+        assert load_command(bad_auth_args) == 1
+        err = capsys.readouterr().err
+        assert "401" in err
+        assert wrong_key not in err
+
+        # 202 Queued unload returns 0 with message
+        state["unload_queued"] = True
+        assert unload_command(args) == 0
+        assert "Aborting active requests" in capsys.readouterr().out
+
+    def test_pull_hf_and_ms_and_ctrl_c_cancel(self, mock_server, capsys):
+        from omlx.cli_models import pull_command
+
+        port, state = mock_server
+        args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            repo_id="mlx-community/Qwen3-8B-4bit",
+            source="hf",
+            token="",
+        )
+        assert pull_command(args, poll_interval=0.0) == 0
+        assert "Successfully pulled mlx-community/Qwen3-8B-4bit" in capsys.readouterr().out
+
+        # ModelScope source uses /admin/api/ms/download with model_id payload
+        state["pull_polls"] = 0
+        ms_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            repo_id="Qwen/Qwen3-8B",
+            source="ms",
+            token="",
+        )
+        assert pull_command(ms_args, poll_interval=0.0) == 0
+        assert ("POST", "/admin/api/ms/download", {"model_id": "Qwen/Qwen3-8B"}) in state["requests"]
+
+        # Ctrl+C cancels download task
+        state["pull_polls"] = 0
+        state["pull_status_sequence"] = [
+            {"task_id": "t-cancel", "repo_id": "mlx-community/Qwen3-8B-4bit", "status": "downloading", "progress": 10.0, "total_size": 1000, "downloaded_size": 100},
+        ]
+        with patch("omlx.cli_models.time.sleep", side_effect=KeyboardInterrupt):
+            rc = pull_command(args, poll_interval=0.1)
+        assert rc == 130
+        assert "t-cancel" in state["cancelled_tasks"]
+        assert "cancelled" in capsys.readouterr().err.lower()
+
+    def test_rm_confirmation_and_yes_flag(self, mock_server, capsys):
+        from omlx.cli_models import rm_command
+
+        port, state = mock_server
+        # Declined confirmation does not delete
+        args = SimpleNamespace(host="127.0.0.1", port=port, api_key="test-secret-key", model_id="Qwen3-8B-4bit", yes=False)
+        with patch("builtins.input", return_value="n"):
+            assert rm_command(args) == 0
+        assert state["deleted_models"] == []
+        assert "Aborted" in capsys.readouterr().out
+
+        # --yes bypasses prompt and deletes
+        args_yes = SimpleNamespace(host="127.0.0.1", port=port, api_key="test-secret-key", model_id="Qwen3-8B-4bit", yes=True)
+        assert rm_command(args_yes) == 0
+        assert state["deleted_models"] == ["Qwen3-8B-4bit"]
+
+    def test_run_one_shot_and_interactive_repl(self, mock_server, capsys):
+        from omlx.cli_models import run_command
+
+        port, state = mock_server
+        # One-shot mode
+        args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen3-8B-4bit",
+            prompt="Say hi",
+            system="You are helpful",
+        )
+        with patch.object(sys.stdin, "isatty", return_value=True):
+            assert run_command(args) == 0
+        assert capsys.readouterr().out == "Hello world!\n"
+        chat_posts = [r[2] for r in state["requests"] if r[1] == "/v1/chat/completions"]
+        assert chat_posts[-1]["messages"] == [
+            {"role": "system", "content": "You are helpful"},
+            {"role": "user", "content": "Say hi"},
+        ]
+
+        # Interactive REPL mode with /clear and /exit
+        repl_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen3-8B-4bit",
+            prompt=None,
+            system=None,
+        )
+        inputs = iter(["first turn", "/clear", "second turn", "/exit"])
+        with (
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch("builtins.input", side_effect=lambda _: next(inputs)),
+        ):
+            assert run_command(repl_args) == 0
+        out = capsys.readouterr().out
+        assert "Conversation cleared." in out
+        chat_posts = [r[2] for r in state["requests"] if r[1] == "/v1/chat/completions"]
+        # After /clear, second turn should not include first turn history
+        assert chat_posts[-1]["messages"] == [{"role": "user", "content": "second turn"}]
+
+        # Piped stdin runs one-shot without interactive prompt
+        import io
+
+        piped_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen3-8B-4bit",
+            prompt=None,
+            system=None,
+        )
+        fake_stdin = io.StringIO("summarize this piped input\n")
+        fake_stdin.isatty = lambda: False
+        with patch.object(sys, "stdin", fake_stdin):
+            assert run_command(piped_args) == 0
+        assert capsys.readouterr().out == "Hello world!\n"
+        chat_posts = [r[2] for r in state["requests"] if r[1] == "/v1/chat/completions"]
+        assert chat_posts[-1]["messages"] == [
+            {"role": "user", "content": "summarize this piped input"}
+        ]
+
+
+class TestCLIQuantizeAndHelpOverhaul:
+    """Tests for top-level epilog examples, quantize help, validation, and progress."""
+
+    def test_main_help_examples_parse_without_error(self):
+        import re
+        import shlex
+
+        result = subprocess.run(
+            [sys.executable, "-m", "omlx.cli", "--help"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert result.returncode == 0
+        examples = [
+            line.strip()
+            for line in result.stdout.splitlines()
+            if re.match(r"^\s*omlx\s+", line)
+        ]
+        assert any("omlx serve --model-dir" in ex for ex in examples)
+        assert any("omlx quantize " in ex for ex in examples)
+
+        from omlx import cli
+
+        for example in examples:
+            tokens = shlex.split(example)[1:]
+            cmd = tokens[0]
+            with (
+                patch.object(sys, "argv", ["omlx", *tokens]),
+                patch.object(cli, "serve_command") as mock_serve,
+                patch.object(cli, "quantize_command", return_value=0) as mock_quant,
+                patch.object(cli, "launch_command") as mock_launch,
+                patch("omlx.cli_models.pull_command", return_value=0) as mock_pull,
+                patch("omlx.cli_models.ls_command", return_value=0) as mock_ls,
+                patch("omlx.cli_models.run_command", return_value=0) as mock_run,
+            ):
+                if cmd in ("quantize", "pull", "ls", "run"):
+                    with pytest.raises(SystemExit) as exc:
+                        cli.main()
+                    assert exc.value.code == 0
+                    {
+                        "quantize": mock_quant,
+                        "pull": mock_pull,
+                        "ls": mock_ls,
+                        "run": mock_run,
+                    }[cmd].assert_called_once()
+                else:
+                    cli.main()
+                    if cmd == "serve":
+                        mock_serve.assert_called_once()
+                    elif cmd == "launch":
+                        mock_launch.assert_called_once()
+
+    def test_quantize_help_plain_english_and_all_presets(self):
+        from omlx.sym_block_int import PRESET_METADATA, PRESETS
+
+        result = subprocess.run(
+            [sys.executable, "-m", "omlx.cli", "quantize", "--help"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert result.returncode == 0
+        out = result.stdout
+        for forbidden in (
+            "QuantizedLinear",
+            "SymBlockLinear",
+            "SwitchLinear",
+            "SymSwitchLinear",
+            "FWHT-128",
+        ):
+            assert forbidden not in out
+
+        for preset_name in PRESETS:
+            assert preset_name in out
+            assert PRESET_METADATA[preset_name]["description"] in out
+
+    def test_quantize_missing_directory_exits_nonzero_without_traceback(self, tmp_path):
+        from omlx.cli import quantize_command
+
+        missing = tmp_path / "does-not-exist"
+        args = argparse.Namespace(
+            model_path=str(missing),
+            output_dir=str(tmp_path / "out"),
+            preset="w6s",
+            no_hadamard=False,
+            no_mse_clip=False,
+            include_quantized=False,
+            quantize_experts=False,
+            hessian_refine=False,
+            streaming=False,
+            no_preserve_mtp=False,
+        )
+        code_result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "omlx.cli",
+                "quantize",
+                str(missing),
+                str(tmp_path / "out"),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert code_result.returncode != 0
+        assert "Traceback" not in code_result.stderr
+        assert "not found" in code_result.stderr.lower()
+        assert quantize_command(args) == 1
+
+    def test_quantize_missing_config_json_exits_nonzero_without_traceback(self, tmp_path):
+        src = tmp_path / "empty-model"
+        src.mkdir()
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "omlx.cli",
+                "quantize",
+                str(src),
+                str(tmp_path / "out"),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert result.returncode != 0
+        assert "Traceback" not in result.stderr
+        assert "config.json" in result.stderr
+
+    def test_quantize_command_emits_non_tty_progress_and_summary(self, tmp_path, capsys):
+        from omlx import sym_block_int
+        from omlx.cli import quantize_command
+
+        src = tmp_path / "src-model"
+        src.mkdir()
+        (src / "config.json").write_text('{"model_type": "llama"}\n')
+        out_dir = tmp_path / "out-model"
+
+        def _fake_quantize(src_dir, dst_dir, **kwargs):
+            cb = kwargs["progress_cb"]
+            assert callable(cb)
+            cb("loading", 5.0, "Loading source model...")
+            cb("calibrating", 25.0, "Calibration sample 1/4")
+            cb("quantizing", 60.0, "Packing auto_50 weights...")
+            cb("saving", 95.0, "Writing checkpoint shards...")
+            return {
+                "layers": {"layers.0.self_attn.q_proj": {"bits": 6}},
+                "switch_layers": {},
+                "hadamard": True,
+                "mse_clip": True,
+            }
+
+        args = argparse.Namespace(
+            model_path=str(src),
+            output_dir=str(out_dir),
+            preset="auto_50",
+            no_hadamard=False,
+            no_mse_clip=False,
+            include_quantized=False,
+            quantize_experts=False,
+            hessian_refine=False,
+            streaming=False,
+            no_preserve_mtp=False,
+        )
+        with (
+            patch.object(sym_block_int, "quantize_checkpoint", side_effect=_fake_quantize),
+            patch.object(sys.stdout, "isatty", return_value=False),
+        ):
+            rc = quantize_command(args)
+
+        assert rc == 0
+        captured = capsys.readouterr()
+        assert "\r" not in captured.out
+        assert "\x1b[" not in captured.out
+        lines = captured.out.strip().splitlines()
+        assert len(lines) == 5
+        assert "loading" in lines[0] and "5.0%" in lines[0]
+        assert "calibrating" in lines[1] and "25.0%" in lines[1]
+        assert "quantizing" in lines[2] and "60.0%" in lines[2]
+        assert "saving" in lines[3] and "95.0%" in lines[3]
+        assert lines[4].startswith("Quantized 1 linear + 0 switch layers")
+
+    @pytest.mark.parametrize(
+        "exc",
+        [
+            FileNotFoundError("missing shard"),
+            ValueError("No safetensors weights found"),
+            OSError("disk full"),
+        ],
+    )
+    def test_quantize_command_catches_expected_errors(self, tmp_path, capsys, exc):
+        from omlx import sym_block_int
+        from omlx.cli import quantize_command
+
+        src = tmp_path / "src-model"
+        src.mkdir()
+        (src / "config.json").write_text('{"model_type": "llama"}\n')
+        args = argparse.Namespace(
+            model_path=str(src),
+            output_dir=str(tmp_path / "out-model"),
+            preset="w6s",
+            no_hadamard=False,
+            no_mse_clip=False,
+            include_quantized=False,
+            quantize_experts=False,
+            hessian_refine=False,
+            streaming=False,
+            no_preserve_mtp=False,
+        )
+        with patch.object(sym_block_int, "quantize_checkpoint", side_effect=exc):
+            rc = quantize_command(args)
+        assert rc == 1
+        err = capsys.readouterr().err
+        assert "Traceback" not in err
+        assert str(exc) in err
+

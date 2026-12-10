@@ -4,10 +4,22 @@
 from __future__ import annotations
 
 import json
-from functools import lru_cache
+import threading
+from collections import OrderedDict
 from pathlib import Path
 
 from ..oqh.format import is_oqh_config
+
+_INSPECT_CACHE_MAXSIZE = 128
+_INSPECT_CACHE_LOCK = threading.Lock()
+_INSPECT_CACHE: OrderedDict[tuple[str, tuple], tuple[bool, str]] = OrderedDict()
+
+
+def clear_moe_offload_compat_cache() -> None:
+    """Clear the cached MoE offload compatibility inspection results."""
+    with _INSPECT_CACHE_LOCK:
+        _INSPECT_CACHE.clear()
+
 
 _SUPPORTED_TYPES = frozenset(
     {
@@ -29,12 +41,18 @@ _SUPPORTED_TYPES = frozenset(
 _OQH_TYPES = frozenset({"deepseek_v41"})
 
 
-def moe_offload_compatibility(model_path):
+def moe_offload_compatibility(model_path, *, parsed_config=None):
     """Return eligibility and a reason without loading any model tensors."""
     try:
         path = Path(model_path).expanduser().resolve()
         config = path / "config.json"
-        raw = json.loads(config.read_text())
+        raw = (
+            parsed_config
+            if parsed_config is not None
+            else json.loads(config.read_text())
+        )
+        if not isinstance(raw, dict):
+            return False, "Could not verify the expert checkpoint layout."
         if raw.get("model_type") not in _SUPPORTED_TYPES:
             return False, "MoE expert offload is not supported for this model type."
         if is_oqh_config(raw) and raw.get("model_type") not in _OQH_TYPES:
@@ -49,14 +67,24 @@ def moe_offload_compatibility(model_path):
         signature = tuple(
             (str(p), p.stat().st_size, p.stat().st_mtime_ns) for p in sorted(files)
         )
-        return _inspect(str(path), signature)
+        cache_key = (str(path), signature)
+        with _INSPECT_CACHE_LOCK:
+            cached = _INSPECT_CACHE.get(cache_key)
+            if cached is not None:
+                _INSPECT_CACHE.move_to_end(cache_key)
+                return cached
+        result = _inspect(str(path), raw)
+        with _INSPECT_CACHE_LOCK:
+            _INSPECT_CACHE[cache_key] = result
+            _INSPECT_CACHE.move_to_end(cache_key)
+            while len(_INSPECT_CACHE) > _INSPECT_CACHE_MAXSIZE:
+                _INSPECT_CACHE.popitem(last=False)
+        return result
     except (OSError, TypeError, ValueError, KeyError):
         return False, "Could not verify the expert checkpoint layout."
 
 
-@lru_cache(maxsize=128)
-def _inspect(path, signature):
-    raw = json.loads((Path(path) / "config.json").read_text())
+def _inspect(path, raw):
     kind = raw["model_type"]
     if kind == "deepseek_v41":
         from .deepseek_v41.moe_offload import estimate_expert_savings

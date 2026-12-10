@@ -10,6 +10,12 @@ struct LogsScreen: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            ErrorBanner(
+                message: vm.lastError,
+                onRetry: { Task { await vm.reload() } },
+                onDismiss: { vm.lastError = nil }
+            )
+
             SectionHeader(String(localized: "logs.section.title",
                                   defaultValue: "Server Logs",
                                   comment: "Section header above the log tail pane on the Logs screen"),
@@ -35,8 +41,6 @@ struct LogsScreen: View {
             .frame(minHeight: 346, idealHeight: 480, maxHeight: .infinity)
             .padding(.horizontal, 14)
             .padding(.bottom, 8)
-
-            FooterBar(error: vm.lastError)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .toolbar {

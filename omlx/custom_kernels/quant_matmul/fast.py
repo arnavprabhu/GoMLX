@@ -498,10 +498,21 @@ def sym_int_nax_available() -> bool:
     return sym_int_available() and oq_a8_available()
 
 
+def _sym_kernel_unavailable_error(kernel_name: str) -> RuntimeError:
+    """Build an actionable RuntimeError when a symmetric native Metal kernel is missing."""
+    from .. import format_kernel_recovery_hint
+
+    hint = format_kernel_recovery_hint()
+    return RuntimeError(
+        f"{kernel_name} native kernel is unavailable. "
+        f"GoMLX symmetric block-integer models require the native Metal kernels. {hint}"
+    )
+
+
 def sym_fwht_128(x: mx.array, *, stream=None) -> mx.array:
     """Orthonormal 128-point Fast Walsh-Hadamard Transform along the last axis."""
     if _ext is None or not hasattr(_ext, "sym_fwht_128"):
-        raise RuntimeError("sym_fwht_128 native kernel is unavailable")
+        raise _sym_kernel_unavailable_error("sym_fwht_128")
     return _ext.sym_fwht_128(x, **_native_stream_kwargs(stream))
 
 
@@ -513,7 +524,7 @@ def sym_a8_stage_a(
 ) -> tuple[mx.array, mx.array]:
     """Fused GS=128 Stage A returning (Qa int8 [..., K], Sa float32 [K/128, M])."""
     if _ext is None or not hasattr(_ext, "sym_a8_stage_a"):
-        raise RuntimeError("sym_a8_stage_a native kernel is unavailable")
+        raise _sym_kernel_unavailable_error("sym_a8_stage_a")
     qa, sa = _ext.sym_a8_stage_a(x, hadamard, **_native_stream_kwargs(stream))
     return qa, sa
 
@@ -530,7 +541,7 @@ def sym_qmm_t_nax(
 ) -> mx.array:
     """M5 NAX symmetric block-integer GEMM (W2N/W3N/W4S/W4N/W6S/W8S, GS=128)."""
     if _ext is None or not hasattr(_ext, "sym_qmm_t_nax"):
-        raise RuntimeError("sym_qmm_t_nax native kernel is unavailable")
+        raise _sym_kernel_unavailable_error("sym_qmm_t_nax")
     return _ext.sym_qmm_t_nax(
         qa,
         sa,
@@ -553,7 +564,7 @@ def sym_qmv(
 ) -> mx.array:
     """Symmetric A16 decode GEMV / small-M matmul (W8S/W6S/W4S, GS=128)."""
     if _ext is None or not hasattr(_ext, "sym_qmv"):
-        raise RuntimeError("sym_qmv native kernel is unavailable")
+        raise _sym_kernel_unavailable_error("sym_qmv")
     return _ext.sym_qmv(
         x, weight, scales, bits, hadamard, **_native_stream_kwargs(stream)
     )
@@ -568,7 +579,7 @@ def sym_dequant(
 ) -> mx.array:
     """Reference dequantization for packed symmetric W8S/W6S/W4S weights."""
     if _ext is None or not hasattr(_ext, "sym_dequant"):
-        raise RuntimeError("sym_dequant native kernel is unavailable")
+        raise _sym_kernel_unavailable_error("sym_dequant")
     return _ext.sym_dequant(weight, scales, bits, **_native_stream_kwargs(stream))
 
 
@@ -581,7 +592,7 @@ def sym_rmsnorm_fwht_128(
 ) -> tuple[mx.array, mx.array]:
     """Fused RMSNorm + orthonormal FWHT-128 returning ``(rot, plain)``."""
     if _ext is None or not hasattr(_ext, "sym_rmsnorm_fwht_128"):
-        raise RuntimeError("sym_rmsnorm_fwht_128 native kernel is unavailable")
+        raise _sym_kernel_unavailable_error("sym_rmsnorm_fwht_128")
     rot, plain = _ext.sym_rmsnorm_fwht_128(
         x, weight, eps, **_native_stream_kwargs(stream)
     )
@@ -598,7 +609,7 @@ def sym_rmsnorm_a8_stage_a(
 ) -> tuple[mx.array, mx.array, mx.array]:
     """Fused RMSNorm + optional FWHT-128 + INT8 Stage A returning ``(plain, qa, sa)``."""
     if _ext is None or not hasattr(_ext, "sym_rmsnorm_a8_stage_a"):
-        raise RuntimeError("sym_rmsnorm_a8_stage_a native kernel is unavailable")
+        raise _sym_kernel_unavailable_error("sym_rmsnorm_a8_stage_a")
     plain, qa, sa = _ext.sym_rmsnorm_a8_stage_a(
         x, weight, eps, hadamard, **_native_stream_kwargs(stream)
     )
@@ -617,7 +628,7 @@ def sym_gather_qmv(
 ) -> mx.array:
     """Gathered symmetric A16 GEMV for routed MoE experts (SymSwitchLinear)."""
     if _ext is None or not hasattr(_ext, "sym_gather_qmv"):
-        raise RuntimeError("sym_gather_qmv native kernel is unavailable")
+        raise _sym_kernel_unavailable_error("sym_gather_qmv")
     return _ext.sym_gather_qmv(
         x,
         weight,
@@ -637,7 +648,7 @@ def sym_moe_tile_scan(
 ) -> tuple[mx.array, mx.array]:
     """Build 32-route NAX tile schedule ``(tile_meta, tile_count)`` on GPU."""
     if _ext is None or not hasattr(_ext, "sym_moe_tile_scan"):
-        raise RuntimeError("sym_moe_tile_scan native kernel is unavailable")
+        raise _sym_kernel_unavailable_error("sym_moe_tile_scan")
     tile_meta, tile_count = _ext.sym_moe_tile_scan(
         sorted_experts, num_experts, **_native_stream_kwargs(stream)
     )
@@ -662,7 +673,7 @@ def sym_gather_qmm_nax(
 ) -> mx.array:
     """Sorted-RHS M5 NAX INT8xINT8->INT32 gathered GEMM for routed MoE experts."""
     if _ext is None or not hasattr(_ext, "sym_gather_qmm_nax"):
-        raise RuntimeError("sym_gather_qmm_nax native kernel is unavailable")
+        raise _sym_kernel_unavailable_error("sym_gather_qmm_nax")
     resolved_mode = (1 if use_order else 0) if order_mode is None else int(order_mode)
     return _ext.sym_gather_qmm_nax(
         qa,
