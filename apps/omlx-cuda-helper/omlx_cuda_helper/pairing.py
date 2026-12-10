@@ -17,6 +17,7 @@ import secrets
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from contextlib import suppress
@@ -80,12 +81,21 @@ def identity_tag(cluster_key: bytes, coordinator: dict[str, Any]) -> str:
     ).hexdigest()
 
 
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def _http(url: str, body: dict[str, Any] | None = None, timeout: float = 5.0) -> dict:
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme != "http" or not parsed.netloc:
+        raise ValueError(f"unsupported pairing URL: {url!r}")
     data = None if body is None else json.dumps(body).encode()
     request = urllib.request.Request(
         url, data=data, headers={"Content-Type": "application/json"}
     )
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    opener = urllib.request.build_opener(_NoRedirects())
+    with opener.open(request, timeout=timeout) as response:
         return json.loads(response.read(1 << 20))
 
 
