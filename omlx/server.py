@@ -96,6 +96,7 @@ from .api.anthropic_utils import (
     is_auto_mode_classifier_request,
     map_finish_reason_to_stop_reason,
     request_has_cache_control,
+    truncate_tool_result,
 )
 from .api.anthropic_web_search import maybe_handle_anthropic_web_search
 from .api.body_limit import RequestBodySizeLimitMiddleware
@@ -430,7 +431,7 @@ async def verify_api_key(
     Checks the provided Bearer token against the main API key and all sub keys.
     Also accepts the x-api-key header as a fallback (Anthropic SDK compatibility).
     """
-    if _accepts_requests_without_key():
+    if _accepts_requests_without_key() and is_local_origin(request):
         return True
     if _server_state.api_key is None:
         raise HTTPException(status_code=401, detail="API key required")
@@ -474,15 +475,6 @@ async def verify_inference_api_key(
     if allows_unauthenticated_inference():
         return True
     return await verify_api_key(request, credentials)
-
-
-async def verify_mcp_api_key(
-    request: FastAPIRequest,
-    credentials: HTTPAuthorizationCredentials = Depends(security),
-) -> bool:
-    if _accepts_requests_without_key() and not is_local_origin(request):
-        raise HTTPException(status_code=401, detail="API key required")
-    return await verify_inference_api_key(request, credentials)
 
 
 def distributed_inference_enabled() -> bool:
@@ -850,7 +842,7 @@ from .api.mcp_routes import router as mcp_router
 from .api.mcp_routes import set_mcp_manager_getter
 
 set_mcp_manager_getter(get_mcp_manager)
-app.include_router(mcp_router, dependencies=[Depends(verify_mcp_api_key)])
+app.include_router(mcp_router, dependencies=[Depends(verify_inference_api_key)])
 
 # Include web search routes (chat UI built-in web_search / fetch_url tools)
 from .api.websearch_routes import router as websearch_router
@@ -5293,6 +5285,11 @@ async def create_completion(
             f"{names} not supported on /v1/completions; use /v1/chat/completions "
             "for logprobs or drop the flag."
         )
+    if isinstance(request.prompt, list) and not request.prompt:
+        raise InvalidRequestError(
+            "prompt must not be an empty list.",
+            field="prompt",
+        )
     _require_not_quantizing()
     lease = _LLMEngineLease()
     try:
@@ -8674,17 +8671,35 @@ async def create_response(
             consolidate_system_messages=False,
             preserve_images=preserve_tool_images,
         )
-        if engine.model_type == "gpt_oss":
-            # Same history shape as extract_harmony_messages. The Harmony template
-            # can reject reasoning_content, which transformers renders as thinking.
-            for msg in messages:
-                msg.pop("reasoning_content", None)
 
         # Convert tools: flat → nested. namespace_aliases maps each expanded
         # namespace member's wire name back for the return path.
         namespace_aliases: dict = {}
         openai_tools = convert_responses_tools(request.tools, namespace_aliases)
         apply_namespace_tool_aliases(messages, namespace_aliases)
+
+        ms = get_model_settings_for_request(request.model)
+        max_tool_result_tokens = ms.max_tool_result_tokens if ms else None
+        extracted = _apply_message_extractor(engine, messages, max_tool_result_tokens)
+        if extracted is not None:
+            messages = extracted
+        else:
+            if engine.model_type == "gpt_oss":
+                # Same history shape as extract_harmony_messages. The Harmony template
+                # can reject reasoning_content, which transformers renders as thinking.
+                for msg in messages:
+                    msg.pop("reasoning_content", None)
+            if max_tool_result_tokens and engine.tokenizer:
+                for msg in messages:
+                    if (
+                        msg.get("role") == "tool"
+                        and isinstance(msg.get("content"), str)
+                        and msg["content"]
+                    ):
+                        msg["content"] = truncate_tool_result(
+                            msg["content"], max_tool_result_tokens, engine.tokenizer
+                        )
+
         if (
             getattr(engine, "is_diffusion_model", False)
             and not getattr(engine, "supports_tool_calling", False)
@@ -8696,7 +8711,6 @@ async def create_response(
                 field="tools",
             )
 
-        ms = get_model_settings_for_request(request.model)
         reasoning_parser = ms.reasoning_parser if ms else None
         effort = (
             request.reasoning.get("effort")
