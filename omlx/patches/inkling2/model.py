@@ -30,9 +30,9 @@ import numpy as np
 from mlx_lm.models.base import BaseModelArgs
 from mlx_lm.models.cache import ArraysCache, KVCache
 
-from ...custom_kernels.nax import is_nax_available
 from ...custom_kernels.quant_matmul import fast as quant_fast
 from .. import row_exact_gemv
+from .._shared_metal import nax_available
 from ..m5_gather_qmm import sorted_gather_qmm_rows
 from ..moe_routes import sort_routes
 from ..moe_verify_gather import pair_order
@@ -365,7 +365,7 @@ class ExpertProj(nn.Module):
             mx.default_device() == mx.gpu
             and self.mode == "nvfp4"
             and x.dtype == mx.bfloat16
-            and not is_nax_available()
+            and not nax_available()
             and x.shape[-1] % 32 == 0
             and self.weight.shape[-2] % 32 == 0
             and idx.size >= min_pairs

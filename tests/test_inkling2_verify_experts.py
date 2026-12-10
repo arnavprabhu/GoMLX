@@ -260,7 +260,7 @@ def test_prefill_chunks_take_the_nvfp4_kernel_with_gather_qmm_bits(
     ids=["bfloat16", "bits4", "nax"],
 )
 def test_other_prefill_chunks_keep_gather_qmm(bits, dtype, nax, monkeypatch):
-    monkeypatch.setattr(expert_mma, "is_nax_available", lambda: nax)
+    monkeypatch.setattr(expert_mma, "nax_available", lambda: nax)
     mod = _affine_experts(bits, dtype)
     x, inds, weights = _prefill_block(dtype)
     calls = _count_gathers(monkeypatch, expert_mma)

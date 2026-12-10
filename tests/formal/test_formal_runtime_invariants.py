@@ -876,7 +876,16 @@ def test_bug_03_and_inv_mem_03_watermark_ordering_and_hysteresis():
     s_pre_soft.add(cur_s >= 960, cur_s < 950)
     assert_unsat(s_pre_soft, "BUG-03-soft-unreachable")
 
-    # (b) Post-fix INV-MEM-03: validate 0 < soft_thr <= hard_thr <= 1.0 (clamp soft_thr <= hard_thr)
+    # Also verify pre-fix clamp max(1e-6, hard_thr - 0.01) inverts when 0 < hard_thr < 1e-6
+    s_pre_tiny = z3.Solver()
+    hard_tiny = z3.Real("hard_tiny")
+    soft_tiny = z3.Real("soft_tiny")
+    s_pre_tiny.add(hard_tiny > 0, hard_tiny <= 1, soft_tiny > hard_tiny)
+    clamped_pre = z3_max(z3.RealVal("1e-6"), hard_tiny - z3.RealVal("0.01"))
+    s_pre_tiny.add(clamped_pre > hard_tiny)
+    assert_sat_counterexample(s_pre_tiny, "BUG-03-tiny-hard-clamp-inversion")
+
+    # (b) Post-fix INV-MEM-03: clamp soft = min(hard, max(1e-6, hard - 0.01)) when soft > hard
     s_post = z3.Solver()
     ceil = z3.Int("ceil")
     soft_thr = z3.Real("soft_thr")
@@ -884,14 +893,20 @@ def test_bug_03_and_inv_mem_03_watermark_ordering_and_hysteresis():
     cur = z3.Int("cur")
 
     s_post.add(ceil > 0, cur >= 0, soft_thr > 0, hard_thr > 0, hard_thr <= 1)
-    eff_soft_thr = z3_min(soft_thr, hard_thr)
+    eff_soft_thr = z3.If(
+        soft_thr > hard_thr,
+        z3_min(hard_thr, z3_max(z3.RealVal("1e-6"), hard_thr - z3.RealVal("0.01"))),
+        soft_thr,
+    )
     soft = z3.ToInt(z3.ToReal(ceil) * eff_soft_thr)
     hard = z3.ToInt(z3.ToReal(ceil) * hard_thr)
 
     # State partition & hysteresis check:
-    # 1. 0 <= soft <= hard <= ceil
+    # 1. 0 < eff_soft_thr <= hard_thr <= 1 and 0 <= soft <= hard <= ceil
     # 2. If cur >= hard and soft < hard, then cur > soft (eviction loop makes progress!)
     violation = z3.Or(
+        eff_soft_thr <= 0,
+        eff_soft_thr > hard_thr,
         soft < 0,
         soft > hard,
         hard > ceil,
