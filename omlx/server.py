@@ -96,6 +96,7 @@ from .api.anthropic_utils import (
     is_auto_mode_classifier_request,
     map_finish_reason_to_stop_reason,
     request_has_cache_control,
+    truncate_tool_result,
 )
 from .api.anthropic_web_search import maybe_handle_anthropic_web_search
 from .api.body_limit import RequestBodySizeLimitMiddleware
@@ -8679,17 +8680,35 @@ async def create_response(
             consolidate_system_messages=False,
             preserve_images=preserve_tool_images,
         )
-        if engine.model_type == "gpt_oss":
-            # Same history shape as extract_harmony_messages. The Harmony template
-            # can reject reasoning_content, which transformers renders as thinking.
-            for msg in messages:
-                msg.pop("reasoning_content", None)
 
         # Convert tools: flat → nested. namespace_aliases maps each expanded
         # namespace member's wire name back for the return path.
         namespace_aliases: dict = {}
         openai_tools = convert_responses_tools(request.tools, namespace_aliases)
         apply_namespace_tool_aliases(messages, namespace_aliases)
+
+        ms = get_model_settings_for_request(request.model)
+        max_tool_result_tokens = ms.max_tool_result_tokens if ms else None
+        extracted = _apply_message_extractor(engine, messages, max_tool_result_tokens)
+        if extracted is not None:
+            messages = extracted
+        else:
+            if engine.model_type == "gpt_oss":
+                # Same history shape as extract_harmony_messages. The Harmony template
+                # can reject reasoning_content, which transformers renders as thinking.
+                for msg in messages:
+                    msg.pop("reasoning_content", None)
+            if max_tool_result_tokens and engine.tokenizer:
+                for msg in messages:
+                    if (
+                        msg.get("role") == "tool"
+                        and isinstance(msg.get("content"), str)
+                        and msg["content"]
+                    ):
+                        msg["content"] = truncate_tool_result(
+                            msg["content"], max_tool_result_tokens, engine.tokenizer
+                        )
+
         if (
             getattr(engine, "is_diffusion_model", False)
             and not getattr(engine, "supports_tool_calling", False)
@@ -8701,7 +8720,6 @@ async def create_response(
                 field="tools",
             )
 
-        ms = get_model_settings_for_request(request.model)
         reasoning_parser = ms.reasoning_parser if ms else None
         effort = (
             request.reasoning.get("effort")
