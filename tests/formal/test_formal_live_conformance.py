@@ -1877,6 +1877,129 @@ def test_live_inv_q25_v4_nonuniform_and_vq_kernels_and_monotonic_cd():
         assert ye.shape == (36, 2, 1, N)
 
 
+def test_live_inv_q26_streaming_deferred_mlx_order_invariance(tmp_path):
+    """Live conformance for INV-Q26: weight-first deferred MLX keys pack exactly once."""
+    from omlx.custom_kernels.quant_matmul import fast
+    from omlx.sym_block_int import _pack_mlx_deferred, quantize_checkpoint_streaming
+    from tests.test_sym_block_int import _write_ordered_safetensors
+
+    if not fast.sym_int_available():
+        pytest.skip("sym_int native kernels unavailable")
+
+    mx.random.seed(99)
+    w_src = mx.random.normal((128, 256)).astype(mx.float16) * 0.05
+    w_q, w_s, w_b = mx.quantize(w_src, group_size=64, bits=4, mode="affine")
+    w_lm = mx.random.normal((128, 256)).astype(mx.float16) * 0.05
+    mx.eval(w_q, w_s, w_b, w_lm)
+
+    src = tmp_path / "src_q26"
+    src.mkdir()
+    (src / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "tiny_lm",
+                "num_hidden_layers": 1,
+                "hidden_size": 256,
+                "quantization": {"group_size": 64, "bits": 4, "mode": "affine"},
+            }
+        )
+    )
+    _write_ordered_safetensors(
+        src / "model.safetensors",
+        [
+            ("layers.0.self_attn.q_proj.weight", w_q),
+            ("layers.0.self_attn.q_proj.scales", w_s),
+            ("layers.0.self_attn.q_proj.biases", w_b),
+            ("lm_head.weight", w_lm),
+        ],
+    )
+    qcfg = quantize_checkpoint_streaming(
+        src, tmp_path / "out_q26", preset="w6s", include_quantized=True, mse_clip=False
+    )
+    assert "layers.0.self_attn.q_proj" in qcfg["layers"]
+    weights = mx.load(str(tmp_path / "out_q26" / "model.safetensors"))
+    assert "layers.0.self_attn.q_proj.weight" in weights
+    assert "layers.0.self_attn.q_proj.scales" in weights
+    assert "layers.0.self_attn.q_proj.biases" not in weights
+
+    with pytest.raises(ValueError, match="missing weight"):
+        _pack_mlx_deferred(
+            "layers.0.self_attn.q_proj",
+            {"src_gs": 64, "src_bits": 4, "src_mode": "affine", "dtype": "float16"},
+            {"scales": w_s},
+            True,
+            False,
+            lambda _k, _v: None,
+        )
+
+
+def test_live_inv_q27_streaming_mtp_exclusion_before_planning():
+    """Live conformance for INV-Q27: preserve_mtp=False excludes MTP tensors from plans."""
+    from pathlib import Path
+
+    from omlx.sym_block_int import _plan_streaming_tensors
+
+    shard = Path("model.safetensors")
+    headers = {
+        "layers.0.self_attn.q_proj.weight": (shard, "BF16", [128, 256]),
+        "mtp.layers.0.mlp.gate_proj.weight": (shard, "BF16", [128, 256]),
+    }
+    config = {"num_hidden_layers": 1}
+
+    dropped = _plan_streaming_tensors(config, headers, preset="w6s", preserve_mtp=False)
+    assert "layers.0.self_attn.q_proj" in dropped
+    assert not any(key.startswith("mtp.") for key in dropped)
+
+    kept = _plan_streaming_tensors(config, headers, preset="w6s", preserve_mtp=True)
+    assert "mtp.layers.0.mlp.gate_proj" in kept
+
+
+def test_live_inv_q28_estimate_u32_logical_params_and_auto_bpw(tmp_path):
+    """Live conformance for INV-Q28: U32 weights count logical params; auto_* BPW is exact."""
+    from omlx.sym_block_int import estimate_sym_block_int
+
+    src = tmp_path / "src_q28"
+    src.mkdir()
+    w_q = mx.zeros((128, 32), dtype=mx.uint32)
+    w_s = mx.ones((128, 4), dtype=mx.float16)
+    w_b = mx.zeros((128, 4), dtype=mx.float16)
+    w_f = mx.zeros((128, 256), dtype=mx.bfloat16)
+    w_mtp = mx.zeros((128, 256), dtype=mx.bfloat16)
+    mx.eval(w_q, w_s, w_b, w_f, w_mtp)
+    mx.save_safetensors(
+        str(src / "model.safetensors"),
+        {
+            "layers.0.self_attn.q_proj.weight": w_f,
+            "layers.0.mlp.gate_proj.weight": w_q,
+            "layers.0.mlp.gate_proj.scales": w_s,
+            "layers.0.mlp.gate_proj.biases": w_b,
+            "mtp.layers.0.mlp.up_proj.weight": w_mtp,
+        },
+    )
+    (src / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "tiny_lm",
+                "num_hidden_layers": 1,
+                "quantization": {"group_size": 64, "bits": 4, "mode": "affine"},
+            }
+        )
+    )
+
+    est45 = estimate_sym_block_int(
+        src, preset="auto_45", include_quantized=False, preserve_mtp=False
+    )
+    assert est45["converted_tensors"] == 1
+    assert est45["estimated_size_bytes"] == 18432 + 18432
+    assert est45["effective_bpw"] == 4.5
+
+    est50 = estimate_sym_block_int(
+        src, preset="auto_50", include_quantized=True, preserve_mtp=False
+    )
+    assert est50["converted_tensors"] == 2
+    assert est50["effective_bpw"] == 5.0
+
+
 def test_live_inv_srv_01_non_diffusion_decode_speed_denominator():
     """INV-SRV-01 live: Z3-synthesized timings verify _record_generation_metrics uses gen_duration."""
     from omlx.server import _record_generation_metrics
