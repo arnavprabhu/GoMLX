@@ -555,9 +555,7 @@ def build_sections(
         and fit.tokens_per_second >= lead.tokens_per_second
     ]
     if dominant:
-        best = rank(_best_per_family(dominant + best, use_nax), use_nax)[
-            :_SECTION_SIZE
-        ]
+        best = rank(_best_per_family(dominant + best, use_nax), use_nax)[:_SECTION_SIZE]
         lead = best[0]
 
     best_by_family = {fit.family.name: fit for fit in best}
@@ -1065,7 +1063,9 @@ def _assemble_family(
             quant_family = parsed.quant_family
             nax = parsed.nax
             if row is representative and rep_is_gomlx and quant_family != "gomlx":
-                preset = str((config.get("quantization_config") or {}).get("preset") or "")
+                preset = str(
+                    (config.get("quantization_config") or {}).get("preset") or ""
+                )
                 quant_label = preset.replace("_", "-").upper()
                 quant_family = "gomlx"
                 nax = True

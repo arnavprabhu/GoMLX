@@ -1050,7 +1050,10 @@ class TestGoMLXSupport:
         m5_sections = rec.build_sections(
             families, scenarios, bandwidth_gbps=273, prefer_fp16=False, nax_capable=True
         )
-        assert m5_sections["best"][0]["repo_id"] == "arnavprabhu/Qwen4-35B-A3B-GoMLX-W8S-Q4"
+        assert (
+            m5_sections["best"][0]["repo_id"]
+            == "arnavprabhu/Qwen4-35B-A3B-GoMLX-W8S-Q4"
+        )
         assert m5_sections["best"][0]["nax_accelerated"] is True
         assert m5_sections["best"][1]["name"] == "Qwen3.6-35B-A3B"
         assert m5_sections["best"][1]["quant_format"] == "oq"
@@ -1058,7 +1061,11 @@ class TestGoMLXSupport:
 
         # On M4 (nax_capable=False), higher-download oQ build stays first and nax_accelerated is False.
         m4_sections = rec.build_sections(
-            families, scenarios, bandwidth_gbps=273, prefer_fp16=False, nax_capable=False
+            families,
+            scenarios,
+            bandwidth_gbps=273,
+            prefer_fp16=False,
+            nax_capable=False,
         )
         assert m4_sections["best"][0]["name"] == "Qwen3.6-35B-A3B"
         assert all(not row["nax_accelerated"] for row in m4_sections["best"])
@@ -1067,7 +1074,11 @@ class TestGoMLXSupport:
         monkeypatch.setattr(rec, "_gpu_cores", lambda: 20)
         monkeypatch.setattr(rec, "get_apple_gpu_generation", lambda: 0)
         monkeypatch.setattr(omlx.settings, "get_system_memory", lambda: 64 * GiB)
-        for chip, expected in (("Apple M4 Pro", False), ("Apple M5 Pro", True), ("Apple M6 Max", True)):
+        for chip, expected in (
+            ("Apple M4 Pro", False),
+            ("Apple M5 Pro", True),
+            ("Apple M6 Max", True),
+        ):
             monkeypatch.setattr(rec, "get_chip_name", lambda c=chip: c)
             assert rec.device_info()["nax_capable"] is expected
 
@@ -1136,12 +1147,23 @@ class TestGoMLXSupport:
         w6s = next(b for b in LFM3_1_7B_GOMLX.builds if b.format_label == "GoMLX W6S")
         resident = int(w6s.file_bytes * 1.05)
         tight = rec.Budget(
-            "balanced", 0, 16 * GiB, 0.92, resident + 4096 * LFM3_1_7B_GOMLX.kv_bytes_per_token
+            "balanced",
+            0,
+            16 * GiB,
+            0.92,
+            resident + 4096 * LFM3_1_7B_GOMLX.kv_bytes_per_token,
         )
         assert rec.evaluate(LFM3_1_7B_GOMLX, w6s, tight, 153) is None
         mid = rec.Budget(
-            "balanced", 0, 16 * GiB, 0.92, resident + 16384 * LFM3_1_7B_GOMLX.kv_bytes_per_token
+            "balanced",
+            0,
+            16 * GiB,
+            0.92,
+            resident + 16384 * LFM3_1_7B_GOMLX.kv_bytes_per_token,
         )
         mid_fit = rec.evaluate(LFM3_1_7B_GOMLX, w6s, mid, 153)
-        assert mid_fit is not None and mid_fit.max_context == 16384 and not mid_fit.comfortable
-
+        assert (
+            mid_fit is not None
+            and mid_fit.max_context == 16384
+            and not mid_fit.comfortable
+        )
