@@ -2153,13 +2153,17 @@ def test_bug_q7_and_inv_q26_streaming_deferred_mlx_order_invariance():
             s_has_w = in_def_w
             s_has_s = z3.BoolVal(True)
             s_has_b = in_def_b
-            s_ready = z3.And(s_has_w, s_has_s, z3.Or(z3.Not(aff), s_has_b, z3.Not(has_b)))
+            s_ready = z3.And(
+                s_has_w, s_has_s, z3.Or(z3.Not(aff), s_has_b, z3.Not(has_b))
+            )
 
             # Biases arrival
             b_has_w = in_def_w
             b_has_s = in_def_s
             b_has_b = z3.BoolVal(True)
-            b_ready = z3.And(b_has_w, b_has_s, z3.Or(z3.Not(aff), b_has_b, z3.Not(has_b)))
+            b_ready = z3.And(
+                b_has_w, b_has_s, z3.Or(z3.Not(aff), b_has_b, z3.Not(has_b))
+            )
 
             did_pack_w = z3.And(is_w, z3.Not(skip_w), w_ready)
             did_pack_s = z3.And(is_s, z3.Not(skip_sb), s_ready)
@@ -2203,9 +2207,9 @@ def test_bug_q7_and_inv_q26_streaming_deferred_mlx_order_invariance():
     s_pre.add(pre_orphan_no_w)
     m_pre = assert_sat_counterexample(s_pre, "BUG-Q7-prefix")
     # Counterexample has weight arriving before scales or biases
-    assert eval_int(m_pre, pos_w) < eval_int(m_pre, pos_s) or eval_int(m_pre, pos_w) < eval_int(
-        m_pre, pos_b
-    )
+    assert eval_int(m_pre, pos_w) < eval_int(m_pre, pos_s) or eval_int(
+        m_pre, pos_w
+    ) < eval_int(m_pre, pos_b)
 
     # (b) Post-fix INV-Q26: with packed_mlx guard, every valid arrival order & shard split
     #     packs exactly once and leaves deferred_mlx empty with zero orphaned entries.
@@ -2320,4 +2324,3 @@ def test_bug_q9_and_inv_q28_estimate_u32_logical_params_and_auto_bpw():
                 violation=violation,
                 mutated_violation=mutated_violation,
             )
-

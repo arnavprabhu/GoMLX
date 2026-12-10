@@ -2734,7 +2734,11 @@ def estimate_sym_block_int(
         quantize_experts=quantize_experts,
         preserve_mtp=preserve_mtp,
     )
-    mlx_quant = config.get("quantization") if isinstance(config.get("quantization"), dict) else None
+    mlx_quant = (
+        config.get("quantization")
+        if isinstance(config.get("quantization"), dict)
+        else None
+    )
     default_gs = int(mlx_quant.get("group_size", 64)) if mlx_quant else 64
     auto_bpw = _AUTO_BUDGET_BPW.get(preset)
     source_bytes = sum(s.stat().st_size for s in shards)
@@ -2790,7 +2794,11 @@ def estimate_sym_block_int(
                         if mlx_quant and isinstance(mlx_quant.get(pfx), dict)
                         else None
                     )
-                    src_gs = int(mod_q.get("group_size", default_gs)) if mod_q else default_gs
+                    src_gs = (
+                        int(mod_q.get("group_size", default_gs))
+                        if mod_q
+                        else default_gs
+                    )
                     if src_gs > 0:
                         logical_n = 1
                         for d in shape[:-1]:
@@ -3810,7 +3818,9 @@ def quantize_checkpoint_streaming(
                 processed == 1 or processed % 8 == 0 or processed == total_keys
             ):
                 pct = 5.0 + 88.0 * (processed / total_keys)
-                progress_cb("quantizing", pct, f"Tensor {processed}/{total_keys}: {key}")
+                progress_cb(
+                    "quantizing", pct, f"Tensor {processed}/{total_keys}: {key}"
+                )
 
             if not preserve_mtp and _is_mtp_key(key):
                 continue

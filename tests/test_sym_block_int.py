@@ -826,7 +826,11 @@ def _write_ordered_safetensors(path: Path, items: list[tuple[str, mx.array]]) ->
         else:
             raw = np.array(arr, dtype=np_dt).tobytes()
         end = offset + len(raw)
-        header[key] = {"dtype": dt_name, "shape": list(arr.shape), "data_offsets": [offset, end]}
+        header[key] = {
+            "dtype": dt_name,
+            "shape": list(arr.shape),
+            "data_offsets": [offset, end],
+        }
         blobs.append(raw)
         offset = end
     header_bytes = json.dumps(header).encode("utf-8")
@@ -983,30 +987,42 @@ def test_estimate_sym_block_int_u32_logical_params_auto_bpw_and_mtp(tmp_path):
     )
 
     # Unconverted U32 weight counts logical 128*256 elements (not 128*32 uint32 words)
-    est_no_q = estimate_sym_block_int(src, preset="auto_45", include_quantized=False, preserve_mtp=False)
+    est_no_q = estimate_sym_block_int(
+        src, preset="auto_45", include_quantized=False, preserve_mtp=False
+    )
     assert est_no_q["converted_tensors"] == 1
     # q_proj converted at auto_45 (4.50 bpw = 18432 B) + unconverted gate_proj (16384 + 1024 + 1024 = 18432 B)
     assert est_no_q["estimated_size_bytes"] == 18432 + 18432
     # Total logical params = 2 * 32768 = 65536 -> effective_bpw = 4.50
     assert est_no_q["effective_bpw"] == 4.5
 
-    est_auto50 = estimate_sym_block_int(src, preset="auto_50", include_quantized=True, preserve_mtp=False)
+    est_auto50 = estimate_sym_block_int(
+        src, preset="auto_50", include_quantized=True, preserve_mtp=False
+    )
     assert est_auto50["converted_tensors"] == 2
     assert est_auto50["effective_bpw"] == 5.0
 
-    est_keep_mtp = estimate_sym_block_int(src, preset="auto_60", include_quantized=True, preserve_mtp=True)
+    est_keep_mtp = estimate_sym_block_int(
+        src, preset="auto_60", include_quantized=True, preserve_mtp=True
+    )
     assert est_keep_mtp["converted_tensors"] == 3
     assert est_keep_mtp["effective_bpw"] == 6.0
 
     # Fallback when config omits quantization dict (default_gs = 64)
-    (src / "config.json").write_text(json.dumps({"model_type": "tiny_lm", "num_hidden_layers": 1}))
-    est_no_cfg = estimate_sym_block_int(src, preset="auto_45", include_quantized=False, preserve_mtp=False)
+    (src / "config.json").write_text(
+        json.dumps({"model_type": "tiny_lm", "num_hidden_layers": 1})
+    )
+    est_no_cfg = estimate_sym_block_int(
+        src, preset="auto_45", include_quantized=False, preserve_mtp=False
+    )
     assert est_no_cfg["effective_bpw"] == 4.5
 
     # Fallback to raw element count when U32 .weight has no .scales entry
     src_raw_u32 = tmp_path / "src_raw_u32"
     src_raw_u32.mkdir()
-    mx.save_safetensors(str(src_raw_u32 / "model.safetensors"), {"custom.table.weight": w_q})
+    mx.save_safetensors(
+        str(src_raw_u32 / "model.safetensors"), {"custom.table.weight": w_q}
+    )
     (src_raw_u32 / "config.json").write_text(json.dumps({"model_type": "tiny_lm"}))
     est_raw_u32 = estimate_sym_block_int(src_raw_u32, preset="w6s")
     assert est_raw_u32["estimated_size_bytes"] == 128 * 32 * 4
@@ -1450,4 +1466,3 @@ def test_v4_sqnr_hierarchy_w2n_w2v8_w25v4_w3n_w3v4_w4n_w5n():
     assert sqnrs[23] > sqnrs[25] + 2.5
     assert sqnrs[5] > sqnrs[14] + 5.0
     assert sqnrs[6] > sqnrs[5] + 4.0
-

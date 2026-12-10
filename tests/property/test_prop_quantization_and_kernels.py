@@ -16,7 +16,8 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 import pytest
-from hypothesis import given, settings, strategies as st
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, invariant, rule
 
 from omlx import oq
@@ -51,7 +52,6 @@ from omlx.sym_block_int import (
     pack_sym_weights,
     quantize_checkpoint_streaming,
 )
-
 
 # ---------------------------------------------------------------------------
 # Family 8.1: oQ/oQh/SymBlock Quantization Plan, Sanitization & MTP Merge
@@ -686,7 +686,11 @@ def _write_ordered_safetensors(path: Path, items: list[tuple[str, mx.array]]) ->
         else:
             raw = np.array(arr, dtype=np_dt).tobytes()
         end = offset + len(raw)
-        header[key] = {"dtype": dt_name, "shape": list(arr.shape), "data_offsets": [offset, end]}
+        header[key] = {
+            "dtype": dt_name,
+            "shape": list(arr.shape),
+            "data_offsets": [offset, end],
+        }
         blobs.append(raw)
         offset = end
     header_bytes = json.dumps(header).encode("utf-8")
@@ -710,7 +714,9 @@ class StreamingQuantizerStateMachine(RuleBasedStateMachine):
         w_float = mx.random.normal((128, 256)).astype(mx.bfloat16) * 0.05
         # MLX affine 4-bit quantized layer (plannable 128x256, gs=64)
         w_aff_src = mx.random.normal((128, 256)).astype(mx.float16) * 0.05
-        w_aff_q, w_aff_s, w_aff_b = mx.quantize(w_aff_src, group_size=64, bits=4, mode="affine")
+        w_aff_q, w_aff_s, w_aff_b = mx.quantize(
+            w_aff_src, group_size=64, bits=4, mode="affine"
+        )
         # Plannable MTP layer (128x256) and unplannable MTP layer (64x64)
         w_mtp_plan = mx.random.normal((128, 256)).astype(mx.bfloat16) * 0.05
         w_mtp_small = mx.random.normal((64, 64)).astype(mx.bfloat16) * 0.05
@@ -739,7 +745,9 @@ class StreamingQuantizerStateMachine(RuleBasedStateMachine):
         self.preserve_mtp: bool = True
         self.include_quantized: bool = True
         self.preset: str = "w6s"
-        self._ref_cache: dict[tuple[str, bool, bool], tuple[dict[str, object], dict[str, mx.array]]] = {}
+        self._ref_cache: dict[
+            tuple[str, bool, bool], tuple[dict[str, object], dict[str, mx.array]]
+        ] = {}
 
     def teardown(self) -> None:
         shutil.rmtree(self.tmp_dir, ignore_errors=True)
@@ -760,7 +768,9 @@ class StreamingQuantizerStateMachine(RuleBasedStateMachine):
 
         ordered_shard_ids = sorted(shards_by_idx.keys())
         if len(ordered_shard_ids) == 1:
-            _write_ordered_safetensors(src / "model.safetensors", shards_by_idx[ordered_shard_ids[0]])
+            _write_ordered_safetensors(
+                src / "model.safetensors", shards_by_idx[ordered_shard_ids[0]]
+            )
         else:
             weight_map: dict[str, str] = {}
             total = len(ordered_shard_ids)
@@ -777,10 +787,14 @@ class StreamingQuantizerStateMachine(RuleBasedStateMachine):
     def _load_all_weights(self, ckpt_dir: Path) -> dict[str, mx.array]:
         out: dict[str, mx.array] = {}
         for sf in sorted(ckpt_dir.glob("*.safetensors")):
-            out.update(mx.load(str(sf)))
+            loaded = mx.load(str(sf))
+            assert isinstance(loaded, dict)
+            out.update(loaded)
         return out
 
-    def _get_canonical_ref(self, preset: str, preserve_mtp: bool, include_quantized: bool):
+    def _get_canonical_ref(
+        self, preset: str, preserve_mtp: bool, include_quantized: bool
+    ):
         key = (preset, preserve_mtp, include_quantized)
         if key not in self._ref_cache:
             canon_order = sorted(self.tensors.keys())
@@ -799,15 +813,19 @@ class StreamingQuantizerStateMachine(RuleBasedStateMachine):
             self._ref_cache[key] = (qcfg, self._load_all_weights(out))
         return self._ref_cache[key]
 
-    @rule(perm=st.permutations([
-        "layers.0.self_attn.q_proj.weight",
-        "layers.0.mlp.gate_proj.weight",
-        "layers.0.mlp.gate_proj.scales",
-        "layers.0.mlp.gate_proj.biases",
-        "mtp.layers.0.mlp.up_proj.weight",
-        "language_model.mtp.fc_hidden.weight",
-        "lm_head.weight",
-    ]))
+    @rule(
+        perm=st.permutations(
+            [
+                "layers.0.self_attn.q_proj.weight",
+                "layers.0.mlp.gate_proj.weight",
+                "layers.0.mlp.gate_proj.scales",
+                "layers.0.mlp.gate_proj.biases",
+                "mtp.layers.0.mlp.up_proj.weight",
+                "language_model.mtp.fc_hidden.weight",
+                "lm_head.weight",
+            ]
+        )
+    )
     def permute_keys(self, perm: list[str]) -> None:
         self.key_order = list(perm)
 
@@ -848,15 +866,21 @@ class StreamingQuantizerStateMachine(RuleBasedStateMachine):
             include_quantized=self.include_quantized,
             preserve_mtp=self.preserve_mtp,
         )
-        expected_converted = 1 + (1 if self.include_quantized else 0) + (1 if self.preserve_mtp else 0)
+        expected_converted = (
+            1 + (1 if self.include_quantized else 0) + (1 if self.preserve_mtp else 0)
+        )
         assert est["converted_tensors"] == expected_converted
         # Logical params: q_proj(32768) + gate_proj(32768) + lm_head(32768) + optional mtp(32768 + 4096)
-        expected_params = 3 * (128 * 256) + ((128 * 256 + 64 * 64) if self.preserve_mtp else 0)
+        expected_params = 3 * (128 * 256) + (
+            (128 * 256 + 64 * 64) if self.preserve_mtp else 0
+        )
         expected_bpw = round((est["estimated_size_bytes"] * 8.0) / expected_params, 2)
         assert est["effective_bpw"] == expected_bpw
         if self.preset in _AUTO_BUDGET_BPW:
             # Verify auto_* preset uses _AUTO_BUDGET_BPW[preset] for converted layers
-            conv_bytes = expected_converted * int(round((128 * 256 * _AUTO_BUDGET_BPW[self.preset]) / 8.0))
+            conv_bytes = expected_converted * int(
+                round((128 * 256 * _AUTO_BUDGET_BPW[self.preset]) / 8.0)
+            )
             unconv_bytes = 128 * 256 * 2  # lm_head BF16
             if not self.include_quantized:
                 # U32 weight (128*32*4) + F16 scales (128*4*2) + F16 biases (128*4*2)
