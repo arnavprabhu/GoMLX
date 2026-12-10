@@ -1855,3 +1855,118 @@ class TestListGrammarParsers:
         by_value = {p["value"]: p for p in data}
         assert by_value["qwen"]["models"] == ["Qwen3"]
         assert by_value["harmony"]["models"] == ["gpt-oss"]
+
+
+class TestToolCallGrammarAlternative:
+    """Tests for combining tools with structured_outputs / response_format."""
+
+    def test_with_tool_call_alternative_shape(self):
+        from omlx.api.grammar import with_tool_call_alternative
+
+        fmt = {"type": "json_schema", "json_schema": {"type": "object"}}
+        wrapped = with_tool_call_alternative(fmt, "<tool_call>", "</tool_call>")
+        assert wrapped["type"] == "or"
+        assert wrapped["elements"][0] is fmt
+        assert wrapped["elements"][1]["type"] == "sequence"
+
+    @requires_xgrammar
+    def test_bare_or_grammar_accepts_json_and_tool_call_rejects_plain_text(self):
+        from omlx.api.grammar import with_tool_call_alternative
+
+        vocab = [
+            "<unk>",
+            "<s>",
+            "</s>",
+            "{",
+            "}",
+            '"',
+            ":",
+            "a",
+            "1",
+            " ",
+            "\n",
+            "<tool_call>",
+            "</tool_call>",
+            "x",
+            "hello",
+        ]
+        tinfo = xgr.TokenizerInfo(vocab, vocab_size=len(vocab), stop_token_ids=[2])
+        compiler = xgr.GrammarCompiler(tinfo)
+        schema_fmt = {
+            "type": "json_schema",
+            "json_schema": {
+                "type": "object",
+                "properties": {"a": {"type": "integer"}},
+                "required": ["a"],
+            },
+        }
+        or_fmt = with_tool_call_alternative(schema_fmt, "<tool_call>", "</tool_call>")
+        compiled = _compile_bare_grammar(compiler, or_fmt)
+        assert compiled is not None
+
+        def accepts(text: str) -> bool:
+            matcher = xgr.GrammarMatcher(compiled)
+            return matcher.accept_string(text) and matcher.accept_token(2)
+
+        assert accepts('{"a":1}') is True
+        assert accepts("<tool_call>x</tool_call>") is True
+        assert accepts("\n<tool_call>x</tool_call>") is True
+        assert accepts("hello") is False
+
+    def test_grammar_tool_markers_skips_separate_tool_message_parsers(self):
+        from omlx.server import _SEPARATE_TOOL_MESSAGE_PARSERS, _grammar_tool_markers
+
+        tok = SimpleNamespace(tool_call_start="<tool_call>", tool_call_end="</tool_call>")
+        engine = _make_engine(tokenizer=tok)
+        assert _grammar_tool_markers(engine, None) == ("<tool_call>", "</tool_call>")
+        assert _grammar_tool_markers(engine, "qwen_3") == ("<tool_call>", "</tool_call>")
+        for parser in _SEPARATE_TOOL_MESSAGE_PARSERS:
+            assert _grammar_tool_markers(engine, parser) is None
+
+    def test_compile_grammar_for_request_wraps_when_tools_and_markers_exist(self):
+        tok = SimpleNamespace(tool_call_start="<tool_call>", tool_call_end="</tool_call>")
+        compiler = MagicMock()
+        compiler.compile_structural_tag.return_value = "compiled-or"
+        engine = _make_engine(grammar_compiler=compiler, tokenizer=tok)
+
+        result = _compile_grammar_for_request(
+            engine,
+            response_format={"type": "json_object"},
+            tools=[{"type": "function", "function": {"name": "get_weather"}}],
+        )
+        assert result == "compiled-or"
+        tag_arg = compiler.compile_structural_tag.call_args.args[0]
+        assert tag_arg["format"]["type"] == "or"
+
+    def test_compile_grammar_for_request_degrades_response_format_when_no_markers(self):
+        tok = SimpleNamespace(tool_call_start=None, tool_call_end=None)
+        compiler = MagicMock()
+        engine = _make_engine(grammar_compiler=compiler, tokenizer=tok)
+
+        result = _compile_grammar_for_request(
+            engine,
+            response_format={"type": "json_object"},
+            tools=[{"type": "function", "function": {"name": "get_weather"}}],
+        )
+        assert result is None
+        compiler.compile_builtin_json_grammar.assert_not_called()
+
+    def test_json_instruction_for_request_allows_tools_when_present(self):
+        from omlx.api.tool_calling import build_json_system_prompt
+        from omlx.server import _json_instruction_for_request
+
+        rf = {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "weather_report",
+                "description": "Structured weather summary",
+                "schema": {"type": "object", "properties": {"city": {"type": "string"}}},
+            },
+        }
+        with_tools = _json_instruction_for_request(rf, tools=[{"type": "function"}])
+        without_tools = build_json_system_prompt(rf, tools_available=False)
+        assert with_tools is not None
+        assert "tools" in with_tools.lower()
+        assert "Structured weather summary" in with_tools
+        assert without_tools is not None
+        assert "tools" not in without_tools.lower()
