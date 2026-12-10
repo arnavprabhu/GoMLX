@@ -58,6 +58,47 @@ _ACTIVE_STATUSES = {
 }
 
 
+@dataclass(frozen=True)
+class QuantOptionDefaults:
+    """Single source of truth for quantization option defaults."""
+
+    quant_format: str = "oq"
+    oq_level: float = 4.0
+    group_size: int = 64
+    sensitivity_model_path: str = ""
+    text_only: bool = False
+    dtype: str = "bfloat16"
+    preserve_mtp: bool = False
+    auto_proxy_sensitivity: bool = True
+    enhanced: bool = False
+    imatrix_cache_path: str = ""
+    imatrix_reuse_cache: bool = True
+    imatrix_strict: bool = False
+    imatrix_num_samples: int = 128
+    imatrix_seq_length: int = 512
+    mtp_assistant_model_path: str = ""
+    preserve_ngram_table: bool = False
+    oq_hadamard: bool = False
+    sym_hadamard: bool = True
+    sym_preset: str = "w6s"
+    sym_mse_clip: bool = True
+    sym_quantize_experts: bool = False
+    sym_hessian_refine: bool = False
+    sym_include_quantized: bool = False
+
+
+QUANT_DEFAULTS = QuantOptionDefaults()
+
+
+def default_hadamard_for_format(quant_format: str) -> bool:
+    """Return the default Hadamard rotation setting for a quantization format."""
+    return (
+        QUANT_DEFAULTS.sym_hadamard
+        if quant_format == "gomlx_sym"
+        else QUANT_DEFAULTS.oq_hadamard
+    )
+
+
 @dataclass
 class QuantTask:
     """Represents a single oQ quantization task."""
@@ -79,28 +120,28 @@ class QuantTask:
     completed_at: float = 0.0
     source_size: int = 0
     output_size: int = 0
-    group_size: int = 64
-    sensitivity_model_path: str = ""
-    text_only: bool = False
-    dtype: str = "bfloat16"
-    preserve_mtp: bool = False
-    auto_proxy_sensitivity: bool = True
-    enhanced: bool = False
-    imatrix_cache_path: str = ""
-    imatrix_reuse_cache: bool = True
-    imatrix_strict: bool = False
-    imatrix_num_samples: int = 128
-    imatrix_seq_length: int = 512
-    mtp_assistant_model_path: str = ""
-    preserve_ngram_table: bool = False
-    hadamard: bool = False
+    group_size: int = QUANT_DEFAULTS.group_size
+    sensitivity_model_path: str = QUANT_DEFAULTS.sensitivity_model_path
+    text_only: bool = QUANT_DEFAULTS.text_only
+    dtype: str = QUANT_DEFAULTS.dtype
+    preserve_mtp: bool = QUANT_DEFAULTS.preserve_mtp
+    auto_proxy_sensitivity: bool = QUANT_DEFAULTS.auto_proxy_sensitivity
+    enhanced: bool = QUANT_DEFAULTS.enhanced
+    imatrix_cache_path: str = QUANT_DEFAULTS.imatrix_cache_path
+    imatrix_reuse_cache: bool = QUANT_DEFAULTS.imatrix_reuse_cache
+    imatrix_strict: bool = QUANT_DEFAULTS.imatrix_strict
+    imatrix_num_samples: int = QUANT_DEFAULTS.imatrix_num_samples
+    imatrix_seq_length: int = QUANT_DEFAULTS.imatrix_seq_length
+    mtp_assistant_model_path: str = QUANT_DEFAULTS.mtp_assistant_model_path
+    preserve_ngram_table: bool = QUANT_DEFAULTS.preserve_ngram_table
+    hadamard: bool = QUANT_DEFAULTS.oq_hadamard
     trust_remote_code: bool = False
-    quant_format: str = "oq"
+    quant_format: str = QUANT_DEFAULTS.quant_format
     sym_preset: str = ""
-    sym_mse_clip: bool = True
-    sym_quantize_experts: bool = False
-    sym_hessian_refine: bool = False
-    sym_include_quantized: bool = False
+    sym_mse_clip: bool = QUANT_DEFAULTS.sym_mse_clip
+    sym_quantize_experts: bool = QUANT_DEFAULTS.sym_quantize_experts
+    sym_hessian_refine: bool = QUANT_DEFAULTS.sym_hessian_refine
+    sym_include_quantized: bool = QUANT_DEFAULTS.sym_include_quantized
 
     @property
     def variant(self) -> str:
@@ -352,21 +393,21 @@ class OQManager:
         self,
         model_path: str,
         oq_level: float,
-        group_size: int = 64,
-        sensitivity_model_path: str = "",
-        text_only: bool = False,
-        dtype: str = "bfloat16",
-        preserve_mtp: bool = False,
-        auto_proxy_sensitivity: bool = True,
-        enhanced: bool = False,
-        imatrix_cache_path: str = "",
-        imatrix_reuse_cache: bool = True,
-        imatrix_strict: bool = False,
-        imatrix_num_samples: int = 128,
-        imatrix_seq_length: int = 512,
-        mtp_assistant_model_path: str = "",
-        preserve_ngram_table: bool = False,
-        hadamard: bool = False,
+        group_size: int = QUANT_DEFAULTS.group_size,
+        sensitivity_model_path: str = QUANT_DEFAULTS.sensitivity_model_path,
+        text_only: bool = QUANT_DEFAULTS.text_only,
+        dtype: str = QUANT_DEFAULTS.dtype,
+        preserve_mtp: bool = QUANT_DEFAULTS.preserve_mtp,
+        auto_proxy_sensitivity: bool = QUANT_DEFAULTS.auto_proxy_sensitivity,
+        enhanced: bool = QUANT_DEFAULTS.enhanced,
+        imatrix_cache_path: str = QUANT_DEFAULTS.imatrix_cache_path,
+        imatrix_reuse_cache: bool = QUANT_DEFAULTS.imatrix_reuse_cache,
+        imatrix_strict: bool = QUANT_DEFAULTS.imatrix_strict,
+        imatrix_num_samples: int = QUANT_DEFAULTS.imatrix_num_samples,
+        imatrix_seq_length: int = QUANT_DEFAULTS.imatrix_seq_length,
+        mtp_assistant_model_path: str = QUANT_DEFAULTS.mtp_assistant_model_path,
+        preserve_ngram_table: bool = QUANT_DEFAULTS.preserve_ngram_table,
+        hadamard: bool = QUANT_DEFAULTS.oq_hadamard,
         trust_remote_code: bool = False,
     ) -> QuantTask:
         """Start a quantization job.
@@ -583,13 +624,13 @@ class OQManager:
     async def start_sym_quantization(
         self,
         model_path: str,
-        preset: str = "w6s",
+        preset: str = QUANT_DEFAULTS.sym_preset,
         *,
-        hadamard: bool = True,
-        mse_clip: bool = True,
-        quantize_experts: bool = False,
-        hessian_refine: bool = False,
-        include_quantized: bool = False,
+        hadamard: bool = QUANT_DEFAULTS.sym_hadamard,
+        mse_clip: bool = QUANT_DEFAULTS.sym_mse_clip,
+        quantize_experts: bool = QUANT_DEFAULTS.sym_quantize_experts,
+        hessian_refine: bool = QUANT_DEFAULTS.sym_hessian_refine,
+        include_quantized: bool = QUANT_DEFAULTS.sym_include_quantized,
     ) -> QuantTask:
         """Start a GoMLX Symmetric Block-Integer quantization task."""
         from ..sym_block_int import _AUTO_BUDGET_BPW, PRESETS, _sym_eff_bits
@@ -805,7 +846,7 @@ class OQManager:
                         quantize_checkpoint_streaming,
                         task.model_path,
                         task.output_path,
-                        preset=task.sym_preset or "w6s",
+                        preset=task.sym_preset,
                         hadamard=task.hadamard,
                         mse_clip=task.sym_mse_clip,
                         quantize_experts=task.sym_quantize_experts,

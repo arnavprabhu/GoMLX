@@ -1372,6 +1372,62 @@ def test_web_ui_sym_presets_match_backend_presets():
     assert '<option value="w6s">' not in models_html
 
 
+@pytest.mark.asyncio
+async def test_admin_start_gomlx_sym_resolves_hadamard_default_and_override(
+    tmp_path, monkeypatch
+):
+    from omlx.admin import routes
+    from omlx.admin.oq_manager import OQManager
+
+    src_dir = tmp_path / "Tiny-Sym-Defaults"
+    src_dir.mkdir()
+    (src_dir / "config.json").write_text(
+        json.dumps({"model_type": "tiny_lm", "num_hidden_layers": 1, "hidden_size": 256})
+    )
+    (src_dir / "model.safetensors").write_bytes(b"\x00" * 16)
+
+    calls = []
+
+    def _fake_sym_quantize(model_path, output_path, **kwargs):
+        calls.append(kwargs)
+        Path(output_path).mkdir(parents=True)
+
+    monkeypatch.setattr(
+        "omlx.sym_block_int.quantize_checkpoint_streaming", _fake_sym_quantize
+    )
+
+    mgr = OQManager([str(tmp_path)])
+    monkeypatch.setattr(routes, "_oq_manager", mgr)
+
+    # Default hadamard=None resolves to True for gomlx_sym and sym_preset="w6s".
+    req_default = routes.OQStartRequest(
+        model_path=str(src_dir),
+        quant_format="gomlx_sym",
+    )
+    assert req_default.hadamard is None
+    resp_default = await routes.start_oq_quantization(req_default, is_admin=True)
+    await mgr._active_tasks[resp_default["task"]["task_id"]]
+    assert resp_default["task"]["hadamard"] is True
+    assert resp_default["task"]["sym_preset"] == "w6s"
+
+    # Explicit hadamard=False overrides the gomlx_sym default.
+    out_dir = Path(resp_default["task"]["output_path"])
+    if out_dir.exists():
+        out_dir.rmdir()
+    req_override = routes.OQStartRequest(
+        model_path=str(src_dir),
+        quant_format="gomlx_sym",
+        hadamard=False,
+    )
+    resp_override = await routes.start_oq_quantization(req_override, is_admin=True)
+    await mgr._active_tasks[resp_override["task"]["task_id"]]
+    assert resp_override["task"]["hadamard"] is False
+    assert [(c["preset"], c["hadamard"]) for c in calls] == [
+        ("w6s", True),
+        ("w6s", False),
+    ]
+
+
 def test_preset_metadata_matches_presets_and_has_no_jargon():
     from omlx.sym_block_int import _AUTO_BUDGET_BPW, PRESET_METADATA, PRESETS
 

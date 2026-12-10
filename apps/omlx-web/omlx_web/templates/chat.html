@@ -806,6 +806,8 @@
     .thinking-header {
         display: flex;
         align-items: center;
+        width: 100%;
+        text-align: left;
         padding: 0.5rem 0.75rem;
         cursor: pointer;
         font-size: 0.875rem;
@@ -814,6 +816,7 @@
         color: var(--text-secondary);
         gap: 0.5rem;
         background: var(--bg-secondary);
+        border: 0;
         border-bottom: 1px solid var(--border-faint);
     }
 
@@ -1486,18 +1489,18 @@
                 "<span x-text="chatSearchQuery"></span>"
             </div>
             <template x-for="chat in filteredChatHistory()" :key="chat.id">
-                <div @click="if (renamingChatId !== chat.id) loadChat(chat.id)"
-                    class="group flex items-center gap-2 px-3 py-1.5 rounded-lg cursor-pointer hover:bg-surface-muted mb-0.5"
+                <div class="group flex items-center gap-2 px-3 py-1.5 rounded-lg hover:bg-surface-muted mb-0.5"
                     :class="{ 'bg-surface-muted': currentChatId === chat.id }">
-                    <button type="button" x-show="isChatStreaming(chat.id)" @click.stop="stopChatStreaming(chat.id)"
+                    <button type="button" x-show="isChatStreaming(chat.id)" @click="stopChatStreaming(chat.id)"
                         class="min-w-6 min-h-6 flex items-center justify-center rounded-full flex-shrink-0 p-0 border-0 cursor-pointer hover:bg-surface-alt"
-                        title="{{ t('chat.stop_generating_tooltip') }}" aria-label="{{ t('chat.stop_generating_tooltip') }}">
+                        title="{{ t('chat.stop_generating_tooltip') }}"
+                        aria-label="{{ t('chat.stop_generating_tooltip') }}">
                         <span aria-hidden="true" class="w-2 h-2 rounded-full animate-pulse"
                             style="background: var(--timeline-accent);"></span>
                     </button>
                     <template x-if="renamingChatId === chat.id">
                         <div class="flex items-center gap-1 flex-1 min-w-0">
-                            <input x-model="renameDraft" x-ref="renameInput" @click.stop
+                            <input x-model="renameDraft" x-ref="renameInput"
                                 aria-label="{{ t('chat.rename_tooltip') }}"
                                 @keydown.enter.prevent="saveRenamedChat(chat.id)"
                                 @keydown.escape.prevent="cancelRenamingChat()"
@@ -1520,11 +1523,15 @@
                     </template>
                     <template x-if="renamingChatId !== chat.id">
                         <div class="flex items-center gap-1 flex-1 min-w-0">
-                            <i x-show="chat.pinned" data-lucide="pin" class="w-3 h-3 flex-shrink-0 mr-1"
-                                style="color: var(--timeline-accent);"></i>
-                            <span class="text-sm truncate flex-1" style="color: var(--text-primary);"
-                                :title="displayChatTitle(chat)"
-                                x-text="displayChatTitle(chat)"></span>
+                            <button type="button" @click="loadChat(chat.id)"
+                                :aria-current="currentChatId === chat.id ? 'page' : null"
+                                class="flex items-center gap-0 flex-1 min-w-0 text-left bg-transparent border-0 p-0 cursor-pointer rounded">
+                                <i x-show="chat.pinned" data-lucide="pin" class="w-3 h-3 flex-shrink-0 mr-1"
+                                    style="color: var(--timeline-accent);"></i>
+                                <span class="text-sm truncate flex-1" style="color: var(--text-primary);"
+                                    :title="displayChatTitle(chat)"
+                                    x-text="displayChatTitle(chat)"></span>
+                            </button>
                             <button type="button" @click.stop="togglePinChat(chat.id)"
                                 class="min-w-6 min-h-6 flex items-center justify-center p-1 hover:bg-surface-alt rounded transition-opacity"
                                 :class="chat.pinned ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'"
@@ -1539,7 +1546,8 @@
                                 <button type="button" @click.stop="toggleChatMenu(chat.id, $el)"
                                     class="min-w-6 min-h-6 flex items-center justify-center p-1 hover:bg-surface-alt rounded transition-opacity"
                                     :class="chatMenuId === chat.id ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'"
-                                    title="{{ t('chat.more_actions_tooltip') }}" aria-label="{{ t('chat.more_actions_tooltip') }}" :aria-expanded="chatMenuId === chat.id">
+                                    title="{{ t('chat.more_actions_tooltip') }}" aria-label="{{ t('chat.more_actions_tooltip') }}"
+                                    :aria-expanded="chatMenuId === chat.id ? 'true' : 'false'">
                                     <i data-lucide="ellipsis" class="w-3 h-3" style="color: var(--text-muted);"></i>
                                 </button>
                                 <div x-show="chatMenuId === chat.id" x-transition.opacity x-cloak
@@ -1721,7 +1729,9 @@
 {% macro thinking_bubble() -%}
 <template x-if="hasVisibleThinking(msg._thinking)">
     <div class="thinking-container mt-2">
-        <div class="thinking-header" @click="msg._thinkingOpen = !msg._thinkingOpen">
+        <button type="button" class="thinking-header"
+            :aria-expanded="msg._thinkingOpen ? 'true' : 'false'"
+            @click="msg._thinkingOpen = !msg._thinkingOpen">
             <svg aria-hidden="true" focusable="false" class="thinking-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                 <circle cx="12" cy="12" r="10" /><path d="M12 8v4M12 16h.01" />
             </svg>
@@ -1730,7 +1740,7 @@
                 viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                 <polyline points="18 15 12 9 6 15" />
             </svg>
-        </div>
+        </button>
         <div class="thinking-content markdown-content thinking-markdown"
             :class="{ collapsed: !msg._thinkingOpen }" data-math-pending="true"
             :data-math-version="msg._thinking ? String(msg._thinking.length) : '0'"
@@ -1752,8 +1762,12 @@
                                             <div class="flex flex-wrap gap-2 mb-2">
                                                 <template x-for="imgUrl in getImageUrls(msg.content)"
                                                     :key="imgUrl.substring(0, 50)">
-                                                    <img :src="imgUrl" @click="openImageModal(imgUrl)"
-                                                        class="max-w-48 max-h-48 object-cover rounded-lg cursor-pointer">
+                                                    <button type="button" @click="openImageModal(imgUrl)"
+                                                        :aria-label="window.t('chat.image_preview')"
+                                                        class="p-0 border-0 bg-transparent rounded-lg cursor-pointer block">
+                                                        <img :src="imgUrl" alt=""
+                                                            class="max-w-48 max-h-48 object-cover rounded-lg block">
+                                                    </button>
                                                 </template>
                                             </div>
                                         </template>
@@ -1932,8 +1946,12 @@
                             class="max-w-3xl">
                             <div x-show="msg._images?.length" class="my-1 flex flex-wrap gap-2">
                                 <template x-for="(imgUrl, ii) in (msg._images || [])" :key="ii">
-                                    <img :src="imgUrl" @click="openImageModal(imgUrl)"
-                                        class="max-w-48 max-h-48 object-cover rounded-lg cursor-pointer">
+                                    <button type="button" @click="openImageModal(imgUrl)"
+                                        :aria-label="window.t('chat.image_preview')"
+                                        class="p-0 border-0 bg-transparent rounded-lg cursor-pointer block">
+                                        <img :src="imgUrl" alt=""
+                                            class="max-w-48 max-h-48 object-cover rounded-lg block">
+                                    </button>
                                 </template>
                             </div>
                             <div x-show="!msg._images?.length && msg._imagesStripped"
@@ -2178,7 +2196,9 @@
                         <!-- Live thinking bubble — shown while reasoning_content is arriving -->
                         <div x-show="hasVisibleThinking(currentStream()?.streamingThinking)"
                             class="thinking-container mb-2">
-                            <div class="thinking-header" @click="toggleCurrentStreamThinking()">
+                            <button type="button" class="thinking-header"
+                                :aria-expanded="currentStream()?.streamingThinkingOpen ? 'true' : 'false'"
+                                @click="toggleCurrentStreamThinking()">
                                 <svg aria-hidden="true" focusable="false" class="thinking-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor"
                                     stroke-width="2">
                                     <circle cx="12" cy="12" r="10" />
@@ -2191,7 +2211,7 @@
                                     fill="none" stroke="currentColor" stroke-width="2">
                                     <polyline points="18 15 12 9 6 15" />
                                 </svg>
-                            </div>
+                            </button>
                             <div class="thinking-content markdown-content thinking-markdown"
                                 :class="{ collapsed: !currentStream()?.streamingThinkingOpen }" data-math-pending="true"
                                 :data-math-version="String((currentStream()?.streamingThinking || '').length)"
@@ -2212,14 +2232,19 @@
             style="width:20px;right:max(0px,calc(50% - 468px));">
             <div class="timeline-rail-line"></div>
             <template x-for="dot in timelineDots" :key="dot.index">
-                <div class="absolute left-1/2 -translate-x-1/2 -translate-y-1/2 pointer-events-auto cursor-pointer"
+                <button type="button"
+                    class="absolute left-1/2 -translate-x-1/2 -translate-y-1/2 pointer-events-auto cursor-pointer bg-transparent border-0 p-0"
                     :style="'top:' + dot.topPx + 'px;width:9px;height:9px;display:flex;align-items:center;justify-content:center;border-radius:50%;'"
+                    :aria-label="(getTextContent(messages[dot.index]?.content)?.slice(0, 60) || ('Message ' + (dot.index + 1)))"
+                    :aria-pressed="timelineActive === dot.index ? 'true' : 'false'"
                     @mouseenter="showDotTooltip($event, messages[dot.index], dot.index)"
                     @mouseleave="hideDotTooltip()"
+                    @focus="showDotTooltip($event, messages[dot.index], dot.index)"
+                    @blur="hideDotTooltip()"
                     @click="scrollToMessage(dot.index)">
                     <span class="timeline-dot"
                         :class="timelineActive === dot.index ? 'timeline-dot-active' : ''"></span>
-                </div>
+                </button>
             </template>
         </div>
     </div>
@@ -2693,22 +2718,27 @@
                         <div>
                             <!-- Normal row -->
                             <template x-if="!(editingPromptProfileName && activePromptProfile === p.name)">
-                                <div @click="selectPromptProfile(p.name)"
-                                    class="flex items-center gap-2 px-3 py-2 rounded-lg cursor-pointer group transition-colors"
+                                <div class="flex items-center gap-2 px-3 py-2 rounded-lg group transition-colors"
                                     :class="activePromptProfile === p.name ? 'bg-surface-muted' : 'hover:bg-surface-muted'">
-                                    <span class="w-2 h-2 rounded-full flex-shrink-0"
-                                        :class="activePromptProfile === p.name ? 'bg-blue-500' : 'border border-line'"></span>
-                                    <span class="flex-1 text-xs font-medium truncate"
-                                        style="color: var(--text-primary);" x-text="profileLabel(p.name)"></span>
+                                    <button type="button" @click="selectPromptProfile(p.name)"
+                                        :aria-pressed="activePromptProfile === p.name ? 'true' : 'false'"
+                                        class="flex items-center gap-2 flex-1 min-w-0 text-left bg-transparent border-0 p-0 cursor-pointer rounded">
+                                        <span class="w-2 h-2 rounded-full flex-shrink-0"
+                                            :class="activePromptProfile === p.name ? 'bg-blue-500' : 'border border-line'"></span>
+                                        <span class="flex-1 text-xs font-medium truncate"
+                                            style="color: var(--text-primary);" x-text="profileLabel(p.name)"></span>
+                                    </button>
                                     <div class="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity"
                                         :class="{'!opacity-100': activePromptProfile === p.name}">
                                         <button type="button" x-show="p.name !== 'System Default'" @click.stop="startRenamingPromptProfile()"
-                                            class="p-1 rounded hover:bg-surface-alt transition-colors" title="{{ t('chat.profile_rename_tooltip') }}" aria-label="{{ t('chat.profile_rename_tooltip') }}">
+                                            class="p-1 rounded hover:bg-surface-alt transition-colors" title="{{ t('chat.profile_rename_tooltip') }}"
+                                            aria-label="{{ t('chat.profile_rename_tooltip') }}">
                                             <i data-lucide="pencil" class="w-3 h-3" style="color: var(--text-tertiary);"></i>
                                         </button>
                                         <template x-if="profileDeleteConfirm !== p.name && p.name !== 'System Default'">
                                             <button type="button" @click.stop="profileDeleteConfirm = p.name"
-                                                class="p-1 rounded hover:bg-red-50 transition-colors" title="{{ t('chat.profile_delete_tooltip') }}" aria-label="{{ t('chat.profile_delete_tooltip') }}">
+                                                class="p-1 rounded hover:bg-red-50 transition-colors" title="{{ t('chat.profile_delete_tooltip') }}"
+                                                aria-label="{{ t('chat.profile_delete_tooltip') }}">
                                                 <i data-lucide="trash-2" class="w-3 h-3 text-danger"></i>
                                             </button>
                                         </template>
@@ -2757,13 +2787,14 @@
                     </template>
                 </div>
                 <!-- Custom Parameters: per-chat values with no saved profile -->
-                <div @click="selectProfileOption('__custom__')"
-                    class="flex items-center gap-2 px-3 py-2 rounded-lg cursor-pointer transition-colors"
+                <button type="button" @click="selectProfileOption('__custom__')"
+                    :aria-pressed="!activePromptProfile ? 'true' : 'false'"
+                    class="w-full text-left bg-transparent border-0 flex items-center gap-2 px-3 py-2 rounded-lg cursor-pointer transition-colors"
                     :class="!activePromptProfile ? 'bg-surface-muted' : 'hover:bg-surface-muted'">
                     <span class="w-2 h-2 rounded-full flex-shrink-0"
                         :class="!activePromptProfile ? 'bg-blue-500' : 'border border-line'"></span>
                     <span class="flex-1 text-xs font-medium truncate" style="color: var(--text-primary);">{{ t('chat.profile_custom') }}</span>
-                </div>
+                </button>
                 <!-- Add Profile button -->
                 <button @click="addNewPromptProfile()"
                     class="w-full flex items-center gap-2 px-3 py-2 mt-2 rounded-lg text-xs transition-colors hover:bg-surface-muted"
@@ -8321,7 +8352,7 @@
 
         return `
                     <div class="thinking-container">
-                        <div class="thinking-header" onclick="document.getElementById('thinking-content-${uniqueId}').classList.toggle('collapsed'); document.getElementById('thinking-toggle-${uniqueId}').classList.toggle('collapsed');">
+                        <button type="button" class="thinking-header" aria-expanded="false" onclick="const c = document.getElementById('thinking-content-${uniqueId}'); c.classList.toggle('collapsed'); document.getElementById('thinking-toggle-${uniqueId}').classList.toggle('collapsed'); this.setAttribute('aria-expanded', String(!c.classList.contains('collapsed')));">
                             <svg aria-hidden="true" focusable="false" class="thinking-icon" viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
                                 <circle cx="10" cy="10" r="9" stroke="currentColor" stroke-width="1.5"/>
                                 <path d="M10 6v4l2.5 2.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
@@ -8330,7 +8361,7 @@
                             <svg aria-hidden="true" focusable="false" class="thinking-toggle" id="thinking-toggle-${uniqueId}" viewBox="0 0 10 6" fill="none" xmlns="http://www.w3.org/2000/svg">
                                 <path d="M1 1l4 4 4-4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
                             </svg>
-                        </div>
+                        </button>
                         <div class="thinking-content collapsed" id="thinking-content-${uniqueId}">
                             ${DOMPurify.sanitize(marked.parse(content))}
                         </div>
@@ -8403,7 +8434,7 @@
 
                     html += `
                             <div class="thinking-container" id="streaming-thinking-container">
-                                <div class="thinking-header" onclick="document.getElementById('thinking-content-${streamThinkId}').classList.toggle('collapsed'); document.getElementById('thinking-toggle-${streamThinkId}').classList.toggle('collapsed');">
+                                <button type="button" class="thinking-header" aria-expanded="false" onclick="const c = document.getElementById('thinking-content-${streamThinkId}'); c.classList.toggle('collapsed'); document.getElementById('thinking-toggle-${streamThinkId}').classList.toggle('collapsed'); this.setAttribute('aria-expanded', String(!c.classList.contains('collapsed')));">
                                     <svg aria-hidden="true" focusable="false" class="thinking-icon" viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
                                         <circle cx="10" cy="10" r="9" stroke="currentColor" stroke-width="1.5"/>
                                         <path d="M10 6v4l2.5 2.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
@@ -8412,7 +8443,7 @@
                                     <svg aria-hidden="true" focusable="false" class="thinking-toggle collapsed" id="thinking-toggle-${streamThinkId}" viewBox="0 0 10 6" fill="none" xmlns="http://www.w3.org/2000/svg">
                                         <path d="M1 1l4 4 4-4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
                                     </svg>
-                                </div>
+                                </button>
                                 <div class="thinking-content collapsed" id="thinking-content-${streamThinkId}" style="white-space: pre-wrap;">
                                     ${this.escapeHtml(thinkingContent)}
                                 </div>
