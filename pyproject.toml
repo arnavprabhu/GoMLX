@@ -52,7 +52,7 @@ dependencies = [
     # mlx-vlm custom processors bypass HF AutoProcessor, so torch is not required
     # The mlx-lm pin above includes the NewlineTokenizer registration fix
     # required by transformers 5.13+. mlx-vlm requires the 5.14 processor API.
-    "transformers>=5.25.0,<5.26",
+    "transformers>=5.25.0,<5.27",
     # transformers 5.x's tokenization_mistral_common module imports
     # ReasoningEffort from mistral_common (added in 1.10). The audio extras
     # transitively pull mistral-common via mlx-audio[stt], which historically
@@ -277,17 +277,21 @@ override-dependencies = [
 [tool.black]
 line-length = 88
 target-version = ["py311", "py312", "py313"]
+extend-exclude = "^/omlx/patches/[^/]+/vendor/"
 
 [tool.ruff]
 line-length = 88
-select = ["E", "F", "W", "I", "N", "UP", "B", "SIM"]
-ignore = ["E501", "B905"]
 # Only upstream-derived mlx-vlm model files remain under patches/*/vendor;
 # GoMLX-authored kernel and sparse-attention modules live outside vendor/ and are linted.
 extend-exclude = ["omlx/patches/*/vendor"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "N", "UP", "B", "SIM"]
+ignore = ["E501", "B905"]
 
 [tool.mypy]
 python_version = "3.11"
 warn_return_any = true
 warn_unused_configs = true
 ignore_missing_imports = true
+exclude = ["^omlx/patches/[^/]+/vendor/"]

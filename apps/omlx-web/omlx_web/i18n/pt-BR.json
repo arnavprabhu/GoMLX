@@ -2600,5 +2600,8 @@
   "acc_bench.progress.cancelled": "Accuracy benchmark cancelled",
   "chat.messages_log_label": "Chat messages",
   "chat.status.completed": "Response completed",
-  "chat.status.stopped": "Response stopped"
+  "chat.status.stopped": "Response stopped",
+  "a11y.skip_to_main": "Ir para o conteúdo principal",
+  "navbar.primary_nav_label": "Navegação principal",
+  "chat.sidebar_nav_label": "Histórico de conversas"
 }

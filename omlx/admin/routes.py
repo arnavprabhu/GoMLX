@@ -175,7 +175,6 @@ from .benchmark import (
     _sanitize_upload_error,
     _upload_model_name,
 )
-from .benchmark import get_active_run as get_active_throughput_run
 from .benchmark import get_queue as get_throughput_queue
 from .hf_downloader import MODEL_FORMATS, _is_repo_id
 from .recipe import (
@@ -7325,7 +7324,6 @@ async def get_server_activity(is_admin: bool = Depends(require_admin)):
 
 def _build_active_models_data() -> dict:
     """Build active models status for the dashboard Active Models card."""
-    from ..model_discovery import format_size
     from ..prefill_progress import get_prefill_tracker
 
     engine_pool = _get_engine_pool()
