@@ -42,6 +42,7 @@
         </div>
         <select x-model="selectedStatsModel"
                 @change="loadStats()"
+                aria-label="{{ t('usage.model') }}"
                 class="px-3 py-1.5 text-xs font-medium border border-neutral-200 rounded-lg bg-white focus:ring-2 focus:ring-neutral-900 focus:border-neutral-900 transition-all">
             <option value="">{{ t('status.filter_all_models') }}</option>
             <template x-for="m in llmModels" :key="m.id">

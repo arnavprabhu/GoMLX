@@ -22,10 +22,15 @@ struct NetworkScreen: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            ErrorBanner(
+                message: vm.lastError,
+                onRetry: { Task { await vm.load(client: services.client) } },
+                onDismiss: { vm.lastError = nil }
+            )
             ProxiesSection(vm: vm)
             TLSSection(vm: vm)
 
-            FooterBar(error: vm.lastError) {
+            FooterBar {
                 Button(String(localized: "settings.button.reset_defaults",
                               defaultValue: "Reset Defaults",
                               comment: "Fill this screen with defaults before applying")) {

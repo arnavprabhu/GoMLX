@@ -39,6 +39,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var welcomeController: WelcomeWindowController?
     private var welcomeCloseObserver: NSObjectProtocol?
+    private var welcomeOpenedAppView: Bool = false
 
     /// Set true by `requestQuit()` to permit a real terminate. Cmd-Q / Dock
     /// Quit / "Quit oMLX" from the application menu all route through
@@ -183,6 +184,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             object: UserDefaults.standard
         )
         services.relaunchApp = { [weak self] in self?.relaunch() }
+        services.openWelcome = { [weak self] in self?.presentWelcome() }
         services.updates.setTerminateForUpdate { [weak self] in
             if let self {
                 self.requestQuit()
@@ -482,12 +484,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Welcome wizard
 
     private func presentWelcome() {
-        // First-run only — once `<basePath>/settings.json` exists,
-        // `applicationDidFinishLaunching` takes the returning-user path and
-        // this is never reached again.
+        if let existing = welcomeController {
+            existing.show()
+            return
+        }
+        welcomeOpenedAppView = false
+
         let controller = WelcomeWindowController(
             services: services,
             server: server,
+            openAppView: { [weak self] in
+                guard let self else { return }
+                self.welcomeOpenedAppView = true
+                self.presentAppView()
+            },
             didFinish: { [weak self] _, finishedServer in
                 // The wizard returns the spawned ServerProcess. Adopt it so
                 // applicationWillTerminate can clean up correctly.
@@ -526,20 +536,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         welcomeController = nil
 
-        // Close before Start Server is cancellation: no menubar, no settings,
-        // no base directory. Quit completely so relaunch shows Welcome again.
+        let openedApp = welcomeOpenedAppView
+        welcomeOpenedAppView = false
+
+        // Closing before Start Server opens the native app in an unconfigured
+        // state with a setup banner instead of terminating the app.
         guard server != nil else {
-            explicitQuitRequested = true
-            NSApp.terminate(nil)
+            if menubar == nil {
+                self.menubar = makeMenubar(server: nil, config: services.config)
+            }
+            presentAppView()
             return
         }
 
         // The wizard spawned the server itself. Rebuild the menubar with the
-        // running server state and switch to menubar-only mode.
+        // running server state; only drop to accessory mode if the user did
+        // not ask to open the native AppView window.
         if let server, menubar != nil {
             self.menubar = makeMenubar(server: server, config: services.config)
         }
-        scheduleAccessoryPolicyFlip()
+        if !openedApp {
+            scheduleAccessoryPolicyFlip()
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
