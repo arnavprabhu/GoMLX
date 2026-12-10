@@ -14,7 +14,7 @@ from hypothesis.stateful import RuleBasedStateMachine, invariant, rule
 
 from omlx import process_memory_enforcer as pme
 from omlx import settings as omlx_settings
-from omlx.engine_pool import EnginePool
+from omlx.engine_pool import EngineEntry, EnginePool
 from omlx.memory_monitor import (
     MemoryMonitor,
     _DeepSeekV41PrefillMemoryProfile,
@@ -40,20 +40,22 @@ from omlx.process_memory_enforcer import (
     total_ram_gb=st.integers(min_value=16, max_value=512),
     tier=st.sampled_from(["safe", "balanced", "aggressive", "custom"]),
     custom_gb=st.floats(min_value=4.0, max_value=512.0, allow_nan=False, allow_infinity=False),
-    use_overrides=st.booleans(),
-    soft_frac=st.floats(min_value=0.1, max_value=0.9, allow_nan=False, allow_infinity=False),
-    hard_delta=st.floats(min_value=0.01, max_value=0.2, allow_nan=False, allow_infinity=False),
+    use_soft_override=st.booleans(),
+    use_hard_override=st.booleans(),
+    soft_frac=st.floats(min_value=0.05, max_value=0.99, allow_nan=False, allow_infinity=False),
+    hard_frac=st.floats(min_value=0.05, max_value=0.99, allow_nan=False, allow_infinity=False),
 )
 def test_tier_reserve_bytes_and_ceilings_monotonic_bounds(
     total_ram_gb: int,
     tier: str,
     custom_gb: float,
-    use_overrides: bool,
+    use_soft_override: bool,
+    use_hard_override: bool,
     soft_frac: float,
-    hard_delta: float,
+    hard_frac: float,
 ) -> None:
-    soft_override = soft_frac if use_overrides else None
-    hard_override = min(0.99, soft_frac + hard_delta) if use_overrides else None
+    soft_override = soft_frac if use_soft_override else None
+    hard_override = hard_frac if use_hard_override else None
     total_ram = total_ram_gb * 1024**3
     r_safe = tier_reserve_bytes("safe", total_ram)
     r_bal = tier_reserve_bytes("balanced", total_ram)
@@ -96,6 +98,7 @@ def test_tier_reserve_bytes_and_ceilings_monotonic_bounds(
 
     assert final_c > 0
     assert final_c <= metal_cap_sim + 512 * 1024**2
+    assert 0 < enforcer._soft_threshold <= enforcer._hard_threshold <= 1.0
     assert 0 < soft_b <= hard_b <= final_c
     assert abort_b >= final_c
 
@@ -117,13 +120,33 @@ class MemoryEnforcerPressureStateMachine(RuleBasedStateMachine):
         self.usage_bytes = 10 * 1024**3
         self.hot_bytes = 0
         self.pool_bytes = 0
+        self.reclaim_available = False
 
         pool = EnginePool()
+        dummy_scheduler = SimpleNamespace(
+            set_memory_limit=lambda *args, **kwargs: None,
+            request_idle_reclaim=lambda: None,
+            adjust_store_cache_cap=lambda *args, **kwargs: None,
+        )
+        pool._entries["pinned-model"] = EngineEntry(
+            model_id="pinned-model",
+            model_path="/tmp/fake/pinned-model",
+            model_type="llm",
+            engine_type="batched",
+            estimated_size=1024**3,
+            engine=SimpleNamespace(scheduler=dummy_scheduler),
+            is_pinned=True,
+            last_access=1.0,
+        )
         self.enforcer = ProcessMemoryEnforcer(
             engine_pool=pool,
             memory_guard_tier="balanced",
         )
+        self.enforcer._running = True
         self.ceiling = self.enforcer.get_final_ceiling()
+        self.abort_limit = self.enforcer._get_abort_limit_bytes()
+        self.enforcer._get_hard_limit_bytes = lambda: self.ceiling
+        self.enforcer._get_abort_limit_bytes = lambda: self.abort_limit
         self.enforcer._current_usage_bytes = lambda: self.usage_bytes
         self.enforcer._hot_cache_used_bytes = lambda: self.hot_bytes
         self.enforcer._pool_bytes = lambda: self.pool_bytes
@@ -138,7 +161,7 @@ class MemoryEnforcerPressureStateMachine(RuleBasedStateMachine):
 
         def _sched_reclaim(freed_hot: int, relieves: bool = False) -> int:
             self.reclaimed_sched += max(0, freed_hot)
-            return 0
+            return 1 if self.reclaim_available else 0
 
         async def _abort() -> int:
             self.aborted = True
@@ -153,27 +176,60 @@ class MemoryEnforcerPressureStateMachine(RuleBasedStateMachine):
         self._loop.close()
 
     @rule(
-        usage_ratio=st.floats(min_value=0.1, max_value=1.25, allow_nan=False, allow_infinity=False),
+        usage_ratio=st.floats(min_value=0.1, max_value=1.5, allow_nan=False, allow_infinity=False),
         hot_ratio=st.floats(min_value=0.0, max_value=0.5, allow_nan=False, allow_infinity=False),
         pool_ratio=st.floats(min_value=0.0, max_value=0.3, allow_nan=False, allow_infinity=False),
+        reclaim_available=st.booleans(),
     )
-    def step_pressure(self, usage_ratio: float, hot_ratio: float, pool_ratio: float) -> None:
+    def step_pressure(
+        self,
+        usage_ratio: float,
+        hot_ratio: float,
+        pool_ratio: float,
+        reclaim_available: bool,
+    ) -> None:
         self.aborted = False
+        self.reclaim_available = reclaim_available
         self.usage_bytes = int(self.ceiling * usage_ratio)
         self.hot_bytes = min(self.usage_bytes, int(self.ceiling * hot_ratio))
         self.pool_bytes = min(self.usage_bytes - self.hot_bytes, int(self.ceiling * pool_ratio))
-        abort_limit = self.enforcer._get_abort_limit_bytes()
-        drainable = self.hot_bytes + self.pool_bytes
-        could_avoid_emergency = (self.usage_bytes - drainable) <= abort_limit
+        ceiling = self.ceiling
+        soft = int(ceiling * self.enforcer._soft_threshold)
+        hard = int(ceiling * self.enforcer._hard_threshold)
+        emergency_limit = self.abort_limit if self.abort_limit > 0 else ceiling
+        max_hot_freed = (
+            min(self.hot_bytes, max(0, self.usage_bytes - soft))
+            if self.usage_bytes >= hard
+            else 0
+        )
+        could_avoid_emergency = (self.usage_bytes - max_hot_freed) < emergency_limit
+        guaranteed_emergency = (
+            self.usage_bytes - self.hot_bytes
+            >= emergency_limit + pme._EMERGENCY_OVER_CEILING_MARGIN_BYTES
+        )
 
         self._loop.run_until_complete(self.enforcer._check_and_enforce())
+
+        if self.usage_bytes < soft:
+            assert self.enforcer.get_pressure_level() == "ok"
+            assert self.enforcer._pressure_reclaim_grace_polls == 0
+        elif self.usage_bytes < hard:
+            assert self.enforcer.get_pressure_level() == "soft"
+        else:
+            assert self.enforcer.get_pressure_level() == "hard"
+
         if could_avoid_emergency:
             assert not self.aborted
+        if guaranteed_emergency:
+            assert self.aborted
 
     @invariant()
     def pressure_level_valid(self) -> None:
         lvl = self.enforcer.get_pressure_level()
-        assert lvl in {"ok", "soft", "hard", "emergency"}
+        assert lvl in {"ok", "soft", "hard"}
+        assert 0 <= self.enforcer._pressure_reclaim_grace_polls <= self.enforcer._PRESSURE_RECLAIM_GRACE_POLLS_MAX
+        if lvl == "ok":
+            assert self.enforcer._pressure_reclaim_grace_polls == 0
 
 
 TestMemoryEnforcerPressureStateMachine = MemoryEnforcerPressureStateMachine.TestCase

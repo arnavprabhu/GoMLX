@@ -231,6 +231,19 @@ def _is_minimax_m3_model(
     return "minimax" in lowered and "m3" in lowered
 
 
+def _thinking_delimiters(tokenizer: Any) -> tuple[str, str]:
+    think_start = getattr(tokenizer, "think_start", None)
+    think_end = getattr(tokenizer, "think_end", None)
+    if (
+        isinstance(think_start, str)
+        and isinstance(think_end, str)
+        and think_start
+        and think_end
+    ):
+        return think_start, think_end
+    return "<think>", "</think>"
+
+
 class _BaseToolFilterParserSession:
     """Shared detokenizer and ToolCallStreamFilter plumbing."""
 
@@ -311,10 +324,11 @@ class BailingHybridOutputParserSession(_BaseToolFilterParserSession):
         tool_calls: list[dict[str, str]] = []
         if self._tools:
             try:
-                from ..api.tool_calling import parse_tool_calls
+                from ..api.tool_calling import _strip_thinking_blocks, parse_tool_calls
 
+                parse_text = _strip_thinking_blocks(self._raw_text, self._tokenizer)
                 _, parsed_calls = parse_tool_calls(
-                    self._raw_text,
+                    parse_text,
                     self._tokenizer,
                     self._tools,
                 )
@@ -585,15 +599,23 @@ class DeepSeekV4OutputParserSession(_BaseToolFilterParserSession):
 
     _filter_label = "DeepSeek V4"
 
-    def __init__(self, tokenizer: Any, model_path: str | None = None):
+    def __init__(
+        self,
+        tokenizer: Any,
+        model_path: str | None = None,
+        tools: list[dict] | None = None,
+    ):
         super().__init__(tokenizer, model_path)
+        self._tools = tools
         self._tool_start = (
             getattr(tokenizer, "tool_call_start", None) or _DEEPSEEK_V4_TOOL_CALL_START
         )
         self._tool_end = (
             getattr(tokenizer, "tool_call_end", None) or _DEEPSEEK_V4_TOOL_CALL_END
         )
+        self._think_start, self._think_end = _thinking_delimiters(tokenizer)
         self._raw_chunks: list[str] = []
+        self._in_think_block = False
         self._in_tool_block = False
         self._tail = ""
         self._stopped = False
@@ -604,38 +626,57 @@ class DeepSeekV4OutputParserSession(_BaseToolFilterParserSession):
 
         window = self._tail + chunk
         tail_len = len(self._tail)
+        pos = 0
 
-        if not self._in_tool_block:
-            start_idx = window.find(self._tool_start)
-            if start_idx < 0:
-                keep = len(self._tool_start) - 1
-                self._tail = window[-keep:] if keep > 0 else ""
-                self._raw_chunks.append(chunk)
-                return chunk, False
+        while pos < len(window):
+            if self._in_think_block:
+                think_end_idx = window.find(self._think_end, pos)
+                if think_end_idx < 0:
+                    keep = len(self._think_end) - 1
+                    rem = window[pos:]
+                    self._tail = rem[-keep:] if keep > 0 else ""
+                    self._raw_chunks.append(chunk)
+                    return chunk, False
+                self._in_think_block = False
+                pos = think_end_idx + len(self._think_end)
+                continue
 
-            self._in_tool_block = True
-            end_idx = window.find(self._tool_end, start_idx)
-            if end_idx < 0:
-                post_start = window[start_idx:]
-                keep = len(self._tool_end) - 1
-                self._tail = post_start[-keep:] if keep > 0 else ""
-                self._raw_chunks.append(chunk)
-                return chunk, False
-        else:
-            end_idx = window.find(self._tool_end)
-            if end_idx < 0:
-                keep = len(self._tool_end) - 1
-                self._tail = window[-keep:] if keep > 0 else ""
-                self._raw_chunks.append(chunk)
-                return chunk, False
+            if self._in_tool_block:
+                end_idx = window.find(self._tool_end, pos)
+                if end_idx < 0:
+                    keep = len(self._tool_end) - 1
+                    rem = window[pos:]
+                    self._tail = rem[-keep:] if keep > 0 else ""
+                    self._raw_chunks.append(chunk)
+                    return chunk, False
+                cutoff = end_idx + len(self._tool_end)
+                kept = chunk[: max(0, cutoff - tail_len)]
+                if kept:
+                    self._raw_chunks.append(kept)
+                self._tail = ""
+                self._stopped = True
+                return kept, True
 
-        cutoff = end_idx + len(self._tool_end)
-        kept = chunk[: max(0, cutoff - tail_len)]
-        if kept:
-            self._raw_chunks.append(kept)
+            start_idx = window.find(self._tool_start, pos)
+            think_idx = window.find(self._think_start, pos)
+            if think_idx >= 0 and (start_idx < 0 or think_idx < start_idx):
+                self._in_think_block = True
+                pos = think_idx + len(self._think_start)
+                continue
+            if start_idx >= 0:
+                self._in_tool_block = True
+                pos = start_idx + len(self._tool_start)
+                continue
+
+            keep = max(len(self._tool_start), len(self._think_start)) - 1
+            rem = window[pos:]
+            self._tail = rem[-keep:] if keep > 0 else ""
+            self._raw_chunks.append(chunk)
+            return chunk, False
+
         self._tail = ""
-        self._stopped = True
-        return kept, True
+        self._raw_chunks.append(chunk)
+        return chunk, False
 
     def process_token(self, token_id: int) -> OutputParserTokenResult:
         if self._stopped:
@@ -665,9 +706,12 @@ class DeepSeekV4OutputParserSession(_BaseToolFilterParserSession):
         raw_text = "".join(self._raw_chunks)
         tool_calls: list[dict[str, str]] = []
         try:
-            from ..api.tool_calling import parse_tool_calls
+            from ..api.tool_calling import _strip_thinking_blocks, parse_tool_calls
 
-            _, parsed_calls = parse_tool_calls(raw_text, self._tokenizer)
+            parse_text = _strip_thinking_blocks(raw_text, self._tokenizer)
+            _, parsed_calls = parse_tool_calls(
+                parse_text, self._tokenizer, self._tools
+            )
             for call in parsed_calls or []:
                 tool_calls.append(
                     {
@@ -692,8 +736,14 @@ class MiniMaxM3OutputParserSession(_BaseToolFilterParserSession):
 
     _filter_label = "MiniMax M3"
 
-    def __init__(self, tokenizer: Any, model_path: str | None = None):
+    def __init__(
+        self,
+        tokenizer: Any,
+        model_path: str | None = None,
+        tools: list[dict] | None = None,
+    ):
         super().__init__(tokenizer, model_path)
+        self._tools = tools
         self._normalizer = _MiniMaxM3ProtocolNormalizer()
 
     def _filtered_text(self, text: str) -> str:
@@ -732,7 +782,11 @@ class MiniMaxM3OutputParserSession(_BaseToolFilterParserSession):
         filtered += self._finish_filtered_text()
 
         tool_calls: list[dict[str, str]] = []
-        if _MINIMAX_TOOL_CALL_START in self._raw_text:
+        from ..api.tool_calling import _strip_thinking_blocks
+
+        parse_text = _strip_thinking_blocks(self._raw_text, self._tokenizer)
+        has_tool_call = _MINIMAX_TOOL_CALL_START in parse_text
+        if has_tool_call:
             try:
                 from ..patches.mlx_vlm_minimax_m3_compat import (
                     apply_mlx_vlm_minimax_m3_compat_patch,
@@ -742,7 +796,11 @@ class MiniMaxM3OutputParserSession(_BaseToolFilterParserSession):
 
                 from mlx_vlm.tools.parsers.minimax_m3 import parse_tool_call
 
-                parsed = parse_tool_call(self._raw_text)
+                parsed = (
+                    parse_tool_call(parse_text, self._tools)
+                    if self._tools is not None
+                    else parse_tool_call(parse_text)
+                )
                 parsed_calls = parsed if isinstance(parsed, list) else [parsed]
                 tool_calls = [
                     {
@@ -762,8 +820,7 @@ class MiniMaxM3OutputParserSession(_BaseToolFilterParserSession):
             visible_text=filtered,
             tool_calls=tool_calls,
             finish_reason="tool_calls" if tool_calls else None,
-            tool_call_failed=not tool_calls
-            and _MINIMAX_TOOL_CALL_START in self._raw_text,
+            tool_call_failed=not tool_calls and has_tool_call,
         )
 
 
@@ -1515,6 +1572,13 @@ def detect_output_parser(
                 session_tokenizer,
                 model_path=session_model_path,
             ),
+            create_session_with_tools=lambda session_tokenizer, tools: (
+                DeepSeekV4OutputParserSession(
+                    session_tokenizer,
+                    model_path=session_model_path,
+                    tools=tools,
+                )
+            ),
             stop_token_ids=set(),
             protocol_marker_texts=(
                 _DEEPSEEK_V4_TOOL_CALL_START,
@@ -1615,6 +1679,13 @@ def detect_output_parser(
             create_session=lambda session_tokenizer: MiniMaxM3OutputParserSession(
                 session_tokenizer,
                 model_path=session_model_path,
+            ),
+            create_session_with_tools=lambda session_tokenizer, tools: (
+                MiniMaxM3OutputParserSession(
+                    session_tokenizer,
+                    model_path=session_model_path,
+                    tools=tools,
+                )
             ),
             stop_token_ids=minimax_stop_ids,
             thinking_start_text=_MINIMAX_THINK_START,

@@ -27,6 +27,7 @@ class WebUIHost:
     main_api_key: Callable[[], str | None]
     # Saved color token overrides, painted with the first frame of every page.
     custom_theme: Callable[[], dict | None] = lambda: None
+    accepts_keyless_api: Callable[[], bool] = lambda: False
     product_name: str = "GoMLX"
     repo_url: str = "https://github.com/arnavprabhu/GoMLX"
     homebrew_install_command: str = "brew install arnavprabhu/GoMLX/omlx"
@@ -51,6 +52,9 @@ templates.env.globals["static"] = _static_version
 
 # i18n defaults (English). _sync_locale() switches them per render.
 _i18n_dir = Path(__file__).parent / "i18n"
+SUPPORTED_LOCALES: frozenset[str] = frozenset(
+    {"cs", "de", "en", "es", "fr", "it", "ja", "ko", "pt-BR", "ru", "zh", "zh-TW"}
+)
 _en_locale: dict = {}
 try:
     _en_locale = json.loads((_i18n_dir / "en.json").read_text(encoding="utf-8"))
@@ -58,7 +62,7 @@ except Exception:
     pass
 templates.env.globals["t"] = lambda key: _en_locale.get(key, key)
 templates.env.globals["custom_theme"] = lambda: None
-templates.env.globals["locale_json"] = json.dumps(_en_locale, ensure_ascii=False)
+templates.env.globals["locale_data"] = _en_locale
 templates.env.globals["current_lang"] = "en"
 templates.env.globals["product_name"] = "GoMLX"
 templates.env.globals["repo_url"] = "https://github.com/arnavprabhu/GoMLX"
@@ -70,8 +74,10 @@ templates.env.globals["homebrew_install_command"] = (
 def _load_locale(language: str) -> dict:
     """Load locale dict and fill missing keys from English."""
     fallback = dict(_en_locale)
+    if language not in SUPPORTED_LOCALES or language == "en":
+        return fallback
     path = _i18n_dir / f"{language}.json"
-    if language == "en":
+    if not path.resolve().is_relative_to(_i18n_dir.resolve()):
         return fallback
     try:
         locale = json.loads(path.read_text(encoding="utf-8"))
@@ -80,6 +86,8 @@ def _load_locale(language: str) -> dict:
             return json.loads((_i18n_dir / "en.json").read_text(encoding="utf-8"))
         except Exception:
             return {}
+    if not isinstance(locale, dict):
+        return fallback
     fallback.update(locale)
     return fallback
 
@@ -96,11 +104,13 @@ def _make_t(locale: dict):
 def _sync_locale() -> None:
     """Load the host UI language into the template globals if it changed."""
     lang = _host.ui_language()
+    if lang not in SUPPORTED_LOCALES:
+        lang = "en"
     if lang == templates.env.globals["current_lang"]:
         return
     locale = _load_locale(lang)
     templates.env.globals["t"] = _make_t(locale)
-    templates.env.globals["locale_json"] = json.dumps(locale, ensure_ascii=False)
+    templates.env.globals["locale_data"] = locale
     templates.env.globals["current_lang"] = lang
 
 
@@ -172,7 +182,15 @@ async def chat_page(request: Request, is_admin: bool = Depends(require_admin)):
     """
     _sync_locale()
     api_key = _host.main_api_key()
-    return templates.TemplateResponse(request, "chat.html", {"api_key": api_key or ""})
+    return templates.TemplateResponse(
+        request,
+        "chat.html",
+        {
+            "api_key": api_key or "",
+            "api_key_configured": bool(api_key),
+            "keyless_allowed": bool(_host.accepts_keyless_api()),
+        },
+    )
 
 
 @router.get("/static/{path:path}")

@@ -108,16 +108,23 @@ from .staging import (
     stage_files_from_source,
     stage_manifest,
 )
+from . import transport as _transport
 from .strategy_benchmarks import get_strategy_benchmark_store
 from .transport import (
+    _candidate_links,
+    _map_bounded,
+    active_probe_session,
+    cluster_probe_session,
     detect_cluster_transports,
     link_warnings,
     probe_host_interfaces,
     resolve_link_addresses,
+    verify_host_reachability_batch,
     verify_link_reachability,
 )
 
 logger = logging.getLogger(__name__)
+_MAX_CLUSTER_PROBE_WORKERS = 8
 
 router = APIRouter(prefix="/admin/api/cluster", tags=["cluster"])
 
@@ -837,11 +844,70 @@ def _resolve_fabric(
     the live interface names can produce.
     """
 
-    interfaces = {host: probe_host_interfaces(host) for host in hosts}
+    session = active_probe_session()
+    unique_hosts = list(dict.fromkeys(hosts))
+    interfaces: dict[str, Any] = {}
+    missing_hosts: list[str] = []
+    if session is not None:
+        with session.lock:
+            for host in unique_hosts:
+                cached = session.interfaces.get(host)
+                if cached is not None:
+                    interfaces[host] = cached
+                else:
+                    missing_hosts.append(host)
+    else:
+        missing_hosts = unique_hosts
+
+    if missing_hosts:
+        probed_list = _map_bounded(probe_host_interfaces, missing_hosts)
+        for host, probed in zip(missing_hosts, probed_list):
+            interfaces[host] = probed
+        if session is not None:
+            with session.lock:
+                for host, probed in zip(missing_hosts, probed_list):
+                    session.interfaces[host] = probed
+
     verify = verifier or verify_link_reachability
+    use_batched = (
+        verifier is None
+        and verify_link_reachability is _transport.verify_link_reachability
+    )
     verified_links: dict[
         tuple[tuple[str, str, str], ...], tuple[bool, str]
-    ] = {}
+    ] = session.verified_links if session is not None else {}
+
+    pairs = [
+        (source, peer)
+        for index, source in enumerate(hosts)
+        for peer in hosts[index + 1 :]
+    ]
+
+    directional_results: dict[tuple[str, str, str, str], tuple[bool, str]] = {}
+    if use_batched:
+        targets_by_host: dict[str, list[tuple[str, str, str]]] = {}
+        for source, peer in pairs:
+            for candidate in _candidate_links(interfaces[source], interfaces[peer]):
+                if candidate.source is None or candidate.peer is None:
+                    continue
+                for local, remote in (
+                    (candidate.source, candidate.peer),
+                    (candidate.peer, candidate.source),
+                ):
+                    targets_by_host.setdefault(local.host, []).append(
+                        (local.interface, local.address, remote.address)
+                    )
+        if targets_by_host:
+            batched = _map_bounded(
+                lambda item: (
+                    item[0],
+                    verify_host_reachability_batch(item[0], item[1]),
+                ),
+                list(targets_by_host.items()),
+            )
+            for local_host, outcomes in batched:
+                for target, outcome in outcomes.items():
+                    directional_results[(local_host, *target)] = outcome
 
     def verify_once(link: Any) -> tuple[bool, str]:
         endpoints = (link.source, link.peer)
@@ -852,9 +918,36 @@ def _resolve_fabric(
                 if endpoint is not None
             )
         )
-        if key not in verified_links:
-            verified_links[key] = verify(link)
-        return verified_links[key]
+        if session is not None:
+            with session.lock:
+                if key in verified_links:
+                    return verified_links[key]
+        elif key in verified_links:
+            return verified_links[key]
+
+        if use_batched and link.source is not None and link.peer is not None:
+            result: tuple[bool, str] = (True, link.reason)
+            for local, remote in ((link.source, link.peer), (link.peer, link.source)):
+                dkey = (local.host, local.interface, local.address, remote.address)
+                outcome = directional_results.get(dkey)
+                if outcome is None:
+                    target = (local.interface, local.address, remote.address)
+                    outcome = verify_host_reachability_batch(local.host, (target,))[
+                        target
+                    ]
+                    directional_results[dkey] = outcome
+                if not outcome[0]:
+                    result = (False, outcome[1])
+                    break
+        else:
+            result = verify(link)
+
+        if session is not None:
+            with session.lock:
+                verified_links[key] = result
+        else:
+            verified_links[key] = result
+        return result
 
     # Each host is described by its link to the first host that is not itself:
     # that is the address the rest of the cluster reaches it on. Backend
@@ -868,11 +961,6 @@ def _resolve_fabric(
             verify=verify_once,
         )
         for index, host in enumerate(hosts)
-    ]
-    pairs = [
-        (source, peer)
-        for index, source in enumerate(hosts)
-        for peer in hosts[index + 1 :]
     ]
     pair_links = [
         resolve_link_addresses(
@@ -991,200 +1079,216 @@ async def cluster_autoconfigure(request: ClusterAutoconfigureRequest):
     fabric: dict[str, Any] | None = None
     fabric_error: str | None = None
     requested_host_order = [host.ssh for host in request.hosts]
-    if request.detect_transports and request.hosts:
-        try:
-            matrix = await asyncio.to_thread(
-                detect_cluster_transports, requested_host_order
-            )
-            transports = tuple(matrix.transports)
-        except (RuntimeError, OSError) as exc:
-            # A fabric we cannot probe is not a reason to refuse to configure —
-            # it only means the choice is made without link information, which
-            # choose_parallelism reports as a warning.
-            transport_error = str(exc)
-
-    # Raw device detection can see a Thunderbolt/RDMA port before it has a
-    # routable address. Resolve the usable fabric before choosing TP: otherwise
-    # Automatic selects the chatty strategy from the cable label and only later
-    # falls back to a 100-MiB/s TCP ring.
-    if request.detect_transports and len(request.hosts) > 1:
-        try:
-            fabric = await asyncio.to_thread(
-                _resolve_fabric,
-                requested_host_order,
-            )
-        except (OSError, RuntimeError, ValueError) as exc:
-            fabric_error = str(exc)
-    provisional_backend = (
-        str(fabric["backend"]) if fabric is not None else choose_backend(transports)[0]
-    )
-    strategy_transports = transports
-    # A resolved ring fabric is slow even when the transport probe failed.
-    if provisional_backend == "ring" and (transports or fabric is not None):
-        strategy_transports = (SimpleNamespace(kind="ethernet"),)
-
-    measurements = {}
-    if request.strategy == "auto" and request.model_path:
-        try:
-            measurements = await asyncio.to_thread(
-                get_strategy_benchmark_store().measurements,
-                model=request.model_path,
-                node_ids=tuple(node.node_id for node in request.nodes),
-                backend=provisional_backend,
-                target_context_tokens=request.target_context_tokens,
-            )
-        except (OSError, RuntimeError, ValueError):
-            # A first-run cluster has no history. The safe capability/link
-            # heuristic remains the fallback until both strategies have real
-            # end-to-end samples.
-            measurements = {}
-
-    try:
-        choice = choose_parallelism(
-            model,
-            nodes,
-            transports=strategy_transports,
-            prefer=request.prefer,
-            strategy=request.strategy,
-            measurements=measurements,
-            workload_profile=request.execution_profile,
-            context_tokens=request.target_context_tokens,
-            head_rank_extra_bytes=model.mtp_weight_bytes if mtp else 0,
-            engram_ssd_offload=engram_ssd_offload,
-            tensor_split=_tensor_split_arg(request.tensor_split),
-        )
-    except PlanningError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    # Pre-flight: find the reasons activation would fail before proposing it,
-    # rather than after every rank has loaded its weights.
-    peer_statuses: dict[str, Any] = {}
-    if request.preflight and request.hosts:
-        for host in request.hosts:
-            if host.ssh in {"127.0.0.1", "localhost"}:
-                continue
+    with cluster_probe_session():
+        if request.detect_transports and request.hosts:
             try:
-                peer_statuses[host.node_id] = await asyncio.to_thread(
-                    probe_remote_host, host.ssh
+                matrix = await asyncio.to_thread(
+                    detect_cluster_transports, requested_host_order
                 )
-            except (DistributedLaunchError, OSError, ValueError):
-                peer_statuses[host.node_id] = None
-    issues = preflight_issues(
-        peer_statuses,
-        model_path=request.model_path,
-        local_versions={"mlx_version": _package_version_or_none("mlx")},
-    )
-    warnings = list(choice.warnings)
-    # The other half of pre-flight: a rank does not fail on the model it cannot
-    # fit — that is guarded — it fails on the import it cannot perform, after
-    # every other rank has already paid for its weights.
-    if request.preflight and request.hosts and request.model_path:
-        try:
-            issues += await asyncio.to_thread(
-                peer_import_issues,
-                {host.node_id: host.ssh for host in request.hosts},
-                model_path=request.model_path,
-                python_by_node={
-                    node_id: str(
-                        ((status or {}).get("status") or {})
-                        .get("runtime", {})
-                        .get("python_executable")
-                        or ""
-                    )
-                    for node_id, status in peer_statuses.items()
-                    if status
-                },
-            )
-        except (OSError, RuntimeError, ValueError) as exc:
-            warnings.append(f"Peer environment check failed: {exc}")
+                transports = tuple(matrix.transports)
+            except (RuntimeError, OSError) as exc:
+                # A fabric we cannot probe is not a reason to refuse to configure —
+                # it only means the choice is made without link information, which
+                # choose_parallelism reports as a warning.
+                transport_error = str(exc)
 
-    # Issues are not repeated as warnings: they leave here whole, each with the
-    # command that fixes it, and a caller that restates the detail as a loose
-    # sentence has thrown that command away.
-    if transport_error:
-        warnings.append(f"Transport detection failed: {transport_error}")
-    if fabric_error:
-        warnings.append(f"Address discovery failed: {fabric_error}")
-
-    # Place tensor-parallel groups on the fastest links: TP all-reduces once
-    # per layer per token, while a pipeline boundary sends one tensor per
-    # stage. Measured bandwidth is used where a node has been probed, so two
-    # links of the same kind are not treated as interchangeable.
-    link_profiles = _measured_link_profiles(request)
-    placement = order_hosts_for_topology(
-        [host.ssh for host in request.hosts],
-        transports,
-        choice.tensor_parallel_size,
-        link_profiles,
-    )
-    warnings.extend(placement.warnings)
-    placed_host_order = list(placement.hosts or requested_host_order)
-    ordered_hosts = list(request.hosts)
-    ordered_request_nodes = list(request.nodes)
-    if placed_host_order:
-        by_ssh = {host.ssh: host for host in request.hosts}
-        ordered_hosts = [by_ssh[ssh] for ssh in placed_host_order if ssh in by_ssh]
-        request_node_by_id = {node.node_id: node for node in request.nodes}
-        budget_by_id = {node.node_id: node for node in nodes}
-        ordered_request_nodes = [
-            request_node_by_id[host.node_id]
-            for host in ordered_hosts
-            if host.node_id in request_node_by_id
-        ]
-        ordered_budgets = [
-            replace(budget_by_id[host.node_id], rank=rank)
-            for rank, host in enumerate(ordered_hosts)
-            if host.node_id in budget_by_id
-        ]
-        if len(ordered_budgets) != len(nodes):
-            raise HTTPException(
-                status_code=400,
-                detail="topology placement did not preserve every node budget",
-            )
-        # Host order defines rank order. Rebuild the plan against that exact
-        # order so assignments, memory budgets and transport endpoints cannot
-        # describe three different rank maps.
-        ordered_plan = plan_hybrid(
-            model,
-            ordered_budgets,
-            tensor_parallel_size=choice.tensor_parallel_size,
-            workload_profile=request.execution_profile,
-            context_tokens=request.target_context_tokens,
-            head_rank_extra_bytes=model.mtp_weight_bytes if mtp else 0,
-            engram_ssd_offload=engram_ssd_offload,
-            tensor_split=_tensor_split_arg(request.tensor_split),
-        )
-        choice = replace(choice, plan=ordered_plan)
-    for group in tp_groups_spanning_slow_links(
-        [host.ssh for host in ordered_hosts],
-        transports,
-        choice.tensor_parallel_size,
-        link_profiles,
-    ):
-        warnings.append(
-            f"Tensor-parallel group {' + '.join(group)} spans a slow link; "
-            f"every layer's all-reduce will cross it."
-        )
-
-    # Addresses last, and against the placed order. The RDMA matrix is indexed
-    # by rank: read it before placement has settled the order and every rank is
-    # handed the path to the wrong peer.
-    backend, backend_reason = choose_backend(transports)
-    if request.detect_transports and len(ordered_hosts) > 1:
-        ordered_host_targets = [host.ssh for host in ordered_hosts]
-        if fabric is None or ordered_host_targets != requested_host_order:
-            # A fabric matrix is rank-ordered. If the placed order needs a new
-            # reading and that reading fails, the old matrix is actively
-            # unsafe — keeping it would hand each rank another Mac's path.
-            fabric = None
+        # Raw device detection can see a Thunderbolt/RDMA port before it has a
+        # routable address. Resolve the usable fabric before choosing TP: otherwise
+        # Automatic selects the chatty strategy from the cable label and only later
+        # falls back to a 100-MiB/s TCP ring.
+        if request.detect_transports and len(request.hosts) > 1:
             try:
                 fabric = await asyncio.to_thread(
                     _resolve_fabric,
-                    ordered_host_targets,
+                    requested_host_order,
                 )
             except (OSError, RuntimeError, ValueError) as exc:
                 fabric_error = str(exc)
-                warnings.append(f"Address discovery failed: {fabric_error}")
+        provisional_backend = (
+            str(fabric["backend"])
+            if fabric is not None
+            else choose_backend(transports)[0]
+        )
+        strategy_transports = transports
+        # A resolved ring fabric is slow even when the transport probe failed.
+        if provisional_backend == "ring" and (transports or fabric is not None):
+            strategy_transports = (SimpleNamespace(kind="ethernet"),)
+
+        measurements = {}
+        if request.strategy == "auto" and request.model_path:
+            try:
+                measurements = await asyncio.to_thread(
+                    get_strategy_benchmark_store().measurements,
+                    model=request.model_path,
+                    node_ids=tuple(node.node_id for node in request.nodes),
+                    backend=provisional_backend,
+                    target_context_tokens=request.target_context_tokens,
+                )
+            except (OSError, RuntimeError, ValueError):
+                # A first-run cluster has no history. The safe capability/link
+                # heuristic remains the fallback until both strategies have real
+                # end-to-end samples.
+                measurements = {}
+
+        try:
+            choice = choose_parallelism(
+                model,
+                nodes,
+                transports=strategy_transports,
+                prefer=request.prefer,
+                strategy=request.strategy,
+                measurements=measurements,
+                workload_profile=request.execution_profile,
+                context_tokens=request.target_context_tokens,
+                head_rank_extra_bytes=model.mtp_weight_bytes if mtp else 0,
+                engram_ssd_offload=engram_ssd_offload,
+                tensor_split=_tensor_split_arg(request.tensor_split),
+            )
+        except PlanningError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        # Pre-flight: find the reasons activation would fail before proposing it,
+        # rather than after every rank has loaded its weights.
+        peer_statuses: dict[str, Any] = {}
+        if request.preflight and request.hosts:
+            remote_hosts = [
+                host
+                for host in request.hosts
+                if host.ssh not in {"127.0.0.1", "localhost"}
+            ]
+            if remote_hosts:
+                semaphore = asyncio.Semaphore(_MAX_CLUSTER_PROBE_WORKERS)
+
+                async def _probe_peer(host: Any) -> tuple[str, Any]:
+                    async with semaphore:
+                        try:
+                            status = await asyncio.to_thread(
+                                probe_remote_host, host.ssh
+                            )
+                        except (DistributedLaunchError, OSError, ValueError):
+                            status = None
+                        return host.node_id, status
+
+                for node_id, status in await asyncio.gather(
+                    *(_probe_peer(host) for host in remote_hosts)
+                ):
+                    peer_statuses[node_id] = status
+        issues = preflight_issues(
+            peer_statuses,
+            model_path=request.model_path,
+            local_versions={"mlx_version": _package_version_or_none("mlx")},
+        )
+        warnings = list(choice.warnings)
+        # The other half of pre-flight: a rank does not fail on the model it cannot
+        # fit — that is guarded — it fails on the import it cannot perform, after
+        # every other rank has already paid for its weights.
+        if request.preflight and request.hosts and request.model_path:
+            try:
+                issues += await asyncio.to_thread(
+                    peer_import_issues,
+                    {host.node_id: host.ssh for host in request.hosts},
+                    model_path=request.model_path,
+                    python_by_node={
+                        node_id: str(
+                            ((status or {}).get("status") or {})
+                            .get("runtime", {})
+                            .get("python_executable")
+                            or ""
+                        )
+                        for node_id, status in peer_statuses.items()
+                        if status
+                    },
+                )
+            except (OSError, RuntimeError, ValueError) as exc:
+                warnings.append(f"Peer environment check failed: {exc}")
+
+        # Issues are not repeated as warnings: they leave here whole, each with the
+        # command that fixes it, and a caller that restates the detail as a loose
+        # sentence has thrown that command away.
+        if transport_error:
+            warnings.append(f"Transport detection failed: {transport_error}")
+        if fabric_error:
+            warnings.append(f"Address discovery failed: {fabric_error}")
+
+        # Place tensor-parallel groups on the fastest links: TP all-reduces once
+        # per layer per token, while a pipeline boundary sends one tensor per
+        # stage. Measured bandwidth is used where a node has been probed, so two
+        # links of the same kind are not treated as interchangeable.
+        link_profiles = _measured_link_profiles(request)
+        placement = order_hosts_for_topology(
+            [host.ssh for host in request.hosts],
+            transports,
+            choice.tensor_parallel_size,
+            link_profiles,
+        )
+        warnings.extend(placement.warnings)
+        placed_host_order = list(placement.hosts or requested_host_order)
+        ordered_hosts = list(request.hosts)
+        ordered_request_nodes = list(request.nodes)
+        if placed_host_order:
+            by_ssh = {host.ssh: host for host in request.hosts}
+            ordered_hosts = [by_ssh[ssh] for ssh in placed_host_order if ssh in by_ssh]
+            request_node_by_id = {node.node_id: node for node in request.nodes}
+            budget_by_id = {node.node_id: node for node in nodes}
+            ordered_request_nodes = [
+                request_node_by_id[host.node_id]
+                for host in ordered_hosts
+                if host.node_id in request_node_by_id
+            ]
+            ordered_budgets = [
+                replace(budget_by_id[host.node_id], rank=rank)
+                for rank, host in enumerate(ordered_hosts)
+                if host.node_id in budget_by_id
+            ]
+            if len(ordered_budgets) != len(nodes):
+                raise HTTPException(
+                    status_code=400,
+                    detail="topology placement did not preserve every node budget",
+                )
+            # Host order defines rank order. Rebuild the plan against that exact
+            # order so assignments, memory budgets and transport endpoints cannot
+            # describe three different rank maps.
+            ordered_plan = plan_hybrid(
+                model,
+                ordered_budgets,
+                tensor_parallel_size=choice.tensor_parallel_size,
+                workload_profile=request.execution_profile,
+                context_tokens=request.target_context_tokens,
+                head_rank_extra_bytes=model.mtp_weight_bytes if mtp else 0,
+                engram_ssd_offload=engram_ssd_offload,
+                tensor_split=_tensor_split_arg(request.tensor_split),
+            )
+            choice = replace(choice, plan=ordered_plan)
+        for group in tp_groups_spanning_slow_links(
+            [host.ssh for host in ordered_hosts],
+            transports,
+            choice.tensor_parallel_size,
+            link_profiles,
+        ):
+            warnings.append(
+                f"Tensor-parallel group {' + '.join(group)} spans a slow link; "
+                f"every layer's all-reduce will cross it."
+            )
+
+        # Addresses last, and against the placed order. The RDMA matrix is indexed
+        # by rank: read it before placement has settled the order and every rank is
+        # handed the path to the wrong peer.
+        backend, backend_reason = choose_backend(transports)
+        if request.detect_transports and len(ordered_hosts) > 1:
+            ordered_host_targets = [host.ssh for host in ordered_hosts]
+            if fabric is None or ordered_host_targets != requested_host_order:
+                # A fabric matrix is rank-ordered. If the placed order needs a new
+                # reading and that reading fails, the old matrix is actively
+                # unsafe — keeping it would hand each rank another Mac's path.
+                fabric = None
+                try:
+                    fabric = await asyncio.to_thread(
+                        _resolve_fabric,
+                        ordered_host_targets,
+                    )
+                except (OSError, RuntimeError, ValueError) as exc:
+                    fabric_error = str(exc)
+                    warnings.append(f"Address discovery failed: {fabric_error}")
     activation_hosts = [host.model_dump() for host in ordered_hosts]
     if fabric is not None:
         backend, backend_reason = fabric["backend"], fabric["backend_reason"]

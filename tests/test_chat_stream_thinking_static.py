@@ -114,22 +114,42 @@ def test_nonstream_builders_split_prompt_opened_thinking():
         "_build_responses_api",
     ):
         node = _server_stream_node(name)
-        split_calls = [
+        assert "_run_nonstream_chat_and_extract" in _called_names(node), (
+            f"{name} must delegate to _run_nonstream_chat_and_extract"
+        )
+
+    helper = _server_stream_node("_run_nonstream_chat_and_extract")
+    unconditional_assignments = [
+        stmt
+        for stmt in helper.body
+        if isinstance(stmt, ast.Assign)
+        and len(stmt.targets) == 1
+        and isinstance(stmt.targets[0], ast.Name)
+        and stmt.targets[0].id == "start_in_thinking"
+        and isinstance(stmt.value, ast.Call)
+        and isinstance(stmt.value.func, ast.Name)
+        and stmt.value.func.id == "_chat_prompt_opens_thinking"
+    ]
+    assert len(unconditional_assignments) == 1, (
+        "_run_nonstream_chat_and_extract must compute start_in_thinking "
+        "unconditionally via _chat_prompt_opens_thinking"
+    )
+
+    for fn_name in ("extract_thinking", "_finalize_nonstream_tool_calls_and_json"):
+        calls = [
             call
-            for call in ast.walk(node)
+            for call in ast.walk(helper)
             if isinstance(call, ast.Call)
             and isinstance(call.func, ast.Name)
-            and call.func.id == "extract_thinking"
+            and call.func.id == fn_name
         ]
-        assert split_calls, name
-        for call in split_calls:
+        assert calls, f"_run_nonstream_chat_and_extract must call {fn_name}"
+        for call in calls:
             flags = [kw.value for kw in call.keywords if kw.arg == "start_in_thinking"]
-            assert len(flags) == 1, f"{name} must pass start_in_thinking"
+            assert len(flags) == 1, f"{fn_name} must receive start_in_thinking"
             assert (
-                isinstance(flags[0], ast.Call)
-                and isinstance(flags[0].func, ast.Name)
-                and flags[0].func.id == "_chat_prompt_opens_thinking"
-            ), f"{name} must not gate start_in_thinking on the finish reason"
+                isinstance(flags[0], ast.Name) and flags[0].id == "start_in_thinking"
+            ), f"{fn_name} must reuse the unconditional start_in_thinking flag"
 
 
 def test_responses_stream_start_state_follows_rendered_prompt_only():

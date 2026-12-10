@@ -17,7 +17,9 @@ RELEASE_REPO_ENV_VAR = "OMLX_RELEASES_REPO"
 
 def github_repo_slug(repo_slug: str | None = None) -> str:
     """Return the configured GitHub owner/repo slug for release checks."""
-    raw = repo_slug if repo_slug is not None else os.environ.get(RELEASE_REPO_ENV_VAR, "")
+    raw = (
+        repo_slug if repo_slug is not None else os.environ.get(RELEASE_REPO_ENV_VAR, "")
+    )
     cleaned = raw.strip().strip("/")
     return cleaned or DEFAULT_REPO_SLUG
 

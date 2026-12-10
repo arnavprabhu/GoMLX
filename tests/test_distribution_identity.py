@@ -107,7 +107,9 @@ def find_forbidden_upstream_references(rel_path: str, text: str) -> list[str]:
     scannable = _strip_allowed_attribution(rel_path, text)
     for line_no, line in enumerate(scannable.splitlines(), start=1):
         if UPSTREAM_REPO_RE.search(line):
-            violations.append(f"{rel_path}:{line_no}: forbidden jundot/omlx -> {line.strip()}")
+            violations.append(
+                f"{rel_path}:{line_no}: forbidden jundot/omlx -> {line.strip()}"
+            )
     return violations
 
 
@@ -181,7 +183,9 @@ class TestReadmeAndPackagingIdentity:
         macos_pos = readme.index("### macOS App", install_pos)
 
         assert install_pos < source_pos < homebrew_pos < macos_pos
-        assert "brew tap arnavprabhu/GoMLX https://github.com/arnavprabhu/GoMLX" in readme
+        assert (
+            "brew tap arnavprabhu/GoMLX https://github.com/arnavprabhu/GoMLX" in readme
+        )
         assert "git clone https://github.com/arnavprabhu/GoMLX.git" in readme
 
         # Explicit upstream attribution must remain intact.
@@ -193,7 +197,9 @@ class TestReadmeAndPackagingIdentity:
         formula = (REPO_ROOT / "Formula" / "omlx.rb").read_text(encoding="utf-8")
         assert 'homepage "https://github.com/arnavprabhu/GoMLX"' in formula
         assert 'url "https://github.com/arnavprabhu/GoMLX/archive/refs/tags/' in formula
-        assert 'head "https://github.com/arnavprabhu/GoMLX.git", branch: "main"' in formula
+        assert (
+            'head "https://github.com/arnavprabhu/GoMLX.git", branch: "main"' in formula
+        )
 
     def test_pyproject_preserves_upstream_url(self):
         pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")

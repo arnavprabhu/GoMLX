@@ -144,7 +144,6 @@ from .api.openai_models import (
     DetokenizeRequest,
     DetokenizeResponse,
     ModelInfo,
-    ModelsResponse,
     PromptTokensDetails,
     TokenizeChatRequest,
     TokenizeRequest,
@@ -215,13 +214,13 @@ from .api.utils import (
     cache_reasoning_output,
     uses_native_reasoning_content,
 )
-from .engine.distributed import DistributedInferenceError
 from .engine_pool import (
     CLAUDE_DESKTOP_TIER_FAMILY,
     EnginePool,
     build_claude_tier_aliases,
 )
 from .exceptions import (
+    DistributedInferenceError,
     EnginePoolError,
     InsufficientMemoryError,
     InvalidRequestError,
@@ -247,7 +246,11 @@ from .patches.specprefill import DEFAULT_KEEP_RATE, DEFAULT_THRESHOLD
 from .prefill_helper.routes import router as prefill_helper_router
 from .prefill_helper.routes import set_engine_pool_getter as set_prefill_helper_pool
 from .prefill_progress import get_prefill_tracker
-from .server_metrics import get_server_metrics, reset_server_metrics
+from .server_metrics import (
+    classify_route_group,
+    get_server_metrics,
+    reset_server_metrics,
+)
 from .utils import gpu_power, macos_say
 from .utils.network import is_loopback_bind
 
@@ -854,9 +857,7 @@ app.include_router(websearch_router, dependencies=[Depends(verify_inference_api_
 # Include audio routes only when mlx-audio is installed.
 # audio_routes.py itself only imports fastapi/stdlib at module level, so it
 # would always import successfully — we need an explicit mlx-audio check.
-try:
-    import mlx_audio as _  # noqa: F401
-
+if importlib.util.find_spec("mlx_audio") is not None:
     from .api.audio_routes import realtime_router as audio_realtime_router
     from .api.audio_routes import router as audio_router
 
@@ -865,9 +866,6 @@ try:
     # HTTP auth dependencies cannot resolve WebSocket scopes, and browsers cannot set an
     # Authorization header on WebSocket connections.
     app.include_router(audio_realtime_router)
-    del _
-except ImportError:
-    pass
 
 # Include admin routes
 from .admin.auth import (
@@ -926,6 +924,7 @@ else:
             ui_language=configured_ui_language,
             main_api_key=configured_api_key,
             custom_theme=configured_custom_theme,
+            accepts_keyless_api=_accepts_requests_without_key,
             product_name=PRODUCT_NAME,
             repo_url=REPO_URL,
             homebrew_install_command=HOMEBREW_INSTALL_COMMAND,
@@ -1064,6 +1063,26 @@ def _error_body_for(
     return content
 
 
+def _record_http_error(request: FastAPIRequest, status_code: int) -> None:
+    path = request.url.path
+    if (
+        status_code == 401
+        and path.startswith("/admin/")
+        and path != "/admin/api/login"
+    ):
+        return
+    get_server_metrics().record_http_error(status_code, classify_route_group(path))
+
+
+def _record_stream_exception(exc: Exception) -> None:
+    reason = (
+        "prefill_rejected"
+        if isinstance(exc, PrefillMemoryExceededError)
+        else "stream_error"
+    )
+    get_server_metrics().record_stream_abort(reason)
+
+
 @app.exception_handler(HTTPException)
 async def http_exception_handler(request: FastAPIRequest, exc: HTTPException):
     """Log all HTTP errors (4xx/5xx) before returning the response."""
@@ -1075,6 +1094,7 @@ async def http_exception_handler(request: FastAPIRequest, exc: HTTPException):
         and exc.status_code == 401
     )
     if not _is_admin_session_expiry:
+        _record_http_error(request, exc.status_code)
         logger.warning(
             "%s %s → %d: %s",
             request.method,
@@ -1094,6 +1114,7 @@ async def http_exception_handler(request: FastAPIRequest, exc: HTTPException):
 async def starlette_http_exception_handler(
     request: FastAPIRequest, exc: StarletteHTTPException
 ):
+    _record_http_error(request, exc.status_code)
     content = _error_body_for(request, exc.detail, exc.status_code)
     return JSONResponse(
         status_code=exc.status_code, content=content, headers=exc.headers
@@ -1106,6 +1127,7 @@ async def validation_exception_handler(
 ):
     """Log request validation errors (422, or 400 on Anthropic routes)."""
     status_code = 400 if _is_anthropic_route(request) else 422
+    _record_http_error(request, status_code)
     logger.warning(
         "%s %s → %d: %s",
         request.method,
@@ -1133,6 +1155,7 @@ async def invalid_request_error_handler(
     request: FastAPIRequest, exc: InvalidRequestError
 ):
     """Map internal request validation failures to the route's 400 envelope."""
+    _record_http_error(request, 400)
     logger.warning(
         "%s %s -> 400: %s",
         request.method,
@@ -1156,6 +1179,7 @@ async def scheduler_queue_full_handler(
     request: FastAPIRequest, exc: SchedulerQueueFullError
 ):
     """Map scheduler queue cap exhaustion to HTTP 503 + Retry-After."""
+    _record_http_error(request, 503)
     logger.warning(
         "%s %s → 503: %s",
         request.method,
@@ -1186,6 +1210,7 @@ async def distributed_unavailable_handler(
     surfaces mid-stream (#2708). Errors raised after streaming has started
     still land in-band; this handler covers every pre-commit path.
     """
+    _record_http_error(request, 503)
     logger.warning(
         "%s %s -> 503: %s",
         request.method,
@@ -1271,6 +1296,7 @@ async def prefill_memory_exceeded_handler(
     """
     detail = _prefill_memory_error_detail(exc)
     status_code = 400
+    _record_http_error(request, status_code)
     logger.warning(
         "%s %s → %d: %s",
         request.method,
@@ -1320,6 +1346,7 @@ async def unhandled_exception_handler(request: FastAPIRequest, exc: Exception):
             "Apple's Metal shader compiler service is unreachable; "
             "restart the oMLX server, and restart the Mac if it recurs."
         )
+    _record_http_error(request, status_code)
     logger.error(
         "%s %s → %d (unhandled): %s",
         request.method,
@@ -2086,11 +2113,14 @@ def _strip_synthetic_think_prefix(chunk_text: str, think_tag: str) -> str:
 
 def _resolve_thinking_budget(request, model_id: str | None) -> int | None:
     """Resolve thinking budget: request param > model settings > None."""
+    thinking = getattr(request, "thinking", None)
+    if getattr(thinking, "type", None) == "disabled":
+        return None
     # Check request-level override (OpenAI format)
     req_budget = getattr(request, "thinking_budget", None)
     # For Anthropic: check thinking.budget_tokens
-    if req_budget is None and hasattr(request, "thinking") and request.thinking:
-        req_budget = getattr(request.thinking, "budget_tokens", None)
+    if req_budget is None and thinking:
+        req_budget = getattr(thinking, "budget_tokens", None)
     if req_budget is not None:
         return req_budget
     ms = get_model_settings_for_request(model_id)
@@ -3157,6 +3187,7 @@ async def _with_sse_keepalive(
             ):
                 next_disconnect_check = time.monotonic() + disconnect_poll
                 if await client_disconnected():
+                    get_server_metrics().record_stream_abort("client_disconnect")
                     return
             task = asyncio.ensure_future(_safe_anext(ait))
             keepalive_elapsed = 0.0
@@ -3171,6 +3202,7 @@ async def _with_sse_keepalive(
                 if http_request is not None:
                     next_disconnect_check = time.monotonic() + disconnect_poll
                     if await client_disconnected():
+                        get_server_metrics().record_stream_abort("client_disconnect")
                         task.cancel()
                         try:
                             await task
@@ -3193,6 +3225,7 @@ async def _with_sse_keepalive(
                 try:
                     result = task.result()
                 except Exception as e:
+                    _record_stream_exception(e)
                     if isinstance(e, PrefillMemoryExceededError):
                         logger.warning(f"SSE generator prefill rejected: {e}")
                         error_data = _prefill_memory_openai_error_body(e)
@@ -3222,7 +3255,7 @@ async def _with_sse_keepalive(
 
 
 async def _run_with_disconnect_guard(
-    http_request: FastAPIRequest,
+    http_request: FastAPIRequest | None,
     coro,
     poll_interval: float = 1.0,
 ):
@@ -3235,19 +3268,27 @@ async def _run_with_disconnect_guard(
     to free scheduler/GPU resources.
     """
     task = asyncio.create_task(coro)
-    while not task.done():
-        done, _ = await asyncio.wait({task}, timeout=poll_interval)
-        if done:
-            break
-        if await http_request.is_disconnected():
-            logger.info("Client disconnected, cancelling generation task")
+    try:
+        while not task.done():
+            done, _ = await asyncio.wait({task}, timeout=poll_interval)
+            if done:
+                break
+            if http_request is not None and await http_request.is_disconnected():
+                get_server_metrics().record_stream_abort("client_disconnect")
+                logger.info("Client disconnected, cancelling generation task")
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+                return None
+        return task.result()
+    finally:
+        if not task.done():
             task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
-            return None
-    return task.result()
+            with anyio.CancelScope(shield=True):
+                with suppress(BaseException):
+                    await task
 
 
 # Below this, prefer racing the coroutine to a real HTTP status code over
@@ -3256,6 +3297,13 @@ async def _run_with_disconnect_guard(
 # disconnect_poll cadence -- short enough that ordinary requests never
 # notice it, long enough that it isn't just a formality.
 _JSON_KEEPALIVE_GRACE_S = 2.0
+
+
+def _json_keepalive_mode() -> str:
+    global_settings = _server_state.global_settings
+    if global_settings is not None:
+        return getattr(global_settings.server, "json_keepalive_mode", "off")
+    return "off"
 
 
 async def _with_json_keepalive(
@@ -3317,18 +3365,25 @@ async def _with_json_keepalive(
             return
         except RequestAbortedError as e:
             logger.warning("JSON keepalive request aborted: %s", e)
-            yield json.dumps(_openai_error_body(str(e), 409))
+            body = (
+                _error_body_for(http_request, str(e), 409)
+                if http_request is not None
+                else _openai_error_body(str(e), 409)
+            )
+            yield json.dumps(body)
             return
         except HTTPException as e:
             # Headers are already sent; preserve the API error in the body.
             logger.warning(
                 "JSON keepalive request failed (%d): %s", e.status_code, e.detail
             )
-            yield json.dumps(
-                _openai_error_body(
-                    e.detail, e.status_code, code=getattr(e, "code", None)
-                )
+            code = getattr(e, "code", None)
+            body = (
+                _error_body_for(http_request, e.detail, e.status_code, code=code)
+                if http_request is not None
+                else _openai_error_body(e.detail, e.status_code, code=code)
             )
+            yield json.dumps(body)
             return
         except Exception as e:
             handler = next(
@@ -3360,20 +3415,30 @@ async def _json_response_or_keepalive(
     headers: dict | None = None,
     lease: "_LLMEngineLease | None" = None,
 ) -> Response:
-    """Resolve a non-streaming JSON-body coroutine, preferring a real HTTP
-    status code over the keepalive-streaming fallback.
+    """Resolve a non-streaming JSON-body coroutine.
 
-    Most rejections (validation, guard checks) resolve in well under a
-    second. Racing the coroutine against ``_JSON_KEEPALIVE_GRACE_S`` lets
-    those return a plain ``Response``/``JSONResponse`` with the correct
-    status code (e.g. 400 for a memory-guard rejection) instead of the
-    keepalive wrapper's forced 200 -- a request that fails fast must not
-    look like a success to the client. Only requests still running past
-    the grace period fall back to keepalive streaming, where any later
-    failure can only be signaled via the JSON body: the status line ships
-    with the first keepalive byte and cannot be revised afterward, an
-    HTTP/ASGI constraint, not a choice.
+    In the default ``"off"`` mode, runs ``coro`` under disconnect detection,
+    releases ``lease`` on exit, lets exceptions propagate to FastAPI's
+    exception handlers for real HTTP 4xx/5xx status codes, and returns a
+    plain ``Response``.
+
+    In opt-in ``"space"`` mode, races ``coro`` against
+    ``_JSON_KEEPALIVE_GRACE_S`` and falls back to leading-space keepalive
+    streaming for long-running requests.
     """
+    if _json_keepalive_mode() != "space":
+        try:
+            result = await _run_with_disconnect_guard(http_request, coro)
+        finally:
+            if lease is not None:
+                with anyio.CancelScope(shield=True):
+                    await lease.release()
+        return Response(
+            content=result if result is not None else b"",
+            media_type=media_type,
+            headers=headers,
+        )
+
     task = asyncio.ensure_future(coro)
     try:
         done, _pending = await asyncio.wait(
@@ -3544,6 +3609,7 @@ async def server_status(_: bool = Depends(verify_api_key)):
         ),
         "custom_kernels": native_kernel_status(),
         "ane_prefill": _ane_prefill_status(pool),
+        "reliability": snapshot["reliability"],
     }
 
 
@@ -5170,6 +5236,93 @@ def _finalize_nonstream_tool_calls_and_json(
     return cleaned_text, tool_calls, cleaned_thinking
 
 
+@dataclass
+class _NonstreamChatResult:
+    output: GenerationOutput
+    cleaned_text: str
+    tool_calls: list | None
+    cleaned_thinking: str
+    elapsed: float
+    metric_prefill_duration: float
+    metric_gen_duration: float
+    ttft: float | None
+    tokens_per_sec: float
+    speed_text: str
+
+
+async def _run_nonstream_chat_and_extract(
+    engine: BaseEngine,
+    lease: _LLMEngineLease,
+    messages: list,
+    chat_kwargs: dict,
+    *,
+    resolved_model: str | None,
+    tools: object,
+    response_format=None,
+    restore_before_json: bool = False,
+) -> _NonstreamChatResult:
+    await _raise_if_llm_lease_abort_requested(lease)
+    start_time = time.perf_counter()
+
+    output = await engine.chat(messages=messages, **chat_kwargs)
+
+    (
+        elapsed,
+        metric_prefill_duration,
+        metric_gen_duration,
+        ttft,
+        tokens_per_sec,
+    ) = _record_generation_metrics(
+        engine,
+        prompt_tokens=output.prompt_tokens,
+        completion_tokens=output.completion_tokens,
+        cached_tokens=output.cached_tokens,
+        start_time=start_time,
+        first_token_time=getattr(output, "first_token_at", None),
+        resolved_model=resolved_model,
+        output=output,
+    )
+    speed_text = _format_generation_speed_for_log(
+        output,
+        tokens_per_sec,
+        is_diffusion=getattr(engine, "is_diffusion_model", False),
+    )
+
+    raw_text = clean_special_tokens(output.text) if output.text else ""
+    start_in_thinking = _chat_prompt_opens_thinking(engine, messages, chat_kwargs)
+    thinking_content, regular_content = extract_thinking(
+        raw_text,
+        leading_only=_leading_thinking_only(engine),
+        truncated=output.finish_reason == "length",
+        start_in_thinking=start_in_thinking,
+    )
+    cleaned_text, tool_calls, cleaned_thinking = (
+        _finalize_nonstream_tool_calls_and_json(
+            engine,
+            output,
+            thinking_content,
+            regular_content,
+            tools,
+            start_in_thinking=start_in_thinking,
+            response_format=response_format,
+            resolved_model=resolved_model,
+            restore_before_json=restore_before_json,
+        )
+    )
+    return _NonstreamChatResult(
+        output=output,
+        cleaned_text=cleaned_text,
+        tool_calls=tool_calls,
+        cleaned_thinking=cleaned_thinking,
+        elapsed=elapsed,
+        metric_prefill_duration=metric_prefill_duration,
+        metric_gen_duration=metric_gen_duration,
+        ttft=ttft,
+        tokens_per_sec=tokens_per_sec,
+        speed_text=speed_text,
+    )
+
+
 def _flush_stream_text_filters(
     thinking_parser: ThinkingParser,
     thinking_filter: ToolCallStreamFilter | None,
@@ -5475,12 +5628,11 @@ def _merge_chat_template_kwargs(
     # kwarg is True.  Set it before grammar compilation, which reads the
     # thinking state to build the reasoning phase.
     thinking_budget = _resolve_thinking_budget(request, request.model)
-    if (
-        thinking_budget is not None
-        and thinking_budget > 0
-        and "enable_thinking" not in merged_ct_kwargs
-    ):
-        merged_ct_kwargs["enable_thinking"] = True
+    if thinking_budget is not None and "enable_thinking" not in merged_ct_kwargs:
+        if thinking_budget > 0:
+            merged_ct_kwargs["enable_thinking"] = True
+        elif thinking_budget == 0:
+            merged_ct_kwargs["enable_thinking"] = False
     return merged_ct_kwargs, thinking_budget
 
 
@@ -5489,6 +5641,34 @@ class _ChatTemplateMessages:
     messages: list[dict]
     is_partial: bool
     native_reasoning: bool
+
+
+_UNSET_ENTRY = object()
+
+
+def _resolve_native_reasoning(
+    resolved_model: str | None,
+    engine: BaseEngine,
+    entry: object = _UNSET_ENTRY,
+) -> bool:
+    if entry is _UNSET_ENTRY:
+        entry = (
+            get_engine_pool().get_entry(resolved_model)
+            if resolved_model is not None
+            else None
+        )
+    return uses_native_reasoning_content(
+        resolved_model,
+        config_model_type=(
+            getattr(entry, "config_model_type", None) if entry is not None else None
+        ),
+        engine_model_type=getattr(engine, "model_type", None),
+        preserve_thinking_default=(
+            getattr(entry, "preserve_thinking_default", None)
+            if entry is not None
+            else None
+        ),
+    )
 
 
 def _extract_chat_messages(
@@ -5502,19 +5682,7 @@ def _extract_chat_messages(
     # Templates that expose message.reasoning_content natively (Qwen 3.6+)
     # get reasoning as a separate field; others fall back to <think> inlined
     # in content.
-    _entry = get_engine_pool().get_entry(resolved_model)
-    native_reasoning = uses_native_reasoning_content(
-        resolved_model,
-        config_model_type=(
-            getattr(_entry, "config_model_type", None) if _entry is not None else None
-        ),
-        engine_model_type=getattr(engine, "model_type", None),
-        preserve_thinking_default=(
-            getattr(_entry, "preserve_thinking_default", None)
-            if _entry is not None
-            else None
-        ),
-    )
+    native_reasoning = _resolve_native_reasoning(resolved_model, engine)
     extracted = _apply_message_extractor(engine, request.messages, max_tool_result_tokens)
     if extracted is not None:
         messages = extracted
@@ -5792,63 +5960,25 @@ async def create_chat_completion(
 
         # Non-streaming response with keepalive during prefill
         async def _build_chat_completion():
-            await _raise_if_llm_lease_abort_requested(lease)
-            start_time = time.perf_counter()
-
-            output = await engine.chat(messages=messages, **chat_kwargs)
-
-            (
-                elapsed,
-                metric_prefill_duration,
-                metric_gen_duration,
-                ttft,
-                tokens_per_sec,
-            ) = _record_generation_metrics(
+            result = await _run_nonstream_chat_and_extract(
                 engine,
-                prompt_tokens=output.prompt_tokens,
-                completion_tokens=output.completion_tokens,
-                cached_tokens=output.cached_tokens,
-                start_time=start_time,
-                first_token_time=getattr(output, "first_token_at", None),
+                lease,
+                messages,
+                chat_kwargs,
                 resolved_model=resolved_model,
-                output=output,
+                tools=tools_for_template,
+                response_format=response_format,
             )
-            speed_text = _format_generation_speed_for_log(
-                output,
-                tokens_per_sec,
-                is_diffusion=getattr(engine, "is_diffusion_model", False),
-            )
+            output = result.output
+            cleaned_text = result.cleaned_text
+            tool_calls = result.tool_calls
+            cleaned_thinking = result.cleaned_thinking
             logger.info(
                 f"Chat completion: model={resolved_model}, "
-                f"{output.completion_tokens} tokens in {elapsed:.2f}s "
-                f"({speed_text}), prompt: {output.prompt_tokens}, "
+                f"{output.completion_tokens} tokens in {result.elapsed:.2f}s "
+                f"({result.speed_text}), prompt: {output.prompt_tokens}, "
                 f"finish_reason={output.finish_reason}, max_tokens={max_tokens}, "
                 f"request_max_tokens={request.max_tokens}"
-            )
-
-            # Separate thinking from content
-            raw_text = clean_special_tokens(output.text) if output.text else ""
-            thinking_content, regular_content = extract_thinking(
-                raw_text,
-                leading_only=_leading_thinking_only(engine),
-                truncated=output.finish_reason == "length",
-                start_in_thinking=_chat_prompt_opens_thinking(
-                    engine, messages, chat_kwargs
-                ),
-            )
-            cleaned_text, tool_calls, cleaned_thinking = (
-                _finalize_nonstream_tool_calls_and_json(
-                    engine,
-                    output,
-                    thinking_content,
-                    regular_content,
-                    tools_for_template,
-                    start_in_thinking=_chat_prompt_opens_thinking(
-                        engine, messages, chat_kwargs
-                    ),
-                    response_format=response_format,
-                    resolved_model=resolved_model,
-                )
             )
 
             # A length stop can cut a later call, so it wins over tool_calls.
@@ -5886,10 +6016,10 @@ async def create_chat_completion(
                     output.completion_tokens,
                     output.cached_tokens,
                     model_load_duration=model_load_duration,
-                    total_duration=elapsed,
-                    ttft=ttft,
-                    prefill_duration=metric_prefill_duration,
-                    generation_duration=metric_gen_duration,
+                    total_duration=result.elapsed,
+                    ttft=result.ttft,
+                    prefill_duration=result.metric_prefill_duration,
+                    generation_duration=result.metric_gen_duration,
                     reasoning_tokens=reasoning_token_count,
                 ),
             ).model_dump_json(exclude_none=True)
@@ -6641,6 +6771,7 @@ async def stream_completion(
                 chunk_text, output.finish_reason if output.finished else None
             )
     except Exception as e:
+        _record_stream_exception(e)
         error_data = _streaming_error_payload(e, "completion streaming")
         yield f"data: {json.dumps(error_data)}\n\n"
         yield "data: [DONE]\n\n"
@@ -7385,6 +7516,7 @@ async def stream_chat_completion(
                             mark_visible_delta()
                             yield event
     except Exception as e:
+        _record_stream_exception(e)
         error_data = _streaming_error_payload(e, "chat streaming")
         yield f"data: {json.dumps(error_data)}\n\n"
         yield "data: [DONE]\n\n"
@@ -7511,6 +7643,7 @@ async def stream_chat_completion(
             yield event
 
     if tool_failure:
+        get_server_metrics().record_tool_failure("chat")
         yield f"data: {json.dumps(tool_failure)}\n\n"
         yield "data: [DONE]\n\n"
         return
@@ -7777,6 +7910,7 @@ async def stream_anthropic_messages(
             if output.finished:
                 break
     except Exception as e:
+        _record_stream_exception(e)
         if isinstance(e, PrefillMemoryExceededError):
             # Same shadowing as the OpenAI generators (#3036): keep the
             # rejection classifiable. invalid_request_error is the Anthropic
@@ -7883,6 +8017,7 @@ async def stream_anthropic_messages(
             yield create_content_block_stop_event(index=i)
 
     if tool_failure:
+        get_server_metrics().record_tool_failure("messages")
         error = tool_failure["error"]
         yield format_sse_event(
             "error",
@@ -7899,8 +8034,19 @@ async def stream_anthropic_messages(
         return
 
     # 6. Send message_delta with stop_reason and actual token counts
+    final_finish_reason = last_output.finish_reason if last_output else "stop"
+    matched_stop_sequence = (
+        getattr(last_output, "matched_stop_sequence", None) if last_output else None
+    )
     stop_reason = map_finish_reason_to_stop_reason(
-        output.finish_reason if output else "stop", bool(tool_calls)
+        final_finish_reason,
+        bool(tool_calls),
+        stop_sequence=matched_stop_sequence,
+    )
+    emitted_stop_sequence = (
+        matched_stop_sequence
+        if stop_reason == "stop_sequence" and matched_stop_sequence
+        else None
     )
     # Use actual token counts from the last output
     actual_input_tokens = last_output.prompt_tokens if last_output else 0
@@ -7909,6 +8055,7 @@ async def stream_anthropic_messages(
     yield create_message_delta_event(
         stop_reason=stop_reason,
         output_tokens=actual_output_tokens,
+        stop_sequence=emitted_stop_sequence,
         input_tokens=actual_input_tokens,
         cached_tokens=actual_cached_tokens,
         request_uses_cache_control=uses_cache_control,
@@ -8002,17 +8149,8 @@ async def _prepare_anthropic_prompt(
     # Convert Anthropic format to internal format
     # Harmony models need special handling to preserve tool format
     is_vlm = _engine_accepts_images(engine)
-    native_reasoning = uses_native_reasoning_content(
-        resolved_model,
-        config_model_type=(
-            getattr(_entry, "config_model_type", None) if _entry is not None else None
-        ),
-        engine_model_type=getattr(engine, "model_type", None),
-        preserve_thinking_default=(
-            getattr(_entry, "preserve_thinking_default", None)
-            if _entry is not None
-            else None
-        ),
+    native_reasoning = _resolve_native_reasoning(
+        resolved_model, engine, entry=_entry
     )
     if engine.model_type == "gpt_oss":
         messages = convert_anthropic_to_internal_harmony(
@@ -8040,16 +8178,15 @@ async def _prepare_anthropic_prompt(
     # Detect and strip partial mode at the API boundary — exactly once.
     is_partial = detect_and_strip_partial(messages)
 
-    # Auto-set enable_thinking in chat template kwargs when a positive thinking
-    # budget is active but enable_thinking was not already set (e.g. via
-    # the Anthropic thinking.type field above or model settings).
+    # Auto-set enable_thinking in chat template kwargs when a thinking budget
+    # is active but enable_thinking was not already set (e.g. via the
+    # Anthropic thinking.type field above or model settings).
     thinking_budget = _resolve_thinking_budget(request, request.model)
-    if (
-        thinking_budget is not None
-        and thinking_budget > 0
-        and "enable_thinking" not in merged_ct_kwargs
-    ):
-        merged_ct_kwargs["enable_thinking"] = True
+    if thinking_budget is not None and "enable_thinking" not in merged_ct_kwargs:
+        if thinking_budget > 0:
+            merged_ct_kwargs["enable_thinking"] = True
+        elif thinking_budget == 0:
+            merged_ct_kwargs["enable_thinking"] = False
 
     _apply_preserve_thinking_default(resolved_model, merged_ct_kwargs)
 
@@ -8227,48 +8364,22 @@ async def create_anthropic_message(
 
         # Non-streaming response with keepalive during prefill
         async def _build_anthropic_message():
-            await _raise_if_llm_lease_abort_requested(lease)
-            start_time = time.perf_counter()
-
-            output = await engine.chat(messages=messages, **chat_kwargs)
-
-            elapsed, _, _, _, tokens_per_sec = _record_generation_metrics(
+            result = await _run_nonstream_chat_and_extract(
                 engine,
-                prompt_tokens=output.prompt_tokens,
-                completion_tokens=output.completion_tokens,
-                cached_tokens=output.cached_tokens,
-                start_time=start_time,
-                first_token_time=getattr(output, "first_token_at", None),
+                lease,
+                messages,
+                chat_kwargs,
                 resolved_model=resolved_model,
+                tools=internal_tools,
             )
+            output = result.output
+            cleaned_text = result.cleaned_text
+            tool_calls = result.tool_calls
+            cleaned_thinking = result.cleaned_thinking
             logger.info(
                 f"Anthropic message: model={resolved_model}, "
-                f"{output.completion_tokens} tokens in {elapsed:.2f}s "
-                f"({tokens_per_sec:.1f} tok/s)"
-            )
-
-            # Separate thinking from content
-            raw_text = clean_special_tokens(output.text) if output.text else ""
-            thinking_content, regular_content = extract_thinking(
-                raw_text,
-                leading_only=_leading_thinking_only(engine),
-                truncated=output.finish_reason == "length",
-                start_in_thinking=_chat_prompt_opens_thinking(
-                    engine, messages, chat_kwargs
-                ),
-            )
-            cleaned_text, tool_calls, cleaned_thinking = (
-                _finalize_nonstream_tool_calls_and_json(
-                    engine,
-                    output,
-                    thinking_content,
-                    regular_content,
-                    internal_tools,
-                    start_in_thinking=_chat_prompt_opens_thinking(
-                        engine, messages, chat_kwargs
-                    ),
-                    resolved_model=resolved_model,
-                )
+                f"{output.completion_tokens} tokens in {result.elapsed:.2f}s "
+                f"({result.speed_text})"
             )
 
             response = convert_internal_to_anthropic_response(
@@ -8281,6 +8392,7 @@ async def create_anthropic_message(
                 thinking=cleaned_thinking if cleaned_thinking else None,
                 cached_tokens=output.cached_tokens,
                 request_uses_cache_control=request_has_cache_control(request),
+                stop_sequence=getattr(output, "matched_stop_sequence", None),
             )
 
             return response.model_dump_json()
@@ -8816,13 +8928,8 @@ async def create_response(
 
         chat_kwargs["preserve_reasoning"] = cache_reasoning_output(
             ms,
-            native_reasoning=uses_native_reasoning_content(
-                resolved_model,
-                config_model_type=getattr(_entry, "config_model_type", None),
-                engine_model_type=getattr(engine, "model_type", None),
-                preserve_thinking_default=getattr(
-                    _entry, "preserve_thinking_default", None
-                ),
+            native_reasoning=_resolve_native_reasoning(
+                resolved_model, engine, entry=_entry
             ),
             chat_template_kwargs=merged_ct_kwargs,
         )
@@ -8866,58 +8973,40 @@ async def create_response(
 
         # Non-streaming with keepalive during prefill
         async def _build_responses_api():
-            await _raise_if_llm_lease_abort_requested(lease)
-            start_time = time.perf_counter()
-            output = await engine.chat(messages=messages, **chat_kwargs)
-
-            elapsed, _, _, _, tokens_per_sec = _record_generation_metrics(
+            result = await _run_nonstream_chat_and_extract(
                 engine,
-                prompt_tokens=output.prompt_tokens,
-                completion_tokens=output.completion_tokens,
-                cached_tokens=output.cached_tokens,
-                start_time=start_time,
-                first_token_time=getattr(output, "first_token_at", None),
+                lease,
+                messages,
+                chat_kwargs,
                 resolved_model=resolved_model,
+                tools=tools_for_template,
+                response_format=response_format,
+                restore_before_json=True,
             )
+            output = result.output
+            cleaned_text = result.cleaned_text
+            tool_calls = result.tool_calls
+            cleaned_thinking = result.cleaned_thinking
             logger.info(
                 f"Responses API: model={resolved_model}, "
-                f"{output.completion_tokens} tokens in {elapsed:.2f}s "
-                f"({tokens_per_sec:.1f} tok/s)"
-            )
-
-            # Process output text
-            raw_text = clean_special_tokens(output.text) if output.text else ""
-            thinking_content, regular_content = extract_thinking(
-                raw_text,
-                leading_only=_leading_thinking_only(engine),
-                truncated=output.finish_reason == "length",
-                start_in_thinking=_chat_prompt_opens_thinking(
-                    engine, messages, chat_kwargs
-                ),
-            )
-            cleaned_text, tool_calls, cleaned_thinking = (
-                _finalize_nonstream_tool_calls_and_json(
-                    engine,
-                    output,
-                    thinking_content,
-                    regular_content,
-                    tools_for_template,
-                    start_in_thinking=_chat_prompt_opens_thinking(
-                        engine, messages, chat_kwargs
-                    ),
-                    response_format=response_format,
-                    resolved_model=resolved_model,
-                    restore_before_json=True,
-                )
+                f"{output.completion_tokens} tokens in {result.elapsed:.2f}s "
+                f"({result.speed_text})"
             )
 
             # Build output items
+            truncated = getattr(output, "finish_reason", None) == "length"
+            item_status = "incomplete" if truncated else "completed"
             output_items: list[OutputItem] = []
             reasoning_text = (cleaned_thinking or "").strip()
             if reasoning_text:
-                output_items.append(build_reasoning_output_item(reasoning_text))
+                output_items.append(
+                    build_reasoning_output_item(reasoning_text, status=item_status)
+                )
             output_items.append(
-                build_message_output_item(cleaned_text.strip() if cleaned_text else "")
+                build_message_output_item(
+                    cleaned_text.strip() if cleaned_text else "",
+                    status=item_status,
+                )
             )
 
             for tc in tool_calls or ():
@@ -8930,6 +9019,7 @@ async def create_response(
                         name=name,
                         arguments=arguments,
                         call_id=call_id,
+                        status=item_status,
                         namespace=namespace,
                     )
                 )
@@ -8947,7 +9037,6 @@ async def create_response(
             # Surface max_output_tokens truncation so clients can tell an
             # incomplete turn from a natural stop. The Responses API has no
             # finish_reason field; status + incomplete_details is the signal.
-            truncated = getattr(output, "finish_reason", None) == "length"
             response_obj = ResponseObject(
                 model=request.model,
                 status="incomplete" if truncated else "completed",
@@ -9054,6 +9143,8 @@ async def stream_responses_api(
     msg_output_index: Optional[int] = None
     reasoning_delta_prefix = ""
     message_delta_prefix = ""
+    completed_output_items: dict[int, dict] = {}
+    reasoning_texts: list[str] = []
 
     # Build initial response object (in_progress, empty output)
     initial_response = ResponseObject(
@@ -9076,10 +9167,16 @@ async def stream_responses_api(
 
     # --- helper closures for lazy item emission ----------------------
     def _open_reasoning():
-        nonlocal reasoning_opened, reasoning_output_index, next_output_index, reasoning_delta_prefix
-        if reasoning_opened:
+        nonlocal reasoning_id, reasoning_opened, reasoning_closed
+        nonlocal reasoning_output_index, next_output_index, reasoning_delta_prefix
+        nonlocal accumulated_reasoning
+        if reasoning_opened and not reasoning_closed:
             return []
+        if reasoning_closed:
+            reasoning_id = generate_id(IDPrefix.REASONING)
+            accumulated_reasoning = ""
         reasoning_opened = True
+        reasoning_closed = False
         reasoning_output_index = next_output_index
         next_output_index += 1
         reasoning_delta_prefix = (
@@ -9112,13 +9209,21 @@ async def stream_responses_api(
             ),
         ]
 
-    def _close_reasoning():
+    def _close_reasoning(status: str = "completed"):
         nonlocal reasoning_closed
         if reasoning_closed or not reasoning_opened:
             return []
         reasoning_closed = True
         reasoning_text = accumulated_reasoning
+        reasoning_texts.append(reasoning_text)
         part = {"type": "summary_text", "text": reasoning_text}
+        completed_reasoning_item = {
+            "type": "reasoning",
+            "id": reasoning_id,
+            "status": status,
+            "summary": [part],
+        }
+        completed_output_items[reasoning_output_index] = completed_reasoning_item
         return [
             _emit(
                 "response.reasoning_summary_text.done",
@@ -9142,12 +9247,7 @@ async def stream_responses_api(
                 "response.output_item.done",
                 {
                     "output_index": reasoning_output_index,
-                    "item": {
-                        "type": "reasoning",
-                        "id": reasoning_id,
-                        "status": "completed",
-                        "summary": [part],
-                    },
+                    "item": completed_reasoning_item,
                 },
             ),
         ]
@@ -9194,8 +9294,8 @@ async def stream_responses_api(
         nonlocal accumulated_reasoning
         if not delta:
             return []
-        accumulated_reasoning += delta
         events = _open_reasoning()
+        accumulated_reasoning += delta
         events.append(
             reasoning_delta_prefix
             + json.dumps(delta)
@@ -9270,6 +9370,7 @@ async def stream_responses_api(
                     for ev in _emit_message_delta(content_delta):
                         yield ev
     except Exception as e:
+        _record_stream_exception(e)
         if isinstance(e, PrefillMemoryExceededError):
             # Same shadowing as the chat generator (#3036): surface the
             # guard's code and message in the response.failed error object
@@ -9299,6 +9400,9 @@ async def stream_responses_api(
     finally:
         stream_state.prefilling = False
         await _aclose_async_iterator(engine_stream)
+
+    truncated = getattr(last_output, "finish_reason", None) == "length"
+    terminal_item_status = "incomplete" if truncated else "completed"
 
     # Flush remaining content from parsers
     if stream_content:
@@ -9337,7 +9441,9 @@ async def stream_responses_api(
                 for ev in _emit_reasoning_delta((cleaned_thinking_val or "").strip()):
                     yield ev
                 if reasoning_opened and not reasoning_closed:
-                    for ev in _close_reasoning():
+                    for ev in _close_reasoning(
+                        status="completed" if cleaned_text else terminal_item_status
+                    ):
                         yield ev
             if not stream_content and cleaned_text:
                 for ev in _emit_message_delta(cleaned_text):
@@ -9348,7 +9454,7 @@ async def stream_responses_api(
             accumulated_text,
             leading_only=leading_only,
             start_in_thinking=start_in_thinking,
-            truncated=last_output is not None and last_output.finish_reason == "length",
+            truncated=truncated,
         )
         cleaned_text = clean_special_tokens(regular_content) if regular_content else ""
 
@@ -9394,7 +9500,7 @@ async def stream_responses_api(
     final_text = "".join(message_deltas)
 
     if reasoning_opened and not reasoning_closed:
-        for ev in _close_reasoning():
+        for ev in _close_reasoning(status=terminal_item_status):
             yield ev
 
     # Ensure message item is opened (even if no content was streamed).
@@ -9405,10 +9511,11 @@ async def stream_responses_api(
     completed_message_item = {
         "type": "message",
         "id": msg_id,
-        "status": "completed",
+        "status": terminal_item_status,
         "role": "assistant",
         "content": [final_part],
     }
+    completed_output_items[msg_output_index] = completed_message_item
 
     yield _emit(
         "response.output_text.done",
@@ -9435,20 +9542,6 @@ async def stream_responses_api(
             "item": completed_message_item,
         },
     )
-
-    # Build output items for final response
-    output_items = []
-    reasoning_text = accumulated_reasoning
-    if reasoning_text:
-        output_items.append(
-            {
-                "type": "reasoning",
-                "id": reasoning_id,
-                "status": "completed",
-                "summary": [{"type": "summary_text", "text": reasoning_text}],
-            }
-        )
-    output_items.append(completed_message_item)
 
     # Emit function call items if present
     for tc in tool_calls or ():
@@ -9489,15 +9582,19 @@ async def stream_responses_api(
                 "arguments": arguments,
             },
         )
-        completed_fc = {**fc_base, "arguments": arguments, "status": "completed"}
+        completed_fc = {**fc_base, "arguments": arguments, "status": terminal_item_status}
         yield _emit(
             "response.output_item.done",
             {"output_index": next_output_index, "item": completed_fc},
         )
-        output_items.append(completed_fc)
+        completed_output_items[next_output_index] = completed_fc
         next_output_index += 1
 
+    output_items = [completed_output_items[idx] for idx in sorted(completed_output_items)]
+    reasoning_text = "\n".join(reasoning_texts)
+
     if tool_failure:
+        get_server_metrics().record_tool_failure("responses")
         yield _emit(
             "response.failed",
             {
@@ -9542,7 +9639,6 @@ async def stream_responses_api(
         }
 
     # 13. Emit the terminal event matching the final response status.
-    truncated = getattr(last_output, "finish_reason", None) == "length"
     terminal_event = "response.incomplete" if truncated else "response.completed"
     final_response = {
         "id": response_id,
@@ -9566,6 +9662,7 @@ async def stream_responses_api(
         final_response["incomplete_details"] = {"reason": "max_output_tokens"}
     if request.previous_response_id:
         final_response["previous_response_id"] = request.previous_response_id
+    final_response = {k: v for k, v in final_response.items() if v is not None}
 
     yield _emit(terminal_event, {"response": final_response})
 
