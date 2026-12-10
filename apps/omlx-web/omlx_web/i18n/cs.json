@@ -362,6 +362,7 @@
   "models.recommend.speed_level.3": "Střední",
   "models.recommend.speed_level.4": "Rychlá",
   "models.recommend.speed_level.5": "Velmi rychlá",
+  "models.recommend.badge.gomlx": "GoMLX NAX",
   "models.recommend.badge.vision": "Vision",
   "models.recommend.badge.audio": "Audio",
   "models.recommend.badge.mtp": "Lightning MTP",

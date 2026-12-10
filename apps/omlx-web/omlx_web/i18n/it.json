@@ -362,6 +362,7 @@
   "models.recommend.speed_level.3": "Moderata",
   "models.recommend.speed_level.4": "Veloce",
   "models.recommend.speed_level.5": "Molto veloce",
+  "models.recommend.badge.gomlx": "GoMLX NAX",
   "models.recommend.badge.vision": "Visione",
   "models.recommend.badge.audio": "Audio",
   "models.recommend.badge.mtp": "Lightning MTP",

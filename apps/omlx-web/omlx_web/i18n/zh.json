@@ -362,6 +362,7 @@
   "models.recommend.speed_level.3": "中等",
   "models.recommend.speed_level.4": "快",
   "models.recommend.speed_level.5": "很快",
+  "models.recommend.badge.gomlx": "GoMLX NAX",
   "models.recommend.badge.vision": "视觉",
   "models.recommend.badge.audio": "音频",
   "models.recommend.badge.mtp": "Lightning MTP",

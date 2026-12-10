@@ -362,6 +362,7 @@
   "models.recommend.speed_level.3": "보통",
   "models.recommend.speed_level.4": "빠름",
   "models.recommend.speed_level.5": "매우 빠름",
+  "models.recommend.badge.gomlx": "GoMLX NAX",
   "models.recommend.badge.vision": "이미지 입력",
   "models.recommend.badge.audio": "오디오 입력",
   "models.recommend.badge.mtp": "Lightning MTP",

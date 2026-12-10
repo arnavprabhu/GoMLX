@@ -8762,7 +8762,7 @@
                 const smartest = Math.max(...best.map(b => b.smarts), -Infinity);
                 const names = this.recommendations.sections.unlock
                     .filter(u => u.kind === 'fits' && u.smarts > smartest && !best.some(b => b.name === u.name))
-                    .map(u => `${u.name} oQ${u.level}e`);
+                    .map(u => `${u.name} ${u.quant_label || ('oQ' + u.level + 'e')}`);
                 if (!names.length) return window.t('models.recommend.bigger.empty');
                 return window.t('models.recommend.bigger.empty_unlock').replace('{models}', names.join(', '));
             },
