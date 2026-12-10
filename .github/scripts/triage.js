@@ -2,7 +2,7 @@
 
 const POLICY = '#4256';
 const CONTRIBUTING_URL = 'https://github.com/arnavprabhu/GoMLX/blob/main/docs/CONTRIBUTING.md';
-const IDEAS_URL = 'https://github.com/jundot/omlx/discussions/categories/ideas';
+const IDEAS_URL = 'https://github.com/arnavprabhu/GoMLX/discussions/categories/ideas';
 
 const TRUSTED_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR', 'CONTRIBUTOR']);
 const LARGE_PR_LINES = 1000;

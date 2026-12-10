@@ -231,21 +231,23 @@ def serve_command(args):
     """Start the OpenAI-compatible multi-model server."""
     import logging
     import os
+
     import uvicorn
 
-    from ._version import __version__
     from . import process_title
+    from ._distribution import PRODUCT_NAME, REPO_URL
+    from ._version import __version__
     from .integrations.base import bracket_host
-    from .settings import (
-        GRACEFUL_SHUTDOWN_TIMEOUT_S,
-        burst_decode_env,
-        init_settings,
-    )
     from .logging_config import (
         AdminStatsAccessFilter,
         configure_file_logging,
         console_log_level,
         is_console_handler,
+    )
+    from .settings import (
+        GRACEFUL_SHUTDOWN_TIMEOUT_S,
+        burst_decode_env,
+        init_settings,
     )
 
     process_title.set_process_title()
@@ -256,8 +258,8 @@ def serve_command(args):
         build_number = None
 
     # Print version banner
-    print("\033[33moMLX - LLM inference, optimized for your Mac\033[0m")
-    print("\033[33m├─ https://github.com/jundot/omlx\033[0m")
+    print(f"\033[33m{PRODUCT_NAME} - LLM inference, optimized for your Mac\033[0m")
+    print(f"\033[33m├─ {REPO_URL}\033[0m")
     if build_number:
         print(f"\033[33m├─ Version: {__version__}\033[0m")
         print(f"\033[33m└─ Build: {build_number}\033[0m")
