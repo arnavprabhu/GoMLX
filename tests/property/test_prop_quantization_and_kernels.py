@@ -421,3 +421,79 @@ def test_sym_gather_qmm_nax_and_rmsnorm_a8_universal_properties(
             ).item()
         )
         assert a8_rel < 0.03
+
+
+@settings(max_examples=20, deadline=None)
+@given(
+    target_bpw=st.floats(min_value=4.0, max_value=8.5, allow_nan=False, allow_infinity=False),
+    n_layers=st.integers(min_value=1, max_value=8),
+    seed=st.integers(min_value=0, max_value=10_000),
+)
+def test_sym_rate_distortion_knapsack_universal_properties(
+    target_bpw: float,
+    n_layers: int,
+    seed: int,
+) -> None:
+    """Rate-distortion knapsack always respects byte budget and assigns bits in {4, 6, 8}."""
+    from omlx.sym_block_int import _solve_bit_knapsack
+
+    rng = np.random.default_rng(seed)
+    sens: dict[str, tuple[dict[int, float], int]] = {}
+    for i in range(n_layers):
+        elems = int(rng.integers(1, 17)) * 128 * 64
+        e8 = float(rng.uniform(0.0, 0.02))
+        e6 = e8 + float(rng.uniform(0.0, 0.2))
+        e4 = e6 + float(rng.uniform(0.0, 1.0))
+        sens[f"layer.{i}"] = ({4: e4, 6: e6, 8: e8}, elems)
+
+    plan = _solve_bit_knapsack(sens, target_bpw)
+    assert set(plan.keys()) == set(sens.keys())
+    assert set(plan.values()).issubset({4, 6, 8})
+    total_elems = sum(elems for _, elems in sens.values())
+    budget = int((max(0.0, target_bpw - 4.125) * total_elems) / 8.0)
+    used = sum(((plan[p] - 4) * elems) // 8 for p, (_, elems) in sens.items())
+    assert 0 <= used <= budget
+    if target_bpw <= 4.125:
+        assert all(b == 4 for b in plan.values())
+
+
+@settings(max_examples=20, deadline=None)
+@given(
+    target_bpw=st.floats(min_value=2.0, max_value=6.5, allow_nan=False, allow_infinity=False),
+    n_layers=st.integers(min_value=1, max_value=8),
+    seed=st.integers(min_value=0, max_value=10_000),
+)
+def test_sym_v4_multi_tier_knapsack_budget_and_monotonicity(
+    target_bpw: float,
+    n_layers: int,
+    seed: int,
+) -> None:
+    """V4/V4.6 multi-tier knapsack over (W2V8, W25V4, W3V4, W4N, W5N, W6S, W8S) respects exact byte budget."""
+    from omlx.sym_block_int import _solve_bit_knapsack, _sym_eff_bits
+
+    tiers = (22, 25, 23, 14, 5, 6, 8)
+    rng = np.random.default_rng(seed)
+    sens: dict[str, tuple[dict[int, float], int]] = {}
+    for i in range(n_layers):
+        elems = int(rng.integers(1, 17)) * 128 * 64
+        # Strictly decreasing distortion as effective bpw rises
+        cur = float(rng.uniform(0.0, 0.005))
+        errs: dict[int, float] = {}
+        for b in reversed(tiers):
+            errs[b] = cur
+            cur += float(rng.uniform(0.001, 0.25))
+        sens[f"layer.{i}"] = (errs, elems)
+
+    plan = _solve_bit_knapsack(sens, target_bpw, tiers=tiers)
+    assert set(plan.keys()) == set(sens.keys())
+    assert set(plan.values()).issubset(set(tiers))
+    total_elems = sum(elems for _, elems in sens.values())
+    base_eff = _sym_eff_bits(tiers[0])
+    budget = int((max(0.0, target_bpw - (base_eff + 0.125)) * total_elems) / 8.0)
+    used = sum(
+        int(((_sym_eff_bits(plan[p]) - base_eff) * elems) / 8.0)
+        for p, (_, elems) in sens.items()
+    )
+    assert 0 <= used <= budget
+    if target_bpw <= base_eff + 0.125:
+        assert all(b == tiers[0] for b in plan.values())

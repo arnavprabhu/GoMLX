@@ -83,9 +83,13 @@ class PagedSSDCacheIndexStateMachine(RuleBasedStateMachine):
 
     @rule(target_size=st.integers(min_value=0, max_value=12_000))
     def evict(self, target_size: int) -> None:
-        evicted = self.index.evict_until_size(target_size)
-        for m in evicted:
-            self.expected_sizes.pop(m.block_hash, None)
+        while self.index.total_size > target_size:
+            entries = self.index.get_lru_entries(1)
+            if not entries:
+                break
+            removed = self.index.remove(entries[0].block_hash)
+            if removed is not None:
+                self.expected_sizes.pop(removed.block_hash, None)
         assert self.index.total_size <= target_size
 
     @invariant()

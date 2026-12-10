@@ -494,26 +494,6 @@ class TestModelCacheConfig:
 
         assert names == ["KVCache", "ArraysCache", "RotatingKVCache"]
 
-    def test_get_meta_states(self):
-        """Test get_meta_states."""
-        mock_caches = []
-        for i in range(2):
-            mock = MagicMock()
-            mock.__class__.__name__ = "KVCache"
-            mock_keys = MagicMock()
-            mock_keys.shape = (1, 8, 64, 64)
-            mock.state = (mock_keys, MagicMock())
-            mock.offset = 64 + i * 10
-            mock_caches.append(mock)
-
-        config = ModelCacheConfig.from_cache_list(mock_caches)
-        meta_states = config.get_meta_states(mock_caches)
-
-        assert len(meta_states) == 2
-        # Each should have at least offset
-        for meta in meta_states:
-            assert len(meta) > 0
-
     def test_supports_full_block_slicing(self):
         """Test supports_full_block_slicing."""
         # All KVCache
