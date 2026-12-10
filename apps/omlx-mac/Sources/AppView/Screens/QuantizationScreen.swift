@@ -46,25 +46,30 @@ struct QuantizationScreen: View {
         VStack(alignment: .leading, spacing: 0) {
             ScreenHeader(
                 eyebrow: String(localized: "quant.header.eyebrow",
-                                defaultValue: "oQ Quantization",
+                                defaultValue: "Quantization",
                                 comment: "Eyebrow text above the Quantization screen header"),
                 title: String(localized: "quant.header.title",
                               defaultValue: "Quantize on device",
                               comment: "Main title for the Quantization screen header"),
                 subtitle: String(localized: "quant.header.subtitle",
-                                 defaultValue: "Pick a full-precision model, choose an oQ level, and oMLX builds a mixed-precision plan tuned to that model's per-layer sensitivity. Output is standard mlx-lm safetensors — usable in any MLX runtime.",
+                                 defaultValue: "Choose oQ mixed-precision or GoMLX SymBlock quantization for Apple Silicon.",
                                  comment: "Subtitle paragraph describing what the Quantization screen does")
             )
 
             SourceModelSection(
-                models: vm.models,
+                quantFormat: $vm.quantFormat,
+                models: vm.activeSourceModels,
                 sensitivityCandidates: vm.sensitivityCandidates,
+                symPresets: vm.symPresets,
+                symIsHybridPreset: vm.symIsHybridPreset,
                 selectedModelPath: $vm.selectedModelPath,
                 sensitivityModelPath: $vm.sensitivityModelPath,
                 oqLevel: $vm.oqLevel,
+                symPreset: $vm.symPreset,
                 variantSuffix: vm.variantSuffix,
                 isStarting: vm.isStarting,
                 modelsLoaded: vm.modelsLoaded,
+                symPresetLabel: { vm.symPresetLabel(for: $0) },
                 onStart: { vm.startQuantization(client: services.client) }
             )
 
@@ -76,34 +81,49 @@ struct QuantizationScreen: View {
                 )
             }
 
-            EnhancedQuantizationSection(
-                enabled: $vm.enhanced,
-                hadamard: $vm.hadamard,
-                supportsOqh: vm.selectedSupportsOqh,
-                reuseCache: $vm.imatrixReuseCache,
-                cachePath: $vm.imatrixCachePath,
-                strictCoverage: $vm.imatrixStrict
-            )
-            .padding(.bottom, 12)
+            if vm.quantFormat == .gomlxSym {
+                SymBlockTuningSection(
+                    hadamard: $vm.symHadamard,
+                    mseClip: $vm.symMseClip,
+                    quantizeExperts: $vm.symQuantizeExperts,
+                    hessianRefine: $vm.symHessianRefine,
+                    showExpertsToggle: vm.selectedPresetSupportsExperts && vm.selectedModelHasExperts
+                )
+                .padding(.bottom, 12)
+            } else {
+                EnhancedQuantizationSection(
+                    enabled: $vm.enhanced,
+                    hadamard: $vm.hadamard,
+                    supportsOqh: vm.selectedSupportsOqh,
+                    reuseCache: $vm.imatrixReuseCache,
+                    cachePath: $vm.imatrixCachePath,
+                    strictCoverage: $vm.imatrixStrict
+                )
+                .padding(.bottom, 12)
 
-            AdvancedSection(
-                isOpen: $vm.advancedOpen,
-                selectedIsVLM: vm.selectedIsVLM,
-                selectedHasMTP: vm.selectedHasMTP,
-                selectedHasEngram: vm.selectedHasEngram,
-                textOnly: $vm.textOnly,
-                preserveMtp: $vm.preserveMtp,
-                preserveNgram: $vm.preserveNgram,
-                dtype: $vm.dtype
-            )
-            .padding(.bottom, 12)
+                AdvancedSection(
+                    isOpen: $vm.advancedOpen,
+                    selectedIsVLM: vm.selectedIsVLM,
+                    selectedHasMTP: vm.selectedHasMTP,
+                    selectedHasEngram: vm.selectedHasEngram,
+                    textOnly: $vm.textOnly,
+                    preserveMtp: $vm.preserveMtp,
+                    preserveNgram: $vm.preserveNgram,
+                    dtype: $vm.dtype
+                )
+                .padding(.bottom, 12)
+            }
 
             MessageBanner(error: vm.lastError, success: vm.lastSuccess)
 
-            if vm.modelsLoaded && vm.models.isEmpty {
-                HintLine(text: String(localized: "quant.empty_models",
-                                      defaultValue: "No full-precision models found on disk. Download one from the Downloads tab first.",
-                                      comment: "Banner shown when no full-precision models are available to quantize"))
+            if vm.modelsLoaded && vm.activeSourceModels.isEmpty {
+                HintLine(text: (vm.quantFormat == .gomlxSym && vm.symIsHybridPreset)
+                         ? String(localized: "quant.empty_mlx_quantized_models",
+                                  defaultValue: "No MLX-quantized models found on disk. Download an MLX-quantized model first to use hybrid Dense W6S/W8S presets.",
+                                  comment: "Banner shown when no MLX-quantized models are available for hybrid SymBlock presets")
+                         : String(localized: "quant.empty_models",
+                                  defaultValue: "No full-precision models found on disk. Download one from the Downloads tab first.",
+                                  comment: "Banner shown when no full-precision models are available to quantize"))
                     .padding(.horizontal, 14)
                     .padding(.top, 6)
             }
@@ -125,6 +145,16 @@ struct QuantizationScreen: View {
         }
         .task { await vm.start(client: services.client) }
         .onDisappear { vm.stop() }
+        .onChange(of: vm.quantFormat) { _, _ in
+            vm.handleFormatChange()
+        }
+        .onChange(of: vm.symPreset) { _, _ in
+            vm.handleSymPresetChange()
+            vm.scheduleEstimateRefresh(client: services.client)
+        }
+        .onChange(of: vm.symQuantizeExperts) { _, _ in
+            vm.scheduleEstimateRefresh(client: services.client)
+        }
         .onChange(of: vm.selectedModelPath) { _, _ in
             // Sensitivity choice is per-source-model; reset when source changes
             // so the dropdown can't dangle at a stale path.
@@ -155,14 +185,19 @@ struct QuantizationScreen: View {
 // MARK: - Source model + start
 
 private struct SourceModelSection: View {
+    @Binding var quantFormat: QuantizationScreenVM.QuantFormat
     let models: [OQModelInfo]
     let sensitivityCandidates: [OQModelInfo]
+    let symPresets: [OQSymPresetInfo]
+    let symIsHybridPreset: Bool
     @Binding var selectedModelPath: String
     @Binding var sensitivityModelPath: String
     @Binding var oqLevel: Double
+    @Binding var symPreset: String
     let variantSuffix: String
     let isStarting: Bool
     let modelsLoaded: Bool
+    let symPresetLabel: (OQSymPresetInfo) -> String
     let onStart: () -> Void
 
     var body: some View {
@@ -171,22 +206,43 @@ private struct SourceModelSection: View {
                    defaultValue: "Source Model",
                    comment: "Section heading for the source-model picker on the Quantization screen"),
             subtitle: modelsLoaded
-                ? String(localized: "quant.source.subtitle.available",
-                         defaultValue: "Full-precision models available: \(models.count)",
-                         comment: "Subtitle for Source Model section. Placeholder is the full-precision model count")
+                ? ((quantFormat == .gomlxSym && symIsHybridPreset)
+                    ? String(localized: "quant.source.subtitle.available_mlx",
+                             defaultValue: "MLX-quantized models available: \(models.count)",
+                             comment: "Subtitle for Source Model section when hybrid SymBlock preset is selected")
+                    : String(localized: "quant.source.subtitle.available",
+                             defaultValue: "Full-precision models available: \(models.count)",
+                             comment: "Subtitle for Source Model section. Placeholder is the full-precision model count"))
                 : String(localized: "quant.source.subtitle.loading",
                          defaultValue: "Loading…",
                          comment: "Subtitle while the source model list is loading")
-        )
+        ) {
+            Segmented(
+                selection: $quantFormat,
+                options: [
+                    (.oq, String(localized: "quant.format.oq",
+                                 defaultValue: "oQ / oQe / oQh",
+                                 comment: "Segmented control option for oQ quantization")),
+                    (.gomlxSym, String(localized: "quant.format.gomlx_sym",
+                                       defaultValue: "GoMLX SymBlock",
+                                       comment: "Segmented control option for GoMLX SymBlock quantization")),
+                ]
+            )
+            .frame(width: 240)
+        }
 
         ListGroup {
             Row(
                 label: String(localized: "quant.source.row.source.label",
                               defaultValue: "Source",
                               comment: "Row label for the source-model picker"),
-                sublabel: String(localized: "quant.source.row.source.sub",
-                                 defaultValue: "Only full-precision models can be quantized",
-                                 comment: "Row sublabel explaining the source-model picker constraint")
+                sublabel: (quantFormat == .gomlxSym && symIsHybridPreset)
+                    ? String(localized: "quant.source.row.source.sub_mlx",
+                             defaultValue: "Only MLX-quantized models can be used with hybrid Dense presets",
+                             comment: "Row sublabel explaining the hybrid MLX-quantized source constraint")
+                    : String(localized: "quant.source.row.source.sub",
+                             defaultValue: "Only full-precision models can be quantized",
+                             comment: "Row sublabel explaining the source-model picker constraint")
             ) {
                 Popup(
                     selection: $selectedModelPath,
@@ -195,7 +251,7 @@ private struct SourceModelSection: View {
                 )
             }
 
-            if !sensitivityCandidates.isEmpty && !selectedModelPath.isEmpty {
+            if quantFormat == .oq && !sensitivityCandidates.isEmpty && !selectedModelPath.isEmpty {
                 Row(
                     label: String(localized: "quant.source.row.sensitivity.label",
                                   defaultValue: "Sensitivity model",
@@ -212,17 +268,34 @@ private struct SourceModelSection: View {
                 }
             }
 
-            Row(label: String(localized: "quant.source.row.level.label",
-                              defaultValue: "oQ level",
-                              comment: "Row label for the oQ level picker"),
-                sublabel: String(localized: "quant.source.row.level.sub",
-                                 defaultValue: "Lower bits = smaller, faster, less accurate",
-                                 comment: "Row sublabel explaining the oQ level tradeoff")) {
-                Popup(
-                    selection: $oqLevel,
-                    width: .controlCompact,
-                    options: levelOptions
-                )
+            if quantFormat == .gomlxSym {
+                Row(
+                    label: String(localized: "quant.source.row.sym_preset.label",
+                                  defaultValue: "GoMLX preset",
+                                  comment: "Row label for the GoMLX SymBlock preset picker"),
+                    sublabel: String(localized: "quant.source.row.sym_preset.sub",
+                                     defaultValue: "Symmetric block quantization preset",
+                                     comment: "Row sublabel for the GoMLX SymBlock preset picker")
+                ) {
+                    Popup(
+                        selection: $symPreset,
+                        width: .controlWide,
+                        options: symPresetOptions
+                    )
+                }
+            } else {
+                Row(label: String(localized: "quant.source.row.level.label",
+                                  defaultValue: "oQ level",
+                                  comment: "Row label for the oQ level picker"),
+                    sublabel: String(localized: "quant.source.row.level.sub",
+                                     defaultValue: "Lower bits = smaller, faster, less accurate",
+                                     comment: "Row sublabel explaining the oQ level tradeoff")) {
+                    Popup(
+                        selection: $oqLevel,
+                        width: .controlCompact,
+                        options: levelOptions
+                    )
+                }
             }
 
             Row(isLast: true) {
@@ -284,7 +357,80 @@ private struct SourceModelSection: View {
         }
     }
 
+    private var symPresetOptions: [PopupOption<String>] {
+        symPresets.map { preset in
+            PopupOption(value: preset.id, label: symPresetLabel(preset))
+        }
+    }
+
     private static let levelValues: [Double] = [2, 2.5, 2.7, 2.8, 3, 3.5, 4, 5, 6, 8]
+}
+
+// MARK: - GoMLX SymBlock tuning
+
+private struct SymBlockTuningSection: View {
+    @Binding var hadamard: Bool
+    @Binding var mseClip: Bool
+    @Binding var quantizeExperts: Bool
+    @Binding var hessianRefine: Bool
+    let showExpertsToggle: Bool
+
+    var body: some View {
+        SectionHeader(
+            String(localized: "quant.sym.tuning.title",
+                   defaultValue: "SymBlock Tuning",
+                   comment: "Section heading for GoMLX SymBlock tuning options")
+        )
+
+        ListGroup {
+            Row(
+                label: String(localized: "quant.sym.hadamard.label",
+                              defaultValue: "Hadamard weight smoothing",
+                              comment: "Toggle label for Hadamard weight smoothing"),
+                sublabel: String(localized: "quant.sym.hadamard.sub",
+                                 defaultValue: "Smooths outlier weights before quantization for better accuracy.",
+                                 comment: "Toggle sublabel for Hadamard weight smoothing")
+            ) {
+                RowSwitch(isOn: $hadamard)
+            }
+
+            Row(
+                label: String(localized: "quant.sym.mse_clip.label",
+                              defaultValue: "Per-block clipping optimization",
+                              comment: "Toggle label for per-block clipping optimization"),
+                sublabel: String(localized: "quant.sym.mse_clip.sub",
+                                 defaultValue: "Finds the best clipping range for each weight block.",
+                                 comment: "Toggle sublabel for per-block clipping optimization")
+            ) {
+                RowSwitch(isOn: $mseClip)
+            }
+
+            if showExpertsToggle {
+                Row(
+                    label: String(localized: "quant.sym.experts.label",
+                                  defaultValue: "Quantize MoE experts",
+                                  comment: "Toggle label for MoE expert quantization"),
+                    sublabel: String(localized: "quant.sym.experts.sub",
+                                     defaultValue: "Quantizes routed expert layers in Mixture-of-Experts models for smaller size and faster inference.",
+                                     comment: "Toggle sublabel for MoE expert quantization")
+                ) {
+                    RowSwitch(isOn: $quantizeExperts)
+                }
+            }
+
+            Row(
+                label: String(localized: "quant.sym.hessian.label",
+                              defaultValue: "Calibration rounding refinement",
+                              comment: "Toggle label for calibration rounding refinement"),
+                sublabel: String(localized: "quant.sym.hessian.sub",
+                                 defaultValue: "Runs a short calibration pass to reduce rounding error.",
+                                 comment: "Toggle sublabel for calibration rounding refinement"),
+                isLast: true
+            ) {
+                RowSwitch(isOn: $hessianRefine)
+            }
+        }
+    }
 }
 
 // MARK: - Estimate strip
@@ -1383,6 +1529,14 @@ private struct AboutSection: View {
                         comment: "oQe section body in the About oQ card")
                 )
                 comparisonTable
+                section(
+                    title: String(localized: "quant.about.sym.heading",
+                        defaultValue: "What GoMLX SymBlock adds",
+                        comment: "Heading for the GoMLX SymBlock section in the About card"),
+                    body: String(localized: "quant.about.sym.body",
+                        defaultValue: "GoMLX SymBlock stores weights in symmetric blocks without zero-points. Optional Hadamard weight smoothing, per-block clipping optimization, and calibration rounding refinement preserve accuracy at 6-bit and 4-bit precision. Hybrid Dense presets can also upgrade the dense layers of an existing MLX-quantized MoE model.",
+                        comment: "GoMLX SymBlock section body in the About card")
+                )
             }
 
             VStack(alignment: .leading, spacing: 12) {
@@ -1446,6 +1600,10 @@ private struct AboutSection: View {
             tableCell(String(localized: "quant.about.table.oqe.bits", defaultValue: "Same oQ plan", comment: "oQe row cell in the comparison table"))
             tableCell(String(localized: "quant.about.table.oqe.affine", defaultValue: "imatrix-weighted clipping/search per group", comment: "oQe row cell in the comparison table"))
             tableCell(String(localized: "quant.about.table.oqe.use", defaultValue: "Better low-bit retention, especially for MoE and activation-skewed layers", comment: "oQe row cell in the comparison table"))
+            tableCell("GoMLX SymBlock", header: true)
+            tableCell(String(localized: "quant.about.table.sym.bits", defaultValue: "Uniform or hybrid 4/6/8-bit presets (plus auto bpw)", comment: "GoMLX SymBlock row cell in the comparison table"))
+            tableCell(String(localized: "quant.about.table.sym.affine", defaultValue: "Symmetric block quantization with optional Hadamard smoothing and clipping", comment: "GoMLX SymBlock row cell in the comparison table"))
+            tableCell(String(localized: "quant.about.table.sym.use", defaultValue: "High-accuracy 6-bit and 4-bit builds that rival FP8 quality", comment: "GoMLX SymBlock row cell in the comparison table"))
         }
         .padding(.top, 2)
     }

@@ -124,7 +124,7 @@ final class UpdateController {
             guard !suspendPersist else { return }
             persist()
             if backgroundDownload {
-                if case .available(let info) = state, let dmg = info.dmgURL, updater == nil {
+                if signedUpdatesEnabled, case .available(let info) = state, let dmg = info.dmgURL, updater == nil {
                     startDownload(info: info, dmgURL: dmg, autoInstall: false,
                                   notifyWhenDone: autoNotify)
                 }
@@ -137,6 +137,7 @@ final class UpdateController {
 
     private let storeURL: URL
     private let currentVersion: String
+    private let signedUpdatesEnabled: Bool
     @ObservationIgnored
     private var suspendPersist = true
     @ObservationIgnored
@@ -160,12 +161,17 @@ final class UpdateController {
 
     init(
         storeURL: URL = AppConfig.appSupportURL().appendingPathComponent("update-prefs.json"),
-        currentVersion: String = Bundle.main.shortVersionString
+        currentVersion: String = Bundle.main.shortVersionString,
+        signedUpdatesEnabled: Bool = DistributionConfig.hasReleaseSigningTeamID()
     ) {
         self.storeURL = storeURL
         self.currentVersion = currentVersion
+        self.signedUpdatesEnabled = signedUpdatesEnabled
         let prefs = Self.readPrefs(from: storeURL) ?? Prefs(
-            channel: .stable, autoCheck: true, autoNotify: false, backgroundDownload: true
+            channel: .stable,
+            autoCheck: signedUpdatesEnabled,
+            autoNotify: false,
+            backgroundDownload: signedUpdatesEnabled
         )
         self.channel = prefs.channel
         self.autoCheck = prefs.autoCheck
@@ -211,6 +217,11 @@ final class UpdateController {
     func requestUpdateConfirmation() {
         switch state {
         case .available(let info):
+            guard signedUpdatesEnabled else {
+                lastError = signedUpdatesDisabledMessage
+                NSWorkspace.shared.open(info.htmlURL)
+                return
+            }
             guard info.dmgURL != nil else {
                 lastError = noInstallableDMGMessage
                 return
@@ -254,6 +265,11 @@ final class UpdateController {
         switch state {
         case .available(let info):
             guard matchingVersion == nil || matchingVersion == info.version else { return }
+            guard signedUpdatesEnabled else {
+                lastError = signedUpdatesDisabledMessage
+                NSWorkspace.shared.open(info.htmlURL)
+                return
+            }
             guard let dmg = info.dmgURL else {
                 lastError = noInstallableDMGMessage
                 return
@@ -358,15 +374,18 @@ final class UpdateController {
                 return
             }
             if userInitiated {
-                if info.dmgURL == nil {
+                if !signedUpdatesEnabled {
+                    lastError = signedUpdatesDisabledMessage
+                    NSWorkspace.shared.open(info.htmlURL)
+                } else if info.dmgURL == nil {
                     lastError = noInstallableDMGMessage
                 } else {
                     presentConfirmation(for: info, automatic: false)
                 }
-            } else if backgroundDownload, confirmationUpdate == nil, let dmg = info.dmgURL {
+            } else if signedUpdatesEnabled, backgroundDownload, confirmationUpdate == nil, let dmg = info.dmgURL {
                 // The notes are shown once the bundle is staged.
                 startDownload(info: info, dmgURL: dmg, autoInstall: false, notifyWhenDone: autoNotify)
-            } else if autoNotify, info.dmgURL != nil {
+            } else if signedUpdatesEnabled, autoNotify, info.dmgURL != nil {
                 presentConfirmation(for: info, automatic: true)
             }
         } catch is CancellationError {
@@ -463,6 +482,12 @@ final class UpdateController {
         String(localized: "update.error.no_dmg",
                defaultValue: "No installable DMG was attached to this release.",
                comment: "Shown when the release has no matching DMG asset")
+    }
+
+    private var signedUpdatesDisabledMessage: String {
+        String(localized: "update.error.signing_unconfigured",
+               defaultValue: "In-app updates are disabled for source builds. Download updates from GoMLX Releases on GitHub.",
+               comment: "Shown when no Developer ID signing Team ID is configured in the app bundle")
     }
 
     // MARK: - Persistence

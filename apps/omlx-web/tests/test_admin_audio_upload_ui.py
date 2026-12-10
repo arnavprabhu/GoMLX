@@ -36,9 +36,11 @@ def test_dashboard_defaults_and_posts_audio_upload_limit():
 
 
 def test_audio_upload_i18n_keys_exist_in_every_locale():
+    from omlx_web import routes as webui
+
     i18n_dir = ROOT / "omlx_web/i18n"
 
     for locale_path in sorted(i18n_dir.glob("*.json")):
-        translations = json.loads(locale_path.read_text())
+        translations = webui._load_locale(locale_path.stem)
         missing_keys = AUDIO_UPLOAD_I18N_KEYS - translations.keys()
         assert not missing_keys, f"{locale_path.name} is missing {sorted(missing_keys)}"

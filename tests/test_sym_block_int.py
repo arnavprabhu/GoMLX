@@ -761,12 +761,14 @@ def test_sym_preserve_mtp_streaming_and_save(tmp_path):
     src_dir = tmp_path / "src_mtp"
     src_dir.mkdir()
     w = mx.random.normal((128, 256)).astype(mx.bfloat16) * 0.05
+    mtp_plan_w = mx.random.normal((128, 256)).astype(mx.bfloat16) * 0.05
     mtp_w = mx.random.normal((64, 64)).astype(mx.bfloat16) * 0.05
-    mx.eval(w, mtp_w)
+    mx.eval(w, mtp_plan_w, mtp_w)
     mx.save_safetensors(
         str(src_dir / "model.safetensors"),
         {
             "layers.0.self_attn.q_proj.weight": w,
+            "mtp.layers.0.mlp.gate_proj.weight": mtp_plan_w,
             "mtp.fc_hidden.weight": mtp_w,
             "lm_head.weight": w,
         },
@@ -785,18 +787,246 @@ def test_sym_preserve_mtp_streaming_and_save(tmp_path):
     out_keep = tmp_path / "out_keep"
     q_keep = quantize_checkpoint_streaming(src_dir, out_keep, preset="w6s", preserve_mtp=True)
     assert q_keep["preserve_mtp"] is True
+    assert "mtp.layers.0.mlp.gate_proj" in q_keep["layers"]
     kept_weights = mx.load(str(out_keep / "model.safetensors"))
     kept_cfg = json.loads((out_keep / "config.json").read_text())
+    assert "mtp.layers.0.mlp.gate_proj.weight" in kept_weights
+    assert "mtp.layers.0.mlp.gate_proj.scales" in kept_weights
     assert "mtp.fc_hidden.weight" in kept_weights
     assert kept_cfg["mtp_num_hidden_layers"] == 1
 
     out_drop = tmp_path / "out_drop"
     q_drop = quantize_checkpoint_streaming(src_dir, out_drop, preset="w6s", preserve_mtp=False)
     assert q_drop["preserve_mtp"] is False
+    assert "mtp.layers.0.mlp.gate_proj" not in q_drop["layers"]
     dropped_weights = mx.load(str(out_drop / "model.safetensors"))
     dropped_cfg = json.loads((out_drop / "config.json").read_text())
-    assert "mtp.fc_hidden.weight" not in dropped_weights
+    assert not any(k.startswith("mtp.") for k in dropped_weights)
     assert "mtp_num_hidden_layers" not in dropped_cfg
+
+
+def _write_ordered_safetensors(path: Path, items: list[tuple[str, mx.array]]) -> None:
+    import struct
+
+    dtype_map = {
+        mx.float32: ("F32", np.float32),
+        mx.float16: ("F16", np.float16),
+        mx.bfloat16: ("BF16", None),
+        mx.uint32: ("U32", np.uint32),
+        mx.uint8: ("U8", np.uint8),
+    }
+    header: dict[str, dict[str, object]] = {}
+    blobs: list[bytes] = []
+    offset = 0
+    for key, arr in items:
+        mx.eval(arr)
+        dt_name, np_dt = dtype_map[arr.dtype]
+        if arr.dtype == mx.bfloat16:
+            raw = np.array(arr.view(mx.uint16), dtype=np.uint16).tobytes()
+        else:
+            raw = np.array(arr, dtype=np_dt).tobytes()
+        end = offset + len(raw)
+        header[key] = {
+            "dtype": dt_name,
+            "shape": list(arr.shape),
+            "data_offsets": [offset, end],
+        }
+        blobs.append(raw)
+        offset = end
+    header_bytes = json.dumps(header).encode("utf-8")
+    with open(path, "wb") as f:
+        f.write(struct.pack("<Q", len(header_bytes)))
+        f.write(header_bytes)
+        for blob in blobs:
+            f.write(blob)
+
+
+def test_streaming_deferred_mlx_key_order_cross_shard_and_corrupt_validation(tmp_path):
+    from omlx.sym_block_int import _pack_mlx_deferred
+
+    mx.random.seed(99)
+    w_src = mx.random.normal((128, 256)).astype(mx.float16) * 0.05
+    w_q, w_s, w_b = mx.quantize(w_src, group_size=64, bits=4, mode="affine")
+    w_lm = mx.random.normal((128, 256)).astype(mx.float16) * 0.05
+    mx.eval(w_q, w_s, w_b, w_lm)
+
+    cfg = {
+        "model_type": "tiny_lm",
+        "num_hidden_layers": 1,
+        "hidden_size": 256,
+        "quantization": {"group_size": 64, "bits": 4, "mode": "affine"},
+    }
+
+    # 1. Same shard with .weight BEFORE .scales and .biases (previously crashed with KeyError)
+    src_weight_first = tmp_path / "src_weight_first"
+    src_weight_first.mkdir()
+    (src_weight_first / "config.json").write_text(json.dumps(cfg))
+    _write_ordered_safetensors(
+        src_weight_first / "model.safetensors",
+        [
+            ("layers.0.self_attn.q_proj.weight", w_q),
+            ("layers.0.self_attn.q_proj.scales", w_s),
+            ("layers.0.self_attn.q_proj.biases", w_b),
+            ("lm_head.weight", w_lm),
+        ],
+    )
+    out_wf = tmp_path / "out_weight_first"
+    qcfg_wf = quantize_checkpoint_streaming(
+        src_weight_first, out_wf, preset="w6s", include_quantized=True, mse_clip=False
+    )
+    assert "layers.0.self_attn.q_proj" in qcfg_wf["layers"]
+    wf_weights = mx.load(str(out_wf / "model.safetensors"))
+    assert "layers.0.self_attn.q_proj.biases" not in wf_weights
+
+    # 2. Cross-shard split: weight in shard 1, scales in shard 2, biases in shard 3
+    src_cross = tmp_path / "src_cross"
+    src_cross.mkdir()
+    (src_cross / "config.json").write_text(json.dumps(cfg))
+    _write_ordered_safetensors(
+        src_cross / "model-00001-of-00003.safetensors",
+        [("layers.0.self_attn.q_proj.weight", w_q)],
+    )
+    _write_ordered_safetensors(
+        src_cross / "model-00002-of-00003.safetensors",
+        [("layers.0.self_attn.q_proj.scales", w_s)],
+    )
+    _write_ordered_safetensors(
+        src_cross / "model-00003-of-00003.safetensors",
+        [("layers.0.self_attn.q_proj.biases", w_b), ("lm_head.weight", w_lm)],
+    )
+    (src_cross / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "metadata": {},
+                "weight_map": {
+                    "layers.0.self_attn.q_proj.weight": "model-00001-of-00003.safetensors",
+                    "layers.0.self_attn.q_proj.scales": "model-00002-of-00003.safetensors",
+                    "layers.0.self_attn.q_proj.biases": "model-00003-of-00003.safetensors",
+                    "lm_head.weight": "model-00003-of-00003.safetensors",
+                },
+            }
+        )
+    )
+    out_cross = tmp_path / "out_cross"
+    qcfg_cross = quantize_checkpoint_streaming(
+        src_cross, out_cross, preset="w6s", include_quantized=True, mse_clip=False
+    )
+    assert qcfg_cross == qcfg_wf
+    cross_weights = mx.load(str(out_cross / "model.safetensors"))
+    for k in wf_weights:
+        assert bool(mx.array_equal(wf_weights[k], cross_weights[k]).item())
+
+    # 3. Non-affine MLX mode (mxfp4, no .biases tensor) with .weight before .scales
+    w_mx_q, w_mx_s = mx.quantize(w_src, group_size=32, bits=4, mode="mxfp4")
+    mx.eval(w_mx_q, w_mx_s)
+    src_mxfp4 = tmp_path / "src_mxfp4"
+    src_mxfp4.mkdir()
+    (src_mxfp4 / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "tiny_lm",
+                "num_hidden_layers": 1,
+                "hidden_size": 256,
+                "quantization": {"group_size": 32, "bits": 4, "mode": "mxfp4"},
+            }
+        )
+    )
+    _write_ordered_safetensors(
+        src_mxfp4 / "model.safetensors",
+        [
+            ("layers.0.self_attn.q_proj.weight", w_mx_q),
+            ("layers.0.self_attn.q_proj.scales", w_mx_s),
+            ("lm_head.weight", w_lm),
+        ],
+    )
+    out_mxfp4 = tmp_path / "out_mxfp4"
+    qcfg_mxfp4 = quantize_checkpoint_streaming(
+        src_mxfp4, out_mxfp4, preset="w6s", include_quantized=True, mse_clip=False
+    )
+    assert "layers.0.self_attn.q_proj" in qcfg_mxfp4["layers"]
+
+    # 4. Corrupt checkpoint buffer missing weight/scales raises ValueError
+    with pytest.raises(ValueError, match="missing weight"):
+        _pack_mlx_deferred(
+            "layers.0.self_attn.q_proj",
+            {"src_gs": 64, "src_bits": 4, "src_mode": "affine", "dtype": "float16"},
+            {"scales": w_s},
+            True,
+            False,
+            lambda _k, _v: None,
+        )
+
+
+def test_estimate_sym_block_int_u32_logical_params_auto_bpw_and_mtp(tmp_path):
+    src = tmp_path / "src_est"
+    src.mkdir()
+    w_q = mx.zeros((128, 32), dtype=mx.uint32)  # 4-bit packed (128, 256)
+    w_s = mx.ones((128, 4), dtype=mx.float16)  # gs=64 -> 4*64 = 256
+    w_b = mx.zeros((128, 4), dtype=mx.float16)
+    w_f = mx.zeros((128, 256), dtype=mx.bfloat16)
+    w_mtp = mx.zeros((128, 256), dtype=mx.bfloat16)
+    mx.eval(w_q, w_s, w_b, w_f, w_mtp)
+    mx.save_safetensors(
+        str(src / "model.safetensors"),
+        {
+            "layers.0.self_attn.q_proj.weight": w_f,
+            "layers.0.mlp.gate_proj.weight": w_q,
+            "layers.0.mlp.gate_proj.scales": w_s,
+            "layers.0.mlp.gate_proj.biases": w_b,
+            "mtp.layers.0.mlp.up_proj.weight": w_mtp,
+        },
+    )
+    (src / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "tiny_lm",
+                "num_hidden_layers": 1,
+                "quantization": {"group_size": 64, "bits": 4, "mode": "affine"},
+            }
+        )
+    )
+
+    # Unconverted U32 weight counts logical 128*256 elements (not 128*32 uint32 words)
+    est_no_q = estimate_sym_block_int(
+        src, preset="auto_45", include_quantized=False, preserve_mtp=False
+    )
+    assert est_no_q["converted_tensors"] == 1
+    # q_proj converted at auto_45 (4.50 bpw = 18432 B) + unconverted gate_proj (16384 + 1024 + 1024 = 18432 B)
+    assert est_no_q["estimated_size_bytes"] == 18432 + 18432
+    # Total logical params = 2 * 32768 = 65536 -> effective_bpw = 4.50
+    assert est_no_q["effective_bpw"] == 4.5
+
+    est_auto50 = estimate_sym_block_int(
+        src, preset="auto_50", include_quantized=True, preserve_mtp=False
+    )
+    assert est_auto50["converted_tensors"] == 2
+    assert est_auto50["effective_bpw"] == 5.0
+
+    est_keep_mtp = estimate_sym_block_int(
+        src, preset="auto_60", include_quantized=True, preserve_mtp=True
+    )
+    assert est_keep_mtp["converted_tensors"] == 3
+    assert est_keep_mtp["effective_bpw"] == 6.0
+
+    # Fallback when config omits quantization dict (default_gs = 64)
+    (src / "config.json").write_text(
+        json.dumps({"model_type": "tiny_lm", "num_hidden_layers": 1})
+    )
+    est_no_cfg = estimate_sym_block_int(
+        src, preset="auto_45", include_quantized=False, preserve_mtp=False
+    )
+    assert est_no_cfg["effective_bpw"] == 4.5
+
+    # Fallback to raw element count when U32 .weight has no .scales entry
+    src_raw_u32 = tmp_path / "src_raw_u32"
+    src_raw_u32.mkdir()
+    mx.save_safetensors(
+        str(src_raw_u32 / "model.safetensors"), {"custom.table.weight": w_q}
+    )
+    (src_raw_u32 / "config.json").write_text(json.dumps({"model_type": "tiny_lm"}))
+    est_raw_u32 = estimate_sym_block_int(src_raw_u32, preset="w6s")
+    assert est_raw_u32["estimated_size_bytes"] == 128 * 32 * 4
+    assert est_raw_u32["effective_bpw"] == 32.0
 
 
 @requires_sym_kernels
@@ -851,6 +1081,35 @@ def test_sym_full_gram_cd_refit_and_sensitivity_planner():
     assert plan["w_sensitive"] > plan["w_easy"]
 
 
+def test_unpack_sym_codes_rejects_unsupported_bits_and_planner_skips_them():
+    from omlx.sym_block_int import _unpack_sym_codes, plan_sym_bits_by_sensitivity
+
+    packed = mx.zeros((2, 4), dtype=mx.uint32)
+    for bits in (2, 3, 5, 14):
+        with pytest.raises(ValueError, match=f"unsupported bits={bits}"):
+            _unpack_sym_codes(packed, bits)
+    assert _unpack_sym_codes(mx.zeros((1, 4), dtype=mx.uint32), 4).shape == (1, 32)
+
+    class _TinyModel(nn.Module):
+        def __init__(self, switch_bits: int):
+            super().__init__()
+            self.dense = nn.Linear(128, 4, bias=False)
+            self.switch = SymSwitchLinear(
+                128, 4, 2, bits=switch_bits, hadamard=False, dtype=mx.bfloat16
+            )
+
+    h_id = mx.eye(128, dtype=mx.float32)[None]
+    for switch_bits in (3, 5):
+        plan = plan_sym_bits_by_sensitivity(
+            _TinyModel(switch_bits),
+            {"dense": h_id, "switch": h_id},
+            target_bpw=5.0,
+            hadamard=False,
+        )
+        assert set(plan) == {"dense"}
+        assert plan["dense"] in (4, 6, 8)
+
+
 @requires_sym_kernels
 def test_sym_switch_glu_decode_shares_fwht_across_up_and_gate():
     from unittest.mock import patch
@@ -895,6 +1154,399 @@ def test_sym_switch_glu_decode_shares_fwht_across_up_and_gate():
         mx.eval(out)
         # up_proj rotates x once and caches it so gate_proj skips sym_fwht_128!
         assert spy_fwht.call_count == 1
+
+
+@requires_sym_kernels
+def test_estimate_sym_block_int_hessian_refine_memory_mode(tmp_path):
+    import asyncio
+    import shutil
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from fastapi import HTTPException
+
+    from omlx.admin import routes
+    from omlx.admin.oq_manager import OQManager
+
+    src_dir = tmp_path / "Tiny-Hessian"
+    src_dir.mkdir()
+    w = mx.random.normal((128, 256)).astype(mx.bfloat16) * 0.05
+    mx.eval(w)
+    mx.save_safetensors(
+        str(src_dir / "model.safetensors"),
+        {"layers.0.self_attn.q_proj.weight": w, "lm_head.weight": w},
+    )
+    (src_dir / "config.json").write_text(
+        json.dumps(
+            {"model_type": "tiny_lm", "num_hidden_layers": 1, "hidden_size": 256}
+        )
+    )
+
+    est_stream = estimate_sym_block_int(src_dir, preset="w6s", hessian_refine=False)
+    est_hessian = estimate_sym_block_int(src_dir, preset="w6s", hessian_refine=True)
+    assert est_stream["memory_mode"] == "streaming"
+    assert est_hessian["memory_mode"] == "full_model"
+    assert est_hessian["memory_streaming"] > est_hessian["source_size_bytes"]
+    assert est_hessian["memory_streaming"] > est_stream["memory_streaming"]
+
+    async def _run():
+        mgr = OQManager([str(tmp_path)])
+        prev = routes._oq_manager
+        routes._oq_manager = mgr
+        try:
+            with patch(
+                "omlx.utils.psutil_compat.virtual_memory",
+                return_value=SimpleNamespace(available=64 * 1024**3),
+            ):
+                api_stream = await routes.estimate_oq(
+                    model_path=str(src_dir),
+                    quant_format="gomlx_sym",
+                    sym_preset="w6s",
+                    sym_hessian_refine=False,
+                    is_admin=True,
+                )
+                api_hessian = await routes.estimate_oq(
+                    model_path=str(src_dir),
+                    quant_format="gomlx_sym",
+                    sym_preset="w6s",
+                    sym_hessian_refine=True,
+                    is_admin=True,
+                )
+            assert api_stream["memory_mode"] == "streaming"
+            assert api_hessian["memory_mode"] == "full_model"
+            assert api_hessian["ram_required_bytes"] > api_hessian["source_size_bytes"]
+            for key in (
+                "disk_free_bytes",
+                "disk_required_bytes",
+                "fits_disk",
+                "ram_available_bytes",
+                "ram_required_bytes",
+                "fits_ram",
+                "memory_mode",
+            ):
+                assert key in api_stream
+                assert key in api_hessian
+
+            # Low disk space rejects POST /api/oq/start with HTTP 400
+            with patch.object(
+                shutil,
+                "disk_usage",
+                return_value=shutil._ntuple_diskusage(total=1024, used=1000, free=24),
+            ):
+                req = routes.OQStartRequest(
+                    model_path=str(src_dir),
+                    quant_format="gomlx_sym",
+                    sym_preset="w6s",
+                )
+                with pytest.raises(HTTPException) as exc_info:
+                    await routes.start_oq_quantization(req, is_admin=True)
+                assert exc_info.value.status_code == 400
+                assert "Insufficient free disk space" in exc_info.value.detail
+        finally:
+            routes._oq_manager = prev
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize(
+    "preset", ["auto_45", "auto_47", "auto_50", "auto_60", "v4_2bpw", "v4_4bpw"]
+)
+@pytest.mark.parametrize("hessian_refine", [False, True])
+def test_streaming_delegates_auto_presets_and_preserves_hessian_refine(
+    tmp_path, preset, hessian_refine
+):
+    from unittest.mock import patch
+
+    import omlx.sym_block_int as sbi
+
+    src_dir = tmp_path / "src"
+    out_dir = tmp_path / "out"
+    src_dir.mkdir()
+    captured: dict[str, object] = {}
+
+    def _fake_quantize_checkpoint(*args, **kwargs):
+        captured["args"] = args
+        captured["kwargs"] = kwargs
+        return {"quant_method": SYM_QUANT_METHOD, "preset": kwargs["preset"]}
+
+    with patch.object(
+        sbi, "quantize_checkpoint", side_effect=_fake_quantize_checkpoint
+    ):
+        result = sbi.quantize_checkpoint_streaming(
+            src_dir,
+            out_dir,
+            preset=preset,
+            hadamard=True,
+            mse_clip=False,
+            quantize_experts=True,
+            hessian_refine=hessian_refine,
+            include_quantized=False,
+            preserve_mtp=False,
+        )
+
+    assert result["preset"] == preset
+    assert captured["args"] == (src_dir, out_dir)
+    assert captured["kwargs"]["preset"] == preset
+    assert captured["kwargs"]["hessian_refine"] is hessian_refine
+    assert captured["kwargs"]["hadamard"] is True
+    assert captured["kwargs"]["mse_clip"] is False
+    assert captured["kwargs"]["quantize_experts"] is True
+    assert captured["kwargs"]["preserve_mtp"] is False
+
+    # Verify quantize_checkpoint(..., streaming=True) does not recurse back for auto presets
+    with (
+        patch.object(
+            sbi,
+            "quantize_checkpoint_streaming",
+            side_effect=AssertionError("unexpected recursion"),
+        ),
+        pytest.raises(FileNotFoundError),
+    ):
+        sbi.quantize_checkpoint(src_dir, out_dir, preset=preset, streaming=True)
+
+
+def test_estimate_sym_block_int_auto_presets_monotonic_and_full_memory(tmp_path):
+    from unittest.mock import patch
+
+    from omlx.sym_block_int import _AUTO_BUDGET_BPW
+
+    src_dir = tmp_path / "auto_est"
+    src_dir.mkdir()
+    w_q = mx.zeros((128, 256), dtype=mx.bfloat16)
+    w_mlp = mx.zeros((256, 256), dtype=mx.bfloat16)
+    w_head = mx.zeros((64, 256), dtype=mx.bfloat16)
+    mx.eval(w_q, w_mlp, w_head)
+    mx.save_safetensors(
+        str(src_dir / "model.safetensors"),
+        {
+            "layers.0.self_attn.q_proj.weight": w_q,
+            "layers.0.mlp.down_proj.weight": w_mlp,
+            "lm_head.weight": w_head,
+        },
+    )
+    (src_dir / "config.json").write_text(
+        json.dumps(
+            {"model_type": "tiny_lm", "num_hidden_layers": 1, "hidden_size": 256}
+        )
+    )
+
+    est_45 = estimate_sym_block_int(src_dir, preset="auto_45")
+    est_50 = estimate_sym_block_int(src_dir, preset="auto_50")
+    est_60 = estimate_sym_block_int(src_dir, preset="auto_60")
+
+    assert (
+        est_45["estimated_size_bytes"]
+        < est_50["estimated_size_bytes"]
+        < est_60["estimated_size_bytes"]
+    )
+    assert est_45["effective_bpw"] < est_50["effective_bpw"] < est_60["effective_bpw"]
+    for preset_name, est in (
+        ("auto_45", est_45),
+        ("auto_50", est_50),
+        ("auto_60", est_60),
+    ):
+        assert est["effective_bpw"] > _AUTO_BUDGET_BPW[preset_name]
+        assert est["memory_streaming"] == max(
+            256 * 1024 * 1024, est["source_size_bytes"]
+        )
+
+    # When all tensors are converted, effective_bpw matches the target budget directly
+    pure_dir = tmp_path / "auto_est_pure"
+    pure_dir.mkdir()
+    mx.save_safetensors(
+        str(pure_dir / "model.safetensors"),
+        {
+            "layers.0.self_attn.q_proj.weight": w_q,
+            "layers.0.mlp.down_proj.weight": w_mlp,
+        },
+    )
+    (pure_dir / "config.json").write_text(
+        json.dumps(
+            {"model_type": "tiny_lm", "num_hidden_layers": 1, "hidden_size": 256}
+        )
+    )
+    for preset_name, budget in _AUTO_BUDGET_BPW.items():
+        est_pure = estimate_sym_block_int(pure_dir, preset=preset_name)
+        assert est_pure["effective_bpw"] == round(budget, 2)
+
+    # Large model reports full-model calibration RAM rather than 15% streaming floor
+    large_bytes = 2 * 1024 * 1024 * 1024
+    real_stat = Path.stat
+
+    class _LargeStat:
+        def __init__(self, st_size: int):
+            self.st_size = st_size
+
+    def _fake_stat(self, *args, **kwargs):
+        if self.suffix == ".safetensors":
+            return _LargeStat(large_bytes)
+        return real_stat(self, *args, **kwargs)
+
+    with patch.object(Path, "stat", _fake_stat):
+        est_auto_large = estimate_sym_block_int(src_dir, preset="auto_50")
+        est_w6s_large = estimate_sym_block_int(src_dir, preset="w6s")
+    assert est_auto_large["memory_streaming"] == large_bytes
+    assert est_auto_large["memory_streaming"] > est_w6s_large["memory_streaming"]
+
+
+def test_oq_manager_and_admin_api_auto_preset_task_creation(tmp_path):
+    import asyncio
+    from unittest.mock import patch
+
+    import omlx.sym_block_int as sbi
+    from omlx.admin import routes
+    from omlx.admin.oq_manager import OQManager, QuantStatus
+
+    src_dir = tmp_path / "Tiny-Auto-API"
+    src_dir.mkdir()
+    w = mx.zeros((128, 256), dtype=mx.bfloat16)
+    mx.eval(w)
+    mx.save_safetensors(
+        str(src_dir / "model.safetensors"),
+        {"layers.0.self_attn.q_proj.weight": w, "lm_head.weight": w},
+    )
+    (src_dir / "config.json").write_text(
+        json.dumps(
+            {"model_type": "tiny_lm", "num_hidden_layers": 1, "hidden_size": 256}
+        )
+    )
+
+    delegated_calls: list[dict[str, object]] = []
+
+    def _fake_quantize_checkpoint(src, out, **kwargs):
+        delegated_calls.append({"src": str(src), "out": str(out), **kwargs})
+        Path(out).mkdir(parents=True, exist_ok=True)
+        return {"quant_method": SYM_QUANT_METHOD, "preset": kwargs["preset"]}
+
+    async def _run():
+        mgr = OQManager([str(tmp_path)])
+        prev = routes._oq_manager
+        routes._oq_manager = mgr
+        try:
+            est = await routes.estimate_oq(
+                model_path=str(src_dir),
+                quant_format="gomlx_sym",
+                sym_preset="auto_50",
+                is_admin=True,
+            )
+            assert est["preset"] == "auto_50"
+            assert est["output_size_bytes"] > 0
+            assert est["memory_streaming_formatted"]
+
+            with patch.object(
+                sbi, "quantize_checkpoint", side_effect=_fake_quantize_checkpoint
+            ):
+                for preset, expected_bpw in (
+                    ("auto_45", 4.5),
+                    ("auto_50", 5.0),
+                    ("auto_60", 6.0),
+                ):
+                    req = routes.OQStartRequest(
+                        model_path=str(src_dir),
+                        quant_format="gomlx_sym",
+                        sym_preset=preset,
+                        hadamard=True,
+                        sym_mse_clip=True,
+                        sym_hessian_refine=False,
+                    )
+                    resp = await routes.start_oq_quantization(req, is_admin=True)
+                    assert resp["success"] is True
+                    assert resp["task"]["sym_preset"] == preset
+                    assert resp["task"]["oq_level"] == expected_bpw
+                    active = mgr._active_tasks.get(resp["task"]["task_id"])
+                    if active is not None:
+                        await active
+                    assert (
+                        mgr._tasks[resp["task"]["task_id"]].status
+                        == QuantStatus.COMPLETED
+                    )
+        finally:
+            routes._oq_manager = prev
+
+    asyncio.run(_run())
+    assert [(c["preset"], c["hessian_refine"]) for c in delegated_calls] == [
+        ("auto_45", False),
+        ("auto_50", False),
+        ("auto_60", False),
+    ]
+
+
+def test_web_ui_sym_presets_match_backend_presets():
+    repo_root = Path(__file__).resolve().parent.parent
+    dashboard_js = (
+        repo_root / "apps" / "omlx-web" / "omlx_web" / "static" / "js" / "dashboard.js"
+    ).read_text(encoding="utf-8")
+    models_html = (
+        repo_root
+        / "apps"
+        / "omlx-web"
+        / "omlx_web"
+        / "templates"
+        / "dashboard"
+        / "_models.html"
+    ).read_text(encoding="utf-8")
+
+    assert "/admin/api/oq/presets" in dashboard_js
+    assert "symPresets: []" in dashboard_js
+    assert 'x-for="preset in symPresets"' in models_html
+    assert ':value="preset.id"' in models_html
+    assert '<option value="w6s">' not in models_html
+
+
+@pytest.mark.asyncio
+async def test_admin_start_gomlx_sym_resolves_hadamard_default_and_override(
+    tmp_path, monkeypatch
+):
+    from omlx.admin import routes
+    from omlx.admin.oq_manager import OQManager
+
+    src_dir = tmp_path / "Tiny-Sym-Defaults"
+    src_dir.mkdir()
+    (src_dir / "config.json").write_text(
+        json.dumps({"model_type": "tiny_lm", "num_hidden_layers": 1, "hidden_size": 256})
+    )
+    (src_dir / "model.safetensors").write_bytes(b"\x00" * 16)
+
+    calls = []
+
+    def _fake_sym_quantize(model_path, output_path, **kwargs):
+        calls.append(kwargs)
+        Path(output_path).mkdir(parents=True)
+
+    monkeypatch.setattr(
+        "omlx.sym_block_int.quantize_checkpoint_streaming", _fake_sym_quantize
+    )
+
+    mgr = OQManager([str(tmp_path)])
+    monkeypatch.setattr(routes, "_oq_manager", mgr)
+
+    # Default hadamard=None resolves to True for gomlx_sym and sym_preset="w6s".
+    req_default = routes.OQStartRequest(
+        model_path=str(src_dir),
+        quant_format="gomlx_sym",
+    )
+    assert req_default.hadamard is None
+    resp_default = await routes.start_oq_quantization(req_default, is_admin=True)
+    await mgr._active_tasks[resp_default["task"]["task_id"]]
+    assert resp_default["task"]["hadamard"] is True
+    assert resp_default["task"]["sym_preset"] == "w6s"
+
+    # Explicit hadamard=False overrides the gomlx_sym default.
+    out_dir = Path(resp_default["task"]["output_path"])
+    if out_dir.exists():
+        out_dir.rmdir()
+    req_override = routes.OQStartRequest(
+        model_path=str(src_dir),
+        quant_format="gomlx_sym",
+        hadamard=False,
+    )
+    resp_override = await routes.start_oq_quantization(req_override, is_admin=True)
+    await mgr._active_tasks[resp_override["task"]["task_id"]]
+    assert resp_override["task"]["hadamard"] is False
+    assert [(c["preset"], c["hadamard"]) for c in calls] == [
+        ("w6s", True),
+        ("w6s", False),
+    ]
 
 
 def test_preset_metadata_matches_presets_and_has_no_jargon():
@@ -1236,4 +1888,3 @@ def test_v4_sqnr_hierarchy_w2n_w2v8_w25v4_w3n_w3v4_w4n_w5n():
     assert sqnrs[23] > sqnrs[25] + 2.5
     assert sqnrs[5] > sqnrs[14] + 5.0
     assert sqnrs[6] > sqnrs[5] + 4.0
-

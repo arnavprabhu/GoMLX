@@ -1103,6 +1103,320 @@ class TestOQManagerUnreadableEntries:
         assert sorted(m["name"] for m in source_models) == ["Llama-3B", "Qwen-7B"]
 
 
+class TestOQPreflightGuardrails:
+    """Preflight disk hard-block, RAM soft guardrail, and estimate fit fields."""
+
+    @staticmethod
+    def _write_minimal_safetensors(
+        path: Path, tensors: dict[str, tuple[str, list[int]]]
+    ):
+        import struct
+
+        header = {}
+        offset = 0
+        dtype_sizes = {"BF16": 2, "F16": 2, "F32": 4, "U32": 4}
+        for name, (dtype, shape) in tensors.items():
+            n = 1
+            for d in shape:
+                n *= d
+            nbytes = n * dtype_sizes[dtype]
+            header[name] = {
+                "dtype": dtype,
+                "shape": shape,
+                "data_offsets": [offset, offset + nbytes],
+            }
+            offset += nbytes
+        header_bytes = json.dumps(header).encode("utf-8")
+        with open(path, "wb") as f:
+            f.write(struct.pack("<Q", len(header_bytes)))
+            f.write(header_bytes)
+            f.write(b"\x00" * offset)
+
+    def test_build_hardware_fit_enforces_five_percent_disk_buffer(
+        self, tmp_path, monkeypatch
+    ):
+        from omlx.admin.oq_manager import (
+            build_hardware_fit,
+            compute_disk_required_bytes,
+        )
+
+        est_output = 1_000_000_000
+        expected_required = compute_disk_required_bytes(est_output)
+        assert expected_required == 1_050_000_000
+
+        monkeypatch.setattr(
+            shutil,
+            "disk_usage",
+            lambda _p: shutil._ntuple_diskusage(
+                total=10_000_000_000, used=8_960_000_000, free=1_040_000_000
+            ),
+        )
+        monkeypatch.setattr(
+            "omlx.utils.psutil_compat.virtual_memory",
+            lambda: SimpleNamespace(available=16_000_000_000),
+        )
+
+        fit = build_hardware_fit(
+            tmp_path, est_output, 4_000_000_000, memory_mode="streaming"
+        )
+        assert fit["disk_required_bytes"] == 1_050_000_000
+        assert fit["disk_free_bytes"] == 1_040_000_000
+        assert fit["fits_disk"] is False
+        assert fit["ram_available_bytes"] == 16_000_000_000
+        assert fit["ram_required_bytes"] == 4_000_000_000
+        assert fit["fits_ram"] is True
+        assert fit["memory_mode"] == "streaming"
+
+    @pytest.mark.asyncio
+    async def test_start_quantization_blocks_low_disk_and_gates_low_ram(
+        self, fp_model_dir, monkeypatch
+    ):
+        manager = OQManager(model_dirs=[str(fp_model_dir)])
+
+        async def _noop_run(task_id):
+            return None
+
+        monkeypatch.setattr(manager, "_run_quantization", _noop_run)
+        monkeypatch.setattr(
+            "omlx.oq.estimate_bpw_and_size",
+            lambda *_a, **_kw: {
+                "effective_bpw": 4.2,
+                "output_size_bytes": 2_000_000_000,
+                "output_size_formatted": "1.9 GB",
+                "memory_streaming_bytes": 8_000_000_000,
+                "memory_streaming_formatted": "7.5 GB",
+            },
+        )
+
+        # Low disk space is a hard block even when allow_low_memory=True.
+        monkeypatch.setattr(
+            shutil,
+            "disk_usage",
+            lambda _p: shutil._ntuple_diskusage(
+                total=5_000_000_000, used=3_500_000_000, free=1_500_000_000
+            ),
+        )
+        monkeypatch.setattr(
+            "omlx.utils.psutil_compat.virtual_memory",
+            lambda: SimpleNamespace(available=32_000_000_000),
+        )
+        with pytest.raises(ValueError, match="Insufficient free disk space"):
+            await manager.start_quantization(
+                str(fp_model_dir / "Llama-3B"), 4, allow_low_memory=True
+            )
+
+        # Plenty of disk, but tight RAM: fails unless allow_low_memory=True.
+        monkeypatch.setattr(
+            shutil,
+            "disk_usage",
+            lambda _p: shutil._ntuple_diskusage(
+                total=50_000_000_000, used=10_000_000_000, free=40_000_000_000
+            ),
+        )
+        monkeypatch.setattr(
+            "omlx.utils.psutil_compat.virtual_memory",
+            lambda: SimpleNamespace(available=4_000_000_000),
+        )
+        with pytest.raises(ValueError, match="allow_low_memory"):
+            await manager.start_quantization(str(fp_model_dir / "Llama-3B"), 4)
+
+        task = await manager.start_quantization(
+            str(fp_model_dir / "Llama-3B"), 4, allow_low_memory=True
+        )
+        await manager._active_tasks[task.task_id]
+        assert task.output_name == "Llama-3B-oQ4"
+
+    @pytest.mark.asyncio
+    async def test_api_start_returns_400_on_low_disk_for_oq_and_sym(
+        self, fp_model_dir, monkeypatch
+    ):
+        from fastapi import HTTPException
+
+        manager = OQManager(model_dirs=[str(fp_model_dir)])
+        prev_mgr = admin_routes._oq_manager
+        admin_routes._oq_manager = manager
+        monkeypatch.setattr(
+            shutil,
+            "disk_usage",
+            lambda _p: shutil._ntuple_diskusage(
+                total=1_000_000, used=999_000, free=1_000
+            ),
+        )
+        monkeypatch.setattr(
+            "omlx.utils.psutil_compat.virtual_memory",
+            lambda: SimpleNamespace(available=64_000_000_000),
+        )
+        monkeypatch.setattr(
+            "omlx.oq.estimate_bpw_and_size",
+            lambda *_a, **_kw: {
+                "effective_bpw": 4.0,
+                "output_size_bytes": 500_000,
+                "output_size_formatted": "488 KB",
+                "memory_streaming_bytes": 1_000_000,
+                "memory_streaming_formatted": "1.0 MB",
+            },
+        )
+        monkeypatch.setattr(
+            admin_routes,
+            "_get_settings_manager",
+            lambda: SimpleNamespace(
+                get_settings=lambda _m: SimpleNamespace(trust_remote_code=False)
+            ),
+        )
+        monkeypatch.setattr(
+            admin_routes,
+            "_get_engine_pool",
+            lambda: SimpleNamespace(_entries={}),
+        )
+
+        try:
+            oq_req = admin_routes.OQStartRequest(
+                model_path=str(fp_model_dir / "Llama-3B"),
+                quant_format="oq",
+                oq_level=4.0,
+            )
+            with pytest.raises(HTTPException) as exc_info:
+                await admin_routes.start_oq_quantization(oq_req, is_admin=True)
+            assert exc_info.value.status_code == 400
+            assert "Insufficient free disk space" in exc_info.value.detail
+        finally:
+            admin_routes._oq_manager = prev_mgr
+
+
+class TestQuantOptionDefaults:
+    def test_defaults_shared_across_request_and_task(self):
+        from omlx.admin.oq_manager import (
+            QUANT_DEFAULTS,
+            QuantTask,
+            default_hadamard_for_format,
+        )
+
+        req = admin_routes.OQStartRequest(model_path="/tmp/model")
+        task = QuantTask(
+            task_id="t1",
+            model_name="m",
+            model_path="/tmp/model",
+            oq_level=4.0,
+            output_name="out",
+            output_path="/tmp/out",
+        )
+
+        assert req.hadamard is None
+        assert default_hadamard_for_format("oq") is False
+        assert default_hadamard_for_format("gomlx_sym") is True
+        assert req.sym_preset == QUANT_DEFAULTS.sym_preset == "w6s"
+        for field_name in (
+            "quant_format",
+            "group_size",
+            "sensitivity_model_path",
+            "text_only",
+            "dtype",
+            "preserve_mtp",
+            "auto_proxy_sensitivity",
+            "enhanced",
+            "imatrix_cache_path",
+            "imatrix_reuse_cache",
+            "imatrix_strict",
+            "imatrix_num_samples",
+            "imatrix_seq_length",
+            "mtp_assistant_model_path",
+            "preserve_ngram_table",
+            "sym_mse_clip",
+            "sym_quantize_experts",
+            "sym_hessian_refine",
+            "sym_include_quantized",
+        ):
+            assert getattr(req, field_name) == getattr(QUANT_DEFAULTS, field_name)
+            assert getattr(task, field_name) == getattr(QUANT_DEFAULTS, field_name)
+
+    @pytest.mark.asyncio
+    async def test_start_route_oq_hadamard_default_and_override(
+        self, fp_model_dir, tmp_path, monkeypatch
+    ):
+        source = fp_model_dir / "Llama-3B"
+        calls = []
+
+        def _fake_quantize(model_path, output_path, *args, **kwargs):
+            calls.append(kwargs)
+            Path(output_path).mkdir(parents=True)
+
+        monkeypatch.setattr("omlx.oq.quantize_oq_streaming", _fake_quantize)
+        manager = OQManager(model_dirs=[str(fp_model_dir)])
+        settings_manager = ModelSettingsManager(tmp_path)
+        pool = SimpleNamespace(
+            _entries={"Llama-3B": SimpleNamespace(model_path=str(source))}
+        )
+        monkeypatch.setattr(admin_routes, "_oq_manager", manager)
+        monkeypatch.setattr(admin_routes, "_get_engine_pool", lambda: pool)
+        monkeypatch.setattr(
+            admin_routes, "_get_settings_manager", lambda: settings_manager
+        )
+
+        res_default = await admin_routes.start_oq_quantization(
+            admin_routes.OQStartRequest(model_path=str(source), oq_level=4)
+        )
+        await manager._active_tasks[res_default["task"]["task_id"]]
+        assert res_default["task"]["hadamard"] is False
+
+        res_explicit = await admin_routes.start_oq_quantization(
+            admin_routes.OQStartRequest(
+                model_path=str(source), oq_level=4, hadamard=True
+            )
+        )
+        await manager._active_tasks[res_explicit["task"]["task_id"]]
+        assert res_explicit["task"]["hadamard"] is True
+        assert [call["hadamard"] for call in calls] == [False, True]
+
+
+class TestSymPresetManifest:
+    """Backend SymBlock preset manifest stays derived from sym_block_int.py."""
+
+    def test_manifest_matches_sym_block_int_constants(self):
+        from omlx.sym_block_int import (
+            PRESETS,
+            _AUTO_BUDGET_BPW,
+            _DENSE_ONLY_PRESETS,
+            _MOE_EXPERT_PRESETS,
+        )
+
+        manifest = admin_routes._build_sym_preset_manifest()
+        assert len(manifest) == len(PRESETS)
+        assert manifest[0]["id"] == "w6s"
+        assert {entry["id"] for entry in manifest} == set(PRESETS)
+
+        for entry in manifest:
+            pid = entry["id"]
+            dense_bits, mlp_bits = PRESETS[pid]
+            is_dense_only = pid in _DENSE_ONLY_PRESETS
+            is_moe_preset = pid in _MOE_EXPERT_PRESETS
+            assert entry["i18n_key"] == f"models.oq.sym_preset.{pid}"
+            assert entry["source_pool"] == (
+                "mlx_quantized" if is_dense_only else "full_precision"
+            )
+            assert entry["dense_bits"] == dense_bits
+            assert entry["mlp_bits"] == mlp_bits
+            assert entry["target_bpw"] == _AUTO_BUDGET_BPW.get(pid)
+            assert entry["supports_experts"] is (not is_dense_only)
+            assert entry["defaults"] == {
+                "hadamard": True,
+                "mse_clip": True,
+                "quantize_experts": is_moe_preset,
+                "hessian_refine": False,
+                "include_quantized": is_dense_only,
+            }
+
+    @pytest.mark.asyncio
+    async def test_list_oq_models_includes_sym_presets(self, fp_model_dir, monkeypatch):
+        manager = OQManager(model_dirs=[str(fp_model_dir)])
+        monkeypatch.setattr(admin_routes, "_oq_manager", manager)
+
+        payload = await admin_routes.list_oq_models(is_admin=True)
+        assert "models" in payload
+        assert "all_models" in payload
+        assert "sym_presets" in payload
+        assert payload["sym_presets"] == admin_routes._build_sym_preset_manifest()
+
+
 class TestOQPathConfinement:
     """Verify oQ estimate/start routes and OQManager confine all model paths."""
 

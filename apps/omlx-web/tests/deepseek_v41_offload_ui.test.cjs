@@ -168,7 +168,7 @@ vm.runInContext(fs.readFileSync(path.join(root, 'omlx_web/static/js/dashboard.js
 
     await refreshed();
     const mtpClick = (html.match(/@click="([^"\n]*oqPreserveMtp = !oqPreserveMtp)"/)
-        || html.match(/ui\.switch\('[^']+',\s*'([^'\n]*oqPreserveMtp = !oqPreserveMtp)'/))[1];
+        || html.match(/ui\.switch\('oqPreserveMtp',\s*'([^'\n]*oqPreserveMtp = !oqPreserveMtp)'/))[1];
     vm.runInNewContext(`with (app) { ${mtpClick} }`, {app});
     assert.equal((await refreshed()).preserve_mtp, 'true');
     app.oqPreserveMtp = false;

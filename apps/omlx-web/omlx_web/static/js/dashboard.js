@@ -163,10 +163,13 @@
             settingsCopiedAnchor: null,
             _settingsSyncPausedUntil: 0,
             _settingsScrollWatched: false,
-            // Model settings modal section rail
-            modelSettingsActiveSection: 'ms-basic',
-            _modelSettingsSyncPausedUntil: 0,
-            _modelSettingsScrollFrame: 0,
+            // Model settings modal navigation, drawer, validation, and banners
+            modelSettingsTab: 'essentials',
+            presetsDrawerOpen: false,
+            modelSettingsValidation: { tab: null, field: null, message: '', elementId: null },
+            modelSettingsSaveError: '',
+            modelSettingsStatusBanner: { visible: false, tone: 'info', message: '' },
+            dashboardStatusBanner: { visible: false, tone: 'info', message: '' },
 
             // Mobile menu
             mobileMenuOpen: false,
@@ -243,7 +246,7 @@
                 },
                 ui: { language: 'en', dashboard_layout: null },
                 idle_timeout: { idle_timeout_seconds: null },
-                system: { total_memory_bytes: 0, total_memory: '', auto_model_memory: '', ssd_total_bytes: 0, ssd_total: '' },
+                system: { total_memory_bytes: 0, total_memory: '', auto_model_memory: '', usable_memory_bytes: 0, usable_memory_formatted: '', memory_ceiling_bytes: 0, memory_binding_limit: 'static', ssd_total_bytes: 0, ssd_total: '' },
             },
 
             // Web search "Test search" button state
@@ -272,6 +275,7 @@
 
             // Models
             models: [],
+            modelActionErrors: {},
             loadingModels: false,
             reloading: false,
             // Sort state persists across refreshes/restarts via localStorage.
@@ -453,6 +457,8 @@
                 avg_generation_tps: 0.0,
                 total_requests: 0,
             },
+            statsStale: false,
+            statsError: '',
             // Server connectivity info (from /admin/api/server-info)
             serverAliases: [],
             selectedAlias: '',
@@ -659,6 +665,7 @@
             oqSelectedModelPath: '',
             oqLevel: 4,
             oqStarting: false,
+            oqAllowLowMemory: false,
             oqTasks: [],
             oqError: '',
             oqSuccess: '',
@@ -1232,38 +1239,147 @@
                 window.addEventListener('resize', onScroll);
             },
 
-            modelSettingsGoToSection(id) {
-                this.modelSettingsActiveSection = id;
-                // Smooth scrolling passes other sections; keep the clicked one marked.
-                this._modelSettingsSyncPausedUntil = Date.now() + 1000;
+            setModelSettingsTab(tab) {
+                if (!['essentials', 'performance', 'experimental'].includes(tab)) return;
+                this.modelSettingsTab = tab;
                 this.$nextTick(() => {
-                    const body = this.$refs.modelSettingsBody;
-                    const target = document.getElementById(id);
-                    if (!body || !target || !target.getClientRects().length) return;
-                    // scrollIntoView would also scroll the page behind the dialog.
-                    const top = body.scrollTop + target.getBoundingClientRect().top
-                        - body.getBoundingClientRect().top - parseFloat(getComputedStyle(body).paddingTop);
-                    const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-                    body.scrollTo({ top, behavior: reduce ? 'auto' : 'smooth' });
+                    if (this.$refs.modelSettingsBody) this.$refs.modelSettingsBody.scrollTop = 0;
                 });
             },
 
-            modelSettingsSyncActiveSection(body) {
-                if (Date.now() < this._modelSettingsSyncPausedUntil) return;
-                const sections = Array.from(body.querySelectorAll('.model-settings-section'))
-                    .filter((el) => el.getClientRects().length);
-                if (!sections.length) return;
-                const atBottom = body.scrollTop > 0 && body.scrollTop + body.clientHeight >= body.scrollHeight - 2;
-                const line = body.getBoundingClientRect().top + parseFloat(getComputedStyle(body).paddingTop);
-                this.modelSettingsActiveSection = this._currentSectionId(sections, atBottom, () => line);
+            handleModelSettingsTabKeydown(event) {
+                const keys = ['ArrowLeft', 'ArrowRight', 'Home', 'End'];
+                if (!keys.includes(event.key)) return;
+                const tabs = Array.from(event.currentTarget.querySelectorAll('[role="tab"]'))
+                    .filter(el => el.getClientRects().length);
+                const index = tabs.indexOf(document.activeElement);
+                if (index < 0 || !tabs.length) return;
+                event.preventDefault();
+                let next = index;
+                if (event.key === 'ArrowRight') next = (index + 1) % tabs.length;
+                else if (event.key === 'ArrowLeft') next = (index - 1 + tabs.length) % tabs.length;
+                else if (event.key === 'Home') next = 0;
+                else if (event.key === 'End') next = tabs.length - 1;
+                tabs[next].focus();
+                tabs[next].click();
             },
 
-            modelSettingsOnScroll(body) {
-                if (this._modelSettingsScrollFrame) return;
-                this._modelSettingsScrollFrame = requestAnimationFrame(() => {
-                    this._modelSettingsScrollFrame = 0;
-                    this.modelSettingsSyncActiveSection(body);
-                });
+            togglePresetsDrawer() {
+                if (this.presetsDrawerOpen) {
+                    this.closePresetsDrawer();
+                } else {
+                    this.presetsDrawerOpen = true;
+                }
+            },
+
+            closePresetsDrawer() {
+                if (this.settingsApply.open && this.settingsApply.phase === 'loading') return;
+                this.settingsApply.open = false;
+                this.presetsDrawerOpen = false;
+            },
+
+            handleModelSettingsEscape() {
+                if (this.settingsApply.open) {
+                    if (this.settingsApply.phase === 'loading') return;
+                    this.closeSettingsApply();
+                    return;
+                }
+                this.closeModelSettings();
+            },
+
+            modelSettingsPerformanceActiveCount() {
+                const ms = this.modelSettings || {};
+                let count = 0;
+                if (ms.mtp_enabled) count++;
+                if (ms.dflash_enabled) count++;
+                if (ms.vlm_mtp_enabled) count++;
+                if (ms.deepseek_v41_ced_prefill_supported && ms.deepseek_v41_ced_prefill_enabled === false) count++;
+                if (ms.a8_prefill_enabled) count++;
+                if (ms.prefill_helper_node_id) count++;
+                const ngramKey = this.ssdNgramOffloadKey();
+                if (ngramKey && ms[ngramKey] && !ms[ngramKey + '_forced']) count++;
+                if (ms.moe_expert_offload_enabled) count++;
+                if (ms.turboquant_kv_enabled) count++;
+                if (ms.external_engine) count++;
+                if (ms.trust_remote_code) count++;
+                if (ms.enableThinkingBudget) count++;
+                if (ms.enableGpuPowerLimit) count++;
+                if (ms.activation_fp16_enabled) count++;
+                if (ms.enableToolResultLimit) count++;
+                if (ms.guided_grammar_enabled) count++;
+                if (ms.reasoning_parser) count++;
+                if (Array.isArray(ms.ctKwargEntries) && ms.ctKwargEntries.length > 0) count++;
+                if (ms.lora_adapter) count++;
+                if (ms.embedding_audio_enabled) count++;
+                return count;
+            },
+
+            modelSettingsExperimentalActiveCount() {
+                const ms = this.modelSettings || {};
+                let count = 0;
+                if (ms.qwen35_ane_prefill_enabled) count++;
+                if (ms.enableIndexCache) count++;
+                if (ms.loopcd_enabled) count++;
+                if (ms.specprefill_enabled) count++;
+                return count;
+            },
+
+            clearModelSettingsValidation() {
+                if (this.modelSettingsValidation.message) {
+                    this.modelSettingsValidation = { tab: null, field: null, message: '', elementId: null };
+                }
+                if (this.modelSettingsSaveError) {
+                    this.modelSettingsSaveError = '';
+                }
+            },
+
+            focusModelSettingsValidationField(elementId) {
+                const id = elementId || this.modelSettingsValidation.elementId;
+                if (!id || typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
+                const focusTarget = () => {
+                    const el = document.getElementById(id);
+                    if (!el) return;
+                    if (typeof el.scrollIntoView === 'function') {
+                        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                    }
+                    if (typeof el.focus === 'function') el.focus();
+                };
+                if (typeof this.$nextTick === 'function') {
+                    this.$nextTick(focusTarget);
+                } else {
+                    focusTarget();
+                }
+            },
+
+            setModelSettingsValidationError(tab, field, message, elementId) {
+                this.modelSettingsValidation = { tab, field, message, elementId };
+                this.modelSettingsSaveError = '';
+                this.modelSettingsTab = tab;
+                this.focusModelSettingsValidationField(elementId);
+            },
+
+            _reloadOutcomeMessage(data) {
+                if (data.auto_reloaded) return window.t('js.info.model_settings_auto_reloaded');
+                if (data.auto_unloaded) return window.t('js.info.model_settings_auto_unloaded');
+                if (data.reload_deferred) return window.t('js.info.model_settings_reload_deferred');
+                return window.t('js.info.model_type_reload_required');
+            },
+
+            notifyModelReloadStatus(data, { inModal = false } = {}) {
+                if (!data || !data.requires_reload) return;
+                const message = this._reloadOutcomeMessage(data);
+                this.dashboardStatusBanner = { visible: true, tone: 'info', message };
+                if (inModal) {
+                    this.modelSettingsStatusBanner = { visible: true, tone: 'info', message };
+                }
+            },
+
+            dismissDashboardStatusBanner() {
+                this.dashboardStatusBanner = { visible: false, tone: 'info', message: '' };
+            },
+
+            dismissModelSettingsStatusBanner() {
+                this.modelSettingsStatusBanner = { visible: false, tone: 'info', message: '' };
             },
 
             settingsCopyAnchor(id) {
@@ -1462,16 +1578,21 @@
                     }
                 } catch (err) {
                     console.error('Failed to load global settings:', err);
+                    window.omlxToast?.('error', window.t('js.error.load_settings_failed'), { dedupeKey: 'load-global-settings' });
                 } finally {
                     this.loadingGlobalSettings = false;
                 }
             },
 
-            toggleUnauthenticatedInference() {
+            async toggleUnauthenticatedInference() {
                 const auth = this.globalSettings.auth;
-                if (!auth.allow_unauthenticated_inference
-                    && !window.confirm(window.t('settings.auth.keyless_inference_confirm'))) {
-                    return;
+                if (!auth.allow_unauthenticated_inference) {
+                    const confirmed = await window.omlxConfirm({
+                        title: window.t('feedback.confirm.danger_title'),
+                        message: window.t('settings.auth.keyless_inference_confirm'),
+                        variant: 'danger',
+                    });
+                    if (!confirmed) return;
                 }
                 auth.allow_unauthenticated_inference = !auth.allow_unauthenticated_inference;
             },
@@ -1626,7 +1747,8 @@
                         const data = await response.json();
                         this.saveSuccess = true;
                         this.saveMessage = data.message || window.t('js.success.settings_saved');
-                        // Refresh stats and model list (cache changes unload models)
+                        // Refresh settings, stats and model list (cache changes unload models)
+                        await this.loadGlobalSettings();
                         await this.loadStats();
                         await this.loadModels();
                         setTimeout(() => { this.saveSuccess = false; }, 5000);
@@ -1695,7 +1817,12 @@
             },
 
             async deleteSubKey(key) {
-                if (!confirm(window.t('settings.auth.sub_keys_delete_confirm'))) return;
+                const confirmed = await window.omlxConfirm({
+                    title: window.t('feedback.confirm.danger_title'),
+                    message: window.t('settings.auth.sub_keys_delete_confirm'),
+                    variant: 'danger',
+                });
+                if (!confirmed) return;
                 try {
                     const response = await fetch('/admin/api/sub-keys', {
                         method: 'DELETE',
@@ -1704,11 +1831,16 @@
                     });
                     if (response.ok) {
                         await this.loadGlobalSettings();
+                        window.omlxToast?.('success', window.t('js.success.sub_key_deleted'));
                     } else if (response.status === 401) {
                         window.location.href = '/admin';
+                    } else {
+                        const data = await response.json().catch(() => ({}));
+                        window.omlxToast?.('error', this.formatApiError(data.detail) || window.t('js.error.delete_sub_key_failed'));
                     }
                 } catch (err) {
                     console.error('Failed to delete sub key:', err);
+                    window.omlxToast?.('error', window.t('js.error.delete_sub_key_failed'));
                 }
             },
 
@@ -1752,22 +1884,99 @@
                 }
             },
 
+            modelActionError(modelId) {
+                return (modelId && this.modelActionErrors[modelId]) || null;
+            },
+
+            setModelActionError(modelId, action, message) {
+                if (!modelId) return;
+                this.modelActionErrors = {
+                    ...this.modelActionErrors,
+                    [modelId]: { action, message: String(message || '') },
+                };
+            },
+
+            clearModelActionError(modelId) {
+                if (!modelId || !this.modelActionErrors[modelId]) return;
+                const next = { ...this.modelActionErrors };
+                delete next[modelId];
+                this.modelActionErrors = next;
+            },
+
+            async retryModelAction(modelId) {
+                const err = this.modelActionError(modelId);
+                this.clearModelActionError(modelId);
+                if (err && err.action === 'unload') {
+                    return this.unloadModel(modelId);
+                }
+                return this.loadModel(modelId);
+            },
+
+            symBlockBadgeLabel(symBlock) {
+                if (!symBlock || typeof symBlock !== 'object') return '';
+                const prefix = window.t('models.sym_block.badge_prefix');
+                const rawPreset = typeof symBlock.preset === 'string' ? symBlock.preset.trim() : '';
+                if (!rawPreset) return prefix;
+                const formatted = /^w\d+s$/i.test(rawPreset) ? rawPreset.toUpperCase() : rawPreset;
+                return `${prefix} ${formatted}`;
+            },
+
+            symBlockHadamardLabel(symBlock) {
+                if (!symBlock || typeof symBlock !== 'object' || !symBlock.hadamard) return '';
+                const gs = Number.isInteger(symBlock.group_size) && symBlock.group_size > 0 ? symBlock.group_size : 128;
+                return `FWHT-${gs}`;
+            },
+
+            symBlockTooltip(symBlock) {
+                if (!symBlock || typeof symBlock !== 'object') return '';
+                const gs = Number.isInteger(symBlock.group_size) && symBlock.group_size > 0 ? symBlock.group_size : 128;
+                const rawPreset = typeof symBlock.preset === 'string' ? symBlock.preset.trim() : '';
+                const preset = rawPreset ? (/^w\d+s$/i.test(rawPreset) ? rawPreset.toUpperCase() : rawPreset) : '';
+                const header = preset
+                    ? `${window.t('models.sym_block.tooltip_prefix')} ${preset}`
+                    : window.t('models.sym_block.tooltip_prefix');
+                const parts = [header];
+                if (symBlock.hadamard) parts.push(`FWHT-${gs}`);
+                parts.push(`GS=${gs}`);
+                parts.push(window.t('models.sym_block.nax_prefill'));
+                return parts.join(' · ');
+            },
+
             async loadModel(modelId) {
+                this.clearModelActionError(modelId);
                 const model = this.models.find(m => m.id === modelId);
                 if (model) model.is_loading = true;
                 const res = await this._apiJson(`/admin/api/models/${encodeURIComponent(modelId)}/load`, {
-                    method: 'POST', fallbackErrorKey: 'js.error.load_model_failed', alertError: true,
+                    method: 'POST', fallbackErrorKey: 'js.error.load_model_failed', formatError: true,
                 });
+                if (!res.ok && !res.redirected) {
+                    if (model) model.is_loading = false;
+                    this.setModelActionError(
+                        modelId,
+                        'load',
+                        res.errorMessage || window.t('js.error.load_model_failed'),
+                    );
+                } else if (res.ok) {
+                    this.clearModelActionError(modelId);
+                }
                 if (!res.redirected) await this.loadModels();
             },
 
             async unloadModel(modelId) {
+                this.clearModelActionError(modelId);
                 const res = await this._apiJson(`/admin/api/models/${encodeURIComponent(modelId)}/unload`, {
-                    method: 'POST', fallbackErrorKey: 'js.error.unload_model_failed', alertError: true,
+                    method: 'POST', fallbackErrorKey: 'js.error.unload_model_failed', formatError: true,
                 });
                 if (res.ok) {
+                    this.clearModelActionError(modelId);
                     const model = this.models.find(m => m.id === modelId);
                     if (model && res.data.status === 'ok') model.loaded = false;
+                } else if (!res.redirected) {
+                    this.setModelActionError(
+                        modelId,
+                        'unload',
+                        res.errorMessage || window.t('js.error.unload_model_failed'),
+                    );
                 }
                 if (!res.redirected) await this.loadModels();
             },
@@ -2012,6 +2221,7 @@
                     }
                 } catch (e) {
                     console.error('Failed to load bundled presets:', e);
+                    window.omlxToast?.('warning', window.t('js.error.load_presets_failed'), { dedupeKey: 'load-presets' });
                 }
             },
 
@@ -2026,9 +2236,13 @@
                         localStorage.setItem('omlx_preset_cache', JSON.stringify(data));
                     } else if (r.status === 401) {
                         window.location.href = '/admin';
+                    } else {
+                        const data = await r.json().catch(() => ({}));
+                        window.omlxToast?.('error', this.formatApiError(data.detail) || window.t('js.error.refresh_presets_failed'));
                     }
                 } catch (e) {
                     console.error('Preset refresh failed:', e);
+                    window.omlxToast?.('error', window.t('js.error.refresh_presets_failed'));
                 } finally {
                     this.refreshingPresets = false;
                 }
@@ -2177,7 +2391,7 @@
             },
 
             // The admin API answers a pydantic validation error with an array
-            // of {loc, msg} objects. alert() on that array prints
+            // of {loc, msg} objects. Printing that array directly shows
             // "[object Object]" and hides which field the server refused, so
             // the settings endpoints that can return one render it here.
             formatApiError(detail) {
@@ -2541,18 +2755,23 @@
                         return { ok: false, redirected: true, data: {} };
                     }
                     const data = typeof r.json === 'function' ? await r.json().catch(() => ({})) : {};
+                    let errorMessage = '';
                     if (!r.ok && !ignoreStatuses.includes(r.status)) {
                         const raw = formatError ? this.formatApiError(data.detail) : data.detail;
-                        const msg = raw || (fallbackErrorKey ? window.t(fallbackErrorKey) : `HTTP ${r.status}`);
-                        if (errorField) this[errorField] = msg;
-                        if (alertError) alert(msg);
+                        errorMessage = raw || (fallbackErrorKey ? window.t(fallbackErrorKey) : `HTTP ${r.status}`);
+                        if (errorField) this[errorField] = errorMessage;
+                        if (alertError) window.omlxToast?.('error', errorMessage);
                     }
-                    return { ok: r.ok, status: r.status, data };
+                    return { ok: r.ok, status: r.status, data, ...(errorMessage ? { errorMessage } : {}) };
                 } catch (e) {
-                    const msg = fallbackErrorKey ? window.t(fallbackErrorKey).replace('{message}', e.message || String(e)) : String(e);
+                    const detail = e && e.message ? e.message : String(e);
+                    const fallback = fallbackErrorKey ? window.t(fallbackErrorKey) : '';
+                    const msg = fallback
+                        ? (fallback.includes('{message}') ? fallback.replace('{message}', detail) : (detail ? `${fallback}: ${detail}` : fallback))
+                        : detail;
                     if (errorField) this[errorField] = msg;
-                    if (alertError) alert(window.t(fallbackErrorKey));
-                    return { ok: false, error: e, data: {} };
+                    if (alertError) window.omlxToast?.('error', fallbackErrorKey ? window.t(fallbackErrorKey) : msg);
+                    return { ok: false, error: e, errorMessage: msg, data: {} };
                 }
             },
 
@@ -3081,11 +3300,18 @@
                     this.computeDrift();
                 }
                 this._modelSettingsBaseline = JSON.stringify(this.modelSettings);
+                if (!preservingEdits) {
+                    this.modelSettingsTab = 'essentials';
+                    this.presetsDrawerOpen = false;
+                    this.settingsApply.open = false;
+                    this.modelSettingsValidation = { tab: null, field: null, message: '', elementId: null };
+                    this.modelSettingsSaveError = '';
+                    this.modelSettingsStatusBanner = { visible: false, tone: 'info', message: '' };
+                }
                 this.showModelSettingsModal = true;
                 if (!preservingEdits) this.openPrefillHelper(model);
-                // Sync on the next frame: sections have no layout until the dialog opens.
                 this.$nextTick(() => {
-                    if (this.$refs.modelSettingsBody) this.modelSettingsOnScroll(this.$refs.modelSettingsBody);
+                    if (this.$refs.modelSettingsBody) this.$refs.modelSettingsBody.scrollTop = 0;
                 });
             },
 
@@ -3238,10 +3464,10 @@
                         window.location.href = '/admin';
                     } else {
                         const data = await resp.json().catch(() => ({}));
-                        alert(typeof data.detail === 'string' ? data.detail : window.t('js.error.save_model_settings_failed'));
+                        window.omlxToast?.('error', typeof data.detail === 'string' ? data.detail : window.t('js.error.save_model_settings_failed'));
                     }
                 } catch (_) {
-                    alert(window.t('js.error.save_model_settings_failed'));
+                    window.omlxToast?.('error', window.t('js.error.save_model_settings_failed'));
                 }
                 this.prefillHelper.busy = false;
             },
@@ -3249,6 +3475,8 @@
             // Cancel undoes an applied helper choice; Save keeps it.
             closeModelSettings() {
                 this.showModelSettingsModal = false;
+                this.presetsDrawerOpen = false;
+                this.settingsApply.open = false;
                 const model = this.selectedModel;
                 const body = this.prefillHelper.original;
                 if (!this.prefillHelper.applied || !model || !body) return;
@@ -3344,16 +3572,16 @@
                     });
                     const data = await response.json().catch(() => ({}));
                     if (!response.ok) {
-                        alert(data.detail || window.t('js.error.mtplx_import_failed'));
+                        window.omlxToast?.('error', data.detail || window.t('js.error.mtplx_import_failed'));
                         return;
                     }
-                    if (data.message) alert(data.message);
+                    if (data.message) window.omlxToast?.('success', data.message);
                     // Refresh so mtp_compatible flips and the toggle unlocks.
                     await this.loadModels();
                     const model = this.models.find(m => m.id === this.selectedModel.id);
                     if (model) await this.openModelSettings(model);
                 } catch (e) {
-                    alert(window.t('js.error.mtplx_import_failed'));
+                    window.omlxToast?.('error', window.t('js.error.mtplx_import_failed'));
                 } finally {
                     this.importingMtplx = false;
                 }
@@ -3486,6 +3714,55 @@
                     if (error) return error;
                 }
                 return null;
+            },
+
+            _qwenAneValidationTarget() {
+                const ms = this.modelSettings;
+                const badInt = (v, min) => v === '' || v === null || v === undefined || !Number.isInteger(Number(v)) || Number(v) < min;
+                const badFrac = (v, min, max) => v === '' || v === null || v === undefined || !Number.isFinite(Number(v)) || Number(v) < min || Number(v) > max;
+                const seq = Number(ms.qwen35_ane_prefill_sequence_length);
+                if (badInt(seq, 1024) || seq % 64 !== 0) {
+                    return { field: 'qwen35_ane_prefill_sequence_length', elementId: 'ms-field-qwen35-ane-seq-len' };
+                }
+                if (badInt(ms.qwen35_ane_prefill_tail_padding_min_tokens, 0) || Number(ms.qwen35_ane_prefill_tail_padding_min_tokens) >= seq) {
+                    return { field: 'qwen35_ane_prefill_tail_padding_min_tokens', elementId: 'ms-field-qwen35-ane-tail-padding' };
+                }
+                if (badFrac(ms.qwen35_ane_prefill_fraction, 0.05, 0.90)) {
+                    return { field: 'qwen35_ane_prefill_fraction', elementId: 'ms-field-qwen35-ane-fraction' };
+                }
+                if (badInt(ms.qwen35_ane_prefill_max_layers, 1)) {
+                    return { field: 'qwen35_ane_prefill_max_layers', elementId: 'ms-field-qwen35-ane-max-layers' };
+                }
+                if (ms.qwen35_ane_prefill_cpu_enabled) {
+                    if (badFrac(ms.qwen35_ane_prefill_cpu_fraction, 0, 0.25)) {
+                        return { field: 'qwen35_ane_prefill_cpu_fraction', elementId: 'ms-field-qwen35-ane-cpu-fraction' };
+                    }
+                    if (badFrac(ms.qwen35_ane_prefill_cpu_down_fraction, 0, 0.50)) {
+                        return { field: 'qwen35_ane_prefill_cpu_down_fraction', elementId: 'ms-field-qwen35-ane-cpu-down-fraction' };
+                    }
+                    if (badFrac(ms.qwen35_ane_prefill_cpu_gdn_fraction, 0, 0.50)) {
+                        return { field: 'qwen35_ane_prefill_cpu_gdn_fraction', elementId: 'ms-field-qwen35-ane-cpu-gdn-fraction' };
+                    }
+                    if (badInt(ms.qwen35_ane_prefill_cpu_threads, 0) || Number(ms.qwen35_ane_prefill_cpu_threads) > 64) {
+                        return { field: 'qwen35_ane_prefill_cpu_threads', elementId: 'ms-field-qwen35-ane-cpu-threads' };
+                    }
+                    if (Number(ms.qwen35_ane_prefill_fraction) + Number(ms.qwen35_ane_prefill_cpu_fraction) >= 1) {
+                        return { field: 'qwen35_ane_prefill_cpu_fraction', elementId: 'ms-field-qwen35-ane-cpu-fraction' };
+                    }
+                }
+                if (ms.qwen35_ane_prefill_gdn) {
+                    if (badFrac(ms.qwen35_ane_prefill_gdn_fraction, 0.05, 0.90)) {
+                        return { field: 'qwen35_ane_prefill_gdn_fraction', elementId: 'ms-field-qwen35-ane-gdn-fraction' };
+                    }
+                    if (ms.qwen35_ane_prefill_cpu_enabled
+                        && Number(ms.qwen35_ane_prefill_gdn_fraction) + Number(ms.qwen35_ane_prefill_cpu_gdn_fraction) >= 1) {
+                        return { field: 'qwen35_ane_prefill_gdn_fraction', elementId: 'ms-field-qwen35-ane-gdn-fraction' };
+                    }
+                    if (badInt(ms.qwen35_ane_prefill_gdn_max_layers, 0)) {
+                        return { field: 'qwen35_ane_prefill_gdn_max_layers', elementId: 'ms-field-qwen35-ane-gdn-max-layers' };
+                    }
+                }
+                return { field: 'qwen35_ane_prefill_sequence_length', elementId: 'ms-field-qwen35-ane-seq-len' };
             },
 
             buildModelSettingsPayload(ms) {
@@ -3734,21 +4011,40 @@
                 if (this.savingModelSettings) return;
                 if (!this.selectedModel) return;
 
+                this.clearModelSettingsValidation();
+
                 const a8PrefillValidationError = this.validateA8PrefillSettings();
                 if (a8PrefillValidationError) {
-                    alert(a8PrefillValidationError);
+                    const isConflict = !!this.modelSettings.qwen35_ane_prefill_enabled;
+                    this.setModelSettingsValidationError(
+                        'performance',
+                        isConflict ? 'a8_prefill_enabled' : 'a8_prefill_min_tokens',
+                        a8PrefillValidationError,
+                        isConflict ? 'ms-field-a8-prefill' : 'ms-field-a8-prefill-min-tokens',
+                    );
                     return;
                 }
 
                 const qwenAneValidationError = this.validateQwenAneSettings();
                 if (qwenAneValidationError) {
-                    alert(qwenAneValidationError);
+                    const target = this._qwenAneValidationTarget();
+                    this.setModelSettingsValidationError(
+                        'experimental',
+                        target.field,
+                        qwenAneValidationError,
+                        target.elementId,
+                    );
                     return;
                 }
 
                 const gpuPowerLimitError = this.validateGpuPowerLimit();
                 if (gpuPowerLimitError) {
-                    alert(gpuPowerLimitError);
+                    this.setModelSettingsValidationError(
+                        'performance',
+                        'gpu_power_limit_w',
+                        gpuPowerLimitError,
+                        'ms-field-gpu-power-limit-w',
+                    );
                     return;
                 }
 
@@ -3779,36 +4075,32 @@
                         await this.loadModels();
                         const data = await response.json();
                         this.prefillHelper.applied = false;
+                        this.presetsDrawerOpen = false;
+                        this.settingsApply.open = false;
                         this.showModelSettingsModal = false;
-                        if (data.requires_reload) {
-                            if (data.auto_reloaded) {
-                                alert(window.t('js.info.model_settings_auto_reloaded'));
-                            } else if (data.auto_unloaded) {
-                                alert(window.t('js.info.model_settings_auto_unloaded'));
-                            } else if (data.reload_deferred) {
-                                alert(window.t('js.info.model_settings_reload_deferred'));
-                            } else {
-                                alert(window.t('js.info.model_type_reload_required'));
-                            }
-                        }
+                        this.notifyModelReloadStatus(data, { inModal: false });
                     } else if (response.status === 401) {
                         window.location.href = '/admin';
                     } else {
                         const data = await response.json();
-                        alert(this.formatApiError(data.detail) || window.t('js.error.save_model_settings_failed'));
+                        this.modelSettingsSaveError = this.formatApiError(data.detail) || window.t('js.error.save_model_settings_failed');
                     }
                 } catch (err) {
                     console.error('Failed to save model settings:', err);
-                    alert(window.t('js.error.save_model_settings_failed'));
+                    this.modelSettingsSaveError = window.t('js.error.save_model_settings_failed');
                 } finally {
                     this.savingModelSettings = false;
                 }
             },
 
-            // Snapshot actions in the settings modal header. All three go
+            // Snapshot actions inside the inline Presets & Snapshots drawer. All three go
             // through server endpoints that decode, validate and persist, so
             // the form is rebuilt from the returned settings.
             openSettingsApply(mode) {
+                this._settingsApplyOpener = (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement)
+                    ? document.activeElement
+                    : null;
+                this.presetsDrawerOpen = true;
                 this.settingsApply = {
                     open: true,
                     mode,
@@ -3819,11 +4111,28 @@
                     error: '',
                 };
                 if (mode === 'optimal') this.loadOptimalCandidates();
+                if (typeof this.$nextTick === 'function') {
+                    this.$nextTick(() => {
+                        const flow = typeof document !== 'undefined' ? document.getElementById('ms-snapshot-flow') : null;
+                        if (!flow) return;
+                        const target = mode === 'recipe'
+                            ? flow.querySelector('textarea:not([readonly])')
+                            : flow.querySelector('button:not([disabled])');
+                        if (target && typeof target.focus === 'function') target.focus();
+                    });
+                }
             },
 
             closeSettingsApply() {
                 if (this.settingsApply.phase === 'loading') return;
                 this.settingsApply.open = false;
+                const opener = this._settingsApplyOpener;
+                this._settingsApplyOpener = null;
+                if (opener && opener.isConnected && typeof this.$nextTick === 'function') {
+                    this.$nextTick(() => {
+                        if (opener.isConnected) opener.focus();
+                    });
+                }
             },
 
             async _settingsActionRequest(method, path, body) {
@@ -3950,17 +4259,7 @@
                     const fresh = (this.models || []).find(m => m.id === this.selectedModel.id);
                     if (fresh) this.selectedModel = fresh;
                 }
-                if (data.requires_reload) {
-                    if (data.auto_reloaded) {
-                        alert(window.t('js.info.model_settings_auto_reloaded'));
-                    } else if (data.auto_unloaded) {
-                        alert(window.t('js.info.model_settings_auto_unloaded'));
-                    } else if (data.reload_deferred) {
-                        alert(window.t('js.info.model_settings_reload_deferred'));
-                    } else {
-                        alert(window.t('js.info.model_type_reload_required'));
-                    }
-                }
+                this.notifyModelReloadStatus(data, { inModal: true });
             },
 
             async loadGenerationDefaults() {
@@ -4028,16 +4327,16 @@
                         this.modelSettings.mtp_adaptive_max_depth = '';
                         this.modelSettings.trust_remote_code = false;
                     } else if (response.status === 404) {
-                        alert(window.t('js.error.no_config_defaults'));
+                        window.omlxToast?.('warning', window.t('js.error.no_config_defaults'));
                     } else if (response.status === 401) {
                         window.location.href = '/admin';
                     } else {
                         const data = await response.json();
-                        alert(data.detail || window.t('js.error.load_generation_config_failed'));
+                        window.omlxToast?.('error', data.detail || window.t('js.error.load_generation_config_failed'));
                     }
                 } catch (err) {
                     console.error('Failed to load generation config:', err);
-                    alert(window.t('js.error.load_generation_config_failed'));
+                    window.omlxToast?.('error', window.t('js.error.load_generation_config_failed'));
                 } finally {
                     this.loadingGenDefaults = false;
                 }
@@ -4100,6 +4399,7 @@
                     }
                 } catch (err) {
                     console.error('Failed to load server info:', err);
+                    window.omlxToast?.('warning', window.t('js.error.load_server_info_failed'), { dedupeKey: 'load-server-info' });
                 }
             },
 
@@ -4108,7 +4408,13 @@
                     || this.restartServer.status === 'waiting') {
                     return;
                 }
-                if (!window.confirm(window.t('settings.server.restart_confirm'))) {
+                const confirmed = await window.omlxConfirm({
+                    title: window.t('settings.server.restart_button'),
+                    message: window.t('settings.server.restart_confirm'),
+                    confirmLabel: window.t('settings.server.restart_button'),
+                    variant: 'danger',
+                });
+                if (!confirmed) {
                     return;
                 }
 
@@ -4766,14 +5072,14 @@
                     });
                     const data = await response.json().catch(() => ({}));
                     if (!response.ok) {
-                        alert(data.detail || window.t('js.error.start_download_failed'));
+                        window.omlxToast?.('error', data.detail || window.t('js.error.start_download_failed'));
                         return;
                     }
-                    alert(window.t('js.success.download_started').replace('{repo_id}', repoId));
+                    window.omlxToast?.('success', window.t('js.success.download_started').replace('{repo_id}', repoId));
                     await this.loadHFTasks();
                     this.startHFRefresh();
                 } catch (err) {
-                    alert(window.t('js.error.hf_connect_failed'));
+                    window.omlxToast?.('error', window.t('js.error.hf_connect_failed'));
                 }
             },
 
@@ -4906,7 +5212,12 @@
                 const latest = this.latestTransformers;
                 const message = window.t('settings.integrations.transformers.latest_remove_confirm')
                     .replace('{version}', latest.version).replace('{size}', this.formatSizeBytes(latest.size_bytes));
-                if (!window.confirm(message)) return;
+                const confirmed = await window.omlxConfirm({
+                    title: window.t('feedback.confirm.danger_title'),
+                    message,
+                    variant: 'danger',
+                });
+                if (!confirmed) return;
                 await this.transformersRuntimeRequest('DELETE', '/latest');
                 await this.loadGlobalSettings();
             },
@@ -4923,7 +5234,12 @@
 
             async removeTorchRuntime() {
                 const size = this.formatSizeBytes(this.transformersStatus.runtime.size_bytes);
-                if (!window.confirm(window.t('settings.integrations.transformers.remove_confirm').replace('{size}', size))) return;
+                const confirmed = await window.omlxConfirm({
+                    title: window.t('feedback.confirm.danger_title'),
+                    message: window.t('settings.integrations.transformers.remove_confirm').replace('{size}', size),
+                    variant: 'danger',
+                });
+                if (!confirmed) return;
                 await this.transformersRuntimeRequest('DELETE', '');
                 await this.loadGlobalSettings();
                 this.loadModels();
@@ -5010,9 +5326,15 @@
                     if (response.ok) {
                         const data = await response.json();
                         this.stats = { ...this.stats, ...data };
+                        this.statsStale = false;
+                        this.statsError = '';
                         this.recordThroughputSample();
                     } else if (response.status === 401) {
                         window.location.href = '/admin';
+                        return;
+                    } else {
+                        this.statsStale = true;
+                        this.statsError = window.t('status.stale_metrics.message');
                     }
 
                     if (!includeAlltime) {
@@ -5032,6 +5354,8 @@
                     }
                 } catch (err) {
                     console.error('Failed to load stats:', err);
+                    this.statsStale = true;
+                    this.statsError = window.t('status.stale_metrics.message');
                 }
             },
 
@@ -5257,7 +5581,13 @@
             async unloadAllModels() {
                 const loaded = (this.stats.active_models?.models || []).filter(m => !m.is_loading);
                 if (!loaded.length) return;
-                if (!window.confirm(window.t('status.header.unload_all_confirm').replace('{count}', String(loaded.length)))) {
+                const confirmed = await window.omlxConfirm({
+                    title: window.t('status.header.unload_all'),
+                    message: window.t('status.header.unload_all_confirm').replace('{count}', String(loaded.length)),
+                    confirmLabel: window.t('status.header.unload_all'),
+                    variant: 'danger',
+                });
+                if (!confirmed) {
                     return;
                 }
                 for (const model of loaded) {
@@ -5353,6 +5683,7 @@
                     await fetch('/admin/api/logout', { method: 'POST' });
                 } catch (err) {
                     console.error('Logout error:', err);
+                    window.omlxToast?.('warning', window.t('js.error.logout_failed'));
                 } finally {
                     window.location.href = '/admin';
                 }
@@ -5548,6 +5879,7 @@
                     text = this.benchBuildText();
                 } catch (e) {
                     console.error('Failed to archive benchmark results:', e);
+                    window.omlxToast?.('error', window.t('js.error.archive_bench_failed'));
                     return;
                 }
                 const model = this.benchRunExternal?.model || this.benchRun?.model_id || this.benchModelId;
@@ -5596,6 +5928,7 @@
                         onEvent(JSON.parse(event.data), close);
                     } catch (err) {
                         console.error('Failed to parse SSE event:', err);
+                        window.omlxToast?.('warning', window.t('js.error.stream_parse_failed'), { dedupeKey: 'sse-parse' });
                     }
                 };
                 es.onerror = () => {
@@ -5706,13 +6039,19 @@
             async cancelBenchmark() {
                 if (!this.benchBenchId) return;
                 try {
-                    await fetch(`/admin/api/bench/${this.benchBenchId}/cancel`, { method: 'POST' });
+                    const response = await fetch(`/admin/api/bench/${this.benchBenchId}/cancel`, { method: 'POST' });
+                    if (!response.ok) {
+                        const data = await response.json().catch(() => ({}));
+                        window.omlxToast?.('error', this.formatApiError(data.detail) || window.t('js.error.cancel_benchmark_failed'));
+                        return;
+                    }
                     this.benchQueue = [];
                     if (typeof window.omlxAnnounce === 'function') {
                         window.omlxAnnounce(window.t('bench.progress.cancelled'), 'polite');
                     }
                 } catch (err) {
                     console.error('Failed to cancel benchmark:', err);
+                    window.omlxToast?.('error', window.t('js.error.cancel_benchmark_failed'));
                 }
                 // SSE handler will update state when error/done event arrives
             },
@@ -5944,7 +6283,7 @@
                     window.t('bench.results.text_export.title')
                         .replace('{tagline}', window.t('app.tagline'))
                 );
-                lines.push('https://github.com/jundot/omlx');
+                lines.push('https://github.com/arnavprabhu/GoMLX');
                 if (this.benchRunExternal) {
                     lines.push(
                         window.t('bench.results.text_export.benchmark_model_endpoint')
@@ -6371,10 +6710,16 @@
 
             async removeFromAccQueue(idx) {
                 try {
-                    await fetch(`/admin/api/bench/accuracy/queue/${idx}`, { method: 'DELETE' });
+                    const response = await fetch(`/admin/api/bench/accuracy/queue/${idx}`, { method: 'DELETE' });
+                    if (!response.ok) {
+                        const data = await response.json().catch(() => ({}));
+                        window.omlxToast?.('error', this.formatApiError(data.detail) || window.t('js.error.remove_queue_failed'));
+                        return;
+                    }
                     await this.loadAccQueueStatus();
                 } catch (err) {
                     console.error('Failed to remove from queue:', err);
+                    window.omlxToast?.('error', window.t('js.error.remove_queue_failed'));
                 }
             },
 
@@ -7436,6 +7781,12 @@
                             aVal = a.size || 0;
                             bVal = b.size || 0;
                             break;
+                        case 'status': {
+                            const rank = s => (s === 'loaded' ? 2 : s === 'loading' ? 1 : s === 'unloaded' ? 0 : -1);
+                            aVal = rank(this.managerModelStatus(a.name));
+                            bVal = rank(this.managerModelStatus(b.name));
+                            break;
+                        }
                         default:
                             return 0;
                     }
@@ -7889,14 +8240,16 @@
                         this.globalSettings.huggingface.token_set = !!token;
                         this.hfTokenInput = '';
                         this.uploadTokenValidated = false;
+                        window.omlxToast?.('success', window.t('js.success.hf_token_saved'));
                     } else if (response.status === 401) {
                         window.location.href = '/admin';
                     } else {
-                        const data = await response.json();
-                        alert(this.formatApiError(data.detail) || window.t('js.error.save_failed'));
+                        const data = await response.json().catch(() => ({}));
+                        window.omlxToast?.('error', this.formatApiError(data.detail) || window.t('js.error.save_failed'));
                     }
                 } catch (err) {
                     console.error('Failed to save HF token:', err);
+                    window.omlxToast?.('error', window.t('js.error.save_failed'));
                 }
             },
 
@@ -7911,14 +8264,16 @@
                     if (response.ok) {
                         this.globalSettings.huggingface.endpoint = this.hfMirrorEndpoint;
                         this.showHfMirrorModal = false;
+                        window.omlxToast?.('success', window.t('js.success.hf_mirror_saved'));
                     } else if (response.status === 401) {
                         window.location.href = '/admin';
                     } else {
-                        const data = await response.json();
-                        alert(this.formatApiError(data.detail) || window.t('js.error.save_failed'));
+                        const data = await response.json().catch(() => ({}));
+                        window.omlxToast?.('error', this.formatApiError(data.detail) || window.t('js.error.save_failed'));
                     }
                 } catch (err) {
                     console.error('Failed to save HF mirror endpoint:', err);
+                    window.omlxToast?.('error', window.t('js.error.save_failed'));
                 } finally {
                     this.hfMirrorSaving = false;
                 }
@@ -8188,55 +8543,147 @@
             // =================================================================
 
             async loadOQModels() {
-                if (this.symPresets.length === 0) {
-                    this.loadSymPresets();
-                }
                 const { ok, data } = await this._apiJson('/admin/api/oq/models', { redirectOn401: false });
                 if (ok) {
                     this.oqModels = data.models || [];
                     this.oqAllModels = data.all_models || [];
+                    if (Array.isArray(data.sym_presets) && data.sym_presets.length > 0) {
+                        this.symPresets = data.sym_presets;
+                    }
                     this.oqModelsLoaded = true;
+                }
+                if (this.symPresets.length === 0) {
+                    await this.loadSymPresets();
+                }
+                if (this.symPresets.length === 0) {
+                    this.symPresets = this.symPresetList();
                 }
             },
 
             async loadSymPresets() {
                 const { ok, data } = await this._apiJson('/admin/api/oq/presets', { redirectOn401: false });
-                if (ok && Array.isArray(data.presets)) {
+                if (ok && Array.isArray(data.presets) && data.presets.length > 0) {
                     this.symPresets = data.presets;
-                    if (
-                        this.symPresets.length > 0 &&
-                        !this.symPresets.some(p => p.id === this.symPreset)
-                    ) {
+                    if (!this.symPresets.some(p => p.id === this.symPreset)) {
                         this.symPreset = this.symPresets[0].id;
                     }
                 }
             },
 
+            symPresetList() {
+                if (Array.isArray(this.symPresets) && this.symPresets.length > 0) {
+                    return this.symPresets;
+                }
+                return [
+                    { id: 'w6s', i18n_key: 'models.oq.sym_preset.w6s', source_pool: 'full_precision', dense_bits: 6, mlp_bits: 6, target_bpw: null, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
+                    { id: 'w8s', i18n_key: 'models.oq.sym_preset.w8s', source_pool: 'full_precision', dense_bits: 8, mlp_bits: 8, target_bpw: null, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
+                    { id: 'w5n', i18n_key: 'models.oq.sym_preset.w5n', source_pool: 'full_precision', dense_bits: 5, mlp_bits: 5, target_bpw: null, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
+                    { id: 'w4s', i18n_key: 'models.oq.sym_preset.w4s', source_pool: 'full_precision', dense_bits: 4, mlp_bits: 4, target_bpw: null, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
+                    { id: 'w4n', i18n_key: 'models.oq.sym_preset.w4n', source_pool: 'full_precision', dense_bits: 14, mlp_bits: 14, target_bpw: null, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
+                    { id: 'w3n', i18n_key: 'models.oq.sym_preset.w3n', source_pool: 'full_precision', dense_bits: 3, mlp_bits: 3, target_bpw: null, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
+                    { id: 'w2n', i18n_key: 'models.oq.sym_preset.w2n', source_pool: 'full_precision', dense_bits: 2, mlp_bits: 2, target_bpw: null, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
+                    { id: 'hybrid_w6_w4', i18n_key: 'models.oq.sym_preset.hybrid_w6_w4', source_pool: 'full_precision', dense_bits: 6, mlp_bits: 4, target_bpw: null, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
+                    { id: 'hybrid_w8_w4', i18n_key: 'models.oq.sym_preset.hybrid_w8_w4', source_pool: 'full_precision', dense_bits: 8, mlp_bits: 4, target_bpw: null, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
+                    { id: 'moe_w6_w4', i18n_key: 'models.oq.sym_preset.moe_w6_w4', source_pool: 'full_precision', dense_bits: 6, mlp_bits: 4, target_bpw: null, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: true, hessian_refine: false, include_quantized: false } },
+                    { id: 'moe_w8_w4', i18n_key: 'models.oq.sym_preset.moe_w8_w4', source_pool: 'full_precision', dense_bits: 8, mlp_bits: 4, target_bpw: null, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: true, hessian_refine: false, include_quantized: false } },
+                    { id: 'dense_w6s', i18n_key: 'models.oq.sym_preset.dense_w6s', source_pool: 'mlx_quantized', dense_bits: 6, mlp_bits: 6, target_bpw: null, supports_experts: false, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: true } },
+                    { id: 'dense_w8s', i18n_key: 'models.oq.sym_preset.dense_w8s', source_pool: 'mlx_quantized', dense_bits: 8, mlp_bits: 8, target_bpw: null, supports_experts: false, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: true } },
+                    { id: 'auto_45', i18n_key: 'models.oq.sym_preset.auto_45', source_pool: 'full_precision', dense_bits: 6, mlp_bits: 4, target_bpw: 4.5, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
+                    { id: 'auto_47', i18n_key: 'models.oq.sym_preset.auto_47', source_pool: 'full_precision', dense_bits: 6, mlp_bits: 4, target_bpw: 4.71, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
+                    { id: 'auto_50', i18n_key: 'models.oq.sym_preset.auto_50', source_pool: 'full_precision', dense_bits: 6, mlp_bits: 4, target_bpw: 5.0, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
+                    { id: 'auto_60', i18n_key: 'models.oq.sym_preset.auto_60', source_pool: 'full_precision', dense_bits: 6, mlp_bits: 6, target_bpw: 6.0, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
+                    { id: 'v4_2bpw', i18n_key: 'models.oq.sym_preset.v4_2bpw', source_pool: 'full_precision', dense_bits: 3, mlp_bits: 2, target_bpw: 2.45, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
+                    { id: 'v4_4bpw', i18n_key: 'models.oq.sym_preset.v4_4bpw', source_pool: 'full_precision', dense_bits: 6, mlp_bits: 14, target_bpw: 4.125, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
+                    { id: 'v4_8bpw', i18n_key: 'models.oq.sym_preset.v4_8bpw', source_pool: 'full_precision', dense_bits: 8, mlp_bits: 8, target_bpw: null, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
+                ];
+            },
+
+            symPresetMeta(presetId = this.symPreset) {
+                const list = this.symPresetList();
+                return list.find(p => p.id === presetId) || list[0];
+            },
+
+            symPresetIsHybrid(presetId = this.symPreset) {
+                const meta = this.symPresetMeta(presetId);
+                return meta?.source_pool === 'mlx_quantized' || meta?.target_model_type === 'mlx_moe';
+            },
+
+            symSelectedPresetSupportsExperts() {
+                const meta = this.symPresetMeta(this.symPreset);
+                if (meta && typeof meta.supports_experts === 'boolean') {
+                    return meta.supports_experts;
+                }
+                return !this.symPresetIsHybrid(this.symPreset);
+            },
+
+            onSymPresetChange() {
+                const meta = this.symPresetMeta(this.symPreset);
+                this.symQuantizeExperts = Boolean(meta?.defaults?.quantize_experts);
+                if (!this.symSourceModels().some(m => m.path === this.oqSelectedModelPath)) {
+                    this.oqSelectedModelPath = '';
+                }
+            },
+
             symSourceModels() {
-                if (this.symPreset === 'dense_w6s' || this.symPreset === 'dense_w8s') {
+                if (this.symPresetIsHybrid(this.symPreset)) {
                     return this.oqAllModels.filter(m => m.is_mlx_quantized);
                 }
                 return this.oqModels;
             },
 
             symPresetLabel(preset) {
-                const match = this.symPresets.find(p => p.id === preset);
-                return match ? match.label : preset;
+                const match = this.symPresetList().find(p => p.id === preset);
+                if (!match) return preset;
+                if (match.i18n_key) {
+                    const translated = window.t(match.i18n_key);
+                    if (translated && translated !== match.i18n_key) {
+                        return translated;
+                    }
+                }
+                return match.label || (match.i18n_key ? window.t(match.i18n_key) : preset);
             },
-
             symSelectedModelHasExperts() {
                 const m = this.symSourceModels().find(x => x.path === this.oqSelectedModelPath);
                 return Boolean(m && (m.num_experts || 0) > 0);
             },
 
+            symExpertsLockedOn() {
+                return this.symPreset === 'moe_w6_w4' || this.symPreset === 'moe_w8_w4';
+            },
+
+            oqFitsDisk() {
+                if (!this.oqEstimate || this.oqEstimate.fits_disk == null) return true;
+                return Boolean(this.oqEstimate.fits_disk);
+            },
+
+            oqFitsRam() {
+                if (!this.oqEstimate || this.oqEstimate.fits_ram == null) return true;
+                return Boolean(this.oqEstimate.fits_ram);
+            },
+
+            oqCanStart() {
+                if (this.oqStarting || !this.oqSelectedModelPath) return false;
+                if (!this.oqFitsDisk()) return false;
+                if (!this.oqFitsRam() && !this.oqAllowLowMemory) return false;
+                return true;
+            },
+
+            oqMemoryModeLabel() {
+                return this.oqEstimate?.memory_mode === 'full_model'
+                    ? window.t('models.oq.memory_mode_full')
+                    : window.t('models.oq.memory_mode_streaming');
+            },
+
             oqOutputOptions() {
                 if (this.quantFormat === 'gomlx_sym') {
+                    const meta = this.symPresetMeta(this.symPreset);
                     return {
                         quant_format: 'gomlx_sym',
                         model_path: this.oqSelectedModelPath,
                         sym_preset: this.symPreset,
-                        sym_quantize_experts: this.symQuantizeExperts || this.symPreset === 'moe_w6_w4' || this.symPreset === 'moe_w8_w4',
-                        sym_include_quantized: this.symPreset === 'dense_w6s' || this.symPreset === 'dense_w8s',
+                        sym_quantize_experts: Boolean(this.symQuantizeExperts || this.symExpertsLockedOn() || meta?.defaults?.quantize_experts),
+                        sym_include_quantized: Boolean(meta?.defaults?.include_quantized || meta?.source_pool === 'mlx_quantized' || this.symPreset === 'dense_w6s' || this.symPreset === 'dense_w8s'),
+                        sym_hessian_refine: this.symHessianRefine,
                     };
                 }
                 return {
@@ -8254,7 +8701,7 @@
             },
 
             async startOQQuantization() {
-                if (!this.oqSelectedModelPath || this.oqStarting) return;
+                if (!this.oqCanStart()) return;
                 this.oqError = '';
                 this.oqSuccess = '';
                 this.oqStarting = true;
@@ -8266,11 +8713,13 @@
                             hadamard: this.symHadamard,
                             sym_mse_clip: this.symMseClip,
                             sym_hessian_refine: this.symHessianRefine,
+                            allow_low_memory: this.oqAllowLowMemory,
                         };
                     } else {
                         payload = {
                             ...this.oqOutputOptions(),
                             sensitivity_model_path: this.oqSensitivityModelPath,
+                            allow_low_memory: this.oqAllowLowMemory,
                         };
                         if (this.oqEnhanced) {
                             payload.enhanced = true;
@@ -8285,11 +8734,12 @@
                         fallbackErrorKey: 'js.error.start_quantization_failed', redirectOn401: false,
                     });
                     if (ok) {
+                        this.oqAllowLowMemory = false;
                         const pool = this.quantFormat === 'gomlx_sym' ? this.symSourceModels() : this.oqModels;
                         const model = pool.find(m => m.path === this.oqSelectedModelPath);
                         const name = model ? model.name : this.oqSelectedModelPath;
                         const targetLabel = this.quantFormat === 'gomlx_sym'
-                            ? this.symPresetLabel(this.symPreset)
+                            ? window.t(this.symPresetMeta(this.symPreset)?.i18n_key || this.symPreset)
                             : this.oqLevelLabel(this.oqLevel);
                         this.oqSuccess = window.t('models.oq.quantization_started').replace('{name}', name).replace('{model}', targetLabel);
                         await this.loadOQTasks();
@@ -8459,7 +8909,7 @@
                 // Use precise estimate from API if available
                 if (this.oqEstimate) {
                     // If sensitivity model selected, memory ≈ sensitivity model size × 1.5
-                    if (this.oqSensitivityModelPath) {
+                    if (this.quantFormat === 'oq' && this.oqSensitivityModelPath) {
                         const sensModel = this.oqAllModels.find(m => m.path === this.oqSensitivityModelPath);
                         if (sensModel) {
                             const bytes = Math.round(sensModel.size * 1.5) + 5 * 1024 * 1024 * 1024;
@@ -8467,10 +8917,11 @@
                             return (bytes / (1024 * 1024)).toFixed(0) + ' MB';
                         }
                     }
-                    return this.oqEstimate.memory_streaming_formatted || '';
+                    return this.oqEstimate.ram_required_formatted || this.oqEstimate.memory_streaming_formatted || '';
                 }
                 // Fallback to rough model-level estimate
-                const model = this.oqModels.find(m => m.path === this.oqSelectedModelPath);
+                const pool = this.quantFormat === 'gomlx_sym' ? this.symSourceModels() : this.oqModels;
+                const model = pool.find(m => m.path === this.oqSelectedModelPath);
                 if (!model) return '';
                 return model.memory_streaming?.peak_formatted || '';
             },
@@ -8488,12 +8939,13 @@
             },
 
             oqRefreshEstimate(options = this.oqOutputOptions()) {
-                // Debounce: wait 300ms after last change
+                // Debounce: wait 200ms after last change (within 300ms target)
                 if (this._oqEstimateTimer) clearTimeout(this._oqEstimateTimer);
                 const revision = (this._oqEstimateRevision || 0) + 1;
                 this._oqEstimateRevision = revision;
                 this.oqEstimate = null;
                 this.oqEstimateError = '';
+                this.oqAllowLowMemory = false;
                 if (!options.model_path) return;
                 const params = new URLSearchParams(options);
                 this._oqEstimateTimer = setTimeout(async () => {
@@ -8512,7 +8964,7 @@
                             this.oqEstimateError = window.t('js.error.connection_error');
                         }
                     }
-                }, 300);
+                }, 200);
             },
 
             // =================================================================
@@ -8957,6 +9409,7 @@
                     });
                     if (response.ok) {
                         this.globalSettings.memory.memory_guard_tier = 'aggressive';
+                        await this.loadGlobalSettings();
                         await this.loadRecommendations(true);
                     } else {
                         const data = await response.json().catch(() => ({}));
@@ -8964,18 +9417,67 @@
                     }
                 } catch (err) {
                     console.error('Failed to switch the memory guard tier:', err);
+                    const msg = window.t('models.recommend.error');
+                    this.hfError = msg;
+                    window.omlxToast?.('error', msg);
                 } finally {
                     this.recommendationsApplying = false;
                 }
             },
 
+            getUsableMemoryBudgetBytes() {
+                const usable = this.globalSettings.system?.usable_memory_bytes || 0;
+                if (usable > 0) return usable;
+                const total = this.globalSettings.system?.total_memory_bytes || 0;
+                return total > 0 ? Math.floor(total * 0.75) : 0;
+            },
+
+            estimateModelMemoryBytes(sizeBytes) {
+                if (!(sizeBytes > 0)) return 0;
+                // 5% weight/allocator overhead plus a conservative 512 MiB 8K KV cache allowance.
+                return Math.round(sizeBytes * 1.05) + 512 * 1024 * 1024;
+            },
+
             getMemoryFitStatus(sizeBytes) {
-                const totalBytes = this.globalSettings.system?.total_memory_bytes || 0;
-                if (!totalBytes || !sizeBytes) return 'safe';
-                const ratio = sizeBytes / totalBytes;
-                if (ratio > 0.95) return 'danger';
+                if (!(sizeBytes > 0)) return 'unknown';
+                const usableBytes = this.getUsableMemoryBudgetBytes();
+                if (!(usableBytes > 0)) return 'unknown';
+                const ratio = this.estimateModelMemoryBytes(sizeBytes) / usableBytes;
+                if (ratio > 1.0) return 'danger';
                 if (ratio > 0.80) return 'warning';
                 return 'safe';
+            },
+
+            getMemoryFitTooltip(sizeBytes) {
+                if (!(sizeBytes > 0)) return '';
+                const usableBytes = this.getUsableMemoryBudgetBytes();
+                if (!(usableBytes > 0)) return '';
+                const estimated = this.recGB(this.estimateModelMemoryBytes(sizeBytes));
+                const usable = this.recGB(usableBytes);
+                if (this.globalSettings.system?.memory_binding_limit === 'metal') {
+                    return window.t('models.browse.fit_tooltip_metal')
+                        .replace('{estimated}', estimated)
+                        .replace('{usable}', usable);
+                }
+                const tier = this.globalSettings.memory?.memory_guard_tier || 'balanced';
+                return window.t('models.browse.fit_tooltip_guard')
+                    .replace('{estimated}', estimated)
+                    .replace('{usable}', usable)
+                    .replace('{tier}', tier);
+            },
+
+            getBrowseMemoryLabel() {
+                const system = this.globalSettings.system || {};
+                if (system.usable_memory_bytes > 0 && system.total_memory) {
+                    const usable = system.usable_memory_formatted || this.recGB(system.usable_memory_bytes);
+                    return window.t('models.browse.usable_system_suffix')
+                        .replace('{usable}', usable)
+                        .replace('{total}', system.total_memory);
+                }
+                if (system.total_memory) {
+                    return window.t('models.browse.system_suffix').replace('{memory}', system.total_memory);
+                }
+                return '';
             },
 
             formatDownloads(count) {

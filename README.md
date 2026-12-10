@@ -91,10 +91,18 @@ omlx run Qwen3-8B-4bit "Hello!"
 omlx quantize /path/to/model ~/.omlx/models/my-model-4bpw --preset v4_4bpw --hessian-refine
 ```
 
-### macOS App or Homebrew
+### Homebrew
 
-- **macOS App:** Download the `.dmg` from upstream [Releases](https://github.com/jundot/omlx/releases) (includes precompiled kernels + menubar app).
-- **Homebrew:** `brew tap jundot/omlx https://github.com/jundot/omlx && brew install jundot/omlx/omlx --with-custom-kernel`, then `omlx start`.
+```bash
+brew tap arnavprabhu/GoMLX https://github.com/arnavprabhu/GoMLX
+brew install arnavprabhu/GoMLX/omlx --with-custom-kernel   # With native custom kernels (needs full Xcode)
+# No full Xcode? Run: brew install arnavprabhu/GoMLX/omlx
+omlx start
+```
+
+### macOS App (Build from Source)
+
+Build the GoMLX macOS menu-bar app directly from source with `make app`, or check [GoMLX Releases](https://github.com/arnavprabhu/GoMLX/releases) for GoMLX release artifacts.
 
 > **Tip:** Native kernels require full Xcode with Metal Toolchain (`xcodebuild -downloadComponent MetalToolchain`). Check status anytime with `python -c "from omlx.custom_kernels import native_kernel_status; print(native_kernel_status())"`.
 

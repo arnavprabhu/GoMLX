@@ -170,6 +170,34 @@ class TestFormulaReleaseUpdate:
         assert f'sha256 "{SPACY_MODEL_SHA256}"' in resource_block
 
 
+class TestFormulaSourceUrl:
+    def test_source_tarball_is_a_published_release_with_matching_checksum(
+        self, formula
+    ):
+        """The packaged url/sha256 pair must name a tarball that exists.
+
+        GoMLX has no release tag yet, so a GoMLX tarball URL (e.g. for
+        upstream tag v0.8.6rc1) returns 404 and must not be paired with
+        upstream's sha256. Until the update-formula workflow publishes a
+        real GoMLX tag, keep origin/main's working upstream tarball while
+        homepage/head still point at GoMLX.
+        """
+        assert '  homepage "https://github.com/arnavprabhu/GoMLX"' in formula
+        assert (
+            '  head "https://github.com/arnavprabhu/GoMLX.git", branch: "main"'
+            in formula
+        )
+        assert (
+            '  url "https://github.com/jundot/omlx/archive/refs/tags/v0.8.6rc1.tar.gz"'
+            in formula
+        )
+        assert (
+            '  sha256 "29cdb943e36971bf6db9680c9b4ce5fe6d83325dcf5bc946644c641e131f30a6"'
+            in formula
+        )
+        assert "arnavprabhu/GoMLX/archive/refs/tags/v0.8.6rc1.tar.gz" not in formula
+
+
 class TestFormulaService:
     def test_service_runs_as_interactive_process(self, formula):
         service_start = formula.index("  service do")
