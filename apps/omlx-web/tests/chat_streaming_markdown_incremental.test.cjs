@@ -1,0 +1,646 @@
+// SPDX-License-Identifier: Apache-2.0
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const CHAT_HTML_PATH = path.join(__dirname, '../omlx_web/templates/chat.html');
+const EN_JSON_PATH = path.join(__dirname, '../omlx_web/i18n/en.json');
+const CHAT_HTML = fs.readFileSync(CHAT_HTML_PATH, 'utf8');
+const EN_STRINGS = JSON.parse(fs.readFileSync(EN_JSON_PATH, 'utf8'));
+
+function extractChatScript() {
+    const startIdx = CHAT_HTML.lastIndexOf('<script>');
+    const endIdx = CHAT_HTML.indexOf('</script>', startIdx);
+    assert.ok(startIdx > 0 && endIdx > startIdx, 'Could not locate main chatApp script');
+    let script = CHAT_HTML.slice(startIdx + '<script>'.length, endIdx);
+    script = script.replace(/\{\{\s*api_key(?:\s*\|\s*default\([^)]*\))?\s*\|\s*tojson\s*\}\}/g, '""');
+    script = script.replace(/\{\{\s*api_key_configured(?:\s*\|\s*default\([^)]*\))?\s*\|\s*tojson\s*\}\}/g, 'false');
+    script = script.replace(/\{\{\s*keyless_allowed(?:\s*\|\s*default\([^)]*\))?\s*\|\s*tojson\s*\}\}/g, 'false');
+    return script;
+}
+
+const CHAT_SCRIPT = extractChatScript();
+
+class FakeClassList {
+    constructor(initial = '') {
+        this._set = new Set(String(initial || '').split(/\s+/).filter(Boolean));
+    }
+    add(...cls) { cls.forEach(c => this._set.add(c)); }
+    remove(...cls) { cls.forEach(c => this._set.delete(c)); }
+    contains(c) { return this._set.has(c); }
+    toggle(c) {
+        if (this._set.has(c)) {
+            this._set.delete(c);
+            return false;
+        }
+        this._set.add(c);
+        return true;
+    }
+    toString() { return [...this._set].join(' '); }
+}
+
+class FakeElement {
+    constructor(tagName = 'div') {
+        this.tagName = tagName.toUpperCase();
+        this.children = [];
+        this.parentElement = null;
+        this.dataset = {};
+        this.attributes = {};
+        this.id = '';
+        this._classList = new FakeClassList();
+        this._innerHTML = '';
+        this._textContent = '';
+        this.style = {};
+        this.isConnected = false;
+        this.writeCount = 0;
+    }
+
+    get className() { return this._classList.toString(); }
+    set className(val) { this._classList = new FakeClassList(val); }
+    get classList() { return this._classList; }
+
+    get innerHTML() { return this._innerHTML; }
+    set innerHTML(val) {
+        this.writeCount += 1;
+        this._innerHTML = String(val ?? '');
+        this.children = [];
+        this._parseMinimalChildren(this._innerHTML);
+    }
+
+    get textContent() { return this._textContent; }
+    set textContent(val) {
+        this.writeCount += 1;
+        this._textContent = String(val ?? '');
+        this._innerHTML = this._textContent;
+    }
+
+    _parseMinimalChildren(html) {
+        if (!html) return;
+        // Parse streaming roots
+        if (html.includes('data-streaming-stable-root') && html.includes('data-streaming-tail-root')) {
+            const stable = new FakeElement('div');
+            stable.attributes['data-streaming-stable-root'] = 'true';
+            const tail = new FakeElement('div');
+            tail.attributes['data-streaming-tail-root'] = 'true';
+            this.appendChild(stable);
+            this.appendChild(tail);
+            return;
+        }
+        // Parse active unclosed <think> container in tailRoot
+        const contentIdMatch = html.match(/id="(thinking-content-think_\d+)"/);
+        const toggleIdMatch = html.match(/id="(thinking-toggle-think_\d+)"/);
+        if (contentIdMatch) {
+            const container = new FakeElement('div');
+            container.className = 'thinking-container';
+            container.id = 'streaming-thinking-container';
+
+            const btn = new FakeElement('button');
+            btn.className = 'thinking-header';
+            btn.attributes['aria-expanded'] = 'false';
+
+            const toggle = new FakeElement('svg');
+            toggle.className = 'thinking-toggle collapsed';
+            if (toggleIdMatch) toggle.id = toggleIdMatch[1];
+            btn.appendChild(toggle);
+
+            const content = new FakeElement('div');
+            content.className = 'thinking-content collapsed';
+            content.id = contentIdMatch[1];
+            const textMatch = html.match(/<div[^>]*id="thinking-content-think_\d+"[^>]*>([\s\S]*?)<\/div>/);
+            content._textContent = textMatch ? textMatch[1] : '';
+
+            container.appendChild(btn);
+            container.appendChild(content);
+            this.appendChild(container);
+        }
+    }
+
+    setAttribute(name, value) {
+        this.attributes[name] = String(value);
+        if (name === 'id') this.id = String(value);
+        if (name === 'class') this.className = String(value);
+    }
+
+    getAttribute(name) {
+        if (name === 'id') return this.id || null;
+        if (name === 'class') return this.className || null;
+        return Object.prototype.hasOwnProperty.call(this.attributes, name)
+            ? this.attributes[name]
+            : null;
+    }
+
+    appendChild(child) {
+        if (child.parentElement) {
+            const idx = child.parentElement.children.indexOf(child);
+            if (idx !== -1) child.parentElement.children.splice(idx, 1);
+        }
+        child.parentElement = this;
+        this._setConnected(child, this.isConnected);
+        this.children.push(child);
+        return child;
+    }
+
+    _setConnected(node, connected) {
+        node.isConnected = connected;
+        for (const ch of node.children) {
+            this._setConnected(ch, connected);
+        }
+    }
+
+    _matches(selector) {
+        if (selector.startsWith('#')) {
+            return this.id === selector.slice(1);
+        }
+        if (selector.startsWith('.')) {
+            return this.classList.contains(selector.slice(1));
+        }
+        const attrMatch = selector.match(/^\[([^=\]]+)(?:="([^"]*)")?\]$/);
+        if (attrMatch) {
+            const [, attrName, attrVal] = attrMatch;
+            if (!Object.prototype.hasOwnProperty.call(this.attributes, attrName)) return false;
+            return attrVal === undefined ? true : this.attributes[attrName] === attrVal;
+        }
+        return this.tagName.toLowerCase() === selector.toLowerCase();
+    }
+
+    querySelector(selector) {
+        for (const child of this.children) {
+            if (child._matches(selector)) return child;
+            const nested = child.querySelector(selector);
+            if (nested) return nested;
+        }
+        return null;
+    }
+
+    querySelectorAll(selector) {
+        const results = [];
+        for (const child of this.children) {
+            if (child._matches(selector)) results.push(child);
+            results.push(...child.querySelectorAll(selector));
+        }
+        return results;
+    }
+}
+
+function createStreamingHarness({ manualRaf = false, withKatex = true } = {}) {
+    const storage = new Map();
+    const localStorage = {
+        getItem(k) { return storage.has(k) ? storage.get(k) : null; },
+        setItem(k, v) { storage.set(k, String(v)); },
+        removeItem(k) { storage.delete(k); },
+    };
+
+    const parseCalls = [];
+    const sanitizeCalls = [];
+    const copyButtonRoots = [];
+    const mathRoots = [];
+    const mathRenderCalls = [];
+    const cancelledRafIds = [];
+    let rafSeq = 0;
+    const pendingRafs = new Map();
+    const scheduledTimeouts = [];
+
+    const streamingOutput = new FakeElement('div');
+    streamingOutput.isConnected = true;
+    const streamingThinkingOutput = new FakeElement('div');
+    streamingThinkingOutput.isConnected = true;
+
+    const documentObj = {
+        documentElement: { setAttribute() {}, removeAttribute() {} },
+        createElement(tag) { return new FakeElement(tag); },
+        querySelector() { return null; },
+        querySelectorAll() { return []; },
+        getElementById(id) {
+            return streamingOutput.querySelector(`#${id}`)
+                || streamingThinkingOutput.querySelector(`#${id}`)
+                || null;
+        },
+        addEventListener() {},
+    };
+
+    const windowObj = {
+        innerWidth: 1280,
+        matchMedia: () => ({ matches: false, addEventListener() {} }),
+        t: (key) => EN_STRINGS[key] || key,
+        addEventListener() {},
+        removeEventListener() {},
+    };
+
+    const context = {
+        console: { log() {}, warn() {}, error() {} },
+        localStorage,
+        window: windowObj,
+        document: documentObj,
+        navigator: { clipboard: { writeText: async () => {} } },
+        setTimeout: (fn, ms) => {
+            const id = scheduledTimeouts.length + 1;
+            scheduledTimeouts.push({ id, fn, ms });
+            return id;
+        },
+        clearTimeout() {},
+        setInterval: () => 0,
+        clearInterval() {},
+        requestAnimationFrame: (cb) => {
+            const id = ++rafSeq;
+            if (manualRaf) {
+                pendingRafs.set(id, cb);
+            } else {
+                cb();
+            }
+            return id;
+        },
+        cancelAnimationFrame: (id) => {
+            cancelledRafIds.push(id);
+            pendingRafs.delete(id);
+        },
+        AbortController,
+        TextDecoder,
+        TextEncoder,
+        FormData,
+        Blob,
+        URL,
+        marked: {
+            use() {},
+            parse(s) {
+                const str = String(s);
+                parseCalls.push(str);
+                return `<p>${str}</p>`;
+            },
+            Renderer: class {},
+        },
+        markedHighlight: { markedHighlight: (opts) => opts },
+        hljs: {
+            getLanguage: () => null,
+            highlight: (s) => ({ value: s }),
+            highlightAuto: (s) => ({ value: s }),
+        },
+        DOMPurify: {
+            sanitize(html) {
+                const str = String(html);
+                sanitizeCalls.push(str);
+                return str.replace(/<script[\s\S]*?<\/script>/gi, '');
+            },
+        },
+        fetch: async () => { throw new Error('unexpected fetch'); },
+    };
+
+    if (withKatex) {
+        context.renderMathInElement = (root) => {
+            mathRenderCalls.push({ root, connected: root.isConnected });
+        };
+    }
+
+    vm.createContext(context);
+    vm.runInContext(CHAT_SCRIPT, context);
+    const app = context.chatApp();
+    app.$refs = { streamingOutput, streamingThinkingOutput };
+    app.$nextTick = (cb) => cb();
+    app.currentChatId = 'chat-1';
+    app.scrollToBottom = () => {};
+
+    const origAddCodeCopyButtons = app.addCodeCopyButtons.bind(app);
+    app.addCodeCopyButtons = (root) => {
+        copyButtonRoots.push(root);
+        return origAddCodeCopyButtons(root);
+    };
+
+    const origRenderMathInRoot = app.renderMathInRoot.bind(app);
+    app.renderMathInRoot = (root, retries = 0) => {
+        mathRoots.push({ root, retries, connected: Boolean(root?.isConnected) });
+        return origRenderMathInRoot(root, retries);
+    };
+
+    function flushRafs() {
+        const callbacks = [...pendingRafs.entries()];
+        pendingRafs.clear();
+        for (const [, cb] of callbacks) cb();
+    }
+
+    return {
+        app,
+        context,
+        streamingOutput,
+        streamingThinkingOutput,
+        parseCalls,
+        sanitizeCalls,
+        copyButtonRoots,
+        mathRoots,
+        mathRenderCalls,
+        cancelledRafIds,
+        pendingRafs,
+        scheduledTimeouts,
+        flushRafs,
+    };
+}
+
+test('template replaces thinking x-html with x-ref and x-effect while preserving aria-live', () => {
+    assert.ok(
+        CHAT_HTML.includes('x-ref="streamingThinkingOutput"'),
+        'streamingThinkingOutput x-ref should be present'
+    );
+    assert.ok(
+        CHAT_HTML.includes('x-effect="updateStreamingThinkingDOM(currentStream()?.streamingThinking, currentStream()?.streamingThinkingOpen)"'),
+        'updateStreamingThinkingDOM x-effect should be wired on streamingThinkingOutput'
+    );
+    assert.ok(
+        !CHAT_HTML.includes('x-html="renderMarkdown(currentStream()?.streamingThinking'),
+        'unconditional x-html on streamingThinking must be removed'
+    );
+    assert.match(
+        CHAT_HTML,
+        /x-ref="streamingThinkingOutput"[^>]*aria-live="off"/s,
+        'streamingThinkingOutput must preserve aria-live="off"'
+    );
+});
+
+test('collapsed streamingThinking performs zero marked.parse, sanitize, and DOM writes until expanded', () => {
+    const h = createStreamingHarness({ manualRaf: true });
+    const stream = h.app.getStreamSession('chat-1', true);
+    stream.isStreaming = true;
+    stream.streamingThinkingOpen = false;
+
+    for (let i = 0; i < 200; i++) {
+        stream.streamingThinking += `Reasoning step ${i} with **markdown** and \`code\`.\n\n`;
+        h.app.updateStreamingThinkingDOM(stream.streamingThinking, stream.streamingThinkingOpen);
+    }
+    h.flushRafs();
+
+    assert.equal(h.parseCalls.length, 0, 'collapsed thinking must not call marked.parse');
+    assert.equal(h.sanitizeCalls.length, 0, 'collapsed thinking must not call DOMPurify.sanitize');
+    assert.equal(h.copyButtonRoots.length, 0, 'collapsed thinking must not run addCodeCopyButtons');
+    assert.equal(h.mathRoots.length, 0, 'collapsed thinking must not run renderMathInRoot');
+    assert.equal(h.streamingThinkingOutput.writeCount, 0, 'collapsed thinking must not write DOM');
+    assert.equal(h.pendingRafs.size, 0, 'collapsed thinking must not queue rAF');
+
+    // Expanding immediately triggers catch-up render without waiting for rAF
+    h.app.toggleCurrentStreamThinking();
+    assert.equal(stream.streamingThinkingOpen, true);
+    assert.ok(h.parseCalls.length > 0, 'expanding thinking must immediately catch up render');
+    assert.ok(h.sanitizeCalls.length > 0, 'expanding thinking must sanitize rendered HTML');
+
+    const stableRoot = h.streamingThinkingOutput.querySelector('[data-streaming-stable-root]');
+    assert.ok(stableRoot, 'thinking stable root must exist after expand');
+    assert.equal(stableRoot.children.length, 1, 'catch-up render mounts a single promoted chunk');
+    assert.equal(stableRoot.children[0].className, 'streaming-stable-chunk');
+    assert.equal(h.copyButtonRoots.length, 1);
+    assert.equal(h.copyButtonRoots[0], stableRoot.children[0]);
+    assert.equal(h.mathRoots.length, 1);
+    assert.equal(h.mathRoots[0].root, stableRoot.children[0]);
+
+    // Subsequent x-effect tick with unchanged text does not re-parse
+    const parsesAfterExpand = h.parseCalls.length;
+    h.app.updateStreamingThinkingDOM(stream.streamingThinking, stream.streamingThinkingOpen);
+    h.flushRafs();
+    assert.equal(h.parseCalls.length, parsesAfterExpand, 'unchanged thinking text must not re-parse');
+});
+
+test('expanded streamingThinking coalesces updates via rAF and renders incrementally in O(N)', () => {
+    const h = createStreamingHarness({ manualRaf: true });
+    const stream = h.app.getStreamSession('chat-1', true);
+    stream.isStreaming = true;
+    stream.streamingThinkingOpen = true;
+
+    const totalParagraphs = 60;
+    for (let i = 0; i < totalParagraphs; i++) {
+        // Multiple rapid deltas in the same frame coalesce to one rAF render
+        stream.streamingThinking += `Step ${i}: `;
+        h.app.updateStreamingThinkingDOM(stream.streamingThinking, true);
+        stream.streamingThinking += `analyzing token ${i}.\n\n`;
+        h.app.updateStreamingThinkingDOM(stream.streamingThinking, true);
+        assert.equal(h.pendingRafs.size, 1, 'rapid thinking deltas should coalesce into one rAF');
+        h.flushRafs();
+    }
+
+    const totalTextLen = stream.streamingThinking.length;
+    const totalParsedChars = h.parseCalls.reduce((sum, s) => sum + s.length, 0);
+    assert.ok(
+        totalParsedChars <= totalTextLen * 2,
+        `expected O(N) parsed chars (${totalParsedChars}) vs text length (${totalTextLen})`
+    );
+    const stableRoot = h.streamingThinkingOutput.querySelector('[data-streaming-stable-root]');
+    assert.equal(stableRoot.children.length, totalParagraphs);
+    assert.equal(h.copyButtonRoots.length, totalParagraphs);
+    assert.equal(h.mathRoots.length, totalParagraphs);
+});
+
+test('main stream promotes stable chunks incrementally in O(N) with single-pass sanitization and post-render helpers', () => {
+    const h = createStreamingHarness();
+    const stream = h.app.getStreamSession('chat-1', true);
+    stream.isStreaming = true;
+    assert.equal('stableText' in stream.streamRenderState, false, 'unused stableText must be removed');
+
+    const paragraphCount = 80;
+    for (let i = 0; i < paragraphCount; i++) {
+        stream.streamingContent += `Paragraph ${i}: incremental markdown body with $x_${i}$ and <script>alert(1)</script>.\n\n`;
+        h.app.updateStreamingDOM(stream.streamingContent);
+    }
+
+    const stableRoot = h.streamingOutput.querySelector('[data-streaming-stable-root]');
+    const tailRoot = h.streamingOutput.querySelector('[data-streaming-tail-root]');
+    assert.ok(stableRoot && tailRoot);
+    assert.equal(stableRoot.children.length, paragraphCount, 'each promoted paragraph mounts as one chunk');
+
+    for (const chunk of stableRoot.children) {
+        assert.equal(chunk.className, 'streaming-stable-chunk');
+        assert.ok(!chunk.innerHTML.includes('<script>'), 'DOMPurify must sanitize every promoted chunk');
+    }
+
+    // Linear parsed characters: each paragraph is parsed once when promoted (no full-prefix re-parse)
+    const totalChars = stream.streamingContent.length;
+    const totalParsedChars = h.parseCalls.reduce((sum, s) => sum + s.length, 0);
+    assert.equal(totalParsedChars, totalChars, 'each character should be parsed once across promotions');
+    assert.equal(h.sanitizeCalls.length, h.parseCalls.length, 'DOMPurify.sanitize must run on every parsed chunk');
+
+    // addCodeCopyButtons and renderMathInRoot run once per promoted chunkEl, never on stableRoot as a whole
+    assert.equal(h.copyButtonRoots.length, paragraphCount);
+    assert.equal(h.mathRoots.length, paragraphCount);
+    for (let i = 0; i < paragraphCount; i++) {
+        assert.equal(h.copyButtonRoots[i], stableRoot.children[i]);
+        assert.equal(h.mathRoots[i].root, stableRoot.children[i]);
+    }
+    assert.equal(tailRoot.innerHTML, '');
+});
+
+test('findStableRenderCutoff with startIndex matches full scan and keeps unbalanced syntax in tail', () => {
+    const h = createStreamingHarness();
+    const parts = [
+        'First paragraph.\n\n',
+        '```js\nconst a = 1;\n\nconst b = 2;\n```\n\n',
+        'Display math:\n$$\na^2 + b^2 = c^2\n$$\n\n',
+        'Inline math $x + y$ and \\(u + v\\) and \\[m + n\\].\n\n',
+        'Trailing open fence:\n```py\nprint("unfinished")',
+    ];
+
+    let text = '';
+    let stableIndex = 0;
+    for (const part of parts) {
+        text += part;
+        const fullCutoff = h.app.findStableRenderCutoff(text, 0);
+        const incCutoff = h.app.findStableRenderCutoff(text, stableIndex);
+        assert.equal(incCutoff, fullCutoff, `incremental cutoff must match full scan at len=${text.length}`);
+        stableIndex = incCutoff;
+    }
+
+    // Unclosed code fence must stay in tail
+    assert.ok(text.slice(stableIndex).includes('```py'));
+
+    // Unclosed math delimiters stay in tail until closed
+    const openDisplay = 'Intro.\n\n$$a + b\n\nstill math';
+    assert.equal(h.app.findStableRenderCutoff(openDisplay, 0), 'Intro.\n\n'.length);
+    const openInline = 'Intro.\n\nvalue $x + y\n\nstill math';
+    assert.equal(h.app.findStableRenderCutoff(openInline, 0), 'Intro.\n\n'.length);
+    const openBracket = 'Intro.\n\n\\[a + b\n\nstill math';
+    assert.equal(h.app.findStableRenderCutoff(openBracket, 0), 'Intro.\n\n'.length);
+    const openParen = 'Intro.\n\n\\(a + b\n\nstill math';
+    assert.equal(h.app.findStableRenderCutoff(openParen, 0), 'Intro.\n\n'.length);
+
+    // Boundary newline carryover: startIndex ends with '\n', next char is '\n'
+    const splitNewline = 'Line one\n\nLine two';
+    assert.equal(h.app.findStableRenderCutoff(splitNewline, 'Line one\n'.length), 'Line one\n\n'.length);
+});
+
+test('inline <think> promotes completed blocks once and preserves unclosed tail expand/collapse state', () => {
+    const h = createStreamingHarness();
+    const stream = h.app.getStreamSession('chat-1', true);
+    stream.isStreaming = true;
+
+    // 1. Open <think> arrives
+    stream.streamingContent = '<think>First thought';
+    h.app.updateStreamingDOM(stream.streamingContent);
+
+    const stableRoot = h.streamingOutput.querySelector('[data-streaming-stable-root]');
+    const tailRoot = h.streamingOutput.querySelector('[data-streaming-tail-root]');
+    assert.equal(stableRoot.children.length, 0);
+
+    const activeThinkId = stream.streamRenderState.activeThinkId;
+    assert.ok(activeThinkId, 'active unclosed think id must be tracked');
+    const contentEl = tailRoot.querySelector(`#thinking-content-${activeThinkId}`);
+    assert.ok(contentEl, 'unclosed think content node must exist in tailRoot');
+    assert.equal(contentEl.classList.contains('collapsed'), true);
+
+    // Simulate user expanding the active <think> panel
+    contentEl.classList.remove('collapsed');
+    const tailWritesBefore = tailRoot.writeCount;
+
+    // 2. More tokens arrive inside unclosed <think>
+    stream.streamingContent += ' and more reasoning';
+    h.app.updateStreamingDOM(stream.streamingContent);
+
+    assert.equal(tailRoot.writeCount, tailWritesBefore, 'tailRoot must not be replaced while <think> is active');
+    assert.equal(
+        tailRoot.querySelector(`#thinking-content-${activeThinkId}`),
+        contentEl,
+        'active <think> node identity must be preserved'
+    );
+    assert.equal(contentEl.classList.contains('collapsed'), false, 'user expanded state must persist across frames');
+    assert.equal(contentEl.textContent, 'First thought and more reasoning');
+
+    // 3. Closing </think> promotes the completed block once into stableRoot
+    const parsesBeforeClose = h.parseCalls.length;
+    stream.streamingContent += '</think>';
+    h.app.updateStreamingDOM(stream.streamingContent);
+
+    assert.equal(stableRoot.children.length, 1, 'completed <think> block promoted once to stableRoot');
+    assert.equal(stableRoot.children[0].className, 'streaming-stable-chunk');
+    assert.ok(stableRoot.children[0].innerHTML.includes('thinking-container'));
+    assert.equal(tailRoot.innerHTML, '', 'tailRoot cleared once <think> closes');
+    const parsesAfterClose = h.parseCalls.length;
+    assert.equal(parsesAfterClose - parsesBeforeClose, 1, 'completed <think> body parsed once');
+
+    // 4. Subsequent answer paragraphs never re-parse the promoted <think> block
+    stream.streamingContent += 'Final answer paragraph 1.\n\n';
+    h.app.updateStreamingDOM(stream.streamingContent);
+    stream.streamingContent += 'Final answer paragraph 2.\n\n';
+    h.app.updateStreamingDOM(stream.streamingContent);
+
+    assert.equal(stableRoot.children.length, 3);
+    const thinkParses = h.parseCalls.filter(s => s.includes('First thought'));
+    assert.equal(thinkParses.length, 1, 'completed <think> block must never be re-parsed');
+});
+
+test('chat switching, resetStreamSession, tool-round reset, and delayed KaTeX retry behave safely', () => {
+    const h = createStreamingHarness({ manualRaf: true, withKatex: false });
+
+    // Chat 1 streaming both content and expanded thinking
+    const stream1 = h.app.getStreamSession('chat-1', true);
+    stream1.isStreaming = true;
+    stream1.streamingThinkingOpen = true;
+    stream1.streamingThinking = 'Chat 1 thinking.\n\n';
+    stream1.streamingContent = 'Chat 1 answer with $E=mc^2$.\n\n';
+    h.app.updateStreamingThinkingDOM(stream1.streamingThinking, true);
+    h.app.updateStreamingDOM(stream1.streamingContent);
+    h.flushRafs();
+
+    assert.equal(h.streamingOutput.dataset.streamChatId, 'chat-1');
+    assert.equal(h.streamingThinkingOutput.dataset.streamChatId, 'chat-1');
+
+    // Delayed KaTeX retry must target the live connected chunkEl
+    assert.ok(h.scheduledTimeouts.length > 0, 'missing KaTeX should schedule retry');
+    const chunkEl = h.streamingOutput.querySelector('[data-streaming-stable-root]').children[0];
+    assert.equal(chunkEl.isConnected, true);
+    const lateMathTargets = [];
+    h.context.renderMathInElement = (root) => lateMathTargets.push({ root, connected: root.isConnected });
+    h.scheduledTimeouts.forEach(t => t.fn());
+    assert.ok(
+        lateMathTargets.some(entry => entry.root === chunkEl && entry.connected),
+        'delayed KaTeX retry must render into live attached chunkEl'
+    );
+
+    // Switch mid-stream to chat-2
+    h.app.currentChatId = 'chat-2';
+    const stream2 = h.app.getStreamSession('chat-2', true);
+    stream2.isStreaming = true;
+    stream2.streamingThinkingOpen = true;
+    stream2.streamingThinking = 'Chat 2 thinking.\n\n';
+    stream2.streamingContent = 'Chat 2 answer.\n\n';
+    h.app.updateStreamingThinkingDOM(stream2.streamingThinking, true);
+    h.app.updateStreamingDOM(stream2.streamingContent);
+    h.flushRafs();
+
+    assert.equal(h.streamingOutput.dataset.streamChatId, 'chat-2');
+    assert.equal(h.streamingThinkingOutput.dataset.streamChatId, 'chat-2');
+    const chat2Stable = h.streamingOutput.querySelector('[data-streaming-stable-root]');
+    assert.equal(chat2Stable.children.length, 1);
+    assert.ok(chat2Stable.children[0].innerHTML.includes('Chat 2 answer'));
+    assert.ok(!chat2Stable.children[0].innerHTML.includes('Chat 1'));
+
+    // Tool-round reset cancels pending rAFs and resets cursors/epochs for both content and thinking
+    stream2.streamingContent += 'More before tool round.\n\n';
+    stream2.streamingThinking += 'More thinking.\n\n';
+    h.app.updateStreamingDOM(stream2.streamingContent);
+    h.app.updateStreamingThinkingDOM(stream2.streamingThinking, true);
+    assert.equal(h.pendingRafs.size, 2);
+
+    const prevContentEpoch = stream2.streamRenderState.renderEpoch;
+    const prevThinkingEpoch = stream2.thinkingRenderState.renderEpoch;
+    h.app.resetStreamRenderState(stream2);
+    assert.equal(h.pendingRafs.size, 0, 'resetStreamRenderState must cancel both pending rAFs');
+    assert.equal(stream2.streamRenderState.stableIndex, 0);
+    assert.equal(stream2.thinkingRenderState.stableIndex, 0);
+    assert.equal(stream2.streamRenderState.renderEpoch, prevContentEpoch + 1);
+    assert.equal(stream2.thinkingRenderState.renderEpoch, prevThinkingEpoch + 1);
+
+    // Next round on the SAME chat wipes previous round's DOM cleanly
+    stream2.streamingContent = 'Round 2 answer.\n\n';
+    h.app.updateStreamingDOM(stream2.streamingContent);
+    h.flushRafs();
+    const round2Stable = h.streamingOutput.querySelector('[data-streaming-stable-root]');
+    assert.equal(round2Stable.children.length, 1);
+    assert.ok(round2Stable.children[0].innerHTML.includes('Round 2 answer'));
+    assert.ok(!round2Stable.children[0].innerHTML.includes('Chat 2 answer'));
+
+    // resetStreamSession cancels pending rAFs and resets thinking state
+    stream2.streamingContent += 'Extra\n\n';
+    stream2.streamingThinking = 'Round 2 thinking\n\n';
+    stream2.streamingThinkingOpen = true;
+    h.app.updateStreamingDOM(stream2.streamingContent);
+    h.app.updateStreamingThinkingDOM(stream2.streamingThinking, true);
+    assert.equal(h.pendingRafs.size, 2);
+    h.app.resetStreamSession(stream2);
+    assert.equal(h.pendingRafs.size, 0, 'resetStreamSession must cancel both content and thinking rAFs');
+    assert.equal(stream2._domUpdateRaf, null);
+    assert.equal(stream2._thinkingDomUpdateRaf, null);
+    assert.equal(stream2.streamingThinkingOpen, false);
+});
