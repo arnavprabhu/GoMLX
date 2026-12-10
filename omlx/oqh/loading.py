@@ -76,9 +76,17 @@ def require_native(config: dict) -> None:
     version = block.get("version") if isinstance(block, dict) else None
     # ValueError: engines pass it through as a load refusal.
     if version != fmt.FORMAT_VERSION:
+        if version == 2:
+            raise ValueError(
+                "This checkpoint uses upstream oQh format version 2 (trellis), which "
+                f"is not supported by GoMLX. GoMLX supports oQh v{fmt.FORMAT_VERSION} "
+                f"(format version {fmt.FORMAT_VERSION}) only and uses GoMLX SymBlock "
+                "as its primary quantization stack."
+            )
         raise ValueError(
-            f"This checkpoint uses oQh format version {version}; this oMLX reads "
-            f"version {fmt.FORMAT_VERSION}"
+            f"This checkpoint uses oQh format version {version}; GoMLX supports "
+            f"oQh v{fmt.FORMAT_VERSION} (format version {fmt.FORMAT_VERSION}) only "
+            "and uses GoMLX SymBlock as its primary quantization stack."
         )
     if not fast.has_native():
         raise ValueError(
