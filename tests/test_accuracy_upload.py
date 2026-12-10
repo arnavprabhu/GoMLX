@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+import omlx.admin._bench_shared as bench_shared
 import omlx.admin.accuracy_upload as accuracy_upload
 from omlx.admin.accuracy_upload import (
     build_upload_context,
@@ -110,21 +111,21 @@ class TestBuildUploadContext:
         pool._settings_manager = None
 
         with (
-            patch.object(accuracy_upload, "get_chip_name", return_value="Apple M4 Max"),
+            patch.object(bench_shared, "get_chip_name", return_value="Apple M4 Max"),
             patch.object(
-                accuracy_upload, "parse_chip_info", return_value=("M4", "Max")
+                bench_shared, "parse_chip_info", return_value=("M4", "Max")
             ),
-            patch.object(accuracy_upload, "get_total_memory_gb", return_value=128.0),
-            patch.object(accuracy_upload, "get_gpu_core_count", return_value=40),
-            patch.object(accuracy_upload, "get_os_version", return_value="macOS 15.5"),
+            patch.object(bench_shared, "get_total_memory_gb", return_value=128.0),
+            patch.object(bench_shared, "get_gpu_core_count", return_value=40),
+            patch.object(bench_shared, "get_os_version", return_value="macOS 15.5"),
             patch.object(
-                accuracy_upload, "get_io_platform_uuid", return_value="UUID-1"
-            ),
-            patch.object(
-                accuracy_upload, "compute_owner_hash", return_value="h" * 64 + "a"
+                bench_shared, "get_io_platform_uuid", return_value="UUID-1"
             ),
             patch.object(
-                accuracy_upload, "_detect_quantization", return_value="4bit"
+                bench_shared, "compute_owner_hash", return_value="h" * 64 + "a"
+            ),
+            patch.object(
+                bench_shared, "detect_quantization", return_value="4bit"
             ),
         ):
             ctx = build_upload_context(request, pool)
@@ -161,14 +162,14 @@ class TestBuildUploadContext:
         pool._model_dirs = [Path("/models")]
 
         with (
-            patch.object(accuracy_upload, "get_chip_name", return_value="Apple M4"),
-            patch.object(accuracy_upload, "parse_chip_info", return_value=("M4", "")),
-            patch.object(accuracy_upload, "get_total_memory_gb", return_value=64.0),
-            patch.object(accuracy_upload, "get_gpu_core_count", return_value=20),
-            patch.object(accuracy_upload, "get_os_version", return_value="macOS 15.5"),
-            patch.object(accuracy_upload, "get_io_platform_uuid", return_value=None),
+            patch.object(bench_shared, "get_chip_name", return_value="Apple M4"),
+            patch.object(bench_shared, "parse_chip_info", return_value=("M4", "")),
+            patch.object(bench_shared, "get_total_memory_gb", return_value=64.0),
+            patch.object(bench_shared, "get_gpu_core_count", return_value=20),
+            patch.object(bench_shared, "get_os_version", return_value="macOS 15.5"),
+            patch.object(bench_shared, "get_io_platform_uuid", return_value=None),
             patch.object(
-                accuracy_upload, "_detect_quantization", return_value="4bit"
+                bench_shared, "detect_quantization", return_value="4bit"
             ),
         ):
             ctx = build_upload_context(request, pool)
@@ -395,3 +396,59 @@ class TestUploadIntelligenceResult:
         assert mock_to_thread.await_count == 1
         payload = mock_to_thread.await_args_list[0].kwargs["json"]
         assert "owner_hash" not in payload
+
+    def test_build_upload_context_attaches_prefill_accelerator(self):
+        from omlx.model_settings import ModelSettings
+        from omlx.prefill_helper.manager import PrefillHelperManager
+
+        request = MagicMock()
+        request.model_id = "Qwen3-4bit"
+        request.sampling_profile = "deterministic"
+        request.batch_size = 4
+
+        helper_mgr = MagicMock(spec=PrefillHelperManager)
+        helper_mgr.fixed_layers = None
+        helper_mgr.a8_min_tokens = None
+        helper_mgr.status.return_value = {
+            "state": "ready",
+            "device": "Mac Studio",
+            "memory": 128 * 2**30,
+            "held": 16,
+            "link": "tb5",
+        }
+
+        entry = MagicMock()
+        entry.model_path = "/models/Qwen3-4bit"
+        entry.config_model_type = "qwen3"
+        entry.engine = MagicMock(prefill_helper=helper_mgr)
+
+        sm = MagicMock()
+        sm.get_settings.return_value = ModelSettings()
+        pool = MagicMock()
+        pool.get_entry.return_value = entry
+        pool._settings_manager = sm
+
+        with (
+            patch.object(bench_shared, "get_chip_name", return_value="Apple M4 Max"),
+            patch.object(
+                bench_shared, "parse_chip_info", return_value=("M4", "Max")
+            ),
+            patch.object(bench_shared, "get_total_memory_gb", return_value=128.0),
+            patch.object(bench_shared, "get_gpu_core_count", return_value=40),
+            patch.object(bench_shared, "get_os_version", return_value="macOS 15.5"),
+            patch.object(bench_shared, "get_io_platform_uuid", return_value=None),
+            patch.object(bench_shared, "detect_quantization", return_value="4bit"),
+        ):
+            ctx = build_upload_context(request, pool)
+
+        assert {"key": "prefill_accelerator", "label": "Prefill Accelerator"} in ctx[
+            "feature_flags"
+        ]
+        assert ctx["model_settings"]["prefill_accelerator"] == {
+            "helper": "Mac Studio",
+            "helper_memory_gb": 128,
+            "layers": 16,
+            "split": "auto",
+            "link": "tb5",
+        }
+
