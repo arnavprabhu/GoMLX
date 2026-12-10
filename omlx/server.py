@@ -3436,6 +3436,8 @@ async def health(response: Response):
             "current_model_memory": _server_state.engine_pool.current_model_memory,
         }
 
+    from .custom_kernels import native_kernel_status
+
     loading = not _server_state.pinned_preload_complete
     if loading:
         response.status_code = 503
@@ -3445,6 +3447,7 @@ async def health(response: Response):
         "engine_pool": pool_status,
         "mcp": mcp_info,
         "pid": os.getpid(),
+        "custom_kernels": native_kernel_status(),
     }
 
 
