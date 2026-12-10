@@ -558,9 +558,9 @@ class TestPagedCacheManager:
     def test_evict_block_permanently_no_double_enqueue(self):
         """Evicting a block already in the free queue must not re-link it.
 
-        get_evictable_blocks() walks the free queue, so most evictees are
-        already linked; a second append corrupts the chain — num_free_blocks
-        over-counts and two popleft()s can hand out the same block.
+        Freed blocks with ref_count == 0 are already linked; a second append
+        corrupts the chain -- num_free_blocks over-counts and two popleft()s
+        can hand out the same block.
         """
         manager = PagedCacheManager(block_size=64, max_blocks=100, initial_blocks=100)
 
@@ -870,19 +870,6 @@ class TestPagedCacheManager:
         # Test size and max_size
         assert manager.size >= 0
         assert manager.max_size == 100
-
-    def test_get_evictable_blocks(self):
-        """Test getting evictable blocks in LRU order."""
-        manager = PagedCacheManager(block_size=64, max_blocks=100, initial_blocks=100)
-
-        # Allocate blocks then free them (add to free queue)
-        blocks = manager.get_new_blocks(5)
-        for block in blocks:
-            block.ref_count = 0
-
-        evictable = manager.get_evictable_blocks(3)
-        # Should get blocks from free queue in LRU order
-        assert len(evictable) <= 3
 
     def test_allocate_blocks_for_tokens(self):
         """Test allocating blocks for a given number of tokens."""

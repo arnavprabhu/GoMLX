@@ -173,26 +173,6 @@ class TestKVCacheHandlerWithMLX:
         """Create a KVCacheHandler."""
         return KVCacheHandler()
 
-    def test_slice_state(self, handler, mx):
-        """Test slicing state."""
-        keys = mx.zeros((1, 8, 64, 64))
-        values = mx.zeros((1, 8, 64, 64))
-        state = {"keys": keys, "values": values}
-
-        sliced = handler.slice_state(state, 16, 32)
-
-        assert sliced is not None
-        assert sliced["keys"].shape == (1, 8, 16, 64)
-        assert sliced["values"].shape == (1, 8, 16, 64)
-
-    def test_slice_state_none_keys(self, handler, mx):
-        """Test slicing with None keys returns None."""
-        state = {"keys": None, "values": mx.zeros((1, 8, 64, 64))}
-
-        sliced = handler.slice_state(state, 0, 16)
-
-        assert sliced is None
-
     def test_concatenate_states(self, handler, mx):
         """Test concatenating states."""
         states = [
@@ -318,19 +298,23 @@ class TestMiniMaxM3CacheHandlers:
         assert [i.sequence_axis for i in info] == [2, 2, 2]
         assert all(i.sliceable is True for i in info)
 
-    def test_single_cache_slices_and_concatenates_index_keys(self):
+    def test_single_cache_concatenates_index_keys(self):
         mx = pytest.importorskip("mlx.core")
         keys = mx.arange(1 * 2 * 8 * 3, dtype=mx.float32).reshape(1, 2, 8, 3)
         values = keys + 100
         index_keys = mx.arange(1 * 1 * 8 * 3, dtype=mx.float32).reshape(1, 1, 8, 3)
         handler = MiniMaxM3KVCacheHandler()
 
-        first = handler.slice_state(
-            {"keys": keys, "values": values, "index_keys": index_keys}, 0, 4
-        )
-        second = handler.slice_state(
-            {"keys": keys, "values": values, "index_keys": index_keys}, 4, 8
-        )
+        first = {
+            "keys": keys[:, :, 0:4, :],
+            "values": values[:, :, 0:4, :],
+            "index_keys": index_keys[:, :, 0:4, :],
+        }
+        second = {
+            "keys": keys[:, :, 4:8, :],
+            "values": values[:, :, 4:8, :],
+            "index_keys": index_keys[:, :, 4:8, :],
+        }
         concatenated = handler.concatenate_states([first, second])
 
         assert concatenated["states"][0].shape == keys.shape
@@ -485,26 +469,6 @@ class TestRotatingKVCacheHandler:
         seq_len = handler.get_seq_len(state)
         assert seq_len == 500
 
-    def test_slice_state_returns_full(self, handler):
-        """Test slice_state returns full state (not sliceable)."""
-        mock_keys = MagicMock()
-        mock_values = MagicMock()
-        state = {
-            "keys": mock_keys,
-            "values": mock_values,
-            "meta_state": (4, 256, 1000, 100),
-            "max_size": 256,
-            "offset": 1000,
-            "keep": 4,
-            "_idx": 100,
-        }
-
-        sliced = handler.slice_state(state, 0, 64)
-
-        assert sliced["keys"] is mock_keys
-        assert sliced["values"] is mock_values
-        assert sliced["is_full_state"] is True
-
     def test_concatenate_states_uses_latest(self, handler):
         """Test concatenate uses most recent state."""
         states = [
@@ -626,8 +590,8 @@ class TestRotatingKVCacheHandlerWithMLX:
         assert handler.reconstruct_cache(state, None) is None
 
     def test_reconstruct_cache_explicit_state_fields_without_meta(self, handler, mx):
-        """Live-path states carry keep/max_size/offset explicitly (extract_state,
-        slice_state, concatenate_states all emit them); those must keep
+        """Live-path states carry keep/max_size/offset explicitly (extract_state
+        and concatenate_states both emit them); those must keep
         reconstructing without a meta_state tuple."""
         state = {
             "keys": mx.zeros((1, 8, 256, 64)),
@@ -705,14 +669,6 @@ class TestArraysCacheHandler:
         """Test getting sequence length."""
         state = {"token_count": 256}
         assert handler.get_seq_len(state) == 256
-
-    def test_slice_state_returns_full(self, handler):
-        """Test slice_state returns full state."""
-        state = {"states": [MagicMock()]}
-
-        sliced = handler.slice_state(state, 0, 64)
-
-        assert sliced["is_full_state"] is True
 
     def test_concatenate_states(self, handler):
         """Test concatenate uses latest state."""
@@ -1142,20 +1098,6 @@ class TestCacheListHandler:
         """Test get_seq_len returns 0 when no 4D tensors."""
         state = {"sub_states": []}
         assert handler.get_seq_len(state) == 0
-
-    def test_slice_state_returns_full(self, handler):
-        """Test slice_state returns full state (non-sliceable)."""
-        state = {
-            "sub_states": ["s1", "s2"],
-            "sub_class_names": ["KVCache", "KVCache"],
-            "sub_meta_states": [(1,), (2,)],
-        }
-
-        sliced = handler.slice_state(state, 0, 64)
-
-        assert sliced["sub_states"] == ["s1", "s2"]
-        assert sliced["is_full_state"] is True
-        assert sliced["cache_type"] == "CacheList"
 
     def test_concatenate_states_uses_latest(self, handler):
         """Test concatenate_states returns latest state."""
