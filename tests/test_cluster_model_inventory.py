@@ -307,3 +307,290 @@ def test_plan_carries_the_selected_model_holder_to_remote_measurement(monkeypatc
         "path": "/models/m3",
         "python": "/opt/omlx/bin/python",
     }
+
+
+def _write_complete_local_model(root, *, layers: int = 4):
+    import struct
+
+    root.mkdir(parents=True, exist_ok=True)
+    for layer in range(layers):
+        header = {
+            f"model.layers.{layer}.self_attn.q_proj.weight": {
+                "dtype": "F16",
+                "shape": [8, 8],
+                "data_offsets": [0, 128],
+            }
+        }
+        blob = json.dumps(header).encode()
+        (root / f"model-{layer:05d}.safetensors").write_bytes(
+            struct.pack("<Q", len(blob)) + blob + b"\0" * 128
+        )
+    (root / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "llama",
+                "num_hidden_layers": layers,
+                "hidden_size": 64,
+                "num_attention_heads": 8,
+            }
+        )
+    )
+    return root
+
+
+def test_catalogue_batches_remote_layouts_per_host_group_and_preserves_schema(
+    monkeypatch, tmp_path
+):
+    import threading
+
+    from omlx.cluster import planner
+
+    local_dir = _write_complete_local_model(tmp_path / "local-model", layers=4)
+    calls = []
+    calls_lock = threading.Lock()
+
+    layouts_by_path = {
+        "/models/a-large": ModelLayout(
+            source="/models/a-large",
+            fixed_weight_bytes=0,
+            layer_weight_bytes=(4096,) * 8,
+            supports_pipeline=True,
+            kv_bytes_per_token_per_layer=128,
+        ),
+        "/models/a-small": ModelLayout(
+            source="/models/a-small",
+            fixed_weight_bytes=0,
+            layer_weight_bytes=(2048,) * 8,
+            supports_pipeline=True,
+            kv_bytes_per_token_per_layer=128,
+        ),
+        "/models/a-alt": ModelLayout(
+            source="/models/a-alt",
+            fixed_weight_bytes=0,
+            layer_weight_bytes=(3072,) * 8,
+            supports_pipeline=True,
+            kv_bytes_per_token_per_layer=128,
+        ),
+        "/models/b-ok": ModelLayout(
+            source="/models/b-ok",
+            fixed_weight_bytes=0,
+            layer_weight_bytes=(1024,) * 8,
+            supports_pipeline=True,
+            kv_bytes_per_token_per_layer=128,
+        ),
+    }
+
+    def fake_run(ssh_target, snippet, argument, **kwargs):
+        assert snippet == planner._REMOTE_LAYOUT_BATCH_SNIPPET
+        paths = json.loads(argument)
+        with calls_lock:
+            calls.append((ssh_target, kwargs["python_executable"], paths))
+        payload = {}
+        for path in paths:
+            if path in layouts_by_path:
+                payload[path] = {"ok": True, "layout": layouts_by_path[path].to_dict()}
+            else:
+                payload[path] = {"ok": False, "error": "missing shard"}
+        return payload
+
+    monkeypatch.setattr(planner, "run_remote_python", fake_run)
+
+    request_body = {
+        "nodes": [
+            {
+                "node_id": "MacBook",
+                "capacity_bytes": 1 << 30,
+                "reserve_bytes": 1 << 20,
+            },
+            {
+                "node_id": "Studio",
+                "capacity_bytes": 1 << 30,
+                "reserve_bytes": 1 << 20,
+            },
+        ],
+        "models": [
+            {
+                "id": "local-m",
+                "model_path": str(local_dir),
+                "model_source": "127.0.0.1",
+                "source_node_id": "MacBook",
+            },
+            {
+                "id": "a-large",
+                "model_path": "/models/a-large",
+                "model_source": "studio-a",
+                "source_node_id": "StudioA",
+            },
+            {
+                "id": "a-large-dup",
+                "model_path": "/models/a-large",
+                "model_source": "studio-a",
+                "source_node_id": "StudioA",
+            },
+            {
+                "id": "a-small",
+                "model_path": "/models/a-small",
+                "model_source": "studio-a",
+                "source_node_id": "StudioA",
+            },
+            {
+                "id": "a-alt",
+                "model_path": "/models/a-alt",
+                "model_source": "studio-a",
+                "model_source_python": "/opt/alt/bin/python",
+                "source_node_id": "StudioA",
+            },
+            {
+                "id": "b-ok",
+                "model_path": "/models/b-ok",
+                "model_source": "studio-b",
+                "source_node_id": "StudioB",
+            },
+            {
+                "id": "b-broken",
+                "model_path": "/models/b-broken",
+                "model_source": "studio-b",
+                "source_node_id": "StudioB",
+            },
+        ],
+    }
+
+    response = _client().post("/admin/api/cluster/catalogue", json=request_body)
+    assert response.status_code == 200
+    body = response.json()
+
+    assert set(body) == {
+        "cluster_capacity_bytes",
+        "node_count",
+        "models",
+        "runnable_count",
+        "largest_runnable",
+    }
+    assert body["node_count"] == 2
+    assert body["runnable_count"] == 6
+    assert len(body["models"]) == 7
+
+    assert len(calls) == 3
+    calls_by_group = {(host, py): paths for host, py, paths in calls}
+    assert calls_by_group[("studio-a", DEFAULT_REMOTE_PYTHON)] == [
+        "/models/a-large",
+        "/models/a-small",
+    ]
+    assert calls_by_group[("studio-a", "/opt/alt/bin/python")] == ["/models/a-alt"]
+    assert calls_by_group[("studio-b", DEFAULT_REMOTE_PYTHON)] == [
+        "/models/b-ok",
+        "/models/b-broken",
+    ]
+
+    runnable_ids = [row["model_id"] for row in body["models"] if row["fits"]]
+    assert runnable_ids == [
+        "a-large",
+        "a-large-dup",
+        "a-alt",
+        "a-small",
+        "b-ok",
+        "local-m",
+    ]
+    assert body["largest_runnable"]["model_id"] == "a-large"
+
+    [rejected] = [row for row in body["models"] if not row["fits"]]
+    assert rejected["model_id"] == "b-broken"
+    assert rejected["failure_kind"] == "model_unreadable"
+    assert "missing shard" in rejected["reason"]
+    assert rejected["model_source"] == "studio-b"
+    assert rejected["source_node_id"] == "StudioB"
+
+    monkeypatch.setattr(
+        planner,
+        "inspect_safetensors_layout",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("expected local _LAYOUT_CACHE hit")
+        ),
+    )
+    second = _client().post("/admin/api/cluster/catalogue", json=request_body)
+    assert second.status_code == 200
+    assert second.json()["runnable_count"] == 6
+
+
+def test_catalogue_isolates_unreachable_peer_and_invalid_ssh_target(monkeypatch):
+    import threading
+
+    from omlx.cluster import planner
+
+    calls = []
+    calls_lock = threading.Lock()
+
+    def fake_run(ssh_target, snippet, argument, **kwargs):
+        paths = json.loads(argument)
+        with calls_lock:
+            calls.append((ssh_target, paths))
+        if ssh_target == "peer-down":
+            raise subprocess.TimeoutExpired("ssh", 600)
+        return {
+            path: {
+                "ok": True,
+                "layout": ModelLayout(
+                    source=path,
+                    fixed_weight_bytes=0,
+                    layer_weight_bytes=(1024,) * 8,
+                    supports_pipeline=True,
+                    kv_bytes_per_token_per_layer=128,
+                ).to_dict(),
+            }
+            for path in paths
+        }
+
+    monkeypatch.setattr(planner, "run_remote_python", fake_run)
+
+    response = _client().post(
+        "/admin/api/cluster/catalogue",
+        json={
+            "nodes": [
+                {
+                    "node_id": "MacBook",
+                    "capacity_bytes": 1 << 30,
+                    "reserve_bytes": 1 << 20,
+                },
+                {
+                    "node_id": "Studio",
+                    "capacity_bytes": 1 << 30,
+                    "reserve_bytes": 1 << 20,
+                },
+            ],
+            "models": [
+                {
+                    "id": "ok-1",
+                    "model_path": "/models/ok-1",
+                    "model_source": "peer-ok",
+                    "source_node_id": "PeerOK",
+                },
+                {
+                    "id": "down-1",
+                    "model_path": "/models/down-1",
+                    "model_source": "peer-down",
+                    "source_node_id": "PeerDown",
+                },
+                {
+                    "id": "down-2",
+                    "model_path": "/models/down-2",
+                    "model_source": "peer-down",
+                    "source_node_id": "PeerDown",
+                },
+                {
+                    "id": "bad-target",
+                    "model_path": "/models/bad",
+                    "model_source": "-oProxyCommand=id",
+                    "source_node_id": "Bad",
+                },
+            ],
+        },
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    by_id = {row["model_id"]: row for row in body["models"]}
+    assert by_id["ok-1"]["fits"] is True
+    for failed_id in ("down-1", "down-2", "bad-target"):
+        assert by_id[failed_id]["fits"] is False
+        assert by_id[failed_id]["failure_kind"] == "model_unreadable"
+    assert sorted(host for host, _ in calls) == ["peer-down", "peer-ok"]
