@@ -8291,6 +8291,7 @@ class TestStopStringOutputBuffer:
         assert "".join(output.new_text for output in outputs) == "body\n"
         assert outputs[-1].output_text == "body\n"
         assert outputs[-1].finish_reason == "stop"
+        assert outputs[-1].matched_stop_sequence == ">>>>>>> UPDATED"
         assert outputs[-1].output_token_ids == [10, *stop_tokens[:-1]]
 
     def test_regular_tokens_are_not_delayed(self, mock_model):
@@ -8330,8 +8331,97 @@ class TestStopStringOutputBuffer:
         assert "".join(output.new_text for output in outputs) == " START_A "
         assert outputs[-1].output_text == " START_A "
         assert outputs[-1].finish_reason == "stop"
+        assert outputs[-1].matched_stop_sequence == "STOP_MARK"
         assert sum(output.finished for output in outputs) == 1
         assert not request._stop_output_state.pending
+
+    @pytest.mark.parametrize(
+        "stop_list,piece,expected_text,expected_stop",
+        [
+            (["SECOND", "FIRST"], "hello FIRST SECOND", "hello ", "FIRST"),
+            (["END", "END_NOW"], "hello END_NOW", "hello ", "END"),
+            (["END_NOW", "END"], "hello END_NOW", "hello ", "END_NOW"),
+        ],
+    )
+    def test_multiple_stop_strings_select_earliest_in_order(
+        self, mock_model, stop_list, piece, expected_text, expected_stop
+    ):
+        scheduler = self._setup(mock_model)
+        request = scheduler.running["stop-output"]
+        request.sampling_params.stop = stop_list
+        scheduler.tokenizer.pieces = {**scheduler.tokenizer.pieces, 100: piece}
+        scheduler._build_state_machine(request)
+
+        outputs, finished = scheduler._process_batch_responses([self._response(100)])
+
+        assert finished == {request.request_id}
+        assert "".join(output.new_text for output in outputs) == expected_text
+        assert outputs[-1].output_text == expected_text
+        assert outputs[-1].finish_reason == "stop"
+        assert outputs[-1].matched_stop_sequence == expected_stop
+
+    @pytest.mark.parametrize("finish_reason,token", [("stop", 2), ("length", 88)])
+    def test_eos_and_length_stops_leave_matched_stop_sequence_none(
+        self, mock_model, finish_reason, token
+    ):
+        scheduler = self._setup(mock_model)
+        request = scheduler.running["stop-output"]
+        request.sampling_params.stop = ["STOP_MARK"]
+        scheduler._build_state_machine(request)
+
+        outputs, finished = scheduler._process_batch_responses(
+            [
+                self._response(10),
+                self._response(token, finish_reason=finish_reason),
+            ]
+        )
+
+        assert finished == {request.request_id}
+        assert outputs[-1].finish_reason == finish_reason
+        assert outputs[-1].matched_stop_sequence is None
+
+    def test_collector_and_engine_preserve_matched_stop_sequence(self):
+        from omlx.engine.base import _BatchedEngineBase
+        from omlx.output_collector import RequestOutputCollector
+        from omlx.request import RequestOutput
+
+        collector = RequestOutputCollector()
+        first = RequestOutput(
+            request_id="req-1",
+            new_text="hello",
+            output_text="hello",
+            matched_stop_sequence="FIRST",
+        )
+        second = RequestOutput(
+            request_id="req-1",
+            new_text="",
+            output_text="hello",
+            finished=True,
+            finish_reason="stop",
+            matched_stop_sequence=None,
+        )
+        merged_keep_existing = collector._merge_outputs(first, second)
+        assert merged_keep_existing.matched_stop_sequence == "FIRST"
+
+        third = RequestOutput(
+            request_id="req-1",
+            new_text="",
+            output_text="hello",
+            finished=True,
+            finish_reason="stop",
+            matched_stop_sequence="SECOND",
+        )
+        merged_prefer_new = collector._merge_outputs(first, third)
+        assert merged_prefer_new.matched_stop_sequence == "SECOND"
+
+        non_stream_out = _BatchedEngineBase._to_generation_output(
+            merged_prefer_new, streaming=False
+        )
+        stream_out = _BatchedEngineBase._to_generation_output(
+            merged_prefer_new, streaming=True
+        )
+        assert non_stream_out.matched_stop_sequence == "SECOND"
+        assert stream_out.matched_stop_sequence == "SECOND"
 
     @pytest.mark.parametrize("finish_reason", ["stop", "length", None])
     def test_contextual_partial_stop_is_preserved(self, mock_model, finish_reason):

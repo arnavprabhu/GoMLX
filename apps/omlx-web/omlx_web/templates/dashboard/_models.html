@@ -60,7 +60,7 @@
                                            :placeholder="window.t('models.manager.search_placeholder')"
                                            class="w-full pl-9 pr-9 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
                                     <button x-show="managerSearch" @click="managerSearch = ''"
-                                            class="absolute right-2.5 top-1/2 -translate-y-1/2 p-0.5 rounded-lg text-neutral-400 hover:text-neutral-700 hover:bg-neutral-100 transition-all">
+                                            class="absolute right-1.5 top-1/2 -translate-y-1/2 min-w-6 min-h-6 flex items-center justify-center p-0.5 rounded-lg text-neutral-400 hover:text-neutral-700 hover:bg-neutral-100 transition-all">
                                         <i data-lucide="x" class="w-3.5 h-3.5"></i>
                                     </button>
                                 </div>
@@ -114,7 +114,7 @@
                                                         @focus="showTip($event.currentTarget, managerModelInfo(model.name)?.is_favorite ? window.t('settings.models.table.favorite_on_tooltip') : window.t('settings.models.table.favorite_off_tooltip'))"
                                                         @blur="hideTip()"
                                                         :class="managerModelInfo(model.name)?.is_favorite ? 'text-amber-400' : 'text-neutral-300 hover:text-neutral-600 hover:bg-neutral-100'"
-                                                        class="hidden sm:flex p-1 rounded-md flex-shrink-0 transition-all">
+                                                        class="hidden sm:flex min-w-6 min-h-6 items-center justify-center p-1 rounded-md flex-shrink-0 transition-all">
                                                         <svg class="w-3.5 h-3.5" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" :fill="managerModelInfo(model.name)?.is_favorite ? 'currentColor' : 'none'" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
                                                     </button>
                                                 </template>
@@ -140,7 +140,7 @@
                                                 </template>
                                                 <button x-data="{ copied: false }" x-show="model.model_format !== 'lora'"
                                                         @click.stop="copyToClipboard(apiModelName(model.name)); copied = true; setTimeout(() => copied = false, 2000)"
-                                                        class="p-1 rounded-md transition-all flex-shrink-0"
+                                                        class="min-w-6 min-h-6 flex items-center justify-center p-1 rounded-md transition-all flex-shrink-0"
                                                         :class="copied ? 'text-green-500' : 'text-neutral-300 hover:text-neutral-600 hover:bg-neutral-100'"
                                                         :title="window.t('models.manager.copy_model_name_tooltip')">
                                                     <svg x-show="!copied" class="w-3.5 h-3.5" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
@@ -260,12 +260,7 @@
 
                         <!-- Download Form Section -->
                         <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden mb-6">
-                            <div class="flex items-center justify-between px-4 sm:px-6 py-4 bg-neutral-100 border-b border-neutral-200">
-                                <div class="flex items-center gap-3">
-                                    <i data-lucide="cloud-download" class="w-4 h-4 text-neutral-500"></i>
-                                    <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('models.downloader.download_section') }}</span>
-                                </div>
-                            </div>
+                            {{ ui.section_head('cloud-download', 'models.downloader.download_section') }}
                             <div class="px-6 py-5">
                                 <div class="flex flex-col sm:flex-row sm:items-end gap-4">
                                     <div class="flex-1">
@@ -278,6 +273,18 @@
                                                       bg-white font-mono text-xs"
                                         >
                                     </div>
+                                    <div class="w-full sm:w-48">
+                                        <label class="block text-xs font-medium text-neutral-500 uppercase tracking-wider mb-1.5">
+                                            <span>{{ t('models.downloader.hf_token') }}</span>
+                                            <span class="text-neutral-400 normal-case">{{ t('models.downloader.hf_token_optional') }}</span>
+                                        </label>
+                                        <input type="password" x-model="hfToken"
+                                               @keydown.enter="startHFDownload()"
+                                               placeholder="{{ t('models.downloader.hf_token_placeholder') }}"
+                                               class="w-full px-4 py-2.5 border border-neutral-200 rounded-lg text-sm
+                                                      focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all
+                                                      bg-white font-mono text-xs">
+                                    </div>
                                     <button @click="startHFDownload()"
                                             :disabled="hfDownloading || !hfRepoId.trim()"
                                             class="px-6 py-2.5 bg-neutral-900 text-white text-sm font-semibold rounded-full
@@ -287,16 +294,14 @@
                                         {{ t('models.downloader.download_button') }}
                                     </button>
                                 </div>
-                                <div x-show="hfError" x-cloak
-                                     class="mt-3 px-4 py-2.5 bg-red-50 border border-red-200 text-red-700 text-sm rounded-xl flex items-center gap-2">
+                                {% call ui.status_banner('hfError', kind='alert', cls='mt-3 px-4 py-2.5 bg-red-50 border border-red-200 text-red-700 text-sm rounded-xl flex items-center gap-2') %}
                                     <i data-lucide="alert-circle" class="w-4 h-4 shrink-0"></i>
                                     <span x-text="hfError"></span>
-                                </div>
-                                <div x-show="hfSuccess" x-cloak
-                                     class="mt-3 px-4 py-2.5 bg-green-50 border border-green-200 text-green-700 text-sm rounded-xl flex items-center gap-2">
+                                {% endcall %}
+                                {% call ui.status_banner('hfSuccess', kind='status', cls='mt-3 px-4 py-2.5 bg-green-50 border border-green-200 text-green-700 text-sm rounded-xl flex items-center gap-2') %}
                                     <i data-lucide="check-circle" class="w-4 h-4 shrink-0"></i>
                                     <span x-text="hfSuccess"></span>
-                                </div>
+                                {% endcall %}
                             </div>
                         </div>
 
@@ -691,12 +696,7 @@
                         {% macro download_queue(tasks_expr, title_expr, copy_expr, cancel_fn, retry_fn, remove_fn, progress_el='') %}
                         <template x-if="{{ tasks_expr }}.length > 0">
                             <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden mb-6">
-                                <div class="flex items-center justify-between px-4 sm:px-6 py-4 bg-neutral-100 border-b border-neutral-200">
-                                    <div class="flex items-center gap-3">
-                                        <i data-lucide="list" class="w-4 h-4 text-neutral-500"></i>
-                                        <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('models.queue.section_label') }}</span>
-                                    </div>
-                                </div>
+                                {{ ui.section_head('list', 'models.queue.section_label') }}
                                 <div class="divide-y divide-neutral-100">
                                     <template x-for="task in {{ tasks_expr }}" :key="task.task_id">
                                         <div class="px-6 py-4">
@@ -786,12 +786,7 @@
                                 <div>
                                     <!-- MS Download Form -->
                                     <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden mb-6">
-                                        <div class="flex items-center justify-between px-4 sm:px-6 py-4 bg-neutral-100 border-b border-neutral-200">
-                                            <div class="flex items-center gap-3">
-                                                <i data-lucide="cloud-download" class="w-4 h-4 text-neutral-500"></i>
-                                                <span class="text-xs font-bold uppercase tracking-wider text-neutral-600" x-text="window.t('models.downloader.ms_download_section')"></span>
-                                            </div>
-                                        </div>
+                                        {{ ui.section_head('cloud-download', 'models.downloader.ms_download_section') }}
                                         <div class="px-6 py-5">
                                             <div class="flex flex-col sm:flex-row sm:items-end gap-4">
                                                 <div class="flex-1">
@@ -824,16 +819,14 @@
                                                     {{ t('models.downloader.download_button') }}
                                                 </button>
                                             </div>
-                                            <div x-show="msError" x-cloak
-                                                 class="mt-3 px-4 py-2.5 bg-red-50 border border-red-200 text-red-700 text-sm rounded-xl flex items-center gap-2">
+                                            {% call ui.status_banner('msError', kind='alert', cls='mt-3 px-4 py-2.5 bg-red-50 border border-red-200 text-red-700 text-sm rounded-xl flex items-center gap-2') %}
                                                 <i data-lucide="alert-circle" class="w-4 h-4 shrink-0"></i>
                                                 <span x-text="msError"></span>
-                                            </div>
-                                            <div x-show="msSuccess" x-cloak
-                                                 class="mt-3 px-4 py-2.5 bg-green-50 border border-green-200 text-green-700 text-sm rounded-xl flex items-center gap-2">
+                                            {% endcall %}
+                                            {% call ui.status_banner('msSuccess', kind='status', cls='mt-3 px-4 py-2.5 bg-green-50 border border-green-200 text-green-700 text-sm rounded-xl flex items-center gap-2') %}
                                                 <i data-lucide="check-circle" class="w-4 h-4 shrink-0"></i>
                                                 <span x-text="msSuccess"></span>
-                                            </div>
+                                            {% endcall %}
                                         </div>
                                     </div>
 
@@ -1297,17 +1290,15 @@
                                 </div>
                                 <p x-show="oqSelectedModelType() === 'deepseek_v41'" x-cloak class="mt-3 text-xs text-neutral-500 leading-relaxed">{{ t('models.oq.v41_policy_hint') }}</p>
                                 <!-- Error -->
-                                <div x-show="oqError" x-cloak
-                                     class="mt-3 px-4 py-2.5 bg-red-50 border border-red-200 rounded-xl text-sm text-red-700 flex items-start gap-2">
+                                {% call ui.status_banner('oqError', kind='alert', cls='mt-3 px-4 py-2.5 bg-red-50 border border-red-200 rounded-xl text-sm text-red-700 flex items-start gap-2') %}
                                     <i data-lucide="alert-circle" class="w-4 h-4 mt-0.5 shrink-0"></i>
                                     <span x-text="oqError"></span>
-                                </div>
+                                {% endcall %}
                                 <!-- Success -->
-                                <div x-show="oqSuccess" x-cloak
-                                     class="mt-3 px-4 py-2.5 bg-green-50 border border-green-200 rounded-xl text-sm text-green-700 flex items-start gap-2">
+                                {% call ui.status_banner('oqSuccess', kind='status', cls='mt-3 px-4 py-2.5 bg-green-50 border border-green-200 rounded-xl text-sm text-green-700 flex items-start gap-2') %}
                                     <i data-lucide="check-circle" class="w-4 h-4 mt-0.5 shrink-0"></i>
                                     <span x-text="oqSuccess"></span>
-                                </div>
+                                {% endcall %}
                                 <!-- No models -->
                                 <div x-show="oqModelsLoaded && oqModels.length === 0" x-cloak
                                      class="mt-3 px-4 py-2.5 bg-neutral-50 border border-neutral-200 rounded-xl text-sm text-neutral-500 flex items-start gap-2">
@@ -1544,12 +1535,12 @@
                                 </select>
                             </div>
                             <!-- Error message -->
-                            <div x-show="uploadError" x-cloak class="mt-3 px-3 py-2 text-xs text-red-700 bg-red-50 rounded-lg border border-red-100" x-text="uploadError"></div>
+                            {% call ui.status_banner('uploadError', kind='alert', cls='mt-3 px-3 py-2 text-xs text-red-700 bg-red-50 rounded-lg border border-red-100', attrs='x-text="uploadError"') %}{% endcall %}
                             <button x-show="!uploadTokenValidated" x-cloak @click="setSettingsTab('global')"
                                     class="mt-2 text-xs font-medium text-neutral-600 underline hover:text-neutral-900"
                                     x-text="window.t('models.uploader.open_settings')"></button>
                             <!-- Success message -->
-                            <div x-show="uploadSuccess" x-cloak class="mt-3 px-3 py-2 text-xs text-green-700 bg-green-50 rounded-lg border border-green-100" x-text="uploadSuccess"></div>
+                            {% call ui.status_banner('uploadSuccess', kind='status', cls='mt-3 px-3 py-2 text-xs text-green-700 bg-green-50 rounded-lg border border-green-100', attrs='x-text="uploadSuccess"') %}{% endcall %}
                         </div>
 
                         <!-- oQ Models List -->
@@ -1667,13 +1658,12 @@
                         </div>
 
                         <!-- Upload Confirmation Modal -->
-                        <template x-if="uploadModalOpen">
-                            <div class="fixed inset-0 z-[100] flex items-center justify-center" @keydown.escape.window="uploadModalOpen = false">
-                                <div class="absolute inset-0 bg-black/40 backdrop-blur-sm" @click="uploadModalOpen = false"></div>
-                                <div class="relative bg-white rounded-2xl shadow-2xl w-full max-w-md mx-4 overflow-hidden">
+                        {% call ui.modal_dialog('uploadModalOpen', 'uploadModalOpen = false', aria_labelledby='upload-modal-title', z_cls='z-[100]', backdrop_cls='bg-black/40 backdrop-blur-sm') %}
+                            <div class="flex min-h-full items-center justify-center p-4">
+                                <div class="relative bg-white rounded-2xl shadow-2xl w-full max-w-md overflow-hidden" @click.stop>
                                     <!-- Modal header -->
                                     <div class="px-6 py-4 border-b border-neutral-100">
-                                        <h3 class="text-base font-semibold text-neutral-900" x-text="window.t('models.uploader.modal_title')"></h3>
+                                        <h3 id="upload-modal-title" class="text-base font-semibold text-neutral-900" x-text="window.t('models.uploader.modal_title')"></h3>
                                     </div>
                                     <!-- Modal body -->
                                     <div class="px-6 py-5 space-y-4">
@@ -1740,21 +1730,17 @@
                                     </div>
                                 </div>
                             </div>
-                        </template>
+                        {% endcall %}
                     </div>
 
                 </div>
 
                 <!-- Model Detail Modal -->
-                <div x-show="hfModelDetail || hfModelDetailLoading || msModelDetail || msModelDetailLoading"
-                     x-cloak
-                     class="fixed inset-0 z-[100] flex items-center justify-center"
-                     @keydown.escape.window="closeModelDetail()">
-                    <!-- Backdrop -->
-                    <div class="absolute inset-0 bg-black/40 backdrop-blur-sm" @click="closeModelDetail()"></div>
-                    <!-- Modal: fixed size, 480px wide, 70vh tall -->
-                    <div class="relative bg-white rounded-2xl shadow-2xl border border-neutral-200 overflow-hidden flex flex-col"
-                         style="width: 800px; height: 70vh;">
+                {% call ui.modal_dialog('hfModelDetail || hfModelDetailLoading || msModelDetail || msModelDetailLoading', 'closeModelDetail()', aria_label=t('models.detail.loading'), z_cls='z-[100]', backdrop_cls='bg-black/40 backdrop-blur-sm', attrs=':aria-label="(hfModelDetail && hfModelDetail.repo_id) || (msModelDetail && msModelDetail.repo_id) || window.t(\'models.detail.loading\')"') %}
+                    <div class="flex min-h-full items-center justify-center p-4">
+                        <!-- Modal: fixed size, 800px wide, 70vh tall -->
+                        <div class="relative bg-white rounded-2xl shadow-2xl border border-neutral-200 overflow-hidden flex flex-col"
+                             style="width: 800px; height: 70vh;" @click.stop>
                         <!-- Loading -->
                         <div x-show="(hfModelDetailLoading && !hfModelDetail) || (msModelDetailLoading && !msModelDetail)" class="p-12 text-center">
                             <div class="inline-block w-6 h-6 border-2 border-neutral-300 border-t-neutral-600 rounded-full animate-spin mb-3"></div>
@@ -1848,7 +1834,56 @@
                                                     </template>
                                                 </div>
                                             </div>
-                                            <div x-show="!hfModelDetail.files || hfModelDetail.files.length === 0" x-cloak class="py-8 text-center">
+                                            <div x-show="hfModelDetail.gated" x-cloak class="py-4">
+                                                <div class="bg-amber-50 border border-amber-200 rounded-xl p-5 max-w-2xl mx-auto">
+                                                    <div class="flex items-start gap-4">
+                                                        <div class="w-10 h-10 rounded-lg bg-amber-100 text-amber-800 flex items-center justify-center shrink-0">
+                                                            <i data-lucide="lock" class="w-5 h-5"></i>
+                                                        </div>
+                                                        <div class="flex-1 min-w-0 space-y-4">
+                                                            <div class="space-y-1">
+                                                                <h4 class="text-sm font-semibold text-amber-950">{{ t('models.detail.gated_title') }}</h4>
+                                                                <p class="text-xs text-amber-900 leading-relaxed"
+                                                                   x-text="hfModelDetail.unavailable"></p>
+                                                            </div>
+                                                            <div>
+                                                                <a :href="'https://huggingface.co/' + hfModelDetail.repo_id"
+                                                                   target="_blank" rel="noopener noreferrer"
+                                                                   class="inline-flex items-center gap-1.5 text-xs font-medium text-amber-950 underline underline-offset-4 hover:opacity-80 transition-opacity">
+                                                                    <span>{{ t('models.detail.gated_request_access') }}</span>
+                                                                    <i data-lucide="external-link" class="w-3.5 h-3.5"></i>
+                                                                </a>
+                                                            </div>
+                                                            <div class="space-y-3 pt-1">
+                                                                <div>
+                                                                    <label class="block text-xs font-medium text-amber-950 mb-1.5" for="hf-gated-token-input">{{ t('models.detail.gated_token_label') }}</label>
+                                                                    <div class="flex flex-col sm:flex-row sm:items-center gap-2.5">
+                                                                        <input id="hf-gated-token-input"
+                                                                               type="password"
+                                                                               x-model="hfToken"
+                                                                               @keydown.enter="retryGatedModelDetail()"
+                                                                               placeholder="{{ t('models.downloader.hf_token_placeholder') }}"
+                                                                               class="flex-1 px-3.5 py-2 bg-white border border-neutral-300 rounded-lg font-mono text-xs text-neutral-900 placeholder:text-neutral-400 focus:outline-none focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
+                                                                        <button type="button"
+                                                                                @click="retryGatedModelDetail()"
+                                                                                :disabled="hfModelDetailLoading || !hfToken.trim()"
+                                                                                class="px-5 py-2 bg-neutral-900 text-white text-xs font-semibold rounded-full hover:bg-neutral-800 transition-all disabled:opacity-50 disabled:cursor-not-allowed shrink-0">
+                                                                            {{ t('models.detail.gated_retry') }}
+                                                                        </button>
+                                                                    </div>
+                                                                </div>
+                                                                <label class="inline-flex items-center gap-2 cursor-pointer select-none">
+                                                                    <input type="checkbox"
+                                                                           x-model="hfSaveTokenToSettings"
+                                                                           class="w-4 h-4 rounded border-neutral-300 text-neutral-900 focus:ring-neutral-500">
+                                                                    <span class="text-xs text-amber-900">{{ t('models.detail.gated_save_token') }}</span>
+                                                                </label>
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                </div>
+                                            </div>
+                                            <div x-show="!hfModelDetail.gated && (!hfModelDetail.files || hfModelDetail.files.length === 0)" x-cloak class="py-8 text-center">
                                                 <p class="text-sm text-neutral-500"
                                                    x-text="hfModelDetail.unavailable || window.t('models.detail.no_files')"></p>
                                             </div>
@@ -1912,7 +1947,7 @@
                                         <template x-if="!hfModelDetail.unsupported_reason && (hfModelDetail.layout === 'gguf' || !isModelDownloaded(hfModelDetail.repo_id))">
                                             <div class="flex items-center gap-2">
                                                 <button @click="submitHFDownload(null)"
-                                                        :disabled="hfDownloading || !hfFitsDisk(hfDownloadAllSize())"
+                                                        :disabled="hfDownloading || !hfFitsDisk(hfDownloadAllSize()) || !!hfModelDetail.unavailable || !hfModelDetail.files || !hfModelDetail.files.length"
                                                         class="px-4 py-2 text-xs font-medium text-neutral-700 bg-neutral-100 hover:bg-neutral-200 rounded-full transition-all
                                                            disabled:opacity-50 disabled:cursor-not-allowed">
                                                     {{ t('models.detail.download_all') }}
@@ -2021,6 +2056,7 @@
                                 </div>
                             </div>
                         </template>
+                        </div>
                     </div>
-                </div>
+                {% endcall %}
             </div>

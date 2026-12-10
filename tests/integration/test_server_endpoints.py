@@ -702,6 +702,91 @@ class TestResponsesEndpoint:
         assert event["response"]["incomplete_details"] == {
             "reason": "max_output_tokens"
         }
+        assert event["response"]["output"][0]["status"] == "incomplete"
+        assert all(v is not None for v in event["response"].values())
+
+    def test_response_endpoint_marks_truncated_output_items_incomplete(
+        self, client, mock_llm_engine
+    ):
+        mock_llm_engine.chat = AsyncMock(
+            return_value=MockGenerationOutput(
+                text="<think>Partial thought</think>Partial answer",
+                prompt_tokens=2,
+                completion_tokens=4,
+                finish_reason="length",
+                finished=True,
+                tool_calls=[{"name": "lookup", "arguments": "{}"}],
+            )
+        )
+
+        response = client.post(
+            "/v1/responses",
+            json={
+                "model": "test-model",
+                "input": "Hello",
+                "max_output_tokens": 4,
+                "store": False,
+            },
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["status"] == "incomplete"
+        assert [item["type"] for item in data["output"]] == [
+            "reasoning",
+            "message",
+            "function_call",
+        ]
+        assert [item["status"] for item in data["output"]] == [
+            "incomplete",
+            "incomplete",
+            "incomplete",
+        ]
+
+    def test_response_stream_omits_none_fields_and_preserves_closed_reasoning_status(
+        self, client, mock_llm_engine
+    ):
+        async def stream_chat(messages, **kwargs):
+            yield MockGenerationOutput(
+                text="<think>Done.</think>Partial",
+                new_text="<think>Done.</think>Partial",
+                prompt_tokens=2,
+                completion_tokens=4,
+                finish_reason="length",
+                finished=True,
+            )
+
+        mock_llm_engine.stream_chat = stream_chat
+
+        response = client.post(
+            "/v1/responses",
+            json={
+                "model": "test-model",
+                "input": "Hello",
+                "stream": True,
+                "store": False,
+            },
+        )
+
+        assert response.status_code == 200
+        events = [
+            json.loads(line.removeprefix("data: "))
+            for line in response.text.splitlines()
+            if line.startswith("data: ")
+        ]
+        incomplete = next(
+            ev["response"] for ev in events if ev.get("type") == "response.incomplete"
+        )
+        assert [item["type"] for item in incomplete["output"]] == [
+            "reasoning",
+            "message",
+        ]
+        assert [item["status"] for item in incomplete["output"]] == [
+            "completed",
+            "incomplete",
+        ]
+        assert "max_output_tokens" not in incomplete
+        assert all(v is not None for v in incomplete.values())
 
     def test_response_stream_summary_log_names_model(self, client, caplog):
         with caplog.at_level("INFO", logger="omlx.server"):

@@ -68,7 +68,7 @@ def _fresh_fa256_patch(monkeypatch):
     memory_monitor._SDPA_TILED_PREFILL_HEAD_DIMS.pop(256, None)
     # Pin the NAX auto-gate off so apply/route behavior stays identical on
     # M5-family test machines; the NAX gating tests override this locally.
-    monkeypatch.setattr(patch, "is_nax_available", lambda: False)
+    monkeypatch.setattr(patch, "nax_available", lambda: False)
     # Pin the auto budget so unit tests stay off the GPU and deterministic;
     # the calibration itself is covered by its own Metal-gated test.
     monkeypatch.setattr(
@@ -246,7 +246,7 @@ def test_apply_skips_on_nax_gpu(monkeypatch):
     # prefill, so the patch must not replace it with the pre-NAX kernel.
     import omlx.patches.qwen35_fa256_attention as patch
 
-    monkeypatch.setattr(patch, "is_nax_available", lambda: True)
+    monkeypatch.setattr(patch, "nax_available", lambda: True)
     assert patch.apply_qwen35_fa256_attention_patch() is False
 
 

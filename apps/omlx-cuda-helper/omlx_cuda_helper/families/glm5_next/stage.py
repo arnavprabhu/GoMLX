@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -13,7 +12,13 @@ import numpy as np
 
 from ... import checkpoint, tensors
 from ...wire import HostArray
-from .._stage_base import BaseStage, device_name, two_pass_warm
+from .._stage_base import (
+    BaseStage,
+    capture_window,
+    device_name,
+    materialize_layer,
+    two_pass_warm,
+)
 from . import checks, kernels, root
 from .model import Config, Layer
 
@@ -77,20 +82,45 @@ class _Embedding:
 
 
 class Stage(BaseStage):
-    def __init__(
-        self,
-        config: Config,
-        layers: list[Layer],
-        embedding: _Embedding | None,
-        first: int,
-        load_layer: Callable[[int], Layer],
-    ):
-        self.config, self.layers, self.embedding = config, layers, embedding
-        self.first, self.last = first, first + len(layers)
+    def __init__(self, model_dir: str | Path, first: int, last: int):
+        raw = checkpoint.load_config(model_dir)
+        config = Config.from_dict(raw.get("text_config") or raw)
+        names = list(checkpoint.tensors(model_dir))
+        prefix = next(r for r in map(root, names) if r is not None)
+
+        def tensors_under(scope: str) -> dict[str, mx.array]:
+            scope = prefix + scope
+            found = [n for n in names if n.startswith(scope)]
+            loaded = tensors.load(model_dir, found)
+            return {n[len(scope) :]: value for n, value in loaded.items()}
+
+        def load_layer(index: int) -> Layer:
+            def quant(module: str) -> dict[str, Any] | None:
+                return _quantization(raw, index, module)
+
+            return materialize_layer(
+                lambda: Layer(
+                    _canonical(tensors_under(f"layers.{index}."), config), quant, config
+                ),
+                clear_cache=False,
+            )
+
+        self.config = config
+        self.first, self.last = first, last
         self._load_layer = load_layer
+        self.layers = [load_layer(index) for index in range(first, last)]
+        self.embedding = None
+        if first == 0:
+            table = raw.get("quantization") or raw.get("quantization_config") or {}
+            paths = [prefix + "embed_tokens", "model.embed_tokens"]
+            path = next((p for p in paths if isinstance(table.get(p), dict)), paths[0])
+            self.embedding = _Embedding(
+                tensors_under("embed_tokens."), checkpoint.quantization(raw, path)
+            )
+            mx.eval(self.embedding.parameters())
         self.device = device_name()
         # A later stage makes its own input for the warm run in this dtype.
-        self.dtype = layers[0].attn_norm.weight.dtype
+        self.dtype = self.layers[0].attn_norm.weight.dtype
         self._checked: set[str] = set()
 
     def warm(self, tokens: int) -> float:
@@ -154,19 +184,15 @@ class Stage(BaseStage):
             h = mx.contiguous(mx.broadcast_to(h[:, :, None, :], streams))
         else:
             h = tensors.from_host(boundary["h"])
-        length = h.shape[1]
-        wanted: list[int] = []
-        if capture and start + length > capture["from"]:
-            wanted = capture["layers"]
+        keep = capture_window(capture, start, h.shape[1])
         out: dict[str, mx.array] = {}
         state: dict[str, mx.array] = {}
         for index, (layer, layer_state) in enumerate(zip(self.layers, job), self.first):
             h = layer(h, layer_state)
             arrays = layer.attn.state_arrays(index, layer_state)
-            if index in wanted:
+            if keep and index in keep:
                 # A drafter reads a layer with its streams averaged.
-                rows = h.mean(axis=2)[:, max(0, capture["from"] - start) :]
-                out[f"cap.{index}"] = rows
+                out[f"cap.{index}"] = h.mean(axis=2)[:, keep[index] :]
             mx.eval(h, list(arrays.values()), list(out.values()))
             state.update(arrays)
         out["h"] = h
@@ -188,39 +214,3 @@ def _quantization(
     ]
     path = next((p for p in paths if isinstance(table.get(p), dict)), paths[0])
     return checkpoint.quantization(config, path)
-
-
-def load_stage(model_dir: str | Path, first: int, last: int) -> Stage:
-    raw = checkpoint.load_config(model_dir)
-    config = Config.from_dict(raw.get("text_config") or raw)
-    names = list(checkpoint.tensors(model_dir))
-    prefix = next(r for r in map(root, names) if r is not None)
-
-    def tensors_under(scope: str) -> dict[str, mx.array]:
-        scope = prefix + scope
-        found = [n for n in names if n.startswith(scope)]
-        loaded = tensors.load(model_dir, found)
-        return {n[len(scope) :]: value for n, value in loaded.items()}
-
-    def load_layer(index: int) -> Layer:
-        def quant(module: str) -> dict[str, Any] | None:
-            return _quantization(raw, index, module)
-
-        layer = Layer(
-            _canonical(tensors_under(f"layers.{index}."), config), quant, config
-        )
-        # Evaluated layer by layer so the packed sources free as they go.
-        mx.eval(layer.parameters())
-        return layer
-
-    layers = [load_layer(index) for index in range(first, last)]
-    embedding = None
-    if first == 0:
-        table = raw.get("quantization") or raw.get("quantization_config") or {}
-        paths = [prefix + "embed_tokens", "model.embed_tokens"]
-        path = next((p for p in paths if isinstance(table.get(p), dict)), paths[0])
-        embedding = _Embedding(
-            tensors_under("embed_tokens."), checkpoint.quantization(raw, path)
-        )
-        mx.eval(embedding.parameters())
-    return Stage(config, layers, embedding, first, load_layer)
