@@ -4506,6 +4506,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
             prompt_tokens=last_output.prompt_tokens,
             completion_tokens=last_output.completion_tokens,
             finish_reason=last_output.finish_reason,
+            matched_stop_sequence=last_output.matched_stop_sequence,
             cached_tokens=0,
         )
 

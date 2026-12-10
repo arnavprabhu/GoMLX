@@ -33,6 +33,25 @@ def language_tensor(tensor: str) -> bool:
     return tensor.removeprefix("model.").startswith("language_model.")
 
 
+@contextmanager
+def expanded_vlm_load_config():
+    """Patch ``mlx_vlm.utils.load_config`` to expand per-layer quant keys."""
+    import mlx_vlm.utils as vlm_utils
+
+    from ..utils.model_loading import expand_per_layer_quant_keys
+
+    load_config = vlm_utils.load_config
+
+    def expanded(model_path: Any, **kwargs: Any) -> dict:
+        return expand_per_layer_quant_keys(load_config(model_path, **kwargs))
+
+    vlm_utils.load_config = expanded
+    try:
+        yield vlm_utils
+    finally:
+        vlm_utils.load_config = load_config
+
+
 def _tensors(model_path: Path) -> dict[str, tuple[str, int]]:
     """File and bytes of each tensor, from the safetensors headers only."""
     index = model_path / "model.safetensors.index.json"
@@ -107,12 +126,12 @@ class StageAdapter:
     @contextmanager
     def use_first(self, lm: Any, k: int):
         """Helper: run only the first ``k`` of the layers it holds."""
-        end = lm.end_idx
-        lm.end_idx = k
+        layers = lm.model.layers
+        lm.model.layers = layers[:k]
         try:
             yield
         finally:
-            lm.end_idx = end
+            lm.model.layers = layers
 
     def prefetch(
         self, lm: Any, cache: list, current: Any, following: Any, start: int = 0
@@ -204,6 +223,17 @@ class StageAdapter:
         **kwargs: Any,
     ) -> Any:
         """This Mac: run ``[k, n)`` on the chunk the helper sent."""
+        return self._run_rest(lm, cache, tokens, k, boundary, capture)
+
+    def _run_rest(
+        self,
+        lm: Any,
+        cache: list,
+        tokens: mx.array,
+        k: int,
+        boundary: Arrays,
+        capture: Capture | None,
+    ) -> Any:
         raise NotImplementedError
 
     def apply_state(self, cache: list, k: int, state: Arrays) -> None:
@@ -219,4 +249,4 @@ class StageAdapter:
 
     def load_prefix(self, cache: list, state: Arrays) -> None:
         """Helper: start from the prefix this Mac restored."""
-        raise NotImplementedError
+        self.apply_state(cache, len(cache), state)
