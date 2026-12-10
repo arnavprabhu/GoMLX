@@ -712,7 +712,9 @@ def _extract_tool_result_content(
     Returns:
         Extracted text, potentially truncated if max_tokens is set.
     """
-    if isinstance(content, str):
+    if content is None:
+        result_text = ""
+    elif isinstance(content, str):
         result_text = content
     elif isinstance(content, list):
         # List of content blocks
@@ -720,13 +722,13 @@ def _extract_tool_result_content(
         for item in content:
             if isinstance(item, dict):
                 if item.get("type") == "text":
-                    text_parts.append(item.get("text", ""))
+                    text_parts.append(item.get("text") or "")
             elif isinstance(item, str):
                 text_parts.append(item)
         result_text = "\n".join(text_parts)
     elif isinstance(content, dict):
         if content.get("type") == "text":
-            result_text = content.get("text", "")
+            result_text = content.get("text") or ""
         else:
             result_text = json.dumps(content)
     else:
@@ -755,19 +757,25 @@ def _extract_tool_result_content(
 # model. See https://docs.anthropic.com for the canonical tool families.
 SERVER_SIDE_TOOL_TYPE_PREFIXES = (
     "web_search_",
+    "web_fetch_",
     "code_execution_",
     "bash_",
     "text_editor_",
     "computer_",
+    "memory_",
+    "tool_search_tool_",
+    "mcp_toolset",
 )
 
 
 def _is_server_side_tool(tool_dict: dict[str, Any]) -> bool:
     """Return True if the tool dict is an Anthropic server-side tool."""
     tool_type = tool_dict.get("type")
-    if not isinstance(tool_type, str):
+    if not isinstance(tool_type, str) or not tool_type or tool_type == "custom":
         return False
-    return tool_type.startswith(SERVER_SIDE_TOOL_TYPE_PREFIXES)
+    if tool_type.startswith(SERVER_SIDE_TOOL_TYPE_PREFIXES):
+        return True
+    return tool_dict.get("input_schema") is None
 
 
 def convert_anthropic_tools_to_internal(
@@ -804,15 +812,15 @@ def convert_anthropic_tools_to_internal(
             continue
 
         if _is_server_side_tool(tool_dict):
-            dropped.append(f"{tool_dict.get('type')}:{tool_dict.get('name', '')}")
+            dropped.append(f"{tool_dict.get('type')}:{tool_dict.get('name') or ''}")
             continue
 
         internal_tools.append(
             {
                 "type": "function",
                 "function": {
-                    "name": tool_dict.get("name", ""),
-                    "description": tool_dict.get("description", ""),
+                    "name": tool_dict.get("name") or "",
+                    "description": tool_dict.get("description") or "",
                     "parameters": tool_dict.get("input_schema") or {},
                 },
             }

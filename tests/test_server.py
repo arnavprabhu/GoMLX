@@ -861,6 +861,16 @@ class TestExceptionHandlers:
         assert response.headers["allow"] == "POST"
         assert response.json()["type"] == "error"
 
+    @pytest.mark.parametrize("stream", [False, True])
+    def test_completions_empty_prompt_list_returns_400(self, client, stream):
+        response = client.post(
+            "/v1/completions",
+            json={"model": "m", "prompt": [], "stream": stream},
+        )
+        assert response.status_code == 400
+        body = response.json()
+        assert body["error"]["param"] == "prompt"
+
     @pytest.mark.parametrize(
         ("exc", "status", "code"),
         [
@@ -1748,6 +1758,10 @@ class TestRequestBodySizeLimit:
         async def echo(payload: dict):
             return {"keys": len(payload)}
 
+        @small.post("/v1/messages")
+        async def messages(payload: dict):
+            return {"keys": len(payload)}
+
         return TestClient(small)
 
     def test_content_length_over_limit_is_rejected(self, client):
@@ -1755,37 +1769,88 @@ class TestRequestBodySizeLimit:
             "/echo", content=b"x" * 4096, headers={"content-type": "application/json"}
         )
         assert response.status_code == 413
-        assert response.json()["type"] == "error"
-        assert response.json()["error"]["type"] == "request_too_large"
+        body = response.json()
+        assert "type" not in body
+        assert body["error"]["type"] == "request_too_large"
+        assert body["error"]["param"] is None
+        assert body["error"]["code"] is None
+
+    def test_content_length_over_limit_uses_anthropic_envelope_on_messages(
+        self, client
+    ):
+        response = client.post(
+            "/v1/messages",
+            content=b"x" * 4096,
+            headers={"content-type": "application/json"},
+        )
+        assert response.status_code == 413
+        body = response.json()
+        assert body["type"] == "error"
+        assert body["error"]["type"] == "request_too_large"
 
     def test_content_length_under_limit_reaches_handler(self, client):
         response = client.post("/echo", json={"a": 1})
         assert response.status_code == 200
         assert response.json() == {"keys": 1}
 
-    def test_chunked_body_stops_at_the_limit(self):
+    @pytest.mark.parametrize(
+        ("path", "expect_anthropic"),
+        [("/echo", False), ("/v1/messages", True)],
+    )
+    def test_chunked_body_overflow_returns_413(self, path, expect_anthropic):
         chunks = [b"x" * 40 for _ in range(5)]
-        seen = []
+        sent = []
 
         async def receive():
             body = chunks.pop(0)
             return {"type": "http.request", "body": body, "more_body": bool(chunks)}
 
+        async def send(message):
+            sent.append(message)
+
         async def inner_app(scope, receive, send):
-            total = 0
             while True:
                 message = await receive()
-                if message["type"] == "http.disconnect":
+                if not message.get("more_body", False):
                     break
-                total += len(message["body"])
-                if not message["more_body"]:
-                    break
-            seen.append(total)
+
+        middleware = RequestBodySizeLimitMiddleware(inner_app, max_bytes=64)
+        scope = {"type": "http", "method": "POST", "path": path, "headers": []}
+        asyncio.run(middleware(scope, receive, send))
+
+        starts = [m for m in sent if m["type"] == "http.response.start"]
+        assert len(starts) == 1
+        assert starts[0]["status"] == 413
+        raw_body = b"".join(
+            m.get("body", b"") for m in sent if m["type"] == "http.response.body"
+        )
+        body = json.loads(raw_body)
+        assert ("type" in body) is expect_anthropic
+        assert body["error"]["type"] == "request_too_large"
+
+    def test_chunked_overflow_after_response_started_does_not_resend_headers(self):
+        chunks = [b"x" * 40, b"x" * 40]
+        sent = []
+
+        async def receive():
+            body = chunks.pop(0)
+            return {"type": "http.request", "body": body, "more_body": bool(chunks)}
+
+        async def send(message):
+            sent.append(message)
+
+        async def inner_app(scope, receive, send):
+            await receive()
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await receive()
 
         middleware = RequestBodySizeLimitMiddleware(inner_app, max_bytes=64)
         scope = {"type": "http", "method": "POST", "path": "/echo", "headers": []}
-        asyncio.run(middleware(scope, receive, None))
-        assert seen == [40]  # The chunk that crosses the limit is dropped.
+        asyncio.run(middleware(scope, receive, send))
+
+        starts = [m for m in sent if m["type"] == "http.response.start"]
+        assert len(starts) == 1
+        assert starts[0]["status"] == 200
 
     def test_limit_follows_raised_upload_limits(self, monkeypatch):
         settings = GlobalSettings()

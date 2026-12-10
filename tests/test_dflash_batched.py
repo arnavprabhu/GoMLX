@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import gc
 import json
+import weakref
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -36,7 +38,8 @@ from omlx.model_settings import ModelSettings
 from omlx.request import Request, RequestStatus, SamplingParams
 from omlx.scheduler import Scheduler
 from omlx.speculative import dflash as dd
-from omlx.speculative.dflash import kernels, selection, variants
+from omlx.speculative.dflash import kernels, selection, variants, vocabulary
+from omlx.utils.sampling import make_sampler
 
 VOCAB = 64
 HIDDEN = 32
@@ -456,6 +459,39 @@ def test_causal_dflash2_grows_short_ring_and_rejoins_a_full_batch():
             assert single._cohort.pos[0, :132].tolist() == list(range(132))
         else:
             assert single._cohort.pos[0].tolist() == reference._cohort.pos[0].tolist()
+
+
+def test_detach_releases_target_while_drafter_is_still_held():
+    class Language(SimpleNamespace):
+        def speculative_argmax_from_hidden(self, hidden):
+            return mx.argmax(self.lm_head(hidden), axis=-1)
+
+    target = _tiny_target()
+    target.language_model = Language(**vars(target.language_model))
+    model = DFlash2DraftModel(_tiny_config()).bind(target)
+    drafter = dd.DFlashDrafter(model, block_size=BLOCK, source_path="tiny")
+    host = SimpleNamespace(_omlx_drafter=drafter, _omlx_mtp_decode_enabled=True)
+    target_ref = weakref.ref(target.language_model)
+    del target
+
+    assert dd.detach_drafter(host) is drafter
+    gc.collect()
+
+    assert target_ref() is None
+
+
+def test_detach_drops_the_draft_vocabulary():
+    target = _tiny_target()
+    model = DFlash2DraftModel(_tiny_config()).bind(target)
+    vocab = SimpleNamespace(head=target.language_model.lm_head)
+    drafter = dd.DFlashDrafter(
+        model, block_size=BLOCK, source_path="tiny", vocabulary=vocab
+    )
+    host = SimpleNamespace(_omlx_drafter=drafter, _omlx_mtp_decode_enabled=True)
+
+    dd.detach_drafter(host)
+
+    assert drafter.vocabulary is None
 
 
 def test_release_detaches_rows_and_new_cohort_reuses_ring():
@@ -952,6 +988,117 @@ def test_fused_selector_matches_candidate_sampling():
                 previous = tokens[position]
 
 
+def _scattered_scripts():
+    scripts = ["latin"] * 20000 + ["cjk"] * 10000
+    scripts[5000] = "cyrillic"
+    scripts[19990:20000] = ["common"] * 10
+    scripts += ["hangul", "latin", "latin", "thai"] * 2250
+    scripts += ["greek"] * 40 + [None] * 600
+    return scripts, len(scripts) - 600
+
+
+def test_draft_vocabulary_plans_ranges_groups_and_added_tail(monkeypatch):
+    monkeypatch.setattr(vocabulary, "_GROUP_MAX_ROWS", 3000)
+    scripts, first_added = _scattered_scripts()
+    segments, segment_of, always = vocabulary.plan_segments(scripts, first_added)
+    by_name = {segment.name.split("[")[0]: segment for segment in segments}
+
+    assert (by_name["latin"].start, by_name["latin"].stop) == (0, 20032)
+    assert (by_name["cjk"].start, by_name["cjk"].stop) == (20032, 30016)
+    assert segment_of[5000] == 0
+    assert by_name["hangul"].ids.tolist() == list(range(30016, 39000, 4))
+    assert by_name["other"].ids.tolist() == list(range(39000, 39040))
+    assert (segment_of[30017:39000:4] == -1).all()
+    tail = segments[always[-1]]
+    assert always[0] == 0 and (tail.start, tail.stop) == (39040, len(scripts))
+    assert (segment_of[first_added:] == always[-1]).all()
+
+    scripts[:1024] = ["hangul", "latin"] * 512
+    assert vocabulary.plan_segments(scripts, first_added)[0] == []
+
+
+def test_draft_vocabulary_scores_the_selected_rows_of_the_head(monkeypatch):
+    monkeypatch.setattr(vocabulary, "_GROUP_MAX_ROWS", 3000)
+    monkeypatch.setattr(vocabulary, "_LOGIT_WIDTH_STEP", 4096)
+    mx.random.seed(5)
+    scripts, first_added = _scattered_scripts()
+    head = nn.QuantizedLinear(64, len(scripts), bias=False, group_size=64, bits=8)
+    mx.eval(head.parameters())
+    vocab = vocabulary.DraftVocabulary(
+        head, *vocabulary.plan_segments(scripts, first_added)
+    )
+    hidden = mx.random.normal((2, 3, 64)).astype(mx.bfloat16)
+    whole = head(hidden)
+
+    rows = vocab.select([[7, 19995], [30016]])
+    expected = [*range(20032), *range(30016, 39000, 4), *range(39040, len(scripts))]
+    assert rows.rows == len(expected) and rows.vocab == len(scripts)
+    assert rows.ids[: rows.rows].tolist() == expected
+    assert rows.pad and (rows.rows + rows.pad) % 4096 == 0
+    logits = vocab.logits(hidden, rows)
+    assert mx.allclose(
+        logits[..., : rows.rows], whole[..., rows.ids[: rows.rows]], atol=1e-4
+    )
+    assert mx.all(logits[..., rows.rows :] == -float("inf")).item()
+    assert vocab.select([[7], [30020]]) is rows
+
+    assert vocab.select([[7, 30017]]) is None
+    assert vocab.select([[7, 25000]]) is None
+    assert vocab.select([[], []]) is None
+
+
+def test_draft_vocabulary_build_skips_non_quantized_and_biased_heads():
+    class _DummyTokenizer:
+        added_tokens_decoder = {10240: "<eos>"}
+
+        def __len__(self):
+            return 10241
+
+        def convert_ids_to_tokens(self, ids):
+            return ["hello" if i < 10240 else "<eos>" for i in ids]
+
+    class _NonQuantizedHead(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = mx.zeros((10241, 64), dtype=mx.float16)
+
+    tok = _DummyTokenizer()
+    assert vocabulary.DraftVocabulary.build(_NonQuantizedHead(), tok) is None
+    biased = nn.QuantizedLinear(64, 10241, bias=True, group_size=64, bits=4)
+    assert vocabulary.DraftVocabulary.build(biased, tok) is None
+
+
+def test_fused_selector_maps_selected_rows_back_to_token_ids():
+    mx.random.seed(9)
+    vocab, rank, hidden, length = 4096, 64, 32, BLOCK - 1
+    selector = _Selector(vocab, rank, hidden)
+    selector.update(
+        nn.utils.tree_map(lambda p: (p * 3).astype(mx.bfloat16), selector.parameters())
+    )
+    states = mx.random.normal((1, length, hidden)).astype(mx.bfloat16)
+    logits = (mx.random.normal((1, length, vocab)) * 4).astype(mx.bfloat16)
+    anchors = mx.array([3], dtype=mx.int32)
+    ids = mx.array(np.r_[0:1024, 2048:3072].astype(np.int32))
+    outside = mx.ones((vocab,), dtype=mx.bool_)
+    outside[ids] = False
+    masked = mx.where(outside, -float("inf"), logits)
+
+    ((expected, _),) = selection.select_fused(selector, states, masked, anchors, [None])
+    rows = vocabulary.Selection(operands=[], ids=ids, rows=2048, pad=0, vocab=vocab)
+    ((tokens, _),) = selection.select_fused(
+        selector, states, logits[..., ids], anchors, [None], rows=rows
+    )
+    assert tokens.tolist() == expected.tolist()
+
+    sampler = make_sampler(temp=1.0, top_p=0.9, top_k=12)
+    ((tokens, accept),) = selection.select_fused(
+        selector, states, logits[..., ids], anchors, [sampler], rows=rows
+    )
+    assert accept.vocab == vocab
+    assert mx.all(~outside[accept.ids]).item()
+    assert all(token in ids.tolist() for token in tokens.reshape(-1).tolist())
+
+
 def test_conv_kernel_matches_grouped_dynamic_convolve():
     from mlx_vlm.speculative.drafters.dflash2.dflash2 import (
         GroupedDynamicCausalConv,
@@ -1435,56 +1582,3 @@ def test_load_inkling2_casts_only_the_drafter_weights(tmp_path, monkeypatch):
     assert drafter.post_softcap == 30.0
     assert drafter.model.lm_head is head
     assert head.weight.dtype == mx.bfloat16
-
-
-def test_pruned_draft_head_preserves_full_vocab_and_widens_on_high_ids(monkeypatch):
-    from omlx.speculative.dflash import drafter as drafter_mod
-    from omlx.speculative.dflash import selection
-
-    monkeypatch.setattr(drafter_mod, "_PRUNED_HEAD_MIN_VOCAB", 64)
-    monkeypatch.setattr(drafter_mod, "_PRUNED_HEAD_VOCAB", 32)
-    monkeypatch.setattr(drafter_mod, "_PRUNED_HEAD_SPECIAL_ID_FLOOR", 60)
-
-    head = nn.QuantizedLinear.from_linear(
-        nn.Linear(64, 64, bias=False), group_size=32, bits=4
-    )
-    selector = SimpleNamespace(
-        top_k=4,
-        predecessor_codebook=nn.Embedding(64, 8),
-        successor_codebook=nn.Embedding(64, 8),
-        hidden_projection=nn.Linear(64, 8, bias=False),
-    )
-    dummy_model = SimpleNamespace(
-        config=SimpleNamespace(target_layer_ids=[0], is_causal=True, sliding_window=64),
-        layers=[SimpleNamespace(self_attn=SimpleNamespace(causal=True))],
-        lm_head=head,
-        candidate_selector=selector,
-    )
-    d = drafter_mod.DFlashDrafter(dummy_model, block_size=4, source_path="test")
-    assert d._pruned_head_vocab == 32
-    assert d._full_vocab_size == 64
-
-    # Low-ID prompt + special token stays on pruned prefix.
-    d.observe_prompt_tokens("req-en", [1, 5, 12, 20, 62])
-    d.bind_uid("req-en", 1)
-    assert d._row(1).needs_full_vocab is False
-
-    # High-ID (non-ASCII / CJK) prompt widens automatically to full vocab.
-    d.observe_prompt_tokens("req-cjk", [40, 41, 42, 43, 44])
-    d.bind_uid("req-cjk", 2)
-    assert d._row(2).needs_full_vocab is True
-
-    # Sampled selection with pruned logits keeps full target vocab width in q.
-    hidden = mx.zeros((1, 2, 64), dtype=mx.float32)
-    pruned_logits = mx.zeros((1, 2, 32), dtype=mx.float32)
-    anchors = mx.array([[3]], dtype=mx.int32)
-    sampler = SimpleNamespace(temp=0.8, top_p=0.95, top_k=0, min_p=0.0)
-    proposals = selection.select_sampled(
-        selector, hidden, pruned_logits, anchors, [sampler], full_vocab_size=64
-    )
-    tokens, accept_lps = proposals[0]
-    mx.eval(tokens, accept_lps)
-    assert tokens.shape == (1, 2)
-    assert all(0 <= int(t) < 32 for t in tokens.reshape(-1).tolist())
-    assert len(accept_lps) == 2
-    assert accept_lps[0].shape == (64,)
