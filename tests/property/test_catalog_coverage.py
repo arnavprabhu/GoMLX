@@ -5,11 +5,13 @@ from __future__ import annotations
 
 import importlib
 import json
+import os
 import re
 import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 from hypothesis import is_hypothesis_test
 from hypothesis.stateful import RuleBasedStateMachine
 
@@ -17,7 +19,10 @@ _PROP_DIR = Path(__file__).resolve().parent
 _REPO_ROOT = _PROP_DIR.parents[1]
 _MANIFEST_PATH = _PROP_DIR / "bug_catalog_manifest.json"
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
-_FIX_SUBJECT_RE = re.compile(r"^fix(\([^)]*\))?:")
+_PR_NUMBER_RE = re.compile(r"^[1-9][0-9]*$")
+_PR_SUFFIX_RE = re.compile(r"\(#([1-9][0-9]*)\)\s*$")
+_GITHUB_PR_REF_RE = re.compile(r"^refs/pull/([1-9][0-9]*)/merge$")
+_FIX_SUBJECT_RE = re.compile(r"^fix(\([^)]*\))?[:\s]", re.IGNORECASE)
 
 
 def _git_stdout(*args: str) -> str:
@@ -31,12 +36,64 @@ def _git_stdout(*args: str) -> str:
     return result.stdout
 
 
+def _git_ref_exists(ref: str) -> bool:
+    result = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", ref],
+        cwd=_REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return result.returncode == 0
+
+
 def _assert_not_shallow_repo() -> None:
     is_shallow = _git_stdout("rev-parse", "--is-shallow-repository").strip()
     assert is_shallow == "false", (
         "Shallow git checkout detected; bug catalog coverage requires full history. "
         "Run `git fetch --unshallow` and re-run pytest."
     )
+
+
+def _extract_pr_number(subject: str) -> str | None:
+    match = _PR_SUFFIX_RE.search(subject)
+    return match.group(1) if match is not None else None
+
+
+def _active_pr_number() -> str | None:
+    match = _GITHUB_PR_REF_RE.match(os.environ.get("GITHUB_REF", ""))
+    return match.group(1) if match is not None else None
+
+
+def _pr_commit_shas() -> set[str]:
+    parents = _git_stdout("rev-list", "--parents", "-n", "1", "HEAD").split()
+    if len(parents) >= 3:
+        base_ref = parents[1]
+        return set(_git_stdout("rev-list", f"{base_ref}..HEAD").splitlines())
+
+    base_branch = os.environ.get("GITHUB_BASE_REF", "").strip()
+    if not base_branch:
+        return set()
+    for candidate in (f"origin/{base_branch}", base_branch):
+        if _git_ref_exists(candidate):
+            return set(_git_stdout("rev-list", f"{candidate}..HEAD").splitlines())
+    return set()
+
+
+def _is_commit_mapped(
+    sha: str,
+    subject: str,
+    commits: dict[str, object],
+    pull_requests: dict[str, object],
+    active_pr: str | None,
+    pr_shas: set[str],
+) -> bool:
+    if sha in commits:
+        return True
+    pr_number = _extract_pr_number(subject)
+    if pr_number is not None and pr_number in pull_requests:
+        return True
+    return active_pr is not None and active_pr in pull_requests and sha in pr_shas
 
 
 def _fix_commits_in_head() -> list[tuple[str, str]]:
@@ -83,44 +140,95 @@ def _is_real_hypothesis_target(mod: object, obj: object, node_id: str) -> bool:
     return is_hypothesis_test(obj)
 
 
+def _validate_manifest_entry(
+    label: str,
+    entry: object,
+    families: dict[str, dict[str, object]],
+    seen_families: set[str],
+    referenced_node_ids: set[str],
+) -> None:
+    assert (
+        isinstance(entry, list) and len(entry) == 3
+    ), f"Bad entry for {label}: {entry}"
+    family_id, subsystem, node_idx = entry
+    assert (
+        isinstance(family_id, str) and family_id in families
+    ), f"Unknown family_id {family_id} for {label}"
+    fam_spec = families[family_id]
+    assert subsystem == fam_spec["subsystem"], f"Subsystem mismatch for {label}"
+    node_ids = fam_spec["node_ids"]
+    assert isinstance(node_ids, list), f"Invalid node_ids for family {family_id}"
+    assert (
+        isinstance(node_idx, int)
+        and not isinstance(node_idx, bool)
+        and 0 <= node_idx < len(node_ids)
+    ), f"Invalid node_id_index {node_idx} for {label}"
+    node_id = node_ids[node_idx]
+    assert isinstance(
+        node_id, str
+    ), f"Invalid node_id {node_id!r} for family {family_id}"
+    seen_families.add(family_id)
+    referenced_node_ids.add(node_id)
+
+
+def _validate_pull_requests(
+    pull_requests: object,
+    families: dict[str, dict[str, object]],
+    seen_families: set[str],
+    referenced_node_ids: set[str],
+) -> None:
+    assert isinstance(pull_requests, dict), "pull_requests must be a JSON object"
+    for pr_number, entry in pull_requests.items():
+        assert isinstance(pr_number, str) and _PR_NUMBER_RE.match(
+            pr_number
+        ), f"Invalid pull request number: {pr_number!r}"
+        _validate_manifest_entry(
+            f"PR #{pr_number}", entry, families, seen_families, referenced_node_ids
+        )
+
+
 def test_bug_catalog_manifest_covers_all_fix_commits_and_families() -> None:
     manifest = json.loads(_MANIFEST_PATH.read_text(encoding="utf-8"))
     metadata = manifest["metadata"]
     families = manifest["families"]
     commits = manifest["commits"]
+    pull_requests = manifest.get("pull_requests", {})
+    assert isinstance(pull_requests, dict), "pull_requests must be a JSON object"
 
     subsystems = {entry["subsystem"] for entry in families.values()}
     assert len(commits) > 0
     assert len(families) > 0
     assert len(subsystems) > 0
     assert metadata["total_commits"] == len(commits)
+    if "pull_requests" in manifest or "total_pull_requests" in metadata:
+        assert metadata.get("total_pull_requests") == len(pull_requests)
     assert metadata["total_families"] == len(families)
     assert metadata["total_subsystems"] == len(subsystems)
-
-    unmapped = [
-        (sha, subject)
-        for sha, subject in _fix_commits_in_head()
-        if sha not in commits
-    ]
-    assert not unmapped, (
-        f"Found {len(unmapped)} unmapped fix commit(s) in HEAD:\n"
-        + "\n".join(f"  {sha} {subject}" for sha, subject in unmapped)
-    )
 
     seen_families: set[str] = set()
     referenced_node_ids: set[str] = set()
 
     for sha, entry in commits.items():
         assert _SHA_RE.match(sha), f"Invalid commit SHA: {sha}"
-        assert isinstance(entry, list) and len(entry) == 3, f"Bad entry for {sha}: {entry}"
-        family_id, subsystem, node_idx = entry
-        assert family_id in families, f"Unknown family_id {family_id} for {sha}"
-        fam_spec = families[family_id]
-        assert subsystem == fam_spec["subsystem"], f"Subsystem mismatch for {sha}"
-        node_ids = fam_spec["node_ids"]
-        assert isinstance(node_idx, int) and 0 <= node_idx < len(node_ids)
-        seen_families.add(family_id)
-        referenced_node_ids.add(node_ids[node_idx])
+        _validate_manifest_entry(
+            sha, entry, families, seen_families, referenced_node_ids
+        )
+
+    _validate_pull_requests(pull_requests, families, seen_families, referenced_node_ids)
+
+    active_pr = _active_pr_number()
+    pr_shas = _pr_commit_shas() if active_pr is not None else set()
+    unmapped = [
+        (sha, subject)
+        for sha, subject in _fix_commits_in_head()
+        if not _is_commit_mapped(
+            sha, subject, commits, pull_requests, active_pr, pr_shas
+        )
+    ]
+    assert not unmapped, (
+        f"Found {len(unmapped)} unmapped fix commit(s) in HEAD:\n"
+        + "\n".join(f"  {sha} {subject}" for sha, subject in unmapped)
+    )
 
     assert seen_families == set(families.keys()), (
         f"Unrepresented families: {sorted(set(families.keys()) - seen_families)}"
@@ -150,3 +258,185 @@ def test_catalog_coverage_fails_on_shallow_checkout(monkeypatch) -> None:
         assert "git fetch --unshallow" in str(exc)
     else:
         raise AssertionError("Expected shallow repository check to fail")
+
+
+def test_fix_subject_regex_matches_conventional_and_capitalized_prefixes() -> None:
+    matching = [
+        "fix: handle empty prompt",
+        "fix(sym_block_int): harden v2 packer (#55)",
+        "Fix streaming quantizer bugs (#56)",
+        "FIX: uppercase conventional prefix",
+        "Fix(api): capitalized scoped prefix",
+    ]
+    non_matching = [
+        "feat: add PR-number keys",
+        "fixture: add test fixture",
+        "fixed-point helper cleanup",
+        "refactor: fix formatting",
+    ]
+    for subject in matching:
+        assert _FIX_SUBJECT_RE.match(subject), f"Expected match for {subject!r}"
+    for subject in non_matching:
+        assert not _FIX_SUBJECT_RE.match(subject), f"Unexpected match for {subject!r}"
+
+
+def test_pr_number_matching_before_and_after_squash_merge(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    commits: dict[str, object] = {}
+    pull_requests: dict[str, object] = {
+        "123": ["8.1", "Quantization & Custom Kernels", 0]
+    }
+    pr_commit_sha = "a" * 40
+    main_commit_sha = "b" * 40
+
+    assert _extract_pr_number("fix(api): guard empty payload (#123)") == "123"
+    assert _extract_pr_number("Fix streaming bug (#123)  ") == "123"
+    assert _extract_pr_number("fix(api): unmerged commit without suffix") is None
+
+    assert _is_commit_mapped(
+        pr_commit_sha,
+        "fix(api): guard empty payload (#123)",
+        commits,
+        pull_requests,
+        None,
+        set(),
+    )
+    assert _is_commit_mapped(
+        pr_commit_sha,
+        "Fix streaming bug (#123)",
+        commits,
+        pull_requests,
+        None,
+        set(),
+    )
+    assert not _is_commit_mapped(
+        pr_commit_sha,
+        "fix(api): guard empty payload (#999)",
+        commits,
+        pull_requests,
+        None,
+        set(),
+    )
+
+    monkeypatch.setenv("GITHUB_REF", "refs/pull/123/merge")
+    active_pr = _active_pr_number()
+    assert active_pr == "123"
+    pr_shas = {pr_commit_sha}
+    assert _is_commit_mapped(
+        pr_commit_sha,
+        "fix(api): unmerged PR fix",
+        commits,
+        pull_requests,
+        active_pr,
+        pr_shas,
+    )
+    assert _is_commit_mapped(
+        pr_commit_sha,
+        "Fix unmerged capitalized PR fix",
+        commits,
+        pull_requests,
+        active_pr,
+        pr_shas,
+    )
+    assert not _is_commit_mapped(
+        main_commit_sha,
+        "fix(api): unmapped commit already on main",
+        commits,
+        pull_requests,
+        active_pr,
+        pr_shas,
+    )
+
+    monkeypatch.setenv("GITHUB_REF", "refs/pull/456/merge")
+    assert not _is_commit_mapped(
+        pr_commit_sha,
+        "fix(api): unmapped PR number",
+        commits,
+        pull_requests,
+        _active_pr_number(),
+        pr_shas,
+    )
+
+
+def test_pr_commit_shas_reads_merge_commit_and_base_ref(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    head_sha = "c" * 40
+    base_sha = "d" * 40
+    pr_sha = "e" * 40
+
+    def fake_merge_git(*args: str) -> str:
+        if args == ("rev-list", "--parents", "-n", "1", "HEAD"):
+            return f"{head_sha} {base_sha} {pr_sha}\n"
+        if args == ("rev-list", f"{base_sha}..HEAD"):
+            return f"{head_sha}\n{pr_sha}\n"
+        raise AssertionError(f"Unexpected git args: {args}")
+
+    monkeypatch.setattr(sys.modules[__name__], "_git_stdout", fake_merge_git)
+    assert _pr_commit_shas() == {head_sha, pr_sha}
+
+    def fake_linear_git(*args: str) -> str:
+        if args == ("rev-list", "--parents", "-n", "1", "HEAD"):
+            return f"{pr_sha} {base_sha}\n"
+        if args == ("rev-list", "origin/main..HEAD"):
+            return f"{pr_sha}\n"
+        raise AssertionError(f"Unexpected git args: {args}")
+
+    monkeypatch.setattr(sys.modules[__name__], "_git_stdout", fake_linear_git)
+    monkeypatch.setattr(
+        sys.modules[__name__],
+        "_git_ref_exists",
+        lambda ref: ref == "origin/main",
+    )
+    monkeypatch.setenv("GITHUB_BASE_REF", "main")
+    assert _pr_commit_shas() == {pr_sha}
+
+
+def test_validate_pull_requests_rejects_invalid_keys_and_entries() -> None:
+    families: dict[str, dict[str, object]] = {
+        "8.1": {
+            "subsystem": "Quantization & Custom Kernels",
+            "node_ids": [
+                "tests/property/test_prop_quantization_and_kernels.py::test_oqh_quantize_dequantize_and_pack_sym_weights_invariants",
+            ],
+        }
+    }
+    valid_entry = ["8.1", "Quantization & Custom Kernels", 0]
+
+    for bad_key in ("", "0", "055", "#55", "pr55", "55 "):
+        with pytest.raises(AssertionError, match="Invalid pull request number"):
+            _validate_pull_requests({bad_key: valid_entry}, families, set(), set())
+
+    with pytest.raises(AssertionError, match="Unknown family_id"):
+        _validate_pull_requests(
+            {"55": ["99.9", "Quantization & Custom Kernels", 0]}, families, set(), set()
+        )
+
+    with pytest.raises(AssertionError, match="Subsystem mismatch"):
+        _validate_pull_requests(
+            {"55": ["8.1", "Wrong Subsystem", 0]}, families, set(), set()
+        )
+
+    with pytest.raises(AssertionError, match="Invalid node_id_index"):
+        _validate_pull_requests(
+            {"55": ["8.1", "Quantization & Custom Kernels", 1]}, families, set(), set()
+        )
+
+    with pytest.raises(AssertionError, match="Invalid node_id_index"):
+        _validate_pull_requests(
+            {"55": ["8.1", "Quantization & Custom Kernels", True]},
+            families,
+            set(),
+            set(),
+        )
+
+    seen_families: set[str] = set()
+    referenced_node_ids: set[str] = set()
+    _validate_pull_requests(
+        {"55": valid_entry}, families, seen_families, referenced_node_ids
+    )
+    assert seen_families == {"8.1"}
+    assert referenced_node_ids == {
+        "tests/property/test_prop_quantization_and_kernels.py::test_oqh_quantize_dequantize_and_pack_sym_weights_invariants"
+    }
