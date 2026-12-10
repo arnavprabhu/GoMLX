@@ -532,7 +532,7 @@ class ProcessMemoryEnforcer:
         hard = min(1.0, self._get_hard_threshold())
         soft = self._get_soft_threshold()
         if soft > hard:
-            soft = max(1e-6, hard - 0.01)
+            soft = min(hard, max(1e-6, hard - 0.01))
         self._hard_threshold = hard
         self._soft_threshold = soft
         self._prefill_headroom_safety = self._get_prefill_headroom_safety()

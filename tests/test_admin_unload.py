@@ -169,6 +169,29 @@ async def test_unload_abort_after_json_keepalive_started_keeps_409_body():
 
 
 @pytest.mark.asyncio
+async def test_unload_abort_after_json_keepalive_on_messages_includes_anthropic_wrapper():
+    req = MagicMock()
+    req.url.path = "/v1/messages"
+    req.is_disconnected = AsyncMock(return_value=False)
+
+    result = asyncio.get_running_loop().create_future()
+    stream = server._with_json_keepalive(req, result)
+    assert await anext(stream) == " "
+    result.set_exception(_unload_abort_error())
+
+    chunks = [chunk async for chunk in stream]
+    assert json.loads("".join(chunks)) == {
+        "type": "error",
+        "error": {
+            "message": UNLOAD_ABORT_MESSAGE,
+            "type": "invalid_request_error",
+            "param": None,
+            "code": None,
+        },
+    }
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("found", [True, False])
 async def test_admin_abort_stops_one_request_or_returns_404(found):
     entry = MagicMock()

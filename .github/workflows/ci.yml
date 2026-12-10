@@ -41,8 +41,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -e ".[mcp]"
-          # pytest 9.2 ignores xdist 3.8's loadgroup node id suffix, so the gpu group runs in parallel.
-          python -m pip install "pytest<9.2" pytest-asyncio pytest-xdist
+          python -m pip install --group test
 
       # xdist workers share one Harmony vocab cache file. Parallel cold downloads can read it half written.
       - name: Warm the Harmony vocab cache

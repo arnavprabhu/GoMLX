@@ -17,7 +17,6 @@ import itertools
 import mlx.core as mx
 import mlx.nn as nn
 from mlx_lm.models.switch_layers import _gather_sort, _scatter_unsort
-from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantForward
 
 from ..custom_kernels.oqh import fast
 from .modules import (
@@ -377,6 +376,10 @@ def install(model: nn.Module) -> int:
         if installed or install_expert_rotation(module):
             count += 1
     if count:
+        from mlx_vlm.models.qwen3_5.speculative_verifier import (
+            Qwen3_5BatchInvariantForward,
+        )
+
         verifier = Qwen3_5BatchInvariantForward
         for name, wrap in (
             ("__call__", _exact_forward),

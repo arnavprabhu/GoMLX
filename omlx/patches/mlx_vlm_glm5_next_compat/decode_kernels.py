@@ -42,8 +42,12 @@ from typing import Optional
 import mlx.core as mx
 import numpy as np
 
-from omlx.custom_kernels.nax import is_nax_available
-from omlx.patches._shared_metal import read_quantized_primitives
+from omlx.patches._shared_metal import (
+    MPP_HEADER,
+    gpu_arch_generation,
+    nax_available,
+    read_quantized_primitives,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -995,7 +999,7 @@ def moe_down_combine(
     has_shared = shared_down is not None
     shared_wide = shared_act is not None
     if rps is None:
-        rps = 2 if (T == 1 and not shared_wide and is_nax_available()) else 4
+        rps = 2 if (T == 1 and not shared_wide and nax_available()) else 4
     if shared_wide and (not has_shared or shared_y is not None or rps != 4):
         return None
     if shared_wide and not 2 <= T <= 8:
@@ -1767,7 +1771,7 @@ def dsa_decode_attention_supported(heads: int, dim: int, dtype) -> bool:
         heads % 8 == 0
         and dim % (4 * heads) == 0
         and dtype in (mx.bfloat16, mx.float16)
-        and not is_nax_available()
+        and not nax_available()
     )
 
 
@@ -2024,7 +2028,7 @@ def dsa_attention_rows_supported(heads: int, dim: int, width: int, dtype) -> boo
         and dim % 32 == 0
         and width > 512
         and dtype in (mx.bfloat16, mx.float16)
-        and not is_nax_available()
+        and not nax_available()
     )
 
 
@@ -2720,12 +2724,10 @@ def moe_router(
 # (bit-identical to mx.matmul for this shape) and apply the compiled epilogue
 # with its separate multiply/add roundings: one dispatch instead of cast +
 # GEMM + elementwise.
-_NAX_HEADER = r"""
-#include <metal_stdlib>
-#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
-using namespace metal;
-using namespace mpp::tensor_ops;
-
+_NAX_HEADER = (
+    "\n#include <metal_stdlib>\nusing namespace metal;\n"
+    + MPP_HEADER
+    + r"""
 template <int HC, int D, typename CombPtr, typename T>
 inline void glm_hc_comb_nax_mma(
     CombPtr comb, const device T* residual, int tile, ushort lane,
@@ -2759,6 +2761,7 @@ inline void glm_hc_comb_nax_mma(
   }
 }
 """
+)
 
 _HC_EXPAND1_SOURCE = r"""
   const ushort lane = thread_index_in_simdgroup;
@@ -2858,9 +2861,8 @@ def fused_decode_supported() -> bool:
     kernels fit the pipeline limit; on older GPUs neither holds."""
     if not mx.metal.is_available():
         return False
-    arch = str(mx.device_info().get("architecture", ""))
-    match = re.match(r"applegpu_g(\d+)", arch)
-    return match is not None and int(match.group(1)) >= 15
+    gen = gpu_arch_generation()
+    return gen is not None and gen >= 15
 
 
 @lru_cache(maxsize=None)
@@ -2871,7 +2873,7 @@ def nax_relaxed_fp32_matmul() -> bool:
     value = os.environ.get("MLX_ENABLE_TF32")
     if value is not None and _atoi(value) == 0:
         return False
-    return is_nax_available()
+    return nax_available()
 
 
 @lru_cache(maxsize=None)
@@ -2882,7 +2884,7 @@ def hc_comb_product() -> Optional[str]:
     (NAX without TF32)."""
     if nax_relaxed_fp32_matmul():
         return "nax"
-    if not is_nax_available():
+    if not nax_available():
         return "simd"
     return None
 
