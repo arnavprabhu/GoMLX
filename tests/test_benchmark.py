@@ -1353,6 +1353,10 @@ class TestFilterUploadedSettings:
         other = _filter_uploaded_settings(settings, "llama")
         assert "a8_prefill_enabled" not in other
         assert not [k for k in other if k.startswith(("deepseek_v41_", "qwen4_"))]
+        assert "dflash_draft_quant_enabled" not in other
+        drafted = self._settings(dflash_enabled=True, dflash_draft_model="/draft")
+        on = _filter_uploaded_settings(drafted, "qwen4_moe")
+        assert on["dflash_draft_quant_enabled"] is True
 
     def test_grammar_body_is_dropped_but_the_toggle_is_kept(self):
         out = _filter_uploaded_settings(
@@ -2731,3 +2735,96 @@ class TestBenchmarkConcurrencyLift:
         assert run.status == "error"
         assert pool.applied == [8, 2]
         assert pool._scheduler_config.max_num_seqs == 2
+
+
+class TestSharedBenchmarkSchemaAndUploadHelpers:
+    def test_uploaded_setting_fields_derived_from_model_profiles(self):
+        from omlx.admin.benchmark import (
+            UPLOADED_SETTING_FIELDS,
+            _NON_UPLOADED_PROFILE_FIELDS,
+            _UPLOAD_ONLY_SETTING_FIELDS,
+            _UPLOADED_SETTING_FIELDS,
+        )
+        from omlx.model_profiles import (
+            MODEL_SPECIFIC_PROFILE_FIELDS,
+            UNIVERSAL_PROFILE_FIELDS,
+        )
+
+        expected = (
+            (set(UNIVERSAL_PROFILE_FIELDS) | set(MODEL_SPECIFIC_PROFILE_FIELDS))
+            - set(_NON_UPLOADED_PROFILE_FIELDS)
+        ) | set(_UPLOAD_ONLY_SETTING_FIELDS)
+        assert _UPLOADED_SETTING_FIELDS is UPLOADED_SETTING_FIELDS
+        assert len(UPLOADED_SETTING_FIELDS) == len(set(UPLOADED_SETTING_FIELDS))
+        assert set(UPLOADED_SETTING_FIELDS) == expected
+
+    @pytest.mark.asyncio
+    async def test_upload_includes_model_repo_for_org_layout(self):
+        from omlx.admin.benchmark import _upload_to_omlx_ai
+
+        run = BenchmarkRun(
+            bench_id="test-repo",
+            request=BenchmarkRequest(
+                model_id="Qwen3-30B-4bit",
+                prompt_lengths=[1024],
+            ),
+        )
+        run.results = [
+            {
+                "test_type": "single",
+                "pp": 1024,
+                "tg": 128,
+                "processing_tps": 500.0,
+                "gen_tps": 50.0,
+                "ttft_ms": 100.0,
+                "peak_memory_bytes": 8 * 1024**3,
+            },
+        ]
+
+        entry = MagicMock(spec=["model_path", "source_repo_id"])
+        entry.model_path = "/models/mlx-community/Qwen3-30B-4bit"
+        entry.source_repo_id = None
+        pool = MagicMock()
+        pool.get_entry.return_value = entry
+        pool._settings_manager = None
+        pool._model_dirs = [Path("/models")]
+
+        mock_response = MagicMock()
+        mock_response.status_code = 201
+        mock_response.json.return_value = {
+            "id": "repo123",
+            "url": "https://omlx.ai/benchmarks/repo123",
+        }
+        mock_to_thread = AsyncMock(return_value=mock_response)
+
+        with patch("asyncio.to_thread", mock_to_thread):
+            await _upload_to_omlx_ai(run, pool)
+
+        payload = mock_to_thread.await_args.kwargs["json"]
+        assert payload["model_repo"] == "mlx-community/Qwen3-30B-4bit"
+        assert payload["model_name"] == "Qwen3-30B-4bit"
+
+    def test_parse_upload_response_statuses(self):
+        from omlx.admin._bench_shared import parse_upload_response
+
+        created = MagicMock(status_code=201)
+        created.json.return_value = {"id": "a1", "url": "https://omlx.ai/b/a1"}
+        assert parse_upload_response(created) == (
+            True,
+            {"id": "a1", "url": "https://omlx.ai/b/a1"},
+        )
+
+        dup = MagicMock(status_code=409)
+        dup.json.return_value = {
+            "existing_id": "e1",
+            "existing_url": "https://omlx.ai/b/e1",
+        }
+        assert parse_upload_response(dup) == (
+            True,
+            {"id": "e1", "url": "https://omlx.ai/b/e1", "duplicate": True},
+        )
+
+        err = MagicMock(status_code=400, headers={}, text='{"error":"bad payload"}')
+        err.json.return_value = {"error": "bad payload"}
+        assert parse_upload_response(err) == (False, {"error": "bad payload"})
+

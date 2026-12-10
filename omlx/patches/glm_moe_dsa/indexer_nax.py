@@ -26,12 +26,12 @@ bf16-rounded head sum is returned as fp32 with -inf for masked keys.
 
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import Optional
 
 import mlx.core as mx
 
-from .._shared_metal import MPP_HEADER
-from .._shared_metal import nax_available as nax_indexer_available
+from .._shared_metal import MPP_HEADER, get_or_compile_kernel, nax_available
 
 # Rows per call: bounds the [rows, P] bf16 score buffer (256 MiB).
 _MAX_SCORE_ELEMENTS = 1 << 27
@@ -174,22 +174,25 @@ _SOURCE = """
     }
 """
 
-_KERNEL = None
+_KERNELS: dict[str, object] = {}
 _WM = 2
 _WN = 2
 
 
 def _kernel():
-    global _KERNEL
-    if _KERNEL is None:
-        _KERNEL = mx.fast.metal_kernel(
-            name="omlx_glm_dsa_indexer_scores_nax",
-            input_names=["q", "k", "w", "params"],
-            output_names=["out"],
-            header=MPP_HEADER,
-            source=_SOURCE,
-        )
-    return _KERNEL
+    return get_or_compile_kernel(
+        _KERNELS,
+        "omlx_glm_dsa_indexer_scores_nax",
+        ["q", "k", "w", "params"],
+        ["out"],
+        _SOURCE,
+        MPP_HEADER,
+    )
+
+
+@lru_cache(maxsize=1)
+def nax_indexer_available() -> bool:
+    return nax_available()
 
 
 def max_rows_per_call(pool_width: int) -> int:

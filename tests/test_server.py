@@ -861,6 +861,16 @@ class TestExceptionHandlers:
         assert response.headers["allow"] == "POST"
         assert response.json()["type"] == "error"
 
+    @pytest.mark.parametrize("stream", [False, True])
+    def test_completions_empty_prompt_list_returns_400(self, client, stream):
+        response = client.post(
+            "/v1/completions",
+            json={"model": "m", "prompt": [], "stream": stream},
+        )
+        assert response.status_code == 400
+        body = response.json()
+        assert body["error"]["param"] == "prompt"
+
     @pytest.mark.parametrize(
         ("exc", "status", "code"),
         [
@@ -1748,6 +1758,10 @@ class TestRequestBodySizeLimit:
         async def echo(payload: dict):
             return {"keys": len(payload)}
 
+        @small.post("/v1/messages")
+        async def messages(payload: dict):
+            return {"keys": len(payload)}
+
         return TestClient(small)
 
     def test_content_length_over_limit_is_rejected(self, client):
@@ -1755,37 +1769,88 @@ class TestRequestBodySizeLimit:
             "/echo", content=b"x" * 4096, headers={"content-type": "application/json"}
         )
         assert response.status_code == 413
-        assert response.json()["type"] == "error"
-        assert response.json()["error"]["type"] == "request_too_large"
+        body = response.json()
+        assert "type" not in body
+        assert body["error"]["type"] == "request_too_large"
+        assert body["error"]["param"] is None
+        assert body["error"]["code"] is None
+
+    def test_content_length_over_limit_uses_anthropic_envelope_on_messages(
+        self, client
+    ):
+        response = client.post(
+            "/v1/messages",
+            content=b"x" * 4096,
+            headers={"content-type": "application/json"},
+        )
+        assert response.status_code == 413
+        body = response.json()
+        assert body["type"] == "error"
+        assert body["error"]["type"] == "request_too_large"
 
     def test_content_length_under_limit_reaches_handler(self, client):
         response = client.post("/echo", json={"a": 1})
         assert response.status_code == 200
         assert response.json() == {"keys": 1}
 
-    def test_chunked_body_stops_at_the_limit(self):
+    @pytest.mark.parametrize(
+        ("path", "expect_anthropic"),
+        [("/echo", False), ("/v1/messages", True)],
+    )
+    def test_chunked_body_overflow_returns_413(self, path, expect_anthropic):
         chunks = [b"x" * 40 for _ in range(5)]
-        seen = []
+        sent = []
 
         async def receive():
             body = chunks.pop(0)
             return {"type": "http.request", "body": body, "more_body": bool(chunks)}
 
+        async def send(message):
+            sent.append(message)
+
         async def inner_app(scope, receive, send):
-            total = 0
             while True:
                 message = await receive()
-                if message["type"] == "http.disconnect":
+                if not message.get("more_body", False):
                     break
-                total += len(message["body"])
-                if not message["more_body"]:
-                    break
-            seen.append(total)
+
+        middleware = RequestBodySizeLimitMiddleware(inner_app, max_bytes=64)
+        scope = {"type": "http", "method": "POST", "path": path, "headers": []}
+        asyncio.run(middleware(scope, receive, send))
+
+        starts = [m for m in sent if m["type"] == "http.response.start"]
+        assert len(starts) == 1
+        assert starts[0]["status"] == 413
+        raw_body = b"".join(
+            m.get("body", b"") for m in sent if m["type"] == "http.response.body"
+        )
+        body = json.loads(raw_body)
+        assert ("type" in body) is expect_anthropic
+        assert body["error"]["type"] == "request_too_large"
+
+    def test_chunked_overflow_after_response_started_does_not_resend_headers(self):
+        chunks = [b"x" * 40, b"x" * 40]
+        sent = []
+
+        async def receive():
+            body = chunks.pop(0)
+            return {"type": "http.request", "body": body, "more_body": bool(chunks)}
+
+        async def send(message):
+            sent.append(message)
+
+        async def inner_app(scope, receive, send):
+            await receive()
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await receive()
 
         middleware = RequestBodySizeLimitMiddleware(inner_app, max_bytes=64)
         scope = {"type": "http", "method": "POST", "path": "/echo", "headers": []}
-        asyncio.run(middleware(scope, receive, None))
-        assert seen == [40]  # The chunk that crosses the limit is dropped.
+        asyncio.run(middleware(scope, receive, send))
+
+        starts = [m for m in sent if m["type"] == "http.response.start"]
+        assert len(starts) == 1
+        assert starts[0]["status"] == 200
 
     def test_limit_follows_raised_upload_limits(self, monkeypatch):
         settings = GlobalSettings()
@@ -2257,3 +2322,570 @@ def test_nonstream_recovery_reads_reasoning_the_prompt_opened():
     assert srv._nonstream_recovery_text(
         extraction, content, output, tok, tools, start_in_thinking=True
     ) == (None, False)
+
+
+@pytest.mark.parametrize(
+    "path", ["/v1/chat/completions", "/v1/messages", "/v1/responses"]
+)
+def test_nonstream_routes_detect_prompt_thinking_once_and_record_diffusion_durations(
+    monkeypatch, prepared_chat_engine, path
+):
+    engine = prepared_chat_engine
+    engine.is_diffusion_model = True
+    engine.preflight_chat = AsyncMock()
+    output = GenerationOutput(
+        text="Internal reasoning</think>Final answer.",
+        new_text="Internal reasoning</think>Final answer.",
+        prompt_tokens=100,
+        completion_tokens=50,
+        prompt_tps=200.0,
+        generation_tps=25.0,
+        finish_reason="stop",
+    )
+    engine.chat = AsyncMock(return_value=output)
+
+    pool = _mock_pool()
+    pool.preload_pinned_models = AsyncMock()
+    pool.check_ttl_expirations = AsyncMock()
+    pool.shutdown = AsyncMock()
+    pool.get_entry.return_value = None
+    state = ServerState()
+    state.engine_pool = pool
+    monkeypatch.setattr(srv, "_server_state", state)
+    monkeypatch.setattr(srv, "get_engine_for_model", AsyncMock(return_value=engine))
+    monkeypatch.setattr(srv, "resolve_model_id", lambda name: name)
+    monkeypatch.setattr(srv, "get_model_settings_for_request", lambda name: None)
+    monkeypatch.setattr(srv, "validate_context_window", MagicMock())
+    monkeypatch.setitem(
+        srv.app.dependency_overrides, srv.verify_inference_api_key, lambda: True
+    )
+
+    thinking_calls = []
+
+    def detect_prompt_thinking(eng, messages, kwargs):
+        thinking_calls.append((eng, messages, kwargs))
+        return True
+
+    monkeypatch.setattr(srv, "_chat_prompt_opens_thinking", detect_prompt_thinking)
+    metrics = MagicMock()
+    monkeypatch.setattr(srv, "get_server_metrics", lambda: metrics)
+
+    body = {"model": "test-model", "stream": False}
+    if path == "/v1/responses":
+        body.update(input="Hello", store=False)
+    else:
+        body.update(messages=[{"role": "user", "content": "Hello"}], max_tokens=16)
+
+    with TestClient(srv.app, raise_server_exceptions=False) as client:
+        response = client.post(path, json=body)
+
+    assert response.status_code == 200, response.text
+    assert len(thinking_calls) == 1
+    metrics.record_request_complete.assert_called_once()
+    recorded = metrics.record_request_complete.call_args.kwargs
+    assert recorded["prefill_duration"] == pytest.approx(0.5)
+    assert recorded["generation_duration"] == pytest.approx(2.0)
+
+    payload = response.json()
+    if path == "/v1/chat/completions":
+        msg = payload["choices"][0]["message"]
+        assert msg["content"] == "Final answer."
+        assert msg["reasoning_content"] == "Internal reasoning"
+    elif path == "/v1/messages":
+        blocks = {b["type"]: b for b in payload["content"]}
+        assert blocks["thinking"]["thinking"] == "Internal reasoning"
+        assert blocks["text"]["text"] == "Final answer."
+    else:
+        items = {item["type"]: item for item in payload["output"]}
+        assert items["reasoning"]["summary"][0]["text"] == "Internal reasoning"
+        assert items["message"]["content"][0]["text"] == "Final answer."
+
+
+def test_resolve_native_reasoning_handles_missing_and_none_entries(monkeypatch):
+    pool = _mock_pool()
+    pool.get_entry.return_value = None
+    state = ServerState()
+    state.engine_pool = pool
+    monkeypatch.setattr(srv, "_server_state", state)
+    engine = SimpleNamespace(model_type="llama")
+
+    assert srv._resolve_native_reasoning("test-model", engine) is False
+    pool.get_entry.assert_called_once_with("test-model")
+
+    pool.get_entry.reset_mock()
+    assert srv._resolve_native_reasoning(None, engine) is False
+    pool.get_entry.assert_not_called()
+
+    assert srv._resolve_native_reasoning("test-model", engine, entry=None) is False
+    pool.get_entry.assert_not_called()
+
+    qwen_entry = SimpleNamespace(
+        config_model_type="qwen3_5", preserve_thinking_default=True
+    )
+    assert srv._resolve_native_reasoning("test-model", engine, entry=qwen_entry) is True
+    pool.get_entry.assert_not_called()
+
+
+class _PromptOpenedLeadingOnlyTokenizer:
+    name_or_path = "Qwen/Qwen3-8B"
+    think_start = "<think>"
+    think_end = "</think>"
+    think_start_id = 999
+    think_end_id = 998
+    unk_token_id = -1
+    tool_call_start = "<tool_call>"
+    tool_call_end = "</tool_call>"
+
+    def convert_tokens_to_ids(self, token: str):
+        if token == self.think_start:
+            return self.think_start_id
+        if token == self.think_end:
+            return self.think_end_id
+        return self.unk_token_id
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        ids = [101]
+        if text.rstrip().endswith(self.think_start):
+            ids.append(self.think_start_id)
+        return ids
+
+    def apply_chat_template(
+        self, messages: list[dict], tokenize: bool = False, **kwargs
+    ) -> str:
+        return "user: Hi\nassistant:<think>"
+
+
+class _StreamingPromptThinkingEngine:
+    def __init__(self, outputs: list[GenerationOutput]):
+        self.tokenizer = _PromptOpenedLeadingOnlyTokenizer()
+        self._outputs = outputs
+
+    async def stream_chat(self, messages, **kwargs):
+        for out in self._outputs:
+            yield out
+
+
+def test_resolve_stream_terminal_tool_calls_prompt_opened_discarded_tool_and_length():
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                },
+            },
+        }
+    ]
+    engine = _StreamingPromptThinkingEngine([])
+    discarded_text = (
+        'Maybe call <tool_call>{"name": "delete_everything", "arguments": {"confirm": true}}</tool_call> '
+        "No, better not.</think>Here is the safe answer."
+    )
+    last_stop = GenerationOutput(text=discarded_text, finish_reason="stop")
+
+    (
+        cleaned_text,
+        tool_calls,
+        tool_failure,
+        parse_errors,
+        cleaned_thinking,
+        regular_content,
+    ) = srv._resolve_stream_terminal_tool_calls(
+        engine,
+        last_stop,
+        discarded_text,
+        tools,
+        leading_only=True,
+        start_in_thinking=True,
+    )
+    assert not tool_calls
+    assert tool_failure is None
+    assert parse_errors == ()
+    assert cleaned_text == "Here is the safe answer."
+    assert regular_content == "Here is the safe answer."
+    assert "Here is the safe answer." not in cleaned_thinking
+    assert "<tool_call>" not in cleaned_thinking
+
+    truncated_text = "Still thinking through the steps before closing"
+    last_length = GenerationOutput(text=truncated_text, finish_reason="length")
+    (
+        trunc_text,
+        trunc_tools,
+        trunc_failure,
+        trunc_errors,
+        trunc_thinking,
+        trunc_regular,
+    ) = srv._resolve_stream_terminal_tool_calls(
+        engine,
+        last_length,
+        truncated_text,
+        tools,
+        leading_only=True,
+        start_in_thinking=True,
+    )
+    assert not trunc_tools
+    assert trunc_failure is None
+    assert trunc_errors == ()
+    assert trunc_text == ""
+    assert trunc_regular == ""
+    assert trunc_thinking == truncated_text
+
+
+def _parse_sse_json_events(chunks: list[str]) -> list[dict]:
+    parsed = []
+    for chunk in chunks:
+        for line in chunk.splitlines():
+            if line.startswith("data: "):
+                body = line[6:].strip()
+                if body and body != "[DONE]":
+                    parsed.append(json.loads(body))
+    return parsed
+
+
+@pytest.mark.asyncio
+async def test_stream_chat_completion_prompt_opened_thinking_finalization():
+    from omlx.api.openai_models import ChatCompletionRequest, Message
+
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                },
+            },
+        }
+    ]
+    discarded_reasoning = (
+        'Maybe call <tool_call>{"name": "delete_everything", "arguments": {"confirm": true}}</tool_call> '
+        "No, skip it."
+    )
+    full_text = f"{discarded_reasoning}</think>Here is the safe answer."
+    engine = _StreamingPromptThinkingEngine(
+        [
+            GenerationOutput(
+                text=discarded_reasoning,
+                new_text=discarded_reasoning,
+                completion_tokens=10,
+                finished=False,
+            ),
+            GenerationOutput(
+                text=full_text,
+                new_text="</think>Here is the safe answer.",
+                completion_tokens=16,
+                finished=True,
+                finish_reason="stop",
+            ),
+        ]
+    )
+    request = ChatCompletionRequest(
+        model="Qwen/Qwen3-8B",
+        messages=[Message(role="user", content="Hi")],
+        stream=True,
+        tools=tools,
+    )
+    chunks = [
+        chunk
+        async for chunk in srv.stream_chat_completion(
+            engine,
+            [{"role": "user", "content": "Hi"}],
+            request,
+            tools=tools,
+            response_id="cc-think-1",
+        )
+    ]
+    events = _parse_sse_json_events(chunks)
+    assert not any("error" in ev for ev in events)
+    tool_deltas = [
+        ev["choices"][0]["delta"]["tool_calls"]
+        for ev in events
+        if ev.get("choices") and ev["choices"][0].get("delta", {}).get("tool_calls")
+    ]
+    reasoning = "".join(
+        ev["choices"][0]["delta"].get("reasoning_content") or ""
+        for ev in events
+        if ev.get("choices")
+    )
+    content = "".join(
+        ev["choices"][0]["delta"].get("content") or ""
+        for ev in events
+        if ev.get("choices")
+    )
+    assert tool_deltas == []
+    assert content == "Here is the safe answer."
+    assert "No, skip it." in reasoning
+    assert "<tool_call>" not in content
+
+    truncated = "Still analyzing the problem before finishing"
+    trunc_engine = _StreamingPromptThinkingEngine(
+        [
+            GenerationOutput(
+                text=truncated,
+                new_text=truncated,
+                completion_tokens=8,
+                finished=True,
+                finish_reason="length",
+            )
+        ]
+    )
+    trunc_chunks = [
+        chunk
+        async for chunk in srv.stream_chat_completion(
+            trunc_engine,
+            [{"role": "user", "content": "Hi"}],
+            request,
+            tools=tools,
+            response_id="cc-think-2",
+        )
+    ]
+    trunc_events = _parse_sse_json_events(trunc_chunks)
+    trunc_reasoning = "".join(
+        ev["choices"][0]["delta"].get("reasoning_content") or ""
+        for ev in trunc_events
+        if ev.get("choices")
+    )
+    trunc_content = "".join(
+        ev["choices"][0]["delta"].get("content") or ""
+        for ev in trunc_events
+        if ev.get("choices")
+    )
+    assert trunc_reasoning == truncated
+    assert trunc_content == ""
+    assert trunc_events[-1]["choices"][0]["finish_reason"] == "length"
+
+
+@pytest.mark.asyncio
+async def test_stream_anthropic_messages_prompt_opened_thinking_finalization():
+    from omlx.api.anthropic_models import AnthropicMessage, MessagesRequest
+
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                },
+            },
+        }
+    ]
+    discarded_reasoning = (
+        'Maybe call <tool_call>{"name": "delete_everything", "arguments": {"confirm": true}}</tool_call> '
+        "No, skip it."
+    )
+    full_text = f"{discarded_reasoning}</think>Here is the safe answer."
+    engine = _StreamingPromptThinkingEngine(
+        [
+            GenerationOutput(
+                text=discarded_reasoning,
+                new_text=discarded_reasoning,
+                completion_tokens=10,
+                finished=False,
+            ),
+            GenerationOutput(
+                text=full_text,
+                new_text="</think>Here is the safe answer.",
+                completion_tokens=16,
+                finished=True,
+                finish_reason="stop",
+            ),
+        ]
+    )
+    request = MessagesRequest(
+        model="Qwen/Qwen3-8B",
+        max_tokens=256,
+        messages=[AnthropicMessage(role="user", content="Hi")],
+        stream=True,
+    )
+    chunks = [
+        chunk
+        async for chunk in srv.stream_anthropic_messages(
+            engine,
+            [{"role": "user", "content": "Hi"}],
+            request,
+            tools=tools,
+        )
+    ]
+    events = _parse_sse_json_events(chunks)
+    assert not any(ev.get("type") == "error" for ev in events)
+    tool_blocks = [
+        ev
+        for ev in events
+        if ev.get("type") == "content_block_start"
+        and ev.get("content_block", {}).get("type") == "tool_use"
+    ]
+    thinking = "".join(
+        ev["delta"].get("thinking", "")
+        for ev in events
+        if ev.get("type") == "content_block_delta"
+        and ev.get("delta", {}).get("type") == "thinking_delta"
+    )
+    text = "".join(
+        ev["delta"].get("text", "")
+        for ev in events
+        if ev.get("type") == "content_block_delta"
+        and ev.get("delta", {}).get("type") == "text_delta"
+    )
+    assert tool_blocks == []
+    assert text == "Here is the safe answer."
+    assert "No, skip it." in thinking
+    assert "<tool_call>" not in text
+
+    truncated = "Still analyzing the problem before finishing"
+    trunc_engine = _StreamingPromptThinkingEngine(
+        [
+            GenerationOutput(
+                text=truncated,
+                new_text=truncated,
+                completion_tokens=8,
+                finished=True,
+                finish_reason="length",
+            )
+        ]
+    )
+    trunc_chunks = [
+        chunk
+        async for chunk in srv.stream_anthropic_messages(
+            trunc_engine,
+            [{"role": "user", "content": "Hi"}],
+            request,
+            tools=tools,
+        )
+    ]
+    trunc_events = _parse_sse_json_events(trunc_chunks)
+    trunc_thinking = "".join(
+        ev["delta"].get("thinking", "")
+        for ev in trunc_events
+        if ev.get("type") == "content_block_delta"
+        and ev.get("delta", {}).get("type") == "thinking_delta"
+    )
+    trunc_text = "".join(
+        ev["delta"].get("text", "")
+        for ev in trunc_events
+        if ev.get("type") == "content_block_delta"
+        and ev.get("delta", {}).get("type") == "text_delta"
+    )
+    assert trunc_thinking == truncated
+    assert trunc_text == ""
+    message_delta = next(
+        ev for ev in trunc_events if ev.get("type") == "message_delta"
+    )
+    assert message_delta["delta"]["stop_reason"] == "max_tokens"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_tools", [True, False])
+async def test_stream_responses_api_prompt_opened_thinking_finalization(with_tools):
+    from omlx.api.responses_models import ResponsesRequest
+
+    tools = (
+        [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                    },
+                },
+            }
+        ]
+        if with_tools
+        else None
+    )
+    discarded_reasoning = (
+        'Maybe call <tool_call>{"name": "delete_everything", "arguments": {"confirm": true}}</tool_call> '
+        "No, skip it."
+    )
+    full_text = f"{discarded_reasoning}</think>Here is the safe answer."
+    engine = _StreamingPromptThinkingEngine(
+        [
+            GenerationOutput(
+                text=discarded_reasoning,
+                new_text=discarded_reasoning,
+                completion_tokens=10,
+                finished=False,
+            ),
+            GenerationOutput(
+                text=full_text,
+                new_text="</think>Here is the safe answer.",
+                completion_tokens=16,
+                finished=True,
+                finish_reason="stop",
+            ),
+        ]
+    )
+    request = ResponsesRequest(model="Qwen/Qwen3-8B", input="Hi", stream=True)
+    call_kwargs = {"store_response": False, "max_tokens": 256}
+    if tools is not None:
+        call_kwargs["tools"] = tools
+
+    chunks = [
+        chunk
+        async for chunk in srv.stream_responses_api(
+            engine,
+            [{"role": "user", "content": "Hi"}],
+            request,
+            **call_kwargs,
+        )
+    ]
+    events = _parse_sse_json_events(chunks)
+    fn_calls = [
+        ev
+        for ev in events
+        if ev.get("type") == "response.output_item.added"
+        and ev.get("item", {}).get("type") == "function_call"
+    ]
+    reasoning = "".join(
+        ev.get("delta", "")
+        for ev in events
+        if ev.get("type") == "response.reasoning_summary_text.delta"
+    )
+    done_text = next(
+        ev["text"] for ev in events if ev.get("type") == "response.output_text.done"
+    )
+    assert fn_calls == []
+    assert done_text == "Here is the safe answer."
+    assert "No, skip it." in reasoning
+    assert "<tool_call>" not in done_text
+
+    truncated = "Still analyzing the problem before finishing"
+    trunc_engine = _StreamingPromptThinkingEngine(
+        [
+            GenerationOutput(
+                text=truncated,
+                new_text=truncated,
+                completion_tokens=8,
+                finished=True,
+                finish_reason="length",
+            )
+        ]
+    )
+    trunc_chunks = [
+        chunk
+        async for chunk in srv.stream_responses_api(
+            trunc_engine,
+            [{"role": "user", "content": "Hi"}],
+            request,
+            **call_kwargs,
+        )
+    ]
+    trunc_events = _parse_sse_json_events(trunc_chunks)
+    trunc_reasoning = "".join(
+        ev.get("delta", "")
+        for ev in trunc_events
+        if ev.get("type") == "response.reasoning_summary_text.delta"
+    )
+    trunc_done_text = next(
+        ev["text"]
+        for ev in trunc_events
+        if ev.get("type") == "response.output_text.done"
+    )
+    assert trunc_reasoning == truncated
+    assert trunc_done_text == ""

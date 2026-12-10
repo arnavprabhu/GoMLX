@@ -344,6 +344,10 @@ final class OMLXClient: ObservableObject {
         ])
     }
 
+    func getHFRecommendations() async throws -> HFRecommendationsResponse {
+        try await request("GET", path: AdminAPI.hfRecommendations, body: nil, timeout: 60)
+    }
+
     /// Search HF Hub for repos matching a free-text query. Same endpoint the
     /// browser admin panel uses for its model picker (dashboard.js:3879).
     /// Defaults match the JS caller: trending sort, MLX-only filter, cap 20
@@ -483,16 +487,29 @@ final class OMLXClient: ObservableObject {
     }
 
     /// Server-side precise estimate of effective bpw + output size for a
-    /// given source model at the chosen oQ level. Result is cheap (no
-    /// quantization happens); the screen debounces calls at ~300 ms.
+    /// given source model at the chosen oQ level or GoMLX SymBlock preset.
+    /// Result is cheap (no quantization happens); the screen debounces calls at ~300 ms.
     func estimateOQ(
         modelPath: String,
         oqLevel: Double,
+        quantFormat: String = "oq",
+        symPreset: String = "w6s",
+        symQuantizeExperts: Bool = false,
+        symIncludeQuantized: Bool = false,
         preserveMtp: Bool = false,
         preserveNgramTable: Bool = false,
         textOnly: Bool = false,
         dtype: String = "bfloat16"
     ) async throws -> OQEstimateResponse {
+        if quantFormat == "gomlx_sym" {
+            return try await get(AdminAPI.oqEstimate, query: [
+                URLQueryItem(name: "model_path", value: modelPath),
+                URLQueryItem(name: "quant_format", value: quantFormat),
+                URLQueryItem(name: "sym_preset", value: symPreset),
+                URLQueryItem(name: "sym_quantize_experts", value: symQuantizeExperts ? "true" : "false"),
+                URLQueryItem(name: "sym_include_quantized", value: symIncludeQuantized ? "true" : "false"),
+            ])
+        }
         // `oq_level` accepts ints and fractional levels. Send it without a
         // trailing `.0` so the server parses an int when the user picked one.
         let levelStr: String = (oqLevel.rounded() == oqLevel)
@@ -500,6 +517,7 @@ final class OMLXClient: ObservableObject {
             : String(oqLevel)
         return try await get(AdminAPI.oqEstimate, query: [
             URLQueryItem(name: "model_path", value: modelPath),
+            URLQueryItem(name: "quant_format", value: quantFormat),
             URLQueryItem(name: "oq_level", value: levelStr),
             URLQueryItem(name: "preserve_mtp", value: preserveMtp ? "true" : "false"),
             URLQueryItem(name: "preserve_ngram_table", value: preserveNgramTable ? "true" : "false"),

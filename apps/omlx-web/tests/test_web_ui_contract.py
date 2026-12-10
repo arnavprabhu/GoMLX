@@ -120,6 +120,42 @@ class TestProtectedPages:
         resp = client.get("/admin/chat", headers=HTML)
         assert resp.status_code == 200
         assert f'const serverApiKey = "{MAIN_KEY}";' in resp.text
+        assert "const apiKeyConfigured = true;" in resp.text
+        assert "const keylessAllowed = false;" in resp.text
+
+    def test_chat_keyless_loopback_without_api_key(self, web, monkeypatch):
+        client, settings = web
+        settings.auth.api_key = None
+        settings.auth.skip_api_key_verification = True
+        monkeypatch.setattr(server._server_state, "api_key", None)
+        resp = client.get("http://127.0.0.1:8000/admin/chat", headers=HTML)
+        assert resp.status_code == 200
+        assert 'const serverApiKey = "";' in resp.text
+        assert "const apiKeyConfigured = false;" in resp.text
+        assert "const keylessAllowed = true;" in resp.text
+
+    def test_chat_keyless_loopback_with_skip_verification(self, web):
+        client, settings = web
+        settings.auth.skip_api_key_verification = True
+        resp = client.get("http://127.0.0.1:8000/admin/chat", headers=HTML)
+        assert resp.status_code == 200
+        assert f'const serverApiKey = "{MAIN_KEY}";' in resp.text
+        assert "const apiKeyConfigured = true;" in resp.text
+        assert "const keylessAllowed = true;" in resp.text
+
+    def test_chat_non_loopback_disables_keyless(self, web, monkeypatch):
+        client, settings = web
+        settings.auth.skip_api_key_verification = True
+        monkeypatch.setattr(server._server_state, "bind_host", "0.0.0.0")
+        _login(client)
+        resp = client.get("/admin/chat", headers=HTML)
+        assert resp.status_code == 200
+        assert "const apiKeyConfigured = true;" in resp.text
+        assert "const keylessAllowed = false;" in resp.text
+
+    def test_web_ui_host_wires_accepts_keyless_api(self):
+        assert webui._host is not None
+        assert webui._host.accepts_keyless_api is server._accepts_requests_without_key
 
     def test_language_change_applies_to_next_render(self, web):
         client, _ = web
@@ -134,6 +170,39 @@ class TestProtectedPages:
             client.post("/admin/api/global-settings", json={"ui_language": "en"})
         page = client.get("/admin/dashboard", headers=HTML).text
         assert '<html lang="en">' in page
+
+    @pytest.mark.parametrize(
+        "bad_lang", ["../en", "../../etc/passwd", "unknown", "", "EN", "en "]
+    )
+    def test_invalid_ui_language_rejected_with_400(self, web, bad_lang):
+        client, settings = web
+        _login(client)
+        resp = client.post(
+            "/admin/api/global-settings", json={"ui_language": bad_lang}
+        )
+        assert resp.status_code == 400
+        assert settings.ui.language == "en"
+
+    def test_login_page_escapes_html_in_locale_json(self, web, monkeypatch):
+        client, _ = web
+        payload = "</script><script>alert(1)</script>"
+        monkeypatch.setitem(
+            webui.templates.env.globals,
+            "locale_data",
+            {"app.title": payload},
+        )
+        monkeypatch.setitem(webui.templates.env.globals, "current_lang", "en")
+        resp = client.get("/admin", headers=HTML)
+        assert resp.status_code == 200
+        assert payload not in resp.text
+        assert r"\u003c/script\u003e\u003cscript\u003ealert(1)\u003c/script\u003e" in resp.text
+
+    def test_supported_locales_match_bundled_files_and_settings(self):
+        from omlx.settings import SUPPORTED_UI_LANGUAGES
+
+        bundled = {p.stem for p in webui._i18n_dir.glob("*.json")}
+        assert webui.SUPPORTED_LOCALES == bundled
+        assert SUPPORTED_UI_LANGUAGES == bundled
 
 
 class TestStaticFiles:

@@ -9,11 +9,13 @@ import pytest
 
 from omlx.model_profiles import filter_profile_fields, rename_legacy_fields
 from omlx.model_settings import (
+    PROFILES_VERSION,
     SETTINGS_VERSION,
     ModelSettings,
     ModelSettingsManager,
     a8_prefill_on,
     ced_prefill_on,
+    dflash_draft_quant_on,
     resolve_lora_conflicts,
     resolve_qwen35_prefill_conflicts,
     resolve_vlm_mtp_conflicts,
@@ -1076,6 +1078,51 @@ def test_ui_default_mtp_depth_loads_as_the_model_default(tmp_path, version, expe
     assert template.get("mtp_adaptive_max_depth") == expected
 
 
+@pytest.mark.parametrize(
+    ("version", "expected"), [(3, None), (SETTINGS_VERSION, False)]
+)
+def test_older_files_lose_the_dflash_values_the_ui_wrote(tmp_path, version, expected):
+    retired = {
+        "dflash_draft_quant_weight_bits": 8,
+        "dflash_draft_quant_group_size": 32,
+        "dflash_draft_window_size": 1024,
+        "dflash_block_size": 8,
+        "dflash_verify_mode": "dflash",
+    }
+    off = {"dflash_draft_quant_enabled": False, **retired}
+    models = {"m": off, "on": {"dflash_draft_quant_enabled": True}}
+    (tmp_path / "model_settings.json").write_text(
+        json.dumps({"version": version, "models": models})
+    )
+    record = {
+        "name": "p",
+        "display_name": "P",
+        "created_at": "2026-06-01T00:00:00+00:00",
+        "updated_at": "2026-06-01T00:00:00+00:00",
+        "settings": dict(off),
+    }
+    store_version = 2 if version < SETTINGS_VERSION else PROFILES_VERSION
+    (tmp_path / "model_profiles.json").write_text(
+        json.dumps({"version": store_version, "profiles": {"m": {"p": record}}})
+    )
+    (tmp_path / "global_templates.json").write_text(
+        json.dumps({"version": store_version, "templates": {"t": record}})
+    )
+
+    manager = ModelSettingsManager(tmp_path)
+    assert manager.get_settings("m").dflash_draft_quant_enabled is expected
+    assert dflash_draft_quant_on(manager.get_settings("m")) is (expected is None)
+    assert manager.get_settings("on").dflash_draft_quant_enabled is True
+    profile = manager.get_profile("m", "p")["settings"]
+    assert profile.get("dflash_draft_quant_enabled") is expected
+    template = manager.get_template("t")["settings"]
+    assert template.get("dflash_draft_quant_enabled") is expected
+    kept = retired if version == SETTINGS_VERSION else dict.fromkeys(retired)
+    stored = vars(manager.get_settings("m"))
+    for values in (stored, profile, template):
+        assert {field: values.get(field) for field in retired} == kept
+
+
 def test_oq_a8_exposes_no_kernel_choice():
     """There is one kernel, so there is nothing for a user to pick.
 
@@ -1127,3 +1174,81 @@ def test_oq_a8_is_a_model_specific_profile_field():
     for name in ("a8_prefill_enabled", "a8_prefill_min_tokens"):
         assert name in MODEL_SPECIFIC_PROFILE_FIELDS
         assert name not in UNIVERSAL_FIELDS_SET
+
+
+def test_reads_do_not_block_during_os_fsync(tmp_path, monkeypatch):
+    """get_settings and get_settings_for_request must not block while fsync runs."""
+    import os
+    import threading
+
+    mgr = ModelSettingsManager(tmp_path)
+    mgr.set_settings("m1", ModelSettings(temperature=0.5))
+
+    in_fsync = threading.Event()
+    release_fsync = threading.Event()
+    real_fsync = os.fsync
+
+    def gated_fsync(fd):
+        in_fsync.set()
+        assert release_fsync.wait(timeout=5.0), "test timed out waiting to release fsync"
+        return real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", gated_fsync)
+
+    writer_error = []
+
+    def writer():
+        try:
+            mgr.set_settings("m1", ModelSettings(temperature=0.9))
+        except Exception as exc:
+            writer_error.append(exc)
+
+    thread = threading.Thread(target=writer)
+    thread.start()
+    try:
+        assert in_fsync.wait(timeout=2.0), "writer did not reach os.fsync"
+        # Both read paths must return immediately without waiting on fsync.
+        s1 = mgr.get_settings("m1")
+        s2 = mgr.get_settings_for_request("m1")
+        assert s1.temperature == 0.9
+        assert s2.temperature == 0.9
+    finally:
+        release_fsync.set()
+        thread.join(timeout=5.0)
+
+    assert not writer_error
+    reloaded = ModelSettingsManager(tmp_path)
+    assert reloaded.get_settings("m1").temperature == 0.9
+
+
+def test_concurrent_set_settings_persist_latest_state_atomically(tmp_path):
+    """Concurrent writers must never corrupt settings.json or reorder snapshots."""
+    import json
+    import threading
+
+    mgr = ModelSettingsManager(tmp_path)
+    errors = []
+
+    def worker(worker_id: int):
+        try:
+            for step in range(15):
+                mgr.set_settings(
+                    f"model-{worker_id}",
+                    ModelSettings(max_tokens=100 + worker_id * 100 + step),
+                )
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15.0)
+
+    assert not errors
+    raw = json.loads(mgr.settings_file.read_text(encoding="utf-8"))
+    for worker_id in range(4):
+        expected_max_tokens = 100 + worker_id * 100 + 14
+        assert raw["models"][f"model-{worker_id}"]["max_tokens"] == expected_max_tokens
+        assert mgr.get_settings(f"model-{worker_id}").max_tokens == expected_max_tokens
+

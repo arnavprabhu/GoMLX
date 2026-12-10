@@ -36,14 +36,20 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from ..custom_kernels import nax_skinny_qmm
-from ._shared_metal import MLX_UTILS_HEADERS, MPP_HEADER, nax_available, read_mlx_headers
+from ._shared_metal import (
+    MLX_UTILS_HEADERS,
+    MPP_HEADER,
+    get_or_compile_kernel,
+    nax_available,
+    read_mlx_headers,
+)
 from .qwen35_verify_qmm import _is_armed as _verify_armed
 
 logger = logging.getLogger(__name__)
 
 TILE_N = 128
 _SMALL_ROWS = 8
-_KERNELS: dict = {}
+_KERNELS: dict[str, object] = {}
 
 _SMALL_SOURCE = """
     // A threadgroup owns one TILE_N-column tile. Its PARTS partitions of SG
@@ -312,34 +318,38 @@ def _steel_header() -> str:
 
 
 def _kernels():
-    if not _KERNELS:
-        _KERNELS["small"] = mx.fast.metal_kernel(
-            name="omlx_qwen35_packed_small",
-            input_names=["x", "w", "sc", "bi"],
-            output_names=["y"],
-            header=MPP_HEADER,
-            source=_SMALL_SOURCE,
-        )
-        _KERNELS["matvec"] = mx.fast.metal_kernel(
-            name="omlx_qwen35_packed_matvec",
-            input_names=["x", "w", "sc", "bi"],
-            output_names=["y"],
-            source=_MATVEC_SOURCE,
-        )
-        _KERNELS["reduce"] = mx.fast.metal_kernel(
-            name="omlx_qwen35_packed_reduce",
-            input_names=["p"],
-            output_names=["out"],
-            source=_REDUCE_SOURCE,
-        )
-        _KERNELS["gemm"] = mx.fast.metal_kernel(
-            name="omlx_qwen35_packed_gemm",
-            input_names=["x", "w", "sc", "bi"],
-            output_names=["y"],
-            header=_steel_header(),
-            source=_GEMM_SOURCE,
-        )
-    return _KERNELS
+    return {
+        "small": get_or_compile_kernel(
+            _KERNELS,
+            "omlx_qwen35_packed_small",
+            ["x", "w", "sc", "bi"],
+            ["y"],
+            _SMALL_SOURCE,
+            MPP_HEADER,
+        ),
+        "matvec": get_or_compile_kernel(
+            _KERNELS,
+            "omlx_qwen35_packed_matvec",
+            ["x", "w", "sc", "bi"],
+            ["y"],
+            _MATVEC_SOURCE,
+        ),
+        "reduce": get_or_compile_kernel(
+            _KERNELS,
+            "omlx_qwen35_packed_reduce",
+            ["p"],
+            ["out"],
+            _REDUCE_SOURCE,
+        ),
+        "gemm": get_or_compile_kernel(
+            _KERNELS,
+            "omlx_qwen35_packed_gemm",
+            ["x", "w", "sc", "bi"],
+            ["y"],
+            _GEMM_SOURCE,
+            _steel_header(),
+        ),
+    }
 
 
 # Target threadgroup count for the small-row kernels. In a dependent layer

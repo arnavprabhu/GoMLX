@@ -17,14 +17,17 @@ struct IntegrationsScreen: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            ErrorBanner(
+                message: vm.lastError,
+                onRetry: { Task { await vm.load(client: services.client) } },
+                onDismiss: { vm.lastError = nil }
+            )
             ExternalEnginesSection(vm: vm, client: services.client)
             TransformersEngineSection(vm: vm, client: services.client)
             MarkItDownSection(vm: vm, client: services.client)
             WebSearchSection(vm: vm, client: services.client)
             ApplicationsSection(vm: vm, client: services.client)
             MCPSection(vm: vm, client: services.client)
-
-            FooterBar(error: vm.lastError)
         }
         .task { await vm.load(client: services.client) }
     }

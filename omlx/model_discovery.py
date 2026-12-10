@@ -25,8 +25,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from transformers.utils.chat_template_utils import render_jinja_template
-
 from . import gguf
 from .model_settings import QWEN4_EXP_MODEL_TYPES
 from .patches.inkling2 import INKLING2_MODEL_TYPES
@@ -384,9 +382,37 @@ def _build_audio_detection_sets():
         return _stt, _tts, _sts
 
 
-AUDIO_STT_MODEL_TYPES, AUDIO_TTS_MODEL_TYPES, AUDIO_STS_MODEL_TYPES = (
-    _build_audio_detection_sets()
+_AUDIO_DETECTION_SET_NAMES = (
+    "AUDIO_STT_MODEL_TYPES",
+    "AUDIO_TTS_MODEL_TYPES",
+    "AUDIO_STS_MODEL_TYPES",
 )
+
+
+def _get_audio_detection_sets() -> tuple[set[str], set[str], set[str]]:
+    g = globals()
+    if all(name in g for name in _AUDIO_DETECTION_SET_NAMES):
+        return (
+            g["AUDIO_STT_MODEL_TYPES"],
+            g["AUDIO_TTS_MODEL_TYPES"],
+            g["AUDIO_STS_MODEL_TYPES"],
+        )
+    stt, tts, sts = _build_audio_detection_sets()
+    g.setdefault("AUDIO_STT_MODEL_TYPES", stt)
+    g.setdefault("AUDIO_TTS_MODEL_TYPES", tts)
+    g.setdefault("AUDIO_STS_MODEL_TYPES", sts)
+    return (
+        g["AUDIO_STT_MODEL_TYPES"],
+        g["AUDIO_TTS_MODEL_TYPES"],
+        g["AUDIO_STS_MODEL_TYPES"],
+    )
+
+
+def __getattr__(name: str) -> Any:
+    if name in _AUDIO_DETECTION_SET_NAMES:
+        _get_audio_detection_sets()
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 # Architecture-based detection — these are checked before model_type and
 # are always static because architecture strings are stable identifiers.
@@ -453,6 +479,7 @@ class DiscoveredModel:
     is_helper: bool = False  # Speculative-decoding drafter (dFlash/Assistant/MTP)
     model_format: str | None = None  # "gguf": served by an external engine only
     source_path: str | None = None  # The GGUF file a generated folder links to
+    sym_block: dict[str, Any] | None = None  # GoMLX SymBlock quantization metadata
 
 
 @dataclass(frozen=True)
@@ -923,11 +950,12 @@ def detect_model_type(model_path: Path, *, config: Any = _MISSING) -> ModelType:
     # model_type check (dynamically loaded from mlx-audio when available).
     # Check TTS before STT because some model_type values (e.g. "vibevoice")
     # appear in both sets — TTS is the more common category for these.
-    if normalized_type in AUDIO_TTS_MODEL_TYPES or model_type in AUDIO_TTS_MODEL_TYPES:
+    audio_stt_types, audio_tts_types, audio_sts_types = _get_audio_detection_sets()
+    if normalized_type in audio_tts_types or model_type in audio_tts_types:
         return "audio_tts"
-    if normalized_type in AUDIO_STT_MODEL_TYPES or model_type in AUDIO_STT_MODEL_TYPES:
+    if normalized_type in audio_stt_types or model_type in audio_stt_types:
         return "audio_stt"
-    if normalized_type in AUDIO_STS_MODEL_TYPES or model_type in AUDIO_STS_MODEL_TYPES:
+    if normalized_type in audio_sts_types or model_type in audio_sts_types:
         return "audio_sts"
     # mlx-audio LFM STS may use an "lfm*" model_type without a known architecture
     # string yet. Liquid LFM *text* checkpoints share that prefix — disambiguate
@@ -1009,7 +1037,12 @@ def detect_thinking_default(
 
 
 def _render_generation_prompt(template_text: str, **kwargs) -> str:
-    rendered, _ = render_jinja_template(
+    render_fn = globals().get("render_jinja_template")
+    if render_fn is None:
+        from transformers.utils.chat_template_utils import (
+            render_jinja_template as render_fn,
+        )
+    rendered, _ = render_fn(
         conversations=[[{"role": "user", "content": "Hello"}]],
         chat_template=template_text,
         add_generation_prompt=True,
@@ -1753,6 +1786,30 @@ def is_gomlx_sym_block_int_config(config: dict) -> bool:
     return isinstance(qcfg, dict) and str(qcfg.get("quant_method") or "").lower() == "gomlx_sym_block_int"
 
 
+def extract_gomlx_sym_block_metadata(config: dict) -> dict[str, Any] | None:
+    """Extract compact GoMLX SymBlock preset and kernel metadata from config.json."""
+    if not isinstance(config, dict) or not is_gomlx_sym_block_int_config(config):
+        return None
+    qcfg = config["quantization_config"]
+    raw_preset = qcfg.get("preset")
+    preset = (
+        str(raw_preset).strip()
+        if raw_preset is not None and str(raw_preset).strip()
+        else None
+    )
+    raw_gs = qcfg.get("group_size")
+    group_size = (
+        raw_gs
+        if isinstance(raw_gs, int) and not isinstance(raw_gs, bool) and raw_gs > 0
+        else 128
+    )
+    return {
+        "preset": preset,
+        "hadamard": bool(qcfg.get("hadamard", False)),
+        "group_size": group_size,
+    }
+
+
 def _is_hf_cache_mlx_compatible(model_dir: Path, source_repo_id: str) -> bool:
     """Heuristic for HF cache entries that can be loaded without conversion."""
     if not _is_model_dir(model_dir):
@@ -1985,6 +2042,7 @@ def _register_model(
             source_type=source_type,
             source_repo_id=source_repo_id,
             is_helper=is_helper,
+            sym_block=extract_gomlx_sym_block_metadata(_config),
         )
 
         size_gb = estimated_size / (1024**3)

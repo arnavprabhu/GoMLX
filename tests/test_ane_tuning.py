@@ -1162,3 +1162,45 @@ async def test_cancelled_tuning_stays_active_until_unload_finishes(monkeypatch):
         await asyncio.wait_for(run.task, 5)
     assert run.status == "cancelled"
     assert ane_tuning.get_active_run() is None
+
+
+def test_cleanup_old_runs_evicts_stale_finished_and_keeps_active_and_recent():
+    import time
+
+    now = time.time()
+    stale_done = ane_tuning.ANETuningRun(
+        tuning_id="stale-done",
+        request=ane_tuning.ANETuningRequest(model_id="qwen"),
+        status="completed",
+        created_at=now - 7200.0,
+    )
+    stale_err = ane_tuning.ANETuningRun(
+        tuning_id="stale-err",
+        request=ane_tuning.ANETuningRequest(model_id="qwen"),
+        status="error",
+        created_at=now - 5000.0,
+    )
+    stale_running = ane_tuning.ANETuningRun(
+        tuning_id="stale-running",
+        request=ane_tuning.ANETuningRequest(model_id="qwen"),
+        status="running",
+        created_at=now - 7200.0,
+    )
+    recent_done = ane_tuning.ANETuningRun(
+        tuning_id="recent-done",
+        request=ane_tuning.ANETuningRequest(model_id="qwen"),
+        status="cancelled",
+        created_at=now - 60.0,
+    )
+    ane_tuning._runs.clear()
+    try:
+        for r in (stale_done, stale_err, stale_running, recent_done):
+            ane_tuning._runs[r.tuning_id] = r
+
+        ane_tuning.cleanup_old_runs(max_age_seconds=3600.0)
+
+        assert set(ane_tuning._runs) == {"stale-running", "recent-done"}
+        assert ane_tuning.get_active_run() is stale_running
+    finally:
+        ane_tuning._runs.clear()
+

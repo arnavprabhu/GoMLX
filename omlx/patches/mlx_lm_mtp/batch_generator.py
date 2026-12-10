@@ -26,6 +26,7 @@ from typing import Any, Deque, Dict, List, Optional, Tuple
 
 import numpy as np
 
+from omlx.patches._shared_metal import get_or_compile_kernel
 from omlx.prefill_progress import get_prefill_tracker
 from omlx.utils.sampling import fused_topk_logprobs
 
@@ -910,6 +911,7 @@ class _MtpState:
     context_copy: Optional[Any] = None
     copy_drafts: bool = False
     copy_untimed: bool = False
+    draft_untimed: bool = False
 
     # Accept-rate / throughput counters. Surfaced via logger.info on finish.
     stats: _MtpStats = field(default_factory=_MtpStats)
@@ -1847,7 +1849,7 @@ _COARSE_HEAD_GROUP = 128
 _COARSE_CANDIDATES = 64
 _COARSE_MIN_VOCAB = 65536
 _COARSE_HEADS: Dict[int, Any] = {}
-_DENSE_RESCORE_KERNEL: Any = None
+_KERNELS: dict[str, object] = {}
 
 
 def _leading_row_view(weight: Any) -> Any:
@@ -1873,7 +1875,6 @@ def _dense_rescore(h_row: Any, head: Any, ids: Any, w_view: Any) -> Any:
     """Exact dot products for selected dense lm_head rows without binding the full matrix."""
     import mlx.core as mx
 
-    global _DENSE_RESCORE_KERNEL
     flat_ids = ids.reshape(-1)
     if (
         w_view is None
@@ -1882,34 +1883,34 @@ def _dense_rescore(h_row: Any, head: Any, ids: Any, w_view: Any) -> Any:
         or mx.default_device() != mx.gpu
     ):
         return (h_row @ head.weight[flat_ids].T).astype(mx.float32)
-    if _DENSE_RESCORE_KERNEL is None:
-        _DENSE_RESCORE_KERNEL = mx.fast.metal_kernel(
-            name="omlx_mtp_dense_lm_head_rescore",
-            input_names=["h", "w", "ids"],
-            output_names=["out"],
-            source="""
-                const uint row = threadgroup_position_in_grid.y;
-                const uint lane = thread_index_in_simdgroup;
-                const size_t vocab_row = size_t(ids[row]);
-                const device T* wr = w + vocab_row * size_t(K);
-                float acc = 0.0f;
-                for (int j = int(lane) * 4; j < K; j += 128) {
-                  acc += float(h[j]) * float(wr[j]);
-                  acc += float(h[j + 1]) * float(wr[j + 1]);
-                  acc += float(h[j + 2]) * float(wr[j + 2]);
-                  acc += float(h[j + 3]) * float(wr[j + 3]);
-                }
-                acc = simd_sum(acc);
-                if (lane == 0) {
-                  out[row] = float(static_cast<T>(acc));
-                }
-            """,
-        )
+    kernel = get_or_compile_kernel(
+        _KERNELS,
+        "omlx_mtp_dense_lm_head_rescore",
+        ["h", "w", "ids"],
+        ["out"],
+        """
+            const uint row = threadgroup_position_in_grid.y;
+            const uint lane = thread_index_in_simdgroup;
+            const size_t vocab_row = size_t(ids[row]);
+            const device T* wr = w + vocab_row * size_t(K);
+            float acc = 0.0f;
+            for (int j = int(lane) * 4; j < K; j += 128) {
+              acc += float(h[j]) * float(wr[j]);
+              acc += float(h[j + 1]) * float(wr[j + 1]);
+              acc += float(h[j + 2]) * float(wr[j + 2]);
+              acc += float(h[j + 3]) * float(wr[j + 3]);
+            }
+            acc = simd_sum(acc);
+            if (lane == 0) {
+              out[row] = float(static_cast<T>(acc));
+            }
+        """,
+    )
     k = int(head.weight.shape[1])
     m = int(flat_ids.shape[0])
     dtype = head.weight.dtype
     h_in = h_row if h_row.dtype == dtype else h_row.astype(dtype)
-    return _DENSE_RESCORE_KERNEL(
+    return kernel(
         inputs=[h_in, w_view, flat_ids],
         template=[("T", dtype), ("K", k)],
         grid=(32, m, 1),
@@ -2080,21 +2081,17 @@ _CANDIDATE_SAMPLE_SOURCE = """
     if (lane == 0)
         token[0] = chosen;
 """
-_CANDIDATE_SAMPLE_KERNEL = None
-
-
 def _sample_candidates_fused(sampler, lp, top_k: int):
     """``_sample_draft_sparse`` for ``(1, M)`` log-probs, M <= 64, top_k <= 32."""
     import mlx.core as mx
 
-    global _CANDIDATE_SAMPLE_KERNEL
-    if _CANDIDATE_SAMPLE_KERNEL is None:
-        _CANDIDATE_SAMPLE_KERNEL = mx.fast.metal_kernel(
-            name="omlx_mtp_candidate_sample",
-            input_names=["lp", "params"],
-            output_names=["token", "ids", "logq"],
-            source=_CANDIDATE_SAMPLE_SOURCE,
-        )
+    kernel = get_or_compile_kernel(
+        _KERNELS,
+        "omlx_mtp_candidate_sample",
+        ["lp", "params"],
+        ["token", "ids", "logq"],
+        _CANDIDATE_SAMPLE_SOURCE,
+    )
     top_p = float(getattr(sampler, "top_p", 0.0) or 0.0)
     params = mx.concatenate(
         [
@@ -2102,7 +2099,7 @@ def _sample_candidates_fused(sampler, lp, top_k: int):
             mx.random.uniform(shape=(1,)),
         ]
     )
-    token, ids, logq = _CANDIDATE_SAMPLE_KERNEL(
+    token, ids, logq = kernel(
         inputs=[lp.reshape(-1).astype(mx.float32), params],
         template=[
             ("M", int(lp.shape[-1])),
@@ -3422,7 +3419,7 @@ def _dspark_draft_jobs(jobs: List[tuple]) -> None:
             lps.append(lp)
             previous = token
         drafts = mx.stack(tokens, axis=1)
-        for r, (gen_batch, state, _, _, _) in enumerate(group):
+        for r, (_gen_batch, state, _, _, _) in enumerate(group):
             _restore_snapshotable(procs[r], snaps[r])
             state.drafts = drafts[r]
             state.draft_lps = [lp[r] for lp in lps]
@@ -5191,7 +5188,8 @@ def _run_verify_cycle_chain(
         if materialize_boundary_emit:
             _materialize_mtp_boundary_emit(gen_batch, state)
             state.boundary_emit_pending = False
-        untimed, state.copy_untimed = state.copy_untimed, False
+        untimed = state.copy_untimed or state.draft_untimed
+        state.copy_untimed = state.draft_untimed = False
         if state.controller is not None and not copy_cycle:
             was_warmup = bool(state.controller._warmup)
             keepalive = bool(getattr(state.mtp_cache, "fold_keepalive", False))

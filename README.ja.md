@@ -74,16 +74,22 @@
 
 ## インストール
 
-### macOSアプリ
+### ソースからインストール（GoMLX）
 
-[Releases](https://github.com/jundot/omlx/releases)から`.dmg`をダウンロードし、Applicationsにドラッグするだけです。アプリ内自動アップデートに対応しているので、以降のアップグレードはワンクリックで完了します。macOSアプリは軽量な`~/.omlx/bin/omlx` CLI shimもインストールするため、ターミナルコマンドやApple Shortcutsからアプリ管理のサーバーを制御できます。
+```bash
+git clone https://github.com/arnavprabhu/GoMLX.git
+cd GoMLX
+make install                # Web UIとネイティブカスタムカーネルを含むeditableインストール
+# フルXcodeがない場合は make install-no-kernels でカーネルなしでインストール
+make mcp                    # オプション: MCP サポートを追加。`omlx serve` の再起動で読み込み
+```
 
 ### Homebrew
 
 ```bash
-brew tap jundot/omlx https://github.com/jundot/omlx
-brew install omlx --with-custom-kernel   # ネイティブカスタムカーネル込み（フルXcodeが必要）
-# フルXcodeがない場合は brew install omlx でカーネルなしでインストール
+brew tap arnavprabhu/GoMLX https://github.com/arnavprabhu/GoMLX
+brew install arnavprabhu/GoMLX/omlx --with-custom-kernel   # ネイティブカスタムカーネル込み（フルXcodeが必要）
+# フルXcodeがない場合は brew install arnavprabhu/GoMLX/omlx でカーネルなしでインストール
 
 # 最新バージョンへアップグレード
 brew update && brew upgrade omlx
@@ -96,15 +102,9 @@ brew services start omlx
 omlx restart
 ```
 
-### ソースからインストール
+### macOSアプリ（ソースからビルド）
 
-```bash
-git clone https://github.com/jundot/omlx.git
-cd omlx
-make install                # Web UIとネイティブカスタムカーネルを含むeditableインストール
-# フルXcodeがない場合は make install-no-kernels でカーネルなしでインストール
-make mcp                    # オプション: MCP サポートを追加。`omlx serve` の再起動で読み込み
-```
+`make app` で GoMLX の macOS メニューバーアプリをソースからビルドするか、[GoMLX Releases](https://github.com/arnavprabhu/GoMLX/releases) をご確認ください。macOSアプリは軽量な`~/.omlx/bin/omlx` CLI shimもインストールするため、ターミナルコマンドやApple Shortcutsからアプリ管理のサーバーを制御できます。
 
 macOS 15.0+（Sequoia）、Python 3.11–3.13、Apple Silicon（M1/M2/M3/M4/M5）が必要です。
 
@@ -383,8 +383,8 @@ FastAPI Server (OpenAI / Anthropic API)
 ### CLIサーバー
 
 ```bash
-git clone https://github.com/jundot/omlx.git
-cd omlx
+git clone https://github.com/arnavprabhu/GoMLX.git
+cd GoMLX
 make dev
 pytest -m "not slow"
 ```
