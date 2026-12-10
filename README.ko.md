@@ -74,16 +74,22 @@
 
 ## 설치
 
-### macOS 앱
+### 소스에서 설치 (GoMLX)
 
-[Releases](https://github.com/jundot/omlx/releases)에서 `.dmg`를 다운로드하고, Applications에 드래그하면 끝입니다. 앱 내 자동 업데이트를 지원하므로 이후 업그레이드는 클릭 한 번이면 됩니다. macOS 앱은 `~/.omlx/bin/omlx` CLI shim도 설치하므로 터미널 명령이나 Apple Shortcuts에서 앱이 관리하는 서버를 제어할 수 있습니다.
+```bash
+git clone https://github.com/arnavprabhu/GoMLX.git
+cd GoMLX
+make install                # 웹 UI와 네이티브 커스텀 커널까지 editable 설치
+# 전체 Xcode가 없다면 make install-no-kernels 로 커널 없이 설치
+make mcp                    # 선택: MCP 지원 추가, `omlx serve` 재시작 후 적용
+```
 
 ### Homebrew
 
 ```bash
-brew tap jundot/omlx https://github.com/jundot/omlx
-brew install jundot/omlx/omlx --with-custom-kernel   # 네이티브 커스텀 커널 포함 (전체 Xcode 필요)
-# 전체 Xcode가 없다면 brew install jundot/omlx/omlx 로 커널 없이 설치
+brew tap arnavprabhu/GoMLX https://github.com/arnavprabhu/GoMLX
+brew install arnavprabhu/GoMLX/omlx --with-custom-kernel   # 네이티브 커스텀 커널 포함 (전체 Xcode 필요)
+# 전체 Xcode가 없다면 brew install arnavprabhu/GoMLX/omlx 로 커널 없이 설치
 
 # 최신 버전으로 업그레이드
 brew update && brew upgrade omlx
@@ -96,15 +102,9 @@ omlx start
 omlx restart
 ```
 
-### 소스에서 설치
+### macOS 앱 (소스에서 빌드)
 
-```bash
-git clone https://github.com/jundot/omlx.git
-cd omlx
-make install                # 웹 UI와 네이티브 커스텀 커널까지 editable 설치
-# 전체 Xcode가 없다면 make install-no-kernels 로 커널 없이 설치
-make mcp                    # 선택: MCP 지원 추가, `omlx serve` 재시작 후 적용
-```
+`make app`으로 GoMLX macOS 메뉴 바 앱을 소스에서 직접 빌드하거나 [GoMLX Releases](https://github.com/arnavprabhu/GoMLX/releases)를 확인하세요. macOS 앱은 `~/.omlx/bin/omlx` CLI shim도 설치하므로 터미널 명령이나 Apple Shortcuts에서 앱이 관리하는 서버를 제어할 수 있습니다.
 
 macOS 15.0+ (Sequoia), Python 3.11–3.13, Apple Silicon (M1/M2/M3/M4/M5)이 필요합니다.
 
@@ -427,8 +427,8 @@ FastAPI Server (OpenAI / Anthropic API)
 ### CLI 서버
 
 ```bash
-git clone https://github.com/jundot/omlx.git
-cd omlx
+git clone https://github.com/arnavprabhu/GoMLX.git
+cd GoMLX
 make dev
 pytest -m "not slow"
 ```

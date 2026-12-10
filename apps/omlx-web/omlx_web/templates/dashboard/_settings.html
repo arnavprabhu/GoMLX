@@ -112,12 +112,13 @@
                                                class="w-full sm:w-64 px-3 py-2 text-sm text-right border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all font-mono text-xs">
                                         <button type="button" @click="toggleShowApiKey()"
                                                 class="p-2 rounded-lg hover:bg-neutral-100 transition-colors text-neutral-400 hover:text-neutral-600"
-                                                title="{{ t('settings.auth.toggle_visibility_tooltip') }}">
+                                                title="{{ t('settings.auth.toggle_visibility_tooltip') }}"
+                                                aria-label="{{ t('settings.auth.toggle_visibility_tooltip') }}">
                                             <template x-if="!showApiKey">
-                                                <svg class="w-4 h-4" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/></svg>
+                                                <svg aria-hidden="true" focusable="false" class="w-4 h-4" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/></svg>
                                             </template>
                                             <template x-if="showApiKey">
-                                                <svg class="w-4 h-4" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49"/><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242"/><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143"/><path d="m2 2 20 20"/></svg>
+                                                <svg aria-hidden="true" focusable="false" class="w-4 h-4" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49"/><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242"/><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143"/><path d="m2 2 20 20"/></svg>
                                             </template>
                                         </button>
                                     </div>
@@ -165,18 +166,20 @@
                                                    class="flex-1 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent font-mono">
                                             <button type="button" @click="showNewSubKey = !showNewSubKey"
                                                     class="px-2.5 py-2 text-neutral-500 bg-white border border-neutral-200 rounded-lg hover:bg-neutral-100 transition-colors"
-                                                    title="{{ t('settings.auth.toggle_visibility_tooltip') }}">
+                                                    title="{{ t('settings.auth.toggle_visibility_tooltip') }}"
+                                                    aria-label="{{ t('settings.auth.toggle_visibility_tooltip') }}">
                                                 <template x-if="!showNewSubKey">
-                                                    <svg class="w-4 h-4" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/></svg>
+                                                    <svg aria-hidden="true" focusable="false" class="w-4 h-4" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/></svg>
                                                 </template>
                                                 <template x-if="showNewSubKey">
-                                                    <svg class="w-4 h-4" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49"/><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242"/><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143"/><path d="m2 2 20 20"/></svg>
+                                                    <svg aria-hidden="true" focusable="false" class="w-4 h-4" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49"/><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242"/><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143"/><path d="m2 2 20 20"/></svg>
                                                 </template>
                                             </button>
                                             <button type="button" @click="generateSubKey()"
                                                     class="px-2.5 py-2 text-neutral-500 bg-white border border-neutral-200 rounded-lg hover:bg-neutral-100 transition-colors"
-                                                    title="{{ t('settings.auth.sub_keys_generate_tooltip') }}">
-                                                <svg class="w-4 h-4" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.64 3.64-1.28-1.28a1.21 1.21 0 0 0-1.72 0L2.36 18.64a1.21 1.21 0 0 0 0 1.72l1.28 1.28a1.2 1.2 0 0 0 1.72 0L21.64 5.36a1.2 1.2 0 0 0 0-1.72"/><path d="m14 7 3 3"/><path d="M5 6v4"/><path d="M19 14v4"/><path d="M10 2v2"/><path d="M7 8H3"/><path d="M21 16h-4"/><path d="M11 3H9"/></svg>
+                                                    title="{{ t('settings.auth.sub_keys_generate_tooltip') }}"
+                                                    aria-label="{{ t('settings.auth.sub_keys_generate_tooltip') }}">
+                                                <svg aria-hidden="true" focusable="false" class="w-4 h-4" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.64 3.64-1.28-1.28a1.21 1.21 0 0 0-1.72 0L2.36 18.64a1.21 1.21 0 0 0 0 1.72l1.28 1.28a1.2 1.2 0 0 0 1.72 0L21.64 5.36a1.2 1.2 0 0 0 0-1.72"/><path d="m14 7 3 3"/><path d="M5 6v4"/><path d="M19 14v4"/><path d="M10 2v2"/><path d="M7 8H3"/><path d="M21 16h-4"/><path d="M11 3H9"/></svg>
                                             </button>
                                         </div>
                                         {% call ui.status_banner('subKeyError', kind='alert', cls='text-xs text-red-500 mb-2', attrs='x-text="subKeyError"') %}{% endcall %}
@@ -197,16 +200,18 @@
                                                     <div class="flex items-center gap-2 mt-1">
                                                         <code class="text-xs text-neutral-400 font-mono" x-text="showSubKeys[sk.key] ? sk.key : sk.key.substring(0, 4) + '••••••••'"></code>
                                                         <button type="button" @click="showSubKeys[sk.key] = !showSubKeys[sk.key]"
+                                                                aria-label="{{ t('settings.auth.toggle_visibility_tooltip') }}"
                                                                 class="min-w-6 min-h-6 inline-flex items-center justify-center p-1 rounded hover:bg-neutral-100 text-neutral-400 hover:text-neutral-600 transition-colors">
-                                                            <svg class="w-3.5 h-3.5" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/></svg>
+                                                            <svg aria-hidden="true" focusable="false" class="w-3.5 h-3.5" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/></svg>
                                                         </button>
                                                     </div>
                                                     <div class="text-caption text-neutral-400 mt-1" x-text="sk.created_at ? new Date(sk.created_at).toLocaleDateString() : ''"></div>
                                                 </div>
                                                 <button type="button" @click="deleteSubKey(sk.key)"
                                                         class="p-1.5 text-neutral-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition-colors ml-2"
-                                                        title="{{ t('settings.auth.sub_keys_delete') }}">
-                                                    <svg class="w-4 h-4" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
+                                                        title="{{ t('settings.auth.sub_keys_delete') }}"
+                                                        aria-label="{{ t('settings.auth.sub_keys_delete') }}">
+                                                    <svg aria-hidden="true" focusable="false" class="w-4 h-4" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
                                                 </button>
                                             </div>
                                         </template>
@@ -327,7 +332,8 @@
                                                        class="flex-1 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all font-mono text-xs"
                                                        :aria-label="index === 0 ? window.t('settings.model.placeholder_primary') : window.t('settings.model.placeholder_additional')"
                                                        :placeholder="index === 0 ? window.t('settings.model.placeholder_primary') : window.t('settings.model.placeholder_additional')">
-                                                <button @click="if (globalSettings.model.model_dirs.length > 1) globalSettings.model.model_dirs.splice(index, 1)"
+                                                <button type="button" @click="if (globalSettings.model.model_dirs.length > 1) globalSettings.model.model_dirs.splice(index, 1)"
+                                                        aria-label="{{ t('settings.model.remove_directory') }}"
                                                         class="flex-shrink-0 p-1.5 rounded-lg transition-colors"
                                                         :class="globalSettings.model.model_dirs.length > 1 ? 'text-neutral-400 hover:text-red-500 hover:bg-red-50' : 'text-neutral-200 cursor-not-allowed'">
                                                     <i data-lucide="minus" class="w-3.5 h-3.5"></i>
@@ -390,7 +396,8 @@
                                                             @click="copyWiredLimitCommand()"
                                                             :class="wiredLimitCopied ? 'text-green-500' : 'text-fg-tertiary hover:text-fg'"
                                                             class="transition-colors flex-shrink-0"
-                                                            :title="wiredLimitCopied ? 'Copied' : 'Copy'">
+                                                            :title="wiredLimitCopied ? window.t('models.recommend.unlock.copied') : window.t('models.recommend.unlock.copy')"
+                                                            :aria-label="wiredLimitCopied ? window.t('models.recommend.unlock.copied') : window.t('models.recommend.unlock.copy')">
                                                         <i data-lucide="copy" class="w-3.5 h-3.5"></i>
                                                     </button>
                                                 </div>
@@ -444,16 +451,15 @@
                                                       [&::-webkit-slider-thumb]:shadow-sm">
                                         <span class="text-sm text-neutral-600 w-28 text-right inline-flex items-center justify-end gap-0">
                                             <span x-text="hotCachePercent === 0 ? window.t('settings.resource.off') : hotCachePercent + '%'"></span>
-                                            <span class="text-neutral-400 ml-1">(</span><span x-show="!editingHotCache" @click="editingHotCache = true" class="cursor-pointer hover:text-neutral-900" x-text="hotCacheSizeGB"></span><input x-show="editingHotCache"
+                                            <span class="text-neutral-400 ml-1">(</span><button type="button" x-ref="hotCacheBtn" x-show="!editingHotCache" @click="editingHotCache = true; $nextTick(() => { $refs.hotCacheInput?.focus(); $refs.hotCacheInput?.select(); })" :aria-label="window.t('settings.resource.hot_cache_limit') + ': ' + hotCacheSizeGB + ' GB'" class="bg-transparent border-0 p-0 text-sm text-neutral-600 cursor-pointer hover:text-neutral-900 rounded" x-text="hotCacheSizeGB"></button><input x-show="editingHotCache" x-ref="hotCacheInput"
                                                    aria-labelledby="settings-hot-cache-limit-label"
                                                    type="number"
                                                    :value="hotCacheSizeGB"
                                                    @change="updateHotCacheFromInput($event.target.value); editingHotCache = false"
                                                    @blur="editingHotCache = false"
-                                                   @keydown.enter="updateHotCacheFromInput($event.target.value); editingHotCache = false"
-                                                   @keydown.escape="editingHotCache = false"
-                                                   x-init="if (editingHotCache) { $nextTick(() => $el.focus()) }"
-                                                   class="w-12 px-1 text-sm text-right border border-neutral-900 rounded-lg focus:outline-none"
+                                                   @keydown.enter="updateHotCacheFromInput($event.target.value); editingHotCache = false; $nextTick(() => $refs.hotCacheBtn?.focus())"
+                                                   @keydown.escape="editingHotCache = false; $nextTick(() => $refs.hotCacheBtn?.focus())"
+                                                   class="w-12 px-1 text-sm text-right border border-neutral-900 rounded-lg"
                                                    min="0"
                                                    step="1"><span class="text-neutral-400 ml-1">GB)</span>
                                         </span>
@@ -488,16 +494,15 @@
                                                       [&::-webkit-slider-thumb]:shadow-sm">
                                         <span class="text-sm text-neutral-600 w-28 text-right inline-flex items-center justify-end gap-0">
                                             <span x-show="globalSettings.cache.ssd_cache_max_size !== 'auto'" x-text="cachePercent + '%'"></span>
-                                            <span x-show="globalSettings.cache.ssd_cache_max_size !== 'auto'" class="text-neutral-400 ml-1">(</span><span x-show="!editingCache" @click="editingCache = true" class="cursor-pointer hover:text-neutral-900" x-text="cacheSizeGB"></span><input x-show="editingCache"
+                                            <span x-show="globalSettings.cache.ssd_cache_max_size !== 'auto'" class="text-neutral-400 ml-1">(</span><button type="button" x-ref="coldCacheBtn" x-show="!editingCache" @click="editingCache = true; $nextTick(() => { $refs.coldCacheInput?.focus(); $refs.coldCacheInput?.select(); })" :aria-label="window.t('settings.resource.cold_cache_limit') + ': ' + cacheSizeGB + ' GB'" class="bg-transparent border-0 p-0 text-sm text-neutral-600 cursor-pointer hover:text-neutral-900 rounded" x-text="cacheSizeGB"></button><input x-show="editingCache" x-ref="coldCacheInput"
                                                    aria-labelledby="settings-cold-cache-limit-label"
                                                    type="number"
                                                    :value="cacheSizeGB"
                                                    @change="updateCacheFromInput($event.target.value); editingCache = false"
                                                    @blur="editingCache = false"
-                                                   @keydown.enter="updateCacheFromInput($event.target.value); editingCache = false"
-                                                   @keydown.escape="editingCache = false"
-                                                   x-init="if (editingCache) { $nextTick(() => $el.focus()) }"
-                                                   class="w-12 px-1 text-sm text-right border border-neutral-900 rounded-lg focus:outline-none"
+                                                   @keydown.enter="updateCacheFromInput($event.target.value); editingCache = false; $nextTick(() => $refs.coldCacheBtn?.focus())"
+                                                   @keydown.escape="editingCache = false; $nextTick(() => $refs.coldCacheBtn?.focus())"
+                                                   class="w-12 px-1 text-sm text-right border border-neutral-900 rounded-lg"
                                                    min="0"
                                                    step="1"><span class="text-neutral-400 ml-1" x-text="globalSettings.cache.ssd_cache_max_size === 'auto' ? 'GB' : 'GB)'"></span>
                                         </span>
@@ -878,7 +883,7 @@
                                     @click="restartServerStart()"
                                     :disabled="restartServer.status === 'restarting' || restartServer.status === 'waiting'"
                                     class="inline-flex items-center justify-center gap-2 px-6 py-3 bg-white text-neutral-700 text-sm font-semibold
-                                           border border-neutral-300 rounded-full hover:bg-neutral-50 focus:outline-none focus:ring-2
+                                           border border-neutral-300 rounded-full hover:bg-neutral-50 focus:ring-2
                                            focus:ring-neutral-300 focus:ring-offset-2 transition-all duration-200
                                            disabled:opacity-50 disabled:cursor-not-allowed">
                                 <i x-show="restartServer.status === 'restarting' || restartServer.status === 'waiting'" x-cloak
@@ -895,14 +900,14 @@
                                 @click="saveGlobalSettings"
                                 :disabled="saving || resettingGlobalSettings"
                                 class="px-8 py-3 bg-neutral-900 text-white text-sm font-semibold
-                                       rounded-full hover:bg-neutral-800 focus:outline-none focus:ring-2
+                                       rounded-full hover:bg-neutral-800 focus:ring-2
                                        focus:ring-neutral-900 focus:ring-offset-2 transition-all duration-200
                                        transform hover:scale-105 active:scale-95
                                        disabled:opacity-50 disabled:cursor-not-allowed disabled:transform-none"
                             >
                                 <span x-show="!saving">{{ t('settings.save.button') }}</span>
                                 <span x-show="saving" class="flex items-center">
-                                    <svg class="animate-spin -ml-1 mr-2 h-4 w-4 text-white" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+                                    <svg aria-hidden="true" focusable="false" class="animate-spin -ml-1 mr-2 h-4 w-4 text-white" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
                                         <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
                                         <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
                                     </svg>
@@ -1362,10 +1367,7 @@
                                    aria-label="{{ t('settings.models.search_placeholder') }}"
                                    :placeholder="window.t('settings.models.search_placeholder')"
                                    class="w-full pl-9 pr-9 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
-                            <button x-show="modelSearch" @click="modelSearch = ''"
-                                    class="absolute right-2.5 top-1/2 -translate-y-1/2 p-0.5 rounded-lg text-neutral-400 hover:text-neutral-700 hover:bg-neutral-100 transition-all">
-                                <i data-lucide="x" class="w-3.5 h-3.5"></i>
-                            </button>
+                            {{ ui.icon_button('x', "modelSearch = ''", aria_label=t('chat.clear_search'), show_expr='modelSearch', cls='absolute right-2.5 top-1/2 -translate-y-1/2 p-0.5 rounded-lg text-neutral-400 hover:text-neutral-700 hover:bg-neutral-100 transition-all', icon_cls='w-3.5 h-3.5') }}
                         </div>
                         <button @click="resetSort()" :disabled="isModelsSortDefault"
                                 class="px-3 py-2 text-xs font-medium text-neutral-500 hover:text-neutral-700 hover:bg-neutral-100 rounded-full transition-all flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap">
@@ -1376,7 +1378,7 @@
 
                     <!-- Loading State -->
                     <div x-show="loadingModels" class="p-12 text-center">
-                        <svg class="animate-spin h-8 w-8 text-neutral-400 mx-auto" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+                        <svg aria-hidden="true" focusable="false" class="animate-spin h-8 w-8 text-neutral-400 mx-auto" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
                             <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
                             <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
                         </svg>
@@ -1398,7 +1400,7 @@
                         <!-- Table Header -->
                         <div class="flex items-center gap-4 px-4 sm:px-6 py-3 bg-neutral-50 border-b border-neutral-200 text-xs font-bold uppercase tracking-wider text-neutral-500">
                             {% for sort_col, col_cls, label_key in [
-                                ('id', 'flex-1 min-w-0 flex items-center gap-1', 'model'),
+                                ('id', 'flex-1 min-w-0 flex items-center gap-1 text-left', 'model'),
                                 ('type', 'hidden sm:flex w-20 text-center items-center justify-center gap-1', 'type'),
                                 ('size', 'hidden sm:flex w-60 text-center items-center justify-center gap-1', 'size'),
                                 ('loaded', 'w-20 text-center flex items-center justify-center gap-1', 'status'),
@@ -1406,10 +1408,7 @@
                                 ('is_hidden', 'hidden sm:flex w-12 text-center items-center justify-center gap-1', 'visible'),
                                 ('is_default', 'hidden sm:flex w-14 text-center items-center justify-center gap-1', 'default'),
                             ] %}
-                            <div class="{{ col_cls }} cursor-pointer hover:text-neutral-700 select-none" @click="toggleSort('{{ sort_col }}')">
-                                {{ t('settings.models.table.' ~ label_key) }}
-                                <span x-show="sortBy === '{{ sort_col }}'" x-text="sortOrder === 'asc' ? '▲' : '▼'" class="text-caption"></span>
-                            </div>
+                            {{ ui.sort_button(sort_col, t('settings.models.table.' ~ label_key), 'toggleSort', 'sortBy', 'sortOrder', col_cls) }}
                             {% endfor %}
                             <div class="w-10 text-center"></div>
                         </div>
@@ -1426,14 +1425,16 @@
                                         <div class="flex-1 min-w-0 flex items-center gap-3">
                                             <template x-if="!model.virtual">
                                                 <button
+                                                    type="button"
                                                     @click="updateModelSetting(model.id, 'is_favorite', !model.is_favorite)"
                                                     @mouseenter="showTip($event.currentTarget, model.is_favorite ? window.t('settings.models.table.favorite_on_tooltip') : window.t('settings.models.table.favorite_off_tooltip'))"
                                                     @mouseleave="hideTip()"
                                                     @focus="showTip($event.currentTarget, model.is_favorite ? window.t('settings.models.table.favorite_on_tooltip') : window.t('settings.models.table.favorite_off_tooltip'))"
                                                     @blur="hideTip()"
+                                                    :aria-label="model.is_favorite ? window.t('settings.models.table.favorite_on_tooltip') : window.t('settings.models.table.favorite_off_tooltip')"
                                                     :class="model.is_favorite ? 'text-amber-400' : 'text-neutral-300 hover:text-neutral-600'"
-                                                    class="hidden sm:flex w-8 h-8 items-center justify-center flex-shrink-0 rounded-lg hover:bg-neutral-100 transition-colors focus:outline-none">
-                                                    <svg class="w-4 h-4" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" :fill="model.is_favorite ? 'currentColor' : 'none'" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
+                                                    class="hidden sm:flex w-8 h-8 items-center justify-center flex-shrink-0 rounded-lg hover:bg-neutral-100 transition-colors">
+                                                    <svg aria-hidden="true" focusable="false" class="w-4 h-4" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" :fill="model.is_favorite ? 'currentColor' : 'none'" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
                                                 </button>
                                             </template>
                                             <template x-if="model.virtual">
@@ -1447,6 +1448,7 @@
                                             <span x-show="model.settings?.model_alias" x-cloak
                                                   class="badge bg-neutral-100 text-neutral-500 border-neutral-200 truncate max-w-[120px]"
                                                   x-text="model.settings?.model_alias"></span>
+                                            {{ ui.sym_block_badge('model.sym_block') }}
                                             <template x-for="engine in (model.external_engines || []).filter(e => e.compatible)" :key="engine.id">
                                                 <span class="badge bg-neutral-100 text-neutral-600 border-neutral-200"
                                                       @mouseenter="showTip($event.currentTarget, window.t('settings.models.table.external_engine_tooltip').replace('{engine}', engine.label))"
@@ -1467,13 +1469,14 @@
                                                   @mouseenter="showTip($event.currentTarget, window.t('settings.models.table.hidden_tooltip'))"
                                                   @mouseleave="hideTip()"
                                                   x-text="window.t('settings.models.table.hidden_badge')"></span>
-                                            <button x-data="{ copied: false }"
+                                            <button type="button" x-data="{ copied: false }"
                                                     @click.stop="copyToClipboard(apiModelName(model.id)); copied = true; setTimeout(() => copied = false, 2000)"
                                                     class="p-1 rounded-md transition-all flex-shrink-0"
                                                     :class="copied ? 'text-green-500' : 'text-neutral-300 hover:text-neutral-600 hover:bg-neutral-100'"
-                                                    :title="window.t('settings.models.table.copy_model_name_tooltip')">
-                                                    <svg x-show="!copied" class="w-3.5 h-3.5" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
-                                                <svg x-show="copied" x-cloak class="w-3.5 h-3.5" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>
+                                                    :title="window.t('settings.models.table.copy_model_name_tooltip')"
+                                                    :aria-label="window.t('settings.models.table.copy_model_name_tooltip')">
+                                                    <svg aria-hidden="true" focusable="false" x-show="!copied" class="w-3.5 h-3.5" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
+                                                <svg aria-hidden="true" focusable="false" x-show="copied" x-cloak class="w-3.5 h-3.5" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>
                                             </button>
                                         </div>
 
@@ -1495,7 +1498,7 @@
                                             <!-- Loading state -->
                                             <template x-if="model.is_loading">
                                                 <span class="badge gap-1 bg-amber-100 text-amber-700">
-                                                    <svg class="w-3 h-3 animate-spin" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+                                                    <svg aria-hidden="true" focusable="false" class="w-3 h-3 animate-spin" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
                                                         <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
                                                         <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"></path>
                                                     </svg>
@@ -1536,6 +1539,7 @@
                                         <div class="hidden sm:flex w-12 justify-center flex-shrink-0">
                                             <template x-if="!model.virtual">
                                                 <button
+                                                    type="button"
                                                     @click="updateModelSetting(model.id, 'is_pinned', !model.pinned)"
                                                     @mouseenter="showTip($event.currentTarget, model.pinned ? window.t('settings.models.table.pin_on_tooltip') : window.t('settings.models.table.pin_off_tooltip'))"
                                                     @mouseleave="hideTip()"
@@ -1545,7 +1549,7 @@
                                                     role="switch"
                                                     :aria-label="(model.pinned ? window.t('settings.models.table.pin_on_tooltip') : window.t('settings.models.table.pin_off_tooltip')) + ' (' + model.id + ')'"
                                                     :aria-checked="model.pinned ? 'true' : 'false'"
-                                                    class="relative w-11 h-6 flex-shrink-0 rounded-full transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-black"
+                                                    class="relative w-11 h-6 flex-shrink-0 rounded-full transition-colors duration-300 focus:ring-2 focus:ring-offset-2 focus:ring-black"
                                                 >
                                                     <span
                                                         :class="model.pinned ? 'translate-x-5' : 'translate-x-0'"
@@ -1562,6 +1566,7 @@
                                         <div class="hidden sm:flex w-12 justify-center flex-shrink-0">
                                             <template x-if="!model.virtual">
                                                 <button
+                                                    type="button"
                                                     @click="updateModelSetting(model.id, 'is_hidden', !model.is_hidden)"
                                                     @mouseenter="showTip($event.currentTarget, !model.is_hidden ? window.t('settings.models.table.visible_on_tooltip') : window.t('settings.models.table.visible_off_tooltip'))"
                                                     @mouseleave="hideTip()"
@@ -1571,7 +1576,7 @@
                                                     role="switch"
                                                     :aria-label="(!model.is_hidden ? window.t('settings.models.table.visible_on_tooltip') : window.t('settings.models.table.visible_off_tooltip')) + ' (' + model.id + ')'"
                                                     :aria-checked="!model.is_hidden ? 'true' : 'false'"
-                                                    class="relative w-11 h-6 flex-shrink-0 rounded-full transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-black"
+                                                    class="relative w-11 h-6 flex-shrink-0 rounded-full transition-colors duration-300 focus:ring-2 focus:ring-offset-2 focus:ring-black"
                                                 >
                                                     <span
                                                         :class="!model.is_hidden ? 'translate-x-5' : 'translate-x-0'"
@@ -1588,15 +1593,17 @@
                                         <div class="hidden sm:flex w-14 justify-center flex-shrink-0">
                                             <template x-if="!model.virtual && (model.model_type === 'llm' || model.model_type === 'vlm' || !model.model_type)">
                                                 <button
+                                                    type="button"
                                                     @click="updateModelSetting(model.id, 'is_default', true)"
                                                     @mouseenter="showTip($event.currentTarget, model.is_default ? window.t('settings.models.table.default_on_tooltip') : window.t('settings.models.table.default_off_tooltip'))"
                                                     @mouseleave="hideTip()"
                                                     @focus="showTip($event.currentTarget, model.is_default ? window.t('settings.models.table.default_on_tooltip') : window.t('settings.models.table.default_off_tooltip'))"
                                                     @blur="hideTip()"
+                                                    :aria-label="model.is_default ? window.t('settings.models.table.default_on_tooltip') : window.t('settings.models.table.default_off_tooltip')"
                                                     :class="model.is_default
                                                         ? 'bg-black border-black'
                                                         : 'bg-white border-neutral-300 hover:border-neutral-400'"
-                                                    class="w-4 h-4 rounded-lg border-2 flex items-center justify-center transition-all duration-200 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-black"
+                                                    class="w-4 h-4 rounded-lg border-2 flex items-center justify-center transition-all duration-200 focus:ring-2 focus:ring-offset-2 focus:ring-black"
                                                 >
                                                     <span x-show="model.is_default" class="w-1.5 h-1.5 bg-white rounded-full"></span>
                                                 </button>
@@ -1609,19 +1616,15 @@
                                         <!-- Actions (icon only) -->
                                         <div class="w-10 flex justify-center flex-shrink-0">
                                             <template x-if="!model.virtual">
-                                                <button
-                                                    @click="openModelSettings(model)"
-                                                    class="p-2 text-neutral-400 hover:text-neutral-900 hover:bg-neutral-100 rounded-lg transition-all"
-                                                    :title="window.t('settings.models.table.sampling_settings_tooltip')"
-                                                >
-                                                    <i data-lucide="settings" class="w-4 h-4"></i>
-                                                </button>
+                                                {{ ui.icon_button('settings', 'openModelSettings(model)', aria_label_expr="window.t('settings.models.table.sampling_settings_tooltip')", title_expr="window.t('settings.models.table.sampling_settings_tooltip')", cls='p-2 text-neutral-400 hover:text-neutral-900 hover:bg-neutral-100 rounded-lg transition-all', icon_cls='w-4 h-4') }}
                                             </template>
                                             <template x-if="model.virtual">
                                                 <span class="text-xs text-neutral-300">—</span>
                                             </template>
                                         </div>
                                     </div>
+
+                                    {{ ui.model_action_error('model.id', 'mx-4 sm:mx-6 mb-3') }}
 
                                     <!-- Profile / preset / per-field chips -->
                                     <div x-show="(!model.model_type || model.model_type === 'llm' || model.model_type === 'vlm') && ((model.exposed_profiles && model.exposed_profiles.length) || (model.settings && (model.settings.max_context_window || model.settings.max_tokens || model.settings.temperature !== null || model.settings.top_p !== null || model.settings.top_k !== null || model.settings.min_p !== null || model.settings.repetition_penalty !== null || model.settings.presence_penalty !== null || model.settings.force_sampling || model.settings.max_tool_result_tokens || model.settings.reasoning_parser || model.settings.chat_template_kwargs || model.settings.enable_thinking === true)))"
@@ -1706,6 +1709,7 @@
                                 <div class="flex items-center gap-3 px-6 py-4 bg-neutral-100 border-b border-neutral-200">
                                     <i data-lucide="eye" class="w-4 h-4 text-neutral-500"></i>
                                     <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('settings.theme.preview') }}</span>
+                                    <a href="#theme-token-list" class="sr-only focus:not-sr-only focus:inline-flex focus:items-center focus:px-2.5 focus:py-1 focus:rounded-full focus:bg-white focus:border focus:border-neutral-300 focus:text-xs focus:font-semibold focus:text-neutral-700">{{ t('settings.theme.heading') }}</a>
                                     <label title="{{ t('settings.theme.load_image_hint') }}"
                                            class="ml-auto -my-2 inline-flex shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap px-3 py-1.5 rounded-full border border-neutral-300 bg-white text-xs font-semibold text-neutral-700 hover:bg-neutral-50 focus-within:ring-2 focus-within:ring-neutral-900">
                                         <i data-lucide="image-up" class="w-3.5 h-3.5"></i>{{ t('settings.theme.load_image') }}
@@ -1797,7 +1801,7 @@
                                     <button type="button" @click="resetCustomTheme()"
                                             :disabled="customThemeSaving || (!customThemeActive && !customThemeDirty)"
                                             class="inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-white text-neutral-700 text-sm font-semibold
-                                                   border border-neutral-300 rounded-full hover:bg-neutral-50 focus:outline-none focus:ring-2
+                                                   border border-neutral-300 rounded-full hover:bg-neutral-50 focus:ring-2
                                                    focus:ring-neutral-300 focus:ring-offset-2 transition-all duration-200
                                                    disabled:opacity-50 disabled:cursor-not-allowed">
                                         <i data-lucide="rotate-ccw" class="w-4 h-4 shrink-0"></i>
@@ -1812,7 +1816,7 @@
                                         <button type="button" @click="applyCustomTheme()"
                                                 :disabled="customThemeSaving || !customThemeDirty || !customThemeInputsValid"
                                                 class="px-5 py-2.5 bg-neutral-900 text-white text-sm font-semibold
-                                                       rounded-full hover:bg-neutral-800 focus:outline-none focus:ring-2
+                                                       rounded-full hover:bg-neutral-800 focus:ring-2
                                                        focus:ring-neutral-900 focus:ring-offset-2 transition-all duration-200
                                                        transform hover:scale-105 active:scale-95
                                                        disabled:opacity-50 disabled:cursor-not-allowed disabled:transform-none">
@@ -1824,7 +1828,7 @@
                         </div>
 
                         <!-- Token fields -->
-                        <div class="space-y-4 min-w-0">
+                        <div id="theme-token-list" class="space-y-4 min-w-0">
                             <template x-for="group in customThemeGroups" :key="group.id">
                                 <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden">
                                     <div class="theme-token-row theme-token-row--head bg-neutral-100">

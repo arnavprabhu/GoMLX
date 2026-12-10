@@ -37,8 +37,19 @@ vm.runInContext(fs.readFileSync(path.join(root, 'omlx_web/static/js/dashboard.js
         const scope = {modelSettings: {[enabled]:false, [key]:true}, selectedModel: null};
         assert.equal(vm.runInNewContext(offload.match(/:disabled="([^"]+)"/)[1], scope), true);
         const lines = html.split('\n');
-        const i = lines.findIndex(line => line.includes('@click=') && line.includes(`modelSettings.${key} = !modelSettings.${key}`));
-        const disabled = lines[i+1].match(/:disabled="([^"]+)"/)[1];
+        const i = lines.findIndex(line => (line.includes('@click=') || line.includes('ui.switch(')) && line.includes(`modelSettings.${key} = !modelSettings.${key}`));
+        let disabled;
+        if (lines[i].includes('@click=')) {
+            disabled = lines[i+1].match(/:disabled="([^"]+)"/)[1];
+        } else {
+            const lit = lines[i].match(/disabled_expr="([^"]+)"/);
+            if (lit) {
+                disabled = lit[1];
+            } else {
+                const varName = lines[i].match(/disabled_expr=([A-Za-z0-9_]+)/)[1];
+                disabled = html.match(new RegExp(`\\{%\\s*set\\s+${varName}\\s*=\\s*"([^"]+)"\\s*%\\}`))[1];
+            }
+        }
         assert.equal(vm.runInNewContext(disabled, {modelSettings:{[enabled]:true}, selectedModel: null}), true);
     }
     const percent = 'moe_expert_offload_resident_percent';
@@ -93,7 +104,7 @@ vm.runInContext(fs.readFileSync(path.join(root, 'omlx_web/static/js/dashboard.js
     await app.saveModelSettings();
     assert.equal(payload[fraction], 0.35, 'the hint applies its percent as the resident fraction');
     assert.ok(offload.includes('x-effect="loadMoeOffloadFit()"'));
-    assert.match(offload, /<input type="number" min="5" max="95" step="any" inputmode="decimal"/);
+    assert.match(offload, /<input[^>]*type="number" min="5" max="95" step="any" inputmode="decimal"/);
     assert.ok(offload.includes('@input="onMoeExpertOffloadResidentPercent()"'));
     assert.ok(offload.includes('@blur="onMoeExpertOffloadResidentBlur()"'));
     console.log('PASS: offload save/reopen, spec toggle exclusion and fractional resident percentage');
