@@ -16,23 +16,27 @@ def _server_stream_node(name: str):
     raise AssertionError(f"{name} not found in server.py")
 
 
-def test_stream_chat_completion_starts_parser_when_prompt_opens_thinking():
-    """Chat streaming must not leak prompt-opened thinking as content."""
-    node = _server_stream_node("stream_chat_completion")
-    called = {
-        call.func.id
-        for call in ast.walk(node)
-        if isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
-    }
-    assert "prompt_opens_thinking" in called, (
-        "stream_chat_completion must detect when the rendered chat prompt "
-        "already opens the thinking block; otherwise initial reasoning deltas "
-        "are emitted as public content."
+def _assert_stream_uses_prompt_thinking_init(stream_name: str) -> None:
+    stream_node = _server_stream_node(stream_name)
+    assert "_init_stream_thinking_parser" in _called_names(stream_node), (
+        f"{stream_name} must initialize ThinkingParser via "
+        "_init_stream_thinking_parser so prompt-opened reasoning is not "
+        "leaked as public content."
     )
+
+    init_node = _server_stream_node("_init_stream_thinking_parser")
+    assert "_chat_prompt_opens_thinking" in _called_names(init_node), (
+        "_init_stream_thinking_parser must delegate to "
+        "_chat_prompt_opens_thinking to detect prompt-opened thinking."
+    )
+    detector_node = _server_stream_node("_chat_prompt_opens_thinking")
+    assert "prompt_opens_thinking" in _called_names(
+        detector_node
+    ), "_chat_prompt_opens_thinking must call prompt_opens_thinking."
 
     thinking_parser_calls = [
         call
-        for call in ast.walk(node)
+        for call in ast.walk(init_node)
         if (
             isinstance(call, ast.Call)
             and isinstance(call.func, ast.Name)
@@ -44,44 +48,20 @@ def test_stream_chat_completion_starts_parser_when_prompt_opens_thinking():
         for call in thinking_parser_calls
         for keyword in call.keywords
     ), (
-        "stream_chat_completion must pass start_in_thinking into "
-        "ThinkingParser so prompt-opened reasoning streams as "
-        "reasoning_content, not content."
+        "_init_stream_thinking_parser must pass start_in_thinking into "
+        "ThinkingParser so prompt-opened reasoning streams as reasoning, "
+        "not content."
     )
+
+
+def test_stream_chat_completion_starts_parser_when_prompt_opens_thinking():
+    """Chat streaming must not leak prompt-opened thinking as content."""
+    _assert_stream_uses_prompt_thinking_init("stream_chat_completion")
 
 
 def test_stream_responses_api_starts_parser_when_prompt_opens_thinking():
     """Responses streaming must not leak prompt-opened thinking as output_text."""
-    node = _server_stream_node("stream_responses_api")
-    called = {
-        call.func.id
-        for call in ast.walk(node)
-        if isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
-    }
-    assert "prompt_opens_thinking" in called, (
-        "stream_responses_api must detect when the rendered chat prompt "
-        "already opens the thinking block; otherwise initial reasoning deltas "
-        "are emitted as output_text instead of a reasoning item."
-    )
-
-    thinking_parser_calls = [
-        call
-        for call in ast.walk(node)
-        if (
-            isinstance(call, ast.Call)
-            and isinstance(call.func, ast.Name)
-            and call.func.id == "ThinkingParser"
-        )
-    ]
-    assert any(
-        keyword.arg == "start_in_thinking"
-        for call in thinking_parser_calls
-        for keyword in call.keywords
-    ), (
-        "stream_responses_api must pass start_in_thinking into "
-        "ThinkingParser so prompt-opened reasoning streams as "
-        "reasoning summary deltas, not output_text."
-    )
+    _assert_stream_uses_prompt_thinking_init("stream_responses_api")
 
 
 def _called_names(node) -> set[str]:
@@ -195,6 +175,35 @@ def test_resolve_stream_terminal_tool_calls_forwards_start_in_thinking():
 
 def test_stream_endpoints_pass_start_in_thinking_during_finalization():
     """All three streaming endpoints must forward start_in_thinking at finalization."""
+    phase_node = _server_stream_node("_resolve_stream_terminal_phase")
+    phase_kwonly_defaults = dict(
+        zip(phase_node.args.kwonlyargs, phase_node.args.kw_defaults)
+    )
+    phase_start_arg = next(
+        (arg for arg in phase_node.args.kwonlyargs if arg.arg == "start_in_thinking"),
+        None,
+    )
+    assert (
+        phase_start_arg is not None
+    ), "_resolve_stream_terminal_phase must accept keyword-only start_in_thinking"
+    assert (
+        phase_kwonly_defaults[phase_start_arg] is None
+    ), "_resolve_stream_terminal_phase must require start_in_thinking with no default"
+    phase_resolve_calls = [
+        call
+        for call in ast.walk(phase_node)
+        if isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Name)
+        and call.func.id == "_resolve_stream_terminal_tool_calls"
+    ]
+    assert (
+        phase_resolve_calls
+    ), "_resolve_stream_terminal_phase must call _resolve_stream_terminal_tool_calls"
+    for call in phase_resolve_calls:
+        flags = [kw.value for kw in call.keywords if kw.arg == "start_in_thinking"]
+        assert len(flags) == 1
+        assert isinstance(flags[0], ast.Name) and flags[0].id == "start_in_thinking"
+
     for name in (
         "stream_chat_completion",
         "stream_anthropic_messages",
@@ -206,9 +215,9 @@ def test_stream_endpoints_pass_start_in_thinking_during_finalization():
             for call in ast.walk(node)
             if isinstance(call, ast.Call)
             and isinstance(call.func, ast.Name)
-            and call.func.id == "_resolve_stream_terminal_tool_calls"
+            and call.func.id == "_resolve_stream_terminal_phase"
         ]
-        assert resolve_calls, f"{name} must call _resolve_stream_terminal_tool_calls"
+        assert resolve_calls, f"{name} must call _resolve_stream_terminal_phase"
         for call in resolve_calls:
             flags = [kw.value for kw in call.keywords if kw.arg == "start_in_thinking"]
             assert len(flags) == 1, f"{name} must pass start_in_thinking to finalization"

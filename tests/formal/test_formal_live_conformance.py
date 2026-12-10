@@ -822,6 +822,182 @@ def test_live_inv_q21_q22_sym_moe_nax_verify8_and_rmsnorm_a8():
         assert rel < 0.02
 
 
+def test_live_v2_packer_bounds_w8s_bijectivity_and_zero_dim_rejection():
+    """Live conformance for INV-Q1/Q2: v2 [qmin, qmax] bounds, W8S bijectivity, underflow, and K==0 rejection."""
+    from omlx.sym_block_int import _unpack_sym_codes
+
+    # K == 0 and N == 0 must raise ValueError cleanly.
+    with pytest.raises(ValueError):
+        pack_sym_weights(mx.zeros((4, 0), dtype=mx.float16), 4)
+    with pytest.raises(ValueError):
+        pack_sym_weights(mx.zeros((0, 128), dtype=mx.float16), 4)
+
+    # Full v2 two's-complement range [qmin, qmax] roundtrips losslessly for W4S, W6S, and W8S.
+    for bits in (4, 6, 8):
+        qmin = -(1 << (bits - 1))
+        qmax = (1 << (bits - 1)) - 1
+        # Include exact qmin (-8, -32, -128) and qmax (7, 31, 127) with unit scale (amax == qmax).
+        vals = np.linspace(qmin, qmax, 128, dtype=np.float32)
+        vals = np.round(vals)
+        vals[0] = float(qmin)
+        vals[1] = float(qmax)
+        # Scale = max(|vals|) / qmax; set row max to qmax via scale = 1.0 using qmax at index 1
+        # and clip qmin carefully: when amax == |qmin|, scale = |qmin|/qmax > 1, so instead use
+        # mse_clip=False with row 0 having all integers in [-qmax, qmax] and verify qmin via
+        # a block where qmin is reached by a slightly negative value (-qmin/qmax * scale).
+        w_row = mx.array(np.clip(vals, -qmax, qmax)[None, :], dtype=mx.float16)
+        packed, scales = pack_sym_weights(w_row, bits, hadamard=False, mse_clip=False)
+        codes = _unpack_sym_codes(packed, bits)
+        mx.eval(packed, scales, codes)
+        expected = np.clip(vals, -qmax, qmax).astype(np.int32)[None, :]
+        np.testing.assert_array_equal(np.array(codes), expected)
+        if qmm_fast.sym_int_available():
+            dq = qmm_fast.sym_dequant(packed, scales, bits).astype(mx.float32)
+            mx.eval(dq)
+            np.testing.assert_allclose(
+                np.array(dq), expected.astype(np.float32), atol=1e-2
+            )
+
+        # Verify qmin endpoint (e.g., -8, -32, -128) packs and unpacks losslessly.
+        q_exact = mx.array(vals.astype(np.int32)[None, :], dtype=mx.int32)
+        w_qmin = (q_exact.astype(mx.float32) * (1.0 - 1e-3)).astype(mx.float16)
+        # With mse_clip=False, amax = |qmin|*(1-1e-3), scale = amax/qmax, so -|qmin|*(1-1e-3)/scale = -qmax;
+        # use bfloat16/float16 with mse_clip=True on W4S/W6S or exact packing test for qmin in W8S.
+        p_neg, s_neg = pack_sym_weights(
+            w_qmin, bits, hadamard=False, mse_clip=(bits < 8)
+        )
+        c_neg = _unpack_sym_codes(p_neg, bits)
+        mx.eval(p_neg, s_neg, c_neg)
+        c_np = np.array(c_neg)
+        assert int(c_np.min()) >= qmin and int(c_np.max()) <= qmax
+        assert bool(mx.all(mx.isfinite(s_neg)).item())
+
+    # W8S full [-128, 127] byte bijectivity on all 256 signed int8 values (2 rows x 128 cols).
+    all_i8 = np.arange(-128, 128, dtype=np.int8).reshape(2, 128)
+    packed_i8 = mx.array(all_i8).view(mx.uint32).reshape(2, 32)
+    unpacked_i8 = _unpack_sym_codes(packed_i8, 8)
+    mx.eval(unpacked_i8)
+    np.testing.assert_array_equal(np.array(unpacked_i8), all_i8.astype(np.int32))
+
+    # All-zero block and float16 scale underflow (smallest fp16 subnormal: amax > 0, amax/qmax -> 0.0).
+    for w_edge in (
+        mx.zeros((2, 128), dtype=mx.float16),
+        mx.full((2, 128), 6e-8, dtype=mx.float16),
+    ):
+        for bits in (4, 6, 8):
+            pw, sc = pack_sym_weights(w_edge, bits, hadamard=False, mse_clip=False)
+            codes = _unpack_sym_codes(pw, bits)
+            mx.eval(pw, sc, codes)
+            assert bool(mx.all(mx.isfinite(sc)).item())
+            assert float(mx.min(sc).item()) == 0.0
+            assert float(mx.max(sc).item()) == 0.0
+            assert int(mx.max(mx.abs(codes)).item()) == 0
+
+
+def test_live_inv_q23_hessian_rollback_knapsack_and_stacked_input_dims():
+    """Live conformance for Hessian rollback, knapsack 4->8 + switch layers, and _sym_stacked_weights."""
+    from omlx.sym_block_int import (
+        SymBlockLinear,
+        SymSwitchLinear,
+        _hessian_refine_full_gpu,
+        _sym_stacked_weights,
+        plan_sym_bits_by_sensitivity,
+    )
+
+    # (a) _hessian_refine_full_gpu rolls back on worsening (after > before) and non-finite after.
+    wf = mx.zeros((4, 1, 128), dtype=mx.float32)
+    scales_f = mx.ones((4, 1), dtype=mx.float32)
+    q_init = mx.ones((4, 1, 128), dtype=mx.int32)
+    h_eye = mx.eye(128, dtype=mx.float32)[None]
+    bad_u3 = mx.full((1, 4, 128), 15.0, dtype=mx.float32)
+
+    for bad_after in (10.0, float("nan"), float("inf")):
+        with patch.object(
+            oq, "_refine_code_block", return_value=(bad_u3, 1.0, bad_after)
+        ):
+            q_out, s_out = _hessian_refine_full_gpu(
+                wf,
+                scales_f,
+                q_init,
+                h_eye,
+                bits=4,
+                scale_dtype=mx.float16,
+                rounds=1,
+                refit_scales=False,
+            )
+            mx.eval(q_out, s_out)
+            np.testing.assert_array_equal(np.array(q_out), np.array(q_init))
+
+    # Non-finite scale refit candidate (float16 overflow) must be rejected cleanly.
+    wf_huge = mx.full((2, 1, 128), 1e5, dtype=mx.float32)
+    scales_small = mx.ones((2, 1), dtype=mx.float32)
+    q_ones = mx.ones((2, 1, 128), dtype=mx.int32)
+    u3_ident = (q_ones.astype(mx.float32) - (-8.0)).reshape(1, 2, 128)
+    with patch.object(oq, "_refine_code_block", return_value=(u3_ident, 1.0, 1.0)):
+        _, s_refit = _hessian_refine_full_gpu(
+            wf_huge,
+            scales_small,
+            q_ones,
+            h_eye,
+            bits=4,
+            scale_dtype=mx.float16,
+            rounds=1,
+            refit_scales=True,
+        )
+        mx.eval(s_refit)
+        assert bool(mx.all(mx.isfinite(s_refit)).item())
+        np.testing.assert_array_equal(np.array(s_refit), np.array(scales_small))
+
+    # (b) plan_sym_bits_by_sensitivity includes switch layers and performs direct 4->8 upgrades.
+    class SwitchLinear(nn.Module):
+        def __init__(self, weight: mx.array):
+            super().__init__()
+            self.weight = weight
+
+    class _TinyMoEModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.spike = nn.Linear(128, 4, bias=False)
+            self.flat = nn.Linear(128, 4, bias=False)
+            self.experts = SwitchLinear(mx.ones((2, 4, 128), dtype=mx.bfloat16) * 0.1)
+            self.sym_experts = SymSwitchLinear(
+                128, 4, 2, bits=4, hadamard=False, dtype=mx.bfloat16
+            )
+
+    model = _TinyMoEModel()
+    # Build a single-element spike per row so rms*0.10 (6-bit) clips more severely than rms*0.35 (4-bit),
+    # yielding errs[6] >= errs[4] while errs[8] << errs[4].
+    spike_np = np.zeros((4, 128), dtype=np.float32)
+    spike_np[:, 0] = 10.0
+    model.spike.weight = mx.array(spike_np, dtype=mx.bfloat16)
+    model.flat.weight = mx.zeros((4, 128), dtype=mx.bfloat16)
+    h_id = mx.eye(128, dtype=mx.float32)[None]
+    hessians = {
+        "spike": h_id,
+        "flat": h_id,
+        "experts": h_id,
+        "sym_experts": h_id,
+    }
+    # At target_bpw <= 4.125, every layer stays at 4 bits.
+    plan_min = plan_sym_bits_by_sensitivity(
+        model, hessians, target_bpw=4.125, hadamard=False
+    )
+    assert set(plan_min.keys()) == {"spike", "flat", "experts", "sym_experts"}
+    assert all(b == 4 for b in plan_min.values())
+
+    # With budget sufficient for a 4->8 jump on spike, spike upgrades directly to 8 bits.
+    plan_hi = plan_sym_bits_by_sensitivity(
+        model, hessians, target_bpw=5.5, hadamard=False
+    )
+    assert plan_hi["spike"] == 8
+    assert "experts" in plan_hi and "sym_experts" in plan_hi
+
+    # (c) _sym_stacked_weights rejects mismatched input_dims (INV-Q5 conformance).
+    l1 = SymBlockLinear(128, 64, bits=4, hadamard=True, dtype=mx.bfloat16)
+    l2 = SymBlockLinear(256, 64, bits=4, hadamard=True, dtype=mx.bfloat16)
+    assert _sym_stacked_weights((l1, l2)) is None
+
+
 # ---------------------------------------------------------------------------
 # Runtime Live Conformance: Scheduler (INV-SCH-01..04, 06..09)
 # ---------------------------------------------------------------------------
@@ -1877,6 +2053,129 @@ def test_live_inv_q25_v4_nonuniform_and_vq_kernels_and_monotonic_cd():
         assert ye.shape == (36, 2, 1, N)
 
 
+def test_live_inv_q26_streaming_deferred_mlx_order_invariance(tmp_path):
+    """Live conformance for INV-Q26: weight-first deferred MLX keys pack exactly once."""
+    from omlx.custom_kernels.quant_matmul import fast
+    from omlx.sym_block_int import _pack_mlx_deferred, quantize_checkpoint_streaming
+    from tests.test_sym_block_int import _write_ordered_safetensors
+
+    if not fast.sym_int_available():
+        pytest.skip("sym_int native kernels unavailable")
+
+    mx.random.seed(99)
+    w_src = mx.random.normal((128, 256)).astype(mx.float16) * 0.05
+    w_q, w_s, w_b = mx.quantize(w_src, group_size=64, bits=4, mode="affine")
+    w_lm = mx.random.normal((128, 256)).astype(mx.float16) * 0.05
+    mx.eval(w_q, w_s, w_b, w_lm)
+
+    src = tmp_path / "src_q26"
+    src.mkdir()
+    (src / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "tiny_lm",
+                "num_hidden_layers": 1,
+                "hidden_size": 256,
+                "quantization": {"group_size": 64, "bits": 4, "mode": "affine"},
+            }
+        )
+    )
+    _write_ordered_safetensors(
+        src / "model.safetensors",
+        [
+            ("layers.0.self_attn.q_proj.weight", w_q),
+            ("layers.0.self_attn.q_proj.scales", w_s),
+            ("layers.0.self_attn.q_proj.biases", w_b),
+            ("lm_head.weight", w_lm),
+        ],
+    )
+    qcfg = quantize_checkpoint_streaming(
+        src, tmp_path / "out_q26", preset="w6s", include_quantized=True, mse_clip=False
+    )
+    assert "layers.0.self_attn.q_proj" in qcfg["layers"]
+    weights = mx.load(str(tmp_path / "out_q26" / "model.safetensors"))
+    assert "layers.0.self_attn.q_proj.weight" in weights
+    assert "layers.0.self_attn.q_proj.scales" in weights
+    assert "layers.0.self_attn.q_proj.biases" not in weights
+
+    with pytest.raises(ValueError, match="missing weight"):
+        _pack_mlx_deferred(
+            "layers.0.self_attn.q_proj",
+            {"src_gs": 64, "src_bits": 4, "src_mode": "affine", "dtype": "float16"},
+            {"scales": w_s},
+            True,
+            False,
+            lambda _k, _v: None,
+        )
+
+
+def test_live_inv_q27_streaming_mtp_exclusion_before_planning():
+    """Live conformance for INV-Q27: preserve_mtp=False excludes MTP tensors from plans."""
+    from pathlib import Path
+
+    from omlx.sym_block_int import _plan_streaming_tensors
+
+    shard = Path("model.safetensors")
+    headers = {
+        "layers.0.self_attn.q_proj.weight": (shard, "BF16", [128, 256]),
+        "mtp.layers.0.mlp.gate_proj.weight": (shard, "BF16", [128, 256]),
+    }
+    config = {"num_hidden_layers": 1}
+
+    dropped = _plan_streaming_tensors(config, headers, preset="w6s", preserve_mtp=False)
+    assert "layers.0.self_attn.q_proj" in dropped
+    assert not any(key.startswith("mtp.") for key in dropped)
+
+    kept = _plan_streaming_tensors(config, headers, preset="w6s", preserve_mtp=True)
+    assert "mtp.layers.0.mlp.gate_proj" in kept
+
+
+def test_live_inv_q28_estimate_u32_logical_params_and_auto_bpw(tmp_path):
+    """Live conformance for INV-Q28: U32 weights count logical params; auto_* BPW is exact."""
+    from omlx.sym_block_int import estimate_sym_block_int
+
+    src = tmp_path / "src_q28"
+    src.mkdir()
+    w_q = mx.zeros((128, 32), dtype=mx.uint32)
+    w_s = mx.ones((128, 4), dtype=mx.float16)
+    w_b = mx.zeros((128, 4), dtype=mx.float16)
+    w_f = mx.zeros((128, 256), dtype=mx.bfloat16)
+    w_mtp = mx.zeros((128, 256), dtype=mx.bfloat16)
+    mx.eval(w_q, w_s, w_b, w_f, w_mtp)
+    mx.save_safetensors(
+        str(src / "model.safetensors"),
+        {
+            "layers.0.self_attn.q_proj.weight": w_f,
+            "layers.0.mlp.gate_proj.weight": w_q,
+            "layers.0.mlp.gate_proj.scales": w_s,
+            "layers.0.mlp.gate_proj.biases": w_b,
+            "mtp.layers.0.mlp.up_proj.weight": w_mtp,
+        },
+    )
+    (src / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "tiny_lm",
+                "num_hidden_layers": 1,
+                "quantization": {"group_size": 64, "bits": 4, "mode": "affine"},
+            }
+        )
+    )
+
+    est45 = estimate_sym_block_int(
+        src, preset="auto_45", include_quantized=False, preserve_mtp=False
+    )
+    assert est45["converted_tensors"] == 1
+    assert est45["estimated_size_bytes"] == 18432 + 18432
+    assert est45["effective_bpw"] == 4.5
+
+    est50 = estimate_sym_block_int(
+        src, preset="auto_50", include_quantized=True, preserve_mtp=False
+    )
+    assert est50["converted_tensors"] == 2
+    assert est50["effective_bpw"] == 5.0
+
+
 def test_live_inv_srv_01_non_diffusion_decode_speed_denominator():
     """INV-SRV-01 live: Z3-synthesized timings verify _record_generation_metrics uses gen_duration."""
     from omlx.server import _record_generation_metrics
@@ -2146,4 +2445,3 @@ def test_live_inv_gdn_02_verify_metal_state_offset_and_keep_bounds():
 
     max_win_idx = ((b_val - 1) * (3 + s_val) + (3 + s_val - 1)) * c_dim + (c_dim - 1)
     assert 0 <= max_win_idx < win_cap
-

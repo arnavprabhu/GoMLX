@@ -1,8 +1,8 @@
 // Issue and PR triage rules. See docs/CONTRIBUTING.md and discussion #4256.
 
 const POLICY = '#4256';
-const CONTRIBUTING_URL = 'https://github.com/jundot/omlx/blob/main/docs/CONTRIBUTING.md';
-const IDEAS_URL = 'https://github.com/jundot/omlx/discussions/categories/ideas';
+const CONTRIBUTING_URL = 'https://github.com/arnavprabhu/GoMLX/blob/main/docs/CONTRIBUTING.md';
+const IDEAS_URL = 'https://github.com/arnavprabhu/GoMLX/discussions/categories/ideas';
 
 const TRUSTED_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR', 'CONTRIBUTOR']);
 const LARGE_PR_LINES = 1000;
@@ -37,7 +37,7 @@ const PR_CLOSE_TAIL =
   "This isn't a judgment on the change. If you'd like to continue, rebase on current `main` and open a new PR. " +
   `See ${POLICY} for the policy.`;
 
-const TEMPLATE_URL = 'https://github.com/jundot/omlx/blob/main/.github/pull_request_template.md';
+const TEMPLATE_URL = 'https://github.com/arnavprabhu/GoMLX/blob/main/.github/pull_request_template.md';
 const TLDR_SINCE = Date.parse('2026-11-25T08:08:53Z');
 const TLDR_GRACE_MS = 5 * 60 * 1000;
 const TLDR_LABEL = 'needs-tldr';

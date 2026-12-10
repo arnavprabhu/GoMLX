@@ -3122,7 +3122,7 @@ def _estimate_mtp_donor_bytes(source: Path, config: dict, donor: Path) -> int:
 
 def estimate_bpw_and_size(
     model_path: str,
-    oq_level: int,
+    oq_level: float,
     group_size: int = 64,
     preserve_mtp: bool = False,
     preserve_ngram_table: bool = False,
