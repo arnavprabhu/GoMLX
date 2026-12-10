@@ -2532,5 +2532,19 @@
   "cluster.cuda_guide.windows_firewall": "In PowerShell come amministratore, consenti a questo Mac di raggiungere l'helper.",
   "cluster.cuda_guide.windows_run": "Avvia l'helper in PowerShell. Chiede a questo Mac di abbinarsi: digita in questa pagina il codice dal suo log. Se questo Mac ha più di un indirizzo, usa quello che il PC riesce a raggiungere.",
   "cluster.cuda_guide.spark_run": "DGX OS include Docker e NVIDIA Container Toolkit. Avvia l'helper. Compare in questa pagina: premi Abbina e digita il codice dal suo log.",
-  "cluster.device_card.helper_ready": "{name} può accelerare i prompt lunghi per i modelli su questo Mac."
+  "cluster.device_card.helper_ready": "{name} può accelerare i prompt lunghi per i modelli su questo Mac.",
+  "cluster.toast.region_label": "Notifications",
+  "bench.progress.aria_label": "Benchmark progress",
+  "bench.progress.completed": "Benchmark completed",
+  "bench.progress.cancelled": "Benchmark cancelled",
+  "ctx_bench.progress.aria_label": "Context benchmark progress",
+  "ctx_bench.progress.completed": "Context benchmark completed",
+  "ctx_bench.progress.cancelled": "Context benchmark cancelled",
+  "acc_bench.progress.aria_label": "Accuracy benchmark progress",
+  "acc_bench.progress.starting": "Starting accuracy benchmark...",
+  "acc_bench.progress.completed": "Accuracy benchmark completed",
+  "acc_bench.progress.cancelled": "Accuracy benchmark cancelled",
+  "chat.messages_log_label": "Chat messages",
+  "chat.status.completed": "Response completed",
+  "chat.status.stopped": "Response stopped"
 }

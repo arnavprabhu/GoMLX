@@ -233,7 +233,12 @@
                                     </button>
                                 </div>
                             </div>
-                            <div class="w-full bg-neutral-200 rounded-full h-2">
+                            <div class="w-full bg-neutral-200 rounded-full h-2"
+                                 role="progressbar"
+                                 aria-valuemin="0"
+                                 aria-valuemax="100"
+                                 :aria-valuenow="Math.round(benchProgress?.total > 0 ? (benchProgress.current / benchProgress.total * 100) : 0)"
+                                 aria-label="{{ t('bench.progress.aria_label') }}">
                                 <div class="bg-neutral-900 h-2 rounded-full transition-all duration-500"
                                      :style="'width: ' + (benchProgress?.total > 0 ? (benchProgress.current / benchProgress.total * 100) : 0) + '%'"></div>
                             </div>
@@ -249,12 +254,12 @@
                     </div>
 
                     <!-- Error -->
-                    <div x-show="benchError" x-cloak class="bg-red-50 border border-red-200 rounded-2xl px-6 py-4 mb-6">
+                    {% call ui.status_banner('benchError', kind='alert', cls='bg-red-50 border border-red-200 rounded-2xl px-6 py-4 mb-6') %}
                         <div class="flex items-center gap-2 text-red-700">
                             <i data-lucide="alert-circle" class="w-4 h-4"></i>
                             <span class="text-sm font-medium" x-text="benchError"></span>
                         </div>
-                    </div>
+                    {% endcall %}
 
                     <div x-show="benchUploadFlags.length || benchUnattached.length" x-cloak
                          class="bg-white rounded-2xl border border-neutral-200 px-6 py-4 mb-6 space-y-2">
