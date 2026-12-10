@@ -9,13 +9,18 @@ Team ID PSK5Q5T46L outside explicit attribution sections.
 
 from __future__ import annotations
 
+import json
 import plistlib
 import re
+import sys
 from pathlib import Path
+
+import pytest
 
 from omlx._distribution import (
     DEFAULT_REPO_SLUG,
     HOMEBREW_INSTALL_COMMAND,
+    HOMEBREW_UPGRADE_COMMAND,
     PRODUCT_NAME,
     RELEASE_REPO_ENV_VAR,
     REPO_URL,
@@ -29,6 +34,28 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 # jundot/omlx-cuda-helper.
 UPSTREAM_REPO_RE = re.compile(r"jundot/omlx(?![-\w])", re.IGNORECASE)
 UPSTREAM_TEAM_ID_RE = re.compile(r"PSK5Q5T46L")
+HARDCODED_OMLX_RE = re.compile(r"(?<![A-Za-z])oMLX")
+HARDCODED_BREW_UPGRADE_RE = re.compile(r"\bbrew\s+upgrade\s+omlx\b")
+HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+JINJA_COMMENT_RE = re.compile(r"\{#.*?#\}", re.DOTALL)
+
+INFO_PLIST_PRODUCT_KEYS = (
+    "CFBundleDisplayName",
+    "NSLocalNetworkUsageDescription",
+    "NSHumanReadableCopyright",
+)
+
+SWIFT_ALLOWED_LINE_PATTERNS = (
+    re.compile(r'NSLog\("oMLX'),
+    re.compile(r'"oMLX(?:\s+updater)?:'),
+    re.compile(r'^\s*comment:\s*"'),
+    re.compile(r"Application Support/oMLX"),
+    re.compile(r'appendingPathComponent\("oMLX"'),
+    re.compile(r"# oMLX: CLI shim path"),
+    re.compile(r"oMLX\.app\b"),
+    re.compile(r"oMLX-\\\(version\)\.dmg"),
+    re.compile(r"\.oMLX-update\.app"),
+)
 
 USER_FACING_FILES = [
     "README.md",
@@ -119,6 +146,71 @@ def find_forbidden_upstream_references(rel_path: str, text: str) -> list[str]:
     return violations
 
 
+def find_hardcoded_omlx_in_template(rel_path: str, text: str) -> list[str]:
+    """Return hardcoded oMLX or brew upgrade omlx matches in a web template."""
+    scannable = JINJA_COMMENT_RE.sub("", HTML_COMMENT_RE.sub("", text))
+    violations: list[str] = []
+    for line_no, line in enumerate(scannable.splitlines(), start=1):
+        if HARDCODED_OMLX_RE.search(line):
+            violations.append(
+                f"{rel_path}:{line_no}: hardcoded oMLX in template -> {line.strip()}"
+            )
+        if HARDCODED_BREW_UPGRADE_RE.search(line):
+            violations.append(
+                f"{rel_path}:{line_no}: hardcoded brew upgrade omlx -> {line.strip()}"
+            )
+    return violations
+
+
+def find_hardcoded_omlx_in_i18n(rel_path: str, data: dict[str, object]) -> list[str]:
+    """Return hardcoded oMLX matches in web i18n JSON values."""
+    violations: list[str] = []
+    for key, value in data.items():
+        if isinstance(value, str) and HARDCODED_OMLX_RE.search(value):
+            violations.append(
+                f"{rel_path}:{key}: hardcoded oMLX in i18n value -> {value!r}"
+            )
+    return violations
+
+
+def find_hardcoded_omlx_in_info_plist(info: dict[str, object]) -> list[str]:
+    """Return hardcoded oMLX matches in Info.plist display/privacy keys."""
+    violations: list[str] = []
+    for key in INFO_PLIST_PRODUCT_KEYS:
+        value = info.get(key)
+        if not isinstance(value, str) or HARDCODED_OMLX_RE.search(value):
+            violations.append(
+                f"Info.plist:{key}: hardcoded oMLX or invalid value -> {value!r}"
+            )
+        elif "$(OMLX_PRODUCT_NAME)" not in value:
+            violations.append(
+                f"Info.plist:{key}: missing $(OMLX_PRODUCT_NAME) -> {value!r}"
+            )
+    return violations
+
+
+def find_hardcoded_omlx_in_swift_ui(rel_path: str, text: str) -> list[str]:
+    """Return hardcoded oMLX matches in user-facing Swift UI strings."""
+    scannable = _strip_allowed_attribution(rel_path, text)
+    if rel_path == "apps/omlx-mac/Sources/Updater/UpdateInstaller.swift":
+        # Helper executable error messages live outside the UI target.
+        return []
+    violations: list[str] = []
+    for line_no, line in enumerate(scannable.splitlines(), start=1):
+        stripped = line.strip()
+        if stripped.startswith(("//", "/*", "*")):
+            continue
+        code_part = line.split("//", 1)[0]
+        if not HARDCODED_OMLX_RE.search(code_part):
+            continue
+        if any(pattern.search(code_part) for pattern in SWIFT_ALLOWED_LINE_PATTERNS):
+            continue
+        violations.append(
+            f"{rel_path}:{line_no}: hardcoded oMLX in Swift UI -> {stripped}"
+        )
+    return violations
+
+
 def _collect_target_files() -> list[Path]:
     paths: list[Path] = []
     for rel in USER_FACING_FILES:
@@ -136,6 +228,7 @@ class TestDistributionMetadata:
         assert DEFAULT_REPO_SLUG == "arnavprabhu/GoMLX"
         assert REPO_URL == "https://github.com/arnavprabhu/GoMLX"
         assert HOMEBREW_INSTALL_COMMAND == "brew install arnavprabhu/GoMLX/omlx"
+        assert HOMEBREW_UPGRADE_COMMAND == "brew upgrade arnavprabhu/GoMLX/omlx"
 
     def test_releases_api_url_default_and_env_override(self, monkeypatch):
         monkeypatch.delenv(RELEASE_REPO_ENV_VAR, raising=False)
@@ -226,6 +319,16 @@ class TestReadmeAndPackagingIdentity:
         assert info["OMLXProductName"] == "$(OMLX_PRODUCT_NAME)"
         assert info["OMLXGitHubRepo"] == "$(OMLX_GITHUB_REPO)"
         assert info["OMLXReleaseSigningTeamID"] == "$(OMLX_RELEASE_SIGNING_TEAM_ID)"
+        assert info["CFBundleDisplayName"] == "$(OMLX_PRODUCT_NAME)"
+        assert "$(OMLX_PRODUCT_NAME)" in info["NSLocalNetworkUsageDescription"]
+        assert "$(OMLX_PRODUCT_NAME)" in info["NSHumanReadableCopyright"]
+        assert not find_hardcoded_omlx_in_info_plist(info)
+
+        pbxproj = (
+            REPO_ROOT / "apps" / "omlx-mac" / "oMLX.xcodeproj" / "project.pbxproj"
+        ).read_text(encoding="utf-8")
+        assert "PRODUCT_BUNDLE_IDENTIFIER = app.omlx;" in pbxproj
+        assert "OMLX_PRODUCT_NAME = GoMLX;" in pbxproj
 
         about = (
             REPO_ROOT
@@ -244,3 +347,229 @@ class TestReadmeAndPackagingIdentity:
         # Explicit upstream attribution preserved in Credits section.
         credits_part = about[about.index("// MARK: - Credits") :]
         assert "https://github.com/jundot/omlx" in credits_part
+
+
+class TestProductBrandingGuardrails:
+    def test_no_hardcoded_omlx_in_web_templates(self):
+        violations: list[str] = []
+        for path in sorted(
+            (REPO_ROOT / "apps" / "omlx-web" / "omlx_web" / "templates").rglob("*.html")
+        ):
+            rel = path.relative_to(REPO_ROOT).as_posix()
+            violations.extend(
+                find_hardcoded_omlx_in_template(rel, path.read_text(encoding="utf-8"))
+            )
+        assert not violations, "Hardcoded oMLX in web templates:\n" + "\n".join(
+            violations
+        )
+
+    def test_no_hardcoded_omlx_in_web_i18n_bundles(self):
+        i18n_dir = REPO_ROOT / "apps" / "omlx-web" / "omlx_web" / "i18n"
+        locale_files = sorted(i18n_dir.glob("*.json"))
+        assert len(locale_files) == 12
+        violations: list[str] = []
+        for path in locale_files:
+            rel = path.relative_to(REPO_ROOT).as_posix()
+            data = json.loads(path.read_text(encoding="utf-8"))
+            violations.extend(find_hardcoded_omlx_in_i18n(rel, data))
+        assert not violations, "Hardcoded oMLX in web i18n bundles:\n" + "\n".join(
+            violations
+        )
+
+    def test_no_hardcoded_omlx_in_swift_ui_strings(self):
+        violations: list[str] = []
+        for path in sorted(
+            (REPO_ROOT / "apps" / "omlx-mac" / "Sources").rglob("*.swift")
+        ):
+            rel = path.relative_to(REPO_ROOT).as_posix()
+            violations.extend(
+                find_hardcoded_omlx_in_swift_ui(rel, path.read_text(encoding="utf-8"))
+            )
+        assert not violations, "Hardcoded oMLX in Swift UI strings:\n" + "\n".join(
+            violations
+        )
+
+    def test_guardrails_detect_simulated_regressions(self):
+        assert find_hardcoded_omlx_in_template(
+            "apps/omlx-web/omlx_web/templates/login.html",
+            '<h1 class="text-4xl">oMLX</h1>',
+        )
+        assert find_hardcoded_omlx_in_template(
+            "apps/omlx-web/omlx_web/templates/dashboard/_cluster.html",
+            "<code>brew upgrade omlx</code>",
+        )
+        assert not find_hardcoded_omlx_in_template(
+            "apps/omlx-web/omlx_web/templates/login.html",
+            "<h1>{{ product_name | default('GoMLX') }}</h1>",
+        )
+
+        assert find_hardcoded_omlx_in_i18n(
+            "apps/omlx-web/omlx_web/i18n/en.json",
+            {"app.title": "oMLX Admin"},
+        )
+        assert not find_hardcoded_omlx_in_i18n(
+            "apps/omlx-web/omlx_web/i18n/en.json",
+            {"app.title": "{product_name} Admin", "badge": "GoMLX NAX"},
+        )
+
+        assert find_hardcoded_omlx_in_info_plist(
+            {
+                "CFBundleDisplayName": "oMLX",
+                "NSLocalNetworkUsageDescription": "Ask AI uses $(OMLX_PRODUCT_NAME).",
+                "NSHumanReadableCopyright": "Copyright $(OMLX_PRODUCT_NAME).",
+            }
+        )
+
+        assert find_hardcoded_omlx_in_swift_ui(
+            "apps/omlx-mac/Sources/Welcome/WelcomeWindow.swift",
+            'defaultValue: "Welcome to oMLX",',
+        )
+        assert not find_hardcoded_omlx_in_swift_ui(
+            "apps/omlx-mac/Sources/Welcome/WelcomeWindow.swift",
+            'defaultValue: "Welcome to \\(DistributionConfig.productName())",',
+        )
+        assert not find_hardcoded_omlx_in_swift_ui(
+            "apps/omlx-mac/Sources/AppView/Screens/AboutScreen.swift",
+            '// MARK: - Credits\nlet name = "oMLX (Upstream)"\n',
+        )
+        assert not find_hardcoded_omlx_in_swift_ui(
+            "apps/omlx-mac/Sources/Config/AppConfig.swift",
+            'let dir = base.appendingPathComponent("oMLX", isDirectory: true)',
+        )
+
+
+class TestWebBrandingRendering:
+    def test_default_and_custom_product_name_render_across_surfaces_and_locales(self):
+        pytest.importorskip("fastapi")
+        pytest.importorskip("jinja2")
+        web_pkg_root = str(REPO_ROOT / "apps" / "omlx-web")
+        if web_pkg_root not in sys.path:
+            sys.path.insert(0, web_pkg_root)
+
+        from fastapi import Request
+        from omlx_web import routes as webui
+
+        prev_host = webui._host
+        prev_globals = dict(webui.templates.env.globals)
+        prev_loaded_product = webui._loaded_product_name
+
+        async def _require_admin(_request: Request) -> bool:
+            return True
+
+        def _make_request(path: str) -> Request:
+            return Request(
+                {"type": "http", "method": "GET", "path": path, "headers": []}
+            )
+
+        try:
+            default_host = webui.WebUIHost(
+                version="1.0.0-test",
+                require_admin=_require_admin,
+                is_admin=lambda _req: True,
+                ui_language=lambda: "en",
+                main_api_key=lambda: "test-key",
+            )
+            webui.set_host(default_host)
+            webui._sync_locale()
+
+            login_html = webui.templates.get_template("login.html").render(
+                {"request": _make_request("/admin/"), "api_key_configured": True}
+            )
+            assert "<title>Login - GoMLX Admin</title>" in login_html
+            assert 'alt="GoMLX"' in login_html
+            assert ">GoMLX</h1>" in login_html
+            assert 'alt="oMLX"' not in login_html
+            assert ">oMLX</h1>" not in login_html
+
+            navbar_html = webui.templates.get_template("dashboard/_navbar.html").render(
+                {"request": _make_request("/admin/dashboard")}
+            )
+            assert 'alt="GoMLX"' in navbar_html
+            assert ">GoMLX</a>" in navbar_html
+            assert 'alt="oMLX"' not in navbar_html
+
+            cluster_html = webui.templates.get_template(
+                "dashboard/_cluster.html"
+            ).render({"request": _make_request("/admin/dashboard")})
+            assert "brew upgrade arnavprabhu/GoMLX/omlx" in cluster_html
+            assert "brew upgrade omlx" not in cluster_html
+
+            chat_html = webui.templates.get_template("chat.html").render(
+                {
+                    "request": _make_request("/admin/chat"),
+                    "api_key": "test-key",
+                    "api_key_configured": True,
+                    "keyless_allowed": False,
+                }
+            )
+            assert "<title>Chat - GoMLX Admin</title>" in chat_html
+            assert 'alt="GoMLX"' in chat_html
+            assert "GoMLX Chat" in chat_html
+            assert "Chat with GoMLX" in chat_html
+            assert 'alt="oMLX"' not in chat_html
+
+            # Custom fork branding across all surfaces and all 12 locales.
+            custom_upgrade = "brew upgrade customorg/CustomMLX/omlx"
+            custom_host = webui.WebUIHost(
+                version="1.0.0-test",
+                require_admin=_require_admin,
+                is_admin=lambda _req: True,
+                ui_language=lambda: "en",
+                main_api_key=lambda: "test-key",
+                product_name="CustomMLX",
+                homebrew_upgrade_command=custom_upgrade,
+            )
+            webui.set_host(custom_host)
+            webui._sync_locale()
+
+            custom_login = webui.templates.get_template("login.html").render(
+                {"request": _make_request("/admin/"), "api_key_configured": True}
+            )
+            assert "<title>Login - CustomMLX Admin</title>" in custom_login
+            assert 'alt="CustomMLX"' in custom_login
+            assert ">CustomMLX</h1>" in custom_login
+
+            custom_navbar = webui.templates.get_template(
+                "dashboard/_navbar.html"
+            ).render({"request": _make_request("/admin/dashboard")})
+            assert 'alt="CustomMLX"' in custom_navbar
+            assert ">CustomMLX</a>" in custom_navbar
+
+            custom_cluster = webui.templates.get_template(
+                "dashboard/_cluster.html"
+            ).render({"request": _make_request("/admin/dashboard")})
+            assert custom_upgrade in custom_cluster
+
+            custom_chat = webui.templates.get_template("chat.html").render(
+                {
+                    "request": _make_request("/admin/chat"),
+                    "api_key": "test-key",
+                    "api_key_configured": True,
+                    "keyless_allowed": False,
+                }
+            )
+            assert "<title>Chat - CustomMLX Admin</title>" in custom_chat
+            assert 'alt="CustomMLX"' in custom_chat
+            assert "CustomMLX Chat" in custom_chat
+
+            for lang in webui.SUPPORTED_LANGUAGES:
+                locale = webui._load_locale(lang)
+                assert (
+                    "CustomMLX" in locale["app.title"]
+                ), f"{lang}: {locale['app.title']}"
+                assert (
+                    "CustomMLX" in locale["dashboard.title"]
+                ), f"{lang}: {locale['dashboard.title']}"
+                assert (
+                    "CustomMLX" in locale["chat.title"]
+                ), f"{lang}: {locale['chat.title']}"
+                for key, value in locale.items():
+                    if isinstance(value, str):
+                        assert (
+                            "{product_name}" not in value
+                        ), f"Uninterpolated placeholder in {lang}:{key}"
+        finally:
+            webui._host = prev_host
+            webui.templates.env.globals.clear()
+            webui.templates.env.globals.update(prev_globals)
+            webui._loaded_product_name = prev_loaded_product

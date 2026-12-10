@@ -78,7 +78,7 @@ final class WelcomeWindowController: NSObject, NSWindowDelegate {
             defer: false
         )
         win.title = String(localized: "welcome.window.title",
-                           defaultValue: "Welcome to oMLX",
+                           defaultValue: "Welcome to \(DistributionConfig.productName())",
                            comment: "Window title bar text for the Welcome wizard")
         win.titleVisibility = .hidden
         win.titlebarAppearsTransparent = true
@@ -369,7 +369,7 @@ final class WelcomeViewModel: ObservableObject {
                 startupFailed = true
                 lastError = conflict.isOMLX
                     ? String(localized: "welcome.error.port_in_use_omlx",
-                             defaultValue: "Port \(String(config.port)) is already in use (oMLX server already running).",
+                             defaultValue: "Port \(String(config.port)) is already in use (\(DistributionConfig.productName()) server already running).",
                              comment: "Welcome wizard: bind() failed because another oMLX instance owns the port")
                     : String(localized: "welcome.error.port_in_use",
                              defaultValue: "Port \(String(config.port)) is already in use.",
@@ -547,7 +547,7 @@ private struct WelcomeIntroBody: View {
 
             VStack(spacing: 14) {
                 Text(String(localized: "welcome.header.title",
-                            defaultValue: "oMLX",
+                            defaultValue: "\(DistributionConfig.productName())",
                             comment: "Main heading shown on the Welcome wizard"))
                     .font(.omlxDisplay(DesignTokens.FontSize.hero, weight: .semibold))
                     .foregroundStyle(WelcomeStyle.text)
@@ -621,7 +621,7 @@ private struct WelcomeSetupBody: View {
                                   defaultValue: "Local server",
                                   comment: "Title for the local server setup card"),
                     text: String(localized: "welcome.setup.local.body",
-                                 defaultValue: "oMLX binds to 127.0.0.1 on first run, so clients on this Mac can use it without exposing the server to your network.",
+                                 defaultValue: "\(DistributionConfig.productName()) binds to 127.0.0.1 on first run, so clients on this Mac can use it without exposing the server to your network.",
                                  comment: "Body for the local server setup card")
                 )
 
@@ -762,7 +762,7 @@ private struct WelcomeCompleteBody: View {
                     .font(.omlxDisplay(30, weight: .semibold))
                     .foregroundStyle(WelcomeStyle.text)
                 Text(String(localized: "welcome.complete.description",
-                            defaultValue: "oMLX is running locally at http://127.0.0.1:\(vm.portText). Open oMLX to download your first model, manage settings, and connect your coding tools.",
+                            defaultValue: "\(DistributionConfig.productName()) is running locally at http://127.0.0.1:\(vm.portText). Open \(DistributionConfig.productName()) to download your first model, manage settings, and connect your coding tools.",
                             comment: "Description on the Welcome completion page"))
                     .font(.omlxText(14))
                     .foregroundStyle(WelcomeStyle.muted)
@@ -896,7 +896,7 @@ private struct WelcomeFooter: View {
 
                 WelcomeCTA(
                     title: String(localized: "welcome.button.open_app",
-                                  defaultValue: "Open oMLX",
+                                  defaultValue: "Open \(DistributionConfig.productName())",
                                   comment: "Primary footer button that opens the native oMLX window"),
                     systemImage: "arrow.right",
                     width: 148
@@ -954,7 +954,7 @@ private struct WelcomeIcon: View {
             .clipShape(RoundedRectangle(cornerRadius: size * 0.22, style: .continuous))
             .shadow(color: Color.black.opacity(0.10), radius: 12, y: 6)
             .accessibilityLabel(String(localized: "common.app_name",
-                                       defaultValue: "oMLX",
+                                       defaultValue: "\(DistributionConfig.productName())",
                                        comment: "Product name used as the app logo accessibility label"))
     }
 }

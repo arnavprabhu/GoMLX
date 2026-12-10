@@ -786,7 +786,7 @@ final class TalkAIController {
 enum TalkAIStrings {
     static var screenPermission: String {
         String(localized: "talkai.share.permission",
-               defaultValue: "Allow oMLX in System Settings > Screen & System Audio Recording, then restart oMLX.",
+               defaultValue: "Allow \(DistributionConfig.productName()) in System Settings > Screen & System Audio Recording, then restart \(DistributionConfig.productName()).",
                comment: "Shown in the voice card when screen sharing needs the screen recording permission")
     }
 
@@ -804,7 +804,7 @@ enum TalkAIStrings {
 
     static var microphoneDenied: String {
         String(localized: "talkai.error.microphone",
-               defaultValue: "oMLX can't use the microphone. Turn it on in System Settings.",
+               defaultValue: "\(DistributionConfig.productName()) can't use the microphone. Turn it on in System Settings.",
                comment: "Shown in the Ask AI voice panel when microphone access is denied")
     }
 

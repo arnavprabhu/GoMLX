@@ -31,6 +31,7 @@ class WebUIHost:
     product_name: str = "GoMLX"
     repo_url: str = "https://github.com/arnavprabhu/GoMLX"
     homebrew_install_command: str = "brew install arnavprabhu/GoMLX/omlx"
+    homebrew_upgrade_command: str = "brew upgrade arnavprabhu/GoMLX/omlx"
 
 
 router = APIRouter(prefix="/admin", tags=["admin"])
@@ -73,14 +74,16 @@ try:
     _en_locale = json.loads((_i18n_dir / "en.json").read_text(encoding="utf-8"))
 except Exception:
     pass
-templates.env.globals["t"] = lambda key: _en_locale.get(key, key)
+_loaded_product_name: str = "GoMLX"
 templates.env.globals["custom_theme"] = lambda: None
-templates.env.globals["locale_data"] = _en_locale
 templates.env.globals["current_lang"] = "en"
 templates.env.globals["product_name"] = "GoMLX"
 templates.env.globals["repo_url"] = "https://github.com/arnavprabhu/GoMLX"
 templates.env.globals["homebrew_install_command"] = (
     "brew install arnavprabhu/GoMLX/omlx"
+)
+templates.env.globals["homebrew_upgrade_command"] = (
+    "brew upgrade arnavprabhu/GoMLX/omlx"
 )
 
 
@@ -139,25 +142,48 @@ def _refresh_coverage_globals(current_lang: str) -> None:
 _refresh_coverage_globals("en")
 
 
-def _load_locale(language: str) -> dict:
-    """Load locale dict and fill missing keys from English."""
+def _active_product_name() -> str:
+    """Return the active product name from the host or template globals."""
+    if _host is not None:
+        return _host.product_name
+    return str(templates.env.globals.get("product_name", "GoMLX"))
+
+
+def _interpolate_product_name(locale: dict, product_name: str) -> dict:
+    """Replace {product_name} tokens once across all locale string values."""
+    return {
+        key: (
+            value.replace("{product_name}", product_name)
+            if isinstance(value, str) and "{product_name}" in value
+            else value
+        )
+        for key, value in locale.items()
+    }
+
+
+def _load_locale(language: str, product_name: str | None = None) -> dict:
+    """Load locale dict, fill missing keys from English, and interpolate product_name."""
+    resolved_product = (
+        product_name if product_name is not None else _active_product_name()
+    )
     fallback = dict(_en_locale)
     if language not in SUPPORTED_LOCALES or language == "en":
-        return fallback
+        return _interpolate_product_name(fallback, resolved_product)
     path = _i18n_dir / f"{language}.json"
     if not path.resolve().is_relative_to(_i18n_dir.resolve()):
-        return fallback
+        return _interpolate_product_name(fallback, resolved_product)
     try:
         locale = json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         try:
-            return json.loads((_i18n_dir / "en.json").read_text(encoding="utf-8"))
+            raw_en = json.loads((_i18n_dir / "en.json").read_text(encoding="utf-8"))
         except Exception:
             return {}
+        return _interpolate_product_name(raw_en, resolved_product)
     if not isinstance(locale, dict):
-        return fallback
+        return _interpolate_product_name(fallback, resolved_product)
     fallback.update(locale)
-    return fallback
+    return _interpolate_product_name(fallback, resolved_product)
 
 
 def _make_t(locale: dict):
@@ -169,18 +195,32 @@ def _make_t(locale: dict):
     return t
 
 
+def _apply_locale_globals(lang: str, product_name: str) -> None:
+    """Load and bind locale helpers and metadata into Jinja template globals."""
+    global _loaded_product_name
+    locale = _load_locale(lang, product_name=product_name)
+    templates.env.globals["t"] = _make_t(locale)
+    templates.env.globals["locale_data"] = locale
+    templates.env.globals["current_lang"] = lang
+    _loaded_product_name = product_name
+    _refresh_coverage_globals(lang)
+
+
+_apply_locale_globals("en", _loaded_product_name)
+
+
 def _sync_locale() -> None:
     """Load the host UI language into the template globals if it changed."""
     lang = _host.ui_language()
     if lang not in SUPPORTED_LOCALES:
         lang = "en"
-    if lang == templates.env.globals["current_lang"]:
+    product_name = _active_product_name()
+    if (
+        lang == templates.env.globals["current_lang"]
+        and product_name == _loaded_product_name
+    ):
         return
-    locale = _load_locale(lang)
-    templates.env.globals["t"] = _make_t(locale)
-    templates.env.globals["locale_data"] = locale
-    templates.env.globals["current_lang"] = lang
-    _refresh_coverage_globals(lang)
+    _apply_locale_globals(lang, product_name)
 
 
 def set_host(host: WebUIHost) -> None:
@@ -192,6 +232,10 @@ def set_host(host: WebUIHost) -> None:
     templates.env.globals["product_name"] = host.product_name
     templates.env.globals["repo_url"] = host.repo_url
     templates.env.globals["homebrew_install_command"] = host.homebrew_install_command
+    templates.env.globals["homebrew_upgrade_command"] = host.homebrew_upgrade_command
+    if host.product_name != _loaded_product_name:
+        current_lang = str(templates.env.globals.get("current_lang", "en"))
+        _apply_locale_globals(current_lang, host.product_name)
 
 
 async def require_admin(request: Request) -> bool:

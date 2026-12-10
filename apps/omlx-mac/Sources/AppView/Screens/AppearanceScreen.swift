@@ -83,7 +83,7 @@ struct AppearanceScreen: View {
                     ),
                     sublabel: String(
                         localized: "appearance.row.menubar_icon.sub",
-                        defaultValue: "Bring the oMLX icon back if it was removed from the menu bar. Separate from the Dock icon.",
+                        defaultValue: "Bring the \(DistributionConfig.productName()) icon back if it was removed from the menu bar. Separate from the Dock icon.",
                         comment: "Appearance row sublabel for the menu bar icon restore action"
                     )
                 ) {

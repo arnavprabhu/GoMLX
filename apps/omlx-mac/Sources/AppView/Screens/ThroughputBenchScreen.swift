@@ -1061,7 +1061,7 @@ private struct SkippedBanner: View {
                           comment: "Skipped-upload reason when the benchmark ran against an external endpoint")
         case "splash":
             return String(localized: "bench.throughput.upload.skipped.splash",
-                          defaultValue: "Splash results are not submitted because they measure the Splash engine, not oMLX.",
+                          defaultValue: "Splash results are not submitted because they measure the Splash engine, not \(DistributionConfig.productName()).",
                           comment: "Skipped-upload reason when the benchmark ran on the Splash engine")
         case "ane_aligned_prompt":
             return String(localized: "bench.throughput.upload.skipped.ane_aligned_prompt",

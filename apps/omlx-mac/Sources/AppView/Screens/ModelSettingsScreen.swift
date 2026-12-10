@@ -1512,7 +1512,7 @@ private struct PrefillAcceleratorGroup: View {
                 FreeRow(isLast: true) {
                     HStack(spacing: 10) {
                         HintLine(text: String(localized: "settings.acceleration.prefill_helper.needs_cluster",
-                                              defaultValue: "In the web dashboard, turn on Global Settings > Advanced > Enable Distributed Inference on both Macs and restart oMLX, then pair a Mac in the Cluster tab.",
+                                              defaultValue: "In the web dashboard, turn on Global Settings > Advanced > Enable Distributed Inference on both Macs and restart \(DistributionConfig.productName()), then pair a Mac in the Cluster tab.",
                                               comment: "Hint when no Mac can be paired for the Prefill Accelerator"))
                         Spacer(minLength: 8)
                         Button(String(localized: "settings.acceleration.prefill_helper.open_cluster",
@@ -1932,7 +1932,7 @@ private struct ExternalEngineRow: View {
                           comment: "Sublabel for the external engine toggle of a GGUF model")
         }
         return String(localized: "settings.advanced.external_engine.sub",
-                      defaultValue: "Serve this model with another inference engine instead of oMLX's MLX engines.",
+                      defaultValue: "Serve this model with another inference engine instead of \(DistributionConfig.productName())'s MLX engines.",
                       comment: "Sublabel for the external engine toggle")
     }
 

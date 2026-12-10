@@ -2145,7 +2145,7 @@ final class ModelSettingsScreenVM {
         if let tg { parts.append(String(format: "TG %.1f tok/s", tg)) }
         if let memoryGb { parts.append("\(memoryGb) GB") }
         if let quantization, !quantization.isEmpty { parts.append(quantization) }
-        if let omlxVersion, !omlxVersion.isEmpty { parts.append("oMLX \(omlxVersion)") }
+        if let omlxVersion, !omlxVersion.isEmpty { parts.append("\(DistributionConfig.productName()) \(omlxVersion)") }
         return parts.joined(separator: " · ")
     }
 

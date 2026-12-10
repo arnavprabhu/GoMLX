@@ -245,7 +245,7 @@ final class ServerProcess: @unchecked Sendable {
         if resolver.isPortInUseSync() {
             let conflict = resolver.conflictSync()
             update(.failed(message: "Port \(port) in use" +
-                           (conflict.isOMLX ? " (oMLX server already running)" : "")))
+                           (conflict.isOMLX ? " (\(DistributionConfig.productName()) server already running)" : "")))
             postPortConflict(conflict)
             return .portConflict(conflict)
         }
@@ -521,7 +521,7 @@ final class ServerProcess: @unchecked Sendable {
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "oMLX changed a setting at startup"
+        alert.messageText = "\(DistributionConfig.productName()) changed a setting at startup"
         alert.informativeText = message
         alert.addButton(withTitle: "OK")
         alert.window.level = .floating
