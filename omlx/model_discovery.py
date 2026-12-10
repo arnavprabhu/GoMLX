@@ -1792,9 +1792,17 @@ def extract_gomlx_sym_block_metadata(config: dict) -> dict[str, Any] | None:
         return None
     qcfg = config["quantization_config"]
     raw_preset = qcfg.get("preset")
-    preset = str(raw_preset).strip() if raw_preset is not None and str(raw_preset).strip() else None
+    preset = (
+        str(raw_preset).strip()
+        if raw_preset is not None and str(raw_preset).strip()
+        else None
+    )
     raw_gs = qcfg.get("group_size")
-    group_size = raw_gs if isinstance(raw_gs, int) and not isinstance(raw_gs, bool) and raw_gs > 0 else 128
+    group_size = (
+        raw_gs
+        if isinstance(raw_gs, int) and not isinstance(raw_gs, bool) and raw_gs > 0
+        else 128
+    )
     return {
         "preset": preset,
         "hadamard": bool(qcfg.get("hadamard", False)),
