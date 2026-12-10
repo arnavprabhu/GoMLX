@@ -464,6 +464,73 @@ class TestRealtimeWebSocket:
             # Context-manager exit closes the socket without a stop message
         assert stub.released
 
+    def test_origin_and_non_loopback_auth_enforced(self, monkeypatch, tmp_path):
+        from starlette.websockets import WebSocketDisconnect
+
+        from omlx import server
+        from omlx.settings import GlobalSettings
+
+        settings = GlobalSettings(base_path=tmp_path)
+        settings.server.host = "127.0.0.1"
+        settings.auth.allow_unauthenticated_inference = False
+        monkeypatch.setattr(server._server_state, "global_settings", settings)
+        monkeypatch.setattr(server._server_state, "api_key", None)
+        monkeypatch.setattr(server._server_state, "bind_host", "127.0.0.1")
+
+        app = FastAPI()
+        app.include_router(realtime_router)
+        pool = MagicMock()
+        engine = _make_realtime_engine(_StubRealtimeSession())
+        pool.get_engine = AsyncMock(return_value=engine)
+
+        with (
+            patch("omlx.api.audio_routes._get_engine_pool", return_value=pool),
+            patch("omlx.api.audio_routes._resolve_model", side_effect=lambda m: m),
+            TestClient(app, base_url="http://127.0.0.1:8000") as client,
+        ):
+            ws_url = f"ws://127.0.0.1:8000{WS_PATH}"
+            with pytest.raises(WebSocketDisconnect):
+                with client.websocket_connect(
+                    ws_url, headers={"Origin": "https://untrusted.example"}
+                ):
+                    pass
+
+            with client.websocket_connect(
+                ws_url, headers={"Origin": "http://127.0.0.1:8000"}
+            ) as ws:
+                ws.send_json({"type": "start", "model": "whisper"})
+                assert ws.receive_json() == {"type": "ready"}
+
+            with client.websocket_connect(ws_url) as ws:
+                ws.send_json({"type": "start", "model": "whisper"})
+                assert ws.receive_json() == {"type": "ready"}
+
+            settings.server.host = "0.0.0.0"
+            settings.auth.api_key = "inert-configured-key"
+            settings.auth.skip_api_key_verification = True
+            monkeypatch.setattr(server._server_state, "bind_host", "0.0.0.0")
+            monkeypatch.setattr(
+                server._server_state, "api_key", "inert-configured-key"
+            )
+            pool.get_engine.reset_mock()
+
+            with client.websocket_connect(WS_PATH) as ws:
+                ws.send_json({"type": "start", "model": "whisper"})
+                msg = ws.receive_json()
+                assert msg["type"] == "error"
+                assert "Invalid API key" in msg["detail"]
+            assert pool.get_engine.await_count == 0
+
+            with client.websocket_connect(WS_PATH) as ws:
+                ws.send_json(
+                    {
+                        "type": "start",
+                        "model": "whisper",
+                        "api_key": "inert-configured-key",
+                    }
+                )
+                assert ws.receive_json() == {"type": "ready"}
+
 
 # ---------------------------------------------------------------------------
 # Long-audio handling (segmented file streaming + realtime window rotation)
@@ -1298,6 +1365,69 @@ class TestRealtimeVoiceWebSocket:
 
     def test_voice_backends_cover_discovery_types(self):
         assert set(_VOICE_BACKENDS) == REALTIME_VOICE_MODEL_TYPES
+
+    def test_origin_and_non_loopback_auth_enforced(self, monkeypatch, tmp_path):
+        from starlette.websockets import WebSocketDisconnect
+
+        from omlx import server
+        from omlx.settings import GlobalSettings
+
+        settings = GlobalSettings(base_path=tmp_path)
+        settings.server.host = "127.0.0.1"
+        settings.auth.allow_unauthenticated_inference = False
+        monkeypatch.setattr(server._server_state, "global_settings", settings)
+        monkeypatch.setattr(server._server_state, "api_key", None)
+        monkeypatch.setattr(server._server_state, "bind_host", "127.0.0.1")
+
+        app = FastAPI()
+        app.include_router(realtime_router)
+        pool = MagicMock()
+        pool.get_engine = AsyncMock(
+            side_effect=lambda *_args, **_kwargs: _voice_engine(
+                _StubVoiceBackend(), self.executor
+            )
+        )
+        pool.release_engine = AsyncMock()
+        pool.get_abort_requested_reason = MagicMock(return_value=None)
+
+        with (
+            patch("omlx.api.audio_routes._get_engine_pool", return_value=pool),
+            patch("omlx.api.audio_routes._resolve_model", side_effect=lambda m: m),
+            TestClient(app, base_url="http://127.0.0.1:8000") as client,
+        ):
+            voice_url = f"ws://127.0.0.1:8000{VOICE_PATH}"
+            with pytest.raises(WebSocketDisconnect):
+                with client.websocket_connect(
+                    voice_url, headers={"Origin": "https://untrusted.example"}
+                ):
+                    pass
+
+            with client.websocket_connect(
+                voice_url, headers={"Origin": "http://127.0.0.1:8000"}
+            ) as ws:
+                assert ws.receive_json()["type"] == "session.created"
+
+            with client.websocket_connect(voice_url) as ws:
+                assert ws.receive_json()["type"] == "session.created"
+
+            settings.server.host = "0.0.0.0"
+            settings.auth.api_key = "inert-configured-key"
+            settings.auth.skip_api_key_verification = True
+            monkeypatch.setattr(server._server_state, "bind_host", "0.0.0.0")
+            monkeypatch.setattr(
+                server._server_state, "api_key", "inert-configured-key"
+            )
+            pool.get_engine.reset_mock()
+
+            with client.websocket_connect(VOICE_PATH) as ws:
+                assert ws.receive_json()["error"]["code"] == "invalid_api_key"
+            assert pool.get_engine.await_count == 0
+
+            with client.websocket_connect(
+                VOICE_PATH,
+                headers={"Authorization": "Bearer inert-configured-key"},
+            ) as ws:
+                assert ws.receive_json()["type"] == "session.created"
 
 
 # ---------------------------------------------------------------------------

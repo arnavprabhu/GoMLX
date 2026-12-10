@@ -260,7 +260,11 @@ from .patches.specprefill import DEFAULT_KEEP_RATE, DEFAULT_THRESHOLD
 from .prefill_helper.routes import router as prefill_helper_router
 from .prefill_helper.routes import set_engine_pool_getter as set_prefill_helper_pool
 from .prefill_progress import get_prefill_tracker
-from .server_metrics import get_server_metrics, reset_server_metrics
+from .server_metrics import (
+    classify_route_group,
+    get_server_metrics,
+    reset_server_metrics,
+)
 from .utils import gpu_power, macos_say
 from .utils.network import is_loopback_bind
 
@@ -1040,6 +1044,26 @@ def _error_body_for(
     return content
 
 
+def _record_http_error(request: FastAPIRequest, status_code: int) -> None:
+    path = request.url.path
+    if (
+        status_code == 401
+        and path.startswith("/admin/")
+        and path != "/admin/api/login"
+    ):
+        return
+    get_server_metrics().record_http_error(status_code, classify_route_group(path))
+
+
+def _record_stream_exception(exc: Exception) -> None:
+    reason = (
+        "prefill_rejected"
+        if isinstance(exc, PrefillMemoryExceededError)
+        else "stream_error"
+    )
+    get_server_metrics().record_stream_abort(reason)
+
+
 @app.exception_handler(HTTPException)
 async def http_exception_handler(request: FastAPIRequest, exc: HTTPException):
     """Log all HTTP errors (4xx/5xx) before returning the response."""
@@ -1051,6 +1075,7 @@ async def http_exception_handler(request: FastAPIRequest, exc: HTTPException):
         and exc.status_code == 401
     )
     if not _is_admin_session_expiry:
+        _record_http_error(request, exc.status_code)
         logger.warning(
             "%s %s → %d: %s",
             request.method,
@@ -1070,6 +1095,7 @@ async def http_exception_handler(request: FastAPIRequest, exc: HTTPException):
 async def starlette_http_exception_handler(
     request: FastAPIRequest, exc: StarletteHTTPException
 ):
+    _record_http_error(request, exc.status_code)
     content = _error_body_for(request, exc.detail, exc.status_code)
     return JSONResponse(
         status_code=exc.status_code, content=content, headers=exc.headers
@@ -1082,6 +1108,7 @@ async def validation_exception_handler(
 ):
     """Log request validation errors (422, or 400 on Anthropic routes)."""
     status_code = 400 if _is_anthropic_route(request) else 422
+    _record_http_error(request, status_code)
     logger.warning(
         "%s %s → %d: %s",
         request.method,
@@ -1109,6 +1136,7 @@ async def invalid_request_error_handler(
     request: FastAPIRequest, exc: InvalidRequestError
 ):
     """Map internal request validation failures to the route's 400 envelope."""
+    _record_http_error(request, 400)
     logger.warning(
         "%s %s -> 400: %s",
         request.method,
@@ -1132,6 +1160,7 @@ async def scheduler_queue_full_handler(
     request: FastAPIRequest, exc: SchedulerQueueFullError
 ):
     """Map scheduler queue cap exhaustion to HTTP 503 + Retry-After."""
+    _record_http_error(request, 503)
     logger.warning(
         "%s %s → 503: %s",
         request.method,
@@ -1162,6 +1191,7 @@ async def distributed_unavailable_handler(
     surfaces mid-stream (#2708). Errors raised after streaming has started
     still land in-band; this handler covers every pre-commit path.
     """
+    _record_http_error(request, 503)
     logger.warning(
         "%s %s -> 503: %s",
         request.method,
@@ -1208,6 +1238,7 @@ async def prefill_memory_exceeded_handler(
     """
     detail = _prefill_memory_error_detail(exc)
     status_code = 400
+    _record_http_error(request, status_code)
     logger.warning(
         "%s %s → %d: %s",
         request.method,
@@ -1257,6 +1288,7 @@ async def unhandled_exception_handler(request: FastAPIRequest, exc: Exception):
             "Apple's Metal shader compiler service is unreachable; "
             "restart the oMLX server, and restart the Mac if it recurs."
         )
+    _record_http_error(request, status_code)
     logger.error(
         "%s %s → %d (unhandled): %s",
         request.method,
@@ -3054,6 +3086,7 @@ async def _with_sse_keepalive(
             ):
                 next_disconnect_check = time.monotonic() + disconnect_poll
                 if await client_disconnected():
+                    get_server_metrics().record_stream_abort("client_disconnect")
                     return
             task = asyncio.ensure_future(_safe_anext(ait))
             keepalive_elapsed = 0.0
@@ -3068,6 +3101,7 @@ async def _with_sse_keepalive(
                 if http_request is not None:
                     next_disconnect_check = time.monotonic() + disconnect_poll
                     if await client_disconnected():
+                        get_server_metrics().record_stream_abort("client_disconnect")
                         task.cancel()
                         try:
                             await task
@@ -3090,6 +3124,7 @@ async def _with_sse_keepalive(
                 try:
                     result = task.result()
                 except Exception as e:
+                    _record_stream_exception(e)
                     if isinstance(e, PrefillMemoryExceededError):
                         logger.warning(f"SSE generator prefill rejected: {e}")
                     elif isinstance(e, (RequestAbortedError, HTTPException)):
@@ -3138,6 +3173,7 @@ async def _run_with_disconnect_guard(
             if done:
                 break
             if http_request is not None and await http_request.is_disconnected():
+                get_server_metrics().record_stream_abort("client_disconnect")
                 logger.info("Client disconnected, cancelling generation task")
                 task.cancel()
                 try:
@@ -3498,6 +3534,7 @@ async def server_status(_: bool = Depends(verify_api_key)):
         ),
         "custom_kernels": native_kernel_status(),
         "ane_prefill": _ane_prefill_status(pool),
+        "reliability": snapshot["reliability"],
     }
 
 
@@ -6610,6 +6647,7 @@ async def stream_completion(
                 chunk_text, output.finish_reason if output.finished else None
             )
     except Exception as e:
+        _record_stream_exception(e)
         error_data = _streaming_error_payload(e, "completion streaming")
         yield f"data: {json.dumps(error_data)}\n\n"
         yield "data: [DONE]\n\n"
@@ -7356,6 +7394,7 @@ async def stream_chat_completion(
                             mark_visible_delta()
                             yield event
     except Exception as e:
+        _record_stream_exception(e)
         error_data = _streaming_error_payload(e, "chat streaming")
         yield f"data: {json.dumps(error_data)}\n\n"
         yield "data: [DONE]\n\n"
@@ -7482,6 +7521,7 @@ async def stream_chat_completion(
             yield event
 
     if tool_failure:
+        get_server_metrics().record_tool_failure("chat")
         yield f"data: {json.dumps(tool_failure)}\n\n"
         yield "data: [DONE]\n\n"
         return
@@ -7853,6 +7893,7 @@ async def stream_anthropic_messages(
                 yield create_content_block_stop_event(index=i)
 
         if tool_failure:
+            get_server_metrics().record_tool_failure("messages")
             error = tool_failure["error"]
             yield format_sse_event(
                 "error",
@@ -7920,6 +7961,7 @@ async def stream_anthropic_messages(
         # 7. Send message_stop
         yield create_message_stop_event()
     except Exception as e:
+        _record_stream_exception(e)
         if isinstance(e, PrefillMemoryExceededError):
             logger.warning(f"Anthropic streaming prefill rejected: {e}")
         elif isinstance(e, (RequestAbortedError, HTTPException)):
@@ -9513,6 +9555,7 @@ async def stream_responses_api(
         reasoning_text = "\n".join(reasoning_texts)
 
         if tool_failure:
+            get_server_metrics().record_tool_failure("responses")
             yield _emit(
                 "response.failed",
                 {
@@ -9588,6 +9631,7 @@ async def stream_responses_api(
         if store_response:
             _store_response_state(final_response, input_messages=input_messages or [])
     except Exception as e:
+        _record_stream_exception(e)
         stream_state.prefilling = False
         if isinstance(e, PrefillMemoryExceededError):
             logger.warning(f"Responses API streaming prefill rejected: {e}")

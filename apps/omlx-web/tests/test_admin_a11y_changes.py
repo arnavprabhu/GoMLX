@@ -23,6 +23,85 @@ def test_viewport_does_not_lock_zoom():
     assert "user-scalable=no" not in viewport.group(1)
 
 
+def test_all_modals_use_native_dialog_macro_and_shared_focus_helper():
+    from html.parser import HTMLParser
+    from jinja2 import Environment, FileSystemLoader
+
+    base = (TEMPLATES / "base.html").read_text(encoding="utf-8")
+    assert "js/dialog_focus.js" in base
+
+    dashboard_js = (ADMIN_DIR / "static/js/dashboard.js").read_text(encoding="utf-8")
+    chat_html = (TEMPLATES / "chat.html").read_text(encoding="utf-8")
+    assert "trapDialogFocus(" not in dashboard_js
+    assert "trapDialogFocus(event)" not in chat_html
+
+    locale = json.loads((I18N / "en.json").read_text(encoding="utf-8"))
+    env = Environment(loader=FileSystemLoader(TEMPLATES), autoescape=True)
+    env.globals.update(
+        t=lambda key: locale.get(key, key),
+        static=lambda path: f"/admin/static/{path}",
+        locale_data=locale,
+        current_lang="en",
+        version="test",
+        custom_theme=lambda: {},
+        api_key="",
+    )
+
+    class _DialogParser(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.dialogs = []
+            self.ids = set()
+
+        def handle_starttag(self, tag, attrs):
+            attr_map = dict(attrs)
+            if "id" in attr_map:
+                self.ids.add(attr_map["id"])
+            if tag == "dialog":
+                self.dialogs.append(attr_map)
+
+    for template_name, expected_titles in [
+        (
+            "dashboard.html",
+            {
+                "model-settings-modal-title",
+                "settings-apply-modal-title",
+                "hf-mirror-modal-title",
+                "upload-modal-title",
+                "bench-confirm-title",
+                "theme-restore-title",
+                "global-reset-title",
+            },
+        ),
+        (
+            "chat.html",
+            {
+                "api-key-modal-title",
+                "chat-shortcuts-modal-title",
+            },
+        ),
+    ]:
+        rendered = env.get_template(template_name).render()
+        parser = _DialogParser()
+        parser.feed(rendered)
+        assert parser.dialogs, f"No <dialog> elements found in {template_name}"
+        found_labelledby = set()
+        for attrs in parser.dialogs:
+            assert "dashboard-dialog" in attrs.get("class", "")
+            assert attrs.get("aria-modal") == "true"
+            assert attrs.get("tabindex") == "-1"
+            assert "syncModalDialog($el," in attrs.get("x-effect", "")
+            assert attrs.get("@keydown.tab") == "trapDialogFocus($event)"
+            assert attrs.get("@cancel.prevent")
+            labelledby = attrs.get("aria-labelledby")
+            label = attrs.get("aria-label")
+            assert labelledby or label
+            if labelledby:
+                assert labelledby in parser.ids, f"Missing id={labelledby} in {template_name}"
+                found_labelledby.add(labelledby)
+        assert expected_titles.issubset(found_labelledby)
+
+
 @pytest.fixture
 def keyboard_page():
     playwright = pytest.importorskip("playwright.sync_api")
