@@ -467,7 +467,10 @@
         border-radius: 1rem;
     }
     .settings-rail__item {
-        display: block;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.5rem;
         padding: 0.375rem 0.75rem;
         font-size: 0.875rem;
         line-height: 1.4;
@@ -475,6 +478,13 @@
         border-radius: 0.5rem;
         text-decoration: none;
         transition: background-color 0.15s ease, color 0.15s ease;
+    }
+    .settings-rail__dot {
+        width: 0.5rem;
+        height: 0.5rem;
+        border-radius: 9999px;
+        background-color: var(--warning);
+        flex-shrink: 0;
     }
     .settings-rail__item:hover {
         color: var(--text-primary);
@@ -485,6 +495,54 @@
         color: var(--text-primary);
         font-weight: 600;
         background-color: var(--bg-tertiary);
+    }
+    .settings-sticky-bar {
+        position: sticky;
+        bottom: 1.25rem;
+        z-index: 30;
+        margin-top: 1.5rem;
+        padding: 0.75rem 1.25rem;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.75rem 1rem;
+        background-color: var(--bg-primary);
+        border: 1px solid var(--border-normal);
+        border-radius: 9999px;
+        box-shadow: 0 10px 25px -5px rgb(var(--palette-black) / 0.1), 0 4px 10px -4px rgb(var(--palette-black) / 0.06);
+    }
+    [data-theme="dark"] .settings-sticky-bar {
+        box-shadow: 0 12px 28px -4px rgb(var(--palette-black) / 0.5);
+    }
+    .settings-sticky-bar__status {
+        display: flex;
+        align-items: center;
+        gap: 0.625rem;
+        min-width: 0;
+        flex: 1 1 14rem;
+    }
+    .settings-sticky-bar__dot {
+        width: 0.5rem;
+        height: 0.5rem;
+        border-radius: 9999px;
+        background-color: var(--warning);
+        flex-shrink: 0;
+    }
+    .settings-sticky-bar__dot--error {
+        background-color: var(--danger);
+    }
+    .settings-sticky-bar__actions {
+        display: flex;
+        align-items: center;
+        gap: 0.625rem;
+        flex-shrink: 0;
+    }
+    @media (max-width: 640px) {
+        .settings-sticky-bar {
+            border-radius: 1rem;
+            padding: 0.75rem 1rem;
+        }
     }
     /* Model settings modal: inline slide-over drawer (split >= 900px, overlay < 900px). */
     .ms-modal-shell {

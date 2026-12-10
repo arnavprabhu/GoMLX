@@ -48,7 +48,11 @@
                             <a href="#{{ sid }}" class="settings-rail__item"
                                :class="settingsActiveSection === '{{ sid }}' ? 'settings-rail__item--active' : ''"
                                :aria-current="settingsActiveSection === '{{ sid }}' ? 'location' : null"
-                               @click.prevent="settingsGoToSection('{{ sid }}')">{{ title }}</a>
+                               @click.prevent="settingsGoToSection('{{ sid }}')">
+                                <span>{{ title }}</span>
+                                <span x-show="isSettingsSectionDirty('{{ sid }}')" x-cloak class="settings-rail__dot" aria-hidden="true"></span>
+                                <span x-show="isSettingsSectionDirty('{{ sid }}')" x-cloak class="sr-only">({{ t('settings.save.unsaved_badge') }})</span>
+                            </a>
                             {%- endfor %}
                         </nav>
                     <div class="space-y-4 min-w-0">
@@ -240,6 +244,7 @@
                             <div class="divide-y divide-neutral-100">
                                 <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4"
                                      x-effect="if (showGlobalResetNotice) _mode = null"
+                                     @global-settings-discarded.window="_mode = null"
                                      x-data="{
                                          _mode: (globalSettings.server.host === '127.0.0.1' || globalSettings.server.host === '0.0.0.0') ? null : 'custom',
                                          get hostMode() {
@@ -573,7 +578,7 @@
                                 <!-- Idle Timeout -->
                                 {% call(input_id, label_id) ui.setting_row('settings.model.idle_timeout', 'settings.model.idle_timeout_desc', gap='gap-2') %}
                                     <select id="{{ input_id }}" x-model="idleTimeoutValue"
-                                            @change="globalSettings.idle_timeout.idle_timeout_seconds = idleTimeoutValue === '' ? null : Number(idleTimeoutValue); if (!globalDefaultsPending) saveGlobalSettings()"
+                                            @change="globalSettings.idle_timeout.idle_timeout_seconds = idleTimeoutValue === '' ? null : Number(idleTimeoutValue)"
                                             class="px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
                                         <option value="">{{ t('settings.model.idle_timeout_none') }}</option>
                                         {% for val, key in [('900', '15m'), ('1800', '30m'), ('3600', '1h'), ('7200', '2h'), ('28800', '8h'), ('86400', '24h')] %}
@@ -861,6 +866,45 @@
                             </div>
                         </div>
 
+                        <!-- Sticky Unsaved Changes Bar -->
+                        <div x-show="globalSettingsDirty || saveError"
+                             x-cloak
+                             class="settings-sticky-bar"
+                             role="region"
+                             aria-label="{{ t('settings.save.bar_label') }}">
+                            <div class="settings-sticky-bar__status">
+                                <span class="settings-sticky-bar__dot"
+                                      :class="saveError ? 'settings-sticky-bar__dot--error' : ''"
+                                      aria-hidden="true"></span>
+                                <span class="text-sm font-medium min-w-0 truncate"
+                                      :class="saveError ? 'text-red-600' : 'text-neutral-900'"
+                                      aria-live="polite"
+                                      :title="saveError || globalSettingsDirtySummary"
+                                      x-text="saveError || globalSettingsDirtySummary"></span>
+                            </div>
+                            <div class="settings-sticky-bar__actions">
+                                <button type="button"
+                                        @click="discardGlobalSettings()"
+                                        :disabled="saving || resettingGlobalSettings"
+                                        class="px-4 py-1.5 text-sm font-medium text-neutral-700 bg-white border border-neutral-300 rounded-full hover:bg-neutral-50 focus:ring-2 focus:ring-neutral-300 focus:ring-offset-2 transition-colors disabled:opacity-50 disabled:cursor-not-allowed">
+                                    {{ t('settings.save.discard') }}
+                                </button>
+                                <button type="button"
+                                        @click="saveGlobalSettings()"
+                                        :disabled="saving || resettingGlobalSettings"
+                                        class="px-5 py-1.5 bg-neutral-900 text-white text-sm font-semibold rounded-full hover:bg-neutral-800 focus:ring-2 focus:ring-neutral-900 focus:ring-offset-2 transition-colors disabled:opacity-50 disabled:cursor-not-allowed">
+                                    <span x-show="!saving">{{ t('settings.save.button') }}</span>
+                                    <span x-show="saving" class="flex items-center">
+                                        <svg aria-hidden="true" focusable="false" class="animate-spin -ml-1 mr-2 h-4 w-4 text-white" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+                                            <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                                            <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                                        </svg>
+                                        {{ t('settings.save.saving') }}
+                                    </span>
+                                </button>
+                            </div>
+                        </div>
+
                     </div>
                     </div>
 
@@ -1007,16 +1051,16 @@
                                     </template>
                                 </div>
                                 {% call(input_id, label_id) ui.setting_row('settings.integrations.splash.kv_format', 'settings.integrations.splash.kv_format_hint') %}
-                                    <select id="{{ input_id }}" x-model="globalSettings.integrations.splash_kv_format"
-                                            @change="saveIntegrationSettings()"
+                                    <select id="{{ input_id }}" :value="globalSettings.integrations.splash_kv_format"
+                                            @change="updateIntegrationSetting('splash_kv_format', $event.target.value, { targetEl: $event.target })"
                                             class="w-full sm:w-64 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
                                         <option value="int8">int8</option>
                                         <option value="bf16">bf16</option>
                                     </select>
                                 {% endcall %}
                                 {% call(input_id, label_id) ui.setting_row('settings.integrations.splash.activations', 'settings.integrations.splash.activations_hint') %}
-                                    <select id="{{ input_id }}" x-model="globalSettings.integrations.splash_activations"
-                                            @change="saveIntegrationSettings()"
+                                    <select id="{{ input_id }}" :value="globalSettings.integrations.splash_activations"
+                                            @change="updateIntegrationSetting('splash_activations', $event.target.value, { targetEl: $event.target })"
                                             class="w-full sm:w-64 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
                                         <option value="bf16">bf16</option>
                                         <option value="auto">auto</option>
@@ -1059,14 +1103,14 @@
                                 {% endcall %}
                                 {% call(input_id, label_id) ui.setting_row('settings.integrations.splash.max_concurrent', 'settings.integrations.splash.max_concurrent_hint') %}
                                     <select id="{{ input_id }}" :value="globalSettings.integrations.splash_max_concurrent_requests ?? ''"
-                                            @change="globalSettings.integrations.splash_max_concurrent_requests = optionalNumber($event.target.value); saveIntegrationSettings()"
+                                            @change="updateIntegrationSetting('splash_max_concurrent_requests', optionalNumber($event.target.value), { targetEl: $event.target })"
                                             class="w-full sm:w-64 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
                                         <option value="">{{ t('settings.integrations.splash.auto') }}</option>
                                         {% for n in range(1, 9) %}<option value="{{ n }}">{{ n }}</option>{% endfor %}
                                     </select>
                                 {% endcall %}
                                 {% call(input_id, label_id) ui.setting_row('settings.integrations.splash.ane_prefill', 'settings.integrations.splash.ane_prefill_hint') %}
-                                    {{ ui.switch('globalSettings.integrations.splash_ane_prefill', 'globalSettings.integrations.splash_ane_prefill = !globalSettings.integrations.splash_ane_prefill; saveIntegrationSettings()', id_attr=input_id, aria_labelledby=label_id) }}
+                                    {{ ui.switch('globalSettings.integrations.splash_ane_prefill', "updateIntegrationSetting('splash_ane_prefill', !globalSettings.integrations.splash_ane_prefill)", id_attr=input_id, aria_labelledby=label_id) }}
                                 {% endcall %}
                                 {% call ui.status_banner('splashOptionsError', kind='alert', cls='px-4 sm:px-6 py-3 text-xs text-red-500 break-words border-t border-neutral-100', attrs='x-text="splashOptionsError"', wrapper_attrs='style="border-top-width: 0;"') %}{% endcall %}
                                 <div x-show="globalSettings.external_engines.splash.models.length" x-cloak class="px-4 sm:px-6 py-4">
@@ -1174,17 +1218,17 @@
                             {{ ui.section_head('file-text', 'settings.integrations.markitdown.section_label', badge_key='settings.integrations.markitdown.formats_badge', badge_cls='bg-neutral-200 text-neutral-600 border-neutral-300') }}
                             <div class="divide-y divide-neutral-100">
                                 {% call(input_id, label_id) ui.setting_row('settings.integrations.markitdown.enabled', 'settings.integrations.markitdown.enabled_hint') %}
-                                    {{ ui.switch('globalSettings.integrations.markitdown_enabled', 'globalSettings.integrations.markitdown_enabled = !globalSettings.integrations.markitdown_enabled; saveIntegrationSettings().then(() => loadModels())', id_attr=input_id, aria_labelledby=label_id) }}
+                                    {{ ui.switch('globalSettings.integrations.markitdown_enabled', "updateIntegrationSetting('markitdown_enabled', !globalSettings.integrations.markitdown_enabled, { reloadModels: true })", id_attr=input_id, aria_labelledby=label_id) }}
                                 {% endcall %}
                                 {% call(input_id, label_id) ui.setting_row('settings.integrations.markitdown.expose_model', 'settings.integrations.markitdown.expose_model_hint') %}
-                                    {{ ui.switch('globalSettings.integrations.markitdown_expose_model && globalSettings.integrations.markitdown_enabled', 'globalSettings.integrations.markitdown_expose_model = !globalSettings.integrations.markitdown_expose_model; saveIntegrationSettings().then(() => loadModels())', '!globalSettings.integrations.markitdown_enabled', id_attr=input_id, aria_labelledby=label_id) }}
+                                    {{ ui.switch('globalSettings.integrations.markitdown_expose_model && globalSettings.integrations.markitdown_enabled', "updateIntegrationSetting('markitdown_expose_model', !globalSettings.integrations.markitdown_expose_model, { reloadModels: true })", '!globalSettings.integrations.markitdown_enabled', id_attr=input_id, aria_labelledby=label_id) }}
                                 {% endcall %}
                                 {% call(input_id, label_id) ui.setting_row('settings.integrations.markitdown.max_file_size', 'settings.integrations.markitdown.max_file_size_hint') %}
                                     <div class="flex items-center gap-2">
                                         <input id="{{ input_id }}" type="number"
                                                min="1"
-                                               x-model.number="globalSettings.integrations.markitdown_max_file_size_mb"
-                                               @change="saveIntegrationSettings()"
+                                               :value="globalSettings.integrations.markitdown_max_file_size_mb ?? ''"
+                                               @change="updateIntegrationSetting('markitdown_max_file_size_mb', parseIntegrationNumber($event.target.value), { targetEl: $event.target })"
                                                class="w-24 px-3 py-2 text-sm text-right border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
                                         <span class="text-sm text-neutral-400">MB</span>
                                     </div>
@@ -1192,8 +1236,8 @@
                                 {% call(input_id, label_id) ui.setting_row('settings.integrations.markitdown.max_files', 'settings.integrations.markitdown.max_files_hint') %}
                                     <input id="{{ input_id }}" type="number"
                                            min="1"
-                                           x-model.number="globalSettings.integrations.markitdown_max_files_per_request"
-                                           @change="saveIntegrationSettings()"
+                                           :value="globalSettings.integrations.markitdown_max_files_per_request ?? ''"
+                                           @change="updateIntegrationSetting('markitdown_max_files_per_request', parseIntegrationNumber($event.target.value), { targetEl: $event.target })"
                                            class="w-24 px-3 py-2 text-sm text-right border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
                                 {% endcall %}
                                 <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 px-4 sm:px-6 py-4">
@@ -1209,8 +1253,8 @@
                                             {{ t('settings.integrations.markitdown.pdf_processing_markitdown_warning') }}
                                         </p>
                                     </div>
-                                    <select id="settings-markitdown-pdf-engine" x-model="globalSettings.integrations.markitdown_pdf_processing_engine"
-                                            @change="saveIntegrationSettings()"
+                                    <select id="settings-markitdown-pdf-engine" :value="globalSettings.integrations.markitdown_pdf_processing_engine"
+                                            @change="updateIntegrationSetting('markitdown_pdf_processing_engine', $event.target.value, { targetEl: $event.target })"
                                             class="w-full sm:w-64 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
                                         <option value="markitdown">{{ t('settings.integrations.markitdown.section_label') }}</option>
                                         <template x-if="markitdownOcrModelMissing">
@@ -1233,15 +1277,15 @@
                                 <span class="badge bg-neutral-200 text-neutral-600 border-neutral-300 font-mono">macos-say</span>
                             </div>
                             <div class="divide-y divide-neutral-100">
-                                {{ ui.setting_switch('settings.integrations.macos_say.enabled', 'globalSettings.integrations.macos_say_enabled', 'settings.integrations.macos_say.enabled_hint', click_expr='globalSettings.integrations.macos_say_enabled = !globalSettings.integrations.macos_say_enabled; saveIntegrationSettings()', gap='gap-3', input_id='settings-macos-say-enabled') }}
+                                {{ ui.setting_switch('settings.integrations.macos_say.enabled', 'globalSettings.integrations.macos_say_enabled', 'settings.integrations.macos_say.enabled_hint', click_expr="updateIntegrationSetting('macos_say_enabled', !globalSettings.integrations.macos_say_enabled)", gap='gap-3', input_id='settings-macos-say-enabled') }}
                             </div>
                         </div>
                         <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden">
                             {{ ui.section_head('globe', 'settings.integrations.websearch.section_label', badge_key='settings.integrations.websearch.providers_badge', badge_cls='bg-neutral-200 text-neutral-600 border-neutral-300') }}
                             <div class="divide-y divide-neutral-100">
                                 {% call ui.setting_row('settings.integrations.websearch.provider', 'settings.integrations.websearch.provider_hint', input_id='settings-websearch-provider') %}
-                                    <select id="settings-websearch-provider" x-model="globalSettings.integrations.web_search_provider"
-                                            @change="saveIntegrationSettings()"
+                                    <select id="settings-websearch-provider" :value="globalSettings.integrations.web_search_provider"
+                                            @change="updateIntegrationSetting('web_search_provider', $event.target.value, { targetEl: $event.target })"
                                             class="w-full sm:w-64 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
                                         <option value="ddgs">{{ t('settings.integrations.websearch.provider_ddgs_total') }}</option>
                                         <option value="ddgs_custom">{{ t('settings.integrations.websearch.provider_ddgs_custom') }}</option>
@@ -1275,8 +1319,8 @@
                                         <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.websearch.brave_api_key_hint') }}</p>
                                     </div>
                                     <input id="settings-websearch-brave-api-key" type="password"
-                                           x-model="globalSettings.integrations.web_search_brave_api_key"
-                                           @change="saveIntegrationSettings()"
+                                           :value="globalSettings.integrations.web_search_brave_api_key ?? ''"
+                                           @change="updateIntegrationSetting('web_search_brave_api_key', $event.target.value, { targetEl: $event.target })"
                                            autocomplete="off"
                                            class="w-full sm:w-64 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
                                 </div>
@@ -1287,21 +1331,21 @@
                                         <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.websearch.searxng_url_hint') }}</p>
                                     </div>
                                     <input id="settings-websearch-searxng-url" type="url"
-                                           x-model="globalSettings.integrations.web_search_searxng_url"
-                                           @change="saveIntegrationSettings()"
+                                           :value="globalSettings.integrations.web_search_searxng_url ?? ''"
+                                           @change="updateIntegrationSetting('web_search_searxng_url', $event.target.value, { targetEl: $event.target })"
                                            placeholder="http://localhost:8888"
                                            class="w-full sm:w-64 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
                                 </div>
                                 {% call ui.setting_row('settings.integrations.websearch.max_results', 'settings.integrations.websearch.max_results_hint', input_id='settings-websearch-max-results') %}
                                     <input id="settings-websearch-max-results" type="number"
                                            min="1" max="10"
-                                           x-model.number="globalSettings.integrations.web_search_max_results"
-                                           @change="saveIntegrationSettings()"
+                                           :value="globalSettings.integrations.web_search_max_results ?? ''"
+                                           @change="updateIntegrationSetting('web_search_max_results', parseIntegrationNumber($event.target.value), { targetEl: $event.target })"
                                            class="w-24 px-3 py-2 text-sm text-right border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
                                 {% endcall %}
                                 {% call ui.setting_row('settings.integrations.websearch.content_mode', 'settings.integrations.websearch.content_mode_hint', input_id='settings-websearch-content-mode') %}
-                                    <select id="settings-websearch-content-mode" x-model="globalSettings.integrations.web_search_content_mode"
-                                            @change="saveIntegrationSettings()"
+                                    <select id="settings-websearch-content-mode" :value="globalSettings.integrations.web_search_content_mode"
+                                            @change="updateIntegrationSetting('web_search_content_mode', $event.target.value, { targetEl: $event.target })"
                                             class="w-full sm:w-64 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
                                         <option value="snippet">{{ t('settings.integrations.websearch.content_mode_snippet') }}</option>
                                         <option value="full">{{ t('settings.integrations.websearch.content_mode_full') }}</option>
@@ -1313,7 +1357,7 @@
                                         <label id="settings-websearch-content-truncate-label" for="settings-websearch-content-truncate" class="text-sm text-neutral-700">{{ t('settings.integrations.websearch.content_truncate') }}</label>
                                         <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.websearch.content_truncate_hint') }}</p>
                                     </div>
-                                    {{ ui.switch('globalSettings.integrations.web_search_content_truncate', 'globalSettings.integrations.web_search_content_truncate = !globalSettings.integrations.web_search_content_truncate; saveIntegrationSettings()', id_attr='settings-websearch-content-truncate', aria_labelledby='settings-websearch-content-truncate-label') }}
+                                    {{ ui.switch('globalSettings.integrations.web_search_content_truncate', "updateIntegrationSetting('web_search_content_truncate', !globalSettings.integrations.web_search_content_truncate)", id_attr='settings-websearch-content-truncate', aria_labelledby='settings-websearch-content-truncate-label') }}
                                 </div>
                                 <div x-show="globalSettings.integrations.web_search_content_mode === 'full' && globalSettings.integrations.web_search_content_truncate"
                                      class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 px-4 sm:px-6 py-4">
@@ -1324,8 +1368,8 @@
                                     <div class="flex items-center gap-2">
                                         <input id="settings-websearch-content-max-chars" type="number"
                                                min="1000" step="1000"
-                                               x-model.number="globalSettings.integrations.web_search_content_max_chars"
-                                               @change="saveIntegrationSettings()"
+                                               :value="globalSettings.integrations.web_search_content_max_chars ?? ''"
+                                               @change="updateIntegrationSetting('web_search_content_max_chars', parseIntegrationNumber($event.target.value), { targetEl: $event.target })"
                                                class="w-28 px-3 py-2 text-sm text-right border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
                                         <span class="text-sm text-neutral-400">{{ t('settings.integrations.websearch.chars_suffix') }}</span>
                                     </div>
