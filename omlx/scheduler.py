@@ -56,6 +56,7 @@ from .exceptions import (
     is_cache_corruption_error,
 )
 from .model_settings import is_qwen4_exp_model_type
+from .server_metrics import get_server_metrics
 from .patches.inkling2 import INKLING2_MODEL_TYPES
 from .patches.inkling2.kernels import (
     prefill_mask_elements as inkling2_prefill_mask_elements,
@@ -14113,6 +14114,11 @@ class Scheduler:
                 request_id,
                 message,
             )
+            get_server_metrics().record_preflight_rejection(
+                "admission_paused"
+                if getattr(self, "_admission_paused", False)
+                else "hard_limit"
+            )
             raise PrefillMemoryExceededError(
                 message=message,
                 request_id=request_id,
@@ -14135,6 +14141,11 @@ class Scheduler:
             cached_tokens,
             request_id,
             safety_rejection.message,
+        )
+        get_server_metrics().record_preflight_rejection(
+            "admission_paused"
+            if getattr(self, "_admission_paused", False)
+            else "hard_limit"
         )
         raise PrefillMemoryExceededError(
             message=safety_rejection.message,
@@ -14354,6 +14365,7 @@ class Scheduler:
                 )
                 stalled = self._memory_admission_stall_output("admission_paused")
                 if stalled is not None:
+                    get_server_metrics().record_preflight_rejection("admission_paused")
                     rejected_outputs.append(stalled)
                 break
 
@@ -14617,6 +14629,11 @@ class Scheduler:
                 self._pause_for_prefill_eviction(request, e.request)
                 break
             if preflight_rejection is not None:
+                get_server_metrics().record_preflight_rejection(
+                    "admission_paused"
+                    if getattr(self, "_admission_paused", False)
+                    else "hard_limit"
+                )
                 logger.warning(
                     f"Request {request.request_id} rejected by prefill "
                     f"memory guard: {preflight_rejection.message}"
