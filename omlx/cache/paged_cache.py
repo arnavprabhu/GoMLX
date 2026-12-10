@@ -1460,51 +1460,6 @@ class PagedCacheManager(CacheManager):
     # SSD Cache Support
     # =========================================================================
 
-    def get_evictable_blocks(self, count: int) -> List[CacheBlock]:
-        """
-        Get LRU blocks that can be evicted (metadata cleared).
-
-        In paged SSD-only mode, blocks don't store data in GPU memory,
-        so this returns blocks that can be freed from the metadata index.
-
-        Args:
-            count: Maximum number of blocks to return.
-
-        Returns:
-            List of evictable blocks in LRU order.
-        """
-        with self._lock:
-            candidates = []
-
-            # Iterate through free queue (LRU order)
-            current = self.free_block_queue.fake_head.next_free_block
-            while (
-                current is not None
-                and current != self.free_block_queue.fake_tail
-                and len(candidates) < count
-            ):
-                # Block must not be null and have ref_count == 0
-                if not current.is_null and current.ref_count == 0:
-                    candidates.append(current)
-                current = current.next_free_block
-
-            # Also check allocated blocks with ref_count == 0 (not in free queue yet)
-            if len(candidates) < count:
-                # Sort by last_access (LRU)
-                remaining = []
-                for block in self.allocated_blocks.values():
-                    if (
-                        not block.is_null
-                        and block.ref_count == 0
-                        and block not in candidates
-                    ):
-                        remaining.append(block)
-
-                remaining.sort(key=lambda b: b.last_access)
-                candidates.extend(remaining[: count - len(candidates)])
-
-            return candidates[:count]
-
     def evict_block_permanently(self, block_id: int) -> bool:
         """
         Evict a block permanently (removes from metadata index).
@@ -1554,12 +1509,11 @@ class PagedCacheManager(CacheManager):
                 self.stats.allocated_blocks -= 1
 
             # Only return the block to the free queue if it is not already
-            # in it: get_evictable_blocks() walks the free queue itself, so
-            # most evictees are already linked. Re-appending would corrupt
-            # the chain (num_free_blocks over-counted, two popleft()s can
-            # return the same block, and the relink orphans the middle of
-            # the list). Membership test: append/popleft/remove keep
-            # next_free_block non-None iff linked.
+            # in it: freed blocks with ref_count == 0 are already linked.
+            # Re-appending would corrupt the chain (num_free_blocks
+            # over-counted, two popleft()s can return the same block, and
+            # the relink orphans the middle of the list). Membership test:
+            # append/popleft/remove keep next_free_block non-None iff linked.
             if block.next_free_block is None:
                 self.free_block_queue.append(block)
                 self.stats.free_blocks += 1
@@ -1573,21 +1527,6 @@ class PagedCacheManager(CacheManager):
         """Number of blocks with data on paged SSD."""
         with self._lock:
             return sum(1 for b in self.blocks if b.block_hash is not None and not b.is_null)
-
-    def get_ref_count_distribution(self) -> Dict[int, int]:
-        """
-        Get distribution of blocks by ref_count.
-
-        Returns:
-            Dict mapping ref_count -> number of blocks with that count.
-            Only includes ref_counts that have at least one block.
-        """
-        with self._lock:
-            distribution: Dict[int, int] = {}
-            for block in self.allocated_blocks.values():
-                rc = block.ref_count
-                distribution[rc] = distribution.get(rc, 0) + 1
-            return distribution
 
     # =========================================================================
     # CacheManager ABC Interface Implementation
