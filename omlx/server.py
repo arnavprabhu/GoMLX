@@ -4841,6 +4841,7 @@ def _resolve_stream_terminal_tool_calls(
     tools: object,
     *,
     leading_only: bool,
+    start_in_thinking: bool,
 ) -> tuple[str, list | None, dict | None, tuple, str, str]:
     finish_reason = last_output.finish_reason if last_output else "stop"
     if last_output and last_output.tool_calls:
@@ -4848,6 +4849,7 @@ def _resolve_stream_terminal_tool_calls(
     thinking_content, regular_content = extract_thinking(
         accumulated_text,
         leading_only=leading_only,
+        start_in_thinking=start_in_thinking,
         truncated=last_output is not None and last_output.finish_reason == "length",
     )
     extraction = extract_tool_calls_with_thinking(
@@ -7416,6 +7418,7 @@ async def stream_chat_completion(
             accumulated_text,
             kwargs.get("tools"),
             leading_only=leading_only,
+            start_in_thinking=start_in_thinking,
         )
         if not terminal_tool_calls_authoritative:
             # Process response_format if specified
@@ -7809,6 +7812,7 @@ async def stream_anthropic_messages(
                 accumulated_text,
                 kwargs.get("tools"),
                 leading_only=leading_only,
+                start_in_thinking=start_in_thinking,
             )
         )
 
@@ -9330,6 +9334,7 @@ async def stream_responses_api(
             accumulated_text,
             kwargs.get("tools"),
             leading_only=leading_only,
+            start_in_thinking=start_in_thinking,
         )
         if not (last_output and last_output.tool_calls):
             if not stream_content:
@@ -9346,6 +9351,7 @@ async def stream_responses_api(
         _, regular_content = extract_thinking(
             accumulated_text,
             leading_only=leading_only,
+            start_in_thinking=start_in_thinking,
             truncated=last_output is not None and last_output.finish_reason == "length",
         )
         cleaned_text = clean_special_tokens(regular_content) if regular_content else ""
