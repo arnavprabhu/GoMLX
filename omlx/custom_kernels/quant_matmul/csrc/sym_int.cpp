@@ -45,11 +45,36 @@ const char* sym_type_name(Dtype dt) {
 }
 
 bool sym_bits_supported(int bits) {
-  return bits == 4 || bits == 6 || bits == 8;
+  return bits == 2 || bits == 3 || bits == 4 || bits == 5 || bits == 6 ||
+      bits == 8 || bits == 14 || bits == 22 || bits == 23 || bits == 25;
 }
 
 int sym_packed_cols(int K, int bits) {
-  return (K * bits) / 32;
+  if (bits == 22) {
+    return (K * 2) / 32;
+  }
+  if (bits == 23) {
+    return (K * 3) / 32;
+  }
+  if (bits == 25) {
+    return (K * 5) / 64;
+  }
+  const int eff_bits = (bits == 14) ? 4 : bits;
+  return (K * eff_bits) / 32;
+}
+
+Dtype sym_resolve_out_dtype(Dtype scales_dt, int out_dtype_mode) {
+  if (out_dtype_mode < 0) {
+    return scales_dt;
+  }
+  if (out_dtype_mode == 0) {
+    return float16;
+  }
+  if (out_dtype_mode == 1) {
+    return bfloat16;
+  }
+  throw std::invalid_argument(
+      "[quant_matmul.sym_int] out_dtype_mode must be -1, 0 (fp16) or 1 (bf16).");
 }
 
 class SymFwht128Primitive : public Primitive {
@@ -217,6 +242,7 @@ class SymQmmTNaxPrimitive : public Primitive {
     auto lib = d.get_library(kSymNaxMetallib, binary_dir());
     auto kernel = d.get_kernel(kname, lib);
 
+    const int scale_fp16 = (scales.dtype() == float16) ? 1 : 0;
     auto& enc = metal::get_command_encoder(s);
     enc.set_compute_pipeline_state(kernel);
     enc.set_input_array(qa, 0);
@@ -227,6 +253,7 @@ class SymQmmTNaxPrimitive : public Primitive {
     enc.set_bytes(K, 5);
     enc.set_bytes(N, 6);
     enc.set_bytes(M, 7);
+    enc.set_bytes(scale_fp16, 8);
 
     enc.dispatch_threadgroups(
         MTL::Size(N / kSymTileN, (M + bm - 1) / bm, 1),
@@ -294,6 +321,7 @@ class SymQmvPrimitive : public Primitive {
         "_h",
         hflag);
     auto kernel = d.get_kernel(kname, lib);
+    const int scale_fp16 = (scales.dtype() == float16) ? 1 : 0;
     enc.set_compute_pipeline_state(kernel);
     enc.set_input_array(x, 0);
     enc.set_input_array(weight, 1);
@@ -302,6 +330,7 @@ class SymQmvPrimitive : public Primitive {
     enc.set_bytes(K, 4);
     enc.set_bytes(N, 5);
     enc.set_bytes(M, 6);
+    enc.set_bytes(scale_fp16, 7);
     enc.dispatch_threadgroups(
         MTL::Size((N + 7) / 8, (M + tile_rows - 1) / tile_rows, 1),
         MTL::Size(32, sg_y, 1));
@@ -487,6 +516,7 @@ class SymGatherQmvPrimitive : public Primitive {
     auto lib = d.get_library(kSymClassicMetallib, binary_dir());
     auto kernel = d.get_kernel(kname, lib);
 
+    const int scale_fp16 = (scales.dtype() == float16) ? 1 : 0;
     auto& enc = metal::get_command_encoder(s);
     enc.set_compute_pipeline_state(kernel);
     enc.set_input_array(x, 0);
@@ -499,6 +529,7 @@ class SymGatherQmvPrimitive : public Primitive {
     enc.set_bytes(E, 7);
     enc.set_bytes(total_routes, 8);
     enc.set_bytes(routes_per_x, 9);
+    enc.set_bytes(scale_fp16, 10);
 
     enc.dispatch_threadgroups(
         MTL::Size((N + 7) / 8, total_routes, 1), MTL::Size(32, 2, 1));
@@ -702,6 +733,7 @@ class SymGatherQmmNaxPrimitive : public Primitive {
     auto lib = d.get_library(kSymNaxMetallib, binary_dir());
     auto kernel = d.get_kernel(kname, lib);
 
+    const int scale_fp16 = (scales.dtype() == float16) ? 1 : 0;
     auto& enc = metal::get_command_encoder(s);
     enc.set_compute_pipeline_state(kernel);
     enc.set_input_array(qa, 0);
@@ -717,6 +749,7 @@ class SymGatherQmmNaxPrimitive : public Primitive {
     enc.set_bytes(E, 10);
     enc.set_bytes(M_x, 11);
     enc.set_bytes(routes_per_x_, 12);
+    enc.set_bytes(scale_fp16, 13);
 
     enc.dispatch_threadgroups(
         MTL::Size(N / kSymTileN, max_tiles, 1), MTL::Size(32, 1, 2));
@@ -801,10 +834,11 @@ array sym_qmm_t_nax(
     const array& weight,
     const array& scales,
     int bits,
+    int out_dtype_mode,
     StreamOrDevice s) {
   if (!sym_bits_supported(bits)) {
     throw std::invalid_argument(
-        "[quant_matmul.sym_qmm_t_nax] bits must be 4, 6 or 8.");
+        "[quant_matmul.sym_qmm_t_nax] bits must be 2, 3, 4, 14, 6 or 8.");
   }
   if (qa.dtype() != int8 || sa.dtype() != float32 ||
       weight.dtype() != uint32 ||
@@ -841,11 +875,12 @@ array sym_qmm_t_nax(
         "[quant_matmul.sym_qmm_t_nax] M5 NAX kernels unavailable.");
   }
   auto stream = to_stream(s);
+  const Dtype out_dt = sym_resolve_out_dtype(scales.dtype(), out_dtype_mode);
   Shape out_shape = qa.shape();
   out_shape.back() = N;
   return array(
       std::move(out_shape),
-      scales.dtype(),
+      out_dt,
       std::make_shared<SymQmmTNaxPrimitive>(stream, bits),
       {qa, sa, weight, scales});
 }
@@ -859,12 +894,13 @@ array sym_qmv(
     StreamOrDevice s) {
   if (!sym_bits_supported(bits)) {
     throw std::invalid_argument(
-        "[quant_matmul.sym_qmv] bits must be 4, 6 or 8.");
+        "[quant_matmul.sym_qmv] bits must be 2, 3, 4, 14, 6 or 8.");
   }
   if ((x.dtype() != float16 && x.dtype() != bfloat16) ||
-      weight.dtype() != uint32 || scales.dtype() != x.dtype()) {
+      weight.dtype() != uint32 ||
+      (scales.dtype() != float16 && scales.dtype() != bfloat16)) {
     throw std::invalid_argument(
-        "[quant_matmul.sym_qmv] expected matching float16/bfloat16 x and scales, uint32 weight.");
+        "[quant_matmul.sym_qmv] expected float16/bfloat16 x and scales, uint32 weight.");
   }
   if (x.ndim() < 2 || weight.ndim() != 2 || scales.ndim() != 2) {
     throw std::invalid_argument(
@@ -977,12 +1013,13 @@ array sym_gather_qmv(
     StreamOrDevice s) {
   if (!sym_bits_supported(bits)) {
     throw std::invalid_argument(
-        "[quant_matmul.sym_gather_qmv] bits must be 4, 6 or 8.");
+        "[quant_matmul.sym_gather_qmv] bits must be 2, 3, 4, 14, 6 or 8.");
   }
   if ((x.dtype() != float16 && x.dtype() != bfloat16) ||
-      weight.dtype() != uint32 || scales.dtype() != x.dtype()) {
+      weight.dtype() != uint32 ||
+      (scales.dtype() != float16 && scales.dtype() != bfloat16)) {
     throw std::invalid_argument(
-        "[quant_matmul.sym_gather_qmv] expected matching float16/bfloat16 x and scales, uint32 weight.");
+        "[quant_matmul.sym_gather_qmv] expected float16/bfloat16 x and scales, uint32 weight.");
   }
   if (rhs_indices.dtype() != uint32 && rhs_indices.dtype() != int32) {
     throw std::invalid_argument(
@@ -1102,10 +1139,11 @@ array sym_gather_qmm_nax(
     int bits,
     int routes_per_x,
     int order_mode,
+    int out_dtype_mode,
     StreamOrDevice s) {
   if (!sym_bits_supported(bits)) {
     throw std::invalid_argument(
-        "[quant_matmul.sym_gather_qmm_nax] bits must be 4, 6 or 8.");
+        "[quant_matmul.sym_gather_qmm_nax] bits must be 2, 3, 4, 14, 6 or 8.");
   }
   if (order_mode < 0 || order_mode > 3) {
     throw std::invalid_argument(
@@ -1163,9 +1201,10 @@ array sym_gather_qmm_nax(
       : astype(row_order, uint32, stream);
   roc = contiguous(roc, /*allow_col_major=*/false, stream);
 
+  const Dtype out_dt = sym_resolve_out_dtype(sc.dtype(), out_dtype_mode);
   return array(
       Shape{R, N},
-      sc.dtype(),
+      out_dt,
       std::make_shared<SymGatherQmmNaxPrimitive>(
           stream, bits, routes_per_x, order_mode),
       {qac, sac, wc, sc, tmc, tcc, roc});

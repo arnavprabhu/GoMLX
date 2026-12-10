@@ -634,3 +634,54 @@ def test_mtp_num_experts_factory_and_head_cache_arrays_invariants(
     collected = _head_cache_arrays([container])
     assert len(collected) == 1 + n_tuple_arrays
     assert all(isinstance(arr, mx.array) for arr in collected)
+
+
+@settings(max_examples=40)
+@given(
+    cfg_scale=st.one_of(
+        st.none(),
+        st.floats(min_value=0.0, max_value=100.0, allow_nan=False, allow_infinity=False),
+    ),
+    accepts_cfg=st.booleans(),
+    stream=st.booleans(),
+)
+def test_tts_cfg_scale_validation_and_build_generate_kwargs_gating(
+    cfg_scale: float | None,
+    accepts_cfg: bool,
+    stream: bool,
+) -> None:
+    import inspect
+
+    from omlx.api.audio_models import AudioSpeechRequest
+    from omlx.engine.tts import TTSEngine
+
+    req = AudioSpeechRequest(model="ming3", input="hello", cfg_scale=cfg_scale)
+    assert req.cfg_scale == cfg_scale
+
+    params = [
+        inspect.Parameter("text", inspect.Parameter.POSITIONAL_OR_KEYWORD),
+        inspect.Parameter("verbose", inspect.Parameter.POSITIONAL_OR_KEYWORD, default=False),
+    ]
+    if accepts_cfg:
+        params.append(
+            inspect.Parameter("cfg_scale", inspect.Parameter.KEYWORD_ONLY, default=2.0)
+        )
+
+    def _gen(**_kw):
+        return []
+
+    _gen.__signature__ = inspect.Signature(parameters=params)
+    model = SimpleNamespace(generate=_gen)
+    engine = TTSEngine("ming3")
+
+    gen_kwargs = engine._build_generate_kwargs(
+        model,
+        req.input,
+        cfg_scale=req.cfg_scale,
+        stream=stream,
+    )
+    if cfg_scale is not None and accepts_cfg:
+        assert gen_kwargs["cfg_scale"] == cfg_scale
+    else:
+        assert "cfg_scale" not in gen_kwargs
+

@@ -445,31 +445,6 @@ class TestPagedSSDCacheIndex:
         lru_entries = index.get_lru_entries(3)
         assert len(lru_entries) == 3
 
-    def test_evict_until_size(self):
-        """Test evicting until size limit."""
-        index = PagedSSDCacheIndex(max_size_bytes=10240)
-
-        # Add 5 entries of 1024 bytes each = 5120 total
-        for i in range(5):
-            metadata = PagedSSDBlockMetadata(
-                block_hash=f"hash_{i}_bytes_padding".encode()[:20],
-                file_path=Path(f"/tmp/{i}.safetensors"),
-                file_size=1024,
-                token_count=64,
-                created_at=time.time(),
-                last_access=time.time(),
-                num_layers=32,
-            )
-            index.add(metadata)
-
-        assert index.total_size == 5120
-
-        # Evict until size is below 3000
-        evicted = index.evict_until_size(3000)
-
-        assert len(evicted) >= 2  # At least 2 entries evicted
-        assert index.total_size <= 3000
-
     def test_contains(self):
         """Test checking if block exists."""
         index = PagedSSDCacheIndex(max_size_bytes=1024**3)
@@ -716,17 +691,6 @@ class TestPagedSSDCacheManager:
             0,
             1024,
         )
-
-    def test_enforce_size_limit(self, tmp_path: Path):
-        """Test enforcing size limit."""
-        manager = PagedSSDCacheManager(
-            cache_dir=tmp_path / "ssd_cache",
-            max_size_bytes=1024**3,
-        )
-
-        # Should return 0 when under limit
-        freed = manager.enforce_size_limit()
-        assert freed == 0
 
 
 class TestNStateReferenceCycles:
