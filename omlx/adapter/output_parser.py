@@ -107,22 +107,41 @@ class HarmonyOutputParserSession:
         self._raw_token_ids: list[int] = []
 
         self._detokenizer = create_streaming_detokenizer(tokenizer, model_path)
+        self._detokenizer_visible = False
         if self._detokenizer is not None:
             self._detokenizer.reset()
 
+    def _flush(self) -> str:
+        self._detokenizer_visible = False
+        if self._detokenizer is None:
+            return ""
+        self._detokenizer.finalize()
+        text = str(self._detokenizer.last_segment)
+        self._detokenizer.reset()
+        return text
+
     def process_token(self, token_id: int) -> OutputParserTokenResult:
+        prev_channel = self._parser.current_channel
         control_text, stream_token, visible_token, is_stop = self._parser.process_token(
             token_id
         )
         self._raw_token_ids.append(token_id)
 
-        stream_text = control_text
+        stream_text = ""
         visible_text = ""
+
+        if control_text or self._parser.current_channel != prev_channel:
+            was_visible = self._detokenizer_visible
+            flushed = self._flush()
+            stream_text = flushed + control_text
+            if flushed and was_visible:
+                visible_text = flushed
 
         if stream_token is not None:
             if self._detokenizer is not None:
                 self._detokenizer.add_token(stream_token)
                 decoded_text = self._detokenizer.last_segment
+                self._detokenizer_visible = visible_token is not None
             else:
                 decoded_text = self._tokenizer.decode([stream_token])
 
@@ -133,6 +152,7 @@ class HarmonyOutputParserSession:
             if self._detokenizer is not None:
                 self._detokenizer.add_token(visible_token)
                 visible_text += self._detokenizer.last_segment
+                self._detokenizer_visible = True
             else:
                 visible_text += self._tokenizer.decode([visible_token])
 
@@ -144,16 +164,11 @@ class HarmonyOutputParserSession:
         )
 
     def finalize(self) -> OutputParserFinalizeResult:
-        stream_text = self._parser.finalize()
-        visible_text = ""
-
-        if self._detokenizer is not None:
-            self._detokenizer.finalize()
-            final_text = self._detokenizer.last_segment
-            if final_text:
-                stream_text += final_text
-                if self._parser.current_channel == "final":
-                    visible_text += final_text
+        was_visible = self._detokenizer_visible
+        flushed = self._flush()
+        control_text = self._parser.finalize()
+        stream_text = flushed + control_text
+        visible_text = flushed if was_visible else ""
 
         _, analysis_text, tool_calls = parse_tool_calls_from_tokens(self._raw_token_ids)
         finish_reason = "tool_calls" if tool_calls else None
@@ -1340,6 +1355,14 @@ class K2HorizonOutputParserSession:
     def notify_prefilled_thought(self) -> None:
         self._in_reasoning = True
 
+    def _flush(self) -> str:
+        if self._detokenizer is None:
+            return ""
+        self._detokenizer.finalize()
+        text = str(self._detokenizer.last_segment)
+        self._detokenizer.reset()
+        return text
+
     def _decode_token(self, token_id: int) -> str:
         return _decode_output_token(self._tokenizer, self._detokenizer, token_id)
 
@@ -1353,26 +1376,24 @@ class K2HorizonOutputParserSession:
             if self._in_reasoning:
                 return OutputParserTokenResult(record_token=True)
             self._in_reasoning = True
-            return self._emit("<think>\n")
+            return self._emit(self._flush() + "<think>\n")
         if token_id in self._close_ids:
             if not self._in_reasoning:
                 return OutputParserTokenResult(record_token=True)
             self._in_reasoning = False
-            return self._emit("</think>")
+            return self._emit(self._flush() + "</think>")
 
         literal = self._literal_texts.get(token_id)
-        text = literal if literal is not None else self._decode_token(token_id)
-        if literal == _K2_TOOL_CALLS_START and self._in_reasoning:
-            self._in_reasoning = False
-            text = "</think>" + text
-        return self._emit(text)
+        if literal is not None:
+            prefix = self._flush()
+            if literal == _K2_TOOL_CALLS_START and self._in_reasoning:
+                self._in_reasoning = False
+                return self._emit(prefix + "</think>" + literal)
+            return self._emit(prefix + literal)
+        return self._emit(self._decode_token(token_id))
 
     def finalize(self) -> OutputParserFinalizeResult:
-        text = ""
-        if self._detokenizer is not None:
-            self._detokenizer.finalize()
-            text = self._detokenizer.last_segment
-
+        text = self._flush()
         return OutputParserFinalizeResult(
             stream_text=text,
             visible_text=text,
