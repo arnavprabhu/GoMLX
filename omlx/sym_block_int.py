@@ -2958,6 +2958,10 @@ def collect_sym_layer_hessians(
 
 
 def _unpack_sym_codes(packed: mx.array, bits: int) -> mx.array:
+    if bits not in (4, 6, 8):
+        raise ValueError(
+            f"_unpack_sym_codes: unsupported bits={bits}; expected one of (4, 6, 8)"
+        )
     lead = packed.shape[:-1]
     if bits == 8:
         k = int(packed.shape[-1]) * 4
@@ -3104,6 +3108,8 @@ def plan_sym_bits_by_sensitivity(
             w = mod.weight
             dt = w.dtype if w.dtype in (mx.float16, mx.bfloat16) else mx.bfloat16
         elif isinstance(mod, SymSwitchLinear):
+            if mod.bits not in (4, 6, 8):
+                continue
             dt = (
                 mod.scales.dtype
                 if mod.scales.dtype in (mx.float16, mx.bfloat16)
