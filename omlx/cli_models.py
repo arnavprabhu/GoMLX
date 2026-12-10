@@ -1,0 +1,605 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CLI model management commands backed by the running oMLX server API."""
+
+import contextlib
+import json
+import os
+import sys
+import time
+from urllib.parse import quote
+
+import requests
+from rich.progress import (
+    BarColumn,
+    DownloadColumn,
+    Progress,
+    SpinnerColumn,
+    TextColumn,
+    TimeRemainingColumn,
+    TransferSpeedColumn,
+)
+from tabulate import tabulate
+
+from .integrations.base import bracket_host
+from .settings import GlobalSettings
+
+_DEFAULT_HOST = "127.0.0.1"
+_DEFAULT_PORT = 8000
+_HEALTH_TIMEOUT = 3
+_REQUEST_TIMEOUT = 30
+_LOAD_TIMEOUT = 600
+_CHAT_TIMEOUT = (10, 600)
+
+
+class CLIError(Exception):
+    """User-facing CLI error mapped to a non-zero exit code."""
+
+    def __init__(self, message: str, exit_code: int = 1) -> None:
+        super().__init__(message)
+        self.message = message
+        self.exit_code = exit_code
+
+
+def _format_bytes(size_bytes: int | float) -> str:
+    size = float(size_bytes)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if abs(size) < 1024.0:
+            return f"{size:.2f}{unit}"
+        size /= 1024.0
+    return f"{size:.2f}PB"
+
+
+def _parse_env_port() -> int | None:
+    raw = os.environ.get("OMLX_PORT")
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
+def resolve_connection(args) -> tuple[str, str]:
+    """Resolve (base_url, api_key) from CLI flags, env vars, and GlobalSettings."""
+    settings = GlobalSettings.load()
+
+    cli_host = getattr(args, "host", None)
+    env_host = os.environ.get("OMLX_HOST")
+    explicit_host = cli_host or env_host
+    raw_host = explicit_host or settings.server.host or _DEFAULT_HOST
+
+    cli_port = getattr(args, "port", None)
+    env_port = _parse_env_port()
+    port = cli_port or env_port or settings.server.port or _DEFAULT_PORT
+
+    api_key = (
+        getattr(args, "api_key", None)
+        or os.environ.get("OMLX_API_KEY")
+        or settings.auth.api_key
+        or ""
+    )
+
+    first_bind = [h.strip() for h in raw_host.split(",") if h.strip()][0] if raw_host else ""
+    if first_bind.startswith(("http://", "https://")):
+        base_url = first_bind.rstrip("/")
+        return base_url, api_key
+
+    # Mirror launch_command: when TLS is enabled locally, plain HTTP binds on 127.0.0.1.
+    tls_enabled = bool(getattr(getattr(settings, "tls", None), "enabled", False))
+    if (tls_enabled and not explicit_host) or first_bind in ("", "0.0.0.0", "::"):
+        connect_host = _DEFAULT_HOST
+    else:
+        connect_host = first_bind
+
+    base_url = f"http://{bracket_host(connect_host)}:{port}"
+    return base_url, api_key
+
+
+def _extract_error_detail(resp: requests.Response) -> str:
+    try:
+        payload = resp.json()
+    except ValueError:
+        text = resp.text.strip()
+        return text[:300] if text else resp.reason or f"HTTP {resp.status_code}"
+
+    if isinstance(payload, dict):
+        detail = payload.get("detail")
+        if isinstance(detail, str) and detail:
+            return detail
+        if isinstance(detail, list) and detail:
+            return str(detail[0])
+        err = payload.get("error")
+        if isinstance(err, dict) and err.get("message"):
+            return str(err["message"])
+        if isinstance(err, str) and err:
+            return err
+        msg = payload.get("message")
+        if isinstance(msg, str) and msg:
+            return msg
+    return resp.reason or f"HTTP {resp.status_code}"
+
+
+def _raise_for_http_error(resp: requests.Response) -> None:
+    if resp.status_code < 400:
+        return
+    detail = _extract_error_detail(resp)
+    code = resp.status_code
+    if code == 401:
+        raise CLIError(
+            f"Authentication failed (HTTP 401): {detail}. "
+            "Pass --api-key or set OMLX_API_KEY."
+        )
+    if code == 404:
+        raise CLIError(f"Not found (HTTP 404): {detail}")
+    if code == 409:
+        raise CLIError(f"Conflict (HTTP 409): {detail}")
+    if code == 507:
+        raise CLIError(f"Insufficient memory (HTTP 507): {detail}")
+    raise CLIError(f"Server error (HTTP {code}): {detail}")
+
+
+class CLIModelClient:
+    """Thin HTTP client for oMLX CLI model management commands."""
+
+    def __init__(self, base_url: str, api_key: str = "") -> None:
+        self.base_url = base_url.rstrip("/")
+        self._api_key = api_key
+
+    def __repr__(self) -> str:
+        return f"CLIModelClient(base_url={self.base_url!r})"
+
+    @classmethod
+    def from_args(cls, args) -> "CLIModelClient":
+        """Build a client from parsed CLI arguments."""
+        base_url, api_key = resolve_connection(args)
+        return cls(base_url, api_key=api_key)
+
+    def _headers(self) -> dict[str, str]:
+        headers: dict[str, str] = {}
+        if self._api_key:
+            headers["Authorization"] = f"Bearer {self._api_key}"
+        return headers
+
+    def _connection_error(self) -> CLIError:
+        return CLIError(
+            f"Cannot connect to oMLX server at {self.base_url}.\n"
+            "Start the server with `omlx start` or `omlx serve` and try again."
+        )
+
+    def check_health(self) -> dict:
+        """Verify that the oMLX server is reachable."""
+        try:
+            resp = requests.get(f"{self.base_url}/health", timeout=_HEALTH_TIMEOUT)
+        except requests.RequestException as exc:
+            raise self._connection_error() from exc
+        try:
+            data = resp.json()
+        except ValueError:
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        if resp.status_code == 503 and data.get("status") == "loading":
+            return data
+        try:
+            resp.raise_for_status()
+        except requests.RequestException as exc:
+            raise self._connection_error() from exc
+        return data
+
+    def request_json(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: dict | None = None,
+        timeout: float | tuple[float, float] = _REQUEST_TIMEOUT,
+    ) -> tuple[int, dict]:
+        """Send an authenticated JSON request and return (status_code, payload)."""
+        url = f"{self.base_url}{path}"
+        try:
+            resp = requests.request(
+                method,
+                url,
+                headers=self._headers(),
+                json=json_body,
+                timeout=timeout,
+            )
+        except requests.RequestException as exc:
+            raise self._connection_error() from exc
+
+        _raise_for_http_error(resp)
+        try:
+            data = resp.json()
+        except ValueError:
+            data = {}
+        return resp.status_code, data if isinstance(data, dict) else {}
+
+    def stream_chat(self, model_id: str, messages: list[dict[str, str]]) -> str:
+        """Stream a chat completion from /v1/chat/completions and write tokens to stdout."""
+        url = f"{self.base_url}/v1/chat/completions"
+        payload = {
+            "model": model_id,
+            "messages": messages,
+            "stream": True,
+        }
+        try:
+            resp = requests.post(
+                url,
+                headers=self._headers(),
+                json=payload,
+                stream=True,
+                timeout=_CHAT_TIMEOUT,
+            )
+        except requests.RequestException as exc:
+            raise self._connection_error() from exc
+
+        with resp:
+            _raise_for_http_error(resp)
+            chunks: list[str] = []
+            for raw_line in resp.iter_lines(decode_unicode=True):
+                if not raw_line:
+                    continue
+                if raw_line.startswith(":"):
+                    continue
+                if not raw_line.startswith("data:"):
+                    continue
+                data_str = raw_line[5:].strip()
+                if not data_str:
+                    continue
+                if data_str == "[DONE]":
+                    break
+                try:
+                    event = json.loads(data_str)
+                except ValueError:
+                    continue
+                choices = event.get("choices")
+                if not choices or not isinstance(choices, list):
+                    continue
+                delta = choices[0].get("delta")
+                if not isinstance(delta, dict):
+                    continue
+                content = delta.get("content")
+                if content:
+                    sys.stdout.write(content)
+                    sys.stdout.flush()
+                    chunks.append(content)
+
+        full_text = "".join(chunks)
+        if full_text and not full_text.endswith("\n"):
+            sys.stdout.write("\n")
+            sys.stdout.flush()
+        return full_text
+
+
+def _run_with_error_handling(fn, args) -> int:
+    try:
+        return fn(args)
+    except CLIError as exc:
+        print(f"Error: {exc.message}", file=sys.stderr)
+        return exc.exit_code
+
+
+def _model_state_label(model: dict) -> str:
+    if model.get("is_loading"):
+        return "loading"
+    if model.get("loaded"):
+        return "loaded (pinned)" if model.get("pinned") else "loaded"
+    return "unloaded"
+
+
+def _model_size_label(model: dict) -> str:
+    actual_fmt = model.get("actual_size_formatted")
+    if actual_fmt:
+        return str(actual_fmt)
+    est_fmt = model.get("estimated_size_formatted")
+    if est_fmt:
+        return str(est_fmt)
+    est = model.get("estimated_size")
+    if isinstance(est, (int, float)) and est > 0:
+        return _format_bytes(est)
+    return "-"
+
+
+def _ls_impl(args) -> int:
+    client = CLIModelClient.from_args(args)
+    client.check_health()
+    _, data = client.request_json("GET", "/admin/api/models")
+
+    if getattr(args, "json", False):
+        print(json.dumps(data, indent=2))
+        return 0
+
+    models = data.get("models", [])
+    if not models:
+        print("No models found.")
+        return 0
+
+    rows = [
+        [
+            m.get("id", ""),
+            m.get("model_format") or m.get("model_type") or "-",
+            _model_size_label(m),
+            _model_state_label(m),
+        ]
+        for m in models
+    ]
+    print(tabulate(rows, headers=["ID", "FORMAT", "SIZE", "STATE"], tablefmt="plain"))
+    return 0
+
+
+def ls_command(args) -> int:
+    """List discovered models from the running oMLX server."""
+    return _run_with_error_handling(_ls_impl, args)
+
+
+def _ps_impl(args) -> int:
+    client = CLIModelClient.from_args(args)
+    client.check_health()
+    _, data = client.request_json("GET", "/admin/api/activity")
+
+    if getattr(args, "json", False):
+        print(json.dumps(data, indent=2))
+        return 0
+
+    active = data.get("active_models", data)
+    models = active.get("models", [])
+    if not models:
+        print("No models currently loaded.")
+    else:
+        rows = [
+            [
+                m.get("id", ""),
+                "loading" if m.get("is_loading") else "loaded",
+                _model_size_label(m),
+                m.get("active_requests", 0),
+                m.get("waiting_requests", 0),
+            ]
+            for m in models
+        ]
+        print(
+            tabulate(
+                rows,
+                headers=["ID", "STATE", "MEMORY", "ACTIVE", "WAITING"],
+                tablefmt="plain",
+            )
+        )
+
+    mem_used = active.get("model_memory_used", 0) or 0
+    mem_max = active.get("model_memory_max", 0) or 0
+    total_active = active.get("total_active_requests", 0) or 0
+    total_waiting = active.get("total_waiting_requests", 0) or 0
+    if mem_used or mem_max or total_active or total_waiting:
+        mem_part = (
+            f"{_format_bytes(mem_used)} / {_format_bytes(mem_max)}"
+            if mem_max
+            else _format_bytes(mem_used)
+        )
+        print(
+            f"\nMemory: {mem_part} | Active requests: {total_active} | Waiting: {total_waiting}"
+        )
+    return 0
+
+
+def ps_command(args) -> int:
+    """Show loaded and loading models with memory and active request counts."""
+    return _run_with_error_handling(_ps_impl, args)
+
+
+def _pull_impl(args, *, poll_interval: float = 0.5) -> int:
+    client = CLIModelClient.from_args(args)
+    client.check_health()
+
+    source = getattr(args, "source", "hf") or "hf"
+    prefix = "ms" if source == "ms" else "hf"
+    token = getattr(args, "token", "") or ""
+    repo_id = args.repo_id
+
+    if prefix == "ms":
+        body = {"model_id": repo_id}
+        if token:
+            body["ms_token"] = token
+    else:
+        body = {"repo_id": repo_id}
+        if token:
+            body["hf_token"] = token
+
+    _, start_data = client.request_json(
+        "POST", f"/admin/api/{prefix}/download", json_body=body
+    )
+    task = start_data.get("task", start_data)
+    task_id = task.get("task_id")
+    if not task_id:
+        raise CLIError("Server did not return a download task ID.")
+
+    progress = Progress(
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        DownloadColumn(),
+        TransferSpeedColumn(),
+        TimeRemainingColumn(),
+    )
+
+    try:
+        with progress:
+            total_size = int(task.get("total_size") or 0)
+            bar_id = progress.add_task(
+                f"Pulling {repo_id}",
+                total=total_size if total_size > 0 else None,
+                completed=int(task.get("downloaded_size") or 0),
+            )
+
+            current = task
+            while True:
+                status = current.get("status", "")
+                total_size = int(current.get("total_size") or 0)
+                downloaded = int(current.get("downloaded_size") or 0)
+                if total_size > 0:
+                    progress.update(bar_id, total=total_size, completed=downloaded)
+                elif current.get("progress"):
+                    progress.update(
+                        bar_id, total=100, completed=float(current["progress"])
+                    )
+
+                if status == "completed":
+                    if total_size > 0:
+                        progress.update(bar_id, total=total_size, completed=total_size)
+                    break
+                if status == "failed":
+                    err = current.get("error") or "unknown error"
+                    raise CLIError(f"Download failed: {err}")
+                if status == "cancelled":
+                    print("Download cancelled.", file=sys.stderr)
+                    return 130
+
+                time.sleep(poll_interval)
+                _, tasks_data = client.request_json("GET", f"/admin/api/{prefix}/tasks")
+                tasks = tasks_data.get("tasks", [])
+                matched = next((t for t in tasks if t.get("task_id") == task_id), None)
+                if matched is None:
+                    raise CLIError(f"Download task '{task_id}' disappeared from server.")
+                current = matched
+    except KeyboardInterrupt:
+        encoded_id = quote(str(task_id), safe="")
+        with contextlib.suppress(CLIError):
+            client.request_json("POST", f"/admin/api/{prefix}/cancel/{encoded_id}")
+        print("\nDownload cancelled.", file=sys.stderr)
+        return 130
+
+    print(f"Successfully pulled {repo_id}")
+    return 0
+
+
+def pull_command(args, *, poll_interval: float = 0.5) -> int:
+    """Download a model from HuggingFace or ModelScope via the running server."""
+    return _run_with_error_handling(
+        lambda a: _pull_impl(a, poll_interval=poll_interval), args
+    )
+
+
+def _load_impl(args) -> int:
+    client = CLIModelClient.from_args(args)
+    client.check_health()
+    encoded = quote(args.model_id, safe="")
+    _, data = client.request_json(
+        "POST", f"/admin/api/models/{encoded}/load", timeout=_LOAD_TIMEOUT
+    )
+    print(data.get("message") or f"Loaded {args.model_id}")
+    return 0
+
+
+def load_command(args) -> int:
+    """Load a model into server memory."""
+    return _run_with_error_handling(_load_impl, args)
+
+
+def _unload_impl(args) -> int:
+    client = CLIModelClient.from_args(args)
+    client.check_health()
+    encoded = quote(args.model_id, safe="")
+    status_code, data = client.request_json(
+        "POST", f"/admin/api/models/{encoded}/unload"
+    )
+    if status_code == 202:
+        print(data.get("message") or f"Queued unload for {args.model_id}")
+        return 0
+    print(data.get("message") or f"Unloaded {args.model_id}")
+    return 0
+
+
+def unload_command(args) -> int:
+    """Unload a model from server memory."""
+    return _run_with_error_handling(_unload_impl, args)
+
+
+def _rm_impl(args) -> int:
+    client = CLIModelClient.from_args(args)
+    client.check_health()
+
+    if not getattr(args, "yes", False):
+        try:
+            answer = input(f"Remove model '{args.model_id}'? [y/N]: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print("\nAborted.")
+            return 0
+        if answer not in ("y", "yes"):
+            print("Aborted.")
+            return 0
+
+    encoded = quote(args.model_id, safe="")
+    _, data = client.request_json("DELETE", f"/admin/api/hf/models/{encoded}")
+    print(data.get("message") or f"Removed {args.model_id}")
+    return 0
+
+
+def rm_command(args) -> int:
+    """Delete a model from disk via the running server."""
+    return _run_with_error_handling(_rm_impl, args)
+
+
+def _run_impl(args) -> int:
+    client = CLIModelClient.from_args(args)
+    client.check_health()
+
+    model_id = args.model_id
+    system_prompt = getattr(args, "system", None)
+    prompt_arg = getattr(args, "prompt", None)
+
+    stdin_text = ""
+    if not sys.stdin.isatty():
+        stdin_text = sys.stdin.read().strip()
+
+    if prompt_arg is not None or stdin_text:
+        if prompt_arg and stdin_text:
+            user_content = f"{prompt_arg}\n\n{stdin_text}"
+        else:
+            user_content = prompt_arg if prompt_arg is not None else stdin_text
+        messages: list[dict[str, str]] = []
+        if system_prompt:
+            messages.append({"role": "system", "content": system_prompt})
+        messages.append({"role": "user", "content": user_content})
+        client.stream_chat(model_id, messages)
+        return 0
+
+    def _base_messages() -> list[dict[str, str]]:
+        return (
+            [{"role": "system", "content": system_prompt}] if system_prompt else []
+        )
+
+    messages = _base_messages()
+    print(f"Interactive chat with {model_id}. Type /exit to quit, /clear to reset history.")
+
+    while True:
+        try:
+            user_input = input(">>> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 0
+
+        if not user_input:
+            continue
+        if user_input in ("/exit", "/quit"):
+            return 0
+        if user_input == "/clear":
+            messages = _base_messages()
+            print("Conversation cleared.")
+            continue
+
+        messages.append({"role": "user", "content": user_input})
+        try:
+            assistant_reply = client.stream_chat(model_id, messages)
+        except KeyboardInterrupt:
+            print()
+            messages.pop()
+            continue
+        except CLIError as exc:
+            print(f"Error: {exc.message}", file=sys.stderr)
+            messages.pop()
+            continue
+
+        messages.append({"role": "assistant", "content": assistant_reply})
+
+
+def run_command(args) -> int:
+    """Run one-shot or interactive streaming chat against a model."""
+    return _run_with_error_handling(_run_impl, args)

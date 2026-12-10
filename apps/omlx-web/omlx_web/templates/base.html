@@ -31,11 +31,17 @@
     <!-- Status roles, on every page after the utilities they replace -->
     <link rel="stylesheet" href="{{ static('css/status.css') }}">
 
+    <!-- Shared dialog focus and modal lifecycle helper -->
+    <script src="{{ static('js/dialog_focus.js') }}"></script>
+
     <!-- Alpine.js -->
     <script defer src="/admin/static/js/alpine.min.js"></script>
 
     <!-- Lucide Icons -->
     <script src="/admin/static/js/lucide.min.js"></script>
+
+    <!-- Shared UI helpers -->
+    <script src="{{ static('js/common.js') }}"></script>
 
     <script>
         // Apply theme immediately to prevent flash of wrong theme
@@ -62,7 +68,7 @@
 
     <script>
         // i18n locale strings
-        window._t = {{ locale_json | safe }};
+        window._t = {{ locale_data | tojson }};
         window.t = function(key) { return window._t[key] !== undefined ? window._t[key] : key; };
     </script>
 
@@ -142,6 +148,41 @@
                 transition-duration: 0.001ms !important;
                 scroll-behavior: auto !important;
             }
+        }
+
+        /* Skip-to-main-content link (visually hidden until focused) */
+        .skip-link {
+            position: fixed;
+            width: 1px;
+            height: 1px;
+            padding: 0;
+            margin: -1px;
+            overflow: hidden;
+            clip: rect(0, 0, 0, 0);
+            white-space: nowrap;
+            border: 0;
+        }
+        .skip-link:focus,
+        .skip-link:focus-visible {
+            top: 0.75rem;
+            left: 0.75rem;
+            z-index: 10000;
+            width: auto;
+            height: auto;
+            margin: 0;
+            padding: 0.5rem 1rem;
+            overflow: visible;
+            clip: auto;
+            white-space: normal;
+            border-radius: 9999px;
+            background: var(--btn-primary, rgb(var(--palette-neutral-900)));
+            color: var(--btn-primary-text, rgb(var(--palette-white)));
+            font-size: 0.875rem;
+            font-weight: 600;
+            text-decoration: none;
+            box-shadow: 0 4px 12px rgb(var(--palette-black) / 0.25);
+            outline: 2px solid var(--focus-ring-color, rgb(var(--palette-blue-600)));
+            outline-offset: 2px;
         }
 
         /* Benchmark tooltip (fixed position, outside overflow containers) */
@@ -245,7 +286,33 @@
 
 </head>
 <body class="font-sans bg-white text-neutral-900 antialiased selection:bg-neutral-900 selection:text-white">
+    <a href="#main-content" class="skip-link">{{ t('a11y.skip_to_main') }}</a>
     {% block content %}{% endblock %}
+
+    <!-- Global non-blocking toast stack -->
+    <div id="omlx-toast-stack" data-omlx-toasts
+         role="region" aria-label="{{ t('cluster.toast.region_label') }}"
+         class="fixed bottom-6 right-6 z-[70] w-80 max-w-[calc(100vw-2rem)] flex flex-col gap-2.5 pointer-events-none"></div>
+
+    <!-- Global accessible confirmation dialog -->
+    <dialog id="omlx-confirm-dialog"
+            class="dashboard-dialog fixed inset-0 z-[80] overflow-y-auto"
+            tabindex="-1"
+            aria-modal="true" aria-labelledby="omlx-confirm-title" aria-describedby="omlx-confirm-message">
+        <div class="fixed inset-0 bg-black/50" data-confirm-backdrop></div>
+        <div class="flex min-h-full items-center justify-center p-4">
+            <div class="relative bg-surface text-fg border border-line rounded-2xl shadow-2xl w-full max-w-md p-6">
+                <h4 id="omlx-confirm-title" class="text-lg font-bold text-fg mb-3"></h4>
+                <p id="omlx-confirm-message" class="text-sm text-fg-secondary whitespace-pre-line"></p>
+                <div class="flex justify-end gap-3 mt-6">
+                    <button type="button" autofocus data-confirm-cancel
+                            class="px-5 py-2.5 text-sm font-medium text-fg-secondary rounded-full hover:bg-surface-muted transition-colors">{{ t('feedback.confirm.cancel') }}</button>
+                    <button type="button" data-confirm-accept
+                            class="px-5 py-2.5 text-sm font-medium bg-accent text-accent-fg rounded-full hover:bg-accent-hover transition-colors">{{ t('feedback.confirm.ok') }}</button>
+                </div>
+            </div>
+        </div>
+    </dialog>
 
     <script>
         // Lucide icon processor — bypasses createIcons() which has Safari issues.
@@ -266,17 +333,28 @@
                 Array.from(el.attributes).forEach(function(a) {
                     if (a.name !== 'data-lucide') svg.setAttribute(a.name, a.value);
                 });
+                var hasAccessibleName = el.hasAttribute('aria-label') ||
+                    el.hasAttribute(':aria-label') ||
+                    el.hasAttribute('aria-labelledby') ||
+                    el.hasAttribute(':aria-labelledby') ||
+                    el.getAttribute('role') === 'img';
+                if (!hasAccessibleName) {
+                    if (!svg.hasAttribute('aria-hidden')) svg.setAttribute('aria-hidden', 'true');
+                    if (!svg.hasAttribute('focusable')) svg.setAttribute('focusable', 'false');
+                }
                 svg.classList.add('lucide', 'lucide-' + name);
                 if (el.parentNode) el.parentNode.replaceChild(svg, el);
             }
 
-            function processAll() {
-                document.querySelectorAll('i[data-lucide]').forEach(replaceIcon);
+            function processAll(root) {
+                (root || document).querySelectorAll('i[data-lucide]').forEach(replaceIcon);
             }
+
+            window._omlxProcessLucideIcons = processAll;
 
             // Initial pass
             if (document.readyState === 'loading') {
-                document.addEventListener('DOMContentLoaded', processAll);
+                document.addEventListener('DOMContentLoaded', function() { processAll(); });
             } else {
                 processAll();
             }
@@ -287,6 +365,42 @@
             }, 300);
         })();
     </script>
+
+    <div id="omlx-live-polite" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+    <div id="omlx-live-assertive" class="sr-only" role="alert" aria-live="assertive" aria-atomic="true"></div>
+
+    <script>
+        (function() {
+            var pendingFrames = { polite: null, assertive: null };
+            var schedule = typeof window.requestAnimationFrame === 'function'
+                ? function(cb) { return window.requestAnimationFrame(cb); }
+                : function(cb) { return window.setTimeout(cb, 0); };
+            var cancel = typeof window.cancelAnimationFrame === 'function'
+                ? function(id) { window.cancelAnimationFrame(id); }
+                : function(id) { window.clearTimeout(id); };
+
+            window.omlxAnnounce = function(message, politeness) {
+                var text = message == null ? '' : String(message).trim();
+                if (!text) return;
+                var mode = politeness === 'assertive' ? 'assertive' : 'polite';
+                var region = document.getElementById(
+                    mode === 'assertive' ? 'omlx-live-assertive' : 'omlx-live-polite'
+                );
+                if (!region) return;
+                if (pendingFrames[mode] !== null) {
+                    cancel(pendingFrames[mode]);
+                    pendingFrames[mode] = null;
+                }
+                region.textContent = '';
+                pendingFrames[mode] = schedule(function() {
+                    pendingFrames[mode] = null;
+                    region.textContent = text;
+                });
+            };
+        })();
+    </script>
+
+    <script src="{{ static('js/feedback.js') }}"></script>
 
     {% block scripts %}{% endblock %}
 </body>

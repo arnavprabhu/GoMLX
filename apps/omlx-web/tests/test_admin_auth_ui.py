@@ -69,18 +69,28 @@ class TestChatPageApiKeyInjection:
     """Tests for GET /admin/chat API key template injection."""
 
     def test_chat_page_passes_api_key_in_context(self):
-        """Chat page should include API key in template context."""
+        """Chat page should include API key and auth flags in template context."""
         mock_settings = _mock_global_settings(api_key="test-chat-key")
         original = _patch_getter(mock_settings)
         try:
             mock_request = MagicMock()
-            with patch.object(webui, "templates") as mock_templates:
+            with (
+                patch.object(omlx.server._server_state, "api_key", "test-chat-key"),
+                patch.object(
+                    omlx.server._server_state, "global_settings", mock_settings
+                ),
+                patch.object(webui, "templates") as mock_templates,
+            ):
                 mock_templates.TemplateResponse.return_value = MagicMock()
                 asyncio.run(webui.chat_page(request=mock_request, is_admin=True))
                 mock_templates.TemplateResponse.assert_called_once_with(
                     mock_request,
                     "chat.html",
-                    {"api_key": "test-chat-key"},
+                    {
+                        "api_key": "test-chat-key",
+                        "api_key_configured": True,
+                        "keyless_allowed": False,
+                    },
                 )
         finally:
             _restore_getter(original)

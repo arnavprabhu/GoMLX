@@ -29,14 +29,13 @@ from ..model_settings import (
     QWEN4_EXP_MODEL_TYPES,
     a8_prefill_on,
     ced_prefill_on,
+    dflash_draft_quant_on,
     oq_a8_model_supported,
 )
 from ..prefill_helper.manager import PrefillHelperManager
-from ..utils.model_loading import dflash_draft_for
 from ..utils.proc_memory import get_lifetime_max_phys_footprint
 from ..utils.system_sampler import SystemSampler
 from ._bench_shared import (
-    _MAX_MODEL_NAME_LEN,
     attach_prefill_accelerator,
     cleanup_old_runs_from,
     collect_upload_metadata,
@@ -470,6 +469,10 @@ def _filter_uploaded_settings(
             filtered.pop("a8_prefill_min_tokens", None)
         if model_type == "deepseek_v41":
             filtered["deepseek_v41_ced_prefill_enabled"] = ced_prefill_on(
+                model_settings
+            )
+        if filtered.get("dflash_enabled"):
+            filtered["dflash_draft_quant_enabled"] = dflash_draft_quant_on(
                 model_settings
             )
 
@@ -1976,7 +1979,10 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
         lightning_mtp_active = model_settings is not None and getattr(
             model_settings, "mtp_enabled", False
         )
-        dflash_active = dflash_draft_for(
+        dflash_draft_for_fn = globals().get("dflash_draft_for")
+        if dflash_draft_for_fn is None:
+            from ..utils.model_loading import dflash_draft_for as dflash_draft_for_fn
+        dflash_active = dflash_draft_for_fn(
             model_settings, getattr(entry, "model_path", None)
         )
         force_lm = request.force_lm_engine or not (

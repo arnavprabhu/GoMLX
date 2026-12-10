@@ -1115,3 +1115,215 @@ class TestQuantOptionDefaults:
         assert res_explicit["task"]["hadamard"] is True
         assert [call["hadamard"] for call in calls] == [False, True]
 
+
+class TestSymPresetManifest:
+    """Backend SymBlock preset manifest stays derived from sym_block_int.py."""
+
+    def test_manifest_matches_sym_block_int_constants(self):
+        from omlx.sym_block_int import (
+            PRESETS,
+            _AUTO_BUDGET_BPW,
+            _DENSE_ONLY_PRESETS,
+            _MOE_EXPERT_PRESETS,
+        )
+
+        manifest = admin_routes._build_sym_preset_manifest()
+        assert len(manifest) == len(PRESETS)
+        assert manifest[0]["id"] == "w6s"
+        assert {entry["id"] for entry in manifest} == set(PRESETS)
+
+        for entry in manifest:
+            pid = entry["id"]
+            dense_bits, mlp_bits = PRESETS[pid]
+            is_dense_only = pid in _DENSE_ONLY_PRESETS
+            is_moe_preset = pid in _MOE_EXPERT_PRESETS
+            assert entry["i18n_key"] == f"models.oq.sym_preset.{pid}"
+            assert entry["source_pool"] == (
+                "mlx_quantized" if is_dense_only else "full_precision"
+            )
+            assert entry["dense_bits"] == dense_bits
+            assert entry["mlp_bits"] == mlp_bits
+            assert entry["target_bpw"] == _AUTO_BUDGET_BPW.get(pid)
+            assert entry["supports_experts"] is (not is_dense_only)
+            assert entry["defaults"] == {
+                "hadamard": True,
+                "mse_clip": True,
+                "quantize_experts": is_moe_preset,
+                "hessian_refine": False,
+                "include_quantized": is_dense_only,
+            }
+
+    @pytest.mark.asyncio
+    async def test_list_oq_models_includes_sym_presets(self, fp_model_dir, monkeypatch):
+        manager = OQManager(model_dirs=[str(fp_model_dir)])
+        monkeypatch.setattr(admin_routes, "_oq_manager", manager)
+
+        payload = await admin_routes.list_oq_models(is_admin=True)
+        assert "models" in payload
+        assert "all_models" in payload
+        assert "sym_presets" in payload
+        assert payload["sym_presets"] == admin_routes._build_sym_preset_manifest()
+
+
+class TestOQPathConfinement:
+    """Verify oQ estimate/start routes and OQManager confine all model paths."""
+
+    @staticmethod
+    def _make_client():
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        async def _fake_require_admin():
+            return True
+
+        app = FastAPI()
+        app.include_router(admin_routes.router)
+        app.dependency_overrides[admin_routes.require_admin] = _fake_require_admin
+        return TestClient(app)
+
+    @staticmethod
+    def _write_model(path: Path) -> Path:
+        path.mkdir(parents=True, exist_ok=True)
+        (path / "config.json").write_text(
+            json.dumps({"model_type": "llama", "num_hidden_layers": 2})
+        )
+        (path / "model.safetensors").write_bytes(b"\x00" * 4096)
+        return path
+
+    def test_estimate_oq_rejects_unconfined_paths(self, tmp_path, monkeypatch):
+        model_dir = tmp_path / "models"
+        model_dir.mkdir()
+        (model_dir / "config.json").write_text(json.dumps({"model_type": "llama"}))
+        valid_model = self._write_model(model_dir / "Llama-3B")
+        outside_model = self._write_model(tmp_path / "outside-model")
+        symlink_model = model_dir / "Symlink-Model"
+        symlink_model.symlink_to(outside_model)
+        traversal = str(model_dir / "Llama-3B" / ".." / ".." / "outside-model")
+
+        manager = OQManager(model_dirs=[str(model_dir)])
+        monkeypatch.setattr(admin_routes, "_oq_manager", manager)
+        client = self._make_client()
+
+        for params in (
+            {"model_path": str(outside_model)},
+            {"model_path": str(outside_model), "quant_format": "gomlx_sym"},
+            {"model_path": traversal},
+            {"model_path": str(model_dir)},
+            {"model_path": str(symlink_model)},
+            {
+                "model_path": str(valid_model),
+                "mtp_assistant_model_path": str(outside_model),
+            },
+        ):
+            resp = client.get("/admin/api/oq/estimate", params=params)
+            assert resp.status_code == 400, params
+
+        empty_manager = OQManager(model_dirs=[])
+        monkeypatch.setattr(admin_routes, "_oq_manager", empty_manager)
+        resp_empty = client.get(
+            "/admin/api/oq/estimate", params={"model_path": str(valid_model)}
+        )
+        assert resp_empty.status_code == 400
+
+    def test_start_oq_route_rejects_unconfined_paths(self, tmp_path, monkeypatch):
+        model_dir = tmp_path / "models"
+        model_dir.mkdir()
+        (model_dir / "config.json").write_text(json.dumps({"model_type": "llama"}))
+        valid_model = self._write_model(model_dir / "Llama-3B")
+        outside_model = self._write_model(tmp_path / "outside-model")
+        symlink_model = model_dir / "Symlink-Model"
+        symlink_model.symlink_to(outside_model)
+        traversal = str(model_dir / "Llama-3B" / ".." / ".." / "outside-model")
+
+        manager = OQManager(model_dirs=[str(model_dir)])
+        monkeypatch.setattr(admin_routes, "_oq_manager", manager)
+        client = self._make_client()
+
+        for payload in (
+            {"model_path": str(outside_model), "oq_level": 4},
+            {
+                "model_path": str(outside_model),
+                "quant_format": "gomlx_sym",
+                "sym_preset": "w6s",
+            },
+            {"model_path": traversal, "oq_level": 4},
+            {"model_path": str(model_dir), "oq_level": 4},
+            {"model_path": str(symlink_model), "oq_level": 4},
+            {
+                "model_path": str(valid_model),
+                "oq_level": 4,
+                "sensitivity_model_path": str(outside_model),
+            },
+            {
+                "model_path": str(valid_model),
+                "oq_level": 4,
+                "mtp_assistant_model_path": str(outside_model),
+            },
+        ):
+            resp = client.post("/admin/api/oq/start", json=payload)
+            assert resp.status_code == 400, payload
+
+        assert manager.get_tasks() == []
+
+        empty_manager = OQManager(model_dirs=[])
+        monkeypatch.setattr(admin_routes, "_oq_manager", empty_manager)
+        resp_empty = client.post(
+            "/admin/api/oq/start",
+            json={"model_path": str(valid_model), "oq_level": 4},
+        )
+        assert resp_empty.status_code == 400
+        assert empty_manager.get_tasks() == []
+
+    @pytest.mark.asyncio
+    async def test_oq_manager_start_methods_enforce_confinement(self, tmp_path):
+        model_dir = tmp_path / "models"
+        model_dir.mkdir()
+        valid_model = self._write_model(model_dir / "Llama-3B")
+        outside_model = self._write_model(tmp_path / "outside-model")
+
+        manager = OQManager(model_dirs=[str(model_dir)])
+        with pytest.raises(ValueError, match="configured model directories"):
+            await manager.start_quantization(str(outside_model), 4)
+        with pytest.raises(ValueError, match="configured model directories"):
+            await manager.start_quantization(
+                str(valid_model), 4, sensitivity_model_path=str(outside_model)
+            )
+        with pytest.raises(ValueError, match="configured model directories"):
+            await manager.start_quantization(
+                str(valid_model), 4, mtp_assistant_model_path=str(outside_model)
+            )
+        with pytest.raises(ValueError, match="configured model directories"):
+            await manager.start_sym_quantization(str(outside_model), "w6s")
+
+        empty_manager = OQManager(model_dirs=[])
+        with pytest.raises(ValueError, match="configured model directories"):
+            await empty_manager.start_quantization(str(valid_model), 4)
+        with pytest.raises(ValueError, match="configured model directories"):
+            await empty_manager.start_sym_quantization(str(valid_model), "w6s")
+
+        assert manager.get_tasks() == []
+        assert empty_manager.get_tasks() == []
+
+    def test_estimate_oq_allows_hf_cache_snapshot(self, tmp_path, monkeypatch):
+        hf_cache = tmp_path / "hf_cache"
+        snapshot = hf_cache / "models--Org--Llama-3B" / "snapshots" / "abc123"
+        self._write_model(snapshot)
+
+        manager = OQManager(model_dirs=[str(hf_cache)])
+        monkeypatch.setattr(admin_routes, "_oq_manager", manager)
+        monkeypatch.setattr(
+            "omlx.oq.estimate_bpw_and_size",
+            lambda model_path, oq_level, **kwargs: {
+                "model_path": model_path,
+                "oq_level": oq_level,
+            },
+        )
+        client = self._make_client()
+
+        resp = client.get(
+            "/admin/api/oq/estimate",
+            params={"model_path": str(snapshot), "oq_level": 4},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["model_path"] == str(snapshot.resolve())
+

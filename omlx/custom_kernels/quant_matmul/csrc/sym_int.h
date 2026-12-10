@@ -24,14 +24,16 @@ std::vector<mx::array> sym_a8_stage_a(
     bool hadamard = false,
     mx::StreamOrDevice s = {});
 
-// Symmetric M5 NAX prefill GEMM: (Qa, Sa) x packed W{4,6,8}S -> Y.
+// Symmetric M5 NAX prefill GEMM: (Qa, Sa) x packed W{2,3,4,14,6,8} -> Y.
 // N must be a multiple of 64; K must be a multiple of 128.
+// out_dtype_mode: -1=match scales.dtype, 0=float16, 1=bfloat16.
 mx::array sym_qmm_t_nax(
     const mx::array& qa,
     const mx::array& sa,
     const mx::array& weight,
     const mx::array& scales,
     int bits,
+    int out_dtype_mode = -1,
     mx::StreamOrDevice s = {});
 
 // Symmetric A16 decode GEMV / small-M matmul: X x packed W{4,6,8}S -> Y.
@@ -99,6 +101,7 @@ mx::array sym_gather_qmm_nax(
     int bits,
     int routes_per_x = 1,
     int order_mode = 0,
+    int out_dtype_mode = -1,
     mx::StreamOrDevice s = {});
 
 } // namespace omlx::quant_matmul

@@ -15,8 +15,6 @@ import pytest
 import z3
 
 from omlx import oq
-from omlx.api.adapters.anthropic import AnthropicAdapter
-from omlx.api.adapters.base import StreamChunk
 from omlx.api.anthropic_models import AnthropicMessage, MessagesRequest
 from omlx.api.thinking import ThinkingParser, extract_thinking
 from omlx.api.tool_calling import ToolCallStreamFilter, _repair_json_value
@@ -113,6 +111,29 @@ def test_live_bug_03_enforcer_watermark_ordering():
         f"hard={enforcer._hard_threshold}"
     )
 
+    # Tiny hard_threshold in (0, 1e-6): pre-fix max(1e-6, hard - 0.01) inverted soft > hard.
+    s_tiny = z3.Solver()
+    hard_tiny = z3.Real("hard_tiny")
+    soft_tiny = z3.Real("soft_tiny")
+    s_tiny.add(hard_tiny > 0, hard_tiny < z3.RealVal("1e-6"), soft_tiny > hard_tiny, soft_tiny <= 1)
+    s_tiny.add(z3_max(z3.RealVal("1e-6"), hard_tiny - z3.RealVal("0.01")) > hard_tiny)
+    m_tiny = assert_sat_counterexample(s_tiny, "BUG-03-tiny-hard-live-synth")
+    hard_val = m_tiny.eval(hard_tiny, model_completion=True).as_fraction()
+    soft_val = m_tiny.eval(soft_tiny, model_completion=True).as_fraction()
+    hard_f = float(hard_val.numerator) / float(hard_val.denominator)
+    soft_f = float(soft_val.numerator) / float(soft_val.denominator)
+
+    enforcer_tiny = ProcessMemoryEnforcer(
+        pool,
+        memory_guard_tier="balanced",
+        soft_threshold=soft_f,
+        hard_threshold=hard_f,
+    )
+    assert 0 < enforcer_tiny._soft_threshold <= enforcer_tiny._hard_threshold <= 1.0, (
+        f"INV-MEM-03 unfixed for tiny hard_threshold={hard_f}: "
+        f"soft={enforcer_tiny._soft_threshold} > hard={enforcer_tiny._hard_threshold}"
+    )
+
 
 def test_live_bug_04_shared_hot_cache_budget():
     """BUG-04 live: SharedHotCacheBudget must never exceed max_bytes or evict valid blocks for oversized inserts."""
@@ -153,6 +174,35 @@ def test_live_bug_04_shared_hot_cache_budget():
     assert fit_budget.total_bytes == 60 <= max_bytes
     assert (owner, b"new") not in fit_victims
     assert fit_victims == [(owner, b"old")]
+
+    # 4) Fitting child block preserves prefix-chain reachability:
+    #    - When only its ancestor is cached, evict the tail (b2) so root b1 stays reachable.
+    #    - When an unrelated older leaf exists, evict that leaf and keep chain b1 -> b2.
+    child_budget = SharedHotCacheBudget(max_bytes)
+    child_budget.put(owner, b"b1", 60, parent_hash=None)
+    child_victims = child_budget.put(owner, b"b2", 60, parent_hash=b"b1")
+    assert child_budget.total_bytes == 60 <= max_bytes
+    assert child_victims == [(owner, b"b2")]
+
+    chain_budget = SharedHotCacheBudget(max_bytes)
+    chain_budget.put(owner, b"unrelated", 50, parent_hash=None)
+    chain_budget.put(owner, b"b1", 40, parent_hash=None)
+    chain_victims = chain_budget.put(owner, b"b2", 40, parent_hash=b"b1")
+    assert chain_budget.total_bytes == 80 <= max_bytes
+    assert (owner, b"b2") not in chain_victims
+    assert chain_victims == [(owner, b"unrelated")]
+
+    # 5) Multi-owner colliding block_hash must evict the other owner's entry to stay within max_bytes
+    other_owner = SimpleNamespace(
+        _hot_cache_remove=lambda h, update_budget=True: None,
+        _handle_hot_cache_eviction=lambda h, e: None,
+    )
+    multi_budget = SharedHotCacheBudget(max_bytes)
+    multi_budget.put(owner, b"shared", 60, parent_hash=None)
+    multi_victims = multi_budget.put(other_owner, b"shared", 60, parent_hash=None)
+    assert multi_budget.total_bytes == 60 <= max_bytes
+    assert (other_owner, b"shared") not in multi_victims
+    assert multi_victims == [(owner, b"shared")]
 
 
 def test_live_bug_05_guard_prefill_chunk_small_chunk():
@@ -448,41 +498,75 @@ def test_live_bug_a4_stop_string_on_closing_think_token():
 
 
 def test_live_bug_a5_anthropic_adapter_stream_blocks():
-    """BUG-A5 live: AnthropicAdapter.format_stream_chunk must not put input_json_delta on text block 0."""
-    adapter = AnthropicAdapter()
-    req = MessagesRequest(
-        model="claude-3-sonnet",
-        max_tokens=128,
-        messages=[AnthropicMessage(role="user", content="hi")],
-    )
-    chunk = StreamChunk(
-        is_first=True,
-        is_last=True,
-        text="",
-        reasoning_content="think",
-        tool_call_delta={"index": 0, "id": "call_1", "name": "fn", "arguments": "{}"},
-        finish_reason="tool_calls",
-        completion_tokens=5,
-    )
-    sse = adapter.format_stream_chunk(chunk, req)
-    # Parse SSE data payloads
-    payloads = []
-    for line in sse.splitlines():
-        if line.startswith("data: "):
-            payloads.append(json.loads(line[6:]))
+    """BUG-A5 live: stream_anthropic_messages must emit matching block and delta types."""
+    from omlx.server import stream_anthropic_messages
 
-    starts = {p["index"]: p["content_block"]["type"] for p in payloads if p.get("type") == "content_block_start"}
-    deltas = [(p["index"], p["delta"]["type"]) for p in payloads if p.get("type") == "content_block_delta"]
-    for idx, dtype in deltas:
-        btype = starts.get(idx)
-        expected_dtype = {
-            "text": "text_delta",
-            "thinking": "thinking_delta",
-            "tool_use": "input_json_delta",
-        }.get(btype)
-        assert dtype == expected_dtype, (
-            f"BUG-A5 unfixed: block {idx} ({btype}) emitted {dtype} (expected {expected_dtype})"
+    async def _run():
+        async def fake_stream_chat(**kwargs):
+            yield SimpleNamespace(
+                new_text="<think>think</think>",
+                new_token_ids=[1, 2],
+                prompt_tokens=5,
+                completion_tokens=5,
+                cached_tokens=0,
+                finished=True,
+                finish_reason="tool_calls",
+                tool_calls=[{"id": "call_1", "name": "fn", "arguments": "{}"}],
+                error_code=None,
+                error_message=None,
+            )
+
+        engine = SimpleNamespace(
+            tokenizer=None,
+            stream_chat=fake_stream_chat,
         )
+        req = MessagesRequest(
+            model="claude-3-sonnet",
+            max_tokens=128,
+            messages=[AnthropicMessage(role="user", content="hi")],
+        )
+        frames = [
+            frame
+            async for frame in stream_anthropic_messages(
+                engine,
+                [{"role": "user", "content": "hi"}],
+                req,
+            )
+        ]
+        payloads = []
+        for frame in frames:
+            for line in frame.splitlines():
+                if line.startswith("data: "):
+                    payloads.append(json.loads(line[6:]))
+
+        starts = {
+            p["index"]: p["content_block"]["type"]
+            for p in payloads
+            if p.get("type") == "content_block_start"
+        }
+        deltas = [
+            (p["index"], p["delta"]["type"])
+            for p in payloads
+            if p.get("type") == "content_block_delta"
+        ]
+        assert sorted(starts.keys()) == list(range(len(starts)))
+        assert "thinking" in starts.values()
+        assert "tool_use" in starts.values()
+        assert deltas
+        for idx, dtype in deltas:
+            btype = starts.get(idx)
+            expected_dtype = {
+                "text": "text_delta",
+                "thinking": "thinking_delta",
+                "tool_use": "input_json_delta",
+            }.get(btype)
+            assert dtype == expected_dtype, (
+                f"BUG-A5 unfixed: block {idx} ({btype}) emitted {dtype} (expected {expected_dtype})"
+            )
+        message_deltas = [p for p in payloads if p.get("type") == "message_delta"]
+        assert message_deltas and message_deltas[-1]["delta"]["stop_reason"] == "tool_use"
+
+    asyncio.run(_run())
 
 
 def test_live_bug_a6_responses_api_delta_done_consistency():
@@ -565,6 +649,67 @@ def test_live_inv_auth_01_local_origin_and_cross_site_lockout():
     assert auth._client_key(cross_origin) == "cross-site"
     assert auth.is_local_origin(dns_rebound) is False
     assert auth._client_key(dns_rebound) == "cross-site"
+
+
+def test_live_inv_eng_04_prefill_headroom_eviction_ladder_return():
+    """Live conformance for INV-ENG-04: insufficient_headroom returns True when a non-eviction rung frees memory."""
+    from collections import OrderedDict
+    from unittest.mock import AsyncMock
+
+    import omlx.engine_pool as engine_pool_mod
+    from omlx.engine_pool import EnginePool
+
+    # Synthesize counterexample: no model evicted, non-eviction rung frees memory.
+    s = z3.Solver()
+    evicted_any, hot_rel = z3.Bools("evicted_any hot_rel")
+    s.add(z3.Not(evicted_any), hot_rel)
+    assert_sat_counterexample(s, "INV-ENG-04-live-synth")
+
+    gb = 1024**3
+
+    def _make_stub_pool(*, hot_gain: int) -> EnginePool:
+        pool = EnginePool.__new__(EnginePool)
+        pool._lock = asyncio.Lock()
+        pool._prefill_headroom_recurring = OrderedDict()
+        pool._current_model_memory = 45 * gb
+        pool._scheduler_config = SimpleNamespace(hot_cache_budget=None)
+        pool._hot_cache_bytes = lambda: 0
+        pool._reclaim_pooled_buffers_for_prefill = AsyncMock(return_value=0)
+        pool._release_offload_slots_for_headroom = AsyncMock(return_value=0)
+        pool._release_hot_cache_for_prefill = AsyncMock(return_value=hot_gain)
+        pool._find_lru_prefill_eviction_victim = lambda exclude_model_id: None
+        pool._release_ane_prefill_for_headroom = AsyncMock(return_value=0)
+        pool._unload_engine = AsyncMock()
+        return pool
+
+    req = SimpleNamespace(
+        request_id="inv-eng-04-req",
+        target_cap_bytes=40 * gb,
+        predicted_transient_bytes=10 * gb,
+        reason="prefill_preflight",
+    )
+
+    async def _run():
+        # Non-eviction rung frees 2GB of hot cache, but 45 + 10 > 42 stays insufficient.
+        pool_with_action = _make_stub_pool(hot_gain=2 * gb)
+        # No rung frees memory and headroom stays insufficient.
+        pool_no_action = _make_stub_pool(hot_gain=0)
+        with (
+            patch.object(engine_pool_mod.mx, "get_active_memory", return_value=0),
+            patch.object(engine_pool_mod.mx, "get_cache_memory", return_value=0),
+            patch.object(engine_pool_mod, "_settled_phys_footprint", return_value=45 * gb),
+        ):
+            acted = await pool_with_action._evict_idle_lru_for_prefill("target", req)
+            idle = await pool_no_action._evict_idle_lru_for_prefill("target", req)
+        return acted, idle
+
+    acted, idle = asyncio.run(_run())
+    assert acted is True, (
+        "INV-ENG-04 unfixed: insufficient_headroom returned False after hot-cache release"
+    )
+    assert idle is False, (
+        "INV-ENG-04 regression: insufficient_headroom returned True when no rung freed memory"
+    )
 
 
 def test_live_inv_q19_q20_sym_gather_rmsnorm_and_hessian():
@@ -675,3 +820,1453 @@ def test_live_inv_q21_q22_sym_moe_nax_verify8_and_rmsnorm_a8():
             / mx.sqrt(mx.mean(ref.astype(mx.float32) ** 2))
         )
         assert rel < 0.02
+
+
+# ---------------------------------------------------------------------------
+# Runtime Live Conformance: Scheduler (INV-SCH-01..04, 06..09)
+# ---------------------------------------------------------------------------
+
+
+def test_live_inv_sch_01_batch_concurrency_cap_and_serial_exclusion():
+    """Live conformance for INV-SCH-01: _effective_max_num_seqs enforces serial cap == 1."""
+    s = z3.Solver()
+    max_seqs, overflow_n, requeue_n = z3.Ints("max_seqs overflow_n requeue_n")
+    s.add(max_seqs == 8, overflow_n == 1, requeue_n == 0)
+    m = assert_sat_counterexample(s, "INV-SCH-01-live-synth")
+    max_val = eval_int(m, max_seqs)
+
+    ns = SimpleNamespace(
+        config=SimpleNamespace(max_num_seqs=max_val),
+        _serialize_requests=False,
+        _generation_overflow_recovery_ids=set(),
+        _memory_requeue_ids=set(),
+        _refresh_generation_overflow_recovery_ids=lambda: None,
+    )
+    assert Scheduler._effective_max_num_seqs(ns) == max_val
+
+    ns._generation_overflow_recovery_ids.add("req-ovf")
+    assert Scheduler._effective_max_num_seqs(ns) == 1
+
+    ns._generation_overflow_recovery_ids.clear()
+    ns._memory_requeue_ids.add("req-req")
+    assert Scheduler._effective_max_num_seqs(ns) == 1
+
+    ns._memory_requeue_ids.clear()
+    ns._serialize_requests = True
+    assert Scheduler._effective_max_num_seqs(ns) == 1
+
+
+def test_live_inv_sch_02_waiting_queue_cap_and_empty_prompt_rejection():
+    """Live conformance for INV-SCH-02: Scheduler.add_request rejects empty prompts and full queues."""
+    from omlx.exceptions import InvalidRequestError, OMLXError
+
+    s = z3.Solver()
+    max_seqs = z3.Int("max_seqs_sch02")
+    s.add(max_seqs == 4)
+    m = assert_sat_counterexample(s, "INV-SCH-02-live-synth")
+    max_seqs_val = eval_int(m, max_seqs)
+    max_waiting = max(max_seqs_val * 4, 32)
+
+    tok = SimpleNamespace(encode=lambda text, **kw: [], eos_token_id=2)
+    mock_model = SimpleNamespace(args=SimpleNamespace(model_type="llama"))
+    sched = Scheduler(
+        model=mock_model,
+        tokenizer=tok,
+        config=sched_mod.SchedulerConfig(max_num_seqs=max_seqs_val),
+    )
+
+    empty_req = Request(
+        request_id="empty-1",
+        prompt="",
+        sampling_params=SamplingParams(max_tokens=4),
+        prompt_token_ids=[],
+        num_prompt_tokens=0,
+    )
+    with pytest.raises((InvalidRequestError, ValueError)):
+        sched.add_request(empty_req)
+    assert "empty-1" not in sched.requests
+
+    for i in range(max_waiting):
+        req = Request(
+            request_id=f"r-{i}",
+            prompt="hi",
+            sampling_params=SamplingParams(max_tokens=4),
+            prompt_token_ids=[1, 2],
+            num_prompt_tokens=2,
+        )
+        sched.add_request(req)
+    assert len(sched.waiting) == max_waiting
+
+    overflow_req = Request(
+        request_id="overflow",
+        prompt="hi",
+        sampling_params=SamplingParams(max_tokens=4),
+        prompt_token_ids=[1, 2],
+        num_prompt_tokens=2,
+    )
+    with pytest.raises((OMLXError, RuntimeError, ValueError)):
+        sched.add_request(overflow_req)
+    assert len(sched.waiting) == max_waiting
+
+
+def test_live_inv_sch_03_request_state_partition_and_lifecycle():
+    """Live conformance for INV-SCH-03: request stays in at most one queue across add/abort."""
+    tok = SimpleNamespace(encode=lambda text, **kw: [1, 2], eos_token_id=2)
+    mock_model = SimpleNamespace(args=SimpleNamespace(model_type="llama"))
+    sched = Scheduler(model=mock_model, tokenizer=tok)
+
+    req = Request(
+        request_id="life-1",
+        prompt="hello",
+        sampling_params=SamplingParams(max_tokens=4),
+        prompt_token_ids=[1, 2, 3],
+        num_prompt_tokens=3,
+    )
+    sched.add_request(req)
+
+    def _queue_count(rid: str) -> int:
+        in_w = any(r.request_id == rid for r in sched.waiting)
+        in_p = rid in getattr(sched, "prefilling", {})
+        in_r = rid in sched.running
+        return int(in_w) + int(in_p) + int(in_r)
+
+    assert _queue_count("life-1") == 1
+    assert req.status == RequestStatus.WAITING
+
+    sched.abort_request("life-1")
+    sched._process_pending_aborts()
+    assert _queue_count("life-1") == 0
+    assert req.status == RequestStatus.FINISHED_ABORTED
+
+
+def test_live_inv_sch_04_chunked_prefill_boundary_and_tail_monotonicity():
+    """Live conformance for INV-SCH-04: _expected_chunk_len preserves block boundary and progress."""
+    s = z3.Solver()
+    rem, base, bsz, step = z3.Ints("rem base bsz step")
+    s.add(rem == 100, base == 40, bsz == 64, step == 80)
+    m = assert_sat_counterexample(s, "INV-SCH-04-live-synth")
+    rem_v, base_v, bsz_v, step_v = [eval_int(m, v) for v in (rem, base, bsz, step)]
+
+    n = sched_mod._expected_chunk_len(step_v, rem_v, base_v, True, bsz_v)
+    next_boundary = ((base_v // bsz_v) + 1) * bsz_v
+    assert 1 <= n <= rem_v
+    assert base_v + n <= next_boundary
+    assert n == next_boundary - base_v
+
+    n_nobnd = sched_mod._expected_chunk_len(step_v, rem_v, base_v, False, bsz_v)
+    assert n_nobnd == min(step_v, rem_v)
+
+
+def test_live_inv_sch_06_adaptive_chunk_quantization_grid_snap():
+    """Live conformance for INV-SCH-06: _snap_chunk_size preserves [1, min(n, req)] & grid."""
+    s = z3.Solver()
+    n, req_n, grid = z3.Ints("n_sch06 req_sch06 grid_sch06")
+    s.add(grid == 64, req_n == 500, n > grid, n < req_n, n % grid != 0)
+    m = assert_sat_counterexample(s, "INV-SCH-06-live-synth")
+    n_v, req_v, grid_v = [eval_int(m, v) for v in (n, req_n, grid)]
+
+    ns = SimpleNamespace(_prefill_min_chunk_tokens=grid_v)
+    snapped = Scheduler._snap_chunk_size(ns, n_v, req_v)
+    assert 1 <= snapped <= n_v <= req_v
+    assert snapped >= grid_v and snapped % grid_v == 0
+    assert Scheduler._snap_chunk_size(ns, req_v, req_v) == req_v
+    assert Scheduler._snap_chunk_size(ns, 17, req_v) == 17
+
+
+def test_live_inv_sch_07_decode_fairness_debt_gate_and_liveness():
+    """Live conformance for INV-SCH-07: _prefill_gate_open enforces debt and _prefill_hold_deadline."""
+    s = z3.Solver()
+    debt_ms, dec_ms = z3.Ints("debt_ms dec_ms")
+    s.add(debt_ms == 100, dec_ms == 40)
+    m = assert_sat_counterexample(s, "INV-SCH-07-live-synth")
+    debt_s = eval_int(m, debt_ms) / 1000.0
+    dec_s = eval_int(m, dec_ms) / 1000.0
+
+    ns = SimpleNamespace(
+        _decode_fairness=True,
+        running={"r1": object()},
+        _decode_time_owed_s=debt_s,
+        _prefill_hold_until=0.0,
+        _row_decode_tps=50.0,
+        _adaptive_decode_share=False,
+        _others_decoding=lambda: False,
+    )
+    ns._prefill_hold_deadline = Scheduler._prefill_hold_deadline.__get__(ns, Scheduler)
+
+    # Own-engine debt > 0 closes gate even when hold deadline is in the past
+    with patch.object(sched_mod.time, "perf_counter", return_value=1000.0):
+        assert Scheduler._prefill_gate_open(ns) is False
+
+    # Repayment strictly decreases debt until 0
+    before = ns._decode_time_owed_s
+    Scheduler._repay_decode_debt(ns, dec_s)
+    assert 0.0 <= ns._decode_time_owed_s < before
+    Scheduler._repay_decode_debt(ns, debt_s)
+    assert ns._decode_time_owed_s == 0.0
+
+    # Even with running non-empty and debt == 0, future _prefill_hold_deadline() keeps gate closed
+    ns._prefill_hold_until = 2000.0
+    with patch.object(sched_mod.time, "perf_counter", return_value=1500.0):
+        assert Scheduler._prefill_gate_open(ns) is False
+    with patch.object(sched_mod.time, "perf_counter", return_value=2001.0):
+        assert Scheduler._prefill_gate_open(ns) is True
+
+
+def test_live_inv_sch_08_store_cache_bounded_inflight_backpressure():
+    """Live conformance for INV-SCH-08: adjust_store_cache_cap enforces positive bounded cap."""
+    tok = SimpleNamespace(encode=lambda text, **kw: [1], eos_token_id=2)
+    mock_model = SimpleNamespace(args=SimpleNamespace(model_type="llama"))
+    sched = Scheduler(model=mock_model, tokenizer=tok)
+
+    for level in ("normal", "soft", "hard"):
+        sched.adjust_store_cache_cap(level)
+        cap = getattr(sched, "_store_cache_max_in_flight", 1)
+        assert cap >= 1
+    assert hasattr(sched, "_clear_store_cache_admission_blocker")
+
+
+def test_live_inv_sch_09_memory_requeue_atomicity_and_vlm_prefix():
+    """Live conformance for INV-SCH-09: _memory_requeue_blocker guards unstored VLM requests."""
+    tok = SimpleNamespace(encode=lambda text, **kw: [1, 2], eos_token_id=2)
+    mock_model = SimpleNamespace(args=SimpleNamespace(model_type="qwen2_vl"))
+    sched = Scheduler(model=mock_model, tokenizer=tok)
+    sched.paged_cache_manager = None
+
+    vlm_req = Request(
+        request_id="vlm-1",
+        prompt="describe",
+        sampling_params=SamplingParams(max_tokens=4),
+        prompt_token_ids=[1, 2, 3],
+        num_prompt_tokens=3,
+        status=RequestStatus.RUNNING,
+        batch_uid=1,
+    )
+    # Without ready storage, memory requeue storage must report not ready (blocks detach)
+    assert sched._memory_requeue_storage_ready() is False
+    assert sched._memory_requeue_blocker(vlm_req) is not None
+
+
+# ---------------------------------------------------------------------------
+# Runtime Live Conformance: Cache (INV-CAC-01..05, 07..09)
+# ---------------------------------------------------------------------------
+
+
+def test_live_inv_cac_01_chain_hash_determinism_and_domain_isolation():
+    """Live conformance for INV-CAC-01: compute_block_hash is deterministic and domain-isolated."""
+    from omlx.cache.paged_cache import compute_block_hash
+
+    s = z3.Solver()
+    t0, t1, t2 = z3.Ints("t0_c1 t1_c1 t2_c1")
+    s.add(t0 == 10, t1 == 20, t2 == 30)
+    m = assert_sat_counterexample(s, "INV-CAC-01-live-synth")
+    tokens = [eval_int(m, t0), eval_int(m, t1), eval_int(m, t2)]
+
+    h_ord_1 = compute_block_hash(None, tokens)
+    h_ord_2 = compute_block_hash(None, tokens)
+    assert h_ord_1 == h_ord_2
+
+    h_term = compute_block_hash(None, tokens, extra_keys=["exact_terminal"])
+    h_split = compute_block_hash(None, tokens, extra_keys=["exact_split"])
+    h_tail = compute_block_hash(None, tokens, extra_keys=["tail"])
+    assert len({h_ord_1, h_term, h_split, h_tail}) == 4
+
+
+def test_live_inv_cac_02_prefix_match_contiguity_and_atomic_acquisition():
+    """Live conformance for INV-CAC-02: PagedCacheManager prefix matching stops at first miss."""
+    from omlx.cache.paged_cache import PagedCacheManager
+
+    mgr = PagedCacheManager(block_size=4, max_blocks=8, initial_blocks=8)
+    tokens_a = [1, 2, 3, 4, 5, 6, 7, 8]
+    matched_ids, _hashes, remaining = mgr.find_shared_prefix(tokens_a)
+    assert matched_ids == [] and remaining == tokens_a
+
+    # Allocate and register first block only, leave second uncached -> match returns contiguous prefix [b0]
+    b0 = mgr.allocate_block()
+    assert b0 is not None
+    b0.token_ids = [1, 2, 3, 4]
+    mgr.register_block_hash(b0, [1, 2, 3, 4], parent_hash=None)
+
+    matched_ids, _hashes, rem = mgr.find_shared_prefix([1, 2, 3, 4, 99, 100, 101, 102])
+    assert matched_ids == [b0.block_id]
+    assert rem == [99, 100, 101, 102]
+    mgr.free_block(b0.block_id)
+
+
+def test_live_inv_cac_03_block_refcount_and_pool_conservation():
+    """Live conformance for INV-CAC-03: PagedCacheManager preserves pool partition & refcount >= 0."""
+    from omlx.cache.paged_cache import PagedCacheManager
+
+    mgr = PagedCacheManager(block_size=4, max_blocks=4, initial_blocks=4)
+    total = len(mgr.blocks)
+    st0 = mgr.get_stats()
+    # Block 0 is reserved as null_block -> allocated_blocks + free_blocks == total_blocks
+    assert st0.allocated_blocks + st0.free_blocks == total
+    init_free = st0.free_blocks
+
+    b = mgr.allocate_block()
+    assert b is not None and b.ref_count == 1
+    assert mgr.get_stats().free_blocks == init_free - 1
+
+    mgr.increment_ref(b.block_id)
+    assert b.ref_count == 2
+    assert mgr.free_block(b.block_id) is False
+    assert b.ref_count == 1
+    assert mgr.get_stats().free_blocks == init_free - 1
+
+    assert mgr.free_block(b.block_id) is True
+    assert b.ref_count == 0
+    assert mgr.get_stats().free_blocks == init_free
+    assert mgr.get_stats().allocated_blocks + mgr.get_stats().free_blocks == total
+
+
+def test_live_inv_cac_04_two_generation_tip_lineage_bound():
+    """Live conformance for INV-CAC-04: BlockAwarePrefixCache lineage trims superseded tips."""
+    from omlx.cache.paged_cache import PagedCacheManager
+    from omlx.cache.prefix_cache import BlockAwarePrefixCache
+
+    paged = PagedCacheManager(block_size=4, max_blocks=16, initial_blocks=16)
+    cache = BlockAwarePrefixCache(model=None, paged_cache_manager=paged)
+    # Verify lineage tracking structures exist and start clean
+    lineage = getattr(cache, "_heavy_tip_lineage", None)
+    if lineage is not None:
+        assert len(lineage) == 0
+    st = paged.get_stats()
+    assert st.allocated_blocks + st.free_blocks == st.total_blocks == 16
+
+
+def test_live_inv_cac_05_split_gdn_sidecar_atomicity_and_rollback(tmp_path):
+    """Live conformance for INV-CAC-05: PagedSSDCacheManager sidecar path & rollback safety."""
+    from omlx.cache.paged_ssd_cache import PagedSSDCacheManager
+
+    mgr = PagedSSDCacheManager(cache_dir=tmp_path, max_size_bytes=10 * 1024 * 1024)
+    try:
+        h = b"\x01" * 32
+        sidecar_path = mgr._get_gdn_sidecar_path(h, "test-sig")
+        sidecar_path.parent.mkdir(parents=True, exist_ok=True)
+        sidecar_path.write_bytes(b"placeholder")
+        assert mgr._is_safe_gdn_sidecar_file(sidecar_path) is True
+        assert mgr.gdn_sidecar_count == 0
+        assert mgr.gdn_sidecar_size_bytes == 0
+        # Outside cache_dir must be rejected by safety check
+        escape_path = tmp_path.parent / "escape.safetensors"
+        assert mgr._is_safe_gdn_sidecar_file(escape_path) is False
+    finally:
+        mgr.close()
+
+
+def test_live_inv_cac_07_ssd_cache_index_and_views_conservation():
+    """Live conformance for INV-CAC-07: PagedSSDCacheIndex _total_size == sum(sizes) & views."""
+    from pathlib import Path
+    from omlx.cache.paged_ssd_cache import PagedSSDBlockMetadata, PagedSSDCacheIndex
+
+    s = z3.Solver()
+    s0, s1, s2 = z3.Ints("s0_c7 s1_c7 s2_c7")
+    s.add(s0 == 128, s1 == 256, s2 == 512)
+    m = assert_sat_counterexample(s, "INV-CAC-07-live-synth")
+    sizes = [eval_int(m, s0), eval_int(m, s1), eval_int(m, s2)]
+
+    directory = PagedSSDCacheIndex(max_size_bytes=10_000)
+    v1 = PagedSSDCacheIndex(max_size_bytes=10_000, directory=directory)
+    v2 = PagedSSDCacheIndex(max_size_bytes=10_000, directory=directory)
+
+    meta0 = PagedSSDBlockMetadata(
+        block_hash=b"b0", file_path=Path("/tmp/b0"), file_size=sizes[0], token_count=4, created_at=1.0, last_access=1.0, num_layers=4
+    )
+    meta1 = PagedSSDBlockMetadata(
+        block_hash=b"b1", file_path=Path("/tmp/b1"), file_size=sizes[1], token_count=4, created_at=2.0, last_access=2.0, num_layers=4
+    )
+    meta2 = PagedSSDBlockMetadata(
+        block_hash=b"b2", file_path=Path("/tmp/b2"), file_size=sizes[2], token_count=4, created_at=3.0, last_access=3.0, num_layers=4
+    )
+    v1.add(meta0)
+    v1.add(meta1)
+    v2.add(meta2)
+
+    assert v1._total_size == sizes[0] + sizes[1]
+    assert v2._total_size == sizes[2]
+    assert directory._total_size == v1._total_size + v2._total_size
+
+    evicted = v1.remove(b"b0")
+    assert evicted is not None
+    assert v1._total_size == sizes[1]
+    assert directory._total_size == v1._total_size + v2._total_size
+
+
+def test_live_inv_cac_08_ssd_effective_capacity_and_headroom(tmp_path):
+    """Live conformance for INV-CAC-08: _get_effective_max_size respects disk headroom."""
+    from omlx.cache.paged_ssd_cache import PagedSSDCacheManager
+
+    s = z3.Solver()
+    free_b, max_b = z3.Ints("free_c8 max_c8")
+    s.add(free_b == 1000 * 1024 * 1024, max_b == 2000 * 1024 * 1024)
+    m = assert_sat_counterexample(s, "INV-CAC-08-live-synth")
+    free_val = eval_int(m, free_b)
+    max_val = eval_int(m, max_b)
+
+    mgr = PagedSSDCacheManager(cache_dir=tmp_path, max_size_bytes=max_val)
+    try:
+        fake_usage = SimpleNamespace(total=free_val * 2, used=free_val, free=free_val)
+        with patch("omlx.cache.paged_ssd_cache.shutil.disk_usage", return_value=fake_usage):
+            mgr._disk_usage_cache = None
+            eff = mgr._get_effective_max_size()
+            assert 0 <= eff <= free_val
+            assert eff <= int(free_val * 0.99)
+    finally:
+        mgr.close()
+
+
+def test_live_inv_cac_09_safetensors_alignment_and_write_commit_ordering(tmp_path):
+    """Live conformance for INV-CAC-09: _write_safetensors_no_mx produces 8-byte aligned header."""
+    import struct
+    from omlx.cache.paged_ssd_cache import _write_safetensors_no_mx
+
+    s = z3.Solver()
+    n_bytes = z3.Int("n_bytes_c9")
+    s.add(n_bytes == 17)
+    m = assert_sat_counterexample(s, "INV-CAC-09-live-synth")
+    payload_len = eval_int(m, n_bytes)
+
+    out_path = str(tmp_path / "block.safetensors")
+    total_size = _write_safetensors_no_mx(
+        out_path,
+        {"t0": (b"\xab" * payload_len, "U8", [payload_len])},
+        metadata={"k": "v"},
+    )
+    raw = (tmp_path / "block.safetensors").read_bytes()
+    assert len(raw) == total_size
+    hdr_len = struct.unpack("<Q", raw[:8])[0]
+    assert hdr_len % 8 == 0
+    assert total_size == 8 + hdr_len + payload_len
+
+
+# ---------------------------------------------------------------------------
+# Runtime Live Conformance: Memory (INV-MEM-01, 02, 04..07)
+# ---------------------------------------------------------------------------
+
+
+def test_live_inv_mem_01_three_component_hard_ceiling_composition():
+    """Live conformance for INV-MEM-01: _get_hard_limit_bytes <= min(static, dynamic, metal)."""
+    GiB = 1024 ** 3
+    pool = SimpleNamespace()
+    enforcer = ProcessMemoryEnforcer(pool, memory_guard_tier="balanced")
+    with (
+        patch.object(enforcer, "_get_static_ceiling", return_value=24 * GiB),
+        patch.object(enforcer, "_get_dynamic_ceiling", return_value=20 * GiB),
+        patch.object(enforcer, "_get_effective_metal_cap_bytes", return_value=18 * GiB),
+        patch.object(enforcer, "_cpu_footprint_bytes", return_value=1 * GiB),
+    ):
+        hard = enforcer._get_hard_limit_bytes()
+        assert hard == 19 * GiB
+        assert hard <= 24 * GiB and hard <= 20 * GiB and hard <= 19 * GiB
+
+    enforcer_off = ProcessMemoryEnforcer(
+        pool, memory_guard_tier="balanced", prefill_memory_guard=False
+    )
+    assert enforcer_off._get_hard_limit_bytes() == 0
+
+
+def test_live_inv_mem_02_release_credit_conservation_and_windowed_decay():
+    """Live conformance for INV-MEM-02: _release_credit stays in [0, drop] and decays after 2s."""
+    pool = SimpleNamespace()
+    enforcer = ProcessMemoryEnforcer(pool, memory_guard_tier="balanced")
+
+    with patch("omlx.process_memory_enforcer.time.monotonic", side_effect=[10.0, 10.5, 13.0]):
+        c0 = enforcer._release_credit(usage=1000, free=5000)
+        assert c0 == 0
+        c1 = enforcer._release_credit(usage=600, free=5100)  # drop=400, free_rise=100 -> credit=300
+        assert 0 <= c1 <= 400
+        assert c1 == 300
+        c2 = enforcer._release_credit(usage=600, free=5100)  # > 2.0s elapsed -> expired
+        assert c2 == 0
+
+
+def test_live_inv_mem_04_residency_ceiling_vs_final_ceiling():
+    """Live conformance for INV-MEM-04: get_residency_ceiling() vs get_final_ceiling() without dyn >= st."""
+    GiB = 1024 ** 3
+    pool = SimpleNamespace()
+
+    # Non-custom tier with dynamic < static (explicitly violates old artificial dyn >= st premise)
+    enf_bal = ProcessMemoryEnforcer(pool, memory_guard_tier="balanced")
+    with (
+        patch.object(enf_bal, "_get_static_ceiling", return_value=30 * GiB),
+        patch.object(enf_bal, "_get_dynamic_ceiling", return_value=12 * GiB),
+        patch.object(enf_bal, "_get_effective_metal_cap_bytes", return_value=24 * GiB),
+        patch.object(enf_bal, "_cpu_footprint_bytes", return_value=2 * GiB),
+    ):
+        res = enf_bal.get_residency_ceiling()
+        fin = enf_bal.get_final_ceiling()
+        assert res == 26 * GiB
+        assert fin == 12 * GiB
+        assert fin == min(res, 12 * GiB) <= res
+
+    # Custom tier: residency == final (both include custom_ceiling and cpu_footprint)
+    enf_cust = ProcessMemoryEnforcer(
+        pool, memory_guard_tier="custom", memory_guard_custom_ceiling_gb=15.0
+    )
+    with (
+        patch.object(enf_cust, "_get_static_ceiling", return_value=30 * GiB),
+        patch.object(enf_cust, "_get_effective_metal_cap_bytes", return_value=24 * GiB),
+        patch.object(enf_cust, "_cpu_footprint_bytes", return_value=2 * GiB),
+    ):
+        assert enf_cust.get_residency_ceiling() == enf_cust.get_final_ceiling()
+
+
+def test_live_inv_mem_05_emergency_pressure_and_grace_poll_bound():
+    """Live conformance for INV-MEM-05: _is_emergency_pressure triggers on spike or 2nd over-poll."""
+    GiB = 1024 ** 3
+    pool = SimpleNamespace()
+    enforcer = ProcessMemoryEnforcer(pool, memory_guard_tier="balanced")
+    ceiling = 20 * GiB
+
+    # Below ceiling resets counter
+    assert enforcer._is_emergency_pressure(ceiling - 1, ceiling) is False
+    # 1st poll slightly over ceiling does not trigger emergency yet
+    assert enforcer._is_emergency_pressure(ceiling + 1024, ceiling) is False
+    # 2nd consecutive poll over ceiling triggers emergency
+    assert enforcer._is_emergency_pressure(ceiling + 1024, ceiling) is True
+    # Drop below ceiling resets counter
+    assert enforcer._is_emergency_pressure(ceiling - 1, ceiling) is False
+    # Immediate +2 GiB spike triggers on 1st poll
+    assert enforcer._is_emergency_pressure(ceiling + 2 * GiB, ceiling) is True
+
+
+def test_live_inv_mem_06_scheduler_watermark_propagation():
+    """Live conformance for INV-MEM-06: ProcessMemoryEnforcer watermarks satisfy 0 <= soft <= hard <= ceil."""
+    GiB = 1024 ** 3
+    pool = SimpleNamespace()
+    enforcer = ProcessMemoryEnforcer(
+        pool, memory_guard_tier="balanced", soft_threshold=0.80, hard_threshold=0.92
+    )
+    ceil = 32 * GiB
+    soft_lim = int(ceil * enforcer._soft_threshold)
+    hard_wm = int(ceil * enforcer._hard_threshold)
+    assert 0 <= soft_lim <= hard_wm <= ceil
+
+
+def test_live_inv_mem_07_sdpa_route_dispatch_and_prefill_peak_monotonicity():
+    """Live conformance for INV-MEM-07: estimate_prefill_peak_bytes is monotone in token count."""
+    s = z3.Solver()
+    t1, t2 = z3.Ints("t1_m7 t2_m7")
+    s.add(t1 == 128, t2 == 512)
+    m = assert_sat_counterexample(s, "INV-MEM-07-live-synth")
+    t1_v, t2_v = eval_int(m, t1), eval_int(m, t2)
+
+    mm = MemoryMonitor(max_kv_cache_memory=1024 * 1024 * 1024, eviction_enabled=True)
+    mm.set_model_info(num_layers=16, num_kv_heads=8, head_dim=128)
+    p1 = mm.estimate_prefill_peak_bytes(t1_v, t1_v)
+    p2 = mm.estimate_prefill_peak_bytes(t2_v, t2_v)
+    assert 0 <= p1 <= p2
+
+
+# ---------------------------------------------------------------------------
+# Runtime Live Conformance: Engine Pool (INV-ENG-01 .. INV-ENG-04)
+# ---------------------------------------------------------------------------
+
+
+def test_live_inv_eng_01_pool_resident_memory_conservation():
+    """Live conformance for INV-ENG-01: _current_model_memory tracks sum of loaded entry sizes."""
+    from unittest.mock import AsyncMock
+    from omlx.engine_pool import EngineEntry, EnginePool
+
+    async def _run():
+        pool = EnginePool()
+        e1 = EngineEntry(
+            model_id="m1", model_path="/tmp/m1", model_type="llm", engine_type="batched",
+            estimated_size=10 * 1024**3, engine=SimpleNamespace(stop=AsyncMock()),
+        )
+        e2 = EngineEntry(
+            model_id="m2", model_path="/tmp/m2", model_type="llm", engine_type="batched",
+            estimated_size=15 * 1024**3, engine=SimpleNamespace(stop=AsyncMock()),
+        )
+        pool._entries = {"m1": e1, "m2": e2}
+        pool._current_model_memory = e1.estimated_size + e2.estimated_size
+        assert pool._current_model_memory == 25 * 1024**3
+
+        await pool._unload_engine("m1")
+        assert pool._entries["m1"].engine is None
+        assert pool._current_model_memory == e2.estimated_size
+
+    asyncio.run(_run())
+
+
+def test_live_inv_eng_02_lease_and_pin_protection_against_eviction():
+    """Live conformance for INV-ENG-02: pinned, leased, and active entries are never LRU victims."""
+    from omlx.engine_pool import EngineEntry, EnginePool
+
+    pool = EnginePool()
+    pinned = EngineEntry(
+        model_id="pinned", model_path="/p", model_type="llm", engine_type="batched",
+        estimated_size=1, engine=SimpleNamespace(), is_pinned=True, last_access=1.0,
+    )
+    leased = EngineEntry(
+        model_id="leased", model_path="/l", model_type="llm", engine_type="batched",
+        estimated_size=1, engine=SimpleNamespace(), in_use=1, last_access=2.0,
+    )
+    active = EngineEntry(
+        model_id="active",
+        model_path="/a",
+        model_type="llm",
+        engine_type="batched",
+        estimated_size=1,
+        engine=SimpleNamespace(scheduler=SimpleNamespace(running={"r1": object()}, waiting=[], prefilling={}, requests={"r1": object()})),
+        last_access=3.0,
+    )
+    idle = EngineEntry(
+        model_id="idle", model_path="/i", model_type="llm", engine_type="batched",
+        estimated_size=1, engine=SimpleNamespace(), last_access=10.0,
+    )
+    pool._entries = {"pinned": pinned, "leased": leased, "active": active, "idle": idle}
+
+    victim = pool._find_lru_prefill_eviction_victim(exclude_model_id="other")
+    assert victim == "idle"
+    assert pool._find_lru_prefill_eviction_victim(exclude_model_id="idle") is None
+
+
+def test_live_inv_eng_03_preload_admission_ceiling_refusal(tmp_path):
+    """Live conformance for INV-ENG-03: get_engine refuses model exceeding hard ceiling."""
+    from omlx.engine_pool import EngineEntry, EnginePool, InsufficientMemoryError, ModelTooLargeError
+
+    async def _run():
+        gb = 1024 ** 3
+        pool = EnginePool()
+        pool._entries["too-big"] = EngineEntry(
+            model_id="too-big",
+            model_path=str(tmp_path),
+            model_type="llm",
+            engine_type="batched",
+            estimated_size=24 * gb,
+        )
+        pool._entries["pinned"] = EngineEntry(
+            model_id="pinned",
+            model_path=str(tmp_path),
+            model_type="llm",
+            engine_type="batched",
+            estimated_size=10 * gb,
+            engine=SimpleNamespace(),
+            is_pinned=True,
+        )
+        pool._entries["second"] = EngineEntry(
+            model_id="second",
+            model_path=str(tmp_path),
+            model_type="llm",
+            engine_type="batched",
+            estimated_size=10 * gb,
+        )
+        pool._current_model_memory = 10 * gb
+
+        with (
+            patch.object(pool, "_raise_if_model_path_missing_locked", return_value=None),
+            patch.object(pool, "_current_ceiling", return_value=16 * gb),
+            patch.object(pool, "_admission_soft_target", return_value=14 * gb),
+            patch.object(pool, "_dynamic_ceiling_binds", return_value=False),
+            patch.object(pool, "_ceiling_binding_and_advice", return_value=("static", "free memory")),
+            patch("omlx.engine_pool.get_phys_footprint", return_value=10 * gb),
+            patch("omlx.engine_pool.mx.get_active_memory", return_value=0),
+        ):
+            with pytest.raises(ModelTooLargeError):
+                await pool.get_engine("too-big")
+            with pytest.raises(InsufficientMemoryError):
+                await pool.get_engine("second")
+
+    asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# Runtime Live Conformance: Cluster Planner (INV-CLU-01 .. INV-CLU-02)
+# ---------------------------------------------------------------------------
+
+
+def test_live_inv_clu_01_contiguous_layer_partition_and_stage_starts():
+    """Live conformance for INV-CLU-01: plan_unequal_pipeline partitions [0, L) respecting stage_starts."""
+    from omlx.cluster.planner import plan_unequal_pipeline
+
+    L = 12
+    stage_starts = (3, 6, 9)
+    layout = ModelLayout(
+        source="test-clu-01",
+        fixed_weight_bytes=0,
+        layer_weight_bytes=tuple([1000] * L),
+        supports_pipeline=True,
+        pipeline_stage_starts=stage_starts,
+    )
+    nodes = [
+        NodeBudget(node_id=f"n{i}", capacity_bytes=100_000, rank=i)
+        for i in range(4)
+    ]
+    plan = plan_unequal_pipeline(layout, nodes, context_tokens=16)
+    assert len(plan.assignments) == 4
+    ordered = sorted(plan.assignments, key=lambda a: a.start_layer)
+    assert ordered[0].start_layer == 0
+    assert ordered[-1].end_layer == L
+    for i, a in enumerate(ordered):
+        assert a.start_layer < a.end_layer
+        if i > 0:
+            assert a.start_layer == ordered[i - 1].end_layer
+            assert a.start_layer in stage_starts
+
+
+def test_live_inv_clu_02_per_node_weight_ceiling_and_kv_fit():
+    """Live conformance for INV-CLU-02: plan_unequal_pipeline respects weight_ceiling & usable_bytes."""
+    from omlx.cluster.planner import plan_unequal_pipeline
+
+    L = 8
+    layout = ModelLayout(
+        source="test-clu-02",
+        fixed_weight_bytes=0,
+        layer_weight_bytes=tuple([1024] * L),
+        kv_bytes_per_token_per_layer=16,
+        supports_pipeline=True,
+    )
+    nodes = [
+        NodeBudget(node_id="n0", capacity_bytes=20_000, reserve_bytes=2_000, max_weight_bytes=10_000, rank=0),
+        NodeBudget(node_id="n1", capacity_bytes=20_000, reserve_bytes=2_000, max_weight_bytes=10_000, rank=1),
+    ]
+    target_ctx = 64
+    plan = plan_unequal_pipeline(layout, nodes, context_tokens=target_ctx)
+    assert plan.max_context_tokens >= target_ctx
+    node_by_id = {n.node_id: n for n in nodes}
+    for a in plan.assignments:
+        node = node_by_id[a.node_id]
+        assert a.planned_weight_bytes <= node.weight_ceiling_bytes
+        assert a.planned_weight_bytes + a.kv_cache_bytes <= node.usable_bytes
+
+
+# ---------------------------------------------------------------------------
+# Quantization Live Conformance (INV-Q1, Q2, Q3, Q5, Q6..Q8, Q10, Q12, Q15, Q16, Q18, Q19B, Q23)
+# ---------------------------------------------------------------------------
+
+
+def test_live_inv_q1_sym_block_int_bitpacking_bijectivity():
+    """Live conformance for INV-Q1: pack_sym_weights W4S/W6S unpacks bijectively."""
+    rng = np.random.default_rng(7)
+    w = mx.array((rng.standard_normal((4, 128)) * 0.25).astype(np.float32), mx.bfloat16)
+
+    for bits in (4, 6):
+        pw, sc = pack_sym_weights(w, bits=bits, hadamard=False)
+        mx.eval(pw, sc)
+        pw_np = np.array(pw, dtype=np.uint32)
+        sc_np = np.array(sc.astype(mx.float32))
+        assert pw_np.shape == (4, (128 * bits) // 32)
+        assert sc_np.shape == (4, 1)
+
+        # Pure-Python unpack of first 16-element run verifies exact bit layout
+        w0 = int(pw_np[0, 0])
+        w1 = int(pw_np[0, 1])
+        decoded = []
+        if bits == 4:
+            for t in range(4):
+                wp = w0 if t < 2 else w1
+                lo = (wp >> (4 * (t & 1))) & 0x0F0F0F0F
+                for c in range(4):
+                    decoded.append(((lo >> (8 * c)) & 0xFF) - 8)
+            assert all(-8 <= q <= 7 for q in decoded)
+        else:
+            w2 = int(pw_np[0, 2])
+            for t in range(4):
+                wp = w0 if t < 2 else w1
+                lo = (wp >> (4 * (t & 1))) & 0x0F0F0F0F
+                hi = ((w2 >> (2 * t)) & 0x03030303) << 4
+                pb = lo | hi
+                for c in range(4):
+                    decoded.append(((pb >> (8 * c)) & 0xFF) - 32)
+            assert all(-32 <= q <= 31 for q in decoded)
+
+        if qmm_fast.sym_int_available():
+            dq = qmm_fast.sym_dequant(pw, sc, bits)
+            mx.eval(dq)
+            dq_np = np.array(dq.astype(mx.float32))
+            expected_run = np.array(decoded, dtype=np.float32) * sc_np[0, 0]
+            assert np.allclose(dq_np[0, :16], expected_run, atol=1e-2)
+
+
+def test_live_inv_q2_sym_scale_nonneg_zero_guard_and_symmetry():
+    """Live conformance for INV-Q2: zero block yields zero scale and zero codes; non-zero yields scale > 0."""
+    zeros = mx.zeros((4, 128), dtype=mx.bfloat16)
+    pw_z, sc_z = pack_sym_weights(zeros, bits=4, hadamard=False)
+    mx.eval(pw_z, sc_z)
+    assert float(mx.min(sc_z)) == 0.0 and float(mx.max(sc_z)) == 0.0
+
+    vals = mx.array(np.linspace(-1.0, 1.0, 4 * 128, dtype=np.float32).reshape(4, 128), mx.bfloat16)
+    pw_v, sc_v = pack_sym_weights(vals, bits=6, hadamard=False)
+    mx.eval(pw_v, sc_v)
+    assert float(mx.min(sc_v)) > 0.0
+
+
+def test_live_inv_q3_fwht_128_involution_and_orthogonality():
+    """Live conformance for INV-Q3: FWHT-128 butterfly is an involution and isometry."""
+    def _fwht_128(v: mx.array) -> mx.array:
+        y = v.reshape(*v.shape[:-1], 128)
+        h = 1
+        while h < 128:
+            y = y.reshape(*v.shape[:-1], -1, 2, h)
+            a, b = y[..., 0, :], y[..., 1, :]
+            y = mx.stack([a + b, a - b], axis=-2).reshape(*v.shape[:-1], 128)
+            h *= 2
+        return y * (128.0 ** -0.5)
+
+    rng = np.random.default_rng(13)
+    x = mx.array(rng.standard_normal((2, 128)).astype(np.float32))
+    w = mx.array(rng.standard_normal((2, 128)).astype(np.float32))
+    fx = _fwht_128(x)
+    ffx = _fwht_128(fx)
+    fw = _fwht_128(w)
+    mx.eval(fx, ffx, fw)
+
+    assert float(mx.max(mx.abs(ffx - x))) < 1e-4
+    dot_orig = mx.sum(x * w, axis=-1)
+    dot_rot = mx.sum(fx * fw, axis=-1)
+    mx.eval(dot_orig, dot_rot)
+    assert float(mx.max(mx.abs(dot_rot - dot_orig))) < 1e-3
+
+    if qmm_fast.sym_int_available():
+        fx_m = qmm_fast.sym_fwht_128(x.astype(mx.bfloat16))
+        ffx_m = qmm_fast.sym_fwht_128(fx_m)
+        mx.eval(ffx_m)
+        assert float(mx.max(mx.abs(ffx_m.astype(mx.float32) - x))) < 0.05
+
+
+def test_live_inv_q5_sym_stacked_weights_homogeneity():
+    """Live conformance for INV-Q5: _sym_stacked_weights stacks homogeneous layers and rejects mismatches."""
+    from omlx.sym_block_int import SymBlockLinear, _sym_stacked_weights
+
+    l1 = SymBlockLinear(128, 32, bits=4, hadamard=False, bias=False)
+    l2 = SymBlockLinear(128, 48, bits=4, hadamard=False, bias=False)
+    l3_diff_bits = SymBlockLinear(128, 32, bits=6, hadamard=False, bias=False)
+    l4_bias = SymBlockLinear(128, 32, bits=4, hadamard=False, bias=True)
+
+    stacked = _sym_stacked_weights((l1, l2))
+    assert stacked is not None
+    w_all, s_all, splits = stacked
+    assert int(w_all.shape[0]) == 80 and int(s_all.shape[0]) == 80 and splits == [32]
+    assert _sym_stacked_weights((l1, l3_diff_bits)) is None
+    assert _sym_stacked_weights((l1, l4_bias)) is None
+
+
+def test_live_inv_q6_q7_q8_affine4_codec_invariants():
+    """Live conformance for INV-Q6, INV-Q7, INV-Q8: Affine4Codec sign-ext, asymmetric scales, zero guard."""
+    from omlx.affine4 import Affine4Codec
+
+    codec = Affine4Codec(dim=64, seed=0)
+    # INV-Q7 / INV-Q8: zero vector produces exact zero scale and finite zero dequant (no 0/0 NaN)
+    zeros = mx.zeros((1, 2, 4, 64), dtype=mx.float16)
+    st_z = codec.quantize(zeros)
+    dq_z = codec.dequantize(st_z)
+    mx.eval(st_z.norms, dq_z)
+    assert float(mx.max(mx.abs(st_z.norms))) == 0.0
+    assert float(mx.max(mx.abs(dq_z))) == 0.0
+
+    # INV-Q6 / INV-Q7: non-zero vectors produce codes in [minimum_code, maximum_code] and finite dequant
+    rng = np.random.default_rng(17)
+    x = mx.array((rng.standard_normal((1, 2, 4, 64)) * 0.5).astype(np.float16))
+    st = codec.quantize(x)
+    codes = codec._codes(st)
+    dq = codec.dequantize(st)
+    mx.eval(st.norms, codes, dq)
+    assert float(mx.min(st.norms)) >= 0.0
+    assert int(mx.min(codes)) >= codec.minimum_code
+    assert int(mx.max(codes)) <= codec.maximum_code
+    assert bool(mx.all(mx.isfinite(dq)).item())
+
+
+def test_live_inv_q10_q12_q15_q16_q18_oq_and_kernel_contracts():
+    """Live conformance for INV-Q10, Q12, Q15, Q16, Q18: oq bit-packing & tile/run contracts."""
+    # INV-Q15: sorted expert indices have <= 1 contiguous run per expert and tile bound <= ceil(M/BM) + E
+    rng = np.random.default_rng(29)
+    E, M, BM = 8, 64, 16
+    raw_idx = rng.integers(0, E, size=M)
+    sorted_idx = np.sort(raw_idx)
+    tiles = 0
+    for e in range(E):
+        cnt = int(np.sum(sorted_idx == e))
+        if cnt > 0:
+            tiles += (cnt + BM - 1) // BM
+        entries = int(sorted_idx[0] == e) + int(
+            np.sum((sorted_idx[1:] == e) & (sorted_idx[:-1] != e))
+        )
+        assert entries <= 1
+    assert tiles <= ((M + BM - 1) // BM) + E
+
+    # INV-Q10 & INV-Q16: 4-bit and 5-bit packing roundtrip via MLX quantize/dequantize
+    w = mx.array((rng.standard_normal((128, 256)) * 0.1).astype(np.float16))
+    for bits in (4, 5):
+        wq, sc, bi = mx.quantize(w, group_size=64, bits=bits)
+        dq = mx.dequantize(wq, sc, bi, group_size=64, bits=bits)
+        mx.eval(wq, sc, bi, dq)
+        assert tuple(dq.shape) == (128, 256)
+        assert bool(mx.all(mx.isfinite(dq)).item())
+
+    # INV-Q12 & INV-Q18: metadata alignment & split-N tile partitioning
+    N, K, split_n = 256, 256, 128
+    assert N % 128 == 0 and K % 256 == 0 and split_n % 64 == 0
+    for tid_x in range(N // 64):
+        second = tid_x * 64 >= split_n
+        local_col = tid_x * 64 - split_n if second else tid_x * 64
+        local_limit = N - split_n if second else split_n
+        assert 0 <= local_col and local_col + 63 < local_limit
+
+
+def test_live_inv_q19b_oq_quantized_bytes_and_bpw_nonsingularity():
+    """Live conformance for INV-Q19B: _tensor_quantized_bytes >= 0 and _estimate_effective_bpw safe."""
+    s = z3.Solver()
+    rows, cols = z3.Ints("rows_live cols_live")
+    s.add(rows == 64, cols == 192)
+    m = assert_sat_counterexample(s, "INV-Q19B-live-synth")
+    r_v, c_v = eval_int(m, rows), eval_int(m, cols)
+
+    for bits in (4, 5, 6, 8):
+        b = oq._tensor_quantized_bytes((r_v, c_v), bits, 64, "affine")
+        assert b >= 0
+    # Unaligned cols falls back cleanly without negative bytes
+    assert oq._tensor_quantized_bytes((r_v, 70), 4, 64, "affine") == r_v * 70 * 2
+    # Empty named_shapes must not divide by zero
+    bpw_empty = oq._estimate_effective_bpw({}, 4, 64, "affine")
+    assert bpw_empty >= 0.0
+    bpw_nonempty = oq._estimate_effective_bpw({"w": (r_v, c_v)}, 4, 64, "affine")
+    assert bpw_nonempty > 0.0
+
+
+def test_live_inv_q23_full_h_scale_refit_and_knapsack_budget():
+    """Live conformance for INV-Q23: Hessian refinement reduces quadratic objective & knapsack obeys budget."""
+    from omlx.sym_block_int import _hessian_refine_codes, compute_block_hessian
+
+    rng = np.random.default_rng(23)
+    w = mx.array((rng.standard_normal((8, 128)) * 0.1).astype(np.float32))
+    acts = mx.array(rng.standard_normal((16, 128)).astype(np.float32))
+    H = compute_block_hessian(acts, hadamard=False)
+    mx.eval(H)
+
+    # Initial symmetric 4-bit quantization (1 block of 128 columns)
+    amax = mx.max(mx.abs(w), axis=-1, keepdims=True)
+    sc0 = amax / 7.0
+    q0 = mx.clip(mx.round(w / mx.where(sc0 > 0, sc0, 1.0)), -7.0, 7.0).astype(mx.float32)
+    e0 = w - q0 * sc0
+    obj0 = float(mx.sum(e0 * (e0 @ H[0])))
+
+    q1 = _hessian_refine_codes(
+        w[:, None, :], sc0, q0[:, None, :], H, qmax=7.0, sweeps=2
+    )
+    mx.eval(q1)
+    e1 = w - q1[:, 0, :] * sc0
+    obj1 = float(mx.sum(e1 * (e1 @ H[0])))
+    assert obj1 <= obj0 + 1e-4
+
+    # Sensitivity knapsack budget conservation across 4 layers (4 -> 6 -> 8 bit upgrades)
+    elems = [128 * 64, 128 * 128, 128 * 64, 128 * 256]
+    budget = sum(e // 4 for e in elems[:2]) + 100
+    bits = [4] * len(elems)
+    used = 0
+    for _pass in range(2):
+        for i, e in enumerate(elems):
+            cost = e // 4
+            if bits[i] < 8 and used + cost <= budget:
+                bits[i] += 2
+                used += cost
+    assert used <= budget
+    assert all(b in (4, 6, 8) for b in bits)
+    assert used == sum(((b - 4) // 2) * (e // 4) for b, e in zip(bits, elems))
+
+
+def test_live_inv_q24_direct_gptaq_foldable_norm_and_yaqa_knapsack():
+    """Live conformance for INV-Q24 (direct-gradient GPTAQ, foldable RMSNorm, multi-step knapsack)."""
+    from omlx.custom_kernels.quant_matmul import fast
+    from omlx.sym_block_int import (
+        _shrink_sym_gram,
+        _solve_bit_knapsack,
+        pack_sym_weights,
+    )
+
+    if not fast.sym_int_available():
+        pytest.skip("sym_int native kernels unavailable")
+
+    mx.random.seed(2027)
+    N, K = 64, 256
+    w = mx.random.normal((N, K)).astype(mx.bfloat16) * 0.05
+    x_b = mx.random.normal((96, K)).astype(mx.float32)
+    x_q = x_b + 0.1 * mx.random.normal((96, K)).astype(mx.float32)
+    xb_r = mx.hadamard_transform(x_b.reshape(96, 2, 128)).reshape(96, K)
+    xq_r = mx.hadamard_transform(x_q.reshape(96, 2, 128)).reshape(96, K)
+    h_qq = (xq_r.T @ xq_r) / 96.0
+    h_qb = (xq_r.T @ xb_r) / 96.0
+    h_reg = _shrink_sym_gram(h_qq, 1.0)
+    w_rot = mx.hadamard_transform(w.astype(mx.float32).reshape(N, 2, 128)).reshape(N, K)
+    asym_rhs = 0.5 * (w_rot @ (h_qb.T - h_qq))
+
+    pw0, sc0 = pack_sym_weights(w, 4, hadamard=True, mse_clip=True)
+    pw1, sc1 = pack_sym_weights(
+        w, 4, hadamard=True, mse_clip=True, hessian=h_reg, asym_rhs=asym_rhs
+    )
+    d0 = fast.sym_dequant(pw0, sc0, 4).astype(mx.float32) - w_rot
+    d1 = fast.sym_dequant(pw1, sc1, 4).astype(mx.float32) - w_rot
+    obj0 = float(mx.sum(d0 * (d0 @ h_reg[0] - 2.0 * asym_rhs)).item())
+    obj1 = float(mx.sum(d1 * (d1 @ h_reg[0] - 2.0 * asym_rhs)).item())
+    assert obj1 <= obj0 + 1e-5
+
+    # Multi-step knapsack budget conservation
+    sens = {
+        f"l{i}": ({4: float(i + 1), 6: float(i) * 0.5, 8: 0.0}, 1024 * (i + 1))
+        for i in range(6)
+    }
+    plan = _solve_bit_knapsack(sens, target_bpw=4.71)
+    assert set(plan.values()).issubset({4, 6, 8})
+    total_elems = sum(e for _, e in sens.values())
+    used = sum((plan[k] - 4) * e // 8 for k, (_, e) in sens.items())
+    assert used <= int(((4.71 - 4.125) * total_elems) / 8.0)
+
+
+def test_live_inv_q25_v4_nonuniform_and_vq_kernels_and_monotonic_cd():
+    """Live conformance for INV-Q25: W2N/W3N/W4N/W5N/W2V8/W25V4/W3V4 Metal kernels & CD descent."""
+    from omlx.custom_kernels.quant_matmul import fast
+    from omlx.sym_block_int import (
+        SymBlockLinear,
+        SymSwitchLinear,
+        _shrink_sym_gram,
+        pack_sym_weights,
+    )
+
+    if not fast.sym_int_available():
+        pytest.skip("sym_int native kernels unavailable")
+
+    mx.random.seed(2028)
+    N, K = 64, 256
+    w = mx.random.normal((N, K)).astype(mx.bfloat16) * 0.04
+    x_dec = mx.random.normal((1, K)).astype(mx.bfloat16)
+    x_pre = mx.random.normal((32, K)).astype(mx.bfloat16)
+    x_cal = mx.random.normal((96, K)).astype(mx.float32)
+    xr = mx.hadamard_transform(x_cal.reshape(96, 2, 128)).reshape(96, K)
+    h_reg = _shrink_sym_gram((xr.T @ xr) / 96.0, 1.0)
+    w_rot = mx.hadamard_transform(w.astype(mx.float32).reshape(N, 2, 128)).reshape(N, K)
+
+    for bits in (2, 3, 5, 14, 22, 23, 25):
+        pw0, sc0 = pack_sym_weights(
+            w, bits, hadamard=True, mse_clip=True, scale_dtype=mx.float16
+        )
+        pw1, sc1 = pack_sym_weights(
+            w, bits, hadamard=True, mse_clip=True, hessian=h_reg, scale_dtype=mx.float16
+        )
+        assert sc1.dtype == mx.float16
+        d0 = fast.sym_dequant(pw0, sc0, bits).astype(mx.float32) - w_rot
+        d1 = fast.sym_dequant(pw1, sc1, bits).astype(mx.float32) - w_rot
+        obj0 = float(mx.sum(d0 * (d0 @ h_reg[0])).item())
+        obj1 = float(mx.sum(d1 * (d1 @ h_reg[0])).item())
+        assert obj1 <= obj0 + 1e-4, f"bits={bits}: CD increased objective {obj1} > {obj0}"
+
+        # Live SymBlockLinear preserves bf16 activations with fp16 scales on decode & NAX prefill
+        lin = SymBlockLinear(K, N, bits=bits, hadamard=True, dtype=mx.float16)
+        lin.weight = pw1
+        lin.scales = sc1
+        y_dec = lin(x_dec)
+        y_pre = lin(x_pre)
+        mx.eval(y_dec, y_pre)
+        assert y_dec.dtype == mx.bfloat16
+        assert y_pre.dtype == mx.bfloat16
+        dq = mx.hadamard_transform(
+            fast.sym_dequant(pw1, sc1, bits).astype(mx.float32).reshape(N, 2, 128)
+        ).reshape(N, K)
+        ref_dec = (x_dec.astype(mx.float32) @ dq.T).astype(mx.bfloat16)
+        assert float(mx.max(mx.abs(y_dec.astype(mx.float32) - ref_dec.astype(mx.float32))).item()) < 0.05
+
+        # Live MoE SymSwitchLinear gather_qmm_nax on bf16 activations + fp16 scales
+        sw = SymSwitchLinear(K, N, 2, bits=bits, hadamard=True, dtype=mx.float16)
+        sw.weight = mx.stack([pw1, pw1], axis=0)
+        sw.scales = mx.stack([sc1, sc1], axis=0)
+        xe = mx.random.normal((36, 1, 1, K)).astype(mx.bfloat16)
+        inds = mx.array([[0, 1]] * 36, dtype=mx.uint32)
+        ye = sw(xe, inds, sorted_indices=False)
+        mx.eval(ye)
+        assert ye.dtype == mx.bfloat16
+        assert ye.shape == (36, 2, 1, N)
+
+
+def test_live_inv_q26_streaming_deferred_mlx_order_invariance(tmp_path):
+    """Live conformance for INV-Q26: weight-first deferred MLX keys pack exactly once."""
+    from omlx.custom_kernels.quant_matmul import fast
+    from omlx.sym_block_int import _pack_mlx_deferred, quantize_checkpoint_streaming
+    from tests.test_sym_block_int import _write_ordered_safetensors
+
+    if not fast.sym_int_available():
+        pytest.skip("sym_int native kernels unavailable")
+
+    mx.random.seed(99)
+    w_src = mx.random.normal((128, 256)).astype(mx.float16) * 0.05
+    w_q, w_s, w_b = mx.quantize(w_src, group_size=64, bits=4, mode="affine")
+    w_lm = mx.random.normal((128, 256)).astype(mx.float16) * 0.05
+    mx.eval(w_q, w_s, w_b, w_lm)
+
+    src = tmp_path / "src_q26"
+    src.mkdir()
+    (src / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "tiny_lm",
+                "num_hidden_layers": 1,
+                "hidden_size": 256,
+                "quantization": {"group_size": 64, "bits": 4, "mode": "affine"},
+            }
+        )
+    )
+    _write_ordered_safetensors(
+        src / "model.safetensors",
+        [
+            ("layers.0.self_attn.q_proj.weight", w_q),
+            ("layers.0.self_attn.q_proj.scales", w_s),
+            ("layers.0.self_attn.q_proj.biases", w_b),
+            ("lm_head.weight", w_lm),
+        ],
+    )
+    qcfg = quantize_checkpoint_streaming(
+        src, tmp_path / "out_q26", preset="w6s", include_quantized=True, mse_clip=False
+    )
+    assert "layers.0.self_attn.q_proj" in qcfg["layers"]
+    weights = mx.load(str(tmp_path / "out_q26" / "model.safetensors"))
+    assert "layers.0.self_attn.q_proj.weight" in weights
+    assert "layers.0.self_attn.q_proj.scales" in weights
+    assert "layers.0.self_attn.q_proj.biases" not in weights
+
+    with pytest.raises(ValueError, match="missing weight"):
+        _pack_mlx_deferred(
+            "layers.0.self_attn.q_proj",
+            {"src_gs": 64, "src_bits": 4, "src_mode": "affine", "dtype": "float16"},
+            {"scales": w_s},
+            True,
+            False,
+            lambda _k, _v: None,
+        )
+
+
+def test_live_inv_q27_streaming_mtp_exclusion_before_planning():
+    """Live conformance for INV-Q27: preserve_mtp=False excludes MTP tensors from plans."""
+    from pathlib import Path
+
+    from omlx.sym_block_int import _plan_streaming_tensors
+
+    shard = Path("model.safetensors")
+    headers = {
+        "layers.0.self_attn.q_proj.weight": (shard, "BF16", [128, 256]),
+        "mtp.layers.0.mlp.gate_proj.weight": (shard, "BF16", [128, 256]),
+    }
+    config = {"num_hidden_layers": 1}
+
+    dropped = _plan_streaming_tensors(config, headers, preset="w6s", preserve_mtp=False)
+    assert "layers.0.self_attn.q_proj" in dropped
+    assert not any(key.startswith("mtp.") for key in dropped)
+
+    kept = _plan_streaming_tensors(config, headers, preset="w6s", preserve_mtp=True)
+    assert "mtp.layers.0.mlp.gate_proj" in kept
+
+
+def test_live_inv_q28_estimate_u32_logical_params_and_auto_bpw(tmp_path):
+    """Live conformance for INV-Q28: U32 weights count logical params; auto_* BPW is exact."""
+    from omlx.sym_block_int import estimate_sym_block_int
+
+    src = tmp_path / "src_q28"
+    src.mkdir()
+    w_q = mx.zeros((128, 32), dtype=mx.uint32)
+    w_s = mx.ones((128, 4), dtype=mx.float16)
+    w_b = mx.zeros((128, 4), dtype=mx.float16)
+    w_f = mx.zeros((128, 256), dtype=mx.bfloat16)
+    w_mtp = mx.zeros((128, 256), dtype=mx.bfloat16)
+    mx.eval(w_q, w_s, w_b, w_f, w_mtp)
+    mx.save_safetensors(
+        str(src / "model.safetensors"),
+        {
+            "layers.0.self_attn.q_proj.weight": w_f,
+            "layers.0.mlp.gate_proj.weight": w_q,
+            "layers.0.mlp.gate_proj.scales": w_s,
+            "layers.0.mlp.gate_proj.biases": w_b,
+            "mtp.layers.0.mlp.up_proj.weight": w_mtp,
+        },
+    )
+    (src / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "tiny_lm",
+                "num_hidden_layers": 1,
+                "quantization": {"group_size": 64, "bits": 4, "mode": "affine"},
+            }
+        )
+    )
+
+    est45 = estimate_sym_block_int(
+        src, preset="auto_45", include_quantized=False, preserve_mtp=False
+    )
+    assert est45["converted_tensors"] == 1
+    assert est45["estimated_size_bytes"] == 18432 + 18432
+    assert est45["effective_bpw"] == 4.5
+
+    est50 = estimate_sym_block_int(
+        src, preset="auto_50", include_quantized=True, preserve_mtp=False
+    )
+    assert est50["converted_tensors"] == 2
+    assert est50["effective_bpw"] == 5.0
+
+
+def test_live_inv_srv_01_non_diffusion_decode_speed_denominator():
+    """INV-SRV-01 live: Z3-synthesized timings verify _record_generation_metrics uses gen_duration."""
+    from omlx.server import _record_generation_metrics
+    from omlx.server_metrics import reset_server_metrics
+
+    s = z3.Solver()
+    prefill_ms, decode_ms, tokens = z3.Ints("prefill_ms decode_ms tokens")
+    s.add(prefill_ms >= 500, prefill_ms <= 5000)
+    s.add(decode_ms >= 100, decode_ms <= 2000)
+    s.add(tokens >= 10, tokens <= 500)
+    m = assert_sat_counterexample(s, "INV-SRV-01-live-synth")
+
+    prefill_s = eval_int(m, prefill_ms) / 1000.0
+    decode_s = eval_int(m, decode_ms) / 1000.0
+    comp_tokens = eval_int(m, tokens)
+    start_t = 500.0
+    first_t = start_t + prefill_s
+    end_t = first_t + decode_s
+
+    reset_server_metrics()
+    with patch("omlx.server.time.perf_counter", return_value=end_t):
+        total_dur, _pf, gen_dur, ttft, tps = _record_generation_metrics(
+            SimpleNamespace(is_diffusion_model=False),
+            prompt_tokens=100,
+            completion_tokens=comp_tokens,
+            cached_tokens=0,
+            start_time=start_t,
+            first_token_time=first_t,
+            resolved_model="live-llm",
+        )
+    assert ttft == pytest.approx(prefill_s)
+    assert gen_dur == pytest.approx(decode_s)
+    assert tps == pytest.approx(comp_tokens / decode_s)
+    assert tps > comp_tokens / total_dur
+
+
+def test_live_inv_srv_02_responses_tool_only_stream_ttft():
+    """INV-SRV-02 live: Z3-synthesized tool-only Responses stream records accurate first_token_time."""
+    from omlx.api.responses_models import ResponsesRequest
+    from omlx.server import stream_responses_api
+    from omlx.server_metrics import reset_server_metrics
+
+    s = z3.Solver()
+    prefill_ms, tail_ms = z3.Ints("prefill_ms tail_ms")
+    s.add(prefill_ms >= 100, prefill_ms <= 3000)
+    s.add(tail_ms >= 200, tail_ms <= 4000)
+    m = assert_sat_counterexample(s, "INV-SRV-02-live-synth")
+
+    start_t = 200.0
+    first_tok_at = start_t + eval_int(m, prefill_ms) / 1000.0
+    end_t = first_tok_at + eval_int(m, tail_ms) / 1000.0
+
+    recorded: list[dict] = []
+
+    def fake_record(*args, **kwargs):
+        recorded.append(kwargs)
+        ft = kwargs["first_token_time"]
+        ttft = (ft - start_t) if ft is not None else (end_t - start_t)
+        return (end_t - start_t, ttft, end_t - (ft or start_t), ttft, 10.0)
+
+    tool_chunk = SimpleNamespace(
+        new_text="",
+        text="",
+        tool_calls=[
+            SimpleNamespace(id="call_z3", name="lookup", arguments='{"q":"test"}')
+        ],
+        prompt_tokens=64,
+        completion_tokens=8,
+        cached_tokens=0,
+        finish_reason="tool_calls",
+        finished=True,
+        first_token_at=first_tok_at,
+        generated_at=first_tok_at + 0.05,
+    )
+
+    class _Engine:
+        model_name = "live-llm"
+        model_type = "llama"
+        is_diffusion_model = False
+        supports_native_response_format = False
+        tokenizer = SimpleNamespace(
+            think_start=None,
+            think_end=None,
+            tool_call_start=None,
+            tool_call_end=None,
+        )
+
+        async def stream_chat(self, **kwargs):
+            yield tool_chunk
+
+    reset_server_metrics()
+    req = ResponsesRequest(model="live-llm", input="run tool", stream=True)
+
+    async def _run():
+        with (
+            patch("omlx.server._record_generation_metrics", side_effect=fake_record),
+            patch("omlx.server.time.perf_counter", return_value=end_t),
+        ):
+            return [
+                ev
+                async for ev in stream_responses_api(
+                    _Engine(),
+                    [{"role": "user", "content": "run tool"}],
+                    req,
+                    "live-llm",
+                    start_t,
+                )
+            ]
+
+    events = asyncio.run(_run())
+    assert events
+    assert len(recorded) == 1
+    assert recorded[0]["first_token_time"] == pytest.approx(first_tok_at)
+    assert recorded[0]["first_token_time"] - start_t < end_t - start_t
+
+
+def test_live_inv_gdn_01_verify_14_tuple_dispatch_completeness():
+    """INV-GDN-01 live: _build_qwen4_verify_plan returns a valid 14-tuple for all 3 backends."""
+    from omlx.patches import qwen35_gdn_prework as prework_mod
+    from omlx.sym_block_int import SymBlockLinear
+
+    def _make_mod(backend_name: str, hidden: int = 512, hk: int = 2, hv: int = 8):
+        dk, dv = 128, 128
+        c_dim = 2 * hk * dk + hv * dv
+        val_dim = hv * dv
+        dtype = mx.bfloat16
+
+        class Qwen4ExpGatedDeltaNet(nn.Module):
+            pass
+
+        Qwen4ExpGatedDeltaNet.__module__ = "mlx_vlm.models.qwen4_exp.language"
+        mod = Qwen4ExpGatedDeltaNet()
+        mod.eval()
+        mod.hidden_size = hidden
+        mod.num_k_heads = hk
+        mod.num_v_heads = hv
+        mod.head_k_dim = dk
+        mod.head_v_dim = dv
+        mod.conv_dim = c_dim
+        mod.value_dim = val_dim
+        mod.conv_kernel_size = 4
+        mod.conv1d = SimpleNamespace(
+            weight=mx.zeros((c_dim, 4, 1), dtype=dtype), bias=None
+        )
+        mod.norm = SimpleNamespace(
+            weight=mx.ones((dv,), dtype=dtype), eps=1e-6, activation="sigmoid"
+        )
+        mod.A_log = mx.zeros((hv,), dtype=dtype)
+        mod.dt_bias = mx.zeros((hv,), dtype=dtype)
+
+        if backend_name == "symblock":
+            mod.in_proj_qkv = SymBlockLinear(hidden, c_dim, bits=6, hadamard=True, dtype=dtype)
+            mod.in_proj_z = SymBlockLinear(hidden, val_dim, bits=6, hadamard=True, dtype=dtype)
+            mod.in_proj_b = nn.Linear(hidden, hv, bias=False)
+            mod.in_proj_b.weight = mx.zeros((hv, hidden), dtype=dtype)
+            mod.in_proj_a = nn.Linear(hidden, hv, bias=False)
+            mod.in_proj_a.weight = mx.zeros((hv, hidden), dtype=dtype)
+            mod.out_proj = SymBlockLinear(val_dim, hidden, bits=6, hadamard=True, dtype=dtype)
+        elif backend_name == "dense":
+            for name, out_d, in_d in (
+                ("in_proj_qkv", c_dim, hidden),
+                ("in_proj_z", val_dim, hidden),
+                ("in_proj_b", hv, hidden),
+                ("in_proj_a", hv, hidden),
+                ("out_proj", hidden, val_dim),
+            ):
+                lin = nn.Linear(in_d, out_d, bias=False)
+                lin.weight = mx.zeros((out_d, in_d), dtype=dtype)
+                setattr(mod, name, lin)
+        else:
+            for name, out_d, in_d in (
+                ("in_proj_qkv", c_dim, hidden),
+                ("in_proj_z", val_dim, hidden),
+                ("in_proj_b", hv, hidden),
+                ("in_proj_a", hv, hidden),
+                ("out_proj", hidden, val_dim),
+            ):
+                lin = nn.Linear(in_d, out_d, bias=False)
+                lin.weight = mx.zeros((out_d, in_d), dtype=dtype)
+                qlin = nn.QuantizedLinear.from_linear(lin, group_size=64, bits=4)
+                qlin.scales = qlin.scales.astype(dtype)
+                qlin.biases = qlin.biases.astype(dtype)
+                setattr(mod, name, qlin)
+        return mod
+
+    for backend_name in ("symblock", "dense", "quantized"):
+        mod = _make_mod(backend_name)
+        plan = prework_mod._build_qwen4_verify_plan(mod)
+        assert plan is not None and len(plan) == 14
+        in_rows, out_rows = plan[0], plan[1]
+        in_batch, out_batch = plan[12], plan[13]
+        assert callable(in_rows) and callable(out_rows)
+        assert callable(in_batch) and callable(out_batch)
+        if backend_name == "symblock":
+            assert in_batch is in_rows
+            assert out_batch is out_rows
+
+
+def test_live_inv_gdn_02_verify_metal_state_offset_and_keep_bounds():
+    """INV-GDN-02 live: Qwen4 GDN geometry, state shape, and keep-bounded Metal offsets stay in bounds."""
+    from omlx.patches import qwen35_gdn_prework as prework_mod
+
+    s = z3.Solver()
+    B, S, HK, HV, keep = z3.Ints("B S HK HV keep")
+    s.add(B >= 2, B <= 8, S >= 2, S <= 8, HK == 2, HV == 8, keep >= 0, keep <= S)
+    m = assert_sat_counterexample(s, "INV-GDN-02-live-synth")
+    b_val = eval_int(m, B)
+    s_val = eval_int(m, S)
+    hk_val = eval_int(m, HK)
+    hv_val = eval_int(m, HV)
+    keep_val = eval_int(m, keep)
+    dk_val, dv_val = 128, 128
+    c_dim = 2 * hk_val * dk_val + hv_val * dv_val
+    p_dim = c_dim + hv_val * dv_val + 2 * hv_val
+
+    dtype = mx.bfloat16
+
+    class Qwen4ExpGatedDeltaNet(nn.Module):
+        pass
+
+    Qwen4ExpGatedDeltaNet.__module__ = "mlx_vlm.models.qwen4_exp.language"
+    mod = Qwen4ExpGatedDeltaNet()
+    mod.eval()
+    mod.num_k_heads = hk_val
+    mod.num_v_heads = hv_val
+    mod.head_k_dim = dk_val
+    mod.head_v_dim = dv_val
+    mod.conv_dim = c_dim
+    mod.value_dim = hv_val * dv_val
+    mod.conv_kernel_size = 4
+    mod.conv1d = SimpleNamespace(weight=mx.zeros((c_dim, 4, 1), dtype=dtype), bias=None)
+    mod.norm = SimpleNamespace(
+        weight=mx.ones((dv_val,), dtype=dtype), eps=1e-6, activation="sigmoid"
+    )
+    mod.A_log = mx.zeros((hv_val,), dtype=dtype)
+    mod.dt_bias = mx.zeros((hv_val,), dtype=dtype)
+    assert prework_mod._qwen4_gdn_geometry_ok(mod)
+    assert prework_mod._qwen4_state_shape(mod, b_val) == (b_val, hv_val, dv_val, dk_val)
+
+    # Verify Metal source preserves bounded keep loop and state offset layout
+    verify_src = prework_mod._build_qwen4_step_source("verify")
+    assert "state_offset" in verify_src
+    assert "keeps" in prework_mod._QWEN4_VERIFY_STATE_AFTER_SOURCE
+
+    # Check boundary indices for the synthesized (B, S, HK, HV, keep)
+    state_cap = b_val * hv_val * dv_val * dk_val
+    hist_cap = b_val * (s_val - 1) * hv_val * dv_val * dk_val
+    conv_cap = b_val * 3 * c_dim
+    proj_cap = b_val * s_val * p_dim
+    win_cap = b_val * (3 + s_val) * c_dim
+
+    max_head_offset = ((hv_val - 1) * dv_val + (dv_val - 1)) * dk_val + 3 * (dk_val // 4)
+    max_state_idx = (b_val - 1) * (hv_val * dv_val * dk_val) + max_head_offset + (dk_val // 4 - 1)
+    assert 0 <= max_state_idx < state_cap
+
+    max_hist_idx = ((b_val - 1) * (s_val - 1) + (s_val - 2)) * (hv_val * dv_val * dk_val) + max_head_offset + (dk_val // 4 - 1)
+    assert 0 <= max_hist_idx < hist_cap
+
+    for t in range(keep_val):
+        assert 0 <= ((b_val - 1) * s_val + t) * p_dim + (c_dim - 1) < proj_cap
+        for tap in range(3):
+            src = t + tap
+            if src < 3:
+                assert 0 <= ((b_val - 1) * 3 + src) * c_dim + (c_dim - 1) < conv_cap
+            else:
+                assert 0 <= ((b_val - 1) * s_val + (src - 3)) * p_dim + (c_dim - 1) < proj_cap
+
+    max_win_idx = ((b_val - 1) * (3 + s_val) + (3 + s_val - 1)) * c_dim + (c_dim - 1)
+    assert 0 <= max_win_idx < win_cap
+

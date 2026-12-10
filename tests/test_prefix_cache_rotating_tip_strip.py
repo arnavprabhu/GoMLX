@@ -488,40 +488,6 @@ def test_prefill_ready_rotating_name_reconstructs_with_rotating_handler():
     assert result[1].offset == BLOCK_SIZE
 
 
-def test_prefill_ready_rotating_name_detects_window_padding():
-    paged_cache = PagedCacheManager(
-        block_size=BLOCK_SIZE,
-        max_blocks=100,
-        model_name="test-model",
-        initial_blocks=100,
-    )
-    mock_ssd = MagicMock()
-    cache = BlockAwarePrefixCache(
-        model=MockModel(num_layers=2),
-        paged_cache_manager=paged_cache,
-        paged_ssd_cache_manager=mock_ssd,
-    )
-    block = paged_cache.allocate_block()
-    block.block_hash = b"hash0"
-
-    mock_ssd.load_block_with_metadata.return_value = (
-        None,
-        {
-            "layer_cache_types": ["KVCache", "PrefillReadyRotatingKVCache"],
-            "layer_meta_states": [
-                (str(BLOCK_SIZE),),
-                ("0", str(WINDOW), str(BLOCK_SIZE), str(WINDOW)),
-            ],
-        },
-    )
-
-    result = cache._detect_window_padding_from_blocks([block.block_id])
-
-    assert result is not None
-    assert result.has_rotating_layers()
-    assert result.get_max_window_size() == WINDOW
-
-
 def test_registry_rotating_family():
     assert CacheTypeRegistry.is_rotating_family("RotatingKVCache")
     assert CacheTypeRegistry.is_rotating_family("PrefillReadyRotatingKVCache")

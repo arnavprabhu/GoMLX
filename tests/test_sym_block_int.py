@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 from mlx.utils import tree_flatten
 
+from omlx import sym_block_int as sbi
 from omlx.custom_kernels.quant_matmul import fast
 from omlx.sym_block_int import (
     SYM_QUANT_METHOD,
@@ -760,12 +761,14 @@ def test_sym_preserve_mtp_streaming_and_save(tmp_path):
     src_dir = tmp_path / "src_mtp"
     src_dir.mkdir()
     w = mx.random.normal((128, 256)).astype(mx.bfloat16) * 0.05
+    mtp_plan_w = mx.random.normal((128, 256)).astype(mx.bfloat16) * 0.05
     mtp_w = mx.random.normal((64, 64)).astype(mx.bfloat16) * 0.05
-    mx.eval(w, mtp_w)
+    mx.eval(w, mtp_plan_w, mtp_w)
     mx.save_safetensors(
         str(src_dir / "model.safetensors"),
         {
             "layers.0.self_attn.q_proj.weight": w,
+            "mtp.layers.0.mlp.gate_proj.weight": mtp_plan_w,
             "mtp.fc_hidden.weight": mtp_w,
             "lm_head.weight": w,
         },
@@ -784,18 +787,246 @@ def test_sym_preserve_mtp_streaming_and_save(tmp_path):
     out_keep = tmp_path / "out_keep"
     q_keep = quantize_checkpoint_streaming(src_dir, out_keep, preset="w6s", preserve_mtp=True)
     assert q_keep["preserve_mtp"] is True
+    assert "mtp.layers.0.mlp.gate_proj" in q_keep["layers"]
     kept_weights = mx.load(str(out_keep / "model.safetensors"))
     kept_cfg = json.loads((out_keep / "config.json").read_text())
+    assert "mtp.layers.0.mlp.gate_proj.weight" in kept_weights
+    assert "mtp.layers.0.mlp.gate_proj.scales" in kept_weights
     assert "mtp.fc_hidden.weight" in kept_weights
     assert kept_cfg["mtp_num_hidden_layers"] == 1
 
     out_drop = tmp_path / "out_drop"
     q_drop = quantize_checkpoint_streaming(src_dir, out_drop, preset="w6s", preserve_mtp=False)
     assert q_drop["preserve_mtp"] is False
+    assert "mtp.layers.0.mlp.gate_proj" not in q_drop["layers"]
     dropped_weights = mx.load(str(out_drop / "model.safetensors"))
     dropped_cfg = json.loads((out_drop / "config.json").read_text())
-    assert "mtp.fc_hidden.weight" not in dropped_weights
+    assert not any(k.startswith("mtp.") for k in dropped_weights)
     assert "mtp_num_hidden_layers" not in dropped_cfg
+
+
+def _write_ordered_safetensors(path: Path, items: list[tuple[str, mx.array]]) -> None:
+    import struct
+
+    dtype_map = {
+        mx.float32: ("F32", np.float32),
+        mx.float16: ("F16", np.float16),
+        mx.bfloat16: ("BF16", None),
+        mx.uint32: ("U32", np.uint32),
+        mx.uint8: ("U8", np.uint8),
+    }
+    header: dict[str, dict[str, object]] = {}
+    blobs: list[bytes] = []
+    offset = 0
+    for key, arr in items:
+        mx.eval(arr)
+        dt_name, np_dt = dtype_map[arr.dtype]
+        if arr.dtype == mx.bfloat16:
+            raw = np.array(arr.view(mx.uint16), dtype=np.uint16).tobytes()
+        else:
+            raw = np.array(arr, dtype=np_dt).tobytes()
+        end = offset + len(raw)
+        header[key] = {
+            "dtype": dt_name,
+            "shape": list(arr.shape),
+            "data_offsets": [offset, end],
+        }
+        blobs.append(raw)
+        offset = end
+    header_bytes = json.dumps(header).encode("utf-8")
+    with open(path, "wb") as f:
+        f.write(struct.pack("<Q", len(header_bytes)))
+        f.write(header_bytes)
+        for blob in blobs:
+            f.write(blob)
+
+
+def test_streaming_deferred_mlx_key_order_cross_shard_and_corrupt_validation(tmp_path):
+    from omlx.sym_block_int import _pack_mlx_deferred
+
+    mx.random.seed(99)
+    w_src = mx.random.normal((128, 256)).astype(mx.float16) * 0.05
+    w_q, w_s, w_b = mx.quantize(w_src, group_size=64, bits=4, mode="affine")
+    w_lm = mx.random.normal((128, 256)).astype(mx.float16) * 0.05
+    mx.eval(w_q, w_s, w_b, w_lm)
+
+    cfg = {
+        "model_type": "tiny_lm",
+        "num_hidden_layers": 1,
+        "hidden_size": 256,
+        "quantization": {"group_size": 64, "bits": 4, "mode": "affine"},
+    }
+
+    # 1. Same shard with .weight BEFORE .scales and .biases (previously crashed with KeyError)
+    src_weight_first = tmp_path / "src_weight_first"
+    src_weight_first.mkdir()
+    (src_weight_first / "config.json").write_text(json.dumps(cfg))
+    _write_ordered_safetensors(
+        src_weight_first / "model.safetensors",
+        [
+            ("layers.0.self_attn.q_proj.weight", w_q),
+            ("layers.0.self_attn.q_proj.scales", w_s),
+            ("layers.0.self_attn.q_proj.biases", w_b),
+            ("lm_head.weight", w_lm),
+        ],
+    )
+    out_wf = tmp_path / "out_weight_first"
+    qcfg_wf = quantize_checkpoint_streaming(
+        src_weight_first, out_wf, preset="w6s", include_quantized=True, mse_clip=False
+    )
+    assert "layers.0.self_attn.q_proj" in qcfg_wf["layers"]
+    wf_weights = mx.load(str(out_wf / "model.safetensors"))
+    assert "layers.0.self_attn.q_proj.biases" not in wf_weights
+
+    # 2. Cross-shard split: weight in shard 1, scales in shard 2, biases in shard 3
+    src_cross = tmp_path / "src_cross"
+    src_cross.mkdir()
+    (src_cross / "config.json").write_text(json.dumps(cfg))
+    _write_ordered_safetensors(
+        src_cross / "model-00001-of-00003.safetensors",
+        [("layers.0.self_attn.q_proj.weight", w_q)],
+    )
+    _write_ordered_safetensors(
+        src_cross / "model-00002-of-00003.safetensors",
+        [("layers.0.self_attn.q_proj.scales", w_s)],
+    )
+    _write_ordered_safetensors(
+        src_cross / "model-00003-of-00003.safetensors",
+        [("layers.0.self_attn.q_proj.biases", w_b), ("lm_head.weight", w_lm)],
+    )
+    (src_cross / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "metadata": {},
+                "weight_map": {
+                    "layers.0.self_attn.q_proj.weight": "model-00001-of-00003.safetensors",
+                    "layers.0.self_attn.q_proj.scales": "model-00002-of-00003.safetensors",
+                    "layers.0.self_attn.q_proj.biases": "model-00003-of-00003.safetensors",
+                    "lm_head.weight": "model-00003-of-00003.safetensors",
+                },
+            }
+        )
+    )
+    out_cross = tmp_path / "out_cross"
+    qcfg_cross = quantize_checkpoint_streaming(
+        src_cross, out_cross, preset="w6s", include_quantized=True, mse_clip=False
+    )
+    assert qcfg_cross == qcfg_wf
+    cross_weights = mx.load(str(out_cross / "model.safetensors"))
+    for k in wf_weights:
+        assert bool(mx.array_equal(wf_weights[k], cross_weights[k]).item())
+
+    # 3. Non-affine MLX mode (mxfp4, no .biases tensor) with .weight before .scales
+    w_mx_q, w_mx_s = mx.quantize(w_src, group_size=32, bits=4, mode="mxfp4")
+    mx.eval(w_mx_q, w_mx_s)
+    src_mxfp4 = tmp_path / "src_mxfp4"
+    src_mxfp4.mkdir()
+    (src_mxfp4 / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "tiny_lm",
+                "num_hidden_layers": 1,
+                "hidden_size": 256,
+                "quantization": {"group_size": 32, "bits": 4, "mode": "mxfp4"},
+            }
+        )
+    )
+    _write_ordered_safetensors(
+        src_mxfp4 / "model.safetensors",
+        [
+            ("layers.0.self_attn.q_proj.weight", w_mx_q),
+            ("layers.0.self_attn.q_proj.scales", w_mx_s),
+            ("lm_head.weight", w_lm),
+        ],
+    )
+    out_mxfp4 = tmp_path / "out_mxfp4"
+    qcfg_mxfp4 = quantize_checkpoint_streaming(
+        src_mxfp4, out_mxfp4, preset="w6s", include_quantized=True, mse_clip=False
+    )
+    assert "layers.0.self_attn.q_proj" in qcfg_mxfp4["layers"]
+
+    # 4. Corrupt checkpoint buffer missing weight/scales raises ValueError
+    with pytest.raises(ValueError, match="missing weight"):
+        _pack_mlx_deferred(
+            "layers.0.self_attn.q_proj",
+            {"src_gs": 64, "src_bits": 4, "src_mode": "affine", "dtype": "float16"},
+            {"scales": w_s},
+            True,
+            False,
+            lambda _k, _v: None,
+        )
+
+
+def test_estimate_sym_block_int_u32_logical_params_auto_bpw_and_mtp(tmp_path):
+    src = tmp_path / "src_est"
+    src.mkdir()
+    w_q = mx.zeros((128, 32), dtype=mx.uint32)  # 4-bit packed (128, 256)
+    w_s = mx.ones((128, 4), dtype=mx.float16)  # gs=64 -> 4*64 = 256
+    w_b = mx.zeros((128, 4), dtype=mx.float16)
+    w_f = mx.zeros((128, 256), dtype=mx.bfloat16)
+    w_mtp = mx.zeros((128, 256), dtype=mx.bfloat16)
+    mx.eval(w_q, w_s, w_b, w_f, w_mtp)
+    mx.save_safetensors(
+        str(src / "model.safetensors"),
+        {
+            "layers.0.self_attn.q_proj.weight": w_f,
+            "layers.0.mlp.gate_proj.weight": w_q,
+            "layers.0.mlp.gate_proj.scales": w_s,
+            "layers.0.mlp.gate_proj.biases": w_b,
+            "mtp.layers.0.mlp.up_proj.weight": w_mtp,
+        },
+    )
+    (src / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "tiny_lm",
+                "num_hidden_layers": 1,
+                "quantization": {"group_size": 64, "bits": 4, "mode": "affine"},
+            }
+        )
+    )
+
+    # Unconverted U32 weight counts logical 128*256 elements (not 128*32 uint32 words)
+    est_no_q = estimate_sym_block_int(
+        src, preset="auto_45", include_quantized=False, preserve_mtp=False
+    )
+    assert est_no_q["converted_tensors"] == 1
+    # q_proj converted at auto_45 (4.50 bpw = 18432 B) + unconverted gate_proj (16384 + 1024 + 1024 = 18432 B)
+    assert est_no_q["estimated_size_bytes"] == 18432 + 18432
+    # Total logical params = 2 * 32768 = 65536 -> effective_bpw = 4.50
+    assert est_no_q["effective_bpw"] == 4.5
+
+    est_auto50 = estimate_sym_block_int(
+        src, preset="auto_50", include_quantized=True, preserve_mtp=False
+    )
+    assert est_auto50["converted_tensors"] == 2
+    assert est_auto50["effective_bpw"] == 5.0
+
+    est_keep_mtp = estimate_sym_block_int(
+        src, preset="auto_60", include_quantized=True, preserve_mtp=True
+    )
+    assert est_keep_mtp["converted_tensors"] == 3
+    assert est_keep_mtp["effective_bpw"] == 6.0
+
+    # Fallback when config omits quantization dict (default_gs = 64)
+    (src / "config.json").write_text(
+        json.dumps({"model_type": "tiny_lm", "num_hidden_layers": 1})
+    )
+    est_no_cfg = estimate_sym_block_int(
+        src, preset="auto_45", include_quantized=False, preserve_mtp=False
+    )
+    assert est_no_cfg["effective_bpw"] == 4.5
+
+    # Fallback to raw element count when U32 .weight has no .scales entry
+    src_raw_u32 = tmp_path / "src_raw_u32"
+    src_raw_u32.mkdir()
+    mx.save_safetensors(
+        str(src_raw_u32 / "model.safetensors"), {"custom.table.weight": w_q}
+    )
+    (src_raw_u32 / "config.json").write_text(json.dumps({"model_type": "tiny_lm"}))
+    est_raw_u32 = estimate_sym_block_int(src_raw_u32, preset="w6s")
+    assert est_raw_u32["estimated_size_bytes"] == 128 * 32 * 4
+    assert est_raw_u32["effective_bpw"] == 32.0
 
 
 @requires_sym_kernels
@@ -951,3 +1182,343 @@ async def test_admin_start_gomlx_sym_resolves_hadamard_default_and_override(
         ("w6s", False),
     ]
 
+
+def test_preset_metadata_matches_presets_and_has_no_jargon():
+    from omlx.sym_block_int import _AUTO_BUDGET_BPW, PRESET_METADATA, PRESETS
+
+    assert tuple(PRESET_METADATA.keys()) == tuple(PRESETS.keys())
+    assert len(PRESET_METADATA) == len(PRESETS) == 20
+    forbidden = ("GS=128", "SymSwitchLinear", "SymBlockLinear", "QuantizedLinear", "SwitchLinear", "FWHT-128")
+    for preset_id, meta in PRESET_METADATA.items():
+        assert isinstance(meta["label"], str) and meta["label"]
+        assert isinstance(meta["description"], str) and meta["description"]
+        assert meta["target_model_type"] in ("general", "moe", "mlx_moe")
+        assert meta["requires_calibration"] is (preset_id in _AUTO_BUDGET_BPW)
+        combined = f"{meta['label']} {meta['description']}"
+        for term in forbidden:
+            assert term not in combined
+
+
+@pytest.mark.parametrize("preset", ["auto_45", "auto_50", "auto_60"])
+def test_streaming_delegates_auto_presets_preserving_hessian_refine(tmp_path, preset):
+    from unittest.mock import MagicMock, patch
+    from omlx import sym_block_int
+
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    (src_dir / "config.json").write_text(json.dumps({"model_type": "llama"}))
+    out_dir = tmp_path / "out"
+
+    fake_model = MagicMock()
+    fake_tok = MagicMock()
+    fake_hessians = {"layers.0.self_attn.q_proj": mx.ones((1, 128, 128))}
+    fake_plan = {"layers.0.self_attn.q_proj": 6}
+
+    with (
+        patch("mlx_lm.load", return_value=(fake_model, fake_tok)),
+        patch.object(sym_block_int, "_locate_decoder_layers", return_value=None),
+        patch.object(sym_block_int, "collect_sym_layer_hessians", return_value=fake_hessians) as mock_collect,
+        patch.object(sym_block_int, "plan_sym_bits_by_sensitivity", return_value=fake_plan) as mock_plan,
+        patch.object(
+            sym_block_int,
+            "convert_model_to_sym_block_int",
+            return_value={"layers": {}, "hadamard": True, "mse_clip": True},
+        ) as mock_convert,
+        patch.object(sym_block_int, "save_sym_block_int_checkpoint") as mock_save,
+    ):
+        qcfg = sym_block_int.quantize_checkpoint_streaming(
+            src_dir,
+            out_dir,
+            preset=preset,
+            is_vlm=False,
+            hessian_refine=False,
+        )
+
+    assert qcfg["is_vlm"] is False
+    mock_collect.assert_called_once()
+    mock_plan.assert_called_once_with(
+        fake_model, fake_hessians, sym_block_int._AUTO_BUDGET_BPW[preset], hadamard=True
+    )
+    assert mock_convert.call_args.kwargs["bit_plan"] == fake_plan
+    assert mock_convert.call_args.kwargs["hessians"] is None
+    mock_save.assert_called_once()
+
+
+@pytest.mark.parametrize("preset", ["auto_45", "auto_50", "auto_60"])
+def test_oq_manager_auto_preset_delegates_to_quantize_checkpoint(tmp_path, preset):
+    import asyncio
+    from unittest.mock import patch
+    from omlx import sym_block_int
+    from omlx.admin.oq_manager import OQManager, QuantStatus
+
+    src_dir = tmp_path / f"Tiny-{preset}"
+    src_dir.mkdir()
+    (src_dir / "config.json").write_text(json.dumps({"model_type": "llama"}))
+    (src_dir / "model.safetensors").write_bytes(b"\x00" * 64)
+
+    captured: dict[str, object] = {}
+
+    def _fake_quantize_checkpoint(s_dir, o_dir, **kwargs):
+        captured["preset"] = kwargs["preset"]
+        captured["hessian_refine"] = kwargs["hessian_refine"]
+        Path(o_dir).mkdir(parents=True, exist_ok=True)
+        (Path(o_dir) / "config.json").write_text(json.dumps({"quantization_config": {"preset": preset}}))
+        return {"layers": {}, "hadamard": True, "mse_clip": True}
+
+    async def _run():
+        mgr = OQManager([str(tmp_path)])
+        with patch.object(sym_block_int, "quantize_checkpoint", side_effect=_fake_quantize_checkpoint):
+            task = await mgr.start_sym_quantization(
+                str(src_dir), preset=preset, hessian_refine=False
+            )
+            active = mgr._active_tasks.get(task.task_id)
+            if active is not None:
+                await active
+            assert task.status == QuantStatus.COMPLETED
+
+    asyncio.run(_run())
+    assert captured == {"preset": preset, "hessian_refine": False}
+
+
+def test_admin_api_list_oq_presets():
+    import asyncio
+    from omlx.admin import routes
+    from omlx.sym_block_int import _AUTO_BUDGET_BPW, PRESET_METADATA, PRESETS
+
+    resp = asyncio.run(routes.list_oq_presets(is_admin=True))
+    presets = resp["presets"]
+    assert [p["id"] for p in presets] == list(PRESETS.keys())
+    assert len(presets) == len(PRESETS) == 20
+    for item in presets:
+        meta = PRESET_METADATA[item["id"]]
+        assert item["label"] == meta["label"]
+        assert item["description"] == meta["description"]
+        assert item["target_model_type"] == meta["target_model_type"]
+        assert item["requires_calibration"] is (item["id"] in _AUTO_BUDGET_BPW)
+
+
+@requires_sym_kernels
+def test_pack_sym_weights_direct_gradient_asymmetric_gptaq_monotonic():
+    """Direct-gradient asym_rhs lowers the exact GPTAQ objective without matrix inversion."""
+    mx.random.seed(7)
+    N, K = 64, 256
+    w = mx.random.normal((N, K)).astype(mx.bfloat16) * 0.05
+    x_b = mx.random.normal((128, K)).astype(mx.float32)
+    x_q = x_b + 0.15 * mx.random.normal((128, K)).astype(mx.float32)
+    xb_r = mx.hadamard_transform(x_b.reshape(128, 2, 128)).reshape(128, K)
+    xq_r = mx.hadamard_transform(x_q.reshape(128, 2, 128)).reshape(128, K)
+    h_qq = (xq_r.T @ xq_r) / 128.0
+    h_qb = (xq_r.T @ xb_r) / 128.0
+    h_reg = sbi._shrink_sym_gram(h_qq, 1.0)
+    w_rot = mx.hadamard_transform(w.astype(mx.float32).reshape(N, 2, 128)).reshape(N, K)
+    asym_rhs = 0.5 * (w_rot @ (h_qb.T - h_qq))
+
+    pw0, sc0 = sbi.pack_sym_weights(w, 4, hadamard=True, mse_clip=True)
+    pw1, sc1 = sbi.pack_sym_weights(
+        w, 4, hadamard=True, mse_clip=True, hessian=h_reg, asym_rhs=asym_rhs
+    )
+
+    def _asym_obj(pw, sc):
+        wq = fast.sym_dequant(pw, sc, 4).astype(mx.float32)
+        d = wq - w_rot
+        return float(mx.sum(d * (d @ h_reg[0] - 2.0 * asym_rhs)).item())
+
+    assert _asym_obj(pw1, sc1) < _asym_obj(pw0, sc0)
+
+
+def test_foldable_rmsnorm_scaling_preserves_output_and_skips_high_bits():
+    """W4-only RMSNorm folding preserves layer output and leaves W6/W8 norm groups untouched."""
+    mx.random.seed(11)
+    K = 256
+
+    class _MiniBlock(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.operator_norm = nn.RMSNorm(K)
+            self.ffn_norm = nn.RMSNorm(K)
+            self.self_attn = nn.Module()
+            self.self_attn.q_proj = nn.Linear(K, 128, bias=False)
+            self.self_attn.k_proj = nn.Linear(K, 128, bias=False)
+            self.feed_forward = nn.Module()
+            self.feed_forward.w1 = nn.Linear(K, 128, bias=False)
+            self.feed_forward.w3 = nn.Linear(K, 128, bias=False)
+            self.feed_forward.w2 = nn.Linear(128, K, bias=False)
+
+        def __call__(self, x):
+            h = self.operator_norm(x)
+            a = self.self_attn.q_proj(h) + self.self_attn.k_proj(h)
+            f = self.ffn_norm(x)
+            m = self.feed_forward.w2(nn.silu(self.feed_forward.w1(f)) * self.feed_forward.w3(f))
+            return x + m + mx.concatenate([a, a], axis=-1)
+
+    blk = _MiniBlock()
+    # Inject strong channel outliers into probe input so exponent p > 0 is chosen
+    scale_vec = mx.where(mx.arange(K) % 16 == 0, 8.0, 0.5).astype(mx.bfloat16)
+    x = (mx.random.normal((2, 16, K)).astype(mx.bfloat16)) * scale_vec
+    y_before = blk(x)
+    op_norm_before = mx.array(blk.operator_norm.weight)
+    mx.eval(y_before, op_norm_before)
+
+    # Attention is W6 (must NOT be folded), MLP is W4 (eligible for folding)
+    bits_map = {
+        "self_attn.q_proj": 6,
+        "self_attn.k_proj": 6,
+        "feed_forward.w1": 4,
+        "feed_forward.w3": 4,
+        "feed_forward.w2": 4,
+    }
+    folded = sbi._apply_foldable_rmsnorm_scaling(
+        blk, [x], (), {}, bits_map, hadamard=True, max_bits=4
+    )
+    y_after = blk(x)
+    mx.eval(y_after, blk.operator_norm.weight)
+
+    assert folded <= 1
+    assert float(mx.max(mx.abs(blk.operator_norm.weight - op_norm_before)).item()) == 0.0
+    rel_err = float(
+        mx.sqrt(mx.mean((y_after.astype(mx.float32) - y_before.astype(mx.float32)) ** 2))
+        / mx.maximum(mx.sqrt(mx.mean(y_before.astype(mx.float32) ** 2)), mx.array(1e-6))
+    )
+    assert rel_err < 0.015
+
+
+@requires_sym_kernels
+def test_yaqa_fisher_knapsack_and_quantize_model_gptaq_end_to_end():
+    """YAQA Fisher knapsack + 4-stage quantize_model_gptaq convert a mini decoder cleanly."""
+    mx.random.seed(23)
+    K, V = 128, 64
+
+    class _ToyDecoderLayer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.operator_norm = nn.RMSNorm(K)
+            self.ffn_norm = nn.RMSNorm(K)
+            self.self_attn = nn.Module()
+            self.self_attn.q_proj = nn.Linear(K, K, bias=False)
+            self.self_attn.o_proj = nn.Linear(K, K, bias=False)
+            self.feed_forward = nn.Module()
+            self.feed_forward.w1 = nn.Linear(K, K, bias=False)
+            self.feed_forward.w3 = nn.Linear(K, K, bias=False)
+            self.feed_forward.w2 = nn.Linear(K, K, bias=False)
+
+        def __call__(self, x):
+            x = x + self.self_attn.o_proj(self.self_attn.q_proj(self.operator_norm(x)))
+            f = self.ffn_norm(x)
+            return x + self.feed_forward.w2(
+                nn.silu(self.feed_forward.w1(f)) * self.feed_forward.w3(f)
+            )
+
+    class _ToyLM(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed_tokens = nn.Embedding(V, K)
+            self.layers = [_ToyDecoderLayer(), _ToyDecoderLayer()]
+            self.lm_head = nn.Linear(K, V, bias=False)
+
+        def __call__(self, ids):
+            h = self.embed_tokens(ids)
+            for lyr in self.layers:
+                h = lyr(h)
+            return self.lm_head(h)
+
+    model = _ToyLM()
+    batches = [mx.random.randint(0, V, (2, 16)).astype(mx.int32) for _ in range(2)]
+    ref_logits = model(batches[0])
+    mx.eval(ref_logits)
+
+    plan = sbi.plan_sym_bits_by_yaqa_fisher(model, batches, target_bpw=5.0, hadamard=True)
+    assert len(plan) == 10
+    assert set(plan.values()).issubset({4, 6, 8})
+    assert any(b > 4 for b in plan.values())
+
+    qcfg = sbi.quantize_model_gptaq(
+        model, batches, preset="auto_47", hadamard=True, bit_plan=plan
+    )
+    assert qcfg["asymmetric_gptaq"] is True
+    assert len(qcfg["layers"]) == 10
+    assert all(
+        isinstance(mod, sbi.SymBlockLinear)
+        for p, mod in model.named_modules()
+        if p in qcfg["layers"]
+    )
+    got_logits = model(batches[0])
+    mx.eval(got_logits)
+    assert got_logits.shape == ref_logits.shape
+    assert bool(mx.all(mx.isfinite(got_logits)).item())
+
+
+def test_solve_bit_knapsack_direct_4_to_8_upgrade_and_budget():
+    """Rate-distortion knapsack supports direct 4->8 jumps and never exceeds byte budget."""
+    sens = {
+        "a": ({4: 1.0, 6: 0.99, 8: 0.0}, 1024),  # 4->8 gives huge gain/byte vs 4->6
+        "b": ({4: 0.1, 6: 0.05, 8: 0.0}, 1024),
+    }
+    # Budget for +2 bits average across 2048 elems = 512 bytes = enough for 'a' 4->8 (512 bytes)
+    plan = sbi._solve_bit_knapsack(sens, target_bpw=6.125)
+    assert plan["a"] == 8
+    assert plan["b"] == 4
+
+
+@pytest.mark.parametrize("bits", [2, 3, 5, 14, 22, 23, 25])
+def test_v4_nonuniform_and_vq_pack_dequant_qmv_nax_and_mixed_fp16_scales(bits: int):
+    """All V4/V4.6 non-uniform and VQ bit-widths match reference dequant and preserve bf16 activations."""
+    if not fast.sym_int_available():
+        pytest.skip("sym_int native kernels unavailable")
+
+    mx.random.seed(100 + bits)
+    N, K = 64, 256
+    w = mx.random.normal((N, K)).astype(mx.bfloat16) * 0.03
+    x_dec = mx.random.normal((1, K)).astype(mx.bfloat16)
+    x_pre = mx.random.normal((32, K)).astype(mx.bfloat16)
+    pw, sc = sbi.pack_sym_weights(w, bits, hadamard=True, mse_clip=True, scale_dtype=mx.float16)
+    mx.eval(pw, sc)
+
+    assert sc.dtype == mx.float16
+    assert pw.shape == (N, sbi._sym_pack_words(K, bits))
+    dq_rot = fast.sym_dequant(pw, sc, bits).astype(mx.float32)
+    dq = mx.hadamard_transform(dq_rot.reshape(N, K // 128, 128)).reshape(N, K)
+
+    lin = sbi.SymBlockLinear(K, N, bits=bits, hadamard=True, dtype=mx.float16)
+    lin.weight = pw
+    lin.scales = sc
+    y_dec = lin(x_dec)
+    y_pre = lin(x_pre)
+    mx.eval(y_dec, y_pre)
+
+    assert y_dec.dtype == mx.bfloat16
+    assert y_pre.dtype == mx.bfloat16
+    ref_dec = (x_dec.astype(mx.float32) @ dq.T).astype(mx.bfloat16)
+    ref_pre = (x_pre.astype(mx.float32) @ dq.T).astype(mx.bfloat16)
+    assert float(mx.max(mx.abs(y_dec.astype(mx.float32) - ref_dec.astype(mx.float32))).item()) < 0.05
+    rel_pre = float(
+        mx.sqrt(mx.mean((y_pre.astype(mx.float32) - ref_pre.astype(mx.float32)) ** 2))
+        / mx.maximum(mx.sqrt(mx.mean(ref_pre.astype(mx.float32) ** 2)), mx.array(1e-6))
+    )
+    assert rel_pre < 0.025
+
+
+def test_v4_sqnr_hierarchy_w2n_w2v8_w25v4_w3n_w3v4_w4n_w5n():
+    """VQ and Lloyd-Max tiers form a strictly improving Gaussian SQNR hierarchy."""
+    if not fast.sym_int_available():
+        pytest.skip("sym_int native kernels unavailable")
+
+    mx.random.seed(77)
+    N, K = 128, 512
+    w = mx.random.normal((N, K)).astype(mx.bfloat16) * 0.05
+    wf = w.astype(mx.float32)
+    sig = float(mx.mean(wf * wf).item())
+    sqnrs: dict[int, float] = {}
+    for bits in (2, 22, 25, 3, 23, 14, 5, 6):
+        pw, sc = sbi.pack_sym_weights(w, bits, hadamard=True, mse_clip=True, scale_dtype=mx.float16)
+        dq = mx.hadamard_transform(
+            fast.sym_dequant(pw, sc, bits).astype(mx.float32).reshape(N, K // 128, 128)
+        ).reshape(N, K)
+        mse = float(mx.mean((wf - dq) ** 2).item())
+        sqnrs[bits] = 10.0 * float(mx.log10(mx.array(sig / max(mse, 1e-12))).item())
+
+    assert sqnrs[22] > sqnrs[2] + 0.5
+    assert sqnrs[25] > sqnrs[22] + 2.0
+    assert sqnrs[23] > sqnrs[3] + 0.8
+    assert sqnrs[23] > sqnrs[25] + 2.5
+    assert sqnrs[5] > sqnrs[14] + 5.0
+    assert sqnrs[6] > sqnrs[5] + 4.0

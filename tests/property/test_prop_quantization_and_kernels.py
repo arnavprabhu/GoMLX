@@ -4,15 +4,23 @@
 from __future__ import annotations
 
 import io
+import json
 import shutil
 import struct
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
-from hypothesis import given, settings, strategies as st
+import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
+from hypothesis.stateful import RuleBasedStateMachine, invariant, rule
 
+from omlx import oq
 from omlx.gguf import (
     GgufError,
     _Reader,
@@ -22,7 +30,10 @@ from omlx.gguf import (
     projector_rank,
     split_file_groups,
 )
+from omlx.model_discovery import VLM_NATIVE_TEXT_MODEL_TYPES, detect_model_type
+from omlx.model_settings import QWEN4_EXP_MODEL_TYPES
 from omlx.oq import (
+    OQImatrixCollector,
     OQImatrixEntry,
     _TrackedTensor,
     resolve_output_name,
@@ -31,13 +42,16 @@ from omlx.oq import (
 )
 from omlx.oqh.quantize import dequantize, quantize
 from omlx.sym_block_int import (
+    _AUTO_BUDGET_BPW,
     SymBlockLinear,
     SymSwitchLinear,
+    _is_mtp_key,
     compute_block_hessian,
+    estimate_sym_block_int,
     fast,
     pack_sym_weights,
+    quantize_checkpoint_streaming,
 )
-
 
 # ---------------------------------------------------------------------------
 # Family 8.1: oQ/oQh/SymBlock Quantization Plan, Sanitization & MTP Merge
@@ -50,21 +64,23 @@ from omlx.sym_block_int import (
     in_dim=st.sampled_from([128, 256]),
     bits=st.sampled_from([4, 6, 8]),
     oq_level=st.sampled_from([3, 4, 5, 6, 8]),
+    seed=st.integers(min_value=0, max_value=2**31 - 1),
 )
 def test_oqh_quantize_dequantize_and_pack_sym_weights_invariants(
     out_dim: int,
     in_dim: int,
     bits: int,
     oq_level: int,
+    seed: int,
 ) -> None:
-    mx.random.seed(42)
+    mx.random.seed(seed)
     w = mx.random.normal((out_dim, in_dim), dtype=mx.float32) * 0.1
     packed, scales = pack_sym_weights(w, bits=bits, hadamard=True, mse_clip=True)
     mx.eval(packed, scales)
     assert packed.shape[0] == out_dim
     assert bool(mx.all(mx.isfinite(scales)).item())
 
-    if bits == 4:
+    if bits == 4 and mx.metal.is_available():
         gram = mx.eye(in_dim, dtype=mx.float32)[None]
         signs = mx.ones((in_dim,), dtype=mx.float32)
         q_packed, rscale, before, after = quantize(w, gram, bits=bits, signs=signs, block=128)
@@ -106,20 +122,26 @@ def test_oqh_quantize_dequantize_and_pack_sym_weights_invariants(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.skipif(
+    not fast.sym_int_available(),
+    reason="GoMLX symmetric block-integer native kernels unavailable",
+)
 @settings(max_examples=8)
 @given(
     m=st.integers(min_value=1, max_value=18),
     k=st.sampled_from([128, 256]),
     n=st.sampled_from([64, 128]),
     bits=st.sampled_from([4, 6, 8]),
+    seed=st.integers(min_value=0, max_value=2**31 - 1),
 )
 def test_sym_fwht_involution_and_sym_block_linear_row_exactness(
     m: int,
     k: int,
     n: int,
     bits: int,
+    seed: int,
 ) -> None:
-    mx.random.seed(13)
+    mx.random.seed(seed)
     x = mx.random.normal((m, k), dtype=mx.bfloat16) * 0.25
     fwht_twice = fast.sym_fwht_128(fast.sym_fwht_128(x))
     mx.eval(x, fwht_twice)
@@ -140,7 +162,21 @@ def test_sym_fwht_involution_and_sym_block_linear_row_exactness(
     assert bool(mx.all(mx.isfinite(y_batch)).item())
     assert bool(mx.all(mx.isfinite(y_serial)).item())
 
+    diff = y_batch.astype(mx.float32) - y_serial.astype(mx.float32)
+    ref_rms = mx.maximum(mx.sqrt(mx.mean(y_serial.astype(mx.float32) ** 2)), mx.array(1e-6))
+    rel_rmse = float((mx.sqrt(mx.mean(diff ** 2)) / ref_rms).item())
+    if m < layer.a8_min_tokens:
+        max_abs = float(mx.max(mx.abs(diff)).item())
+        assert max_abs < 0.05
+        assert rel_rmse < 0.015
+    else:
+        assert rel_rmse < 0.03
 
+
+@pytest.mark.skipif(
+    not fast.sym_int_available(),
+    reason="GoMLX symmetric block-integer native kernels unavailable",
+)
 @settings(max_examples=12)
 @given(
     n_experts=st.integers(min_value=2, max_value=4),
@@ -149,6 +185,7 @@ def test_sym_fwht_involution_and_sym_block_linear_row_exactness(
     k=st.sampled_from([128, 256]),
     n=st.sampled_from([64, 128]),
     bits=st.sampled_from([4, 6, 8]),
+    seed=st.integers(min_value=0, max_value=2**31 - 1),
 )
 def test_sym_switch_linear_rmsnorm_and_hessian_monotonicity(
     n_experts: int,
@@ -157,8 +194,9 @@ def test_sym_switch_linear_rmsnorm_and_hessian_monotonicity(
     k: int,
     n: int,
     bits: int,
+    seed: int,
 ) -> None:
-    mx.random.seed(19)
+    mx.random.seed(seed)
     sw = SymSwitchLinear(k, n, n_experts, bits=bits, hadamard=True, dtype=mx.bfloat16)
     pw_list, sc_list = [], []
     for _ in range(n_experts):
@@ -208,13 +246,15 @@ def test_sym_switch_linear_rmsnorm_and_hessian_monotonicity(
     rows_a=st.integers(min_value=1, max_value=16),
     rows_b=st.integers(min_value=1, max_value=16),
     dim=st.integers(min_value=4, max_value=32),
+    seed=st.integers(min_value=0, max_value=2**31 - 1),
 )
 def test_oq_imatrix_additivity_and_tracked_tensor_algebra(
     rows_a: int,
     rows_b: int,
     dim: int,
+    seed: int,
 ) -> None:
-    rng = np.random.default_rng(17)
+    rng = np.random.default_rng(seed)
     xa = rng.normal(size=(rows_a, dim)).astype(np.float32)
     xb = rng.normal(size=(rows_b, dim)).astype(np.float32)
     x_all = np.concatenate([xa, xb], axis=0)
@@ -238,6 +278,141 @@ def test_oq_imatrix_additivity_and_tracked_tensor_algebra(
     assert t_rs.sources == ["w0"]
 
 
+@settings(max_examples=12)
+@given(
+    model_type=st.sampled_from(sorted(QWEN4_EXP_MODEL_TYPES)),
+    text_only=st.booleans(),
+    has_vision=st.booleans(),
+)
+def test_qwen4_exp_text_only_sanitizer_and_model_type_invariants(
+    model_type: str,
+    text_only: bool,
+    has_vision: bool,
+) -> None:
+    assert model_type in VLM_NATIVE_TEXT_MODEL_TYPES
+
+    config: dict[str, object] = {"model_type": model_type}
+    if has_vision:
+        config["vision_config"] = {"hidden_size": 64}
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="omlx_prop_qwen4_type_"))
+    try:
+        (tmp_dir / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        detected = detect_model_type(tmp_dir)
+        assert detected == ("vlm" if has_vision else "llm")
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    called_vlm: list[dict[str, object]] = []
+
+    class _FakeModelConfig:
+        vision_config = None
+        text_config = None
+
+        @classmethod
+        def from_dict(cls, _cfg: dict[str, object]) -> "_FakeModelConfig":
+            return cls()
+
+    class _FakeModel:
+        def sanitize(self, weights: dict[str, object]) -> dict[str, object]:
+            return weights
+
+    fake_vlm_module = SimpleNamespace(ModelConfig=_FakeModelConfig, Model=_FakeModel)
+
+    def _fake_vlm_get_model_and_args(cfg: dict[str, object]) -> tuple[SimpleNamespace, dict[str, object]]:
+        called_vlm.append(cfg)
+        return fake_vlm_module, cfg
+
+    def _forbid_mlx_lm(_cfg: dict[str, object]) -> tuple[type, type]:
+        raise AssertionError("Qwen4-Exp must not fall back to mlx-lm sanitizer")
+
+    with (
+        patch("omlx.patches.mlx_vlm_qwen4_exp_compat.apply_mlx_vlm_qwen4_exp_compat_patch", return_value=True),
+        patch("mlx_vlm.utils.get_model_and_args", side_effect=_fake_vlm_get_model_and_args),
+        patch("mlx_lm.utils._get_classes", side_effect=_forbid_mlx_lm),
+    ):
+        sanitizer = oq._build_model_sanitizer(config, text_only=text_only)
+        assert sanitizer is not None
+        assert len(called_vlm) == 1
+        sample_weights = {"model.embed_tokens.weight": mx.zeros((2, 2))}
+        assert sanitizer(sample_weights) is sample_weights
+
+
+@settings(max_examples=12)
+@given(
+    model_type=st.sampled_from(sorted(QWEN4_EXP_MODEL_TYPES)),
+    skip_lm_head=st.booleans(),
+    seq_len=st.integers(min_value=1, max_value=6),
+    hidden_size=st.sampled_from([16, 32]),
+)
+def test_qwen4_exp_imatrix_signature_and_final_mixer_capture_invariants(
+    model_type: str,
+    skip_lm_head: bool,
+    seq_len: int,
+    hidden_size: int,
+) -> None:
+    tmp_dir = Path(tempfile.mkdtemp(prefix="omlx_prop_qwen4_sig_"))
+    try:
+        (tmp_dir / "config.json").write_text(
+            json.dumps({"model_type": model_type}), encoding="utf-8"
+        )
+        sig = oq._source_imatrix_signature(
+            tmp_dir,
+            {"model_type": model_type},
+            num_samples=2,
+            seq_length=seq_len,
+            calib_dataset="wikitext",
+        )
+        assert sig["layer_walk"] == "qwen4_mtp_final_mixer_lm_head_v2"
+        assert sig["layer_walk"] != "qwen4_mtp_batch_positions_v1"
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    class _TinyMixer(nn.Module):
+        def __init__(self, width: int) -> None:
+            super().__init__()
+            self.proj = nn.Linear(width, width, bias=False)
+
+        def _forward(self, x: mx.array) -> mx.array:
+            return self.proj(x)
+
+    mixer = _TinyMixer(hidden_size)
+    root = nn.Module()
+    root.language_model = nn.Module()
+    root.language_model.model = nn.Module()
+    root.language_model.model.hyper_connection_mixer = mixer
+    root.language_model.model.layers = []
+    root.language_model.lm_head = nn.Linear(hidden_size, 16, bias=False)
+
+    skip = frozenset({"language_model.lm_head"}) if skip_lm_head else frozenset()
+    collector = OQImatrixCollector(skip=skip)
+    collector.install(root)
+    hidden = mx.random.normal((1, seq_len, hidden_size))
+    mixer_key = "language_model.model.hyper_connection_mixer.proj"
+    try:
+        captured_head = oq._collect_qwen4_exp_lm_head_imatrix(root, hidden, collector)
+        assert captured_head is (not skip_lm_head)
+        assert ("language_model.lm_head" in collector.entries) is (not skip_lm_head)
+        assert mixer_key in collector.entries
+    finally:
+        collector.restore(root)
+
+    captured_modules: list[set[str]] = []
+
+    def _record_refine(gram_collector, modules, _writer, _stats) -> None:
+        captured_modules.append(set(modules.keys()))
+        assert mixer_key in gram_collector.grams
+
+    class _MixerOnlyWriter:
+        def spec(self, name: str) -> tuple[int, int] | None:
+            return (4, 32) if name == mixer_key else None
+
+    stats = {"tensors": 0, "kept": 0, "before": 0.0, "after": 0.0, "quantized": 0}
+    with patch.object(oq, "_refine_captured", side_effect=_record_refine):
+        oq._refine_head(root, root.language_model.model.layers, [hidden], _MixerOnlyWriter(), stats)
+    assert captured_modules == [{mixer_key}]
+
+
 # ---------------------------------------------------------------------------
 # Family 8.4: GGUF Binary Parsing, Split Variants & Projector Discovery
 # ---------------------------------------------------------------------------
@@ -250,10 +425,14 @@ def test_oq_imatrix_additivity_and_tracked_tensor_algebra(
         max_size=8,
     ),
     truncate_by=st.integers(min_value=1, max_value=16),
+    local_projector=st.booleans(),
+    include_sibling_projector=st.booleans(),
 )
 def test_gguf_reader_roundtrip_skip_strings_and_split_discovery(
     strings: list[str],
     truncate_by: int,
+    local_projector: bool,
+    include_sibling_projector: bool,
 ) -> None:
     # Build an array of strings (GGUF ARRAY=9, item type STRING=8)
     buf = bytearray()
@@ -281,21 +460,37 @@ def test_gguf_reader_roundtrip_skip_strings_and_split_discovery(
     except GgufError:
         pass
 
-    # Split variant + projector discovery inside tmp_path
+    # Split variant + projector discovery inside tmp_path:
+    # subfolder projectors pair with their own split variant, falling back to root projectors,
+    # and sibling variant projectors must never bleed across variants.
     tmp_dir = Path(tempfile.mkdtemp(prefix="omlx_prop_gguf_"))
     try:
         split_dir = tmp_dir / "Q4_K_M"
         split_dir.mkdir(parents=True)
         (split_dir / "model-Q4_K_M-00001-of-00002.gguf").write_bytes(b"GGUF")
         (split_dir / "model-Q4_K_M-00002-of-00002.gguf").write_bytes(b"GGUF")
-        (tmp_dir / "mmproj-model-f16.gguf").write_bytes(b"GGUF")
+        root_proj = tmp_dir / "mmproj-model-f16.gguf"
+        root_proj.write_bytes(b"GGUF")
+        local_proj = split_dir / "mmproj-local-f16.gguf"
+        if local_projector:
+            local_proj.write_bytes(b"GGUF")
+        if include_sibling_projector:
+            sib_dir = tmp_dir / "Q8_0"
+            sib_dir.mkdir(parents=True)
+            (sib_dir / "model-Q8_0-00001-of-00002.gguf").write_bytes(b"GGUF")
+            (sib_dir / "model-Q8_0-00002-of-00002.gguf").write_bytes(b"GGUF")
+            (sib_dir / "mmproj-sibling-f16.gguf").write_bytes(b"GGUF")
         assert file_kind("mmproj-model-f16.gguf") == "mmproj"
         assert is_split_variant("Q4_K_M/model-Q4_K_M-00001-of-00002.gguf")
         assert not is_split_variant("model-Q4_K_M-00001-of-00002.gguf")
-        models = find_models(tmp_dir)
-        assert len(models) == 1
-        assert len(models[0].parts) == 2
-        assert len(models[0].projectors) == 1
+        models = {m.parts[0].parent.name: m for m in find_models(tmp_dir)}
+        q4_model = models["Q4_K_M"]
+        assert len(q4_model.parts) == 2
+        expected_proj = (local_proj,) if local_projector else (root_proj,)
+        assert q4_model.projectors == expected_proj
+        if include_sibling_projector:
+            q8_model = models["Q8_0"]
+            assert q8_model.projectors == (tmp_dir / "Q8_0/mmproj-sibling-f16.gguf",)
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -307,6 +502,7 @@ def test_gguf_reader_roundtrip_skip_strings_and_split_discovery(
     num_experts=st.sampled_from([4, 8]),
     bits=st.sampled_from([4, 6, 8]),
     sorted_flag=st.booleans(),
+    seed=st.integers(min_value=0, max_value=2**31 - 1),
 )
 def test_sym_gather_qmm_nax_and_rmsnorm_a8_universal_properties(
     m_tok: int,
@@ -314,10 +510,11 @@ def test_sym_gather_qmm_nax_and_rmsnorm_a8_universal_properties(
     num_experts: int,
     bits: int,
     sorted_flag: bool,
+    seed: int,
 ) -> None:
     if not (fast.sym_int_nax_available() and fast.has_symbol("sym_gather_qmm_nax")):
-        return
-    mx.random.seed(123)
+        pytest.skip("NAX kernels unavailable")
+    mx.random.seed(seed)
     N, K = 128, 256
     sw = SymSwitchLinear(K, N, num_experts, bits=bits, hadamard=True)
     sw.nax_min_routes = 1  # Always exercise the NAX gather path
@@ -370,3 +567,368 @@ def test_sym_gather_qmm_nax_and_rmsnorm_a8_universal_properties(
         / mx.maximum(mx.sqrt(mx.mean(ref.astype(mx.float32) ** 2)), mx.array(1e-6))
     )
     assert rel < 0.025
+
+    if fast.has_symbol("sym_rmsnorm_a8_stage_a"):
+        nw = mx.random.normal((K,)).astype(mx.bfloat16)
+        plain, qa, sa = fast.sym_rmsnorm_a8_stage_a(x_tok, nw, 1e-6, hadamard=True)
+        plain_ref = mx.fast.rms_norm(x_tok, nw, 1e-6)
+        qa_ref, sa_ref = fast.sym_a8_stage_a(plain_ref, hadamard=True)
+        mx.eval(plain, qa, sa, plain_ref, qa_ref, sa_ref)
+        assert plain.shape == plain_ref.shape
+        assert qa.shape == qa_ref.shape
+        assert sa.shape == sa_ref.shape
+        assert float(mx.max(mx.abs(plain.astype(mx.float32) - plain_ref.astype(mx.float32))).item()) < 0.05
+        assert float(mx.min(sa).item()) >= 0.0
+        assert bool(mx.all(mx.isfinite(sa)).item())
+        deq = qa.reshape(m_tok, K // 128, 128).astype(mx.float32) * sa[..., None].astype(mx.float32)
+        deq_ref = qa_ref.reshape(m_tok, K // 128, 128).astype(mx.float32) * sa_ref[..., None].astype(mx.float32)
+        a8_rel = float(
+            (
+                mx.sqrt(mx.mean((deq - deq_ref) ** 2))
+                / mx.maximum(mx.sqrt(mx.mean(deq_ref ** 2)), mx.array(1e-6))
+            ).item()
+        )
+        assert a8_rel < 0.03
+
+
+@settings(max_examples=20, deadline=None)
+@given(
+    target_bpw=st.floats(min_value=4.0, max_value=8.5, allow_nan=False, allow_infinity=False),
+    n_layers=st.integers(min_value=1, max_value=8),
+    seed=st.integers(min_value=0, max_value=10_000),
+)
+def test_sym_rate_distortion_knapsack_universal_properties(
+    target_bpw: float,
+    n_layers: int,
+    seed: int,
+) -> None:
+    """Rate-distortion knapsack always respects byte budget and assigns bits in {4, 6, 8}."""
+    from omlx.sym_block_int import _solve_bit_knapsack
+
+    rng = np.random.default_rng(seed)
+    sens: dict[str, tuple[dict[int, float], int]] = {}
+    for i in range(n_layers):
+        elems = int(rng.integers(1, 17)) * 128 * 64
+        e8 = float(rng.uniform(0.0, 0.02))
+        e6 = e8 + float(rng.uniform(0.0, 0.2))
+        e4 = e6 + float(rng.uniform(0.0, 1.0))
+        sens[f"layer.{i}"] = ({4: e4, 6: e6, 8: e8}, elems)
+
+    plan = _solve_bit_knapsack(sens, target_bpw)
+    assert set(plan.keys()) == set(sens.keys())
+    assert set(plan.values()).issubset({4, 6, 8})
+    total_elems = sum(elems for _, elems in sens.values())
+    budget = int((max(0.0, target_bpw - 4.125) * total_elems) / 8.0)
+    used = sum(((plan[p] - 4) * elems) // 8 for p, (_, elems) in sens.items())
+    assert 0 <= used <= budget
+    if target_bpw <= 4.125:
+        assert all(b == 4 for b in plan.values())
+
+
+@settings(max_examples=20, deadline=None)
+@given(
+    target_bpw=st.floats(min_value=2.0, max_value=6.5, allow_nan=False, allow_infinity=False),
+    n_layers=st.integers(min_value=1, max_value=8),
+    seed=st.integers(min_value=0, max_value=10_000),
+)
+def test_sym_v4_multi_tier_knapsack_budget_and_monotonicity(
+    target_bpw: float,
+    n_layers: int,
+    seed: int,
+) -> None:
+    """V4/V4.6 multi-tier knapsack over (W2V8, W25V4, W3V4, W4N, W5N, W6S, W8S) respects exact byte budget."""
+    from omlx.sym_block_int import _solve_bit_knapsack, _sym_eff_bits
+
+    tiers = (22, 25, 23, 14, 5, 6, 8)
+    rng = np.random.default_rng(seed)
+    sens: dict[str, tuple[dict[int, float], int]] = {}
+    for i in range(n_layers):
+        elems = int(rng.integers(1, 17)) * 128 * 64
+        # Strictly decreasing distortion as effective bpw rises
+        cur = float(rng.uniform(0.0, 0.005))
+        errs: dict[int, float] = {}
+        for b in reversed(tiers):
+            errs[b] = cur
+            cur += float(rng.uniform(0.001, 0.25))
+        sens[f"layer.{i}"] = (errs, elems)
+
+    plan = _solve_bit_knapsack(sens, target_bpw, tiers=tiers)
+    assert set(plan.keys()) == set(sens.keys())
+    assert set(plan.values()).issubset(set(tiers))
+    total_elems = sum(elems for _, elems in sens.values())
+    base_eff = _sym_eff_bits(tiers[0])
+    budget = int((max(0.0, target_bpw - (base_eff + 0.125)) * total_elems) / 8.0)
+    used = sum(
+        int(((_sym_eff_bits(plan[p]) - base_eff) * elems) / 8.0)
+        for p, (_, elems) in sens.items()
+    )
+    assert 0 <= used <= budget
+    if target_bpw <= base_eff + 0.125:
+        assert all(b == tiers[0] for b in plan.values())
+
+
+def _write_ordered_safetensors(path: Path, items: list[tuple[str, mx.array]]) -> None:
+    """Write a safetensors file preserving the exact caller-supplied key order."""
+    dtype_map = {
+        mx.float32: ("F32", np.float32),
+        mx.float16: ("F16", np.float16),
+        mx.bfloat16: ("BF16", None),
+        mx.uint32: ("U32", np.uint32),
+    }
+    header: dict[str, dict[str, object]] = {}
+    blobs: list[bytes] = []
+    offset = 0
+    for key, arr in items:
+        mx.eval(arr)
+        dt_name, np_dt = dtype_map[arr.dtype]
+        if arr.dtype == mx.bfloat16:
+            raw = np.array(arr.view(mx.uint16), dtype=np.uint16).tobytes()
+        else:
+            raw = np.array(arr, dtype=np_dt).tobytes()
+        end = offset + len(raw)
+        header[key] = {
+            "dtype": dt_name,
+            "shape": list(arr.shape),
+            "data_offsets": [offset, end],
+        }
+        blobs.append(raw)
+        offset = end
+    header_bytes = json.dumps(header).encode("utf-8")
+    with open(path, "wb") as f:
+        f.write(struct.pack("<Q", len(header_bytes)))
+        f.write(header_bytes)
+        for blob in blobs:
+            f.write(blob)
+
+
+class StreamingQuantizerStateMachine(RuleBasedStateMachine):
+    """Stateful verification of quantize_checkpoint_streaming & estimate_sym_block_int."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.tmp_dir = Path(tempfile.mkdtemp(prefix="omlx_prop_stream_"))
+        self.run_idx = 0
+        mx.random.seed(77)
+
+        # Float layer (plannable 128x256)
+        w_float = mx.random.normal((128, 256)).astype(mx.bfloat16) * 0.05
+        # MLX affine 4-bit quantized layer (plannable 128x256, gs=64)
+        w_aff_src = mx.random.normal((128, 256)).astype(mx.float16) * 0.05
+        w_aff_q, w_aff_s, w_aff_b = mx.quantize(
+            w_aff_src, group_size=64, bits=4, mode="affine"
+        )
+        # Plannable MTP layer (128x256) and unplannable MTP layer (64x64)
+        w_mtp_plan = mx.random.normal((128, 256)).astype(mx.bfloat16) * 0.05
+        w_mtp_small = mx.random.normal((64, 64)).astype(mx.bfloat16) * 0.05
+        # Unconverted lm_head (128x256)
+        w_lm_head = mx.random.normal((128, 256)).astype(mx.bfloat16) * 0.05
+        mx.eval(w_float, w_aff_q, w_aff_s, w_aff_b, w_mtp_plan, w_mtp_small, w_lm_head)
+
+        self.tensors: dict[str, mx.array] = {
+            "layers.0.self_attn.q_proj.weight": w_float,
+            "layers.0.mlp.gate_proj.weight": w_aff_q,
+            "layers.0.mlp.gate_proj.scales": w_aff_s,
+            "layers.0.mlp.gate_proj.biases": w_aff_b,
+            "mtp.layers.0.mlp.up_proj.weight": w_mtp_plan,
+            "language_model.mtp.fc_hidden.weight": w_mtp_small,
+            "lm_head.weight": w_lm_head,
+        }
+        self.base_config: dict[str, object] = {
+            "model_type": "tiny_lm",
+            "num_hidden_layers": 1,
+            "hidden_size": 256,
+            "mtp_num_hidden_layers": 1,
+            "quantization": {"group_size": 64, "bits": 4, "mode": "affine"},
+        }
+        self.key_order: list[str] = sorted(self.tensors.keys())
+        self.shard_map: dict[str, int] = {k: 0 for k in self.key_order}
+        self.preserve_mtp: bool = True
+        self.include_quantized: bool = True
+        self.preset: str = "w6s"
+        self._ref_cache: dict[
+            tuple[str, bool, bool], tuple[dict[str, object], dict[str, mx.array]]
+        ] = {}
+
+    def teardown(self) -> None:
+        shutil.rmtree(self.tmp_dir, ignore_errors=True)
+
+    def _materialize_checkpoint(
+        self,
+        key_order: list[str],
+        shard_map: dict[str, int],
+    ) -> Path:
+        self.run_idx += 1
+        src = self.tmp_dir / f"src_{self.run_idx}"
+        src.mkdir(parents=True, exist_ok=True)
+        (src / "config.json").write_text(json.dumps(self.base_config) + "\n")
+
+        shards_by_idx: dict[int, list[tuple[str, mx.array]]] = {}
+        for k in key_order:
+            shards_by_idx.setdefault(shard_map[k], []).append((k, self.tensors[k]))
+
+        ordered_shard_ids = sorted(shards_by_idx.keys())
+        if len(ordered_shard_ids) == 1:
+            _write_ordered_safetensors(
+                src / "model.safetensors", shards_by_idx[ordered_shard_ids[0]]
+            )
+        else:
+            weight_map: dict[str, str] = {}
+            total = len(ordered_shard_ids)
+            for pos, sid in enumerate(ordered_shard_ids, start=1):
+                fname = f"model-{pos:05d}-of-{total:05d}.safetensors"
+                _write_ordered_safetensors(src / fname, shards_by_idx[sid])
+                for k, _ in shards_by_idx[sid]:
+                    weight_map[k] = fname
+            (src / "model.safetensors.index.json").write_text(
+                json.dumps({"metadata": {}, "weight_map": weight_map}) + "\n"
+            )
+        return src
+
+    def _load_all_weights(self, ckpt_dir: Path) -> dict[str, mx.array]:
+        out: dict[str, mx.array] = {}
+        for sf in sorted(ckpt_dir.glob("*.safetensors")):
+            loaded = mx.load(str(sf))
+            assert isinstance(loaded, dict)
+            out.update(loaded)
+        return out
+
+    def _get_canonical_ref(
+        self, preset: str, preserve_mtp: bool, include_quantized: bool
+    ):
+        key = (preset, preserve_mtp, include_quantized)
+        if key not in self._ref_cache:
+            canon_order = sorted(self.tensors.keys())
+            canon_shards = {k: 0 for k in canon_order}
+            src = self._materialize_checkpoint(canon_order, canon_shards)
+            out = self.tmp_dir / f"ref_{self.run_idx}"
+            qcfg = quantize_checkpoint_streaming(
+                src,
+                out,
+                preset=preset,
+                hadamard=True,
+                mse_clip=False,
+                include_quantized=include_quantized,
+                preserve_mtp=preserve_mtp,
+            )
+            self._ref_cache[key] = (qcfg, self._load_all_weights(out))
+        return self._ref_cache[key]
+
+    @rule(
+        perm=st.permutations(
+            [
+                "layers.0.self_attn.q_proj.weight",
+                "layers.0.mlp.gate_proj.weight",
+                "layers.0.mlp.gate_proj.scales",
+                "layers.0.mlp.gate_proj.biases",
+                "mtp.layers.0.mlp.up_proj.weight",
+                "language_model.mtp.fc_hidden.weight",
+                "lm_head.weight",
+            ]
+        )
+    )
+    def permute_keys(self, perm: list[str]) -> None:
+        self.key_order = list(perm)
+
+    @rule(
+        shard_w=st.integers(min_value=0, max_value=2),
+        shard_s=st.integers(min_value=0, max_value=2),
+        shard_b=st.integers(min_value=0, max_value=2),
+        shard_other=st.integers(min_value=0, max_value=2),
+    )
+    def reshard_checkpoint(
+        self, shard_w: int, shard_s: int, shard_b: int, shard_other: int
+    ) -> None:
+        self.shard_map = {k: shard_other for k in self.tensors}
+        self.shard_map["layers.0.mlp.gate_proj.weight"] = shard_w
+        self.shard_map["layers.0.mlp.gate_proj.scales"] = shard_s
+        self.shard_map["layers.0.mlp.gate_proj.biases"] = shard_b
+
+    @rule(
+        preserve_mtp=st.booleans(),
+        include_quantized=st.booleans(),
+        preset=st.sampled_from(["w6s", "w4s", "auto_45", "auto_50", "auto_60"]),
+    )
+    def configure_options(
+        self, preserve_mtp: bool, include_quantized: bool, preset: str
+    ) -> None:
+        self.preserve_mtp = preserve_mtp
+        self.include_quantized = include_quantized
+        self.preset = preset
+
+    @invariant()
+    def check_streaming_and_estimate_invariants(self) -> None:
+        src = self._materialize_checkpoint(self.key_order, self.shard_map)
+
+        # 1. estimate_sym_block_int logical parameter accounting & auto budget
+        est = estimate_sym_block_int(
+            src,
+            preset=self.preset,
+            include_quantized=self.include_quantized,
+            preserve_mtp=self.preserve_mtp,
+        )
+        expected_converted = (
+            1 + (1 if self.include_quantized else 0) + (1 if self.preserve_mtp else 0)
+        )
+        assert est["converted_tensors"] == expected_converted
+        # Logical params: q_proj(32768) + gate_proj(32768) + lm_head(32768) + optional mtp(32768 + 4096)
+        expected_params = 3 * (128 * 256) + (
+            (128 * 256 + 64 * 64) if self.preserve_mtp else 0
+        )
+        expected_bpw = round((est["estimated_size_bytes"] * 8.0) / expected_params, 2)
+        assert est["effective_bpw"] == expected_bpw
+        if self.preset in _AUTO_BUDGET_BPW:
+            # Verify auto_* preset uses _AUTO_BUDGET_BPW[preset] for converted layers
+            conv_bytes = expected_converted * int(
+                round((128 * 256 * _AUTO_BUDGET_BPW[self.preset]) / 8.0)
+            )
+            unconv_bytes = 128 * 256 * 2  # lm_head BF16
+            if not self.include_quantized:
+                # U32 weight (128*32*4) + F16 scales (128*4*2) + F16 biases (128*4*2)
+                unconv_bytes += 128 * 32 * 4 + 128 * 4 * 2 + 128 * 4 * 2
+            if self.preserve_mtp:
+                unconv_bytes += 64 * 64 * 2  # unplannable mtp_small BF16
+            assert est["estimated_size_bytes"] == conv_bytes + unconv_bytes
+
+        # 2. quantize_checkpoint_streaming order/shard invariance & MTP exclusion
+        if self.preset in _AUTO_BUDGET_BPW:
+            return
+        out = self.tmp_dir / f"out_{self.run_idx}"
+        qcfg = quantize_checkpoint_streaming(
+            src,
+            out,
+            preset=self.preset,
+            hadamard=True,
+            mse_clip=False,
+            include_quantized=self.include_quantized,
+            preserve_mtp=self.preserve_mtp,
+        )
+        out_weights = self._load_all_weights(out)
+        out_cfg = json.loads((out / "config.json").read_text())
+
+        if not self.preserve_mtp:
+            assert not any(_is_mtp_key(k) for k in qcfg["layers"])
+            assert not any(_is_mtp_key(k) for k in out_weights)
+            assert "mtp_num_hidden_layers" not in out_cfg
+        else:
+            assert "mtp.layers.0.mlp.up_proj" in qcfg["layers"]
+            assert "language_model.mtp.fc_hidden.weight" in out_weights
+            assert out_cfg.get("mtp_num_hidden_layers") == 1
+
+        ref_qcfg, ref_weights = self._get_canonical_ref(
+            self.preset, self.preserve_mtp, self.include_quantized
+        )
+        assert qcfg == ref_qcfg
+        assert set(out_weights.keys()) == set(ref_weights.keys())
+        for k, ref_arr in ref_weights.items():
+            got_arr = out_weights[k]
+            assert got_arr.shape == ref_arr.shape
+            assert got_arr.dtype == ref_arr.dtype
+            assert bool(mx.array_equal(got_arr, ref_arr).item())
+
+
+StreamingQuantizerStateMachine.TestCase.settings = settings(
+    max_examples=12,
+    stateful_step_count=5,
+    deadline=None,
+)
+TestStreamingQuantizerStateMachine = StreamingQuantizerStateMachine.TestCase

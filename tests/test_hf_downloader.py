@@ -2475,6 +2475,57 @@ class TestGetRecommendedModels:
         assert "ok" in names
         assert "broken" not in names
 
+    @pytest.mark.asyncio
+    async def test_merges_arnavprabhu_checkpoints_and_bypasses_min_downloads(self):
+        """Curated arnavprabhu MLX checkpoints merge with mlx-community regardless of download count."""
+        gomlx_small = _make_mock_model(
+            "arnavprabhu/LFM3-1.7B-GoMLX-W6S",
+            disk_size_bytes=int(1.65 * 1024**3),
+            downloads=12,
+            trending_score=1,
+        )
+        gomlx_too_big = _make_mock_model(
+            "arnavprabhu/Qwen4-35B-A3B-GoMLX-W8S-Q4",
+            disk_size_bytes=int(35.1 * 1024**3),
+            downloads=25,
+            trending_score=2,
+        )
+        community_model = _make_mock_model(
+            "mlx-community/Llama-3.2-3B-4bit",
+            disk_size_bytes=2 * 1024**3,
+            downloads=500,
+            trending_score=10,
+        )
+        community_low_dl = _make_mock_model(
+            "mlx-community/low-downloads",
+            disk_size_bytes=2 * 1024**3,
+            downloads=10,
+            trending_score=1,
+        )
+
+        def fake_list_models(**kwargs):
+            if kwargs.get("author") == "arnavprabhu":
+                return [gomlx_small, gomlx_too_big]
+            return [community_model, community_low_dl]
+
+        with patch("omlx.admin.hf_downloader.HfApi") as mock_api_cls:
+            mock_api = MagicMock()
+            mock_api.list_models.side_effect = fake_list_models
+            mock_api_cls.return_value = mock_api
+
+            result = await HFDownloader.get_recommended_models(
+                max_memory_bytes=16 * 1024**3,
+                model_format="mlx",
+            )
+
+        for category in ("trending", "popular"):
+            repo_ids = [m["repo_id"] for m in result[category]]
+            assert "arnavprabhu/LFM3-1.7B-GoMLX-W6S" in repo_ids
+            assert "mlx-community/Llama-3.2-3B-4bit" in repo_ids
+            assert "arnavprabhu/Qwen4-35B-A3B-GoMLX-W8S-Q4" not in repo_ids
+            assert "mlx-community/low-downloads" not in repo_ids
+
+
 
 # =============================================================================
 # Search Models Tests
@@ -5517,3 +5568,103 @@ class TestFileSelection:
         assert row["gguf_model_id"] == "Qwen3.8-Flash-Next-UD-Q4_K_XL-Q4-PLE8"
         row = DownloadTask(task_id="t", repo_id="o/m", files=["Q-Q8_0.gguf"]).to_dict()
         assert row["gguf_model_id"] == "Q-Q8_0"
+
+
+class TestHFModelInfoRoute:
+    """Route tests for GET /admin/api/hf/model-info."""
+
+    @staticmethod
+    def _make_client():
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from omlx.admin.auth import require_admin
+
+        app = FastAPI()
+        app.include_router(admin_routes.router)
+        app.dependency_overrides[require_admin] = lambda: True
+        return TestClient(app)
+
+    @staticmethod
+    def _mock_hub_response(status_code: int, repo_id: str):
+        resp = MagicMock()
+        resp.status_code = status_code
+        resp.headers = {}
+        resp.url = f"https://huggingface.co/api/models/{repo_id}"
+        return resp
+
+    def test_model_info_returns_403_on_gated_repo(self):
+        from huggingface_hub.utils import GatedRepoError
+
+        repo_id = "meta-llama/Llama-3.1-8B-Instruct"
+        client = self._make_client()
+        err = GatedRepoError("Gated", response=self._mock_hub_response(403, repo_id))
+
+        with (
+            patch.object(admin_routes, "_hf_downloader", None),
+            patch.object(
+                HFDownloader, "get_model_info", new=AsyncMock(side_effect=err)
+            ),
+        ):
+            response = client.get(
+                "/admin/api/hf/model-info", params={"repo_id": repo_id}
+            )
+
+        assert response.status_code == 403
+        detail = response.json()["detail"]
+        assert repo_id in detail
+        assert "token" in detail.lower()
+
+    def test_model_info_returns_404_on_missing_repo(self):
+        from huggingface_hub.utils import RepositoryNotFoundError
+
+        repo_id = "nonexistent/missing-model"
+        client = self._make_client()
+        err = RepositoryNotFoundError(
+            "Not found", response=self._mock_hub_response(404, repo_id)
+        )
+
+        with (
+            patch.object(admin_routes, "_hf_downloader", None),
+            patch.object(
+                HFDownloader, "get_model_info", new=AsyncMock(side_effect=err)
+            ),
+        ):
+            response = client.get(
+                "/admin/api/hf/model-info", params={"repo_id": repo_id}
+            )
+
+        assert response.status_code == 404
+        assert repo_id in response.json()["detail"]
+
+    def test_model_info_forwards_x_hf_token_header(self):
+        repo_id = "meta-llama/Llama-3.1-8B-Instruct"
+        client = self._make_client()
+        payload = {
+            "repo_id": repo_id,
+            "files": [{"name": "config.json", "size": 128}],
+            "tags": [],
+            "layout": "safetensors",
+            "downloads": 10,
+            "likes": 2,
+            "download_all_size": 128,
+        }
+        mock_get = AsyncMock(return_value=payload)
+
+        with (
+            patch.object(admin_routes, "_hf_downloader", None),
+            patch.object(HFDownloader, "get_model_info", new=mock_get),
+        ):
+            response = client.get(
+                "/admin/api/hf/model-info",
+                params={"repo_id": repo_id},
+                headers={"x-hf-token": "hf_secret_token"},
+            )
+
+        assert response.status_code == 200
+        assert response.json() == payload
+        mock_get.assert_awaited_once_with(
+            repo_id=repo_id,
+            local_dir=None,
+            token="hf_secret_token",
+        )
+

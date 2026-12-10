@@ -1,10 +1,17 @@
+import json
 import re
+from collections import Counter
 from html.parser import HTMLParser
 from pathlib import Path
 
+import pytest
+from jinja2 import Environment, FileSystemLoader
+
 ROOT = Path(__file__).parents[1]
 BASE = (ROOT / "omlx_web/templates/base.html").read_text(encoding="utf-8")
+LOGIN = (ROOT / "omlx_web/templates/login.html").read_text(encoding="utf-8")
 THEME = (ROOT / "omlx_web/static/css/theme.css").read_text(encoding="utf-8")
+STATUS = (ROOT / "omlx_web/static/css/status.css").read_text(encoding="utf-8")
 TAILWIND = (ROOT / "omlx_web/static/css/tailwind.css").read_text(encoding="utf-8")
 PAGES = sorted((ROOT / "omlx_web/templates").rglob("*.html")) + sorted(
     (ROOT / "omlx_web/static/js").glob("*.js")
@@ -68,6 +75,105 @@ def test_focus_ring_contrasts_with_login_backgrounds():
     assert _contrast_ratio(dark_ring, dark_control) >= 3
 
 
+def _css_palette_channel(stylesheet: str, selector: str, property_name: str) -> str:
+    rule = re.search(rf"{selector}\s*\{{([^}}]*)\}}", stylesheet, re.DOTALL)
+    assert rule is not None
+    color = re.search(
+        rf"{re.escape(property_name)}:\s*var\(--palette-([a-z0-9-]+)\)",
+        rule.group(1),
+    )
+    assert color is not None
+    return _palette_hex(color.group(1))
+
+
+def _status_fallback_color(selector: str) -> str:
+    rule = re.search(rf"{selector}\s*\{{([^}}]*)\}}", STATUS, re.DOTALL)
+    assert rule is not None
+    color = re.search(
+        r"var\(--[a-z0-9-]+,\s*rgb\(var\(--palette-([a-z0-9-]+)\)\)\)",
+        rule.group(1),
+    )
+    assert color is not None
+    return _palette_hex(color.group(1))
+
+
+def test_default_theme_text_and_accent_tokens_meet_aa_contrast():
+    surfaces = ("--bg-primary", "--bg-secondary", "--bg-tertiary")
+    tokens = (
+        "--text-primary",
+        "--text-secondary",
+        "--text-tertiary",
+        "--text-muted",
+        "--text-danger",
+        "--link-color",
+        "--timeline-accent",
+    )
+    for selector in (r":root", r'\[data-theme="dark"\]'):
+        bg_colors = {s: _css_color(THEME, selector, s) for s in surfaces}
+        for token in tokens:
+            fg = _css_color(THEME, selector, token)
+            for surface_name, bg in bg_colors.items():
+                ratio = _contrast_ratio(fg, bg)
+                assert ratio >= 4.5, (
+                    f"{selector} {token} ({fg}) on {surface_name} ({bg}) = {ratio:.2f}:1"
+                )
+
+
+def test_light_neutral_scale_and_status_fallbacks_meet_aa_contrast():
+    light_surfaces = {
+        s: _css_color(THEME, r":root", s)
+        for s in ("--bg-primary", "--bg-secondary", "--bg-tertiary")
+    }
+    dark_surfaces = {
+        s: _css_color(THEME, r'\[data-theme="dark"\]', s)
+        for s in ("--bg-primary", "--bg-secondary", "--bg-tertiary")
+    }
+
+    for channel in ("--text-scale-300", "--text-scale-400", "--text-scale-500"):
+        fg = _css_palette_channel(THEME, r":root", channel)
+        for surface_name, bg in light_surfaces.items():
+            ratio = _contrast_ratio(fg, bg)
+            assert ratio >= 4.5, (
+                f":root {channel} ({fg}) on {surface_name} ({bg}) = {ratio:.2f}:1"
+            )
+
+    for selector in (r"\.text-green-600", r"\.text-red-500", r"\.hover\\:text-red-500:hover"):
+        fg = _status_fallback_color(selector)
+        for surface_name, bg in light_surfaces.items():
+            ratio = _contrast_ratio(fg, bg)
+            assert ratio >= 4.5, (
+                f"status.css {selector} ({fg}) on {surface_name} ({bg}) = {ratio:.2f}:1"
+            )
+
+    for selector in (
+        r'\[data-theme="dark"\] \.text-green-600',
+        r'\[data-theme="dark"\] \.text-red-500',
+    ):
+        fg = _status_fallback_color(selector)
+        for surface_name, bg in dark_surfaces.items():
+            ratio = _contrast_ratio(fg, bg)
+            assert ratio >= 4.5, (
+                f"status.css {selector} ({fg}) on {surface_name} ({bg}) = {ratio:.2f}:1"
+            )
+
+
+def test_login_dark_text_overrides_use_semantic_tokens():
+    assert "--palette-zinc-500" not in LOGIN
+    assert "--palette-zinc-600" not in LOGIN
+    assert '[data-theme="dark"] .text-neutral-500 { color: var(--text-tertiary) !important; }' in LOGIN
+    assert '[data-theme="dark"] .text-neutral-400 { color: var(--text-muted) !important; }' in LOGIN
+    assert (
+        '[data-theme="dark"] .placeholder-neutral-400::placeholder { color: var(--text-muted) !important; }'
+        in LOGIN
+    )
+    dark_tertiary = _css_color(THEME, r'\[data-theme="dark"\]', "--text-tertiary")
+    dark_muted = _css_color(THEME, r'\[data-theme="dark"\]', "--text-muted")
+    for surface in ("--bg-primary", "--bg-secondary", "--bg-tertiary"):
+        bg = _css_color(THEME, r'\[data-theme="dark"\]', surface)
+        assert _contrast_ratio(dark_tertiary, bg) >= 4.5
+        assert _contrast_ratio(dark_muted, bg) >= 4.5
+
+
 # docs/web-ui-design.md spells out the ramp: caption 10, xs 12, sm 14, base/lg
 # 16/18, xl/2xl 20/24, and it names one arbitrary value — the serving stat
 # figures at `lg:text-[32px]`. Everything else must name a step.
@@ -89,6 +195,11 @@ def test_the_step_below_xs_reaches_the_compiled_stylesheet():
     # `caption` comes from theme.extend.fontSize, so a config change that drops
     # it would silently leave the 10px labels at the browser default.
     assert ".text-caption{font-size:10px}" in TAILWIND
+
+
+def test_minimum_target_size_utilities_reach_the_compiled_stylesheet():
+    assert ".min-w-6{min-width:1.5rem}" in TAILWIND
+    assert ".min-h-6{min-height:1.5rem}" in TAILWIND
 
 
 class _SwallowedTagParser(HTMLParser):
@@ -130,3 +241,445 @@ def test_toggle_controls_expose_their_state():
             f"{page.relative_to(ROOT)} {' '.join(tag.split())}" for tag in tags
         ]
     assert not unexposed, "state is not exposed for:\n" + "\n".join(unexposed)
+
+
+def _render_template(template_name: str) -> str:
+    translations = json.loads(
+        (ROOT / "omlx_web/i18n/en.json").read_text(encoding="utf-8")
+    )
+
+    def _translate(key: str, **kwargs) -> str:
+        value = translations.get(key, key)
+        for placeholder, replacement in kwargs.items():
+            value = value.replace("{" + placeholder + "}", str(replacement))
+        return value
+
+    env = Environment(loader=FileSystemLoader(str(ROOT / "omlx_web/templates")))
+    env.globals["t"] = _translate
+    env.globals["static"] = lambda path: f"/static/{path}"
+    env.globals["custom_theme"] = lambda: {}
+    return env.get_template(template_name).render(
+        lang="en",
+        translations_json=json.dumps(translations),
+        locale_data=translations,
+        version="0.0.0",
+        api_key="",
+        auth_enabled=False,
+        error="",
+        next="/",
+    )
+
+
+class _FormLabelAuditParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.ids: list[str] = []
+        self.labels_for: list[str] = []
+        self.label_depth = 0
+        self.x_for_depth = 0
+        self.x_for_static_ids: list[tuple[int, str, str]] = []
+        self.controls: list[tuple[int, str, dict[str, str], bool]] = []
+
+    def handle_starttag(self, tag, attrs):
+        attr_map = {k: (v or "") for k, v in attrs}
+        line = self.getpos()[0]
+        if tag == "template" and ("x-for" in attr_map):
+            self.x_for_depth += 1
+        elem_id = attr_map.get("id", "").strip()
+        if elem_id:
+            self.ids.append(elem_id)
+            if self.x_for_depth > 0:
+                self.x_for_static_ids.append((line, tag, elem_id))
+        if tag == "label":
+            self.label_depth += 1
+            target = attr_map.get("for", "").strip()
+            if target:
+                self.labels_for.append(target)
+        is_switch = attr_map.get("role") == "switch"
+        is_input = tag == "input" and attr_map.get("type", "text").lower() != "hidden"
+        is_select = tag == "select"
+        is_textarea = tag == "textarea"
+        if is_switch or is_input or is_select or is_textarea:
+            self.controls.append((line, tag, attr_map, self.label_depth > 0))
+
+    def handle_endtag(self, tag):
+        if tag == "label" and self.label_depth > 0:
+            self.label_depth -= 1
+        if tag == "template" and self.x_for_depth > 0:
+            self.x_for_depth -= 1
+
+
+@pytest.mark.parametrize("template_name", ["dashboard.html", "chat.html", "login.html"])
+def test_rendered_controls_have_programmatic_names_and_unique_ids(template_name: str):
+    parser = _FormLabelAuditParser()
+    parser.feed(_render_template(template_name))
+
+    id_counts = Counter(parser.ids)
+    duplicate_ids = sorted(
+        f"{elem_id} ({count}x)" for elem_id, count in id_counts.items() if count > 1
+    )
+    assert not duplicate_ids, (
+        f"{template_name} contains duplicate static IDs:\n" + "\n".join(duplicate_ids)
+    )
+
+    assert not parser.x_for_static_ids, (
+        f"{template_name} defines static IDs inside x-for loops:\n"
+        + "\n".join(
+            f"line {line}: <{tag} id={elem_id!r}>"
+            for line, tag, elem_id in parser.x_for_static_ids
+        )
+    )
+
+    valid_ids = set(id_counts)
+    dangling_for = sorted(set(parser.labels_for) - valid_ids)
+    assert not dangling_for, (
+        f"{template_name} has <label for> without matching id:\n"
+        + "\n".join(dangling_for)
+    )
+
+    label_targets = set(parser.labels_for)
+    unlabeled = []
+    for line, tag, attrs, wrapped_in_label in parser.controls:
+        has_aria_label = bool(
+            attrs.get("aria-label", "").strip()
+            or attrs.get(":aria-label", "").strip()
+            or attrs.get("x-bind:aria-label", "").strip()
+        )
+        labelledby_refs = attrs.get("aria-labelledby", "").split()
+        has_valid_labelledby = bool(labelledby_refs) and all(
+            ref in valid_ids for ref in labelledby_refs
+        )
+        has_label_for = bool(attrs.get("id", "").strip() in label_targets)
+        if not (
+            has_aria_label
+            or has_valid_labelledby
+            or has_label_for
+            or wrapped_in_label
+        ):
+            hint = (
+                attrs.get("x-model")
+                or attrs.get("x-model.number")
+                or attrs.get("name")
+                or attrs.get("role")
+                or ""
+            )
+            unlabeled.append(f"line {line}: <{tag}> ({hint})")
+
+    assert not unlabeled, (
+        f"{template_name} has unlabeled form/switch controls:\n"
+        + "\n".join(unlabeled)
+    )
+
+
+def test_base_defines_global_live_regions_and_announcer():
+    assert ".sr-only{" in TAILWIND
+    assert 'id="omlx-live-polite"' in BASE
+    assert 'role="status" aria-live="polite" aria-atomic="true"' in BASE
+    assert 'id="omlx-live-assertive"' in BASE
+    assert 'role="alert" aria-live="assertive" aria-atomic="true"' in BASE
+    assert "window.omlxAnnounce" in BASE
+
+
+def test_status_banner_macro_wraps_x_show_in_persistent_live_region():
+    ui_macros = (ROOT / "omlx_web/templates/components/ui.html").read_text(
+        encoding="utf-8"
+    )
+    macro = re.search(
+        r"\{% macro status_banner\(.*?\{%- endmacro %\}", ui_macros, re.DOTALL
+    )
+    assert macro is not None
+    body = macro.group(0)
+    assert 'aria-atomic="true"' in body
+    assert "aria-live=" in body
+    assert "role=" in body
+    assert 'x-show="{{ show_expr }}"' in body
+    # Outer wrapper must carry role/aria-live while x-show lives on the inner element.
+    assert body.index("aria-live=") < body.index('x-show="{{ show_expr }}"')
+
+
+def test_status_banners_and_inline_errors_use_persistent_live_regions():
+    expected_banners = {
+        "omlx_web/templates/login.html": ["ui.status_banner('error'"],
+        "omlx_web/templates/dashboard/_settings.html": [
+            "ui.status_banner('subKeyError'",
+            "ui.status_banner('saveSuccess'",
+            "ui.status_banner('saveError'",
+            "ui.status_banner('restartServer.message'",
+            "ui.status_banner('splashPath.error'",
+            "ui.status_banner('splashOptionsError'",
+            "ui.status_banner('transformersError'",
+            "ui.status_banner('webSearchTest.message'",
+            "ui.status_banner('customThemeJsonError'",
+            "ui.status_banner('customThemeSaved'",
+            "ui.status_banner('customThemeError'",
+            "ui.status_banner('!customThemeInputsValid'",
+        ],
+        "omlx_web/templates/dashboard/_models.html": [
+            "ui.status_banner('hfError'",
+            "ui.status_banner('hfSuccess'",
+            "ui.status_banner('msError'",
+            "ui.status_banner('msSuccess'",
+            "ui.status_banner('oqError'",
+            "ui.status_banner('oqSuccess'",
+            "ui.status_banner('uploadError'",
+            "ui.status_banner('uploadSuccess'",
+        ],
+        "omlx_web/templates/dashboard/_modal_settings_apply.html": [
+            'ui.status_banner("settingsApply.phase === \'error\'"',
+        ],
+        "omlx_web/templates/dashboard/_modal_model_settings.html": [
+            "ui.status_banner('profileError'",
+        ],
+        "omlx_web/templates/dashboard/_bench.html": ["ui.status_banner('benchError'"],
+        "omlx_web/templates/dashboard/_bench_context.html": [
+            "ui.status_banner('ctxBenchError'"
+        ],
+        "omlx_web/templates/dashboard/_bench_accuracy.html": [
+            "ui.status_banner('accError'"
+        ],
+    }
+    for rel_path, snippets in expected_banners.items():
+        source = (ROOT / rel_path).read_text(encoding="utf-8")
+        for snippet in snippets:
+            assert snippet in source, f"{rel_path} missing {snippet}"
+
+
+def test_cluster_toasts_use_region_without_duplicate_live_roles():
+    cluster_html = (ROOT / "omlx_web/templates/dashboard/_cluster.html").read_text(
+        encoding="utf-8"
+    )
+    assert "data-cluster-toasts" not in cluster_html
+
+    base_html = (ROOT / "omlx_web/templates/base.html").read_text(encoding="utf-8")
+    toast_block = re.search(
+        r"<div[^>]*id=\"omlx-toast-stack\"[^>]*>",
+        base_html,
+        re.DOTALL,
+    )
+    assert toast_block is not None
+    block = toast_block.group(0)
+    assert 'role="region"' in block
+    assert "aria-label=" in block
+    assert 'role="status"' not in block
+    assert 'role="alert"' not in block
+    assert "aria-live=" not in block
+
+    cluster_js = (ROOT / "omlx_web/static/js/cluster.js").read_text(encoding="utf-8")
+    assert "window.omlxAnnounce(message, type === 'error' ? 'assertive' : 'polite')" in cluster_js
+    assert cluster_js.count("window.omlxAnnounce(window.t('cluster.common.copied'), 'polite')") >= 2
+
+
+def test_benchmark_progress_bars_and_milestones():
+    class _ProgressBarParser(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.bars = []
+
+        def handle_starttag(self, tag, attrs):
+            attr_map = dict(attrs)
+            if attr_map.get("role") == "progressbar":
+                self.bars.append(attr_map)
+
+    for rel_path in (
+        "omlx_web/templates/dashboard/_bench.html",
+        "omlx_web/templates/dashboard/_bench_context.html",
+        "omlx_web/templates/dashboard/_bench_accuracy.html",
+    ):
+        parser = _ProgressBarParser()
+        parser.feed((ROOT / rel_path).read_text(encoding="utf-8"))
+        assert parser.bars, f"{rel_path} missing role=progressbar"
+        attrs = parser.bars[0]
+        assert attrs.get("aria-valuemin") == "0"
+        assert attrs.get("aria-valuemax") == "100"
+        assert ":aria-valuenow" in attrs
+        assert "aria-label" in attrs
+
+    dashboard_js = (ROOT / "omlx_web/static/js/dashboard.js").read_text(encoding="utf-8")
+    for key in (
+        "bench.progress.starting",
+        "bench.progress.completed",
+        "bench.progress.cancelled",
+        "ctx_bench.progress.starting",
+        "ctx_bench.progress.completed",
+        "ctx_bench.progress.cancelled",
+        "acc_bench.progress.starting",
+        "acc_bench.progress.completed",
+        "acc_bench.progress.cancelled",
+        "cluster.common.copied",
+    ):
+        assert f"window.omlxAnnounce(window.t('{key}'), 'polite')" in dashboard_js
+
+
+def test_chat_streaming_and_warnings_expose_status_semantics():
+    chat_html = (ROOT / "omlx_web/templates/chat.html").read_text(encoding="utf-8")
+    assert 'id="messagesContainer"' in chat_html
+    assert 'role="log" aria-live="off"' in chat_html
+    assert re.search(
+        r'x-ref="streamingOutput"[^>]*aria-live="off"', chat_html, re.DOTALL
+    )
+    assert re.search(
+        r'<div role="alert" aria-live="assertive" aria-atomic="true">\s*<div x-show="msg\._web && !msg\._web\.ok"',
+        chat_html,
+    )
+    assert re.search(
+        r'<div role="status" aria-live="polite" aria-atomic="true">\s*<div x-show="uploadImages\.length >= 12"',
+        chat_html,
+    )
+    assert "window.omlxAnnounce(window.t('chat.status.starting'), 'polite')" in chat_html
+    assert "window.omlxAnnounce(window.t('chat.status.completed'), 'polite')" in chat_html
+    assert "window.omlxAnnounce(window.t('chat.status.stopped'), 'polite')" in chat_html
+    assert "window.omlxAnnounce(error.message || 'Error', 'assertive')" in chat_html
+    assert "window.omlxAnnounce(window.t('cluster.common.copied'), 'polite')" in chat_html
+
+
+def test_replace_icon_hides_decorative_lucide_svgs():
+    fn = re.search(
+        r"function replaceIcon\(el\)\s*\{(.*?)function processAll\b",
+        BASE,
+        re.DOTALL,
+    )
+    assert fn is not None, "replaceIcon(el) not found in base.html"
+    body = fn.group(1)
+    for attr in ("aria-label", ":aria-label", "aria-labelledby", ":aria-labelledby"):
+        assert attr in body, f"replaceIcon must check {attr} before hiding SVG"
+    assert "role" in body and "'img'" in body
+    assert "setAttribute('aria-hidden', 'true')" in body
+    assert "setAttribute('focusable', 'false')" in body
+
+
+def test_icon_button_macro_exists_and_requires_accessible_name():
+    ui_macros = (ROOT / "omlx_web/templates/components/ui.html").read_text(
+        encoding="utf-8"
+    )
+    macro = re.search(
+        r"\{%-?\s*macro\s+icon_button\((.*?)\)\s*-?%\}(.*?)\{%-?\s*endmacro\s*-?%\}",
+        ui_macros,
+        re.DOTALL,
+    )
+    assert macro is not None, "ui.icon_button macro not found in components/ui.html"
+    body = macro.group(2)
+    assert 'type="button"' in body
+    assert "aria_label" in body and "aria_label_expr" in body
+    assert 'aria-hidden="true"' in body
+    assert "data-lucide=" in body
+
+
+class _IconButtonAndSvgParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.in_script = False
+        self.in_style = False
+        self.button_stack = []
+        self.buttons = []
+        self.svgs = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "script":
+            self.in_script = True
+            return
+        if tag == "style":
+            self.in_style = True
+            return
+        if self.in_script or self.in_style:
+            return
+        attr_dict = dict(attrs)
+        if tag == "svg":
+            self.svgs.append((self.getpos()[0], attr_dict))
+        if tag == "button":
+            self.button_stack.append(
+                {
+                    "line": self.getpos()[0],
+                    "attrs": attr_dict,
+                    "text": [],
+                    "has_x_text": "x-text" in attr_dict,
+                    "has_icon": False,
+                    "has_jinja_expr": False,
+                }
+            )
+        elif self.button_stack:
+            current = self.button_stack[-1]
+            if "x-text" in attr_dict:
+                current["has_x_text"] = True
+            if tag in ("svg", "i") or "data-lucide" in attr_dict:
+                current["has_icon"] = True
+
+    def handle_data(self, data):
+        if self.in_script or self.in_style or not self.button_stack:
+            return
+        cleaned = re.sub(r"\{#.*?#\}", "", data, flags=re.DOTALL)
+        if "{{" in cleaned:
+            self.button_stack[-1]["has_jinja_expr"] = True
+        cleaned = re.sub(r"\{%.*?%\}", "", cleaned, flags=re.DOTALL)
+        if cleaned.strip():
+            self.button_stack[-1]["text"].append(cleaned.strip())
+
+    def handle_endtag(self, tag):
+        if tag == "script":
+            self.in_script = False
+            return
+        if tag == "style":
+            self.in_style = False
+            return
+        if self.in_script or self.in_style:
+            return
+        if tag == "button" and self.button_stack:
+            self.buttons.append(self.button_stack.pop())
+
+
+ARIA_NAME_ATTRS = frozenset(
+    {
+        "aria-label",
+        ":aria-label",
+        "x-bind:aria-label",
+        "aria-labelledby",
+        ":aria-labelledby",
+    }
+)
+
+
+def test_icon_only_buttons_have_explicit_aria_labels():
+    unnamed = []
+    for page in PAGES:
+        if page.suffix != ".html" or page.name == "ui.html":
+            continue
+        parser = _IconButtonAndSvgParser()
+        parser.feed(page.read_text(encoding="utf-8"))
+        for button in parser.buttons:
+            if not button["has_icon"]:
+                continue
+            has_visible_text = (
+                bool(button["text"])
+                or button["has_x_text"]
+                or button["has_jinja_expr"]
+            )
+            has_aria_name = any(attr in button["attrs"] for attr in ARIA_NAME_ATTRS)
+            if not has_visible_text and not has_aria_name:
+                unnamed.append(f"{page.relative_to(ROOT)}:{button['line']}")
+    assert not unnamed, (
+        "icon-only buttons must declare aria-label / :aria-label / aria-labelledby:\n"
+        + "\n".join(unnamed)
+    )
+
+
+def test_decorative_inline_svgs_are_hidden_from_assistive_tech():
+    unhidden = []
+    for page in PAGES:
+        if page.suffix != ".html":
+            continue
+        parser = _IconButtonAndSvgParser()
+        parser.feed(page.read_text(encoding="utf-8"))
+        for line, attrs in parser.svgs:
+            is_informative = attrs.get("role") == "img" or any(
+                attr in attrs for attr in ARIA_NAME_ATTRS
+            )
+            if is_informative:
+                continue
+            if (
+                attrs.get("aria-hidden") != "true"
+                or attrs.get("focusable") != "false"
+            ):
+                unhidden.append(f"{page.relative_to(ROOT)}:{line}")
+    assert not unhidden, (
+        "decorative inline <svg> elements must set aria-hidden='true' and focusable='false':\n"
+        + "\n".join(unhidden)
+    )

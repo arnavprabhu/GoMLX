@@ -9,7 +9,7 @@ providing non-blocking output collection with intelligent aggregation.
 
 import asyncio
 from dataclasses import dataclass, replace
-from typing import List, Optional
+from typing import Optional
 
 from .request import RequestOutput
 
@@ -158,6 +158,9 @@ class RequestOutputCollector:
             error=new.error or existing.error,
             error_code=new.error_code or existing.error_code,
             error_metadata=new.error_metadata or existing.error_metadata,
+            matched_stop_sequence=(
+                new.matched_stop_sequence or existing.matched_stop_sequence
+            ),
         )
 
     def clear(self) -> None:
