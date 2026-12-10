@@ -21,7 +21,7 @@ from omlx_cuda_helper.families.qwen4_exp.layers import (  # noqa: E402
     MoE,
 )
 from omlx_cuda_helper.families.qwen4_exp.ops import Weights  # noqa: E402
-from omlx_cuda_helper.families.qwen4_exp.stage import load_stage  # noqa: E402
+from omlx_cuda_helper.families.qwen4_exp.stage import Stage as load_stage  # noqa: E402
 
 # Recorded by tests/fixtures/record_prefill_contract.py in the oMLX tree.
 FIXTURE = Path(__file__).parents[3] / "tests/fixtures/prefill_contract/qwen4_exp"

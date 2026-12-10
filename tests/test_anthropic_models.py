@@ -121,6 +121,14 @@ class TestContentBlocks:
 
         assert isinstance(block.content, list)
 
+    def test_content_block_tool_result_omitted_content_defaults_empty(self):
+        """Test tool result omitting content defaults to empty string."""
+        block = ContentBlockToolResult(tool_use_id="toolu_empty")
+
+        assert block.type == "tool_result"
+        assert block.tool_use_id == "toolu_empty"
+        assert block.content == ""
+
     def test_content_block_document_pdf(self):
         """Test creating document content block for PDF."""
         block = ContentBlockDocument(
@@ -371,6 +379,30 @@ class TestAnthropicTool:
         """Tool without input_schema or type is invalid."""
         with pytest.raises(ValidationError):
             AnthropicTool(name="broken")
+
+    def test_server_side_mcp_toolset_without_name(self):
+        """Server-side mcp_toolset validates without name or input_schema."""
+        tool = AnthropicTool(type="mcp_toolset", mcp_server_name="filesystem")
+
+        assert tool.type == "mcp_toolset"
+        assert tool.name is None
+        assert tool.input_schema is None
+
+    @pytest.mark.parametrize("name", [None, "", "   "])
+    def test_user_tool_rejects_missing_or_empty_name(self, name):
+        """User-defined tools with input_schema still require a non-empty name."""
+        kwargs = {"input_schema": {"type": "object"}}
+        if name is not None:
+            kwargs["name"] = name
+        with pytest.raises(ValidationError):
+            AnthropicTool(**kwargs)
+
+    def test_custom_type_tool_requires_schema_and_name(self):
+        """Explicit type='custom' tools require both input_schema and name."""
+        with pytest.raises(ValidationError):
+            AnthropicTool(type="custom", name="broken")
+        with pytest.raises(ValidationError):
+            AnthropicTool(type="custom", input_schema={"type": "object"})
 
     def test_tool_with_only_input_schema_still_works(self):
         """Regression: existing user-defined tool form still validates."""

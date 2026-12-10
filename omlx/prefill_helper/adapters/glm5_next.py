@@ -10,8 +10,6 @@ cache of each kind in the stage, so both Macs build them from their own layers.
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -22,11 +20,15 @@ from mlx_vlm.models.base import create_attention_mask, create_ssm_mask
 from ...patches.mlx_lm_mtp import prompt_priming
 from ...patches.moe_gate_up_fusion import apply_moe_gate_up_fusion
 from ...utils.layer_pipeline import LayerPipeline
-from ...utils.model_loading import (
-    expand_per_layer_quant_keys,
-    maybe_apply_pre_load_patches,
+from ...utils.model_loading import maybe_apply_pre_load_patches
+from ..adapter import (
+    Arrays,
+    Capture,
+    HostArrays,
+    StageAdapter,
+    expanded_vlm_load_config,
+    language_tensor,
 )
-from ..adapter import Arrays, Capture, HostArrays, StageAdapter, language_tensor
 
 
 def _layers(lm: Any) -> list:
@@ -124,30 +126,12 @@ class Glm5NextAdapter(StageAdapter):
         if "mtp" in lm:
             del lm["mtp"]
 
-    @contextmanager
-    def use_first(self, lm: Any, k: int):
-        layers = _layers(lm)
-        lm.model.layers = layers[:k]
-        try:
-            yield
-        finally:
-            lm.model.layers = layers
-
     def load_first(self, path: str, k: int, a8_min_tokens: int | None = None) -> Any:
         maybe_apply_pre_load_patches(path, None, for_vlm=True)
-        load_config = vlm_utils.load_config
-
-        def expanded(model_path: Any, **kwargs: Any) -> dict:
-            # The server's loader adds the same per-module quantization keys.
-            return expand_per_layer_quant_keys(load_config(model_path, **kwargs))
-
-        vlm_utils.load_config = expanded
-        try:
+        with expanded_vlm_load_config():
             # Layers past the cut have no weights here; they are dropped
             # before anything is evaluated.
             model = vlm_utils.load_model(Path(path), lazy=True, strict=False)
-        finally:
-            vlm_utils.load_config = load_config
         lm = model.language_model
         self.keep_first(lm, k)
         apply_moe_gate_up_fusion(lm)
@@ -185,17 +169,14 @@ class Glm5NextAdapter(StageAdapter):
         mx.eval(h, list(state.values()), list(capture.out.values()) if capture else [])
         return {"h": h}, state
 
-    def run_rest(
+    def _run_rest(
         self,
-        prefill: Callable[..., Any],
         lm: Any,
         cache: list,
         tokens: mx.array,
         k: int,
         boundary: Arrays,
-        state: Arrays,
-        capture: Capture | None = None,
-        **kwargs: Any,
+        capture: Capture | None,
     ) -> Any:
         h = _run_layers(boundary["h"], _layers(lm)[k:], cache[k:], k, capture)
         if not prompt_priming.capture_eligible(lm, cache):
@@ -225,6 +206,3 @@ class Glm5NextAdapter(StageAdapter):
                 state[f"{i}.conv"], state[f"{i}.rec"] = item[0], item[1]
         mx.eval(list(state.values()))
         return state
-
-    def load_prefix(self, cache: list, state: Arrays) -> None:
-        self.apply_state(cache, len(cache), state)

@@ -979,6 +979,7 @@ class TestStreamLifecycleProtocolFraming:
     async def test_slow_anthropic_json_keepalive_emits_anthropic_error_envelope(
         self, monkeypatch, exc, expected_error_type
     ):
+        monkeypatch.setattr(server, "_json_keepalive_mode", lambda: "space")
         monkeypatch.setattr(server, "_JSON_KEEPALIVE_GRACE_S", 0.01)
 
         class _AnthropicRequest:
