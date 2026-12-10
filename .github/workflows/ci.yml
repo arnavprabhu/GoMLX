@@ -30,8 +30,8 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install static analysis tools
-        run: python -m pip install --upgrade pip && python -m pip install "ruff>=0.1.0" "mypy>=1.0.0"
+      - name: Install static analysis and test tools
+        run: python -m pip install --upgrade pip && python -m pip install "ruff>=0.1.0" "mypy>=1.0.0" "pytest>=7.0.0,<9.2"
 
       - name: Run governance guardrails
         env:
@@ -50,6 +50,38 @@ jobs:
             --base "$BASE_REF" \
             --head HEAD \
             --summary-file "$GITHUB_STEP_SUMMARY"
+
+      - name: Run governance guardrail tests
+        run: python -m pytest -o addopts="" --noconftest -v tests/test_governance_guardrails.py
+
+      - name: Verify property bug catalog coverage (AST)
+        run: python tests/property/test_catalog_coverage.py --ast
+
+  web-ui:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Node 22 LTS
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "22"
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Install i18n gate test dependencies
+        run: python -m pip install --upgrade pip && python -m pip install "pytest>=7.0.0,<9.2" "fastapi>=0.108.0" "jinja2>=3.1.6"
+
+      - name: Run i18n coverage gate
+        run: python -m pytest -o addopts="" --noconftest -v apps/omlx-web/tests/test_i18n_coverage_gate.py
+
+      - name: Run web UI script tests
+        working-directory: apps/omlx-web/tests
+        run: node --test
 
   lint:
     runs-on: ubuntu-latest
@@ -121,19 +153,12 @@ jobs:
       - name: Warm the Harmony vocab cache
         run: python -c "from openai_harmony import load_harmony_encoding; load_harmony_encoding('HarmonyGptOss')"
 
-      - name: Verify property bug catalog coverage
-        run: python -m pytest tests/property/test_catalog_coverage.py
-
       - name: Run unit tests
         run: >-
           python -m pytest
           -m "not slow and not integration"
           -n 3 --dist loadgroup --no-loadscope-reorder
           --durations=50 --junitxml=test-results.xml
-
-      - name: Run web UI script tests
-        working-directory: apps/omlx-web/tests
-        run: node --test
 
       # The server must import and start without the apps.
       - name: Check the API-only server without apps

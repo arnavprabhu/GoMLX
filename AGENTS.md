@@ -47,6 +47,8 @@ Every change in GoMLX should advance four core engineering priorities:
 - `python -m pytest tests/test_<area>.py` runs the tests for the code you changed. Run those first, then `python -m pytest tests/formal/`, `python -m pytest tests/property/`, and `python -m pytest`. The default run skips tests marked `slow` and `integration`. Full verification requires the `test` group (`pytest-asyncio`, `hypothesis`, `z3-solver`), optional `mcp`, and the `--no-deps` grammar pins (installed by `make dev-no-kernels` or the CI commands above).
 - `make lint`, `make format-check`, and `make typecheck` run the diff-scoped Ruff, Black, and Mypy checks enforced by CI (checking newly added Python files in full and modified lines in existing files). Pass `FILES="path/to/file.py"` to check specific files in full.
 - `make web` rebuilds the web UI CSS and normalizes the translation files. Run it after you edit a template, JavaScript or `apps/omlx-web/omlx_web/i18n/en.json`.
+- `make test-web` runs the web UI JavaScript tests (`node --test` in `apps/omlx-web/tests`).
+- `make check-guardrails` runs the PR governance guardrail checks locally (same checker used by CI).
 - `make app` builds the macOS app. Run it when you change `apps/omlx-mac/`.
 
 ## Layout
