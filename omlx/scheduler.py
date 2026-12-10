@@ -3408,8 +3408,6 @@ class Scheduler:
                     try:
                         if hasattr(model.config, "model_dump"):
                             model_config = model.config.model_dump()
-                        elif hasattr(model.config, "dict"):
-                            model_config = model.config.dict()
                         elif isinstance(model.config, dict):
                             model_config = model.config
                         else:
