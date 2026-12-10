@@ -10,8 +10,6 @@ the routes use either through :func:`launcher.for_node`.
 from __future__ import annotations
 
 import errno
-import hashlib
-import hmac
 import ipaddress
 import json
 import os
@@ -79,17 +77,6 @@ class AgentTarget:
         if ":" in self.address:
             return f"[{self.address}]:{self.control_port}"
         return f"{self.address}:{self.control_port}"
-
-
-def _control_key(cluster_key: bytes) -> bytes:
-    return hmac.new(cluster_key, b"omlx-prefill-control-v1", hashlib.sha256).digest()
-
-
-def _data_token(cluster_key: bytes, session: bytes) -> bytes:
-    digest = hmac.new(
-        cluster_key, b"omlx-prefill-data-v1\0" + session, hashlib.sha256
-    ).hexdigest()
-    return digest.encode()
 
 
 def _identity(address: str, port: int) -> dict[str, Any] | None:
@@ -265,7 +252,7 @@ def _connect_once(target: AgentTarget, timeout: float) -> socket.socket:
                 "node_id": get_node_identity().node_id,
             },
         )
-        wire.authenticate(sock, _control_key(target.key), server=False)
+        wire.authenticate(sock, wire.control_key(target.key), server=False)
         hello, _ = wire.recv(sock)
         if hello.get("op") != "hello" or hello.get("node_id") != target.node_id:
             raise wire.ProtocolError("unexpected helper greeting")
@@ -522,7 +509,7 @@ def launch(
             sock,
             int(ready["port"]),
             dict(ready.get("hello") or {}),
-            _data_token(target.key, session),
+            wire.data_token(target.key, session),
         )
     except BaseException:
         sock.close()

@@ -1550,6 +1550,22 @@ class TestStreamingHelpers:
             assert plan.boost_map[f"model.layers.7.self_attn.{proj}"]["bits"] == 4
         assert "model.layers.2.self_attn.q_proj" not in plan.boost_map
 
+    @pytest.mark.parametrize(
+        "global_layer_type",
+        ["full_attention", "indexed_attention", "qwen_sparse_attention"],
+    )
+    def test_global_attention_layers_matches_all_global_layer_types(
+        self, global_layer_type
+    ):
+        from omlx.oq import _global_attention_layers
+
+        layer_types = (["linear_attention"] * 3 + [global_layer_type]) * 2
+        assert _global_attention_layers({"layer_types": layer_types}) == {3, 7}
+        assert _global_attention_layers(
+            {"text_config": {"layer_types": layer_types}}
+        ) == {3, 7}
+        assert _global_attention_layers({"layer_types": [global_layer_type] * 4}) == set()
+
     @pytest.mark.parametrize("level,target,cap", [(3, 3.6, 3.8), (4, 4.7, 4.8)])
     def test_mtp_head_does_not_move_the_backbone_plan(self, level, target, cap):
         backbone = {"lm_head": (2048, 1024)}
