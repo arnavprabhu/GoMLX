@@ -236,3 +236,161 @@ def test_toggle_controls_expose_their_state():
             f"{page.relative_to(ROOT)} {' '.join(tag.split())}" for tag in tags
         ]
     assert not unexposed, "state is not exposed for:\n" + "\n".join(unexposed)
+
+
+def test_base_defines_global_live_regions_and_announcer():
+    assert ".sr-only{" in TAILWIND
+    assert 'id="omlx-live-polite"' in BASE
+    assert 'role="status" aria-live="polite" aria-atomic="true"' in BASE
+    assert 'id="omlx-live-assertive"' in BASE
+    assert 'role="alert" aria-live="assertive" aria-atomic="true"' in BASE
+    assert "window.omlxAnnounce" in BASE
+
+
+def test_status_banner_macro_wraps_x_show_in_persistent_live_region():
+    ui_macros = (ROOT / "omlx_web/templates/components/ui.html").read_text(
+        encoding="utf-8"
+    )
+    macro = re.search(
+        r"\{% macro status_banner\(.*?\{%- endmacro %\}", ui_macros, re.DOTALL
+    )
+    assert macro is not None
+    body = macro.group(0)
+    assert 'aria-atomic="true"' in body
+    assert "aria-live=" in body
+    assert "role=" in body
+    assert 'x-show="{{ show_expr }}"' in body
+    # Outer wrapper must carry role/aria-live while x-show lives on the inner element.
+    assert body.index("aria-live=") < body.index('x-show="{{ show_expr }}"')
+
+
+def test_status_banners_and_inline_errors_use_persistent_live_regions():
+    expected_banners = {
+        "omlx_web/templates/login.html": ["ui.status_banner('error'"],
+        "omlx_web/templates/dashboard/_settings.html": [
+            "ui.status_banner('subKeyError'",
+            "ui.status_banner('saveSuccess'",
+            "ui.status_banner('saveError'",
+            "ui.status_banner('restartServer.message'",
+            "ui.status_banner('splashPath.error'",
+            "ui.status_banner('splashOptionsError'",
+            "ui.status_banner('transformersError'",
+            "ui.status_banner('webSearchTest.message'",
+            "ui.status_banner('customThemeJsonError'",
+            "ui.status_banner('customThemeSaved'",
+            "ui.status_banner('customThemeError'",
+            "ui.status_banner('!customThemeInputsValid'",
+        ],
+        "omlx_web/templates/dashboard/_models.html": [
+            "ui.status_banner('hfError'",
+            "ui.status_banner('hfSuccess'",
+            "ui.status_banner('msError'",
+            "ui.status_banner('msSuccess'",
+            "ui.status_banner('oqError'",
+            "ui.status_banner('oqSuccess'",
+            "ui.status_banner('uploadError'",
+            "ui.status_banner('uploadSuccess'",
+        ],
+        "omlx_web/templates/dashboard/_modal_settings_apply.html": [
+            'ui.status_banner("settingsApply.phase === \'error\'"',
+        ],
+        "omlx_web/templates/dashboard/_modal_model_settings.html": [
+            "ui.status_banner('profileError'",
+        ],
+        "omlx_web/templates/dashboard/_bench.html": ["ui.status_banner('benchError'"],
+        "omlx_web/templates/dashboard/_bench_context.html": [
+            "ui.status_banner('ctxBenchError'"
+        ],
+        "omlx_web/templates/dashboard/_bench_accuracy.html": [
+            "ui.status_banner('accError'"
+        ],
+    }
+    for rel_path, snippets in expected_banners.items():
+        source = (ROOT / rel_path).read_text(encoding="utf-8")
+        for snippet in snippets:
+            assert snippet in source, f"{rel_path} missing {snippet}"
+
+
+def test_cluster_toasts_use_region_without_duplicate_live_roles():
+    cluster_html = (ROOT / "omlx_web/templates/dashboard/_cluster.html").read_text(
+        encoding="utf-8"
+    )
+    toast_block = re.search(
+        r"<div[^>]*data-cluster-toasts[^>]*>.*?</template>\s*</div>",
+        cluster_html,
+        re.DOTALL,
+    )
+    assert toast_block is not None
+    block = toast_block.group(0)
+    assert 'role="region"' in block
+    assert "aria-label=" in block
+    assert 'role="status"' not in block
+    assert 'role="alert"' not in block
+    assert "aria-live=" not in block
+
+    cluster_js = (ROOT / "omlx_web/static/js/cluster.js").read_text(encoding="utf-8")
+    assert "window.omlxAnnounce(message, type === 'error' ? 'assertive' : 'polite')" in cluster_js
+    assert cluster_js.count("window.omlxAnnounce(window.t('cluster.common.copied'), 'polite')") >= 2
+
+
+def test_benchmark_progress_bars_and_milestones():
+    class _ProgressBarParser(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.bars = []
+
+        def handle_starttag(self, tag, attrs):
+            attr_map = dict(attrs)
+            if attr_map.get("role") == "progressbar":
+                self.bars.append(attr_map)
+
+    for rel_path in (
+        "omlx_web/templates/dashboard/_bench.html",
+        "omlx_web/templates/dashboard/_bench_context.html",
+        "omlx_web/templates/dashboard/_bench_accuracy.html",
+    ):
+        parser = _ProgressBarParser()
+        parser.feed((ROOT / rel_path).read_text(encoding="utf-8"))
+        assert parser.bars, f"{rel_path} missing role=progressbar"
+        attrs = parser.bars[0]
+        assert attrs.get("aria-valuemin") == "0"
+        assert attrs.get("aria-valuemax") == "100"
+        assert ":aria-valuenow" in attrs
+        assert "aria-label" in attrs
+
+    dashboard_js = (ROOT / "omlx_web/static/js/dashboard.js").read_text(encoding="utf-8")
+    for key in (
+        "bench.progress.starting",
+        "bench.progress.completed",
+        "bench.progress.cancelled",
+        "ctx_bench.progress.starting",
+        "ctx_bench.progress.completed",
+        "ctx_bench.progress.cancelled",
+        "acc_bench.progress.starting",
+        "acc_bench.progress.completed",
+        "acc_bench.progress.cancelled",
+        "cluster.common.copied",
+    ):
+        assert f"window.omlxAnnounce(window.t('{key}'), 'polite')" in dashboard_js
+
+
+def test_chat_streaming_and_warnings_expose_status_semantics():
+    chat_html = (ROOT / "omlx_web/templates/chat.html").read_text(encoding="utf-8")
+    assert 'id="messagesContainer"' in chat_html
+    assert 'role="log" aria-live="off"' in chat_html
+    assert re.search(
+        r'x-ref="streamingOutput"[^>]*aria-live="off"', chat_html, re.DOTALL
+    )
+    assert re.search(
+        r'<div role="alert" aria-live="assertive" aria-atomic="true">\s*<div x-show="msg\._web && !msg\._web\.ok"',
+        chat_html,
+    )
+    assert re.search(
+        r'<div role="status" aria-live="polite" aria-atomic="true">\s*<div x-show="uploadImages\.length >= 12"',
+        chat_html,
+    )
+    assert "window.omlxAnnounce(window.t('chat.status.starting'), 'polite')" in chat_html
+    assert "window.omlxAnnounce(window.t('chat.status.completed'), 'polite')" in chat_html
+    assert "window.omlxAnnounce(window.t('chat.status.stopped'), 'polite')" in chat_html
+    assert "window.omlxAnnounce(error.message || 'Error', 'assertive')" in chat_html
+    assert "window.omlxAnnounce(window.t('cluster.common.copied'), 'polite')" in chat_html
