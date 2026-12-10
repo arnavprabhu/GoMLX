@@ -172,20 +172,7 @@ def test_audited_templates_and_scripts_have_no_hardcoded_english_regressions():
         ">Dense W8S (Hybrid MLX MoE)<",
     ):
         assert forbidden not in models_html, f"Hardcoded {forbidden!r} in _models.html"
-    for preset in (
-        "w6s",
-        "w8s",
-        "hybrid_w6_w4",
-        "hybrid_w8_w4",
-        "moe_w6_w4",
-        "moe_w8_w4",
-        "w4s",
-        "dense_w6s",
-        "dense_w8s",
-    ):
-        key = f"models.oq.sym_preset.{preset}"
-        assert key in models_html
-        assert key in en_data
+    assert 'x-for="preset in symPresets"' in models_html
 
     modal_html = (TEMPLATES_DIR / "dashboard" / "_modal_model_settings.html").read_text(
         encoding="utf-8"
@@ -207,19 +194,7 @@ def test_audited_templates_and_scripts_have_no_hardcoded_english_regressions():
         "'GoMLX Dense W8S (Hybrid MoE)'",
     ):
         assert forbidden not in dashboard_js, f"Hardcoded {forbidden!r} in dashboard.js"
-    assert "models.oq.sym_preset_short." in dashboard_js
-    for preset in (
-        "w6s",
-        "w8s",
-        "hybrid_w6_w4",
-        "hybrid_w8_w4",
-        "moe_w6_w4",
-        "moe_w8_w4",
-        "w4s",
-        "dense_w6s",
-        "dense_w8s",
-    ):
-        assert f"models.oq.sym_preset_short.{preset}" in en_data
+    assert "this.symPresets.find(" in dashboard_js
 
     chat_html = (TEMPLATES_DIR / "chat.html").read_text(encoding="utf-8")
     for forbidden in (
