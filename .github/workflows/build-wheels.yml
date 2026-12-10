@@ -144,6 +144,8 @@ jobs:
       - name: Attach wheels and checksums to the release
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          TARGET_REPO: ${{ github.repository }}
         run: |
-          gh release upload "${{ github.event.release.tag_name }}" dist/*.whl dist/SHA256SUMS \
-            --repo "${{ github.repository }}" --clobber
+          gh release upload "$RELEASE_TAG" dist/*.whl dist/SHA256SUMS \
+            --repo "$TARGET_REPO" --clobber
