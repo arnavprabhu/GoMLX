@@ -16548,6 +16548,8 @@ class Scheduler:
                         request.request_id,
                         e,
                     )
+                    aborted_mid = True
+                    break
         if aborted_mid or self._pending_abort_ids:
             logger.info(
                 "Memory requeue aborted mid-store (%d stored before abort); "
