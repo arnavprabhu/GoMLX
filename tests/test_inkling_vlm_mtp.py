@@ -2115,7 +2115,7 @@ def test_inkling2_lone_verify_rows_have_the_bits_of_their_decode_steps(
         )
         assert mx.array_equal(block[:, :, pos : pos + 1], step)
     shared = "flash_verify_window_rows_part" if window else "flash_verify_rows_part"
-    assert shared in kernels._decode_parts
+    assert f"omlx_inkling2_{shared}" in kernels._KERNELS
 
 
 @pytest.mark.parametrize("heads, length", [(6, 8), (16, 16)])
@@ -2155,9 +2155,9 @@ def test_inkling2_affine8_verify_rows_have_the_bits_of_their_decode_steps(
         left_padding=mx.array(pads, dtype=mx.int32),
         tails=tails,
     )
-    nax = dim == 128 and heads == 6 and kernels.is_nax_available()
+    nax = dim == 128 and heads == 6 and kernels.nax_available()
     shared = "flash_decode_part_q8_nax" if nax else "flash_verify_rows_part_q8"
-    assert shared in kernels._decode_parts
+    assert f"omlx_inkling2_{shared}" in kernels._KERNELS
     for row, (pad, tail) in enumerate(zip(pads, tails)):
         rows = slice(row, row + 1)
         for pos in range(length):

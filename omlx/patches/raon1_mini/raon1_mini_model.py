@@ -29,6 +29,10 @@
 
 import mlx.core as mx
 
+from omlx.patches._shared_metal import get_or_compile_kernel
+
+_KERNELS: dict[str, object] = {}
+
 
 def cached_array(module, name, make):
     """Per-module derived constant, computed once and kept out of the parameter tree."""
@@ -202,24 +206,23 @@ _FUSED_SRC2 = r"""
 """
 
 
-_FUSED_KERNELS = {}
-
-
 def _fused_kernels():
-    if not _FUSED_KERNELS:
-        _FUSED_KERNELS["k1"] = mx.fast.metal_kernel(
-            name="raon_mhc_pass1",
-            input_names=["rows", "branch", "post_in", "res_in", "phi"],
-            output_names=["new_rows", "partial"],
-            source=_FUSED_SRC1,
-        )
-        _FUSED_KERNELS["k2"] = mx.fast.metal_kernel(
-            name="raon_mhc_pass2",
-            input_names=["partial", "new_rows", "prm"],
-            output_names=["agg", "post_out", "res_out"],
-            source=_FUSED_SRC2,
-        )
-    return _FUSED_KERNELS["k1"], _FUSED_KERNELS["k2"]
+    return (
+        get_or_compile_kernel(
+            _KERNELS,
+            "raon_mhc_pass1",
+            ["rows", "branch", "post_in", "res_in", "phi"],
+            ["new_rows", "partial"],
+            _FUSED_SRC1,
+        ),
+        get_or_compile_kernel(
+            _KERNELS,
+            "raon_mhc_pass2",
+            ["partial", "new_rows", "prm"],
+            ["agg", "post_out", "res_out"],
+            _FUSED_SRC2,
+        ),
+    )
 
 
 def _mhc_pass1(rows, branch, post, res, mhc, do_mix, kernel_and_inputs=None):
@@ -499,45 +502,40 @@ _RDA_OUT_SRC = r"""
 """
 
 
-_FUSION_KERNELS = {}
+_DECODE_KERNEL_SPECS = {
+    "pass1_moe": (
+        ["rows", "mo", "mw", "sh", "post_in", "res_in", "phi"],
+        ["new_rows", "partial"],
+        _FUSED_SRC1_MOE,
+    ),
+    "pass2_norm": (
+        ["partial", "new_rows", "prm", "w", "eps"],
+        ["normed", "post_out", "res_out", "normed32"],
+        _FUSED_SRC2_NORM,
+    ),
+    "final": (
+        ["rows", "mo", "mw", "sh", "post_in", "res_in", "w", "eps"],
+        ["normed"],
+        _FINAL_SRC,
+    ),
+    "router": (
+        ["logits", "bias", "scale"],
+        ["indices", "weights"],
+        _ROUTER_SRC,
+    ),
+    "rda_out": (
+        ["q", "k", "v", "g", "beta", "state_in", "norm_w", "gate", "eps"],
+        ["gated", "state_out"],
+        _RDA_OUT_SRC,
+    ),
+}
 
 
 def decode_kernel(name):
-    if name not in _FUSION_KERNELS:
-        spec = {
-            "pass1_moe": (
-                ["rows", "mo", "mw", "sh", "post_in", "res_in", "phi"],
-                ["new_rows", "partial"],
-                _FUSED_SRC1_MOE,
-            ),
-            "pass2_norm": (
-                ["partial", "new_rows", "prm", "w", "eps"],
-                ["normed", "post_out", "res_out", "normed32"],
-                _FUSED_SRC2_NORM,
-            ),
-            "final": (
-                ["rows", "mo", "mw", "sh", "post_in", "res_in", "w", "eps"],
-                ["normed"],
-                _FINAL_SRC,
-            ),
-            "router": (
-                ["logits", "bias", "scale"],
-                ["indices", "weights"],
-                _ROUTER_SRC,
-            ),
-            "rda_out": (
-                ["q", "k", "v", "g", "beta", "state_in", "norm_w", "gate", "eps"],
-                ["gated", "state_out"],
-                _RDA_OUT_SRC,
-            ),
-        }[name]
-        _FUSION_KERNELS[name] = mx.fast.metal_kernel(
-            name=f"raon_{name}",
-            input_names=spec[0],
-            output_names=spec[1],
-            source=spec[2],
-        )
-    return _FUSION_KERNELS[name]
+    spec = _DECODE_KERNEL_SPECS[name]
+    return get_or_compile_kernel(
+        _KERNELS, f"raon_{name}", spec[0], spec[1], spec[2]
+    )
 
 
 def _norm_threads(h):
@@ -663,28 +661,24 @@ _RDA_PREP_SOURCE = r"""
 """
 
 
-_RDA_PREP_KERNEL = {}
-
-
 def rda_prep_kernel():
-    if "k" not in _RDA_PREP_KERNEL:
-        _RDA_PREP_KERNEL["k"] = mx.fast.metal_kernel(
-            name="raon_rda_decode_prep",
-            input_names=[
-                "x",
-                "state",
-                "w32",
-                "braw",
-                "delta",
-                "decay",
-                "dt32",
-                "a_exp",
-                "fp",
-            ],
-            output_names=["q_out", "k_out", "v_out", "g_out", "beta_out", "new_state"],
-            source=_RDA_PREP_SOURCE,
-        )
-    return _RDA_PREP_KERNEL["k"]
+    return get_or_compile_kernel(
+        _KERNELS,
+        "raon_rda_decode_prep",
+        [
+            "x",
+            "state",
+            "w32",
+            "braw",
+            "delta",
+            "decay",
+            "dt32",
+            "a_exp",
+            "fp",
+        ],
+        ["q_out", "k_out", "v_out", "g_out", "beta_out", "new_state"],
+        _RDA_PREP_SOURCE,
+    )
 
 
 # Copyright © 2026 KRAFTON Inc.

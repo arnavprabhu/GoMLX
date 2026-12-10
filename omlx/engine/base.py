@@ -209,6 +209,7 @@ class GenerationOutput:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     finish_reason: Optional[str] = "stop"
+    matched_stop_sequence: Optional[str] = None
     # For streaming
     new_text: str = ""
     finished: bool = True
@@ -1145,6 +1146,7 @@ class _BatchedEngineBase(BaseEngine):
                 prompt_tokens=output.prompt_tokens,
                 completion_tokens=output.completion_tokens,
                 finish_reason=output.finish_reason,
+                matched_stop_sequence=getattr(output, "matched_stop_sequence", None),
                 tool_calls=output.tool_calls,
                 logprobs=output.logprobs,
                 cached_tokens=output.cached_tokens,
@@ -1157,6 +1159,7 @@ class _BatchedEngineBase(BaseEngine):
             completion_tokens=output.completion_tokens,
             finished=output.finished,
             finish_reason=output.finish_reason,
+            matched_stop_sequence=getattr(output, "matched_stop_sequence", None),
             tool_calls=output.tool_calls,
             logprobs=output.logprobs,
             cached_tokens=output.cached_tokens,

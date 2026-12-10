@@ -135,6 +135,39 @@ class TestProtectedPages:
         page = client.get("/admin/dashboard", headers=HTML).text
         assert '<html lang="en">' in page
 
+    @pytest.mark.parametrize(
+        "bad_lang", ["../en", "../../etc/passwd", "unknown", "", "EN", "en "]
+    )
+    def test_invalid_ui_language_rejected_with_400(self, web, bad_lang):
+        client, settings = web
+        _login(client)
+        resp = client.post(
+            "/admin/api/global-settings", json={"ui_language": bad_lang}
+        )
+        assert resp.status_code == 400
+        assert settings.ui.language == "en"
+
+    def test_login_page_escapes_html_in_locale_json(self, web, monkeypatch):
+        client, _ = web
+        payload = "</script><script>alert(1)</script>"
+        monkeypatch.setitem(
+            webui.templates.env.globals,
+            "locale_data",
+            {"app.title": payload},
+        )
+        monkeypatch.setitem(webui.templates.env.globals, "current_lang", "en")
+        resp = client.get("/admin", headers=HTML)
+        assert resp.status_code == 200
+        assert payload not in resp.text
+        assert r"\u003c/script\u003e\u003cscript\u003ealert(1)\u003c/script\u003e" in resp.text
+
+    def test_supported_locales_match_bundled_files_and_settings(self):
+        from omlx.settings import SUPPORTED_UI_LANGUAGES
+
+        bundled = {p.stem for p in webui._i18n_dir.glob("*.json")}
+        assert webui.SUPPORTED_LOCALES == bundled
+        assert SUPPORTED_UI_LANGUAGES == bundled
+
 
 class TestStaticFiles:
     @pytest.mark.parametrize(

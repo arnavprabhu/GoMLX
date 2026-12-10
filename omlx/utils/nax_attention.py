@@ -56,7 +56,7 @@ from __future__ import annotations
 
 import logging
 import struct
-from functools import lru_cache
+from functools import cache, lru_cache
 from typing import Optional
 
 import mlx.core as mx
@@ -783,7 +783,7 @@ def _flag(value: bool) -> str:
     return "true" if value else "false"
 
 
-@lru_cache(maxsize=None)
+@cache
 def _kernel(
     dtype: mx.Dtype,
     bd: int,
@@ -1026,7 +1026,7 @@ def _self_check_passed() -> bool:
     return True
 
 
-@lru_cache(maxsize=None)
+@cache
 def _passes_check_passed(wn: int) -> bool:
     """First use of key-range passes (per head-dim split): one small case.
 
@@ -1111,7 +1111,7 @@ def _run_banded(
     )
 
 
-@lru_cache(maxsize=None)
+@cache
 def banded_check_passed(dtype: mx.Dtype = mx.bfloat16) -> bool:
     """Check one small banded case against fp32, once per dtype; its two
     runs also compile every banded kernel variant for that dtype."""

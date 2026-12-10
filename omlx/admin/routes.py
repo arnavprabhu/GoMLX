@@ -121,11 +121,13 @@ from ..settings import (
     SPLASH_ACTIVATIONS,
     SPLASH_KV_FORMATS,
     SPLASH_MAX_CONCURRENT_REQUESTS,
+    SUPPORTED_UI_LANGUAGES,
     ConcurrentPriority,
     SubKeyEntry,
     burst_decode_env,
 )
 from ..utils import gpu_power
+from ._path_confinement import resolve_confined_model_path
 from ..utils.fatal import is_command_buffer_error
 from ..utils.hardware import (
     compute_owner_hash,
@@ -814,6 +816,7 @@ class GlobalSettingsRequest(BaseModel):
     log_level: str | None = None
     server_aliases: list[str] | None = None
     sse_keepalive_mode: str | None = None
+    json_keepalive_mode: str | None = None
     auto_start_on_launch: bool | None = None
     burst_decode_mode: str | None = None  # "off" / "light" / "balanced" / "aggressive"
     preserve_mid_system_cache: bool | None = None
@@ -832,6 +835,7 @@ class GlobalSettingsRequest(BaseModel):
     model_dir: str | None = None  # Deprecated: kept for backward compatibility
     model_fallback: bool | None = None
     hide_helper_models: bool | None = None
+    single_model_mode: bool | None = None
 
     # Memory enforcement
     memory_prefill_memory_guard: bool | None = None
@@ -1857,7 +1861,7 @@ def configured_ui_language() -> str:
     """Return the dashboard language, or English when settings are unavailable."""
     try:
         settings = _get_global_settings() if _get_global_settings else None
-        if settings:
+        if settings and settings.ui.language in SUPPORTED_UI_LANGUAGES:
             return settings.ui.language
     except Exception:
         pass
@@ -4966,12 +4970,13 @@ def _global_settings_response(global_settings):
     server_dict = _copy_attrs(
         global_settings.server,
         (
-            "host", "port", "log_level", "sse_keepalive_mode",
+            "host", "port", "log_level", "sse_keepalive_mode", "json_keepalive_mode",
             "auto_start_on_launch", "burst_decode_mode", "max_audio_upload_size",
             "preserve_mid_system_cache", "gpu_keep_warm_interval",
             "gpu_keep_warm_idle_window", "distributed_inference_enabled",
         ),
         defaults={
+            "json_keepalive_mode": "off",
             "preserve_mid_system_cache": True,
             "gpu_keep_warm_interval": 0.5,
             "gpu_keep_warm_idle_window": 300.0,
@@ -5018,6 +5023,7 @@ def _global_settings_response(global_settings):
             ],
             "model_fallback": global_settings.model.model_fallback,
             "hide_helper_models": global_settings.model.hide_helper_models,
+            "single_model_mode": global_settings.model.single_model_mode,
         },
         "memory": _copy_attrs(
             global_settings.memory,
@@ -5393,6 +5399,18 @@ async def update_global_settings(
             ),
         )
 
+    if (
+        request.ui_language is not None
+        and request.ui_language not in SUPPORTED_UI_LANGUAGES
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Invalid ui_language: {request.ui_language!r} "
+                f"(must be one of {sorted(SUPPORTED_UI_LANGUAGES)})"
+            ),
+        )
+
     runtime_applied: list[str] = []
     sent = request.model_fields_set
     pending_embedding_batch_size: int | None = None
@@ -5411,6 +5429,12 @@ async def update_global_settings(
             if runtime_name:
                 runtime_applied.append(runtime_name)
 
+    if request.single_model_mode is not None:
+        global_settings.model.single_model_mode = request.single_model_mode
+        if _server_state.engine_pool is not None:
+            _server_state.engine_pool.single_model_mode = request.single_model_mode
+        runtime_applied.append("single_model_mode")
+
     if request.log_level is not None:
         global_settings.server.log_level = request.log_level
         _apply_log_level_runtime(request.log_level)
@@ -5425,6 +5449,16 @@ async def update_global_settings(
             )
         global_settings.server.sse_keepalive_mode = request.sse_keepalive_mode
         runtime_applied.append("sse_keepalive_mode")
+    if request.json_keepalive_mode is not None:
+        valid_json_modes = {"off", "space"}
+        if request.json_keepalive_mode not in valid_json_modes:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid json_keepalive_mode: {request.json_keepalive_mode} "
+                f"(must be one of {sorted(valid_json_modes)})",
+            )
+        global_settings.server.json_keepalive_mode = request.json_keepalive_mode
+        runtime_applied.append("json_keepalive_mode")
     if request.burst_decode_mode is not None:
         if request.burst_decode_mode not in BURST_DECODE_MODES:
             raise HTTPException(
@@ -6890,6 +6924,7 @@ async def get_server_stats(
         port = global_settings.tls.port
     api_key_set = bool(global_settings and global_settings.auth.api_key)
 
+    from ..custom_kernels import native_kernel_health
     from ..utils.install import get_cli_prefix
 
     # Build active_models data for the dashboard card.
@@ -6907,6 +6942,7 @@ async def get_server_stats(
         "api_key_set": api_key_set,
         "cli_prefix": get_cli_prefix(),
         "engines": _get_engine_info(),
+        "custom_kernels": native_kernel_health(),
         "active_models": active_models_data,
         "runtime_cache": runtime_cache_data,
     }
@@ -9394,6 +9430,33 @@ async def list_oq_models(is_admin: bool = Depends(require_admin)):
     return {"models": source_models, "all_models": all_models}
 
 
+@router.get("/api/oq/presets")
+async def list_oq_presets(is_admin: bool = Depends(require_admin)):
+    """Return canonical GoMLX symmetric block-integer quantization preset metadata."""
+    from ..sym_block_int import PRESET_METADATA, PRESETS
+
+    presets = [
+        {
+            "id": preset_id,
+            "dense_bits": PRESETS[preset_id][0],
+            "mlp_bits": PRESETS[preset_id][1],
+            **PRESET_METADATA[preset_id],
+        }
+        for preset_id in PRESETS
+    ]
+    return {"presets": presets}
+
+
+def _get_configured_model_dirs() -> list[Path]:
+    if _oq_manager is not None:
+        return list(_oq_manager._model_dirs)
+    if _get_global_settings is not None:
+        global_settings = _get_global_settings()
+        if global_settings is not None:
+            return list(global_settings.get_effective_model_dirs())
+    return []
+
+
 @router.get("/api/oq/estimate")
 async def estimate_oq(
     model_path: str,
@@ -9410,6 +9473,23 @@ async def estimate_oq(
     is_admin: bool = Depends(require_admin),
 ):
     """Estimate effective bpw and output size for a model at given oQ or GoMLX preset."""
+    model_dirs = _get_configured_model_dirs()
+    try:
+        resolved_model = resolve_confined_model_path(
+            model_path, model_dirs, label="Model path"
+        )
+        resolved_assistant = (
+            resolve_confined_model_path(
+                mtp_assistant_model_path,
+                model_dirs,
+                label="Assistant model path",
+            )
+            if mtp_assistant_model_path
+            else None
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
     if quant_format == "gomlx_sym":
         from ..sym_block_int import PRESETS, estimate_sym_block_int
         from .oq_manager import _format_size
@@ -9422,7 +9502,7 @@ async def estimate_oq(
         try:
             est = await asyncio.to_thread(
                 estimate_sym_block_int,
-                model_path,
+                str(resolved_model),
                 sym_preset,
                 quantize_experts=sym_quantize_experts,
                 include_quantized=sym_include_quantized,
@@ -9441,13 +9521,15 @@ async def estimate_oq(
     try:
         result = await asyncio.to_thread(
             estimate_bpw_and_size,
-            model_path,
+            str(resolved_model),
             oq_level,
             preserve_mtp=preserve_mtp,
             preserve_ngram_table=preserve_ngram_table,
             text_only=text_only,
             dtype=dtype,
-            mtp_assistant_model_path=mtp_assistant_model_path,
+            mtp_assistant_model_path=(
+                str(resolved_assistant) if resolved_assistant is not None else ""
+            ),
         )
         return result
     except Exception as e:
@@ -9514,7 +9596,26 @@ async def start_oq_quantization(
                 status_code=400,
                 detail="Invalid imatrix_seq_length. Must be between 64 and 8192.",
             )
-    is_paro, _ = _paroquant_compat_for_model({"model_path": request.model_path})
+    try:
+        source = resolve_confined_model_path(
+            request.model_path, _oq_manager._model_dirs, label="Model path"
+        )
+        if request.sensitivity_model_path:
+            resolve_confined_model_path(
+                request.sensitivity_model_path,
+                _oq_manager._model_dirs,
+                label="Sensitivity model path",
+            )
+        if request.mtp_assistant_model_path:
+            resolve_confined_model_path(
+                request.mtp_assistant_model_path,
+                _oq_manager._model_dirs,
+                label="Assistant model path",
+            )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    is_paro, _ = _paroquant_compat_for_model({"model_path": str(source)})
     if is_paro:
         raise HTTPException(
             status_code=400,
@@ -9524,7 +9625,6 @@ async def start_oq_quantization(
             ),
         )
     settings_manager = _get_settings_manager()
-    source = Path(request.model_path).resolve()
     trust_remote_code = any(
         settings_manager.get_settings(model_id).trust_remote_code
         for model_id, entry in _get_engine_pool()._entries.items()
