@@ -4146,15 +4146,13 @@ class TestResolveModelId:
 
         settings_manager = MagicMock()
         settings_manager.get_exposed_profile_source_model_id.return_value = None
-        from omlx.model_settings import ModelSettings
-
-        settings_manager.get_all_settings.return_value = {
-            "model-a": ModelSettings(model_alias="gpt-4"),
-            "model-b": ModelSettings(),
-        }
+        settings_manager.get_model_id_for_alias.side_effect = (
+            lambda alias: "model-a" if alias == "gpt-4" else None
+        )
 
         result = pool.resolve_model_id("gpt-4", settings_manager)
         assert result == "model-a"
+        settings_manager.get_all_settings.assert_not_called()
 
     def test_no_match_returns_original(self, small_mock_model_dir):
         """Test unresolved name returns original string."""
@@ -4163,14 +4161,11 @@ class TestResolveModelId:
 
         settings_manager = MagicMock()
         settings_manager.get_exposed_profile_source_model_id.return_value = None
-        from omlx.model_settings import ModelSettings
-
-        settings_manager.get_all_settings.return_value = {
-            "model-a": ModelSettings(),
-        }
+        settings_manager.get_model_id_for_alias.return_value = None
 
         result = pool.resolve_model_id("nonexistent", settings_manager)
         assert result == "nonexistent"
+        settings_manager.get_all_settings.assert_not_called()
 
     def test_alias_match_no_settings_manager(self, small_mock_model_dir):
         """Test with None settings_manager falls back to direct match only."""
@@ -4187,15 +4182,13 @@ class TestResolveModelId:
 
         settings_manager = MagicMock()
         settings_manager.get_exposed_profile_source_model_id.return_value = None
-        from omlx.model_settings import ModelSettings
-
-        settings_manager.get_all_settings.return_value = {
-            "model-a": ModelSettings(model_alias="gpt-4"),
-            "model-b": ModelSettings(),
-        }
+        settings_manager.get_model_id_for_alias.side_effect = (
+            lambda alias: "model-a" if alias == "gpt-4" else None
+        )
 
         result = pool.resolve_model_id("omlx/gpt-4", settings_manager)
         assert result == "model-a"
+        settings_manager.get_all_settings.assert_not_called()
 
     def test_provider_prefix_direct_match(self, small_mock_model_dir):
         """Test direct match with provider prefix (e.g. provider/model-a)."""
@@ -4212,11 +4205,7 @@ class TestResolveModelId:
 
         settings_manager = MagicMock()
         settings_manager.get_exposed_profile_source_model_id.return_value = None
-        from omlx.model_settings import ModelSettings
-
-        settings_manager.get_all_settings.return_value = {
-            "model-a": ModelSettings(),
-        }
+        settings_manager.get_model_id_for_alias.return_value = None
 
         result = pool.resolve_model_id("omlx/nonexistent", settings_manager)
         assert result == "omlx/nonexistent"
@@ -4244,9 +4233,9 @@ class TestResolveModelId:
         pool.discover_models(str(small_mock_model_dir))
         settings_manager = MagicMock()
         settings_manager.get_exposed_profile_source_model_id.return_value = None
-        settings_manager.get_all_settings.return_value = {
-            "model-a": ModelSettings(model_alias="claude-haiku"),
-        }
+        settings_manager.get_model_id_for_alias.side_effect = (
+            lambda alias: "model-a" if alias == "claude-haiku" else None
+        )
         tiers = {
             "claude-sonnet": "model-b",
             "claude-haiku": "model-b",
@@ -4260,6 +4249,25 @@ class TestResolveModelId:
         assert resolve("omlx/claude-sonnet") == "model-b"
         assert resolve("claude-haiku") == "model-a"
         assert resolve("model-a") == "model-a"
+
+    def test_resolve_model_id_avoids_get_all_settings_deep_copy(
+        self, small_mock_model_dir, tmp_path
+    ):
+        from omlx.model_settings import ModelSettingsManager
+
+        pool = _make_pool(ceiling=10 * 1024**3)
+        pool.discover_models(str(small_mock_model_dir))
+        manager = ModelSettingsManager(base_path=tmp_path)
+        manager.set_settings("model-a", ModelSettings(model_alias="fast-alias"))
+
+        with patch.object(
+            manager,
+            "get_all_settings",
+            side_effect=AssertionError("get_all_settings must not be called"),
+        ):
+            assert pool.resolve_model_id("fast-alias", manager) == "model-a"
+            assert pool.resolve_model_id("omlx/fast-alias", manager) == "model-a"
+            assert pool.resolve_model_id("missing-alias", manager) == "missing-alias"
 
 class TestMemorySettleBarrier:
     """Tests for memory settle barrier in _unload_engine()."""

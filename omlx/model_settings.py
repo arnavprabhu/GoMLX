@@ -1260,6 +1260,39 @@ class ModelSettingsManager:
                 if settings.is_pinned
             ]
 
+    def get_model_id_for_alias(self, alias: str) -> Optional[str]:
+        """Return the physical model ID mapped to ``alias``, or None."""
+        if not alias:
+            return None
+        with self._lock:
+            for model_id, settings in self._settings.items():
+                if settings.model_alias and settings.model_alias == alias:
+                    return model_id
+            return None
+
+    def get_referenced_draft_models(self) -> set[str]:
+        """Return all draft model paths or repo IDs referenced by any model."""
+        with self._lock:
+            referenced: set[str] = set()
+            for settings in self._settings.values():
+                for ref in (
+                    settings.specprefill_draft_model,
+                    settings.dflash_draft_model,
+                    settings.vlm_mtp_draft_model,
+                ):
+                    if ref:
+                        referenced.add(ref)
+            return referenced
+
+    def get_custom_aliases(self) -> set[str]:
+        """Return all configured non-empty custom model aliases."""
+        with self._lock:
+            return {
+                settings.model_alias
+                for settings in self._settings.values()
+                if settings.model_alias
+            }
+
     def get_all_settings(self) -> Dict[str, ModelSettings]:
         """Get a copy of all model settings.
 
