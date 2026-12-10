@@ -37,6 +37,12 @@ struct DownloadsScreen: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            ErrorBanner(
+                message: vm.displayedError,
+                onRetry: { vm.retryLastError(client: services.client) },
+                onDismiss: { vm.dismissError() }
+            )
+
             SourceSwitcher(
                 source: $vm.source,
                 msAvailable: vm.msAvailable
@@ -53,12 +59,14 @@ struct DownloadsScreen: View {
                     mirrorBusy: vm.mirrorBusy,
                     searchResults: vm.searchResults,
                     searchLoading: vm.searchLoading,
+                    searchError: vm.searchError,
                     searchDismissed: vm.searchDismissed,
                     onSubmit: { vm.requestDownload(client: services.client) },
                     onSaveMirror: { vm.saveMirror(client: services.client) },
                     onResetMirror: { vm.resetMirror(client: services.client) },
                     onPickResult: { vm.pickSearchResult($0) },
                     onDismissSearch: { vm.dismissSearch() },
+                    onRetrySearch: { vm.retrySearch(client: services.client) },
                     onShowCard: { repo in vm.showModelCard(repoId: repo) }
                 )
                 .onChange(of: vm.repoText) { _, newValue in
@@ -79,12 +87,14 @@ struct DownloadsScreen: View {
                     mirrorBusy: vm.msMirrorBusy,
                     searchResults: vm.msSearchResults,
                     searchLoading: vm.msSearchLoading,
+                    searchError: vm.msSearchError,
                     searchDismissed: vm.msSearchDismissed,
                     onSubmit: { vm.startDownload(client: services.client) },
                     onSaveMirror: { vm.saveMsMirror(client: services.client) },
                     onResetMirror: { vm.resetMsMirror(client: services.client) },
                     onPickResult: { vm.pickMsSearchResult($0) },
                     onDismissSearch: { vm.dismissMsSearch() },
+                    onRetrySearch: { vm.retryMsSearch(client: services.client) },
                     onShowCard: { repo in vm.showModelCard(repoId: repo) }
                 )
                 .onChange(of: vm.msRepoText) { _, newValue in
@@ -126,8 +136,6 @@ struct DownloadsScreen: View {
                     onShowCard: { repo in vm.showModelCard(repoId: repo) }
                 )
             }
-
-            FooterBar(error: vm.lastError)
         }
         .task { await vm.start(client: services.client) }
         .onDisappear { vm.stop() }
@@ -199,19 +207,21 @@ private struct AddFromHFSection: View {
     let mirrorBusy: Bool
     let searchResults: [HFModelInfo]
     let searchLoading: Bool
+    let searchError: String?
     let searchDismissed: Bool
     let onSubmit: () -> Void
     let onSaveMirror: () -> Void
     let onResetMirror: () -> Void
     let onPickResult: (HFModelInfo) -> Void
     let onDismissSearch: () -> Void
+    let onRetrySearch: () -> Void
     let onShowCard: (String) -> Void
 
     @Environment(\.omlxTheme) private var theme
     @FocusState private var mirrorFocused: Bool
 
     private var showsDropdown: Bool {
-        !searchDismissed && (searchLoading || !searchResults.isEmpty)
+        !searchDismissed && (searchLoading || !searchResults.isEmpty || searchError != nil)
     }
 
     var body: some View {
@@ -251,8 +261,11 @@ private struct AddFromHFSection: View {
                         SearchDropdown(
                             results: searchResults,
                             isLoading: searchLoading,
+                            searchError: searchError,
+                            sourceLabel: DownloadSource.hf.label,
                             onPick: onPickResult,
                             onDismiss: onDismissSearch,
+                            onRetry: onRetrySearch,
                             onShowCard: onShowCard
                         )
                     }
@@ -355,19 +368,21 @@ private struct AddFromMSSection: View {
     let mirrorBusy: Bool
     let searchResults: [MSModelInfo]
     let searchLoading: Bool
+    let searchError: String?
     let searchDismissed: Bool
     let onSubmit: () -> Void
     let onSaveMirror: () -> Void
     let onResetMirror: () -> Void
     let onPickResult: (MSModelInfo) -> Void
     let onDismissSearch: () -> Void
+    let onRetrySearch: () -> Void
     let onShowCard: (String) -> Void
 
     @Environment(\.omlxTheme) private var theme
     @FocusState private var mirrorFocused: Bool
 
     private var showsDropdown: Bool {
-        !searchDismissed && (searchLoading || !searchResults.isEmpty)
+        !searchDismissed && (searchLoading || !searchResults.isEmpty || searchError != nil)
     }
 
     var body: some View {
@@ -407,8 +422,11 @@ private struct AddFromMSSection: View {
                         SearchDropdown(
                             results: searchResults,
                             isLoading: searchLoading,
+                            searchError: searchError,
+                            sourceLabel: DownloadSource.ms.label,
                             onPick: onPickResult,
                             onDismiss: onDismissSearch,
+                            onRetry: onRetrySearch,
                             onShowCard: onShowCard
                         )
                     }
@@ -501,8 +519,11 @@ private struct AddFromMSSection: View {
 private struct SearchDropdown: View {
     let results: [HFModelInfo]
     let isLoading: Bool
+    let searchError: String?
+    let sourceLabel: String
     let onPick: (HFModelInfo) -> Void
     let onDismiss: () -> Void
+    let onRetry: () -> Void
     /// Reveal a small `info.circle` action on the hovered row. Skipped
     /// from the always-visible button family because each dropdown row
     /// is itself a Button (`onPick`); a permanent trailing icon would
@@ -532,6 +553,27 @@ private struct SearchDropdown: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
+            } else if results.isEmpty, let searchError {
+                HStack(alignment: .center, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(theme.redDot)
+                    Text(String(localized: "downloads.search.error",
+                                defaultValue: "Could not reach \(sourceLabel) search. You can still paste a full repo ID to download.",
+                                comment: "Inline error message shown inside the autocomplete dropdown when model search fails"))
+                        .font(.omlxText(DesignTokens.FontSize.subheadline))
+                        .foregroundStyle(theme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .help(searchError)
+                    Spacer(minLength: 8)
+                    Button(String(localized: "common.retry",
+                                  defaultValue: "Retry",
+                                  comment: "Button label to retry a failed operation"),
+                           action: onRetry)
+                        .buttonStyle(.omlx(.plain, size: .small))
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
             } else {
                 ForEach(Array(visible.enumerated()), id: \.element.repoId) { idx, m in
                     // Two distinct tap targets in a single HStack:

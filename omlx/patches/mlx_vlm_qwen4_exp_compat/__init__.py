@@ -84,6 +84,7 @@ def _patch_qwen4_exp_config() -> None:
         return
 
     orig_init = TextConfig.__init__
+    orig_post_init = TextConfig.__post_init__
     orig_from_dict = TextConfig.from_dict.__func__
 
     @wraps(orig_init)
@@ -98,6 +99,15 @@ def _patch_qwen4_exp_config() -> None:
         self.mtp_num_experts = mtp_num_experts
         self.mtp_num_experts_per_tok = mtp_num_experts_per_tok
 
+    @wraps(orig_post_init)
+    def patched_post_init(self):
+        if self.layer_types is not None:
+            self.layer_types = [
+                "qwen_sparse_attention" if kind == "indexed_attention" else kind
+                for kind in self.layer_types
+            ]
+        orig_post_init(self)
+
     @classmethod
     def patched_from_dict(cls, params):
         raw = dict(params) if isinstance(params, dict) else {}
@@ -111,6 +121,7 @@ def _patch_qwen4_exp_config() -> None:
     TextConfig.mtp_num_experts = None
     TextConfig.mtp_num_experts_per_tok = None
     TextConfig.__init__ = patched_init
+    TextConfig.__post_init__ = patched_post_init
     TextConfig.from_dict = patched_from_dict
     TextConfig._omlx_mtp_experts_patched = True
 

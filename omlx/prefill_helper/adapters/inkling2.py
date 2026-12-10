@@ -12,8 +12,6 @@ a sliding layer keeps only the rows its window can still reach.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
-from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -134,15 +132,6 @@ class Inkling2Adapter(StageAdapter):
             if name in lm.model:
                 del lm.model[name]
 
-    @contextmanager
-    def use_first(self, lm: Any, k: int):
-        layers = _layers(lm)
-        lm.model.layers = layers[:k]
-        try:
-            yield
-        finally:
-            lm.model.layers = layers
-
     def load_first(self, path: str, k: int, a8_min_tokens: int | None = None) -> Any:
         maybe_apply_pre_load_patches(path, None, for_vlm=True)
         adapter, loaded = self, set()
@@ -201,17 +190,14 @@ class Inkling2Adapter(StageAdapter):
         )
         return boundary, state
 
-    def run_rest(
+    def _run_rest(
         self,
-        prefill: Callable[..., Any],
         lm: Any,
         cache: list,
         tokens: mx.array,
         k: int,
         boundary: Arrays,
-        state: Arrays,
-        capture: Capture | None = None,
-        **kwargs: Any,
+        capture: Capture | None,
     ) -> Any:
         layers = _layers(lm)
         below = sorted(int(n[4:]) for n in boundary if n.startswith("blk."))
