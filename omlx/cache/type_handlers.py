@@ -122,25 +122,6 @@ class CacheTypeHandler(ABC):
         pass
 
     @abstractmethod
-    def slice_state(
-        self,
-        state: dict[str, Any],
-        start_idx: int,
-        end_idx: int,
-    ) -> dict[str, Any] | None:
-        """Slice state for block-level storage.
-
-        Args:
-            state: State dictionary from extract_state()
-            start_idx: Start token index
-            end_idx: End token index (exclusive)
-
-        Returns:
-            Sliced state dictionary, or None if slicing not supported
-        """
-        pass
-
-    @abstractmethod
     def concatenate_states(
         self,
         states: list[dict[str, Any]],
@@ -382,37 +363,6 @@ class KVCacheHandler(CacheTypeHandler):
             return keys.shape[2]
         return state.get("offset", 0)
 
-    def slice_state(
-        self,
-        state: dict[str, Any],
-        start_idx: int,
-        end_idx: int,
-    ) -> dict[str, Any] | None:
-        """Slice keys and values along sequence dimension (axis 2)."""
-        if not HAS_MLX:
-            return None
-
-        keys = state.get("keys")
-        values = state.get("values")
-
-        if keys is None or values is None:
-            return None
-
-        try:
-            # Slice along axis 2 (sequence dimension)
-            # Shape: (batch, n_kv_heads, seq_len, head_dim)
-            keys_slice = keys[:, :, start_idx:end_idx, :]
-            values_slice = values[:, :, start_idx:end_idx, :]
-
-            return {
-                "keys": keys_slice,
-                "values": values_slice,
-                "cache_type": self.cache_type.value,
-            }
-        except Exception as e:
-            logger.warning(f"Failed to slice KVCache state: {e}")
-            return None
-
     def concatenate_states(
         self,
         states: list[dict[str, Any]],
@@ -577,29 +527,6 @@ class RotatingKVCacheHandler(CacheTypeHandler):
         """Get effective sequence length (offset, not buffer size)."""
         return state.get("offset", 0)
 
-    def slice_state(
-        self,
-        state: dict[str, Any],
-        start_idx: int,
-        end_idx: int,
-    ) -> dict[str, Any] | None:
-        """RotatingKVCache cannot be sliced by sequence position.
-
-        Returns the full state instead, similar to ArraysCache.
-        The circular buffer semantics make slicing unsafe.
-        """
-        return {
-            "keys": state.get("keys"),
-            "values": state.get("values"),
-            "meta_state": state.get("meta_state", ()),
-            "max_size": state.get("max_size"),
-            "offset": state.get("offset"),
-            "keep": state.get("keep"),
-            "_idx": state.get("_idx"),
-            "is_full_state": True,
-            "cache_type": self.cache_type.value,
-        }
-
     def concatenate_states(
         self,
         states: list[dict[str, Any]],
@@ -656,7 +583,7 @@ class RotatingKVCacheHandler(CacheTypeHandler):
             keep, max_size, offset, _idx_unused = map(int, meta_state[:4])
         else:
             # Live-path states carry the window fields explicitly
-            # (extract_state / slice_state / concatenate_states all emit
+            # (extract_state / concatenate_states both emit
             # them). A restored state without them and without meta_state
             # has unknown window geometry: guessing offset/max_size from
             # the buffer shape silently shifts RoPE positions once the
@@ -886,19 +813,6 @@ class ArraysCacheHandler(CacheTypeHandler):
     def get_seq_len(self, state: dict[str, Any]) -> int:
         return state.get("token_count", 0)
 
-    def slice_state(
-        self,
-        state: dict[str, Any],
-        start_idx: int,
-        end_idx: int,
-    ) -> dict[str, Any] | None:
-        # Return full state
-        return {
-            "states": state.get("states", []),
-            "is_full_state": True,
-            "cache_type": self.cache_type.value,
-        }
-
     def concatenate_states(
         self,
         states: list[dict[str, Any]],
@@ -1068,21 +982,6 @@ class CacheListHandler(CacheTypeHandler):
                 if hasattr(sub_keys, "shape") and len(sub_keys.shape) == 4:
                     max_seq_len = max(max_seq_len, sub_keys.shape[2])
         return max_seq_len
-
-    def slice_state(
-        self,
-        state: dict[str, Any],
-        start_idx: int,
-        end_idx: int,
-    ) -> dict[str, Any] | None:
-        """CacheList cannot be sliced — return full state."""
-        return {
-            "sub_states": state.get("sub_states", []),
-            "sub_class_names": state.get("sub_class_names", []),
-            "sub_meta_states": state.get("sub_meta_states", []),
-            "is_full_state": True,
-            "cache_type": self.cache_type.value,
-        }
 
     def concatenate_states(
         self,
@@ -1264,18 +1163,6 @@ class _MiniMaxM3CacheHandlerBase(CacheTypeHandler):
             return int(index_keys.shape[2])
         return 0
 
-    def slice_state(
-        self,
-        state: dict[str, Any],
-        start_idx: int,
-        end_idx: int,
-    ) -> dict[str, Any] | None:
-        return {
-            **state,
-            "is_full_state": True,
-            "cache_type": self.cache_type.value,
-        }
-
     def concatenate_states(self, states: list[dict[str, Any]]) -> dict[str, Any]:
         return states[-1] if states else {}
 
@@ -1321,46 +1208,6 @@ class MiniMaxM3KVCacheHandler(_MiniMaxM3CacheHandlerBase):
             "states": (keys, values, index_keys),
             "cache_type": self.cache_type.value,
         }
-
-    def slice_state(
-        self,
-        state: dict[str, Any],
-        start_idx: int,
-        end_idx: int,
-    ) -> dict[str, Any] | None:
-        if not HAS_MLX:
-            return None
-
-        keys = state.get("keys")
-        values = state.get("values")
-        index_keys = state.get("index_keys")
-        if keys is None or values is None:
-            return None
-
-        try:
-            seq_len = int(keys.shape[2])
-            actual_end = min(end_idx, seq_len)
-            if start_idx >= actual_end:
-                return None
-
-            keys_slice = keys[:, :, start_idx:actual_end, :]
-            values_slice = values[:, :, start_idx:actual_end, :]
-            if index_keys is not None:
-                index_end = min(actual_end, int(index_keys.shape[2]))
-                index_slice = index_keys[:, :, start_idx:index_end, :]
-            else:
-                index_slice = None
-
-            return {
-                "keys": keys_slice,
-                "values": values_slice,
-                "index_keys": index_slice,
-                "states": (keys_slice, values_slice, index_slice),
-                "cache_type": self.cache_type.value,
-            }
-        except Exception as e:
-            logger.warning("Failed to slice MiniMax M3 cache state: %s", e)
-            return None
 
     def concatenate_states(self, states: list[dict[str, Any]]) -> dict[str, Any]:
         if not HAS_MLX or not states:
@@ -1710,40 +1557,6 @@ class Qwen4QSAKVCacheHandler(CacheTypeHandler):
         keys = state.get("keys")
         return int(keys.shape[2]) if keys is not None else 0
 
-    def slice_state(
-        self,
-        state: dict[str, Any],
-        start_idx: int,
-        end_idx: int,
-    ) -> dict[str, Any] | None:
-        if not HAS_MLX:
-            return None
-        elements = state.get("states")
-        if elements is None:
-            elements = tuple(
-                state.get(info.name) for info in self.get_state_axis_info()
-            )
-        seq_len = self.get_state_seq_len_from_tuple(tuple(elements))
-        actual_end = min(end_idx, seq_len)
-        if seq_len <= 0 or start_idx >= actual_end:
-            return None
-        sliced = []
-        for info, element in zip(self.get_state_axis_info(), elements):
-            if element is None:
-                sliced.append(None)
-                continue
-            slices = [slice(None)] * element.ndim
-            slices[info.sequence_axis] = slice(start_idx, actual_end)
-            sliced.append(element[tuple(slices)])
-        return {
-            **{
-                info.name: value
-                for info, value in zip(self.get_state_axis_info(), sliced)
-            },
-            "states": tuple(sliced),
-            "cache_type": self.cache_type.value,
-        }
-
     def concatenate_states(self, states: list[dict[str, Any]]) -> dict[str, Any]:
         if not HAS_MLX or not states:
             return {}
@@ -1891,15 +1704,6 @@ class Qwen4BatchQSAKVCacheHandler(CacheTypeHandler):
     def get_seq_len(self, state: dict[str, Any]) -> int:
         keys = state.get("keys")
         return int(keys.shape[2]) if keys is not None else 0
-
-    def slice_state(
-        self,
-        state: dict[str, Any],
-        start_idx: int,
-        end_idx: int,
-    ) -> dict[str, Any] | None:
-        del start_idx, end_idx
-        return {**state, "is_full_state": True}
 
     def concatenate_states(self, states: list[dict[str, Any]]) -> dict[str, Any]:
         return states[-1] if states else {}

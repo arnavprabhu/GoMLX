@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
-from starlette.datastructures import URL
+from starlette.datastructures import Headers, URL
 from unittest.mock import MagicMock
 
 from omlx import server
@@ -25,10 +25,13 @@ _LOOPBACK_CLIENT = SimpleNamespace(
 )
 
 
-def _mock_request(headers=None):
+def _mock_request(headers=None, url="http://127.0.0.1:8000/"):
     """Create a mock FastAPI request with given headers."""
     req = MagicMock()
-    req.headers = headers or {}
+    req.headers = Headers(headers or {})
+    req.url = URL(url)
+    req.scope = {"server": ("127.0.0.1", 8000)}
+    req.client = SimpleNamespace(host="127.0.0.1")
     return req
 
 
@@ -892,3 +895,270 @@ class TestApiKeyLockout:
         with pytest.raises(auth.KeyLockout):
             auth.check_api_key(rebinding, lambda: pytest.fail("key compared"))
         assert auth.check_api_key(own_socket, lambda: True) is True
+
+
+class TestLoopbackOriginEnforcement:
+    """Cross-origin and DNS-rebound requests cannot bypass loopback no-auth."""
+
+    @pytest.fixture
+    def loopback_server(self, monkeypatch, tmp_path):
+        settings = GlobalSettings(base_path=tmp_path)
+        settings.server.host = "127.0.0.1"
+        settings.auth.api_key = None
+        settings.auth.skip_api_key_verification = False
+        settings.auth.allow_unauthenticated_inference = False
+        monkeypatch.setattr(server._server_state, "global_settings", settings)
+        monkeypatch.setattr(server._server_state, "api_key", None)
+        monkeypatch.setattr(server._server_state, "bind_host", "127.0.0.1")
+        monkeypatch.setattr(auth, "_get_global_settings", lambda: settings)
+        return server, settings
+
+    @pytest.mark.parametrize("dep", [server.verify_api_key, server.verify_inference_api_key])
+    @pytest.mark.parametrize(
+        "url,headers",
+        [
+            ("http://127.0.0.1:8000/api/status", {"Origin": "https://untrusted.example"}),
+            ("http://127.0.0.1:8000/api/status", {"Origin": "http://localhost:3000"}),
+            ("http://attacker.example:8000/api/status", {}),
+        ],
+    )
+    async def test_rejects_cross_origin_and_dns_rebinding_without_key(
+        self, loopback_server, dep, url, headers
+    ):
+        from fastapi import HTTPException
+
+        req = _mock_request(headers=headers, url=url)
+        with pytest.raises(HTTPException) as exc_info:
+            await dep(request=req, credentials=None)
+        assert exc_info.value.status_code == 401
+        assert exc_info.value.detail == "API key required"
+
+    @pytest.mark.parametrize("dep", [server.verify_api_key, server.verify_inference_api_key])
+    @pytest.mark.parametrize(
+        "url,headers",
+        [
+            ("http://127.0.0.1:8000/api/status", {}),
+            ("http://localhost:8000/api/status", {}),
+            ("http://127.0.0.1:8000/api/status", {"Origin": "http://127.0.0.1:8000"}),
+            ("http://localhost:8000/api/status", {"Origin": "http://localhost:8000"}),
+        ],
+    )
+    async def test_allows_local_and_same_origin_without_key(
+        self, loopback_server, dep, url, headers
+    ):
+        req = _mock_request(headers=headers, url=url)
+        assert await dep(request=req, credentials=None) is True
+
+    @pytest.mark.parametrize("skip_verification", [False, True])
+    @pytest.mark.parametrize("dep", [server.verify_api_key, server.verify_inference_api_key])
+    async def test_cross_origin_falls_through_to_key_verification(
+        self, loopback_server, monkeypatch, skip_verification, dep
+    ):
+        from fastapi import HTTPException
+        from fastapi.security import HTTPAuthorizationCredentials
+
+        _, settings = loopback_server
+        settings.auth.api_key = "valid-key"
+        settings.auth.skip_api_key_verification = skip_verification
+        monkeypatch.setattr(server._server_state, "api_key", "valid-key")
+
+        cross_origin = _mock_request(
+            headers={"Origin": "http://localhost:3000"},
+            url="http://127.0.0.1:8000/api/status",
+        )
+        with pytest.raises(HTTPException) as exc_info:
+            await dep(request=cross_origin, credentials=None)
+        assert exc_info.value.status_code == 401
+        assert exc_info.value.detail == "API key required"
+
+        creds = HTTPAuthorizationCredentials(scheme="Bearer", credentials="valid-key")
+        assert await dep(request=cross_origin, credentials=creds) is True
+
+        x_api_key_req = _mock_request(
+            headers={"Origin": "http://localhost:3000", "x-api-key": "valid-key"},
+            url="http://127.0.0.1:8000/api/status",
+        )
+        assert await dep(request=x_api_key_req, credentials=None) is True
+
+    @pytest.mark.parametrize(
+        "method,path,body",
+        [
+            ("GET", "/api/status", None),
+            ("GET", "/v1/models/status", None),
+            ("POST", "/v1/models/nonexistent-marker/load", None),
+            ("POST", "/v1/models/nonexistent-marker/unload", None),
+            ("GET", "/v1/responses/resp_test", None),
+            ("DELETE", "/v1/responses/resp_test", None),
+            ("POST", "/v1/web/search", {"query": "example"}),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "headers",
+        [
+            {"Origin": "https://untrusted.example"},
+            {"Origin": "http://localhost:3000"},
+            {"Host": "attacker.example:8000"},
+        ],
+    )
+    def test_routes_reject_cross_origin_and_dns_rebinding_without_key(
+        self, loopback_server, method, path, body, headers
+    ):
+        srv, _ = loopback_server
+        client = TestClient(
+            srv.app,
+            base_url="http://127.0.0.1:8000",
+            client=("127.0.0.1", 50000),
+        )
+        response = client.request(method, path, json=body, headers=headers)
+        assert response.status_code == 401
+        payload = response.json()
+        message = payload["error"]["message"] if path.startswith("/v1/") else payload["detail"]
+        assert message == "API key required"
+
+    @pytest.mark.parametrize(
+        "headers",
+        [
+            {},
+            {"Origin": "http://127.0.0.1:8000"},
+        ],
+    )
+    def test_routes_allow_local_origin_without_key(
+        self, loopback_server, monkeypatch, headers
+    ):
+        from omlx.api.responses_utils import ResponseStore
+
+        srv, _ = loopback_server
+        store = ResponseStore()
+        store.put("resp_test", {"id": "resp_test", "object": "response"})
+        monkeypatch.setattr(srv._server_state, "responses_store", store)
+        client = TestClient(
+            srv.app,
+            base_url="http://127.0.0.1:8000",
+            client=("127.0.0.1", 50000),
+        )
+        assert client.get("/v1/responses/resp_test", headers=headers).status_code == 200
+        assert client.post("/v1/models/nonexistent-marker/unload", headers=headers).status_code != 401
+
+
+class TestWebSearchLocalOrigin:
+    """Web search/fetch routes and /v1/messages web_search_* require local origin without a key."""
+
+    _LOCAL_URL = "http://127.0.0.1:8000"
+    _MESSAGES_PAYLOAD = {
+        "model": "test-model",
+        "max_tokens": 64,
+        "tools": [{"type": "web_search_20250305", "name": "web_search"}],
+        "messages": [
+            {
+                "role": "user",
+                "content": "Perform a web search for the query: canary",
+            }
+        ],
+    }
+
+    @pytest.fixture(params=["no_key", "skip_auth"])
+    def loopback_server(self, request, monkeypatch, tmp_path):
+        from unittest.mock import AsyncMock
+        from omlx.api import anthropic_web_search, websearch_routes
+
+        settings = GlobalSettings(base_path=tmp_path)
+        settings.server.host = "127.0.0.1"
+        if request.param == "no_key":
+            api_key = None
+            settings.auth.api_key = None
+            settings.auth.skip_api_key_verification = False
+        else:
+            api_key = "management-key"
+            settings.auth.api_key = api_key
+            settings.auth.skip_api_key_verification = True
+
+        monkeypatch.setattr(server._server_state, "global_settings", settings)
+        monkeypatch.setattr(server._server_state, "api_key", api_key)
+        monkeypatch.setattr(server._server_state, "bind_host", "127.0.0.1")
+        monkeypatch.setattr(websearch_routes, "_get_global_settings", lambda: settings)
+
+        search_mock = AsyncMock(
+            return_value={
+                "ok": True,
+                "provider": "searxng",
+                "results": [
+                    {
+                        "title": "Canary",
+                        "url": "https://example.com/canary",
+                        "snippet": "ok",
+                    }
+                ],
+            }
+        )
+        fetch_mock = AsyncMock(
+            return_value={"ok": True, "url": "https://example.com/", "content": "ok"}
+        )
+        monkeypatch.setattr(websearch_routes, "run_web_search", search_mock)
+        monkeypatch.setattr(websearch_routes, "run_fetch_url", fetch_mock)
+        monkeypatch.setattr(anthropic_web_search, "run_web_search", search_mock)
+
+        client = TestClient(
+            server.app, base_url=self._LOCAL_URL, client=("127.0.0.1", 50000)
+        )
+        return client, search_mock, fetch_mock
+
+    @pytest.mark.parametrize(
+        "headers",
+        [
+            {"Origin": "https://untrusted.example"},
+            {"Host": "attacker.example:8000"},
+        ],
+        ids=["cross_site_origin", "dns_rebinding_host"],
+    )
+    @pytest.mark.parametrize(
+        "path,payload",
+        [
+            ("/v1/web/search", {"query": "canary"}),
+            ("/v1/web/fetch", {"url": "http://127.0.0.1:1/"}),
+            ("/v1/messages", _MESSAGES_PAYLOAD),
+        ],
+        ids=["web_search", "web_fetch", "anthropic_web_search"],
+    )
+    def test_rejects_non_local_origin(
+        self, loopback_server, headers, path, payload
+    ):
+        client, search_mock, fetch_mock = loopback_server
+        resp = client.post(path, headers=headers, json=payload)
+        assert resp.status_code == 401
+        assert resp.json()["error"]["message"] == "API key required"
+        assert search_mock.await_count == 0
+        assert fetch_mock.await_count == 0
+
+    @pytest.mark.parametrize(
+        "headers",
+        [
+            {"Origin": "http://127.0.0.1:8000"},
+            {},
+        ],
+        ids=["same_origin", "headerless_local"],
+    )
+    def test_allows_local_requests(self, loopback_server, headers):
+        client, search_mock, fetch_mock = loopback_server
+
+        search_resp = client.post(
+            "/v1/web/search", headers=headers, json={"query": "canary"}
+        )
+        assert search_resp.status_code == 200
+        assert search_resp.json()["ok"] is True
+
+        fetch_resp = client.post(
+            "/v1/web/fetch", headers=headers, json={"url": "https://example.com/"}
+        )
+        assert fetch_resp.status_code == 200
+        assert fetch_resp.json()["ok"] is True
+
+        msg_resp = client.post(
+            "/v1/messages", headers=headers, json=self._MESSAGES_PAYLOAD
+        )
+        assert msg_resp.status_code == 200
+        body = msg_resp.json()
+        assert body["type"] == "message"
+        assert body["usage"]["server_tool_use"]["web_search_requests"] == 1
+        assert search_mock.await_count == 2
+        assert fetch_mock.await_count == 1
+
