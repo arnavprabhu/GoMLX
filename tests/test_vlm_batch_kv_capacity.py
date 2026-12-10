@@ -403,7 +403,10 @@ def test_prefix_handler_restore_uses_capacity_managed_cache():
     handler = KVCacheHandler()
     source = make(vlm_cache, [513]).extract(0)
     state = handler.extract_state(source)
-    parts = [handler.slice_state(state, 0, 256), handler.slice_state(state, 256, 513)]
+    parts = [
+        {"keys": state["keys"][:, :, 0:256, :], "values": state["values"][:, :, 0:256, :]},
+        {"keys": state["keys"][:, :, 256:513, :], "values": state["values"][:, :, 256:513, :]},
+    ]
     restored = handler.reconstruct_cache(handler.concatenate_states(parts))
     # The actual SSD restore handler chooses mlx-lm, even for a VLM model.
     assert type(restored) is lm_cache.KVCache

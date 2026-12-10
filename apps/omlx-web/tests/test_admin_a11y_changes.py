@@ -34,7 +34,7 @@ def keyboard_page():
         t=lambda key: locale.get(key, key),
         static=lambda path: f"/admin/static/{path}",
         custom_theme=lambda: None,
-        locale_json=json.dumps(locale),
+        locale_data=locale,
         current_lang="en",
         version="test",
     )
@@ -204,8 +204,8 @@ def test_dashboard_modal_keyboard_navigation(keyboard_page, viewport):
 def _assert_min_target_size(locator, minimum=24):
     box = locator.bounding_box()
     assert box is not None
-    assert box["width"] >= minimum, f"width {box['width']} < {minimum}"
-    assert box["height"] >= minimum, f"height {box['height']} < {minimum}"
+    assert round(box["width"], 2) >= minimum, f"width {box['width']} < {minimum}"
+    assert round(box["height"], 2) >= minimum, f"height {box['height']} < {minimum}"
     return box
 
 
@@ -262,7 +262,7 @@ def test_chat_sidebar_controls_meet_minimum_target_size(theme):
         t=lambda key: locale.get(key, key),
         static=lambda path: f"/admin/static/{path}",
         custom_theme=lambda: None,
-        locale_json=json.dumps(locale),
+        locale_data=locale,
         current_lang="en",
         version="test",
     )

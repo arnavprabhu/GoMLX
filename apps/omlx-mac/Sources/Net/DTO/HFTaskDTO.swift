@@ -144,3 +144,107 @@ struct HFModelInfo: Codable, Equatable, Sendable, Identifiable {
 
     var id: String { repoId }
 }
+
+// GET /admin/api/hf/recommendations — hardware-aware GoMLX + oQ catalog.
+struct HFRecommendationsResponse: Decodable, Equatable, Sendable {
+    let device: RecommendationDeviceDTO
+    let memory: RecommendationMemoryDTO
+    let sections: RecommendationSectionsDTO
+    let authors: [String]?
+    let fetchedAt: Double?
+    let stale: Bool?
+    let disk: RecommendationDiskDTO?
+}
+
+struct RecommendationDeviceDTO: Decodable, Equatable, Sendable {
+    let chip: String
+    let generation: String
+    let variant: String
+    let gpuCores: Int?
+    let memoryBytes: Int64
+    let bandwidthGbps: Int
+    let prefersFp16: Bool
+    let supportsNax: Bool?
+}
+
+struct RecommendationBudgetDTO: Decodable, Equatable, Sendable {
+    let tier: String
+    let metalCapBytes: Int64
+    let ceilingBytes: Int64
+    let usableBytes: Int64
+}
+
+struct RecommendationScenariosDTO: Decodable, Equatable, Sendable {
+    let now: RecommendationBudgetDTO
+    let memoryGuard: RecommendationBudgetDTO
+    let wiredLimit: RecommendationBudgetDTO
+    let both: RecommendationBudgetDTO
+}
+
+struct RecommendationMemoryDTO: Decodable, Equatable, Sendable {
+    let totalBytes: Int64
+    let tier: String
+    let guardEnabled: Bool
+    let reserveBytes: Int64
+    let staticCeilingBytes: Int64
+    let wiredLimitSet: Bool
+    let binding: String
+    let scenarios: RecommendationScenariosDTO
+}
+
+struct RecommendationDiskDTO: Decodable, Equatable, Sendable {
+    let modelDir: String
+    let freeBytes: Int64
+}
+
+struct RecommendationSectionsDTO: Decodable, Equatable, Sendable {
+    let best: [RecommendationItemDTO]
+    let bigger: [RecommendationItemDTO]
+    let precise: [RecommendationItemDTO]
+    let faster: [RecommendationItemDTO]
+    let unlock: [RecommendationItemDTO]
+}
+
+struct RecommendationItemDTO: Decodable, Equatable, Sendable, Identifiable {
+    let repoId: String
+    let name: String
+    let modelType: String
+    let level: Double
+    let quantLabel: String?
+    let quantFamily: String?
+    let nax: Bool?
+    let fp16: Bool
+    let mtp: Bool
+    let vision: Bool
+    let audio: Bool
+    let moe: Bool
+    let totalParams: Int64
+    let activeParams: Int64
+    let downloads: Int
+    let downloadBytes: Int64
+    let residentBytes: Int64
+    let tableOnSsd: Bool
+    let tableBytes: Int64
+    let maxContext: Int
+    let modelMaxContext: Int
+    let smarts: Double
+    let smartsLevel: Double
+    let speedLevel: Int
+    let tokensPerSecond: Double
+    let baseName: String
+    let relativeSpeed: Double
+    let kind: String?
+    let needs: [String]?
+
+    var id: String { (kind ?? "") + repoId }
+
+    var displayQuantLabel: String {
+        if let label = quantLabel, !label.isEmpty { return label }
+        let formatted = level.truncatingRemainder(dividingBy: 1) == 0
+            ? String(Int(level))
+            : String(level)
+        return "oQ\(formatted)e"
+    }
+
+    var isGoMLX: Bool { quantFamily == "gomlx" }
+}

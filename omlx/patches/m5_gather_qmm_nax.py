@@ -108,7 +108,7 @@ from typing import NamedTuple, Optional
 import mlx.core as mx
 import mlx.nn as nn
 
-from ._shared_metal import MLX_UTILS_HEADERS, read_mlx_headers
+from ._shared_metal import MLX_UTILS_HEADERS, get_or_compile_kernel, read_mlx_headers
 
 logger = logging.getLogger(__name__)
 
@@ -1252,6 +1252,7 @@ class Plan(NamedTuple):
 
 _lock = threading.RLock()
 _kernels: dict[str, object] = {}
+_KERNELS: dict[str, object] = {}
 _header_failed = False
 _act_header_failed = False
 # Self-test verdict per kernel instantiation:
@@ -1271,12 +1272,13 @@ def _get_kernel(kind: str):
         if kernel is not None:
             return kernel
         if kind == "scan":
-            kernel = mx.fast.metal_kernel(
-                name="omlx_gqmm_tile_scan",
-                input_names=["idx", "params"],
-                output_names=["tiles", "tile_count"],
-                header=_SCAN_HEADER,
-                source=_SCAN_SOURCE,
+            kernel = get_or_compile_kernel(
+                _KERNELS,
+                "omlx_gqmm_tile_scan",
+                ["idx", "params"],
+                ["tiles", "tile_count"],
+                _SCAN_SOURCE,
+                _SCAN_HEADER,
             )
             _kernels[kind] = kernel
             return kernel
@@ -1341,12 +1343,13 @@ def _get_kernel(kind: str):
             }[kind]
         if mapped:
             inputs.append("rmap")
-        kernel = mx.fast.metal_kernel(
-            name=name,
-            input_names=inputs,
-            output_names=["y"],
-            header=header,
-            source=source,
+        kernel = get_or_compile_kernel(
+            _KERNELS,
+            name,
+            inputs,
+            ["y"],
+            source,
+            header,
         )
         _kernels[kind] = kernel
         return kernel

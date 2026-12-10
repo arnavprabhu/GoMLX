@@ -44,6 +44,8 @@ _LONE_SURROGATE_RE = re.compile("[\ud800-\udfff]")
 def find_lone_surrogate(value: Any, path: str = "") -> str | None:
     """Return the path of the first string with an unpaired UTF-16 surrogate."""
     if isinstance(value, str):
+        if value.isascii():
+            return None
         return (path or "body") if _LONE_SURROGATE_RE.search(value) else None
     if isinstance(value, dict):
         for key, item in value.items():
@@ -230,12 +232,10 @@ def _extract_text_from_content_list(content: list) -> str:
         # Convert Pydantic models to dict
         if hasattr(item, "model_dump"):
             item = item.model_dump()
-        elif hasattr(item, "dict"):
-            item = item.dict()
 
         if isinstance(item, dict):
             if item.get("type") == "text":
-                text_parts.append(item.get("text", ""))
+                text_parts.append(item.get("text") or "")
         elif isinstance(item, str):
             # Direct string in content list
             text_parts.append(item)
@@ -253,8 +253,6 @@ def _extract_multimodal_content_list(content: list) -> list:
     for item in content:
         if hasattr(item, "model_dump"):
             item = item.model_dump()
-        elif hasattr(item, "dict"):
-            item = item.dict()
         if isinstance(item, dict):
             item_type = item.get("type")
             if item_type in ("text", "input_text"):
@@ -1391,6 +1389,19 @@ def extract_k2_horizon_messages(
         )
     else:
         processed = [dict(msg) for msg in messages]
+        if max_tool_result_tokens and tokenizer:
+            from .anthropic_utils import truncate_tool_result
+
+            for msg in processed:
+                if (
+                    msg.get("role") == "tool"
+                    and isinstance(msg.get("content"), str)
+                    and msg["content"]
+                    and "<truncated " not in msg["content"]
+                ):
+                    msg["content"] = truncate_tool_result(
+                        msg["content"], max_tool_result_tokens, tokenizer
+                    )
 
     for msg in processed:
         if msg.get("role") != "assistant":

@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 from omlx.api.embedding_utils import find_non_finite_embeddings
 from omlx.models.embedding import EmbeddingOutput
 from omlx.server import ServerState, app
+from omlx.settings import GlobalSettings
 
 
 def test_find_non_finite_embeddings_reports_bad_items_only():
@@ -40,12 +41,16 @@ def test_find_non_finite_embeddings_accepts_array_like_rows():
 
 
 def _post_embeddings(
-    embeddings: list[list[float]], *, keepalive=False, encoding_format="float"
+    embeddings: list[list[float]],
+    *,
+    keepalive=False,
+    slow=False,
+    encoding_format="float",
 ):
     engine = MagicMock()
 
     async def _embed(*args, **kwargs):
-        if keepalive:
+        if keepalive or slow:
             await asyncio.sleep(0.01)
         return EmbeddingOutput(
             embeddings=embeddings,
@@ -60,8 +65,11 @@ def _post_embeddings(
         yield engine
 
     state = ServerState()
+    if keepalive:
+        state.global_settings = GlobalSettings()
+        state.global_settings.server.json_keepalive_mode = "space"
     with (
-        patch("omlx.server._JSON_KEEPALIVE_GRACE_S", 0 if keepalive else 2),
+        patch("omlx.server._JSON_KEEPALIVE_GRACE_S", 0 if (keepalive or slow) else 2),
         patch("omlx.server._server_state", state),
         patch("omlx.server.get_embedding_engine", AsyncMock(return_value=engine)),
         patch("omlx.server.acquire_embedding_engine", _acquire),
@@ -106,6 +114,7 @@ def test_non_finite_error_survives_keepalive(value, encoding_format, keepalive):
     response = _post_embeddings(
         [[0.1, 0.2], [value, value]],
         keepalive=keepalive,
+        slow=not keepalive,
         encoding_format=encoding_format,
     )
 

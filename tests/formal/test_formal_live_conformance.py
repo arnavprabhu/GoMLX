@@ -15,8 +15,6 @@ import pytest
 import z3
 
 from omlx import oq
-from omlx.api.adapters.anthropic import AnthropicAdapter
-from omlx.api.adapters.base import StreamChunk
 from omlx.api.anthropic_models import AnthropicMessage, MessagesRequest
 from omlx.api.thinking import ThinkingParser, extract_thinking
 from omlx.api.tool_calling import ToolCallStreamFilter, _repair_json_value
@@ -448,41 +446,75 @@ def test_live_bug_a4_stop_string_on_closing_think_token():
 
 
 def test_live_bug_a5_anthropic_adapter_stream_blocks():
-    """BUG-A5 live: AnthropicAdapter.format_stream_chunk must not put input_json_delta on text block 0."""
-    adapter = AnthropicAdapter()
-    req = MessagesRequest(
-        model="claude-3-sonnet",
-        max_tokens=128,
-        messages=[AnthropicMessage(role="user", content="hi")],
-    )
-    chunk = StreamChunk(
-        is_first=True,
-        is_last=True,
-        text="",
-        reasoning_content="think",
-        tool_call_delta={"index": 0, "id": "call_1", "name": "fn", "arguments": "{}"},
-        finish_reason="tool_calls",
-        completion_tokens=5,
-    )
-    sse = adapter.format_stream_chunk(chunk, req)
-    # Parse SSE data payloads
-    payloads = []
-    for line in sse.splitlines():
-        if line.startswith("data: "):
-            payloads.append(json.loads(line[6:]))
+    """BUG-A5 live: stream_anthropic_messages must emit matching block and delta types."""
+    from omlx.server import stream_anthropic_messages
 
-    starts = {p["index"]: p["content_block"]["type"] for p in payloads if p.get("type") == "content_block_start"}
-    deltas = [(p["index"], p["delta"]["type"]) for p in payloads if p.get("type") == "content_block_delta"]
-    for idx, dtype in deltas:
-        btype = starts.get(idx)
-        expected_dtype = {
-            "text": "text_delta",
-            "thinking": "thinking_delta",
-            "tool_use": "input_json_delta",
-        }.get(btype)
-        assert dtype == expected_dtype, (
-            f"BUG-A5 unfixed: block {idx} ({btype}) emitted {dtype} (expected {expected_dtype})"
+    async def _run():
+        async def fake_stream_chat(**kwargs):
+            yield SimpleNamespace(
+                new_text="<think>think</think>",
+                new_token_ids=[1, 2],
+                prompt_tokens=5,
+                completion_tokens=5,
+                cached_tokens=0,
+                finished=True,
+                finish_reason="tool_calls",
+                tool_calls=[{"id": "call_1", "name": "fn", "arguments": "{}"}],
+                error_code=None,
+                error_message=None,
+            )
+
+        engine = SimpleNamespace(
+            tokenizer=None,
+            stream_chat=fake_stream_chat,
         )
+        req = MessagesRequest(
+            model="claude-3-sonnet",
+            max_tokens=128,
+            messages=[AnthropicMessage(role="user", content="hi")],
+        )
+        frames = [
+            frame
+            async for frame in stream_anthropic_messages(
+                engine,
+                [{"role": "user", "content": "hi"}],
+                req,
+            )
+        ]
+        payloads = []
+        for frame in frames:
+            for line in frame.splitlines():
+                if line.startswith("data: "):
+                    payloads.append(json.loads(line[6:]))
+
+        starts = {
+            p["index"]: p["content_block"]["type"]
+            for p in payloads
+            if p.get("type") == "content_block_start"
+        }
+        deltas = [
+            (p["index"], p["delta"]["type"])
+            for p in payloads
+            if p.get("type") == "content_block_delta"
+        ]
+        assert sorted(starts.keys()) == list(range(len(starts)))
+        assert "thinking" in starts.values()
+        assert "tool_use" in starts.values()
+        assert deltas
+        for idx, dtype in deltas:
+            btype = starts.get(idx)
+            expected_dtype = {
+                "text": "text_delta",
+                "thinking": "thinking_delta",
+                "tool_use": "input_json_delta",
+            }.get(btype)
+            assert dtype == expected_dtype, (
+                f"BUG-A5 unfixed: block {idx} ({btype}) emitted {dtype} (expected {expected_dtype})"
+            )
+        message_deltas = [p for p in payloads if p.get("type") == "message_delta"]
+        assert message_deltas and message_deltas[-1]["delta"]["stop_reason"] == "tool_use"
+
+    asyncio.run(_run())
 
 
 def test_live_bug_a6_responses_api_delta_done_consistency():
@@ -786,3 +818,119 @@ def test_live_inv_q25_v4_nonuniform_and_vq_kernels_and_monotonic_cd():
         mx.eval(ye)
         assert ye.dtype == mx.bfloat16
         assert ye.shape == (36, 2, 1, N)
+
+
+def test_live_inv_srv_01_non_diffusion_decode_speed_denominator():
+    """INV-SRV-01 live: Z3-synthesized timings verify _record_generation_metrics uses gen_duration."""
+    from omlx.server import _record_generation_metrics
+    from omlx.server_metrics import reset_server_metrics
+
+    s = z3.Solver()
+    prefill_ms, decode_ms, tokens = z3.Ints("prefill_ms decode_ms tokens")
+    s.add(prefill_ms >= 500, prefill_ms <= 5000)
+    s.add(decode_ms >= 100, decode_ms <= 2000)
+    s.add(tokens >= 10, tokens <= 500)
+    m = assert_sat_counterexample(s, "INV-SRV-01-live-synth")
+
+    prefill_s = eval_int(m, prefill_ms) / 1000.0
+    decode_s = eval_int(m, decode_ms) / 1000.0
+    comp_tokens = eval_int(m, tokens)
+    start_t = 500.0
+    first_t = start_t + prefill_s
+    end_t = first_t + decode_s
+
+    reset_server_metrics()
+    with patch("omlx.server.time.perf_counter", return_value=end_t):
+        total_dur, _pf, gen_dur, ttft, tps = _record_generation_metrics(
+            SimpleNamespace(is_diffusion_model=False),
+            prompt_tokens=100,
+            completion_tokens=comp_tokens,
+            cached_tokens=0,
+            start_time=start_t,
+            first_token_time=first_t,
+            resolved_model="live-llm",
+        )
+    assert ttft == pytest.approx(prefill_s)
+    assert gen_dur == pytest.approx(decode_s)
+    assert tps == pytest.approx(comp_tokens / decode_s)
+    assert tps > comp_tokens / total_dur
+
+
+def test_live_inv_srv_02_responses_tool_only_stream_ttft():
+    """INV-SRV-02 live: Z3-synthesized tool-only Responses stream records accurate first_token_time."""
+    from omlx.api.responses_models import ResponsesRequest
+    from omlx.server import stream_responses_api
+    from omlx.server_metrics import reset_server_metrics
+
+    s = z3.Solver()
+    prefill_ms, tail_ms = z3.Ints("prefill_ms tail_ms")
+    s.add(prefill_ms >= 100, prefill_ms <= 3000)
+    s.add(tail_ms >= 200, tail_ms <= 4000)
+    m = assert_sat_counterexample(s, "INV-SRV-02-live-synth")
+
+    start_t = 200.0
+    first_tok_at = start_t + eval_int(m, prefill_ms) / 1000.0
+    end_t = first_tok_at + eval_int(m, tail_ms) / 1000.0
+
+    recorded: list[dict] = []
+
+    def fake_record(*args, **kwargs):
+        recorded.append(kwargs)
+        ft = kwargs["first_token_time"]
+        ttft = (ft - start_t) if ft is not None else (end_t - start_t)
+        return (end_t - start_t, ttft, end_t - (ft or start_t), ttft, 10.0)
+
+    tool_chunk = SimpleNamespace(
+        new_text="",
+        text="",
+        tool_calls=[
+            SimpleNamespace(id="call_z3", name="lookup", arguments='{"q":"test"}')
+        ],
+        prompt_tokens=64,
+        completion_tokens=8,
+        cached_tokens=0,
+        finish_reason="tool_calls",
+        finished=True,
+        first_token_at=first_tok_at,
+        generated_at=first_tok_at + 0.05,
+    )
+
+    class _Engine:
+        model_name = "live-llm"
+        model_type = "llama"
+        is_diffusion_model = False
+        supports_native_response_format = False
+        tokenizer = SimpleNamespace(
+            think_start=None,
+            think_end=None,
+            tool_call_start=None,
+            tool_call_end=None,
+        )
+
+        async def stream_chat(self, **kwargs):
+            yield tool_chunk
+
+    reset_server_metrics()
+    req = ResponsesRequest(model="live-llm", input="run tool", stream=True)
+
+    async def _run():
+        with (
+            patch("omlx.server._record_generation_metrics", side_effect=fake_record),
+            patch("omlx.server.time.perf_counter", return_value=end_t),
+        ):
+            return [
+                ev
+                async for ev in stream_responses_api(
+                    _Engine(),
+                    [{"role": "user", "content": "run tool"}],
+                    req,
+                    "live-llm",
+                    start_t,
+                )
+            ]
+
+    events = asyncio.run(_run())
+    assert events
+    assert len(recorded) == 1
+    assert recorded[0]["first_token_time"] == pytest.approx(first_tok_at)
+    assert recorded[0]["first_token_time"] - start_t < end_t - start_t

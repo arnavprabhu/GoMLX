@@ -6,6 +6,7 @@ Tests utility functions from api/utils.py and api/anthropic_utils.py for
 text processing, content extraction, and format conversion.
 """
 
+import base64
 import logging
 
 import pytest
@@ -22,6 +23,7 @@ from omlx.api.anthropic_models import (
     SystemContent,
 )
 from omlx.api.anthropic_utils import (
+    _extract_system_text,
     convert_anthropic_to_internal,
     convert_anthropic_tools_to_internal,
     convert_internal_to_anthropic_response,
@@ -327,6 +329,27 @@ class TestExtractTextContent:
         assert "Hello" in result[0]["content"]
         # Ensure content is a string, not a list
         assert isinstance(result[0]["content"], str)
+
+    def test_content_array_with_null_text_part(self):
+        """Test extracting content list where a text part has text=None."""
+        messages = [
+            Message(
+                role="user",
+                content=[
+                    ContentPart(type="text", text=None),
+                    ContentPart(type="text", text="Hello"),
+                ],
+            )
+        ]
+
+        result = extract_text_content(messages)
+
+        assert result[0]["content"] == "\nHello"
+
+        only_null = extract_text_content(
+            [Message(role="user", content=[ContentPart(type="text", text=None)])]
+        )
+        assert only_null[0]["content"] == ""
 
     def test_none_content(self):
         """Test that assistant with None content and no tool_calls is dropped (void message)."""
@@ -940,6 +963,33 @@ class TestConvertAnthropicToInternal:
         assert "toolu_123" in result[0]["content"]
         assert "sunny" in result[0]["content"]
 
+    def test_tool_result_block_null_and_empty_content(self):
+        """Test tool_result blocks with omitted, None, or null-text content."""
+        request = MessagesRequest(
+            model="claude-3",
+            max_tokens=1024,
+            messages=[
+                AnthropicMessage(
+                    role="user",
+                    content=[
+                        ContentBlockToolResult(tool_use_id="toolu_omitted"),
+                        ContentBlockToolResult(tool_use_id="toolu_none", content=None),
+                        ContentBlockToolResult(
+                            tool_use_id="toolu_null_text",
+                            content=[{"type": "text", "text": None}],
+                        ),
+                    ],
+                )
+            ],
+        )
+
+        result = convert_anthropic_to_internal(request)
+
+        assert "None" not in result[0]["content"]
+        assert "toolu_omitted" in result[0]["content"]
+        assert "toolu_none" in result[0]["content"]
+        assert "toolu_null_text" in result[0]["content"]
+
     def test_native_tool_calling_preserves_structured_tool_history(self):
         """Tool use/result blocks should stay structured when tokenizer supports tools."""
 
@@ -1408,6 +1458,249 @@ class TestConvertAnthropicToInternal:
         assert result[-1].get("partial", False) is partial
 
 
+class TestAnthropicToolUseConversion:
+    """Tests for tool_use block conversion in convert_anthropic_to_internal (issue #159)."""
+
+    def test_tool_use_block_converted_to_calling_tool_format(self):
+        """tool_use blocks should be converted to [Calling tool: ...] format, not [Tool call: ...]."""
+        request = MessagesRequest(
+            model="test-model",
+            max_tokens=1024,
+            messages=[
+                AnthropicMessage(role="user", content="What is the weather?"),
+                AnthropicMessage(
+                    role="assistant",
+                    content=[
+                        {"type": "text", "text": "Let me check."},
+                        {
+                            "type": "tool_use",
+                            "id": "call_123",
+                            "name": "get_weather",
+                            "input": {"city": "Tokyo"},
+                        },
+                    ],
+                ),
+                AnthropicMessage(
+                    role="user",
+                    content=[
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "call_123",
+                            "content": "Sunny, 25C",
+                        },
+                    ],
+                ),
+            ],
+        )
+
+        messages = convert_anthropic_to_internal(request)
+
+        # Find the assistant message that should contain the tool call
+        assistant_msgs = [m for m in messages if m["role"] == "assistant"]
+        assert len(assistant_msgs) == 1
+        content = assistant_msgs[0]["content"]
+
+        # Must use [Calling tool: ...] not [Tool call: ...]
+        assert "[Calling tool: get_weather(" in content
+        assert "[Tool call:" not in content
+
+
+class TestAnthropicAudioConversion:
+    """Tests for input_audio block handling in convert_anthropic_to_internal."""
+
+    def test_input_audio_block_preserved_with_preserve_images(self):
+        """input_audio blocks should be passed through when preserve_images=True."""
+        fake_audio = base64.b64encode(b"\x00" * 100).decode()
+
+        request = MessagesRequest(
+            model="gemma4-unified",
+            max_tokens=1024,
+            messages=[
+                AnthropicMessage(
+                    role="user",
+                    content=[
+                        {"type": "text", "text": "What sound is this?"},
+                        {
+                            "type": "input_audio",
+                            "input_audio": {
+                                "data": fake_audio,
+                                "format": "wav",
+                            },
+                        },
+                    ],
+                ),
+            ],
+        )
+
+        messages = convert_anthropic_to_internal(request, preserve_images=True)
+
+        assert len(messages) == 1
+        content = messages[0]["content"]
+        assert isinstance(content, list)
+
+        # Should have both text and audio parts
+        audio_parts = [p for p in content if p.get("type") == "input_audio"]
+        assert len(audio_parts) == 1
+        assert audio_parts[0]["input_audio"]["data"] == fake_audio
+        assert audio_parts[0]["input_audio"]["format"] == "wav"
+
+        text_parts = [p for p in content if p.get("type") == "text"]
+        assert len(text_parts) == 1
+
+    def test_input_audio_block_dropped_without_preserve_images(self):
+        """input_audio blocks should be dropped when preserve_images=False."""
+        fake_audio = base64.b64encode(b"\x00" * 100).decode()
+
+        request = MessagesRequest(
+            model="gemma4-unified",
+            max_tokens=1024,
+            messages=[
+                AnthropicMessage(
+                    role="user",
+                    content=[
+                        {"type": "text", "text": "What sound is this?"},
+                        {
+                            "type": "input_audio",
+                            "input_audio": {
+                                "data": fake_audio,
+                                "format": "wav",
+                            },
+                        },
+                    ],
+                ),
+            ],
+        )
+
+        messages = convert_anthropic_to_internal(request, preserve_images=False)
+
+        content = messages[0]["content"]
+        # Without preserve_images, content should be string, not list
+        assert isinstance(content, str)
+        assert "input_audio" not in str(content).lower()
+
+    def test_audio_only_message(self):
+        """A message with only audio blocks should still produce valid output."""
+        fake_audio = base64.b64encode(b"\x00" * 100).decode()
+
+        request = MessagesRequest(
+            model="gemma4-unified",
+            max_tokens=1024,
+            messages=[
+                AnthropicMessage(
+                    role="user",
+                    content=[
+                        {
+                            "type": "input_audio",
+                            "input_audio": {
+                                "data": fake_audio,
+                                "format": "wav",
+                            },
+                        },
+                    ],
+                ),
+            ],
+        )
+
+        messages = convert_anthropic_to_internal(request, preserve_images=True)
+
+        assert len(messages) == 1
+        content = messages[0]["content"]
+        assert isinstance(content, list)
+        assert len(content) == 1
+        assert content[0]["type"] == "input_audio"
+
+
+class TestClientBudgetMarkerStripping:
+    """Tests for Claude Code `<total_tokens>` budget-marker stripping.
+
+    Claude Code appends a freshly decremented
+    `<total_tokens>N tokens left</total_tokens>` block to the system prompt
+    on every request, which mutates the prompt head and defeats prefix
+    caching. The markers are informational only and are stripped like the
+    billing header blocks.
+    """
+
+    def test_strip_from_system_string(self):
+        request = MessagesRequest(
+            model="minimax-m3-6bit",
+            max_tokens=64,
+            system=(
+                "You are a helpful assistant."
+                "\n\n<total_tokens>15000000 tokens left</total_tokens>"
+                "\n\n<total_tokens>14999436 tokens left</total_tokens>"
+            ),
+            messages=[AnthropicMessage(role="user", content="Hello")],
+        )
+
+        messages = convert_anthropic_to_internal(request)
+
+        assert messages[0]["role"] == "system"
+        assert messages[0]["content"] == "You are a helpful assistant."
+
+    def test_strip_from_system_blocks(self):
+        text = _extract_system_text(
+            [
+                {"type": "text", "text": "Identity line."},
+                {
+                    "type": "text",
+                    "text": "Body.\n\n<total_tokens>123 tokens left</total_tokens>",
+                },
+            ]
+        )
+
+        assert text == "Identity line.\nBody."
+
+    def test_system_without_marker_is_untouched(self):
+        text = "Plain system prompt.\nNo markers here."
+
+        assert _extract_system_text(text) == text
+
+    def test_strip_from_inline_system_message(self):
+        request = MessagesRequest(
+            model="minimax-m3-6bit",
+            max_tokens=64,
+            messages=[
+                AnthropicMessage(
+                    role="system",
+                    content=(
+                        "Inline system."
+                        "\n\n<total_tokens>42 tokens left</total_tokens>"
+                    ),
+                ),
+                AnthropicMessage(role="user", content="Hello"),
+            ],
+        )
+
+        messages = convert_anthropic_to_internal(
+            request, consolidate_system_messages=False
+        )
+
+        system_contents = [
+            m["content"] for m in messages if m["role"] == "system"
+        ]
+        assert any(c == "Inline system." for c in system_contents)
+        assert all("<total_tokens>" not in c for c in system_contents)
+
+    def test_marker_in_user_content_is_preserved(self):
+        request = MessagesRequest(
+            model="minimax-m3-6bit",
+            max_tokens=64,
+            messages=[
+                AnthropicMessage(
+                    role="user",
+                    content=(
+                        "Quoting a log line: "
+                        "<total_tokens>7 tokens left</total_tokens>"
+                    ),
+                ),
+            ],
+        )
+
+        messages = convert_anthropic_to_internal(request)
+
+        assert "<total_tokens>7 tokens left</total_tokens>" in messages[-1]["content"]
+
+
 class TestConvertAnthropicToInternalNativeReasoning:
     """Tests that convert_anthropic_to_internal forwards Anthropic thinking
     blocks as ``reasoning_content`` when ``native_reasoning_content=True``.
@@ -1664,6 +1957,35 @@ class TestConvertAnthropicToolsToInternal:
         assert len(result) == 1
         assert result[0]["function"]["name"] == "custom"
         assert result[0]["function"]["parameters"] == {"type": "object"}
+
+    @pytest.mark.parametrize(
+        "tool",
+        [
+            AnthropicTool(type="web_fetch_20250910", name="web_fetch"),
+            AnthropicTool(type="memory_20250818", name="memory"),
+            AnthropicTool(
+                type="tool_search_tool_regex_20251119", name="tool_search_tool_regex"
+            ),
+            AnthropicTool(type="mcp_toolset", mcp_server_name="filesystem"),
+            AnthropicTool(type="future_builtin_20260101", name="future_tool"),
+        ],
+    )
+    def test_drops_newer_and_future_server_side_tools(self, tool):
+        """Newer built-in tools, mcp_toolset, and schemaless typed tools are dropped."""
+        assert convert_anthropic_tools_to_internal([tool]) is None
+
+    def test_omitted_or_null_description_becomes_empty_string(self):
+        """Tools with omitted or None description produce empty string description."""
+        tools = [
+            AnthropicTool(name="tool1", input_schema={"type": "object"}),
+            {"name": "tool2", "description": None, "input_schema": {"type": "object"}},
+        ]
+
+        result = convert_anthropic_tools_to_internal(tools)
+
+        assert len(result) == 2
+        assert result[0]["function"]["description"] == ""
+        assert result[1]["function"]["description"] == ""
 
 
 class TestConvertInternalToAnthropicResponse:
@@ -4203,3 +4525,32 @@ class TestFindLoneSurrogate:
 
         part["text"] = "hi \ud83d"
         assert find_lone_surrogate(body) == "messages[0].content[0].text"
+
+    def test_accepts_empty_pure_ascii_and_nested_containers(self):
+        assert find_lone_surrogate("") is None
+        assert find_lone_surrogate("plain ascii text 123 !@#\n\t") is None
+
+        payload = {
+            "model": "qwen3",
+            "messages": [
+                {"role": "system", "content": ""},
+                {
+                    "role": "user",
+                    "content": (
+                        {"type": "text", "text": "hello world"},
+                        {"type": "text", "text": "ascii\x00\x7f"},
+                    ),
+                },
+            ],
+            "max_tokens": 128,
+            "stream": False,
+            "stop": None,
+        }
+        assert find_lone_surrogate(payload) is None
+
+        assert find_lone_surrogate("prefix \ud800") == "body"
+        payload["messages"][1]["content"] = (
+            {"type": "text", "text": "clean ascii"},
+            {"type": "text", "text": "mixed ascii \udfff"},
+        )
+        assert find_lone_surrogate(payload) == "messages[1].content[1].text"

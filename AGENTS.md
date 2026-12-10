@@ -50,7 +50,8 @@ Every change in GoMLX should advance four core engineering priorities:
 ## Layout
 
 - `omlx/` is the server package. It runs without `apps/` and then serves the API only.
-- `omlx/sym_block_int.py`, `omlx/affine4.py`, `omlx/turboquant_kv.py`, `omlx/oq.py`, and `omlx/custom_kernels/` hold GoMLX quantization formats and native C++/Metal/NAX kernels.
+- `omlx/sym_block_int.py`, `omlx/affine4.py`, `omlx/turboquant_kv.py`, `omlx/oq.py`, and `omlx/custom_kernels/` hold GoMLX quantization formats and native C++/Metal/NAX kernels. GoMLX SymBlock (`omlx/sym_block_int.py` and `omlx/custom_kernels/quant_matmul/`) is the primary quantization stack.
+- `omlx/oqh/` supports oQh format version 1 (`FORMAT_VERSION = 1`) only. Upstream `jundot/omlx` oQh v2 trellis commits (`d9ee525c`, `1179a5a5`, `337b3d96`, `2797855e`, `58f6304d`) and `omlx/custom_kernels/trellis/` are intentionally excluded. Future upstream syncs must cherry-pick non-trellis commits onto GoMLX `main` rather than merging oQh v2 trellis changes.
 - `omlx/patches/` holds runtime patches for the pinned `mlx-lm` and `mlx-vlm` (shared kernel and layer helpers live in `_shared_metal.py` and `_shared_layers.py`). Prefer thin monkey-patches over vendored file forks.
 - `apps/omlx-web/` is the web UI. It reaches the server only through the admin API.
 - `apps/omlx-mac/` is the SwiftUI app. It starts the server as a subprocess and uses the same admin API.
