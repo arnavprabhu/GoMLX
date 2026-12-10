@@ -2614,5 +2614,9 @@
   "chat.confirm_clear_all_title": "Clear chat history",
   "a11y.skip_to_main": "본문으로 건너뛰기",
   "navbar.primary_nav_label": "기본 탐색",
-  "chat.sidebar_nav_label": "채팅 기록"
+  "chat.sidebar_nav_label": "채팅 기록",
+  "chat.open_sidebar": "사이드바 열기",
+  "navbar.mobile_menu": "탐색 메뉴 전환",
+  "settings.model.remove_directory": "디렉토리 제거",
+  "modal.model_settings.remove_kwarg": "매개변수 제거"
 }

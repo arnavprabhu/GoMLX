@@ -2614,5 +2614,9 @@
   "chat.confirm_clear_all_title": "Clear chat history",
   "a11y.skip_to_main": "跳至主要內容",
   "navbar.primary_nav_label": "主導覽",
-  "chat.sidebar_nav_label": "聊天記錄"
+  "chat.sidebar_nav_label": "聊天記錄",
+  "chat.open_sidebar": "開啟側邊欄",
+  "navbar.mobile_menu": "切換導覽選單",
+  "settings.model.remove_directory": "移除目錄",
+  "modal.model_settings.remove_kwarg": "移除參數"
 }

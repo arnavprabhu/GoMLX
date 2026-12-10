@@ -1457,11 +1457,7 @@
                         </a>
                     </div>
                 </div>
-                <button @click="sidebarOpen = false"
-                    class="p-1 hover:bg-surface-alt rounded-lg transition-colors"
-                    :title="window.t('chat.close_sidebar')">
-                    <i data-lucide="panel-left-close" class="w-4 h-4" style="color: var(--text-tertiary);"></i>
-                </button>
+                {{ ui.icon_button('panel-left-close', 'sidebarOpen = false', aria_label_expr="window.t('chat.close_sidebar')", title_expr="window.t('chat.close_sidebar')", cls='p-1 hover:bg-surface-alt rounded-lg transition-colors', icon_cls='w-4 h-4', icon_style='color: var(--text-tertiary);') }}
             </div>
         </div>
 
@@ -1481,11 +1477,7 @@
                     x-ref="chatSearchInput"
                     class="w-full pl-9 pr-9 py-1.5 text-xs border border-line rounded-lg bg-surface-muted focus:outline-none focus:border-line-strong"
                     style="color: var(--text-primary);">
-                <button x-show="chatSearchQuery" @click="chatSearchQuery = ''"
-                    class="absolute right-1.5 top-1/2 -translate-y-1/2 min-w-6 min-h-6 flex items-center justify-center p-0.5 rounded hover:bg-surface-alt"
-                    :title="window.t('chat.clear_search')">
-                    <i data-lucide="x" class="w-3 h-3" style="color: var(--text-tertiary);"></i>
-                </button>
+                {{ ui.icon_button('x', "chatSearchQuery = ''", aria_label_expr="window.t('chat.clear_search')", title_expr="window.t('chat.clear_search')", show_expr='chatSearchQuery', cls='absolute right-1.5 top-1/2 -translate-y-1/2 min-w-6 min-h-6 flex items-center justify-center p-0.5 rounded hover:bg-surface-alt', icon_cls='w-3 h-3', icon_style='color: var(--text-tertiary);') }}
             </div>
         </div>
 
@@ -1515,13 +1507,13 @@
                                 class="flex-1 min-w-0 text-sm px-2 py-1 rounded-md border border-line focus:outline-none focus:border-line-strong"
                                 style="background: var(--bg-primary); color: var(--text-primary);"
                                 x-init="$nextTick(() => { $el.focus(); $el.select(); })">
-                            <button type="button" @click="saveRenamedChat(chat.id)"
+                            <button type="button" @click.stop="saveRenamedChat(chat.id)"
                                 class="min-w-6 min-h-6 flex items-center justify-center p-1 hover:bg-surface-alt rounded transition-colors"
                                 :title="window.t('chat.rename_save_tooltip')"
                                 :aria-label="window.t('chat.rename_save_tooltip')">
                                 <i data-lucide="check" class="w-3 h-3" style="color: var(--success, rgb(var(--palette-green-600)));"></i>
                             </button>
-                            <button type="button" @click="cancelRenamingChat()"
+                            <button type="button" @click.stop="cancelRenamingChat()"
                                 class="min-w-6 min-h-6 flex items-center justify-center p-1 hover:bg-surface-alt rounded transition-colors"
                                 :title="window.t('chat.rename_cancel_tooltip')"
                                 :aria-label="window.t('chat.rename_cancel_tooltip')">
@@ -1540,7 +1532,7 @@
                                     :title="displayChatTitle(chat)"
                                     x-text="displayChatTitle(chat)"></span>
                             </button>
-                            <button type="button" @click="togglePinChat(chat.id)"
+                            <button type="button" @click.stop="togglePinChat(chat.id)"
                                 class="min-w-6 min-h-6 flex items-center justify-center p-1 hover:bg-surface-alt rounded transition-opacity"
                                 :class="chat.pinned ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'"
                                 :title="chat.pinned ? window.t('chat.unpin_chat') : window.t('chat.pin_chat')"
@@ -1551,7 +1543,7 @@
                             <div class="relative flex-shrink-0"
                                 @click.outside="if (chatMenuId === chat.id) chatMenuId = null"
                                 @keydown.escape="if (chatMenuId === chat.id) { chatMenuId = null; $event.stopPropagation(); }">
-                                <button type="button" @click="toggleChatMenu(chat.id, $el)"
+                                <button type="button" @click.stop="toggleChatMenu(chat.id, $el)"
                                     class="min-w-6 min-h-6 flex items-center justify-center p-1 hover:bg-surface-alt rounded transition-opacity"
                                     :class="chatMenuId === chat.id ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'"
                                     title="{{ t('chat.more_actions_tooltip') }}" aria-label="{{ t('chat.more_actions_tooltip') }}"
@@ -1595,9 +1587,10 @@
     <main id="main-content" tabindex="-1" class="flex-1 flex flex-col bg-surface overflow-hidden min-w-0 relative focus:outline-none">
         <h1 class="sr-only" x-text="activeChatHeading()">{{ t('chat.welcome_heading') }}</h1>
         <!-- Floating Sidebar Toggles -->
-        <button @click="sidebarOpen = true"
+        <button type="button" @click="sidebarOpen = true"
             class="absolute p-1.5 bg-surface hover:bg-surface-muted rounded-lg border border-line z-[100] shadow-sm"
             style="top: 1rem; left: 1rem; color: var(--text-primary);"
+            aria-label="{{ t('chat.open_sidebar') }}"
             x-show="showLeftToggle">
             <i data-lucide="menu" class="w-5 h-5"></i>
         </button>
@@ -1701,17 +1694,17 @@
                                         <i data-lucide="rotate-cw" class="w-3.5 h-3.5"></i>
                                         <span>{{ t('chat.resend') }}</span>
                                     </button>
-                                    <button @click="copyMessage(msg.content)" class="user-message-action-btn"
-                                        title="{{ t('chat.copy_tooltip') }}">
+                                    <button type="button" @click="copyMessage(msg.content)" class="user-message-action-btn"
+                                        title="{{ t('chat.copy_tooltip') }}" aria-label="{{ t('chat.copy_tooltip') }}">
                                         <i data-lucide="copy" class="w-4 h-4"></i>
                                     </button>
-                                    <button @click="startEdit(index)" class="user-message-action-btn"
-                                        title="{{ t('chat.edit_tooltip') }}">
+                                    <button type="button" @click="startEdit(index)" class="user-message-action-btn"
+                                        title="{{ t('chat.edit_tooltip') }}" aria-label="{{ t('chat.edit_tooltip') }}">
                                         <i data-lucide="pencil" class="w-4 h-4"></i>
                                     </button>
                                     <div class="relative">
-                                        <button @click="contextOpen = !contextOpen" @click.outside="contextOpen = false"
-                                            class="user-message-action-btn" title="{{ t('chat.more_actions_tooltip') }}">
+                                        <button type="button" @click="contextOpen = !contextOpen" @click.outside="contextOpen = false"
+                                            class="user-message-action-btn" title="{{ t('chat.more_actions_tooltip') }}" aria-label="{{ t('chat.more_actions_tooltip') }}">
                                             <i data-lucide="more-vertical" class="w-4 h-4"></i>
                                         </button>
 {% macro msg_menu_common() -%}
@@ -1739,11 +1732,11 @@
         <button type="button" class="thinking-header"
             :aria-expanded="msg._thinkingOpen ? 'true' : 'false'"
             @click="msg._thinkingOpen = !msg._thinkingOpen">
-            <svg class="thinking-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <svg aria-hidden="true" focusable="false" class="thinking-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                 <circle cx="12" cy="12" r="10" /><path d="M12 8v4M12 16h.01" />
             </svg>
             <span class="thinking-text">{{ t('chat.thinking_label') }}</span>
-            <svg class="thinking-toggle" aria-hidden="true" :class="{ collapsed: !msg._thinkingOpen }"
+            <svg aria-hidden="true" focusable="false" class="thinking-toggle" :class="{ collapsed: !msg._thinkingOpen }"
                 viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                 <polyline points="18 15 12 9 6 15" />
             </svg>
@@ -1862,6 +1855,7 @@
                                                     x-text="variantTabLabel(variant, vi)"></button>
                                                 <button type="button" class="response-tab-delete"
                                                     title="{{ t('chat.delete_response_tooltip') }}"
+                                                    aria-label="{{ t('chat.delete_response_tooltip') }}"
                                                     @click="deleteVariant(index, variant.id, $event)">
                                                     <i data-lucide="trash-2" class="w-3 h-3"></i>
                                                 </button>
@@ -1888,7 +1882,7 @@
                                 <div class="flex items-center gap-2 text-xs" style="color: var(--text-secondary);">
                                     <span x-show="msg._web?.ok && msg._web?.tool === 'web_search'"
                                         style="display:inline-flex;flex-shrink:0;">
-                                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none"
+                                        <svg aria-hidden="true" focusable="false" width="14" height="14" viewBox="0 0 24 24" fill="none"
                                             stroke="currentColor" stroke-width="2">
                                             <circle cx="12" cy="12" r="10" />
                                             <path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20" />
@@ -1897,7 +1891,7 @@
                                     </span>
                                     <span x-show="msg._web?.ok && msg._web?.tool === 'fetch_url'"
                                         style="display:inline-flex;flex-shrink:0;">
-                                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none"
+                                        <svg aria-hidden="true" focusable="false" width="14" height="14" viewBox="0 0 24 24" fill="none"
                                             stroke="currentColor" stroke-width="2">
                                             <path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" />
                                             <path d="M14 2v4a2 2 0 0 0 2 2h4" />
@@ -1906,7 +1900,7 @@
                                     </span>
                                     <span x-show="msg._web && !msg._web.ok"
                                         style="color:var(--text-danger);display:inline-flex;flex-shrink:0;">
-                                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none"
+                                        <svg aria-hidden="true" focusable="false" width="14" height="14" viewBox="0 0 24 24" fill="none"
                                             stroke="currentColor" stroke-width="2">
                                             <circle cx="12" cy="12" r="10" />
                                             <line x1="15" y1="9" x2="9" y2="15" />
@@ -1981,29 +1975,32 @@
                                 </div>
                                 <div class="flex gap-1" x-data="{ contextOpen: false }">
                                     <!-- Timeline toggle: only visible when timeline data is attached -->
-                                    <button x-show="msg._perfLog?.length > 0"
+                                    <button type="button" x-show="msg._perfLog?.length > 0"
                                         @click="msg._perfVisible = !msg._perfVisible"
                                         class="w-7 h-7 flex items-center justify-center rounded-md bg-transparent cursor-pointer transition-all hover:bg-surface-alt"
                                         :style="msg._perfVisible ? 'color:var(--text-primary);' : 'color:var(--text-tertiary);'"
                                         :title="msg._perfVisible
                                             ? window.t('chat.hide_info_tooltip')
+                                            : window.t('chat.show_info_tooltip').replace('{count}', msg._perfTotal)"
+                                        :aria-label="msg._perfVisible
+                                            ? window.t('chat.hide_info_tooltip')
                                             : window.t('chat.show_info_tooltip').replace('{count}', msg._perfTotal)">
                                         <i data-lucide="activity" class="w-4 h-4"></i>
                                     </button>
-                                    <button @click="copyMarkdown(msg)"
+                                    <button type="button" @click="copyMarkdown(msg)"
                                         class="w-7 h-7 flex items-center justify-center rounded-md bg-transparent text-fg-tertiary cursor-pointer transition-all hover:bg-surface-alt hover:text-fg-secondary"
-                                        title="{{ t('chat.copy_tooltip') }}">
+                                        title="{{ t('chat.copy_tooltip') }}" aria-label="{{ t('chat.copy_tooltip') }}">
                                         <i data-lucide="copy" class="w-4 h-4"></i>
                                     </button>
-                                    <button x-show="!msg._transcription" @click="regenerateMessage(index)"
+                                    <button type="button" x-show="!msg._transcription" @click="regenerateMessage(index)"
                                         class="w-7 h-7 flex items-center justify-center rounded-md bg-transparent text-fg-tertiary cursor-pointer transition-all hover:bg-surface-alt hover:text-fg-secondary"
-                                        title="{{ t('chat.regenerate_tooltip') }}">
+                                        title="{{ t('chat.regenerate_tooltip') }}" aria-label="{{ t('chat.regenerate_tooltip') }}">
                                         <i data-lucide="refresh-cw" class="w-4 h-4"></i>
                                     </button>
                                     <div class="relative flex-shrink-0">
-                                        <button @click="contextOpen = !contextOpen" @click.outside="contextOpen = false"
+                                        <button type="button" @click="contextOpen = !contextOpen" @click.outside="contextOpen = false"
                                             class="w-7 h-7 flex items-center justify-center rounded-md bg-transparent text-fg-tertiary cursor-pointer transition-all hover:bg-surface-alt hover:text-fg-secondary"
-                                            title="{{ t('chat.more_actions_tooltip') }}">
+                                            title="{{ t('chat.more_actions_tooltip') }}" aria-label="{{ t('chat.more_actions_tooltip') }}">
                                             <i data-lucide="more-vertical" class="w-4 h-4"></i>
                                         </button>
                                         <div x-show="contextOpen" x-transition
@@ -2128,15 +2125,15 @@
                         </div>
                         <div class="flex gap-1">
                             <!-- Timeline toggle for streaming -->
-                            <button @click="toggleCurrentStreamTimeline()"
+                            <button type="button" @click="toggleCurrentStreamTimeline()"
                                 class="w-7 h-7 flex items-center justify-center rounded-md bg-transparent cursor-pointer transition-all hover:bg-surface-alt"
                                 :style="currentStream()?.statusTimelineVisible ? 'color:var(--text-primary);' : 'color:var(--text-tertiary);'"
-                                title="{{ t('chat.toggle_info_tooltip') }}">
+                                title="{{ t('chat.toggle_info_tooltip') }}" aria-label="{{ t('chat.toggle_info_tooltip') }}">
                                 <i data-lucide="activity" class="w-4 h-4"></i>
                             </button>
-                            <button @click="stopStreaming()"
+                            <button type="button" @click="stopStreaming()"
                                 class="w-7 h-7 flex items-center justify-center rounded-md bg-transparent text-fg-tertiary cursor-pointer transition-all hover:bg-surface-alt hover:text-fg-secondary"
-                                title="{{ t('chat.stop_tooltip') }}">
+                                title="{{ t('chat.stop_tooltip') }}" aria-label="{{ t('chat.stop_tooltip') }}">
                                 <i data-lucide="square" class="w-4 h-4"></i>
                             </button>
                         </div>
@@ -2151,7 +2148,7 @@
                                     <span x-text="entry.t" style="min-width:6ch;flex-shrink:0;opacity:0.5;"></span>
                                     <!-- Inline SVGs avoid Lucide re-init issues inside x-for -->
                                     <span x-show="entry.icon === 'wrench'" style="flex-shrink:0;display:inline-flex;">
-                                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none"
+                                        <svg aria-hidden="true" focusable="false" width="12" height="12" viewBox="0 0 24 24" fill="none"
                                             stroke="currentColor" stroke-width="2">
                                             <path
                                                 d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z" />
@@ -2159,14 +2156,14 @@
                                     </span>
                                     <span x-show="entry.icon === 'check'"
                                         style="color:var(--text-success);flex-shrink:0;">
-                                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none"
+                                        <svg aria-hidden="true" focusable="false" width="12" height="12" viewBox="0 0 24 24" fill="none"
                                             stroke="currentColor" stroke-width="2.5">
                                             <polyline points="20 6 9 17 4 12" />
                                         </svg>
                                     </span>
                                     <span x-show="entry.icon === 'error'"
                                         style="color:var(--text-danger);flex-shrink:0;">
-                                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none"
+                                        <svg aria-hidden="true" focusable="false" width="12" height="12" viewBox="0 0 24 24" fill="none"
                                             stroke="currentColor" stroke-width="2">
                                             <circle cx="12" cy="12" r="10" />
                                             <line x1="15" y1="9" x2="9" y2="15" />
@@ -2182,7 +2179,7 @@
                             class="flex items-center gap-2 text-xs font-mono py-1" style="color:var(--text-tertiary);">
                             <span x-show="currentStream()?.engineStatus?.icon === 'wrench'"
                                 style="flex-shrink:0;display:inline-flex;">
-                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                                <svg aria-hidden="true" focusable="false" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
                                     stroke-width="2">
                                     <path
                                         d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z" />
@@ -2202,14 +2199,14 @@
                             <button type="button" class="thinking-header"
                                 :aria-expanded="currentStream()?.streamingThinkingOpen ? 'true' : 'false'"
                                 @click="toggleCurrentStreamThinking()">
-                                <svg class="thinking-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                                <svg aria-hidden="true" focusable="false" class="thinking-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor"
                                     stroke-width="2">
                                     <circle cx="12" cy="12" r="10" />
                                     <path d="M12 8v4M12 16h.01" />
                                 </svg>
                                 <span class="thinking-text"
                                     x-text="currentStream()?.finalContent ? window.t('chat.thinking_label') : window.t('chat.thinking_progress')"></span>
-                                <svg class="thinking-toggle" aria-hidden="true"
+                                <svg aria-hidden="true" focusable="false" class="thinking-toggle"
                                     :class="{ collapsed: !currentStream()?.streamingThinkingOpen }" viewBox="0 0 24 24"
                                     fill="none" stroke="currentColor" stroke-width="2">
                                     <polyline points="18 15 12 9 6 15" />
@@ -2305,9 +2302,10 @@
                                     class="h-16 w-16 rounded-lg border border-line bg-surface-muted animate-pulse"></div>
                                 <img x-show="img.base64" :src="img.base64"
                                     class="h-16 w-16 object-cover rounded-lg border border-line">
-                                <button @click="removeImage(idx)"
+                                <button type="button" @click="removeImage(idx)"
                                     class="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full flex items-center justify-center bg-surface-alt border border-line-strong text-fg-tertiary cursor-pointer transition-all opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 hover:bg-surface-muted hover:text-fg"
-                                    :title="window.t('chat.remove_image')">
+                                    :title="window.t('chat.remove_image')"
+                                    :aria-label="window.t('chat.remove_image')">
                                     <i data-lucide="x" class="w-3 h-3"></i>
                                 </button>
                             </div>
@@ -2319,9 +2317,10 @@
                                 <i data-lucide="file-text" class="w-4 h-4 flex-shrink-0" style="color: var(--text-tertiary);"></i>
                                 <span class="truncate max-w-48" x-text="doc.filename"></span>
                                 <span x-show="!doc.base64" class="text-caption" style="color: var(--text-tertiary);">...</span>
-                                <button @click="removeDocument(idx)"
+                                <button type="button" @click="removeDocument(idx)"
                                     class="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full flex items-center justify-center bg-surface-alt border border-line-strong text-fg-tertiary cursor-pointer transition-all opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 hover:bg-surface-muted hover:text-fg"
-                                    :title="window.t('chat.remove_document')">
+                                    :title="window.t('chat.remove_document')"
+                                    :aria-label="window.t('chat.remove_document')">
                                     <i data-lucide="x" class="w-3 h-3"></i>
                                 </button>
                             </div>
@@ -2332,9 +2331,10 @@
                             <i data-lucide="audio-lines" class="w-4 h-4 flex-shrink-0" style="color: var(--text-tertiary);"></i>
                             <span class="truncate max-w-48" x-text="uploadAudio?.filename"></span>
                             <span class="text-caption" style="color: var(--text-tertiary);" x-text="formatAudioSize(uploadAudio?.size)"></span>
-                            <button @click="removeAudio()"
+                            <button type="button" @click="removeAudio()"
                                 class="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full flex items-center justify-center bg-surface-alt border border-line-strong text-fg-tertiary cursor-pointer transition-all opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 hover:bg-surface-muted hover:text-fg"
-                                :title="window.t('chat.remove_audio')">
+                                :title="window.t('chat.remove_audio')"
+                                :aria-label="window.t('chat.remove_audio')">
                                 <i data-lucide="x" class="w-3 h-3"></i>
                             </button>
                         </div>
@@ -2593,21 +2593,24 @@
                         <!-- Realtime microphone (only for realtime-capable ASR models) -->
                         <span x-show="micActive()" x-cloak class="self-center text-xs font-mono px-1"
                             style="color: var(--text-danger);" x-text="formatRecordingTime(micSeconds)"></span>
-                        <button x-show="hasAsrSupport() && isRealtimeSttModel()" @click="toggleMicTranscription()"
+                        <button type="button" x-show="hasAsrSupport() && isRealtimeSttModel()" @click="toggleMicTranscription()"
                             :disabled="!apiKeySet || !currentModel || (isCurrentChatStreaming() && !micActive()) || uploadAudio"
                             class="composer-icon-btn" :class="{ 'is-open': micActive() }"
-                            :title="window.t(micActive() ? 'chat.stop_recording' : 'chat.record_audio')">
+                            :title="window.t(micActive() ? 'chat.stop_recording' : 'chat.record_audio')"
+                            :aria-label="window.t(micActive() ? 'chat.stop_recording' : 'chat.record_audio')">
                             <i x-show="!micActive()" data-lucide="mic" class="w-4 h-4"></i>
                             <div x-show="micActive()" class="w-3 h-3 rounded-[2px]" style="background-color: var(--text-danger);"></div>
                         </button>
 
                         <div class="relative flex-shrink-0">
-                            <button x-show="!isCurrentChatStreaming()" @click="sendMessage()"
+                            <button type="button" x-show="!isCurrentChatStreaming()" @click="sendMessage()"
                                 :disabled="(hasAsrSupport() ? (!uploadAudio || micActive()) : (!inputMessage.trim() && uploadImages.length === 0 && uploadDocuments.length === 0)) || hasPendingUploads() || !apiKeySet || !currentModel"
+                                aria-label="{{ t('chat.shortcut_send') }}"
                                 class="w-9 h-9 ml-1 bg-accent hover:bg-accent-hover disabled:bg-surface-muted rounded-full transition-colors flex items-center justify-center">
                                 <i data-lucide="arrow-up" class="w-4 h-4 text-accent-fg"></i>
                             </button>
-                            <button x-show="isCurrentChatStreaming()" @click="stopStreaming()"
+                            <button type="button" x-show="isCurrentChatStreaming()" @click="stopStreaming()"
+                                aria-label="{{ t('chat.stop_generating_tooltip') }}"
                                 class="w-9 h-9 ml-1 bg-surface-muted hover:bg-surface rounded-full border border-line transition-colors flex items-center justify-center">
                                 <div class="w-3 h-3 rounded-[2px]" style="background-color: var(--text-danger);"></div>
                             </button>
@@ -2634,7 +2637,7 @@
                             <span style="font-size: 11px; color: var(--text-tertiary);">·</span>
                             <span class="tabular-nums" style="font-size: 11px; color: var(--text-secondary);"
                                 x-text="contextUsagePercent() + '%'"></span>
-                            <svg width="15" height="15" viewBox="0 0 36 36" style="transform: rotate(-90deg); display: block;">
+                            <svg aria-hidden="true" focusable="false" width="15" height="15" viewBox="0 0 36 36" style="transform: rotate(-90deg); display: block;">
                                 <!-- track -->
                                 <circle cx="18" cy="18" r="15.5" fill="none" stroke="var(--border-normal)" stroke-width="5"></circle>
                                 <!-- progress arc -->
@@ -2727,13 +2730,13 @@
                                     </button>
                                     <div class="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity"
                                         :class="{'!opacity-100': activePromptProfile === p.name}">
-                                        <button type="button" x-show="p.name !== 'System Default'" @click="startRenamingPromptProfile()"
+                                        <button type="button" x-show="p.name !== 'System Default'" @click.stop="startRenamingPromptProfile()"
                                             class="p-1 rounded hover:bg-surface-alt transition-colors" title="{{ t('chat.profile_rename_tooltip') }}"
                                             aria-label="{{ t('chat.profile_rename_tooltip') }}">
                                             <i data-lucide="pencil" class="w-3 h-3" style="color: var(--text-tertiary);"></i>
                                         </button>
                                         <template x-if="profileDeleteConfirm !== p.name && p.name !== 'System Default'">
-                                            <button type="button" @click="profileDeleteConfirm = p.name"
+                                            <button type="button" @click.stop="profileDeleteConfirm = p.name"
                                                 class="p-1 rounded hover:bg-red-50 transition-colors" title="{{ t('chat.profile_delete_tooltip') }}"
                                                 aria-label="{{ t('chat.profile_delete_tooltip') }}">
                                                 <i data-lucide="trash-2" class="w-3 h-3 text-danger"></i>
@@ -2741,13 +2744,13 @@
                                         </template>
                                         <template x-if="profileDeleteConfirm === p.name">
                                             <span class="flex items-center gap-0.5">
-                                                <button type="button" @click="deletePromptProfile(p.name)"
+                                                <button type="button" @click.stop="deletePromptProfile(p.name)"
                                                     aria-label="{{ t('chat.profile_delete_tooltip') }}"
                                                     class="p-1 text-green-600 hover:bg-surface-muted rounded">
                                                     <i data-lucide="check" class="w-3 h-3"></i>
                                                 </button>
-                                                <button type="button" @click="profileDeleteConfirm = null"
-                                                    :aria-label="window.t('chat.rename_cancel_tooltip')"
+                                                <button type="button" @click.stop="profileDeleteConfirm = null"
+                                                    aria-label="{{ t('chat.system_prompt.cancel') }}"
                                                     class="p-1 text-red-500 hover:bg-surface-muted rounded">
                                                     <i data-lucide="x" class="w-3 h-3"></i>
                                                 </button>
@@ -2768,11 +2771,13 @@
                                         style="color: var(--text-primary);"
                                         placeholder="{{ t('chat.profile_name_placeholder') }}"
                                         autofocus>
-                                    <button @click.stop="commitRenamingPromptProfile()"
+                                    <button type="button" @click.stop="commitRenamingPromptProfile()"
+                                        aria-label="{{ t('chat.system_prompt.save') }}"
                                         class="p-1 text-green-600 hover:bg-surface-muted rounded">
                                         <i data-lucide="check" class="w-3 h-3"></i>
                                     </button>
-                                    <button @click.stop="cancelRenamingPromptProfile()"
+                                    <button type="button" @click.stop="cancelRenamingPromptProfile()"
+                                        aria-label="{{ t('chat.system_prompt.cancel') }}"
                                         class="p-1 text-red-500 hover:bg-surface-muted rounded">
                                         <i data-lucide="x" class="w-3 h-3"></i>
                                     </button>
@@ -3048,9 +3053,7 @@
     <!-- Image Modal -->
     {% call ui.modal_dialog('imageModal.show', 'closeImageModal()', aria_label=t('chat.image_preview'), z_cls='z-[9999]', extra_cls='', backdrop_cls='') %}
         <div class="image-modal" @click="closeImageModal()">
-            <button type="button" class="image-modal-close" @click="closeImageModal()" aria-label="{{ t('models.detail.close') }}">
-                <i data-lucide="x" class="w-5 h-5"></i>
-            </button>
+            {{ ui.icon_button('x', 'closeImageModal()', aria_label=t('models.detail.close'), cls='image-modal-close', icon_cls='w-5 h-5') }}
             <img :src="imageModal.src" @click.stop :alt="window.t('chat.image_preview')" x-show="imageModal.src">
         </div>
     {% endcall %}
@@ -3061,9 +3064,7 @@
             <div class="relative w-full max-w-sm rounded-2xl border border-line bg-surface shadow-2xl overflow-hidden" @click.stop>
                 <div class="flex items-center justify-between px-5 py-3.5 border-b border-line">
                     <h3 id="chat-shortcuts-modal-title" class="text-sm font-bold" style="color: var(--text-primary);">{{ t('chat.keyboard_shortcuts') }}</h3>
-                    <button type="button" @click="showShortcutsHelp = false" aria-label="{{ t('models.detail.close') }}" class="p-1.5 -mr-1.5 hover:bg-surface-muted rounded-lg transition-colors">
-                        <i data-lucide="x" class="w-4 h-4" style="color: var(--text-tertiary);"></i>
-                    </button>
+                    {{ ui.icon_button('x', 'showShortcutsHelp = false', aria_label=t('models.detail.close'), cls='p-1.5 -mr-1.5 hover:bg-surface-muted rounded-lg transition-colors', icon_cls='w-4 h-4', icon_style='color: var(--text-tertiary);') }}
                 </div>
             <div class="px-5 py-4 space-y-3 text-sm" style="color: var(--text-primary);">
                 <div class="flex items-center justify-between gap-4">
@@ -8134,8 +8135,8 @@
 
     showDotTooltip(event, msg, index) {
         const excerpt = this.getTextContent(msg.content)?.slice(0, 120) || '';
-        const userIcon = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="display:inline-block;vertical-align:middle;margin-right:4px;"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>';
-        const botIcon = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="display:inline-block;vertical-align:middle;margin-right:4px;"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M9 9h6v6H9z"/><path d="M15 2v2"/><path d="M9 2v2"/><path d="M15 20v2"/><path d="M9 20v2"/></svg>';
+        const userIcon = '<svg aria-hidden="true" focusable="false" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="display:inline-block;vertical-align:middle;margin-right:4px;"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>';
+        const botIcon = '<svg aria-hidden="true" focusable="false" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="display:inline-block;vertical-align:middle;margin-right:4px;"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M9 9h6v6H9z"/><path d="M15 2v2"/><path d="M9 2v2"/><path d="M15 20v2"/><path d="M9 20v2"/></svg>';
         const icon = msg.role === 'user' ? userIcon : botIcon;
         this.timelineTooltip.content = `<span style="font-size:11px;">${icon}${this.escapeHtml(excerpt)}${excerpt.length >= 120 ? '...' : ''}</span>`;
         const rect = event.currentTarget.getBoundingClientRect();
@@ -8352,12 +8353,12 @@
         return `
                     <div class="thinking-container">
                         <button type="button" class="thinking-header" aria-expanded="false" onclick="const c = document.getElementById('thinking-content-${uniqueId}'); c.classList.toggle('collapsed'); document.getElementById('thinking-toggle-${uniqueId}').classList.toggle('collapsed'); this.setAttribute('aria-expanded', String(!c.classList.contains('collapsed')));">
-                            <svg class="thinking-icon" aria-hidden="true" viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
+                            <svg aria-hidden="true" focusable="false" class="thinking-icon" viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
                                 <circle cx="10" cy="10" r="9" stroke="currentColor" stroke-width="1.5"/>
                                 <path d="M10 6v4l2.5 2.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
                             </svg>
                             <span class="thinking-text">${window.t('chat.status.thought_for_seconds').replace('{seconds}', thinkingTime)}</span>
-                            <svg class="thinking-toggle" aria-hidden="true" id="thinking-toggle-${uniqueId}" viewBox="0 0 10 6" fill="none" xmlns="http://www.w3.org/2000/svg">
+                            <svg aria-hidden="true" focusable="false" class="thinking-toggle" id="thinking-toggle-${uniqueId}" viewBox="0 0 10 6" fill="none" xmlns="http://www.w3.org/2000/svg">
                                 <path d="M1 1l4 4 4-4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
                             </svg>
                         </button>
@@ -8434,12 +8435,12 @@
                     html += `
                             <div class="thinking-container" id="streaming-thinking-container">
                                 <button type="button" class="thinking-header" aria-expanded="false" onclick="const c = document.getElementById('thinking-content-${streamThinkId}'); c.classList.toggle('collapsed'); document.getElementById('thinking-toggle-${streamThinkId}').classList.toggle('collapsed'); this.setAttribute('aria-expanded', String(!c.classList.contains('collapsed')));">
-                                    <svg class="thinking-icon" aria-hidden="true" viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
+                                    <svg aria-hidden="true" focusable="false" class="thinking-icon" viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
                                         <circle cx="10" cy="10" r="9" stroke="currentColor" stroke-width="1.5"/>
                                         <path d="M10 6v4l2.5 2.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
                                     </svg>
                                     <span class="thinking-text">${window.t('chat.thinking_progress')}</span>
-                                    <svg class="thinking-toggle collapsed" aria-hidden="true" id="thinking-toggle-${streamThinkId}" viewBox="0 0 10 6" fill="none" xmlns="http://www.w3.org/2000/svg">
+                                    <svg aria-hidden="true" focusable="false" class="thinking-toggle collapsed" id="thinking-toggle-${streamThinkId}" viewBox="0 0 10 6" fill="none" xmlns="http://www.w3.org/2000/svg">
                                         <path d="M1 1l4 4 4-4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
                                     </svg>
                                 </button>
@@ -8760,7 +8761,7 @@
 
             // Create SVG render button (only for SVG blocks when allowed)
             if (isSvg && this.allowSvg) {
-                const wandIcon = '<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 4V2"/><path d="M15 16v-2"/><path d="M8 9h2"/><path d="M20 9h2"/><path d="M17.8 11.8 19 13"/><path d="M15 9h.01"/><path d="M17.8 6.2 19 5"/><path d="m3 21 9-9"/><path d="M12.2 6.2 11 5"/></svg>';
+                const wandIcon = '<svg aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 4V2"/><path d="M15 16v-2"/><path d="M8 9h2"/><path d="M20 9h2"/><path d="M17.8 11.8 19 13"/><path d="M15 9h.01"/><path d="M17.8 6.2 19 5"/><path d="m3 21 9-9"/><path d="M12.2 6.2 11 5"/></svg>';
                 const renderBtn = document.createElement('button');
                 renderBtn.className = 'svg-render-btn';
                 renderBtn.innerHTML = wandIcon + ' Render';
@@ -8795,7 +8796,7 @@
             }
 
             // Create copy button
-            const copyIcon = '<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>';
+            const copyIcon = '<svg aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>';
             const copyBtn = document.createElement('button');
             copyBtn.className = 'code-copy-btn';
             copyBtn.innerHTML = copyIcon + ' Copy';

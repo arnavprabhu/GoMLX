@@ -333,6 +333,15 @@
                 Array.from(el.attributes).forEach(function(a) {
                     if (a.name !== 'data-lucide') svg.setAttribute(a.name, a.value);
                 });
+                var hasAccessibleName = el.hasAttribute('aria-label') ||
+                    el.hasAttribute(':aria-label') ||
+                    el.hasAttribute('aria-labelledby') ||
+                    el.hasAttribute(':aria-labelledby') ||
+                    el.getAttribute('role') === 'img';
+                if (!hasAccessibleName) {
+                    if (!svg.hasAttribute('aria-hidden')) svg.setAttribute('aria-hidden', 'true');
+                    if (!svg.hasAttribute('focusable')) svg.setAttribute('focusable', 'false');
+                }
                 svg.classList.add('lucide', 'lucide-' + name);
                 if (el.parentNode) el.parentNode.replaceChild(svg, el);
             }

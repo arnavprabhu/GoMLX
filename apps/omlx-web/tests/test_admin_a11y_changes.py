@@ -591,3 +591,136 @@ def test_chat_sidebar_controls_meet_minimum_target_size(theme):
 
         browser.close()
         assert not errors
+
+
+@pytest.fixture
+def chat_page():
+    playwright = pytest.importorskip("playwright.sync_api")
+    from jinja2 import Environment, FileSystemLoader
+
+    locale = json.loads((I18N / "en.json").read_text())
+    env = Environment(loader=FileSystemLoader(TEMPLATES), autoescape=True)
+    env.globals.update(
+        t=lambda key: locale.get(key, key),
+        static=lambda path: f"/admin/static/{path}",
+        locale_data=locale,
+        current_lang="en",
+        version="test",
+        custom_theme=lambda: None,
+    )
+    rendered = env.get_template("chat.html").render(api_key="")
+
+    def route_request(route):
+        path = urlparse(route.request.url).path
+        if path.startswith("/admin/static/"):
+            asset = ADMIN_DIR / "static" / path.removeprefix("/admin/static/")
+            route.fulfill(
+                body=asset.read_bytes(),
+                content_type=mimetypes.guess_type(asset)[0]
+                or "application/octet-stream",
+            )
+        elif path.startswith("/v1/models"):
+            route.fulfill(json={"data": [{"id": "sample-model"}]})
+        elif path.startswith("/admin/api/") or path.startswith("/v1/"):
+            route.fulfill(json={})
+        else:
+            route.fulfill(body=rendered, content_type="text/html")
+
+    with playwright.sync_playwright() as driver:
+        browser = driver.chromium.launch(channel="chrome")
+        page = browser.new_page(viewport={"width": 1440, "height": 1000})
+        page.set_default_timeout(5000)
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.route("**/*", route_request)
+        page.goto("http://omlx.test/admin/chat")
+        page.wait_for_function(
+            "() => document.querySelectorAll('svg.lucide').length > 0"
+        )
+        yield page, playwright.expect
+        browser.close()
+        assert not errors
+
+
+def _assert_rendered_svgs_hidden(page):
+    unhidden = page.evaluate("""() => {
+        const bad = [];
+        for (const svg of document.querySelectorAll('svg')) {
+            const informative = (
+                svg.getAttribute('role') === 'img'
+                || svg.hasAttribute('aria-label')
+                || svg.hasAttribute('aria-labelledby')
+            );
+            if (informative) continue;
+            if (
+                svg.getAttribute('aria-hidden') !== 'true'
+                || svg.getAttribute('focusable') !== 'false'
+            ) {
+                bad.push(svg.outerHTML.slice(0, 140));
+            }
+        }
+        return bad;
+    }""")
+    assert not unhidden, f"Decorative SVGs missing aria-hidden/focusable: {unhidden}"
+
+
+def _assert_visible_icon_buttons_named(page):
+    unnamed = page.evaluate("""() => {
+        const bad = [];
+        for (const btn of document.querySelectorAll('button')) {
+            const rect = btn.getBoundingClientRect();
+            if (rect.width === 0 && rect.height === 0) continue;
+            const style = window.getComputedStyle(btn);
+            if (style.display === 'none' || style.visibility === 'hidden') continue;
+            const hasIcon = btn.querySelector('svg, i[data-lucide]') !== null;
+            if (!hasIcon) continue;
+            const text = (btn.innerText || '').trim();
+            const ariaLabel = (btn.getAttribute('aria-label') || '').trim();
+            const ariaLabelledBy = (btn.getAttribute('aria-labelledby') || '').trim();
+            if (!text && !ariaLabel && !ariaLabelledBy) {
+                bad.push(btn.outerHTML.slice(0, 160));
+            }
+        }
+        return bad;
+    }""")
+    assert not unnamed, f"Visible icon-only buttons missing accessible name: {unnamed}"
+
+
+@pytest.mark.integration
+def test_dashboard_rendered_svgs_and_icon_buttons_accessibility(keyboard_page):
+    page, expect = keyboard_page
+    page.wait_for_function(
+        "() => document.querySelectorAll('svg.lucide').length > 0"
+    )
+    _assert_rendered_svgs_hidden(page)
+    _assert_visible_icon_buttons_named(page)
+
+    # Key controls expose non-empty aria-label
+    mobile_menu = page.locator('button[\\@click="mobileMenuOpen = !mobileMenuOpen"]')
+    expect(mobile_menu).to_have_attribute("aria-label", re.compile(r".+"))
+
+    # Modal close buttons rendered via ui.icon_button expose non-empty aria-label
+    opener = page.locator('button[\\@click="openModelSettingsFromManager(model.name)"]')
+    opener.click()
+    model_dialog = page.get_by_role("dialog", name="sample-model", exact=True)
+    expect(model_dialog).to_be_visible()
+    close_btn = model_dialog.locator('button[\\@click="closeModelSettings()"]').first
+    expect(close_btn).to_have_attribute("aria-label", re.compile(r".+"))
+    _assert_rendered_svgs_hidden(page)
+    _assert_visible_icon_buttons_named(page)
+
+
+@pytest.mark.integration
+def test_chat_rendered_svgs_and_icon_buttons_accessibility(chat_page):
+    page, expect = chat_page
+    _assert_rendered_svgs_hidden(page)
+    _assert_visible_icon_buttons_named(page)
+
+    # Key chat icon-only controls expose non-empty aria-label
+    for selector in (
+        'button[\\@click="sendMessage()"]',
+        'button[\\@click="stopStreaming()"]',
+        'button[\\@click="sidebarOpen = true"]',
+    ):
+        btn = page.locator(selector).first
+        expect(btn).to_have_attribute("aria-label", re.compile(r".+"))

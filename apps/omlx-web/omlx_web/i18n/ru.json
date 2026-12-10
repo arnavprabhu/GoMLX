@@ -2614,5 +2614,9 @@
   "chat.confirm_clear_all_title": "Clear chat history",
   "a11y.skip_to_main": "Перейти к основному содержимому",
   "navbar.primary_nav_label": "Основная навигация",
-  "chat.sidebar_nav_label": "История чата"
+  "chat.sidebar_nav_label": "История чата",
+  "chat.open_sidebar": "Открыть боковую панель",
+  "navbar.mobile_menu": "Переключить меню навигации",
+  "settings.model.remove_directory": "Удалить каталог",
+  "modal.model_settings.remove_kwarg": "Удалить параметр"
 }
