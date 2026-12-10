@@ -25,6 +25,8 @@ from typing import Optional
 import mlx.core as mx
 from mlx_lm.models.cache import create_causal_mask
 
+from ._shared_metal import install_sdpa_hook
+
 logger = logging.getLogger(__name__)
 
 _PATCHED = False
@@ -981,9 +983,125 @@ def apply_turboquant_attention_patch() -> bool:
     if _PATCHED:
         return False
 
-    try:
-        from mlx_lm.models import base as mlx_base
-    except ImportError:
+    def _make_sdpa_wrapper(original_sdpa, _is_vlm: bool):
+        def patched_sdpa(
+            queries,
+            keys,
+            values,
+            cache,
+            scale: float,
+            mask: Optional[mx.array],
+            sinks: Optional[mx.array] = None,
+        ) -> mx.array:
+            from ..turboquant_kv import _state_length
+
+            real_cache, _ = _unwrap_tq_cache(cache)
+            if real_cache is not None:
+                from ..affine4 import Affine4KVCache, Affine8KVCache
+
+                if isinstance(real_cache, (Affine4KVCache, Affine8KVCache)):
+                    return real_cache.attention(
+                        queries,
+                        keys_state=keys,
+                        values_state=values,
+                        scale=scale,
+                        mask=mask,
+                        sinks=sinks,
+                    )
+                if queries.shape[-2] == 1 and mask is None:
+                    result = _mma_mse_attention(
+                        real_cache, queries, keys, values, scale, sinks=sinks
+                    )
+                    if result is not None:
+                        return result
+                if sinks is not None:
+                    return _dequantize_sdpa(real_cache, queries, keys, values, scale, mask, sinks=sinks)
+                if queries.shape[-2] == 1:
+                    # Decode (B=1 and B>1). Continuous-batching decode passes a
+                    # per-request left-padding array mask; the masked decode_attention
+                    # path runs the quantized kernels directly (no full-batch
+                    # dequantize per step). The RHT masked-decode fix landed upstream
+                    # in mlx-vlm (Blaizzy/mlx-vlm#1244, in the pinned commit).
+                    return real_cache.decode_attention(
+                        queries,
+                        keys_state=keys,
+                        values_state=values,
+                        scale=scale,
+                        mask=mask,
+                    )
+                if (
+                    queries.shape[-2] <= _DECODE_MULTIROW_MAX_Q_LEN
+                    and isinstance(mask, str)
+                    and mask == "causal"
+                ):
+                    # Decode-shaped multi-row (MTP verify) — see helper docstring.
+                    try:
+                        result = _decode_multirow_attention(
+                            real_cache, queries, keys, values, scale
+                        )
+                        if result is not None:
+                            return result
+                    except Exception:
+                        logger.debug(
+                            "TurboQuant multi-row decode attention failed; "
+                            "falling back to prefill paths",
+                            exc_info=True,
+                        )
+                keys_state = getattr(keys, "_state", keys)
+                try:
+                    total_tokens = _state_length(keys_state)
+                except Exception:
+                    total_tokens = 0
+                use_tiled_first = (
+                    total_tokens > _LONG_PREFILL_QUANTIZED_THRESHOLD
+                    and hasattr(real_cache, "quantized_attention")
+                )
+                if use_tiled_first:
+                    old_query_block_size = getattr(
+                        real_cache, "prefill_query_block_size", None
+                    )
+                    old_key_chunk_size = getattr(
+                        real_cache, "prefill_key_chunk_size", None
+                    )
+                    try:
+                        real_cache.prefill_query_block_size = (
+                            _LONG_PREFILL_QUERY_BLOCK_SIZE
+                        )
+                        real_cache.prefill_key_chunk_size = _LONG_PREFILL_KEY_CHUNK_SIZE
+                        return real_cache.quantized_attention(
+                            queries,
+                            keys_state=keys,
+                            values_state=values,
+                            scale=scale,
+                            mask=mask,
+                        )
+                    except Exception:
+                        logger.debug(
+                            "TurboQuant quantized prefill attention failed; "
+                            "falling back to prefill_attention / dequantize+SDPA",
+                            exc_info=True,
+                        )
+                    finally:
+                        if old_query_block_size is not None:
+                            real_cache.prefill_query_block_size = old_query_block_size
+                        if old_key_chunk_size is not None:
+                            real_cache.prefill_key_chunk_size = old_key_chunk_size
+                result = real_cache.prefill_attention(
+                    queries,
+                    keys_state=keys,
+                    values_state=values,
+                    scale=scale,
+                    mask=mask,
+                )
+                if result is not None:
+                    return result
+                return _dequantize_sdpa(real_cache, queries, keys, values, scale, mask)
+
+            return original_sdpa(queries, keys, values, cache, scale, mask, sinks)
+
+        return patched_sdpa
+
+    if not install_sdpa_hook(_make_sdpa_wrapper, require_lm=True):
         return False
 
     try:
@@ -997,147 +1115,6 @@ def apply_turboquant_attention_patch() -> bool:
         logger.debug(
             "TurboQuant VLM target-verify attention patch skipped", exc_info=True
         )
-
-    original_sdpa = mlx_base.scaled_dot_product_attention
-
-    def patched_sdpa(
-        queries,
-        keys,
-        values,
-        cache,
-        scale: float,
-        mask: Optional[mx.array],
-        sinks: Optional[mx.array] = None,
-    ) -> mx.array:
-        from ..turboquant_kv import _state_length
-
-        real_cache, _ = _unwrap_tq_cache(cache)
-        if real_cache is not None:
-            from ..affine4 import Affine4KVCache, Affine8KVCache
-
-            if isinstance(real_cache, (Affine4KVCache, Affine8KVCache)):
-                return real_cache.attention(
-                    queries,
-                    keys_state=keys,
-                    values_state=values,
-                    scale=scale,
-                    mask=mask,
-                    sinks=sinks,
-                )
-            if queries.shape[-2] == 1 and mask is None:
-                result = _mma_mse_attention(
-                    real_cache, queries, keys, values, scale, sinks=sinks
-                )
-                if result is not None:
-                    return result
-            if sinks is not None:
-                return _dequantize_sdpa(real_cache, queries, keys, values, scale, mask, sinks=sinks)
-            if queries.shape[-2] == 1:
-                # Decode (B=1 and B>1). Continuous-batching decode passes a
-                # per-request left-padding array mask; the masked decode_attention
-                # path runs the quantized kernels directly (no full-batch
-                # dequantize per step). The RHT masked-decode fix landed upstream
-                # in mlx-vlm (Blaizzy/mlx-vlm#1244, in the pinned commit).
-                return real_cache.decode_attention(
-                    queries,
-                    keys_state=keys,
-                    values_state=values,
-                    scale=scale,
-                    mask=mask,
-                )
-            if (
-                queries.shape[-2] <= _DECODE_MULTIROW_MAX_Q_LEN
-                and isinstance(mask, str)
-                and mask == "causal"
-            ):
-                # Decode-shaped multi-row (MTP verify) — see helper docstring.
-                try:
-                    result = _decode_multirow_attention(
-                        real_cache, queries, keys, values, scale
-                    )
-                    if result is not None:
-                        return result
-                except Exception:
-                    logger.debug(
-                        "TurboQuant multi-row decode attention failed; "
-                        "falling back to prefill paths",
-                        exc_info=True,
-                    )
-            keys_state = getattr(keys, "_state", keys)
-            try:
-                total_tokens = _state_length(keys_state)
-            except Exception:
-                total_tokens = 0
-            use_tiled_first = (
-                total_tokens > _LONG_PREFILL_QUANTIZED_THRESHOLD
-                and hasattr(real_cache, "quantized_attention")
-            )
-            if use_tiled_first:
-                old_query_block_size = getattr(
-                    real_cache, "prefill_query_block_size", None
-                )
-                old_key_chunk_size = getattr(
-                    real_cache, "prefill_key_chunk_size", None
-                )
-                try:
-                    real_cache.prefill_query_block_size = (
-                        _LONG_PREFILL_QUERY_BLOCK_SIZE
-                    )
-                    real_cache.prefill_key_chunk_size = _LONG_PREFILL_KEY_CHUNK_SIZE
-                    return real_cache.quantized_attention(
-                        queries,
-                        keys_state=keys,
-                        values_state=values,
-                        scale=scale,
-                        mask=mask,
-                    )
-                except Exception:
-                    logger.debug(
-                        "TurboQuant quantized prefill attention failed; "
-                        "falling back to prefill_attention / dequantize+SDPA",
-                        exc_info=True,
-                    )
-                finally:
-                    if old_query_block_size is not None:
-                        real_cache.prefill_query_block_size = old_query_block_size
-                    if old_key_chunk_size is not None:
-                        real_cache.prefill_key_chunk_size = old_key_chunk_size
-            result = real_cache.prefill_attention(
-                queries,
-                keys_state=keys,
-                values_state=values,
-                scale=scale,
-                mask=mask,
-            )
-            if result is not None:
-                return result
-            return _dequantize_sdpa(real_cache, queries, keys, values, scale, mask)
-
-        return original_sdpa(queries, keys, values, cache, scale, mask, sinks)
-
-    # Patch the module attribute
-    mlx_base.scaled_dot_product_attention = patched_sdpa
-
-    # Also patch any model modules that already imported it locally
-    # Covers both mlx_lm (LLM) and mlx_vlm (VLM) model modules
-    import sys
-    for mod_name, mod in list(sys.modules.items()):
-        if mod is None:
-            continue
-        if not (mod_name.startswith("mlx_lm.models.") or mod_name.startswith("mlx_vlm.models.")):
-            continue
-        if hasattr(mod, "scaled_dot_product_attention"):
-            func = getattr(mod, "scaled_dot_product_attention")
-            if func is original_sdpa or func is not patched_sdpa:
-                setattr(mod, "scaled_dot_product_attention", patched_sdpa)
-
-    # Also patch mlx_vlm.models.base if loaded
-    try:
-        from mlx_vlm.models import base as vlm_base
-        if hasattr(vlm_base, "scaled_dot_product_attention"):
-            vlm_base.scaled_dot_product_attention = patched_sdpa
-    except ImportError:
-        pass
 
     _PATCHED = True
     logger.info("TurboQuant attention patch applied")

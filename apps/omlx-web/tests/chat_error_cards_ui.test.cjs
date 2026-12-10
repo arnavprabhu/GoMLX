@@ -1,0 +1,404 @@
+// SPDX-License-Identifier: Apache-2.0
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const CHAT_HTML = path.join(__dirname, '../omlx_web/templates/chat.html');
+const EN_JSON = path.join(__dirname, '../omlx_web/i18n/en.json');
+const EN_STRINGS = JSON.parse(fs.readFileSync(EN_JSON, 'utf8'));
+
+function extractChatScript() {
+    const html = fs.readFileSync(CHAT_HTML, 'utf8');
+    const marker = '<script>\n    //';
+    const startIdx = html.lastIndexOf('<script>');
+    const endIdx = html.indexOf('</script>', startIdx);
+    assert.ok(startIdx > 0 && endIdx > startIdx, 'Could not locate main chatApp script');
+    let script = html.slice(startIdx + '<script>'.length, endIdx);
+    script = script.replace(/\{\{\s*api_key\s*\|\s*tojson\s*\}\}/g, '""');
+    return script;
+}
+
+const CHAT_SCRIPT = extractChatScript();
+
+function createChatHarness(fetchImpl = null) {
+    const storage = new Map();
+    const localStorage = {
+        getItem(k) { return storage.has(k) ? storage.get(k) : null; },
+        setItem(k, v) { storage.set(k, String(v)); },
+        removeItem(k) { storage.delete(k); },
+    };
+    const windowObj = {
+        innerWidth: 1280,
+        matchMedia: () => ({ matches: false, addEventListener() {} }),
+        t: (key) => EN_STRINGS[key] || key,
+        addEventListener() {},
+        removeEventListener() {},
+    };
+    const documentObj = {
+        documentElement: { setAttribute() {}, removeAttribute() {} },
+        querySelector() { return null; },
+        querySelectorAll() { return []; },
+        getElementById() { return null; },
+        addEventListener() {},
+    };
+    const context = {
+        console: { log() {}, warn() {}, error() {} },
+        localStorage,
+        window: windowObj,
+        document: documentObj,
+        navigator: { clipboard: { writeText: async () => {} } },
+        setTimeout,
+        clearTimeout,
+        setInterval: () => 0,
+        clearInterval() {},
+        requestAnimationFrame: (cb) => cb(),
+        AbortController,
+        TextDecoder,
+        TextEncoder,
+        FormData,
+        Blob,
+        URL,
+        marked: { use() {}, parse: (s) => s, Renderer: class {} },
+        markedHighlight: { markedHighlight: (opts) => opts },
+        hljs: { getLanguage: () => null, highlight: (s) => ({ value: s }), highlightAuto: (s) => ({ value: s }) },
+        DOMPurify: { sanitize: (s) => s },
+        fetch: fetchImpl || (async () => { throw new Error('unexpected fetch'); }),
+    };
+    vm.createContext(context);
+    vm.runInContext(CHAT_SCRIPT, context);
+    const app = context.chatApp();
+    app.chatHistoryPending = false;
+    app.availableModels = [{ id: 'Qwen3-32B-4bit', name: 'Qwen3-32B-4bit' }];
+    app.currentModel = 'Qwen3-32B-4bit';
+    app.currentChatId = 'chat-1';
+    app.startPrefillPolling = () => {};
+    app.stopPrefillPolling = () => {};
+    app.stopStatsPollingIfIdle = () => {};
+    app.ensureStatsPollingForCurrentChat = () => {};
+    app.scheduleEnhanceMessages = () => {};
+    app.scrollToBottom = () => {};
+    app.forceScrollToBottom = () => {};
+    app.getApiKey = () => 'test-key';
+    return { app, context, storage };
+}
+
+function makeSseResponse(frames, status = 200) {
+    const encoder = new TextEncoder();
+    const chunks = frames.map(f => encoder.encode(f));
+    let idx = 0;
+    return {
+        ok: status >= 200 && status < 300,
+        status,
+        body: {
+            getReader() {
+                return {
+                    async read() {
+                        if (idx >= chunks.length) return { done: true, value: undefined };
+                        return { done: false, value: chunks[idx++] };
+                    },
+                    async cancel() {},
+                };
+            },
+        },
+        async text() { return frames.join(''); },
+    };
+}
+
+function toHost(value) {
+    return JSON.parse(JSON.stringify(value));
+}
+
+function makeErrorResponse(status, body) {
+    const text = typeof body === 'string' ? body : JSON.stringify(body);
+    return {
+        ok: false,
+        status,
+        async text() { return text; },
+    };
+}
+
+test('parseStructuredError handles 400/401/404/500 OpenAI, prefill-memory, and FastAPI detail envelopes', () => {
+    const { app } = createChatHarness();
+
+    const prefill = app.parseStructuredError(JSON.stringify({
+        type: 'error',
+        error: {
+            message: 'Prompt exceeds memory guard limit (estimated 18.4 GB > 16.0 GB limit).',
+            type: 'invalid_request_error',
+            param: null,
+            code: 'prefill_memory_exceeded',
+            omlx_code: 'prefill_memory_exceeded',
+            estimated_bytes: 19756849561,
+            limit_bytes: 17179869184,
+        },
+    }), 400);
+    assert.equal(prefill.message, 'Prompt exceeds memory guard limit (estimated 18.4 GB > 16.0 GB limit).');
+    assert.equal(prefill.status, 400);
+    assert.equal(prefill.code, 'prefill_memory_exceeded');
+    assert.equal(prefill.omlxCode, 'prefill_memory_exceeded');
+    assert.equal(app.errorBadgeLabel(prefill), 'HTTP 400');
+    assert.ok(prefill.raw.includes('prefill_memory_exceeded'));
+
+    const unauth = app.parseStructuredError(JSON.stringify({
+        error: { message: 'Invalid API key', type: 'authentication_error', code: 'invalid_api_key' },
+    }), 401);
+    assert.equal(unauth.message, 'Invalid API key');
+    assert.equal(unauth.status, 401);
+    assert.equal(unauth.code, 'invalid_api_key');
+
+    const notFound = app.parseStructuredError(JSON.stringify({ detail: 'Model not found' }), 404);
+    assert.equal(notFound.message, 'Model not found');
+    assert.equal(notFound.status, 404);
+    assert.equal(app.errorBadgeLabel(notFound), 'HTTP 404');
+
+    const serverErr = app.parseStructuredError(JSON.stringify({
+        error: { message: 'Internal engine failure', type: 'server_error' },
+    }), 500);
+    assert.equal(serverErr.message, 'Internal engine failure');
+    assert.equal(serverErr.status, 500);
+});
+
+test('HTTP 400 failure stores structured _error without polluting content or subsequent API payloads', async () => {
+    const capturedPayloads = [];
+    let callCount = 0;
+    const { app } = createChatHarness(async (url, init) => {
+        if (url !== '/v1/chat/completions') {
+            return { ok: true, status: 200, json: async () => ({}), text: async () => '{}' };
+        }
+        capturedPayloads.push(JSON.parse(init.body));
+        callCount += 1;
+        if (callCount === 1) {
+            return makeErrorResponse(400, {
+                type: 'error',
+                error: {
+                    message: 'Prompt exceeds memory guard limit (estimated 18.4 GB > 16.0 GB limit).',
+                    type: 'invalid_request_error',
+                    code: 'prefill_memory_exceeded',
+                    omlx_code: 'prefill_memory_exceeded',
+                },
+            });
+        }
+        return makeSseResponse([
+            'data: {"choices":[{"delta":{"content":"Clean follow-up answer"}}]}\n\n',
+            'data: [DONE]\n\n',
+        ]);
+    });
+
+    const session = app.getChatSession('chat-1', true);
+    session.messages.push({ id: 'u1', role: 'user', content: 'Summarize distributed KV cache.' });
+    app.messages = session.messages;
+
+    await app.streamResponse({ chatId: 'chat-1', model: 'Qwen3-32B-4bit', systemPrompt: '' }, 0);
+
+    assert.equal(session.messages.length, 2);
+    const failed = session.messages[1];
+    assert.equal(failed.role, 'assistant');
+    assert.equal(failed.content, '');
+    assert.equal(failed._error.status, 400);
+    assert.equal(failed._error.omlxCode, 'prefill_memory_exceeded');
+    assert.equal(failed._error.message, 'Prompt exceeds memory guard limit (estimated 18.4 GB > 16.0 GB limit).');
+    assert.equal(app.isErrorOnlyMessage(failed), true);
+    assert.equal(app.getTurnVariantsAt(session.messages, 0).length, 0);
+
+    // Follow-up turn must not send the failed assistant entry to /v1/chat/completions
+    session.messages.push({ id: 'u2', role: 'user', content: 'Try a shorter summary.' });
+    await app.streamResponse({ chatId: 'chat-1', model: 'Qwen3-32B-4bit', systemPrompt: '' }, 0);
+
+    assert.equal(capturedPayloads.length, 2);
+    const followUpMessages = capturedPayloads[1].messages;
+    assert.deepEqual(
+        toHost(followUpMessages.map(m => ({ role: m.role, content: m.content }))),
+        [
+            { role: 'user', content: 'Summarize distributed KV cache.' },
+            { role: 'user', content: 'Try a shorter summary.' },
+        ],
+    );
+});
+
+test('mid-stream SSE error frame keeps partial output separate from _error and Retry replaces failed entry', async () => {
+    let callCount = 0;
+    const { app } = createChatHarness(async (url) => {
+        if (url !== '/v1/chat/completions') {
+            return { ok: true, status: 200, json: async () => ({}), text: async () => '{}' };
+        }
+        callCount += 1;
+        if (callCount === 1) {
+            return makeSseResponse([
+                'data: {"choices":[{"delta":{"content":"Partial output so far."}}]}\n\n',
+                'data: {"type":"error","error":{"message":"Prefill aborted due to memory pressure","omlx_code":"prefill_memory_aborted","code":"prefill_memory_aborted"}}\n\n',
+            ]);
+        }
+        return makeSseResponse([
+            'data: {"choices":[{"delta":{"content":"Fresh complete reply."}}]}\n\n',
+            'data: [DONE]\n\n',
+        ]);
+    });
+
+    const session = app.getChatSession('chat-1', true);
+    session.messages.push({ id: 'u1', role: 'user', content: 'Explain paged KV blocks.' });
+    app.messages = session.messages;
+
+    await app.streamResponse({ chatId: 'chat-1', model: 'Qwen3-32B-4bit', systemPrompt: '' }, 0);
+
+    assert.equal(session.messages.length, 2);
+    const failed = session.messages[1];
+    assert.equal(failed.content, 'Partial output so far.');
+    assert.equal(app.hasPartialAssistantContent(failed), true);
+    assert.equal(app.isErrorOnlyMessage(failed), false);
+    assert.equal(failed._error.message, 'Prefill aborted due to memory pressure');
+    assert.equal(failed._error.omlxCode, 'prefill_memory_aborted');
+    assert.equal(failed._error.status, null);
+    assert.equal(app.errorBadgeLabel(failed._error), 'prefill_memory_aborted');
+
+    // Retry removes the failed entry and streams a fresh reply
+    await app.retryFailedMessage(1);
+    assert.equal(session.messages.length, 2);
+    assert.equal(session.messages[1].content, 'Fresh complete reply.');
+    assert.equal(session.messages[1]._error, undefined);
+});
+
+test('dismissErrorMessage removes only the failed entry without deleting earlier valid turns', () => {
+    const { app } = createChatHarness();
+    const session = app.getChatSession('chat-1', true);
+    session.messages.push(
+        { id: 'u1', role: 'user', content: 'First question' },
+        { id: 'a1', role: 'assistant', content: 'First valid answer', model: 'Qwen3-32B-4bit' },
+        { id: 'u2', role: 'user', content: 'Second question' },
+        {
+            id: 'a2',
+            role: 'assistant',
+            content: '',
+            model: 'Qwen3-32B-4bit',
+            _error: { message: 'Server error', status: 500, code: null, omlxCode: null, type: 'server_error', raw: null },
+        },
+    );
+    app.messages = session.messages;
+
+    app.dismissErrorMessage(3);
+    assert.deepEqual(
+        toHost(session.messages.map(m => m.id)),
+        ['u1', 'a1', 'u2'],
+    );
+    assert.equal(app.canResendUserMessage(2), true);
+    assert.equal(app.canResendUserMessage(0), false);
+});
+
+test('early abort before first token exposes Resend on user message and resendUserMessage restarts generation', async () => {
+    let callCount = 0;
+    const { app } = createChatHarness(async (url) => {
+        if (url !== '/v1/chat/completions') {
+            return { ok: true, status: 200, json: async () => ({}), text: async () => '{}' };
+        }
+        callCount += 1;
+        if (callCount === 1) {
+            const abortErr = new Error('The operation was aborted');
+            abortErr.name = 'AbortError';
+            throw abortErr;
+        }
+        return makeSseResponse([
+            'data: {"choices":[{"delta":{"content":"Recovered reply"}}]}\n\n',
+            'data: [DONE]\n\n',
+        ]);
+    });
+
+    const session = app.getChatSession('chat-1', true);
+    session.messages.push({ id: 'u1', role: 'user', content: 'Hello before abort' });
+    app.messages = session.messages;
+
+    await app.streamResponse({ chatId: 'chat-1', model: 'Qwen3-32B-4bit', systemPrompt: '' }, 0);
+
+    assert.equal(session.messages.length, 1);
+    assert.equal(app.canResendUserMessage(0), true);
+
+    await app.resendUserMessage(0);
+    assert.equal(session.messages.length, 2);
+    assert.equal(session.messages[1].content, 'Recovered reply');
+    assert.equal(app.canResendUserMessage(0), false);
+});
+
+test('failed transcription entries keep _transcription=true and block retryFailedMessage', async () => {
+    let fetchCalls = 0;
+    const { app } = createChatHarness(async () => {
+        fetchCalls += 1;
+        return makeErrorResponse(500, { error: { message: 'ASR engine crashed' } });
+    });
+
+    const session = app.getChatSession('chat-1', true);
+    session.messages.push({
+        id: 'u-audio',
+        role: 'user',
+        content: '[audio] clip.wav',
+        _audio: { filename: 'clip.wav', size: 1024 },
+    });
+    app.messages = session.messages;
+
+    await app.streamTranscription({
+        chatId: 'chat-1',
+        model: 'whisper-large',
+        file: new Blob(['fake']),
+        filename: 'clip.wav',
+    });
+
+    assert.equal(fetchCalls, 1);
+    assert.equal(session.messages.length, 2);
+    const failed = session.messages[1];
+    assert.equal(failed._transcription, true);
+    assert.equal(failed._error.message, 'ASR engine crashed');
+    assert.equal(failed._error.status, 500);
+    assert.equal(app.canResendUserMessage(0), false);
+
+    // Retrying a failed transcription must be a no-op
+    await app.retryFailedMessage(1);
+    assert.equal(fetchCalls, 1);
+    assert.equal(session.messages.length, 2);
+});
+
+test('structured error cards survive localStorage reload without polluting API context', () => {
+    const { app, storage } = createChatHarness();
+    const session = app.getChatSession('chat-1', true);
+    session.messages.push(
+        { id: 'u1', role: 'user', content: 'Prompt that failed' },
+        {
+            id: 'e1',
+            role: 'assistant',
+            content: '',
+            model: 'Qwen3-32B-4bit',
+            _error: {
+                message: 'Out of memory',
+                status: 400,
+                code: 'prefill_memory_exceeded',
+                omlxCode: 'prefill_memory_exceeded',
+                type: 'invalid_request_error',
+                raw: '{"error":{"message":"Out of memory"}}',
+            },
+        },
+    );
+    app.messages = session.messages;
+    app.saveCurrentChat('chat-1', session.messages, 'Qwen3-32B-4bit', '');
+
+    // Reload into a fresh app instance sharing the same localStorage
+    const reloaded = createChatHarness();
+    for (const [k, v] of storage.entries()) {
+        reloaded.storage.set(k, v);
+    }
+    reloaded.app.loadChatHistory();
+    const saved = reloaded.app.chatHistory.find(c => c.id === 'chat-1');
+    assert.ok(saved, 'Saved chat must exist after reload');
+    assert.equal(saved.messages[1]._error.message, 'Out of memory');
+    assert.equal(saved.messages[1]._error.status, 400);
+
+    // Next turn API payload excludes the persisted _error message
+    const apiMessages = reloaded.app.buildMessagesForApi([
+        ...saved.messages,
+        { id: 'u2', role: 'user', content: 'Next prompt' },
+    ], '');
+    assert.deepEqual(
+        toHost(apiMessages.map(m => ({ role: m.role, content: m.content }))),
+        [
+            { role: 'user', content: 'Prompt that failed' },
+            { role: 'user', content: 'Next prompt' },
+        ],
+    );
+});

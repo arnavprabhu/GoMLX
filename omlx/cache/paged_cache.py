@@ -1039,6 +1039,7 @@ class PagedCacheManager(CacheManager):
         tokens: List[int],
         parent_hash: Optional[BlockHash] = None,
         extra_keys: Optional[Tuple[Any, ...]] = None,
+        block_hash: Optional[BlockHash] = None,
     ) -> Optional[CacheBlock]:
         """
         Find a cached block matching the given tokens using chain hash.
@@ -1047,6 +1048,7 @@ class PagedCacheManager(CacheManager):
             tokens: Token IDs to look up
             parent_hash: Hash of the parent block (for chain), or None for first block
             extra_keys: Additional keys for hash (e.g., VLM image hash)
+            block_hash: Optional precomputed chain hash for this block
 
         Returns:
             Cached block if found, None otherwise
@@ -1054,11 +1056,15 @@ class PagedCacheManager(CacheManager):
         if not self.enable_caching:
             return None
 
-        with self._lock:
+        if block_hash is None:
             block_hash = compute_block_hash(
-                parent_hash, tokens, extra_keys=extra_keys,
+                parent_hash,
+                tokens,
+                extra_keys=extra_keys,
                 model_name=self.model_name,
             )
+
+        with self._lock:
             block = self.cached_block_hash_to_block.get_block(block_hash)
             if block:
                 block.touch()
@@ -1074,6 +1080,7 @@ class PagedCacheManager(CacheManager):
         tokens: List[int],
         parent_hash: Optional[BlockHash] = None,
         extra_keys: Optional[Tuple[Any, ...]] = None,
+        block_hash: Optional[BlockHash] = None,
     ) -> None:
         """
         Register a block's hash for deduplication using chain hash.
@@ -1083,15 +1090,20 @@ class PagedCacheManager(CacheManager):
             tokens: Token IDs in this block
             parent_hash: Hash of the parent block (for chain), or None for first block
             extra_keys: Additional keys for hash (e.g., VLM image hash)
+            block_hash: Optional precomputed chain hash for this block
         """
         if not self.enable_caching:
             return
 
-        with self._lock:
+        if block_hash is None:
             block_hash = compute_block_hash(
-                parent_hash, tokens, extra_keys=extra_keys,
+                parent_hash,
+                tokens,
+                extra_keys=extra_keys,
                 model_name=self.model_name,
             )
+
+        with self._lock:
             block.block_hash = block_hash
             self.cached_block_hash_to_block.insert(block_hash, block)
 

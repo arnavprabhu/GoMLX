@@ -23,6 +23,86 @@ def test_viewport_does_not_lock_zoom():
     assert "user-scalable=no" not in viewport.group(1)
 
 
+def test_all_modals_use_native_dialog_macro_and_shared_focus_helper():
+    from html.parser import HTMLParser
+    from jinja2 import Environment, FileSystemLoader
+
+    base = (TEMPLATES / "base.html").read_text(encoding="utf-8")
+    assert "js/dialog_focus.js" in base
+
+    dashboard_js = (ADMIN_DIR / "static/js/dashboard.js").read_text(encoding="utf-8")
+    chat_html = (TEMPLATES / "chat.html").read_text(encoding="utf-8")
+    assert "trapDialogFocus(" not in dashboard_js
+    assert "trapDialogFocus(event)" not in chat_html
+
+    locale = json.loads((I18N / "en.json").read_text(encoding="utf-8"))
+    env = Environment(loader=FileSystemLoader(TEMPLATES), autoescape=True)
+    env.globals.update(
+        t=lambda key: locale.get(key, key),
+        static=lambda path: f"/admin/static/{path}",
+        locale_data=locale,
+        current_lang="en",
+        version="test",
+        custom_theme=lambda: {},
+        api_key="",
+    )
+
+    class _DialogParser(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.dialogs = []
+            self.ids = set()
+
+        def handle_starttag(self, tag, attrs):
+            attr_map = dict(attrs)
+            if "id" in attr_map:
+                self.ids.add(attr_map["id"])
+            if tag == "dialog":
+                self.dialogs.append(attr_map)
+
+    for template_name, expected_titles in [
+        (
+            "dashboard.html",
+            {
+                "model-settings-modal-title",
+                "settings-apply-modal-title",
+                "hf-mirror-modal-title",
+                "upload-modal-title",
+                "bench-confirm-title",
+                "theme-restore-title",
+                "global-reset-title",
+            },
+        ),
+        (
+            "chat.html",
+            {
+                "api-key-modal-title",
+                "chat-shortcuts-modal-title",
+            },
+        ),
+    ]:
+        rendered = env.get_template(template_name).render()
+        parser = _DialogParser()
+        parser.feed(rendered)
+        assert parser.dialogs, f"No <dialog> elements found in {template_name}"
+        found_labelledby = set()
+        for attrs in parser.dialogs:
+            assert "dashboard-dialog" in attrs.get("class", "")
+            assert attrs.get("aria-modal") == "true"
+            assert attrs.get("tabindex") == "-1"
+            if attrs.get("id") != "omlx-confirm-dialog":
+                assert "syncModalDialog($el," in attrs.get("x-effect", "")
+                assert attrs.get("@keydown.tab") == "trapDialogFocus($event)"
+                assert attrs.get("@cancel.prevent")
+            labelledby = attrs.get("aria-labelledby")
+            label = attrs.get("aria-label")
+            assert labelledby or label
+            if labelledby:
+                assert labelledby in parser.ids, f"Missing id={labelledby} in {template_name}"
+                found_labelledby.add(labelledby)
+        assert expected_titles.issubset(found_labelledby)
+
+
 @pytest.fixture
 def keyboard_page():
     playwright = pytest.importorskip("playwright.sync_api")
@@ -33,7 +113,8 @@ def keyboard_page():
     env.globals.update(
         t=lambda key: locale.get(key, key),
         static=lambda path: f"/admin/static/{path}",
-        locale_json=json.dumps(locale),
+        custom_theme=lambda: None,
+        locale_data=locale,
         current_lang="en",
         version="test",
     )
@@ -198,3 +279,157 @@ def test_dashboard_modal_keyboard_navigation(keyboard_page, viewport):
     page.keyboard.press("Escape")
     expect(mirror).not_to_be_visible()
     expect(mirror_opener).to_be_focused()
+
+
+def _assert_min_target_size(locator, minimum=24):
+    box = locator.bounding_box()
+    assert box is not None
+    assert round(box["width"], 2) >= minimum, f"width {box['width']} < {minimum}"
+    assert round(box["height"], 2) >= minimum, f"height {box['height']} < {minimum}"
+    return box
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_dashboard_controls_meet_minimum_target_size(keyboard_page, theme):
+    page, expect = keyboard_page
+    page.evaluate(
+        """(theme) => {
+            const app = Alpine.$data(document.querySelector('[x-data="dashboard()"]'));
+            app.setTheme(theme);
+            app.managerSearch = 'sample';
+            app.globalSettings.auth.sub_keys = [
+                {name: 'CI Key', key: 'sk-omlx-1234567890abcdef', created_at: '2026-01-15T00:00:00Z'}
+            ];
+        }""",
+        theme,
+    )
+    expect(page.locator("html")).to_have_attribute("data-theme", theme)
+
+    nav = page.locator("nav")
+    brand = nav.locator('a[href="/admin/dashboard"]', has_text="oMLX")
+    version = nav.locator('a[href*="github.com/jundot/omlx"]')
+    brand_box = _assert_min_target_size(brand)
+    version_box = _assert_min_target_size(version)
+    assert version_box["x"] >= brand_box["x"] + brand_box["width"]
+
+    models_panel = page.locator("#panel-models")
+    clear_search = models_panel.locator('button[\\@click="managerSearch = \'\'"]')
+    favorite = models_panel.locator('button[\\@click\\.stop*="is_favorite"]').first
+    copy_name = models_panel.locator('button[\\@click\\.stop*="apiModelName"]').first
+    expect(clear_search).to_be_visible()
+    expect(favorite).to_be_visible()
+    expect(copy_name).to_be_visible()
+    _assert_min_target_size(clear_search)
+    _assert_min_target_size(favorite)
+    _assert_min_target_size(copy_name)
+
+    page.locator("#tab-settings").click()
+    reveal_subkey = page.locator('button[\\@click*="showSubKeys"]').first
+    expect(reveal_subkey).to_be_visible()
+    _assert_min_target_size(reveal_subkey)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_chat_sidebar_controls_meet_minimum_target_size(theme):
+    playwright = pytest.importorskip("playwright.sync_api")
+    from jinja2 import Environment, FileSystemLoader
+
+    locale = json.loads((I18N / "en.json").read_text())
+    env = Environment(loader=FileSystemLoader(TEMPLATES), autoescape=True)
+    env.globals.update(
+        t=lambda key: locale.get(key, key),
+        static=lambda path: f"/admin/static/{path}",
+        custom_theme=lambda: None,
+        locale_data=locale,
+        current_lang="en",
+        version="test",
+    )
+    rendered = env.get_template("chat.html").render(api_key="").replace(
+        "</body>",
+        f"""<script>
+        const originalChatApp = chatApp;
+        chatApp = () => {{
+            const data = originalChatApp();
+            data.init = function() {{
+                this.setTheme({theme!r});
+                this.apiKeySet = true;
+                this.sidebarOpen = true;
+                this.chatSearchQuery = 'benchmark';
+                this.chatHistory = [
+                    {{id: 'chat-1', title: 'Model quantization notes', pinned: false, updated_at: Date.now()}},
+                    {{id: 'chat-2', title: 'KV cache benchmark', pinned: true, updated_at: Date.now() - 1000}}
+                ];
+                this.currentChatId = 'chat-2';
+                this.isChatStreaming = (id) => id === 'chat-1';
+                this.filteredChatHistory = () => this.chatHistory;
+                this.$nextTick(() => {{ if (window.lucide) lucide.createIcons(); }});
+            }};
+            return data;
+        }};
+        </script></body>""",
+    )
+
+    def route_request(route):
+        path = urlparse(route.request.url).path
+        if path.startswith("/admin/static/"):
+            asset = ADMIN_DIR / "static" / path.removeprefix("/admin/static/")
+            route.fulfill(
+                body=asset.read_bytes(),
+                content_type=mimetypes.guess_type(asset)[0]
+                or "application/octet-stream",
+            )
+        elif path.startswith("/admin/api/") or path.startswith("/v1/"):
+            route.fulfill(json={})
+        else:
+            route.fulfill(body=rendered, content_type="text/html")
+
+    with playwright.sync_playwright() as driver:
+        browser = driver.chromium.launch(channel="chrome")
+        page = browser.new_page(viewport={"width": 1440, "height": 1000})
+        page.set_default_timeout(5000)
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.route("**/*", route_request)
+        page.goto("http://omlx.test/admin/chat")
+        playwright.expect(page.locator("html")).to_have_attribute("data-theme", theme)
+
+        brand = page.locator('a[href="/admin/dashboard"]', has_text=locale["chat.brand"])
+        version = page.locator('a[href*="github.com/jundot/omlx"]')
+        brand_box = _assert_min_target_size(brand)
+        version_box = _assert_min_target_size(version)
+        assert (
+            version_box["x"] >= brand_box["x"] + brand_box["width"]
+            or version_box["y"] >= brand_box["y"] + brand_box["height"]
+        )
+
+        clear_search = page.locator('button[\\@click="chatSearchQuery = \'\'"]')
+        stop_streaming = page.locator('button[\\@click\\.stop="stopChatStreaming(chat.id)"]').first
+        playwright.expect(clear_search).to_be_visible()
+        playwright.expect(stop_streaming).to_be_visible()
+        _assert_min_target_size(clear_search)
+        _assert_min_target_size(stop_streaming)
+
+        row = page.locator("div.group", has_text="KV cache benchmark")
+        row.hover()
+        pin_btn = row.locator('button[\\@click\\.stop="togglePinChat(chat.id)"]')
+        more_btn = row.locator('button[\\@click\\.stop="toggleChatMenu(chat.id, $el)"]')
+        pin_box = _assert_min_target_size(pin_btn)
+        more_box = _assert_min_target_size(more_btn)
+        assert more_box["x"] >= pin_box["x"] + pin_box["width"]
+
+        page.evaluate("""() => {
+            const app = Alpine.$data(document.querySelector('[x-data="chatApp()"]'));
+            app.renamingChatId = 'chat-2';
+            app.renameDraft = 'KV cache benchmark';
+        }""")
+        save_rename = page.locator('button[\\@click\\.stop="saveRenamedChat(chat.id)"]')
+        cancel_rename = page.locator('button[\\@click\\.stop="cancelRenamingChat()"]')
+        playwright.expect(save_rename).to_be_visible()
+        playwright.expect(cancel_rename).to_be_visible()
+        _assert_min_target_size(save_rename)
+        _assert_min_target_size(cancel_rename)
+
+        browser.close()
+        assert not errors

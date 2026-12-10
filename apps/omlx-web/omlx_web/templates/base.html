@@ -31,11 +31,17 @@
     <!-- Status roles, on every page after the utilities they replace -->
     <link rel="stylesheet" href="{{ static('css/status.css') }}">
 
+    <!-- Shared dialog focus and modal lifecycle helper -->
+    <script src="{{ static('js/dialog_focus.js') }}"></script>
+
     <!-- Alpine.js -->
     <script defer src="/admin/static/js/alpine.min.js"></script>
 
     <!-- Lucide Icons -->
     <script src="/admin/static/js/lucide.min.js"></script>
+
+    <!-- Shared UI helpers -->
+    <script src="{{ static('js/common.js') }}"></script>
 
     <script>
         // Apply theme immediately to prevent flash of wrong theme
@@ -62,7 +68,7 @@
 
     <script>
         // i18n locale strings
-        window._t = {{ locale_json | safe }};
+        window._t = {{ locale_data | tojson }};
         window.t = function(key) { return window._t[key] !== undefined ? window._t[key] : key; };
     </script>
 
@@ -249,11 +255,13 @@
 
     <!-- Global non-blocking toast stack -->
     <div id="omlx-toast-stack" data-omlx-toasts
+         role="region" aria-label="{{ t('cluster.toast.region_label') }}"
          class="fixed bottom-6 right-6 z-[70] w-80 max-w-[calc(100vw-2rem)] flex flex-col gap-2.5 pointer-events-none"></div>
 
     <!-- Global accessible confirmation dialog -->
     <dialog id="omlx-confirm-dialog"
             class="dashboard-dialog fixed inset-0 z-[80] overflow-y-auto"
+            tabindex="-1"
             aria-modal="true" aria-labelledby="omlx-confirm-title" aria-describedby="omlx-confirm-message">
         <div class="fixed inset-0 bg-black/50" data-confirm-backdrop></div>
         <div class="flex min-h-full items-center justify-center p-4">
@@ -310,6 +318,40 @@
             setInterval(function() {
                 if (document.querySelector('i[data-lucide]')) processAll();
             }, 300);
+        })();
+    </script>
+
+    <div id="omlx-live-polite" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+    <div id="omlx-live-assertive" class="sr-only" role="alert" aria-live="assertive" aria-atomic="true"></div>
+
+    <script>
+        (function() {
+            var pendingFrames = { polite: null, assertive: null };
+            var schedule = typeof window.requestAnimationFrame === 'function'
+                ? function(cb) { return window.requestAnimationFrame(cb); }
+                : function(cb) { return window.setTimeout(cb, 0); };
+            var cancel = typeof window.cancelAnimationFrame === 'function'
+                ? function(id) { window.cancelAnimationFrame(id); }
+                : function(id) { window.clearTimeout(id); };
+
+            window.omlxAnnounce = function(message, politeness) {
+                var text = message == null ? '' : String(message).trim();
+                if (!text) return;
+                var mode = politeness === 'assertive' ? 'assertive' : 'polite';
+                var region = document.getElementById(
+                    mode === 'assertive' ? 'omlx-live-assertive' : 'omlx-live-polite'
+                );
+                if (!region) return;
+                if (pendingFrames[mode] !== null) {
+                    cancel(pendingFrames[mode]);
+                    pendingFrames[mode] = null;
+                }
+                region.textContent = '';
+                pendingFrames[mode] = schedule(function() {
+                    pendingFrames[mode] = null;
+                    region.textContent = text;
+                });
+            };
         })();
     </script>
 

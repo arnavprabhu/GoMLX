@@ -71,9 +71,18 @@ class TestQueueFullHandler:
         assert "queue full" in body["detail"].lower()
 
     def test_late_rejection_keeps_the_503_body(self, monkeypatch):
+        from omlx.settings import GlobalSettings
+
         monkeypatch.setattr("omlx.server._JSON_KEEPALIVE_GRACE_S", 0.01)
         with TestClient(_build_test_app()) as client:
             fast = client.get("/v1/raise")
-            late = client.get("/v1/raise-late")
-        assert late.status_code == 200
-        assert late.json() == fast.json()
+            late_off = client.get("/v1/raise-late")
+            assert late_off.status_code == 503
+            assert late_off.json() == fast.json()
+
+            settings = GlobalSettings()
+            settings.server.json_keepalive_mode = "space"
+            monkeypatch.setattr("omlx.server._server_state.global_settings", settings)
+            late_space = client.get("/v1/raise-late")
+            assert late_space.status_code == 200
+            assert late_space.json() == fast.json()

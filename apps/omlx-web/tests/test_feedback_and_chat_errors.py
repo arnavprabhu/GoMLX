@@ -22,6 +22,7 @@ def _render_template(template_name: str, extra_context: dict | None = None) -> s
     env.globals.update(
         t=lambda key: locale.get(key, key),
         static=lambda path: f"/admin/static/{path}",
+        locale_data=locale,
         locale_json=json.dumps(locale),
         custom_theme=lambda: {},
         current_lang="en",
@@ -233,7 +234,7 @@ def test_chat_structured_error_card_retry_and_toasts():
             app.sendMessage();
         }""")
 
-        error_card = page.locator("[data-chat-error-card]")
+        error_card = page.locator("[data-chat-error-card]:visible")
         playwright.expect(error_card).to_be_visible()
         playwright.expect(error_card.locator("[data-chat-error-message]")).to_have_text(
             "Context length exceeded (32768 tokens max). Reduce prompt length or clear history and try again."
@@ -242,10 +243,11 @@ def test_chat_structured_error_card_retry_and_toasts():
         # Toggle Show details -> reveals raw HTTP payload
         details_toggle = error_card.locator("[data-chat-error-details-toggle]")
         details_box = error_card.locator("[data-chat-error-details]")
+        playwright.expect(error_card).to_contain_text("HTTP 400")
         playwright.expect(details_box).to_be_hidden()
         details_toggle.click()
         playwright.expect(details_box).to_be_visible()
-        playwright.expect(details_box).to_contain_text("HTTP 400")
+        playwright.expect(details_box).to_contain_text("Context length exceeded")
 
         # Click Retry -> re-runs turn and renders recovered assistant response
         error_card.locator("[data-chat-error-retry]").click()

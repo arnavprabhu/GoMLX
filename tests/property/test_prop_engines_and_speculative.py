@@ -426,11 +426,23 @@ class RealtimeTranscriptionStateMachine(RuleBasedStateMachine):
 TestRealtimeTranscriptionStateMachine = RealtimeTranscriptionStateMachine.TestCase
 
 
-@given(n_bytes=st.integers(min_value=1, max_value=63).filter(lambda n: n % 2 == 1))
-def test_realtime_feed_pcm16_odd_byte_chunk_does_not_crash(n_bytes: int) -> None:
+@given(
+    n_bytes=st.integers(min_value=1, max_value=63).filter(lambda n: n % 2 == 1),
+    n_bytes_2=st.integers(min_value=1, max_value=63).filter(lambda n: n % 2 == 1),
+)
+def test_realtime_feed_pcm16_odd_byte_chunk_does_not_crash(
+    n_bytes: int,
+    n_bytes_2: int,
+) -> None:
     backend = _WhisperRealtimeBackend(model=None)
     session = RealtimeTranscriptionSession(MagicMock(spec=STTEngine), backend, "act-odd")
     session.feed_pcm16(b"\x01" * n_bytes)
+    assert len(session._pcm_remainder) == 1
+    assert sum(len(x) for x in backend._buffer) == n_bytes // 2
+
+    session.feed_pcm16(b"\x02" * n_bytes_2)
+    assert session._pcm_remainder == b""
+    assert sum(len(x) for x in backend._buffer) == (n_bytes + n_bytes_2) // 2
 
 
 # ---------------------------------------------------------------------------
