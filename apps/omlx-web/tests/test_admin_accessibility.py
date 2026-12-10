@@ -1,6 +1,11 @@
+import json
 import re
+from collections import Counter
 from html.parser import HTMLParser
 from pathlib import Path
+
+import pytest
+from jinja2 import Environment, FileSystemLoader
 
 ROOT = Path(__file__).parents[1]
 BASE = (ROOT / "omlx_web/templates/base.html").read_text(encoding="utf-8")
@@ -109,9 +114,9 @@ def test_default_theme_text_and_accent_tokens_meet_aa_contrast():
             fg = _css_color(THEME, selector, token)
             for surface_name, bg in bg_colors.items():
                 ratio = _contrast_ratio(fg, bg)
-                assert ratio >= 4.5, (
-                    f"{selector} {token} ({fg}) on {surface_name} ({bg}) = {ratio:.2f}:1"
-                )
+                assert (
+                    ratio >= 4.5
+                ), f"{selector} {token} ({fg}) on {surface_name} ({bg}) = {ratio:.2f}:1"
 
 
 def test_light_neutral_scale_and_status_fallbacks_meet_aa_contrast():
@@ -128,17 +133,21 @@ def test_light_neutral_scale_and_status_fallbacks_meet_aa_contrast():
         fg = _css_palette_channel(THEME, r":root", channel)
         for surface_name, bg in light_surfaces.items():
             ratio = _contrast_ratio(fg, bg)
-            assert ratio >= 4.5, (
-                f":root {channel} ({fg}) on {surface_name} ({bg}) = {ratio:.2f}:1"
-            )
+            assert (
+                ratio >= 4.5
+            ), f":root {channel} ({fg}) on {surface_name} ({bg}) = {ratio:.2f}:1"
 
-    for selector in (r"\.text-green-600", r"\.text-red-500", r"\.hover\\:text-red-500:hover"):
+    for selector in (
+        r"\.text-green-600",
+        r"\.text-red-500",
+        r"\.hover\\:text-red-500:hover",
+    ):
         fg = _status_fallback_color(selector)
         for surface_name, bg in light_surfaces.items():
             ratio = _contrast_ratio(fg, bg)
-            assert ratio >= 4.5, (
-                f"status.css {selector} ({fg}) on {surface_name} ({bg}) = {ratio:.2f}:1"
-            )
+            assert (
+                ratio >= 4.5
+            ), f"status.css {selector} ({fg}) on {surface_name} ({bg}) = {ratio:.2f}:1"
 
     for selector in (
         r'\[data-theme="dark"\] \.text-green-600',
@@ -147,16 +156,22 @@ def test_light_neutral_scale_and_status_fallbacks_meet_aa_contrast():
         fg = _status_fallback_color(selector)
         for surface_name, bg in dark_surfaces.items():
             ratio = _contrast_ratio(fg, bg)
-            assert ratio >= 4.5, (
-                f"status.css {selector} ({fg}) on {surface_name} ({bg}) = {ratio:.2f}:1"
-            )
+            assert (
+                ratio >= 4.5
+            ), f"status.css {selector} ({fg}) on {surface_name} ({bg}) = {ratio:.2f}:1"
 
 
 def test_login_dark_text_overrides_use_semantic_tokens():
     assert "--palette-zinc-500" not in LOGIN
     assert "--palette-zinc-600" not in LOGIN
-    assert '[data-theme="dark"] .text-neutral-500 { color: var(--text-tertiary) !important; }' in LOGIN
-    assert '[data-theme="dark"] .text-neutral-400 { color: var(--text-muted) !important; }' in LOGIN
+    assert (
+        '[data-theme="dark"] .text-neutral-500 { color: var(--text-tertiary) !important; }'
+        in LOGIN
+    )
+    assert (
+        '[data-theme="dark"] .text-neutral-400 { color: var(--text-muted) !important; }'
+        in LOGIN
+    )
     assert (
         '[data-theme="dark"] .placeholder-neutral-400::placeholder { color: var(--text-muted) !important; }'
         in LOGIN
@@ -238,6 +253,130 @@ def test_toggle_controls_expose_their_state():
     assert not unexposed, "state is not exposed for:\n" + "\n".join(unexposed)
 
 
+def _render_template(template_name: str) -> str:
+    translations = json.loads(
+        (ROOT / "omlx_web/i18n/en.json").read_text(encoding="utf-8")
+    )
+
+    def _translate(key: str, **kwargs) -> str:
+        value = translations.get(key, key)
+        for placeholder, replacement in kwargs.items():
+            value = value.replace("{" + placeholder + "}", str(replacement))
+        return value
+
+    env = Environment(loader=FileSystemLoader(str(ROOT / "omlx_web/templates")))
+    env.globals["t"] = _translate
+    env.globals["static"] = lambda path: f"/static/{path}"
+    env.globals["custom_theme"] = lambda: {}
+    return env.get_template(template_name).render(
+        lang="en",
+        translations_json=json.dumps(translations),
+        locale_data=translations,
+        version="0.0.0",
+        api_key="",
+        auth_enabled=False,
+        error="",
+        next="/",
+    )
+
+
+class _FormLabelAuditParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.ids: list[str] = []
+        self.labels_for: list[str] = []
+        self.label_depth = 0
+        self.x_for_depth = 0
+        self.x_for_static_ids: list[tuple[int, str, str]] = []
+        self.controls: list[tuple[int, str, dict[str, str], bool]] = []
+
+    def handle_starttag(self, tag, attrs):
+        attr_map = {k: (v or "") for k, v in attrs}
+        line = self.getpos()[0]
+        if tag == "template" and ("x-for" in attr_map):
+            self.x_for_depth += 1
+        elem_id = attr_map.get("id", "").strip()
+        if elem_id:
+            self.ids.append(elem_id)
+            if self.x_for_depth > 0:
+                self.x_for_static_ids.append((line, tag, elem_id))
+        if tag == "label":
+            self.label_depth += 1
+            target = attr_map.get("for", "").strip()
+            if target:
+                self.labels_for.append(target)
+        is_switch = attr_map.get("role") == "switch"
+        is_input = tag == "input" and attr_map.get("type", "text").lower() != "hidden"
+        is_select = tag == "select"
+        is_textarea = tag == "textarea"
+        if is_switch or is_input or is_select or is_textarea:
+            self.controls.append((line, tag, attr_map, self.label_depth > 0))
+
+    def handle_endtag(self, tag):
+        if tag == "label" and self.label_depth > 0:
+            self.label_depth -= 1
+        if tag == "template" and self.x_for_depth > 0:
+            self.x_for_depth -= 1
+
+
+@pytest.mark.parametrize("template_name", ["dashboard.html", "chat.html", "login.html"])
+def test_rendered_controls_have_programmatic_names_and_unique_ids(template_name: str):
+    parser = _FormLabelAuditParser()
+    parser.feed(_render_template(template_name))
+
+    id_counts = Counter(parser.ids)
+    duplicate_ids = sorted(
+        f"{elem_id} ({count}x)" for elem_id, count in id_counts.items() if count > 1
+    )
+    assert (
+        not duplicate_ids
+    ), f"{template_name} contains duplicate static IDs:\n" + "\n".join(duplicate_ids)
+
+    assert (
+        not parser.x_for_static_ids
+    ), f"{template_name} defines static IDs inside x-for loops:\n" + "\n".join(
+        f"line {line}: <{tag} id={elem_id!r}>"
+        for line, tag, elem_id in parser.x_for_static_ids
+    )
+
+    valid_ids = set(id_counts)
+    dangling_for = sorted(set(parser.labels_for) - valid_ids)
+    assert (
+        not dangling_for
+    ), f"{template_name} has <label for> without matching id:\n" + "\n".join(
+        dangling_for
+    )
+
+    label_targets = set(parser.labels_for)
+    unlabeled = []
+    for line, tag, attrs, wrapped_in_label in parser.controls:
+        has_aria_label = bool(
+            attrs.get("aria-label", "").strip()
+            or attrs.get(":aria-label", "").strip()
+            or attrs.get("x-bind:aria-label", "").strip()
+        )
+        labelledby_refs = attrs.get("aria-labelledby", "").split()
+        has_valid_labelledby = bool(labelledby_refs) and all(
+            ref in valid_ids for ref in labelledby_refs
+        )
+        has_label_for = bool(attrs.get("id", "").strip() in label_targets)
+        if not (
+            has_aria_label or has_valid_labelledby or has_label_for or wrapped_in_label
+        ):
+            hint = (
+                attrs.get("x-model")
+                or attrs.get("x-model.number")
+                or attrs.get("name")
+                or attrs.get("role")
+                or ""
+            )
+            unlabeled.append(f"line {line}: <{tag}> ({hint})")
+
+    assert (
+        not unlabeled
+    ), f"{template_name} has unlabeled form/switch controls:\n" + "\n".join(unlabeled)
+
+
 def test_base_defines_global_live_regions_and_announcer():
     assert ".sr-only{" in TAILWIND
     assert 'id="omlx-live-polite"' in BASE
@@ -292,7 +431,7 @@ def test_status_banners_and_inline_errors_use_persistent_live_regions():
             "ui.status_banner('uploadSuccess'",
         ],
         "omlx_web/templates/dashboard/_modal_settings_apply.html": [
-            'ui.status_banner("settingsApply.phase === \'error\'"',
+            "ui.status_banner(\"settingsApply.phase === 'error'\"",
         ],
         "omlx_web/templates/dashboard/_modal_model_settings.html": [
             "ui.status_banner('profileError'",
@@ -332,8 +471,16 @@ def test_cluster_toasts_use_region_without_duplicate_live_roles():
     assert "aria-live=" not in block
 
     cluster_js = (ROOT / "omlx_web/static/js/cluster.js").read_text(encoding="utf-8")
-    assert "window.omlxAnnounce(message, type === 'error' ? 'assertive' : 'polite')" in cluster_js
-    assert cluster_js.count("window.omlxAnnounce(window.t('cluster.common.copied'), 'polite')") >= 2
+    assert (
+        "window.omlxAnnounce(message, type === 'error' ? 'assertive' : 'polite')"
+        in cluster_js
+    )
+    assert (
+        cluster_js.count(
+            "window.omlxAnnounce(window.t('cluster.common.copied'), 'polite')"
+        )
+        >= 2
+    )
 
 
 def test_benchmark_progress_bars_and_milestones():
@@ -361,7 +508,9 @@ def test_benchmark_progress_bars_and_milestones():
         assert ":aria-valuenow" in attrs
         assert "aria-label" in attrs
 
-    dashboard_js = (ROOT / "omlx_web/static/js/dashboard.js").read_text(encoding="utf-8")
+    dashboard_js = (ROOT / "omlx_web/static/js/dashboard.js").read_text(
+        encoding="utf-8"
+    )
     for key in (
         "bench.progress.starting",
         "bench.progress.completed",
@@ -392,8 +541,14 @@ def test_chat_streaming_and_warnings_expose_status_semantics():
         r'<div role="status" aria-live="polite" aria-atomic="true">\s*<div x-show="uploadImages\.length >= 12"',
         chat_html,
     )
-    assert "window.omlxAnnounce(window.t('chat.status.starting'), 'polite')" in chat_html
-    assert "window.omlxAnnounce(window.t('chat.status.completed'), 'polite')" in chat_html
+    assert (
+        "window.omlxAnnounce(window.t('chat.status.starting'), 'polite')" in chat_html
+    )
+    assert (
+        "window.omlxAnnounce(window.t('chat.status.completed'), 'polite')" in chat_html
+    )
     assert "window.omlxAnnounce(window.t('chat.status.stopped'), 'polite')" in chat_html
     assert "window.omlxAnnounce(error.message || 'Error', 'assertive')" in chat_html
-    assert "window.omlxAnnounce(window.t('cluster.common.copied'), 'polite')" in chat_html
+    assert (
+        "window.omlxAnnounce(window.t('cluster.common.copied'), 'polite')" in chat_html
+    )

@@ -3419,7 +3419,7 @@ def _dspark_draft_jobs(jobs: List[tuple]) -> None:
             lps.append(lp)
             previous = token
         drafts = mx.stack(tokens, axis=1)
-        for r, (gen_batch, state, _, _, _) in enumerate(group):
+        for r, (_gen_batch, state, _, _, _) in enumerate(group):
             _restore_snapshotable(procs[r], snaps[r])
             state.drafts = drafts[r]
             state.draft_lps = [lp[r] for lp in lps]

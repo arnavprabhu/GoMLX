@@ -28,7 +28,7 @@ def _render_template(template_name: str, extra_context: dict | None = None) -> s
         current_lang="en",
         version="test",
     )
-    return env.get_template(template_name).render(**(extra_context or {}))
+    return str(env.get_template(template_name).render(**(extra_context or {})))
 
 
 def _launch_chrome(driver):
@@ -45,7 +45,8 @@ def _serve_static(route):
         if asset.exists():
             route.fulfill(
                 body=asset.read_bytes(),
-                content_type=mimetypes.guess_type(asset)[0] or "application/octet-stream",
+                content_type=mimetypes.guess_type(asset)[0]
+                or "application/octet-stream",
             )
             return True
     return False
@@ -88,7 +89,10 @@ def test_global_toast_stack_confirm_dialog_and_stale_metrics():
             if stats_should_fail["fail"]:
                 route.fulfill(status=500, json={"detail": "Backend down"})
             else:
-                route.fulfill(status=200, json={"uptime_seconds": 120, "active_models": {"models": []}})
+                route.fulfill(
+                    status=200,
+                    json={"uptime_seconds": 120, "active_models": {"models": []}},
+                )
         elif path.startswith("/admin/api/"):
             route.fulfill(status=200, json={})
         else:
@@ -115,15 +119,23 @@ def test_global_toast_stack_confirm_dialog_and_stale_metrics():
         }""")
         toasts = page.locator("[data-omlx-toast]")
         playwright.expect(toasts).to_have_count(4)
-        playwright.expect(page.locator('[data-omlx-toast="success"]')).to_have_attribute("role", "status")
-        playwright.expect(page.locator('[data-omlx-toast="warning"]')).to_have_attribute("role", "alert")
-        playwright.expect(page.locator('[data-omlx-toast="error"]').first).to_have_attribute("role", "alert")
+        playwright.expect(
+            page.locator('[data-omlx-toast="success"]')
+        ).to_have_attribute("role", "status")
+        playwright.expect(
+            page.locator('[data-omlx-toast="warning"]')
+        ).to_have_attribute("role", "alert")
+        playwright.expect(
+            page.locator('[data-omlx-toast="error"]').first
+        ).to_have_attribute("role", "alert")
         # Manual dismiss removes one toast
         toasts.first.locator("button").click()
         playwright.expect(toasts).to_have_count(3)
 
         # 2. Stale metrics banner on loadStats failure + recovery on Retry click
-        page.evaluate("""() => Alpine.$data(document.querySelector('[x-data="dashboard()"]')).loadStats(false)""")
+        page.evaluate(
+            """() => Alpine.$data(document.querySelector('[x-data="dashboard()"]')).loadStats(false)"""
+        )
         banner = page.locator("[data-stale-metrics-banner]")
         playwright.expect(banner).to_be_visible()
         stats_should_fail["fail"] = False
@@ -182,9 +194,14 @@ def test_chat_structured_error_card_retry_and_toasts():
             return
         path = urlparse(route.request.url).path
         if path == "/v1/models":
-            route.fulfill(status=200, json={"data": [{"id": "Qwen2.5-72B-Instruct-4bit"}]})
+            route.fulfill(
+                status=200, json={"data": [{"id": "Qwen2.5-72B-Instruct-4bit"}]}
+            )
         elif path == "/admin/api/models":
-            route.fulfill(status=200, json={"models": [{"id": "Qwen2.5-72B-Instruct-4bit", "type": "llm"}]})
+            route.fulfill(
+                status=200,
+                json={"models": [{"id": "Qwen2.5-72B-Instruct-4bit", "type": "llm"}]},
+            )
         elif path == "/admin/api/cluster/deployments":
             route.fulfill(status=200, json={"deployments": []})
         elif path == "/health":
@@ -197,17 +214,19 @@ def test_chat_structured_error_card_retry_and_toasts():
                 route.fulfill(
                     status=400,
                     content_type="application/json",
-                    body=json.dumps({
-                        "error": {
-                            "message": "Context length exceeded (32768 tokens max). Reduce prompt length or clear history and try again."
+                    body=json.dumps(
+                        {
+                            "error": {
+                                "message": "Context length exceeded (32768 tokens max). Reduce prompt length or clear history and try again."
+                            }
                         }
-                    }),
+                    ),
                 )
             else:
                 sse = (
                     'data: {"choices":[{"delta":{"content":"Recovered response after retry."},"finish_reason":null}]}\n\n'
                     'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
-                    'data: [DONE]\n\n'
+                    "data: [DONE]\n\n"
                 )
                 route.fulfill(status=200, content_type="text/event-stream", body=sse)
         elif path.startswith("/admin/api/") or path.startswith("/v1/"):
@@ -223,7 +242,9 @@ def test_chat_structured_error_card_retry_and_toasts():
         page.on("pageerror", lambda err: errors.append(str(err)))
         page.route("**/*", route_request)
         page.goto("http://omlx.test/admin/chat")
-        page.wait_for_function("() => !!document.querySelector('[x-data=\"chatApp()\"]')")
+        page.wait_for_function(
+            "() => !!document.querySelector('[x-data=\"chatApp()\"]')"
+        )
 
         # Send a message -> triggers 400 JSON error -> renders structured error card
         page.evaluate("""() => {
@@ -252,7 +273,10 @@ def test_chat_structured_error_card_retry_and_toasts():
         # Click Retry -> re-runs turn and renders recovered assistant response
         error_card.locator("[data-chat-error-retry]").click()
         playwright.expect(
-            page.locator(".assistant-message .message-body.markdown-content:visible", has_text="Recovered response after retry.")
+            page.locator(
+                ".assistant-message .message-body.markdown-content:visible",
+                has_text="Recovered response after retry.",
+            )
         ).to_be_visible()
         assert completion_calls["count"] == 2
 
@@ -262,7 +286,9 @@ def test_chat_structured_error_card_retry_and_toasts():
             app._copyText = () => Promise.resolve();
             app.copyMessage('Hello world');
         }""")
-        playwright.expect(page.locator('[data-omlx-toast="success"]', has_text="Copied to clipboard.")).to_be_visible()
+        playwright.expect(
+            page.locator('[data-omlx-toast="success"]', has_text="Copied to clipboard.")
+        ).to_be_visible()
 
         # Image paste on non-vision model triggers amber warning toast
         page.evaluate("""() => {
@@ -274,7 +300,10 @@ def test_chat_structured_error_card_retry_and_toasts():
             });
         }""")
         playwright.expect(
-            page.locator('[data-omlx-toast="warning"]', has_text="Image paste is not supported by the selected model.")
+            page.locator(
+                '[data-omlx-toast="warning"]',
+                has_text="Image paste is not supported by the selected model.",
+            )
         ).to_be_visible()
 
         # QuotaExceededError in saveChatHistory triggers warning toast
@@ -299,7 +328,9 @@ def test_chat_structured_error_card_retry_and_toasts():
             }
         }""")
         playwright.expect(
-            page.locator('[data-omlx-toast="warning"]', has_text="Older chats were trimmed")
+            page.locator(
+                '[data-omlx-toast="warning"]', has_text="Older chats were trimmed"
+            )
         ).to_be_visible()
 
         browser.close()

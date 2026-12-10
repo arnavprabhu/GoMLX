@@ -13,7 +13,6 @@ module, temp file cleanup. Users are warned in the UI before running.
 import json
 import logging
 import re
-import tempfile
 from pathlib import Path
 
 from .base import BaseBenchmark

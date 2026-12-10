@@ -10,7 +10,6 @@ machine. Mitigations: subprocess with timeout, memory limits, temp file cleanup.
 """
 
 import logging
-import tempfile
 from pathlib import Path
 
 from .base import BaseBenchmark

@@ -200,6 +200,7 @@
                     <div class="mt-2 flex items-center gap-2">
                         <input type="text" x-model="manualAddr"
                                @keydown.enter="submitManualPeer()"
+                               aria-label="{{ t('cluster.manual.add_by_ip') }}"
                                placeholder="{{ t('cluster.manual.placeholder') }}"
                                class="flex-1 px-3 py-2 text-xs font-mono border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent"
                                data-cluster-manual-input>
@@ -296,6 +297,7 @@
                 <div class="mt-2 flex items-center gap-2">
                     <input type="text" x-model="manualAddr"
                            @keydown.enter="submitManualPeer({ beginJoin: false })"
+                           aria-label="{{ t('cluster.manual.add_by_ip') }}"
                            placeholder="{{ t('cluster.manual.placeholder') }}"
                            class="flex-1 px-3 py-2 text-xs font-mono border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent"
                            data-cluster-plan-add-mac-input>
@@ -509,6 +511,7 @@
                                     <input type="text" inputmode="numeric" maxlength="6"
                                            x-model="pairing.code"
                                            @keydown.enter="submitPairApproval(device)"
+                                           aria-label="{{ t('cluster.active.pairing_code_aria') }}"
                                            placeholder="{{ t('cluster.pairing.code_placeholder') }}"
                                            class="w-36 px-3 py-2 text-center text-lg font-mono tracking-[0.3em] border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent"
                                            data-cluster-pair-code>
@@ -547,6 +550,7 @@
                             <input type="text" inputmode="numeric" maxlength="6"
                                    x-model="pairing.code"
                                    @keydown.enter="submitPairApproval(pairing.target)"
+                                   aria-label="{{ t('cluster.active.pairing_code_aria') }}"
                                    placeholder="{{ t('cluster.pairing.code_placeholder') }}"
                                    class="w-36 px-3 py-2 text-center text-lg font-mono tracking-[0.3em] border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent"
                                    data-cluster-pair-code>
@@ -831,6 +835,7 @@
                     <div class="relative">
                         <i data-lucide="search" class="w-3.5 h-3.5 text-neutral-400 pointer-events-none absolute left-3 top-1/2 -translate-y-1/2"></i>
                         <input type="text" x-model="modelSearch"
+                               aria-label="{{ t('cluster.plan.search_placeholder') }}"
                                placeholder="{{ t('cluster.plan.search_placeholder') }}"
                                class="w-full pl-9 pr-3 py-2 text-xs border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent">
                     </div>
@@ -1373,6 +1378,7 @@
                             <div class="mt-2 flex items-center gap-2">
                                 <input type="text" x-model="manualAddr"
                                        @keydown.enter="submitManualPeer({ beginJoin: false })"
+                                       aria-label="{{ t('cluster.active.find_by_ip') }}"
                                        placeholder="{{ t('cluster.manual.placeholder') }}"
                                        class="flex-1 px-3 py-2 text-xs font-mono border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent"
                                        data-cluster-membership-manual-input>
