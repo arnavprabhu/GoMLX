@@ -5,6 +5,7 @@ import signal
 import tempfile
 from dataclasses import replace
 from types import SimpleNamespace
+from typing import Any
 
 import httpx
 import pytest
@@ -1580,9 +1581,7 @@ def test_payload_builders_preserve_wire_contract_and_unbound_stub_compatibility(
         messages=[
             {
                 "role": "assistant",
-                "tool_calls": [
-                    {"function": {"name": "ping", "arguments": {"n": 1}}}
-                ],
+                "tool_calls": [{"function": {"name": "ping", "arguments": {"n": 1}}}],
             }
         ],
         tools=tools,
@@ -1617,9 +1616,7 @@ def test_payload_builders_preserve_wire_contract_and_unbound_stub_compatibility(
         "messages": [
             {
                 "role": "assistant",
-                "tool_calls": [
-                    {"function": {"name": "ping", "arguments": '{"n": 1}'}}
-                ],
+                "tool_calls": [{"function": {"name": "ping", "arguments": '{"n": 1}'}}],
             }
         ],
         "max_tokens": 128,
@@ -1678,16 +1675,17 @@ def _unbound_proxy_stub(client: httpx.AsyncClient) -> SimpleNamespace:
     async def _record_strategy_benchmark(**_kwargs):
         return None
 
+    payload_stub: Any = SimpleNamespace(deployment=_deployment())
     return SimpleNamespace(
         _loaded=True,
         _tokenizer=_Tokenizer(),
         deployment=_deployment(),
         _ensure_available=lambda: client,
         _chat_payload=lambda **kw: DistributedBatchedEngine._chat_payload(
-            SimpleNamespace(deployment=_deployment()), **kw
+            payload_stub, **kw
         ),
         _completion_payload=lambda **kw: DistributedBatchedEngine._completion_payload(
-            SimpleNamespace(deployment=_deployment()), **kw
+            payload_stub, **kw
         ),
         _enter_request=_enter_request,
         _leave_request=_leave_request,
@@ -1773,7 +1771,12 @@ async def test_streaming_proxy_preserves_error_prefixes_and_stub_compatibility()
             DistributedInferenceError,
             match="^rank-zero backend emitted invalid chat SSE JSON$",
         ):
-            [o async for o in bad_json_engine.stream_chat([{"role": "user", "content": "hi"}])]
+            [
+                o
+                async for o in bad_json_engine.stream_chat(
+                    [{"role": "user", "content": "hi"}]
+                )
+            ]
         with pytest.raises(
             DistributedInferenceError,
             match="^rank-zero backend emitted invalid SSE JSON$",
@@ -1812,6 +1815,7 @@ async def test_streaming_proxy_preserves_error_prefixes_and_stub_compatibility()
         await bad_details_engine._client.aclose()
 
     def stream_handler(request: httpx.Request) -> httpx.Response:
+        events: list[dict[str, Any]]
         if request.url.path == "/v1/chat/completions":
             events = [
                 {"choices": [{"delta": {"content": "hi"}, "finish_reason": "stop"}]}
@@ -1821,7 +1825,9 @@ async def test_streaming_proxy_preserves_error_prefixes_and_stub_compatibility()
                 {"choices": [{"text": "A", "finish_reason": None}]},
                 {"choices": [{"text": "B", "finish_reason": "stop"}]},
             ]
-        body = "".join(f"data: {json.dumps(e)}\n\n" for e in events) + "data: [DONE]\n\n"
+        body = (
+            "".join(f"data: {json.dumps(e)}\n\n" for e in events) + "data: [DONE]\n\n"
+        )
         return httpx.Response(
             200, headers={"content-type": "text/event-stream"}, text=body
         )

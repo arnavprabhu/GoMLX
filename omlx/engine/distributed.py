@@ -1748,6 +1748,11 @@ raise SystemExit(2)
         ) -> tuple[str, str, list[dict[str, Any]] | None]:
             return pending_final_text, finish_reason or "stop", None
 
+        def initial_prompt_tokens() -> int:
+            tokenizer = self._tokenizer
+            assert tokenizer is not None
+            return len(tokenizer.encode(prompt))
+
         async with aclosing(
             DistributedBatchedEngine._stream_backend_sse(
                 self,
@@ -1766,7 +1771,7 @@ raise SystemExit(2)
                     stream=True,
                     kwargs=kwargs,
                 ),
-                initial_prompt_tokens=lambda: len(self._tokenizer.encode(prompt)),
+                initial_prompt_tokens=initial_prompt_tokens,
                 error_prefix="",
                 parse_choice=parse_choice,
                 finalize=finalize,
