@@ -6,33 +6,15 @@ import pytest
 from omlx.exceptions import (
     # Base exception
     OMLXError,
-    # Cache exceptions
-    CacheError,
-    CacheCorruptionError,
-    CacheMissError,
-    CacheEvictionError,
-    CacheStorageError,
     # Scheduler exceptions
     SchedulerError,
     RequestError,
-    RequestNotFoundError,
     RequestAbortedError,
-    BatchingError,
-    # Model exceptions
-    ModelError,
-    ModelLoadError,
-    ModelInferenceError,
-    TokenizerError,
     # API exceptions
     APIError,
     InvalidRequestError,
-    RateLimitError,
-    AuthenticationError,
-    # Configuration exceptions
-    ConfigurationError,
     # Memory exceptions
     OMLXMemoryError,
-    OutOfMemoryError,
     # Engine pool exceptions
     EnginePoolError,
     ModelNotFoundError,
@@ -40,10 +22,6 @@ from omlx.exceptions import (
     InsufficientMemoryError,
     describe_ceiling_binding,
     ModelLoadingError,
-    # MCP exceptions
-    MCPError,
-    MCPConnectionError,
-    MCPToolExecutionError,
     # Helper function
     is_cache_corruption_error,
     CACHE_CORRUPTION_PATTERNS,
@@ -74,49 +52,6 @@ class TestOMLXError:
         assert isinstance(error, Exception)
 
 
-class TestCacheExceptions:
-    """Test cases for cache-related exceptions."""
-
-    def test_cache_error_inheritance(self):
-        """Test CacheError inherits from OMLXError."""
-        error = CacheError("Cache error")
-        assert isinstance(error, OMLXError)
-
-    def test_cache_corruption_error(self):
-        """Test CacheCorruptionError with all attributes."""
-        error = CacheCorruptionError(
-            "Cache data corrupted",
-            request_id="req-123",
-            block_id=42,
-            details={"reason": "invalid checksum"},
-        )
-        assert error.request_id == "req-123"
-        assert error.block_id == 42
-        assert isinstance(error, CacheError)
-
-    def test_cache_miss_error(self):
-        """Test CacheMissError with key attribute."""
-        error = CacheMissError("Key not found", key="prefix_abc")
-        assert error.key == "prefix_abc"
-        assert isinstance(error, CacheError)
-
-    def test_cache_eviction_error(self):
-        """Test CacheEvictionError inheritance."""
-        error = CacheEvictionError("No evictable entries")
-        assert isinstance(error, CacheError)
-
-    def test_cache_storage_error(self):
-        """Test CacheStorageError with path and operation."""
-        error = CacheStorageError(
-            "Failed to write cache",
-            path="/tmp/cache/block_42.safetensors",
-            operation="write",
-        )
-        assert error.path == "/tmp/cache/block_42.safetensors"
-        assert error.operation == "write"
-        assert isinstance(error, CacheError)
-
-
 class TestSchedulerExceptions:
     """Test cases for scheduler-related exceptions."""
 
@@ -131,50 +66,10 @@ class TestSchedulerExceptions:
         assert error.request_id == "req-456"
         assert isinstance(error, SchedulerError)
 
-    def test_request_not_found_error(self):
-        """Test RequestNotFoundError inheritance chain."""
-        error = RequestNotFoundError("Request not found", request_id="req-789")
-        assert isinstance(error, RequestError)
-        assert isinstance(error, SchedulerError)
-        assert isinstance(error, OMLXError)
-
     def test_request_aborted_error(self):
         """Test RequestAbortedError."""
         error = RequestAbortedError("Request aborted by user", request_id="req-abc")
         assert isinstance(error, RequestError)
-
-    def test_batching_error(self):
-        """Test BatchingError."""
-        error = BatchingError("Batch processing failed")
-        assert isinstance(error, SchedulerError)
-
-
-class TestModelExceptions:
-    """Test cases for model-related exceptions."""
-
-    def test_model_error_inheritance(self):
-        """Test ModelError inherits from OMLXError."""
-        error = ModelError("Model error")
-        assert isinstance(error, OMLXError)
-
-    def test_model_load_error(self):
-        """Test ModelLoadError with model_name."""
-        error = ModelLoadError(
-            "Failed to load model",
-            model_name="llama-3.1-8b",
-        )
-        assert error.model_name == "llama-3.1-8b"
-        assert isinstance(error, ModelError)
-
-    def test_model_inference_error(self):
-        """Test ModelInferenceError."""
-        error = ModelInferenceError("Inference failed")
-        assert isinstance(error, ModelError)
-
-    def test_tokenizer_error(self):
-        """Test TokenizerError."""
-        error = TokenizerError("Tokenization failed")
-        assert isinstance(error, ModelError)
 
 
 class TestAPIExceptions:
@@ -191,29 +86,6 @@ class TestAPIExceptions:
         assert error.field == "temperature"
         assert isinstance(error, APIError)
 
-    def test_rate_limit_error(self):
-        """Test RateLimitError."""
-        error = RateLimitError("Rate limit exceeded")
-        assert isinstance(error, APIError)
-
-    def test_authentication_error(self):
-        """Test AuthenticationError."""
-        error = AuthenticationError("Invalid API key")
-        assert isinstance(error, APIError)
-
-
-class TestConfigurationError:
-    """Test cases for ConfigurationError."""
-
-    def test_configuration_error(self):
-        """Test ConfigurationError with config_key."""
-        error = ConfigurationError(
-            "Invalid configuration",
-            config_key="max_tokens",
-        )
-        assert error.config_key == "max_tokens"
-        assert isinstance(error, OMLXError)
-
 
 class TestMemoryExceptions:
     """Test cases for memory-related exceptions."""
@@ -222,17 +94,6 @@ class TestMemoryExceptions:
         """Test OMLXMemoryError inherits from OMLXError."""
         error = OMLXMemoryError("Memory error")
         assert isinstance(error, OMLXError)
-
-    def test_out_of_memory_error(self):
-        """Test OutOfMemoryError with memory attributes."""
-        error = OutOfMemoryError(
-            "Out of GPU memory",
-            requested_bytes=8 * 1024**3,
-            available_bytes=2 * 1024**3,
-        )
-        assert error.requested_bytes == 8 * 1024**3
-        assert error.available_bytes == 2 * 1024**3
-        assert isinstance(error, OMLXMemoryError)
 
 
 class TestEnginePoolExceptions:
@@ -292,25 +153,6 @@ class TestEnginePoolExceptions:
         assert error.model_id == "loading-model"
         assert "already being loaded" in str(error)
         assert isinstance(error, EnginePoolError)
-
-
-class TestMCPExceptions:
-    """Test cases for MCP-related exceptions."""
-
-    def test_mcp_error_inheritance(self):
-        """Test MCPError inherits from OMLXError."""
-        error = MCPError("MCP error")
-        assert isinstance(error, OMLXError)
-
-    def test_mcp_connection_error(self):
-        """Test MCPConnectionError."""
-        error = MCPConnectionError("Failed to connect to MCP server")
-        assert isinstance(error, MCPError)
-
-    def test_mcp_tool_execution_error(self):
-        """Test MCPToolExecutionError."""
-        error = MCPToolExecutionError("Tool execution failed")
-        assert isinstance(error, MCPError)
 
 
 class TestIsCacheCorruptionError:
@@ -425,31 +267,13 @@ class TestExceptionHierarchy:
     def test_all_exceptions_inherit_from_omlx_error(self):
         """Test that all custom exceptions inherit from OMLXError."""
         exceptions_to_test = [
-            CacheError("test"),
-            CacheCorruptionError("test"),
-            CacheMissError("test"),
-            CacheEvictionError("test"),
-            CacheStorageError("test"),
             SchedulerError("test"),
             RequestError("test"),
-            RequestNotFoundError("test"),
             RequestAbortedError("test"),
-            BatchingError("test"),
-            ModelError("test"),
-            ModelLoadError("test"),
-            ModelInferenceError("test"),
-            TokenizerError("test"),
             APIError("test"),
             InvalidRequestError("test"),
-            RateLimitError("test"),
-            AuthenticationError("test"),
-            ConfigurationError("test"),
             OMLXMemoryError("test"),
-            OutOfMemoryError("test"),
             EnginePoolError("test"),
-            MCPError("test"),
-            MCPConnectionError("test"),
-            MCPToolExecutionError("test"),
         ]
 
         for exc in exceptions_to_test:

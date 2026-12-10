@@ -6,12 +6,12 @@ This module provides a structured exception hierarchy for better error handling
 and debugging throughout the codebase.
 
 Usage:
-    from omlx.exceptions import CacheCorruptionError, SchedulerError
+    from omlx.exceptions import RequestAbortedError, SchedulerError
 
     try:
         scheduler.step()
-    except CacheCorruptionError as e:
-        # Handle cache corruption specifically
+    except RequestAbortedError as e:
+        # Handle aborted request specifically
         scheduler.recover()
     except SchedulerError as e:
         # Handle other scheduler errors
@@ -19,7 +19,7 @@ Usage:
 """
 
 from collections.abc import Callable
-from typing import Any, Optional, Union
+from typing import Optional, Union
 
 # Direction of the memory_guard_tier knob. Spelled out everywhere a message
 # names the tier: the admin popup lists Safe first, so "lower the tier" reads
@@ -147,90 +147,6 @@ class OMLXError(Exception):
 
 
 # =============================================================================
-# Cache-related Exceptions
-# =============================================================================
-
-
-class CacheError(OMLXError):
-    """Base exception for cache-related errors."""
-
-    pass
-
-
-class CacheCorruptionError(CacheError):
-    """
-    KV cache data is corrupted or invalid.
-
-    This error indicates that the cache contains invalid data that prevents
-    normal operation. Recovery typically involves clearing the cache and
-    rescheduling affected requests.
-
-    Attributes:
-        request_id: The request ID affected by corruption, if known.
-        block_id: The block ID that is corrupted, if applicable.
-    """
-
-    def __init__(
-        self,
-        message: str,
-        request_id: Optional[str] = None,
-        block_id: Optional[int] = None,
-        details: Optional[dict] = None,
-    ):
-        super().__init__(message, details)
-        self.request_id = request_id
-        self.block_id = block_id
-
-
-class CacheMissError(CacheError):
-    """
-    Requested cache entry was not found.
-
-    This is typically not a fatal error - it indicates a cache miss that
-    should be handled by falling back to computation.
-    """
-
-    def __init__(
-        self,
-        message: str,
-        key: Optional[Any] = None,
-        details: Optional[dict] = None,
-    ):
-        super().__init__(message, details)
-        self.key = key
-
-
-class CacheEvictionError(CacheError):
-    """
-    Failed to evict cache entries.
-
-    This can occur when eviction policies fail or when there are no
-    evictable entries despite memory pressure.
-    """
-
-    pass
-
-
-class CacheStorageError(CacheError):
-    """
-    Failed to store or retrieve cache data from storage (paged SSD/disk).
-
-    This error indicates I/O issues with the paged SSD cache storage layer.
-    """
-
-    def __init__(
-        self,
-        message: str,
-        path: Optional[str] = None,
-        operation: Optional[str] = None,
-        details: Optional[dict] = None,
-    ):
-        super().__init__(message, details)
-        self.path = path
-        self.operation = operation
-
-
-# =============================================================================
 # Scheduler-related Exceptions
 # =============================================================================
 
@@ -259,25 +175,8 @@ class RequestError(SchedulerError):
         self.request_id = request_id
 
 
-class RequestNotFoundError(RequestError):
-    """Request was not found in the scheduler."""
-
-    pass
-
-
 class RequestAbortedError(RequestError):
     """Request was aborted before completion."""
-
-    pass
-
-
-class BatchingError(SchedulerError):
-    """
-    Error during batch processing.
-
-    This can occur when the BatchGenerator encounters issues during
-    token generation or batch management.
-    """
 
     pass
 
@@ -310,47 +209,6 @@ class SchedulerQueueFullError(SchedulerError):
 
 
 # =============================================================================
-# Model-related Exceptions
-# =============================================================================
-
-
-class ModelError(OMLXError):
-    """Base exception for model-related errors."""
-
-    pass
-
-
-class ModelLoadError(ModelError):
-    """
-    Failed to load the model.
-
-    Attributes:
-        model_name: The name/path of the model that failed to load.
-    """
-
-    def __init__(
-        self,
-        message: str,
-        model_name: Optional[str] = None,
-        details: Optional[dict] = None,
-    ):
-        super().__init__(message, details)
-        self.model_name = model_name
-
-
-class ModelInferenceError(ModelError):
-    """Error during model inference/generation."""
-
-    pass
-
-
-class TokenizerError(ModelError):
-    """Error related to tokenization."""
-
-    pass
-
-
-# =============================================================================
 # API-related Exceptions
 # =============================================================================
 
@@ -379,41 +237,6 @@ class InvalidRequestError(APIError):
         self.field = field
 
 
-class RateLimitError(APIError):
-    """Request was rate limited."""
-
-    pass
-
-
-class AuthenticationError(APIError):
-    """Authentication failed."""
-
-    pass
-
-
-# =============================================================================
-# Configuration-related Exceptions
-# =============================================================================
-
-
-class ConfigurationError(OMLXError):
-    """
-    Configuration is invalid or inconsistent.
-
-    Attributes:
-        config_key: The configuration key that is invalid.
-    """
-
-    def __init__(
-        self,
-        message: str,
-        config_key: Optional[str] = None,
-        details: Optional[dict] = None,
-    ):
-        super().__init__(message, details)
-        self.config_key = config_key
-
-
 # =============================================================================
 # Memory-related Exceptions
 # =============================================================================
@@ -423,26 +246,6 @@ class OMLXMemoryError(OMLXError):
     """Base exception for memory-related errors."""
 
     pass
-
-
-class OutOfMemoryError(OMLXMemoryError):
-    """
-    Out of memory error.
-
-    This typically indicates that the system has run out of GPU/CPU memory
-    and cannot allocate more resources.
-    """
-
-    def __init__(
-        self,
-        message: str,
-        requested_bytes: Optional[int] = None,
-        available_bytes: Optional[int] = None,
-        details: Optional[dict] = None,
-    ):
-        super().__init__(message, details)
-        self.requested_bytes = requested_bytes
-        self.available_bytes = available_bytes
 
 
 class PrefillMemoryExceededError(OMLXMemoryError):
@@ -574,29 +377,6 @@ class ModelBusyError(EnginePoolError):
             f"Model '{model_id}' is busy; cannot {operation} until active "
             "requests finish or are aborted"
         )
-
-
-# =============================================================================
-# MCP Errors
-# =============================================================================
-
-
-class MCPError(OMLXError):
-    """Base exception for MCP-related errors."""
-
-    pass
-
-
-class MCPConnectionError(MCPError):
-    """Failed to connect to MCP server."""
-
-    pass
-
-
-class MCPToolExecutionError(MCPError):
-    """Failed to execute MCP tool."""
-
-    pass
 
 
 # =============================================================================
