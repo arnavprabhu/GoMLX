@@ -2445,3 +2445,443 @@ def test_live_inv_gdn_02_verify_metal_state_offset_and_keep_bounds():
 
     max_win_idx = ((b_val - 1) * (3 + s_val) + (3 + s_val - 1)) * c_dim + (c_dim - 1)
     assert 0 <= max_win_idx < win_cap
+
+
+# ---------------------------------------------------------------------------
+# API / Streaming / Tool-Calling Live Conformance (INV-A2..A17)
+# ---------------------------------------------------------------------------
+
+
+def test_live_inv_a2_leading_only_tags_done_monotonicity():
+    """INV-A2 live: ThinkingParser(leading_only=True) latches _tags_done and emits no later thinking."""
+    parser = ThinkingParser(leading_only=True)
+    t1, c1 = parser.feed("<think>first</think>answer")
+    assert t1 == "first"
+    assert c1 == "answer"
+    assert parser._tags_done is True
+
+    t2, c2 = parser.feed("<think>literal</think>tail")
+    t3, c3 = parser.finish()
+    assert t2 == "" and t3 == ""
+    assert c2 + c3 == "<think>literal</think>tail"
+    assert parser._tags_done is True
+
+    p_prose = ThinkingParser(leading_only=True)
+    pt1, pc1 = p_prose.feed("hello <think>not thinking</think>")
+    pt2, pc2 = p_prose.finish()
+    assert pt1 == "" and pt2 == ""
+    assert pc1 + pc2 == "hello <think>not thinking</think>"
+    assert p_prose._tags_done is True
+
+
+def test_live_inv_a3_tool_call_stream_filter_chunk_split_invariance():
+    """INV-A3 live: splitting <tool_call> across arbitrary Z3-synthesized chunk boundaries preserves output."""
+    marker = "<tool_call>"
+    s = z3.Solver()
+    k = z3.Int("k_live_a3")
+    s.add(k >= 1, k < len(marker))
+    m = assert_sat_counterexample(s, "INV-A3-live-synth")
+    k_val = eval_int(m, k)
+
+    tok = SimpleNamespace(eos_token="<|endoftext|>")
+    tools = [{"type": "function", "function": {"name": "fn"}}]
+    prefix = "prefix "
+    envelope = '<tool_call>{"name":"fn","arguments":{}}</tool_call>'
+    suffix = " suffix"
+    stream = prefix + envelope + suffix
+
+    base_flt = ToolCallStreamFilter(tok, tools=tools, capture_ordered_segments=True)
+    base_content = base_flt.feed(stream) + base_flt.finish()
+    base_envelopes = base_flt.take_completed_envelopes()
+    assert base_content == prefix + suffix
+    assert base_envelopes == [envelope]
+
+    for split_k in sorted({k_val, 1, len(marker) // 2, len(marker) - 1}):
+        cut = len(prefix) + split_k
+        flt = ToolCallStreamFilter(tok, tools=tools, capture_ordered_segments=True)
+        out1 = flt.feed(stream[:cut])
+        out2 = flt.feed(stream[cut:])
+        out3 = flt.finish()
+        assert out1 + out2 + out3 == base_content
+        assert flt.take_completed_envelopes() == base_envelopes
+
+
+def test_live_inv_a5_bounded_envelope_queue_and_index_bijection():
+    """INV-A5 live: ToolCallStreamFilter bounds completed envelopes by count (16) and bytes (2 MiB)."""
+    tok = SimpleNamespace(eos_token="<|endoftext|>")
+    tools = [{"type": "function", "function": {"name": "fn"}}]
+    env = '<tool_call>{"name":"fn","arguments":{}}</tool_call>'
+
+    flt = ToolCallStreamFilter(tok, tools=tools, capture_ordered_segments=True)
+    for _ in range(flt._COMPLETED_ENVELOPE_MAX_COUNT):
+        flt.feed(env)
+    assert len(flt._completed_envelopes) == flt._COMPLETED_ENVELOPE_MAX_COUNT
+    assert flt._completed_envelope_overflowed is False
+
+    # 17th envelope overflows, clears queued envelopes, and latches overflow permanently.
+    flt.feed(env)
+    assert flt._completed_envelope_overflowed is True
+    assert flt._completed_envelopes == []
+    assert flt._completed_envelope_bytes == 0
+
+    flt.feed(env)
+    assert flt._completed_envelope_overflowed is True
+    assert flt._completed_envelopes == []
+
+    # Byte-cap overflow (> 2 MiB) also clears and latches.
+    flt_bytes = ToolCallStreamFilter(tok, tools=tools, capture_ordered_segments=True)
+    big_payload = "x" * (flt_bytes._COMPLETED_ENVELOPE_MAX_BYTES + 16)
+    flt_bytes.feed(
+        f'<tool_call>{{"name":"fn","arguments":{{"s":"{big_payload}"}}}}</tool_call>'
+    )
+    assert flt_bytes._completed_envelope_overflowed is True
+    assert flt_bytes._completed_envelopes == []
+    assert flt_bytes._completed_envelope_bytes == 0
+
+
+def test_live_inv_a6_naked_function_orphan_wrapper_suppression():
+    """INV-A6 live: _after_naked_function suppresses ws + orphan </tool_call> or emits ws before prose."""
+    tok = SimpleNamespace(eos_token="<|endoftext|>")
+    tools = [{"type": "function", "function": {"name": "get_weather"}}]
+    call_xml = "<function=get_weather><parameter=city>NYC</parameter></function>"
+
+    flt_orphan = ToolCallStreamFilter(tok, tools=tools, capture_ordered_segments=True)
+    out_orphan = (
+        flt_orphan.feed(call_xml + "  \n</tool_call>done") + flt_orphan.finish()
+    )
+    assert out_orphan == "done"
+    assert len(flt_orphan.take_completed_envelopes()) == 1
+
+    flt_prose = ToolCallStreamFilter(tok, tools=tools, capture_ordered_segments=True)
+    out_prose = flt_prose.feed(call_xml + "  \nprose") + flt_prose.finish()
+    assert out_prose == "  \nprose"
+    assert len(flt_prose.take_completed_envelopes()) == 1
+
+
+def test_live_inv_a7_withheld_recovery_vs_incomplete_failure_mutex():
+    """INV-A7 live: _finalize_withheld_recovery never emits both recovered prose and incomplete_tool_call."""
+    from omlx.server import _finalize_withheld_recovery
+
+    tok = SimpleNamespace(eos_token="<|endoftext|>")
+    tools = [{"type": "function", "function": {"name": "fn"}}]
+
+    # Quoted marker in prose -> recovered as prose, no tool_failure.
+    flt_prose = ToolCallStreamFilter(tok, tools=tools, capture_ordered_segments=True)
+    flt_prose.feed("Use <tool_call> in docs")
+    flt_prose.finish()
+    rec_t, rec_c, fail_prose = _finalize_withheld_recovery(
+        flt_prose,
+        None,
+        tool_calls=None,
+        parse_errors=(),
+        tool_failure=None,
+        finish_reason="stop",
+    )
+    assert rec_t == ""
+    assert "<tool_call>" in rec_c
+    assert fail_prose is None
+
+    # Truncated content payload on normal stop -> not recovered, surfaces incomplete_tool_call.
+    flt_payload = ToolCallStreamFilter(tok, tools=tools, capture_ordered_segments=True)
+    flt_payload.feed('<tool_call>{"name":"fn","arguments":{"x":1')
+    flt_payload.finish()
+    rec_t2, rec_c2, fail_payload = _finalize_withheld_recovery(
+        flt_payload,
+        None,
+        tool_calls=None,
+        parse_errors=(),
+        tool_failure=None,
+        finish_reason="stop",
+    )
+    assert rec_t2 == "" and rec_c2 == ""
+    assert fail_payload is not None
+    assert fail_payload["error"]["code"] == "incomplete_tool_call"
+
+
+def test_live_inv_a8_gemma4_arg_transcoder_bounds_and_fallback_isolation():
+    """INV-A8 live: Gemma-4 oversized/deeply-nested args raise _Gemma4ArgsTooComplexError without legacy fallback."""
+    from omlx.api import tool_calling as tc_mod
+
+    with patch.object(
+        tc_mod,
+        "_gemma4_args_to_json_legacy",
+        side_effect=AssertionError("legacy fallback must not run for bound breaches"),
+    ):
+        oversized = "{a:" + ("x" * (tc_mod._GEMMA4_MAX_ARGS_LEN + 1)) + "}"
+        with pytest.raises(tc_mod._Gemma4ArgsTooComplexError):
+            tc_mod._gemma4_args_to_json_robust(oversized)
+
+        deep = "{a:" * 200 + "1" + "}" * 200
+        with pytest.raises(tc_mod._Gemma4ArgsTooComplexError):
+            tc_mod._gemma4_args_to_json_robust(deep)
+
+        assert tc_mod._gemma4_args_to_json_robust("{location: Tokyo}") == {
+            "location": "Tokyo"
+        }
+
+
+def test_live_inv_a11_reasoning_aware_matcher_copy_and_reset():
+    """INV-A11 live: _ReasoningAwareMatcher clone is isolated and post-close resets stop prefix."""
+    import copy
+
+    from omlx.scheduler import _ReasoningAwareStopSequences, _ThinkTracker
+
+    owner = _ReasoningAwareStopSequences(
+        always=[[99]],
+        strings=[[10, 11]],
+        think=_ThinkTracker(start=(10, 1), end=(2,), in_thinking=False),
+    )
+
+    m1 = owner.matcher()
+    assert m1.advance(10) is False
+    clone = copy.copy(m1)
+    assert clone.advance(11) is True
+    # Advancing clone must not mutate m1; m1 still matches on 11 independently.
+    assert m1.advance(11) is True
+
+    # Shared prefix token 10 advances _strings before entering think=(10, 1);
+    # closing think with 2 must reset _strings so 11 does not match [10, 11].
+    m2 = owner.matcher()
+    assert m2.advance(10) is False
+    assert m2.advance(1) is False
+    assert m2.advance(2) is False
+    assert m2.advance(11) is False
+
+
+def test_live_inv_a12_output_collector_conservation_and_stream_interval():
+    """INV-A12 live: RequestOutputCollector merges conserve tokens/text and RequestStreamState enforces interval."""
+    from omlx.output_collector import RequestOutputCollector, RequestStreamState
+    from omlx.request import RequestOutput
+
+    s = z3.Solver()
+    e_n, n_n, iv = z3.Ints("e_n_a12 n_n_a12 iv_a12")
+    s.add(e_n >= 1, e_n <= 8, n_n >= 1, n_n <= 8, iv >= 2, iv <= 6)
+    m = assert_sat_counterexample(s, "INV-A12-live-synth")
+    e_cnt = eval_int(m, e_n)
+    n_cnt = eval_int(m, n_n)
+    interval = eval_int(m, iv)
+
+    collector = RequestOutputCollector(aggregate=True)
+    out1 = RequestOutput(
+        request_id="req-a12",
+        new_token_ids=list(range(e_cnt)),
+        new_text="a" * e_cnt,
+    )
+    out2 = RequestOutput(
+        request_id="req-a12",
+        new_token_ids=list(range(100, 100 + n_cnt)),
+        new_text="b" * n_cnt,
+    )
+    collector.put(out1)
+    collector.put(out2)
+    merged = collector.get_nowait()
+    assert merged is not None
+    assert len(merged.new_token_ids) == e_cnt + n_cnt
+    assert merged.new_text == ("a" * e_cnt) + ("b" * n_cnt)
+
+    state = RequestStreamState(stream_interval=interval)
+    assert state.should_send(1, finished=False) is True
+    state.mark_sent(1)
+    assert state.should_send(1 + interval - 1, finished=False) is False
+    assert state.should_send(1 + interval - 1, finished=True) is True
+    assert state.should_send(1 + interval, finished=False) is True
+
+
+def test_live_inv_a13_token_usage_conservation_and_anthropic_partition():
+    """INV-A13 live: convert_internal_to_anthropic_response conserves prompt tokens and clamps cached."""
+    from omlx.api.anthropic_utils import convert_internal_to_anthropic_response
+
+    s = z3.Solver()
+    p_tok, c_tok, cached = z3.Ints("p_a13 c_a13 cached_a13")
+    s.add(
+        p_tok >= 10,
+        p_tok <= 1000,
+        c_tok >= 1,
+        c_tok <= 200,
+        cached > p_tok,
+        cached <= p_tok + 50,
+    )
+    m = assert_sat_counterexample(s, "INV-A13-live-synth")
+    prompt_v = eval_int(m, p_tok)
+    comp_v = eval_int(m, c_tok)
+    cached_v = eval_int(m, cached)
+
+    resp_ctl = convert_internal_to_anthropic_response(
+        text="ok",
+        model="test-model",
+        prompt_tokens=prompt_v,
+        completion_tokens=comp_v,
+        finish_reason="stop",
+        cached_tokens=cached_v,
+        request_uses_cache_control=True,
+    )
+    u_ctl = resp_ctl.usage
+    assert u_ctl.input_tokens == 0
+    assert 0 <= u_ctl.cache_read_input_tokens <= prompt_v
+    assert u_ctl.cache_creation_input_tokens >= 0
+    assert (
+        u_ctl.input_tokens
+        + u_ctl.cache_creation_input_tokens
+        + u_ctl.cache_read_input_tokens
+        == prompt_v
+    )
+    assert u_ctl.output_tokens == comp_v
+
+    resp_plain = convert_internal_to_anthropic_response(
+        text="ok",
+        model="test-model",
+        prompt_tokens=prompt_v,
+        completion_tokens=comp_v,
+        finish_reason="stop",
+        cached_tokens=cached_v,
+        request_uses_cache_control=False,
+    )
+    u_plain = resp_plain.usage
+    assert u_plain.input_tokens == prompt_v
+    assert u_plain.cache_read_input_tokens == 0
+    assert u_plain.cache_creation_input_tokens == 0
+
+
+def test_live_inv_a16_request_validation_and_body_limit():
+    """INV-A16 live: _resolve_limit covers base64 uploads, middleware rejects oversized, and Pydantic guards hold."""
+    from pydantic import ValidationError
+
+    from omlx.api import body_limit as bl_mod
+    from omlx.api.openai_models import (
+        ChatCompletionRequest,
+        Message,
+        TokenizeChatRequest,
+    )
+
+    mib = 1024 * 1024
+    s = z3.Solver()
+    max_body_mb, max_upload_mb = z3.Ints("max_body_mb max_upload_mb")
+    s.add(max_body_mb == 4, max_upload_mb == 12)
+    m = assert_sat_counterexample(s, "INV-A16-live-synth")
+    body_b = eval_int(m, max_body_mb) * mib
+    upload_b = eval_int(m, max_upload_mb) * mib
+
+    fake_settings = SimpleNamespace(
+        server=SimpleNamespace(
+            max_request_body_bytes=lambda: body_b,
+            max_audio_upload_bytes=lambda: upload_b,
+            max_image_upload_bytes=lambda: 0,
+        ),
+        integrations=SimpleNamespace(
+            markitdown_max_file_size_mb=0,
+            markitdown_max_files_per_request=0,
+        ),
+    )
+    with patch.object(bl_mod, "get_settings", return_value=fake_settings):
+        resolved = bl_mod._resolve_limit()
+    base64_size = (upload_b * 4 + 2) // 3
+    assert resolved >= body_b
+    assert resolved >= base64_size
+
+    # Middleware returns HTTP 413 when Content-Length exceeds limit.
+    sent: list[dict] = []
+
+    async def _noop_app(scope, receive, send):
+        raise AssertionError("downstream app must not run on 413")
+
+    async def _noop_receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def _capture_send(msg):
+        sent.append(msg)
+
+    mw = bl_mod.RequestBodySizeLimitMiddleware(_noop_app, max_bytes=16)
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/v1/chat/completions",
+        "headers": [(b"content-length", b"64")],
+    }
+    asyncio.run(mw(scope, _noop_receive, _capture_send))
+    assert sent and sent[0]["status"] == 413
+
+    # Request field validation constraints.
+    with pytest.raises(ValidationError):
+        ChatCompletionRequest(
+            model="m",
+            messages=[Message(role="user", content="hi")],
+            logprobs=False,
+            top_logprobs=5,
+        )
+    valid_chat = ChatCompletionRequest(
+        model="m",
+        messages=[Message(role="user", content="hi")],
+        logprobs=True,
+        top_logprobs=5,
+    )
+    assert valid_chat.top_logprobs == 5
+
+    with pytest.raises(ValidationError):
+        TokenizeChatRequest(
+            messages=[Message(role="user", content="hi")],
+            continue_final_message=True,
+            add_generation_prompt=True,
+        )
+    valid_tok = TokenizeChatRequest(
+        messages=[Message(role="user", content="hi")],
+        continue_final_message=True,
+        add_generation_prompt=False,
+    )
+    assert valid_tok.continue_final_message is True
+
+
+def test_live_inv_a17_reasoning_effort_harmony_normalization():
+    """INV-A17 live: _harmony_effort maps aliases into {low, medium, high} and fallback uses <= 3 attempts."""
+    from omlx.reasoning_effort import (
+        _harmony_effort,
+        apply_chat_template_with_reasoning_effort_fallback,
+    )
+
+    for alias in (
+        "off",
+        "none",
+        "minimal",
+        "low",
+        "moderate",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "maximum",
+        "ultra",
+    ):
+        assert _harmony_effort(alias) in {"low", "medium", "high"}
+    assert _harmony_effort("unknown_level") is None
+    assert _harmony_effort(42) is None
+
+    seen_harmony: list[dict] = []
+
+    class _HarmonyTarget:
+        def apply_chat_template(self, messages, **kwargs):
+            seen_harmony.append(dict(kwargs))
+            return "ok"
+
+    apply_chat_template_with_reasoning_effort_fallback(
+        _HarmonyTarget(), [], {"reasoning_effort": "xhigh"}, is_harmony=True
+    )
+    apply_chat_template_with_reasoning_effort_fallback(
+        _HarmonyTarget(), [], {"reasoning_effort": "unknown_level"}, is_harmony=True
+    )
+    assert seen_harmony[0]["reasoning_effort"] == "high"
+    assert "reasoning_effort" not in seen_harmony[1]
+
+    attempts: list[dict] = []
+
+    class _FailingTarget:
+        def apply_chat_template(self, messages, **kwargs):
+            attempts.append(dict(kwargs))
+            raise ValueError(f"bad effort: {kwargs.get('reasoning_effort')}")
+
+    with pytest.raises(ValueError, match="bad effort: xhigh"):
+        apply_chat_template_with_reasoning_effort_fallback(
+            _FailingTarget(), [], {"reasoning_effort": "xhigh"}, is_harmony=False
+        )
+    assert len(attempts) == 3
+    assert attempts[0]["reasoning_effort"] == "xhigh"
+    assert attempts[1]["reasoning_effort"] == "max"
+    assert "reasoning_effort" not in attempts[2]
