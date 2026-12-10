@@ -354,7 +354,14 @@ def _union_keyword_types(spec: dict) -> list[str] | None:
     return None
 
 
-def _coerce_param_value(val: str, key: str, props: dict, func_name: str) -> Any:
+def _coerce_param_value(
+    val: str,
+    key: str,
+    props: dict,
+    func_name: str,
+    *,
+    decode_quoted_strings: bool = False,
+) -> Any:
     """Convert an XML-extracted parameter value per its declared schema type.
 
     Mirrors the type conversion mlx-lm's native qwen3_coder parser applies,
@@ -384,24 +391,22 @@ def _coerce_param_value(val: str, key: str, props: dict, func_name: str) -> Any:
             return val if matches is False else decoded
         # Undeclared params and untyped unions keep best-effort JSON parsing.
         return decoded
-    if val.strip().lower() == "null":
-        return None
     ptype = raw_type.strip().lower()
     if ptype in _SCHEMA_STRING_TYPES:
-        # A JSON-quoted string literal (e.g. MiniMax emits "SF" for a string
-        # param) carries JSON encoding on the wire; decode it back to the
-        # underlying string.  Plain values that merely look like JSON (42,
-        # {"a": 1}) are kept verbatim so a string param never gets coerced to a
-        # non-string.
-        stripped = val.strip()
-        if len(stripped) >= 2 and stripped[0] == '"' and stripped[-1] == '"':
-            try:
-                decoded = json.loads(stripped)
-            except (json.JSONDecodeError, ValueError, *_DEEP_NEST_ERRORS):
-                decoded = None
-            if isinstance(decoded, str):
-                return decoded
+        if decode_quoted_strings:
+            # MiniMax-style namespaced payloads JSON-encode string literals on
+            # the wire (e.g. "SF").
+            stripped = val.strip()
+            if len(stripped) >= 2 and stripped[0] == '"' and stripped[-1] == '"':
+                try:
+                    decoded = json.loads(stripped)
+                except (json.JSONDecodeError, ValueError, *_DEEP_NEST_ERRORS):
+                    decoded = None
+                if isinstance(decoded, str):
+                    return decoded
         return val
+    if val.strip().lower() == "null":
+        return None
     if ptype in _SCHEMA_BOOL_TYPES:
         lowered = val.strip().lower()
         if lowered in ("true", "false"):
@@ -1151,7 +1156,9 @@ def _parse_namespaced_tool_calls(
             ):
                 key = pm.group(1)
                 val = _strip_xml_param_newlines(pm.group(2))
-                arguments[key] = _coerce_param_value(val, key, props, func_name)
+                arguments[key] = _coerce_param_value(
+                    val, key, props, func_name, decode_quoted_strings=True
+                )
             _built = _build_tool_call(func_name, arguments)
             if _built is not None:
                 tool_calls.append(_built)

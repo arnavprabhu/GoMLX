@@ -4123,18 +4123,85 @@ class TestSchemaAwareFallbackCoercion:
         assert _coerce_param_value("null", "count", props, "t") is None
 
     def test_string_type_decodes_json_quoted_literal(self):
-        """A JSON-quoted value for a string param decodes to the bare string."""
+        """JSON-quoted decoding for string params is opt-in (MiniMax namespaced)."""
         props = {"city": {"type": "string"}}
-        # Quoted literals (e.g. MiniMax) drop their JSON encoding.
-        assert _coerce_param_value('"SF"', "city", props, "t") == "SF"
-        assert _coerce_param_value('""', "city", props, "t") == ""
-        assert _coerce_param_value('"he said \\"hi\\""', "city", props, "t") == 'he said "hi"'
+        # Quoted literals (e.g. MiniMax) drop their JSON encoding when enabled.
+        assert (
+            _coerce_param_value('"SF"', "city", props, "t", decode_quoted_strings=True)
+            == "SF"
+        )
+        assert (
+            _coerce_param_value('""', "city", props, "t", decode_quoted_strings=True)
+            == ""
+        )
+        assert (
+            _coerce_param_value(
+                '"he said \\"hi\\""', "city", props, "t", decode_quoted_strings=True
+            )
+            == 'he said "hi"'
+        )
         # Plain values that merely look like JSON stay verbatim as strings.
-        assert _coerce_param_value("SF", "city", props, "t") == "SF"
-        assert _coerce_param_value("42", "city", props, "t") == "42"
-        assert _coerce_param_value('{"a": 1}', "city", props, "t") == '{"a": 1}'
+        assert (
+            _coerce_param_value("SF", "city", props, "t", decode_quoted_strings=True)
+            == "SF"
+        )
+        assert (
+            _coerce_param_value("42", "city", props, "t", decode_quoted_strings=True)
+            == "42"
+        )
+        assert (
+            _coerce_param_value(
+                '{"a": 1}', "city", props, "t", decode_quoted_strings=True
+            )
+            == '{"a": 1}'
+        )
+        assert (
+            _coerce_param_value("null", "city", props, "t", decode_quoted_strings=True)
+            == "null"
+        )
         # An unbalanced quote is not a JSON literal; keep it raw.
-        assert _coerce_param_value('"unterminated', "city", props, "t") == '"unterminated'
+        assert (
+            _coerce_param_value(
+                '"unterminated', "city", props, "t", decode_quoted_strings=True
+            )
+            == '"unterminated'
+        )
+
+    def test_string_type_preserves_null_and_quoted_literals_by_default(self):
+        """Declared string params preserve literal 'null' and raw quoted text."""
+        props = {"text": {"type": "string"}}
+        assert _coerce_param_value("null", "text", props, "t") == "null"
+        assert _coerce_param_value("NULL", "text", props, "t") == "NULL"
+        assert _coerce_param_value('"foo"', "text", props, "t") == '"foo"'
+        assert _coerce_param_value('"a\\nb"', "text", props, "t") == '"a\\nb"'
+        assert _coerce_param_value('""', "text", props, "t") == '""'
+
+    @pytest.mark.parametrize("raw_val", ["null", '"foo"', '"a\\nb"'])
+    def test_xml_tool_calls_preserve_literal_string_values(self, raw_val):
+        """XML parsers preserve literal 'null' and raw quoted strings verbatim."""
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "echo",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"text": {"type": "string"}},
+                    },
+                },
+            }
+        ]
+        payloads = [
+            f"<tool_call><function=echo><parameter=text>{raw_val}</parameter></function></tool_call>",
+            f'<tool_call><function name="echo"><param name="text">{raw_val}</param></function></tool_call>',
+            f"<tool_call>echo<arg_key>text</arg_key><arg_value>{raw_val}</arg_value></tool_call>",
+        ]
+        for payload in payloads:
+            _, calls = _parse_xml_tool_calls(payload, tools=tools)
+            assert calls is not None and len(calls) == 1
+            args = json.loads(calls[0].function.arguments)
+            assert args["text"] == raw_val
+            assert isinstance(args["text"], str)
 
     def test_union_type_list_respects_declared_types(self):
         """A nullable string must not be converted to an undeclared number."""
@@ -5144,6 +5211,24 @@ class TestParseNamespacedToolCallsStringCoercion:
         args = json.loads(tool_calls[0].function.arguments)
         assert args["location"] == "123"
         assert isinstance(args["location"], str)
+
+    def test_quoted_string_decodes_and_literal_null_stays_string(self):
+        text = (
+            "<minimax:tool_call>"
+            '<invoke name="get_weather">'
+            '<parameter name="location">"SF"</parameter>'
+            "</invoke>"
+            '<invoke name="get_weather">'
+            '<parameter name="location">null</parameter>'
+            "</invoke>"
+            "</minimax:tool_call>"
+        )
+        _, tool_calls = _parse_namespaced_tool_calls(
+            text, "minimax", tools=self.STRING_PARAM_TOOLS
+        )
+        assert tool_calls is not None and len(tool_calls) == 2
+        assert json.loads(tool_calls[0].function.arguments)["location"] == "SF"
+        assert json.loads(tool_calls[1].function.arguments)["location"] == "null"
 
 
 class TestParseToolCallsNativeParserPreservesTypes:
