@@ -2228,6 +2228,7 @@ class TestCLIModelCommandsEndToEnd:
             "cancelled_tasks": [],
             "deleted_models": [],
             "chat_chunks": ["Hello", " world!"],
+            "health_loading": False,
         }
 
         class Handler(BaseHTTPRequestHandler):
@@ -2260,7 +2261,10 @@ class TestCLIModelCommandsEndToEnd:
             def do_GET(self):
                 state["requests"].append(("GET", self.path, self.headers.get("Authorization")))
                 if self.path == "/health":
-                    self._send_json(200, {"status": "ok"})
+                    if state["health_loading"]:
+                        self._send_json(503, {"status": "loading"})
+                    else:
+                        self._send_json(200, {"status": "ok"})
                     return
                 if not self._check_auth():
                     return
@@ -2408,6 +2412,21 @@ class TestCLIModelCommandsEndToEnd:
         parsed = json.loads(capsys.readouterr().out)
         assert len(parsed["models"]) == 2
         assert parsed["models"][0]["id"] == "Qwen3-8B-4bit"
+
+    def test_ls_succeeds_when_health_reports_loading_503(self, mock_server, capsys):
+        from omlx.cli_models import CLIModelClient, ls_command
+
+        port, state = mock_server
+        state["health_loading"] = True
+
+        client = CLIModelClient(f"http://127.0.0.1:{port}", api_key="test-secret-key")
+        assert client.check_health() == {"status": "loading"}
+
+        args = SimpleNamespace(host="127.0.0.1", port=port, api_key="test-secret-key", json=False)
+        assert ls_command(args) == 0
+        out = capsys.readouterr().out
+        assert "Qwen3-8B-4bit" in out
+        assert "Llama-3-8B" in out
 
     def test_ps_table_and_json(self, mock_server, capsys):
         from omlx.cli_models import ps_command

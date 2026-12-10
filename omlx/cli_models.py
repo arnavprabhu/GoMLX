@@ -170,14 +170,21 @@ class CLIModelClient:
         """Verify that the oMLX server is reachable."""
         try:
             resp = requests.get(f"{self.base_url}/health", timeout=_HEALTH_TIMEOUT)
-            resp.raise_for_status()
         except requests.RequestException as exc:
             raise self._connection_error() from exc
         try:
             data = resp.json()
-            return data if isinstance(data, dict) else {}
         except ValueError:
-            return {}
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        if resp.status_code == 503 and data.get("status") == "loading":
+            return data
+        try:
+            resp.raise_for_status()
+        except requests.RequestException as exc:
+            raise self._connection_error() from exc
+        return data
 
     def request_json(
         self,
