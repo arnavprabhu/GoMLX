@@ -113,7 +113,10 @@ def test_all_modals_use_native_dialog_macro_and_shared_focus_helper():
 def _render_template(template_name, **context):
     from jinja2 import Environment, FileSystemLoader
 
-    locale = json.loads((I18N / "en.json").read_text(encoding="utf-8"))
+    locale = {
+        k: v.replace("{product_name}", "GoMLX") if isinstance(v, str) else v
+        for k, v in json.loads((I18N / "en.json").read_text(encoding="utf-8")).items()
+    }
     env = Environment(loader=FileSystemLoader(TEMPLATES), autoescape=True)
     env.globals.update(
         t=lambda key: locale.get(key, key),
