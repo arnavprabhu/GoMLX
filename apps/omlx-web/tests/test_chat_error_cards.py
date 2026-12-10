@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Regression tests for structured chat error cards, inline retry, and resend."""
+
+import json
+from pathlib import Path
+
+import pytest
+
+I18N_DIR = Path(__file__).parent.parent / "omlx_web" / "i18n"
+CHAT_TEMPLATE = Path(__file__).parent.parent / "omlx_web" / "templates" / "chat.html"
+ALL_LOCALES = sorted(p.name for p in I18N_DIR.glob("*.json"))
+
+REQUIRED_ERROR_CARD_KEYS = [
+    "chat.error_card.title",
+    "chat.error_card.retry",
+    "chat.error_card.dismiss",
+    "chat.error_card.show_details",
+    "chat.error_card.hide_details",
+    "chat.error_card.http_badge",
+    "chat.error_card.retry_disabled_audio",
+    "chat.resend",
+    "chat.resend_tooltip",
+]
+
+
+def test_chat_template_wires_error_card_and_resend_controls():
+    html = CHAT_TEMPLATE.read_text(encoding="utf-8")
+
+    for snippet in (
+        "class=\"chat-error-card\"",
+        "parseStructuredError(",
+        "createStructuredError(",
+        "extractStructuredError(",
+        "retryFailedMessage(index)",
+        "dismissErrorMessage(index)",
+        "canResendUserMessage(index)",
+        "resendUserMessage(index)",
+        "var(--danger-soft)",
+        "var(--danger-line)",
+        "var(--danger-text)",
+        "&& !msg._error",
+        "!this.isErrorOnlyMessage(m)",
+    ):
+        assert snippet in html, f"Expected '{snippet}' in chat.html"
+
+
+@pytest.mark.parametrize("lang_file", ALL_LOCALES)
+def test_error_card_i18n_keys_present_in_all_locales(lang_file):
+    data = json.loads((I18N_DIR / lang_file).read_text(encoding="utf-8"))
+    for key in REQUIRED_ERROR_CARD_KEYS:
+        assert key in data, f"Missing key '{key}' in {lang_file}"
+        assert data[key], f"Empty value for '{key}' in {lang_file}"

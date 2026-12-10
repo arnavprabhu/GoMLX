@@ -22,6 +22,24 @@ logger = logging.getLogger(__name__)
 # Interval between periodic saves of all-time stats (seconds)
 _SAVE_INTERVAL = 300
 
+_HTTP_ERROR_CLASSES = ("4xx", "5xx")
+_ROUTE_GROUPS = ("chat", "completions", "messages", "responses", "other")
+_STREAM_ABORT_REASONS = ("client_disconnect", "stream_error", "prefill_rejected")
+_PREFLIGHT_REJECTION_REASONS = ("hard_limit", "admission_paused", "other")
+
+
+def classify_route_group(path: str) -> str:
+    """Map an HTTP request path to a bounded route group."""
+    if path == "/v1/chat/completions" or path.startswith("/v1/chat/"):
+        return "chat"
+    if path == "/v1/completions" or path.startswith("/v1/completions/"):
+        return "completions"
+    if path == "/v1/messages" or path.startswith("/v1/messages/"):
+        return "messages"
+    if path == "/v1/responses" or path.startswith("/v1/responses/"):
+        return "responses"
+    return "other"
+
 
 class ServerMetrics:
     """
@@ -57,10 +75,12 @@ class ServerMetrics:
         # This is the only operator-visible signal for the prefill-peak
         # memory guard; the guard was previously dead and shipping it
         # without telemetry repeats that mistake.
-        self.preflight_rejections: dict[str, int] = {
-            "hard_limit": 0,
-            "admission_paused": 0,
-        }
+        self.preflight_rejections: dict[str, int] = (
+            self._new_preflight_rejection_counters()
+        )
+        self._http_errors: dict[str, dict[str, int]] = self._new_http_error_counters()
+        self._stream_aborts: dict[str, int] = self._new_stream_abort_counters()
+        self._tool_failures: dict[str, int] = self._new_tool_failure_counters()
 
         # All-time totals (persisted across restarts)
         self._alltime_prompt_tokens: int = 0
@@ -88,6 +108,25 @@ class ServerMetrics:
             "prefill_duration": 0.0,
             "generation_duration": 0.0,
         }
+
+    @staticmethod
+    def _new_preflight_rejection_counters() -> dict[str, int]:
+        return {reason: 0 for reason in _PREFLIGHT_REJECTION_REASONS}
+
+    @staticmethod
+    def _new_http_error_counters() -> dict[str, dict[str, int]]:
+        return {
+            route: {status_class: 0 for status_class in _HTTP_ERROR_CLASSES}
+            for route in _ROUTE_GROUPS
+        }
+
+    @staticmethod
+    def _new_stream_abort_counters() -> dict[str, int]:
+        return {reason: 0 for reason in _STREAM_ABORT_REASONS}
+
+    @staticmethod
+    def _new_tool_failure_counters() -> dict[str, int]:
+        return {route: 0 for route in _ROUTE_GROUPS}
 
     def _load_alltime(self) -> None:
         """Load all-time stats from disk. Called once during __init__."""
@@ -247,8 +286,62 @@ class ServerMetrics:
         with self._lock:
             if reason not in self.preflight_rejections:
                 reason = "other"
-                self.preflight_rejections.setdefault("other", 0)
             self.preflight_rejections[reason] += 1
+
+    def record_http_error(self, status_code: int, route_group: str = "other") -> None:
+        """Record an HTTP 4xx or 5xx error for a bounded route group."""
+        if 400 <= status_code < 500:
+            status_class = "4xx"
+        elif 500 <= status_code < 600:
+            status_class = "5xx"
+        else:
+            return
+        if route_group not in self._http_errors:
+            route_group = "other"
+        with self._lock:
+            self._http_errors[route_group][status_class] += 1
+
+    def record_stream_abort(self, reason: str) -> None:
+        """Record a stream abort by bounded reason."""
+        with self._lock:
+            if reason not in self._stream_aborts:
+                reason = "stream_error"
+            self._stream_aborts[reason] += 1
+
+    def record_tool_failure(self, route_group: str = "other") -> None:
+        """Record a terminal tool-parsing failure for a bounded route group."""
+        with self._lock:
+            if route_group not in self._tool_failures:
+                route_group = "other"
+            self._tool_failures[route_group] += 1
+
+    def _build_reliability_snapshot(self) -> dict[str, Any]:
+        """Build a copy of session reliability counters. Called within lock."""
+        total_4xx = sum(counts["4xx"] for counts in self._http_errors.values())
+        total_5xx = sum(counts["5xx"] for counts in self._http_errors.values())
+        return {
+            "http_errors": {
+                "total": total_4xx + total_5xx,
+                "4xx": total_4xx,
+                "5xx": total_5xx,
+                "by_route": {
+                    route: {"4xx": counts["4xx"], "5xx": counts["5xx"]}
+                    for route, counts in self._http_errors.items()
+                },
+            },
+            "stream_aborts": {
+                "total": sum(self._stream_aborts.values()),
+                **dict(self._stream_aborts),
+            },
+            "preflight_rejections": {
+                "total": sum(self.preflight_rejections.values()),
+                **dict(self.preflight_rejections),
+            },
+            "tool_failures": {
+                "total": sum(self._tool_failures.values()),
+                "by_route": dict(self._tool_failures),
+            },
+        }
 
     def _build_snapshot(
         self,
@@ -278,6 +371,7 @@ class ServerMetrics:
             "avg_prefill_tps": round(avg_prefill_tps, 1),
             "avg_generation_tps": round(avg_generation_tps, 1),
             "uptime_seconds": round(uptime, 1),
+            "reliability": self._build_reliability_snapshot(),
         }
 
     def get_snapshot(
@@ -353,6 +447,10 @@ class ServerMetrics:
             self.total_prefill_duration = 0.0
             self.total_generation_duration = 0.0
             self._per_model.clear()
+            self.preflight_rejections = self._new_preflight_rejection_counters()
+            self._http_errors = self._new_http_error_counters()
+            self._stream_aborts = self._new_stream_abort_counters()
+            self._tool_failures = self._new_tool_failure_counters()
 
     def clear_alltime_metrics(self) -> None:
         """Clear all-time metrics and delete the persisted file. Thread-safe."""
