@@ -18,7 +18,8 @@ from unittest.mock import patch
 
 import mlx.core as mx
 import pytest
-from hypothesis import given, settings, strategies as st
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from omlx import _torch_stub
 from omlx.admin.routes import normalize_update_channel
@@ -28,7 +29,12 @@ from omlx.exceptions import InvalidRequestError
 from omlx.integrations.base import backup_then_write, bracket_host
 from omlx.mcp.client import _sdk_attr
 from omlx.mcp.executor import ToolExecutor
+from omlx.patches.inkling2.processing import Inkling2LiteralImageTokenGuard
 from omlx.patches.lfm3_rope import rope_periods
+from omlx.patches.mlx_vlm_chat_template_sandbox import (
+    _PROCESSORS as _SANDBOX_PROCESSORS,
+)
+from omlx.patches.mlx_vlm_chat_template_sandbox import apply_chat_template_sandbox_patch
 from omlx.patches.moe_expert_offload import (
     estimate_offload_admission_bytes,
     release_moe_offload_slots,
@@ -80,6 +86,77 @@ def test_lfm3_rope_periods_strictly_positive_finite_and_sorted(
     assert vals == sorted(vals)
     if dim // 2 > angles:
         assert bool(mx.all(mx.isinf(inactive)).item())
+
+
+@settings(max_examples=25)
+@given(
+    prefix=st.text(
+        alphabet=st.characters(whitelist_categories=("Ll", "Lu", "Nd", "Zs")),
+        max_size=15,
+    ),
+    suffix=st.text(
+        alphabet=st.characters(whitelist_categories=("Ll", "Lu", "Nd", "Zs")),
+        max_size=15,
+    ),
+    n_literal=st.integers(min_value=0, max_value=4),
+    collide_55=st.booleans(),
+    collide_56_in_tpl=st.booleans(),
+)
+def test_inkling2_literal_image_token_guard_disjointness_and_roundtrip(
+    prefix: str,
+    suffix: str,
+    n_literal: int,
+    collide_55: bool,
+    collide_56_in_tpl: bool,
+) -> None:
+    image_token = "<|unused_200054|>"
+    vocab = {
+        image_token: 10,
+        "<|unused_200055|>": 11,
+        "<|unused_200056|>": 12,
+        "<|unused_200057|>": 13,
+    }
+    tpl = "<|unused_200056|>" if collide_56_in_tpl else "plain"
+    proc = SimpleNamespace(
+        image_token=image_token,
+        image_token_id=10,
+        chat_template=tpl,
+        tokenizer=SimpleNamespace(
+            get_vocab=lambda: vocab,
+            convert_tokens_to_ids=lambda tok: vocab.get(tok, -1),
+            chat_template=None,
+        ),
+    )
+    body = (
+        prefix
+        + (image_token * n_literal)
+        + ("<|unused_200055|>" if collide_55 else "")
+        + suffix
+    )
+    payload = {"msg": [body], "tup": (body,)}
+    guard = Inkling2LiteralImageTokenGuard.build(proc, payload)
+    if n_literal == 0:
+        assert guard is None
+        return
+
+    assert guard is not None
+    assert guard.sentinel_token != image_token
+    assert guard.sentinel_token_id != guard.image_token_id
+    assert guard.sentinel_token not in body
+    assert guard.sentinel_token not in tpl
+
+    masked = guard.replace_in_value(payload)
+    assert isinstance(masked, dict)
+    masked_msg = masked["msg"][0]
+    assert image_token not in masked_msg
+    assert guard.restore_text(masked_msg) == body
+
+    # Simulate token stream with real image tokens (10) plus literal sentinel tokens.
+    raw_ids = [10, 10, 1, *(guard.sentinel_token_id for _ in range(n_literal)), 2]
+    restored = guard.restore_token_ids(raw_ids)
+    assert len(restored) == len(raw_ids)
+    assert guard.sentinel_token_id not in restored
+    assert restored.count(guard.image_token_id) == 2 + n_literal
 
 
 # ---------------------------------------------------------------------------
@@ -197,7 +274,9 @@ def test_qwen4_global_attention_layer_type_parity(
     from omlx.memory_monitor import make_prefill_memory_profile
     from omlx.model_settings import GLOBAL_ATTENTION_LAYER_TYPES
     from omlx.oq import _global_attention_layers
-    from omlx.patches.mlx_vlm_qwen4_exp_compat import apply_mlx_vlm_qwen4_exp_compat_patch
+    from omlx.patches.mlx_vlm_qwen4_exp_compat import (
+        apply_mlx_vlm_qwen4_exp_compat_patch,
+    )
 
     apply_mlx_vlm_qwen4_exp_compat_patch()
     from mlx_vlm.models.qwen4_exp.config import TextConfig
@@ -347,6 +426,54 @@ def test_vlm_batch_kv_capacity_ladder_and_grow_preserves_prefix(
     assert cache._keys.shape[2] >= needed + grow_extra
     assert bool(mx.all(cache._keys[..., :needed, :] == 1.0).item())
     assert bool(mx.all(cache._values[..., :needed, :] == 2.0).item())
+
+
+@settings(max_examples=20)
+@given(
+    model_type=st.sampled_from(sorted(_SANDBOX_PROCESSORS)),
+    user_text=st.text(
+        alphabet=st.characters(whitelist_categories=("Ll", "Lu", "Nd", "Zs")),
+        max_size=24,
+    ),
+)
+def test_chat_template_sandbox_patch_idempotent_and_blocks_unsafe_jinja(
+    model_type: str,
+    user_text: str,
+) -> None:
+    import types
+
+    from jinja2.exceptions import SecurityError
+
+    module_name, class_name = _SANDBOX_PROCESSORS[model_type]
+
+    class _StubProc:
+        def __init__(self, chat_template: str) -> None:
+            self.chat_template = chat_template
+            self.tokenizer = SimpleNamespace(
+                chat_template=None, encode=lambda s: [len(s)]
+            )
+
+        def apply_chat_template(self, conversation: object, **kwargs: object) -> object:
+            return "unsandboxed"
+
+    fake_mod = types.ModuleType(module_name)
+    setattr(fake_mod, class_name, _StubProc)
+    with patch.dict(sys.modules, {module_name: fake_mod}):
+        assert apply_chat_template_sandbox_patch(model_type) is True
+        first_fn = _StubProc.apply_chat_template
+        assert getattr(first_fn, "_omlx_sandboxed", False) is True
+        assert apply_chat_template_sandbox_patch(model_type) is False
+        assert _StubProc.apply_chat_template is first_fn
+
+    safe_proc = _StubProc("{{ messages[0]['content'] }}")
+    assert (
+        safe_proc.apply_chat_template([{"role": "user", "content": user_text}])
+        == user_text
+    )
+
+    unsafe_proc = _StubProc("{{ ''.__class__.__mro__[1].__subclasses__() }}")
+    with pytest.raises(SecurityError):
+        unsafe_proc.apply_chat_template([{"role": "user", "content": user_text}])
 
 
 # ---------------------------------------------------------------------------

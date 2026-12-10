@@ -3966,3 +3966,182 @@ class TestNativeVideo:
         assert estimate.call_count == 2
         kwargs = engine._preflight_or_raise_with_eviction.call_args.kwargs
         assert kwargs["num_prompt_tokens"] == 1002
+
+
+class TestInkling2LiteralImageTokenGuardEngine:
+    @staticmethod
+    def _make_inkling_engine(model_type="inkling2"):
+        from PIL import Image
+        from tokenizers import Tokenizer
+        from tokenizers.models import WordLevel
+        from tokenizers.pre_tokenizers import WhitespaceSplit
+        from transformers import PreTrainedTokenizerFast
+
+        from omlx.patches.inkling2.processing import (
+            Inkling2ImageProcessor,
+            Inkling2Processor,
+        )
+
+        vocab = {
+            "<unk>": 0,
+            "user:": 1,
+            "hello": 2,
+            "see": 3,
+            "tool": 4,
+            "<|unused_200054|>": 10,
+            "<|unused_200055|>": 11,
+        }
+        tok_obj = Tokenizer(WordLevel(vocab, unk_token="<unk>"))
+        tok_obj.pre_tokenizer = WhitespaceSplit()
+        tok_obj.add_special_tokens(["<|unused_200054|>", "<|unused_200055|>"])
+        hf_tok = PreTrainedTokenizerFast(
+            tokenizer_object=tok_obj, unk_token="<unk>", pad_token="<unk>"
+        )
+
+        def fake_apply_chat_template(
+            messages,
+            tokenize=False,
+            add_generation_prompt=False,
+            tools=None,
+            **kwargs,
+        ):
+            parts = []
+            for msg in messages:
+                content = msg.get("content", "")
+                if isinstance(content, list):
+                    seg = []
+                    for item in content:
+                        if item.get("type") == "image":
+                            seg.append("<|unused_200054|>")
+                        elif item.get("type") == "text":
+                            seg.append(item.get("text", ""))
+                    parts.append("user: " + " ".join(seg))
+                else:
+                    parts.append(f"user: {content}")
+            if tools:
+                parts.append(f"tool {tools[0]['function']['description']}")
+            rendered = " ".join(parts)
+            return (
+                hf_tok.encode(rendered, add_special_tokens=False)
+                if tokenize
+                else rendered
+            )
+
+        hf_tok.apply_chat_template = fake_apply_chat_template
+        processor = Inkling2Processor(
+            hf_tok,
+            Inkling2ImageProcessor(size={"height": 40, "width": 40}),
+            image_token="<|unused_200054|>",
+        )
+        engine = _make_engine(model_name="inkling-test")
+        engine._loaded = True
+        engine._processor = processor
+        engine._tokenizer = hf_tok
+        engine._vlm_model = SimpleNamespace(
+            config=SimpleNamespace(
+                model_type=model_type,
+                image_token_id=10,
+                vision_config=object(),
+            )
+        )
+        engine._engine = SimpleNamespace(
+            engine=SimpleNamespace(scheduler=object()),
+            _mlx_executor=None,
+        )
+        return engine, Image.new("RGB", (80, 40))
+
+    @pytest.mark.parametrize("model_type", ["inkling2", "inkling2_loop"])
+    def test_prepare_chat_prompt_and_count_chat_tokens_restore_literal_token(
+        self, model_type
+    ):
+        engine, _ = self._make_inkling_engine(model_type=model_type)
+        messages = [{"role": "user", "content": "hello <|unused_200054|>"}]
+
+        prompt, token_ids = engine.prepare_chat_prompt(
+            messages, add_special_tokens=False
+        )
+        assert prompt == "user: hello <|unused_200054|>"
+        assert token_ids == [1, 2, 10]
+        assert engine.count_chat_tokens(messages) == len(token_ids)
+
+    @pytest.mark.asyncio
+    async def test_preflight_chat_handles_literal_image_token(self):
+        engine, _ = self._make_inkling_engine()
+        engine._preflight_or_raise_with_eviction = AsyncMock()
+        messages = [{"role": "user", "content": "hello <|unused_200054|>"}]
+
+        await engine.preflight_chat(messages)
+        kwargs = engine._preflight_or_raise_with_eviction.call_args.kwargs
+        assert kwargs["num_prompt_tokens"] == 3
+
+    @pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
+    def test_prepare_vision_inputs_expands_real_images_and_restores_literal_ids(self):
+        engine, img = self._make_inkling_engine()
+        seen_embed_ids = []
+
+        def fake_get_input_embeddings(input_ids=None, pixel_values=None, **kwargs):
+            seen_embed_ids.append(input_ids[0].tolist())
+            return SimpleNamespace(inputs_embeds=mx.zeros((1, input_ids.shape[1], 4)))
+
+        engine._vlm_model.get_input_embeddings = fake_get_input_embeddings
+        messages = [
+            {"role": "user", "content": "hello <|unused_200054|>"},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image"},
+                    {"type": "text", "text": "see <|unused_200054|>"},
+                ],
+            },
+        ]
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "echo",
+                    "description": "<|unused_200054|>",
+                },
+            }
+        ]
+
+        def fake_prepare_inputs(
+            processor, images=None, audio=None, videos=None, prompts=None
+        ):
+            out = processor(text=prompts, images=images)
+            return {
+                "input_ids": mx.array(out["input_ids"]),
+                "attention_mask": mx.array(out["attention_mask"]),
+                **(
+                    {
+                        "pixel_values": mx.array(out["pixel_values"]),
+                        "image_grid_thw": mx.array(out["image_grid_thw"]),
+                    }
+                    if "pixel_values" in out
+                    else {}
+                ),
+            }
+
+        with (
+            patch(
+                "omlx.engine.vlm.VLMBatchedEngine._format_messages_for_vlm_template",
+                side_effect=lambda msgs, **kw: (msgs, [(1, 1)]),
+            ),
+            patch("mlx_vlm.utils.prepare_inputs", side_effect=fake_prepare_inputs),
+        ):
+            (
+                token_ids,
+                _embeds,
+                _extra,
+                _image_hash,
+                image_cache_key_start,
+                image_cache_key_ranges,
+            ) = engine._prepare_vision_inputs(messages, [img], tools=tools)
+
+        # Real image expanded to 2 tokens (10, 10); literal occurrences stayed 11 during embed.
+        assert seen_embed_ids == [[1, 2, 11, 1, 10, 10, 3, 11, 4, 11]]
+        # Returned token_ids restored all literal occurrences back to 10.
+        assert token_ids == [1, 2, 10, 1, 10, 10, 3, 10, 4, 10]
+        # Prefix before message 1 is "user: hello <|unused_200054|>" -> 3 tokens.
+        assert image_cache_key_start == 3
+        assert len(image_cache_key_ranges) == 1
+        assert image_cache_key_ranges[0][0] == 3

@@ -2445,3 +2445,79 @@ def test_live_inv_gdn_02_verify_metal_state_offset_and_keep_bounds():
 
     max_win_idx = ((b_val - 1) * (3 + s_val) + (3 + s_val - 1)) * c_dim + (c_dim - 1)
     assert 0 <= max_win_idx < win_cap
+
+
+def test_live_inv_a18_inkling2_literal_image_token_guard_disjointness_and_conservation():
+    """INV-A18 live: Z3-synthesized literal/image counts match Inkling2LiteralImageTokenGuard."""
+    from PIL import Image
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+    from transformers import PreTrainedTokenizerFast
+
+    from omlx.patches.inkling2.processing import (
+        Inkling2ImageProcessor,
+        Inkling2LiteralImageTokenGuard,
+        Inkling2Processor,
+    )
+
+    s = z3.Solver()
+    n_lit, n_img, grid_h, grid_w = z3.Ints("n_lit_live n_img_live gh_live gw_live")
+    s.add(
+        n_lit >= 1,
+        n_lit <= 3,
+        n_img >= 1,
+        n_img <= 2,
+        grid_h >= 1,
+        grid_h <= 2,
+        grid_w >= 1,
+        grid_w <= 2,
+    )
+    m = assert_sat_counterexample(s, "INV-A18-live-synth")
+    n_lit_val = eval_int(m, n_lit)
+    n_img_val = eval_int(m, n_img)
+    gh_val = eval_int(m, grid_h)
+    gw_val = eval_int(m, grid_w)
+    k_val = gh_val * gw_val
+
+    vocab = {
+        "<unk>": 0,
+        "text": 1,
+        "<|unused_200054|>": 10,
+        "<|unused_200055|>": 11,
+        "<|unused_200056|>": 12,
+    }
+    tok_obj = Tokenizer(WordLevel(vocab, unk_token="<unk>"))
+    tok_obj.pre_tokenizer = Whitespace()
+    tok_obj.add_special_tokens(
+        ["<|unused_200054|>", "<|unused_200055|>", "<|unused_200056|>"]
+    )
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=tok_obj, unk_token="<unk>", pad_token="<unk>"
+    )
+    tokenizer.chat_template = "tpl <|unused_200055|>"
+    processor = Inkling2Processor(
+        tokenizer,
+        Inkling2ImageProcessor(size={"height": 40, "width": 40}),
+        image_token="<|unused_200054|>",
+    )
+
+    user_text = " ".join(["text"] + ["<|unused_200054|>"] * n_lit_val)
+    guard = Inkling2LiteralImageTokenGuard.build(processor, user_text)
+    assert guard is not None
+    assert guard.sentinel_token == "<|unused_200056|>"
+    assert guard.sentinel_token_id != guard.image_token_id
+
+    masked_text = guard.replace_in_value(user_text)
+    assert isinstance(masked_text, str)
+    prompt = " ".join(["<|unused_200054|>"] * n_img_val + [masked_text])
+    imgs = [Image.new("RGB", (gw_val * 40, gh_val * 40)) for _ in range(n_img_val)]
+    out = processor(text=prompt, images=imgs)
+    raw_ids = out["input_ids"][0].tolist()
+    assert raw_ids.count(guard.image_token_id) == n_img_val * k_val
+    assert raw_ids.count(guard.sentinel_token_id) == n_lit_val
+
+    restored = guard.restore_token_ids(raw_ids)
+    assert guard.sentinel_token_id not in restored
+    assert restored.count(guard.image_token_id) == n_img_val * k_val + n_lit_val
+    assert len(restored) == n_img_val * k_val + n_lit_val + 1

@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextlib
 import json
 import math
+from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
@@ -172,6 +173,170 @@ class Inkling2Processor:
         outputs["input_ids"] = encoded["input_ids"]
         outputs["attention_mask"] = encoded["attention_mask"]
         return outputs
+
+
+_DEFAULT_IMAGE_TOKEN = "<|unused_200054|>"
+_UNUSED_TOKEN_PREFIX = "<|unused"
+
+
+def _value_contains_token(value: object, token: str) -> bool:
+    if isinstance(value, str):
+        return token in value
+    if isinstance(value, (list, tuple)):
+        return any(_value_contains_token(item, token) for item in value)
+    if isinstance(value, dict):
+        return any(
+            (isinstance(k, str) and token in k) or _value_contains_token(v, token)
+            for k, v in value.items()
+        )
+    return False
+
+
+def _replace_token_in_value(value: object, old: str, new: str) -> object:
+    if isinstance(value, str):
+        return value.replace(old, new) if old in value else value
+    if isinstance(value, list):
+        return [_replace_token_in_value(item, old, new) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_replace_token_in_value(item, old, new) for item in value)
+    if isinstance(value, dict):
+        return {
+            (k.replace(old, new) if isinstance(k, str) and old in k else k): (
+                _replace_token_in_value(v, old, new)
+            )
+            for k, v in value.items()
+        }
+    return value
+
+
+def _extract_vocab(tokenizer: object) -> dict[str, int]:
+    get_vocab = getattr(tokenizer, "get_vocab", None)
+    if callable(get_vocab):
+        vocab = get_vocab()
+        if isinstance(vocab, dict):
+            return {
+                k: v
+                for k, v in vocab.items()
+                if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool)
+            }
+    added = getattr(tokenizer, "added_tokens_encoder", None)
+    if isinstance(added, dict):
+        return {
+            k: v
+            for k, v in added.items()
+            if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool)
+        }
+    return {}
+
+
+class Inkling2LiteralImageTokenGuard:
+    """Isolate literal Inkling 2 image tokens from real image placeholders."""
+
+    def __init__(
+        self,
+        image_token: str,
+        image_token_id: int,
+        sentinel_token: str,
+        sentinel_token_id: int,
+    ) -> None:
+        self.image_token = image_token
+        self.image_token_id = image_token_id
+        self.sentinel_token = sentinel_token
+        self.sentinel_token_id = sentinel_token_id
+
+    @classmethod
+    def build(
+        cls,
+        processor: object,
+        *payloads: object,
+        tokenizer: object = None,
+    ) -> Inkling2LiteralImageTokenGuard | None:
+        """Build a guard when request payloads contain literal ``image_token``."""
+        raw_image_token = getattr(processor, "image_token", None)
+        image_token = (
+            raw_image_token
+            if isinstance(raw_image_token, str) and raw_image_token
+            else _DEFAULT_IMAGE_TOKEN
+        )
+        if not any(_value_contains_token(payload, image_token) for payload in payloads):
+            return None
+
+        tok = getattr(processor, "tokenizer", None)
+        if tok is None:
+            tok = tokenizer
+        if tok is None:
+            raise ValueError(
+                "Inkling 2 tokenizer is unavailable to guard literal image tokens."
+            )
+
+        vocab = _extract_vocab(tok)
+        raw_image_id = getattr(processor, "image_token_id", None)
+        if isinstance(raw_image_id, int) and not isinstance(raw_image_id, bool):
+            image_token_id: int | None = raw_image_id
+        else:
+            image_token_id = vocab.get(image_token)
+            if image_token_id is None:
+                convert = getattr(tok, "convert_tokens_to_ids", None)
+                if callable(convert):
+                    converted = convert(image_token)
+                    if isinstance(converted, int) and not isinstance(converted, bool):
+                        image_token_id = converted
+        if image_token_id is None or image_token_id < 0:
+            raise ValueError(
+                f"Inkling 2 tokenizer does not define image token {image_token!r}."
+            )
+
+        template_sources = (
+            getattr(processor, "chat_template", None),
+            getattr(tok, "chat_template", None),
+        )
+        convert_ids = getattr(tok, "convert_tokens_to_ids", None)
+
+        for candidate in sorted(vocab):
+            if candidate == image_token or not candidate.startswith(
+                _UNUSED_TOKEN_PREFIX
+            ):
+                continue
+            cand_id = vocab[candidate]
+            if cand_id < 0 or cand_id == image_token_id:
+                continue
+            if callable(convert_ids):
+                resolved = convert_ids(candidate)
+                if (
+                    isinstance(resolved, int)
+                    and not isinstance(resolved, bool)
+                    and resolved != cand_id
+                ):
+                    continue
+            if any(_value_contains_token(payload, candidate) for payload in payloads):
+                continue
+            if any(_value_contains_token(tpl, candidate) for tpl in template_sources):
+                continue
+            return cls(
+                image_token=image_token,
+                image_token_id=image_token_id,
+                sentinel_token=candidate,
+                sentinel_token_id=cand_id,
+            )
+
+        raise ValueError(
+            "No unused sentinel token available to guard literal Inkling 2 image tokens."
+        )
+
+    def replace_in_value(self, value: object) -> object:
+        """Substitute literal ``image_token`` with ``sentinel_token`` recursively."""
+        return _replace_token_in_value(value, self.image_token, self.sentinel_token)
+
+    def restore_token_ids(self, token_ids: Sequence[int]) -> list[int]:
+        """Restore ``sentinel_token_id`` back to ``image_token_id``."""
+        return [
+            self.image_token_id if tok == self.sentinel_token_id else tok
+            for tok in token_ids
+        ]
+
+    def restore_text(self, text: str) -> str:
+        """Restore ``sentinel_token`` back to ``image_token`` in rendered text."""
+        return text.replace(self.sentinel_token, self.image_token)
 
 
 def _ensure_pad_token(tokenizer, path: Path) -> None:

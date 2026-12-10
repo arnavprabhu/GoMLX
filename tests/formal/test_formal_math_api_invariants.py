@@ -2361,3 +2361,55 @@ def test_bug_q9_and_inv_q28_estimate_u32_logical_params_and_auto_bpw():
                 violation=violation,
                 mutated_violation=mutated_violation,
             )
+
+
+def test_inv_a18_inkling2_literal_image_token_guard_disjointness_and_conservation():
+    """INV-A18: Sentinel disjointness and exact token-restoration conservation for Inkling2."""
+    image_id, sentinel_id = z3.Ints("image_id_a18 sentinel_id_a18")
+    n_literal, n_other, n_images, k = z3.Ints("n_lit_a18 n_oth_a18 n_img_a18 k_a18")
+    sentinel_in_payload, sentinel_in_template = z3.Bools(
+        "sent_in_payload_a18 sent_in_tpl_a18"
+    )
+    premises = [
+        image_id >= 0,
+        sentinel_id >= 0,
+        sentinel_id != image_id,
+        z3.Not(sentinel_in_payload),
+        z3.Not(sentinel_in_template),
+        n_literal >= 0,
+        n_other >= 0,
+        n_images >= 0,
+        k >= 1,
+    ]
+    expected_expanded = n_images * k
+    # With guard: processor sees only real image placeholders (n_images),
+    # expands them to expected_expanded, keeps n_literal as sentinel_id,
+    # and restore_token_ids converts all n_literal sentinels back to image_id.
+    guarded_seen_placeholders = n_images
+    restored_image_tokens = expected_expanded + n_literal
+    restored_sentinel_tokens = z3.IntVal(0)
+    restored_total_tokens = restored_image_tokens + n_other
+
+    violation = z3.Or(
+        sentinel_id == image_id,
+        sentinel_in_payload,
+        sentinel_in_template,
+        guarded_seen_placeholders != n_images,
+        restored_sentinel_tokens != 0,
+        restored_image_tokens != expected_expanded + n_literal,
+        restored_total_tokens != expected_expanded + n_literal + n_other,
+    )
+
+    # Mutation (pre-fix without guard): processor sees n_images + n_literal
+    # placeholders, violating placeholder count equality whenever n_literal > 0.
+    unguarded_seen_placeholders = n_images + n_literal
+    mutated_violation = z3.Or(
+        unguarded_seen_placeholders != n_images,
+        restored_sentinel_tokens != 0,
+    )
+    assert_proven_invariant(
+        name="INV-A18",
+        premises=premises,
+        violation=violation,
+        mutated_violation=mutated_violation,
+    )

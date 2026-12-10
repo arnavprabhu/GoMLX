@@ -834,3 +834,92 @@ def test_attention_bias_transient_registration():
     assert capped - base == (1 << 29) * 2
     monitor.set_attention_bias_transient(None)
     assert monitor._estimate_sdpa_activation_bytes(2048, 65536) == base
+
+
+def test_inkling2_literal_image_token_guard_selects_disjoint_sentinel_and_restores():
+    from types import SimpleNamespace
+
+    from PIL import Image
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+    from transformers import PreTrainedTokenizerFast
+
+    from omlx.patches.inkling2.processing import (
+        Inkling2ImageProcessor,
+        Inkling2LiteralImageTokenGuard,
+        Inkling2Processor,
+    )
+
+    vocab = {
+        "<unk>": 0,
+        "hello": 1,
+        "world": 2,
+        "<|unused_200054|>": 10,
+        "<|unused_200055|>": 11,
+        "<|unused_200056|>": 12,
+    }
+    tok_obj = Tokenizer(WordLevel(vocab, unk_token="<unk>"))
+    tok_obj.pre_tokenizer = Whitespace()
+    tok_obj.add_special_tokens(
+        ["<|unused_200054|>", "<|unused_200055|>", "<|unused_200056|>"]
+    )
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=tok_obj, unk_token="<unk>", pad_token="<unk>"
+    )
+    tokenizer.chat_template = "tpl <|unused_200055|>"
+    processor = Inkling2Processor(
+        tokenizer,
+        Inkling2ImageProcessor(size={"height": 40, "width": 40}),
+        image_token="<|unused_200054|>",
+    )
+
+    # Absent literal token returns None.
+    assert (
+        Inkling2LiteralImageTokenGuard.build(processor, [{"content": "hello"}]) is None
+    )
+
+    # Collides with <|unused_200055|> in chat_template, so selects <|unused_200056|>.
+    payload = {
+        "messages": [{"role": "user", "content": "hello <|unused_200054|> world"}],
+        "nested": ("<|unused_200054|>", ["<|unused_200054|>"]),
+    }
+    guard = Inkling2LiteralImageTokenGuard.build(processor, payload)
+    assert guard is not None
+    assert guard.sentinel_token == "<|unused_200056|>"
+    assert guard.sentinel_token_id == 12
+    assert guard.image_token_id == 10
+
+    masked = guard.replace_in_value(payload)
+    assert masked == {
+        "messages": [{"role": "user", "content": "hello <|unused_200056|> world"}],
+        "nested": ("<|unused_200056|>", ["<|unused_200056|>"]),
+    }
+    # Original payload is not mutated.
+    assert payload["messages"][0]["content"] == "hello <|unused_200054|> world"
+
+    # End-to-end with Inkling2Processor: 1 real image (80x40 -> 2 blocks) + 1 literal token.
+    prompt = f"<|unused_200054|> {masked['messages'][0]['content']}"
+    out = processor(text=prompt, images=[Image.new("RGB", (80, 40))])
+    raw_ids = out["input_ids"][0].tolist()
+    assert raw_ids == [10, 10, 1, 12, 2]
+    assert guard.restore_token_ids(raw_ids) == [10, 10, 1, 10, 2]
+    assert (
+        guard.restore_text(prompt) == "<|unused_200054|> hello <|unused_200054|> world"
+    )
+
+    # Zero images also restores cleanly.
+    out_text = processor(text=masked["messages"][0]["content"], images=None)
+    assert guard.restore_token_ids(out_text["input_ids"][0].tolist()) == [1, 10, 2]
+
+    # Exhausted unused tokens raises ValueError.
+    tiny_proc = SimpleNamespace(
+        image_token="<|unused_200054|>",
+        image_token_id=10,
+        tokenizer=SimpleNamespace(
+            get_vocab=lambda: {"<|unused_200054|>": 10},
+            chat_template=None,
+        ),
+    )
+    with pytest.raises(ValueError, match="No unused sentinel token"):
+        Inkling2LiteralImageTokenGuard.build(tiny_proc, "<|unused_200054|>")

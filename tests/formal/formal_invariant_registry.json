@@ -2,10 +2,10 @@
   "metadata": {
     "schema_version": 1,
     "total_runtime_invariants": 39,
-    "total_math_api_invariants": 46,
+    "total_math_api_invariants": 47,
     "total_quantization_invariants": 29,
-    "total_api_invariants": 17,
-    "total_invariants": 85
+    "total_api_invariants": 18,
+    "total_invariants": 86
   },
   "invariants": {
     "INV-SCH-01": {
@@ -602,6 +602,13 @@
       "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_a17_reasoning_effort_harmony_normalization",
       "live_test_node": null,
       "production_target": "omlx/api/openai_models.py"
+    },
+    "INV-A18": {
+      "category": "api",
+      "subsystem": "inkling2",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_a18_inkling2_literal_image_token_guard_disjointness_and_conservation",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_a18_inkling2_literal_image_token_guard_disjointness_and_conservation",
+      "production_target": "omlx/patches/inkling2/processing.py"
     }
   }
 }
