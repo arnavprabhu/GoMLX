@@ -427,6 +427,13 @@ class TestModelSettings:
             "single_model_mode": False,
         }
 
+    def test_single_model_mode_roundtrip(self):
+        """Test single_model_mode defaults to False and round-trips through dict."""
+        assert ModelSettings().single_model_mode is False
+        s = ModelSettings.from_dict({"model_dirs": ["/models"], "single_model_mode": True})
+        assert s.single_model_mode is True
+        assert s.to_dict()["single_model_mode"] is True
+
     def test_from_dict(self):
         """Test creation from dictionary."""
         data = {"model_dirs": ["/models"]}

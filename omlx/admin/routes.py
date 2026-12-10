@@ -5522,7 +5522,10 @@ async def update_global_settings(
         logger.info(msg)
     if "single_model_mode" in sent and request.single_model_mode is not None:
         global_settings.model.single_model_mode = request.single_model_mode
-        if (single_model_pool := _get_engine_pool()) is not None:
+        single_model_pool = (
+            _get_engine_pool() if _get_engine_pool is not None else None
+        ) or getattr(_server_state, "engine_pool", None)
+        if single_model_pool is not None:
             single_model_pool.single_model_mode = request.single_model_mode
         runtime_applied.append("single_model_mode")
 

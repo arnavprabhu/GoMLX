@@ -303,7 +303,7 @@ class ModelSettings:
     hide_helper_models: bool = (
         False  # Hide dFlash/Assistant/Draft helper models from /v1/models
     )
-    single_model_mode: bool = False
+    single_model_mode: bool = False  # Evict other idle models before loading a new one
 
     def get_model_dirs(self, base_path: Path) -> list[Path]:
         """
