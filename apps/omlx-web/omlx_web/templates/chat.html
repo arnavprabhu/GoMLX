@@ -913,6 +913,7 @@
 
     .input-container textarea:focus {
         box-shadow: none !important;
+        outline: none !important;
     }
 
     .input-container textarea::placeholder {
@@ -1118,7 +1119,7 @@
     }
 
     .reasoning-slider input[type="range"]:focus {
-        outline: none;
+        outline: none !important;
     }
 
     .reasoning-slider input[type="range"]::-webkit-slider-runnable-track {
@@ -1415,7 +1416,7 @@
                 <input type="password" x-model="apiKeyInput" @input="apiKeyError = ''" autofocus @keydown.enter="saveApiKey"
                     aria-label="{{ t('login.login.label_api_key') }}"
                     placeholder="{{ t('chat.api_key_placeholder') }}"
-                    class="w-full px-4 py-3 border border-line rounded-xl mb-4 focus:outline-none focus:border-line-strong"
+                    class="w-full px-4 py-3 border border-line rounded-xl mb-4 focus:border-line-strong"
                     style="background: var(--bg-primary); color: var(--text-primary);">
                 <button type="button" @click="saveApiKey"
                     class="w-full bg-accent text-accent-fg px-6 py-3 rounded-xl font-medium transition-all hover:bg-accent-hover disabled:opacity-50 disabled:cursor-not-allowed"
@@ -1478,7 +1479,7 @@
                 <input type="text" x-model="chatSearchQuery" :placeholder="window.t('chat.search_chats_placeholder')"
                     aria-label="{{ t('chat.search_chats_placeholder') }}"
                     x-ref="chatSearchInput"
-                    class="w-full pl-9 pr-9 py-1.5 text-xs border border-line rounded-lg bg-surface-muted focus:outline-none focus:border-line-strong"
+                    class="w-full pl-9 pr-9 py-1.5 text-xs border border-line rounded-lg bg-surface-muted focus:border-line-strong"
                     style="color: var(--text-primary);">
                 {{ ui.icon_button('x', "chatSearchQuery = ''", aria_label_expr="window.t('chat.clear_search')", title_expr="window.t('chat.clear_search')", show_expr='chatSearchQuery', cls='absolute right-1.5 top-1/2 -translate-y-1/2 min-w-6 min-h-6 flex items-center justify-center p-0.5 rounded hover:bg-surface-alt', icon_cls='w-3 h-3', icon_style='color: var(--text-tertiary);') }}
             </div>
@@ -1507,7 +1508,7 @@
                                 aria-label="{{ t('chat.rename_tooltip') }}"
                                 @keydown.enter.prevent="saveRenamedChat(chat.id)"
                                 @keydown.escape.prevent="cancelRenamingChat()"
-                                class="flex-1 min-w-0 text-sm px-2 py-1 rounded-md border border-line focus:outline-none focus:border-line-strong"
+                                class="flex-1 min-w-0 text-sm px-2 py-1 rounded-md border border-line focus:border-line-strong"
                                 style="background: var(--bg-primary); color: var(--text-primary);"
                                 x-init="$nextTick(() => { $el.focus(); $el.select(); })">
                             <button type="button" @click.stop="saveRenamedChat(chat.id)"
@@ -2429,7 +2430,7 @@
                                     </div>
                                     <div class="relative">
                                         <select id="chat-active-profile-select" @change="selectProfileOption($event.target.value)"
-                                            class="select-chevron-custom w-full px-3 py-2 text-xs border border-line rounded-lg font-medium cursor-pointer appearance-none focus:outline-none focus:border-line-strong transition-colors bg-surface-muted hover:bg-surface-alt"
+                                            class="select-chevron-custom w-full px-3 py-2 text-xs border border-line rounded-lg font-medium cursor-pointer appearance-none focus:border-line-strong transition-colors bg-surface-muted hover:bg-surface-alt"
                                             style="color: var(--text-primary);">
                                             <template x-for="p in promptProfiles" :key="p.name">
                                                 <option :value="p.name" :selected="p.name === activePromptProfile"
@@ -2453,7 +2454,7 @@
                                                 :aria-label="f.label"
                                                 x-model.number="modelSettings[f.key]" @input="onModelSettingsChange()"
                                                 :step="f.step" :min="f.min" :max="f.max" :placeholder="samplingPlaceholder(f.key)"
-                                                class="w-full px-3 py-2 text-xs border border-line rounded-lg focus:outline-none focus:border-line-strong bg-surface-muted"
+                                                class="w-full px-3 py-2 text-xs border border-line rounded-lg focus:border-line-strong bg-surface-muted"
                                                 style="color: var(--text-primary);">
                                             <div x-show="samplingMode() !== 'custom'" class="sampling-readonly"
                                                 :class="{ 'is-inherited': samplingDisplay(f.key).inherited }"
@@ -2813,7 +2814,7 @@
                     <textarea id="chat-system-prompt" x-model="systemPrompt" rows="5"
                         @input="updateProfileDirty(); const s = getChatSession(currentChatId, true); if (s) s.systemPrompt = systemPrompt;"
                         placeholder="{{ t('chat.prompt_content_placeholder') }}"
-                        class="w-full px-3 py-2 text-xs border border-line rounded-xl focus:outline-none focus:border-line-strong transition-all resize-y bg-surface-muted"
+                        class="w-full px-3 py-2 text-xs border border-line rounded-xl focus:border-line-strong transition-all resize-y bg-surface-muted"
                         style="color: var(--text-primary);"></textarea>
                 </div>
 
@@ -2830,13 +2831,13 @@
                                     :aria-label="f.label"
                                     x-model.number="modelSettings[f.key]" @input="onModelSettingsChange()"
                                     :step="f.step" :min="f.min" :max="f.max" :placeholder="samplingPlaceholder(f.key)"
-                                    class="w-full px-3 py-2 text-xs border border-line rounded-lg focus:outline-none focus:border-line-strong bg-surface-muted"
+                                    class="w-full px-3 py-2 text-xs border border-line rounded-lg focus:border-line-strong bg-surface-muted"
                                     style="color: var(--text-primary);">
                                 <input x-show="samplingMode() === 'profile'" type="number"
                                     :aria-label="f.label"
                                     x-model.number="profileParamsDraft[f.key]" @input="updateProfileDirty()"
                                     :step="f.step" :min="f.min" :max="f.max" :placeholder="samplingPlaceholder(f.key)"
-                                    class="w-full px-3 py-2 text-xs border border-line rounded-lg focus:outline-none focus:border-line-strong bg-surface-muted"
+                                    class="w-full px-3 py-2 text-xs border border-line rounded-lg focus:border-line-strong bg-surface-muted"
                                     style="color: var(--text-primary);">
                                 <div x-show="samplingMode() === 'model'" class="sampling-readonly"
                                     x-text="samplingDisplay(f.key).text"></div>
@@ -2886,7 +2887,7 @@
                                 style="color: var(--text-secondary);">{{ t('chat.max_images') }}</label>
                             <input id="chat-max-images" type="number" min="0" step="1" x-model.number="chatSettings.maxImages"
                                 @change="saveChatSettings()"
-                                class="w-full px-3 py-2 text-xs border border-line rounded-xl focus:outline-none focus:border-line-strong bg-surface-muted"
+                                class="w-full px-3 py-2 text-xs border border-line rounded-xl focus:border-line-strong bg-surface-muted"
                                 style="color: var(--text-primary);">
                             <p class="text-caption" style="color: var(--text-tertiary);">{{ t('chat.unlimited_hint') }}</p>
                         </div>
@@ -2895,7 +2896,7 @@
                                 style="color: var(--text-secondary);">{{ t('chat.max_image_size') }}</label>
                             <input id="chat-max-image-size" type="number" min="1" step="1" x-model.number="chatSettings.maxImageSizeMb"
                                 @change="saveChatSettings()"
-                                class="w-full px-3 py-2 text-xs border border-line rounded-xl focus:outline-none focus:border-line-strong bg-surface-muted"
+                                class="w-full px-3 py-2 text-xs border border-line rounded-xl focus:border-line-strong bg-surface-muted"
                                 style="color: var(--text-primary);">
                         </div>
                     </div>
@@ -2910,7 +2911,7 @@
                             <label class="text-xs font-medium" style="color: var(--text-primary);"
                                 for="chat-theme-select">{{ t('chat.theme_label') }}</label>
                             <select id="chat-theme-select" @change="setTheme($event.target.value)" x-model="theme"
-                                class="px-2.5 py-1.5 text-xs border border-line rounded-lg focus:outline-none focus:border-line-strong bg-surface"
+                                class="px-2.5 py-1.5 text-xs border border-line rounded-lg focus:border-line-strong bg-surface"
                                 style="color: var(--text-primary);">
                                 <option value="auto">{{ t('navbar.theme.auto') }}</option>
                                 <option value="light">{{ t('navbar.theme.light_mode') }}</option>
@@ -2963,7 +2964,7 @@
                                 <input id="max-tool-rounds" type="number" min="1" max="100" step="1"
                                     x-model.number="chatSettings.maxToolRounds"
                                     @change="chatSettings.maxToolRounds = normalizeMaxToolRounds(chatSettings.maxToolRounds); saveChatSettings()"
-                                    class="w-20 px-2 py-1.5 text-xs text-right border border-line rounded-lg focus:outline-none focus:border-line-strong bg-surface"
+                                    class="w-20 px-2 py-1.5 text-xs text-right border border-line rounded-lg focus:border-line-strong bg-surface"
                                     style="color: var(--text-primary);">
                             </div>
                             <p class="text-caption" style="color: var(--text-tertiary);"

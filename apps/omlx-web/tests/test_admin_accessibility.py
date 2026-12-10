@@ -63,10 +63,17 @@ def test_focus_ring_uses_theme_aware_two_pixel_outline():
     focus_rule = re.search(r"(?:^|\n):focus-visible\s*\{([^}]*)\}", THEME, re.DOTALL)
     assert focus_rule is not None
     body = focus_rule.group(1)
-    assert "outline: 2px solid var(--focus-ring-color);" in body
+    # !important is load-bearing: Tailwind's .focus\:outline-none:focus utility
+    # (0,2,0) outranks a bare :focus-visible (0,1,0) and loads after theme.css.
+    assert "outline: 2px solid var(--focus-ring-color) !important;" in body
     assert "outline-offset: 2px;" in body
     assert "scroll-margin-top:" in body
     assert "var(--text-primary" not in body
+    mouse_focus_rule = re.search(
+        r":focus:not\(:focus-visible\)\s*\{([^}]*)\}", THEME, re.DOTALL
+    )
+    assert mouse_focus_rule is not None
+    assert "outline: none;" in mouse_focus_rule.group(1)
     assert "[data-enhanced-readability] :focus-visible" not in BASE
     assert (
         re.search(r"input:focus\s*,\s*select:focus\s*,\s*textarea:focus", BASE) is None
@@ -126,6 +133,93 @@ def test_no_low_contrast_important_focus_overrides():
     assert moz_thumb.group(1).strip() == webkit_thumb.group(1).strip()
 
 
+INTERACTIVE_TAGS = frozenset({"button", "input", "select", "textarea", "a", "summary"})
+FOCUS_FALLBACK_PREFIXES = (
+    "focus:ring",
+    "focus:border",
+    "focus-visible:ring",
+    "focus-visible:border",
+)
+
+
+class _InteractiveControlParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.controls: list[tuple[int, str, dict[str, str]]] = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag in INTERACTIVE_TAGS:
+            self.controls.append(
+                (self.getpos()[0], tag, {k: (v or "") for k, v in attrs})
+            )
+
+
+def test_interactive_controls_never_suppress_keyboard_focus_outline():
+    # The chat composer textarea is the one deliberate exception: it is
+    # borderless inside .input-container, whose :focus-within border is the
+    # focus indicator, so its own outline stays suppressed on purpose.
+    composer_wrapper = re.search(
+        r"\.input-container:focus-within\s*\{([^}]*)\}", CHAT, re.DOTALL
+    )
+    assert composer_wrapper is not None
+    assert "border-color:" in composer_wrapper.group(1)
+    composer_focus = re.search(
+        r"\.input-container textarea:focus\s*\{([^}]*)\}", CHAT, re.DOTALL
+    )
+    assert composer_focus is not None
+    assert "outline: none !important;" in composer_focus.group(1)
+    # The reasoning slider likewise trades the outline for its thumb ring.
+    range_focus = re.search(
+        r'\.reasoning-slider input\[type="range"\]:focus\s*\{([^}]*)\}',
+        CHAT,
+        re.DOTALL,
+    )
+    assert range_focus is not None
+    assert "outline: none !important;" in range_focus.group(1)
+
+    violations = []
+    for page in PAGES:
+        source = page.read_text(encoding="utf-8")
+        if page.suffix == ".js":
+            if "focus:outline-none" in source:
+                violations.append(
+                    f"{page.relative_to(ROOT)}: JS sets focus:outline-none"
+                )
+            continue
+        # Raw-line check catches class strings passed through macro arguments,
+        # which the tag parser cannot see. Only programmatic-focus containers
+        # (<main tabindex="-1"> skip targets, the modal <h4>) may keep it.
+        for number, line in enumerate(source.splitlines(), start=1):
+            if (
+                "focus:outline-none" in line
+                and "<main" not in line
+                and "<h4" not in line
+            ):
+                violations.append(
+                    f"{page.relative_to(ROOT)}:{number}: focus:outline-none on a control"
+                )
+        parser = _InteractiveControlParser()
+        parser.feed(source)
+        for line_no, tag, attrs in parser.controls:
+            tokens = (attrs.get("class", "") + " " + attrs.get(":class", "")).split()
+            if "focus:outline-none" in tokens:
+                violations.append(
+                    f"{page.relative_to(ROOT)}:{line_no}: <{tag}> focus:outline-none"
+                )
+            if "outline-none" in tokens and not any(
+                token.startswith(FOCUS_FALLBACK_PREFIXES) for token in tokens
+            ):
+                if tag == "textarea" and attrs.get("x-ref") == "messageInput":
+                    continue
+                violations.append(
+                    f"{page.relative_to(ROOT)}:{line_no}: <{tag}> bare outline-none"
+                )
+    assert not violations, (
+        "interactive controls must keep the unified :focus-visible outline:\n"
+        + "\n".join(violations)
+    )
+
+
 def _css_palette_channel(stylesheet: str, selector: str, property_name: str) -> str:
     rule = re.search(rf"{selector}\s*\{{([^}}]*)\}}", stylesheet, re.DOTALL)
     assert rule is not None
@@ -165,9 +259,9 @@ def test_default_theme_text_and_accent_tokens_meet_aa_contrast():
             fg = _css_color(THEME, selector, token)
             for surface_name, bg in bg_colors.items():
                 ratio = _contrast_ratio(fg, bg)
-                assert ratio >= 4.5, (
-                    f"{selector} {token} ({fg}) on {surface_name} ({bg}) = {ratio:.2f}:1"
-                )
+                assert (
+                    ratio >= 4.5
+                ), f"{selector} {token} ({fg}) on {surface_name} ({bg}) = {ratio:.2f}:1"
 
 
 def test_light_neutral_scale_and_status_fallbacks_meet_aa_contrast():
@@ -184,17 +278,21 @@ def test_light_neutral_scale_and_status_fallbacks_meet_aa_contrast():
         fg = _css_palette_channel(THEME, r":root", channel)
         for surface_name, bg in light_surfaces.items():
             ratio = _contrast_ratio(fg, bg)
-            assert ratio >= 4.5, (
-                f":root {channel} ({fg}) on {surface_name} ({bg}) = {ratio:.2f}:1"
-            )
+            assert (
+                ratio >= 4.5
+            ), f":root {channel} ({fg}) on {surface_name} ({bg}) = {ratio:.2f}:1"
 
-    for selector in (r"\.text-green-600", r"\.text-red-500", r"\.hover\\:text-red-500:hover"):
+    for selector in (
+        r"\.text-green-600",
+        r"\.text-red-500",
+        r"\.hover\\:text-red-500:hover",
+    ):
         fg = _status_fallback_color(selector)
         for surface_name, bg in light_surfaces.items():
             ratio = _contrast_ratio(fg, bg)
-            assert ratio >= 4.5, (
-                f"status.css {selector} ({fg}) on {surface_name} ({bg}) = {ratio:.2f}:1"
-            )
+            assert (
+                ratio >= 4.5
+            ), f"status.css {selector} ({fg}) on {surface_name} ({bg}) = {ratio:.2f}:1"
 
     for selector in (
         r'\[data-theme="dark"\] \.text-green-600',
@@ -203,16 +301,22 @@ def test_light_neutral_scale_and_status_fallbacks_meet_aa_contrast():
         fg = _status_fallback_color(selector)
         for surface_name, bg in dark_surfaces.items():
             ratio = _contrast_ratio(fg, bg)
-            assert ratio >= 4.5, (
-                f"status.css {selector} ({fg}) on {surface_name} ({bg}) = {ratio:.2f}:1"
-            )
+            assert (
+                ratio >= 4.5
+            ), f"status.css {selector} ({fg}) on {surface_name} ({bg}) = {ratio:.2f}:1"
 
 
 def test_login_dark_text_overrides_use_semantic_tokens():
     assert "--palette-zinc-500" not in LOGIN
     assert "--palette-zinc-600" not in LOGIN
-    assert '[data-theme="dark"] .text-neutral-500 { color: var(--text-tertiary) !important; }' in LOGIN
-    assert '[data-theme="dark"] .text-neutral-400 { color: var(--text-muted) !important; }' in LOGIN
+    assert (
+        '[data-theme="dark"] .text-neutral-500 { color: var(--text-tertiary) !important; }'
+        in LOGIN
+    )
+    assert (
+        '[data-theme="dark"] .text-neutral-400 { color: var(--text-muted) !important; }'
+        in LOGIN
+    )
     assert (
         '[data-theme="dark"] .placeholder-neutral-400::placeholder { color: var(--text-muted) !important; }'
         in LOGIN
@@ -485,23 +589,23 @@ def test_rendered_controls_have_programmatic_names_and_unique_ids(template_name:
     duplicate_ids = sorted(
         f"{elem_id} ({count}x)" for elem_id, count in id_counts.items() if count > 1
     )
-    assert not duplicate_ids, (
-        f"{template_name} contains duplicate static IDs:\n" + "\n".join(duplicate_ids)
-    )
+    assert (
+        not duplicate_ids
+    ), f"{template_name} contains duplicate static IDs:\n" + "\n".join(duplicate_ids)
 
-    assert not parser.x_for_static_ids, (
-        f"{template_name} defines static IDs inside x-for loops:\n"
-        + "\n".join(
-            f"line {line}: <{tag} id={elem_id!r}>"
-            for line, tag, elem_id in parser.x_for_static_ids
-        )
+    assert (
+        not parser.x_for_static_ids
+    ), f"{template_name} defines static IDs inside x-for loops:\n" + "\n".join(
+        f"line {line}: <{tag} id={elem_id!r}>"
+        for line, tag, elem_id in parser.x_for_static_ids
     )
 
     valid_ids = set(id_counts)
     dangling_for = sorted(set(parser.labels_for) - valid_ids)
-    assert not dangling_for, (
-        f"{template_name} has <label for> without matching id:\n"
-        + "\n".join(dangling_for)
+    assert (
+        not dangling_for
+    ), f"{template_name} has <label for> without matching id:\n" + "\n".join(
+        dangling_for
     )
 
     label_targets = set(parser.labels_for)
@@ -518,10 +622,7 @@ def test_rendered_controls_have_programmatic_names_and_unique_ids(template_name:
         )
         has_label_for = bool(attrs.get("id", "").strip() in label_targets)
         if not (
-            has_aria_label
-            or has_valid_labelledby
-            or has_label_for
-            or wrapped_in_label
+            has_aria_label or has_valid_labelledby or has_label_for or wrapped_in_label
         ):
             hint = (
                 attrs.get("x-model")
@@ -532,10 +633,9 @@ def test_rendered_controls_have_programmatic_names_and_unique_ids(template_name:
             )
             unlabeled.append(f"line {line}: <{tag}> ({hint})")
 
-    assert not unlabeled, (
-        f"{template_name} has unlabeled form/switch controls:\n"
-        + "\n".join(unlabeled)
-    )
+    assert (
+        not unlabeled
+    ), f"{template_name} has unlabeled form/switch controls:\n" + "\n".join(unlabeled)
 
 
 def test_base_defines_global_live_regions_and_announcer():
@@ -630,8 +730,16 @@ def test_cluster_toasts_use_region_without_duplicate_live_roles():
     assert "aria-live=" not in block
 
     cluster_js = (ROOT / "omlx_web/static/js/cluster.js").read_text(encoding="utf-8")
-    assert "window.omlxAnnounce(message, type === 'error' ? 'assertive' : 'polite')" in cluster_js
-    assert cluster_js.count("window.omlxAnnounce(window.t('cluster.common.copied'), 'polite')") >= 2
+    assert (
+        "window.omlxAnnounce(message, type === 'error' ? 'assertive' : 'polite')"
+        in cluster_js
+    )
+    assert (
+        cluster_js.count(
+            "window.omlxAnnounce(window.t('cluster.common.copied'), 'polite')"
+        )
+        >= 2
+    )
 
 
 def test_benchmark_progress_bars_and_milestones():
@@ -659,7 +767,9 @@ def test_benchmark_progress_bars_and_milestones():
         assert ":aria-valuenow" in attrs
         assert "aria-label" in attrs
 
-    dashboard_js = (ROOT / "omlx_web/static/js/dashboard.js").read_text(encoding="utf-8")
+    dashboard_js = (ROOT / "omlx_web/static/js/dashboard.js").read_text(
+        encoding="utf-8"
+    )
     for key in (
         "bench.progress.starting",
         "bench.progress.completed",
@@ -690,11 +800,17 @@ def test_chat_streaming_and_warnings_expose_status_semantics():
         r'<div role="status" aria-live="polite" aria-atomic="true">\s*<div x-show="uploadImages\.length >= 12"',
         chat_html,
     )
-    assert "window.omlxAnnounce(window.t('chat.status.starting'), 'polite')" in chat_html
-    assert "window.omlxAnnounce(window.t('chat.status.completed'), 'polite')" in chat_html
+    assert (
+        "window.omlxAnnounce(window.t('chat.status.starting'), 'polite')" in chat_html
+    )
+    assert (
+        "window.omlxAnnounce(window.t('chat.status.completed'), 'polite')" in chat_html
+    )
     assert "window.omlxAnnounce(window.t('chat.status.stopped'), 'polite')" in chat_html
     assert "window.omlxAnnounce(error.message || 'Error', 'assertive')" in chat_html
-    assert "window.omlxAnnounce(window.t('cluster.common.copied'), 'polite')" in chat_html
+    assert (
+        "window.omlxAnnounce(window.t('cluster.common.copied'), 'polite')" in chat_html
+    )
 
 
 def test_replace_icon_hides_decorative_lucide_svgs():
@@ -813,9 +929,7 @@ def test_icon_only_buttons_have_explicit_aria_labels():
             if not button["has_icon"]:
                 continue
             has_visible_text = (
-                bool(button["text"])
-                or button["has_x_text"]
-                or button["has_jinja_expr"]
+                bool(button["text"]) or button["has_x_text"] or button["has_jinja_expr"]
             )
             has_aria_name = any(attr in button["attrs"] for attr in ARIA_NAME_ATTRS)
             if not has_visible_text and not has_aria_name:
@@ -839,10 +953,7 @@ def test_decorative_inline_svgs_are_hidden_from_assistive_tech():
             )
             if is_informative:
                 continue
-            if (
-                attrs.get("aria-hidden") != "true"
-                or attrs.get("focusable") != "false"
-            ):
+            if attrs.get("aria-hidden") != "true" or attrs.get("focusable") != "false":
                 unhidden.append(f"{page.relative_to(ROOT)}:{line}")
     assert not unhidden, (
         "decorative inline <svg> elements must set aria-hidden='true' and focusable='false':\n"
