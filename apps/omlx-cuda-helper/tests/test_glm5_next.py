@@ -13,7 +13,7 @@ mx = pytest.importorskip("mlx.core")
 
 from omlx_cuda_helper.families import glm5_next  # noqa: E402
 from omlx_cuda_helper.families.glm5_next import kernels, model  # noqa: E402
-from omlx_cuda_helper.families.glm5_next.stage import load_stage  # noqa: E402
+from omlx_cuda_helper.families.glm5_next.stage import Stage as load_stage  # noqa: E402
 
 # Recorded by tests/fixtures/record_prefill_contract.py in the oMLX tree.
 FIXTURE = Path(__file__).parents[3] / "tests/fixtures/prefill_contract/glm5_next"

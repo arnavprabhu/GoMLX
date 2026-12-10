@@ -348,6 +348,7 @@ def test_markitdown_slow_conversion_streams_keepalive_before_body(monkeypatch):
     state = ServerState()
     state.engine_pool = _EmptyPool()
     state.global_settings = _settings_with_markitdown_model()
+    state.global_settings.server.json_keepalive_mode = "space"
     started = False
 
     monkeypatch.setattr(server_module, "_JSON_KEEPALIVE_GRACE_S", 0.01)

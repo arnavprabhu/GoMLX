@@ -184,6 +184,8 @@ omlx serve --model-dir ~/models --mcp-config mcp.json        # MCP tools
 omlx quantize /src /dst --preset v4_4bpw --hessian-refine    # GoMLX V4 quantization
 ```
 
+> **Local browser auth:** Unauthenticated loopback access only allows non-browser local requests (no `Origin` header) and same-origin requests from the server's own host and port; third-party browser UIs running on a different origin or local port (such as `http://localhost:3000`) must configure and send an API key.
+
 ### Build & Test (`make`)
 
 | Command | Action |
