@@ -6153,3 +6153,57 @@ class TestColdImportLazyLoading:
         assert result["has_realtime"] is has_mlx_audio
         assert result["mlx_audio_loaded"] is False
 
+
+@pytest.mark.asyncio
+async def test_single_model_mode_evicts_idle_loaded_model_before_loading(small_mock_model_dir):
+    """When single_model_mode is True, loading model-b evicts idle model-a even under ceiling."""
+    pool = _make_pool(ceiling=100 * 1024**3)
+    pool.single_model_mode = True
+    pool.discover_models(str(small_mock_model_dir))
+
+    entry_a = pool._entries["model-a"]
+    entry_a.engine = MagicMock(spec=[])
+    entry_a.engine.stop = AsyncMock()
+    entry_a.engine.has_active_requests = MagicMock(return_value=False)
+    entry_a.last_access = 100.0
+    pool._current_model_memory = entry_a.estimated_size
+
+    loaded_b = MagicMock(spec=[])
+    loaded_b.stop = AsyncMock()
+    loaded_b.has_active_requests = MagicMock(return_value=False)
+
+    async def fake_load(model_id, force_lm=False, runtime_settings=None):
+        pool._entries[model_id].engine = loaded_b
+
+    pool._load_engine = AsyncMock(side_effect=fake_load)
+
+    engine = await pool.get_engine("model-b")
+    assert engine is loaded_b
+    assert pool._entries["model-a"].engine is None
+    assert pool._entries["model-b"].engine is loaded_b
+
+
+def test_init_server_propagates_single_model_mode(tmp_path, monkeypatch):
+    """init_server applies global_settings.model.single_model_mode to EnginePool."""
+    from omlx.server import _server_state, app, init_server
+    from omlx.settings import GlobalSettings
+
+    models_dir = tmp_path / "models"
+    models_dir.mkdir()
+    gs = GlobalSettings(base_path=tmp_path)
+    gs.model.single_model_mode = True
+
+    old_pool = _server_state.engine_pool
+    old_settings = _server_state.global_settings
+    old_mw_stack = app.middleware_stack
+    old_user_mw = list(app.user_middleware)
+    app.middleware_stack = None
+    try:
+        init_server(model_dirs=str(models_dir), global_settings=gs)
+        assert _server_state.engine_pool is not None
+        assert _server_state.engine_pool.single_model_mode is True
+    finally:
+        _server_state.engine_pool = old_pool
+        _server_state.global_settings = old_settings
+        app.user_middleware[:] = old_user_mw
+        app.middleware_stack = old_mw_stack
