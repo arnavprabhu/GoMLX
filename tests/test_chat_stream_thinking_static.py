@@ -94,39 +94,42 @@ def test_nonstream_builders_split_prompt_opened_thinking():
         "_build_responses_api",
     ):
         node = _server_stream_node(name)
-        assert "_execute_nonstream_chat_generation" in _called_names(node), name
+        assert "_run_nonstream_chat_and_extract" in _called_names(node), (
+            f"{name} must delegate to _run_nonstream_chat_and_extract"
+        )
 
-    helper_node = _server_stream_node("_execute_nonstream_chat_generation")
-    detector_assigns = [
+    helper = _server_stream_node("_run_nonstream_chat_and_extract")
+    unconditional_assignments = [
         stmt
-        for stmt in ast.walk(helper_node)
+        for stmt in helper.body
         if isinstance(stmt, ast.Assign)
         and len(stmt.targets) == 1
         and isinstance(stmt.targets[0], ast.Name)
+        and stmt.targets[0].id == "start_in_thinking"
         and isinstance(stmt.value, ast.Call)
         and isinstance(stmt.value.func, ast.Name)
         and stmt.value.func.id == "_chat_prompt_opens_thinking"
     ]
-    assert len(detector_assigns) == 1, (
-        "_execute_nonstream_chat_generation must compute "
-        "_chat_prompt_opens_thinking once unconditionally"
+    assert len(unconditional_assignments) == 1, (
+        "_run_nonstream_chat_and_extract must compute start_in_thinking "
+        "unconditionally via _chat_prompt_opens_thinking"
     )
-    flag_var = detector_assigns[0].targets[0].id
 
-    split_calls = [
-        call
-        for call in ast.walk(helper_node)
-        if isinstance(call, ast.Call)
-        and isinstance(call.func, ast.Name)
-        and call.func.id == "extract_thinking"
-    ]
-    assert split_calls, "_execute_nonstream_chat_generation"
-    for call in split_calls:
-        flags = [kw.value for kw in call.keywords if kw.arg == "start_in_thinking"]
-        assert len(flags) == 1, "extract_thinking must pass start_in_thinking"
-        assert (
-            isinstance(flags[0], ast.Name) and flags[0].id == flag_var
-        ), "extract_thinking must not gate start_in_thinking on the finish reason"
+    for fn_name in ("extract_thinking", "_finalize_nonstream_tool_calls_and_json"):
+        calls = [
+            call
+            for call in ast.walk(helper)
+            if isinstance(call, ast.Call)
+            and isinstance(call.func, ast.Name)
+            and call.func.id == fn_name
+        ]
+        assert calls, f"_run_nonstream_chat_and_extract must call {fn_name}"
+        for call in calls:
+            flags = [kw.value for kw in call.keywords if kw.arg == "start_in_thinking"]
+            assert len(flags) == 1, f"{fn_name} must receive start_in_thinking"
+            assert (
+                isinstance(flags[0], ast.Name) and flags[0].id == "start_in_thinking"
+            ), f"{fn_name} must reuse the unconditional start_in_thinking flag"
 
 
 def test_responses_stream_start_state_follows_rendered_prompt_only():

@@ -1372,3 +1372,72 @@ class TestResponsesRequest:
         assert len(req.tools) == 2
         assert req.tools[0].type == "local_shell"
         assert req.tools[1].name == "read_file"
+
+
+class TestResponsesStreamErrorFraming:
+    """Tests that stream_responses_api emits native response.failed across all phases."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("phase", ["setup", "streaming", "finalization"])
+    async def test_errors_across_phases_emit_response_failed_without_done(
+        self, monkeypatch, phase
+    ):
+        from types import SimpleNamespace
+        from omlx import server
+        from omlx.engine.base import GenerationOutput
+
+        async def stream_chat(**kwargs):
+            if phase == "streaming":
+                raise RuntimeError("responses streaming failure")
+                yield None
+            yield GenerationOutput(
+                text="hello", new_text="hello", prompt_tokens=5, completion_tokens=1, finished=True
+            )
+
+        engine = SimpleNamespace(
+            tokenizer=None,
+            model_type="llama",
+            stream_chat=stream_chat,
+        )
+        if phase == "setup":
+            monkeypatch.setattr(
+                server,
+                "_create_stream_tool_filters",
+                lambda *args, **kwargs: (_ for _ in ()).throw(
+                    RuntimeError("responses setup failure")
+                ),
+            )
+        elif phase == "finalization":
+            monkeypatch.setattr(
+                server,
+                "_flush_stream_text_filters",
+                lambda *args, **kwargs: (_ for _ in ()).throw(
+                    RuntimeError("responses finalization failure")
+                ),
+            )
+
+        request = ResponsesRequest(
+            model="test-model", input="Hi", stream=True, store=False
+        )
+        state = server._ResponsesStreamState()
+        frames = [
+            frame
+            async for frame in server.stream_responses_api(
+                engine,
+                [{"role": "user", "content": "Hi"}],
+                request,
+                store_response=False,
+                stream_state=state,
+            )
+        ]
+
+        assert not any("[DONE]" in frame for frame in frames)
+        events = [json.loads(frame.split("data: ", 1)[1]) for frame in frames]
+        assert [e["sequence_number"] for e in events] == list(range(1, len(events) + 1))
+        assert events[-1]["type"] == "response.failed"
+        assert events[-1]["response"]["status"] == "failed"
+        assert events[-1]["response"]["error"] == {
+            "code": "server_error",
+            "message": f"responses {phase} failure",
+        }
+        assert state.prefilling is False

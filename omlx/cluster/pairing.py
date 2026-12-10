@@ -46,13 +46,11 @@ import pwd
 import secrets
 import socket
 import subprocess
-import tempfile
 import threading
 import time
 import urllib.request
 import uuid
 from collections.abc import Callable, Iterable
-from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any

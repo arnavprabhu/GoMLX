@@ -197,20 +197,20 @@ class DeepseekV41Cache(ArraysCache):
         self.left_padding = None
         self.lengths = None
 
-    def advance(self, N):
+    def advance(self, n):
         if self._rows is not None:
-            self._lp = None if self._lp is None else [v - N for v in self._lp]
-            self._len = None if self._len is None else [v - N for v in self._len]
+            self._lp = None if self._lp is None else [v - n for v in self._lp]
+            self._len = None if self._len is None else [v - n for v in self._len]
             self._sync_padding()
             return
-        super().advance(N)
+        super().advance(n)
 
-    def make_mask(self, N):
+    def make_mask(self, n):
         if self._rows is None:
-            return super().make_mask(N)
+            return super().make_mask(n)
         import numpy as np
 
-        pos, mask = np.arange(N), None
+        pos, mask = np.arange(n), None
         if self._lp is not None:
             mask = pos >= np.asarray(self._lp)[:, None]
         if self._len is not None:
