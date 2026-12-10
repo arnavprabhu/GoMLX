@@ -43,7 +43,7 @@ final class WelcomeWindowController: NSObject, NSWindowDelegate {
     func show() {
         if let window {
             window.makeKeyAndOrderFront(self)
-            NSApp.activate(ignoringOtherApps: true)
+            NSApp.activate()
             return
         }
         guard let services else { return }
@@ -92,7 +92,7 @@ final class WelcomeWindowController: NSObject, NSWindowDelegate {
         self.window = win
 
         win.makeKeyAndOrderFront(self)
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
     }
 
     func close() {

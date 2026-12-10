@@ -949,7 +949,7 @@ final class MenubarController: NSObject {
     }
 
     private func presentPortConflictAlert(_ conflict: PortConflict) {
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
         let alert = NSAlert()
         let port = MenubarController.displayPort(server: server, fallback: config.port)
         alert.messageText = String(localized: "menubar.alert.port_in_use.title",
@@ -1010,7 +1010,7 @@ final class MenubarController: NSObject {
         guard lastPresentedFailureMessage != message else { return }
         lastPresentedFailureMessage = message
 
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
         let logTail = MenubarController.recentLogTail(from: logURL)
         let accessHint = MenubarController.accessFailureHint(
             message: message,
@@ -1086,7 +1086,7 @@ final class MenubarController: NSObject {
     }
 
     @objc private func showAbout() {
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
         NSApp.orderFrontStandardAboutPanel(nil)
     }
 
