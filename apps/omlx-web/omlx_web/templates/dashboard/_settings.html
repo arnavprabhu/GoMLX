@@ -1251,22 +1251,20 @@
                                     </select>
                                 {% endcall %}
                                 <div x-show="globalSettings.integrations.web_search_provider === 'ddgs_custom'"
-                                     class="flex flex-col gap-3 px-4 sm:px-6 py-4">
-                                    <div>
-                                        <label class="text-sm text-neutral-700">{{ t('settings.integrations.websearch.ddgs_backends') }}</label>
-                                        <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.websearch.ddgs_backends_hint') }}</p>
-                                    </div>
-                                    <div class="flex flex-wrap gap-2">
-                                        <template x-for="backend in ddgsBackendList" :key="backend">
-                                            <label class="flex items-center gap-1.5 px-3 py-1.5 text-sm border rounded-lg cursor-pointer transition-colors"
-                                                   :class="ddgsBackendChecked(backend) ? 'border-neutral-900 bg-neutral-100 text-neutral-900' : 'border-neutral-200 text-neutral-500 hover:bg-neutral-50'">
-                                                <input type="checkbox" class="sr-only"
-                                                       :checked="ddgsBackendChecked(backend)"
-                                                       @change="toggleDdgsBackend(backend)">
-                                                <span x-text="backend"></span>
-                                            </label>
-                                        </template>
-                                    </div>
+                                     class="px-4 sm:px-6 py-4">
+                                    {% call ui.fieldset_group(
+                                        'settings.integrations.websearch.ddgs_backends',
+                                        'settings.integrations.websearch.ddgs_backends_hint',
+                                        legend_cls='text-sm text-neutral-700',
+                                        hint_cls='text-xs text-neutral-400 mt-0.5 mb-3',
+                                        hint_position='above'
+                                    ) %}
+                                        <div class="flex flex-wrap gap-2">
+                                            <template x-for="backend in ddgsBackendList" :key="backend">
+                                                {{ ui.checkbox_chip('ddgsBackendChecked(backend)', 'toggleDdgsBackend(backend)', text_expr='backend') }}
+                                            </template>
+                                        </div>
+                                    {% endcall %}
                                 </div>
                                 <div x-show="globalSettings.integrations.web_search_provider === 'brave'"
                                      class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 px-4 sm:px-6 py-4">
@@ -1424,7 +1422,7 @@
                         </div>
 
                         <!-- Table Body -->
-                        <div class="divide-y divide-neutral-100">
+                        <div class="divide-y divide-neutral-100" role="radiogroup" aria-label="{{ t('settings.models.table.default') }}">
                             <div x-show="sortedModels.length === 0" class="px-6 py-10 text-center text-sm text-neutral-500"
                                  x-text="window.t('settings.models.no_match')"></div>
                             <template x-for="model in sortedModels" :key="model.id">
@@ -1604,12 +1602,14 @@
                                             <template x-if="!model.virtual && (model.model_type === 'llm' || model.model_type === 'vlm' || !model.model_type)">
                                                 <button
                                                     type="button"
+                                                    role="radio"
+                                                    :aria-checked="model.is_default ? 'true' : 'false'"
                                                     @click="updateModelSetting(model.id, 'is_default', true)"
                                                     @mouseenter="showTip($event.currentTarget, model.is_default ? window.t('settings.models.table.default_on_tooltip') : window.t('settings.models.table.default_off_tooltip'))"
                                                     @mouseleave="hideTip()"
                                                     @focus="showTip($event.currentTarget, model.is_default ? window.t('settings.models.table.default_on_tooltip') : window.t('settings.models.table.default_off_tooltip'))"
                                                     @blur="hideTip()"
-                                                    :aria-label="model.is_default ? window.t('settings.models.table.default_on_tooltip') : window.t('settings.models.table.default_off_tooltip')"
+                                                    :aria-label="(model.is_default ? window.t('settings.models.table.default_on_tooltip') : window.t('settings.models.table.default_off_tooltip')) + ' (' + model.id + ')'"
                                                     :class="model.is_default
                                                         ? 'bg-black border-black'
                                                         : 'bg-white border-neutral-300 hover:border-neutral-400'"
@@ -1870,14 +1870,14 @@
                                                                 :style="themeTokenChanged(mode, token) ? '' : 'visibility: hidden'"
                                                                 class="theme-cell-reset p-1.5 rounded-lg transition-colors"
                                                                 :title="window.t('settings.theme.reset_token')"
-                                                                :aria-label="window.t('settings.theme.reset_token')">
+                                                                :aria-label="window.t('settings.theme.reset_token') + ' · ' + window.t('settings.theme.token.' + token) + ' · ' + window.t(mode === 'light' ? 'settings.theme.light' : 'settings.theme.dark')">
                                                             <i data-lucide="rotate-ccw" class="w-3.5 h-3.5"></i>
                                                         </button>
                                                         <label class="theme-swatch" :title="window.t('settings.theme.pick_color')">
                                                             <span class="theme-swatch__fill" :style="'background:' + themeTokenColor(mode, token)"></span>
                                                             <input type="color" :value="themeTokenColor(mode, token)"
                                                                    @input="customThemeDraft[mode][token] = $event.target.value"
-                                                                   :aria-label="window.t('settings.theme.pick_color')">
+                                                                   :aria-label="window.t('settings.theme.pick_color') + ' · ' + window.t('settings.theme.token.' + token) + ' · ' + window.t(mode === 'light' ? 'settings.theme.light' : 'settings.theme.dark')">
                                                         </label>
                                                         <input type="text" :id="'theme-token-' + mode + '-' + token"
                                                                x-model="customThemeDraft[mode][token]"

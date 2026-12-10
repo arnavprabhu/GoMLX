@@ -540,16 +540,44 @@
         top: 0;
         left: 0;
         right: 0;
+        display: flex;
+        align-items: center;
+        gap: 0.5rem;
         height: 30px;
         padding: 0 1.25rem;
         overflow: hidden;
         border-bottom: 1px solid var(--border-faint);
         font-size: 0.875rem;
         color: var(--text-primary);
-        cursor: pointer;
     }
     .log-row:hover { background-color: var(--bg-secondary); }
     .log-row--selected { background-color: var(--bg-tertiary); }
+    .log-row__trigger {
+        flex: 1 1 auto;
+        min-width: 0;
+        height: 100%;
+        padding: 0;
+        border: 0;
+        background: transparent;
+        color: inherit;
+        font: inherit;
+        text-align: left;
+        cursor: pointer;
+    }
+    .log-row__trigger:focus-visible,
+    .log-action:focus-visible {
+        outline-offset: -2px;
+    }
+    .checkbox-chip:has(input:focus-visible) {
+        outline: 2px solid var(--focus-ring-color);
+        outline-offset: 2px;
+    }
+    @supports not selector(:has(*)) {
+        .checkbox-chip:focus-within {
+            outline: 2px solid var(--focus-ring-color);
+            outline-offset: 2px;
+        }
+    }
     .log-time,
     .log-module {
         overflow: hidden;

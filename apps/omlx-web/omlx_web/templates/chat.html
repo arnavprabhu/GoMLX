@@ -2448,9 +2448,11 @@
                                 <div class="grid grid-cols-2 gap-2">
                                     <template x-for="f in samplingFields()" :key="f.key">
                                         <div class="space-y-1">
-                                            <label class="text-caption font-bold uppercase tracking-wider block"
-                                                style="color: var(--text-secondary);" x-text="f.label"></label>
+                                            <span :id="'chat-model-sampling-' + f.key"
+                                                class="text-caption font-bold uppercase tracking-wider block"
+                                                style="color: var(--text-secondary);" x-text="f.label"></span>
                                             <input x-show="samplingMode() === 'custom'" type="number"
+                                                :aria-labelledby="'chat-model-sampling-' + f.key"
                                                 :aria-label="f.label"
                                                 x-model.number="modelSettings[f.key]" @input="onModelSettingsChange()"
                                                 :step="f.step" :min="f.min" :max="f.max" :placeholder="samplingPlaceholder(f.key)"
@@ -2820,20 +2822,23 @@
 
                 <!-- Sampling -->
                 <div class="space-y-2">
-                    <label class="text-caption font-bold uppercase tracking-wider block"
-                        style="color: var(--text-secondary);">{{ t('chat.sampling.title') }}</label>
+                    <h3 class="text-caption font-bold uppercase tracking-wider block"
+                        style="color: var(--text-secondary);">{{ t('chat.sampling.title') }}</h3>
                     <div class="grid grid-cols-2 gap-2">
                         <template x-for="f in samplingFields()" :key="f.key">
                             <div class="space-y-1">
-                                <label class="text-caption font-bold uppercase tracking-wider block"
-                                    style="color: var(--text-secondary);" x-text="f.label"></label>
+                                <span :id="'chat-sidebar-sampling-' + f.key"
+                                    class="text-caption font-bold uppercase tracking-wider block"
+                                    style="color: var(--text-secondary);" x-text="f.label"></span>
                                 <input x-show="samplingMode() === 'custom'" type="number"
+                                    :aria-labelledby="'chat-sidebar-sampling-' + f.key"
                                     :aria-label="f.label"
                                     x-model.number="modelSettings[f.key]" @input="onModelSettingsChange()"
                                     :step="f.step" :min="f.min" :max="f.max" :placeholder="samplingPlaceholder(f.key)"
                                     class="w-full px-3 py-2 text-xs border border-line rounded-lg focus:border-line-strong bg-surface-muted"
                                     style="color: var(--text-primary);">
                                 <input x-show="samplingMode() === 'profile'" type="number"
+                                    :aria-labelledby="'chat-sidebar-sampling-' + f.key"
                                     :aria-label="f.label"
                                     x-model.number="profileParamsDraft[f.key]" @input="updateProfileDirty()"
                                     :step="f.step" :min="f.min" :max="f.max" :placeholder="samplingPlaceholder(f.key)"
@@ -2867,8 +2872,8 @@
 
                 <!-- Keyboard shortcuts -->
                 <div class="space-y-1">
-                    <label class="text-caption font-bold uppercase tracking-wider block"
-                        style="color: var(--text-secondary);">{{ t('chat.shortcuts') }}</label>
+                    <h3 class="text-caption font-bold uppercase tracking-wider block"
+                        style="color: var(--text-secondary);">{{ t('chat.shortcuts') }}</h3>
                     <button @click="showShortcutsHelp = true"
                         class="w-full px-3 py-2 text-xs border border-line rounded-xl font-medium bg-surface-muted hover:bg-surface-alt transition-colors flex items-center justify-center gap-2"
                         style="color: var(--text-primary);">
@@ -2879,8 +2884,8 @@
 
                 <!-- Attachments -->
                 <div class="space-y-2">
-                    <label class="text-caption font-bold uppercase tracking-wider block"
-                        style="color: var(--text-secondary);">{{ t('chat.attachments') }}</label>
+                    <h3 class="text-caption font-bold uppercase tracking-wider block"
+                        style="color: var(--text-secondary);">{{ t('chat.attachments') }}</h3>
                     <div class="grid grid-cols-2 gap-3">
                         <div class="space-y-1">
                             <label for="chat-max-images" class="text-caption font-bold uppercase tracking-wider"
@@ -2904,8 +2909,8 @@
 
                 <!-- Appearance -->
                 <div class="space-y-2">
-                    <label class="text-caption font-bold uppercase tracking-wider block"
-                        style="color: var(--text-secondary);">{{ t('chat.appearance') }}</label>
+                    <h3 class="text-caption font-bold uppercase tracking-wider block"
+                        style="color: var(--text-secondary);">{{ t('chat.appearance') }}</h3>
                     <div class="p-3 bg-surface-muted rounded-xl border border-line space-y-3">
                         <div class="flex items-center justify-between gap-3">
                             <label class="text-xs font-medium" style="color: var(--text-primary);"
@@ -2940,8 +2945,8 @@
 
                 <!-- Behavior -->
                 <div class="space-y-2">
-                    <label class="text-caption font-bold uppercase tracking-wider block"
-                        style="color: var(--text-secondary);">{{ t('chat.behavior') }}</label>
+                    <h3 class="text-caption font-bold uppercase tracking-wider block"
+                        style="color: var(--text-secondary);">{{ t('chat.behavior') }}</h3>
                     <div class="p-3 bg-surface-muted rounded-xl border border-line space-y-3">
                         <div class="svg-allow-row">
                             <div class="svg-allow-label">
@@ -2975,8 +2980,8 @@
 
                 <!-- Chat History -->
                 <div class="space-y-2">
-                    <label class="text-caption font-bold uppercase tracking-wider block"
-                        style="color: var(--text-secondary);">{{ t('chat.chat_history_label') }}</label>
+                    <h3 class="text-caption font-bold uppercase tracking-wider block"
+                        style="color: var(--text-secondary);">{{ t('chat.chat_history_label') }}</h3>
                     <input type="file" accept=".json,application/json" x-ref="importChatsInput"
                         aria-label="{{ t('chat.import_chats') }}"
                         @change="importChats($event)" class="hidden">

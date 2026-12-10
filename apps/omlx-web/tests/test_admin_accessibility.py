@@ -959,3 +959,184 @@ def test_decorative_inline_svgs_are_hidden_from_assistive_tech():
         "decorative inline <svg> elements must set aria-hidden='true' and focusable='false':\n"
         + "\n".join(unhidden)
     )
+
+
+class _NestedInteractiveParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.interactive_stack: list[tuple[int, str]] = []
+        self.nested: list[str] = []
+        self.log_rows: list[dict[str, str]] = []
+        self.log_triggers: list[dict[str, str]] = []
+        self.log_actions: list[dict[str, str]] = []
+
+    def handle_starttag(self, tag, attrs):
+        attr_map = {k: (v or "") for k, v in attrs}
+        classes = set(attr_map.get("class", "").split())
+        if "log-row" in classes:
+            self.log_rows.append(attr_map)
+        if "log-row__trigger" in classes:
+            self.log_triggers.append(attr_map)
+        if "log-action" in classes:
+            self.log_actions.append(attr_map)
+        is_interactive = tag in INTERACTIVE_TAGS or attr_map.get("role") == "button"
+        if is_interactive:
+            if self.interactive_stack:
+                parent_line, parent_tag = self.interactive_stack[-1]
+                self.nested.append(
+                    f"line {self.getpos()[0]}: <{tag}> nested inside <{parent_tag}> from line {parent_line}"
+                )
+            if tag != "input":
+                self.interactive_stack.append((self.getpos()[0], tag))
+
+    def handle_endtag(self, tag):
+        if self.interactive_stack and self.interactive_stack[-1][1] == tag:
+            self.interactive_stack.pop()
+
+
+def test_log_rows_separate_disclosure_button_from_action_controls():
+    logs_html = (ROOT / "omlx_web/templates/dashboard/_logs.html").read_text(
+        encoding="utf-8"
+    )
+    parser = _NestedInteractiveParser()
+    parser.feed(logs_html)
+
+    assert (
+        not parser.nested
+    ), "nested interactive controls in _logs.html:\n" + "\n".join(parser.nested)
+    assert len(parser.log_rows) == 1
+    assert parser.log_rows[0].get("role") != "button"
+    assert "tabindex" not in parser.log_rows[0]
+    assert len(parser.log_triggers) == 1
+    trigger = parser.log_triggers[0]
+    assert trigger.get("type") == "button"
+    assert ":aria-expanded" in trigger
+    assert trigger.get("@click") == "selectLogRow(row)"
+    assert len(parser.log_actions) == 1
+    assert parser.log_actions[0].get("type") == "button"
+
+    log_row_rule = re.search(r"\.log-row\s*\{([^}]*)\}", DASHBOARD, re.DOTALL)
+    assert log_row_rule is not None
+    assert "height: 30px;" in log_row_rule.group(1)
+    assert ".log-row__trigger {" in DASHBOARD
+    assert (
+        ".log-grid { grid-template-columns: 10.75rem 5.5rem minmax(0, 1fr); }"
+        in DASHBOARD
+    )
+
+
+def test_shared_fieldset_and_checkbox_chip_macros_adopted():
+    settings = (ROOT / "omlx_web/templates/dashboard/_settings.html").read_text(
+        encoding="utf-8"
+    )
+    bench = (ROOT / "omlx_web/templates/dashboard/_bench.html").read_text(
+        encoding="utf-8"
+    )
+    bench_acc = (ROOT / "omlx_web/templates/dashboard/_bench_accuracy.html").read_text(
+        encoding="utf-8"
+    )
+
+    assert "macro fieldset_group(" in UI_MACROS
+    assert "<fieldset" in UI_MACROS and "<legend" in UI_MACROS
+    assert "macro checkbox_chip(" in UI_MACROS
+    assert 'class="checkbox-chip' in UI_MACROS
+    assert 'type="checkbox" class="sr-only"' in UI_MACROS
+
+    assert "ui.fieldset_group(" in settings
+    assert "settings.integrations.websearch.ddgs_backends" in settings
+    assert "ui.checkbox_chip(" in settings
+    assert "ui.fieldset_group('bench.config.single_request'" in bench
+    assert "ui.fieldset_group('bench.config.batch_tests'" in bench
+    assert "ui.fieldset_group('acc_bench.config.batch_size'" in bench_acc
+
+    assert ".checkbox-chip:has(input:focus-visible)" in DASHBOARD
+    assert ".checkbox-chip:focus-within" in DASHBOARD
+    assert "var(--focus-ring-color)" in DASHBOARD
+
+    rendered = _render_template("dashboard.html")
+    assert rendered.count("<fieldset") >= 4
+    assert rendered.count("<legend") >= 4
+
+
+def test_custom_theme_controls_and_default_model_radios_expose_unique_names_and_roles():
+    settings = (ROOT / "omlx_web/templates/dashboard/_settings.html").read_text(
+        encoding="utf-8"
+    )
+
+    reset_btn = re.search(
+        r'<button[^>]*@click="resetThemeToken\(mode, token\)"[^>]*>',
+        settings,
+        re.DOTALL,
+    )
+    assert reset_btn is not None
+    assert "settings.theme.token." in reset_btn.group(0)
+    assert "settings.theme.light" in reset_btn.group(0)
+    assert "settings.theme.dark" in reset_btn.group(0)
+
+    color_input = re.search(
+        r'<input type="color"[^>]*customThemeDraft\[mode\]\[token\][^>]*>',
+        settings,
+        re.DOTALL,
+    )
+    assert color_input is not None
+    assert "settings.theme.token." in color_input.group(0)
+    assert "settings.theme.light" in color_input.group(0)
+    assert "settings.theme.dark" in color_input.group(0)
+
+    assert 'role="radiogroup"' in settings
+    default_btn = re.search(
+        r"<button[^>]*updateModelSetting\(model\.id, \'is_default\', true\)[^>]*>",
+        settings,
+        re.DOTALL,
+    )
+    assert default_btn is not None
+    assert 'role="radio"' in default_btn.group(0)
+    assert ":aria-checked=\"model.is_default ? 'true' : 'false'\"" in default_btn.group(
+        0
+    )
+    assert "model.id" in default_btn.group(0)
+
+
+class _OrphanedLabelParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.label_stack: list[tuple[int, bool, bool]] = []
+        self.orphaned: list[int] = []
+
+    def handle_starttag(self, tag, attrs):
+        attr_map = {k: (v or "") for k, v in attrs}
+        if tag == "label":
+            has_for = bool(
+                attr_map.get("for", "").strip() or attr_map.get(":for", "").strip()
+            )
+            self.label_stack.append((self.getpos()[0], has_for, False))
+        elif tag in ("input", "select", "textarea") and self.label_stack:
+            line, has_for, _ = self.label_stack[-1]
+            self.label_stack[-1] = (line, has_for, True)
+
+    def handle_endtag(self, tag):
+        if tag == "label" and self.label_stack:
+            line, has_for, has_control = self.label_stack.pop()
+            if not has_for and not has_control:
+                self.orphaned.append(line)
+
+
+def test_no_orphaned_labels_in_remediated_templates():
+    for rel_path in (
+        "omlx_web/templates/dashboard/blocks/_api_endpoints.html",
+        "omlx_web/templates/dashboard/blocks/_engine_versions.html",
+    ):
+        parser = _OrphanedLabelParser()
+        parser.feed((ROOT / rel_path).read_text(encoding="utf-8"))
+        assert (
+            not parser.orphaned
+        ), f"{rel_path} has orphaned <label> at lines {parser.orphaned}"
+
+    chat_lines = CHAT.splitlines()
+    for start, end in ((2445, 2470), (2820, 2995)):
+        snippet = "\n".join(chat_lines[start - 1 : end])
+        parser = _OrphanedLabelParser()
+        parser.feed(snippet)
+        assert (
+            not parser.orphaned
+        ), f"chat.html lines {start}-{end} contain orphaned <label> at relative lines {parser.orphaned}"

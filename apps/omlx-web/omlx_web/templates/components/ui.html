@@ -237,3 +237,24 @@
     <{{ tag }} x-show="{{ show_expr }}" x-cloak{% if transitions %} x-transition:enter="transition ease-out duration-200" x-transition:leave="transition ease-in duration-150"{% endif %}{% if cls %} class="{{ cls }}"{% endif %}{% if attrs %} {{ attrs | safe }}{% endif %}>{{ caller() }}</{{ tag }}>
 </{{ tag }}>
 {%- endmacro %}
+
+{#- Semantic form group using native <fieldset> and <legend> with optional hint text. -#}
+{% macro fieldset_group(legend_key, hint_key='', cls='', legend_cls='block text-sm font-medium text-neutral-700 mb-2', hint_cls='text-xs text-neutral-400 mt-1.5', hint_position='below', attrs='') -%}
+<fieldset{% if cls %} class="{{ cls }}"{% endif %}{% if attrs %} {{ attrs | safe }}{% endif %}>
+    <legend class="{{ legend_cls }}">{{ t(legend_key) }}</legend>
+    {% if hint_key and hint_position == 'above' %}<p class="{{ hint_cls }}">{{ t(hint_key) }}</p>{% endif %}
+    {{ caller() }}
+    {% if hint_key and hint_position != 'above' %}<p class="{{ hint_cls }}">{{ t(hint_key) }}</p>{% endif %}
+</fieldset>
+{%- endmacro %}
+
+{#- Visually hidden checkbox wrapped in a chip <label> with visible keyboard focus styling. -#}
+{% macro checkbox_chip(checked_expr, change_expr, text_expr='', label_text='', active_cls='border-neutral-900 bg-neutral-100 text-neutral-900', inactive_cls='border-neutral-200 text-neutral-500 hover:bg-neutral-50', cls='') -%}
+<label class="checkbox-chip flex items-center gap-1.5 px-3 py-1.5 text-sm border rounded-lg cursor-pointer transition-colors{% if cls %} {{ cls }}{% endif %}"
+       :class="({{ checked_expr }}) ? '{{ active_cls }}' : '{{ inactive_cls }}'">
+    <input type="checkbox" class="sr-only"
+           :checked="{{ checked_expr }}"
+           @change="{{ change_expr }}">
+    {% if text_expr %}<span x-text="{{ text_expr }}"></span>{% else %}<span>{{ label_text }}</span>{% endif %}
+</label>
+{%- endmacro %}
