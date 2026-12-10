@@ -9,7 +9,8 @@ const source = fs.readFileSync(path.join(__dirname, '../omlx_web/static/js/dashb
 function setup(fetch) {
     const alerts = [];
     const app = vm.runInNewContext(source + '\n dashboard;', {
-        localStorage: { getItem: () => null }, window: { t: key => key },
+        localStorage: { getItem: () => null },
+        window: { t: key => key, omlxToast: (_type, message) => alerts.push(message) },
         console: { error() {} }, URL, fetch, alert: message => alerts.push(message),
     })();
     let refreshes = 0;

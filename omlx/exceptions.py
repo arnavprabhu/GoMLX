@@ -642,6 +642,10 @@ def is_cache_corruption_error(error: Exception) -> bool:
     return any(pattern in error_str for pattern in CACHE_CORRUPTION_PATTERNS)
 
 
+class DistributedInferenceError(RuntimeError):
+    """A bounded error surfaced when the private rank-zero backend fails."""
+
+
 def is_metal_out_of_memory(exc: BaseException | None) -> bool:
     """True when *exc* or an exception in its cause chain is a Metal OOM."""
     # Track visited exceptions: a cause chain can loop (an exception raised

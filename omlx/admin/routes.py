@@ -10,6 +10,7 @@ This module provides HTTP routes for the admin panel including:
 
 import asyncio
 import copy
+import importlib
 import inspect
 import json
 import logging
@@ -106,7 +107,6 @@ from ..model_settings import (
     validate_kv_compression_settings,
 )
 from ..oqh.format import is_oqh_checkpoint, is_oqh_config
-from ..patches.deepseek_v4.chat_template_v4 import REASONING_EFFORT_PROMPTS
 from ..patches.deepseek_v41.encoding import REASONING_EFFORT_MAPPINGS
 from ..patches.inkling2 import INKLING2_MODEL_TYPES
 from ..patches.k2_horizon import REASONING_EFFORTS
@@ -139,7 +139,6 @@ from ..utils.hardware import (
     get_total_memory_gb,
     parse_chip_info,
 )
-from ..utils.model_loading import checkpoint_has_bf16_leaves, dflash_compatibility
 from ..utils.network import is_loopback_bind, is_loopback_bind_host
 from ..utils.release_check import (
     effective_update_channel,
@@ -176,7 +175,6 @@ from .benchmark import (
     _sanitize_upload_error,
     _upload_model_name,
 )
-from .benchmark import get_active_run as get_active_throughput_run
 from .benchmark import get_queue as get_throughput_queue
 from .hf_downloader import MODEL_FORMATS, _is_repo_id
 from .recipe import (
@@ -197,6 +195,51 @@ from .recipe import (
 )
 
 logger = logging.getLogger(__name__)
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "REASONING_EFFORT_PROMPTS": (
+        "..patches.deepseek_v4.chat_template_v4",
+        "REASONING_EFFORT_PROMPTS",
+    ),
+    "checkpoint_has_bf16_leaves": (
+        "..utils.model_loading",
+        "checkpoint_has_bf16_leaves",
+    ),
+    "dflash_compatibility": (
+        "..utils.model_loading",
+        "dflash_compatibility",
+    ),
+}
+
+
+_ORIG_LAZY_EXPORTS: dict[str, Any] = {}
+
+
+def _lazy_import(name: str):
+    if name in globals():
+        return globals()[name]
+    mod_name, attr_name = _LAZY_EXPORTS[name]
+    mod = importlib.import_module(mod_name, __package__)
+    val = getattr(mod, attr_name)
+    _ORIG_LAZY_EXPORTS.setdefault(name, val)
+    globals()[name] = val
+    return val
+
+
+def _is_lazy_unpatched(name: str) -> bool:
+    if name not in globals():
+        return True
+    return name in _ORIG_LAZY_EXPORTS and globals()[name] is _ORIG_LAZY_EXPORTS[name]
+
+
+def __getattr__(name: str):
+    if name in _LAZY_EXPORTS:
+        return _lazy_import(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_EXPORTS))
 
 PRESET_REMOTE_URL = "https://omlx.ai/assets/omlx_preset.json"
 
@@ -1223,7 +1266,9 @@ def _dflash_compat_for_model(
         is_paro, paro_reason = paroquant_compat
     if is_paro and model_type not in _PAROQUANT_DFLASH_MODEL_TYPES:
         return False, paro_reason
-    return dflash_compatibility(model_type, model_info.get("engine_type"))
+    return _lazy_import("dflash_compatibility")(
+        model_type, model_info.get("engine_type")
+    )
 
 
 def _external_engines_for_model(
@@ -1512,7 +1557,6 @@ _ORIG_PAROQUANT_COMPAT = _paroquant_compat_for_model
 _ORIG_DFLASH_COMPAT = _dflash_compat_for_model
 _ORIG_MTP_COMPAT = _mtp_compat_for_model
 _ORIG_MOE_OFFLOAD_COMPAT = moe_offload_compatibility
-_ORIG_CHECKPOINT_HAS_BF16_LEAVES = checkpoint_has_bf16_leaves
 _ORIG_TRANSFORMERS_ENGINE_PROBLEM = transformers_engine_problem
 _ORIG_TRANSFORMERS_ENGINE_NOTE = transformers_engine_note
 
@@ -1532,7 +1576,7 @@ def _inspect_model_compat(
         and _dflash_compat_for_model is _ORIG_DFLASH_COMPAT
         and _mtp_compat_for_model is _ORIG_MTP_COMPAT
         and moe_fn is _ORIG_MOE_OFFLOAD_COMPAT
-        and checkpoint_has_bf16_leaves is _ORIG_CHECKPOINT_HAS_BF16_LEAVES
+        and _is_lazy_unpatched("checkpoint_has_bf16_leaves")
     )
 
     if unpatched:
@@ -1573,9 +1617,9 @@ def _inspect_model_compat(
             )
         else:
             moe_offload_supported = False
-        activation_fp16_supported = fp16_recast_gpu and checkpoint_has_bf16_leaves(
-            model_path
-        )
+        activation_fp16_supported = fp16_recast_gpu and _lazy_import(
+            "checkpoint_has_bf16_leaves"
+        )(model_path)
         is_oqh = isinstance(parsed_config, dict) and is_oqh_config(parsed_config)
         result = {
             "is_paroquant": is_paroquant,
@@ -1602,9 +1646,9 @@ def _inspect_model_compat(
         model_info, external_engine=external_engine
     )
     moe_offload_supported, _ = moe_fn(model_path)
-    activation_fp16_supported = fp16_recast_gpu and checkpoint_has_bf16_leaves(
-        model_path
-    )
+    activation_fp16_supported = fp16_recast_gpu and _lazy_import(
+        "checkpoint_has_bf16_leaves"
+    )(model_path)
     is_oqh = is_oqh_checkpoint(model_path)
     return {
         "is_paroquant": is_paroquant,
@@ -2798,7 +2842,7 @@ def reasoning_levels(model_info: dict) -> list[str]:
     elif model_type.startswith("deepseek_v41"):
         efforts = list(REASONING_EFFORT_MAPPINGS)
     elif model_type.startswith("deepseek_v4"):
-        efforts = list(REASONING_EFFORT_PROMPTS)
+        efforts = list(_lazy_import("REASONING_EFFORT_PROMPTS"))
     elif model_type == "gpt_oss":
         # Harmony folds every level above "high" into "high".
         efforts = ["low", "medium", "high"]
@@ -7280,7 +7324,6 @@ async def get_server_activity(is_admin: bool = Depends(require_admin)):
 
 def _build_active_models_data() -> dict:
     """Build active models status for the dashboard Active Models card."""
-    from ..model_discovery import format_size
     from ..prefill_progress import get_prefill_tracker
 
     engine_pool = _get_engine_pool()
@@ -9796,13 +9839,60 @@ async def check_update(
 # =============================================================================
 
 
+def _build_sym_preset_manifest() -> list[dict[str, object]]:
+    """Build the GoMLX SymBlock preset manifest directly from sym_block_int constants."""
+    from ..sym_block_int import (
+        PRESET_METADATA,
+        PRESETS,
+        _AUTO_BUDGET_BPW,
+        _DENSE_ONLY_PRESETS,
+        _MOE_EXPERT_PRESETS,
+    )
+
+    ordered_ids = (
+        ["w6s", *[preset_id for preset_id in PRESETS if preset_id != "w6s"]]
+        if "w6s" in PRESETS
+        else list(PRESETS)
+    )
+    manifest: list[dict[str, object]] = []
+    for preset_id in ordered_ids:
+        dense_bits, mlp_bits = PRESETS[preset_id]
+        is_dense_only = preset_id in _DENSE_ONLY_PRESETS
+        is_moe_preset = preset_id in _MOE_EXPERT_PRESETS
+        meta = PRESET_METADATA.get(preset_id, {})
+        manifest.append(
+            {
+                "id": preset_id,
+                "label": meta.get("label", preset_id),
+                "i18n_key": f"models.oq.sym_preset.{preset_id}",
+                "source_pool": "mlx_quantized" if is_dense_only else "full_precision",
+                "dense_bits": dense_bits,
+                "mlp_bits": mlp_bits,
+                "target_bpw": _AUTO_BUDGET_BPW.get(preset_id),
+                "supports_experts": not is_dense_only,
+                "defaults": {
+                    "hadamard": True,
+                    "mse_clip": True,
+                    "quantize_experts": is_moe_preset,
+                    "hessian_refine": False,
+                    "include_quantized": is_dense_only,
+                },
+            }
+        )
+    return manifest
+
+
 @router.get("/api/oq/models")
 async def list_oq_models(is_admin: bool = Depends(require_admin)):
     """List non-quantized models available for oQ quantization."""
     if _oq_manager is None:
         raise HTTPException(status_code=503, detail="oQ quantizer not initialized")
     source_models, all_models = await _oq_manager.list_quantizable_models()
-    return {"models": source_models, "all_models": all_models}
+    return {
+        "models": source_models,
+        "all_models": all_models,
+        "sym_presets": _build_sym_preset_manifest(),
+    }
 
 
 @router.get("/api/oq/presets")

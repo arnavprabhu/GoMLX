@@ -1498,6 +1498,104 @@ class TestServeCommandFunctions:
         assert captured["socket_name"][0] == host
         assert captured["socket_name"][1] > 0
 
+    def test_serve_warns_when_native_kernels_missing(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        """serve_command prints a single warning with recovery steps when kernels are missing."""
+        import omlx
+
+        from omlx.cli import serve_command
+        from omlx.custom_kernels import NATIVE_KERNEL_PACKAGES
+
+        host, port = "127.0.0.1", 0
+        settings = self._make_settings(tmp_path, host=host, port=port)
+        args = self._make_serve_args(tmp_path, host=host, port=port)
+
+        fake_server = ModuleType("omlx.server")
+        fake_server.app = lambda scope, receive, send: None
+        fake_server.init_server = MagicMock()
+        monkeypatch.setitem(sys.modules, "omlx.server", fake_server)
+        monkeypatch.setattr(omlx, "server", fake_server, raising=False)
+
+        fake_mlx = ModuleType("mlx")
+        fake_mlx_core = ModuleType("mlx.core")
+        fake_mlx_core.device_info = lambda: {"memory_size": 0}
+        fake_mlx_core.set_cache_limit = MagicMock()
+        fake_mlx.core = fake_mlx_core
+        monkeypatch.setitem(sys.modules, "mlx", fake_mlx)
+        monkeypatch.setitem(sys.modules, "mlx.core", fake_mlx_core)
+
+        monkeypatch.setattr("omlx.settings.init_settings", lambda **kwargs: settings)
+        monkeypatch.setattr(
+            "omlx.logging_config.configure_file_logging",
+            lambda **kwargs: None,
+        )
+        monkeypatch.setattr("faulthandler.enable", lambda *args, **kwargs: None)
+        monkeypatch.setattr("uvicorn.Server.run", lambda self, sockets=None: None)
+        monkeypatch.setattr(
+            "omlx.custom_kernels.native_kernel_status",
+            lambda: {
+                name: {"available": False, "import_error": "No module named '_ext'"}
+                for name in NATIVE_KERNEL_PACKAGES
+            },
+        )
+
+        serve_command(args)
+        out = capsys.readouterr().out
+        assert "Native Metal custom kernels are missing (0/5 active)" in out
+        for name in NATIVE_KERNEL_PACKAGES:
+            assert name in out
+        assert "GLM-5.2" in out
+        assert "MiniMax M3" in out
+        assert "Qwen3.5" in out
+        assert "omlx diagnose kernels" in out
+
+    def test_serve_silent_when_all_native_kernels_available(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        """serve_command omits kernel warnings when all native kernels are available."""
+        import omlx
+
+        from omlx.cli import serve_command
+        from omlx.custom_kernels import NATIVE_KERNEL_PACKAGES
+
+        host, port = "127.0.0.1", 0
+        settings = self._make_settings(tmp_path, host=host, port=port)
+        args = self._make_serve_args(tmp_path, host=host, port=port)
+
+        fake_server = ModuleType("omlx.server")
+        fake_server.app = lambda scope, receive, send: None
+        fake_server.init_server = MagicMock()
+        monkeypatch.setitem(sys.modules, "omlx.server", fake_server)
+        monkeypatch.setattr(omlx, "server", fake_server, raising=False)
+
+        fake_mlx = ModuleType("mlx")
+        fake_mlx_core = ModuleType("mlx.core")
+        fake_mlx_core.device_info = lambda: {"memory_size": 0}
+        fake_mlx_core.set_cache_limit = MagicMock()
+        fake_mlx.core = fake_mlx_core
+        monkeypatch.setitem(sys.modules, "mlx", fake_mlx)
+        monkeypatch.setitem(sys.modules, "mlx.core", fake_mlx_core)
+
+        monkeypatch.setattr("omlx.settings.init_settings", lambda **kwargs: settings)
+        monkeypatch.setattr(
+            "omlx.logging_config.configure_file_logging",
+            lambda **kwargs: None,
+        )
+        monkeypatch.setattr("faulthandler.enable", lambda *args, **kwargs: None)
+        monkeypatch.setattr("uvicorn.Server.run", lambda self, sockets=None: None)
+        monkeypatch.setattr(
+            "omlx.custom_kernels.native_kernel_status",
+            lambda: {
+                name: {"available": True, "import_error": None}
+                for name in NATIVE_KERNEL_PACKAGES
+            },
+        )
+
+        serve_command(args)
+        out = capsys.readouterr().out
+        assert "Native Metal custom kernels are missing" not in out
+
     def test_tls_serves_https_inside_the_main_lifespan(self, tmp_path, monkeypatch):
         import omlx
         import omlx.cli as cli
@@ -2039,6 +2137,76 @@ class TestSavedNetworkAuthMigration:
         assert self.path.read_bytes() == before
         assert settings.server.host == "0.0.0.0"
         assert settings.validate() == []
+
+
+class TestDiagnoseKernels:
+    """Tests for 'omlx diagnose kernels' CLI subcommand."""
+
+    def test_parser_accepts_diagnose_kernels(self, monkeypatch):
+        from omlx import cli
+
+        called = []
+        monkeypatch.setattr(sys, "argv", ["omlx", "diagnose", "kernels"])
+        monkeypatch.setattr(
+            cli,
+            "diagnose_kernels",
+            lambda as_json=False: (called.append(("kernels", as_json)) or 0),
+        )
+        with pytest.raises(SystemExit) as exc:
+            cli.main()
+        assert exc.value.code == 0
+        assert called == [("kernels", False)]
+
+    def test_diagnose_kernels_returns_1_when_any_missing(self, monkeypatch, capsys):
+        from argparse import Namespace
+
+        from omlx.cli import diagnose_command
+        from omlx.custom_kernels import NATIVE_KERNEL_PACKAGES
+
+        status = {
+            name: (
+                {"available": True, "import_error": None}
+                if name == "attention"
+                else {"available": False, "import_error": f"{name} _ext missing"}
+            )
+            for name in NATIVE_KERNEL_PACKAGES
+        }
+        monkeypatch.setattr("omlx.custom_kernels.native_kernel_status", lambda: status)
+
+        rc = diagnose_command(Namespace(target="kernels", json=False))
+        out = capsys.readouterr().out
+
+        assert rc == 1
+        assert "1/5 packages active" in out
+        assert "[OK]      attention" in out
+        for name in NATIVE_KERNEL_PACKAGES:
+            assert name in out
+            if name != "attention":
+                assert f"[MISSING] {name} — {name} _ext missing" in out
+        assert "GLM-5.2" in out
+        assert "MiniMax M3" in out
+        assert "Qwen3.5" in out
+
+    def test_diagnose_kernels_returns_0_when_all_available(self, monkeypatch, capsys):
+        from argparse import Namespace
+
+        from omlx.cli import diagnose_command
+        from omlx.custom_kernels import NATIVE_KERNEL_PACKAGES
+
+        status = {
+            name: {"available": True, "import_error": None}
+            for name in NATIVE_KERNEL_PACKAGES
+        }
+        monkeypatch.setattr("omlx.custom_kernels.native_kernel_status", lambda: status)
+
+        rc = diagnose_command(Namespace(target="kernels", json=False))
+        out = capsys.readouterr().out
+
+        assert rc == 0
+        assert "5/5 packages active" in out
+        for name in NATIVE_KERNEL_PACKAGES:
+            assert f"[OK]      {name}" in out
+        assert "All native Metal custom kernel packages are active." in out
 
 
 class TestCLIModelCommands:
@@ -2810,4 +2978,3 @@ class TestCLIQuantizeAndHelpOverhaul:
         err = capsys.readouterr().err
         assert "Traceback" not in err
         assert str(exc) in err
-

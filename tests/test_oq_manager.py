@@ -1031,6 +1031,55 @@ class TestOQManagerUnreadableEntries:
         assert sorted(m["name"] for m in source_models) == ["Llama-3B", "Qwen-7B"]
 
 
+class TestSymPresetManifest:
+    """Backend SymBlock preset manifest stays derived from sym_block_int.py."""
+
+    def test_manifest_matches_sym_block_int_constants(self):
+        from omlx.sym_block_int import (
+            PRESETS,
+            _AUTO_BUDGET_BPW,
+            _DENSE_ONLY_PRESETS,
+            _MOE_EXPERT_PRESETS,
+        )
+
+        manifest = admin_routes._build_sym_preset_manifest()
+        assert len(manifest) == len(PRESETS)
+        assert manifest[0]["id"] == "w6s"
+        assert {entry["id"] for entry in manifest} == set(PRESETS)
+
+        for entry in manifest:
+            pid = entry["id"]
+            dense_bits, mlp_bits = PRESETS[pid]
+            is_dense_only = pid in _DENSE_ONLY_PRESETS
+            is_moe_preset = pid in _MOE_EXPERT_PRESETS
+            assert entry["i18n_key"] == f"models.oq.sym_preset.{pid}"
+            assert entry["source_pool"] == (
+                "mlx_quantized" if is_dense_only else "full_precision"
+            )
+            assert entry["dense_bits"] == dense_bits
+            assert entry["mlp_bits"] == mlp_bits
+            assert entry["target_bpw"] == _AUTO_BUDGET_BPW.get(pid)
+            assert entry["supports_experts"] is (not is_dense_only)
+            assert entry["defaults"] == {
+                "hadamard": True,
+                "mse_clip": True,
+                "quantize_experts": is_moe_preset,
+                "hessian_refine": False,
+                "include_quantized": is_dense_only,
+            }
+
+    @pytest.mark.asyncio
+    async def test_list_oq_models_includes_sym_presets(self, fp_model_dir, monkeypatch):
+        manager = OQManager(model_dirs=[str(fp_model_dir)])
+        monkeypatch.setattr(admin_routes, "_oq_manager", manager)
+
+        payload = await admin_routes.list_oq_models(is_admin=True)
+        assert "models" in payload
+        assert "all_models" in payload
+        assert "sym_presets" in payload
+        assert payload["sym_presets"] == admin_routes._build_sym_preset_manifest()
+
+
 class TestOQPathConfinement:
     """Verify oQ estimate/start routes and OQManager confine all model paths."""
 

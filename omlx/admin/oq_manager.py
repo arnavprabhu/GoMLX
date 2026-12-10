@@ -289,6 +289,7 @@ class OQManager:
                             num_experts = (
                                 config.get("num_local_experts", 0)
                                 or config.get("num_experts", 0)
+                                or tc.get("num_local_experts", 0)
                                 or tc.get("num_experts", 0)
                                 or (tc.get("n_routed_experts", 0) if is_v41 else 0)
                                 or 0
@@ -335,14 +336,10 @@ class OQManager:
                                 info_full["num_layers"] = config.get(
                                     "num_hidden_layers", 0
                                 ) or tc.get("num_hidden_layers", 0)
-                                info_full["num_experts"] = config.get(
-                                    "num_local_experts", 0
-                                )
                                 if is_v41:
                                     info_full["num_layers"] = (
                                         info_full["num_layers"] or tc.get("n_layers", 0)
                                     )
-                                    info_full["num_experts"] = tc.get("n_routed_experts", 0)
                                 info_full["memory_streaming"] = estimate_memory(size)
                                 source_models.append(info_full)
                         except Exception:
@@ -595,7 +592,7 @@ class OQManager:
         include_quantized: bool = False,
     ) -> QuantTask:
         """Start a GoMLX Symmetric Block-Integer quantization task."""
-        from ..sym_block_int import PRESETS, _AUTO_BUDGET_BPW, _sym_eff_bits
+        from ..sym_block_int import _AUTO_BUDGET_BPW, PRESETS, _sym_eff_bits
 
         if preset not in PRESETS:
             raise ValueError(

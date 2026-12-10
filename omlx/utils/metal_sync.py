@@ -21,14 +21,25 @@ from collections import deque
 from contextlib import suppress
 
 import mlx.core as mx
-from mlx_lm.generate import generation_stream
 
 from .fatal import exit_if_gpu_submissions_ignored
 from .proc_memory import get_graphics_footprint
 
-# Module-level alias so callers can fall back to mlx-lm's default stream
-# when no per-engine stream is provided.
-_default_generation_stream = generation_stream
+
+def _get_default_generation_stream():
+    stream = globals().get("_default_generation_stream")
+    if stream is None:
+        from mlx_lm.generate import generation_stream
+
+        stream = generation_stream
+        globals()["_default_generation_stream"] = stream
+    return stream
+
+
+def __getattr__(name: str):
+    if name == "_default_generation_stream":
+        return _get_default_generation_stream()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 # Serializes Metal buffer-protocol access from the async store-cache worker
 # against inference-thread mx.clear_cache / mx.synchronize calls that can
@@ -75,7 +86,7 @@ def _sync_and_clear_cache(stream=None):
         # current thread" in that case; swallow it since there is nothing to
         # drain. Any other error is a failed command buffer, and MLX clears it
         # on raise, so swallowing it would hide the discarded results.
-        target = stream if stream is not None else _default_generation_stream
+        target = stream if stream is not None else _get_default_generation_stream()
         try:
             mx.synchronize(target)
         except RuntimeError as exc:

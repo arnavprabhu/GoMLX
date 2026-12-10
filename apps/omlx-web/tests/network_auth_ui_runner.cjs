@@ -8,7 +8,7 @@ const source = fs.readFileSync(
 );
 function fixture(defaults, defaultsOK = true) {
     const requests = [];
-    const win = {t: key => key, location: {reload() {}}, confirm: () => true};
+    const win = {t: key => key, location: {reload() {}}, omlxConfirm: async () => true, omlxToast: () => {}};
     const create = vm.runInNewContext(source + '\n dashboard;', {
         URL, console,
         localStorage: {getItem: () => null},
@@ -83,8 +83,8 @@ test('keyless inference turns on only after the warning is accepted', async () =
     const {state, requests, win} = fixture();
     const prompts = [];
     for (const accepted of [false, true]) {
-        win.confirm = message => { prompts.push(message); return accepted; };
-        state.toggleUnauthenticatedInference();
+        win.omlxConfirm = async opts => { prompts.push(opts.message); return accepted; };
+        await state.toggleUnauthenticatedInference();
         assert.equal(state.globalSettings.auth.allow_unauthenticated_inference, accepted);
     }
     assert.deepEqual(prompts, Array(2).fill('settings.auth.keyless_inference_confirm'));
@@ -93,7 +93,7 @@ test('keyless inference turns on only after the warning is accepted', async () =
     await state.saveGlobalSettings();
     assert.equal(requests[0].allow_unauthenticated_inference, true);
     assert.equal(requests[0].skip_api_key_verification, false);
-    state.toggleUnauthenticatedInference();
+    await state.toggleUnauthenticatedInference();
     assert.equal(prompts.length, 2);
     assert.equal(state.globalSettings.auth.allow_unauthenticated_inference, false);
 });

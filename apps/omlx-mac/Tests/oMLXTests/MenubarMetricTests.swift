@@ -77,6 +77,84 @@ final class MenubarMetricTests: XCTestCase {
         XCTAssertEqual(rates.generationTps, 48.7)
     }
 
+    // MARK: - Native kernel diagnostics
+
+    func testCustomKernelsNilWhenAbsentFromOlderServer() throws {
+        let stats = try decodeStats(#"{"total_prompt_tokens": 10}"#)
+        XCTAssertNil(stats.customKernels)
+        XCTAssertEqual(stats.missingNativeKernels, [])
+        XCTAssertEqual(stats.activeNativeKernelCount, 0)
+        XCTAssertEqual(stats.totalNativeKernelCount, 0)
+        XCTAssertNil(MenubarController.nativeKernelWarningText(for: stats))
+    }
+
+    func testCustomKernelsAllAvailableProducesNoWarning() throws {
+        let stats = try decodeStats(
+            """
+            {
+              "custom_kernels": {
+                "attention": {"available": true, "import_error": null},
+                "lowbit": {"available": true, "import_error": null},
+                "oqh": {"available": true, "import_error": null},
+                "quant_matmul": {"available": true, "import_error": null},
+                "sparse_index": {"available": true, "import_error": null}
+              }
+            }
+            """
+        )
+        XCTAssertEqual(stats.missingNativeKernels, [])
+        XCTAssertEqual(stats.activeNativeKernelCount, 5)
+        XCTAssertEqual(stats.totalNativeKernelCount, 5)
+        XCTAssertNil(MenubarController.nativeKernelWarningText(for: stats))
+    }
+
+    func testCustomKernelsMissingSurfacesWarningWithSortedNames() throws {
+        let stats = try decodeStats(
+            """
+            {
+              "custom_kernels": {
+                "sparse_index": {"available": false, "import_error": "No module named '_ext'"},
+                "attention": {"available": true, "import_error": null},
+                "lowbit": {"available": false, "import_error": "No module named '_ext'"}
+              }
+            }
+            """
+        )
+        XCTAssertEqual(stats.missingNativeKernels, ["lowbit", "sparse_index"])
+        XCTAssertEqual(stats.activeNativeKernelCount, 1)
+        XCTAssertEqual(stats.totalNativeKernelCount, 3)
+        let warning = try XCTUnwrap(MenubarController.nativeKernelWarningText(for: stats))
+        XCTAssertTrue(warning.contains("1/3"))
+        XCTAssertTrue(warning.contains("lowbit, sparse_index"))
+    }
+
+    func testCustomKernelsDecodesHealthEnvelopeFromAdminStats() throws {
+        let stats = try decodeStats(
+            """
+            {
+              "custom_kernels": {
+                "status": "degraded",
+                "all_available": false,
+                "available_count": 1,
+                "total_count": 3,
+                "packages": {
+                  "sparse_index": {"available": false, "import_error": "No module named '_ext'"},
+                  "attention": {"available": true, "import_error": null},
+                  "lowbit": {"available": false, "import_error": "No module named '_ext'"}
+                },
+                "missing_packages": ["lowbit", "sparse_index"]
+              }
+            }
+            """
+        )
+        XCTAssertEqual(stats.missingNativeKernels, ["lowbit", "sparse_index"])
+        XCTAssertEqual(stats.activeNativeKernelCount, 1)
+        XCTAssertEqual(stats.totalNativeKernelCount, 3)
+        let warning = try XCTUnwrap(MenubarController.nativeKernelWarningText(for: stats))
+        XCTAssertTrue(warning.contains("1/3"))
+        XCTAssertTrue(warning.contains("lowbit, sparse_index"))
+    }
+
     // MARK: - History ring buffer
 
     func testHistoryAppendCapsAtCapacityDroppingOldest() {
