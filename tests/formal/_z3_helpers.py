@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import z3
 
 
@@ -28,6 +30,55 @@ def assert_sat_counterexample(solver: z3.Solver, name: str) -> z3.ModelRef:
             f"{solver.reason_unknown()}"
         )
     return solver.model()
+
+
+def assert_proven_invariant(
+    *,
+    name: str,
+    premises: Sequence[z3.BoolRef],
+    violation: z3.BoolRef,
+    mutated_premises: Sequence[z3.BoolRef] | None = None,
+    mutated_violation: z3.BoolRef | None = None,
+    mutated_solver: z3.Solver | None = None,
+) -> z3.ModelRef:
+    """Prove an invariant non-vacuously and verify a mutated guard yields a sat counterexample.
+
+    Checks three properties in order:
+    1. Premise satisfiability: ``premises`` alone is satisfiable (prevents vacuous unsat).
+    2. Soundness: ``premises + [violation]`` is ``unsat``.
+    3. Mutation sensitivity: weakening/removing a guard or using the pre-fix model
+       produces a ``sat`` counterexample (prevents propositional tautologies).
+    """
+    if mutated_solver is None and mutated_premises is None and mutated_violation is None:
+        raise ValueError(
+            f"[{name}] mutation check required: pass mutated_premises, "
+            "mutated_violation, or mutated_solver"
+        )
+
+    premise_solver = z3.Solver()
+    for p in premises:
+        premise_solver.add(p)
+    premise_result = premise_solver.check()
+    if premise_result != z3.sat:
+        raise AssertionError(
+            f"[{name}] vacuous proof: premises alone returned {premise_result} "
+            f"({premise_solver.reason_unknown()})"
+        )
+
+    proof_solver = z3.Solver()
+    for p in premises:
+        proof_solver.add(p)
+    proof_solver.add(violation)
+    assert_unsat(proof_solver, name)
+
+    if mutated_solver is not None:
+        return assert_sat_counterexample(mutated_solver, f"{name}-mutation")
+
+    mut_solver = z3.Solver()
+    for p in (premises if mutated_premises is None else mutated_premises):
+        mut_solver.add(p)
+    mut_solver.add(violation if mutated_violation is None else mutated_violation)
+    return assert_sat_counterexample(mut_solver, f"{name}-mutation")
 
 
 def z3_max(a, b):

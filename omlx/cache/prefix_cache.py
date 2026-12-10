@@ -113,6 +113,23 @@ _TIP_LINEAGE_MAX_ENTRIES = 4096
 # _maybe_backfill_dedup_block_payload). Cleared on overflow, like the tip
 # lineage map.
 _BACKFILL_CHECKED_MAX_ENTRIES = 4096
+_STORE_SAVE_CHUNK_SIZE = 16
+
+
+@dataclass(slots=True)
+class _PendingSSDSave:
+    block: CacheBlock
+    block_tokens: list[int]
+    parent_hash: BlockHash | None
+    global_start: int
+    global_end: int
+    block_boundary_tc: int
+    is_last_block: bool
+    is_exact_split_block: bool
+    is_exact_terminal: bool
+    is_tail_terminal: bool
+    block_kv_data: list[Any]
+    block_meta: list[Any] | None
 
 # Lightning-MTP prompt priming has one small attention cache of its own.  The
 # normal prefix cache stores only the backbone cache, so a warm trunk restore
@@ -1209,6 +1226,164 @@ class BlockAwarePrefixCache(CacheManager):
         first_new_block_idx: int | None = None
         tip_block_saved = False
         tail_in_table = False
+        cache_seq_len: int | None = None
+        use_batched_save = (
+            is_tensor_data
+            and HAS_MLX
+            and isinstance(self.paged_ssd_cache, PagedSSDCacheManager)
+            and "save_block" not in vars(self.paged_ssd_cache)
+        )
+        pending_saves: list[_PendingSSDSave] = []
+
+        def _discard_ssd_block(rejected_block: CacheBlock) -> None:
+            if rejected_block.block_hash is None:
+                return
+            block_removed = False
+            delete_block = getattr(self.paged_ssd_cache, "delete_block", None)
+            if callable(delete_block):
+                try:
+                    block_removed = bool(delete_block(rejected_block.block_hash))
+                except Exception:
+                    logger.exception(
+                        "Failed to delete rejected block %s",
+                        rejected_block.block_id,
+                    )
+            if not block_removed:
+                forget_block = getattr(self.paged_ssd_cache, "forget_block", None)
+                if callable(forget_block):
+                    try:
+                        forget_block(rejected_block.block_hash)
+                    except Exception:
+                        logger.exception(
+                            "Failed to forget rejected block %s",
+                            rejected_block.block_id,
+                        )
+
+        def _flush_pending_saves() -> bool:
+            nonlocal blocks_saved_to_ssd, tip_block_saved, tail_in_table
+            if not pending_saves:
+                return True
+            batch = list(pending_saves)
+            pending_saves.clear()
+
+            if use_batched_save:
+                saved_flags = self.paged_ssd_cache.save_blocks(
+                    [
+                        {
+                            "block_hash": item.block.block_hash,
+                            "cache_data": item.block_kv_data,
+                            "token_count": item.block.token_count,
+                            "model_name": self.paged_cache.model_name,
+                            "layer_cache_types": layer_cache_types,
+                            "layer_meta_states": item.block_meta,
+                            "hot_cache_write_back": hot_cache_write_back,
+                            "replace_existing": False,
+                            "parent_hash": item.parent_hash,
+                            "tail_terminal": item.is_tail_terminal,
+                        }
+                        for item in batch
+                    ],
+                    chunk_size=_STORE_SAVE_CHUNK_SIZE,
+                    stop_on_error=True,
+                )
+            else:
+                saved_flags = []
+                for item in batch:
+                    ok = self.paged_ssd_cache.save_block(
+                        block_hash=item.block.block_hash,
+                        cache_data=item.block_kv_data,
+                        token_count=item.block.token_count,
+                        model_name=self.paged_cache.model_name,
+                        layer_cache_types=layer_cache_types,
+                        layer_meta_states=item.block_meta,
+                        hot_cache_write_back=hot_cache_write_back,
+                        replace_existing=False,
+                        parent_hash=item.parent_hash,
+                        tail_terminal=item.is_tail_terminal,
+                    )
+                    saved_flags.append(bool(ok))
+                    if not ok:
+                        saved_flags.extend([False] * (len(batch) - len(saved_flags)))
+                        break
+
+            for idx, item in enumerate(batch):
+                saved = idx < len(saved_flags) and bool(saved_flags[idx])
+                if not saved:
+                    logger.warning(
+                        f"Failed to save block {item.block.block_id} to tiered cache"
+                    )
+                    for trailing_idx in range(idx + 1, len(batch)):
+                        if trailing_idx < len(saved_flags) and saved_flags[trailing_idx]:
+                            _discard_ssd_block(batch[trailing_idx].block)
+                    for rollback_item in reversed(batch[idx:]):
+                        self._rollback_allocated_block(
+                            rollback_item.block,
+                            block_table,
+                            len(rollback_item.block_tokens),
+                        )
+                    return False
+
+                if split_gdn_layout:
+                    if item.is_exact_split_block:
+                        checkpoint_committed = (
+                            not item.is_exact_terminal
+                            or self._commit_exact_split_gdn_checkpoint(
+                                request_id,
+                                item.block_boundary_tc,
+                                item.block.block_hash,
+                                cache_data,
+                                layer_cache_types,
+                                layer_meta_states,
+                            )
+                        )
+                    else:
+                        checkpoint_committed = self._commit_split_gdn_checkpoint(
+                            boundary_snapshots,
+                            item.block_boundary_tc,
+                            item.block.block_hash,
+                            layer_cache_types,
+                            layer_meta_states,
+                        )
+                    if not checkpoint_committed:
+                        logger.warning(
+                            "Rejecting split-GDN placeholder block %s "
+                            "because its recurrent checkpoint was not "
+                            "committed",
+                            item.block.block_id,
+                        )
+                        _discard_ssd_block(item.block)
+                        for trailing_idx in range(idx + 1, len(batch)):
+                            if trailing_idx < len(saved_flags) and saved_flags[trailing_idx]:
+                                _discard_ssd_block(batch[trailing_idx].block)
+                        for rollback_item in reversed(batch[idx:]):
+                            self._rollback_allocated_block(
+                                rollback_item.block,
+                                block_table,
+                                len(rollback_item.block_tokens),
+                            )
+                        return False
+
+                blocks_saved_to_ssd += 1
+                if item.is_last_block:
+                    tip_block_saved = True
+                if item.is_tail_terminal:
+                    self.paged_cache.register_tail_block(
+                        item.parent_hash,
+                        item.block.block_hash,
+                        len(item.block_tokens),
+                        shared=_store_shared_tail,
+                    )
+                    self._tail_hashes.add(item.block.block_hash)
+                    if len(self._tail_hashes) > _TIP_LINEAGE_MAX_ENTRIES:
+                        self._tail_hashes.clear()
+                    self._tail_blocks_stored += 1
+                    tail_in_table = True
+                logger.debug(
+                    f"Saved block {item.block.block_id} to tiered cache: "
+                    f"tokens [{item.global_start}:{item.global_end}], "
+                    f"{len(item.block_kv_data)} layers"
+                )
+            return True
 
         for i in range(num_new_blocks):
             start_idx = i * self.block_size
@@ -1234,6 +1409,7 @@ class BlockAwarePrefixCache(CacheManager):
                     num_new_blocks,
                     global_end,
                 )
+                _flush_pending_saves()
                 break
 
             # PoolingCache boundary snapshots form an absolute-range delta
@@ -1255,6 +1431,7 @@ class BlockAwarePrefixCache(CacheManager):
                     global_start,
                     global_end,
                 )
+                _flush_pending_saves()
                 break
 
             if (
@@ -1270,6 +1447,7 @@ class BlockAwarePrefixCache(CacheManager):
                     request_id,
                     global_start,
                 )
+                _flush_pending_saves()
                 break
 
             # Compute parent hash for chain-based lookup
@@ -1303,6 +1481,13 @@ class BlockAwarePrefixCache(CacheManager):
                     extra_key_ranges=extra_key_ranges,
                 )
 
+            block_hash = compute_block_hash(
+                parent_hash,
+                block_tokens,
+                extra_keys=block_extra_keys,
+                model_name=self.paged_cache.model_name,
+            )
+
             # Check if this block already exists (deduplication)
             if (len(block_tokens) == self.block_size or is_tail_terminal) and not (
                 is_exact_terminal or is_exact_split_block
@@ -1311,6 +1496,7 @@ class BlockAwarePrefixCache(CacheManager):
                     block_tokens,
                     parent_hash,
                     extra_keys=block_extra_keys,
+                    block_hash=block_hash,
                 )
                 if (
                     stores_affine
@@ -1329,14 +1515,12 @@ class BlockAwarePrefixCache(CacheManager):
                     # pin it against the locally computed chain hash.
                     existing_block = self.paged_cache.acquire_cached_block(
                         existing_block.block_id,
-                        compute_block_hash(
-                            parent_hash,
-                            block_tokens,
-                            extra_keys=block_extra_keys,
-                            model_name=self.paged_cache.model_name,
-                        ),
+                        block_hash,
                     )
                 if existing_block:
+                    if pending_saves and not _flush_pending_saves():
+                        self.paged_cache.release_for_eviction([existing_block.block_id])
+                        break
                     if split_gdn_layout and not self._has_split_gdn_checkpoint(
                         existing_block.block_hash, layer_cache_types
                     ):
@@ -1422,6 +1606,7 @@ class BlockAwarePrefixCache(CacheManager):
                 block = self.paged_cache.allocate_block()
                 if not block:
                     logger.warning(f"Cannot allocate block for {request_id}")
+                    _flush_pending_saves()
                     break
 
             # Set block metadata
@@ -1429,13 +1614,7 @@ class BlockAwarePrefixCache(CacheManager):
             block_table.block_ids.append(block.block_id)
             block_table.num_tokens += len(block_tokens)
 
-            # Compute chain hash for this block
-            block.block_hash = compute_block_hash(
-                parent_hash,
-                block_tokens,
-                extra_keys=block_extra_keys,
-                model_name=self.paged_cache.model_name,
-            )
+            block.block_hash = block_hash
 
             # Split-GDN exact-prefix blocks use a separate hash domain and are
             # reachable only through fetch_exact_prefix(). Full-attention
@@ -1447,7 +1626,11 @@ class BlockAwarePrefixCache(CacheManager):
                 and not is_exact_split_block
             ):
                 self.paged_cache.register_block_hash(
-                    block, block_tokens, parent_hash, extra_keys=block_extra_keys
+                    block,
+                    block_tokens,
+                    parent_hash,
+                    extra_keys=block_extra_keys,
+                    block_hash=block_hash,
                 )
             elif (
                 is_exact_terminal or is_exact_split_block or is_tail_terminal
@@ -1459,7 +1642,8 @@ class BlockAwarePrefixCache(CacheManager):
 
             # Extract tensor slice and save to paged SSD
             if is_tensor_data and HAS_MLX and self.paged_ssd_cache is not None:
-                cache_seq_len = self._get_cache_seq_len(cache_data)
+                if cache_seq_len is None:
+                    cache_seq_len = self._get_cache_seq_len(cache_data)
 
                 # Determine whether extracted cache_data uses:
                 # - global indices (full sequence cache, includes reused prefix), or
@@ -1528,6 +1712,7 @@ class BlockAwarePrefixCache(CacheManager):
                     self._rollback_allocated_block(
                         block, block_table, len(block_tokens)
                     )
+                    _flush_pending_saves()
                     break
 
                 block_kv_data = self._extract_block_tensor_slice(
@@ -1555,6 +1740,7 @@ class BlockAwarePrefixCache(CacheManager):
                     self._rollback_allocated_block(
                         block, block_table, len(block_tokens)
                     )
+                    _flush_pending_saves()
                     break
 
                 if block_kv_data and block.block_hash:
@@ -1587,109 +1773,25 @@ class BlockAwarePrefixCache(CacheManager):
                                 per_block.append(layer_meta_states[lidx])
                         block_meta = per_block
 
-                    # Save to paged SSD via PagedSSDCacheManager with cache type info
-                    saved = self.paged_ssd_cache.save_block(
-                        block_hash=block.block_hash,
-                        cache_data=block_kv_data,
-                        token_count=block.token_count,
-                        model_name=self.paged_cache.model_name,
-                        layer_cache_types=layer_cache_types,
-                        layer_meta_states=block_meta,
-                        hot_cache_write_back=hot_cache_write_back,
-                        replace_existing=False,
-                        parent_hash=parent_hash,
-                        tail_terminal=is_tail_terminal,
+                    pending_saves.append(
+                        _PendingSSDSave(
+                            block=block,
+                            block_tokens=block_tokens,
+                            parent_hash=parent_hash,
+                            global_start=global_start,
+                            global_end=global_end,
+                            block_boundary_tc=block_boundary_tc,
+                            is_last_block=is_last_block,
+                            is_exact_split_block=is_exact_split_block,
+                            is_exact_terminal=is_exact_terminal,
+                            is_tail_terminal=is_tail_terminal,
+                            block_kv_data=block_kv_data,
+                            block_meta=block_meta,
+                        )
                     )
-                    if saved:
-                        if split_gdn_layout:
-                            if is_exact_split_block:
-                                checkpoint_committed = (
-                                    not is_exact_terminal
-                                    or self._commit_exact_split_gdn_checkpoint(
-                                        request_id,
-                                        block_boundary_tc,
-                                        block.block_hash,
-                                        cache_data,
-                                        layer_cache_types,
-                                        layer_meta_states,
-                                    )
-                                )
-                            else:
-                                checkpoint_committed = (
-                                    self._commit_split_gdn_checkpoint(
-                                        boundary_snapshots,
-                                        block_boundary_tc,
-                                        block.block_hash,
-                                        layer_cache_types,
-                                        layer_meta_states,
-                                    )
-                                )
-                            if not checkpoint_committed:
-                                logger.warning(
-                                    "Rejecting split-GDN placeholder block %s "
-                                    "because its recurrent checkpoint was not "
-                                    "committed",
-                                    block.block_id,
-                                )
-                                block_removed = False
-                                delete_block = getattr(
-                                    self.paged_ssd_cache, "delete_block", None
-                                )
-                                if callable(delete_block):
-                                    try:
-                                        block_removed = bool(
-                                            delete_block(block.block_hash)
-                                        )
-                                    except Exception:
-                                        logger.exception(
-                                            "Failed to delete rejected split-GDN "
-                                            "block %s",
-                                            block.block_id,
-                                        )
-                                if not block_removed:
-                                    forget_block = getattr(
-                                        self.paged_ssd_cache, "forget_block", None
-                                    )
-                                    if callable(forget_block):
-                                        try:
-                                            forget_block(block.block_hash)
-                                        except Exception:
-                                            logger.exception(
-                                                "Failed to forget rejected split-GDN "
-                                                "block %s",
-                                                block.block_id,
-                                            )
-                                self._rollback_allocated_block(
-                                    block, block_table, len(block_tokens)
-                                )
-                                break
-                        blocks_saved_to_ssd += 1
-                        if is_last_block:
-                            tip_block_saved = True
-                        if is_tail_terminal:
-                            self.paged_cache.register_tail_block(
-                                parent_hash,
-                                block.block_hash,
-                                len(block_tokens),
-                                shared=_store_shared_tail,
-                            )
-                            self._tail_hashes.add(block.block_hash)
-                            if len(self._tail_hashes) > _TIP_LINEAGE_MAX_ENTRIES:
-                                self._tail_hashes.clear()
-                            self._tail_blocks_stored += 1
-                            tail_in_table = True
-                        logger.debug(
-                            f"Saved block {block.block_id} to tiered cache: "
-                            f"tokens [{global_start}:{global_end}], {len(block_kv_data)} layers"
-                        )
-                    else:
-                        logger.warning(
-                            f"Failed to save block {block.block_id} to tiered cache"
-                        )
-                        self._rollback_allocated_block(
-                            block, block_table, len(block_tokens)
-                        )
-                        break
+                    if not use_batched_save or len(pending_saves) >= _STORE_SAVE_CHUNK_SIZE:
+                        if not _flush_pending_saves():
+                            break
                 else:
                     logger.debug(
                         f"Failed to extract tensor slice [{global_start}:{global_end}], "
@@ -1698,7 +1800,11 @@ class BlockAwarePrefixCache(CacheManager):
                     self._rollback_allocated_block(
                         block, block_table, len(block_tokens)
                     )
+                    _flush_pending_saves()
                     break
+
+        if pending_saves:
+            _flush_pending_saves()
 
         # Supersede-on-extend: every store of a growing conversation writes one
         # heavy tip block. On rotating (sliding-window) models it carries the
@@ -2118,7 +2224,7 @@ class BlockAwarePrefixCache(CacheManager):
             "MiniMaxM3BatchKVCache",
         }
         max_seq_len = 0
-        for layer_idx, layer_state in enumerate(cache_data):
+        for layer_state in cache_data:
             try:
                 if "state" not in layer_state:
                     continue

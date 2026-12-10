@@ -53,7 +53,6 @@ logger = logging.getLogger(__name__)
 # Check for MLX
 try:
     import mlx.core as mx
-    from mlx.utils import tree_flatten, tree_unflatten
 
     HAS_MLX = True
 except ImportError:
@@ -1053,6 +1052,32 @@ def _extract_tensors_bytes_batch(
     }
 
 
+def _extract_tensors_bytes_multi_block(
+    blocks_arrays: list[dict[str, Any]],
+) -> list[dict[str, tuple[bytes, str, list[int]]]]:
+    """Batch-materialize arrays across multiple blocks in one mx.eval call."""
+    per_block_prepared: list[list[tuple[str, Any, str, list[int]]]] = []
+    to_eval: list[Any] = []
+    for arrays in blocks_arrays:
+        prepared: list[tuple[str, Any, str, list[int]]] = []
+        for name, arr in arrays.items():
+            dtype_str = _MX_TO_ST_DTYPE[arr.dtype]
+            shape = list(arr.shape)
+            buf_arr = arr.view(mx.uint16) if arr.dtype == mx.bfloat16 else arr
+            prepared.append((name, buf_arr, dtype_str, shape))
+            to_eval.append(buf_arr)
+        per_block_prepared.append(prepared)
+    if to_eval:
+        mx.eval(*to_eval)
+    return [
+        {
+            name: (bytes(memoryview(buf_arr)), dtype_str, shape)
+            for name, buf_arr, dtype_str, shape in prepared
+        }
+        for prepared in per_block_prepared
+    ]
+
+
 def _restore_tensor_from_bytes(
     raw: bytes, dtype_str: str, shape: list[int]
 ) -> mx.array:
@@ -2000,6 +2025,7 @@ class PagedSSDCacheManager(CacheManager):
         # ``adopt_layer_signature_if_unset``) resets this so the new
         # signature triggers its own one-shot sweep.
         self._signature_sweep_completed = False
+        self._layer_cache_types_json_cache: dict[tuple[str, ...], str] = {}
         self._lock = threading.RLock()
 
         # Disk usage cache for dynamic effective max size (30s TTL)
@@ -3565,7 +3591,18 @@ class PagedSSDCacheManager(CacheManager):
                 # writer thread blocks waiting for more work.
                 item = block_hash = entry = None
 
-    def save_block(
+    def _serialize_layer_cache_types(self, layer_cache_types: list[str]) -> str:
+        key = tuple(layer_cache_types)
+        cached = self._layer_cache_types_json_cache.get(key)
+        if cached is not None:
+            return cached
+        serialized = json.dumps(layer_cache_types)
+        if len(self._layer_cache_types_json_cache) >= 64:
+            self._layer_cache_types_json_cache.clear()
+        self._layer_cache_types_json_cache[key] = serialized
+        return serialized
+
+    def _prepare_block_for_save(
         self,
         block_hash: bytes,
         cache_data: list[Any],
@@ -3577,40 +3614,10 @@ class PagedSSDCacheManager(CacheManager):
         replace_existing: bool = False,
         parent_hash: bytes | None = None,
         tail_terminal: bool = False,
-    ) -> bool:
-        """
-        Save a KV cache block to SSD storage (non-blocking).
-
-        Data is enqueued for background writing. The block is immediately
-        available for reads via the in-memory pending-writes buffer.
-
-        Args:
-            block_hash: Content hash for the block.
-            cache_data: List of per-layer data. Each element is either:
-                - (keys, values) tuple for standard caches (KVCache, etc.)
-                - ('__cache_list__', sub_tensors) marker tuple for CacheList layers,
-                  where sub_tensors is List[Tuple[keys, values]] per sub-cache.
-            token_count: Number of tokens in the block.
-            model_name: Model name for cache isolation between different models.
-            layer_cache_types: Optional list of cache type names per layer
-                (e.g., ["KVCache", "ArraysCache", "KVCache", "CacheList"]).
-            layer_meta_states: Optional list of meta_state tuples per layer
-                for reconstruction (e.g., [(offset,), (keep, max_size, offset, _idx)]).
-            hot_cache_write_back: When False in SSD-backed hot-cache mode, enqueue
-                through the SSD writer path instead of retaining a hot-cache copy.
-            replace_existing: Rebuild and atomically replace an existing payload
-                for the same content hash. This is reserved for promoting a
-                non-sliceable prefix-cache placeholder into a valid boundary
-                snapshot; normal deduplicated saves must leave it False.
-            parent_hash: Chain hash of the preceding block, if any.
-            tail_terminal: True for a short terminal block, re-indexed by parent.
-
-        Returns:
-            True if enqueued successfully, False otherwise.
-        """
+    ) -> tuple[str, dict[str, Any] | None]:
         if not HAS_MLX:
             logger.error("MLX not available, cannot save block")
-            return False
+            return "error", None
 
         layer_cache_types = _storage_layer_cache_types(layer_cache_types)
 
@@ -3656,13 +3663,13 @@ class PagedSSDCacheManager(CacheManager):
                 )
             ) or (affine_scheme and not affine_marker):
                 logger.warning("Affine layer %d: class/payload mismatch", i)
-                return False
+                return "error", None
             if affine_marker:
                 try:
                     _validate_affine_meta(meta, affine_marker[2:-2])
                 except (TypeError, ValueError, IndexError):
                     logger.warning("Affine layer %d: invalid metadata", i)
-                    return False
+                    return "error", None
 
         # First save call after a model load is the canonical source for
         # the live layer-cache signature (post-TurboQuant / post-MTP). If
@@ -3685,7 +3692,7 @@ class PagedSSDCacheManager(CacheManager):
         ):
             self._index.touch(block_hash)
             self._stats["hits"] += 1
-            return True
+            return "hit", None
         if indexed_metadata is not None:
             reason = (
                 self.signature_mismatch_reason(indexed_metadata.cache_signature)
@@ -3724,24 +3731,22 @@ class PagedSSDCacheManager(CacheManager):
         if hot_entry is not None and not replace_existing:
             if hot_cache_write_back or self._hot_cache_only:
                 self._stats["hits"] += 1
-                return True
+                return "hit", None
             if not hot_entry.get("dirty", True):
                 self._stats["hits"] += 1
-                return True
+                return "hit", None
             # Pressure write-through for an already-dirty hot-cache entry:
             # use the same pending-buffer / SSD-writer path as hot-cache
             # eviction, then drop the long-lived hot-cache reference.
             if self._enqueue_ssd_write(block_hash, hot_entry):
                 self._hot_cache_remove(block_hash)
                 self._stats["hits"] += 1
-                return True
-            return False
+                return "hit", None
+            return "error", None
 
-        self._wait_for_pending_write_slot()
         file_path = self._get_file_path(block_hash)
 
         try:
-
             # Prepare arrays for safetensors. Three layer_data shapes are
             # accepted:
             # - ``('__nstate__', class_name, [elem0, elem1, ...])`` — V3
@@ -3827,7 +3832,7 @@ class PagedSSDCacheManager(CacheManager):
                                 f"Unsupported sub_tensor format at layer {i} "
                                 f"sub {j}: {type(sub_tensor).__name__}"
                             )
-                            return False
+                            return "error", None
                 elif (
                     isinstance(layer_data, tuple)
                     and len(layer_data) == 2
@@ -3868,7 +3873,7 @@ class PagedSSDCacheManager(CacheManager):
                             f"Unsupported layer_data format at layer {i}: "
                             f"{type(layer_data).__name__}"
                         )
-                        return False
+                        return "error", None
                     _store_nstate_elements(f"layer_{i}", list(layer_data))
 
             block_size = self._expected_block_size or token_count
@@ -3921,7 +3926,9 @@ class PagedSSDCacheManager(CacheManager):
 
             # Add cache type information if provided
             if layer_cache_types:
-                metadata["layer_cache_types"] = json.dumps(layer_cache_types)
+                metadata["layer_cache_types"] = self._serialize_layer_cache_types(
+                    layer_cache_types
+                )
             if layer_meta_states:
                 clamped_meta_states = _clamp_rotating_meta_states(
                     cache_data, layer_cache_types, layer_meta_states
@@ -3933,155 +3940,325 @@ class PagedSSDCacheManager(CacheManager):
             # Merge CacheList sub_count metadata
             metadata.update(cache_list_meta)
 
-            # Last-mile materialization happens in _extract_tensor_bytes.
-            # scheduler._cleanup_finished still pre-dispatches real KV arrays,
-            # but store_cache creates additional lazy slices, clones, and
-            # placeholders here after that collection step. Evaluate those
-            # derived arrays before memoryview() so the buffer protocol never
-            # becomes the first MLX eval site on the store-cache worker thread.
-            # Race history: #978/#1040/#1106/#1437/#1558.
-            tensors_raw = _extract_tensors_bytes_batch(arrays)
-
-            # Estimate file size: raw tensor bytes + safetensors header.
-            # The header is JSON-encoded per tensor (name + dtype + shape +
-            # data_offsets, typically ~85 bytes) plus an 8-byte length prefix
-            # and the user metadata block. Compute the metadata-JSON length
-            # exactly (large `layer_meta_states` JSON on deep-layer models
-            # can exceed a fixed 1 KiB constant) and keep 128 B/tensor as an
-            # upper bound on the per-tensor header. The 256 B margin covers
-            # the JSON separators / `__metadata__` key envelope safetensors
-            # adds at write time.
-            try:
-                metadata_json_len = len(json.dumps(metadata).encode("utf-8"))
-            except (TypeError, ValueError):
-                metadata_json_len = 1024
-            header_overhead = metadata_json_len + 256 + 128 * len(tensors_raw)
-            estimated_size = (
-                sum(len(raw) for raw, _, _ in tensors_raw.values()) + header_overhead
-            )
-
-            now = time.time()
-            block_metadata = PagedSSDBlockMetadata(
-                block_hash=block_hash,
-                file_path=file_path,
-                file_size=estimated_size,
-                token_count=token_count,
-                created_at=now,
-                last_access=now,
-                num_layers=len(cache_data),
-                model_name=model_name,
-                block_size=block_size,
-                cache_signature=cache_signature,
-                layer_cache_types=layer_cache_types,
-                layer_meta_states=layer_meta_states,
-                parent_hash=parent_hash,
-                tail_terminal=tail_terminal,
-            )
-
-            # Store in hot cache (or temporary buffer) for immediate read-back.
-            # Uses raw bytes (not mx.array objects) so Metal GPU memory can be
-            # released as soon as the inference thread is done with the arrays.
-            # NOTE: _promote_to_hot_cache() stores mx.array objects directly
-            # because those are freshly loaded from SSD (not active inference),
-            # so they don't tie up Metal allocations from the inference pipeline.
-            # Storing live inference arrays here would accumulate GPU memory
-            # under a large hot cache and cause kernel panics (IOGPUMemory underflow).
-            cache_entry = {
-                "tensors_raw": tensors_raw,
-                "file_metadata": metadata,
+            return "ready", {
+                "block_hash": block_hash,
+                "file_path": file_path,
+                "arrays": arrays,
+                "metadata": metadata,
                 "num_layers": len(cache_data),
+                "token_count": token_count,
+                "model_name": model_name,
+                "block_size": block_size,
+                "cache_signature": cache_signature,
                 "layer_cache_types": layer_cache_types,
-                "block_metadata": block_metadata,
-                "dirty": True,
+                "layer_meta_states": layer_meta_states,
+                "hot_cache_write_back": hot_cache_write_back,
+                "parent_hash": parent_hash,
+                "tail_terminal": tail_terminal,
             }
+        except Exception as e:
+            logger.error(f"Failed to prepare block for SSD cache: {e}")
+            self._stats["errors"] += 1
+            return "error", None
 
-            if self._hot_cache_enabled and (
-                hot_cache_write_back or self._hot_cache_only
-            ):
-                # Write-back mode: store only in hot cache, no SSD index entry.
-                # SSD index entry is created later when block is evicted or
-                # flushed to SSD (in _enqueue_ssd_write).
-                self._hot_cache_put(block_hash, cache_entry)
-                if self._hot_cache_write_through and not self._hot_cache_only:
-                    # Write-through mode: also persist to SSD immediately so a
-                    # crash or force-quit loses nothing. The block stays in the
-                    # hot cache for RAM-speed reads; the background writer
-                    # marks the retained entry clean once the file commits, so
-                    # a later LRU eviction can simply drop it.
-                    self._enqueue_ssd_write(block_hash, cache_entry)
-                self._stats["saves"] += 1
-                return True
+    def _enqueue_prepared_block(
+        self,
+        prepared: dict[str, Any],
+        tensors_raw: dict[str, tuple[bytes, str, list[int]]],
+    ) -> bool:
+        self._wait_for_pending_write_slot()
+        block_hash = prepared["block_hash"]
+        file_path = prepared["file_path"]
+        metadata = prepared["metadata"]
+        num_layers = prepared["num_layers"]
+        token_count = prepared["token_count"]
+        model_name = prepared["model_name"]
+        block_size = prepared["block_size"]
+        cache_signature = prepared["cache_signature"]
+        layer_cache_types = prepared["layer_cache_types"]
+        layer_meta_states = prepared["layer_meta_states"]
+        hot_cache_write_back = prepared["hot_cache_write_back"]
+        parent_hash = prepared["parent_hash"]
+        tail_terminal = prepared["tail_terminal"]
 
-            if self._hot_cache_only:
-                # Hot cache disabled but hot_cache_only set: block is not retained.
-                return False
+        # Estimate file size: raw tensor bytes + safetensors header.
+        # The header is JSON-encoded per tensor (name + dtype + shape +
+        # data_offsets, typically ~85 bytes) plus an 8-byte length prefix
+        # and the user metadata block. Compute the metadata-JSON length
+        # exactly (large `layer_meta_states` JSON on deep-layer models
+        # can exceed a fixed 1 KiB constant) and keep 128 B/tensor as an
+        # upper bound on the per-tensor header. The 256 B margin covers
+        # the JSON separators / `__metadata__` key envelope safetensors
+        # adds at write time.
+        try:
+            metadata_json_len = len(json.dumps(metadata).encode("utf-8"))
+        except (TypeError, ValueError):
+            metadata_json_len = 1024
+        header_overhead = metadata_json_len + 256 + 128 * len(tensors_raw)
+        estimated_size = (
+            sum(len(raw) for raw, _, _ in tensors_raw.values()) + header_overhead
+        )
 
-            if self._hot_cache_enabled and not hot_cache_write_back:
-                # Pressure write-through: keep the dirty-block durability path
-                # but avoid retaining this block as a hot-cache entry.
-                ok = self._enqueue_ssd_write(block_hash, cache_entry)
-                if ok:
-                    self._stats["saves"] += 1
-                    logger.debug(
-                        f"Enqueued block for SSD write-through: "
-                        f"{block_hash.hex()[:16]}..., "
-                        f"size={format_bytes(estimated_size)}"
-                    )
-                return ok
+        now = time.time()
+        block_metadata = PagedSSDBlockMetadata(
+            block_hash=block_hash,
+            file_path=file_path,
+            file_size=estimated_size,
+            token_count=token_count,
+            created_at=now,
+            last_access=now,
+            num_layers=num_layers,
+            model_name=model_name,
+            block_size=block_size,
+            cache_signature=cache_signature,
+            layer_cache_types=layer_cache_types,
+            layer_meta_states=layer_meta_states,
+            parent_hash=parent_hash,
+            tail_terminal=tail_terminal,
+        )
 
-            # Evict LRU blocks to make room for the new block. Done here
-            # (post-tensor-build) so the actual block size is known and the
-            # cache doesn't oscillate around the configured limit.
-            self._enforce_size_limit_for_new_block(estimated_size)
+        # Store in hot cache (or temporary buffer) for immediate read-back.
+        # Uses raw bytes (not mx.array objects) so Metal GPU memory can be
+        # released as soon as the inference thread is done with the arrays.
+        # NOTE: _promote_to_hot_cache() stores mx.array objects directly
+        # because those are freshly loaded from SSD (not active inference),
+        # so they don't tie up Metal allocations from the inference pipeline.
+        # Storing live inference arrays here would accumulate GPU memory
+        # under a large hot cache and cause kernel panics (IOGPUMemory underflow).
+        cache_entry = {
+            "tensors_raw": tensors_raw,
+            "file_metadata": metadata,
+            "num_layers": num_layers,
+            "layer_cache_types": layer_cache_types,
+            "block_metadata": block_metadata,
+            "dirty": True,
+        }
 
-            # SSD path: add to index for SSD file tracking
-            self._index.add(block_metadata)
-
-            # Hot cache disabled: use temporary buffer + immediate SSD write
-            cache_entry["staging"] = True
-            with self._hot_cache_lock:
-                self._hot_cache[block_hash] = cache_entry
-
-            # Track pending write
-            with self._pending_write_hashes_lock:
-                self._pending_write_hashes.add(block_hash)
-                self._pending_write_buffers[block_hash] = cache_entry
-
-            # Enqueue full file write for background thread. Wait on Full so
-            # transient bursts (faster than the writer can drain) don't
-            # immediately punch holes in the cache chain.
-            try:
-                with self._persistence_io():
-                    self._write_queue.put(
-                        (block_hash, cache_entry),
-                        timeout=_PENDING_WRITE_PUT_TIMEOUT_SECONDS,
-                    )
-            except queue.Full:
-                self._stats["ssd_inline_write_fallbacks"] += 1
-                logger.warning(
-                    f"SSD cache write queue saturated (cap={self._max_pending_writes}); "
-                    f"writing {block_hash.hex()[:16]} inline"
-                )
-                ok = self._write_block_file(
-                    block_hash, cache_entry, source="inline-fallback"
-                )
-                self._finish_write(block_hash, cache_entry, ok)
-                if not ok:
-                    return False
-                self._stats["saves"] += 1
-                return True
-
+        if self._hot_cache_enabled and (
+            hot_cache_write_back or self._hot_cache_only
+        ):
+            # Write-back mode: store only in hot cache, no SSD index entry.
+            # SSD index entry is created later when block is evicted or
+            # flushed to SSD (in _enqueue_ssd_write).
+            self._hot_cache_put(block_hash, cache_entry)
+            if self._hot_cache_write_through and not self._hot_cache_only:
+                # Write-through mode: also persist to SSD immediately so a
+                # crash or force-quit loses nothing. The block stays in the
+                # hot cache for RAM-speed reads; the background writer
+                # marks the retained entry clean once the file commits, so
+                # a later LRU eviction can simply drop it.
+                self._enqueue_ssd_write(block_hash, cache_entry)
             self._stats["saves"] += 1
-            logger.debug(
-                f"Enqueued block for SSD cache write: {block_hash.hex()[:16]}..., "
-                f"size={format_bytes(estimated_size)}"
-            )
             return True
 
+        if self._hot_cache_only:
+            # Hot cache disabled but hot_cache_only set: block is not retained.
+            return False
+
+        if self._hot_cache_enabled and not hot_cache_write_back:
+            # Pressure write-through: keep the dirty-block durability path
+            # but avoid retaining this block as a hot-cache entry.
+            ok = self._enqueue_ssd_write(block_hash, cache_entry)
+            if ok:
+                self._stats["saves"] += 1
+                logger.debug(
+                    f"Enqueued block for SSD write-through: "
+                    f"{block_hash.hex()[:16]}..., "
+                    f"size={format_bytes(estimated_size)}"
+                )
+            return ok
+
+        # Evict LRU blocks to make room for the new block. Done here
+        # (post-tensor-build) so the actual block size is known and the
+        # cache doesn't oscillate around the configured limit.
+        self._enforce_size_limit_for_new_block(estimated_size)
+
+        # SSD path: add to index for SSD file tracking
+        self._index.add(block_metadata)
+
+        # Hot cache disabled: use temporary buffer + immediate SSD write
+        cache_entry["staging"] = True
+        with self._hot_cache_lock:
+            self._hot_cache[block_hash] = cache_entry
+
+        # Track pending write
+        with self._pending_write_hashes_lock:
+            self._pending_write_hashes.add(block_hash)
+            self._pending_write_buffers[block_hash] = cache_entry
+
+        # Enqueue full file write for background thread. Wait on Full so
+        # transient bursts (faster than the writer can drain) don't
+        # immediately punch holes in the cache chain.
+        try:
+            with self._persistence_io():
+                self._write_queue.put(
+                    (block_hash, cache_entry),
+                    timeout=_PENDING_WRITE_PUT_TIMEOUT_SECONDS,
+                )
+        except queue.Full:
+            self._stats["ssd_inline_write_fallbacks"] += 1
+            logger.warning(
+                f"SSD cache write queue saturated (cap={self._max_pending_writes}); "
+                f"writing {block_hash.hex()[:16]} inline"
+            )
+            ok = self._write_block_file(
+                block_hash, cache_entry, source="inline-fallback"
+            )
+            self._finish_write(block_hash, cache_entry, ok)
+            if not ok:
+                return False
+            self._stats["saves"] += 1
+            return True
+
+        self._stats["saves"] += 1
+        logger.debug(
+            f"Enqueued block for SSD cache write: {block_hash.hex()[:16]}..., "
+            f"size={format_bytes(estimated_size)}"
+        )
+        return True
+
+    def save_block(
+        self,
+        block_hash: bytes,
+        cache_data: list[Any],
+        token_count: int,
+        model_name: str = "",
+        layer_cache_types: list[str] | None = None,
+        layer_meta_states: list[tuple] | None = None,
+        hot_cache_write_back: bool = True,
+        replace_existing: bool = False,
+        parent_hash: bytes | None = None,
+        tail_terminal: bool = False,
+    ) -> bool:
+        """
+        Save a KV cache block to SSD storage (non-blocking).
+
+        Data is enqueued for background writing. The block is immediately
+        available for reads via the in-memory pending-writes buffer.
+
+        Args:
+            block_hash: Content hash for the block.
+            cache_data: List of per-layer data. Each element is either:
+                - (keys, values) tuple for standard caches (KVCache, etc.)
+                - ('__cache_list__', sub_tensors) marker tuple for CacheList layers,
+                  where sub_tensors is List[Tuple[keys, values]] per sub-cache.
+            token_count: Number of tokens in the block.
+            model_name: Model name for cache isolation between different models.
+            layer_cache_types: Optional list of cache type names per layer
+                (e.g., ["KVCache", "ArraysCache", "KVCache", "CacheList"]).
+            layer_meta_states: Optional list of meta_state tuples per layer
+                for reconstruction (e.g., [(offset,), (keep, max_size, offset, _idx)]).
+            hot_cache_write_back: When False in SSD-backed hot-cache mode, enqueue
+                through the SSD writer path instead of retaining a hot-cache copy.
+            replace_existing: Rebuild and atomically replace an existing payload
+                for the same content hash. This is reserved for promoting a
+                non-sliceable prefix-cache placeholder into a valid boundary
+                snapshot; normal deduplicated saves must leave it False.
+            parent_hash: Chain hash of the preceding block, if any.
+            tail_terminal: True for a short terminal block, re-indexed by parent.
+
+        Returns:
+            True if enqueued successfully, False otherwise.
+        """
+        status, prepared = self._prepare_block_for_save(
+            block_hash=block_hash,
+            cache_data=cache_data,
+            token_count=token_count,
+            model_name=model_name,
+            layer_cache_types=layer_cache_types,
+            layer_meta_states=layer_meta_states,
+            hot_cache_write_back=hot_cache_write_back,
+            replace_existing=replace_existing,
+            parent_hash=parent_hash,
+            tail_terminal=tail_terminal,
+        )
+        if status == "hit":
+            return True
+        if status != "ready" or prepared is None:
+            return False
+
+        try:
+            # Last-mile materialization happens before memoryview() so the
+            # buffer protocol never becomes an implicit MLX eval on the
+            # store-cache worker thread. Race history: #978/#1040/#1106/#1437/#1558.
+            tensors_raw = _extract_tensors_bytes_batch(prepared["arrays"])
+            return self._enqueue_prepared_block(prepared, tensors_raw)
         except Exception as e:
             logger.error(f"Failed to prepare block for SSD cache: {e}")
             self._stats["errors"] += 1
             return False
+
+    def save_blocks(
+        self,
+        blocks: list[dict[str, Any]],
+        chunk_size: int = 16,
+        stop_on_error: bool = False,
+    ) -> list[bool]:
+        """Save multiple KV cache blocks with one batched mx.eval per chunk.
+
+        Args:
+            blocks: Sequence of keyword-argument dicts matching save_block().
+            chunk_size: Maximum number of blocks evaluated per mx.eval call.
+            stop_on_error: When True, stop preparing and enqueuing at the first
+                failed block so trailing blocks are not written.
+
+        Returns:
+            List of per-block boolean save results aligned with blocks.
+        """
+        if not blocks:
+            return []
+        if not HAS_MLX:
+            logger.error("MLX not available, cannot save blocks")
+            return [False] * len(blocks)
+
+        chunk_size = max(1, int(chunk_size))
+        results = [False] * len(blocks)
+
+        for chunk_start in range(0, len(blocks), chunk_size):
+            chunk = blocks[chunk_start : chunk_start + chunk_size]
+            ready_items: list[tuple[int, dict[str, Any]]] = []
+            prep_failed = False
+
+            for offset, block_spec in enumerate(chunk):
+                idx = chunk_start + offset
+                status, prepared = self._prepare_block_for_save(**block_spec)
+                if status == "hit":
+                    results[idx] = True
+                elif status == "ready" and prepared is not None:
+                    ready_items.append((idx, prepared))
+                else:
+                    results[idx] = False
+                    if stop_on_error:
+                        prep_failed = True
+                        break
+
+            if ready_items:
+                try:
+                    tensors_raw_list = _extract_tensors_bytes_multi_block(
+                        [prepared["arrays"] for _, prepared in ready_items]
+                    )
+                except Exception as e:
+                    logger.error(f"Failed to materialize block batch for SSD cache: {e}")
+                    self._stats["errors"] += 1
+                    if stop_on_error:
+                        return results
+                    continue
+
+                for (idx, prepared), tensors_raw in zip(ready_items, tensors_raw_list):
+                    try:
+                        ok = self._enqueue_prepared_block(prepared, tensors_raw)
+                    except Exception as e:
+                        logger.error(f"Failed to enqueue block for SSD cache: {e}")
+                        self._stats["errors"] += 1
+                        ok = False
+                    results[idx] = ok
+                    if not ok and stop_on_error:
+                        return results
+
+            if prep_failed and stop_on_error:
+                return results
+
+        return results
 
     def _reconstruct_cache_data(
         self,

@@ -11,7 +11,7 @@
 .border-green-200 { border-color: var(--success-bd-200, var(--success-line)); }
 .text-green-400 { color: var(--success-fg-400, rgb(var(--palette-green-400))); }
 .text-green-500 { color: var(--success-fg-500, rgb(var(--palette-green-500))); }
-.text-green-600 { color: var(--success-fg-600, rgb(var(--palette-green-600))); }
+.text-green-600 { color: var(--success-fg-600, rgb(var(--palette-green-700))); }
 .text-green-700 { color: var(--success-fg-700, rgb(var(--palette-green-700))); }
 .text-green-800 { color: var(--success-fg-800, rgb(var(--palette-green-800))); }
 .text-green-900 { color: var(--success-fg-900, rgb(var(--palette-green-900))); }
@@ -41,7 +41,7 @@
 .border-red-200 { border-color: var(--danger-bd-200, var(--danger-line)); }
 .border-red-300 { border-color: var(--danger-bd-300, rgb(var(--palette-red-300))); }
 .text-red-400 { color: var(--danger-fg-400, rgb(var(--palette-red-400))); }
-.text-red-500 { color: var(--danger-fg-500, rgb(var(--palette-red-500))); }
+.text-red-500 { color: var(--danger-fg-500, rgb(var(--palette-red-700))); }
 .text-red-600 { color: var(--danger-fg-600, rgb(var(--palette-red-600))); }
 .text-red-700 { color: var(--danger-fg-700, rgb(var(--palette-red-700))); }
 .text-red-800 { color: var(--danger-fg-800, rgb(var(--palette-red-800))); }
@@ -49,7 +49,7 @@
 .hover\:bg-red-100:hover { background-color: var(--danger-bg-100, rgb(var(--palette-red-100))); }
 .hover\:bg-red-600:hover { background-color: var(--danger-bg-600, rgb(var(--palette-red-600))); }
 .hover\:bg-red-700:hover { background-color: var(--danger-bg-700, rgb(var(--palette-red-700))); }
-.hover\:text-red-500:hover { color: var(--danger-fg-500, rgb(var(--palette-red-500))); }
+.hover\:text-red-500:hover { color: var(--danger-fg-500, rgb(var(--palette-red-700))); }
 
 .bg-blue-50 { background-color: var(--info-bg-50, var(--info-soft)); }
 .bg-blue-100 { background-color: var(--info-bg-100, rgb(var(--palette-blue-100))); }
