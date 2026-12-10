@@ -36,7 +36,7 @@ import logging
 import os
 import re
 from collections import Counter
-from functools import lru_cache
+from functools import cache
 from typing import Optional
 
 import mlx.core as mx
@@ -453,7 +453,7 @@ _SHARED_GATE_UP_SOURCE = (
 )
 
 
-@lru_cache(maxsize=None)
+@cache
 def _shared_gate_up_kernel():
     return mx.fast.metal_kernel(
         name="glm5_moe_shared_gate_up_swiglu",
@@ -615,7 +615,7 @@ def _source(body: str, **defines) -> str:
     return "\n".join(lines) + "\n" + body + "\n" + "\n".join(undef) + "\n"
 
 
-@lru_cache(maxsize=None)
+@cache
 def _gate_up_kernel(
     has_shared: bool,
     shared_wide: bool = False,
@@ -656,7 +656,7 @@ def _gate_up_kernel(
     )
 
 
-@lru_cache(maxsize=None)
+@cache
 def _down_kernel(
     has_shared: bool,
     add_shared_y: bool,
@@ -1134,7 +1134,7 @@ _HC_MIX1_SOURCE = r"""
 """
 
 
-@lru_cache(maxsize=None)
+@cache
 def _hc_mix1_kernel():
     return mx.fast.metal_kernel(
         name="glm5_hc_mix_rms_gemv_row",
@@ -1289,7 +1289,7 @@ _DSA_SCORES_SOURCE = r"""
 """
 
 
-@lru_cache(maxsize=None)
+@cache
 def _dsa_scores_kernel():
     return mx.fast.metal_kernel(
         name="glm5_dsa_decode_scores",
@@ -1484,7 +1484,7 @@ _DSA_SELECT_SOURCE = r"""
 """
 
 
-@lru_cache(maxsize=None)
+@cache
 def _dsa_select_kernel():
     return mx.fast.metal_kernel(
         name="glm5_dsa_select_topk",
@@ -1581,7 +1581,7 @@ _POOL_COMPRESS_SOURCE = r"""
 """
 
 
-@lru_cache(maxsize=None)
+@cache
 def _pool_compress_kernel():
     return mx.fast.metal_kernel(
         name="glm5_pool_compress",
@@ -1643,7 +1643,7 @@ _DSA_GATHER_SOURCE = r"""
 """
 
 
-@lru_cache(maxsize=None)
+@cache
 def _dsa_gather_kernel():
     return mx.fast.metal_kernel(
         name="glm5_dsa_gather_selected",
@@ -1754,7 +1754,7 @@ _DSA_DECODE_ATTN_SOURCE = r"""
 _DSA_DECODE_ATTN_ROWS = 8  # TK: selected rows per threadgroup
 
 
-@lru_cache(maxsize=None)
+@cache
 def _dsa_decode_attn_kernel():
     return mx.fast.metal_kernel(
         name="glm5_dsa_decode_attention_scores",
@@ -1990,7 +1990,7 @@ _DSA_ROWS_PV_SOURCE = r"""
 """
 
 
-@lru_cache(maxsize=None)
+@cache
 def _dsa_rows_scores_kernel(masked: bool):
     return mx.fast.metal_kernel(
         name="glm5_dsa_rows_scores" + ("_masked" if masked else ""),
@@ -2002,7 +2002,7 @@ def _dsa_rows_scores_kernel(masked: bool):
     )
 
 
-@lru_cache(maxsize=None)
+@cache
 def _dsa_rows_pv_kernel():
     return mx.fast.metal_kernel(
         name="glm5_dsa_rows_pv",
@@ -2391,7 +2391,7 @@ _KDA_SOURCE = r"""
 """
 
 
-@lru_cache(maxsize=None)
+@cache
 def _kda_kernel(
     has_conv_state: bool,
     has_state: bool,
@@ -2623,7 +2623,7 @@ _ROUTER_SELECT_SOURCE = r"""
 """
 
 
-@lru_cache(maxsize=None)
+@cache
 def _router_logits_kernel():
     return mx.fast.metal_kernel(
         name="glm5_router_logits_sigmoid",
@@ -2634,7 +2634,7 @@ def _router_logits_kernel():
     )
 
 
-@lru_cache(maxsize=None)
+@cache
 def _router_select_kernel():
     return mx.fast.metal_kernel(
         name="glm5_router_select",
@@ -2854,7 +2854,7 @@ def _atoi(text: str) -> int:
     return int(m.group(1)) if m else 0
 
 
-@lru_cache(maxsize=None)
+@cache
 def fused_decode_supported() -> bool:
     """True on gen-15+ GPUs (M3 and newer). From gen 15 MLX runs multi-row
     affine qmv as qmv_wide, which these kernels replay, and the 1024-thread
@@ -2865,7 +2865,7 @@ def fused_decode_supported() -> bool:
     return gen is not None and gen >= 15
 
 
-@lru_cache(maxsize=None)
+@cache
 def nax_relaxed_fp32_matmul() -> bool:
     """True when MLX runs fp32 GEMMs on NAX with relaxed (TF32) precision:
     NAX available and ``env::enable_tf32()`` (MLX_ENABLE_TF32, default 1).
@@ -2876,7 +2876,7 @@ def nax_relaxed_fp32_matmul() -> bool:
     return nax_available()
 
 
-@lru_cache(maxsize=None)
+@cache
 def hc_comb_product() -> Optional[str]:
     """How MLX runs the one-token fp32 comb product of the HC expand
     ([HC, HC] x [HC, D]): ``"nax"`` (relaxed matmul2d), ``"simd"`` (8x8
@@ -2889,7 +2889,7 @@ def hc_comb_product() -> Optional[str]:
     return None
 
 
-@lru_cache(maxsize=None)
+@cache
 def _hc_expand1_kernel(product: str):
     simd = product == "simd"
     return mx.fast.metal_kernel(
@@ -3256,7 +3256,7 @@ _HC_POST_SIMD_SOURCE = _HC_POST_PROLOGUE + r"""
 """
 
 
-@lru_cache(maxsize=None)
+@cache
 def _hc_pre_fused_kernel(deferred: bool):
     inputs = ["y", "mm", "post"] if deferred else ["x"]
     inputs += ["fn", "eps", "scale", "base", "norm_weight"]
@@ -3270,7 +3270,7 @@ def _hc_pre_fused_kernel(deferred: bool):
     )
 
 
-@lru_cache(maxsize=None)
+@cache
 def _hc_post_mm_kernel(product: str):
     simd = product == "simd"
     return mx.fast.metal_kernel(
@@ -3416,7 +3416,7 @@ _MH_QMV_SOURCE = r"""
 """
 
 
-@lru_cache(maxsize=None)
+@cache
 def _mh_qmv_kernel(fast: bool):
     return mx.fast.metal_kernel(
         name="glm5_mla_head_qmv" + ("_fast" if fast else "_block"),
@@ -3538,7 +3538,7 @@ _MULTI_QMV_SOURCE = r"""
 """
 
 
-@lru_cache(maxsize=None)
+@cache
 def _multi_qmv_kernel(n_parts: int, tokens: int):
     inputs = ["x"]
     for i in range(n_parts):
@@ -3699,7 +3699,7 @@ _ROWS_GEMV_SOURCE = r"""
 """
 
 
-@lru_cache(maxsize=None)
+@cache
 def _rows_gemv_kernel():
     return mx.fast.metal_kernel(
         name="glm5_rows_gemv",

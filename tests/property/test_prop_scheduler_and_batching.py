@@ -5,12 +5,13 @@ from __future__ import annotations
 
 import copy
 import math
+from types import SimpleNamespace
 
 import mlx.core as mx
 from hypothesis import assume, given, strategies as st
 from hypothesis.stateful import Bundle, RuleBasedStateMachine, invariant, rule
 
-from omlx.cache.paged_cache import PagedCacheManager
+from omlx.exceptions import PrefillMemoryExceededError, SchedulerQueueFullError
 from omlx.output_collector import RequestOutputCollector
 from omlx.prefill_boundaries import (
     clamp_prefill_chunk_to_boundary,
@@ -26,7 +27,14 @@ from omlx.request import (
     add_decode_mark,
     live_decode_rate,
 )
-from omlx.scheduler import _ReasoningAwareStopSequences, _StoreCacheGate, _ThinkTracker
+from omlx.scheduler import (
+    Scheduler,
+    SchedulerConfig,
+    _PrefillEvictionNeeded,
+    _ReasoningAwareStopSequences,
+    _StoreCacheGate,
+    _ThinkTracker,
+)
 from omlx.utils.sampling import seed_request_stream
 
 
@@ -374,85 +382,207 @@ TestPrefillTransientTrackerStateMachine = PrefillTransientTrackerStateMachine.Te
 # ---------------------------------------------------------------------------
 
 
+class _StubDetokenizer:
+    def __init__(self) -> None:
+        self.last_segment = ""
+
+    def reset(self) -> None:
+        self.last_segment = ""
+
+    def add_token(self, token: int) -> None:
+        self.last_segment = str(token)
+
+    def finalize(self) -> None:
+        self.last_segment = ""
+
+
+class _StubTokenizer:
+    eos_token_id = 2
+    eos_token_ids = {2}
+
+    def __init__(self) -> None:
+        self.detokenizer = _StubDetokenizer()
+
+    def encode(self, text: str) -> list[int]:
+        return [10 + (ord(c) % 20) for c in text] or [10]
+
+    def decode(self, token_ids: list[int]) -> str:
+        return " ".join(str(t) for t in token_ids)
+
+
+class _StubModel:
+    def __init__(self) -> None:
+        self.layers: list[object] = []
+        self.config = SimpleNamespace(
+            num_hidden_layers=4,
+            num_key_value_heads=4,
+            num_attention_heads=8,
+            head_dim=64,
+        )
+
+    def __call__(self, inputs: mx.array, cache: object = None) -> mx.array:
+        return mx.zeros((inputs.shape[0], inputs.shape[1], 32), dtype=mx.float32)
+
+
+class _FakeBatchGenerator:
+    def __init__(self) -> None:
+        self.next_uid = 1
+        self.active_uids: set[int] = set()
+
+    def insert(self, prompts: list[list[int]], **kwargs: object) -> list[int]:
+        uids: list[int] = []
+        for _ in prompts:
+            uid = self.next_uid
+            self.next_uid += 1
+            self.active_uids.add(uid)
+            uids.append(uid)
+        return uids
+
+    def remove(self, uids: list[int]) -> None:
+        for uid in uids:
+            self.active_uids.discard(uid)
+
+    def next_generated(self) -> object:
+        return iter([])
+
+
 class RequestLifecycleStateMachine(RuleBasedStateMachine):
     requests = Bundle("requests")
 
     def __init__(self) -> None:
         super().__init__()
-        self.pcm = PagedCacheManager(
-            block_size=16, max_blocks=64, initial_blocks=64, model_name="prop-model"
+        self.fake_bg = _FakeBatchGenerator()
+        config = SchedulerConfig(
+            max_num_seqs=4,
+            prefill_step_size=64,
+            chunked_prefill=False,
+            paged_cache_block_size=16,
+            max_cache_blocks=64,
+            initial_cache_blocks=64,
+            model_name="prop-model",
         )
-        self.active_reqs: dict[str, Request] = {}
+        self.scheduler = Scheduler(
+            model=_StubModel(),
+            tokenizer=_StubTokenizer(),
+            config=config,
+        )
+        self.scheduler.batch_generator = self.fake_bg
+        self.scheduler._current_sampler_params = ()
+        self.scheduler._prefill_headroom_safety = 1.0
+        self.aborted_ids: set[str] = set()
         self.next_id = 0
 
     @rule(
         target=requests,
-        n_tokens=st.integers(min_value=16, max_value=64),
+        n_tokens=st.integers(min_value=4, max_value=64),
     )
-    def create_request(self, n_tokens: int) -> Request:
+    def add_request(self, n_tokens: int) -> Request:
         prompt_tokens = [100 + i for i in range(n_tokens)]
         self.next_id += 1
         rid = f"req-{self.next_id}"
-        req = Request(request_id=rid, prompt=prompt_tokens, sampling_params=SamplingParams())
-        req.prompt_token_ids = list(prompt_tokens)
-        req.num_prompt_tokens = len(prompt_tokens)
-        free_before = self.pcm.get_memory_usage()["free_blocks"]
-        needed = (n_tokens + 15) // 16
-        bt = self.pcm.create_block_table(rid)
-        if free_before < needed:
-            try:
-                self.pcm.allocate_blocks_for_tokens(len(prompt_tokens))
-            except ValueError:
-                pass
-            assert self.pcm.get_memory_usage()["free_blocks"] == free_before
-            self.pcm.delete_block_table(rid)
+        req = Request(
+            request_id=rid,
+            prompt=prompt_tokens,
+            sampling_params=SamplingParams(max_tokens=16),
+        )
+        try:
+            self.scheduler.add_request(req)
+        except SchedulerQueueFullError:
             req.status = RequestStatus.FINISHED_ABORTED
-            self.active_reqs[rid] = req
-            return req
-
-        allocated = self.pcm.allocate_blocks_for_tokens(len(prompt_tokens))
-        remaining = len(prompt_tokens)
-        for blk in allocated:
-            bt.add_block(blk.block_id, min(16, remaining))
-            remaining -= min(16, remaining)
-        req.block_table = bt
-        req.status = RequestStatus.RUNNING
-        self.active_reqs[rid] = req
+            self.aborted_ids.add(rid)
         return req
 
-    @rule(req=requests)
-    def step_decode(self, req: Request) -> None:
-        if RequestStatus.is_finished(req.status):
-            return
-        if req.status == RequestStatus.RUNNING:
-            req.output_token_ids.append(42)
+    @rule()
+    def schedule_waiting(self) -> None:
+        scheduled, _rejected = self.scheduler._schedule_waiting()
+        for req in scheduled:
+            assert req.request_id in self.scheduler.running
+            assert req.request_id in self.scheduler.request_id_to_uid
 
     @rule(req=requests)
-    def park_or_requeue(self, req: Request) -> None:
-        if RequestStatus.is_finished(req.status):
-            return
-        if req.status == RequestStatus.RUNNING:
-            req.status = RequestStatus.PREEMPTED
-            req.memory_requeues += 1
-        elif req.status == RequestStatus.PREEMPTED:
-            req.status = RequestStatus.RUNNING
+    def abort_request(self, req: Request) -> None:
+        self.scheduler.abort_request(req.request_id)
+        self.scheduler._process_pending_aborts()
+        self.aborted_ids.add(req.request_id)
 
-    @rule(req=requests)
-    def abort_or_finish(self, req: Request) -> None:
-        if not RequestStatus.is_finished(req.status):
-            req.status = RequestStatus.FINISHED_ABORTED
-            req.finish_reason = "abort"
-        if req.block_table is not None:
-            self.pcm.delete_block_table(req.request_id)
-            req.block_table = None
+    @rule(
+        requested=st.integers(min_value=16, max_value=2048),
+        kv_len=st.integers(min_value=0, max_value=4096),
+        usage_ratio=st.floats(min_value=0.1, max_value=1.2, allow_nan=False, allow_infinity=False),
+    )
+    def check_prefill_chunk_guards(
+        self,
+        requested: int,
+        kv_len: int,
+        usage_ratio: float,
+    ) -> None:
+        hard_cap = 4 * 1024**3
+        soft_limit = int(hard_cap * 0.85)
+        usage_bytes = int(hard_cap * usage_ratio)
+
+        prev_soft = self.scheduler._memory_limit_bytes
+        prev_hard = self.scheduler._memory_hard_limit_bytes
+        prev_guard = self.scheduler._prefill_memory_guard
+        prev_usage_fn = self.scheduler._current_usage_bytes
+        try:
+            self.scheduler._memory_limit_bytes = soft_limit
+            self.scheduler._memory_hard_limit_bytes = hard_cap
+            self.scheduler._prefill_memory_guard = True
+            self.scheduler._current_usage_bytes = lambda: usage_bytes
+
+            adaptive = self.scheduler._adaptive_chunk_size(
+                requested,
+                request_id="req-guard",
+                loop_label="external",
+                kv_len=kv_len,
+            )
+            assert 1 <= adaptive <= requested
+
+            _, cap, _ = self.scheduler._prefill_abort_description()
+            try:
+                guarded = self.scheduler._guard_prefill_chunk(
+                    requested,
+                    kv_len=kv_len,
+                    progress=0,
+                    loop_label="external",
+                    request_id="req-guard",
+                )
+            except (PrefillMemoryExceededError, RuntimeError, _PrefillEvictionNeeded):
+                min_chunk = min(requested, max(1, self.scheduler._prefill_min_chunk_tokens))
+                min_transient = self.scheduler._admission_transient_bound(min_chunk, kv_len)
+                assert usage_bytes + min_transient > cap
+            else:
+                assert 1 <= guarded <= requested
+                if cap > 0:
+                    peak = usage_bytes + self.scheduler._admission_transient_bound(guarded, kv_len)
+                    assert peak <= cap
+        finally:
+            self.scheduler._memory_limit_bytes = prev_soft
+            self.scheduler._memory_hard_limit_bytes = prev_hard
+            self.scheduler._prefill_memory_guard = prev_guard
+            self.scheduler._current_usage_bytes = prev_usage_fn
 
     @invariant()
-    def block_conservation_and_terminal_status(self) -> None:
-        usage = self.pcm.get_memory_usage()
-        assert usage["free_blocks"] + usage["allocated_blocks"] == usage["max_blocks"]
-        for req in self.active_reqs.values():
-            if RequestStatus.is_finished(req.status):
-                assert req.block_table is None
+    def scheduler_lifecycle_and_block_conservation(self) -> None:
+        assert len(self.scheduler.uid_to_request_id) == len(self.scheduler.request_id_to_uid)
+        for uid, rid in self.scheduler.uid_to_request_id.items():
+            assert self.scheduler.request_id_to_uid.get(rid) == uid
+        assert self.fake_bg.active_uids == set(self.scheduler.uid_to_request_id.keys())
+        assert len(self.scheduler.running) <= self.scheduler.config.max_num_seqs
+
+        waiting_ids = {r.request_id for r in self.scheduler.waiting}
+        running_ids = set(self.scheduler.running.keys())
+        assert waiting_ids.isdisjoint(running_ids)
+
+        for rid in self.aborted_ids:
+            assert rid not in running_ids
+            assert rid not in waiting_ids
+            assert rid not in self.scheduler.requests
+            assert rid not in self.scheduler.request_id_to_uid
+
+        if self.scheduler.paged_cache_manager is not None:
+            usage = self.scheduler.paged_cache_manager.get_memory_usage()
+            assert usage["free_blocks"] + usage["allocated_blocks"] == usage["max_blocks"]
 
 
 TestRequestLifecycleStateMachine = RequestLifecycleStateMachine.TestCase

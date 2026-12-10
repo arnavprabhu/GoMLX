@@ -2077,11 +2077,14 @@ def _strip_synthetic_think_prefix(chunk_text: str, think_tag: str) -> str:
 
 def _resolve_thinking_budget(request, model_id: str | None) -> int | None:
     """Resolve thinking budget: request param > model settings > None."""
+    thinking = getattr(request, "thinking", None)
+    if getattr(thinking, "type", None) == "disabled":
+        return None
     # Check request-level override (OpenAI format)
     req_budget = getattr(request, "thinking_budget", None)
     # For Anthropic: check thinking.budget_tokens
-    if req_budget is None and hasattr(request, "thinking") and request.thinking:
-        req_budget = getattr(request.thinking, "budget_tokens", None)
+    if req_budget is None and thinking:
+        req_budget = getattr(thinking, "budget_tokens", None)
     if req_budget is not None:
         return req_budget
     ms = get_model_settings_for_request(model_id)
@@ -5497,12 +5500,11 @@ def _merge_chat_template_kwargs(
     # kwarg is True.  Set it before grammar compilation, which reads the
     # thinking state to build the reasoning phase.
     thinking_budget = _resolve_thinking_budget(request, request.model)
-    if (
-        thinking_budget is not None
-        and thinking_budget > 0
-        and "enable_thinking" not in merged_ct_kwargs
-    ):
-        merged_ct_kwargs["enable_thinking"] = True
+    if thinking_budget is not None and "enable_thinking" not in merged_ct_kwargs:
+        if thinking_budget > 0:
+            merged_ct_kwargs["enable_thinking"] = True
+        elif thinking_budget == 0:
+            merged_ct_kwargs["enable_thinking"] = False
     return merged_ct_kwargs, thinking_budget
 
 
@@ -7921,8 +7923,19 @@ async def stream_anthropic_messages(
         return
 
     # 6. Send message_delta with stop_reason and actual token counts
+    final_finish_reason = last_output.finish_reason if last_output else "stop"
+    matched_stop_sequence = (
+        getattr(last_output, "matched_stop_sequence", None) if last_output else None
+    )
     stop_reason = map_finish_reason_to_stop_reason(
-        output.finish_reason if output else "stop", bool(tool_calls)
+        final_finish_reason,
+        bool(tool_calls),
+        stop_sequence=matched_stop_sequence,
+    )
+    emitted_stop_sequence = (
+        matched_stop_sequence
+        if stop_reason == "stop_sequence" and matched_stop_sequence
+        else None
     )
     # Use actual token counts from the last output
     actual_input_tokens = last_output.prompt_tokens if last_output else 0
@@ -7931,6 +7944,7 @@ async def stream_anthropic_messages(
     yield create_message_delta_event(
         stop_reason=stop_reason,
         output_tokens=actual_output_tokens,
+        stop_sequence=emitted_stop_sequence,
         input_tokens=actual_input_tokens,
         cached_tokens=actual_cached_tokens,
         request_uses_cache_control=uses_cache_control,
@@ -8062,16 +8076,15 @@ async def _prepare_anthropic_prompt(
     # Detect and strip partial mode at the API boundary — exactly once.
     is_partial = detect_and_strip_partial(messages)
 
-    # Auto-set enable_thinking in chat template kwargs when a positive thinking
-    # budget is active but enable_thinking was not already set (e.g. via
-    # the Anthropic thinking.type field above or model settings).
+    # Auto-set enable_thinking in chat template kwargs when a thinking budget
+    # is active but enable_thinking was not already set (e.g. via the
+    # Anthropic thinking.type field above or model settings).
     thinking_budget = _resolve_thinking_budget(request, request.model)
-    if (
-        thinking_budget is not None
-        and thinking_budget > 0
-        and "enable_thinking" not in merged_ct_kwargs
-    ):
-        merged_ct_kwargs["enable_thinking"] = True
+    if thinking_budget is not None and "enable_thinking" not in merged_ct_kwargs:
+        if thinking_budget > 0:
+            merged_ct_kwargs["enable_thinking"] = True
+        elif thinking_budget == 0:
+            merged_ct_kwargs["enable_thinking"] = False
 
     _apply_preserve_thinking_default(resolved_model, merged_ct_kwargs)
 
@@ -8303,6 +8316,7 @@ async def create_anthropic_message(
                 thinking=cleaned_thinking if cleaned_thinking else None,
                 cached_tokens=output.cached_tokens,
                 request_uses_cache_control=request_has_cache_control(request),
+                stop_sequence=getattr(output, "matched_stop_sequence", None),
             )
 
             return response.model_dump_json()
@@ -8934,12 +8948,19 @@ async def create_response(
             )
 
             # Build output items
+            truncated = getattr(output, "finish_reason", None) == "length"
+            item_status = "incomplete" if truncated else "completed"
             output_items: list[OutputItem] = []
             reasoning_text = (cleaned_thinking or "").strip()
             if reasoning_text:
-                output_items.append(build_reasoning_output_item(reasoning_text))
+                output_items.append(
+                    build_reasoning_output_item(reasoning_text, status=item_status)
+                )
             output_items.append(
-                build_message_output_item(cleaned_text.strip() if cleaned_text else "")
+                build_message_output_item(
+                    cleaned_text.strip() if cleaned_text else "",
+                    status=item_status,
+                )
             )
 
             for tc in tool_calls or ():
@@ -8952,6 +8973,7 @@ async def create_response(
                         name=name,
                         arguments=arguments,
                         call_id=call_id,
+                        status=item_status,
                         namespace=namespace,
                     )
                 )
@@ -8969,7 +8991,6 @@ async def create_response(
             # Surface max_output_tokens truncation so clients can tell an
             # incomplete turn from a natural stop. The Responses API has no
             # finish_reason field; status + incomplete_details is the signal.
-            truncated = getattr(output, "finish_reason", None) == "length"
             response_obj = ResponseObject(
                 model=request.model,
                 status="incomplete" if truncated else "completed",
@@ -9076,6 +9097,8 @@ async def stream_responses_api(
     msg_output_index: Optional[int] = None
     reasoning_delta_prefix = ""
     message_delta_prefix = ""
+    completed_output_items: dict[int, dict] = {}
+    reasoning_texts: list[str] = []
 
     # Build initial response object (in_progress, empty output)
     initial_response = ResponseObject(
@@ -9098,10 +9121,16 @@ async def stream_responses_api(
 
     # --- helper closures for lazy item emission ----------------------
     def _open_reasoning():
-        nonlocal reasoning_opened, reasoning_output_index, next_output_index, reasoning_delta_prefix
-        if reasoning_opened:
+        nonlocal reasoning_id, reasoning_opened, reasoning_closed
+        nonlocal reasoning_output_index, next_output_index, reasoning_delta_prefix
+        nonlocal accumulated_reasoning
+        if reasoning_opened and not reasoning_closed:
             return []
+        if reasoning_closed:
+            reasoning_id = generate_id(IDPrefix.REASONING)
+            accumulated_reasoning = ""
         reasoning_opened = True
+        reasoning_closed = False
         reasoning_output_index = next_output_index
         next_output_index += 1
         reasoning_delta_prefix = (
@@ -9134,13 +9163,21 @@ async def stream_responses_api(
             ),
         ]
 
-    def _close_reasoning():
+    def _close_reasoning(status: str = "completed"):
         nonlocal reasoning_closed
         if reasoning_closed or not reasoning_opened:
             return []
         reasoning_closed = True
         reasoning_text = accumulated_reasoning
+        reasoning_texts.append(reasoning_text)
         part = {"type": "summary_text", "text": reasoning_text}
+        completed_reasoning_item = {
+            "type": "reasoning",
+            "id": reasoning_id,
+            "status": status,
+            "summary": [part],
+        }
+        completed_output_items[reasoning_output_index] = completed_reasoning_item
         return [
             _emit(
                 "response.reasoning_summary_text.done",
@@ -9164,12 +9201,7 @@ async def stream_responses_api(
                 "response.output_item.done",
                 {
                     "output_index": reasoning_output_index,
-                    "item": {
-                        "type": "reasoning",
-                        "id": reasoning_id,
-                        "status": "completed",
-                        "summary": [part],
-                    },
+                    "item": completed_reasoning_item,
                 },
             ),
         ]
@@ -9216,8 +9248,8 @@ async def stream_responses_api(
         nonlocal accumulated_reasoning
         if not delta:
             return []
-        accumulated_reasoning += delta
         events = _open_reasoning()
+        accumulated_reasoning += delta
         events.append(
             reasoning_delta_prefix
             + json.dumps(delta)
@@ -9322,6 +9354,9 @@ async def stream_responses_api(
         stream_state.prefilling = False
         await _aclose_async_iterator(engine_stream)
 
+    truncated = getattr(last_output, "finish_reason", None) == "length"
+    terminal_item_status = "incomplete" if truncated else "completed"
+
     # Flush remaining content from parsers
     if stream_content:
         flushed_thinking, flushed_content, flushed_tail = _flush_stream_text_filters(
@@ -9359,7 +9394,9 @@ async def stream_responses_api(
                 for ev in _emit_reasoning_delta((cleaned_thinking_val or "").strip()):
                     yield ev
                 if reasoning_opened and not reasoning_closed:
-                    for ev in _close_reasoning():
+                    for ev in _close_reasoning(
+                        status="completed" if cleaned_text else terminal_item_status
+                    ):
                         yield ev
             if not stream_content and cleaned_text:
                 for ev in _emit_message_delta(cleaned_text):
@@ -9370,7 +9407,7 @@ async def stream_responses_api(
             accumulated_text,
             leading_only=leading_only,
             start_in_thinking=start_in_thinking,
-            truncated=last_output is not None and last_output.finish_reason == "length",
+            truncated=truncated,
         )
         cleaned_text = clean_special_tokens(regular_content) if regular_content else ""
 
@@ -9416,7 +9453,7 @@ async def stream_responses_api(
     final_text = "".join(message_deltas)
 
     if reasoning_opened and not reasoning_closed:
-        for ev in _close_reasoning():
+        for ev in _close_reasoning(status=terminal_item_status):
             yield ev
 
     # Ensure message item is opened (even if no content was streamed).
@@ -9427,10 +9464,11 @@ async def stream_responses_api(
     completed_message_item = {
         "type": "message",
         "id": msg_id,
-        "status": "completed",
+        "status": terminal_item_status,
         "role": "assistant",
         "content": [final_part],
     }
+    completed_output_items[msg_output_index] = completed_message_item
 
     yield _emit(
         "response.output_text.done",
@@ -9457,20 +9495,6 @@ async def stream_responses_api(
             "item": completed_message_item,
         },
     )
-
-    # Build output items for final response
-    output_items = []
-    reasoning_text = accumulated_reasoning
-    if reasoning_text:
-        output_items.append(
-            {
-                "type": "reasoning",
-                "id": reasoning_id,
-                "status": "completed",
-                "summary": [{"type": "summary_text", "text": reasoning_text}],
-            }
-        )
-    output_items.append(completed_message_item)
 
     # Emit function call items if present
     for tc in tool_calls or ():
@@ -9511,13 +9535,16 @@ async def stream_responses_api(
                 "arguments": arguments,
             },
         )
-        completed_fc = {**fc_base, "arguments": arguments, "status": "completed"}
+        completed_fc = {**fc_base, "arguments": arguments, "status": terminal_item_status}
         yield _emit(
             "response.output_item.done",
             {"output_index": next_output_index, "item": completed_fc},
         )
-        output_items.append(completed_fc)
+        completed_output_items[next_output_index] = completed_fc
         next_output_index += 1
+
+    output_items = [completed_output_items[idx] for idx in sorted(completed_output_items)]
+    reasoning_text = "\n".join(reasoning_texts)
 
     if tool_failure:
         yield _emit(
@@ -9564,7 +9591,6 @@ async def stream_responses_api(
         }
 
     # 13. Emit the terminal event matching the final response status.
-    truncated = getattr(last_output, "finish_reason", None) == "length"
     terminal_event = "response.incomplete" if truncated else "response.completed"
     final_response = {
         "id": response_id,
@@ -9588,6 +9614,7 @@ async def stream_responses_api(
         final_response["incomplete_details"] = {"reason": "max_output_tokens"}
     if request.previous_response_id:
         final_response["previous_response_id"] = request.previous_response_id
+    final_response = {k: v for k, v in final_response.items() if v is not None}
 
     yield _emit(terminal_event, {"response": final_response})
 
