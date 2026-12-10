@@ -42,7 +42,9 @@ def data_token(cluster_key: bytes, session: bytes) -> bytes:
 
 
 def tune(sock: socket.socket) -> None:
-    """Low latency and a dead-peer timeout of about 25 s."""
+    """Low latency, 8 MiB buffers, and a dead-peer timeout of about 25 s."""
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8 << 20)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8 << 20)
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
     # Linux names the idle time TCP_KEEPIDLE, macOS TCP_KEEPALIVE.

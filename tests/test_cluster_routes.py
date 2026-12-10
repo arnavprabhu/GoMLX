@@ -1534,3 +1534,350 @@ def test_forget_member_maps_pairing_errors(monkeypatch):
     response = TestClient(app).delete("/admin/api/cluster/forget?node_id=busy")
     assert response.status_code == 404
     assert response.json()["detail"] == "approval is already in progress"
+
+
+@pytest.mark.parametrize("node_count", [2, 4, 6])
+def test_autoconfigure_remote_ssh_calls_scale_linearly_across_full_rdma_mesh(
+    monkeypatch, node_count
+):
+    import json
+    import shlex
+    import subprocess
+    import threading
+
+    from omlx.cluster import transport
+
+    hosts = ["127.0.0.1"] + [f"peer{i}.local" for i in range(1, node_count)]
+
+    # Build a full Thunderbolt RDMA mesh where each pair (i, j) shares a /30 subnet.
+    ifconfig_by_host: dict[str, str] = {}
+    ports_by_host: dict[str, str] = {}
+    ibv_by_host: dict[str, str] = {}
+    subnet_id = 1
+    pair_ifaces: dict[str, list[tuple[str, str]]] = {h: [] for h in hosts}
+    for i in range(node_count):
+        for j in range(i + 1, node_count):
+            iface_i = f"en{10 + j}"
+            iface_j = f"en{10 + i}"
+            pair_ifaces[hosts[i]].append((iface_i, f"10.50.{subnet_id}.1"))
+            pair_ifaces[hosts[j]].append((iface_j, f"10.50.{subnet_id}.2"))
+            subnet_id += 1
+
+    for host in hosts:
+        ifconfig_lines = []
+        port_lines = []
+        ibv_lines = ["device node_GUID"]
+        for idx, (iface, ip) in enumerate(pair_ifaces[host], start=1):
+            ifconfig_lines.append(
+                f"{iface}: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n"
+                f"    inet {ip} netmask 0xfffffffc broadcast 10.50.0.3\n"
+            )
+            port_lines.append(f"Hardware Port: Thunderbolt {idx}\nDevice: {iface}\n\n")
+            ibv_lines.append(f"rdma_{iface} 0000{idx}")
+        ifconfig_by_host[host] = "".join(ifconfig_lines)
+        ports_by_host[host] = "".join(port_lines)
+        ibv_by_host[host] = "\n".join(ibv_lines) + "\n"
+
+    tb_json = json.dumps(
+        {
+            "SPThunderboltDataType": [
+                {"receptacle_1_tag": {"current_speed_key": "Up to 120 Gb/s"}}
+            ]
+        }
+    )
+
+    class FakeConfig:
+        class Host:
+            def __init__(self, **kwargs):
+                self.__dict__.update(kwargs)
+
+        @staticmethod
+        def extract_connectivity(mlx_hosts, verbose=False):
+            return mlx_hosts, {}
+
+        @staticmethod
+        def make_connectivity_matrix(mlx_hosts, _reverse):
+            n = len(mlx_hosts)
+            return [[i != j for j in range(n)] for i in range(n)]
+
+    lock = threading.Lock()
+    remote_ssh_calls: list[tuple[str, tuple[str, ...]]] = []
+
+    def _probe_stdout(host: str, command_str: str) -> str:
+        if "system_profiler" in command_str:
+            return tb_json
+        tokens = shlex.split(command_str)
+        if len(tokens) >= 4:
+            targets = json.loads(tokens[3])
+            return json.dumps([{"ok": True} for _ in targets])
+        return json.dumps(
+            {
+                "ifconfig": {"rc": 0, "out": ifconfig_by_host[host], "err": ""},
+                "ports": {"rc": 0, "out": ports_by_host[host], "err": ""},
+                "ibv": {"rc": 0, "out": ibv_by_host[host], "err": ""},
+            }
+        )
+
+    def fake_run_ssh(ssh_target, *remote_args, **_kwargs):
+        with lock:
+            remote_ssh_calls.append((ssh_target, remote_args))
+        return subprocess.CompletedProcess(
+            ["ssh", ssh_target, *remote_args],
+            0,
+            _probe_stdout(ssh_target, " ".join(remote_args)),
+            "",
+        )
+
+    def fake_local_run(argv, **_kwargs):
+        command_str = shlex.join(argv)
+        return subprocess.CompletedProcess(
+            argv, 0, _probe_stdout("127.0.0.1", command_str), ""
+        )
+
+    monkeypatch.setattr(transport, "_import_mlx_config", lambda: FakeConfig)
+    monkeypatch.setattr(transport, "run_ssh_command", fake_run_ssh)
+    monkeypatch.setattr(transport.subprocess, "run", fake_local_run)
+
+    payload = {
+        "model_size_bytes": 40 * 1024**3,
+        "layer_count": 32,
+        "nodes": [
+            {"node_id": f"node-{i}", "capacity_bytes": 64 * 1024**3}
+            for i in range(node_count)
+        ],
+        "hosts": [
+            {"node_id": f"node-{i}", "ssh": host, "ips": [f"10.0.0.{i + 1}"]}
+            for i, host in enumerate(hosts)
+        ],
+        "detect_transports": True,
+        "preflight": False,
+        "auto_tune": False,
+    }
+
+    client = _client()
+    first = client.post("/admin/api/cluster/autoconfigure", json=payload)
+    assert first.status_code == 200, first.text
+    body = first.json()
+    assert body["backend"] == "jaccl"
+    assert body["activation"]["backend"] == "jaccl"
+    assert body["fabric_ready"] is True
+
+    # Each remote peer needs at most 3 SSH calls: TB speed, coalesced interfaces,
+    # and batched reachability (3*(N-1): 3 for N=2, 9 for N=4, 15 for N=6).
+    expected_max_calls = 3 * (node_count - 1)
+    assert len(remote_ssh_calls) == expected_max_calls
+
+    # Freshness invariant: a second independent HTTP request probes fresh.
+    remote_ssh_calls.clear()
+    second = client.post("/admin/api/cluster/autoconfigure", json=payload)
+    assert second.status_code == 200, second.text
+    assert len(remote_ssh_calls) == expected_max_calls
+
+
+def test_autoconfigure_host_reordering_does_not_reprobe_hosts_or_links(monkeypatch):
+    hosts = {
+        "127.0.0.1": _interfaces(
+            "127.0.0.1", [("en4", "10.0.1.1", 30), ("en5", "10.0.2.1", 30)], rdma={"en4", "en5"}
+        ),
+        "studio.local": _interfaces(
+            "studio.local", [("en4", "10.0.1.2", 30), ("en5", "10.0.3.2", 30)], rdma={"en4", "en5"}
+        ),
+        "mini.local": _interfaces(
+            "mini.local", [("en4", "10.0.2.3", 30), ("en5", "10.0.3.3", 30)], rdma={"en4", "en5"}
+        ),
+    }
+    probe_calls: list[str] = []
+    verify_calls: list[tuple[str, str]] = []
+
+    def fake_probe(host: str):
+        probe_calls.append(host)
+        return hosts[host]
+
+    def fake_verify(link):
+        verify_calls.append((link.source.host, link.peer.host))
+        return True, link.reason
+
+    monkeypatch.setattr(routes, "probe_host_interfaces", fake_probe)
+    monkeypatch.setattr(routes, "verify_link_reachability", fake_verify)
+    monkeypatch.setattr(routes, "detect_cluster_transports", lambda _hosts: _no_links())
+    monkeypatch.setattr(
+        routes,
+        "order_hosts_for_topology",
+        lambda host_list, *_args, **_kwargs: SimpleNamespace(
+            hosts=("127.0.0.1", "mini.local", "studio.local"),
+            warnings=(),
+            reason="reordered for topology",
+        ),
+    )
+
+    response = _client().post(
+        "/admin/api/cluster/autoconfigure",
+        json={
+            "model_size_bytes": 40 * 1024**3,
+            "layer_count": 32,
+            "nodes": [
+                {"node_id": f"node-{i}", "capacity_bytes": 64 * 1024**3}
+                for i in range(3)
+            ],
+            "hosts": [
+                {"node_id": "node-0", "ssh": "127.0.0.1", "ips": ["10.0.1.1"]},
+                {"node_id": "node-1", "ssh": "studio.local", "ips": ["10.0.1.2"]},
+                {"node_id": "node-2", "ssh": "mini.local", "ips": ["10.0.2.3"]},
+            ],
+            "preflight": False,
+            "auto_tune": False,
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert [h["ssh"] for h in body["activation"]["hosts"]] == [
+        "127.0.0.1",
+        "mini.local",
+        "studio.local",
+    ]
+    assert body["activation"]["backend"] == "jaccl"
+    # Every host was probed once and every unique unordered pair verified once,
+    # even though _resolve_fabric ran a second time for the reordered hosts.
+    assert sorted(probe_calls) == sorted(hosts)
+    assert len(probe_calls) == 3
+    assert len(verify_calls) == 3
+
+
+def test_autoconfigure_probes_remote_hosts_in_parallel_with_bounded_concurrency(
+    monkeypatch,
+):
+    import threading
+
+    active = 0
+    max_active = 0
+    lock = threading.Lock()
+    barrier = threading.Barrier(3, timeout=5.0)
+    node_count = 10
+
+    def fake_probe_remote(ssh: str):
+        nonlocal active, max_active
+        with lock:
+            active += 1
+            max_active = max(max_active, active)
+        if ssh in {"peer1.local", "peer2.local", "peer3.local"}:
+            barrier.wait()
+        try:
+            if ssh == "peer2.local":
+                raise OSError("connection refused")
+            return {"status": {"runtime": {"mlx_version": "0.32.5"}}}
+        finally:
+            with lock:
+                active -= 1
+
+    monkeypatch.setattr(routes, "probe_remote_host", fake_probe_remote)
+
+    response = _client().post(
+        "/admin/api/cluster/autoconfigure",
+        json={
+            "model_size_bytes": 40 * 1024**3,
+            "layer_count": 32,
+            "nodes": [
+                {"node_id": f"node-{i}", "capacity_bytes": 64 * 1024**3}
+                for i in range(node_count)
+            ],
+            "hosts": [
+                {
+                    "node_id": f"node-{i}",
+                    "ssh": "127.0.0.1" if i == 0 else f"peer{i}.local",
+                    "ips": [f"10.0.0.{i + 1}"],
+                }
+                for i in range(node_count)
+            ],
+            "detect_transports": False,
+            "preflight": True,
+            "auto_tune": False,
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert 3 <= max_active <= routes._MAX_CLUSTER_PROBE_WORKERS
+    unreachable = [
+        issue for issue in body["preflight_issues"] if issue["kind"] == "unreachable"
+    ]
+    assert [issue["node_id"] for issue in unreachable] == ["node-2"]
+
+
+def test_autoconfigure_batched_reachability_isolates_unreachable_peer_link(monkeypatch):
+    import json
+    import subprocess
+
+    from omlx.cluster import transport
+
+    hosts = {
+        "127.0.0.1": _interfaces(
+            "127.0.0.1",
+            [("en4", "10.0.1.1", 30), ("en5", "10.0.2.1", 30)],
+            rdma={"en4", "en5"},
+        ),
+        "healthy.local": _interfaces(
+            "healthy.local",
+            [("en4", "10.0.1.2", 30), ("en5", "10.0.3.2", 30)],
+            rdma={"en4", "en5"},
+        ),
+        "broken.local": _interfaces(
+            "broken.local",
+            [("en4", "10.0.2.2", 30), ("en5", "10.0.3.3", 30)],
+            rdma={"en4", "en5"},
+        ),
+    }
+    monkeypatch.setattr(routes, "probe_host_interfaces", lambda host: hosts[host])
+    monkeypatch.setattr(routes, "detect_cluster_transports", lambda _hosts: _no_links())
+
+    def fake_link_command(ssh_hostname, command, *, timeout=8):
+        targets = json.loads(command[3])
+        if ssh_hostname == "broken.local":
+            return subprocess.CompletedProcess(
+                list(command), 255, "", "ssh: connect to host broken.local: timed out"
+            )
+        results = []
+        for _iface, _src, dst in targets:
+            if dst in {"10.0.2.2", "10.0.3.3"}:
+                results.append({"ok": False, "kind": "ping"})
+            else:
+                results.append({"ok": True})
+        return subprocess.CompletedProcess(
+            list(command), 0, json.dumps(results), ""
+        )
+
+    monkeypatch.setattr(transport, "_run_link_command", fake_link_command)
+
+    response = _client().post(
+        "/admin/api/cluster/autoconfigure",
+        json={
+            "model_size_bytes": 40 * 1024**3,
+            "layer_count": 32,
+            "nodes": [
+                {"node_id": f"node-{i}", "capacity_bytes": 64 * 1024**3}
+                for i in range(3)
+            ],
+            "hosts": [
+                {"node_id": "node-0", "ssh": "127.0.0.1", "ips": ["10.0.1.1"]},
+                {"node_id": "node-1", "ssh": "healthy.local", "ips": ["10.0.1.2"]},
+                {"node_id": "node-2", "ssh": "broken.local", "ips": ["10.0.2.2"]},
+            ],
+            "detect_transports": True,
+            "preflight": False,
+            "auto_tune": False,
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["fabric_ready"] is False
+    assert body["ready_to_activate"] is False
+    assert "broken.local" in body["fabric_blocker"]
+    assert "no usable route" in body["fabric_blocker"]
+    # Healthy pair (127.0.0.1 <-> healthy.local) still resolved cleanly.
+    fabric_hosts = {entry["host"]: entry for entry in body["fabric"]["hosts"]}
+    assert fabric_hosts["127.0.0.1"]["ips"] == ["10.0.1.1"]
+    assert fabric_hosts["healthy.local"]["ips"] == ["10.0.1.2"]
+    assert fabric_hosts["broken.local"]["ips"] == []
+
+

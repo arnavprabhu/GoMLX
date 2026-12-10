@@ -1,19 +1,18 @@
 from functools import partial
-from typing import Optional, Tuple
 
 import mlx.core as mx
 import mlx.nn as nn
 
 
 @partial(mx.compile, shapeless=True)
-def compute_g(A_log, a, dt_bias):
-    return mx.exp(-mx.exp(A_log.astype(mx.float32)) * nn.softplus(a + dt_bias))
+def compute_g(a_log, a, dt_bias):
+    return mx.exp(-mx.exp(a_log.astype(mx.float32)) * nn.softplus(a + dt_bias))
 
 
 @partial(mx.compile, shapeless=True)
-def compute_g_safe(A_log, a, dt_bias, lower_bound):
+def compute_g_safe(a_log, a, dt_bias, lower_bound):
     return mx.exp(
-        lower_bound * mx.sigmoid(mx.exp(A_log.astype(mx.float32)) * (a + dt_bias))
+        lower_bound * mx.sigmoid(mx.exp(a_log.astype(mx.float32)) * (a + dt_bias))
     )
 
 
@@ -138,8 +137,8 @@ def _gated_delta_step_ops(
     g: mx.array,
     beta: mx.array,
     state: mx.array,
-    mask: Optional[mx.array] = None,
-) -> Tuple[mx.array, mx.array]:
+    mask: mx.array | None = None,
+) -> tuple[mx.array, mx.array]:
     """
     Ops-based reference implementation for a single recurrent step.
 
@@ -184,21 +183,21 @@ def gated_delta_kernel(
     g: mx.array,
     beta: mx.array,
     state: mx.array,
-    mask: Optional[mx.array] = None,
-) -> Tuple[mx.array, mx.array]:
-    B, T, Hk, Dk = k.shape
-    Hv, Dv = v.shape[2:]
+    mask: mx.array | None = None,
+) -> tuple[mx.array, mx.array]:
+    batch, seq_len, hk, dk = k.shape
+    hv, dv = v.shape[2:]
     input_type = q.dtype
     state_type = state.dtype
     if g.ndim == 4:
         kernel = _gated_delta_kernel_vec
-        inputs = [q, k, v, g, beta, state, T]
+        inputs = [q, k, v, g, beta, state, seq_len]
         if mask is not None:
             kernel = _gated_delta_kernel_vec_masked
             inputs.append(mask)
     else:
         kernel = _gated_delta_kernel
-        inputs = [q, k, v, g, beta, state, T]
+        inputs = [q, k, v, g, beta, state, seq_len]
         if mask is not None:
             kernel = _gated_delta_kernel_masked
             inputs.append(mask)
@@ -208,14 +207,14 @@ def gated_delta_kernel(
         template=[
             ("InT", input_type),
             ("StT", state_type),
-            ("Dk", Dk),
-            ("Dv", Dv),
-            ("Hk", Hk),
-            ("Hv", Hv),
+            ("Dk", dk),
+            ("Dv", dv),
+            ("Hk", hk),
+            ("Hv", hv),
         ],
-        grid=(32, Dv, B * Hv),
+        grid=(32, dv, batch * hv),
         threadgroup=(32, 4, 1),
-        output_shapes=[(B, T, Hv, Dv), state.shape],
+        output_shapes=[(batch, seq_len, hv, dv), state.shape],
         output_dtypes=[input_type, state_type],
     )
 
@@ -226,9 +225,9 @@ def gated_delta_ops(
     v: mx.array,
     g: mx.array,
     beta: mx.array,
-    state: Optional[mx.array] = None,
-    mask: Optional[mx.array] = None,
-) -> Tuple[mx.array, mx.array]:
+    state: mx.array | None = None,
+    mask: mx.array | None = None,
+) -> tuple[mx.array, mx.array]:
     """
     Ops-based reference implementation for prompt prefill (sequential loop).
     Supports both scalar and vectorized gating.
@@ -243,17 +242,17 @@ def gated_delta_ops(
       - y: [B, T, Hv, Dv]
       - state: [B, Hv, Dv, Dk]
     """
-    B, T, Hk, Dk = q.shape
-    Hv, Dv = v.shape[-2:]
+    batch, seq_len, hk, dk = q.shape
+    hv, dv = v.shape[-2:]
     if state is None:
-        state = mx.zeros((B, Hv, Dv, Dk), dtype=mx.float32)
+        state = mx.zeros((batch, hv, dv, dk), dtype=mx.float32)
 
-    if (repeat_factor := Hv // Hk) > 1:
+    if (repeat_factor := hv // hk) > 1:
         q = mx.repeat(q, repeat_factor, -2)
         k = mx.repeat(k, repeat_factor, -2)
 
     ys = []
-    for t in range(T):
+    for t in range(seq_len):
         y, state = _gated_delta_step_ops(
             q[:, t],
             k[:, t],
@@ -274,22 +273,22 @@ def gated_delta_update(
     v: mx.array,
     a: mx.array,
     b: mx.array,
-    A_log: mx.array,
+    a_log: mx.array,
     dt_bias: mx.array,
-    state: Optional[mx.array] = None,
-    mask: Optional[mx.array] = None,
+    state: mx.array | None = None,
+    mask: mx.array | None = None,
     use_kernel: bool = True,
-    lower_bound: Optional[float] = None,
-) -> Tuple[mx.array, mx.array]:
+    lower_bound: float | None = None,
+) -> tuple[mx.array, mx.array]:
     beta = mx.sigmoid(b)
     if lower_bound is None:
-        g = compute_g(A_log, a, dt_bias)
+        g = compute_g(a_log, a, dt_bias)
     else:
-        g = compute_g_safe(A_log, a, dt_bias, lower_bound)
+        g = compute_g_safe(a_log, a, dt_bias, lower_bound)
     if state is None:
-        B, _, Hk, Dk = q.shape
-        Hv, Dv = v.shape[-2:]
-        state = mx.zeros((B, Hv, Dv, Dk), dtype=mx.float32)
+        batch, _, hk, dk = q.shape
+        hv, dv = v.shape[-2:]
+        state = mx.zeros((batch, hv, dv, dk), dtype=mx.float32)
 
     if (
         not use_kernel

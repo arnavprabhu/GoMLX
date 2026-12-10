@@ -2,29 +2,37 @@
 """Family adapters by model type."""
 
 from ..adapter import StageAdapter
-from .deepseek_v41 import DeepseekV41Adapter
-from .glm5_next import Glm5NextAdapter
-from .inkling2 import Inkling2Adapter
-from .minimax_m3 import MiniMaxM3Adapter
-from .qwen3_5 import Qwen35Adapter
-from .qwen4_exp import Qwen4ExpAdapter
 
-_ADAPTERS: dict[str, StageAdapter] = {
-    model_type: adapter
-    for adapter in (
-        DeepseekV41Adapter(),
-        Glm5NextAdapter(),
-        Inkling2Adapter(),
-        MiniMaxM3Adapter(),
-        Qwen35Adapter(),
-        Qwen4ExpAdapter(),
-    )
-    for model_type in adapter.model_types
-}
+_ADAPTERS: dict[str, StageAdapter] | None = None
+
+
+def _get_adapters() -> dict[str, StageAdapter]:
+    global _ADAPTERS
+    if _ADAPTERS is None:
+        from .deepseek_v41 import DeepseekV41Adapter
+        from .glm5_next import Glm5NextAdapter
+        from .inkling2 import Inkling2Adapter
+        from .minimax_m3 import MiniMaxM3Adapter
+        from .qwen3_5 import Qwen35Adapter
+        from .qwen4_exp import Qwen4ExpAdapter
+
+        _ADAPTERS = {
+            model_type: adapter
+            for adapter in (
+                DeepseekV41Adapter(),
+                Glm5NextAdapter(),
+                Inkling2Adapter(),
+                MiniMaxM3Adapter(),
+                Qwen35Adapter(),
+                Qwen4ExpAdapter(),
+            )
+            for model_type in adapter.model_types
+        }
+    return _ADAPTERS
 
 
 def adapter_for(model_type: str | None) -> StageAdapter | None:
-    return _ADAPTERS.get(model_type or "")
+    return _get_adapters().get(model_type or "")
 
 
 def adapter_for_model(

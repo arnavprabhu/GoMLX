@@ -427,7 +427,7 @@ def _scalar(value, dtype) -> mx.array:
     return array
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _thread_limited_gpu() -> bool:
     """g13/g14 GPUs cap threadgroups at 896 threads, below the 1024 threads
     the combine kernels launch; they must keep the MLX path rather than

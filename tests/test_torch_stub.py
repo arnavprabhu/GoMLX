@@ -568,40 +568,28 @@ def _load_pyproject():
         return tomllib.load(f)
 
 
-def _pyproject_dev_pins(package):
-    """Collect pins from the PEP 735 dev dependency group."""
-    data = _load_pyproject()
-    specs = [s for s in data["dependency-groups"]["dev"] if isinstance(s, str)]
-    return _package_pins(specs, package)
-
-
 def _pyproject_grammar_pins(package):
-    """Collect pins from the grammar extra used by Homebrew."""
+    """Collect pins from the grammar extra used by Homebrew, CI, and dev."""
     data = _load_pyproject()
     specs = data["project"]["optional-dependencies"]["grammar"]
     return _package_pins(specs, package)
 
 
-def test_pyproject_dev_pins_match_stub_targets(stub_module):
-    """Dependabot bumps the pyproject dev pins but cannot touch this stub,
-    and packaging/build.py ships _TARGET_*_VERSIONS[0] in the DMG. Without
-    this check a bare pyproject bump silently makes dev/CI test a version
-    the bundle does not ship. Bump _TARGET_XGRAMMAR_VERSIONS /
-    _TARGET_TVM_FFI_VERSIONS in omlx/_torch_stub.py alongside the pin.
+def test_pyproject_dependency_groups_omit_grammar_packages():
+    """Grammar packages must come only from [project.optional-dependencies].grammar
+    with --no-deps; listing them directly in a PEP 735 dependency group causes
+    pip install --group dev/test to pull torch.
     """
-    for package, targets in (
-        ("xgrammar", stub_module._TARGET_XGRAMMAR_VERSIONS),
-        ("apache-tvm-ffi", stub_module._TARGET_TVM_FFI_VERSIONS),
-    ):
-        pins = _pyproject_dev_pins(package)
-        assert len(pins) == 1, (
-            f"{package}: expected one pin in the pyproject dev group, "
-            f"got {sorted(pins) or 'none'}"
-        )
-        assert pins == {targets[0]}, (
-            f"{package}: pyproject dev pin {sorted(pins)} != stub target "
-            f"{targets[0]} — update _TARGET_*_VERSIONS in omlx/_torch_stub.py"
-        )
+    data = _load_pyproject()
+    for group_name, entries in data.get("dependency-groups", {}).items():
+        for entry in entries:
+            if not isinstance(entry, str):
+                continue
+            pkg = entry.split("=", 1)[0].split("<", 1)[0].split(">", 1)[0].strip().lower()
+            assert pkg not in {"xgrammar", "apache-tvm-ffi"}, (
+                f"{group_name} group directly declares {entry!r}; install "
+                "[project.optional-dependencies].grammar with --no-deps instead"
+            )
 
 
 def test_pyproject_grammar_pins_match_stub_targets(stub_module):
