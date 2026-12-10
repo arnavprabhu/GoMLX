@@ -225,7 +225,9 @@ class ExpertOffloadPlan:
                     }
                     self._check_entries(
                         entries,
-                        lambda f: expected if f == "weight" else (logical[0], logical[1] // group),
+                        lambda f, exp=expected, grp=group: (
+                            exp if f == "weight" else (logical[0], logical[1] // grp)
+                        ),
                         lambda f: {"U32"} if f == "weight" else set(_FLOAT_BYTES),
                         f"Invalid expert tensor: {name}",
                     )
