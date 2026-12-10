@@ -457,10 +457,12 @@ def _check_mypy(repo_root: Path, diff_data: DiffData) -> list[str]:
     proc = subprocess.run(
         [
             *tool,
+            "--explicit-package-bases",
             "--follow-imports=silent",
             "--show-error-codes",
             "--no-error-summary",
             "--no-color-output",
+            "--",
             *py_files,
         ],
         cwd=repo_root,
@@ -488,7 +490,8 @@ def _check_mypy(repo_root: Path, diff_data: DiffData) -> list[str]:
             violations.append(f"{rel}:{lineno}: error: {match.group('msg')}")
 
     if not violations and proc.returncode not in (0, 1):
-        return [f"mypy failed (exit {proc.returncode}): {proc.stderr.strip()}"]
+        detail = (proc.stderr or proc.stdout).strip()
+        return [f"mypy failed (exit {proc.returncode}): {detail}"]
     return sorted(violations)
 
 
