@@ -1197,3 +1197,114 @@ class TestRecommendedEnrichmentEndToEnd:
         names = [m["name"] for m in result["trending"]]
         assert "small" in names
         assert "huge" not in names
+
+
+class TestMSDiskPreflightAndCancelCleanup:
+    """Disk preflight, queue reservations, and CancelledError cleanup for MSDownloader."""
+
+    @pytest.mark.asyncio
+    async def test_ms_preflight_blocks_download_before_snapshot_download(
+        self, tmp_path
+    ):
+        downloader = MSDownloader(model_dir=str(tmp_path))
+        mock_api = MagicMock()
+        mock_api.get_model_files.return_value = [{"Size": 20 * 1024**3}]
+        disk_usage = MagicMock(
+            total=100 * 1024**3, used=80 * 1024**3, free=20 * 1024**3
+        )
+
+        with (
+            patch("omlx.admin.ms_downloader.MS_SDK_AVAILABLE", True),
+            patch("omlx.admin.ms_downloader._get_ms_api", return_value=mock_api),
+            patch("omlx.admin.ms_downloader.ms_snapshot_download") as mock_dl,
+            patch(
+                "omlx.admin._disk_preflight.shutil.disk_usage", return_value=disk_usage
+            ),
+        ):
+            task = await downloader.start_download("qwen/Qwen2.5-32B-MLX")
+            await _wait_for(lambda: task.status == DownloadStatus.FAILED)
+
+        assert not mock_dl.called
+        assert "21.0 GB" in task.error
+        assert "20.0 GB" in task.error
+        assert "1.0 GB" in task.error
+
+    @pytest.mark.asyncio
+    async def test_ms_cancel_cleans_up_files_on_cancelled_error(self, tmp_path):
+        downloader = MSDownloader(model_dir=str(tmp_path))
+        started = threading.Event()
+        release = threading.Event()
+
+        def fake_download(**kwargs):
+            target = tmp_path / "qwen" / "Qwen2.5-7B-MLX"
+            target.mkdir(parents=True, exist_ok=True)
+            (target / "partial.safetensors").write_bytes(b"p" * 4096)
+            started.set()
+            release.wait(timeout=5.0)
+            raise _DownloadAborted("cancelled")
+
+        with (
+            patch("omlx.admin.ms_downloader.MS_SDK_AVAILABLE", True),
+            patch("omlx.admin.ms_downloader._get_ms_api", return_value=None),
+            patch(
+                "omlx.admin.ms_downloader.ms_snapshot_download",
+                side_effect=fake_download,
+            ),
+        ):
+            task = await downloader.start_download("qwen/Qwen2.5-7B-MLX")
+            await _wait_for(started.is_set)
+            assert (
+                tmp_path / "qwen" / "Qwen2.5-7B-MLX" / "partial.safetensors"
+            ).exists()
+
+            assert await downloader.cancel_download(task.task_id) is True
+            release.set()
+            await _wait_for(lambda: task.task_id not in downloader._active_tasks)
+
+        assert task.status == DownloadStatus.CANCELLED
+        assert not (tmp_path / "qwen" / "Qwen2.5-7B-MLX").exists()
+        assert not (tmp_path / "qwen").exists()
+
+    def test_ms_delete_files_route_and_model_info_disk_free(self, tmp_path):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from omlx.admin import routes as admin_routes
+        from omlx.admin.auth import require_admin
+
+        downloader = MSDownloader(model_dir=str(tmp_path))
+        partial_dir = tmp_path / "qwen" / "orphaned-ms"
+        partial_dir.mkdir(parents=True)
+        (partial_dir / "weights.bin").write_bytes(b"w" * 2048)
+
+        downloader._tasks["ms-1"] = DownloadTask(
+            task_id="ms-1",
+            repo_id="qwen/orphaned-ms",
+            status=DownloadStatus.FAILED,
+        )
+
+        app = FastAPI()
+        app.include_router(admin_routes.router)
+        app.dependency_overrides[require_admin] = lambda: True
+        client = TestClient(app)
+
+        mock_info = AsyncMock(
+            return_value={"repo_id": "qwen/Qwen2.5-7B", "size": 5 * 1024**3}
+        )
+        with (
+            patch.object(admin_routes, "_ms_downloader", downloader),
+            patch.object(admin_routes, "_get_engine_pool", None),
+            patch.object(MSDownloader, "get_model_info", new=mock_info),
+        ):
+            info_resp = client.get(
+                "/admin/api/ms/model-info", params={"model_id": "qwen/Qwen2.5-7B"}
+            )
+            assert info_resp.status_code == 200
+            assert isinstance(info_resp.json()["disk_free"], int)
+
+            del_resp = client.delete(
+                "/admin/api/ms/task/ms-1", params={"delete_files": "true"}
+            )
+            assert del_resp.status_code == 200
+            assert not partial_dir.exists()
+            assert not (tmp_path / "qwen").exists()

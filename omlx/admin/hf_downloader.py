@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import signal
 import sys
 import threading
@@ -44,6 +45,12 @@ from huggingface_hub.utils import tqdm as _hf_tqdm
 from huggingface_hub.utils._xet import abort_xet_session
 
 from .. import gguf
+from ._disk_preflight import (
+    InsufficientDiskSpaceError,
+    check_disk_space,
+    same_volume,
+)
+from ._path_confinement import resolve_confined_model_path
 
 logger = logging.getLogger(__name__)
 
@@ -459,6 +466,8 @@ class DownloadTask:
     retry_count: int = 0
     # Repo paths to fetch; None fetches the whole repo.
     files: list[str] | None = None
+    # Partial bytes currently on disk for failed/cancelled tasks. Never persisted.
+    partial_bytes_on_disk: int = 0
 
     def eta_seconds(self) -> int | None:
         """Seconds left at the _ETA_WINDOW rate, or None when unknown."""
@@ -487,6 +496,11 @@ class DownloadTask:
             "files": self.files,
             "gguf_files": list(models),
             "gguf_model_id": next(iter(models.values()), None),
+            "partial_bytes_on_disk": (
+                self.partial_bytes_on_disk
+                if self.status in (DownloadStatus.FAILED, DownloadStatus.CANCELLED)
+                else 0
+            ),
         }
 
     @classmethod
@@ -1277,8 +1291,146 @@ class _BaseDownloader:
         self._progress_tasks: dict[str, asyncio.Task] = {}
         self._on_complete = on_complete
         self._cancelled: set[str] = set()
+        self._peer_downloaders: list[_BaseDownloader] = []
         self._init_queue(tasks_file)
         self._download_sem = asyncio.Semaphore(1)
+
+    def set_peer_downloaders(self, peers: list["_BaseDownloader"]) -> None:
+        """Register sibling downloaders sharing the host for disk reservations."""
+        self._peer_downloaders = [peer for peer in peers if peer is not self]
+
+    def reserved_bytes(self, *, exclude_task_id: str | None = None) -> int:
+        """Return remaining bytes reserved by active and pending tasks on this volume."""
+        total = 0
+        for dl in (self, *self._peer_downloaders):
+            if dl is not self and not same_volume(self._model_dir, dl._model_dir):
+                continue
+            for task in dl._tasks.values():
+                if dl is self and task.task_id == exclude_task_id:
+                    continue
+                if task.status not in (
+                    DownloadStatus.PENDING,
+                    DownloadStatus.DOWNLOADING,
+                ):
+                    continue
+                if task.total_size <= 0:
+                    continue
+                total += max(0, task.total_size - max(0, task.downloaded_size))
+        return total
+
+    def _check_disk_preflight(self, task: DownloadTask, local_bytes: int) -> None:
+        """Validate free space against remaining bytes plus 5% buffer and reservations."""
+        if task.total_size <= 0:
+            return
+        remaining = max(0, task.total_size - max(0, local_bytes))
+        reserved = self.reserved_bytes(exclude_task_id=task.task_id)
+        check_disk_space(self._model_dir, remaining, reserved_bytes=reserved)
+
+    def _resolve_task_target_dir(self, task: DownloadTask) -> Path:
+        return resolve_confined_model_path(
+            self._model_dir / task.repo_id,
+            [self._model_dir],
+            label="Download target path",
+        )
+
+    def _has_active_download_for_path(
+        self, resolved_target: Path, *, exclude_task_id: str | None = None
+    ) -> bool:
+        for dl in (self, *self._peer_downloaders):
+            for other in dl._tasks.values():
+                if dl is self and other.task_id == exclude_task_id:
+                    continue
+                if other.status not in (
+                    DownloadStatus.PENDING,
+                    DownloadStatus.DOWNLOADING,
+                ):
+                    continue
+                try:
+                    other_dir = (dl._model_dir / other.repo_id).resolve()
+                except (OSError, RuntimeError):
+                    continue
+                if other_dir == resolved_target:
+                    return True
+        return False
+
+    def _has_completed_task_for_path(self, resolved_target: Path) -> bool:
+        for dl in (self, *self._peer_downloaders):
+            for other in dl._tasks.values():
+                if other.status != DownloadStatus.COMPLETED:
+                    continue
+                try:
+                    other_dir = (dl._model_dir / other.repo_id).resolve()
+                except (OSError, RuntimeError):
+                    continue
+                if other_dir == resolved_target:
+                    return True
+        return False
+
+    def _compute_partial_bytes(self, task: DownloadTask) -> int:
+        if task.status not in (DownloadStatus.FAILED, DownloadStatus.CANCELLED):
+            return 0
+        try:
+            resolved = self._resolve_task_target_dir(task)
+        except ValueError:
+            return 0
+        if not resolved.exists():
+            return 0
+        if self._has_active_download_for_path(resolved, exclude_task_id=task.task_id):
+            return 0
+        if self._has_completed_task_for_path(resolved):
+            return 0
+        return self._get_dir_size(resolved, task.files)
+
+    def _delete_partial_files(
+        self,
+        task: DownloadTask,
+        *,
+        completed_model_paths: set[Path] | None = None,
+    ) -> int:
+        if task.status not in (DownloadStatus.FAILED, DownloadStatus.CANCELLED):
+            raise ValueError("Cannot delete files for a completed or active task")
+        resolved = self._resolve_task_target_dir(task)
+        if self._has_active_download_for_path(resolved, exclude_task_id=task.task_id):
+            raise ValueError(
+                f"Cannot delete files for '{task.repo_id}' while an active download targets it"
+            )
+        if self._has_completed_task_for_path(resolved):
+            raise ValueError(
+                f"Cannot delete files for '{task.repo_id}' because a completed model exists at that path"
+            )
+        if completed_model_paths and resolved in completed_model_paths:
+            raise ValueError(
+                f"Cannot delete files for '{task.repo_id}' because a completed model exists at that path"
+            )
+        if not resolved.exists():
+            return 0
+        deleted_bytes = self._get_dir_size(resolved, task.files)
+        if task.files is not None:
+            for name in task.files:
+                file_path = resolve_confined_model_path(
+                    resolved / name,
+                    [resolved],
+                    label="Download file path",
+                )
+                if file_path.is_file() or file_path.is_symlink():
+                    file_path.unlink(missing_ok=True)
+            if resolved.is_dir() and not any(resolved.iterdir()):
+                resolved.rmdir()
+        else:
+            shutil.rmtree(resolved)
+        model_root = self._model_dir.resolve()
+        parent = resolved.parent
+        if (
+            parent != model_root
+            and parent.is_relative_to(model_root)
+            and parent.is_dir()
+            and not any(parent.iterdir())
+        ):
+            try:
+                parent.rmdir()
+            except OSError as exc:
+                logger.debug("Could not remove empty owner folder %s: %s", parent, exc)
+        return deleted_bytes
 
     @property
     def model_dir(self) -> Path:
@@ -1400,7 +1552,13 @@ class _BaseDownloader:
         logger.info(f"{prefix}Download cancelled: {task.repo_id} (task_id={task_id})")
         return True
 
-    def remove_task(self, task_id: str) -> bool:
+    def remove_task(
+        self,
+        task_id: str,
+        *,
+        delete_files: bool = False,
+        completed_model_paths: set[Path] | None = None,
+    ) -> bool:
         """Remove a completed, failed, or cancelled task from the list."""
         task = self._tasks.get(task_id)
         if task is None or task.status in (
@@ -1408,6 +1566,10 @@ class _BaseDownloader:
             DownloadStatus.DOWNLOADING,
         ):
             return False
+        if delete_files:
+            self._delete_partial_files(
+                task, completed_model_paths=completed_model_paths
+            )
         del self._tasks[task_id]
         self._cancelled.discard(task_id)
         self._persist()
@@ -1436,10 +1598,14 @@ class _BaseDownloader:
 
     def get_tasks(self) -> list[dict]:
         """Return all tasks as serializable dicts, ordered by creation time."""
-        return [
-            task.to_dict()
-            for task in sorted(self._tasks.values(), key=lambda t: t.created_at)
-        ]
+        result = []
+        for task in sorted(self._tasks.values(), key=lambda t: t.created_at):
+            if task.status in (DownloadStatus.FAILED, DownloadStatus.CANCELLED):
+                task.partial_bytes_on_disk = self._compute_partial_bytes(task)
+            else:
+                task.partial_bytes_on_disk = 0
+            result.append(task.to_dict())
+        return result
 
     async def shutdown(self) -> None:
         """Cancel all active downloads and clean up."""
@@ -2192,9 +2358,7 @@ class HFDownloader(_BaseDownloader):
                 except (_MissingFilesError, _UnsupportedRepoError):
                     raise
                 except Exception as e:
-                    logger.warning(
-                        f"Could not fetch repo info for {task.repo_id}: {e}"
-                    )
+                    logger.warning(f"Could not fetch repo info for {task.repo_id}: {e}")
 
                 dl_kwargs: dict = {
                     "repo_id": task.repo_id,
@@ -2242,9 +2406,15 @@ class HFDownloader(_BaseDownloader):
                         detail = "Estimated total size from Hub metadata."
                     else:
                         detail = "Progress estimation will be unavailable."
-                    logger.warning(
-                        f"Dry run failed for {task.repo_id}: {e}. {detail}"
-                    )
+                    logger.warning(f"Dry run failed for {task.repo_id}: {e}. {detail}")
+
+                stale_bytes = sum(size for size, _ in stale.values())
+                local_bytes = max(
+                    0,
+                    await asyncio.to_thread(self._get_dir_size, target_dir, task.files)
+                    - stale_bytes,
+                )
+                await asyncio.to_thread(self._check_disk_preflight, task, local_bytes)
 
                 wire_counter = _WireCounter()
                 self._progress_tasks[task_id] = asyncio.create_task(
@@ -2363,6 +2533,11 @@ class HFDownloader(_BaseDownloader):
                 "This may be a gated model that requires HuggingFace authentication."
             )
             logger.error(f"Repository not found: {task.repo_id}")
+        except InsufficientDiskSpaceError as e:
+            if task_id not in self._cancelled and task.status != DownloadStatus.FAILED:
+                task.status = DownloadStatus.FAILED
+                task.error = str(e)
+                logger.warning("Disk preflight failed for %s: %s", task.repo_id, e)
         except Exception as e:
             # Do not clobber an earlier terminal error or a user cancellation.
             if (
