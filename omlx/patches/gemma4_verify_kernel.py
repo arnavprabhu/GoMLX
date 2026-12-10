@@ -33,6 +33,8 @@ import logging
 
 import mlx.core as mx
 
+from ._shared_metal import get_or_compile_kernel
+
 logger = logging.getLogger(__name__)
 
 _BLOCKS = 32  # KV interleave factor of pass 1 == simdgroups of pass 2
@@ -204,7 +206,7 @@ _PASS2_SRC = """
 # traffic in the key loop.
 _RPS = 2
 
-_kernels: dict = {}
+_KERNELS: dict[str, object] = {}
 _availability: bool | None = None
 # Per-dtype threadgroup thread budget of the pass-1 pipeline. Metal caps
 # maxTotalThreadsPerThreadgroup per compiled pipeline by register usage,
@@ -214,26 +216,23 @@ _tg_thread_cap: dict = {}
 
 
 def _get_kernels(head_dim: int):
-    key = head_dim
-    got = _kernels.get(key)
-    if got is None:
-        p1 = mx.fast.metal_kernel(
-            name=f"omlx_g4_verify_sdpa_p1_d{head_dim}",
-            input_names=["q", "k", "v", "params"],
-            output_names=["partials", "sums", "maxs"],
-            header=_HEADER,
-            source=_PASS1_SRC.format(head_dim=head_dim, blocks=_BLOCKS),
-        )
-        p2 = mx.fast.metal_kernel(
-            name=f"omlx_g4_verify_sdpa_p2_d{head_dim}",
-            input_names=["partials", "sums", "maxs"],
-            output_names=["out"],
-            header=_HEADER,
-            source=_PASS2_SRC.format(head_dim=head_dim, blocks=_BLOCKS),
-        )
-        got = (p1, p2)
-        _kernels[key] = got
-    return got
+    p1 = get_or_compile_kernel(
+        _KERNELS,
+        f"omlx_g4_verify_sdpa_p1_d{head_dim}",
+        ["q", "k", "v", "params"],
+        ["partials", "sums", "maxs"],
+        lambda: _PASS1_SRC.format(head_dim=head_dim, blocks=_BLOCKS),
+        _HEADER,
+    )
+    p2 = get_or_compile_kernel(
+        _KERNELS,
+        f"omlx_g4_verify_sdpa_p2_d{head_dim}",
+        ["partials", "sums", "maxs"],
+        ["out"],
+        lambda: _PASS2_SRC.format(head_dim=head_dim, blocks=_BLOCKS),
+        _HEADER,
+    )
+    return p1, p2
 
 
 def _dispatch(q_rows, k_buf, v_buf, n_keys: int):

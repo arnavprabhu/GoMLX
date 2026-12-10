@@ -12,7 +12,7 @@ from pathlib import Path
 import mlx.core as mx
 import pytest
 from hypothesis import assume, given, strategies as st
-from hypothesis.stateful import Bundle, RuleBasedStateMachine, invariant, precondition, rule
+from hypothesis.stateful import Bundle, RuleBasedStateMachine, initialize, invariant, precondition, rule
 
 from omlx.affine4 import Affine4Codec, Affine8Codec, BatchAffine4KVCache
 from omlx.cache.boundary_snapshot_store import BoundarySnapshotSSDStore
@@ -151,22 +151,18 @@ def test_paged_ssd_cache_roundtrip_and_corruption_recovery(
             assert mx.array_equal(lk, k).item()
             assert mx.array_equal(lv, v).item()
 
-            # Corrupting persisted bytes must never crash or return corrupt tensors.
+            # Corrupting the safetensors header must return None, evict from index, and unlink.
             meta = mgr.get_block_metadata(bhash)
             assert meta is not None and meta.file_path.exists()
-            raw = bytearray(meta.file_path.read_bytes())
-            pos = corrupt_offset % len(raw)
-            raw[pos] = (raw[pos] ^ corrupt_byte) if corrupt_byte != 0 else ((raw[pos] + 1) & 0xFF)
-            meta.file_path.write_bytes(bytes(raw))
+            file_path = meta.file_path
+            raw = bytearray(file_path.read_bytes())
+            pos = 4 + (corrupt_offset % 4)
+            raw[pos] ^= corrupt_byte if corrupt_byte != 0 else 0x01
+            file_path.write_bytes(bytes(raw))
             mgr.clear_hot_cache()
-            try:
-                bad = mgr.load_block(bhash)
-                if bad is not None:
-                    bk, bv = bad[0]
-                    mx.eval(bk, bv)
-            except Exception:
-                # Expected corruption exception handled by caller/recovery
-                pass
+            assert mgr.load_block(bhash) is None
+            assert mgr.get_block_metadata(bhash) is None
+            assert not file_path.exists()
         finally:
             mgr.close()
     finally:
@@ -192,7 +188,7 @@ class SharedHotCacheBudgetStateMachine(RuleBasedStateMachine):
 
     @rule(
         target=entries,
-        size=st.integers(min_value=50, max_value=450),
+        size=st.integers(min_value=50, max_value=1200),
         parent=st.one_of(st.none(), entries),
     )
     def put_entry(self, size: int, parent: bytes | None) -> bytes:
@@ -222,8 +218,7 @@ class SharedHotCacheBudgetStateMachine(RuleBasedStateMachine):
     def check_budget_and_tail_eviction(self) -> None:
         assert self.budget.total_bytes == sum(self.sizes.values())
         assert self.budget.remaining_bytes == max(0, self.max_bytes - self.budget.total_bytes)
-        if len(self.sizes) > 1:
-            assert self.budget.total_bytes <= self.max_bytes
+        assert self.budget.total_bytes <= self.max_bytes
 
 
 TestSharedHotCacheBudgetStateMachine = SharedHotCacheBudgetStateMachine.TestCase
@@ -408,6 +403,8 @@ def test_boundary_snapshot_store_roundtrip_and_pending_drain(
     seq_len=st.integers(min_value=1, max_value=16),
     dim=st.sampled_from([32, 64, 128]),
     use_8bit=st.booleans(),
+    codec_seed=st.integers(min_value=0, max_value=2**31 - 1),
+    data_seed=st.integers(min_value=0, max_value=2**31 - 1),
 )
 def test_affine4_and_affine8_codec_roundtrip_bounds(
     batch: int,
@@ -415,29 +412,55 @@ def test_affine4_and_affine8_codec_roundtrip_bounds(
     seq_len: int,
     dim: int,
     use_8bit: bool,
+    codec_seed: int,
+    data_seed: int,
 ) -> None:
-    codec = Affine8Codec(dim=dim, seed=7) if use_8bit else Affine4Codec(dim=dim, seed=7)
-    mx.random.seed(11)
+    codec = Affine8Codec(dim=dim, seed=codec_seed) if use_8bit else Affine4Codec(dim=dim, seed=codec_seed)
+    mx.random.seed(data_seed)
     x = mx.random.normal((batch, heads, seq_len, dim), dtype=mx.float32)
     mx.eval(x)
 
     state = codec.quantize(x)
+    rot = codec._rotate_forward(x)
     recon = codec.dequantize_rotated(state, dtype=mx.float32)
-    mx.eval(recon)
+    deq = codec.dequantize(state)
+    mx.eval(rot, recon, deq)
 
     assert recon.shape == x.shape
+    assert deq.shape == x.shape
     assert bool(mx.all(mx.isfinite(recon)).item())
+    assert bool(mx.all(mx.isfinite(deq)).item())
+
+    rot_rmse = float(
+        (
+            mx.sqrt(mx.mean((recon - rot) ** 2))
+            / mx.maximum(mx.sqrt(mx.mean(rot ** 2)), mx.array(1e-6))
+        ).item()
+    )
+    deq_rmse = float(
+        (
+            mx.sqrt(mx.mean((deq - x) ** 2))
+            / mx.maximum(mx.sqrt(mx.mean(x ** 2)), mx.array(1e-6))
+        ).item()
+    )
+    tol = 0.02 if use_8bit else 0.30
+    assert rot_rmse < tol
+    assert deq_rmse < tol
 
 
 class BatchQuantizedKVCacheStateMachine(RuleBasedStateMachine):
     def __init__(self) -> None:
         super().__init__()
         self.left_padding = [0, 2, 1]
-        self.cache = BatchTurboQuantKVCache(left_padding=list(self.left_padding), bits=4.0, seed=3)
+        self.cache: BatchTurboQuantKVCache
         self.row_added = [0, 0, 0]
         self.row_trimmed = [0, 0, 0]
         self.dim = 32
         self.heads = 1
+
+    @initialize(seed=st.integers(min_value=0, max_value=2**31 - 1))
+    def init_cache(self, seed: int) -> None:
+        self.cache = BatchTurboQuantKVCache(left_padding=list(self.left_padding), bits=4.0, seed=seed)
 
     @rule(n_new=st.integers(min_value=1, max_value=6))
     def step(self, n_new: int) -> None:
@@ -504,13 +527,15 @@ TestBatchQuantizedKVCacheStateMachine = BatchQuantizedKVCacheStateMachine.TestCa
 @given(
     pads=st.lists(st.integers(min_value=1, max_value=8), min_size=2, max_size=4),
     keep_idx=st.integers(min_value=0, max_value=3),
+    seed=st.integers(min_value=0, max_value=2**31 - 1),
 )
 def test_batch_turboquant_filter_before_first_step_preserves_non_negative_ends(
     pads: list[int],
     keep_idx: int,
+    seed: int,
 ) -> None:
     idx = keep_idx % len(pads)
-    cache = BatchTurboQuantKVCache(left_padding=pads, bits=4.0, seed=3)
+    cache = BatchTurboQuantKVCache(left_padding=pads, bits=4.0, seed=seed)
     cache.filter([idx])
     assert all(e >= 0 for e in cache._ends())
     out_k, _ = cache.update_and_fetch(

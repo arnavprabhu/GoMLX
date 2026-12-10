@@ -10,7 +10,7 @@ fused kernels (decode_layer.py, decode_moe.py), each of which documents its roun
 against the DeepSeek-V4.1-Flash-1017 reference.
 """
 
-from functools import lru_cache
+from functools import cache
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -45,7 +45,7 @@ def _cos_sin(c, compressed, start):
     return cos.reshape(-1), sin.reshape(-1)
 
 
-@lru_cache(maxsize=None)
+@cache
 def _window_idx(window, old_len):
     """Attention.__call__ window indices for one query after old_len window rows (host-side,
     cached). They do not depend on the position, so the cache holds at most window + 1 arrays."""
@@ -53,7 +53,7 @@ def _window_idx(window, old_len):
     return mx.array(np.where(idx >= 0, idx, -1).astype(np.int32)[None, None])
 
 
-@lru_cache(maxsize=None)
+@cache
 def _const(values, dtype=mx.float32):
     """Small materialized constant (cached): a lazy mx.zeros / mx.full would cost a fill
     dispatch on every decode step."""
@@ -62,7 +62,7 @@ def _const(values, dtype=mx.float32):
     return a
 
 
-@lru_cache(maxsize=None)
+@cache
 def _empty(shape, dtype):
     a = mx.zeros(shape, dtype)
     mx.eval(a)
@@ -777,7 +777,7 @@ def hc_post_nb(f, h, post, comb, c):
         output_shapes=[(b_n * hc * dim,)], output_dtypes=[mx.bfloat16])[0]
 
 
-@lru_cache(maxsize=None)
+@cache
 def _arange_i32(n):
     a = mx.arange(n, dtype=mx.int32)
     mx.eval(a)

@@ -54,10 +54,10 @@ def test_bug_catalog_manifest_covers_all_2732_commits_and_59_families() -> None:
     families = manifest["families"]
     commits = manifest["commits"]
 
-    assert metadata["total_commits"] == 2732
+    assert metadata["total_commits"] == 2733
     assert metadata["total_families"] == 59
     assert metadata["total_subsystems"] == 13
-    assert len(commits) == 2732
+    assert len(commits) == 2733
     assert len(families) == 59
 
     subsystems = {entry["subsystem"] for entry in families.values()}

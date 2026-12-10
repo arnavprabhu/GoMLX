@@ -258,11 +258,18 @@ class MockBaseEngine(BaseEngine):
 class RecordingResponsesEngine(MockBaseEngine):
     """Mock engine that records request messages across /v1/responses calls."""
 
-    def __init__(self, outputs: Optional[List[MockGenerationOutput]] = None):
+    def __init__(
+        self,
+        outputs: Optional[List[MockGenerationOutput]] = None,
+        *,
+        message_extractor=None,
+        model_type: str = "gpt_oss",
+    ):
         super().__init__()
         self._outputs = list(outputs or [])
         self.recorded_messages: List[List[Dict[str, Any]]] = []
-        self._model_type = "gpt_oss"
+        self._model_type = model_type
+        self.message_extractor = message_extractor
 
     async def chat(self, messages: List[Dict], **kwargs) -> MockGenerationOutput:
         self.recorded_messages.append(messages)
@@ -695,6 +702,91 @@ class TestResponsesEndpoint:
         assert event["response"]["incomplete_details"] == {
             "reason": "max_output_tokens"
         }
+        assert event["response"]["output"][0]["status"] == "incomplete"
+        assert all(v is not None for v in event["response"].values())
+
+    def test_response_endpoint_marks_truncated_output_items_incomplete(
+        self, client, mock_llm_engine
+    ):
+        mock_llm_engine.chat = AsyncMock(
+            return_value=MockGenerationOutput(
+                text="<think>Partial thought</think>Partial answer",
+                prompt_tokens=2,
+                completion_tokens=4,
+                finish_reason="length",
+                finished=True,
+                tool_calls=[{"name": "lookup", "arguments": "{}"}],
+            )
+        )
+
+        response = client.post(
+            "/v1/responses",
+            json={
+                "model": "test-model",
+                "input": "Hello",
+                "max_output_tokens": 4,
+                "store": False,
+            },
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["status"] == "incomplete"
+        assert [item["type"] for item in data["output"]] == [
+            "reasoning",
+            "message",
+            "function_call",
+        ]
+        assert [item["status"] for item in data["output"]] == [
+            "incomplete",
+            "incomplete",
+            "incomplete",
+        ]
+
+    def test_response_stream_omits_none_fields_and_preserves_closed_reasoning_status(
+        self, client, mock_llm_engine
+    ):
+        async def stream_chat(messages, **kwargs):
+            yield MockGenerationOutput(
+                text="<think>Done.</think>Partial",
+                new_text="<think>Done.</think>Partial",
+                prompt_tokens=2,
+                completion_tokens=4,
+                finish_reason="length",
+                finished=True,
+            )
+
+        mock_llm_engine.stream_chat = stream_chat
+
+        response = client.post(
+            "/v1/responses",
+            json={
+                "model": "test-model",
+                "input": "Hello",
+                "stream": True,
+                "store": False,
+            },
+        )
+
+        assert response.status_code == 200
+        events = [
+            json.loads(line.removeprefix("data: "))
+            for line in response.text.splitlines()
+            if line.startswith("data: ")
+        ]
+        incomplete = next(
+            ev["response"] for ev in events if ev.get("type") == "response.incomplete"
+        )
+        assert [item["type"] for item in incomplete["output"]] == [
+            "reasoning",
+            "message",
+        ]
+        assert [item["status"] for item in incomplete["output"]] == [
+            "completed",
+            "incomplete",
+        ]
+        assert "max_output_tokens" not in incomplete
+        assert all(v is not None for v in incomplete.values())
 
     def test_response_stream_summary_log_names_model(self, client, caplog):
         with caplog.at_level("INFO", logger="omlx.server"):
@@ -943,6 +1035,339 @@ class TestResponsesEndpoint:
             assert len(tool_turns) == 2
             assert tool_turns[1]["content"] == "Let me check."
             assert not any("reasoning_content" in msg for msg in messages)
+        finally:
+            _server_state.engine_pool = original_pool
+            _server_state.default_model = original_default
+            _server_state.responses_store = original_store
+
+    def test_responses_gemma4_extractor_folds_tool_responses_with_namespace_alias(
+        self, tmp_path
+    ):
+        from omlx.adapter.gemma4 import extract_gemma4_messages
+        from omlx.server import app, _server_state
+
+        engine = RecordingResponsesEngine(
+            outputs=[MockGenerationOutput(text="Repository is clean.")],
+            message_extractor=extract_gemma4_messages,
+            model_type="gemma4",
+        )
+        pool = MockEnginePool(llm_engine=engine)
+
+        original_pool = _server_state.engine_pool
+        original_default = _server_state.default_model
+        original_store = _server_state.responses_store
+        try:
+            _server_state.engine_pool = pool
+            _server_state.default_model = "test-model"
+            _server_state.responses_store = ResponseStore(
+                state_dir=tmp_path / "response-state"
+            )
+            client = TestClient(app)
+
+            response = client.post(
+                "/v1/responses",
+                json={
+                    "model": "test-model",
+                    "tools": [
+                        {
+                            "type": "namespace",
+                            "name": "mcp_git",
+                            "tools": [
+                                {
+                                    "type": "function",
+                                    "name": "status",
+                                    "description": "Git status",
+                                    "parameters": {"type": "object", "properties": {}},
+                                }
+                            ],
+                        }
+                    ],
+                    "input": [
+                        {"type": "message", "role": "user", "content": "Check git."},
+                        {
+                            "type": "function_call",
+                            "call_id": "call_ns_1",
+                            "namespace": "mcp_git",
+                            "name": "status",
+                            "arguments": '{"short": true}',
+                        },
+                        {
+                            "type": "function_call_output",
+                            "call_id": "call_ns_1",
+                            "output": '{"branch": "main"}',
+                        },
+                    ],
+                },
+            )
+            assert response.status_code == 200
+
+            messages = engine.recorded_messages[-1]
+            assert not any(msg.get("role") == "tool" for msg in messages)
+            assistant_turns = [msg for msg in messages if msg.get("role") == "assistant"]
+            assert len(assistant_turns) == 1
+            assert assistant_turns[0]["tool_calls"][0]["function"] == {
+                "name": "mcp_git__status",
+                "arguments": {"short": True},
+            }
+            assert assistant_turns[0]["tool_responses"] == [
+                {"name": "mcp_git__status", "response": {"branch": "main"}}
+            ]
+        finally:
+            _server_state.engine_pool = original_pool
+            _server_state.default_model = original_default
+            _server_state.responses_store = original_store
+
+    def test_responses_harmony_extractor_parses_json_strips_reasoning_and_truncates(
+        self, tmp_path, monkeypatch
+    ):
+        import omlx.server as srv
+        from omlx.api.utils import extract_harmony_messages
+        from omlx.model_settings import ModelSettings
+        from omlx.server import app, _server_state
+
+        engine = RecordingResponsesEngine(
+            outputs=[MockGenerationOutput(text="Done.")],
+            message_extractor=extract_harmony_messages,
+            model_type="gpt_oss",
+        )
+        pool = MockEnginePool(llm_engine=engine)
+        monkeypatch.setattr(
+            srv,
+            "get_model_settings_for_request",
+            lambda _model: ModelSettings(max_tool_result_tokens=8),
+        )
+
+        large_json = json.dumps({"items": [f"word{i}" for i in range(40)]})
+
+        original_pool = _server_state.engine_pool
+        original_default = _server_state.default_model
+        original_store = _server_state.responses_store
+        try:
+            _server_state.engine_pool = pool
+            _server_state.default_model = "test-model"
+            _server_state.responses_store = ResponseStore(
+                state_dir=tmp_path / "response-state"
+            )
+            client = TestClient(app)
+
+            response = client.post(
+                "/v1/responses",
+                json={
+                    "model": "test-model",
+                    "input": [
+                        {"type": "message", "role": "user", "content": "Inspect."},
+                        {
+                            "type": "reasoning",
+                            "summary": [{"type": "summary_text", "text": "Thinking."}],
+                        },
+                        {
+                            "type": "function_call",
+                            "call_id": "call_small",
+                            "name": "read_small",
+                            "arguments": '{"path": "a.txt"}',
+                        },
+                        {
+                            "type": "function_call",
+                            "call_id": "call_large",
+                            "name": "read_large",
+                            "arguments": '{"path": "b.txt"}',
+                        },
+                        {
+                            "type": "function_call_output",
+                            "call_id": "call_small",
+                            "output": '{"ok": true}',
+                        },
+                        {
+                            "type": "function_call_output",
+                            "call_id": "call_large",
+                            "output": large_json,
+                        },
+                    ],
+                },
+            )
+            assert response.status_code == 200
+
+            messages = engine.recorded_messages[-1]
+            assert not any("reasoning_content" in msg for msg in messages)
+            assistant_msg = next(msg for msg in messages if msg.get("role") == "assistant")
+            assert assistant_msg["tool_calls"][0]["function"]["arguments"] == {
+                "path": "a.txt"
+            }
+
+            tool_by_id = {
+                msg["tool_call_id"]: msg["content"]
+                for msg in messages
+                if msg.get("role") == "tool"
+            }
+            assert tool_by_id["call_small"] == {"ok": True}
+            assert isinstance(tool_by_id["call_large"], dict)
+            assert "output" in tool_by_id["call_large"]
+            assert "truncated" in tool_by_id["call_large"]
+        finally:
+            _server_state.engine_pool = original_pool
+            _server_state.default_model = original_default
+            _server_state.responses_store = original_store
+
+    def test_responses_k2_horizon_extractor_injects_reasoning_and_truncates(
+        self, tmp_path, monkeypatch
+    ):
+        import omlx.server as srv
+        from omlx.api.utils import extract_k2_horizon_messages
+        from omlx.model_settings import ModelSettings
+        from omlx.server import app, _server_state
+
+        engine = RecordingResponsesEngine(
+            outputs=[MockGenerationOutput(text="Done.")],
+            message_extractor=extract_k2_horizon_messages,
+            model_type="k2_horizon",
+        )
+        pool = MockEnginePool(llm_engine=engine)
+        monkeypatch.setattr(
+            srv,
+            "get_model_settings_for_request",
+            lambda _model: ModelSettings(max_tool_result_tokens=8),
+        )
+
+        long_output = " ".join(f"word{i}" for i in range(40))
+        already_truncated = (
+            " ".join(f"word{i}" for i in range(40))
+            + '\n\n<truncated total_tokens="40" shown_tokens="8" />'
+        )
+
+        original_pool = _server_state.engine_pool
+        original_default = _server_state.default_model
+        original_store = _server_state.responses_store
+        try:
+            _server_state.engine_pool = pool
+            _server_state.default_model = "test-model"
+            _server_state.responses_store = ResponseStore(
+                state_dir=tmp_path / "response-state"
+            )
+            client = TestClient(app)
+
+            response = client.post(
+                "/v1/responses",
+                json={
+                    "model": "test-model",
+                    "input": [
+                        {"type": "message", "role": "user", "content": "Run tool."},
+                        {
+                            "type": "function_call",
+                            "call_id": "call_k2_1",
+                            "name": "exec",
+                            "arguments": "{}",
+                        },
+                        {
+                            "type": "function_call",
+                            "call_id": "call_k2_2",
+                            "name": "exec",
+                            "arguments": "{}",
+                        },
+                        {
+                            "type": "function_call_output",
+                            "call_id": "call_k2_1",
+                            "output": long_output,
+                        },
+                        {
+                            "type": "function_call_output",
+                            "call_id": "call_k2_2",
+                            "output": already_truncated,
+                        },
+                    ],
+                },
+            )
+            assert response.status_code == 200
+
+            messages = engine.recorded_messages[-1]
+            assistant_msg = next(msg for msg in messages if msg.get("role") == "assistant")
+            assert assistant_msg["reasoning_content"] == ""
+
+            tool_by_id = {
+                msg["tool_call_id"]: msg["content"]
+                for msg in messages
+                if msg.get("role") == "tool"
+            }
+            assert "<truncated " in tool_by_id["call_k2_1"]
+            assert tool_by_id["call_k2_2"] == already_truncated
+        finally:
+            _server_state.engine_pool = original_pool
+            _server_state.default_model = original_default
+            _server_state.responses_store = original_store
+
+    def test_responses_fallback_truncates_tool_result_without_message_extractor(
+        self, tmp_path, monkeypatch
+    ):
+        import omlx.server as srv
+        from omlx.model_settings import ModelSettings
+        from omlx.server import app, _server_state
+
+        engine = RecordingResponsesEngine(
+            outputs=[MockGenerationOutput(text="Done.")],
+            message_extractor=None,
+            model_type="llama",
+        )
+        pool = MockEnginePool(llm_engine=engine)
+        monkeypatch.setattr(
+            srv,
+            "get_model_settings_for_request",
+            lambda _model: ModelSettings(max_tool_result_tokens=8),
+        )
+
+        long_output = " ".join(f"word{i}" for i in range(40))
+        short_output = "ok"
+
+        original_pool = _server_state.engine_pool
+        original_default = _server_state.default_model
+        original_store = _server_state.responses_store
+        try:
+            _server_state.engine_pool = pool
+            _server_state.default_model = "test-model"
+            _server_state.responses_store = ResponseStore(
+                state_dir=tmp_path / "response-state"
+            )
+            client = TestClient(app)
+
+            response = client.post(
+                "/v1/responses",
+                json={
+                    "model": "test-model",
+                    "input": [
+                        {"type": "message", "role": "user", "content": "Run tool."},
+                        {
+                            "type": "function_call",
+                            "call_id": "call_long",
+                            "name": "exec",
+                            "arguments": "{}",
+                        },
+                        {
+                            "type": "function_call",
+                            "call_id": "call_short",
+                            "name": "exec",
+                            "arguments": "{}",
+                        },
+                        {
+                            "type": "function_call_output",
+                            "call_id": "call_long",
+                            "output": long_output,
+                        },
+                        {
+                            "type": "function_call_output",
+                            "call_id": "call_short",
+                            "output": short_output,
+                        },
+                    ],
+                },
+            )
+            assert response.status_code == 200
+
+            messages = engine.recorded_messages[-1]
+            tool_by_id = {
+                msg["tool_call_id"]: msg["content"]
+                for msg in messages
+                if msg.get("role") == "tool"
+            }
+            assert "<truncated " in tool_by_id["call_long"]
+            assert tool_by_id["call_short"] == short_output
         finally:
             _server_state.engine_pool = original_pool
             _server_state.default_model = original_default

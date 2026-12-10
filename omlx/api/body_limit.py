@@ -39,6 +39,34 @@ def _resolve_limit() -> int:
         return DEFAULT_MAX_REQUEST_BODY_BYTES
 
 
+class _RequestBodyTooLarge(BaseException):
+    """Internal signal raised when a streamed request body exceeds the limit."""
+
+
+def _too_large_response(scope, limit: int) -> JSONResponse:
+    """Build a route-appropriate HTTP 413 response."""
+    message = f"Request body exceeds the maximum allowed size of {limit} bytes."
+    path = scope.get("path", "")
+    if path.startswith("/v1/messages"):
+        content = {
+            "type": "error",
+            "error": {
+                "message": message,
+                "type": "request_too_large",
+            },
+        }
+    else:
+        content = {
+            "error": {
+                "message": message,
+                "type": "request_too_large",
+                "param": None,
+                "code": None,
+            }
+        }
+    return JSONResponse(status_code=413, content=content)
+
+
 class RequestBodySizeLimitMiddleware:
     """ASGI middleware enforcing ``server.max_request_body_size``."""
 
@@ -66,42 +94,37 @@ class RequestBodySizeLimitMiddleware:
                 content_length,
                 limit,
             )
-            response = JSONResponse(
-                status_code=413,
-                content={
-                    "type": "error",
-                    "error": {
-                        "message": (
-                            "Request body exceeds the maximum allowed size "
-                            f"of {limit} bytes."
-                        ),
-                        "type": "request_too_large",
-                    }
-                },
-            )
+            response = _too_large_response(scope, limit)
             await response(scope, receive, send)
             return
 
         total = 0
-        overflowed = False
+        response_started = False
 
         async def counting_receive():
-            nonlocal total, overflowed
+            nonlocal total
             message = await receive()
-            if overflowed:
-                return {"type": "http.disconnect"}
             if message.get("type") == "http.request":
                 total += len(message.get("body", b""))
                 if total > limit:
-                    overflowed = True
                     logger.warning(
-                        "Chunked request body on %s %s exceeded limit %d; "
-                        "truncating",
+                        "Rejected chunked %s %s: body exceeded limit %d",
                         scope.get("method"),
                         scope.get("path"),
                         limit,
                     )
-                    return {"type": "http.disconnect"}
+                    raise _RequestBodyTooLarge()
             return message
 
-        await self.app(scope, counting_receive, send)
+        async def tracking_send(message):
+            nonlocal response_started
+            if message.get("type") == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, counting_receive, tracking_send)
+        except _RequestBodyTooLarge:
+            if not response_started:
+                response = _too_large_response(scope, limit)
+                await response(scope, receive, send)
