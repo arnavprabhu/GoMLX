@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import ctypes
 import json
 import logging
@@ -524,6 +525,35 @@ class _QSAIndexerCache:
             else:
                 self.index_position_ids = self.index_position_ids[batch_indices]
 
+    def _omlx_clone_prefix(self, length: int):
+        """Return a detached copy compacted to at most ``length`` logical tokens."""
+        keep = min(self.offset, max(0, int(length)))
+        clone = copy.copy(self)
+        clone._clone_kv_prefix(self, keep)
+        index_keep = min(self._index_offset, keep)
+        if self._index_keys is None or index_keep == 0:
+            clone._index_keys = None
+            clone._index_position_ids = None
+            clone._index_offset = 0
+        else:
+            clone._index_keys = self._index_keys[:, :index_keep] + 0
+            clone._index_position_ids = self._index_position_ids[..., :index_keep] + 0
+            clone._index_offset = index_keep
+        clone._index_capacity_managed = False
+        clone._index_reserved_tokens = 0
+        if self._pooled_index_keys is not None and self._pooled_index_ratio:
+            pooled_keep = min(
+                self._pooled_index_offset, index_keep // self._pooled_index_ratio
+            )
+            if pooled_keep > 0:
+                clone._pooled_index_keys = self._pooled_index_keys[:, :pooled_keep] + 0
+                clone._pooled_index_offset = pooled_keep
+            else:
+                clone._invalidate_pooled_indexer()
+        else:
+            clone._invalidate_pooled_indexer()
+        return clone
+
 
 class QSAKVCache(_QSAIndexerCache, KVCache):
     """KV cache with the raw indexer keys and multimodal positions used by QSA."""
@@ -576,6 +606,16 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
             self.keys = self.keys[batch_indices]
             self.values = self.values[batch_indices]
         self._filter_indexer(batch_indices)
+
+    def _clone_kv_prefix(self, source, length: int) -> None:
+        if source.keys is None or length == 0:
+            self.keys = None
+            self.values = None
+        else:
+            self.keys = source.keys[..., :length, :] + 0
+            self.values = source.values[..., :length, :] + 0
+        self.offset = length
+        self._geometric_capacity_managed = False
 
     def to_batch(self, left_padding):
         """Convert a singleton QSA cache without dropping indexer state."""
@@ -1423,6 +1463,16 @@ class QSAQuantizedKVCache(_QSAIndexerCache, QuantizedKVCache):
             self.keys = tuple(x[batch_indices] for x in self.keys)
             self.values = tuple(x[batch_indices] for x in self.values)
         self._filter_indexer(batch_indices)
+
+    def _clone_kv_prefix(self, source, length: int) -> None:
+        if source.keys is None or length == 0:
+            self.keys = None
+            self.values = None
+        else:
+            self.keys = tuple(x[..., :length, :] + 0 for x in source.keys)
+            self.values = tuple(x[..., :length, :] + 0 for x in source.values)
+        self.offset = length
+        self._geometric_capacity_managed = False
 
     @property
     def nbytes(self):

@@ -288,6 +288,7 @@ class TTSEngine(BaseNonStreamingEngine):
         top_p: Optional[float] = None,
         repetition_penalty: Optional[float] = None,
         max_tokens: Optional[int] = None,
+        cfg_scale: Optional[float] = None,
         language: Optional[str] = None,
         stream: bool = False,
         streaming_interval: Optional[float] = None,
@@ -334,6 +335,8 @@ class TTSEngine(BaseNonStreamingEngine):
         ):
             if value is not None:
                 gen_kwargs[key] = value
+        if cfg_scale is not None and "cfg_scale" in gen_params:
+            gen_kwargs["cfg_scale"] = cfg_scale
         if extra_kwargs:
             gen_kwargs.update(extra_kwargs)
         return gen_kwargs
@@ -352,6 +355,7 @@ class TTSEngine(BaseNonStreamingEngine):
         repetition_penalty: Optional[float] = None,
         max_tokens: Optional[int] = None,
         language: Optional[str] = None,
+        cfg_scale: Optional[float] = None,
         **kwargs,
     ) -> bytes:
         """
@@ -411,6 +415,7 @@ class TTSEngine(BaseNonStreamingEngine):
                 top_p=top_p,
                 repetition_penalty=repetition_penalty,
                 max_tokens=max_tokens,
+                cfg_scale=cfg_scale,
                 language=language,
                 extra_kwargs=kwargs,
             )
@@ -468,6 +473,7 @@ class TTSEngine(BaseNonStreamingEngine):
         max_tokens: Optional[int] = None,
         streaming_interval: float = 0.4,
         language: Optional[str] = None,
+        cfg_scale: Optional[float] = None,
         **kwargs,
     ) -> AsyncIterator[tuple[int, int, int, bytes]]:
         """Stream synthesized PCM chunks from models that natively support it."""
@@ -515,6 +521,7 @@ class TTSEngine(BaseNonStreamingEngine):
                     top_p=top_p,
                     repetition_penalty=repetition_penalty,
                     max_tokens=max_tokens,
+                    cfg_scale=cfg_scale,
                     language=language,
                     stream=True,
                     streaming_interval=streaming_interval,
