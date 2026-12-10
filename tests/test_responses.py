@@ -553,6 +553,72 @@ class TestConvertResponsesInput:
         assert messages[0]["tool_calls"][0]["function"]["name"] == "lookup"
         assert messages[0]["reasoning_content"] == "thinking"
 
+    def test_input_text_with_null_text_coerced_to_empty_string(self):
+        items = [
+            InputItem(
+                type="message",
+                role="user",
+                content=[
+                    {"type": "input_text", "text": None},
+                    {"type": "input_text", "text": "hello"},
+                ],
+            )
+        ]
+        messages = convert_responses_input_to_messages(items)
+        assert messages == [{"role": "user", "content": "\nhello"}]
+
+    def test_input_text_only_null_text_returns_empty_content(self):
+        items = [
+            InputItem(
+                type="message",
+                role="user",
+                content=[{"type": "input_text", "text": None}],
+            )
+        ]
+        messages = convert_responses_input_to_messages(items)
+        assert messages == [{"role": "user", "content": ""}]
+
+    def test_multimodal_input_text_with_null_text_emits_empty_string(self):
+        items = [
+            InputItem(
+                type="message",
+                role="user",
+                content=[
+                    {"type": "input_text", "text": None},
+                    {"type": "input_image", "image_url": IMAGE_URI},
+                ],
+            )
+        ]
+        messages = convert_responses_input_to_messages(items, preserve_images=True)
+        assert messages == [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": ""},
+                    {
+                        "type": "input_image",
+                        "image_url": IMAGE_URI,
+                        "detail": "auto",
+                    },
+                ],
+            }
+        ]
+
+    @pytest.mark.parametrize("bad_text", [123, {"nested": "obj"}, ["a"], True])
+    def test_input_text_with_non_string_raises_invalid_request(self, bad_text):
+        from omlx.exceptions import InvalidRequestError
+
+        items = [
+            InputItem(
+                type="message",
+                role="user",
+                content=[{"type": "input_text", "text": bad_text}],
+            )
+        ]
+        with pytest.raises(InvalidRequestError) as exc_info:
+            convert_responses_input_to_messages(items)
+        assert exc_info.value.field == "input"
+
 
 IMAGE_URI = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg=="
 

@@ -6585,7 +6585,17 @@ def _compile_grammar_for_request(
     unhonored strict request when ``strict: true`` was set) rather than being
     silent (#1241).
     """
-    fmt = _build_format_element(structured_outputs, response_format)
+    try:
+        fmt = _build_format_element(structured_outputs, response_format)
+    except Exception as e:
+        if structured_outputs is not None:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid structured_outputs: {e}",
+            ) from e
+        if response_format is not None:
+            _warn_response_format_not_enforced(response_format, error=e)
+        return None
     if fmt is None:
         # ``grammar_compiler`` builds an xgrammar TokenizerInfo over the
         # full vocab on first access, so plain text must not touch it.
