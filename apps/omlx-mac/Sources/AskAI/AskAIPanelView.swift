@@ -21,6 +21,22 @@ enum AskAIStrings {
         String(localized: "askai.open_settings", defaultValue: "Open Settings",
                comment: "Button in the Ask AI panel that opens the Ask AI settings")
     }
+    static var showErrorDetails: String {
+        String(localized: "askai.error.show_details", defaultValue: "Show details",
+               comment: "Button that expands a long error message on a failed Ask AI turn")
+    }
+    static var hideErrorDetails: String {
+        String(localized: "askai.error.hide_details", defaultValue: "Hide details",
+               comment: "Button that collapses an expanded error message on a failed Ask AI turn")
+    }
+    static var copyError: String {
+        String(localized: "askai.error.copy", defaultValue: "Copy error",
+               comment: "Button that copies the full error message of a failed Ask AI turn")
+    }
+    static var copiedShort: String {
+        String(localized: "askai.error.copied", defaultValue: "Copied",
+               comment: "Short confirmation label shown briefly after copying an error message")
+    }
 }
 
 struct AskAIPanelView: View {
@@ -179,7 +195,12 @@ struct AskAIPanelView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 ForEach(conversation.turns) { turn in
-                    TurnView(turn: turn, autoCopied: conversation.autoCopiedTurnID == turn.id)
+                    TurnView(
+                        turn: turn,
+                        autoCopied: conversation.autoCopiedTurnID == turn.id,
+                        canRetry: !conversation.isStreaming,
+                        onRetry: { controller.retryTurn(turn.id) }
+                    )
                 }
             }
             .padding(.horizontal, 10)
@@ -367,6 +388,8 @@ private struct SuggestionList: View {
 private struct TurnView: View {
     let turn: AskAIConversation.Turn
     let autoCopied: Bool
+    let canRetry: Bool
+    let onRetry: () -> Void
 
     @Environment(\.omlxTheme) private var theme
 
@@ -410,12 +433,11 @@ private struct TurnView: View {
             }
 
             if let error = turn.error {
-                // Some server errors append the full model list.
-                Label(error, systemImage: "exclamationmark.triangle.fill")
-                    .font(.omlxText(DesignTokens.FontSize.callout))
-                    .foregroundStyle(theme.redDot)
-                    .lineLimit(3)
-                    .help(error)
+                TurnErrorView(
+                    error: error,
+                    canRetry: canRetry,
+                    onRetry: onRetry
+                )
             }
 
             if !turn.isStreaming && !turn.reply.isEmpty {
@@ -443,6 +465,83 @@ private struct TurnView: View {
 
 private extension TurnView {
     var toolRunning: Bool { turn.activities.contains(where: \.isRunning) }
+}
+
+private struct TurnErrorView: View {
+    let error: String
+    let canRetry: Bool
+    let onRetry: () -> Void
+
+    @Environment(\.omlxTheme) private var theme
+    @State private var expanded = false
+    @State private var copied = false
+
+    private var isLongError: Bool {
+        error.count > 140 || error.contains("\n")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(theme.redDot)
+                    .padding(.top, 2)
+                Text(error)
+                    .font(.omlxText(DesignTokens.FontSize.callout))
+                    .foregroundStyle(theme.text)
+                    .lineLimit(expanded ? nil : 2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            HStack(spacing: 6) {
+                if isLongError {
+                    Button {
+                        withAnimation(.easeOut(duration: 0.15)) {
+                            expanded.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 9, weight: .semibold))
+                            Text(expanded ? AskAIStrings.hideErrorDetails : AskAIStrings.showErrorDetails)
+                        }
+                    }
+                    .buttonStyle(.omlx(.plain, size: .small))
+                }
+                Spacer(minLength: 4)
+                Button {
+                    copyError()
+                } label: {
+                    Text(copied ? AskAIStrings.copiedShort : AskAIStrings.copyError)
+                }
+                .buttonStyle(.omlx(.normal, size: .small))
+                .help(AskAIStrings.copyError)
+                Button(String(localized: "common.retry",
+                              defaultValue: "Retry",
+                              comment: "Button label to retry a failed operation"),
+                       action: onRetry)
+                    .buttonStyle(.omlx(.normal, size: .small))
+                    .disabled(!canRetry)
+            }
+        }
+        .padding(10)
+        .background(theme.redDot.opacity(theme.isDark ? 0.14 : 0.08))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(theme.redDot.opacity(0.32), lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
+    private func copyError() {
+        AskAIClipboard.copy(error)
+        copied = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
+            copied = false
+        }
+    }
 }
 
 private struct ToolActivityRow: View {

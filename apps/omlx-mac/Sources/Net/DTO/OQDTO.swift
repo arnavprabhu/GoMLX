@@ -99,13 +99,47 @@ struct OQModelsResponse: Codable, Sendable {
 
 // MARK: - Estimate
 
-/// Response from `GET /admin/api/oq/estimate`. The Python side may also
-/// include `memory_streaming_formatted` so we surface it as optional.
+/// Response from `GET /admin/api/oq/estimate`. Hardware fit and
+/// `memory_streaming_formatted` fields are optional so the app stays
+/// compatible with older GoMLX servers.
 struct OQEstimateResponse: Codable, Equatable, Sendable {
     let effectiveBpw: Double
     let outputSizeBytes: Int64
     let outputSizeFormatted: String
     let memoryStreamingFormatted: String?
+    let fitsDisk: Bool?
+    let fitsRam: Bool?
+    let diskFreeFormatted: String?
+    let diskRequiredFormatted: String?
+    let ramAvailableFormatted: String?
+    let ramRequiredFormatted: String?
+    let memoryMode: String?
+
+    init(
+        effectiveBpw: Double,
+        outputSizeBytes: Int64,
+        outputSizeFormatted: String,
+        memoryStreamingFormatted: String? = nil,
+        fitsDisk: Bool? = nil,
+        fitsRam: Bool? = nil,
+        diskFreeFormatted: String? = nil,
+        diskRequiredFormatted: String? = nil,
+        ramAvailableFormatted: String? = nil,
+        ramRequiredFormatted: String? = nil,
+        memoryMode: String? = nil
+    ) {
+        self.effectiveBpw = effectiveBpw
+        self.outputSizeBytes = outputSizeBytes
+        self.outputSizeFormatted = outputSizeFormatted
+        self.memoryStreamingFormatted = memoryStreamingFormatted
+        self.fitsDisk = fitsDisk
+        self.fitsRam = fitsRam
+        self.diskFreeFormatted = diskFreeFormatted
+        self.diskRequiredFormatted = diskRequiredFormatted
+        self.ramAvailableFormatted = ramAvailableFormatted
+        self.ramRequiredFormatted = ramRequiredFormatted
+        self.memoryMode = memoryMode
+    }
 }
 
 // MARK: - Start quantization
@@ -133,6 +167,7 @@ struct OQStartRequest: Encodable, Sendable {
     let symQuantizeExperts: Bool
     let symHessianRefine: Bool
     let symIncludeQuantized: Bool
+    let allowLowMemory: Bool
 
     init(
         modelPath: String,
@@ -153,7 +188,8 @@ struct OQStartRequest: Encodable, Sendable {
         symMseClip: Bool = true,
         symQuantizeExperts: Bool = false,
         symHessianRefine: Bool = false,
-        symIncludeQuantized: Bool = false
+        symIncludeQuantized: Bool = false,
+        allowLowMemory: Bool = false
     ) {
         self.modelPath = modelPath
         self.quantFormat = quantFormat
@@ -174,6 +210,7 @@ struct OQStartRequest: Encodable, Sendable {
         self.symQuantizeExperts = symQuantizeExperts
         self.symHessianRefine = symHessianRefine
         self.symIncludeQuantized = symIncludeQuantized
+        self.allowLowMemory = allowLowMemory
     }
 }
 

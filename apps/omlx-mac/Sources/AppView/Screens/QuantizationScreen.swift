@@ -68,6 +68,7 @@ struct QuantizationScreen: View {
                 symPreset: $vm.symPreset,
                 variantSuffix: vm.variantSuffix,
                 isStarting: vm.isStarting,
+                canStart: vm.canStart,
                 modelsLoaded: vm.modelsLoaded,
                 symPresetLabel: { vm.symPresetLabel(for: $0) },
                 onStart: { vm.startQuantization(client: services.client) }
@@ -75,9 +76,14 @@ struct QuantizationScreen: View {
 
             if vm.selectedModelPath.isEmpty == false {
                 EstimateStrip(
+                    estimate: vm.estimate,
                     memoryText: vm.memoryText,
                     bpwText: vm.bpwText,
-                    outputSizeText: vm.outputSizeText
+                    outputSizeText: vm.outputSizeText,
+                    fitsDisk: vm.fitsDisk,
+                    fitsRam: vm.fitsRam,
+                    memoryModeLabel: vm.memoryModeLabel,
+                    allowLowMemory: $vm.allowLowMemory
                 )
             }
 
@@ -87,7 +93,8 @@ struct QuantizationScreen: View {
                     mseClip: $vm.symMseClip,
                     quantizeExperts: $vm.symQuantizeExperts,
                     hessianRefine: $vm.symHessianRefine,
-                    showExpertsToggle: vm.selectedPresetSupportsExperts && vm.selectedModelHasExperts
+                    showExpertsToggle: vm.selectedPresetSupportsExperts && vm.selectedModelHasExperts,
+                    expertsLockedOn: vm.symExpertsLockedOn
                 )
                 .padding(.bottom, 12)
             } else {
@@ -196,6 +203,7 @@ private struct SourceModelSection: View {
     @Binding var symPreset: String
     let variantSuffix: String
     let isStarting: Bool
+    let canStart: Bool
     let modelsLoaded: Bool
     let symPresetLabel: (OQSymPresetInfo) -> String
     let onStart: () -> Void
@@ -320,7 +328,7 @@ private struct SourceModelSection: View {
                         }
                     }
                     .buttonStyle(.omlx(.primary))
-                    .disabled(isStarting || selectedModelPath.isEmpty)
+                    .disabled(!canStart)
                 }
             }
         }
@@ -374,6 +382,7 @@ private struct SymBlockTuningSection: View {
     @Binding var quantizeExperts: Bool
     @Binding var hessianRefine: Bool
     let showExpertsToggle: Bool
+    let expertsLockedOn: Bool
 
     var body: some View {
         SectionHeader(
@@ -410,11 +419,16 @@ private struct SymBlockTuningSection: View {
                     label: String(localized: "quant.sym.experts.label",
                                   defaultValue: "Quantize MoE experts",
                                   comment: "Toggle label for MoE expert quantization"),
-                    sublabel: String(localized: "quant.sym.experts.sub",
-                                     defaultValue: "Quantizes routed expert layers in Mixture-of-Experts models for smaller size and faster inference.",
-                                     comment: "Toggle sublabel for MoE expert quantization")
+                    sublabel: expertsLockedOn
+                        ? String(localized: "quant.sym.experts.sub_locked",
+                                 defaultValue: "Locked on for MoE presets. Quantizes routed expert layers in Mixture-of-Experts models for smaller size and faster inference.",
+                                 comment: "Toggle sublabel when MoE expert quantization is locked on by the selected preset")
+                        : String(localized: "quant.sym.experts.sub",
+                                 defaultValue: "Quantizes routed expert layers in Mixture-of-Experts models for smaller size and faster inference.",
+                                 comment: "Toggle sublabel for MoE expert quantization")
                 ) {
-                    RowSwitch(isOn: $quantizeExperts)
+                    RowSwitch(isOn: expertsLockedOn ? .constant(true) : $quantizeExperts)
+                        .disabled(expertsLockedOn)
                 }
             }
 
@@ -436,38 +450,169 @@ private struct SymBlockTuningSection: View {
 // MARK: - Estimate strip
 
 private struct EstimateStrip: View {
+    let estimate: OQEstimateResponse?
     let memoryText: String
     let bpwText: String
     let outputSizeText: String
+    let fitsDisk: Bool
+    let fitsRam: Bool
+    let memoryModeLabel: String?
+    @Binding var allowLowMemory: Bool
 
     @Environment(\.omlxTheme) private var theme
 
+    private var hasHardwareFit: Bool {
+        guard let estimate else { return false }
+        return estimate.fitsDisk != nil || estimate.fitsRam != nil
+    }
+
     var body: some View {
-        HStack(spacing: 18) {
-            pill(icon: "memorychip",
-                 text: String(localized: "quant.estimate.memory",
-                              defaultValue: "Est. memory: ~\(memoryText.isEmpty ? "—" : memoryText)",
-                              comment: "Estimate pill: peak memory required to quantize. Placeholder is the formatted byte string"))
-            pill(icon: "gauge.with.dots.needle.50percent",
-                 text: bpwText.isEmpty
-                    ? String(localized: "quant.estimate.calculating",
-                             defaultValue: "Calculating…",
-                             comment: "Estimate pill placeholder shown while values are being computed")
-                    : String(localized: "quant.estimate.bpw",
-                             defaultValue: "Effective \(bpwText) bpw",
-                             comment: "Estimate pill: effective bits-per-weight. Placeholder is the formatted bpw value"))
-            pill(icon: "shippingbox",
-                 text: outputSizeText.isEmpty
-                    ? String(localized: "quant.estimate.calculating",
-                             defaultValue: "Calculating…",
-                             comment: "Estimate pill placeholder shown while values are being computed")
-                    : String(localized: "quant.estimate.output_size",
-                             defaultValue: "Output size: ~\(outputSizeText)",
-                             comment: "Estimate pill: predicted on-disk size of the quantized output. Placeholder is the formatted byte string"))
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 18) {
+                HStack(spacing: 6) {
+                    pill(icon: "memorychip",
+                         text: String(localized: "quant.estimate.memory",
+                                      defaultValue: "Est. memory: ~\(memoryText.isEmpty ? "—" : memoryText)",
+                                      comment: "Estimate pill: peak memory required to quantize. Placeholder is the formatted byte string"))
+                    if let memoryModeLabel {
+                        let isFull = estimate?.memoryMode == "full_model"
+                        Text(memoryModeLabel)
+                            .font(.omlxText(DesignTokens.FontSize.caption, weight: .semibold))
+                            .foregroundStyle(isFull ? theme.warningText : theme.textSecondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(isFull ? theme.warningBg : theme.controlBg)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .strokeBorder((isFull ? theme.amberDot : theme.separator).opacity(0.35), lineWidth: 0.5)
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    }
+                }
+                pill(icon: "gauge.with.dots.needle.50percent",
+                     text: bpwText.isEmpty
+                        ? String(localized: "quant.estimate.calculating",
+                                 defaultValue: "Calculating…",
+                                 comment: "Estimate pill placeholder shown while values are being computed")
+                        : String(localized: "quant.estimate.bpw",
+                                 defaultValue: "Effective \(bpwText) bpw",
+                                 comment: "Estimate pill: effective bits-per-weight. Placeholder is the formatted bpw value"))
+                pill(icon: "shippingbox",
+                     text: outputSizeText.isEmpty
+                        ? String(localized: "quant.estimate.calculating",
+                                 defaultValue: "Calculating…",
+                                 comment: "Estimate pill placeholder shown while values are being computed")
+                        : String(localized: "quant.estimate.output_size",
+                                 defaultValue: "Output size: ~\(outputSizeText)",
+                                 comment: "Estimate pill: predicted on-disk size of the quantized output. Placeholder is the formatted byte string"))
+            }
+
+            if hasHardwareFit, let est = estimate {
+                let diskFree = est.diskFreeFormatted ?? "—"
+                let diskReq = est.diskRequiredFormatted ?? outputSizeText
+                let ramAvail = est.ramAvailableFormatted ?? "—"
+                let ramReq = est.ramRequiredFormatted ?? memoryText
+                let modeText = memoryModeLabel ?? ""
+
+                HStack(spacing: 8) {
+                    if est.fitsDisk != nil {
+                        fitBadge(
+                            color: fitsDisk ? theme.greenDot : theme.redDot,
+                            text: String(localized: "quant.fit.disk.badge",
+                                         defaultValue: "Disk: \(diskFree) free (\(diskReq) needed w/ 5% buffer)",
+                                         comment: "Hardware fit badge showing free vs required disk space")
+                        )
+                    }
+                    if est.fitsRam != nil {
+                        fitBadge(
+                            color: fitsRam ? theme.greenDot : theme.amberDot,
+                            text: String(localized: "quant.fit.ram.badge",
+                                         defaultValue: "RAM: \(ramAvail) available (\(ramReq) est. \(modeText))",
+                                         comment: "Hardware fit badge showing available vs estimated RAM")
+                        )
+                    }
+                }
+
+                if !fitsDisk {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.circle.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(theme.redDot)
+                            .padding(.top, 1)
+                        Text(String(localized: "quant.fit.disk.low",
+                                    defaultValue: "Not enough free disk space on output volume: need \(diskReq) (includes 5% safety buffer), only \(diskFree) free.",
+                                    comment: "Hard-block warning when free disk space is insufficient for quantization"))
+                            .font(.omlxText(DesignTokens.FontSize.subheadline))
+                            .foregroundStyle(theme.text)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(theme.redDot.opacity(theme.isDark ? 0.14 : 0.09))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(theme.redDot.opacity(0.35), lineWidth: 1)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+
+                if !fitsRam {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 12))
+                                .foregroundStyle(theme.amberDot)
+                                .padding(.top, 1)
+                            Text(String(localized: "quant.fit.ram.low",
+                                        defaultValue: "Estimated \(modeText) RAM (\(ramReq)) exceeds currently available memory (\(ramAvail)). macOS purgeable cache may free memory, or quantization may swap.",
+                                        comment: "Soft guardrail warning when estimated RAM exceeds currently available host memory"))
+                                .font(.omlxText(DesignTokens.FontSize.subheadline))
+                                .foregroundStyle(theme.text)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Toggle(isOn: $allowLowMemory) {
+                            Text(String(localized: "quant.fit.ram.override",
+                                        defaultValue: "I understand memory is tight — start quantization anyway",
+                                        comment: "Checkbox label allowing the user to override the low-memory guardrail"))
+                                .font(.omlxText(DesignTokens.FontSize.subheadline, weight: .medium))
+                                .foregroundStyle(theme.text)
+                        }
+                        .toggleStyle(.checkbox)
+                        .controlSize(.small)
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(theme.warningBg)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(theme.amberDot.opacity(0.35), lineWidth: 1)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+            }
         }
         .padding(.horizontal, 14)
         .padding(.top, 4)
         .padding(.bottom, 10)
+    }
+
+    private func fitBadge(color: Color, text: String) -> some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(color)
+                .frame(width: 6, height: 6)
+            Text(text)
+                .font(.omlxText(DesignTokens.FontSize.subheadline, weight: .medium))
+                .foregroundStyle(theme.text)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(color.opacity(theme.isDark ? 0.14 : 0.10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .strokeBorder(color.opacity(0.32), lineWidth: 0.5)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
     }
 
     private func pill(icon: String, text: String) -> some View {
