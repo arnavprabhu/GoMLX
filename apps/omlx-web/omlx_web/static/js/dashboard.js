@@ -638,6 +638,7 @@
             // oQ / GoMLX Quantizer state
             quantFormat: 'oq',
             symPreset: 'w6s',
+            symPresets: [],
             symHadamard: true,
             symMseClip: true,
             symQuantizeExperts: false,
@@ -8102,11 +8103,27 @@
             // =================================================================
 
             async loadOQModels() {
+                if (this.symPresets.length === 0) {
+                    this.loadSymPresets();
+                }
                 const { ok, data } = await this._apiJson('/admin/api/oq/models', { redirectOn401: false });
                 if (ok) {
                     this.oqModels = data.models || [];
                     this.oqAllModels = data.all_models || [];
                     this.oqModelsLoaded = true;
+                }
+            },
+
+            async loadSymPresets() {
+                const { ok, data } = await this._apiJson('/admin/api/oq/presets', { redirectOn401: false });
+                if (ok && Array.isArray(data.presets)) {
+                    this.symPresets = data.presets;
+                    if (
+                        this.symPresets.length > 0 &&
+                        !this.symPresets.some(p => p.id === this.symPreset)
+                    ) {
+                        this.symPreset = this.symPresets[0].id;
+                    }
                 }
             },
 
@@ -8117,32 +8134,9 @@
                 return this.oqModels;
             },
 
-            symPresets: [
-                { value: 'w6s', optionLabel: 'W6S — Beats FP8 (GS=128)', label: 'GoMLX W6S (Beats FP8)' },
-                { value: 'w8s', optionLabel: 'W8S — Max Quality & Prefill', label: 'GoMLX W8S (Max Quality)' },
-                { value: 'auto_45', optionLabel: 'Auto 4.5 bpw — Sensitivity Knapsack', label: 'GoMLX Auto 4.5 bpw (Sensitivity Knapsack)' },
-                { value: 'auto_47', optionLabel: 'Auto 4.71 bpw — Sensitivity Knapsack', label: 'GoMLX Auto 4.71 bpw (Sensitivity Knapsack)' },
-                { value: 'auto_50', optionLabel: 'Auto 5.0 bpw — Sensitivity Knapsack', label: 'GoMLX Auto 5.0 bpw (Sensitivity Knapsack)' },
-                { value: 'auto_60', optionLabel: 'Auto 6.0 bpw — Sensitivity Knapsack', label: 'GoMLX Auto 6.0 bpw (Sensitivity Knapsack)' },
-                { value: 'v4_2bpw', optionLabel: 'V4 2.45 bpw — Multi-Tier Knapsack', label: 'GoMLX V4 2.45 bpw (Multi-Tier)' },
-                { value: 'v4_4bpw', optionLabel: 'V4 4.125 bpw — Multi-Tier Knapsack', label: 'GoMLX V4 4.125 bpw (Multi-Tier)' },
-                { value: 'v4_8bpw', optionLabel: 'V4 8 bpw — FP16 Scales (Max Quality)', label: 'GoMLX V4 8 bpw (Max Quality)' },
-                { value: 'w5n', optionLabel: 'W5N — 5-bit Non-Uniform (V4)', label: 'GoMLX W5N (V4 Non-Uniform)' },
-                { value: 'w4n', optionLabel: 'W4N — 4-bit Non-Uniform (V4)', label: 'GoMLX W4N (V4 Non-Uniform)' },
-                { value: 'w3n', optionLabel: 'W3N — 3-bit Non-Uniform (V4)', label: 'GoMLX W3N (V4 Non-Uniform)' },
-                { value: 'w2n', optionLabel: 'W2N — 2-bit Non-Uniform (V4)', label: 'GoMLX W2N (V4 Non-Uniform)' },
-                { value: 'hybrid_w6_w4', optionLabel: 'Hybrid W6/W4', label: 'GoMLX Hybrid W6/W4' },
-                { value: 'hybrid_w8_w4', optionLabel: 'Hybrid W8/W4', label: 'GoMLX Hybrid W8/W4' },
-                { value: 'moe_w6_w4', optionLabel: 'MoE W6/W4 (SymSwitchLinear)', label: 'GoMLX MoE W6/W4 (Switch)' },
-                { value: 'moe_w8_w4', optionLabel: 'MoE W8/W4 (SymSwitchLinear)', label: 'GoMLX MoE W8/W4 (Switch)' },
-                { value: 'w4s', optionLabel: 'W4S — Fastest Decode', label: 'GoMLX W4S (Fastest)' },
-                { value: 'dense_w6s', optionLabel: 'Dense W6S (Hybrid MLX MoE)', label: 'GoMLX Dense W6S (Hybrid MoE)' },
-                { value: 'dense_w8s', optionLabel: 'Dense W8S (Hybrid MLX MoE)', label: 'GoMLX Dense W8S (Hybrid MoE)' },
-            ],
-
             symPresetLabel(preset) {
-                const entry = this.symPresets.find(p => p.value === preset);
-                return entry ? entry.label : preset;
+                const match = this.symPresets.find(p => p.id === preset);
+                return match ? match.label : preset;
             },
 
             symSelectedModelHasExperts() {
