@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import time
+from typing import TypeGuard
 from urllib.parse import quote
 
 import requests
@@ -29,6 +30,9 @@ _HEALTH_TIMEOUT = 3
 _REQUEST_TIMEOUT = 30
 _LOAD_TIMEOUT = 600
 _CHAT_TIMEOUT = (10, 600)
+_ANSI_DIM = "\x1b[2m"
+_ANSI_RESET = "\x1b[0m"
+_THINKING_STATUS = "Thinking..."
 
 
 class CLIError(Exception):
@@ -138,6 +142,44 @@ def _raise_for_http_error(resp: requests.Response) -> None:
     raise CLIError(f"Server error (HTTP {code}): {detail}")
 
 
+def _is_non_negative_number(value: object) -> TypeGuard[int | float]:
+    return (
+        isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0
+    )
+
+
+def _format_sse_error(err: object) -> str:
+    if isinstance(err, str):
+        return err.strip() or "Stream error"
+    if not isinstance(err, dict):
+        return str(err)
+
+    raw_message = err.get("message")
+    message = str(raw_message).strip() if raw_message else ""
+    base = message or str(err.get("type") or "Stream error")
+
+    raw_code = err.get("omlx_code") or err.get("code")
+    code = str(raw_code).strip() if raw_code else ""
+
+    mem_parts: list[str] = []
+    estimated_bytes = err.get("estimated_bytes")
+    if _is_non_negative_number(estimated_bytes):
+        mem_parts.append(f"estimated {_format_bytes(estimated_bytes)}")
+    limit_bytes = err.get("limit_bytes")
+    if _is_non_negative_number(limit_bytes):
+        mem_parts.append(f"limit {_format_bytes(limit_bytes)}")
+
+    details: list[str] = []
+    if code and code not in base:
+        details.append(code)
+    if mem_parts:
+        details.append(", ".join(mem_parts))
+
+    if details:
+        return f"{base} ({'; '.join(details)})"
+    return base
+
+
 class CLIModelClient:
     """Thin HTTP client for oMLX CLI model management commands."""
 
@@ -214,14 +256,22 @@ class CLIModelClient:
             data = {}
         return resp.status_code, data if isinstance(data, dict) else {}
 
-    def stream_chat(self, model_id: str, messages: list[dict[str, str]]) -> str:
+    def stream_chat(
+        self,
+        model_id: str,
+        messages: list[dict[str, str]],
+        *,
+        thinking: str = "auto",
+    ) -> str:
         """Stream a chat completion from /v1/chat/completions and write tokens to stdout."""
         url = f"{self.base_url}/v1/chat/completions"
-        payload = {
+        payload: dict[str, object] = {
             "model": model_id,
             "messages": messages,
             "stream": True,
         }
+        if thinking == "off":
+            payload["enable_thinking"] = False
         try:
             resp = requests.post(
                 url,
@@ -233,37 +283,103 @@ class CLIModelClient:
         except requests.RequestException as exc:
             raise self._connection_error() from exc
 
+        stderr_is_tty = sys.stderr.isatty()
+        stream_reasoning = thinking == "show" or (thinking == "auto" and stderr_is_tty)
+        dim_reasoning = stderr_is_tty and not os.environ.get("NO_COLOR")
+
+        chunks: list[str] = []
+        reasoning_active = False
+        reasoning_ended_newline = True
+        thinking_status_shown = False
+
+        def _finish_reasoning() -> None:
+            nonlocal reasoning_active, reasoning_ended_newline, thinking_status_shown
+            if thinking_status_shown:
+                sys.stderr.write("\r" + (" " * len(_THINKING_STATUS)) + "\r")
+                sys.stderr.flush()
+                thinking_status_shown = False
+            if reasoning_active:
+                if dim_reasoning:
+                    sys.stderr.write(_ANSI_RESET)
+                if not reasoning_ended_newline:
+                    sys.stderr.write("\n")
+                    reasoning_ended_newline = True
+                sys.stderr.flush()
+                reasoning_active = False
+
+        def _finish_partial_output() -> None:
+            _finish_reasoning()
+            if chunks and not chunks[-1].endswith("\n"):
+                sys.stdout.write("\n")
+                sys.stdout.flush()
+
         with resp:
             _raise_for_http_error(resp)
-            chunks: list[str] = []
-            for raw_line in resp.iter_lines(decode_unicode=True):
-                if not raw_line:
-                    continue
-                if raw_line.startswith(":"):
-                    continue
-                if not raw_line.startswith("data:"):
-                    continue
-                data_str = raw_line[5:].strip()
-                if not data_str:
-                    continue
-                if data_str == "[DONE]":
-                    break
-                try:
-                    event = json.loads(data_str)
-                except ValueError:
-                    continue
-                choices = event.get("choices")
-                if not choices or not isinstance(choices, list):
-                    continue
-                delta = choices[0].get("delta")
-                if not isinstance(delta, dict):
-                    continue
-                content = delta.get("content")
-                if content:
-                    sys.stdout.write(content)
-                    sys.stdout.flush()
-                    chunks.append(content)
+            try:
+                for raw_line in resp.iter_lines(decode_unicode=True):
+                    if not raw_line:
+                        continue
+                    if raw_line.startswith(":"):
+                        continue
+                    if not raw_line.startswith("data:"):
+                        continue
+                    data_str = raw_line[5:].strip()
+                    if not data_str:
+                        continue
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        event = json.loads(data_str)
+                    except ValueError:
+                        continue
+                    if not isinstance(event, dict):
+                        continue
+                    err = event.get("error")
+                    if err:
+                        _finish_partial_output()
+                        raise CLIError(_format_sse_error(err))
+                    choices = event.get("choices")
+                    if not choices or not isinstance(choices, list):
+                        continue
+                    first_choice = choices[0]
+                    if not isinstance(first_choice, dict):
+                        continue
+                    delta = first_choice.get("delta")
+                    if not isinstance(delta, dict):
+                        continue
+                    reasoning = delta.get("reasoning_content")
+                    if reasoning:
+                        if stream_reasoning:
+                            if not reasoning_active:
+                                if dim_reasoning:
+                                    sys.stderr.write(_ANSI_DIM)
+                                reasoning_active = True
+                            sys.stderr.write(reasoning)
+                            sys.stderr.flush()
+                            reasoning_ended_newline = reasoning.endswith("\n")
+                        elif (
+                            thinking == "hide"
+                            and stderr_is_tty
+                            and not thinking_status_shown
+                            and not chunks
+                        ):
+                            sys.stderr.write(_THINKING_STATUS)
+                            sys.stderr.flush()
+                            thinking_status_shown = True
+                    content = delta.get("content")
+                    if content:
+                        _finish_reasoning()
+                        sys.stdout.write(content)
+                        sys.stdout.flush()
+                        chunks.append(content)
+            except requests.RequestException as exc:
+                _finish_partial_output()
+                raise CLIError(f"Stream interrupted: {exc}") from exc
+            except KeyboardInterrupt:
+                _finish_reasoning()
+                raise
 
+        _finish_reasoning()
         full_text = "".join(chunks)
         if full_text and not full_text.endswith("\n"):
             sys.stdout.write("\n")
@@ -544,6 +660,7 @@ def _run_impl(args) -> int:
     model_id = args.model_id
     system_prompt = getattr(args, "system", None)
     prompt_arg = getattr(args, "prompt", None)
+    thinking = getattr(args, "thinking", "auto") or "auto"
 
     stdin_text = ""
     if not sys.stdin.isatty():
@@ -558,7 +675,7 @@ def _run_impl(args) -> int:
         if system_prompt:
             messages.append({"role": "system", "content": system_prompt})
         messages.append({"role": "user", "content": user_content})
-        client.stream_chat(model_id, messages)
+        client.stream_chat(model_id, messages, thinking=thinking)
         return 0
 
     def _base_messages() -> list[dict[str, str]]:
@@ -587,7 +704,7 @@ def _run_impl(args) -> int:
 
         messages.append({"role": "user", "content": user_input})
         try:
-            assistant_reply = client.stream_chat(model_id, messages)
+            assistant_reply = client.stream_chat(model_id, messages, thinking=thinking)
         except KeyboardInterrupt:
             print()
             messages.pop()
