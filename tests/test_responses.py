@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for OpenAI Responses API models and utilities."""
 
+import copy
 import json
 
 import pytest
@@ -1441,3 +1442,471 @@ class TestResponsesStreamErrorFraming:
             "message": f"responses {phase} failure",
         }
         assert state.prefilling is False
+
+
+class TestResponsesDeepCopyIsolationAndRegressions:
+    """Tests for mutation isolation and redundant deep-copy elimination."""
+
+    def test_resolve_chain_messages_mutation_does_not_corrupt_store(self):
+        store = ResponseStore(max_size=10)
+        store.put(
+            "resp_1",
+            build_response_store_record(
+                {"id": "resp_1", "created_at": 1, "output": []},
+                [{"role": "user", "content": "Original prompt"}],
+                [
+                    {
+                        "role": "assistant",
+                        "content": "Original reply",
+                        "tool_calls": [
+                            {
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "read_file",
+                                    "arguments": {"path": "a.py"},
+                                },
+                            }
+                        ],
+                    }
+                ],
+            ),
+        )
+
+        chain = store.resolve_chain_messages("resp_1")
+        chain[0]["content"] = "MUTATED"
+        chain[1]["tool_calls"][0]["function"]["name"] = "MUTATED_TOOL"
+        chain[1]["tool_calls"][0]["function"]["arguments"]["path"] = "mutated.py"
+
+        fresh = store.resolve_chain_messages("resp_1")
+        assert fresh[0]["content"] == "Original prompt"
+        assert fresh[1]["tool_calls"][0]["function"]["name"] == "read_file"
+        assert fresh[1]["tool_calls"][0]["function"]["arguments"]["path"] == "a.py"
+
+    def test_store_get_mutation_isolation_and_lru_order(self):
+        store = ResponseStore(max_size=2)
+        store.put(
+            "resp_1",
+            build_response_store_record(
+                {
+                    "id": "resp_1",
+                    "created_at": 1,
+                    "output": [
+                        {
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": "Hello"}],
+                        }
+                    ],
+                },
+                [{"role": "user", "content": "Hi"}],
+                [{"role": "assistant", "content": "Hello"}],
+            ),
+        )
+        store.put(
+            "resp_2",
+            build_response_store_record(
+                {"id": "resp_2", "created_at": 2, "output": []},
+                [{"role": "user", "content": "Second"}],
+                [],
+            ),
+        )
+
+        got = store.get("resp_1")
+        assert got is not None
+        got["output"][0]["content"][0]["text"] = "CORRUPTED"
+
+        # Accessing resp_1 via get() must refresh LRU so resp_2 is evicted next.
+        store.put("resp_3", {"id": "resp_3", "created_at": 3, "output": []})
+        assert store.get("resp_2") is None
+        fresh = store.get("resp_1")
+        assert fresh is not None
+        assert fresh["output"][0]["content"][0]["text"] == "Hello"
+
+    def test_convert_previous_messages_copy_flag(self):
+        prev = [{"role": "user", "content": "Before"}]
+        copied = convert_responses_input_to_messages(
+            "After", previous_messages=prev, copy_previous_messages=True
+        )
+        copied[0]["content"] = "Mutated"
+        assert prev[0]["content"] == "Before"
+
+        reused = convert_responses_input_to_messages(
+            "After", previous_messages=prev, copy_previous_messages=False
+        )
+        assert reused[0] is prev[0]
+        assert reused[1] == {"role": "user", "content": "After"}
+
+    def test_store_get_deepcopy_count_skips_messages(self, monkeypatch):
+        store = ResponseStore(max_size=10)
+        input_msgs = [{"role": "user", "content": "Prompt"}]
+        output_msgs = [{"role": "assistant", "content": "Reply"}]
+        public = {"id": "resp_1", "created_at": 1, "output": []}
+        store.put(
+            "resp_1",
+            build_response_store_record(public, input_msgs, output_msgs),
+            copy_record=False,
+        )
+
+        real_deepcopy = copy.deepcopy
+        copied_objs: list[object] = []
+
+        def tracking_deepcopy(obj, *args, **kwargs):
+            copied_objs.append(obj)
+            return real_deepcopy(obj, *args, **kwargs)
+
+        monkeypatch.setattr(copy, "deepcopy", tracking_deepcopy)
+        result = store.get("resp_1")
+        assert result == public
+        assert len(copied_objs) == 1
+        assert copied_objs[0] == public
+
+    def test_store_write_and_disk_reload_deepcopy_counts(self, tmp_path, monkeypatch):
+        from omlx import server
+
+        state_dir = tmp_path / "response-state"
+        store = ResponseStore(max_size=10, state_dir=state_dir)
+        monkeypatch.setattr(server._server_state, "responses_store", store)
+
+        real_deepcopy = copy.deepcopy
+        write_calls = 0
+
+        def count_write_deepcopy(obj, *args, **kwargs):
+            nonlocal write_calls
+            write_calls += 1
+            return real_deepcopy(obj, *args, **kwargs)
+
+        monkeypatch.setattr(copy, "deepcopy", count_write_deepcopy)
+        server._store_response_state(
+            {
+                "id": "resp_1",
+                "created_at": 1,
+                "output": [
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "Done"}],
+                    }
+                ],
+            },
+            input_messages=[{"role": "user", "content": "Start"}],
+        )
+        # Exactly 3 deep copies in build_response_store_record (input_messages,
+        # output_messages, public_response) and 0 in ResponseStore.put.
+        assert write_calls == 3
+
+        reload_calls = 0
+
+        def count_reload_deepcopy(obj, *args, **kwargs):
+            nonlocal reload_calls
+            reload_calls += 1
+            return real_deepcopy(obj, *args, **kwargs)
+
+        monkeypatch.setattr(copy, "deepcopy", count_reload_deepcopy)
+        reloaded = ResponseStore(max_size=10, state_dir=state_dir)
+        assert reload_calls == 0
+        assert reloaded.get_record("resp_1")["input_messages"] == [
+            {"role": "user", "content": "Start"}
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("store_flag,expected_deepcopies", [(True, 5), (False, 4)])
+    async def test_chained_create_response_prep_deepcopy_count_and_single_convert(
+        self, monkeypatch, store_flag, expected_deepcopies
+    ):
+        from types import SimpleNamespace
+
+        from omlx import server
+
+        store = ResponseStore(max_size=10)
+        store.put(
+            "resp_1",
+            build_response_store_record(
+                {"id": "resp_1", "created_at": 1, "output": []},
+                [{"role": "user", "content": "Turn 1"}],
+                [{"role": "assistant", "content": "Reply 1"}],
+            ),
+            copy_record=False,
+        )
+        store.put(
+            "resp_2",
+            build_response_store_record(
+                {
+                    "id": "resp_2",
+                    "created_at": 2,
+                    "previous_response_id": "resp_1",
+                    "output": [],
+                },
+                [{"role": "user", "content": "Turn 2"}],
+                [{"role": "assistant", "content": "Reply 2"}],
+            ),
+            copy_record=False,
+        )
+
+        class _StopAfterPrepError(Exception):
+            pass
+
+        captured_messages: list[dict] = []
+        convert_calls = 0
+        real_convert = server.convert_responses_input_to_messages
+
+        def counting_convert(*args, **kwargs):
+            nonlocal convert_calls
+            convert_calls += 1
+            return real_convert(*args, **kwargs)
+
+        def capture_after_prep(messages, namespace_aliases):
+            captured_messages.extend(messages)
+            raise _StopAfterPrepError()
+
+        async def fake_get_engine(model_name, lease=None):
+            return SimpleNamespace(model_type="qwen", tokenizer=None)
+
+        real_deepcopy = copy.deepcopy
+        deepcopy_calls = 0
+
+        def counting_deepcopy(obj, *args, **kwargs):
+            nonlocal deepcopy_calls
+            deepcopy_calls += 1
+            return real_deepcopy(obj, *args, **kwargs)
+
+        monkeypatch.setattr(server._server_state, "responses_store", store)
+        monkeypatch.setattr(server, "get_engine_for_model", fake_get_engine)
+        monkeypatch.setattr(server, "_serving_model_id", lambda lease, m: m)
+        monkeypatch.setattr(server, "_engine_accepts_images", lambda engine: False)
+        monkeypatch.setattr(
+            server, "convert_responses_input_to_messages", counting_convert
+        )
+        monkeypatch.setattr(server, "apply_namespace_tool_aliases", capture_after_prep)
+        monkeypatch.setattr(copy, "deepcopy", counting_deepcopy)
+
+        req = ResponsesRequest(
+            model="test-model",
+            instructions="System prompt",
+            previous_response_id="resp_2",
+            store=store_flag,
+            input="Turn 3",
+        )
+        with pytest.raises(_StopAfterPrepError):
+            await server.create_response(req, SimpleNamespace(headers={}), True)
+
+        # 2 chained turns -> 4 deep copies in resolve_chain_messages (input + output
+        # per turn), plus 1 deep copy of converted_input_messages iff store=True.
+        assert convert_calls == 1
+        assert deepcopy_calls == expected_deepcopies
+        assert [m["content"] for m in captured_messages] == [
+            "System prompt",
+            "Turn 1",
+            "Reply 1",
+            "Turn 2",
+            "Reply 2",
+            "Turn 3",
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "raw_input",
+        [
+            None,
+            "Hello string",
+            [
+                InputItem(type="message", role="developer", content="Dev note"),
+                InputItem(type="message", role="user", content="List question"),
+            ],
+        ],
+    )
+    async def test_create_response_message_order_matches_reference_converter(
+        self, monkeypatch, raw_input
+    ):
+        from types import SimpleNamespace
+
+        from omlx import server
+
+        store = ResponseStore(max_size=10)
+        store.put(
+            "resp_prev",
+            build_response_store_record(
+                {"id": "resp_prev", "created_at": 1, "output": []},
+                [{"role": "user", "content": "Earlier"}],
+                [{"role": "assistant", "content": "Earlier reply"}],
+            ),
+            copy_record=False,
+        )
+        expected = convert_responses_input_to_messages(
+            raw_input,
+            instructions="Top instructions",
+            previous_messages=store.resolve_chain_messages("resp_prev"),
+            consolidate_system_messages=False,
+            preserve_images=False,
+        )
+
+        class _StopAfterPrepError(Exception):
+            pass
+
+        captured: list[dict] = []
+
+        def capture_messages(messages, namespace_aliases):
+            captured.extend(messages)
+            raise _StopAfterPrepError()
+
+        async def fake_get_engine(model_name, lease=None):
+            return SimpleNamespace(model_type="qwen", tokenizer=None)
+
+        monkeypatch.setattr(server._server_state, "responses_store", store)
+        monkeypatch.setattr(server, "get_engine_for_model", fake_get_engine)
+        monkeypatch.setattr(server, "_serving_model_id", lambda lease, m: m)
+        monkeypatch.setattr(server, "_engine_accepts_images", lambda engine: False)
+        monkeypatch.setattr(server, "apply_namespace_tool_aliases", capture_messages)
+
+        req = ResponsesRequest(
+            model="test-model",
+            instructions="Top instructions",
+            previous_response_id="resp_prev",
+            store=False,
+            input=raw_input,
+        )
+        with pytest.raises(_StopAfterPrepError):
+            await server.create_response(req, SimpleNamespace(headers={}), True)
+
+        assert captured == expected
+
+    @pytest.mark.asyncio
+    async def test_create_response_preserves_unmodified_input_messages_in_store(
+        self, monkeypatch
+    ):
+        from types import SimpleNamespace
+
+        from omlx import server
+        from omlx.engine.base import GenerationOutput
+
+        store = ResponseStore(max_size=10)
+        seen_engine_messages: list[dict] = []
+
+        class _FakeTokenizer:
+            def encode(self, text, add_special_tokens=False):
+                return text.split()
+
+            def decode(self, tokens, skip_special_tokens=True):
+                return " ".join(tokens)
+
+        engine = SimpleNamespace(
+            model_type="gpt_oss",
+            tokenizer=_FakeTokenizer(),
+            is_diffusion_model=False,
+        )
+
+        async def fake_get_engine(model_name, lease=None):
+            return engine
+
+        async def fake_prepare_prompt(eng, messages, *args, **kwargs):
+            return messages, None
+
+        async def fake_preflight(eng, lease, messages, http_req, chat_kwargs):
+            seen_engine_messages.extend(copy.deepcopy(messages))
+            return "req_test_1"
+
+        async def fake_run_nonstream(eng, lease, messages, chat_kwargs, **kwargs):
+            return SimpleNamespace(
+                output=GenerationOutput(
+                    text="Final answer",
+                    new_text="Final answer",
+                    prompt_tokens=10,
+                    completion_tokens=3,
+                    finished=True,
+                ),
+                cleaned_text="Final answer",
+                tool_calls=[],
+                cleaned_thinking="",
+                elapsed=0.01,
+                speed_text="100 tok/s",
+            )
+
+        async def fake_json_or_keepalive(http_req, coro, **kwargs):
+            return await coro
+
+        monkeypatch.setattr(server._server_state, "responses_store", store)
+        monkeypatch.setattr(server, "get_engine_for_model", fake_get_engine)
+        monkeypatch.setattr(server, "_serving_model_id", lambda lease, m: m)
+        monkeypatch.setattr(server, "_engine_accepts_images", lambda eng: False)
+        from omlx.model_settings import ModelSettings
+
+        monkeypatch.setattr(
+            server,
+            "get_model_settings_for_request",
+            lambda model: ModelSettings(max_tool_result_tokens=4),
+        )
+        monkeypatch.setattr(
+            server,
+            "get_engine_pool",
+            lambda: SimpleNamespace(get_entry=lambda model: None),
+        )
+        monkeypatch.setattr(server, "_apply_message_extractor", lambda *a, **kw: None)
+        monkeypatch.setattr(
+            server, "_merge_chat_template_kwargs", lambda *a, **kw: ({}, None)
+        )
+        monkeypatch.setattr(
+            server, "_resolve_tools_for_template", lambda *a, **kw: a[1]
+        )
+        monkeypatch.setattr(server, "_prepare_and_validate_prompt", fake_prepare_prompt)
+        monkeypatch.setattr(server, "_preflight_chat_request", fake_preflight)
+        monkeypatch.setattr(
+            server, "_run_nonstream_chat_and_extract", fake_run_nonstream
+        )
+        monkeypatch.setattr(
+            server, "_json_response_or_keepalive", fake_json_or_keepalive
+        )
+        monkeypatch.setattr(server, "_estimate_reasoning_tokens", lambda *a, **kw: 0)
+
+        long_tool_output = " ".join(f"word{i}" for i in range(40))
+        req = ResponsesRequest(
+            model="test-model",
+            store=True,
+            stream=False,
+            tools=[
+                ResponsesTool(
+                    type="namespace",
+                    name="fs",
+                    tools=[{"type": "function", "name": "read", "parameters": {}}],
+                )
+            ],
+            input=[
+                InputItem(
+                    type="reasoning",
+                    summary=[{"type": "summary_text", "text": "keep my reasoning"}],
+                ),
+                InputItem(
+                    type="function_call",
+                    call_id="call_ns_1",
+                    name="read",
+                    namespace="fs",
+                    arguments='{"path":"x"}',
+                ),
+                InputItem(
+                    type="function_call_output",
+                    call_id="call_ns_1",
+                    output=long_tool_output,
+                ),
+            ],
+        )
+
+        body_json = await server.create_response(req, SimpleNamespace(headers={}), True)
+        response_data = json.loads(body_json)
+        stored_record = store.get_record(response_data["id"])
+        assert stored_record is not None
+
+        # Verify in-place mutations actually ran on messages sent to the engine:
+        # 1) namespace tool call aliased to wire name "fs__read"
+        # 2) gpt_oss stripped reasoning_content
+        # 3) tool output was truncated
+        assert (
+            seen_engine_messages[0]["tool_calls"][0]["function"]["name"] == "fs__read"
+        )
+        assert "reasoning_content" not in seen_engine_messages[0]
+        assert seen_engine_messages[1]["content"] != long_tool_output
+
+        # Verify stored input_messages remain completely unmodified:
+        stored_input = stored_record["input_messages"]
+        assert stored_input[0]["tool_calls"][0]["function"]["name"] == "read"
+        assert stored_input[0]["tool_calls"][0]["function"]["namespace"] == "fs"
+        assert stored_input[0]["reasoning_content"] == "keep my reasoning"
+        assert stored_input[1]["content"] == long_tool_output
