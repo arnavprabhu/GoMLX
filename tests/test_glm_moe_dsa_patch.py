@@ -1169,7 +1169,15 @@ def test_glm_cachelist_hot_and_cold_round_trip(tmp_path):
 
     block_hash = b"glm_moe_dsa_cache"
     layer_types = model_cache_config.get_type_names()
-    layer_meta = model_cache_config.get_meta_states(cache)
+    layer_meta = []
+    for layer_cfg, cache_obj in zip(model_cache_config.layer_configs, cache):
+        state = layer_cfg.handler.extract_state(cache_obj)
+        if layer_cfg.cache_type.value == "CacheList":
+            layer_meta.append(
+                (state.get("sub_class_names", []), state.get("sub_meta_states", []))
+            )
+        else:
+            layer_meta.append(state.get("meta_state") or (state.get("offset", 0),))
     cache_dir = tmp_path / "glm_cache"
 
     manager = PagedSSDCacheManager(

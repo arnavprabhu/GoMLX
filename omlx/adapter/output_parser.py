@@ -245,7 +245,7 @@ def _thinking_delimiters(tokenizer: Any) -> tuple[str, str]:
 
 
 class _BaseToolFilterParserSession:
-    """Shared detokenizer and dual ToolCallStreamFilter plumbing."""
+    """Shared detokenizer and ToolCallStreamFilter plumbing."""
 
     _filter_label: str = "Output"
 
@@ -259,25 +259,21 @@ class _BaseToolFilterParserSession:
         try:
             from ..api.tool_calling import ToolCallStreamFilter
 
-            self._stream_filter = ToolCallStreamFilter(tokenizer)
-            self._visible_filter = ToolCallStreamFilter(tokenizer)
+            self._tool_filter = ToolCallStreamFilter(tokenizer)
         except Exception as e:
             logger.debug("%s stream filter unavailable: %s", self._filter_label, e)
-            self._stream_filter = None
-            self._visible_filter = None
+            self._tool_filter = None
 
     def _decode_token(self, token_id: int) -> str:
         return _decode_output_token(self._tokenizer, self._detokenizer, token_id)
 
-    @staticmethod
-    def _filtered_text(text: str, tool_filter: Any) -> str:
+    def _filtered_text(self, text: str) -> str:
         if not text:
             return ""
-        return tool_filter.feed(text) if tool_filter is not None else text
+        return self._tool_filter.feed(text) if self._tool_filter is not None else text
 
-    @staticmethod
-    def _finish_filtered_text(tool_filter: Any) -> str:
-        return tool_filter.finish() if tool_filter is not None else ""
+    def _finish_filtered_text(self) -> str:
+        return self._tool_filter.finish() if self._tool_filter is not None else ""
 
     def _finalize_detokenizer_segment(self) -> str:
         if self._detokenizer is None:
@@ -308,24 +304,22 @@ class BailingHybridOutputParserSession(_BaseToolFilterParserSession):
 
         text = self._decode_token(token_id)
         self._raw_text += text
+        filtered = self._filtered_text(text)
 
         return OutputParserTokenResult(
-            stream_text=self._filtered_text(text, self._stream_filter),
-            visible_text=self._filtered_text(text, self._visible_filter),
+            stream_text=filtered,
+            visible_text=filtered,
             record_token=True,
         )
 
     def finalize(self) -> OutputParserFinalizeResult:
-        stream_text = ""
-        visible_text = ""
+        filtered = ""
         final_text = self._finalize_detokenizer_segment()
         if final_text:
             self._raw_text += final_text
-            stream_text += self._filtered_text(final_text, self._stream_filter)
-            visible_text += self._filtered_text(final_text, self._visible_filter)
+            filtered += self._filtered_text(final_text)
 
-        stream_text += self._finish_filtered_text(self._stream_filter)
-        visible_text += self._finish_filtered_text(self._visible_filter)
+        filtered += self._finish_filtered_text()
 
         tool_calls: list[dict[str, str]] = []
         if self._tools:
@@ -364,8 +358,8 @@ class BailingHybridOutputParserSession(_BaseToolFilterParserSession):
                 logger.debug("Ling tool-call parse failed: %s", e)
 
         return OutputParserFinalizeResult(
-            stream_text=stream_text,
-            visible_text=visible_text,
+            stream_text=filtered,
+            visible_text=filtered,
             tool_calls=tool_calls,
             finish_reason="tool_calls" if tool_calls else None,
         )
@@ -619,71 +613,102 @@ class DeepSeekV4OutputParserSession(_BaseToolFilterParserSession):
         self._tool_end = (
             getattr(tokenizer, "tool_call_end", None) or _DEEPSEEK_V4_TOOL_CALL_END
         )
+        self._think_start, self._think_end = _thinking_delimiters(tokenizer)
+        self._raw_chunks: list[str] = []
+        self._in_think_block = False
+        self._in_tool_block = False
+        self._tail = ""
         self._stopped = False
 
-    def _trim_at_first_tool_block_end(self, text: str) -> tuple[str, bool]:
-        think_start, think_end = _thinking_delimiters(self._tokenizer)
+    def _consume_chunk(self, chunk: str) -> tuple[str, bool]:
+        if not chunk:
+            return "", False
+
+        window = self._tail + chunk
+        tail_len = len(self._tail)
         pos = 0
-        while pos < len(text):
-            start_idx = text.find(self._tool_start, pos)
-            if start_idx < 0:
-                return text, False
-            think_idx = text.find(think_start, pos)
-            if 0 <= think_idx < start_idx:
-                close_idx = text.find(think_end, think_idx + len(think_start))
-                if close_idx < 0:
-                    return text, False
-                pos = close_idx + len(think_end)
+
+        while pos < len(window):
+            if self._in_think_block:
+                think_end_idx = window.find(self._think_end, pos)
+                if think_end_idx < 0:
+                    keep = len(self._think_end) - 1
+                    rem = window[pos:]
+                    self._tail = rem[-keep:] if keep > 0 else ""
+                    self._raw_chunks.append(chunk)
+                    return chunk, False
+                self._in_think_block = False
+                pos = think_end_idx + len(self._think_end)
                 continue
-            end_idx = text.find(self._tool_end, start_idx)
-            if end_idx < 0:
-                return text, False
-            cutoff = end_idx + len(self._tool_end)
-            return text[:cutoff], True
-        return text, False
+
+            if self._in_tool_block:
+                end_idx = window.find(self._tool_end, pos)
+                if end_idx < 0:
+                    keep = len(self._tool_end) - 1
+                    rem = window[pos:]
+                    self._tail = rem[-keep:] if keep > 0 else ""
+                    self._raw_chunks.append(chunk)
+                    return chunk, False
+                cutoff = end_idx + len(self._tool_end)
+                kept = chunk[: max(0, cutoff - tail_len)]
+                if kept:
+                    self._raw_chunks.append(kept)
+                self._tail = ""
+                self._stopped = True
+                return kept, True
+
+            start_idx = window.find(self._tool_start, pos)
+            think_idx = window.find(self._think_start, pos)
+            if think_idx >= 0 and (start_idx < 0 or think_idx < start_idx):
+                self._in_think_block = True
+                pos = think_idx + len(self._think_start)
+                continue
+            if start_idx >= 0:
+                self._in_tool_block = True
+                pos = start_idx + len(self._tool_start)
+                continue
+
+            keep = max(len(self._tool_start), len(self._think_start)) - 1
+            rem = window[pos:]
+            self._tail = rem[-keep:] if keep > 0 else ""
+            self._raw_chunks.append(chunk)
+            return chunk, False
+
+        self._tail = ""
+        self._raw_chunks.append(chunk)
+        return chunk, False
 
     def process_token(self, token_id: int) -> OutputParserTokenResult:
         if self._stopped:
             return OutputParserTokenResult(is_stop=True, record_token=False)
 
         decoded_text = self._decode_token(token_id)
-        combined = self._raw_text + decoded_text
-        trimmed, is_stop = self._trim_at_first_tool_block_end(combined)
-
-        feed_text = trimmed[len(self._raw_text) :]
-        self._raw_text = trimmed
-        self._stopped = is_stop
+        feed_text, is_stop = self._consume_chunk(decoded_text)
+        filtered = self._filtered_text(feed_text)
 
         return OutputParserTokenResult(
-            stream_text=self._filtered_text(feed_text, self._stream_filter),
-            visible_text=self._filtered_text(feed_text, self._visible_filter),
+            stream_text=filtered,
+            visible_text=filtered,
             is_stop=is_stop,
             record_token=True,
         )
 
     def finalize(self) -> OutputParserFinalizeResult:
-        stream_text = ""
-        visible_text = ""
+        filtered = ""
         if not self._stopped:
             final_text = self._finalize_detokenizer_segment()
             if final_text:
-                prev_len = len(self._raw_text)
-                combined = self._raw_text + final_text
-                self._raw_text, self._stopped = self._trim_at_first_tool_block_end(
-                    combined
-                )
-                final_text = self._raw_text[prev_len:]
-                stream_text += self._filtered_text(final_text, self._stream_filter)
-                visible_text += self._filtered_text(final_text, self._visible_filter)
+                feed_text, _ = self._consume_chunk(final_text)
+                filtered += self._filtered_text(feed_text)
 
-        stream_text += self._finish_filtered_text(self._stream_filter)
-        visible_text += self._finish_filtered_text(self._visible_filter)
+        filtered += self._finish_filtered_text()
 
+        raw_text = "".join(self._raw_chunks)
         tool_calls: list[dict[str, str]] = []
         try:
             from ..api.tool_calling import _strip_thinking_blocks, parse_tool_calls
 
-            parse_text = _strip_thinking_blocks(self._raw_text, self._tokenizer)
+            parse_text = _strip_thinking_blocks(raw_text, self._tokenizer)
             _, parsed_calls = parse_tool_calls(
                 parse_text, self._tokenizer, self._tools
             )
@@ -699,8 +724,8 @@ class DeepSeekV4OutputParserSession(_BaseToolFilterParserSession):
             logger.debug("DeepSeek V4 tool-call parse failed: %s", e)
 
         return OutputParserFinalizeResult(
-            stream_text=stream_text,
-            visible_text=visible_text,
+            stream_text=filtered,
+            visible_text=filtered,
             tool_calls=tool_calls,
             finish_reason="tool_calls" if tool_calls else None,
         )
@@ -719,76 +744,42 @@ class MiniMaxM3OutputParserSession(_BaseToolFilterParserSession):
     ):
         super().__init__(tokenizer, model_path)
         self._tools = tools
-        self._stream_normalizer = _MiniMaxM3ProtocolNormalizer()
-        self._visible_normalizer = _MiniMaxM3ProtocolNormalizer()
+        self._normalizer = _MiniMaxM3ProtocolNormalizer()
 
-    def _filtered_text(
-        self,
-        text: str,
-        tool_filter: Any,
-        normalizer: _MiniMaxM3ProtocolNormalizer,
-    ) -> str:
+    def _filtered_text(self, text: str) -> str:
         if not text:
             return ""
-        if tool_filter is not None:
-            text = tool_filter.feed(text)
-        return normalizer.feed(text)
+        if self._tool_filter is not None:
+            text = self._tool_filter.feed(text)
+        return self._normalizer.feed(text)
 
-    def _finish_filtered_text(
-        self,
-        tool_filter: Any,
-        normalizer: _MiniMaxM3ProtocolNormalizer,
-    ) -> str:
+    def _finish_filtered_text(self) -> str:
         text = ""
-        if tool_filter is not None:
-            text += normalizer.feed(tool_filter.finish())
-        text += normalizer.finish()
+        if self._tool_filter is not None:
+            text += self._normalizer.feed(self._tool_filter.finish())
+        text += self._normalizer.finish()
         return text
 
     def process_token(self, token_id: int) -> OutputParserTokenResult:
         decoded_text = self._decode_token(token_id)
         self._raw_text += decoded_text
         is_stop = decoded_text == _MINIMAX_EOS_TOKEN
+        filtered = self._filtered_text(decoded_text)
         return OutputParserTokenResult(
-            stream_text=self._filtered_text(
-                decoded_text,
-                self._stream_filter,
-                self._stream_normalizer,
-            ),
-            visible_text=self._filtered_text(
-                decoded_text,
-                self._visible_filter,
-                self._visible_normalizer,
-            ),
+            stream_text=filtered,
+            visible_text=filtered,
             is_stop=is_stop,
             record_token=not is_stop,
         )
 
     def finalize(self) -> OutputParserFinalizeResult:
-        stream_text = ""
-        visible_text = ""
+        filtered = ""
         final_text = self._finalize_detokenizer_segment()
         if final_text:
             self._raw_text += final_text
-            stream_text += self._filtered_text(
-                final_text,
-                self._stream_filter,
-                self._stream_normalizer,
-            )
-            visible_text += self._filtered_text(
-                final_text,
-                self._visible_filter,
-                self._visible_normalizer,
-            )
+            filtered += self._filtered_text(final_text)
 
-        stream_text += self._finish_filtered_text(
-            self._stream_filter,
-            self._stream_normalizer,
-        )
-        visible_text += self._finish_filtered_text(
-            self._visible_filter,
-            self._visible_normalizer,
-        )
+        filtered += self._finish_filtered_text()
 
         tool_calls: list[dict[str, str]] = []
         from ..api.tool_calling import _strip_thinking_blocks
@@ -825,8 +816,8 @@ class MiniMaxM3OutputParserSession(_BaseToolFilterParserSession):
                 logger.warning("MiniMax M3 tool-call parse failed: %s", e)
 
         return OutputParserFinalizeResult(
-            stream_text=stream_text,
-            visible_text=visible_text,
+            stream_text=filtered,
+            visible_text=filtered,
             tool_calls=tool_calls,
             finish_reason="tool_calls" if tool_calls else None,
             tool_call_failed=not tool_calls and has_tool_call,

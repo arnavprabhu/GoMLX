@@ -6450,3 +6450,91 @@ def test_native_tool_parser_skips_thinking_blocks():
     assert extracted.tool_calls is not None and len(extracted.tool_calls) == 1
     assert extracted.tool_calls[0].function.name == "recovered"
 
+
+@pytest.mark.parametrize(
+    "start,end",
+    [
+        ("<|tool_call>", "<tool_call|>"),
+        ("<｜DSML｜tool_calls>", "</｜DSML｜tool_calls>"),
+        ("<|tool_call_start|>", "<|tool_call_end|>"),
+        ("[TOOL_CALLS]", ""),
+    ],
+)
+def test_stream_filter_skips_xml_function_on_non_xml_tokenizer(start, end):
+    tok = _make_tokenizer_with_end(start, end)
+    f = ToolCallStreamFilter(tok, tools=["write"])
+    prose = "Use <function=example> in Qwen XML format to call tools."
+    visible = "".join(f.feed(prose[i : i + 5]) for i in range(0, len(prose), 5)) + f.finish()
+    assert visible == prose
+    assert f.recovery_candidate_is_payload() is False
+    assert f.take_recovery_candidate() == ""
+
+
+def test_stream_filter_registers_xml_function_for_qwen_parser_or_template():
+    tok_parser = _make_tokenizer_with_end("<|custom|>", "<|/custom|>")
+    tok_parser.tool_parser = "qwen3_coder"
+    f1 = ToolCallStreamFilter(tok_parser, tools=["write"])
+    out1 = f1.feed("Hi <function=write><parameter=x>1</parameter></function> bye") + f1.finish()
+    assert out1 == "Hi  bye"
+
+    tok_template = _make_tokenizer_with_end("<|custom|>", "<|/custom|>")
+    tok_template.chat_template = "{{ '<function=' ~ name ~ '>' }}"
+    f2 = ToolCallStreamFilter(tok_template, tools=["write"])
+    out2 = f2.feed("Hi <function=write><parameter=x>1</parameter></function> bye") + f2.finish()
+    assert out2 == "Hi  bye"
+
+
+@pytest.mark.parametrize(
+    "tools,text,is_payload",
+    [
+        (None, "<function=example> is how Qwen calls a tool.", False),
+        (["write"], "<function=example> is how Qwen calls a tool.", False),
+        (["write"], "<function=write> is how Qwen writes a file.", False),
+        (["write"], "<function=unknown><parameter=x>1", False),
+        (["write"], "<function=example", False),
+        (None, "<function= is a prefix in prose", False),
+        (["write"], "<function=write>", True),
+        (["write"], "<function=write>\n", True),
+        (["write"], "<function=wri", True),
+        (["write"], "<function=write><parameter=content>cut", True),
+        (["write"], "<function=write>\n<param", True),
+        (None, "<function=write>", True),
+    ],
+)
+def test_stream_filter_xml_function_payload_validation(tools, text, is_payload):
+    f = ToolCallStreamFilter(_make_tokenizer("<tool_call>"), tools=tools)
+    f.feed(text)
+    f.finish()
+    assert f.recovery_candidate_is_payload() is is_payload
+    assert f.take_recovery_candidate() == text
+
+
+def test_stream_filter_eof_unwind_attr_function_cdata_and_start_marker_update():
+    """EOF unwinding preserves CDATA in <function name=...> and updates start_marker."""
+    f = ToolCallStreamFilter(_make_tokenizer(), tools=["read"])
+    text = (
+        'A <tool_call>{"unclosed"</tool_call> B '
+        '<function name="read"><param name="path"><![CDATA[</function>]]></param></function>'
+        " </tool_call> C"
+    )
+    visible = f.feed(text) + f.finish()
+    # First envelope is unwound at EOF; second envelope is attribute-style with
+    # CDATA-protected </function> and must NOT strip trailing </tool_call>.
+    assert visible == "A  B  </tool_call> C"
+    assert f.take_recovery_candidate() == ""
+
+
+def test_stream_filter_eof_unwind_mimo_invoke_cdata():
+    """EOF unwinding preserves CDATA in MiMo bare <invoke name=...> envelopes."""
+    tok = _make_tokenizer()
+    tok.chat_template = "{{- '<tool_call><function=' ~ tool_call.name ~ '>' -}}"
+    f = ToolCallStreamFilter(tok, tools=["read"])
+    text = (
+        'A <tool_call>{"unclosed"</tool_call> B '
+        '<invoke name="read"><parameter name="path"><![CDATA[</invoke>]]></parameter></invoke>'
+        " C"
+    )
+    visible = f.feed(text) + f.finish()
+    assert visible == "A  B  C"
+    assert f.take_recovery_candidate() == ""
+
