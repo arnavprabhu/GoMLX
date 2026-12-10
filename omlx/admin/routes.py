@@ -9839,13 +9839,60 @@ async def check_update(
 # =============================================================================
 
 
+def _build_sym_preset_manifest() -> list[dict[str, object]]:
+    """Build the GoMLX SymBlock preset manifest directly from sym_block_int constants."""
+    from ..sym_block_int import (
+        PRESET_METADATA,
+        PRESETS,
+        _AUTO_BUDGET_BPW,
+        _DENSE_ONLY_PRESETS,
+        _MOE_EXPERT_PRESETS,
+    )
+
+    ordered_ids = (
+        ["w6s", *[preset_id for preset_id in PRESETS if preset_id != "w6s"]]
+        if "w6s" in PRESETS
+        else list(PRESETS)
+    )
+    manifest: list[dict[str, object]] = []
+    for preset_id in ordered_ids:
+        dense_bits, mlp_bits = PRESETS[preset_id]
+        is_dense_only = preset_id in _DENSE_ONLY_PRESETS
+        is_moe_preset = preset_id in _MOE_EXPERT_PRESETS
+        meta = PRESET_METADATA.get(preset_id, {})
+        manifest.append(
+            {
+                "id": preset_id,
+                "label": meta.get("label", preset_id),
+                "i18n_key": f"models.oq.sym_preset.{preset_id}",
+                "source_pool": "mlx_quantized" if is_dense_only else "full_precision",
+                "dense_bits": dense_bits,
+                "mlp_bits": mlp_bits,
+                "target_bpw": _AUTO_BUDGET_BPW.get(preset_id),
+                "supports_experts": not is_dense_only,
+                "defaults": {
+                    "hadamard": True,
+                    "mse_clip": True,
+                    "quantize_experts": is_moe_preset,
+                    "hessian_refine": False,
+                    "include_quantized": is_dense_only,
+                },
+            }
+        )
+    return manifest
+
+
 @router.get("/api/oq/models")
 async def list_oq_models(is_admin: bool = Depends(require_admin)):
     """List non-quantized models available for oQ quantization."""
     if _oq_manager is None:
         raise HTTPException(status_code=503, detail="oQ quantizer not initialized")
     source_models, all_models = await _oq_manager.list_quantizable_models()
-    return {"models": source_models, "all_models": all_models}
+    return {
+        "models": source_models,
+        "all_models": all_models,
+        "sym_presets": _build_sym_preset_manifest(),
+    }
 
 
 @router.get("/api/oq/presets")

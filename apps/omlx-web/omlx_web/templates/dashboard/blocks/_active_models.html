@@ -1,7 +1,8 @@
 <!-- Active Models -->
 {% macro stop_request_btn(req_expr) %}
-<button x-show="m.request_abort" @click="abortRequest(m.id, {{ req_expr }}.request_id)"
+<button type="button" x-show="m.request_abort" @click="abortRequest(m.id, {{ req_expr }}.request_id)"
         :title="window.t('status.active_models.stop_request')"
+        :aria-label="window.t('status.active_models.stop_request')"
         class="p-0.5 rounded text-neutral-300 hover:text-red-500 hover:bg-red-50 transition-all">
     <i data-lucide="circle-stop" class="w-3 h-3"></i>
 </button>
@@ -63,13 +64,14 @@
                     <div class="min-w-0 flex-1">
                         <div class="flex items-center gap-1 min-w-0">
                             <div class="text-sm font-medium text-neutral-800 min-w-0 break-words leading-snug" x-text="m.id"></div>
-                            <button x-data="{ copied: false }"
+                            <button type="button" x-data="{ copied: false }"
                                     @click.stop="copyToClipboard(apiModelName(m.id)); copied = true; setTimeout(() => copied = false, 2000)"
                                     class="p-1 rounded-md transition-all flex-shrink-0"
                                     :class="copied ? 'text-green-500' : 'text-neutral-300 hover:text-neutral-600 hover:bg-neutral-100'"
-                                    :title="window.t('status.active_models.copy_model_name_tooltip')">
-                                <svg x-show="!copied" class="w-3.5 h-3.5" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
-                                <svg x-show="copied" x-cloak class="w-3.5 h-3.5" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>
+                                    :title="window.t('status.active_models.copy_model_name_tooltip')"
+                                    :aria-label="window.t('status.active_models.copy_model_name_tooltip')">
+                                <svg aria-hidden="true" focusable="false" x-show="!copied" class="w-3.5 h-3.5" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
+                                <svg aria-hidden="true" focusable="false" x-show="copied" x-cloak class="w-3.5 h-3.5" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>
                             </button>
                         </div>
                         <div class="mt-1 flex flex-wrap items-center gap-1" x-show="m.cluster" x-cloak>
@@ -82,7 +84,7 @@
                         <div class="mt-1.5 space-y-1 min-w-0">
                             <template x-if="m.is_loading">
                                 <div class="flex items-center gap-1.5 min-w-0 text-xs text-blue-700 font-medium">
-                                    <svg class="w-3 h-3 shrink-0 animate-spin text-blue-700" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3" class="opacity-25"/><path d="M4 12a8 8 0 018-8" stroke="currentColor" stroke-width="3" stroke-linecap="round" class="opacity-75"/></svg>
+                                    <svg aria-hidden="true" focusable="false" class="w-3 h-3 shrink-0 animate-spin text-blue-700" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3" class="opacity-25"/><path d="M4 12a8 8 0 018-8" stroke="currentColor" stroke-width="3" stroke-linecap="round" class="opacity-75"/></svg>
                                     <span class="min-w-0" x-text="'Loading' + (m.loading_elapsed_seconds != null ? ' · ' + formatDurationShort(m.loading_elapsed_seconds) : '') + (m.loading_remaining_seconds_estimate != null ? ' · ~' + formatDurationShort(m.loading_remaining_seconds_estimate) + ' left' : '')"></span>
                                 </div>
                             </template>
@@ -125,13 +127,14 @@
                         <span x-show="!m.pinned" class="w-3 flex-shrink-0"></span>
                         <!-- Model name -->
                         <span class="text-sm font-medium text-neutral-800" x-text="m.id"></span>
-                        <button x-data="{ copied: false }"
+                        <button type="button" x-data="{ copied: false }"
                                 @click.stop="copyToClipboard(apiModelName(m.id)); copied = true; setTimeout(() => copied = false, 2000)"
                                 class="p-1 rounded-md transition-all flex-shrink-0"
                                 :class="copied ? 'text-green-500' : 'text-neutral-300 hover:text-neutral-600 hover:bg-neutral-100'"
-                                :title="window.t('status.active_models.copy_model_name_tooltip')">
-                            <svg x-show="!copied" class="w-3.5 h-3.5" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
-                            <svg x-show="copied" x-cloak class="w-3.5 h-3.5" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>
+                                :title="window.t('status.active_models.copy_model_name_tooltip')"
+                                :aria-label="window.t('status.active_models.copy_model_name_tooltip')">
+                            <svg aria-hidden="true" focusable="false" x-show="!copied" class="w-3.5 h-3.5" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
+                            <svg aria-hidden="true" focusable="false" x-show="copied" x-cloak class="w-3.5 h-3.5" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>
                         </button>
                         <!-- Cluster badge -->
                         <template x-if="m.cluster">
@@ -150,7 +153,7 @@
                             <!-- Loading spinner -->
                             <template x-if="m.is_loading">
                                 <div class="flex items-center gap-1.5">
-                                    <svg class="w-3 h-3 animate-spin text-blue-700" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3" class="opacity-25"/><path d="M4 12a8 8 0 018-8" stroke="currentColor" stroke-width="3" stroke-linecap="round" class="opacity-75"/></svg>
+                                    <svg aria-hidden="true" focusable="false" class="w-3 h-3 animate-spin text-blue-700" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3" class="opacity-25"/><path d="M4 12a8 8 0 018-8" stroke="currentColor" stroke-width="3" stroke-linecap="round" class="opacity-75"/></svg>
                                     <span class="text-xs text-blue-700 font-medium" x-text="'Loading' + (m.loading_elapsed_seconds != null ? ' · ' + formatDurationShort(m.loading_elapsed_seconds) : '') + (m.loading_remaining_seconds_estimate != null ? ' · ~' + formatDurationShort(m.loading_remaining_seconds_estimate) + ' left' : '')"></span>
                                 </div>
                             </template>
@@ -188,7 +191,8 @@
                         <div x-show="!m.is_loading" class="relative opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-all"
                              x-data="{ showTip: false }"
                              @mouseenter="showTip = true" @mouseleave="showTip = false">
-                            <button @click="unloadModel(m.id)"
+                            <button type="button" @click="unloadModel(m.id)"
+                                    :aria-label="window.t('status.active_models.unload')"
                                     class="p-1 rounded-lg text-neutral-300 hover:text-red-500 hover:bg-red-50 transition-all">
                                 <i data-lucide="log-out" class="w-3.5 h-3.5"></i>
                             </button>
