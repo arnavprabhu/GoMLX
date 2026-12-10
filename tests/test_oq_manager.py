@@ -1036,10 +1036,10 @@ class TestSymPresetManifest:
 
     def test_manifest_matches_sym_block_int_constants(self):
         from omlx.sym_block_int import (
-            PRESETS,
             _AUTO_BUDGET_BPW,
             _DENSE_ONLY_PRESETS,
             _MOE_EXPERT_PRESETS,
+            PRESETS,
         )
 
         manifest = admin_routes._build_sym_preset_manifest()

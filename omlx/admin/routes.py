@@ -9842,11 +9842,11 @@ async def check_update(
 def _build_sym_preset_manifest() -> list[dict[str, object]]:
     """Build the GoMLX SymBlock preset manifest directly from sym_block_int constants."""
     from ..sym_block_int import (
-        PRESET_METADATA,
-        PRESETS,
         _AUTO_BUDGET_BPW,
         _DENSE_ONLY_PRESETS,
         _MOE_EXPERT_PRESETS,
+        PRESET_METADATA,
+        PRESETS,
     )
 
     ordered_ids = (
