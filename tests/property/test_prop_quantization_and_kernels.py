@@ -16,7 +16,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 import pytest
-from hypothesis import given, settings
+from hypothesis import given
 from hypothesis import strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, invariant, rule
 
@@ -56,12 +56,14 @@ from omlx.sym_block_int import (
     quantize_checkpoint_streaming,
 )
 
+from .conftest import profile_settings
+
 # ---------------------------------------------------------------------------
 # Family 8.1: oQ/oQh/SymBlock Quantization Plan, Sanitization & MTP Merge
 # ---------------------------------------------------------------------------
 
 
-@settings(max_examples=8)
+@profile_settings(ci_max_examples=8)
 @given(
     out_dim=st.sampled_from([64, 128]),
     in_dim=st.sampled_from([128, 256]),
@@ -129,7 +131,7 @@ def test_oqh_quantize_dequantize_and_pack_sym_weights_invariants(
     not fast.sym_int_available(),
     reason="GoMLX symmetric block-integer native kernels unavailable",
 )
-@settings(max_examples=8)
+@profile_settings(ci_max_examples=8)
 @given(
     m=st.integers(min_value=1, max_value=18),
     k=st.sampled_from([128, 256]),
@@ -180,7 +182,7 @@ def test_sym_fwht_involution_and_sym_block_linear_row_exactness(
     not fast.sym_int_available(),
     reason="GoMLX symmetric block-integer native kernels unavailable",
 )
-@settings(max_examples=12)
+@profile_settings(ci_max_examples=12)
 @given(
     n_experts=st.integers(min_value=2, max_value=4),
     top_k=st.integers(min_value=1, max_value=2),
@@ -281,7 +283,7 @@ def test_oq_imatrix_additivity_and_tracked_tensor_algebra(
     assert t_rs.sources == ["w0"]
 
 
-@settings(max_examples=12)
+@profile_settings(ci_max_examples=12)
 @given(
     model_type=st.sampled_from(sorted(QWEN4_EXP_MODEL_TYPES)),
     text_only=st.booleans(),
@@ -341,7 +343,7 @@ def test_qwen4_exp_text_only_sanitizer_and_model_type_invariants(
         assert sanitizer(sample_weights) is sample_weights
 
 
-@settings(max_examples=12)
+@profile_settings(ci_max_examples=12)
 @given(
     model_type=st.sampled_from(sorted(QWEN4_EXP_MODEL_TYPES)),
     skip_lm_head=st.booleans(),
@@ -498,7 +500,7 @@ def test_gguf_reader_roundtrip_skip_strings_and_split_discovery(
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
-@settings(max_examples=8, deadline=None)
+@profile_settings(ci_max_examples=8)
 @given(
     m_tok=st.sampled_from([16, 24, 32]),
     top_k=st.sampled_from([2, 4]),
@@ -594,7 +596,7 @@ def test_sym_gather_qmm_nax_and_rmsnorm_a8_universal_properties(
         assert a8_rel < 0.03
 
 
-@settings(max_examples=12, deadline=None)
+@profile_settings(ci_max_examples=12)
 @given(
     out_dim=st.sampled_from([128, 256]),
     in_dim=st.sampled_from([128, 256]),
@@ -678,7 +680,7 @@ def test_sym_auto_presets_budget_monotonicity_and_streaming_delegation(
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
-@settings(max_examples=12, deadline=None)
+@profile_settings(ci_max_examples=12)
 @given(
     n=st.sampled_from([1, 16, 64]),
     k=st.sampled_from([128, 256]),
@@ -725,7 +727,7 @@ def test_v2_pack_sym_weights_bounds_and_underflow_properties(
         assert int(np.max(np.abs(codes_np))) == 0
 
 
-@settings(max_examples=8, deadline=None)
+@profile_settings(ci_max_examples=8)
 @given(
     n=st.sampled_from([4, 8]),
     k=st.sampled_from([128, 256]),
@@ -815,7 +817,7 @@ def test_full_k_gpu_hessian_refit_monotonicity_properties(
     assert obj_after <= obj_before + 1e-3
 
 
-@settings(max_examples=12, deadline=None)
+@profile_settings(ci_max_examples=12)
 @given(
     target_bpw=st.sampled_from([3.5, 4.125, 4.5, 5.0, 6.0, 8.5]),
     n_experts=st.sampled_from([2, 4]),
@@ -865,7 +867,7 @@ def test_plan_sym_bits_by_sensitivity_budget_and_switch_properties(
         assert used_bytes == 0
 
 
-@settings(max_examples=20, deadline=None)
+@profile_settings(ci_max_examples=20)
 @given(
     target_bpw=st.floats(
         min_value=4.0, max_value=8.5, allow_nan=False, allow_infinity=False
@@ -901,9 +903,11 @@ def test_sym_rate_distortion_knapsack_universal_properties(
         assert all(b == 4 for b in plan.values())
 
 
-@settings(max_examples=20, deadline=None)
+@profile_settings(ci_max_examples=20)
 @given(
-    target_bpw=st.floats(min_value=2.0, max_value=6.5, allow_nan=False, allow_infinity=False),
+    target_bpw=st.floats(
+        min_value=2.0, max_value=6.5, allow_nan=False, allow_infinity=False
+    ),
     n_layers=st.integers(min_value=1, max_value=8),
     seed=st.integers(min_value=0, max_value=10_000),
 )
@@ -1202,9 +1206,8 @@ class StreamingQuantizerStateMachine(RuleBasedStateMachine):
             assert bool(mx.array_equal(got_arr, ref_arr).item())
 
 
-StreamingQuantizerStateMachine.TestCase.settings = settings(
-    max_examples=12,
-    stateful_step_count=5,
-    deadline=None,
+StreamingQuantizerStateMachine.TestCase.settings = profile_settings(
+    ci_max_examples=12,
+    ci_stateful_step_count=5,
 )
 TestStreamingQuantizerStateMachine = StreamingQuantizerStateMachine.TestCase
