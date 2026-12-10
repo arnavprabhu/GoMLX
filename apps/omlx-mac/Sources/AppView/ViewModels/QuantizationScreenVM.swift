@@ -8,6 +8,13 @@ final class QuantizationScreenVM {
         case gomlxSym = "gomlx_sym"
     }
 
+    enum EstimateState: Equatable, Sendable {
+        case idle
+        case loading
+        case loaded(OQEstimateResponse)
+        case failed(String)
+    }
+
     // Form state
     var quantFormat: QuantFormat = .oq
     var selectedModelPath: String = ""
@@ -28,6 +35,7 @@ final class QuantizationScreenVM {
     var imatrixCachePath: String = ""
     var imatrixStrict: Bool = false
     var advancedOpen: Bool = false
+    var allowLowMemory: Bool = false
 
     // Server state
     private(set) var models: [OQModelInfo] = []
@@ -35,7 +43,12 @@ final class QuantizationScreenVM {
     private(set) var symPresets: [OQSymPresetInfo] = OQSymPresetInfo.fallbackManifest
     private(set) var modelsLoaded: Bool = false
     private(set) var tasks: [OQTaskDTO] = []
-    private(set) var estimate: OQEstimateResponse?
+    private(set) var estimateState: EstimateState = .idle
+
+    var estimate: OQEstimateResponse? {
+        if case .loaded(let est) = estimateState { return est }
+        return nil
+    }
 
     var uploadTasks: [HFUploadTaskDTO] = []
     var uploadTarget: OQTaskDTO?
@@ -88,8 +101,27 @@ final class QuantizationScreenVM {
         currentSymPresetInfo?.supportsExperts ?? true
     }
 
+    var symExpertsLockedOn: Bool {
+        currentSymPresetInfo?.defaults.quantizeExperts == true
+    }
+
     var effectiveSymQuantizeExperts: Bool {
-        symQuantizeExperts || (currentSymPresetInfo?.defaults.quantizeExperts ?? false)
+        symQuantizeExperts || symExpertsLockedOn
+    }
+
+    var fitsDisk: Bool {
+        estimate?.effectiveFitsDisk ?? true
+    }
+
+    var fitsRam: Bool {
+        estimate?.effectiveFitsRam ?? true
+    }
+
+    var canStartQuantization: Bool {
+        guard !isStarting, !selectedModelPath.isEmpty else { return false }
+        if !fitsDisk { return false }
+        if !fitsRam && !allowLowMemory { return false }
+        return true
     }
 
     func symPresetLabel(for preset: OQSymPresetInfo) -> String {
@@ -182,15 +214,23 @@ final class QuantizationScreenVM {
     func handleFormatChange() {
         selectedModelPath = ""
         sensitivityModelPath = ""
-        estimate = nil
+        allowLowMemory = false
+        estimateDebounceTask?.cancel()
+        estimateState = .idle
     }
 
     func handleSymPresetChange() {
+        allowLowMemory = false
         symQuantizeExperts = currentSymPresetInfo?.defaults.quantizeExperts ?? false
         if !activeSourceModels.contains(where: { $0.path == selectedModelPath }) {
             selectedModelPath = ""
-            estimate = nil
+            estimateDebounceTask?.cancel()
+            estimateState = .idle
         }
+    }
+
+    func resetLowMemoryOverride() {
+        allowLowMemory = false
     }
 
     /// True iff the source model offers sensible sensitivity candidates
@@ -241,11 +281,13 @@ final class QuantizationScreenVM {
     /// model's static `memory_streaming.peak_formatted`.
     var memoryText: String {
         if let est = estimate {
-            if !sensitivityModelPath.isEmpty,
+            if quantFormat == .oq,
+               !sensitivityModelPath.isEmpty,
                let sens = allModels.first(where: { $0.path == sensitivityModelPath }) {
                 let bytes = Int64(Double(sens.size) * 1.5) + 5 * 1024 * 1024 * 1024
                 return formatBytes(bytes)
             }
+            if let ram = est.ramRequiredFormatted, !ram.isEmpty { return ram }
             if let m = est.memoryStreamingFormatted, !m.isEmpty { return m }
         }
         return activeSourceModels.first(where: { $0.path == selectedModelPath })?
@@ -381,53 +423,95 @@ final class QuantizationScreenVM {
     /// keyboard arrows) collapse to a single network round-trip.
     func scheduleEstimateRefresh(client: OMLXClient) {
         estimateDebounceTask?.cancel()
-        estimate = nil
-        guard !selectedModelPath.isEmpty else { return }
+        allowLowMemory = false
+        guard !selectedModelPath.isEmpty else {
+            estimateState = .idle
+            return
+        }
+        estimateState = .loading
+        estimateDebounceTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(300))
+            guard let self, !Task.isCancelled else { return }
+            await self.performEstimateFetch(client: client)
+        }
+    }
+
+    func retryEstimate(client: OMLXClient) {
+        estimateDebounceTask?.cancel()
+        allowLowMemory = false
+        guard !selectedModelPath.isEmpty else {
+            estimateState = .idle
+            return
+        }
+        estimateState = .loading
+        estimateDebounceTask = Task { [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            await self.performEstimateFetch(client: client)
+        }
+    }
+
+    func performEstimateFetch(client: OMLXClient) async {
+        guard !selectedModelPath.isEmpty else {
+            estimateState = .idle
+            return
+        }
+        estimateState = .loading
         let path = selectedModelPath
         let format = quantFormat
         let level = oqLevel
         let preset = symPreset
         let quantizeExperts = effectiveSymQuantizeExperts
         let includeQuantized = symIsHybridPreset
+        let hessianRefine = symHessianRefine
         let preserve = selectedHasMTP && preserveMtp
         let preserveTables = selectedHasEngram && preserveNgram
         let onlyText = textOnly
         let outputDtype = dtype
-        estimateDebounceTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(300))
-            if Task.isCancelled { return }
-            do {
-                let est = try await client.estimateOQ(
-                    modelPath: path,
-                    oqLevel: level,
-                    quantFormat: format.rawValue,
-                    symPreset: preset,
-                    symQuantizeExperts: quantizeExperts,
-                    symIncludeQuantized: includeQuantized,
-                    preserveMtp: preserve,
-                    preserveNgramTable: preserveTables,
-                    textOnly: onlyText,
-                    dtype: outputDtype
-                )
-                guard let self,
-                      !Task.isCancelled,
-                      self.selectedModelPath == path,
-                      self.quantFormat == format else {
-                    return
-                }
-                self.estimate = est
-            } catch {
-                // Silent — the strip will read "Calculating…" which is fine
-                // for a transient estimate failure.
+        do {
+            let est = try await client.estimateOQ(
+                modelPath: path,
+                oqLevel: level,
+                quantFormat: format.rawValue,
+                symPreset: preset,
+                symQuantizeExperts: quantizeExperts,
+                symIncludeQuantized: includeQuantized,
+                symHessianRefine: hessianRefine,
+                preserveMtp: preserve,
+                preserveNgramTable: preserveTables,
+                textOnly: onlyText,
+                dtype: outputDtype
+            )
+            guard !Task.isCancelled,
+                  self.selectedModelPath == path,
+                  self.quantFormat == format else {
+                return
             }
+            self.estimateState = .loaded(est)
+        } catch is CancellationError {
+            return
+        } catch {
+            guard !Task.isCancelled,
+                  self.selectedModelPath == path,
+                  self.quantFormat == format else {
+                return
+            }
+            self.estimateState = .failed(error.omlxDescription)
         }
     }
 
     // MARK: Actions
 
     func startQuantization(client: OMLXClient) {
-        guard !selectedModelPath.isEmpty, !isStarting else { return }
+        guard canStartQuantization else { return }
+        Task { [weak self] in
+            await self?.submitQuantization(client: client)
+        }
+    }
+
+    func submitQuantization(client: OMLXClient) async {
+        guard canStartQuantization else { return }
         isStarting = true
+        defer { isStarting = false }
         lastError = nil
         lastSuccess = nil
         let isSym = quantFormat == .gomlxSym
@@ -450,7 +534,8 @@ final class QuantizationScreenVM {
             symMseClip: symMseClip,
             symQuantizeExperts: effectiveSymQuantizeExperts,
             symHessianRefine: symHessianRefine,
-            symIncludeQuantized: symIsHybridPreset
+            symIncludeQuantized: symIsHybridPreset,
+            allowLowMemory: allowLowMemory
         )
         let displayName = activeSourceModels.first(where: { $0.path == selectedModelPath })?.name
             ?? selectedModelPath
@@ -462,31 +547,24 @@ final class QuantizationScreenVM {
                 ? "oQ\(Int(oqLevel))" : "oQ\(oqLevel)")
                 + variantSuffix
         }
-        Task { [weak self] in
-            defer { Task { @MainActor [weak self] in self?.isStarting = false } }
-            do {
-                let resp = try await client.startOQQuantization(body)
-                await MainActor.run {
-                    guard let self else { return }
-                    if resp.success {
-                        self.lastSuccess = String(localized: "quant.success.started",
-                                                  defaultValue: "Quantization started: \(displayName) → \(levelLabel)",
-                                                  comment: "Success banner after a quant job starts. Placeholders: source model name, target oQ level")
-                        self.scheduleSuccessClear()
-                    } else {
-                        self.lastError = String(localized: "quant.error.server_refused",
-                                                defaultValue: "Server refused the request",
-                                                comment: "Banner error when the server returned success=false for a quant start")
-                    }
-                }
-                await self?.loadTasks()
-            } catch {
-                await MainActor.run {
-                    self?.lastError = String(localized: "quant.error.start_failed",
-                                             defaultValue: "Failed to start: \(error)",
-                                             comment: "Banner error when starting a quant job throws. Placeholder is the underlying error")
-                }
+        do {
+            let resp = try await client.startOQQuantization(body)
+            if resp.success {
+                self.allowLowMemory = false
+                self.lastSuccess = String(localized: "quant.success.started",
+                                          defaultValue: "Quantization started: \(displayName) → \(levelLabel)",
+                                          comment: "Success banner after a quant job starts. Placeholders: source model name, target oQ level")
+                self.scheduleSuccessClear()
+            } else {
+                self.lastError = String(localized: "quant.error.server_refused",
+                                        defaultValue: "Server refused the request",
+                                        comment: "Banner error when the server returned success=false for a quant start")
             }
+            await self.loadTasks()
+        } catch {
+            self.lastError = String(localized: "quant.error.start_failed",
+                                    defaultValue: "Failed to start: \(error)",
+                                    comment: "Banner error when starting a quant job throws. Placeholder is the underlying error")
         }
     }
 

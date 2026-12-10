@@ -68,6 +68,7 @@ struct QuantizationScreen: View {
                 symPreset: $vm.symPreset,
                 variantSuffix: vm.variantSuffix,
                 isStarting: vm.isStarting,
+                canStart: vm.canStartQuantization,
                 modelsLoaded: vm.modelsLoaded,
                 symPresetLabel: { vm.symPresetLabel(for: $0) },
                 onStart: { vm.startQuantization(client: services.client) }
@@ -75,9 +76,12 @@ struct QuantizationScreen: View {
 
             if vm.selectedModelPath.isEmpty == false {
                 EstimateStrip(
+                    estimateState: vm.estimateState,
                     memoryText: vm.memoryText,
                     bpwText: vm.bpwText,
-                    outputSizeText: vm.outputSizeText
+                    outputSizeText: vm.outputSizeText,
+                    allowLowMemory: $vm.allowLowMemory,
+                    onRetry: { vm.retryEstimate(client: services.client) }
                 )
             }
 
@@ -87,7 +91,8 @@ struct QuantizationScreen: View {
                     mseClip: $vm.symMseClip,
                     quantizeExperts: $vm.symQuantizeExperts,
                     hessianRefine: $vm.symHessianRefine,
-                    showExpertsToggle: vm.selectedPresetSupportsExperts && vm.selectedModelHasExperts
+                    showExpertsToggle: vm.selectedPresetSupportsExperts && vm.selectedModelHasExperts,
+                    expertsLockedOn: vm.symExpertsLockedOn
                 )
                 .padding(.bottom, 12)
             } else {
@@ -155,6 +160,24 @@ struct QuantizationScreen: View {
         .onChange(of: vm.symQuantizeExperts) { _, _ in
             vm.scheduleEstimateRefresh(client: services.client)
         }
+        .onChange(of: vm.symHessianRefine) { _, _ in
+            vm.scheduleEstimateRefresh(client: services.client)
+        }
+        .onChange(of: vm.symHadamard) { _, _ in
+            vm.resetLowMemoryOverride()
+        }
+        .onChange(of: vm.symMseClip) { _, _ in
+            vm.resetLowMemoryOverride()
+        }
+        .onChange(of: vm.sensitivityModelPath) { _, _ in
+            vm.resetLowMemoryOverride()
+        }
+        .onChange(of: vm.enhanced) { _, _ in
+            vm.resetLowMemoryOverride()
+        }
+        .onChange(of: vm.hadamard) { _, _ in
+            vm.resetLowMemoryOverride()
+        }
         .onChange(of: vm.selectedModelPath) { _, _ in
             // Sensitivity choice is per-source-model; reset when source changes
             // so the dropdown can't dangle at a stale path.
@@ -196,6 +219,7 @@ private struct SourceModelSection: View {
     @Binding var symPreset: String
     let variantSuffix: String
     let isStarting: Bool
+    let canStart: Bool
     let modelsLoaded: Bool
     let symPresetLabel: (OQSymPresetInfo) -> String
     let onStart: () -> Void
@@ -320,7 +344,7 @@ private struct SourceModelSection: View {
                         }
                     }
                     .buttonStyle(.omlx(.primary))
-                    .disabled(isStarting || selectedModelPath.isEmpty)
+                    .disabled(!canStart)
                 }
             }
         }
@@ -374,6 +398,7 @@ private struct SymBlockTuningSection: View {
     @Binding var quantizeExperts: Bool
     @Binding var hessianRefine: Bool
     let showExpertsToggle: Bool
+    let expertsLockedOn: Bool
 
     var body: some View {
         SectionHeader(
@@ -410,11 +435,17 @@ private struct SymBlockTuningSection: View {
                     label: String(localized: "quant.sym.experts.label",
                                   defaultValue: "Quantize MoE experts",
                                   comment: "Toggle label for MoE expert quantization"),
+                    badge: expertsLockedOn
+                        ? String(localized: "quant.sym.experts.locked",
+                                 defaultValue: "Required by preset",
+                                 comment: "Badge shown when the selected MoE preset requires expert quantization")
+                        : nil,
                     sublabel: String(localized: "quant.sym.experts.sub",
                                      defaultValue: "Quantizes routed expert layers in Mixture-of-Experts models for smaller size and faster inference.",
                                      comment: "Toggle sublabel for MoE expert quantization")
                 ) {
-                    RowSwitch(isOn: $quantizeExperts)
+                    RowSwitch(isOn: expertsLockedOn ? .constant(true) : $quantizeExperts)
+                        .disabled(expertsLockedOn)
                 }
             }
 
@@ -436,18 +467,47 @@ private struct SymBlockTuningSection: View {
 // MARK: - Estimate strip
 
 private struct EstimateStrip: View {
+    let estimateState: QuantizationScreenVM.EstimateState
     let memoryText: String
     let bpwText: String
     let outputSizeText: String
+    @Binding var allowLowMemory: Bool
+    let onRetry: () -> Void
 
     @Environment(\.omlxTheme) private var theme
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if case .failed(let message) = estimateState {
+                estimateErrorRow(message: message)
+            } else {
+                metadataRow
+                if case .loaded(let est) = estimateState {
+                    hardwareFitSection(est)
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 4)
+        .padding(.bottom, 10)
+    }
+
+    private var loadedEstimate: OQEstimateResponse? {
+        if case .loaded(let est) = estimateState { return est }
+        return nil
+    }
+
+    private var metadataRow: some View {
         HStack(spacing: 18) {
-            pill(icon: "memorychip",
-                 text: String(localized: "quant.estimate.memory",
-                              defaultValue: "Est. memory: ~\(memoryText.isEmpty ? "—" : memoryText)",
-                              comment: "Estimate pill: peak memory required to quantize. Placeholder is the formatted byte string"))
+            HStack(spacing: 6) {
+                pill(icon: "memorychip",
+                     text: String(localized: "quant.estimate.memory",
+                                  defaultValue: "Est. memory: ~\(memoryText.isEmpty ? "—" : memoryText)",
+                                  comment: "Estimate pill: peak memory required to quantize. Placeholder is the formatted byte string"))
+                if let mode = loadedEstimate?.memoryMode, !mode.isEmpty {
+                    memoryModeBadge(isFullModel: mode == "full_model")
+                }
+            }
             pill(icon: "gauge.with.dots.needle.50percent",
                  text: bpwText.isEmpty
                     ? String(localized: "quant.estimate.calculating",
@@ -465,9 +525,193 @@ private struct EstimateStrip: View {
                              defaultValue: "Output size: ~\(outputSizeText)",
                              comment: "Estimate pill: predicted on-disk size of the quantized output. Placeholder is the formatted byte string"))
         }
-        .padding(.horizontal, 14)
-        .padding(.top, 4)
-        .padding(.bottom, 10)
+        .monospacedDigit()
+    }
+
+    @ViewBuilder
+    private func hardwareFitSection(_ est: OQEstimateResponse) -> some View {
+        let diskFree = formattedValue(est.diskFreeFormatted, bytes: est.diskFreeBytes)
+        let diskRequired = formattedValue(est.diskRequiredFormatted, bytes: est.diskRequiredBytes)
+        let ramAvailable = formattedValue(est.ramAvailableFormatted, bytes: est.ramAvailableBytes)
+        let ramRequired = formattedValue(est.ramRequiredFormatted, bytes: est.ramRequiredBytes, fallback: memoryText)
+        let modeLabel = est.isFullModelMemory
+            ? String(localized: "quant.preflight.memory_mode.full",
+                     defaultValue: "Full-model",
+                     comment: "Memory mode label when full-model RAM is required")
+            : String(localized: "quant.preflight.memory_mode.streaming",
+                     defaultValue: "Streaming",
+                     comment: "Memory mode label when streaming RAM is used")
+
+        if est.hasDiskFitInfo || est.hasRamFitInfo {
+            HStack(spacing: 8) {
+                if est.hasDiskFitInfo {
+                    fitPill(
+                        dotColor: est.effectiveFitsDisk ? theme.greenDot : theme.redDot,
+                        textColor: est.effectiveFitsDisk ? theme.successText : theme.redDot,
+                        bgColor: est.effectiveFitsDisk ? theme.successBg : theme.redDot.opacity(0.14),
+                        borderColor: (est.effectiveFitsDisk ? theme.greenDot : theme.redDot).opacity(0.25),
+                        text: est.effectiveFitsDisk
+                            ? String(localized: "quant.preflight.disk_ok",
+                                     defaultValue: "Disk OK · \(diskFree) free / \(diskRequired) needed",
+                                     comment: "Inline hardware fit pill when free disk space is sufficient")
+                            : String(localized: "quant.preflight.disk_low",
+                                     defaultValue: "Low Disk · \(diskFree) free / \(diskRequired) needed",
+                                     comment: "Inline hardware fit pill when free disk space is insufficient")
+                    )
+                }
+
+                if est.hasRamFitInfo {
+                    fitPill(
+                        dotColor: est.effectiveFitsRam ? theme.greenDot : theme.amberDot,
+                        textColor: est.effectiveFitsRam ? theme.successText : theme.warningText,
+                        bgColor: est.effectiveFitsRam ? theme.successBg : theme.warningBg,
+                        borderColor: (est.effectiveFitsRam ? theme.greenDot : theme.amberDot).opacity(0.25),
+                        text: est.effectiveFitsRam
+                            ? String(localized: "quant.preflight.ram_ok",
+                                     defaultValue: "RAM OK · \(ramAvailable) available / \(ramRequired) needed",
+                                     comment: "Inline hardware fit pill when available RAM is sufficient")
+                            : String(localized: "quant.preflight.ram_low",
+                                     defaultValue: "Low RAM · \(ramAvailable) available / \(ramRequired) needed",
+                                     comment: "Inline hardware fit pill when available RAM is tight")
+                    )
+                }
+            }
+            .monospacedDigit()
+        }
+
+        if est.fitsDisk == false {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "exclamationmark.circle.fill")
+                    .font(.system(size: 12))
+                    .foregroundStyle(theme.redDot)
+                    .padding(.top, 1)
+                Text(String(localized: "quant.preflight.disk_alert",
+                            defaultValue: "Not enough free disk space on output volume: need \(diskRequired) (includes 5% safety buffer), only \(diskFree) free.",
+                            comment: "Hard blocking alert when free disk space is insufficient for quantization"))
+                    .font(.omlxText(11.5))
+                    .foregroundStyle(theme.redDot)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .monospacedDigit()
+                Spacer(minLength: 0)
+            }
+            .padding(10)
+            .background(theme.redDot.opacity(0.10))
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(theme.redDot.opacity(0.30), lineWidth: 0.75)
+            )
+        }
+
+        if est.fitsRam == false {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 12))
+                    .foregroundStyle(theme.amberDot)
+                    .padding(.top, 1)
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(String(localized: "quant.preflight.ram_alert",
+                                defaultValue: "Estimated \(modeLabel) memory (\(ramRequired)) exceeds available RAM (\(ramAvailable)). Quantization may swap heavily or fail.",
+                                comment: "Soft warning when estimated quantization memory exceeds available RAM"))
+                        .font(.omlxText(11.5))
+                        .foregroundStyle(theme.warningText)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .monospacedDigit()
+                    Toggle(isOn: $allowLowMemory) {
+                        Text(String(localized: "quant.preflight.ram_override",
+                                    defaultValue: "I understand and want to start anyway",
+                                    comment: "Checkbox label allowing quantization to start despite tight RAM"))
+                            .font(.omlxText(11.5, weight: .medium))
+                            .foregroundStyle(theme.text)
+                    }
+                    .toggleStyle(.checkbox)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(10)
+            .background(theme.warningBg)
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(theme.amberDot.opacity(0.35), lineWidth: 0.75)
+            )
+        }
+    }
+
+    private func estimateErrorRow(message: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 11.5))
+                .foregroundStyle(theme.amberDot)
+            Text(String(localized: "quant.estimate.failed",
+                        defaultValue: "Estimate failed: \(message)",
+                        comment: "Warning shown when fetching a quantization estimate fails. Placeholder is the error message"))
+                .font(.omlxText(11.5))
+                .foregroundStyle(theme.text)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
+            Button(String(localized: "common.retry",
+                          defaultValue: "Retry",
+                          comment: "Button label to retry a failed operation")) {
+                onRetry()
+            }
+            .buttonStyle(.omlx(.normal, size: .small))
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(theme.warningBg)
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(theme.amberDot.opacity(0.30), lineWidth: 0.75)
+        )
+    }
+
+    private func memoryModeBadge(isFullModel: Bool) -> some View {
+        Text(isFullModel
+             ? String(localized: "quant.preflight.memory_mode.full",
+                      defaultValue: "Full-model",
+                      comment: "Memory mode label when full-model RAM is required")
+             : String(localized: "quant.preflight.memory_mode.streaming",
+                      defaultValue: "Streaming",
+                      comment: "Memory mode label when streaming RAM is used"))
+            .font(.omlxText(DesignTokens.FontSize.caption, weight: .semibold))
+            .foregroundStyle(isFullModel ? theme.warningText : theme.textSecondary)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .fill(isFullModel ? theme.warningBg : theme.controlBg)
+            )
+    }
+
+    private func fitPill(
+        dotColor: Color,
+        textColor: Color,
+        bgColor: Color,
+        borderColor: Color,
+        text: String
+    ) -> some View {
+        HStack(spacing: 5) {
+            Circle()
+                .fill(dotColor)
+                .frame(width: 6, height: 6)
+            Text(text)
+                .font(.omlxText(DesignTokens.FontSize.subheadline, weight: .medium))
+                .foregroundStyle(textColor)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 3.5)
+        .background(Capsule().fill(bgColor))
+        .overlay(Capsule().strokeBorder(borderColor, lineWidth: 0.75))
+    }
+
+    private func formattedValue(_ formatted: String?, bytes: Int64?, fallback: String = "") -> String {
+        if let formatted, !formatted.isEmpty { return formatted }
+        if let bytes { return formatBytes(bytes) }
+        if !fallback.isEmpty { return fallback }
+        return "—"
     }
 
     private func pill(icon: String, text: String) -> some View {
