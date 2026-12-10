@@ -452,6 +452,8 @@
                 avg_generation_tps: 0.0,
                 total_requests: 0,
             },
+            statsStale: false,
+            statsError: '',
             // Server connectivity info (from /admin/api/server-info)
             serverAliases: [],
             selectedAlias: '',
@@ -1461,16 +1463,21 @@
                     }
                 } catch (err) {
                     console.error('Failed to load global settings:', err);
+                    window.omlxToast?.('error', window.t('js.error.load_settings_failed'), { dedupeKey: 'load-global-settings' });
                 } finally {
                     this.loadingGlobalSettings = false;
                 }
             },
 
-            toggleUnauthenticatedInference() {
+            async toggleUnauthenticatedInference() {
                 const auth = this.globalSettings.auth;
-                if (!auth.allow_unauthenticated_inference
-                    && !window.confirm(window.t('settings.auth.keyless_inference_confirm'))) {
-                    return;
+                if (!auth.allow_unauthenticated_inference) {
+                    const confirmed = await window.omlxConfirm({
+                        title: window.t('feedback.confirm.danger_title'),
+                        message: window.t('settings.auth.keyless_inference_confirm'),
+                        variant: 'danger',
+                    });
+                    if (!confirmed) return;
                 }
                 auth.allow_unauthenticated_inference = !auth.allow_unauthenticated_inference;
             },
@@ -1694,7 +1701,12 @@
             },
 
             async deleteSubKey(key) {
-                if (!confirm(window.t('settings.auth.sub_keys_delete_confirm'))) return;
+                const confirmed = await window.omlxConfirm({
+                    title: window.t('feedback.confirm.danger_title'),
+                    message: window.t('settings.auth.sub_keys_delete_confirm'),
+                    variant: 'danger',
+                });
+                if (!confirmed) return;
                 try {
                     const response = await fetch('/admin/api/sub-keys', {
                         method: 'DELETE',
@@ -1703,11 +1715,16 @@
                     });
                     if (response.ok) {
                         await this.loadGlobalSettings();
+                        window.omlxToast?.('success', window.t('js.success.sub_key_deleted'));
                     } else if (response.status === 401) {
                         window.location.href = '/admin';
+                    } else {
+                        const data = await response.json().catch(() => ({}));
+                        window.omlxToast?.('error', this.formatApiError(data.detail) || window.t('js.error.delete_sub_key_failed'));
                     }
                 } catch (err) {
                     console.error('Failed to delete sub key:', err);
+                    window.omlxToast?.('error', window.t('js.error.delete_sub_key_failed'));
                 }
             },
 
@@ -2011,6 +2028,7 @@
                     }
                 } catch (e) {
                     console.error('Failed to load bundled presets:', e);
+                    window.omlxToast?.('warning', window.t('js.error.load_presets_failed'), { dedupeKey: 'load-presets' });
                 }
             },
 
@@ -2025,9 +2043,13 @@
                         localStorage.setItem('omlx_preset_cache', JSON.stringify(data));
                     } else if (r.status === 401) {
                         window.location.href = '/admin';
+                    } else {
+                        const data = await r.json().catch(() => ({}));
+                        window.omlxToast?.('error', this.formatApiError(data.detail) || window.t('js.error.refresh_presets_failed'));
                     }
                 } catch (e) {
                     console.error('Preset refresh failed:', e);
+                    window.omlxToast?.('error', window.t('js.error.refresh_presets_failed'));
                 } finally {
                     this.refreshingPresets = false;
                 }
@@ -2176,7 +2198,7 @@
             },
 
             // The admin API answers a pydantic validation error with an array
-            // of {loc, msg} objects. alert() on that array prints
+            // of {loc, msg} objects. Printing that array directly shows
             // "[object Object]" and hides which field the server refused, so
             // the settings endpoints that can return one render it here.
             formatApiError(detail) {
@@ -2544,13 +2566,13 @@
                         const raw = formatError ? this.formatApiError(data.detail) : data.detail;
                         const msg = raw || (fallbackErrorKey ? window.t(fallbackErrorKey) : `HTTP ${r.status}`);
                         if (errorField) this[errorField] = msg;
-                        if (alertError) alert(msg);
+                        if (alertError) window.omlxToast?.('error', msg);
                     }
                     return { ok: r.ok, status: r.status, data };
                 } catch (e) {
                     const msg = fallbackErrorKey ? window.t(fallbackErrorKey).replace('{message}', e.message || String(e)) : String(e);
                     if (errorField) this[errorField] = msg;
-                    if (alertError) alert(window.t(fallbackErrorKey));
+                    if (alertError) window.omlxToast?.('error', fallbackErrorKey ? window.t(fallbackErrorKey) : msg);
                     return { ok: false, error: e, data: {} };
                 }
             },
@@ -3237,10 +3259,10 @@
                         window.location.href = '/admin';
                     } else {
                         const data = await resp.json().catch(() => ({}));
-                        alert(typeof data.detail === 'string' ? data.detail : window.t('js.error.save_model_settings_failed'));
+                        window.omlxToast?.('error', typeof data.detail === 'string' ? data.detail : window.t('js.error.save_model_settings_failed'));
                     }
                 } catch (_) {
-                    alert(window.t('js.error.save_model_settings_failed'));
+                    window.omlxToast?.('error', window.t('js.error.save_model_settings_failed'));
                 }
                 this.prefillHelper.busy = false;
             },
@@ -3343,16 +3365,16 @@
                     });
                     const data = await response.json().catch(() => ({}));
                     if (!response.ok) {
-                        alert(data.detail || window.t('js.error.mtplx_import_failed'));
+                        window.omlxToast?.('error', data.detail || window.t('js.error.mtplx_import_failed'));
                         return;
                     }
-                    if (data.message) alert(data.message);
+                    if (data.message) window.omlxToast?.('success', data.message);
                     // Refresh so mtp_compatible flips and the toggle unlocks.
                     await this.loadModels();
                     const model = this.models.find(m => m.id === this.selectedModel.id);
                     if (model) await this.openModelSettings(model);
                 } catch (e) {
-                    alert(window.t('js.error.mtplx_import_failed'));
+                    window.omlxToast?.('error', window.t('js.error.mtplx_import_failed'));
                 } finally {
                     this.importingMtplx = false;
                 }
@@ -3735,19 +3757,19 @@
 
                 const a8PrefillValidationError = this.validateA8PrefillSettings();
                 if (a8PrefillValidationError) {
-                    alert(a8PrefillValidationError);
+                    window.omlxToast?.('warning', a8PrefillValidationError);
                     return;
                 }
 
                 const qwenAneValidationError = this.validateQwenAneSettings();
                 if (qwenAneValidationError) {
-                    alert(qwenAneValidationError);
+                    window.omlxToast?.('warning', qwenAneValidationError);
                     return;
                 }
 
                 const gpuPowerLimitError = this.validateGpuPowerLimit();
                 if (gpuPowerLimitError) {
-                    alert(gpuPowerLimitError);
+                    window.omlxToast?.('warning', gpuPowerLimitError);
                     return;
                 }
 
@@ -3781,24 +3803,24 @@
                         this.showModelSettingsModal = false;
                         if (data.requires_reload) {
                             if (data.auto_reloaded) {
-                                alert(window.t('js.info.model_settings_auto_reloaded'));
+                                window.omlxToast?.('info', window.t('js.info.model_settings_auto_reloaded'));
                             } else if (data.auto_unloaded) {
-                                alert(window.t('js.info.model_settings_auto_unloaded'));
+                                window.omlxToast?.('info', window.t('js.info.model_settings_auto_unloaded'));
                             } else if (data.reload_deferred) {
-                                alert(window.t('js.info.model_settings_reload_deferred'));
+                                window.omlxToast?.('info', window.t('js.info.model_settings_reload_deferred'));
                             } else {
-                                alert(window.t('js.info.model_type_reload_required'));
+                                window.omlxToast?.('info', window.t('js.info.model_type_reload_required'));
                             }
                         }
                     } else if (response.status === 401) {
                         window.location.href = '/admin';
                     } else {
                         const data = await response.json();
-                        alert(this.formatApiError(data.detail) || window.t('js.error.save_model_settings_failed'));
+                        window.omlxToast?.('error', this.formatApiError(data.detail) || window.t('js.error.save_model_settings_failed'));
                     }
                 } catch (err) {
                     console.error('Failed to save model settings:', err);
-                    alert(window.t('js.error.save_model_settings_failed'));
+                    window.omlxToast?.('error', window.t('js.error.save_model_settings_failed'));
                 } finally {
                     this.savingModelSettings = false;
                 }
@@ -3951,13 +3973,13 @@
                 }
                 if (data.requires_reload) {
                     if (data.auto_reloaded) {
-                        alert(window.t('js.info.model_settings_auto_reloaded'));
+                        window.omlxToast?.('info', window.t('js.info.model_settings_auto_reloaded'));
                     } else if (data.auto_unloaded) {
-                        alert(window.t('js.info.model_settings_auto_unloaded'));
+                        window.omlxToast?.('info', window.t('js.info.model_settings_auto_unloaded'));
                     } else if (data.reload_deferred) {
-                        alert(window.t('js.info.model_settings_reload_deferred'));
+                        window.omlxToast?.('info', window.t('js.info.model_settings_reload_deferred'));
                     } else {
-                        alert(window.t('js.info.model_type_reload_required'));
+                        window.omlxToast?.('info', window.t('js.info.model_type_reload_required'));
                     }
                 }
             },
@@ -4027,16 +4049,16 @@
                         this.modelSettings.mtp_adaptive_max_depth = '';
                         this.modelSettings.trust_remote_code = false;
                     } else if (response.status === 404) {
-                        alert(window.t('js.error.no_config_defaults'));
+                        window.omlxToast?.('warning', window.t('js.error.no_config_defaults'));
                     } else if (response.status === 401) {
                         window.location.href = '/admin';
                     } else {
                         const data = await response.json();
-                        alert(data.detail || window.t('js.error.load_generation_config_failed'));
+                        window.omlxToast?.('error', data.detail || window.t('js.error.load_generation_config_failed'));
                     }
                 } catch (err) {
                     console.error('Failed to load generation config:', err);
-                    alert(window.t('js.error.load_generation_config_failed'));
+                    window.omlxToast?.('error', window.t('js.error.load_generation_config_failed'));
                 } finally {
                     this.loadingGenDefaults = false;
                 }
@@ -4099,6 +4121,7 @@
                     }
                 } catch (err) {
                     console.error('Failed to load server info:', err);
+                    window.omlxToast?.('warning', window.t('js.error.load_server_info_failed'), { dedupeKey: 'load-server-info' });
                 }
             },
 
@@ -4107,7 +4130,13 @@
                     || this.restartServer.status === 'waiting') {
                     return;
                 }
-                if (!window.confirm(window.t('settings.server.restart_confirm'))) {
+                const confirmed = await window.omlxConfirm({
+                    title: window.t('settings.server.restart_button'),
+                    message: window.t('settings.server.restart_confirm'),
+                    confirmLabel: window.t('settings.server.restart_button'),
+                    variant: 'danger',
+                });
+                if (!confirmed) {
                     return;
                 }
 
@@ -4764,14 +4793,14 @@
                     });
                     const data = await response.json().catch(() => ({}));
                     if (!response.ok) {
-                        alert(data.detail || window.t('js.error.start_download_failed'));
+                        window.omlxToast?.('error', data.detail || window.t('js.error.start_download_failed'));
                         return;
                     }
-                    alert(window.t('js.success.download_started').replace('{repo_id}', repoId));
+                    window.omlxToast?.('success', window.t('js.success.download_started').replace('{repo_id}', repoId));
                     await this.loadHFTasks();
                     this.startHFRefresh();
                 } catch (err) {
-                    alert(window.t('js.error.hf_connect_failed'));
+                    window.omlxToast?.('error', window.t('js.error.hf_connect_failed'));
                 }
             },
 
@@ -4904,7 +4933,12 @@
                 const latest = this.latestTransformers;
                 const message = window.t('settings.integrations.transformers.latest_remove_confirm')
                     .replace('{version}', latest.version).replace('{size}', this.formatSizeBytes(latest.size_bytes));
-                if (!window.confirm(message)) return;
+                const confirmed = await window.omlxConfirm({
+                    title: window.t('feedback.confirm.danger_title'),
+                    message,
+                    variant: 'danger',
+                });
+                if (!confirmed) return;
                 await this.transformersRuntimeRequest('DELETE', '/latest');
                 await this.loadGlobalSettings();
             },
@@ -4921,7 +4955,12 @@
 
             async removeTorchRuntime() {
                 const size = this.formatSizeBytes(this.transformersStatus.runtime.size_bytes);
-                if (!window.confirm(window.t('settings.integrations.transformers.remove_confirm').replace('{size}', size))) return;
+                const confirmed = await window.omlxConfirm({
+                    title: window.t('feedback.confirm.danger_title'),
+                    message: window.t('settings.integrations.transformers.remove_confirm').replace('{size}', size),
+                    variant: 'danger',
+                });
+                if (!confirmed) return;
                 await this.transformersRuntimeRequest('DELETE', '');
                 await this.loadGlobalSettings();
                 this.loadModels();
@@ -5008,9 +5047,15 @@
                     if (response.ok) {
                         const data = await response.json();
                         this.stats = { ...this.stats, ...data };
+                        this.statsStale = false;
+                        this.statsError = '';
                         this.recordThroughputSample();
                     } else if (response.status === 401) {
                         window.location.href = '/admin';
+                        return;
+                    } else {
+                        this.statsStale = true;
+                        this.statsError = window.t('status.stale_metrics.message');
                     }
 
                     if (!includeAlltime) {
@@ -5030,6 +5075,8 @@
                     }
                 } catch (err) {
                     console.error('Failed to load stats:', err);
+                    this.statsStale = true;
+                    this.statsError = window.t('status.stale_metrics.message');
                 }
             },
 
@@ -5255,7 +5302,13 @@
             async unloadAllModels() {
                 const loaded = (this.stats.active_models?.models || []).filter(m => !m.is_loading);
                 if (!loaded.length) return;
-                if (!window.confirm(window.t('status.header.unload_all_confirm').replace('{count}', String(loaded.length)))) {
+                const confirmed = await window.omlxConfirm({
+                    title: window.t('status.header.unload_all'),
+                    message: window.t('status.header.unload_all_confirm').replace('{count}', String(loaded.length)),
+                    confirmLabel: window.t('status.header.unload_all'),
+                    variant: 'danger',
+                });
+                if (!confirmed) {
                     return;
                 }
                 for (const model of loaded) {
@@ -5351,6 +5404,7 @@
                     await fetch('/admin/api/logout', { method: 'POST' });
                 } catch (err) {
                     console.error('Logout error:', err);
+                    window.omlxToast?.('warning', window.t('js.error.logout_failed'));
                 } finally {
                     window.location.href = '/admin';
                 }
@@ -5546,6 +5600,7 @@
                     text = this.benchBuildText();
                 } catch (e) {
                     console.error('Failed to archive benchmark results:', e);
+                    window.omlxToast?.('error', window.t('js.error.archive_bench_failed'));
                     return;
                 }
                 const model = this.benchRunExternal?.model || this.benchRun?.model_id || this.benchModelId;
@@ -5594,6 +5649,7 @@
                         onEvent(JSON.parse(event.data), close);
                     } catch (err) {
                         console.error('Failed to parse SSE event:', err);
+                        window.omlxToast?.('warning', window.t('js.error.stream_parse_failed'), { dedupeKey: 'sse-parse' });
                     }
                 };
                 es.onerror = () => {
@@ -5704,13 +5760,19 @@
             async cancelBenchmark() {
                 if (!this.benchBenchId) return;
                 try {
-                    await fetch(`/admin/api/bench/${this.benchBenchId}/cancel`, { method: 'POST' });
+                    const response = await fetch(`/admin/api/bench/${this.benchBenchId}/cancel`, { method: 'POST' });
+                    if (!response.ok) {
+                        const data = await response.json().catch(() => ({}));
+                        window.omlxToast?.('error', this.formatApiError(data.detail) || window.t('js.error.cancel_benchmark_failed'));
+                        return;
+                    }
                     this.benchQueue = [];
                     if (typeof window.omlxAnnounce === 'function') {
                         window.omlxAnnounce(window.t('bench.progress.cancelled'), 'polite');
                     }
                 } catch (err) {
                     console.error('Failed to cancel benchmark:', err);
+                    window.omlxToast?.('error', window.t('js.error.cancel_benchmark_failed'));
                 }
                 // SSE handler will update state when error/done event arrives
             },
@@ -6369,10 +6431,16 @@
 
             async removeFromAccQueue(idx) {
                 try {
-                    await fetch(`/admin/api/bench/accuracy/queue/${idx}`, { method: 'DELETE' });
+                    const response = await fetch(`/admin/api/bench/accuracy/queue/${idx}`, { method: 'DELETE' });
+                    if (!response.ok) {
+                        const data = await response.json().catch(() => ({}));
+                        window.omlxToast?.('error', this.formatApiError(data.detail) || window.t('js.error.remove_queue_failed'));
+                        return;
+                    }
                     await this.loadAccQueueStatus();
                 } catch (err) {
                     console.error('Failed to remove from queue:', err);
+                    window.omlxToast?.('error', window.t('js.error.remove_queue_failed'));
                 }
             },
 
@@ -7887,14 +7955,16 @@
                         this.globalSettings.huggingface.token_set = !!token;
                         this.hfTokenInput = '';
                         this.uploadTokenValidated = false;
+                        window.omlxToast?.('success', window.t('js.success.hf_token_saved'));
                     } else if (response.status === 401) {
                         window.location.href = '/admin';
                     } else {
-                        const data = await response.json();
-                        alert(this.formatApiError(data.detail) || window.t('js.error.save_failed'));
+                        const data = await response.json().catch(() => ({}));
+                        window.omlxToast?.('error', this.formatApiError(data.detail) || window.t('js.error.save_failed'));
                     }
                 } catch (err) {
                     console.error('Failed to save HF token:', err);
+                    window.omlxToast?.('error', window.t('js.error.save_failed'));
                 }
             },
 
@@ -7909,14 +7979,16 @@
                     if (response.ok) {
                         this.globalSettings.huggingface.endpoint = this.hfMirrorEndpoint;
                         this.showHfMirrorModal = false;
+                        window.omlxToast?.('success', window.t('js.success.hf_mirror_saved'));
                     } else if (response.status === 401) {
                         window.location.href = '/admin';
                     } else {
-                        const data = await response.json();
-                        alert(this.formatApiError(data.detail) || window.t('js.error.save_failed'));
+                        const data = await response.json().catch(() => ({}));
+                        window.omlxToast?.('error', this.formatApiError(data.detail) || window.t('js.error.save_failed'));
                     }
                 } catch (err) {
                     console.error('Failed to save HF mirror endpoint:', err);
+                    window.omlxToast?.('error', window.t('js.error.save_failed'));
                 } finally {
                     this.hfMirrorSaving = false;
                 }
@@ -8186,42 +8258,105 @@
             // =================================================================
 
             async loadOQModels() {
-                if (this.symPresets.length === 0) {
-                    this.loadSymPresets();
-                }
                 const { ok, data } = await this._apiJson('/admin/api/oq/models', { redirectOn401: false });
                 if (ok) {
                     this.oqModels = data.models || [];
                     this.oqAllModels = data.all_models || [];
+                    if (Array.isArray(data.sym_presets) && data.sym_presets.length > 0) {
+                        this.symPresets = data.sym_presets;
+                    }
                     this.oqModelsLoaded = true;
+                }
+                if (this.symPresets.length === 0) {
+                    await this.loadSymPresets();
+                }
+                if (this.symPresets.length === 0) {
+                    this.symPresets = this.symPresetList();
                 }
             },
 
             async loadSymPresets() {
                 const { ok, data } = await this._apiJson('/admin/api/oq/presets', { redirectOn401: false });
-                if (ok && Array.isArray(data.presets)) {
+                if (ok && Array.isArray(data.presets) && data.presets.length > 0) {
                     this.symPresets = data.presets;
-                    if (
-                        this.symPresets.length > 0 &&
-                        !this.symPresets.some(p => p.id === this.symPreset)
-                    ) {
+                    if (!this.symPresets.some(p => p.id === this.symPreset)) {
                         this.symPreset = this.symPresets[0].id;
                     }
                 }
             },
 
+            symPresetList() {
+                if (Array.isArray(this.symPresets) && this.symPresets.length > 0) {
+                    return this.symPresets;
+                }
+                return [
+                    { id: 'w6s', i18n_key: 'models.oq.sym_preset.w6s', source_pool: 'full_precision', dense_bits: 6, mlp_bits: 6, target_bpw: null, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
+                    { id: 'w8s', i18n_key: 'models.oq.sym_preset.w8s', source_pool: 'full_precision', dense_bits: 8, mlp_bits: 8, target_bpw: null, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
+                    { id: 'w5n', i18n_key: 'models.oq.sym_preset.w5n', source_pool: 'full_precision', dense_bits: 5, mlp_bits: 5, target_bpw: null, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
+                    { id: 'w4s', i18n_key: 'models.oq.sym_preset.w4s', source_pool: 'full_precision', dense_bits: 4, mlp_bits: 4, target_bpw: null, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
+                    { id: 'w4n', i18n_key: 'models.oq.sym_preset.w4n', source_pool: 'full_precision', dense_bits: 14, mlp_bits: 14, target_bpw: null, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
+                    { id: 'w3n', i18n_key: 'models.oq.sym_preset.w3n', source_pool: 'full_precision', dense_bits: 3, mlp_bits: 3, target_bpw: null, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
+                    { id: 'w2n', i18n_key: 'models.oq.sym_preset.w2n', source_pool: 'full_precision', dense_bits: 2, mlp_bits: 2, target_bpw: null, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
+                    { id: 'hybrid_w6_w4', i18n_key: 'models.oq.sym_preset.hybrid_w6_w4', source_pool: 'full_precision', dense_bits: 6, mlp_bits: 4, target_bpw: null, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
+                    { id: 'hybrid_w8_w4', i18n_key: 'models.oq.sym_preset.hybrid_w8_w4', source_pool: 'full_precision', dense_bits: 8, mlp_bits: 4, target_bpw: null, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
+                    { id: 'moe_w6_w4', i18n_key: 'models.oq.sym_preset.moe_w6_w4', source_pool: 'full_precision', dense_bits: 6, mlp_bits: 4, target_bpw: null, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: true, hessian_refine: false, include_quantized: false } },
+                    { id: 'moe_w8_w4', i18n_key: 'models.oq.sym_preset.moe_w8_w4', source_pool: 'full_precision', dense_bits: 8, mlp_bits: 4, target_bpw: null, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: true, hessian_refine: false, include_quantized: false } },
+                    { id: 'dense_w6s', i18n_key: 'models.oq.sym_preset.dense_w6s', source_pool: 'mlx_quantized', dense_bits: 6, mlp_bits: 6, target_bpw: null, supports_experts: false, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: true } },
+                    { id: 'dense_w8s', i18n_key: 'models.oq.sym_preset.dense_w8s', source_pool: 'mlx_quantized', dense_bits: 8, mlp_bits: 8, target_bpw: null, supports_experts: false, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: true } },
+                    { id: 'auto_45', i18n_key: 'models.oq.sym_preset.auto_45', source_pool: 'full_precision', dense_bits: 6, mlp_bits: 4, target_bpw: 4.5, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
+                    { id: 'auto_47', i18n_key: 'models.oq.sym_preset.auto_47', source_pool: 'full_precision', dense_bits: 6, mlp_bits: 4, target_bpw: 4.71, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
+                    { id: 'auto_50', i18n_key: 'models.oq.sym_preset.auto_50', source_pool: 'full_precision', dense_bits: 6, mlp_bits: 4, target_bpw: 5.0, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
+                    { id: 'auto_60', i18n_key: 'models.oq.sym_preset.auto_60', source_pool: 'full_precision', dense_bits: 6, mlp_bits: 6, target_bpw: 6.0, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
+                    { id: 'v4_2bpw', i18n_key: 'models.oq.sym_preset.v4_2bpw', source_pool: 'full_precision', dense_bits: 3, mlp_bits: 2, target_bpw: 2.45, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
+                    { id: 'v4_4bpw', i18n_key: 'models.oq.sym_preset.v4_4bpw', source_pool: 'full_precision', dense_bits: 6, mlp_bits: 14, target_bpw: 4.125, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
+                    { id: 'v4_8bpw', i18n_key: 'models.oq.sym_preset.v4_8bpw', source_pool: 'full_precision', dense_bits: 8, mlp_bits: 8, target_bpw: null, supports_experts: true, defaults: { hadamard: true, mse_clip: true, quantize_experts: false, hessian_refine: false, include_quantized: false } },
+                ];
+            },
+
+            symPresetMeta(presetId = this.symPreset) {
+                const list = this.symPresetList();
+                return list.find(p => p.id === presetId) || list[0];
+            },
+
+            symPresetIsHybrid(presetId = this.symPreset) {
+                const meta = this.symPresetMeta(presetId);
+                return meta?.source_pool === 'mlx_quantized' || meta?.target_model_type === 'mlx_moe';
+            },
+
+            symSelectedPresetSupportsExperts() {
+                const meta = this.symPresetMeta(this.symPreset);
+                if (meta && typeof meta.supports_experts === 'boolean') {
+                    return meta.supports_experts;
+                }
+                return !this.symPresetIsHybrid(this.symPreset);
+            },
+
+            onSymPresetChange() {
+                const meta = this.symPresetMeta(this.symPreset);
+                this.symQuantizeExperts = Boolean(meta?.defaults?.quantize_experts);
+                if (!this.symSourceModels().some(m => m.path === this.oqSelectedModelPath)) {
+                    this.oqSelectedModelPath = '';
+                }
+            },
+
             symSourceModels() {
-                if (this.symPreset === 'dense_w6s' || this.symPreset === 'dense_w8s') {
+                if (this.symPresetIsHybrid(this.symPreset)) {
                     return this.oqAllModels.filter(m => m.is_mlx_quantized);
                 }
                 return this.oqModels;
             },
 
             symPresetLabel(preset) {
-                const match = this.symPresets.find(p => p.id === preset);
-                return match ? match.label : preset;
+                const match = this.symPresetList().find(p => p.id === preset);
+                if (!match) return preset;
+                if (match.i18n_key) {
+                    const translated = window.t(match.i18n_key);
+                    if (translated && translated !== match.i18n_key) {
+                        return translated;
+                    }
+                }
+                return match.label || (match.i18n_key ? window.t(match.i18n_key) : preset);
             },
-
             symSelectedModelHasExperts() {
                 const m = this.symSourceModels().find(x => x.path === this.oqSelectedModelPath);
                 return Boolean(m && (m.num_experts || 0) > 0);
@@ -8229,12 +8364,13 @@
 
             oqOutputOptions() {
                 if (this.quantFormat === 'gomlx_sym') {
+                    const meta = this.symPresetMeta(this.symPreset);
                     return {
                         quant_format: 'gomlx_sym',
                         model_path: this.oqSelectedModelPath,
                         sym_preset: this.symPreset,
-                        sym_quantize_experts: this.symQuantizeExperts || this.symPreset === 'moe_w6_w4' || this.symPreset === 'moe_w8_w4',
-                        sym_include_quantized: this.symPreset === 'dense_w6s' || this.symPreset === 'dense_w8s',
+                        sym_quantize_experts: Boolean(this.symQuantizeExperts || meta?.defaults?.quantize_experts),
+                        sym_include_quantized: Boolean(meta?.defaults?.include_quantized || meta?.source_pool === 'mlx_quantized'),
                     };
                 }
                 return {
@@ -8287,7 +8423,7 @@
                         const model = pool.find(m => m.path === this.oqSelectedModelPath);
                         const name = model ? model.name : this.oqSelectedModelPath;
                         const targetLabel = this.quantFormat === 'gomlx_sym'
-                            ? this.symPresetLabel(this.symPreset)
+                            ? window.t(this.symPresetMeta(this.symPreset)?.i18n_key || this.symPreset)
                             : this.oqLevelLabel(this.oqLevel);
                         this.oqSuccess = window.t('models.oq.quantization_started').replace('{name}', name).replace('{model}', targetLabel);
                         await this.loadOQTasks();
@@ -8462,7 +8598,8 @@
                     return this.oqEstimate.memory_streaming_formatted || '';
                 }
                 // Fallback to rough model-level estimate
-                const model = this.oqModels.find(m => m.path === this.oqSelectedModelPath);
+                const pool = this.quantFormat === 'gomlx_sym' ? this.symSourceModels() : this.oqModels;
+                const model = pool.find(m => m.path === this.oqSelectedModelPath);
                 if (!model) return '';
                 return model.memory_streaming?.peak_formatted || '';
             },
@@ -8957,6 +9094,9 @@
                     }
                 } catch (err) {
                     console.error('Failed to switch the memory guard tier:', err);
+                    const msg = window.t('models.recommend.error');
+                    this.hfError = msg;
+                    window.omlxToast?.('error', msg);
                 } finally {
                     this.recommendationsApplying = false;
                 }

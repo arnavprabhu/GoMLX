@@ -60,10 +60,7 @@
                                            aria-label="{{ t('models.manager.search_placeholder') }}"
                                            :placeholder="window.t('models.manager.search_placeholder')"
                                            class="w-full pl-9 pr-9 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
-                                    <button x-show="managerSearch" @click="managerSearch = ''"
-                                            class="absolute right-1.5 top-1/2 -translate-y-1/2 min-w-6 min-h-6 flex items-center justify-center p-0.5 rounded-lg text-neutral-400 hover:text-neutral-700 hover:bg-neutral-100 transition-all">
-                                        <i data-lucide="x" class="w-3.5 h-3.5"></i>
-                                    </button>
+                                    {{ ui.icon_button('x', "managerSearch = ''", aria_label=t('chat.clear_search'), show_expr='managerSearch', cls='absolute right-1.5 top-1/2 -translate-y-1/2 min-w-6 min-h-6 flex items-center justify-center p-0.5 rounded-lg text-neutral-400 hover:text-neutral-700 hover:bg-neutral-100 transition-all', icon_cls='w-3.5 h-3.5') }}
                                 </div>
                                 <button @click="resetManagerSort()" :disabled="isManagerSortDefault"
                                         class="px-3 py-2 text-xs font-medium text-neutral-500 hover:text-neutral-700 hover:bg-neutral-100 rounded-full transition-all flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap">
@@ -84,18 +81,9 @@
                             <div x-show="hfModels.length > 0" class="overflow-x-auto">
                                 <!-- Table Header -->
                                 <div class="flex items-center gap-4 px-4 sm:px-6 py-3 bg-neutral-50 border-b border-neutral-200 text-xs font-bold uppercase tracking-wider text-neutral-500">
-                                    <div class="flex-1 min-w-0 flex items-center gap-1 cursor-pointer hover:text-neutral-700 select-none" @click="toggleManagerSort('name')">
-                                        {{ t('models.manager.table.model') }}
-                                        <span x-show="managerSortBy === 'name'" x-text="managerSortOrder === 'asc' ? '▲' : '▼'" class="text-caption"></span>
-                                    </div>
-                                    <div class="hidden sm:flex w-24 text-center items-center justify-center gap-1 cursor-pointer hover:text-neutral-700 select-none" @click="toggleManagerSort('type')">
-                                        {{ t('models.manager.table.type') }}
-                                        <span x-show="managerSortBy === 'type'" x-text="managerSortOrder === 'asc' ? '▲' : '▼'" class="text-caption"></span>
-                                    </div>
-                                    <div class="hidden sm:flex w-24 text-center items-center justify-center gap-1 cursor-pointer hover:text-neutral-700 select-none" @click="toggleManagerSort('size')">
-                                        {{ t('models.manager.table.size') }}
-                                        <span x-show="managerSortBy === 'size'" x-text="managerSortOrder === 'asc' ? '▲' : '▼'" class="text-caption"></span>
-                                    </div>
+                                    {{ ui.sort_button('name', t('models.manager.table.model'), 'toggleManagerSort', 'managerSortBy', 'managerSortOrder', 'flex-1 min-w-0 flex items-center gap-1 text-left') }}
+                                    {{ ui.sort_button('type', t('models.manager.table.type'), 'toggleManagerSort', 'managerSortBy', 'managerSortOrder', 'hidden sm:flex w-24 text-center items-center justify-center gap-1') }}
+                                    {{ ui.sort_button('size', t('models.manager.table.size'), 'toggleManagerSort', 'managerSortBy', 'managerSortOrder', 'hidden sm:flex w-24 text-center items-center justify-center gap-1') }}
                                     <div class="w-20 text-center"></div>
                                 </div>
 
@@ -109,14 +97,16 @@
                                             <div class="min-w-0 flex-1 flex items-center gap-2">
                                                 <template x-if="managerModelInfo(model.name)">
                                                     <button
+                                                        type="button"
                                                         @click.stop="updateModelSetting(model.name, 'is_favorite', !managerModelInfo(model.name)?.is_favorite)"
                                                         @mouseenter="showTip($event.currentTarget, managerModelInfo(model.name)?.is_favorite ? window.t('settings.models.table.favorite_on_tooltip') : window.t('settings.models.table.favorite_off_tooltip'))"
                                                         @mouseleave="hideTip()"
                                                         @focus="showTip($event.currentTarget, managerModelInfo(model.name)?.is_favorite ? window.t('settings.models.table.favorite_on_tooltip') : window.t('settings.models.table.favorite_off_tooltip'))"
                                                         @blur="hideTip()"
+                                                        :aria-label="managerModelInfo(model.name)?.is_favorite ? window.t('settings.models.table.favorite_on_tooltip') : window.t('settings.models.table.favorite_off_tooltip')"
                                                         :class="managerModelInfo(model.name)?.is_favorite ? 'text-amber-400' : 'text-neutral-300 hover:text-neutral-600 hover:bg-neutral-100'"
                                                         class="hidden sm:flex min-w-6 min-h-6 items-center justify-center p-1 rounded-md flex-shrink-0 transition-all">
-                                                        <svg class="w-3.5 h-3.5" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" :fill="managerModelInfo(model.name)?.is_favorite ? 'currentColor' : 'none'" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
+                                                        <svg aria-hidden="true" focusable="false" class="w-3.5 h-3.5" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" :fill="managerModelInfo(model.name)?.is_favorite ? 'currentColor' : 'none'" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
                                                     </button>
                                                 </template>
                                                 <span class="text-sm font-medium text-neutral-900 truncate"
@@ -139,13 +129,14 @@
                                                     <span class="badge bg-neutral-100 text-neutral-500 border-neutral-200 flex-shrink-0 whitespace-nowrap"
                                                           :title="managerModelInfo(model.name)?.settings?.lora_adapter">LoRA</span>
                                                 </template>
-                                                <button x-data="{ copied: false }" x-show="model.model_format !== 'lora'"
+                                                <button type="button" x-data="{ copied: false }" x-show="model.model_format !== 'lora'"
                                                         @click.stop="copyToClipboard(apiModelName(model.name)); copied = true; setTimeout(() => copied = false, 2000)"
                                                         class="min-w-6 min-h-6 flex items-center justify-center p-1 rounded-md transition-all flex-shrink-0"
                                                         :class="copied ? 'text-green-500' : 'text-neutral-300 hover:text-neutral-600 hover:bg-neutral-100'"
-                                                        :title="window.t('models.manager.copy_model_name_tooltip')">
-                                                    <svg x-show="!copied" class="w-3.5 h-3.5" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
-                                                    <svg x-show="copied" x-cloak class="w-3.5 h-3.5" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>
+                                                        :title="window.t('models.manager.copy_model_name_tooltip')"
+                                                        :aria-label="window.t('models.manager.copy_model_name_tooltip')">
+                                                    <svg aria-hidden="true" focusable="false" x-show="!copied" class="w-3.5 h-3.5" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
+                                                    <svg aria-hidden="true" focusable="false" x-show="copied" x-cloak class="w-3.5 h-3.5" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>
                                                 </button>
                                                 <span x-show="managerModelStatus(model.name)" x-cloak
                                                       class="badge flex-shrink-0 whitespace-nowrap"
@@ -170,18 +161,10 @@
                                             <!-- Actions: as wide as the header column so rows without settings align -->
                                             <div class="flex items-center justify-end gap-1 shrink-0 min-w-20">
                                                 <template x-if="managerModelInfo(model.name)">
-                                                    <button @click="openModelSettingsFromManager(model.name)"
-                                                            class="p-1.5 text-neutral-400 hover:text-neutral-700 hover:bg-neutral-100 rounded-lg transition-all"
-                                                            :title="window.t('models.manager.settings_tooltip')">
-                                                        <i data-lucide="settings-2" class="w-4 h-4"></i>
-                                                    </button>
+                                                    {{ ui.icon_button('settings-2', 'openModelSettingsFromManager(model.name)', aria_label_expr="window.t('models.manager.settings_tooltip')", title_expr="window.t('models.manager.settings_tooltip')", cls='p-1.5 text-neutral-400 hover:text-neutral-700 hover:bg-neutral-100 rounded-lg transition-all', icon_cls='w-4 h-4') }}
                                                 </template>
                                                 <template x-if="hfDeleteConfirm !== model.name">
-                                                    <button @click="hfDeleteConfirm = model.name"
-                                                            class="p-1.5 text-neutral-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition-all"
-                                                            :title="window.t('models.manager.delete_tooltip')">
-                                                        <i data-lucide="trash-2" class="w-4 h-4"></i>
-                                                    </button>
+                                                    {{ ui.icon_button('trash-2', 'hfDeleteConfirm = model.name', aria_label_expr="window.t('models.manager.delete_tooltip')", title_expr="window.t('models.manager.delete_tooltip')", cls='p-1.5 text-neutral-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition-all', icon_cls='w-4 h-4') }}
                                                 </template>
                                                 <template x-if="hfDeleteConfirm === model.name">
                                                     <div class="flex items-center gap-1.5">
@@ -213,10 +196,7 @@
                             <div class="flex items-center gap-3">
                                 <h2 class="text-2xl font-bold tracking-tight text-neutral-900">{{ t('models.downloader.heading') }}</h2>
                                 <div class="relative group">
-                                    <button @click="openHfMirrorModal()"
-                                            class="p-1.5 rounded-lg text-neutral-400 hover:text-neutral-700 hover:bg-neutral-100 transition-all">
-                                        <i data-lucide="settings" class="w-4 h-4"></i>
-                                    </button>
+                                    {{ ui.icon_button('settings', 'openHfMirrorModal()', aria_label=t('models.downloader.mirror_settings'), cls='p-1.5 rounded-lg text-neutral-400 hover:text-neutral-700 hover:bg-neutral-100 transition-all', icon_cls='w-4 h-4') }}
                                     <div class="absolute left-1/2 -translate-x-1/2 top-full mt-1.5 px-2.5 py-1 text-xs font-medium text-white bg-neutral-800 rounded-md whitespace-nowrap opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity pointer-events-none"
                                          x-text="t('models.downloader.mirror_settings')"></div>
                                 </div>
@@ -707,13 +687,14 @@
                                                 <div class="flex-1 min-w-0">
                                                     <div class="flex items-center gap-2 flex-wrap">
                                                         <span class="text-sm font-medium text-neutral-900 truncate" x-text="{{ title_expr }}"></span>
-                                                        <button x-show="task.status === 'completed'" x-cloak x-data="{ copied: false }"
+                                                        <button type="button" x-show="task.status === 'completed'" x-cloak x-data="{ copied: false }"
                                                                 @click.stop="copyToClipboard({{ copy_expr }}); copied = true; setTimeout(() => copied = false, 2000)"
                                                                 class="p-1 rounded-md transition-all flex-shrink-0"
                                                                 :class="copied ? 'text-green-500' : 'text-neutral-300 hover:text-neutral-600 hover:bg-neutral-100'"
-                                                                :title="window.t('models.queue.copy_model_name_tooltip')">
-                                                            <svg x-show="!copied" class="w-3.5 h-3.5" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
-                                                            <svg x-show="copied" x-cloak class="w-3.5 h-3.5" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>
+                                                                :title="window.t('models.queue.copy_model_name_tooltip')"
+                                                                :aria-label="window.t('models.queue.copy_model_name_tooltip')">
+                                                            <svg aria-hidden="true" focusable="false" x-show="!copied" class="w-3.5 h-3.5" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
+                                                            <svg aria-hidden="true" focusable="false" x-show="copied" x-cloak class="w-3.5 h-3.5" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>
                                                         </button>
                                                         <span class="badge uppercase tracking-wider shrink-0"
                                                               :class="{
@@ -745,22 +726,25 @@
                                                     </template>
                                                 </div>
                                                 <div class="flex items-center gap-2 ml-4 shrink-0">
-                                                    <button x-show="task.status === 'downloading' || task.status === 'pending'" x-cloak
+                                                    <button type="button" x-show="task.status === 'downloading' || task.status === 'pending'" x-cloak
                                                             @click="{{ cancel_fn }}(task.task_id)"
                                                             class="p-1.5 text-neutral-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition-all"
-                                                            :title="window.t('models.queue.cancel_tooltip')">
+                                                            :title="window.t('models.queue.cancel_tooltip')"
+                                                            :aria-label="window.t('models.queue.cancel_tooltip')">
                                                         <i data-lucide="x" class="w-4 h-4"></i>
                                                     </button>
-                                                    <button x-show="task.status === 'failed' || task.status === 'cancelled'" x-cloak
+                                                    <button type="button" x-show="task.status === 'failed' || task.status === 'cancelled'" x-cloak
                                                             @click="{{ retry_fn }}(task.task_id)"
                                                             class="p-1.5 text-neutral-400 hover:text-neutral-900 hover:bg-neutral-100 rounded-lg transition-all"
-                                                            :title="window.t('models.queue.retry_tooltip') || 'Retry download'">
+                                                            :title="window.t('models.queue.retry_tooltip') || 'Retry download'"
+                                                            :aria-label="window.t('models.queue.retry_tooltip') || 'Retry download'">
                                                         <i data-lucide="refresh-cw" class="w-4 h-4"></i>
                                                     </button>
-                                                    <button x-show="task.status === 'completed' || task.status === 'failed' || task.status === 'cancelled'" x-cloak
+                                                    <button type="button" x-show="task.status === 'completed' || task.status === 'failed' || task.status === 'cancelled'" x-cloak
                                                             @click="{{ remove_fn }}(task.task_id)"
                                                             class="p-1.5 text-neutral-400 hover:text-neutral-600 hover:bg-neutral-100 rounded-lg transition-all"
-                                                            :title="window.t('models.queue.remove_tooltip')">
+                                                            :title="window.t('models.queue.remove_tooltip')"
+                                                            :aria-label="window.t('models.queue.remove_tooltip')">
                                                         <i data-lucide="trash-2" class="w-4 h-4"></i>
                                                     </button>
                                                 </div>
@@ -1077,7 +1061,7 @@
                                 <div class="flex items-end gap-4 flex-wrap">
                                     <!-- Model Selector -->
                                     <div class="flex-1">
-                                        <label for="models-oq-select-model" class="block text-xs font-medium text-neutral-500 uppercase tracking-wider mb-1.5">{{ t('models.oq.select_model') }} <span class="normal-case font-normal" x-text="quantFormat === 'gomlx_sym' && (symPreset === 'dense_w6s' || symPreset === 'dense_w8s') ? t('models.oq.sym_mlx_quantized_only') : t('models.oq.full_precision_only')"></span></label>
+                                        <label for="models-oq-select-model" class="block text-xs font-medium text-neutral-500 uppercase tracking-wider mb-1.5">{{ t('models.oq.select_model') }} <span class="normal-case font-normal" x-text="quantFormat === 'gomlx_sym' && symPresetIsHybrid(symPreset) ? t('models.oq.sym_mlx_quantized_only') : t('models.oq.full_precision_only')"></span></label>
                                         <select id="models-oq-select-model" x-model="oqSelectedModelPath"
                                                 class="w-full px-4 py-2.5 bg-white border border-neutral-300 rounded-lg text-sm text-neutral-900 focus:outline-none focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
                                             <option value="">{{ t('models.oq.select_placeholder') }}</option>
@@ -1091,7 +1075,7 @@
                                         <div class="flex items-center gap-1.5 mb-1.5">
                                             <label for="models-oq-sensitivity-model" class="block text-xs font-medium text-neutral-500 uppercase tracking-wider">{{ t('models.oq.sensitivity_model') }}</label>
                                             <span class="cursor-help" @mouseenter="$refs.sensTip.style.display='block'" @mouseleave="$refs.sensTip.style.display='none'">
-                                                <svg class="w-4 h-4 text-neutral-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                                <svg aria-hidden="true" focusable="false" class="w-4 h-4 text-neutral-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"></path>
                                                 </svg>
                                             </span>
@@ -1121,10 +1105,10 @@
                                     <div class="w-60 shrink-0" x-show="quantFormat === 'gomlx_sym'" x-cloak>
                                         <label for="models-sym-preset" class="block text-xs font-medium text-neutral-500 uppercase tracking-wider mb-1.5">{{ t('models.oq.sym_preset') }}</label>
                                         <select id="models-sym-preset" x-model="symPreset"
-                                                @change="if ((symPreset === 'dense_w6s' || symPreset === 'dense_w8s') && !symSourceModels().some(m => m.path === oqSelectedModelPath)) oqSelectedModelPath = ''"
+                                                @change="onSymPresetChange()"
                                                 class="w-full px-4 py-2.5 bg-white border border-neutral-300 rounded-lg text-sm text-neutral-900 focus:outline-none focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
                                             <template x-for="preset in symPresets" :key="preset.id">
-                                                <option :value="preset.id" x-text="preset.label" :selected="preset.id === symPreset"></option>
+                                                <option :value="preset.id" x-text="symPresetLabel(preset.id)" :selected="preset.id === symPreset"></option>
                                             </template>
                                         </select>
                                     </div>
@@ -1132,7 +1116,7 @@
                                     <button @click="startOQQuantization()"
                                             :disabled="oqStarting || !oqSelectedModelPath"
                                             class="px-6 py-2.5 bg-neutral-900 text-white text-sm font-semibold rounded-full hover:bg-neutral-800 disabled:opacity-40 disabled:cursor-not-allowed transition-all duration-200 flex items-center gap-2 whitespace-nowrap">
-                                        <svg x-show="oqStarting" x-cloak class="animate-spin w-4 h-4" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4" fill="none"/><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/></svg>
+                                        <svg aria-hidden="true" focusable="false" x-show="oqStarting" x-cloak class="animate-spin w-4 h-4" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4" fill="none"/><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/></svg>
                                         <i x-show="!oqStarting" data-lucide="sparkles" class="w-4 h-4"></i>
                                         {{ t('models.oq.start_button') }}
                                     </button>
@@ -1140,9 +1124,9 @@
                                 <!-- Estimated Memory + BPW + Output Size (below the form row) -->
                                 <div x-show="oqSelectedModelPath" x-cloak class="mt-3 pt-3 border-t border-neutral-100">
                                     <div x-show="!oqEstimateError" class="text-xs text-neutral-400 flex items-center flex-wrap gap-y-1">
-                                        <span class="inline-flex items-center gap-1.5"><svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M15 2v2"/><path d="M15 20v2"/><path d="M2 15h2"/><path d="M2 9h2"/><path d="M20 15h2"/><path d="M20 9h2"/><path d="M9 2v2"/><path d="M9 20v2"/></svg><span x-text="window.t('models.oq.estimated_memory').replace('{value}', oqEstimatedMemory())"></span></span>
-                                        <span class="inline-flex items-center gap-1.5 ml-5"><svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/></svg><span x-text="oqEstimatedBpw() ? window.t('models.oq.effective_bpw').replace('{value}', oqEstimatedBpw()) : window.t('models.oq.calculating')"></span></span>
-                                        <span class="inline-flex items-center gap-1.5 ml-5"><svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" x2="2" y1="12" y2="12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><line x1="6" x2="6.01" y1="16" y2="16"/><line x1="10" x2="10.01" y1="16" y2="16"/></svg><span x-text="oqEstimatedOutputSize() ? window.t('models.oq.estimated_output_size').replace('{value}', oqEstimatedOutputSize()) : window.t('models.oq.calculating')"></span></span>
+                                        <span class="inline-flex items-center gap-1.5"><svg aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M15 2v2"/><path d="M15 20v2"/><path d="M2 15h2"/><path d="M2 9h2"/><path d="M20 15h2"/><path d="M20 9h2"/><path d="M9 2v2"/><path d="M9 20v2"/></svg><span x-text="window.t('models.oq.estimated_memory').replace('{value}', oqEstimatedMemory())"></span></span>
+                                        <span class="inline-flex items-center gap-1.5 ml-5"><svg aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/></svg><span x-text="oqEstimatedBpw() ? window.t('models.oq.effective_bpw').replace('{value}', oqEstimatedBpw()) : window.t('models.oq.calculating')"></span></span>
+                                        <span class="inline-flex items-center gap-1.5 ml-5"><svg aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" x2="2" y1="12" y2="12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><line x1="6" x2="6.01" y1="16" y2="16"/><line x1="10" x2="10.01" y1="16" y2="16"/></svg><span x-text="oqEstimatedOutputSize() ? window.t('models.oq.estimated_output_size').replace('{value}', oqEstimatedOutputSize()) : window.t('models.oq.calculating')"></span></span>
                                     </div>
                                     <p x-show="oqEstimateError" x-text="oqEstimateError" role="status" class="text-xs text-amber-700"></p>
                                 </div>
@@ -1162,7 +1146,7 @@
                                         </div>
                                         {{ ui.switch('symMseClip', 'symMseClip = !symMseClip', extra_cls='flex-shrink-0', aria_label=t('models.oq.sym_mse_clip_label')) }}
                                     </div>
-                                    <div x-show="symPreset !== 'dense_w6s' && symPreset !== 'dense_w8s'" class="flex items-center justify-between">
+                                    <div x-show="symSelectedPresetSupportsExperts() && symSelectedModelHasExperts()" class="flex items-center justify-between">
                                         <div class="flex-1 min-w-0 pr-3">
                                             <span class="text-sm text-neutral-600">{{ t('models.oq.sym_experts_label') }}</span>
                                             <p class="text-xs text-neutral-400 mt-0.5 leading-relaxed">{{ t('models.oq.sym_experts_help') }}</p>
@@ -1307,10 +1291,10 @@
                                     <span x-text="oqSuccess"></span>
                                 {% endcall %}
                                 <!-- No models -->
-                                <div x-show="oqModelsLoaded && oqModels.length === 0" x-cloak
+                                <div x-show="oqModelsLoaded && (quantFormat === 'gomlx_sym' ? symSourceModels().length === 0 : oqModels.length === 0)" x-cloak
                                      class="mt-3 px-4 py-2.5 bg-neutral-50 border border-neutral-200 rounded-xl text-sm text-neutral-500 flex items-start gap-2">
                                     <i data-lucide="info" class="w-4 h-4 mt-0.5 shrink-0"></i>
-                                    <span>{{ t('models.oq.no_models') }}</span>
+                                    <span x-text="quantFormat === 'gomlx_sym' && symPresetIsHybrid(symPreset) ? window.t('models.oq.no_mlx_quantized_models') : window.t('models.oq.no_models')"></span>
                                 </div>
                             </div>
                         </div>
@@ -1359,16 +1343,18 @@
                                                 </div>
                                                 <!-- Action buttons -->
                                                 <div class="flex items-center gap-2 ml-4 shrink-0">
-                                                    <button x-show="['pending','loading','quantizing','saving'].includes(task.status)"
+                                                    <button type="button" x-show="['pending','loading','quantizing','saving'].includes(task.status)"
                                                             @click="cancelOQTask(task.task_id)"
                                                             class="p-1.5 text-neutral-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition-colors"
-                                                            :title="t('models.oq.cancel_tooltip')">
+                                                            :title="t('models.oq.cancel_tooltip')"
+                                                            :aria-label="t('models.oq.cancel_tooltip')">
                                                         <i data-lucide="x" class="w-4 h-4"></i>
                                                     </button>
-                                                    <button x-show="['completed','failed','cancelled'].includes(task.status)"
+                                                    <button type="button" x-show="['completed','failed','cancelled'].includes(task.status)"
                                                             @click="removeOQTask(task.task_id)"
                                                             class="p-1.5 text-neutral-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition-colors"
-                                                            :title="t('models.oq.remove_tooltip')">
+                                                            :title="t('models.oq.remove_tooltip')"
+                                                            :aria-label="t('models.oq.remove_tooltip')">
                                                         <i data-lucide="trash-2" class="w-4 h-4"></i>
                                                     </button>
                                                 </div>
@@ -1460,15 +1446,26 @@
                                                     <td class="py-2 px-3">{{ t('models.oq.about_table_oq_affine') }}</td>
                                                     <td class="py-2 px-3">{{ t('models.oq.about_table_oq_use') }}</td>
                                                 </tr>
-                                                <tr>
+                                                <tr class="border-b border-neutral-100">
                                                     <td class="py-2 pr-4 font-medium text-neutral-600">{{ t('models.oq.about_table_oqe') }}</td>
                                                     <td class="py-2 px-3">{{ t('models.oq.about_table_oqe_bit') }}</td>
                                                     <td class="py-2 px-3">{{ t('models.oq.about_table_oqe_affine') }}</td>
                                                     <td class="py-2 px-3">{{ t('models.oq.about_table_oqe_use') }}</td>
                                                 </tr>
+                                                <tr>
+                                                    <td class="py-2 pr-4 font-medium text-neutral-600">{{ t('models.oq.about_table_sym') }}</td>
+                                                    <td class="py-2 px-3">{{ t('models.oq.about_table_sym_bit') }}</td>
+                                                    <td class="py-2 px-3">{{ t('models.oq.about_table_sym_affine') }}</td>
+                                                    <td class="py-2 px-3">{{ t('models.oq.about_table_sym_use') }}</td>
+                                                </tr>
                                             </tbody>
                                         </table>
                                     </div>
+                                </div>
+
+                                <div>
+                                    <h4 class="text-base font-bold text-neutral-700">{{ t('models.oq.about_sym_heading') }}</h4>
+                                    <p class="mt-2">{{ t('models.oq.about_sym_body') }}</p>
                                 </div>
 
                                 <div>
@@ -1559,11 +1556,7 @@
                                         <span x-text="window.t('models.uploader.oq_models_label')"></span>
                                         <span class="text-xs font-normal text-neutral-400" x-text="'(' + uploadOqModels.length + ')'"></span>
                                     </h3>
-                                    <button @click="loadUploadOqModels()"
-                                            class="px-3 py-1.5 text-xs font-medium text-neutral-500 hover:text-neutral-700
-                                                   hover:bg-neutral-100 rounded-lg transition-all flex items-center gap-1.5">
-                                        <i data-lucide="rotate-cw" class="w-3.5 h-3.5"></i>
-                                    </button>
+                                    {{ ui.icon_button('rotate-cw', 'loadUploadOqModels()', aria_label=t('models.manager.refresh'), cls='px-3 py-1.5 text-xs font-medium text-neutral-500 hover:text-neutral-700 hover:bg-neutral-100 rounded-lg transition-all flex items-center gap-1.5', icon_cls='w-3.5 h-3.5') }}
                                 </div>
                                 <!-- Empty state -->
                                 <div x-show="uploadOqModels.length === 0" class="px-6 py-12 text-center">
@@ -1579,12 +1572,7 @@
                                                 <div class="text-sm font-medium text-neutral-900 truncate" x-text="model.name"></div>
                                                 <div class="text-xs text-neutral-400 mt-0.5" x-text="model.size_formatted"></div>
                                             </div>
-                                            <button @click="openUploadModal(model)"
-                                                    class="p-2 text-neutral-400 hover:text-neutral-900 hover:bg-neutral-100
-                                                           rounded-lg transition-all"
-                                                    :title="window.t('models.uploader.upload_button')">
-                                                <i data-lucide="cloud-upload" class="w-4 h-4"></i>
-                                            </button>
+                                            {{ ui.icon_button('cloud-upload', 'openUploadModal(model)', aria_label_expr="window.t('models.uploader.upload_button')", title_expr="window.t('models.uploader.upload_button')", cls='p-2 text-neutral-400 hover:text-neutral-900 hover:bg-neutral-100 rounded-lg transition-all', icon_cls='w-4 h-4') }}
                                         </div>
                                     </template>
                                 </div>
@@ -1625,17 +1613,19 @@
                                                 <span x-show="task.started_at" class="text-caption text-neutral-400 font-mono"
                                                       x-text="formatUploadElapsed(task)"></span>
                                                 <!-- Cancel button -->
-                                                <button x-show="task.status === 'pending' || task.status === 'uploading'"
+                                                <button type="button" x-show="task.status === 'pending' || task.status === 'uploading'"
                                                         @click="cancelUploadTask(task.task_id)"
                                                         class="p-1 text-neutral-400 hover:text-red-500 rounded transition-colors"
-                                                        :title="window.t('models.uploader.cancel_tooltip')">
+                                                        :title="window.t('models.uploader.cancel_tooltip')"
+                                                        :aria-label="window.t('models.uploader.cancel_tooltip')">
                                                     <i data-lucide="x" class="w-3.5 h-3.5"></i>
                                                 </button>
                                                 <!-- Remove button -->
-                                                <button x-show="task.status === 'completed' || task.status === 'failed' || task.status === 'cancelled'"
+                                                <button type="button" x-show="task.status === 'completed' || task.status === 'failed' || task.status === 'cancelled'"
                                                         @click="removeUploadTask(task.task_id)"
                                                         class="p-1 text-neutral-400 hover:text-neutral-600 rounded transition-colors"
-                                                        :title="window.t('models.uploader.remove_tooltip')">
+                                                        :title="window.t('models.uploader.remove_tooltip')"
+                                                        :aria-label="window.t('models.uploader.remove_tooltip')">
                                                     <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
                                                 </button>
                                             </div>
@@ -1771,9 +1761,7 @@
                                                       x-text="hfModelDetail.pipeline_tag"></span>
                                             </div>
                                         </div>
-                                        <button @click="closeModelDetail()" class="p-1.5 text-neutral-400 hover:text-neutral-600 hover:bg-neutral-100 rounded-lg transition-all shrink-0">
-                                            <i data-lucide="x" class="w-5 h-5"></i>
-                                        </button>
+                                        {{ ui.icon_button('x', 'closeModelDetail()', aria_label=t('models.detail.close'), cls='p-1.5 text-neutral-400 hover:text-neutral-600 hover:bg-neutral-100 rounded-lg transition-all shrink-0', icon_cls='w-5 h-5') }}
                                     </div>
                                 </div>
                                 <!-- Body -->
@@ -1989,9 +1977,7 @@
                                                 <span class="text-xs text-neutral-500" x-text="'&#9829; ' + msModelDetail.likes"></span>
                                             </div>
                                         </div>
-                                        <button @click="closeModelDetail()" class="p-1.5 text-neutral-400 hover:text-neutral-600 hover:bg-neutral-100 rounded-lg transition-all shrink-0">
-                                            <i data-lucide="x" class="w-5 h-5"></i>
-                                        </button>
+                                        {{ ui.icon_button('x', 'closeModelDetail()', aria_label=t('models.detail.close'), cls='p-1.5 text-neutral-400 hover:text-neutral-600 hover:bg-neutral-100 rounded-lg transition-all shrink-0', icon_cls='w-5 h-5') }}
                                     </div>
                                 </div>
                                 <!-- Body -->
