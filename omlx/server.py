@@ -57,7 +57,10 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
-from typing import Optional, Union
+from typing import TYPE_CHECKING, Any, Optional, Union
+
+if TYPE_CHECKING:
+    from .engine import BaseEngine, GenerationOutput
 
 import anyio
 from fastapi import Depends, FastAPI, HTTPException, Response
@@ -7793,8 +7796,8 @@ async def stream_anthropic_messages(
         # Track content blocks with thinking separation. Some templates open the
         # thinking block in the prompt itself, so the generated text starts with
         # reasoning body and only later emits </think>.
-        thinking_parser, leading_only, start_in_thinking = (
-            _init_stream_thinking_parser(engine, messages, kwargs)
+        thinking_parser, leading_only, start_in_thinking = _init_stream_thinking_parser(
+            engine, messages, kwargs
         )
         thinking_block_started = False
         text_block_started = False
@@ -9121,8 +9124,8 @@ async def stream_responses_api(
         # Some templates open the thinking block in the prompt itself, so the
         # generated text starts with reasoning body and only later emits </think>.
         # Template-level preserve_thinking does not imply this prompt leaves it open.
-        thinking_parser, leading_only, start_in_thinking = (
-            _init_stream_thinking_parser(engine, messages, kwargs)
+        thinking_parser, leading_only, start_in_thinking = _init_stream_thinking_parser(
+            engine, messages, kwargs
         )
 
         def _emit(event_type: str, data: dict) -> str:
@@ -9193,7 +9196,7 @@ async def stream_responses_api(
                     "summary": [],
                 }
                 part_event = "response.reasoning_summary_part.added"
-                part = {"type": "summary_text", "text": ""}
+                part: dict[str, Any] = {"type": "summary_text", "text": ""}
             else:
                 if message_opened:
                     return []

@@ -30,9 +30,9 @@ def _assert_stream_uses_prompt_thinking_init(stream_name: str) -> None:
         "_chat_prompt_opens_thinking to detect prompt-opened thinking."
     )
     detector_node = _server_stream_node("_chat_prompt_opens_thinking")
-    assert "prompt_opens_thinking" in _called_names(detector_node), (
-        "_chat_prompt_opens_thinking must call prompt_opens_thinking."
-    )
+    assert "prompt_opens_thinking" in _called_names(
+        detector_node
+    ), "_chat_prompt_opens_thinking must call prompt_opens_thinking."
 
     thinking_parser_calls = [
         call
@@ -183,12 +183,12 @@ def test_stream_endpoints_pass_start_in_thinking_during_finalization():
         (arg for arg in phase_node.args.kwonlyargs if arg.arg == "start_in_thinking"),
         None,
     )
-    assert phase_start_arg is not None, (
-        "_resolve_stream_terminal_phase must accept keyword-only start_in_thinking"
-    )
-    assert phase_kwonly_defaults[phase_start_arg] is None, (
-        "_resolve_stream_terminal_phase must require start_in_thinking with no default"
-    )
+    assert (
+        phase_start_arg is not None
+    ), "_resolve_stream_terminal_phase must accept keyword-only start_in_thinking"
+    assert (
+        phase_kwonly_defaults[phase_start_arg] is None
+    ), "_resolve_stream_terminal_phase must require start_in_thinking with no default"
     phase_resolve_calls = [
         call
         for call in ast.walk(phase_node)
@@ -196,9 +196,9 @@ def test_stream_endpoints_pass_start_in_thinking_during_finalization():
         and isinstance(call.func, ast.Name)
         and call.func.id == "_resolve_stream_terminal_tool_calls"
     ]
-    assert phase_resolve_calls, (
-        "_resolve_stream_terminal_phase must call _resolve_stream_terminal_tool_calls"
-    )
+    assert (
+        phase_resolve_calls
+    ), "_resolve_stream_terminal_phase must call _resolve_stream_terminal_tool_calls"
     for call in phase_resolve_calls:
         flags = [kw.value for kw in call.keywords if kw.arg == "start_in_thinking"]
         assert len(flags) == 1
