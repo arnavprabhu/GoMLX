@@ -48,6 +48,7 @@ from ..gguf import SPLIT_VARIANT, tensor_bytes
 from ..model_settings import GLOBAL_ATTENTION_LAYER_TYPES
 from ..oqh.format import is_oqh_config
 from ..patches.mlx_vlm_qwen4_exp_compat.residency import qwen4_exp_residency_estimate
+from ..prefill_progress import get_prefill_tracker
 from ..request import DecodeMarks, add_decode_mark, live_decode_rate
 from ..utils.hardware import get_chip_name, parse_chip_info
 from ..utils.proc_memory import get_phys_footprint, list_process_group_pids
@@ -298,7 +299,7 @@ SPLASH_DRAFT_REPOS = {
     "Qwen3.5-122B-A10B": "incoai/Ornith-1.5-122B-DFlash2",
     "Flint": "incoai/Flint-DFlash2",
     _INKLING2_FAMILY: "incoai/Inkling-2-Mini-DFlash2",
-    _QWEN4_FAMILY: "RadixArk/Qwen4-35B-A3B-Dflash2",
+    _QWEN4_FAMILY: "incoai/Qwen4-35B-A3B-DFlash2",
 }
 
 # Splash quantizes the BF16 DFlash2 draft to 4 bits when it loads it.
@@ -1358,6 +1359,7 @@ class SplashEngine(BaseEngine):
         options: SplashOptions,
     ) -> None:
         self._path = Path(model_name)
+        self._model_id = model_id
         self._target = target
         self._repo_id = splash_repo_id(model_id)
         self._hub_dir = hub_dir
@@ -1714,6 +1716,7 @@ class SplashEngine(BaseEngine):
         state = _StreamState()
         request_id = request_id or uuid.uuid4().hex
         live = _LiveRequest(time.monotonic(), body.get("max_tokens"))
+        tracker = get_prefill_tracker()
         self._live[request_id] = live
         self._active += 1
         self._requests += 1
@@ -1730,10 +1733,28 @@ class SplashEngine(BaseEngine):
                     state.usage = chunk.get("usage") or state.usage
                     if isinstance(chunk.get("prompt_progress"), dict):
                         live.add_progress(chunk["prompt_progress"])
+                        if live.prompt_tokens > 0:
+                            uncached_total = live.prompt_tokens - live.cached_tokens
+                            uncached_processed = max(
+                                0, live.processed_tokens - live.cached_tokens
+                            )
+                            tracker.update(
+                                request_id,
+                                uncached_processed,
+                                uncached_total,
+                                self._model_id,
+                                extra={
+                                    "prompt_tokens": live.prompt_tokens,
+                                    "cached_tokens": live.cached_tokens,
+                                    "prefill_started_at": live.started_at,
+                                },
+                            )
                     for choice in chunk.get("choices") or []:
                         piece, produced = state.add_choice(choice)
                         if not produced:
                             continue
+                        if state.first_token_at is None:
+                            tracker.remove(request_id)
                         live.add_tokens(self._count_tokens(piece), time.monotonic())
                         now = time.perf_counter()
                         state.first_token_at = state.first_token_at or now
@@ -1741,11 +1762,14 @@ class SplashEngine(BaseEngine):
                             text=state.text,
                             new_text=piece,
                             finished=False,
+                            prompt_tokens=live.prompt_tokens,
+                            cached_tokens=live.cached_tokens,
                             first_token_at=state.first_token_at,
                             generated_at=now,
                         )
             yield self._final_output(state)
         finally:
+            tracker.remove(request_id)
             self._live.pop(request_id, None)
             self._active -= 1
             # Pick up the request's cache counters without waiting for the
