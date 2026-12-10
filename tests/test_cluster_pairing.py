@@ -345,7 +345,7 @@ def test_attempts_reset_after_lockout_within_code_validity(tmp_path):
             coordinator.approve("join-node", wrong)
 
     # Simulate a short lockout that ended well inside the code's validity.
-    coordinator._pending["join-node"].locked_until = clock.now - 1
+    coordinator._pending[("join-node", "127.0.0.1")].locked_until = clock.now - 1
     approved = coordinator.approve("join-node", code)
     assert approved["state"] == "paired"
     assert coordinator._pending == {}
@@ -877,7 +877,9 @@ def test_pending_requests_are_memory_only_and_capped(tmp_path):
     for index in range(5):
         joiner = _manager(tmp_path, node_id=f"join-{index}", name=f"J{index}")
         code = joiner.start_join()["code"]
-        coordinator.handle_join_request(joiner.build_join_request(code))
+        coordinator.handle_join_request(
+            joiner.build_join_request(code) | {"addrs": [f"10.0.0.{index + 1}"]}
+        )
     assert len(coordinator.pending_requests()) == 5
     # Nothing pending was persisted to devices.json.
     store = JsonDeviceStore(tmp_path / "coord-node")
@@ -1046,8 +1048,14 @@ def _client(tmp_path):
 
 @pytest.fixture(autouse=True)
 def _restore_manager_getter():
+    pairing_routes.pair_request_rate_limiter._buckets.clear()
+    pairing_routes.pair_status_rate_limiter._buckets.clear()
+    pairing_routes.pair_invite_rate_limiter._buckets.clear()
     yield
     pairing_routes.set_pairing_manager_getter(None)
+    pairing_routes.pair_request_rate_limiter._buckets.clear()
+    pairing_routes.pair_status_rate_limiter._buckets.clear()
+    pairing_routes.pair_invite_rate_limiter._buckets.clear()
 
 
 def test_an_invite_only_asks_the_other_mac_to_show_its_code(tmp_path, monkeypatch):
@@ -1118,7 +1126,7 @@ def test_endpoints_full_flow(tmp_path, monkeypatch):
     assert response.status_code == 423
 
     # Re-request after lockout is over; approve succeeds.
-    manager._pending["join-node"].locked_until = manager._clock() - 1
+    manager._pending[("join-node", "testclient")].locked_until = manager._clock() - 1
     response = client.post(
         "/api/cluster/pair/approve", json={"node_id": "join-node", "code": code}
     )
@@ -1376,3 +1384,148 @@ def test_sender_local_ipv6_scope_does_not_block_ipv4_enrollment(tmp_path, monkey
     result = default_enrollment_driver(manager.local_ssh_material())
     assert result["host_keys_pinned"] == ["192.168.1.2"]
     assert result["authorized_key_installed"]
+
+
+def test_pair_request_node_id_collision_does_not_block_other_ip(tmp_path):
+    clock = _Clock()
+    driver_calls: list[dict] = []
+    manager = _manager(
+        tmp_path,
+        node_id="coord-node",
+        name="Coordinator",
+        clock=clock,
+        driver_calls=driver_calls,
+    )
+    pairing_routes.set_pairing_manager_getter(lambda: manager)
+    app = FastAPI()
+    app.include_router(pairing_routes.pair_router)
+    app.include_router(pairing_routes.pair_admin_router)
+
+    attacker_client = TestClient(app, client=("198.51.100.10", 50000))
+    legit_client = TestClient(app, client=("198.51.100.20", 50001))
+
+    attacker = _manager(tmp_path, node_id="marker-123", name="Spoofed")
+    attacker_code = attacker.start_join()["code"]
+    attacker_token = "1" * 64
+    attacker_payload = attacker.build_join_request(attacker_code) | {
+        "cancel_token_hash": hashlib.sha256(attacker_token.encode()).hexdigest(),
+    }
+
+    legit = _manager(tmp_path / "legit", node_id="marker-123", name="LegitPeer")
+    legit_code = legit.start_join()["code"]
+    legit_token = "2" * 64
+    legit_payload = legit.build_join_request(legit_code) | {
+        "cancel_token_hash": hashlib.sha256(legit_token.encode()).hexdigest(),
+    }
+
+    resp_a = attacker_client.post("/api/cluster/pair/request", json=attacker_payload)
+    assert resp_a.status_code == 202
+
+    # A different source IP requesting the same node_id must not be blocked.
+    resp_b = legit_client.post("/api/cluster/pair/request", json=legit_payload)
+    assert resp_b.status_code == 202
+    assert resp_b.json()["addrs"] == ["198.51.100.20"]
+
+    # Idempotent retry from the same source IP succeeds while at the per-IP cap.
+    retry_b = legit_client.post("/api/cluster/pair/request", json=legit_payload)
+    assert retry_b.status_code == 202
+    assert retry_b.json()["addrs"] == ["198.51.100.20"]
+
+    # Status poll resolves each caller's own pending request.
+    assert legit_client.get("/api/cluster/pair/status/marker-123").json()["addrs"] == [
+        "198.51.100.20"
+    ]
+    assert attacker_client.get("/api/cluster/pair/status/marker-123").json()[
+        "addrs"
+    ] == ["198.51.100.10"]
+
+    # Attacker cancelling its own request does not remove the legitimate entry.
+    cancel_a = attacker_client.post(
+        "/api/cluster/pair/request/cancel",
+        json={"node_id": "marker-123", "token": attacker_token},
+    )
+    assert cancel_a.status_code == 200
+    assert len(manager.pending_requests()) == 1
+    assert manager.pending_requests()[0]["addrs"] == ["198.51.100.20"]
+
+    # Re-submit spoofed entry from IP A, then approve with IP B's code.
+    assert (
+        attacker_client.post(
+            "/api/cluster/pair/request", json=attacker_payload
+        ).status_code
+        == 202
+    )
+    assert len(manager.pending_requests()) == 2
+    approve = legit_client.post(
+        "/api/cluster/pair/approve", json={"node_id": "marker-123", "code": legit_code}
+    )
+    assert approve.status_code == 200
+    assert approve.json()["state"] == "paired"
+    assert driver_calls[0]["addrs"] == ["198.51.100.20"]
+    assert manager.pending_requests() == []
+
+
+def test_single_ip_cannot_exceed_per_ip_cap_or_exhaust_global_queue(
+    tmp_path, monkeypatch
+):
+    clock = _Clock()
+    manager = _manager(tmp_path, node_id="coord-node", name="Coordinator", clock=clock)
+    pairing_routes.set_pairing_manager_getter(lambda: manager)
+    # Bypass rate limiter so this test specifically verifies the per-IP pending cap.
+    monkeypatch.setattr(
+        pairing_routes.pair_request_rate_limiter, "allow", lambda _key: True
+    )
+    app = FastAPI()
+    app.include_router(pairing_routes.pair_router)
+
+    attacker_client = TestClient(app, client=("198.51.100.55", 50000))
+    ipv4_mapped_client = TestClient(app, client=("::ffff:198.51.100.55", 50001))
+    legit_client = TestClient(app, client=("198.51.100.99", 50002))
+
+    first = _manager(tmp_path, node_id="marker-00000", name="M0")
+    first_payload = first.build_join_request(first.start_join()["code"])
+    assert (
+        attacker_client.post(
+            "/api/cluster/pair/request", json=first_payload
+        ).status_code
+        == 202
+    )
+
+    # 31 more distinct node_ids from the same IP must all be rejected by the per-IP cap.
+    for index in range(1, pairing.MAX_PENDING_REQUESTS):
+        peer = _manager(tmp_path, node_id=f"marker-{index:05d}", name=f"M{index}")
+        payload = peer.build_join_request(peer.start_join()["code"])
+        resp = attacker_client.post("/api/cluster/pair/request", json=payload)
+        assert resp.status_code == 400
+        assert "from this address" in resp.json()["detail"]
+
+    # IPv4-mapped IPv6 form of the same address shares the same per-IP budget.
+    mapped_peer = _manager(tmp_path, node_id="marker-mapped-0", name="Mapped")
+    mapped_payload = mapped_peer.build_join_request(mapped_peer.start_join()["code"])
+    assert (
+        ipv4_mapped_client.post(
+            "/api/cluster/pair/request", json=mapped_payload
+        ).status_code
+        == 400
+    )
+
+    assert len(manager.pending_requests()) == pairing.MAX_PENDING_REQUESTS_PER_IP
+
+    # A legitimate peer from another IP is unaffected and accepted.
+    legit = _manager(tmp_path, node_id="marker-legit-33", name="Legit33")
+    legit_payload = legit.build_join_request(legit.start_join()["code"])
+    resp_legit = legit_client.post("/api/cluster/pair/request", json=legit_payload)
+    assert resp_legit.status_code == 202
+
+
+def test_pair_request_rate_limiter_tight_burst(tmp_path):
+    client, _, _ = _client(tmp_path)
+    joiner = _manager(tmp_path, node_id="join-node", name="Joiner")
+    payload = joiner.build_join_request(joiner.start_join()["code"])
+
+    # Up to burst (3) identical retries succeed immediately.
+    for _ in range(3):
+        assert client.post("/api/cluster/pair/request", json=payload).status_code == 202
+
+    # 4th immediate request exceeds the tightened burst and returns 429.
+    assert client.post("/api/cluster/pair/request", json=payload).status_code == 429
