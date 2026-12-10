@@ -17,7 +17,6 @@ import logging
 import struct
 import sys
 from collections.abc import Callable
-from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -38,14 +37,32 @@ from ...patches.qwen35_q4_mlp import (
     apply_qwen35_q4_prefill_linear_patch,
 )
 from ...patches.sdpa256_attention import apply_sdpa256_attention_patch
-from ...utils.model_loading import (
-    expand_per_layer_quant_keys,
-    maybe_apply_pre_load_patches,
-)
+from ...utils.model_loading import maybe_apply_pre_load_patches
 from .. import wire
-from ..adapter import Arrays, Capture, HostArrays, StageAdapter, language_tensor
+from ..adapter import (
+    Arrays,
+    Capture,
+    HostArrays,
+    StageAdapter,
+    expanded_vlm_load_config,
+    language_tensor,
+)
 
 logger = logging.getLogger(__name__)
+
+
+def apply_qwen35_prefill_patches(
+    model: Any, a8_min_tokens: int | None = None
+) -> None:
+    """Install the prefill kernel patches shared by Qwen3.5 and Qwen4 adapters."""
+    apply_sdpa256_attention_patch()
+    apply_qwen35_fa256_attention_patch()
+    apply_qwen35_gdn_prework_patch()
+    apply_qwen35_gdn_prefill_patch()
+    apply_qwen35_q4_mlp_patch()
+    apply_qwen35_q4_prefill_linear_patch(model)
+    if a8_min_tokens is not None:
+        apply_qwen35_oq_a8_patch(model, min_tokens=a8_min_tokens)
 
 
 def _layers(lm: Any) -> list:
@@ -183,15 +200,6 @@ class Qwen35Adapter(StageAdapter):
             if name in lm:
                 del lm[name]
 
-    @contextmanager
-    def use_first(self, lm: Any, k: int):
-        layers = _layers(lm)
-        lm.model.layers = layers[:k]
-        try:
-            yield
-        finally:
-            lm.model.layers = layers
-
     def load_first(self, path: str, k: int, a8_min_tokens: int | None = None) -> Any:
         if _custom_loader(path):
             raise ValueError(
@@ -199,19 +207,10 @@ class Qwen35Adapter(StageAdapter):
                 "ModelOpt mixed), which a prefill helper does not have"
             )
         maybe_apply_pre_load_patches(path, None, for_vlm=True)
-        load_config = vlm_utils.load_config
-
-        def expanded(model_path: Any, **kwargs: Any) -> dict:
-            # The server's loader adds the same per-module quantization keys.
-            return expand_per_layer_quant_keys(load_config(model_path, **kwargs))
-
-        vlm_utils.load_config = expanded
-        try:
+        with expanded_vlm_load_config():
             # Modules without weight files here are dropped before anything
             # is evaluated.
             model = vlm_utils.load_model(Path(path), lazy=True, strict=False)
-        finally:
-            vlm_utils.load_config = load_config
         lm = model.language_model
         self.keep_first(lm, k)
         missing = _missing(lm, path, self.resident)
@@ -221,14 +220,7 @@ class Qwen35Adapter(StageAdapter):
                 f"the checkpoint, such as {missing[0]}"
             )
         # The server's engine start installs these prefill kernels.
-        apply_sdpa256_attention_patch()
-        apply_qwen35_fa256_attention_patch()
-        apply_qwen35_gdn_prework_patch()
-        apply_qwen35_gdn_prefill_patch()
-        apply_qwen35_q4_mlp_patch()
-        apply_qwen35_q4_prefill_linear_patch(model)
-        if a8_min_tokens is not None:
-            apply_qwen35_oq_a8_patch(model, min_tokens=a8_min_tokens)
+        apply_qwen35_prefill_patches(model, a8_min_tokens=a8_min_tokens)
         mx.eval(lm.parameters())
         return lm
 
@@ -280,17 +272,14 @@ class Qwen35Adapter(StageAdapter):
         mx.eval(h, list(state.values()), list(capture.out.values()) if capture else [])
         return boundary, state
 
-    def run_rest(
+    def _run_rest(
         self,
-        prefill: Callable[..., Any],
         lm: Any,
         cache: list,
         tokens: mx.array,
         k: int,
         boundary: Arrays,
-        state: Arrays,
-        capture: Capture | None = None,
-        **kwargs: Any,
+        capture: Capture | None,
     ) -> Any:
         h = _run_layers(lm, boundary["h"], _layers(lm)[k:], cache[k:], k, capture)
         if not prompt_priming.capture_eligible(lm, cache):
@@ -324,6 +313,3 @@ class Qwen35Adapter(StageAdapter):
             state.update(_cache_state(i, cache[i], 0))
         mx.eval(list(state.values()))
         return state
-
-    def load_prefix(self, cache: list, state: Arrays) -> None:
-        self.apply_state(cache, len(cache), state)

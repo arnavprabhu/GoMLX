@@ -1246,10 +1246,10 @@
                         <img x-show="activeTheme === 'dark'" src="/admin/static/navbar-logo-dark.svg" alt="oMLX"
                             class="w-[30px] h-[30px]" x-cloak>
                     </a>
-                    <div class="flex flex-col gap-0">
-                        <a href="/admin/dashboard" class="font-semibold leading-tight" title="{{ t('chat.go_to_admin') }}">{{ t('chat.brand') }}</a>
+                    <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                        <a href="/admin/dashboard" class="inline-flex items-center min-h-6 min-w-6 font-semibold leading-tight" title="{{ t('chat.go_to_admin') }}">{{ t('chat.brand') }}</a>
                         <a :href="updateAvailable && releaseUrl ? releaseUrl : 'https://github.com/jundot/omlx'" target="_blank"
-                           class="relative text-caption leading-none hover:opacity-80 transition-opacity"
+                           class="relative inline-flex items-center min-h-6 min-w-6 text-caption leading-none hover:opacity-80 transition-opacity"
                            style="color: var(--text-muted);"
                            @mouseenter="versionHover = true" @mouseleave="versionHover = false">
                             v{{ version }}
@@ -1288,7 +1288,7 @@
                     class="w-full pl-9 pr-9 py-1.5 text-xs border border-line rounded-lg bg-surface-muted focus:outline-none focus:border-line-strong"
                     style="color: var(--text-primary);">
                 <button x-show="chatSearchQuery" @click="chatSearchQuery = ''"
-                    class="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 rounded hover:bg-surface-alt"
+                    class="absolute right-1.5 top-1/2 -translate-y-1/2 min-w-6 min-h-6 flex items-center justify-center p-0.5 rounded hover:bg-surface-alt"
                     :title="window.t('chat.clear_search')">
                     <i data-lucide="x" class="w-3 h-3" style="color: var(--text-tertiary);"></i>
                 </button>
@@ -1307,8 +1307,11 @@
                     class="group flex items-center gap-2 px-3 py-1.5 rounded-lg cursor-pointer hover:bg-surface-muted mb-0.5"
                     :class="{ 'bg-surface-muted': currentChatId === chat.id }">
                     <button type="button" x-show="isChatStreaming(chat.id)" @click.stop="stopChatStreaming(chat.id)"
-                        class="w-2 h-2 rounded-full flex-shrink-0 animate-pulse p-0 border-0 cursor-pointer"
-                        style="background: var(--timeline-accent);" title="{{ t('chat.stop_generating_tooltip') }}"></button>
+                        class="min-w-6 min-h-6 flex items-center justify-center rounded-full flex-shrink-0 p-0 border-0 cursor-pointer hover:bg-surface-alt"
+                        title="{{ t('chat.stop_generating_tooltip') }}">
+                        <span aria-hidden="true" class="w-2 h-2 rounded-full animate-pulse"
+                            style="background: var(--timeline-accent);"></span>
+                    </button>
                     <template x-if="renamingChatId === chat.id">
                         <div class="flex items-center gap-1 flex-1 min-w-0">
                             <input x-model="renameDraft" x-ref="renameInput" @click.stop
@@ -1319,26 +1322,26 @@
                                 style="background: var(--bg-primary); color: var(--text-primary);"
                                 x-init="$nextTick(() => { $el.focus(); $el.select(); })">
                             <button @click.stop="saveRenamedChat(chat.id)"
-                                class="p-1 hover:bg-surface-alt rounded transition-colors"
+                                class="min-w-6 min-h-6 flex items-center justify-center p-1 hover:bg-surface-alt rounded transition-colors"
                                 :title="window.t('chat.rename_save_tooltip')">
                                 <i data-lucide="check" class="w-3 h-3" style="color: var(--success, rgb(var(--palette-green-600)));"></i>
                             </button>
                             <button @click.stop="cancelRenamingChat()"
-                                class="p-1 hover:bg-surface-alt rounded transition-colors"
+                                class="min-w-6 min-h-6 flex items-center justify-center p-1 hover:bg-surface-alt rounded transition-colors"
                                 :title="window.t('chat.rename_cancel_tooltip')">
                                 <i data-lucide="x" class="w-3 h-3" style="color: var(--text-muted);"></i>
                             </button>
                         </div>
                     </template>
                     <template x-if="renamingChatId !== chat.id">
-                        <div class="flex items-center gap-0 flex-1 min-w-0">
+                        <div class="flex items-center gap-1 flex-1 min-w-0">
                             <i x-show="chat.pinned" data-lucide="pin" class="w-3 h-3 flex-shrink-0 mr-1"
                                 style="color: var(--timeline-accent);"></i>
                             <span class="text-sm truncate flex-1" style="color: var(--text-primary);"
                                 :title="displayChatTitle(chat)"
                                 x-text="displayChatTitle(chat)"></span>
                             <button @click.stop="togglePinChat(chat.id)"
-                                class="p-1 hover:bg-surface-alt rounded transition-opacity"
+                                class="min-w-6 min-h-6 flex items-center justify-center p-1 hover:bg-surface-alt rounded transition-opacity"
                                 :class="chat.pinned ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'"
                                 :title="chat.pinned ? window.t('chat.unpin_chat') : window.t('chat.pin_chat')">
                                 <i x-show="!chat.pinned" data-lucide="pin" class="w-3 h-3" style="color: var(--text-muted);"></i>
@@ -1348,7 +1351,7 @@
                                 @click.outside="if (chatMenuId === chat.id) chatMenuId = null"
                                 @keydown.escape="if (chatMenuId === chat.id) { chatMenuId = null; $event.stopPropagation(); }">
                                 <button @click.stop="toggleChatMenu(chat.id, $el)"
-                                    class="p-1 hover:bg-surface-alt rounded transition-opacity"
+                                    class="min-w-6 min-h-6 flex items-center justify-center p-1 hover:bg-surface-alt rounded transition-opacity"
                                     :class="chatMenuId === chat.id ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'"
                                     title="{{ t('chat.more_actions_tooltip') }}" :aria-expanded="chatMenuId === chat.id">
                                     <i data-lucide="ellipsis" class="w-3 h-3" style="color: var(--text-muted);"></i>
@@ -1378,7 +1381,7 @@
 
         <!-- Sidebar Footer -->
         <div class="p-2 border-t border-line flex-shrink-0">
-            <button @click="showChatSettingsModal = true"
+            <button type="button" @click="rightSidebarTab = 'chat'; openRightDrawer()"
                 class="w-full flex items-center gap-1.5 px-2 py-1 text-xs text-fg-tertiary hover:bg-surface-muted rounded">
                 <i data-lucide="settings" class="w-3 h-3"></i>
                 {{ t('chat.chat_settings') }}
@@ -1396,11 +1399,12 @@
             <i data-lucide="menu" class="w-5 h-5"></i>
         </button>
 
-        <button @click="openRightDrawer()" class="absolute p-1.5 bg-surface hover:bg-surface-muted rounded-lg border border-line z-[100] shadow-sm"
+        <button type="button" @click="openRightDrawer()" class="absolute p-1.5 bg-surface hover:bg-surface-muted rounded-lg border border-line z-[100] shadow-sm"
             style="top: 1rem; right: 1rem; color: var(--text-primary);"
             :title="window.t('chat.show_settings_tooltip')"
+            :aria-label="window.t('chat.show_settings_tooltip')"
             x-show="showRightToggle">
-            <i data-lucide="settings" class="w-5 h-5"></i>
+            <i data-lucide="panel-right" class="w-5 h-5"></i>
         </button>
 
         <button @click="toggleTemporaryChat()" :disabled="messages.length > 0"
@@ -1427,7 +1431,8 @@
                 <span class="max-md:hidden">{{ t('chat.temporary_chat_notice') }}</span>
             </div>
             <!-- Messages Container -->
-            <div class="absolute inset-0 overflow-y-auto overflow-x-hidden custom-scrollbar" id="messagesContainer">
+            <div class="absolute inset-0 overflow-y-auto overflow-x-hidden custom-scrollbar" id="messagesContainer"
+                 role="log" aria-live="off" aria-label="{{ t('chat.messages_log_label') }}">
             <!-- Welcome Screen -->
             <div x-show="messages.length === 0" class="h-full flex items-center justify-center" x-cloak>
                 <div class="text-center max-w-lg px-4">
@@ -1686,8 +1691,10 @@
                                         class="text-sm hover:underline break-all" style="color: var(--text-primary);"
                                         x-text="msg._web?.url"></a>
                                 </div>
-                                <div x-show="msg._web && !msg._web.ok" class="mt-1.5 text-xs"
-                                    style="color: var(--text-danger);" x-text="msg._web?.error"></div>
+                                <div role="alert" aria-live="assertive" aria-atomic="true">
+                                    <div x-show="msg._web && !msg._web.ok" class="mt-1.5 text-xs"
+                                        style="color: var(--text-danger);" x-text="msg._web?.error"></div>
+                                </div>
                             </div>
                         </div>
 
@@ -1911,9 +1918,11 @@
                             <div class="thinking-content markdown-content thinking-markdown"
                                 :class="{ collapsed: !currentStream()?.streamingThinkingOpen }" data-math-pending="true"
                                 :data-math-version="String((currentStream()?.streamingThinking || '').length)"
+                                aria-live="off"
                                 x-html="renderMarkdown(currentStream()?.streamingThinking || '')"></div>
                         </div>
                         <div x-show="currentStream()?.streamingContent" class="markdown-content" x-ref="streamingOutput"
+                            aria-live="off"
                             x-effect="currentStream()?.isStreaming && updateStreamingDOM(currentStream()?.streamingContent)"></div>
                     </div>
                 </div>
@@ -1974,11 +1983,13 @@
                         @change="handleAudioSelect($event)" class="hidden">
 
                     <!-- Many-images context warning (non-blocking) -->
-                    <div x-show="uploadImages.length >= 12" x-cloak
-                        class="mx-2 mt-2 px-2.5 py-1.5 rounded-lg text-xs flex items-center gap-1.5 border"
-                        style="color: var(--text-secondary); background-color: var(--bg-tertiary); border-color: var(--border-faint);">
-                        <i data-lucide="alert-triangle" class="w-3.5 h-3.5 flex-shrink-0" style="color: var(--text-tertiary);"></i>
-                        <span><span x-text="uploadImages.length"></span> <span x-text="window.t('chat.many_images_warning')"></span></span>
+                    <div role="status" aria-live="polite" aria-atomic="true">
+                        <div x-show="uploadImages.length >= 12" x-cloak
+                            class="mx-2 mt-2 px-2.5 py-1.5 rounded-lg text-xs flex items-center gap-1.5 border"
+                            style="color: var(--text-secondary); background-color: var(--bg-tertiary); border-color: var(--border-faint);">
+                            <i data-lucide="alert-triangle" class="w-3.5 h-3.5 flex-shrink-0" style="color: var(--text-tertiary);"></i>
+                            <span><span x-text="uploadImages.length"></span> <span x-text="window.t('chat.many_images_warning')"></span></span>
+                        </div>
                     </div>
 
                     <!-- Image preview area (multi-image) -->
@@ -2566,22 +2577,35 @@
                 <div class="space-y-2">
                     <label class="text-caption font-bold uppercase tracking-wider block"
                         style="color: var(--text-secondary);">{{ t('chat.appearance') }}</label>
-                    <div class="p-3 bg-surface-muted rounded-xl border border-line">
-                        <div class="svg-allow-row">
-                            <div class="svg-allow-label">
-                                <i data-lucide="wand-sparkles" class="w-4 h-4 shrink-0" style="color: var(--text-tertiary);"></i>
-                                <span class="text-xs font-medium truncate" style="color: var(--text-primary);"
-                                    x-text="window.t('chat.allow_svg')"></span>
-                            </div>
-                            <button type="button" role="switch" class="svg-allow-switch"
-                                :class="{ 'is-on': allowSvg }"
-                                :aria-checked="allowSvg ? 'true' : 'false'"
-                                aria-label="{{ t('chat.allow_svg') }}"
-                                @click="setAllowSvg(!allowSvg)">
-                                <span class="svg-allow-switch-knob" aria-hidden="true"></span>
-                            </button>
+                    <div class="p-3 bg-surface-muted rounded-xl border border-line space-y-3">
+                        <div class="flex items-center justify-between gap-3">
+                            <label class="text-xs font-medium" style="color: var(--text-primary);"
+                                for="chat-theme-select">{{ t('chat.theme_label') }}</label>
+                            <select id="chat-theme-select" @change="setTheme($event.target.value)" x-model="theme"
+                                class="px-2.5 py-1.5 text-xs border border-line rounded-lg focus:outline-none focus:border-line-strong bg-surface"
+                                style="color: var(--text-primary);">
+                                <option value="auto">{{ t('navbar.theme.auto') }}</option>
+                                <option value="light">{{ t('navbar.theme.light_mode') }}</option>
+                                <option value="dark">{{ t('navbar.theme.dark_mode') }}</option>
+                            </select>
                         </div>
-                        <p class="svg-allow-warning" x-text="window.t('chat.allow_svg_warning')"></p>
+                        <div class="pt-3 border-t border-line">
+                            <div class="svg-allow-row">
+                                <div class="svg-allow-label">
+                                    <i data-lucide="wand-sparkles" class="w-4 h-4 shrink-0" style="color: var(--text-tertiary);"></i>
+                                    <span class="text-xs font-medium truncate" style="color: var(--text-primary);"
+                                        x-text="window.t('chat.allow_svg')"></span>
+                                </div>
+                                <button type="button" role="switch" class="svg-allow-switch"
+                                    :class="{ 'is-on': allowSvg }"
+                                    :aria-checked="allowSvg ? 'true' : 'false'"
+                                    :aria-label="window.t('chat.allow_svg')"
+                                    @click="setAllowSvg(!allowSvg)">
+                                    <span class="svg-allow-switch-knob" aria-hidden="true"></span>
+                                </button>
+                            </div>
+                            <p class="svg-allow-warning" x-text="window.t('chat.allow_svg_warning')"></p>
+                        </div>
                     </div>
                 </div>
 
@@ -2617,6 +2641,34 @@
                             <p class="text-caption" style="color: var(--text-tertiary);"
                                 x-text="window.t('chat.max_tool_rounds_hint')"></p>
                         </div>
+                    </div>
+                </div>
+
+                <!-- Chat History -->
+                <div class="space-y-2">
+                    <label class="text-caption font-bold uppercase tracking-wider block"
+                        style="color: var(--text-secondary);">{{ t('chat.chat_history_label') }}</label>
+                    <input type="file" accept=".json,application/json" x-ref="importChatsInput"
+                        aria-label="{{ t('chat.import_chats') }}"
+                        @change="importChats($event)" class="hidden">
+                    <div class="bg-surface-muted rounded-xl border border-line divide-y divide-line overflow-hidden">
+                        <button type="button" @click="downloadChats()"
+                            class="w-full flex items-center justify-between px-3 py-2 text-xs font-medium hover:bg-surface-alt transition-colors"
+                            style="color: var(--text-primary);">
+                            <span>{{ t('chat.download_chats') }}</span>
+                            <i data-lucide="download" class="w-3.5 h-3.5" style="color: var(--text-tertiary);"></i>
+                        </button>
+                        <button type="button" @click="$refs.importChatsInput.click()"
+                            class="w-full flex items-center justify-between px-3 py-2 text-xs font-medium hover:bg-surface-alt transition-colors"
+                            style="color: var(--text-primary);">
+                            <span>{{ t('chat.import_chats') }}</span>
+                            <i data-lucide="upload" class="w-3.5 h-3.5" style="color: var(--text-tertiary);"></i>
+                        </button>
+                        <button type="button" @click="clearAllHistory()" x-show="chatHistory.length > 0"
+                            class="w-full flex items-center justify-between px-3 py-2 text-xs font-medium text-danger hover:bg-danger-bg transition-colors">
+                            <span>{{ t('chat.clear_all_history') }}</span>
+                            <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
+                        </button>
                     </div>
                 </div>
 
@@ -2680,67 +2732,6 @@
             <i data-lucide="x" class="w-5 h-5"></i>
         </button>
         <img :src="imageModal.src" @click.stop :alt="window.t('chat.image_preview')" x-show="imageModal.src">
-    </div>
-
-    <!-- Chat Settings Modal -->
-    <div x-show="showChatSettingsModal" x-cloak
-        class="fixed inset-0 z-50 overflow-y-auto"
-        @keydown.escape.window="showChatSettingsModal = false"
-        x-transition:enter="transition ease-out duration-200"
-        x-transition:enter-start="opacity-0" x-transition:enter-end="opacity-100"
-        x-transition:leave="transition ease-in duration-150"
-        x-transition:leave-start="opacity-100" x-transition:leave-end="opacity-0">
-        <div class="fixed inset-0 bg-black/50" @click="showChatSettingsModal = false"></div>
-        <div class="flex min-h-full items-center justify-center p-4">
-            <div class="relative bg-surface rounded-2xl shadow-2xl w-full max-w-md p-6" @click.stop
-                x-transition:enter="transition ease-out duration-200"
-                x-transition:enter-start="opacity-0 scale-95" x-transition:enter-end="opacity-100 scale-100"
-                x-transition:leave="transition ease-in duration-150"
-                x-transition:leave-start="opacity-100 scale-100" x-transition:leave-end="opacity-0 scale-95">
-                <div class="flex items-center justify-between mb-6">
-                    <h3 class="text-lg font-bold" style="color: var(--text-primary);">{{ t('chat.chat_settings') }}</h3>
-                    <button @click="showChatSettingsModal = false"
-                        class="p-2 hover:bg-surface-muted rounded-full transition-colors">
-                        <i data-lucide="x" class="w-5 h-5" style="color: var(--text-tertiary);"></i>
-                    </button>
-                </div>
-                <div class="mb-6">
-                    <label for="chat-theme-select" class="block text-xs font-bold uppercase tracking-wider text-fg-tertiary mb-2">{{ t('chat.theme_label') }}</label>
-                    <select id="chat-theme-select" @change="setTheme($event.target.value)" x-model="theme"
-                        class="w-full px-3 py-2 border border-line rounded-xl text-sm focus:outline-none focus:border-line-strong"
-                        style="background-color: var(--bg-primary); color: var(--text-primary);">
-                        <option value="auto">{{ t('navbar.theme.auto') }}</option>
-                        <option value="light">{{ t('navbar.theme.light_mode') }}</option>
-                        <option value="dark">{{ t('navbar.theme.dark_mode') }}</option>
-                    </select>
-                </div>
-                <div class="pt-4 border-t border-line">
-                    <h4 class="text-xs font-bold uppercase tracking-wider text-fg-tertiary mb-2">{{ t('chat.chat_history_label') }}</h4>
-                    <div class="space-y-1">
-                        <button @click="downloadChats()"
-                            class="w-full flex items-center gap-2 px-3 py-2 text-sm hover:bg-surface-muted rounded-lg"
-                            style="color: var(--text-primary);">
-                            <i data-lucide="download" class="w-4 h-4"></i>
-                            {{ t('chat.download_chats') }}
-                        </button>
-                        <input type="file" accept=".json,application/json" x-ref="importChatsInput"
-                            aria-label="{{ t('chat.import_chats') }}"
-                            @change="importChats($event)" class="hidden">
-                        <button @click="$refs.importChatsInput.click()"
-                            class="w-full flex items-center gap-2 px-3 py-2 text-sm hover:bg-surface-muted rounded-lg"
-                            style="color: var(--text-primary);">
-                            <i data-lucide="upload" class="w-4 h-4"></i>
-                            {{ t('chat.import_chats') }}
-                        </button>
-                        <button @click="clearAllHistory()" x-show="chatHistory.length > 0"
-                            class="w-full flex items-center gap-2 px-3 py-2 text-sm text-danger hover:bg-danger-bg rounded-lg">
-                            <i data-lucide="trash-2" class="w-4 h-4"></i>
-                            {{ t('chat.clear_all_history') }}
-                        </button>
-                    </div>
-                </div>
-            </div>
-        </div>
     </div>
 
     <!-- Keyboard Shortcuts Help -->
@@ -2833,7 +2824,6 @@
             isMobile: !!(window.matchMedia && window.matchMedia('(pointer: coarse)').matches),
             sidebarOpen: window.innerWidth >= 768,
             showLeftToggle: window.innerWidth < 768,
-            showChatSettingsModal: false,
             theme: localStorage.getItem(THEME_STORAGE_KEY) || 'auto',
             allowSvg: localStorage.getItem(ALLOW_SVG_STORAGE_KEY) === 'true',
             chatSettings: (() => {
@@ -6785,6 +6775,9 @@
         const requestBody = this.buildChatCompletionBody(chatSession.messages, context, depth);
         stream._toolRoundContent = '';
         this.setEngineStatus(context.chatId, { text: window.t('chat.status.starting') });
+        if (depth === 0 && this.currentChatId === context.chatId && typeof window.omlxAnnounce === 'function') {
+            window.omlxAnnounce(window.t('chat.status.starting'), 'polite');
+        }
         stream._promptProgress = null;
         this.startPrefillPolling(context.chatId);
 
@@ -6999,6 +6992,18 @@
 
                 // Record per-tool start times for elapsed tracking
                 toolCalls.forEach((tc) => { stream._toolTimers[tc.function.name] = Date.now(); });
+                if (this.currentChatId === context.chatId && typeof window.omlxAnnounce === 'function') {
+                    const toolNames = toolCalls.map(tc => tc.function?.name).filter(Boolean);
+                    const uniqueTools = [...new Set(toolNames)];
+                    const toolLabel = this.builtinToolStatusLabel(toolNames)
+                        || (uniqueTools.length > 3
+                            ? window.t('chat.status.calling_tools_more')
+                                .replace('{tools}', uniqueTools.slice(0, 2).join(', '))
+                                .replace('{count}', uniqueTools.length - 2)
+                            : window.t('chat.status.calling_tools')
+                                .replace('{tools}', uniqueTools.join(', ')));
+                    if (toolLabel) window.omlxAnnounce(toolLabel, 'polite');
+                }
 
                 // Execute all tools in parallel
                 const results = await Promise.all(toolCalls.map(async (tc, i) => {
@@ -7091,11 +7096,17 @@
             this._pushAssistantMessage(
                 context, chatSession, requestModel, stream, stream.streamingContent || ''
             );
+            if (this.currentChatId === context.chatId && typeof window.omlxAnnounce === 'function') {
+                window.omlxAnnounce(window.t('chat.status.completed'), 'polite');
+            }
 
         } catch (error) {
             console.log('[streamResponse] catch error:', error.name, error.message);
             if (error.name === 'AbortError') {
                 console.log('[streamResponse] AbortError caught - stream stopped by user');
+                if (this.currentChatId === context.chatId && typeof window.omlxAnnounce === 'function') {
+                    window.omlxAnnounce(window.t('chat.status.stopped'), 'polite');
+                }
                 // Reset thinking state (reasoning now lives in streamingThinking, not streamingContent)
                 if (stream.thinkingState.isInThinking) {
                     stream.thinkingState.isInThinking = false;
@@ -7128,6 +7139,9 @@
                 };
                 this.attachThinkingToAssistantMessage(errMsg, stream.streamingThinking);
                 this._pushAssistantMessage(context, chatSession, requestModel, stream, errMsg);
+                if (this.currentChatId === context.chatId && typeof window.omlxAnnounce === 'function') {
+                    window.omlxAnnounce(error.message || 'Error', 'assertive');
+                }
             }
         } finally {
             // Attach performance timeline and thinking to the final assistant message, once per prompt
@@ -7265,29 +7279,28 @@
     },
 
     _copyFallback(text) {
-        const textarea = document.createElement('textarea');
-        textarea.value = text;
-        textarea.style.position = 'fixed';
-        textarea.style.opacity = '0';
-        document.body.appendChild(textarea);
-        textarea.select();
-        try {
-            document.execCommand('copy');
-        } catch (err) {
-            console.error('Failed to copy:', err);
-        }
-        document.body.removeChild(textarea);
+        window.omlxCommon.copyFallback(text);
     },
 
     _copyText(text) {
+        const announce = () => {
+            if (typeof window.omlxAnnounce === 'function') {
+                window.omlxAnnounce(window.t('cluster.common.copied'), 'polite');
+            }
+        };
         return new Promise((resolve) => {
             if (navigator.clipboard && window.isSecureContext) {
-                navigator.clipboard.writeText(text).then(resolve).catch(() => {
+                navigator.clipboard.writeText(text).then(() => {
+                    announce();
+                    resolve();
+                }).catch(() => {
                     this._copyFallback(text);
+                    announce();
                     resolve();
                 });
             } else {
                 this._copyFallback(text);
+                announce();
                 resolve();
             }
         });
@@ -7958,18 +7971,7 @@
     },
 
     trapDialogFocus(event) {
-        const container = event.currentTarget;
-        const controls = Array.from(container.querySelectorAll(
-            'a[href], button, input, select, textarea, [tabindex]'
-        )).filter(el => el.tabIndex >= 0 && !el.matches(':disabled')
-            && el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden');
-        const index = controls.indexOf(document.activeElement);
-        if (!controls.length || index < 0
-            || (event.shiftKey ? index <= 0 : index === controls.length - 1)) {
-            event.preventDefault();
-            const target = event.shiftKey ? controls.at(-1) : controls[0];
-            (target || container).focus();
-        }
+        window.omlxCommon.trapDialogFocus(event);
     },
 
     // Enter sends; Shift+Enter makes a newline. On touch devices Enter always makes a
@@ -8353,27 +8355,15 @@
     },
 
     setTheme(theme) {
-        this.theme = theme;
-        localStorage.setItem(THEME_STORAGE_KEY, this.theme);
-        this.applyTheme();
+        window.omlxCommon.setTheme(this, theme, THEME_STORAGE_KEY);
     },
 
-    async checkForUpdate() {
-        try {
-            const resp = await fetch('/admin/api/update-check');
-            if (resp.ok) {
-                const data = await resp.json();
-                this.updateAvailable = data.update_available;
-                this.latestVersion = data.latest_version;
-                this.releaseUrl = data.release_url;
-            }
-        } catch (e) {
-            // Silently ignore - not critical
-        }
+    checkForUpdate() {
+        return window.omlxCommon.checkForUpdate(this);
     },
 
     startUpdateCheckTimer() {
-        this._updateCheckTimer = setInterval(() => this.checkForUpdate(), 3600000);
+        window.omlxCommon.startUpdateCheckTimer(this);
     },
 
     _finishThinkingState(chatId, stream, includeTokens = false) {
@@ -8398,29 +8388,7 @@
     },
 
     applyTheme() {
-        // Clean up existing listener
-        if (this.systemThemeListener) {
-            window.matchMedia('(prefers-color-scheme: dark)').removeEventListener('change', this.systemThemeListener);
-            this.systemThemeListener = null;
-        }
-
-        if (this.theme === 'auto') {
-            // Detect system theme
-            const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-            this.activeTheme = prefersDark ? 'dark' : 'light';
-
-            // Add listener for system theme changes
-            this.systemThemeListener = (e) => {
-                this.activeTheme = e.matches ? 'dark' : 'light';
-                this._applyActiveThemeDom();
-            };
-            window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', this.systemThemeListener);
-        } else {
-            // Use explicit theme
-            this.activeTheme = this.theme;
-        }
-
-        this._applyActiveThemeDom();
+        window.omlxCommon.applyTheme(this, () => this._applyActiveThemeDom());
     }
         };
     }

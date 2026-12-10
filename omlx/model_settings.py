@@ -52,6 +52,10 @@ MOE_OFFLOAD_MTP_MODEL_TYPES = (
 
 QWEN4_EXP_MODEL_TYPES = frozenset({"qwen4_exp", "qwen4_moe"})
 
+GLOBAL_ATTENTION_LAYER_TYPES = frozenset(
+    {"full_attention", "indexed_attention", "qwen_sparse_attention"}
+)
+
 
 def is_qwen4_exp_model_type(model_type: str | None) -> bool:
     """True for checkpoints served by the vendored Qwen4-Exp implementation."""
@@ -832,6 +836,7 @@ class ModelSettingsManager:
         self.profiles_file = self.base_path / "model_profiles.json"
         self.templates_file = self.base_path / "global_templates.json"
         self._lock = threading.Lock()
+        self._write_lock = threading.Lock()
         self._settings: Dict[str, ModelSettings] = {}
         self._profiles: Dict[str, Dict[str, Dict[str, Any]]] = {}
         self._templates: Dict[str, Dict[str, Any]] = {}
@@ -1039,18 +1044,22 @@ class ModelSettingsManager:
             logger.error(f"Failed to load settings file: {e}")
             self._settings = {}
 
-    def _save(self) -> None:
-        """Save settings to the JSON file.
-
-        Must be called while holding the lock.
-        """
-        data = {
+    def _settings_snapshot_locked(self) -> dict:
+        """Build a serializable settings payload while holding ``self._lock``."""
+        return {
             "version": SETTINGS_VERSION,
             "models": {
                 model_id: settings.to_dict()
                 for model_id, settings in self._settings.items()
             },
         }
+
+    def _save(self) -> None:
+        """Save settings to the JSON file.
+
+        Must be called while holding the lock.
+        """
+        data = self._settings_snapshot_locked()
         self._write_settings_file(data)
         logger.debug(f"Saved settings for {len(self._settings)} models")
 
@@ -1105,8 +1114,9 @@ class ModelSettingsManager:
         load. Nothing is written when the file cannot be read. Returns the
         IDs of the models that were added.
         """
-        with self._lock:
-            pending = [mid for mid in initial if mid not in self._settings]
+        with self._write_lock:
+            with self._lock:
+                pending = [mid for mid in initial if mid not in self._settings]
             if not pending:
                 return []
             data: Any = {"version": SETTINGS_VERSION, "models": {}}
@@ -1130,7 +1140,8 @@ class ModelSettingsManager:
             for mid, settings in added.items():
                 models[mid] = settings.to_dict()
             self._write_settings_file(data)
-            self._settings.update(added)
+            with self._lock:
+                self._settings.update(added)
             return list(added)
 
     def get_settings_for_request(
@@ -1170,22 +1181,25 @@ class ModelSettingsManager:
             model_id: The model identifier.
             settings: The settings to apply.
         """
-        with self._lock:
-            # Handle exclusive default constraint
-            if settings.is_default:
-                for mid, s in self._settings.items():
-                    if mid != model_id and s.is_default:
-                        s.is_default = False
-                        logger.info(
-                            f"Cleared is_default from model '{mid}' "
-                            f"(new default: '{model_id}')"
-                        )
+        with self._write_lock:
+            with self._lock:
+                # Handle exclusive default constraint
+                if settings.is_default:
+                    for mid, s in self._settings.items():
+                        if mid != model_id and s.is_default:
+                            s.is_default = False
+                            logger.info(
+                                f"Cleared is_default from model '{mid}' "
+                                f"(new default: '{model_id}')"
+                            )
 
-            # Store a copy of the settings
-            self._settings[model_id] = ModelSettings.from_dict(settings.to_dict())
-            logger.info(f"Updated settings for model '{model_id}'")
+                # Store a copy of the settings
+                self._settings[model_id] = ModelSettings.from_dict(settings.to_dict())
+                logger.info(f"Updated settings for model '{model_id}'")
+                data = self._settings_snapshot_locked()
 
-            self._save()
+            self._write_settings_file(data)
+            logger.debug(f"Saved settings for {len(data['models'])} models")
 
     def delete_settings(self, model_id: str) -> bool:
         """Remove all persisted state for a model (settings + profiles).
@@ -1199,18 +1213,26 @@ class ModelSettingsManager:
         Returns:
             True if any state was removed, False if nothing was stored.
         """
-        with self._lock:
-            removed = False
-            if model_id in self._settings:
-                del self._settings[model_id]
-                self._save()
-                removed = True
-            if model_id in self._profiles:
-                del self._profiles[model_id]
-                self._save_profiles()
-                removed = True
-            if removed:
-                logger.info(f"Deleted settings for model '{model_id}'")
+        with self._write_lock:
+            with self._lock:
+                removed = False
+                settings_data = None
+                profiles_data = None
+                if model_id in self._settings:
+                    del self._settings[model_id]
+                    settings_data = self._settings_snapshot_locked()
+                    removed = True
+                if model_id in self._profiles:
+                    del self._profiles[model_id]
+                    profiles_data = self._profiles_snapshot_locked()
+                    removed = True
+                if removed:
+                    logger.info(f"Deleted settings for model '{model_id}'")
+
+            if settings_data is not None:
+                self._write_settings_file(settings_data)
+            if profiles_data is not None:
+                self._write_profiles_file(profiles_data)
             return removed
 
     def get_default_model_id(self) -> Optional[str]:
@@ -1333,9 +1355,15 @@ class ModelSettingsManager:
             logger.error(f"Failed to load profiles file: {e}")
             self._profiles = {}
 
-    def _save_profiles(self) -> None:
-        """Write profiles to disk atomically (temp file + rename)."""
-        data = {"version": PROFILES_VERSION, "profiles": self._profiles}
+    def _profiles_snapshot_locked(self) -> dict:
+        """Build a serializable profiles payload while holding ``self._lock``."""
+        return {
+            "version": PROFILES_VERSION,
+            "profiles": copy.deepcopy(self._profiles),
+        }
+
+    def _write_profiles_file(self, data: dict) -> None:
+        """Replace the profiles file with ``data`` atomically."""
         temp_file = self.profiles_file.with_name(
             f"{self.profiles_file.name}.{os.getpid()}.tmp"
         )
@@ -1349,6 +1377,12 @@ class ModelSettingsManager:
             logger.error(f"Failed to save profiles file: {e}")
             temp_file.unlink(missing_ok=True)
             raise
+
+    def _save_profiles(self) -> None:
+        """Write profiles to disk atomically (temp file + rename)."""
+        self._write_profiles_file(
+            {"version": PROFILES_VERSION, "profiles": self._profiles}
+        )
 
     @staticmethod
     def _dedupe_profile_api_name(base: str, used: set[str]) -> str:
@@ -1637,7 +1671,7 @@ class ModelSettingsManager:
         """Create a new profile. Raises if name is invalid or already exists."""
         validate_profile_name(name)
         filtered = filter_profile_fields(settings or {})
-        with self._lock:
+        with self._write_lock, self._lock:
             _validate_profile_kv_settings(self._settings.get(model_id), filtered)
             per_model = self._profiles.setdefault(model_id, {})
             if name in per_model:
@@ -1686,7 +1720,7 @@ class ModelSettingsManager:
         reserved_model_ids: Optional[set[str]] = None,
     ) -> Optional[dict]:
         """Update a profile's metadata/settings. Returns updated dict or None if not found."""
-        with self._lock:
+        with self._write_lock, self._lock:
             per_model = self._profiles.get(model_id, {})
             if name not in per_model:
                 return None
@@ -1758,7 +1792,7 @@ class ModelSettingsManager:
             return dict(profile)
 
     def delete_profile(self, model_id: str, name: str) -> bool:
-        with self._lock:
+        with self._write_lock, self._lock:
             per_model = self._profiles.get(model_id, {})
             if name not in per_model:
                 return False
@@ -1791,7 +1825,7 @@ class ModelSettingsManager:
         settings_sanitizer: Optional[Callable[[dict[str, Any]], None]] = None,
     ) -> Optional[ModelSettings]:
         """Merge profile settings into the model's live settings and persist."""
-        with self._lock:
+        with self._write_lock, self._lock:
             per_model = self._profiles.get(model_id, {})
             if name not in per_model:
                 return None
@@ -1853,7 +1887,7 @@ class ModelSettingsManager:
         settings_sanitizer: Callable[[dict[str, Any]], None] | None = None,
     ) -> ModelSettings | None:
         """Apply the latest template without replacing an unrelated model profile."""
-        with self._lock:
+        with self._write_lock, self._lock:
             template = self._templates.get(template_name)
             if template is None:
                 return None
@@ -2039,7 +2073,7 @@ class ModelSettingsManager:
         description: Optional[str] = None,
         settings: Optional[Dict[str, Any]] = None,
     ) -> Optional[dict]:
-        with self._lock:
+        with self._write_lock, self._lock:
             if name not in self._templates:
                 return None
             template = dict(self._templates[name])
@@ -2070,7 +2104,7 @@ class ModelSettingsManager:
             return dict(template)
 
     def delete_template(self, name: str) -> bool:
-        with self._lock:
+        with self._write_lock, self._lock:
             if name not in self._templates:
                 return False
             templates_snapshot = copy.deepcopy(self._templates)

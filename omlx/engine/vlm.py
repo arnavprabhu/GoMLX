@@ -69,7 +69,6 @@ from ..patches.gemma4_audio import apply_gemma4_audio_patch
 from ..patches.inkling2 import INKLING2_MODEL_TYPES
 from ..patches.inkling2 import vlm as inkling2_vlm
 from ..patches.inkling2.loopcd import apply_loopcd
-from ..patches.mlx_lm_mtp import drafter_target
 from ..patches.mlx_vlm_minimax_m3_compat import a8 as minimax_a8
 from ..patches.mlx_vlm_pixtral_torch_free import apply_pixtral_torch_free_patch
 from ..patches.muse_spark import model as muse_spark_model
@@ -81,9 +80,9 @@ from ..reasoning_effort import (
     apply_chat_template_with_reasoning_effort_fallback,
 )
 from ..specprefill.draft import attach_specprefill_draft
-from ..speculative.dflash import attach_drafter, detach_drafter
+from ..speculative.dflash import detach_drafter
 from ..utils.prefix_tokens import MIN_CHARS as PREFIX_TOKENS_MIN_CHARS
-from ..utils.prefix_tokens import encode_prompt, prefix_token_cache_for
+from ..utils.prefix_tokens import prefix_token_cache_for
 from ..utils.image import (
     compute_per_image_hashes,
     extract_images_from_messages,
@@ -2481,31 +2480,14 @@ class VLMBatchedEngine(_BatchedEngineBase):
         """The loaded mlx-vlm model (target for external drafters)."""
         return self._vlm_model
 
-    def prepare_dflash_target(self) -> Any:
-        """Return the model a DFlash drafter binds to, ready for captures.
+    def _dflash_target_host(self) -> Any:
+        return self._vlm_model.language_model
 
-        Language models without speculative rollback (Muse Glimmer) gain
-        layer captures and rollback here, before the drafter binds.
-        """
-        language_model = self._vlm_model.language_model
-        if not hasattr(language_model, "rollback_speculative_cache"):
-            drafter_target.apply(language_model)
-        return self._vlm_model
-
-    def set_dflash_drafter(self, drafter: Any) -> None:
-        """Attach a DFlash block drafter to the Lightning MTP decode path."""
+    def _dflash_attach_host(self) -> Any:
         language_model = getattr(self._adapter, "_language_model", None)
         if language_model is None:
             raise RuntimeError("VLM engine has no language model for the drafter")
-        attach_drafter(language_model, drafter)
-        self._dflash_drafter = drafter
-        logger.info(
-            "DFlash drafter attached to engine: %s (kind=%s, block=%d, layers=%s)",
-            self._model_name,
-            drafter.kind,
-            drafter.block_size,
-            drafter.target_layer_ids,
-        )
+        return language_model
 
     def configure_prefill_helper(self, settings: Any) -> None:
         """Apply the model's Prefill Accelerator choice without a reload."""
@@ -4448,47 +4430,17 @@ class VLMBatchedEngine(_BatchedEngineBase):
             add_generation_prompt=add_generation_prompt,
         )
 
-    def _inject_specprefill_system_end(
+    def _render_specprefill_non_system_prompt(
         self,
-        messages: list[dict[str, Any]],
-        prompt: str | list[int],
-        kwargs: dict[str, Any],
-    ) -> None:
-        """Compute the system-prompt token boundary and add it to ``kwargs``.
-
-        SpecPrefill protects the system-prompt region from token dropping. The
-        boundary is derived by subtracting the non-system prompt token count
-        from the full prompt token count (system-only messages usually can't be
-        templated on their own). Shared by ``chat`` and ``stream_chat`` so the
-        non-streaming path protects the system prompt identically. No-op unless
-        SpecPrefill applies to the request and the request has a system prompt.
-
-        ``prompt`` is the already-tokenized VLM prompt (a list of token IDs,
-        per ``_process_chat_messages``), so the full-prompt count is just its
-        length rather than a re-encode.
-        """
-        enabled = kwargs.get("specprefill")
-        if enabled is None:
-            enabled = getattr(self._model_settings, "specprefill_enabled", False)
-        if not enabled:
-            return
-        non_system = [
-            m for m in messages if m.get("role") not in ("system", "developer")
-        ]
-        if len(non_system) < len(messages) and non_system:
-            try:
-                non_system_prompt = self._tokenizer.apply_chat_template(
-                    non_system,
-                    tokenize=False,
-                    add_generation_prompt=True,
-                )
-                full_tokens = len(prompt)
-                non_system_tokens = len(self._tokenizer.encode(non_system_prompt))
-                system_end = full_tokens - non_system_tokens
-                if system_end > 0:
-                    kwargs["specprefill_system_end"] = system_end
-            except Exception as e:
-                logger.debug(f"SpecPrefill: system_end calc failed: {e}")
+        non_system: list[dict[str, Any]],
+        template_tools: Any,
+        ct_kwargs: dict[str, Any] | None,
+    ) -> str:
+        return self._tokenizer.apply_chat_template(
+            non_system,
+            tokenize=False,
+            add_generation_prompt=True,
+        )
 
     @staticmethod
     async def _collect_diffusion_stream(
@@ -4506,6 +4458,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
             prompt_tokens=last_output.prompt_tokens,
             completion_tokens=last_output.completion_tokens,
             finish_reason=last_output.finish_reason,
+            matched_stop_sequence=last_output.matched_stop_sequence,
             cached_tokens=0,
         )
 
@@ -5593,52 +5546,10 @@ class VLMBatchedEngine(_BatchedEngineBase):
                 self._diffusion_cancel_events.discard(cancel_event)
                 self._diffusion_active_requests -= 1
 
-    def count_chat_tokens(
-        self,
-        messages: list[dict[str, Any]],
-        tools: list[dict] | None = None,
-        chat_template_kwargs: dict[str, Any] | None = None,
-        is_partial: bool | None = None,
-    ) -> int:
-        """Count prompt tokens for chat messages (text-only approximation).
-
-        For VLM messages with images, this counts only the text tokens.
-        Image tokens are added during vision encoding and vary by model.
-        """
-        _, token_ids = self.prepare_chat_prompt(
-            messages, tools, chat_template_kwargs, is_partial
-        )
-        return len(token_ids)
-
-    def prepare_chat_prompt(
-        self,
-        messages: list[dict[str, Any]],
-        tools: list[dict] | None = None,
-        chat_template_kwargs: dict[str, Any] | None = None,
-        is_partial: bool | None = None,
-    ) -> tuple[str, list[int]]:
-        """Render and tokenize the text-only prompt for reuse within one request.
-
-        Unlike ``BatchedEngine``, the result never reaches generation:
-        ``_prepare_vision_inputs`` renders through mlx-vlm and encodes without
-        special tokens. It only serves the context check, the preflight and
-        thinking detection.
-        """
-        # Extract text-only version for token counting through the same media
-        # split as the real request, so video parts are not rejected here
-        # before they reach the multimodal path.
-        _, text_messages, _, _, _ = self._extract_request_media(messages)
-
-        template_tools = convert_tools_for_template(tools) if tools else None
-        prompt = self._apply_chat_template(
-            text_messages,
-            template_tools,
-            chat_template_kwargs=chat_template_kwargs,
-            is_partial=is_partial,
-        )
-        return prompt, encode_prompt(
-            self._tokenizer, getattr(self, "_prefix_tokens", None), prompt
-        )
+    def _prepare_chat_prompt_messages(
+        self, messages: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        return self._extract_request_media(messages)[1]
 
     async def tokenize_chat(
         self,

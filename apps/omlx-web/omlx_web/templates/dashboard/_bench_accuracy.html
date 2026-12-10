@@ -14,12 +14,7 @@
 
                     <!-- Configuration Card -->
                     <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden mb-6">
-                        <div class="flex items-center justify-between px-6 py-4 bg-neutral-100 border-b border-neutral-200">
-                            <div class="flex items-center gap-3">
-                                <i data-lucide="settings-2" class="w-4 h-4 text-neutral-500"></i>
-                                <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('acc_bench.config.section_label') }}</span>
-                            </div>
-                        </div>
+                        {{ ui.section_head('settings-2', 'acc_bench.config.section_label') }}
 
                         <div class="px-6 py-5 space-y-5">
                             <!-- Model Selector -->
@@ -40,17 +35,7 @@
                             <div>
                                 <label id="acc-bench-thinking-label" for="acc-bench-thinking" class="block text-sm font-medium text-neutral-700 mb-2">{{ t('acc_bench.config.thinking') }}</label>
                                 <div class="flex items-center gap-3">
-                                    <button id="acc-bench-thinking" type="button"
-                                            @click="if (!accExternalEnabled) accEnableThinking = !accEnableThinking"
-                                            :disabled="accExternalEnabled"
-                                            :class="[accEnableThinking ? 'bg-black' : 'bg-neutral-200', accExternalEnabled ? 'opacity-40 cursor-not-allowed' : '']"
-                                            role="switch"
-                                            aria-labelledby="acc-bench-thinking-label"
-                                            :aria-checked="accEnableThinking ? 'true' : 'false'"
-                                            class="relative w-11 h-6 rounded-full transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-black">
-                                        <span :class="accEnableThinking ? 'translate-x-5' : 'translate-x-0'"
-                                              class="block w-5 h-5 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"></span>
-                                    </button>
+                                    {{ ui.switch('accEnableThinking', 'if (!accExternalEnabled) accEnableThinking = !accEnableThinking', disabled_expr='accExternalEnabled', id_attr='acc-bench-thinking', aria_labelledby='acc-bench-thinking-label') }}
                                     <span class="text-sm text-neutral-600" x-text="accEnableThinking ? window.t('acc_bench.config.thinking_on') : window.t('acc_bench.config.thinking_off')"></span>
                                 </div>
                                 <p class="text-xs text-neutral-400 mt-1.5">{{ t('acc_bench.config.thinking_hint') }}</p>
@@ -89,16 +74,7 @@
                                     <div>
                                         <label id="acc-bench-sampling-label" for="acc-bench-sampling" class="block text-sm font-medium text-neutral-700 mb-2">{{ t('acc_bench.config.sampling') }}</label>
                                         <div class="flex items-center gap-3">
-                                            <button id="acc-bench-sampling" type="button"
-                                                    @click="accSamplingProfile = accSamplingProfile === 'model_settings' ? 'deterministic' : 'model_settings'"
-                                                    :class="accSamplingProfile === 'model_settings' ? 'bg-black' : 'bg-neutral-200'"
-                                                    role="switch"
-                                                    aria-labelledby="acc-bench-sampling-label"
-                                                    :aria-checked="accSamplingProfile === 'model_settings' ? 'true' : 'false'"
-                                                    class="relative w-11 h-6 rounded-full transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-black">
-                                                <span :class="accSamplingProfile === 'model_settings' ? 'translate-x-5' : 'translate-x-0'"
-                                                      class="block w-5 h-5 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"></span>
-                                            </button>
+                                            {{ ui.switch("accSamplingProfile === 'model_settings'", "accSamplingProfile = accSamplingProfile === 'model_settings' ? 'deterministic' : 'model_settings'", id_attr='acc-bench-sampling', aria_labelledby='acc-bench-sampling-label') }}
                                             <span class="text-sm text-neutral-600" x-text="accSamplingProfile === 'model_settings' ? window.t('acc_bench.config.sampling_model') : window.t('acc_bench.config.sampling_deterministic')"></span>
                                         </div>
                                         <p class="text-xs text-neutral-400 mt-1.5">{{ t('acc_bench.config.sampling_hint') }}</p>
@@ -296,7 +272,12 @@
                                 </div>
                             </div>
                             <!-- Per-question progress bar -->
-                            <div class="w-full bg-neutral-100 rounded-full h-2 overflow-hidden">
+                            <div class="w-full bg-neutral-100 rounded-full h-2 overflow-hidden"
+                                 role="progressbar"
+                                 aria-valuemin="0"
+                                 aria-valuemax="100"
+                                 :aria-valuenow="Math.round(accProgress?.bench_total ? (accProgress.bench_current / accProgress.bench_total * 100) : 0)"
+                                 aria-label="{{ t('acc_bench.progress.aria_label') }}">
                                 <div class="h-full bg-neutral-900 rounded-full transition-all duration-500"
                                      :style="'width: ' + (accProgress?.bench_total ? (accProgress.bench_current / accProgress.bench_total * 100) : 0) + '%'"></div>
                             </div>
@@ -309,12 +290,12 @@
                     </div>
 
                     <!-- Error -->
-                    <div x-show="accError" x-cloak class="bg-red-50 border border-red-200 rounded-2xl px-6 py-4 mb-6">
+                    {% call ui.status_banner('accError', kind='alert', cls='bg-red-50 border border-red-200 rounded-2xl px-6 py-4 mb-6') %}
                         <div class="flex items-center gap-2 text-red-700">
                             <i data-lucide="alert-circle" class="w-4 h-4 flex-shrink-0"></i>
                             <span class="text-sm font-medium" x-text="accError"></span>
                         </div>
-                    </div>
+                    {% endcall %}
 
                     <!-- Results Header with Clear Button -->
                     <div x-show="accAllResults.length > 0" x-cloak class="flex items-center justify-between mb-4">

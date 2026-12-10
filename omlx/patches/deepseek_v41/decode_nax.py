@@ -25,9 +25,9 @@ from functools import cache
 
 import mlx.core as mx
 
-from omlx.custom_kernels.nax import is_nax_available
 from omlx.custom_kernels.nax_skinny_qmm import split as _nax_split
 from omlx.custom_kernels.nax_tiles import NAX_TILE_HEADER
+from omlx.patches._shared_metal import nax_available
 
 from .packed_attention import _READ
 
@@ -93,7 +93,7 @@ inline void fp8_decode4(uint p, thread float* v) {
 
 def nax_enabled():
     """Whether M5+ NAX tensor-unit decode kernels are available on this GPU."""
-    return mx.default_device() == mx.gpu and is_nax_available()
+    return mx.default_device() == mx.gpu and nax_available()
 
 
 def format_tag(formats):

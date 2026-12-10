@@ -22,8 +22,9 @@ import signal
 import stat
 import subprocess
 import sys
+import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import asdict, is_dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -104,7 +105,7 @@ from ..model_settings import (
     oq_a8_model_supported,
     validate_kv_compression_settings,
 )
-from ..oqh.format import is_oqh_checkpoint
+from ..oqh.format import is_oqh_checkpoint, is_oqh_config
 from ..patches.deepseek_v4.chat_template_v4 import REASONING_EFFORT_PROMPTS
 from ..patches.deepseek_v41.encoding import REASONING_EFFORT_MAPPINGS
 from ..patches.inkling2 import INKLING2_MODEL_TYPES
@@ -121,11 +122,13 @@ from ..settings import (
     SPLASH_ACTIVATIONS,
     SPLASH_KV_FORMATS,
     SPLASH_MAX_CONCURRENT_REQUESTS,
+    SUPPORTED_UI_LANGUAGES,
     ConcurrentPriority,
     SubKeyEntry,
     burst_decode_env,
 )
 from ..utils import gpu_power
+from ._path_confinement import resolve_confined_model_path
 from ..utils.fatal import is_command_buffer_error
 from ..utils.hardware import (
     compute_owner_hash,
@@ -814,6 +817,7 @@ class GlobalSettingsRequest(BaseModel):
     log_level: str | None = None
     server_aliases: list[str] | None = None
     sse_keepalive_mode: str | None = None
+    json_keepalive_mode: str | None = None
     auto_start_on_launch: bool | None = None
     burst_decode_mode: str | None = None  # "off" / "light" / "balanced" / "aggressive"
     preserve_mid_system_cache: bool | None = None
@@ -1084,8 +1088,86 @@ _PAROQUANT_REASON = "Not supported on paroquant models yet (compatibility not ve
 
 _OQH_PREFILL_REASON = "A8 and ANE prefill do not read oQh weights."
 
+_CONFIG_UNSET = object()
+_MODEL_COMPAT_CACHE_MAXSIZE = 256
+_MODEL_COMPAT_CACHE_LOCK = threading.Lock()
+_MODEL_COMPAT_CACHE: OrderedDict[tuple, dict[str, Any]] = OrderedDict()
 
-def _paroquant_compat_for_model(model_info: dict) -> tuple[bool, str]:
+
+def _clear_model_compat_cache() -> None:
+    """Clear cached per-model compatibility checks (for unit tests)."""
+    with _MODEL_COMPAT_CACHE_LOCK:
+        _MODEL_COMPAT_CACHE.clear()
+
+
+def _load_model_config_once(model_path: str) -> tuple[dict | None, str | None]:
+    """Read and parse ``config.json`` once, returning ``(config_dict, error)``."""
+    if not model_path:
+        return None, "model_path missing"
+    cfg_path = Path(model_path) / "config.json"
+    if not cfg_path.exists():
+        return None, "config.json not found"
+    try:
+        cfg = json.loads(cfg_path.read_text())
+    except Exception as e:
+        return None, f"failed to read config: {e}"
+    if not isinstance(cfg, dict):
+        return None, "failed to read config: config.json is not a JSON object"
+    return cfg, None
+
+
+def _model_compat_signature(model_path: str) -> tuple:
+    """Fast stat signature for cache invalidation when config or shards change."""
+    if not model_path:
+        return ()
+    entries: list[tuple[str, int, int]] = []
+    subdirs: list[tuple[str, str]] = []
+    try:
+        with os.scandir(model_path) as it:
+            for entry in it:
+                name = entry.name
+                if (
+                    name
+                    in (
+                        "config.json",
+                        "model.safetensors.index.json",
+                        "dspark",
+                        "mtp",
+                    )
+                    or name.endswith(".safetensors")
+                    or name.endswith(".mtplx")
+                ):
+                    try:
+                        st = entry.stat()
+                    except OSError:
+                        continue
+                    entries.append((name, st.st_mtime_ns, st.st_size))
+                    if name in ("mtp", "dspark"):
+                        subdirs.append((name, entry.path))
+    except OSError:
+        return ()
+    for subdir_name, subdir_path in subdirs:
+        try:
+            with os.scandir(subdir_path) as it:
+                for sub_entry in it:
+                    try:
+                        if not sub_entry.is_file():
+                            continue
+                        st = sub_entry.stat()
+                    except OSError:
+                        continue
+                    entries.append(
+                        (f"{subdir_name}/{sub_entry.name}", st.st_mtime_ns, st.st_size)
+                    )
+        except OSError:
+            continue
+    entries.sort()
+    return tuple(entries)
+
+
+def _paroquant_compat_for_model(
+    model_info: dict, *, parsed_config: Any = _CONFIG_UNSET
+) -> tuple[bool, str]:
     """Detect whether a model is paroquant-quantized.
 
     Returns ``(is_paroquant, reason)``. ``is_paroquant`` is True iff
@@ -1093,19 +1175,21 @@ def _paroquant_compat_for_model(model_info: dict) -> tuple[bool, str]:
     Reason is the user-facing string surfaced as a tooltip/banner on the
     admin model settings modal when paroquant gates an experimental toggle.
     """
-    import json
-    from pathlib import Path
-
-    model_path = model_info.get("model_path") or ""
-    if not model_path:
-        return False, ""
-    cfg_path = Path(model_path) / "config.json"
-    if not cfg_path.exists():
-        return False, ""
-    try:
-        cfg = json.loads(cfg_path.read_text())
-    except Exception:
-        return False, ""
+    if parsed_config is _CONFIG_UNSET:
+        model_path = model_info.get("model_path") or ""
+        if not model_path:
+            return False, ""
+        cfg_path = Path(model_path) / "config.json"
+        if not cfg_path.exists():
+            return False, ""
+        try:
+            cfg = json.loads(cfg_path.read_text())
+        except Exception:
+            return False, ""
+    else:
+        if not isinstance(parsed_config, dict):
+            return False, ""
+        cfg = parsed_config
     qcfg = cfg.get("quantization_config") or {}
     method = (qcfg.get("quant_method") or "").lower()
     if method == "paroquant":
@@ -1117,38 +1201,75 @@ def _paroquant_compat_for_model(model_info: dict) -> tuple[bool, str]:
 _PAROQUANT_DFLASH_MODEL_TYPES = {"qwen3", "qwen3_moe", "qwen3_5", "qwen3_5_moe"}
 
 
-def _dflash_compat_for_model(model_info: dict) -> tuple[bool, str]:
+def _dflash_compat_for_model(
+    model_info: dict,
+    *,
+    parsed_config: Any = _CONFIG_UNSET,
+    paroquant_compat: tuple[bool, str] | None = None,
+) -> tuple[bool, str]:
     """Resolve dflash compatibility for an engine_pool model dict."""
     model_type = model_info.get("config_model_type")
-    is_paro, paro_reason = _paroquant_compat_for_model(model_info)
+    if paroquant_compat is None:
+        if (
+            parsed_config is not _CONFIG_UNSET
+            and _paroquant_compat_for_model is _ORIG_PAROQUANT_COMPAT
+        ):
+            is_paro, paro_reason = _paroquant_compat_for_model(
+                model_info, parsed_config=parsed_config
+            )
+        else:
+            is_paro, paro_reason = _paroquant_compat_for_model(model_info)
+    else:
+        is_paro, paro_reason = paroquant_compat
     if is_paro and model_type not in _PAROQUANT_DFLASH_MODEL_TYPES:
         return False, paro_reason
     return dflash_compatibility(model_type, model_info.get("engine_type"))
 
 
-def _external_engines_for_model(engine_pool, model_info: dict, settings) -> list[dict]:
+def _external_engines_for_model(
+    engine_pool,
+    model_info: dict,
+    settings,
+    *,
+    parsed_config: dict | None = None,
+) -> list[dict]:
     """Each external engine and whether it can serve this model."""
     engine_type = model_info.get("engine_type")
     if engine_type not in TRANSFORMERS_ENGINE_TYPES or model_info.get("is_helper"):
         return []
     global_settings = _get_global_settings()
-    reason = transformers_engine_problem(
-        engine_type,
-        bool(
-            global_settings
-            and global_settings.integrations.transformers_engine_enabled
-        ),
-        model_info["model_path"],
+    enabled = bool(
+        global_settings and global_settings.integrations.transformers_engine_enabled
     )
+    if (
+        parsed_config is not None
+        and transformers_engine_problem is _ORIG_TRANSFORMERS_ENGINE_PROBLEM
+    ):
+        reason = transformers_engine_problem(
+            engine_type, enabled, model_info["model_path"], parsed_config=parsed_config
+        )
+    else:
+        reason = transformers_engine_problem(
+            engine_type, enabled, model_info["model_path"]
+        )
+    if reason:
+        note = ""
+    elif (
+        parsed_config is not None
+        and transformers_engine_note is _ORIG_TRANSFORMERS_ENGINE_NOTE
+    ):
+        note = transformers_engine_note(
+            model_info["model_path"], parsed_config=parsed_config
+        )
+    else:
+        note = transformers_engine_note(model_info["model_path"])
     engines = [
         {
             "id": TRANSFORMERS_ENGINE,
             "label": "Transformers",
             "compatible": not reason,
             "reason": reason,
-            "note": (
-                "" if reason else transformers_engine_note(model_info["model_path"])
-            ),
+            "note": note,
             "draft_repo": None,
         }
     ]
@@ -1266,7 +1387,12 @@ _MTP_EXTERNAL_ENGINE_REASON = (
 
 
 def _mtp_compat_for_model(
-    model_info: dict, external_engine: str | None = None
+    model_info: dict,
+    external_engine: str | None = None,
+    *,
+    parsed_config: Any = _CONFIG_UNSET,
+    config_error: str | None = None,
+    paroquant_compat: tuple[bool, str] | None = None,
 ) -> tuple[bool, str]:
     """Mirror of ``_dflash_compat_for_model`` for the native MTP toggle.
 
@@ -1286,9 +1412,6 @@ def _mtp_compat_for_model(
     which accepts only embedded ``mtp.*`` tensors. Default mlx-lm converters
     strip ``mtp.*``; PR 990 ships a separate path that keeps them.
     """
-    import json
-    from pathlib import Path
-
     from ..utils.model_loading import (
         _checkpoint_has_mtp_weights,
         _has_mtp_heads,
@@ -1298,20 +1421,38 @@ def _mtp_compat_for_model(
     if external_engine:
         return False, _MTP_EXTERNAL_ENGINE_REASON
 
-    is_paro, paro_reason = _paroquant_compat_for_model(model_info)
+    if paroquant_compat is None:
+        if (
+            parsed_config is not _CONFIG_UNSET
+            and _paroquant_compat_for_model is _ORIG_PAROQUANT_COMPAT
+        ):
+            is_paro, paro_reason = _paroquant_compat_for_model(
+                model_info, parsed_config=parsed_config
+            )
+        else:
+            is_paro, paro_reason = _paroquant_compat_for_model(model_info)
+    else:
+        is_paro, paro_reason = paroquant_compat
     if is_paro:
         return False, paro_reason
 
     model_path = model_info.get("model_path") or ""
-    if not model_path:
-        return False, "model_path missing"
-    cfg_path = Path(model_path) / "config.json"
-    if not cfg_path.exists():
-        return False, "config.json not found"
-    try:
-        cfg = json.loads(cfg_path.read_text())
-    except Exception as e:
-        return False, f"failed to read config: {e}"
+    if parsed_config is _CONFIG_UNSET:
+        if not model_path:
+            return False, "model_path missing"
+        cfg_path = Path(model_path) / "config.json"
+        if not cfg_path.exists():
+            return False, "config.json not found"
+        try:
+            cfg = json.loads(cfg_path.read_text())
+        except Exception as e:
+            return False, f"failed to read config: {e}"
+    else:
+        if config_error:
+            return False, config_error
+        if not isinstance(parsed_config, dict):
+            return False, "config.json not found"
+        cfg = parsed_config
     model_type = cfg.get("model_type")
     if model_type in ("minimax_m3", "minimax_m3_vl"):
         # MiniMax M3.1 ships its DSpark draft in a dspark/ folder instead of
@@ -1365,6 +1506,234 @@ def _mtp_compat_for_model(
             "converter that preserves MTP weights."
         )
     return True, ""
+
+
+_ORIG_PAROQUANT_COMPAT = _paroquant_compat_for_model
+_ORIG_DFLASH_COMPAT = _dflash_compat_for_model
+_ORIG_MTP_COMPAT = _mtp_compat_for_model
+_ORIG_MOE_OFFLOAD_COMPAT = moe_offload_compatibility
+_ORIG_CHECKPOINT_HAS_BF16_LEAVES = checkpoint_has_bf16_leaves
+_ORIG_TRANSFORMERS_ENGINE_PROBLEM = transformers_engine_problem
+_ORIG_TRANSFORMERS_ENGINE_NOTE = transformers_engine_note
+
+
+def _inspect_model_compat(
+    model_info: dict,
+    external_engine: str | None,
+    fp16_recast_gpu: bool,
+) -> dict[str, Any]:
+    """Compute per-model compatibility flags with config sharing and mtime caching."""
+    from ..patches import moe_offload_compat as moe_offload_mod
+
+    model_path = model_info.get("model_path") or ""
+    moe_fn = moe_offload_mod.moe_offload_compatibility
+    unpatched = (
+        _paroquant_compat_for_model is _ORIG_PAROQUANT_COMPAT
+        and _dflash_compat_for_model is _ORIG_DFLASH_COMPAT
+        and _mtp_compat_for_model is _ORIG_MTP_COMPAT
+        and moe_fn is _ORIG_MOE_OFFLOAD_COMPAT
+        and checkpoint_has_bf16_leaves is _ORIG_CHECKPOINT_HAS_BF16_LEAVES
+    )
+
+    if unpatched:
+        sig = _model_compat_signature(model_path)
+        cache_key = (
+            model_path,
+            model_info.get("config_model_type"),
+            model_info.get("engine_type"),
+            external_engine,
+            fp16_recast_gpu,
+            sig,
+        )
+        with _MODEL_COMPAT_CACHE_LOCK:
+            cached = _MODEL_COMPAT_CACHE.get(cache_key)
+            if cached is not None:
+                _MODEL_COMPAT_CACHE.move_to_end(cache_key)
+                return cached
+
+        parsed_config, config_error = _load_model_config_once(model_path)
+        is_paroquant, paroquant_reason = _paroquant_compat_for_model(
+            model_info, parsed_config=parsed_config
+        )
+        compat_ok, compat_reason = _dflash_compat_for_model(
+            model_info,
+            parsed_config=parsed_config,
+            paroquant_compat=(is_paroquant, paroquant_reason),
+        )
+        mtp_compat_ok, mtp_compat_reason = _mtp_compat_for_model(
+            model_info,
+            external_engine=external_engine,
+            parsed_config=parsed_config,
+            config_error=config_error,
+            paroquant_compat=(is_paroquant, paroquant_reason),
+        )
+        if parsed_config is not None:
+            moe_offload_supported, _ = moe_fn(
+                model_path, parsed_config=parsed_config
+            )
+        else:
+            moe_offload_supported = False
+        activation_fp16_supported = fp16_recast_gpu and checkpoint_has_bf16_leaves(
+            model_path
+        )
+        is_oqh = isinstance(parsed_config, dict) and is_oqh_config(parsed_config)
+        result = {
+            "is_paroquant": is_paroquant,
+            "paroquant_reason": paroquant_reason,
+            "compat_ok": compat_ok,
+            "compat_reason": compat_reason,
+            "mtp_compat_ok": mtp_compat_ok,
+            "mtp_compat_reason": mtp_compat_reason,
+            "moe_offload_supported": moe_offload_supported,
+            "activation_fp16_supported": activation_fp16_supported,
+            "is_oqh": is_oqh,
+            "parsed_config": parsed_config,
+        }
+        with _MODEL_COMPAT_CACHE_LOCK:
+            _MODEL_COMPAT_CACHE[cache_key] = result
+            _MODEL_COMPAT_CACHE.move_to_end(cache_key)
+            while len(_MODEL_COMPAT_CACHE) > _MODEL_COMPAT_CACHE_MAXSIZE:
+                _MODEL_COMPAT_CACHE.popitem(last=False)
+        return result
+
+    is_paroquant, paroquant_reason = _paroquant_compat_for_model(model_info)
+    compat_ok, compat_reason = _dflash_compat_for_model(model_info)
+    mtp_compat_ok, mtp_compat_reason = _mtp_compat_for_model(
+        model_info, external_engine=external_engine
+    )
+    moe_offload_supported, _ = moe_fn(model_path)
+    activation_fp16_supported = fp16_recast_gpu and checkpoint_has_bf16_leaves(
+        model_path
+    )
+    is_oqh = is_oqh_checkpoint(model_path)
+    return {
+        "is_paroquant": is_paroquant,
+        "paroquant_reason": paroquant_reason,
+        "compat_ok": compat_ok,
+        "compat_reason": compat_reason,
+        "mtp_compat_ok": mtp_compat_ok,
+        "mtp_compat_reason": mtp_compat_reason,
+        "moe_offload_supported": moe_offload_supported,
+        "activation_fp16_supported": activation_fp16_supported,
+        "is_oqh": is_oqh,
+    }
+
+
+def _inspect_models_disk_batch(
+    models_status: list[dict],
+    all_settings: dict,
+    engine_pool,
+    residency_ceiling: int,
+    fp16_recast_gpu: bool,
+) -> list[dict[str, Any]]:
+    """Run all per-model disk and compatibility checks off the event loop."""
+    results: list[dict[str, Any]] = []
+    for model_info in models_status:
+        model_id = model_info["id"]
+        settings = all_settings.get(model_id)
+        compat = _inspect_model_compat(
+            model_info,
+            getattr(settings, "external_engine", None),
+            fp16_recast_gpu,
+        )
+        external_engines = _external_engines_for_model(
+            engine_pool,
+            model_info,
+            settings,
+            parsed_config=compat.get("parsed_config"),
+        )
+
+        qwen4_ple_ssd_offload_supported = False
+        qwen4_ple_ssd_offload_forced = False
+        qwen4_resident_bytes = 0
+        qwen4_mmap_bytes = 0
+        if is_qwen4_exp_model_type(model_info.get("config_model_type")):
+            from ..patches.mlx_vlm_qwen4_exp_compat.residency import (
+                qwen4_exp_residency_estimate,
+            )
+
+            (
+                qwen4_ple_ssd_offload_supported,
+                qwen4_ple_ssd_offload_forced,
+                qwen4_resident_bytes,
+                qwen4_mmap_bytes,
+            ) = _inspect_offload_residency(
+                model_id,
+                model_info.get("model_path", ""),
+                engine_pool,
+                settings,
+                residency_ceiling,
+                qwen4_exp_residency_estimate,
+                "_qwen4_ple_offload_status",
+                "Qwen4-Exp PLE",
+            )
+
+        hy4_engram_ssd_offload_supported = False
+        if model_info.get("config_model_type") == "hy_v4_flash":
+            from ..patches.hy_v4.engram_ssd import plan_engram_ssd
+
+            try:
+                plan_engram_ssd(model_info["model_path"])
+                hy4_engram_ssd_offload_supported = True
+            except (KeyError, OSError, TypeError, ValueError):
+                logger.debug("Could not inspect Hy4 Engram tables for %s", model_id)
+
+        deepseek_v41_engram_ssd_offload_supported = False
+        deepseek_v41_engram_ssd_offload_forced = False
+        v41_resident_bytes = 0
+        v41_mmap_bytes = 0
+        if (model_info.get("config_model_type") or "").replace(
+            "-", "_"
+        ).lower() == "deepseek_v41":
+            from ..patches.deepseek_v41.residency import (
+                deepseek_v41_residency_estimate,
+            )
+
+            (
+                deepseek_v41_engram_ssd_offload_supported,
+                deepseek_v41_engram_ssd_offload_forced,
+                v41_resident_bytes,
+                v41_mmap_bytes,
+            ) = _inspect_offload_residency(
+                model_id,
+                model_info.get("model_path", ""),
+                engine_pool,
+                settings,
+                residency_ceiling,
+                deepseek_v41_residency_estimate,
+                "_deepseek_v41_engram_offload_status",
+                "DeepSeek V4.1 Engram",
+            )
+
+        prefill_helper_supported = (
+            stage_adapter_for(
+                model_info.get("config_model_type"),
+                model_info.get("engine_type"),
+                model_info.get("model_path"),
+            )
+            is not None
+        )
+        results.append(
+            {
+                **compat,
+                "external_engines": external_engines,
+                "qwen4_ple_ssd_offload_supported": qwen4_ple_ssd_offload_supported,
+                "qwen4_ple_ssd_offload_forced": qwen4_ple_ssd_offload_forced,
+                "qwen4_resident_bytes": qwen4_resident_bytes,
+                "qwen4_mmap_bytes": qwen4_mmap_bytes,
+                "hy4_engram_ssd_offload_supported": hy4_engram_ssd_offload_supported,
+                "deepseek_v41_engram_ssd_offload_supported": (
+                    deepseek_v41_engram_ssd_offload_supported
+                ),
+                "deepseek_v41_engram_ssd_offload_forced": (
+                    deepseek_v41_engram_ssd_offload_forced
+                ),
+                "v41_resident_bytes": v41_resident_bytes,
+                "v41_mmap_bytes": v41_mmap_bytes,
+                "prefill_helper_supported": prefill_helper_supported,
+            }
+        )
+    return results
 
 
 def _apply_log_level_runtime(level: str) -> None:
@@ -1858,7 +2227,7 @@ def configured_ui_language() -> str:
     """Return the dashboard language, or English when settings are unavailable."""
     try:
         settings = _get_global_settings() if _get_global_settings else None
-        if settings:
+        if settings and settings.ui.language in SUPPORTED_UI_LANGUAGES:
             return settings.ui.language
     except Exception:
         pass
@@ -2451,14 +2820,20 @@ def _prefill_helper_status(model_id: str) -> dict | None:
     return prefill_helper_status(entry) if entry is not None else None
 
 
-def _model_options(model_info: dict, settings) -> dict:
+def _model_options(
+    model_info: dict, settings, *, is_oqh: bool | None = None
+) -> dict:
     """Describe model controls once for the web and native settings clients."""
     model_type = (model_info.get("config_model_type") or "").lower().replace("-", "_")
     is_k2 = model_type == "k2_horizon"
     thinking_modes = ["auto", "on_limit"] if is_k2 else [
         "auto", "on_unlimit", "on_limit", "off"
     ]
-    oqh = is_oqh_checkpoint(model_info.get("model_path") or "")
+    oqh = (
+        is_oqh
+        if is_oqh is not None
+        else is_oqh_checkpoint(model_info.get("model_path") or "")
+    )
     ane_backend = (
         None if model_info.get("is_helper") or oqh else ane_prefill_backend(model_type)
     )
@@ -2615,86 +2990,17 @@ async def list_models(is_admin: bool = Depends(require_admin)):
     models = []
     # M1/M2 GPUs (families 13/14) have no native bf16 ALU path.
     fp16_recast_gpu = get_apple_gpu_generation() in (13, 14)
-    for model_info in models_status:
+    inspected = await asyncio.to_thread(
+        _inspect_models_disk_batch,
+        models_status,
+        all_settings,
+        engine_pool,
+        residency_ceiling,
+        fp16_recast_gpu,
+    )
+    for model_info, probe in zip(models_status, inspected):
         model_id = model_info["id"]
         settings = all_settings.get(model_id)
-
-        is_paroquant, paroquant_reason = _paroquant_compat_for_model(model_info)
-        compat_ok, compat_reason = _dflash_compat_for_model(model_info)
-        mtp_compat_ok, mtp_compat_reason = _mtp_compat_for_model(
-            model_info, external_engine=getattr(settings, "external_engine", None)
-        )
-        external_engines = _external_engines_for_model(
-            engine_pool, model_info, settings
-        )
-        from ..patches.moe_offload_compat import moe_offload_compatibility
-
-        moe_offload_supported, _ = moe_offload_compatibility(
-            model_info.get("model_path") or ""
-        )
-        activation_fp16_supported = fp16_recast_gpu and checkpoint_has_bf16_leaves(
-            model_info.get("model_path") or ""
-        )
-        qwen4_ple_ssd_offload_supported = False
-        qwen4_ple_ssd_offload_forced = False
-        qwen4_resident_bytes = 0
-        qwen4_mmap_bytes = 0
-        if is_qwen4_exp_model_type(model_info.get("config_model_type")):
-            from ..patches.mlx_vlm_qwen4_exp_compat.residency import (
-                qwen4_exp_residency_estimate,
-            )
-
-            (
-                qwen4_ple_ssd_offload_supported,
-                qwen4_ple_ssd_offload_forced,
-                qwen4_resident_bytes,
-                qwen4_mmap_bytes,
-            ) = _inspect_offload_residency(
-                model_id,
-                model_info.get("model_path", ""),
-                engine_pool,
-                settings,
-                residency_ceiling,
-                qwen4_exp_residency_estimate,
-                "_qwen4_ple_offload_status",
-                "Qwen4-Exp PLE",
-            )
-
-        hy4_engram_ssd_offload_supported = False
-        if model_info.get("config_model_type") == "hy_v4_flash":
-            from ..patches.hy_v4.engram_ssd import plan_engram_ssd
-
-            try:
-                plan_engram_ssd(model_info["model_path"])
-                hy4_engram_ssd_offload_supported = True
-            except (KeyError, OSError, TypeError, ValueError):
-                logger.debug("Could not inspect Hy4 Engram tables for %s", model_id)
-        deepseek_v41_engram_ssd_offload_supported = False
-        deepseek_v41_engram_ssd_offload_forced = False
-        v41_resident_bytes = 0
-        v41_mmap_bytes = 0
-        if (model_info.get("config_model_type") or "").replace(
-            "-", "_"
-        ).lower() == "deepseek_v41":
-            from ..patches.deepseek_v41.residency import (
-                deepseek_v41_residency_estimate,
-            )
-
-            (
-                deepseek_v41_engram_ssd_offload_supported,
-                deepseek_v41_engram_ssd_offload_forced,
-                v41_resident_bytes,
-                v41_mmap_bytes,
-            ) = _inspect_offload_residency(
-                model_id,
-                model_info.get("model_path", ""),
-                engine_pool,
-                settings,
-                residency_ceiling,
-                deepseek_v41_residency_estimate,
-                "_deepseek_v41_engram_offload_status",
-                "DeepSeek V4.1 Engram",
-            )
 
         model_data = {
             "id": model_id,
@@ -2738,38 +3044,39 @@ async def list_models(is_admin: bool = Depends(require_admin)):
             "distributed": model_info.get("distributed", False),
             "cluster": model_info.get("cluster"),
             "last_access": model_info.get("last_access"),
-            "external_engines": external_engines,
-            "dflash_compatible": compat_ok,
-            "dflash_compatibility_reason": compat_reason,
-            "mtp_compatible": mtp_compat_ok,
-            "mtp_compatibility_reason": mtp_compat_reason,
-            "moe_expert_offload_supported": moe_offload_supported,
+            "external_engines": probe["external_engines"],
+            "dflash_compatible": probe["compat_ok"],
+            "dflash_compatibility_reason": probe["compat_reason"],
+            "mtp_compatible": probe["mtp_compat_ok"],
+            "mtp_compatibility_reason": probe["mtp_compat_reason"],
+            "moe_expert_offload_supported": probe["moe_offload_supported"],
             "moe_offload_allows_mtp": (
                 (model_info.get("config_model_type") or "").replace("-", "_").lower()
                 in MOE_OFFLOAD_MTP_MODEL_TYPES
             ),
-            "qwen4_ple_ssd_offload_supported": qwen4_ple_ssd_offload_supported,
-            "qwen4_ple_ssd_offload_forced": qwen4_ple_ssd_offload_forced,
-            "qwen4_ple_resident_bytes": qwen4_resident_bytes,
-            "qwen4_ple_mmap_bytes": qwen4_mmap_bytes,
-            "deepseek_v41_engram_ssd_offload_supported": deepseek_v41_engram_ssd_offload_supported,
-            "deepseek_v41_engram_ssd_offload_forced": deepseek_v41_engram_ssd_offload_forced,
-            "deepseek_v41_engram_resident_bytes": v41_resident_bytes,
-            "deepseek_v41_engram_mmap_bytes": v41_mmap_bytes,
-            "hy4_engram_ssd_offload_supported": hy4_engram_ssd_offload_supported,
-            "is_paroquant": is_paroquant,
-            "paroquant_reason": paroquant_reason,
-            "activation_fp16_supported": activation_fp16_supported,
-            "prefill_helper_supported": stage_adapter_for(
-                model_info.get("config_model_type"),
-                model_info.get("engine_type"),
-                model_info.get("model_path"),
-            )
-            is not None,
+            "qwen4_ple_ssd_offload_supported": probe["qwen4_ple_ssd_offload_supported"],
+            "qwen4_ple_ssd_offload_forced": probe["qwen4_ple_ssd_offload_forced"],
+            "qwen4_ple_resident_bytes": probe["qwen4_resident_bytes"],
+            "qwen4_ple_mmap_bytes": probe["qwen4_mmap_bytes"],
+            "deepseek_v41_engram_ssd_offload_supported": probe[
+                "deepseek_v41_engram_ssd_offload_supported"
+            ],
+            "deepseek_v41_engram_ssd_offload_forced": probe[
+                "deepseek_v41_engram_ssd_offload_forced"
+            ],
+            "deepseek_v41_engram_resident_bytes": probe["v41_resident_bytes"],
+            "deepseek_v41_engram_mmap_bytes": probe["v41_mmap_bytes"],
+            "hy4_engram_ssd_offload_supported": probe[
+                "hy4_engram_ssd_offload_supported"
+            ],
+            "is_paroquant": probe["is_paroquant"],
+            "paroquant_reason": probe["paroquant_reason"],
+            "activation_fp16_supported": probe["activation_fp16_supported"],
+            "prefill_helper_supported": probe["prefill_helper_supported"],
             "prefill_helper": _prefill_helper_status(model_id),
         }
 
-        model_data.update(_model_options(model_data, settings))
+        model_data.update(_model_options(model_data, settings, is_oqh=probe["is_oqh"]))
 
         # Add settings if available
         if settings:
@@ -3624,7 +3931,7 @@ async def update_model_settings(
 
     _sync_active_profile(settings_manager, model_id, current_settings)
 
-    settings_manager.set_settings(model_id, current_settings)
+    await asyncio.to_thread(settings_manager.set_settings, model_id, current_settings)
     _release_unused_helper(settings_manager, dropped_helper)
     helper_fields = {"prefill_helper_node_id", "prefill_helper_layers"}
     if not _oq_a8_kernels_available():
@@ -4037,7 +4344,7 @@ async def apply_model_profile(
         raise HTTPException(status_code=404, detail=f"Profile not found: {name}")
     if is_diffusion_model:
         _sanitize_diffusion_model_settings(applied)
-        mgr.set_settings(model_id, applied)
+        await asyncio.to_thread(mgr.set_settings, model_id, applied)
     return {"model_id": model_id, "settings": applied.to_dict()}
 
 
@@ -4305,7 +4612,7 @@ async def _apply_settings_snapshot(
         settings.display_name = None
         settings.description = None
         settings.active_profile_name = None
-        mgr.set_settings(model_id, settings)
+        await asyncio.to_thread(mgr.set_settings, model_id, settings)
         result["settings"] = settings.to_dict()
     saved = result["settings"]
     applied = {
@@ -4394,7 +4701,7 @@ async def list_optimal_candidates(
     picks one to apply.
     """
     _require_model(model_id)
-    device = _local_device_info()
+    device = await asyncio.to_thread(_local_device_info)
     chip_name = device["chip_name"]
     chip_variant = device["chip_variant"] or ""
     model_name = _upload_model_name(model_id)
@@ -4967,12 +5274,13 @@ def _global_settings_response(global_settings):
     server_dict = _copy_attrs(
         global_settings.server,
         (
-            "host", "port", "log_level", "sse_keepalive_mode",
+            "host", "port", "log_level", "sse_keepalive_mode", "json_keepalive_mode",
             "auto_start_on_launch", "burst_decode_mode", "max_audio_upload_size",
             "preserve_mid_system_cache", "gpu_keep_warm_interval",
             "gpu_keep_warm_idle_window", "distributed_inference_enabled",
         ),
         defaults={
+            "json_keepalive_mode": "off",
             "preserve_mid_system_cache": True,
             "gpu_keep_warm_interval": 0.5,
             "gpu_keep_warm_idle_window": 300.0,
@@ -5395,6 +5703,18 @@ async def update_global_settings(
             ),
         )
 
+    if (
+        request.ui_language is not None
+        and request.ui_language not in SUPPORTED_UI_LANGUAGES
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Invalid ui_language: {request.ui_language!r} "
+                f"(must be one of {sorted(SUPPORTED_UI_LANGUAGES)})"
+            ),
+        )
+
     runtime_applied: list[str] = []
     sent = request.model_fields_set
     pending_embedding_batch_size: int | None = None
@@ -5433,6 +5753,16 @@ async def update_global_settings(
             )
         global_settings.server.sse_keepalive_mode = request.sse_keepalive_mode
         runtime_applied.append("sse_keepalive_mode")
+    if request.json_keepalive_mode is not None:
+        valid_json_modes = {"off", "space"}
+        if request.json_keepalive_mode not in valid_json_modes:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid json_keepalive_mode: {request.json_keepalive_mode} "
+                f"(must be one of {sorted(valid_json_modes)})",
+            )
+        global_settings.server.json_keepalive_mode = request.json_keepalive_mode
+        runtime_applied.append("json_keepalive_mode")
     if request.burst_decode_mode is not None:
         if request.burst_decode_mode not in BURST_DECODE_MODES:
             raise HTTPException(
@@ -6309,6 +6639,17 @@ async def get_logs(
 # =============================================================================
 
 
+_ENGINE_INFO_CACHE_LOCK = threading.Lock()
+_ENGINE_INFO_CACHE: Optional[dict[str, dict[str, Any]]] = None
+
+
+def _clear_engine_info_cache() -> None:
+    """Clear cached package metadata (for unit tests)."""
+    global _ENGINE_INFO_CACHE
+    with _ENGINE_INFO_CACHE_LOCK:
+        _ENGINE_INFO_CACHE = None
+
+
 def _get_engine_info() -> dict:
     """Get commit SHA and GitHub URL for engine packages.
 
@@ -6317,6 +6658,11 @@ def _get_engine_info() -> dict:
     2. _engine_commits.json (generated by build.py for app bundle)
     3. Parse pyproject.toml at runtime (dev environment)
     """
+    global _ENGINE_INFO_CACHE
+    with _ENGINE_INFO_CACHE_LOCK:
+        if _ENGINE_INFO_CACHE is not None:
+            return {k: dict(v) for k, v in _ENGINE_INFO_CACHE.items()}
+
     import importlib.metadata
 
     engines = {}
@@ -6349,6 +6695,8 @@ def _get_engine_info() -> dict:
             pass
         engines[pkg_name] = info
 
+    with _ENGINE_INFO_CACHE_LOCK:
+        _ENGINE_INFO_CACHE = {k: dict(v) for k, v in engines.items()}
     return engines
 
 
@@ -6903,10 +7251,12 @@ async def get_server_stats(
 
     # Build active_models data for the dashboard card.
     active_models_data = _build_active_models_data()
-    runtime_cache_data = _build_runtime_cache_observability(
+    runtime_cache_data = await asyncio.to_thread(
+        _build_runtime_cache_observability,
         global_settings,
         model_filter=model,
     )
+    engines = await asyncio.to_thread(_get_engine_info)
 
     return {
         **snapshot,
@@ -6915,7 +7265,7 @@ async def get_server_stats(
         "port": port,
         "api_key_set": api_key_set,
         "cli_prefix": get_cli_prefix(),
-        "engines": _get_engine_info(),
+        "engines": engines,
         "custom_kernels": native_kernel_health(),
         "active_models": active_models_data,
         "runtime_cache": runtime_cache_data,
@@ -7354,6 +7704,47 @@ async def _clear_distributed_prompt_caches(
     return count, ranks, failures, local_records
 
 
+def _clear_ssd_cache_disk_files(cache_dir: Path) -> int:
+    """Remove leftover SSD cache safetensors and offline GDN sidecars."""
+    deleted = 0
+    if not cache_dir.exists():
+        return deleted
+    try:
+        for subdir in "0123456789abcdef":
+            subdir_path = cache_dir / subdir
+            if not subdir_path.exists():
+                continue
+            for f in subdir_path.glob("*.safetensors"):
+                try:
+                    f.unlink()
+                    deleted += 1
+                except OSError:
+                    pass
+        sidecar_count, _ = _scan_offline_gdn_sidecars(cache_dir, clear=True)
+        deleted += sidecar_count
+    except Exception as exc:
+        logger.warning("Failed to clean SSD cache directory: %s", exc)
+    return deleted
+
+
+def _clear_local_cluster_cache_roots(cluster_roots: tuple[Path, ...]) -> int:
+    """Remove cold local distributed SSD cache trees and return deleted file count."""
+    deleted = 0
+    for cluster_root in cluster_roots:
+        if not cluster_root.exists():
+            continue
+        try:
+            deleted += sum(1 for item in cluster_root.rglob("*") if item.is_file())
+            shutil.rmtree(cluster_root)
+        except Exception as exc:
+            logger.warning(
+                "Failed to clean distributed SSD cache directory %s: %s",
+                cluster_root,
+                exc,
+            )
+    return deleted
+
+
 @router.post("/api/ssd-cache/clear")
 async def clear_ssd_cache(is_admin: bool = Depends(require_admin)):
     """Clear all SSD cache files for all loaded models."""
@@ -7373,7 +7764,10 @@ async def clear_ssd_cache(is_admin: bool = Depends(require_admin)):
             if callable(clear_splash):
                 total_deleted += await clear_splash(cache_root)
             else:
-                total_deleted += scan_splash_ssd_cache(cache_root, clear=True)[0]
+                splash_deleted, _ = await asyncio.to_thread(
+                    scan_splash_ssd_cache, cache_root, clear=True
+                )
+                total_deleted += splash_deleted
         except ModelBusyError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except (OSError, RuntimeError) as exc:
@@ -7389,7 +7783,7 @@ async def clear_ssd_cache(is_admin: bool = Depends(require_admin)):
         ssd_manager = getattr(scheduler, "paged_ssd_cache_manager", None)
         if ssd_manager is not None:
             try:
-                total_deleted += ssd_manager.clear()
+                total_deleted += await asyncio.to_thread(ssd_manager.clear)
             except Exception as exc:
                 logger.warning(
                     "Failed to clear SSD cache for model '%s': %s",
@@ -7403,22 +7797,9 @@ async def clear_ssd_cache(is_admin: bool = Depends(require_admin)):
         cache_dir = global_settings.cache.get_ssd_cache_dir(
             global_settings.base_path,
         )
-        if cache_dir.exists():
-            try:
-                for subdir in "0123456789abcdef":
-                    subdir_path = cache_dir / subdir
-                    if not subdir_path.exists():
-                        continue
-                    for f in subdir_path.glob("*.safetensors"):
-                        try:
-                            f.unlink()
-                            total_deleted += 1
-                        except OSError:
-                            pass
-                sidecar_count, _ = _scan_offline_gdn_sidecars(cache_dir, clear=True)
-                total_deleted += sidecar_count
-            except Exception as exc:
-                logger.warning("Failed to clean SSD cache directory: %s", exc)
+        total_deleted += await asyncio.to_thread(
+            _clear_ssd_cache_disk_files, cache_dir
+        )
 
         # When no distributed engine is resident, no rank-local maintenance
         # endpoint exists. Clear the coordinator's cold cluster trees directly
@@ -7429,20 +7810,9 @@ async def clear_ssd_cache(is_admin: bool = Depends(require_admin)):
                 Path(global_settings.base_path)
                 / "cluster/runtime/prompt-cache-ssd",
             )
-            for cluster_root in cluster_roots:
-                if not cluster_root.exists():
-                    continue
-                try:
-                    total_deleted += sum(
-                        1 for item in cluster_root.rglob("*") if item.is_file()
-                    )
-                    shutil.rmtree(cluster_root)
-                except Exception as exc:
-                    logger.warning(
-                        "Failed to clean distributed SSD cache directory %s: %s",
-                        cluster_root,
-                        exc,
-                    )
+            total_deleted += await asyncio.to_thread(
+                _clear_local_cluster_cache_roots, cluster_roots
+            )
             try:
                 remote_deleted, configured_ranks = await asyncio.to_thread(
                     _clear_cold_remote_cluster_cache_roots,
@@ -8319,7 +8689,9 @@ async def delete_hf_model(
     entry = engine_pool.get_entry(model_name) if engine_pool is not None else None
     if entry is not None and entry.model_format == "gguf":
         await _delete_gguf_model(entry, model_dirs, engine_pool)
-        _refresh_pool_after_delete(model_name, engine_pool, global_settings)
+        await _refresh_pool_after_delete_async(
+            model_name, engine_pool, global_settings
+        )
         return {"success": True, "message": f"Model '{model_name}' deleted"}
 
     # Search the discovery directories in flat, HF cache and org-folder layouts
@@ -8398,8 +8770,34 @@ async def delete_hf_model(
         except OSError as e:
             logger.debug(f"Could not remove empty org folder {parent}: {e}")
 
-    _refresh_pool_after_delete(model_name, engine_pool, global_settings)
+    await _refresh_pool_after_delete_async(model_name, engine_pool, global_settings)
     return {"success": True, "message": f"Model '{model_name}' deleted"}
+
+
+async def _refresh_pool_after_delete_async(
+    model_name: str, engine_pool, global_settings
+) -> None:
+    """Async wrapper for ``_refresh_pool_after_delete`` keeping disk I/O off the loop."""
+    if engine_pool is None:
+        return
+    settings_manager = _get_settings_manager()
+    pinned_models = []
+    if settings_manager:
+        pinned_models = settings_manager.get_pinned_model_ids()
+
+    engine_pool._entries.pop(model_name, None)
+    if settings_manager:
+        helper = settings_manager.get_settings(model_name).prefill_helper_node_id
+        await asyncio.to_thread(settings_manager.delete_settings, model_name)
+        _release_unused_helper(settings_manager, helper)
+    await asyncio.to_thread(
+        engine_pool.discover_models,
+        [str(d) for d in global_settings.get_effective_model_dirs()],
+        pinned_models,
+    )
+    if settings_manager:
+        engine_pool.apply_settings_overrides(settings_manager)
+    logger.info("Model pool refreshed after deletion")
 
 
 def _refresh_pool_after_delete(model_name: str, engine_pool, global_settings) -> None:
@@ -9268,9 +9666,12 @@ async def get_device_info(
     is_admin: bool = Depends(require_admin),
 ):
     """Get device hardware info and owner_hash for omlx.ai integration."""
-    device = _local_device_info()
+
+    def _collect_device_info() -> tuple[dict, Optional[str]]:
+        return _local_device_info(), get_io_platform_uuid()
+
+    device, io_uuid = await asyncio.to_thread(_collect_device_info)
     owner_hash = None
-    io_uuid = get_io_platform_uuid()
     if io_uuid:
         full_hash = compute_owner_hash(
             io_uuid, device["chip_name"], device["gpu_cores"], device["memory_gb"]
@@ -9412,6 +9813,16 @@ async def list_oq_presets(is_admin: bool = Depends(require_admin)):
     return {"presets": presets}
 
 
+def _get_configured_model_dirs() -> list[Path]:
+    if _oq_manager is not None:
+        return list(_oq_manager._model_dirs)
+    if _get_global_settings is not None:
+        global_settings = _get_global_settings()
+        if global_settings is not None:
+            return list(global_settings.get_effective_model_dirs())
+    return []
+
+
 @router.get("/api/oq/estimate")
 async def estimate_oq(
     model_path: str,
@@ -9428,6 +9839,23 @@ async def estimate_oq(
     is_admin: bool = Depends(require_admin),
 ):
     """Estimate effective bpw and output size for a model at given oQ or GoMLX preset."""
+    model_dirs = _get_configured_model_dirs()
+    try:
+        resolved_model = resolve_confined_model_path(
+            model_path, model_dirs, label="Model path"
+        )
+        resolved_assistant = (
+            resolve_confined_model_path(
+                mtp_assistant_model_path,
+                model_dirs,
+                label="Assistant model path",
+            )
+            if mtp_assistant_model_path
+            else None
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
     if quant_format == "gomlx_sym":
         from ..sym_block_int import PRESETS, estimate_sym_block_int
         from .oq_manager import _format_size
@@ -9440,7 +9868,7 @@ async def estimate_oq(
         try:
             est = await asyncio.to_thread(
                 estimate_sym_block_int,
-                model_path,
+                str(resolved_model),
                 sym_preset,
                 quantize_experts=sym_quantize_experts,
                 include_quantized=sym_include_quantized,
@@ -9459,13 +9887,15 @@ async def estimate_oq(
     try:
         result = await asyncio.to_thread(
             estimate_bpw_and_size,
-            model_path,
+            str(resolved_model),
             oq_level,
             preserve_mtp=preserve_mtp,
             preserve_ngram_table=preserve_ngram_table,
             text_only=text_only,
             dtype=dtype,
-            mtp_assistant_model_path=mtp_assistant_model_path,
+            mtp_assistant_model_path=(
+                str(resolved_assistant) if resolved_assistant is not None else ""
+            ),
         )
         return result
     except Exception as e:
@@ -9532,7 +9962,26 @@ async def start_oq_quantization(
                 status_code=400,
                 detail="Invalid imatrix_seq_length. Must be between 64 and 8192.",
             )
-    is_paro, _ = _paroquant_compat_for_model({"model_path": request.model_path})
+    try:
+        source = resolve_confined_model_path(
+            request.model_path, _oq_manager._model_dirs, label="Model path"
+        )
+        if request.sensitivity_model_path:
+            resolve_confined_model_path(
+                request.sensitivity_model_path,
+                _oq_manager._model_dirs,
+                label="Sensitivity model path",
+            )
+        if request.mtp_assistant_model_path:
+            resolve_confined_model_path(
+                request.mtp_assistant_model_path,
+                _oq_manager._model_dirs,
+                label="Assistant model path",
+            )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    is_paro, _ = _paroquant_compat_for_model({"model_path": str(source)})
     if is_paro:
         raise HTTPException(
             status_code=400,
@@ -9542,7 +9991,6 @@ async def start_oq_quantization(
             ),
         )
     settings_manager = _get_settings_manager()
-    source = Path(request.model_path).resolve()
     trust_remote_code = any(
         settings_manager.get_settings(model_id).trust_remote_code
         for model_id, entry in _get_engine_pool()._entries.items()
