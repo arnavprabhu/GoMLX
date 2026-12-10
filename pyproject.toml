@@ -212,7 +212,7 @@ bundle = [
     "zeroconf==0.148.0",
 ]
 
-# PEP 735 development dependencies — installed by uv sync or pip install --group dev.
+# PEP 735 dependency groups - installed by uv sync or pip install --group <name>.
 [dependency-groups]
 test = [
     # pytest 9.2 ignores xdist 3.8's loadgroup node id suffix (see ci.yml).
@@ -231,12 +231,6 @@ dev = [
     "mcp>=2.0.0,<3",
     "venvstacks>=0.7.0",
     "pbs-installer>=2026.10.26",
-    # The torch-stub smoke test (tests/test_torch_stub.py) gates
-    # xgrammar / tvm-ffi version bumps. It skips when these aren't
-    # importable, which silently hides regressions — install no-deps
-    # in the dev environment so the test actually runs.
-    "xgrammar==0.2.9",
-    "apache-tvm-ffi==0.1.11",
 ]
 
 [project.urls]

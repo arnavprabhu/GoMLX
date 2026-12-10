@@ -67,7 +67,7 @@ def test_oqh_quantize_dequantize_and_pack_sym_weights_invariants(
     assert packed.shape[0] == out_dim
     assert bool(mx.all(mx.isfinite(scales)).item())
 
-    if bits == 4:
+    if bits == 4 and mx.metal.is_available():
         gram = mx.eye(in_dim, dtype=mx.float32)[None]
         signs = mx.ones((in_dim,), dtype=mx.float32)
         q_packed, rscale, before, after = quantize(w, gram, bits=bits, signs=signs, block=128)
