@@ -462,8 +462,9 @@ def test_remediated_clickables_use_native_buttons():
     assert not re.search(r"<div\b[^>]*loadChat\(chat\.id\)", chat)
     assert re.search(r'<button type="button"[^>]*@click="loadChat\(chat\.id\)"', chat)
     assert not re.search(r'<div\b[^>]*class="thinking-header"', chat)
+    # 1 in Jinja thinking_bubble macro (expanded twice) + 1 in JS _buildThinkingBlockHtml helper
     assert (
-        len(re.findall(r'<button type="button"[^>]*class="thinking-header"', chat)) == 4
+        len(re.findall(r'<button type="button"[^>]*class="thinking-header"', chat)) == 2
     )
     timeline_btn = re.search(
         r'<button type="button"[^>]*@click="scrollToMessage\(dot\.index\)"[^>]*>',
@@ -682,10 +683,10 @@ def test_status_banners_and_inline_errors_use_persistent_live_regions():
             "ui.status_banner('!customThemeInputsValid'",
         ],
         "omlx_web/templates/dashboard/_models.html": [
-            "ui.status_banner('hfError'",
-            "ui.status_banner('hfSuccess'",
-            "ui.status_banner('msError'",
-            "ui.status_banner('msSuccess'",
+            "ui.status_banner(error_expr",
+            "ui.status_banner(success_expr",
+            "'hfError', 'hfSuccess'",
+            "'msError', 'msSuccess'",
             "ui.status_banner('oqError'",
             "ui.status_banner('oqSuccess'",
             "ui.status_banner('uploadError'",

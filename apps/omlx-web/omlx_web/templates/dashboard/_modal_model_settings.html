@@ -1311,23 +1311,11 @@
                          @input.stop="computeDrift()"
                          @change.stop="computeDrift()">
                         <div class="flex items-center justify-between gap-2">
-                            <div class="segmented segmented--sm flex-1 grid grid-cols-3">
-                                <button type="button" @click="setScope('preset')"
-                                        :class="profileScope === 'preset' ? 'segmented__item--active' : ''"
-                                        class="segmented__item text-center">
-                                    {{ t('modal.model_settings.profiles.scope_preset') }}
-                                </button>
-                                <button type="button" @click="setScope('global')"
-                                        :class="profileScope === 'global' ? 'segmented__item--active' : ''"
-                                        class="segmented__item text-center">
-                                    {{ t('modal.model_settings.profiles.scope_global') }}
-                                </button>
-                                <button type="button" @click="setScope('model')"
-                                        :class="profileScope === 'model' ? 'segmented__item--active' : ''"
-                                        class="segmented__item text-center">
-                                    {{ t('modal.model_settings.profiles.scope_model') }}
-                                </button>
-                            </div>
+                            {{ ui.segmented([
+                                ('preset', t('modal.model_settings.profiles.scope_preset')),
+                                ('global', t('modal.model_settings.profiles.scope_global')),
+                                ('model', t('modal.model_settings.profiles.scope_model')),
+                            ], 'profileScope', "setScope('{value}')", cls='flex-1 grid grid-cols-3', item_cls='text-center') }}
                             <button type="button" x-show="profileScope === 'preset'"
                                     @click="refreshPresets()"
                                     :aria-label="window.t('modal.model_settings.profiles.refresh_tooltip')"

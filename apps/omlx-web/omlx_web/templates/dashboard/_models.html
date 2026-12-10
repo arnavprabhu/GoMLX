@@ -249,29 +249,104 @@
                         </div>
 
                         <!-- Source Switcher (HF / MS) -->
-                        <div class="segmented segmented--sm mb-6 w-fit">
-                            <button @click="setDownloaderSource('hf')"
-                                    :class="downloaderSource === 'hf'
-                                        ? 'segmented__item--active'
-                                        : ''"
-                                    class="segmented__item">
-                                {{ t('models.downloader.source.hf') }}
-                            </button>
-                            <button @click="setDownloaderSource('ms')"
-                                    :class="downloaderSource === 'ms'
-                                        ? 'segmented__item--active'
-                                        : ''"
-                                    class="segmented__item">
-                                {{ t('models.downloader.source.ms') }}
-                            </button>
-                            <button @click="setDownloaderSource('recommended')"
-                                    :class="downloaderSource === 'recommended'
-                                        ? 'segmented__item--active'
-                                        : ''"
-                                    class="segmented__item inline-flex items-center gap-1">
-                                <i data-lucide="sparkles" class="w-3.5 h-3.5"></i>{{ t('models.downloader.source.recommended') }}
+                        {{ ui.segmented([
+                            ('hf', t('models.downloader.source.hf')),
+                            ('ms', t('models.downloader.source.ms')),
+                            ('recommended', t('models.downloader.source.recommended'), '<i data-lucide="sparkles" class="w-3.5 h-3.5 order-first"></i>', 'inline-flex items-center gap-1'),
+                        ], 'downloaderSource', "setDownloaderSource('{value}')", cls='segmented--sm mb-6 w-fit') }}
+
+                        {% macro hub_download_card(section_key, repo_id_attr, repo_model, repo_placeholder, submit_fn, token_id_attr, token_model, token_label_key, token_opt_key, token_ph_key, downloading_expr, error_expr, success_expr, dynamic_token_labels=false) %}
+                        <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden mb-6">
+                            {{ ui.section_head('cloud-download', section_key) }}
+                            <div class="px-6 py-5">
+                                <div class="flex flex-col sm:flex-row sm:items-end gap-4">
+                                    <div class="flex-1">
+                                        <label for="{{ repo_id_attr }}" class="block text-xs font-medium text-neutral-500 uppercase tracking-wider mb-1.5">{{ t('models.downloader.repo_id') }}</label>
+                                        <input id="{{ repo_id_attr }}" type="text" x-model="{{ repo_model }}"
+                                               @keydown.enter="{{ submit_fn }}"
+                                               placeholder="{{ repo_placeholder }}"
+                                               class="w-full px-4 py-2.5 border border-neutral-200 rounded-lg text-sm
+                                                      focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all
+                                                      bg-white font-mono text-xs">
+                                    </div>
+                                    <div class="w-full sm:w-48">
+                                        <label for="{{ token_id_attr }}" class="block text-xs font-medium text-neutral-500 uppercase tracking-wider mb-1.5">
+                                            <span{% if dynamic_token_labels %} x-text="window.t('{{ token_label_key }}')"{% endif %}>{{ t(token_label_key) }}</span>
+                                            <span class="text-neutral-400 normal-case"{% if dynamic_token_labels %} x-text="window.t('{{ token_opt_key }}')"{% endif %}>{{ t(token_opt_key) }}</span>
+                                        </label>
+                                        <input id="{{ token_id_attr }}" type="password" x-model="{{ token_model }}"
+                                               @keydown.enter="{{ submit_fn }}"
+                                               {% if dynamic_token_labels %}:placeholder="window.t('{{ token_ph_key }}')"{% else %}placeholder="{{ t(token_ph_key) }}"{% endif %}
+                                               class="w-full px-4 py-2.5 border border-neutral-200 rounded-lg text-sm
+                                                      focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all
+                                                      bg-white font-mono text-xs">
+                                    </div>
+                                    <button @click="{{ submit_fn }}"
+                                            :disabled="{{ downloading_expr }} || !{{ repo_model }}.trim()"
+                                            class="px-6 py-2.5 bg-neutral-900 text-white text-sm font-semibold rounded-full
+                                                   hover:bg-neutral-800 transition-all disabled:opacity-50 disabled:cursor-not-allowed
+                                                   flex items-center gap-2 whitespace-nowrap">
+                                        <i data-lucide="download" class="w-4 h-4"></i>
+                                        {{ t('models.downloader.download_button') }}
+                                    </button>
+                                </div>
+                                {% call ui.status_banner(error_expr, kind='alert', cls='mt-3 px-4 py-2.5 bg-red-50 border border-red-200 text-red-700 text-sm rounded-xl flex items-center gap-2') %}
+                                    <i data-lucide="alert-circle" class="w-4 h-4 shrink-0"></i>
+                                    <span x-text="{{ error_expr }}"></span>
+                                {% endcall %}
+                                {% call ui.status_banner(success_expr, kind='status', cls='mt-3 px-4 py-2.5 bg-green-50 border border-green-200 text-green-700 text-sm rounded-xl flex items-center gap-2') %}
+                                    <i data-lucide="check-circle" class="w-4 h-4 shrink-0"></i>
+                                    <span x-text="{{ success_expr }}"></span>
+                                {% endcall %}
+                            </div>
+                        </div>
+                        {% endmacro %}
+
+                        {% macro hub_search_input(query_model, aria_label_key, input_fn, enter_fn, open_var, blur_fn, placeholder_key, history_var, select_fn, wrap_cls='md:flex-1 relative', dynamic_placeholder=false) %}
+                        <div class="{{ wrap_cls }}">
+                            <input type="text" x-model="{{ query_model }}"
+                                   aria-label="{{ t(aria_label_key) }}"
+                                   @input="{{ input_fn }}"
+                                   @keydown.enter="if (!$event.isComposing && $event.keyCode !== 229) {{ enter_fn }}"
+                                   @focus="{{ open_var }} = true"
+                                   @blur="{{ blur_fn }}"
+                                   {% if dynamic_placeholder %}:placeholder="window.t('{{ placeholder_key }}')"{% else %}placeholder="{{ t(placeholder_key) }}"{% endif %}
+                                   class="w-full px-4 py-2.5 border border-neutral-200 rounded-lg text-sm
+                                          focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
+                            <!-- Search history dropdown -->
+                            <div x-show="{{ open_var }} && {{ history_var }}.length > 0 && !{{ query_model }}.trim()"
+                                 x-cloak
+                                 class="absolute top-full left-0 right-0 mt-1 bg-white rounded-lg shadow-lg border border-neutral-200 py-1 z-50">
+                                <div class="px-3 py-1.5 text-caption font-bold uppercase tracking-wider text-neutral-400">{{ t('models.search.recent_searches') }}</div>
+                                <template x-for="(item, idx) in {{ history_var }}" :key="idx">
+                                    <button @mousedown.prevent="{{ select_fn }}(item)"
+                                            class="w-full px-3 py-2 text-left text-sm text-neutral-700 hover:bg-neutral-50 flex items-center gap-2 transition-colors">
+                                        <i data-lucide="clock" class="w-3 h-3 text-neutral-400 shrink-0"></i>
+                                        <span x-text="item" class="truncate"></span>
+                                    </button>
+                                </template>
+                            </div>
+                        </div>
+                        {% endmacro %}
+
+                        {% macro hub_browse_states(loading_expr, loaded_expr, tab_expr, load_fn) %}
+                        <!-- Loading state for recommended -->
+                        <div x-show="{{ loading_expr }} && ({{ tab_expr }} === 'trending' || {{ tab_expr }} === 'popular')" x-cloak class="px-6 py-12 text-center">
+                            <div class="inline-block w-5 h-5 border-2 border-neutral-300 border-t-neutral-600 rounded-full animate-spin mb-3"></div>
+                            <p class="text-sm text-neutral-500">{{ t('models.browse.loading') }}</p>
+                        </div>
+
+                        <!-- Not loaded state for recommended -->
+                        <div x-show="!{{ loading_expr }} && !{{ loaded_expr }} && ({{ tab_expr }} === 'trending' || {{ tab_expr }} === 'popular')" x-cloak class="px-6 py-12 text-center">
+                            <i data-lucide="star" class="w-8 h-8 text-neutral-300 mx-auto mb-3"></i>
+                            <p class="text-sm text-neutral-500">{{ t('models.browse.load_prompt') }}</p>
+                            <button @click="{{ load_fn }}"
+                                    class="mt-3 px-4 py-2 text-xs font-medium text-neutral-600 hover:text-neutral-800
+                                           bg-neutral-100 hover:bg-neutral-200 rounded-full transition-all">
+                                {{ t('models.browse.load_button') }}
                             </button>
                         </div>
+                        {% endmacro %}
 
                         <!-- ===== HuggingFace Source ===== -->
                         <div x-show="downloaderSource === 'hf'">
@@ -284,87 +359,22 @@
                         </div>
 
                         <!-- Download Form Section -->
-                        <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden mb-6">
-                            {{ ui.section_head('cloud-download', 'models.downloader.download_section') }}
-                            <div class="px-6 py-5">
-                                <div class="flex flex-col sm:flex-row sm:items-end gap-4">
-                                    <div class="flex-1">
-                                        <label for="models-hf-repo-id" class="block text-xs font-medium text-neutral-500 uppercase tracking-wider mb-1.5">{{ t('models.downloader.repo_id') }}</label>
-                                        <input id="models-hf-repo-id" type="text" x-model="hfRepoId"
-                                               @keydown.enter="startHFDownload()"
-                                               placeholder="mlx-community/Llama-3-8B-4bit"
-                                               class="w-full px-4 py-2.5 border border-neutral-200 rounded-lg text-sm
-                                                      focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all
-                                                      bg-white font-mono text-xs"
-                                        >
-                                    </div>
-                                    <div class="w-full sm:w-48">
-                                        <label for="models-hf-token" class="block text-xs font-medium text-neutral-500 uppercase tracking-wider mb-1.5">
-                                            <span>{{ t('models.downloader.hf_token') }}</span>
-                                            <span class="text-neutral-400 normal-case">{{ t('models.downloader.hf_token_optional') }}</span>
-                                        </label>
-                                        <input id="models-hf-token" type="password" x-model="hfToken"
-                                               @keydown.enter="startHFDownload()"
-                                               placeholder="{{ t('models.downloader.hf_token_placeholder') }}"
-                                               class="w-full px-4 py-2.5 border border-neutral-200 rounded-lg text-sm
-                                                      focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all
-                                                      bg-white font-mono text-xs">
-                                    </div>
-                                    <button @click="startHFDownload()"
-                                            :disabled="hfDownloading || !hfRepoId.trim()"
-                                            class="px-6 py-2.5 bg-neutral-900 text-white text-sm font-semibold rounded-full
-                                                   hover:bg-neutral-800 transition-all disabled:opacity-50 disabled:cursor-not-allowed
-                                                   flex items-center gap-2 whitespace-nowrap">
-                                        <i data-lucide="download" class="w-4 h-4"></i>
-                                        {{ t('models.downloader.download_button') }}
-                                    </button>
-                                </div>
-                                {% call ui.status_banner('hfError', kind='alert', cls='mt-3 px-4 py-2.5 bg-red-50 border border-red-200 text-red-700 text-sm rounded-xl flex items-center gap-2') %}
-                                    <i data-lucide="alert-circle" class="w-4 h-4 shrink-0"></i>
-                                    <span x-text="hfError"></span>
-                                {% endcall %}
-                                {% call ui.status_banner('hfSuccess', kind='status', cls='mt-3 px-4 py-2.5 bg-green-50 border border-green-200 text-green-700 text-sm rounded-xl flex items-center gap-2') %}
-                                    <i data-lucide="check-circle" class="w-4 h-4 shrink-0"></i>
-                                    <span x-text="hfSuccess"></span>
-                                {% endcall %}
-                            </div>
-                        </div>
+                        {{ hub_download_card(
+                            'models.downloader.download_section',
+                            'models-hf-repo-id', 'hfRepoId', 'mlx-community/Llama-3-8B-4bit', 'startHFDownload()',
+                            'models-hf-token', 'hfToken', 'models.downloader.hf_token', 'models.downloader.hf_token_optional', 'models.downloader.hf_token_placeholder',
+                            'hfDownloading', 'hfError', 'hfSuccess'
+                        ) }}
 
                         <!-- Search HuggingFace Section -->
                         <div class="bg-white rounded-2xl border border-neutral-200 mb-6">
                             <!-- No overflow-hidden on this card (the suggestion dropdown must escape it), so the header rounds its own top corners -->
-                            <div class="flex items-center gap-3 px-4 sm:px-6 py-4 bg-neutral-100 border-b border-neutral-200 rounded-t-2xl">
-                                <i data-lucide="search" class="w-4 h-4 text-neutral-500"></i>
-                                <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('models.search.section_label') }}</span>
-                            </div>
+                            {{ ui.section_head('search', 'models.search.section_label', pad_cls='px-4 sm:px-6 py-4', cls='rounded-t-2xl') }}
                             <div class="px-6 py-5">
                                 <!-- Mobile: input on its own row, then sort+button row. Desktop: all inline -->
                                 <div class="flex flex-col md:flex-row md:items-center gap-3">
                                     <!-- Search input with history -->
-                                    <div class="md:flex-1 relative">
-                                        <input type="text" x-model="hfSearchQuery"
-                                               aria-label="{{ t('models.search.placeholder') }}"
-                                               @input="debounceSearch()"
-                                               @keydown.enter="if (!$event.isComposing && $event.keyCode !== 229) immediateSearch()"
-                                               @focus="hfSearchHistoryOpen = true"
-                                               @blur="closeSearchHistory()"
-                                               placeholder="{{ t('models.search.placeholder') }}"
-                                               class="w-full px-4 py-2.5 border border-neutral-200 rounded-lg text-sm
-                                                      focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
-                                        <!-- Search history dropdown -->
-                                        <div x-show="hfSearchHistoryOpen && hfSearchHistory.length > 0 && !hfSearchQuery.trim()"
-                                             x-cloak
-                                             class="absolute top-full left-0 right-0 mt-1 bg-white rounded-lg shadow-lg border border-neutral-200 py-1 z-50">
-                                            <div class="px-3 py-1.5 text-caption font-bold uppercase tracking-wider text-neutral-400">{{ t('models.search.recent_searches') }}</div>
-                                            <template x-for="(item, idx) in hfSearchHistory" :key="idx">
-                                                <button @mousedown.prevent="selectSearchHistory(item)"
-                                                        class="w-full px-3 py-2 text-left text-sm text-neutral-700 hover:bg-neutral-50 flex items-center gap-2 transition-colors">
-                                                    <i data-lucide="clock" class="w-3 h-3 text-neutral-400 shrink-0"></i>
-                                                    <span x-text="item" class="truncate"></span>
-                                                </button>
-                                            </template>
-                                        </div>
-                                    </div>
+                                    {{ hub_search_input('hfSearchQuery', 'models.search.placeholder', 'debounceSearch()', 'immediateSearch()', 'hfSearchHistoryOpen', 'closeSearchHistory()', 'models.search.placeholder', 'hfSearchHistory', 'selectSearchHistory') }}
                                     <!-- Sort + Search button row (always side-by-side; full row on mobile) -->
                                     <div class="flex items-center gap-3">
                                         <!-- Sort dropdown -->
@@ -486,159 +496,137 @@
                                         <option value="all">{{ t('models.browse.format.all') }}</option>
                                     </select>
                                 </div>
-                                <div class="segmented segmented--sm">
-                                    <button @click="hfRecommendedTab = 'trending'; hfPage.trending = 1; hfTableSort = 'rank'; hfTableSortDir = 'asc'"
-                                            :class="hfRecommendedTab === 'trending'
-                                                ? 'segmented__item--active'
-                                                : ''"
-                                            class="segmented__item">
-                                        {{ t('models.browse.tab.trending') }}
-                                    </button>
-                                    <button @click="hfRecommendedTab = 'popular'; hfPage.popular = 1; hfTableSort = 'rank'; hfTableSortDir = 'asc'"
-                                            :class="hfRecommendedTab === 'popular'
-                                                ? 'segmented__item--active'
-                                                : ''"
-                                            class="segmented__item">
-                                        {{ t('models.browse.tab.popular') }}
-                                    </button>
-                                    <button @click="hfRecommendedTab = 'search'; hfPage.search = 1"
-                                            :class="hfRecommendedTab === 'search'
-                                                ? 'segmented__item--active'
-                                                : ''"
-                                            class="segmented__item">
-                                        {{ t('models.browse.tab.search_results') }}
-                                        <span x-show="hfSearchResults.length > 0" x-cloak
-                                              class="ml-1 text-caption text-neutral-400"
-                                              x-text="'(' + hfSearchResults.length + ')'"></span>
-                                    </button>
+                                {{ ui.segmented([
+                                    ('trending', t('models.browse.tab.trending')),
+                                    ('popular', t('models.browse.tab.popular')),
+                                    ('search', t('models.browse.tab.search_results'), '<span x-show="hfSearchResults.length > 0" x-cloak class="ml-1 text-caption text-neutral-400" x-text="\'(\' + hfSearchResults.length + \')\'"></span>'),
+                                ], 'hfRecommendedTab', "hfRecommendedTab = '{value}'; hfPage['{value}'] = 1; if ('{value}' !== 'search') { hfTableSort = 'rank'; hfTableSortDir = 'asc'; }", cls='segmented--sm') }}
+                            </div>
+
+                            {{ hub_browse_states('hfRecommendedLoading', 'hfRecommendedLoaded', 'hfRecommendedTab', 'loadRecommendedModels()') }}
+
+                            {% macro memory_fit_badge(size_expr, guard='') %}
+                            <span x-show="{{ guard }}getMemoryFitStatus({{ size_expr }}) === 'safe'" x-cloak
+                                  :title="getMemoryFitTooltip({{ size_expr }})"
+                                  class="badge bg-white text-emerald-700 border-neutral-200 shrink-0 gap-1.5">
+                                <span class="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0"></span>
+                                {{ t('models.browse.fits') }}
+                            </span>
+                            <span x-show="{{ guard }}getMemoryFitStatus({{ size_expr }}) === 'warning'" x-cloak
+                                  :title="getMemoryFitTooltip({{ size_expr }})"
+                                  class="badge bg-amber-50 text-amber-700 border-amber-200 shrink-0">
+                                {{ t('models.browse.tight_fit') }}
+                            </span>
+                            <span x-show="{{ guard }}getMemoryFitStatus({{ size_expr }}) === 'danger'" x-cloak
+                                  :title="getMemoryFitTooltip({{ size_expr }})"
+                                  class="badge bg-red-50 text-red-700 border-red-200 shrink-0">
+                                {{ t('models.browse.wont_fit') }}
+                            </span>
+                            {% endmacro %}
+                            {% macro hf_action_badges(pad='px-3 py-1.5') %}
+                            {{ memory_fit_badge('model.size') }}
+                            <span x-show="isModelDownloaded(model.repo_id)" x-cloak
+                                  class="badge bg-green-50 text-green-700 border-green-200 shrink-0 gap-1">
+                                <i data-lucide="check" class="w-3 h-3"></i>
+                                {{ t('models.browse.downloaded') }}
+                            </span>
+                            <button @click="downloadRecommended(model.repo_id)"
+                                    x-show="!isModelDownloaded(model.repo_id)"
+                                    :disabled="hfDownloading"
+                                    class="{{ pad }} text-xs font-medium text-neutral-600 bg-neutral-100 hover:bg-neutral-900 hover:text-white rounded-lg transition-all disabled:opacity-50 disabled:cursor-not-allowed inline-flex items-center gap-1.5">
+                                <i data-lucide="download" class="w-3 h-3"></i>
+                                {{ t('models.downloader.download_button') }}
+                            </button>
+                            {% endmacro %}
+                            {% macro hf_browse_table(tab_expr, is_search=false) %}
+                            <div{% if is_search %} x-show="hfSearchResults.length > 0" x-cloak{% endif %} class="overflow-x-auto">
+                                <table class="w-full">
+                                    <thead>
+                                        <tr class="border-b border-neutral-200">
+                                            {% if not is_search %}{{ ui.sort_th('rank', '#', 'max-md:hidden px-4 py-3 text-left w-12') }}{% endif %}
+                                            {{ ui.sort_th('name', t('models.table.name'), 'px-4 py-3 text-left') }}
+                                            {{ ui.sort_th('size', t('models.table.size')) }}
+                                            {{ ui.sort_th('downloads', t('models.table.downloads')) }}
+                                            {{ ui.sort_th('likes', t('models.table.likes')) }}
+                                            <th class="max-md:hidden px-4 py-3"></th>
+                                        </tr>
+                                    </thead>
+                                    <tbody class="divide-y divide-neutral-100">
+                                        {% if not is_search %}
+                                        <template x-if="getPagedModels({{ tab_expr }}).length === 0">
+                                            <tr>
+                                                <td colspan="6" class="px-4 py-8 text-center">
+                                                    <p class="text-sm text-neutral-500" x-text="hfRecommendedTab === 'trending' ? window.t('models.browse.no_trending') : window.t('models.browse.no_popular')"></p>
+                                                </td>
+                                            </tr>
+                                        </template>
+                                        {% endif %}
+                                        <template x-for="model in getPagedModels({{ tab_expr }})" :key="model.repo_id">
+                                            <tr class="hover:bg-neutral-50 transition-colors">
+                                                {% if not is_search %}
+                                                <td class="max-md:hidden px-4 py-3 text-xs text-neutral-400 tabular-nums" x-text="model.rank"></td>
+                                                {% endif %}
+                                                <td class="px-4 py-3">
+                                                    {% if is_search %}
+                                                    <button @click="openModelDetail(model.repo_id)"
+                                                            :title="model.repo_id"
+                                                            class="text-sm font-medium text-neutral-900 hover:underline truncate block transition-colors text-left cursor-pointer font-mono text-xs max-w-[280px] lg:max-w-[480px] xl:max-w-[600px]" x-text="model.repo_id"></button>
+                                                    {% else %}
+                                                    <!-- Mobile: name with #rank prefix -->
+                                                    <div class="flex items-center gap-2 md:hidden">
+                                                        <span class="text-xs text-neutral-400 tabular-nums" x-text="'#' + model.rank"></span>
+                                                        <button @click="openModelDetail(model.repo_id)"
+                                                                :title="model.name"
+                                                                class="text-sm font-medium text-neutral-900 hover:underline truncate block transition-colors text-left cursor-pointer flex-1 min-w-0" x-text="model.name"></button>
+                                                    </div>
+                                                    <!-- Desktop: name -->
+                                                    <button @click="openModelDetail(model.repo_id)"
+                                                            :title="model.name"
+                                                            class="max-md:hidden block text-sm font-medium text-neutral-900 hover:underline truncate transition-colors text-left cursor-pointer max-w-[280px] lg:max-w-[480px] xl:max-w-[600px]" x-text="model.name"></button>
+                                                    {% endif %}
+                                                    <!-- Desktop: only params shown below name -->
+                                                    <span x-show="model.params" x-cloak class="max-md:hidden text-xs text-neutral-400" x-text="model.params_formatted + ' ' + window.t('models.browse.params_suffix')"></span>
+                                                    <span x-show="model.architecture" x-cloak class="max-md:hidden ml-1 badge bg-neutral-100 text-neutral-500 border-neutral-200" x-text="'GGUF · ' + model.architecture"></span>
+                                                    <!-- Mobile: inline params + size + downloads + likes -->
+                                                    <div class="md:hidden flex items-center gap-2 flex-wrap mt-0.5 text-xs text-neutral-400">
+                                                        <span x-show="model.params" x-cloak x-text="model.params_formatted + ' ' + window.t('models.browse.params_suffix')"></span>
+                                                        <span x-show="model.size > 0" x-cloak x-text="model.size_formatted"></span>
+                                                        <span x-text="'&#11015; ' + formatDownloads(model.downloads)"></span>
+                                                        <span x-text="'&#9829; ' + model.likes"></span>
+                                                    </div>
+                                                    <!-- Mobile: badge + download button on their own row -->
+                                                    <div class="md:hidden flex items-center gap-2 mt-2">{{ hf_action_badges() }}</div>
+                                                </td>
+                                                <td class="max-md:hidden px-4 py-3 text-xs text-neutral-500 whitespace-nowrap" x-text="{{ 'model.size > 0 ? model.size_formatted : \'-\'' if is_search else 'model.size_formatted' }}"></td>
+                                                <td class="max-md:hidden px-4 py-3 text-xs text-neutral-500 whitespace-nowrap" x-text="formatDownloads(model.downloads)"></td>
+                                                <td class="max-md:hidden px-4 py-3 text-xs text-neutral-500 whitespace-nowrap" x-text="model.likes"></td>
+                                                <td class="max-md:hidden px-4 py-3">
+                                                    <div class="flex justify-end items-center gap-2">{{ hf_action_badges() }}</div>
+                                                </td>
+                                            </tr>
+                                        </template>
+                                    </tbody>
+                                </table>
+                            </div>
+                            <!-- Pagination -->
+                            <template x-if="getTotalPages({{ tab_expr }}) > 1">
+                                <div class="px-6 py-3 border-t border-neutral-100 flex items-center justify-center gap-1">
+                                    <template x-for="p in getTotalPages({{ tab_expr }})" :key="p">
+                                        <button @click="setPage({{ tab_expr }}, p)"
+                                                :class="hfPage[{{ tab_expr }}] === p
+                                                    ? 'bg-neutral-900 text-white'
+                                                    : 'text-neutral-600 hover:bg-neutral-100'"
+                                                class="w-8 h-8 text-xs font-medium rounded-lg transition-all"
+                                                x-text="p"></button>
+                                    </template>
                                 </div>
-                            </div>
-
-                            <!-- Loading state for recommended -->
-                            <div x-show="hfRecommendedLoading && (hfRecommendedTab === 'trending' || hfRecommendedTab === 'popular')" x-cloak class="px-6 py-12 text-center">
-                                <div class="inline-block w-5 h-5 border-2 border-neutral-300 border-t-neutral-600 rounded-full animate-spin mb-3"></div>
-                                <p class="text-sm text-neutral-500">{{ t('models.browse.loading') }}</p>
-                            </div>
-
-                            <!-- Not loaded state for recommended -->
-                            <div x-show="!hfRecommendedLoading && !hfRecommendedLoaded && (hfRecommendedTab === 'trending' || hfRecommendedTab === 'popular')" x-cloak class="px-6 py-12 text-center">
-                                <i data-lucide="star" class="w-8 h-8 text-neutral-300 mx-auto mb-3"></i>
-                                <p class="text-sm text-neutral-500">{{ t('models.browse.load_prompt') }}</p>
-                                <button @click="loadRecommendedModels()"
-                                        class="mt-3 px-4 py-2 text-xs font-medium text-neutral-600 hover:text-neutral-800
-                                               bg-neutral-100 hover:bg-neutral-200 rounded-full transition-all">
-                                    {{ t('models.browse.load_button') }}
-                                </button>
-                            </div>
+                            </template>
+                            {% endmacro %}
 
                             <!-- Model Table (for trending/popular tabs) -->
                             <template x-if="hfRecommendedLoaded && !hfRecommendedLoading">
                                 <div x-show="hfRecommendedTab === 'trending' || hfRecommendedTab === 'popular'">
-                                    <div class="overflow-x-auto">
-                                        <table class="w-full">
-                                            <thead>
-                                                <tr class="border-b border-neutral-200">
-                                                    {{ ui.sort_th('rank', '#', 'max-md:hidden px-4 py-3 text-left w-12') }}
-                                                    {{ ui.sort_th('name', t('models.table.name'), 'px-4 py-3 text-left') }}
-                                                    {{ ui.sort_th('size', t('models.table.size')) }}
-                                                    {{ ui.sort_th('downloads', t('models.table.downloads')) }}
-                                                    {{ ui.sort_th('likes', t('models.table.likes')) }}
-                                                    <th class="max-md:hidden px-4 py-3"></th>
-                                                </tr>
-                                            </thead>
-                                            <tbody class="divide-y divide-neutral-100">
-                                                <template x-if="getPagedModels(hfRecommendedTab).length === 0">
-                                                    <tr>
-                                                        <td colspan="6" class="px-4 py-8 text-center">
-                                                            <p class="text-sm text-neutral-500" x-text="hfRecommendedTab === 'trending' ? window.t('models.browse.no_trending') : window.t('models.browse.no_popular')"></p>
-                                                        </td>
-                                                    </tr>
-                                                </template>
-                                                {% macro memory_fit_badge(size_expr, guard='') %}
-                                                <span x-show="{{ guard }}getMemoryFitStatus({{ size_expr }}) === 'safe'" x-cloak
-                                                      :title="getMemoryFitTooltip({{ size_expr }})"
-                                                      class="badge bg-white text-emerald-700 border-neutral-200 shrink-0 gap-1.5">
-                                                    <span class="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0"></span>
-                                                    {{ t('models.browse.fits') }}
-                                                </span>
-                                                <span x-show="{{ guard }}getMemoryFitStatus({{ size_expr }}) === 'warning'" x-cloak
-                                                      :title="getMemoryFitTooltip({{ size_expr }})"
-                                                      class="badge bg-amber-50 text-amber-700 border-amber-200 shrink-0">
-                                                    {{ t('models.browse.tight_fit') }}
-                                                </span>
-                                                <span x-show="{{ guard }}getMemoryFitStatus({{ size_expr }}) === 'danger'" x-cloak
-                                                      :title="getMemoryFitTooltip({{ size_expr }})"
-                                                      class="badge bg-red-50 text-red-700 border-red-200 shrink-0">
-                                                    {{ t('models.browse.wont_fit') }}
-                                                </span>
-                                                {% endmacro %}
-                                                {% macro hf_action_badges(pad='px-3 py-1.5') %}
-                                                {{ memory_fit_badge('model.size') }}
-                                                <span x-show="isModelDownloaded(model.repo_id)" x-cloak
-                                                      class="badge bg-green-50 text-green-700 border-green-200 shrink-0 gap-1">
-                                                    <i data-lucide="check" class="w-3 h-3"></i>
-                                                    {{ t('models.browse.downloaded') }}
-                                                </span>
-                                                <button @click="downloadRecommended(model.repo_id)"
-                                                        x-show="!isModelDownloaded(model.repo_id)"
-                                                        :disabled="hfDownloading"
-                                                        class="{{ pad }} text-xs font-medium text-neutral-600 bg-neutral-100 hover:bg-neutral-900 hover:text-white rounded-lg transition-all disabled:opacity-50 disabled:cursor-not-allowed inline-flex items-center gap-1.5">
-                                                    <i data-lucide="download" class="w-3 h-3"></i>
-                                                    {{ t('models.downloader.download_button') }}
-                                                </button>
-                                                {% endmacro %}
-                                                <template x-for="model in getPagedModels(hfRecommendedTab)" :key="model.repo_id">
-                                                    <tr class="hover:bg-neutral-50 transition-colors">
-                                                        <td class="max-md:hidden px-4 py-3 text-xs text-neutral-400 tabular-nums" x-text="model.rank"></td>
-                                                        <td class="px-4 py-3">
-                                                            <!-- Mobile: name with #rank prefix -->
-                                                            <div class="flex items-center gap-2 md:hidden">
-                                                                <span class="text-xs text-neutral-400 tabular-nums" x-text="'#' + model.rank"></span>
-                                                                <button @click="openModelDetail(model.repo_id)"
-                                                                        :title="model.name"
-                                                                        class="text-sm font-medium text-neutral-900 hover:underline truncate block transition-colors text-left cursor-pointer flex-1 min-w-0" x-text="model.name"></button>
-                                                            </div>
-                                                            <!-- Desktop: name -->
-                                                            <button @click="openModelDetail(model.repo_id)"
-                                                                    :title="model.name"
-                                                                    class="max-md:hidden block text-sm font-medium text-neutral-900 hover:underline truncate transition-colors text-left cursor-pointer max-w-[280px] lg:max-w-[480px] xl:max-w-[600px]" x-text="model.name"></button>
-                                                            <!-- Desktop: only params shown below name -->
-                                                            <span x-show="model.params" x-cloak class="max-md:hidden text-xs text-neutral-400" x-text="model.params_formatted + ' ' + window.t('models.browse.params_suffix')"></span>
-                                                            <span x-show="model.architecture" x-cloak class="max-md:hidden ml-1 badge bg-neutral-100 text-neutral-500 border-neutral-200" x-text="'GGUF · ' + model.architecture"></span>
-                                                            <!-- Mobile: inline params + size + downloads + likes -->
-                                                            <div class="md:hidden flex items-center gap-2 flex-wrap mt-0.5 text-xs text-neutral-400">
-                                                                <span x-show="model.params" x-cloak x-text="model.params_formatted + ' ' + window.t('models.browse.params_suffix')"></span>
-                                                                <span x-show="model.size > 0" x-cloak x-text="model.size_formatted"></span>
-                                                                <span x-text="'&#11015; ' + formatDownloads(model.downloads)"></span>
-                                                                <span x-text="'&#9829; ' + model.likes"></span>
-                                                            </div>
-                                                            <!-- Mobile: badge + download button on their own row -->
-                                                            <div class="md:hidden flex items-center gap-2 mt-2">{{ hf_action_badges() }}</div>
-                                                        </td>
-                                                        <td class="max-md:hidden px-4 py-3 text-xs text-neutral-500 whitespace-nowrap" x-text="model.size_formatted"></td>
-                                                        <td class="max-md:hidden px-4 py-3 text-xs text-neutral-500 whitespace-nowrap" x-text="formatDownloads(model.downloads)"></td>
-                                                        <td class="max-md:hidden px-4 py-3 text-xs text-neutral-500 whitespace-nowrap" x-text="model.likes"></td>
-                                                        <td class="max-md:hidden px-4 py-3">
-                                                            <div class="flex justify-end items-center gap-2">{{ hf_action_badges() }}</div>
-                                                        </td>
-                                                    </tr>
-                                                </template>
-                                            </tbody>
-                                        </table>
-                                    </div>
-                                    <!-- Pagination -->
-                                    <template x-if="getTotalPages(hfRecommendedTab) > 1">
-                                        <div class="px-6 py-3 border-t border-neutral-100 flex items-center justify-center gap-1">
-                                            <template x-for="p in getTotalPages(hfRecommendedTab)" :key="p">
-                                                <button @click="setPage(hfRecommendedTab, p)"
-                                                        :class="hfPage[hfRecommendedTab] === p
-                                                            ? 'bg-neutral-900 text-white'
-                                                            : 'text-neutral-600 hover:bg-neutral-100'"
-                                                        class="w-8 h-8 text-xs font-medium rounded-lg transition-all"
-                                                        x-text="p"></button>
-                                            </template>
-                                        </div>
-                                    </template>
+                                    {{ hf_browse_table('hfRecommendedTab') }}
                                 </div>
                             </template>
 
@@ -660,61 +648,7 @@
                                         <div x-show="hfSearchResults.length === 0" x-cloak class="px-6 py-8 text-center">
                                             <p class="text-sm text-neutral-500">{{ t('models.browse.no_results') }}</p>
                                         </div>
-                                        <div x-show="hfSearchResults.length > 0" x-cloak class="overflow-x-auto">
-                                            <table class="w-full">
-                                                <thead>
-                                                    <tr class="border-b border-neutral-200">
-                                                        {{ ui.sort_th('name', t('models.table.name'), 'px-4 py-3 text-left') }}
-                                                        {{ ui.sort_th('size', t('models.table.size')) }}
-                                                        {{ ui.sort_th('downloads', t('models.table.downloads')) }}
-                                                        {{ ui.sort_th('likes', t('models.table.likes')) }}
-                                                        <th class="max-md:hidden px-4 py-3"></th>
-                                                    </tr>
-                                                </thead>
-                                                <tbody class="divide-y divide-neutral-100">
-                                                    <template x-for="model in getPagedModels('search')" :key="model.repo_id">
-                                                        <tr class="hover:bg-neutral-50 transition-colors">
-                                                            <td class="px-4 py-3">
-                                                                <button @click="openModelDetail(model.repo_id)"
-                                                                        :title="model.repo_id"
-                                                                        class="text-sm font-medium text-neutral-900 hover:underline truncate block transition-colors text-left cursor-pointer font-mono text-xs max-w-[280px] lg:max-w-[480px] xl:max-w-[600px]" x-text="model.repo_id"></button>
-                                                                <!-- Desktop: only params shown below name -->
-                                                                <span x-show="model.params" x-cloak class="max-md:hidden text-xs text-neutral-400" x-text="model.params_formatted + ' ' + window.t('models.browse.params_suffix')"></span>
-                                                                <span x-show="model.architecture" x-cloak class="max-md:hidden ml-1 badge bg-neutral-100 text-neutral-500 border-neutral-200" x-text="'GGUF · ' + model.architecture"></span>
-                                                                <!-- Mobile: inline params + size + downloads + likes -->
-                                                                <div class="md:hidden flex items-center gap-2 flex-wrap mt-0.5 text-xs text-neutral-400">
-                                                                    <span x-show="model.params" x-cloak x-text="model.params_formatted + ' ' + window.t('models.browse.params_suffix')"></span>
-                                                                    <span x-show="model.size > 0" x-cloak x-text="model.size_formatted"></span>
-                                                                    <span x-text="'&#11015; ' + formatDownloads(model.downloads)"></span>
-                                                                    <span x-text="'&#9829; ' + model.likes"></span>
-                                                                </div>
-                                                                <!-- Mobile: badge + download button on their own row -->
-                                                                <div class="md:hidden flex items-center gap-2 mt-2">{{ hf_action_badges() }}</div>
-                                                            </td>
-                                                            <td class="max-md:hidden px-4 py-3 text-xs text-neutral-500 whitespace-nowrap" x-text="model.size > 0 ? model.size_formatted : '-'"></td>
-                                                            <td class="max-md:hidden px-4 py-3 text-xs text-neutral-500 whitespace-nowrap" x-text="formatDownloads(model.downloads)"></td>
-                                                            <td class="max-md:hidden px-4 py-3 text-xs text-neutral-500 whitespace-nowrap" x-text="model.likes"></td>
-                                                            <td class="max-md:hidden px-4 py-3">
-                                                                <div class="flex justify-end items-center gap-2">{{ hf_action_badges() }}</div>
-                                                            </td>
-                                                        </tr>
-                                                    </template>
-                                                </tbody>
-                                            </table>
-                                        </div>
-                                        <!-- Pagination -->
-                                        <template x-if="getTotalPages('search') > 1">
-                                            <div class="px-6 py-3 border-t border-neutral-100 flex items-center justify-center gap-1">
-                                                <template x-for="p in getTotalPages('search')" :key="p">
-                                                    <button @click="setPage('search', p)"
-                                                            :class="hfPage.search === p
-                                                                ? 'bg-neutral-900 text-white'
-                                                                : 'text-neutral-600 hover:bg-neutral-100'"
-                                                            class="w-8 h-8 text-xs font-medium rounded-lg transition-all"
-                                                            x-text="p"></button>
-                                                </template>
-                                            </div>
-                                        </template>
+                                        {{ hf_browse_table("'search'", is_search=true) }}
                                     </div>
                                 </template>
                             </div>
@@ -816,85 +750,22 @@
                             <template x-if="msAvailable">
                                 <div>
                                     <!-- MS Download Form -->
-                                    <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden mb-6">
-                                        {{ ui.section_head('cloud-download', 'models.downloader.ms_download_section') }}
-                                        <div class="px-6 py-5">
-                                            <div class="flex flex-col sm:flex-row sm:items-end gap-4">
-                                                <div class="flex-1">
-                                                    <label for="models-ms-repo-id" class="block text-xs font-medium text-neutral-500 uppercase tracking-wider mb-1.5">{{ t('models.downloader.repo_id') }}</label>
-                                                    <input id="models-ms-repo-id" type="text" x-model="msRepoId"
-                                                           @keydown.enter="startMSDownload()"
-                                                           placeholder="mlx-community/Qwen2.5-7B-Instruct-MLX"
-                                                           class="w-full px-4 py-2.5 border border-neutral-200 rounded-lg text-sm
-                                                                  focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all
-                                                                  bg-white font-mono text-xs">
-                                                </div>
-                                                <div class="w-full sm:w-48">
-                                                    <label for="models-ms-token" class="block text-xs font-medium text-neutral-500 uppercase tracking-wider mb-1.5">
-                                                        <span x-text="window.t('models.downloader.ms_token')">{{ t('models.downloader.ms_token') }}</span>
-                                                        <span class="text-neutral-400 normal-case" x-text="window.t('models.downloader.ms_token_optional')">{{ t('models.downloader.ms_token_optional') }}</span>
-                                                    </label>
-                                                    <input id="models-ms-token" type="password" x-model="msToken"
-                                                           @keydown.enter="startMSDownload()"
-                                                           :placeholder="window.t('models.downloader.ms_token_placeholder')"
-                                                           class="w-full px-4 py-2.5 border border-neutral-200 rounded-lg text-sm
-                                                                  focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all
-                                                                  bg-white font-mono text-xs">
-                                                </div>
-                                                <button @click="startMSDownload()"
-                                                        :disabled="msDownloading || !msRepoId.trim()"
-                                                        class="px-6 py-2.5 bg-neutral-900 text-white text-sm font-semibold rounded-full
-                                                               hover:bg-neutral-800 transition-all disabled:opacity-50 disabled:cursor-not-allowed
-                                                               flex items-center gap-2 whitespace-nowrap">
-                                                    <i data-lucide="download" class="w-4 h-4"></i>
-                                                    {{ t('models.downloader.download_button') }}
-                                                </button>
-                                            </div>
-                                            {% call ui.status_banner('msError', kind='alert', cls='mt-3 px-4 py-2.5 bg-red-50 border border-red-200 text-red-700 text-sm rounded-xl flex items-center gap-2') %}
-                                                <i data-lucide="alert-circle" class="w-4 h-4 shrink-0"></i>
-                                                <span x-text="msError"></span>
-                                            {% endcall %}
-                                            {% call ui.status_banner('msSuccess', kind='status', cls='mt-3 px-4 py-2.5 bg-green-50 border border-green-200 text-green-700 text-sm rounded-xl flex items-center gap-2') %}
-                                                <i data-lucide="check-circle" class="w-4 h-4 shrink-0"></i>
-                                                <span x-text="msSuccess"></span>
-                                            {% endcall %}
-                                        </div>
-                                    </div>
+                                    {{ hub_download_card(
+                                        'models.downloader.ms_download_section',
+                                        'models-ms-repo-id', 'msRepoId', 'mlx-community/Qwen2.5-7B-Instruct-MLX', 'startMSDownload()',
+                                        'models-ms-token', 'msToken', 'models.downloader.ms_token', 'models.downloader.ms_token_optional', 'models.downloader.ms_token_placeholder',
+                                        'msDownloading', 'msError', 'msSuccess',
+                                        dynamic_token_labels=true
+                                    ) }}
 
                                     <!-- Search ModelScope Section -->
                                     <div class="bg-white rounded-2xl border border-neutral-200 mb-6">
                                         <!-- No overflow-hidden on this card (the suggestion dropdown must escape it), so the header rounds its own top corners -->
-                                        <div class="flex items-center gap-3 px-4 sm:px-6 py-4 bg-neutral-100 border-b border-neutral-200 rounded-t-2xl">
-                                            <i data-lucide="search" class="w-4 h-4 text-neutral-500"></i>
-                                            <span class="text-xs font-bold uppercase tracking-wider text-neutral-600" x-text="window.t('models.search.ms_section_label')"></span>
-                                        </div>
+                                        {{ ui.section_head('search', label_expr="window.t('models.search.ms_section_label')", pad_cls='px-4 sm:px-6 py-4', cls='rounded-t-2xl') }}
                                         <div class="px-6 py-5">
                                             <div class="flex items-center gap-3">
                                                 <!-- Search input with history -->
-                                                <div class="flex-1 relative">
-                                                    <input type="text" x-model="msSearchQuery"
-                                                           aria-label="{{ t('models.search.ms_placeholder') }}"
-                                                           @input="msDebounceSearch()"
-                                                           @keydown.enter="if (!$event.isComposing && $event.keyCode !== 229) mImmediateSearch()"
-                                                           @focus="msSearchHistoryOpen = true"
-                                                           @blur="closeMsSearchHistory()"
-                                                           :placeholder="window.t('models.search.ms_placeholder')"
-                                                           class="w-full px-4 py-2.5 border border-neutral-200 rounded-lg text-sm
-                                                                  focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
-                                                    <!-- Search history dropdown -->
-                                                    <div x-show="msSearchHistoryOpen && msSearchHistory.length > 0 && !msSearchQuery.trim()"
-                                                         x-cloak
-                                                         class="absolute top-full left-0 right-0 mt-1 bg-white rounded-lg shadow-lg border border-neutral-200 py-1 z-50">
-                                                        <div class="px-3 py-1.5 text-caption font-bold uppercase tracking-wider text-neutral-400">{{ t('models.search.recent_searches') }}</div>
-                                                        <template x-for="(item, idx) in msSearchHistory" :key="idx">
-                                                            <button @mousedown.prevent="selectMsSearchHistory(item)"
-                                                                    class="w-full px-3 py-2 text-left text-sm text-neutral-700 hover:bg-neutral-50 flex items-center gap-2 transition-colors">
-                                                                <i data-lucide="clock" class="w-3 h-3 text-neutral-400 shrink-0"></i>
-                                                                <span x-text="item" class="truncate"></span>
-                                                            </button>
-                                                        </template>
-                                                    </div>
-                                                </div>
+                                                {{ hub_search_input('msSearchQuery', 'models.search.ms_placeholder', 'msDebounceSearch()', 'mImmediateSearch()', 'msSearchHistoryOpen', 'closeMsSearchHistory()', 'models.search.ms_placeholder', 'msSearchHistory', 'selectMsSearchHistory', wrap_cls='flex-1 relative', dynamic_placeholder=true) }}
                                                 <!-- Sort dropdown -->
                                                 <div class="w-52">
                                                     <select x-model="msSearchSort"
@@ -936,50 +807,14 @@
                                                     <span class="text-xs text-neutral-500 font-medium">{{ t('models.browse.mlx_only') }}</span>
                                                 </label>
                                             </div>
-                                            <div class="segmented segmented--sm">
-                                                <button @click="msRecommendedTab = 'trending'"
-                                                        :class="msRecommendedTab === 'trending'
-                                                            ? 'segmented__item--active'
-                                                            : ''"
-                                                        class="segmented__item">
-                                                    {{ t('models.browse.tab.trending') }}
-                                                </button>
-                                                <button @click="msRecommendedTab = 'popular'"
-                                                        :class="msRecommendedTab === 'popular'
-                                                            ? 'segmented__item--active'
-                                                            : ''"
-                                                        class="segmented__item">
-                                                    {{ t('models.browse.tab.popular') }}
-                                                </button>
-                                                <button @click="msRecommendedTab = 'search'"
-                                                        :class="msRecommendedTab === 'search'
-                                                            ? 'segmented__item--active'
-                                                            : ''"
-                                                        class="segmented__item">
-                                                    {{ t('models.browse.tab.search_results') }}
-                                                    <span x-show="msSearchResults.length > 0" x-cloak
-                                                          class="ml-1 text-caption text-neutral-400"
-                                                          x-text="'(' + msSearchResults.length + ')'"></span>
-                                                </button>
-                                            </div>
+                                            {{ ui.segmented([
+                                                ('trending', t('models.browse.tab.trending')),
+                                                ('popular', t('models.browse.tab.popular')),
+                                                ('search', t('models.browse.tab.search_results'), '<span x-show="msSearchResults.length > 0" x-cloak class="ml-1 text-caption text-neutral-400" x-text="\'(\' + msSearchResults.length + \')\'"></span>'),
+                                            ], 'msRecommendedTab', "msRecommendedTab = '{value}'", cls='segmented--sm') }}
                                         </div>
 
-                                        <!-- Loading state for recommended -->
-                                        <div x-show="msRecommendedLoading && (msRecommendedTab === 'trending' || msRecommendedTab === 'popular')" x-cloak class="px-6 py-12 text-center">
-                                            <div class="inline-block w-5 h-5 border-2 border-neutral-300 border-t-neutral-600 rounded-full animate-spin mb-3"></div>
-                                            <p class="text-sm text-neutral-500">{{ t('models.browse.loading') }}</p>
-                                        </div>
-
-                                        <!-- Not loaded state for recommended -->
-                                        <div x-show="!msRecommendedLoading && !msRecommendedLoaded && (msRecommendedTab === 'trending' || msRecommendedTab === 'popular')" x-cloak class="px-6 py-12 text-center">
-                                            <i data-lucide="star" class="w-8 h-8 text-neutral-300 mx-auto mb-3"></i>
-                                            <p class="text-sm text-neutral-500">{{ t('models.browse.load_prompt') }}</p>
-                                            <button @click="loadMsRecommendedModels()"
-                                                    class="mt-3 px-4 py-2 text-xs font-medium text-neutral-600 hover:text-neutral-800
-                                               bg-neutral-100 hover:bg-neutral-200 rounded-full transition-all">
-                                                {{ t('models.browse.load_button') }}
-                                            </button>
-                                        </div>
+                                        {{ hub_browse_states('msRecommendedLoading', 'msRecommendedLoaded', 'msRecommendedTab', 'loadMsRecommendedModels()') }}
 
                                         {% macro ms_browse_panel(tab, list_expr, empty_key, mono_repo=false) %}
                                         <div x-show="msRecommendedTab === '{{ tab }}'">
@@ -1875,26 +1710,11 @@
                                 <div class="px-6 py-4 flex-1 min-h-0 flex flex-col overflow-hidden">
                                     <!-- Model Card tab / Files tab -->
                                     <div class="flex-1 min-h-0 flex flex-col">
-                                        <div class="segmented segmented--sm mb-4 shrink-0 w-fit">
-                                            <button @click="hfDetailTab = 'card'"
-                                                    :class="hfDetailTab === 'card' ? 'segmented__item--active' : ''"
-                                                    class="segmented__item">
-                                                {{ t('models.detail.tab.model_card') }}
-                                            </button>
-                                            <button @click="hfDetailTab = 'files'"
-                                                    :class="hfDetailTab === 'files' ? 'segmented__item--active' : ''"
-                                                    class="segmented__item">
-                                                {{ t('models.detail.tab.files') }}
-                                                <span x-show="hfModelDetail.files && hfModelDetail.files.length > 0" x-cloak
-                                                      class="ml-1 text-caption text-neutral-400"
-                                                      x-text="'(' + hfModelDetail.files.length + ')'"></span>
-                                            </button>
-                                            <button @click="hfDetailTab = 'tags'"
-                                                    :class="hfDetailTab === 'tags' ? 'segmented__item--active' : ''"
-                                                    class="segmented__item">
-                                                {{ t('models.detail.tab.tags') }}
-                                            </button>
-                                        </div>
+                                        {{ ui.segmented([
+                                            ('card', t('models.detail.tab.model_card')),
+                                            ('files', t('models.detail.tab.files'), '<span x-show="hfModelDetail.files && hfModelDetail.files.length > 0" x-cloak class="ml-1 text-caption text-neutral-400" x-text="\'(\' + hfModelDetail.files.length + \')\'"></span>'),
+                                            ('tags', t('models.detail.tab.tags')),
+                                        ], 'hfDetailTab', "hfDetailTab = '{value}'", cls='segmented--sm mb-4 shrink-0 w-fit') }}
 
                                         <!-- Model Card content -->
                                         <div x-show="hfDetailTab === 'card'" class="flex-1 min-h-0 overflow-y-auto">
@@ -2090,18 +1910,10 @@
                                 <!-- Body -->
                                 <div class="px-6 py-4 flex-1 min-h-0 flex flex-col overflow-hidden">
                                     <div x-data="{ detailTab: 'card' }" class="flex-1 min-h-0 flex flex-col">
-                                        <div class="segmented segmented--sm mb-4 shrink-0 w-fit">
-                                            <button @click="detailTab = 'card'"
-                                                    :class="detailTab === 'card' ? 'segmented__item--active' : ''"
-                                                    class="segmented__item">
-                                                {{ t('models.detail.tab.model_card') }}
-                                            </button>
-                                            <button @click="detailTab = 'tags'"
-                                                    :class="detailTab === 'tags' ? 'segmented__item--active' : ''"
-                                                    class="segmented__item">
-                                                {{ t('models.detail.tab.tags') }}
-                                            </button>
-                                        </div>
+                                        {{ ui.segmented([
+                                            ('card', t('models.detail.tab.model_card')),
+                                            ('tags', t('models.detail.tab.tags')),
+                                        ], 'detailTab', "detailTab = '{value}'", cls='segmented--sm mb-4 shrink-0 w-fit') }}
                                         <div x-show="detailTab === 'card'" class="flex-1 min-h-0 overflow-y-auto">
                                             <div x-show="msModelDetail.model_card" x-cloak>
                                                 <div class="model-card-content"
