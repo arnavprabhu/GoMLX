@@ -245,7 +245,7 @@
                 },
                 ui: { language: 'en', dashboard_layout: null },
                 idle_timeout: { idle_timeout_seconds: null },
-                system: { total_memory_bytes: 0, total_memory: '', auto_model_memory: '', ssd_total_bytes: 0, ssd_total: '' },
+                system: { total_memory_bytes: 0, total_memory: '', auto_model_memory: '', usable_memory_bytes: 0, usable_memory_formatted: '', memory_ceiling_bytes: 0, memory_binding_limit: 'static', ssd_total_bytes: 0, ssd_total: '' },
             },
 
             // Web search "Test search" button state
@@ -1743,7 +1743,8 @@
                         const data = await response.json();
                         this.saveSuccess = true;
                         this.saveMessage = data.message || window.t('js.success.settings_saved');
-                        // Refresh stats and model list (cache changes unload models)
+                        // Refresh settings, stats and model list (cache changes unload models)
+                        await this.loadGlobalSettings();
                         await this.loadStats();
                         await this.loadModels();
                         setTimeout(() => { this.saveSuccess = false; }, 5000);
@@ -9277,6 +9278,7 @@
                     });
                     if (response.ok) {
                         this.globalSettings.memory.memory_guard_tier = 'aggressive';
+                        await this.loadGlobalSettings();
                         await this.loadRecommendations(true);
                     } else {
                         const data = await response.json().catch(() => ({}));
@@ -9292,13 +9294,59 @@
                 }
             },
 
+            getUsableMemoryBudgetBytes() {
+                const usable = this.globalSettings.system?.usable_memory_bytes || 0;
+                if (usable > 0) return usable;
+                const total = this.globalSettings.system?.total_memory_bytes || 0;
+                return total > 0 ? Math.floor(total * 0.75) : 0;
+            },
+
+            estimateModelMemoryBytes(sizeBytes) {
+                if (!(sizeBytes > 0)) return 0;
+                // 5% weight/allocator overhead plus a conservative 512 MiB 8K KV cache allowance.
+                return Math.round(sizeBytes * 1.05) + 512 * 1024 * 1024;
+            },
+
             getMemoryFitStatus(sizeBytes) {
-                const totalBytes = this.globalSettings.system?.total_memory_bytes || 0;
-                if (!totalBytes || !sizeBytes) return 'safe';
-                const ratio = sizeBytes / totalBytes;
-                if (ratio > 0.95) return 'danger';
+                if (!(sizeBytes > 0)) return 'unknown';
+                const usableBytes = this.getUsableMemoryBudgetBytes();
+                if (!(usableBytes > 0)) return 'unknown';
+                const ratio = this.estimateModelMemoryBytes(sizeBytes) / usableBytes;
+                if (ratio > 1.0) return 'danger';
                 if (ratio > 0.80) return 'warning';
                 return 'safe';
+            },
+
+            getMemoryFitTooltip(sizeBytes) {
+                if (!(sizeBytes > 0)) return '';
+                const usableBytes = this.getUsableMemoryBudgetBytes();
+                if (!(usableBytes > 0)) return '';
+                const estimated = this.recGB(this.estimateModelMemoryBytes(sizeBytes));
+                const usable = this.recGB(usableBytes);
+                if (this.globalSettings.system?.memory_binding_limit === 'metal') {
+                    return window.t('models.browse.fit_tooltip_metal')
+                        .replace('{estimated}', estimated)
+                        .replace('{usable}', usable);
+                }
+                const tier = this.globalSettings.memory?.memory_guard_tier || 'balanced';
+                return window.t('models.browse.fit_tooltip_guard')
+                    .replace('{estimated}', estimated)
+                    .replace('{usable}', usable)
+                    .replace('{tier}', tier);
+            },
+
+            getBrowseMemoryLabel() {
+                const system = this.globalSettings.system || {};
+                if (system.usable_memory_bytes > 0 && system.total_memory) {
+                    const usable = system.usable_memory_formatted || this.recGB(system.usable_memory_bytes);
+                    return window.t('models.browse.usable_system_suffix')
+                        .replace('{usable}', usable)
+                        .replace('{total}', system.total_memory);
+                }
+                if (system.total_memory) {
+                    return window.t('models.browse.system_suffix').replace('{memory}', system.total_memory);
+                }
+                return '';
             },
 
             formatDownloads(count) {

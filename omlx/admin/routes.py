@@ -5306,10 +5306,24 @@ def _copy_attrs(obj, attrs: tuple[str, ...], defaults: dict[str, Any] | None = N
     return out
 
 
+def _recommended_max_memory_bytes() -> int:
+    global_settings = _get_global_settings() if _get_global_settings else None
+    budget, _ = model_recommender.active_memory_budget(
+        getattr(global_settings, "memory", None)
+    )
+    if budget.usable > 0:
+        return budget.usable
+    total_bytes = get_system_memory_info()["total_bytes"]
+    return int(total_bytes * 0.75) if total_bytes > 0 else 16 * 1024**3
+
+
 def _global_settings_response(global_settings):
     from ..settings import get_auto_ssd_cache_size
 
     memory_info = get_system_memory_info()
+    budget, memory_binding_limit = model_recommender.active_memory_budget(
+        getattr(global_settings, "memory", None)
+    )
     cache_dir = global_settings.cache.ssd_cache_dir or str(
         global_settings.cache.get_ssd_cache_dir(global_settings.base_path)
     )
@@ -5362,7 +5376,8 @@ def _global_settings_response(global_settings):
         "server": server_dict,
         "model": {
             "model_dirs": [
-                str(d) for d in global_settings.model.get_model_dirs(global_settings.base_path)
+                str(d)
+                for d in global_settings.model.get_model_dirs(global_settings.base_path)
             ],
             "model_dir": str(
                 global_settings.model.get_model_dir(global_settings.base_path)
@@ -5376,13 +5391,21 @@ def _global_settings_response(global_settings):
         },
         "memory": _copy_attrs(
             global_settings.memory,
-            ("prefill_memory_guard", "memory_guard_tier", "memory_guard_custom_ceiling_gb"),
+            (
+                "prefill_memory_guard",
+                "memory_guard_tier",
+                "memory_guard_custom_ceiling_gb",
+            ),
         ),
         "scheduler": _copy_attrs(
             global_settings.scheduler,
             (
-                "max_concurrent_requests", "embedding_batch_size", "chunked_prefill",
-                "prefill_priority", "concurrent_priority", "decode_fairness",
+                "max_concurrent_requests",
+                "embedding_batch_size",
+                "chunked_prefill",
+                "prefill_priority",
+                "concurrent_priority",
+                "decode_fairness",
             ),
         ),
         "cache": cache_dict,
@@ -5405,8 +5428,13 @@ def _global_settings_response(global_settings):
         "sampling": _copy_attrs(
             global_settings.sampling,
             (
-                "max_context_window", "max_context_window_policy", "max_tokens",
-                "temperature", "top_p", "top_k", "repetition_penalty",
+                "max_context_window",
+                "max_context_window_policy",
+                "max_tokens",
+                "temperature",
+                "top_p",
+                "top_k",
+                "repetition_penalty",
             ),
         ),
         "auth": {
@@ -5422,19 +5450,38 @@ def _global_settings_response(global_settings):
         "integrations": _copy_attrs(
             global_settings.integrations,
             (
-                "codex_model", "opencode_model", "openclaw_model", "hermes_model",
-                "pi_model", "vibe_model", "copilot_model", "dsh_model",
-                "openclaw_tools_profile", "markitdown_enabled", "markitdown_expose_model",
-                "markitdown_max_file_size_mb", "markitdown_max_files_per_request",
-                "markitdown_pdf_processing_engine", "macos_say_enabled",
-                "web_search_provider", "web_search_brave_api_key",
-                "web_search_searxng_url", "web_search_ddgs_backends",
-                "web_search_max_results", "web_search_content_mode",
-                "web_search_content_truncate", "web_search_content_max_chars",
-                "splash_path", "splash_kv_format", "splash_activations",
-                "splash_max_memory_gb", "splash_ssd_cache_gb",
-                "splash_sparse_kv_memory_gb", "splash_ane_prefill",
-                "splash_max_concurrent_requests", "transformers_engine_enabled",
+                "codex_model",
+                "opencode_model",
+                "openclaw_model",
+                "hermes_model",
+                "pi_model",
+                "vibe_model",
+                "copilot_model",
+                "dsh_model",
+                "openclaw_tools_profile",
+                "markitdown_enabled",
+                "markitdown_expose_model",
+                "markitdown_max_file_size_mb",
+                "markitdown_max_files_per_request",
+                "markitdown_pdf_processing_engine",
+                "macos_say_enabled",
+                "web_search_provider",
+                "web_search_brave_api_key",
+                "web_search_searxng_url",
+                "web_search_ddgs_backends",
+                "web_search_max_results",
+                "web_search_content_mode",
+                "web_search_content_truncate",
+                "web_search_content_max_chars",
+                "splash_path",
+                "splash_kv_format",
+                "splash_activations",
+                "splash_max_memory_gb",
+                "splash_ssd_cache_gb",
+                "splash_sparse_kv_memory_gb",
+                "splash_ane_prefill",
+                "splash_max_concurrent_requests",
+                "transformers_engine_enabled",
                 "latest_transformers_enabled",
             ),
         ),
@@ -5446,6 +5493,12 @@ def _global_settings_response(global_settings):
             "total_memory_bytes": memory_info["total_bytes"],
             "total_memory": memory_info["total_formatted"],
             "auto_model_memory": memory_info["auto_limit_formatted"],
+            "usable_memory_bytes": budget.usable,
+            "usable_memory_formatted": (
+                format_size(budget.usable) if budget.usable > 0 else ""
+            ),
+            "memory_ceiling_bytes": budget.ceiling,
+            "memory_binding_limit": memory_binding_limit,
             **{
                 k: memory_info[k]
                 for k in (
@@ -8384,7 +8437,7 @@ async def get_recommended_models(
     """Get recommended models filtered by system memory."""
     _require_downloader(_hf_downloader, "Downloader not initialized")
     resolved_format = _hf_model_format(model_format, mlx_only)
-    max_memory = get_system_memory_info()["total_bytes"] or 16 * 1024**3
+    max_memory = _recommended_max_memory_bytes()
     from .hf_downloader import HFDownloader
 
     return await _hub_call(
@@ -8989,7 +9042,7 @@ async def get_ms_recommended_models(
 ):
     """Get recommended models from ModelScope filtered by system memory."""
     _require_downloader(_ms_downloader, _MS_NOT_INIT)
-    max_memory = get_system_memory_info()["total_bytes"] or 16 * 1024**3
+    max_memory = _recommended_max_memory_bytes()
     from .ms_downloader import MSDownloader
 
     return await _hub_call(

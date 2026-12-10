@@ -433,7 +433,7 @@
                                     <i data-lucide="star" class="w-4 h-4 text-neutral-500"></i>
                                     <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('models.browse.section_label') }}</span>
                                     <span x-show="globalSettings.system.total_memory" x-cloak
-                                          class="text-xs text-neutral-400" x-text="window.t('models.browse.system_suffix').replace('{memory}', globalSettings.system.total_memory)"></span>
+                                          class="text-xs text-neutral-400" x-text="getBrowseMemoryLabel()"></span>
                                     <select x-model="hfModelFormat" aria-label="{{ t('models.browse.format') }}"
                                             class="ml-2 px-2 py-1 border border-neutral-200 rounded-lg text-xs text-neutral-600 font-medium
                                                    focus:ring-2 focus:ring-neutral-900 focus:border-transparent bg-white cursor-pointer">
@@ -510,15 +510,26 @@
                                                         </td>
                                                     </tr>
                                                 </template>
-                                                {% macro hf_action_badges(pad='px-3 py-1.5') %}
-                                                <span x-show="getMemoryFitStatus(model.size) === 'warning'" x-cloak
+                                                {% macro memory_fit_badge(size_expr, guard='') %}
+                                                <span x-show="{{ guard }}getMemoryFitStatus({{ size_expr }}) === 'safe'" x-cloak
+                                                      :title="getMemoryFitTooltip({{ size_expr }})"
+                                                      class="badge bg-white text-emerald-700 border-neutral-200 shrink-0 gap-1.5">
+                                                    <span class="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0"></span>
+                                                    {{ t('models.browse.fits') }}
+                                                </span>
+                                                <span x-show="{{ guard }}getMemoryFitStatus({{ size_expr }}) === 'warning'" x-cloak
+                                                      :title="getMemoryFitTooltip({{ size_expr }})"
                                                       class="badge bg-amber-50 text-amber-700 border-amber-200 shrink-0">
                                                     {{ t('models.browse.tight_fit') }}
                                                 </span>
-                                                <span x-show="getMemoryFitStatus(model.size) === 'danger'" x-cloak
+                                                <span x-show="{{ guard }}getMemoryFitStatus({{ size_expr }}) === 'danger'" x-cloak
+                                                      :title="getMemoryFitTooltip({{ size_expr }})"
                                                       class="badge bg-red-50 text-red-700 border-red-200 shrink-0">
-                                                    {{ t('models.browse.high_oom_risk') }}
+                                                    {{ t('models.browse.wont_fit') }}
                                                 </span>
+                                                {% endmacro %}
+                                                {% macro hf_action_badges(pad='px-3 py-1.5') %}
+                                                {{ memory_fit_badge('model.size') }}
                                                 <span x-show="isModelDownloaded(model.repo_id)" x-cloak
                                                       class="badge bg-green-50 text-green-700 border-green-200 shrink-0 gap-1">
                                                     <i data-lucide="check" class="w-3 h-3"></i>
@@ -874,7 +885,7 @@
                                                 <i data-lucide="star" class="w-4 h-4 text-neutral-500"></i>
                                                 <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('models.browse.section_label') }}</span>
                                                 <span x-show="globalSettings.system.total_memory" x-cloak
-                                                      class="text-xs text-neutral-400" x-text="window.t('models.browse.system_suffix').replace('{memory}', globalSettings.system.total_memory)"></span>
+                                                      class="text-xs text-neutral-400" x-text="getBrowseMemoryLabel()"></span>
                                                 <label class="flex items-center gap-1.5 ml-2 cursor-pointer select-none">
                                                     <input type="checkbox" x-model="msMlxOnly"
                                                            class="w-3.5 h-3.5 rounded border-neutral-300 text-neutral-900 focus:ring-neutral-500 cursor-pointer">
@@ -926,7 +937,7 @@
                                             </button>
                                         </div>
 
-                                        {% macro ms_browse_panel(tab, list_expr, empty_key, mono_repo=false, show_warning=true) %}
+                                        {% macro ms_browse_panel(tab, list_expr, empty_key, mono_repo=false) %}
                                         <div x-show="msRecommendedTab === '{{ tab }}'">
                                             {% if tab == 'search' %}
                                             <div x-show="msSearchLoading" x-cloak class="px-6 py-12 text-center">
@@ -959,12 +970,7 @@
                                                                 </div>
                                                             </div>
                                                             <div class="flex items-center gap-2 shrink-0 ml-4">
-                                                                {% if show_warning %}
-                                                                <span x-show="getMemoryFitStatus(model.size) === 'warning'" x-cloak
-                                                                      class="badge bg-amber-50 text-amber-700 border-amber-200">
-                                                                    {{ t('models.browse.tight_fit') }}
-                                                                </span>
-                                                                {% endif %}
+                                                                {{ memory_fit_badge('model.size') }}
                                                                 <span x-show="isModelDownloaded(model.repo_id)" x-cloak
                                                                       class="badge bg-green-50 text-green-700 border-green-200 shrink-0 gap-1">
                                                                     <i data-lucide="check" class="w-3 h-3"></i>
@@ -1006,7 +1012,7 @@
                                         <template x-if="msRecommendedLoaded && !msRecommendedLoading">
                                             {{ ms_browse_panel('popular', 'msRecommended.popular || []', 'models.browse.no_popular') }}
                                         </template>
-                                        {{ ms_browse_panel('search', 'msSearchResults || []', 'models.browse.no_results', mono_repo=true, show_warning=false) }}
+                                        {{ ms_browse_panel('search', 'msSearchResults || []', 'models.browse.no_results', mono_repo=true) }}
                                     </div>
 
                                     <!-- MS Download Queue -->
@@ -1817,10 +1823,7 @@
                                                                   class="badge bg-amber-50 text-amber-700 border-amber-200 shrink-0">{{ t('models.detail.file_outdated') }}</span>
                                                             <span x-show="!file.local && !file.outdated && file.required" x-cloak
                                                                   class="text-neutral-400 shrink-0">{{ t('models.detail.required_file') }}</span>
-                                                            <span x-show="file.kind === 'gguf' && getMemoryFitStatus(hfFileSize(file)) === 'warning'" x-cloak
-                                                                  class="badge bg-amber-50 text-amber-700 border-amber-200 shrink-0">{{ t('models.browse.tight_fit') }}</span>
-                                                            <span x-show="file.kind === 'gguf' && getMemoryFitStatus(hfFileSize(file)) === 'danger'" x-cloak
-                                                                  class="badge bg-red-50 text-red-700 border-red-200 shrink-0">{{ t('models.browse.high_oom_risk') }}</span>
+                                                            {{ memory_fit_badge('hfFileSize(file)', "file.kind === 'gguf' && ") }}
                                                             <span class="text-neutral-400 shrink-0 ml-1" x-text="formatFileSize(file.size)"></span>
                                                         </label>
                                                     </template>
