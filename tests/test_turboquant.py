@@ -2073,3 +2073,155 @@ def test_turboquant_sdpa_hook_preserves_per_package_originals(monkeypatch):
     )
     assert calls == [("mlx_lm", "q_lm"), ("mlx_vlm", "q_vlm")]
 
+
+def _make_multilayer_restored_tq_cache(num_tq_layers: int) -> list:
+    """Build ``num_tq_layers`` restored TurboQuant layers plus a trailing plain KV layer."""
+    kv = _restore_kv(list(range(_RESTORE_PREFIX)))
+    layers = []
+    for layer_idx in range(num_tq_layers):
+        fp = KVCache()
+        fp.step = 4
+        scale = mx.array(1.0 + 0.05 * layer_idx, dtype=mx.float16)
+        fp.update_and_fetch(kv * scale, kv * (-scale))
+        layers.append(TurboQuantKVCache.from_cache(fp, bits=4.0))
+    plain = KVCache()
+    plain.step = 4
+    plain.update_and_fetch(kv, kv)
+    layers.append(plain)
+    mx.eval(
+        *[a for c in layers[:-1] for a in (c.keys, c.values)],
+        plain.keys,
+        plain.values,
+    )
+    return layers
+
+
+@pytest.mark.parametrize(
+    "num_layers,bpt_override,target,expected_chunk_sizes",
+    [
+        # Small prefix under 64 MiB float32 scratch batches all layers at once.
+        (20, None, 16 * 1024**3, [20]),
+        # target == 0 batches all layers even when float32 scratch exceeds 64 MiB.
+        (20, 4 * 1024**2, 0, [20]),
+        # Large prefix capped at 16 layers per chunk (40 * 2 MiB = 80 MiB f32).
+        (40, 128 * 1024, 64 * 1024**3, [16, 16, 8]),
+        # Large prefix bounded by 64 MiB f32 scratch cap (16 MiB/layer -> 4 layers/chunk).
+        (10, 1024**2, 64 * 1024**3, [4, 4, 2]),
+        # Very long prefix where one layer exceeds 64 MiB f32 falls back to 1 layer/chunk.
+        (3, 8 * 1024**2, 64 * 1024**3, [1, 1, 1]),
+    ],
+    ids=[
+        "small_prefix_single_batch",
+        "target_zero_single_batch",
+        "large_prefix_16_layer_cap",
+        "large_prefix_byte_cap",
+        "very_long_prefix_single_layer_min",
+    ],
+)
+def test_dequantize_restored_tq_prefix_batches_by_chunk(
+    restored_prefill, num_layers, bpt_override, target, expected_chunk_sizes
+):
+    import omlx.scheduler as scheduler_mod
+
+    scheduler = restored_prefill.scheduler
+    cache = _make_multilayer_restored_tq_cache(num_layers)
+    originals = list(cache)
+    expected_kv = [
+        tuple(arr.astype(mx.float16) for arr in c.dequantize()) for c in originals[:-1]
+    ]
+    mx.eval(*[arr for pair in expected_kv for arr in pair])
+
+    eval_arg_counts = []
+    orig_eval = mx.eval
+
+    def counting_eval(*args, **kwargs):
+        eval_arg_counts.append(len(args))
+        return orig_eval(*args, **kwargs)
+
+    sync_streams = []
+
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(mx, "eval", side_effect=counting_eval))
+        stack.enter_context(
+            patch.object(
+                scheduler_mod,
+                "_sync_and_clear_cache",
+                side_effect=lambda s=None: sync_streams.append(s),
+            )
+        )
+        stack.enter_context(
+            patch.object(Scheduler, "_prefill_peak_target", return_value=target)
+        )
+        stack.enter_context(
+            patch.object(scheduler, "_current_usage_bytes", return_value=0)
+        )
+        if bpt_override is not None:
+            stack.enter_context(
+                patch.object(
+                    scheduler_mod,
+                    "_turboquant_dense_bytes_per_token",
+                    return_value=bpt_override,
+                )
+            )
+        converted = Scheduler._dequantize_restored_turboquant_prefix(
+            scheduler, cache, 2 * _RESTORE_STEP + 1
+        )
+
+    assert converted == num_layers
+    assert eval_arg_counts == [2 * n for n in expected_chunk_sizes]
+    assert sync_streams == [scheduler._stream] * len(expected_chunk_sizes)
+    assert cache[-1] is originals[-1]
+
+    for idx in range(num_layers):
+        dense = cache[idx]
+        assert isinstance(dense, KVCache)
+        assert dense.offset == _RESTORE_PREFIX
+        assert dense.keys.dtype == mx.float16
+        assert dense.values.dtype == mx.float16
+        assert getattr(dense, scheduler_mod._RESTORED_TQ_PREFIX_ATTR) is originals[idx]
+        want_k, want_v = expected_kv[idx]
+        assert mx.array_equal(dense.keys, want_k).item()
+        assert mx.array_equal(dense.values, want_v).item()
+
+
+def test_dequantize_restored_tq_prefix_preserves_cache_on_eval_failure(restored_prefill):
+    """A failed mx.eval must not leave unevaluated dense caches in prompt_cache."""
+    import omlx.scheduler as scheduler_mod
+
+    scheduler = restored_prefill.scheduler
+    cache = _make_multilayer_restored_tq_cache(8)
+    originals = list(cache)
+    orig_eval = mx.eval
+    calls = 0
+
+    def fail_second_chunk(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("simulated eval failure")
+        return orig_eval(*args, **kwargs)
+
+    with (
+        patch.object(mx, "eval", side_effect=fail_second_chunk),
+        patch.object(
+            Scheduler, "_prefill_peak_target", return_value=64 * 1024**3
+        ),
+        patch.object(scheduler, "_current_usage_bytes", return_value=0),
+        patch.object(
+            scheduler_mod,
+            "_turboquant_dense_bytes_per_token",
+            return_value=1024**2,  # 16 MiB f32/layer -> 4 layers/chunk
+        ),
+        pytest.raises(RuntimeError, match="simulated eval failure"),
+    ):
+        Scheduler._dequantize_restored_turboquant_prefix(
+            scheduler, cache, 2 * _RESTORE_STEP + 1
+        )
+
+    for idx in range(4):
+        assert isinstance(cache[idx], KVCache)
+        assert getattr(cache[idx], scheduler_mod._RESTORED_TQ_PREFIX_ATTR) is originals[idx]
+    for idx in range(4, 8):
+        assert cache[idx] is originals[idx]
+    assert cache[-1] is originals[-1]
+

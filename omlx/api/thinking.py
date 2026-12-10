@@ -374,6 +374,21 @@ class ThinkingParser:
         if not text:
             return ("", "")
 
+        if self._tags_done:
+            self._content_emitted = True
+            return ("", text)
+
+        if not self._buffer and "<" not in text:
+            if not self._text_seen and not text.isspace():
+                self._text_seen = True
+            if self._in_thinking:
+                self._thinking_accumulated.append(text)
+                return (text, "")
+            if self._leading_only and self._text_seen:
+                self._tags_done = True
+            self._content_emitted = True
+            return ("", text)
+
         # Prepend any buffered partial tag content
         text = self._buffer + text
         self._buffer = ""
@@ -427,15 +442,21 @@ class ThinkingParser:
                         self._tags_done = True
                 i += 1
             else:
-                if not text[i].isspace():
+                next_lt = text.find("<", i)
+                if next_lt == -1:
+                    segment = text[i:]
+                    i = len(text)
+                else:
+                    segment = text[i:next_lt]
+                    i = next_lt
+                if not self._text_seen and not segment.isspace():
                     self._text_seen = True
                 if self._in_thinking:
-                    thinking_out.append(text[i])
+                    thinking_out.append(segment)
                 else:
-                    content_out.append(text[i])
+                    content_out.append(segment)
                     if self._leading_only and self._text_seen:
                         self._tags_done = True
-                i += 1
 
         thinking_delta = "".join(thinking_out)
         content_delta = "".join(content_out)

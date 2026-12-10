@@ -86,6 +86,7 @@ _QWEN4_BATCH_ROW_EXACT_ROWS = 3
 # layer, written on every verify and read only on a partial accept): a commit
 # keeping m of S rows reruns the fused step on the first m rows.
 _QWEN4_VERIFY_DEFERRED_STATES = True
+_QWEN4_VERIFY_STATE_AFTER_KERNEL = None
 _QWEN4_VERIFY_ENGAGED_LOGGED = False
 # The fused verify's norm-gate stage runs step t on simdgroup t of its
 # head_v_dim // 8 = 16 simdgroups, so a window holds at most 16 rows.
@@ -1204,22 +1205,24 @@ def qwen4_verify_step_fused(
 
 
 def _qwen4_verify_state_after_kernel():
-    return get_or_compile_kernel(
-        _KERNELS,
-        "omlx_qwen4_gdn_verify_state_after",
-        [
-            "proj",
-            "conv_state",
-            "conv_w",
-            "A_log",
-            "dt_bias",
-            "state_in",
-            "keeps",
-        ],
-        ["state_out"],
-        _QWEN4_VERIFY_STATE_AFTER_SOURCE,
-        _QWEN4_DECODE_HEADER,
-    )
+    global _QWEN4_VERIFY_STATE_AFTER_KERNEL
+    if _QWEN4_VERIFY_STATE_AFTER_KERNEL is None:
+        _QWEN4_VERIFY_STATE_AFTER_KERNEL = mx.fast.metal_kernel(
+            name="omlx_qwen4_gdn_verify_state_after",
+            input_names=[
+                "proj",
+                "conv_state",
+                "conv_w",
+                "A_log",
+                "dt_bias",
+                "state_in",
+                "keeps",
+            ],
+            output_names=["state_out"],
+            header=_QWEN4_DECODE_HEADER,
+            source=_QWEN4_VERIFY_STATE_AFTER_SOURCE,
+        )
+    return _QWEN4_VERIFY_STATE_AFTER_KERNEL
 
 
 @functools.cache

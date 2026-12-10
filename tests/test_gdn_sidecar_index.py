@@ -297,7 +297,7 @@ def test_sidecar_deletion_rejects_swapped_root_symlink(tmp_path, operation):
             assert not manager.forget_gdn_checkpoint(source_hash, signature)
         elif operation == "lru":
             manager._max_size = 0
-            manager.enforce_size_limit()
+            manager._enforce_size_limit_for_new_block(0, unbounded=True)
         else:
             assert manager.clear() == 0
 
