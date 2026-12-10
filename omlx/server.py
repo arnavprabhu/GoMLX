@@ -5293,6 +5293,11 @@ async def create_completion(
             f"{names} not supported on /v1/completions; use /v1/chat/completions "
             "for logprobs or drop the flag."
         )
+    if isinstance(request.prompt, list) and not request.prompt:
+        raise InvalidRequestError(
+            "prompt must not be an empty list.",
+            field="prompt",
+        )
     _require_not_quantizing()
     lease = _LLMEngineLease()
     try:

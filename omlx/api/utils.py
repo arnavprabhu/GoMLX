@@ -235,7 +235,7 @@ def _extract_text_from_content_list(content: list) -> str:
 
         if isinstance(item, dict):
             if item.get("type") == "text":
-                text_parts.append(item.get("text", ""))
+                text_parts.append(item.get("text") or "")
         elif isinstance(item, str):
             # Direct string in content list
             text_parts.append(item)

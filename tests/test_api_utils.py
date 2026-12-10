@@ -328,6 +328,27 @@ class TestExtractTextContent:
         # Ensure content is a string, not a list
         assert isinstance(result[0]["content"], str)
 
+    def test_content_array_with_null_text_part(self):
+        """Test extracting content list where a text part has text=None."""
+        messages = [
+            Message(
+                role="user",
+                content=[
+                    ContentPart(type="text", text=None),
+                    ContentPart(type="text", text="Hello"),
+                ],
+            )
+        ]
+
+        result = extract_text_content(messages)
+
+        assert result[0]["content"] == "\nHello"
+
+        only_null = extract_text_content(
+            [Message(role="user", content=[ContentPart(type="text", text=None)])]
+        )
+        assert only_null[0]["content"] == ""
+
     def test_none_content(self):
         """Test that assistant with None content and no tool_calls is dropped (void message)."""
         messages = [Message(role="assistant", content=None)]
@@ -939,6 +960,33 @@ class TestConvertAnthropicToInternal:
 
         assert "toolu_123" in result[0]["content"]
         assert "sunny" in result[0]["content"]
+
+    def test_tool_result_block_null_and_empty_content(self):
+        """Test tool_result blocks with omitted, None, or null-text content."""
+        request = MessagesRequest(
+            model="claude-3",
+            max_tokens=1024,
+            messages=[
+                AnthropicMessage(
+                    role="user",
+                    content=[
+                        ContentBlockToolResult(tool_use_id="toolu_omitted"),
+                        ContentBlockToolResult(tool_use_id="toolu_none", content=None),
+                        ContentBlockToolResult(
+                            tool_use_id="toolu_null_text",
+                            content=[{"type": "text", "text": None}],
+                        ),
+                    ],
+                )
+            ],
+        )
+
+        result = convert_anthropic_to_internal(request)
+
+        assert "None" not in result[0]["content"]
+        assert "toolu_omitted" in result[0]["content"]
+        assert "toolu_none" in result[0]["content"]
+        assert "toolu_null_text" in result[0]["content"]
 
     def test_native_tool_calling_preserves_structured_tool_history(self):
         """Tool use/result blocks should stay structured when tokenizer supports tools."""
@@ -1664,6 +1712,35 @@ class TestConvertAnthropicToolsToInternal:
         assert len(result) == 1
         assert result[0]["function"]["name"] == "custom"
         assert result[0]["function"]["parameters"] == {"type": "object"}
+
+    @pytest.mark.parametrize(
+        "tool",
+        [
+            AnthropicTool(type="web_fetch_20250910", name="web_fetch"),
+            AnthropicTool(type="memory_20250818", name="memory"),
+            AnthropicTool(
+                type="tool_search_tool_regex_20251119", name="tool_search_tool_regex"
+            ),
+            AnthropicTool(type="mcp_toolset", mcp_server_name="filesystem"),
+            AnthropicTool(type="future_builtin_20260101", name="future_tool"),
+        ],
+    )
+    def test_drops_newer_and_future_server_side_tools(self, tool):
+        """Newer built-in tools, mcp_toolset, and schemaless typed tools are dropped."""
+        assert convert_anthropic_tools_to_internal([tool]) is None
+
+    def test_omitted_or_null_description_becomes_empty_string(self):
+        """Tools with omitted or None description produce empty string description."""
+        tools = [
+            AnthropicTool(name="tool1", input_schema={"type": "object"}),
+            {"name": "tool2", "description": None, "input_schema": {"type": "object"}},
+        ]
+
+        result = convert_anthropic_tools_to_internal(tools)
+
+        assert len(result) == 2
+        assert result[0]["function"]["description"] == ""
+        assert result[1]["function"]["description"] == ""
 
 
 class TestConvertInternalToAnthropicResponse:
