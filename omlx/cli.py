@@ -61,6 +61,7 @@ def _has_cli_overrides(args) -> bool:
         "host",
         "log_level",
         "sse_keepalive_mode",
+        "json_keepalive_mode",
         "max_audio_upload_size",
         "max_image_upload_size",
         "max_image_side_length",
@@ -1534,6 +1535,16 @@ Example directory structure:
         "protocol-aware no-op events compatible with strict clients like "
         "OpenClaw / WorkBuddy; 'comment' emits the legacy ': keep-alive' SSE "
         "comment; 'off' disables keepalive entirely",
+    )
+    serve_parser.add_argument(
+        "--json-keepalive-mode",
+        type=str,
+        choices=["off", "space"],
+        default=None,
+        help="Non-streaming JSON keepalive mode (default: off). 'off' returns "
+        "plain JSON responses with real HTTP status codes; 'space' streams "
+        "leading whitespace after the grace period for proxies with short "
+        "read timeouts",
     )
     serve_parser.add_argument(
         "--max-audio-upload-size",
