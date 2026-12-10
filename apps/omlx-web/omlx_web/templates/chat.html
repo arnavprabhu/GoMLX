@@ -962,6 +962,13 @@
         color: var(--timeline-accent);
     }
 
+    .composer-pill--muted {
+        height: auto;
+        padding: 0.25rem 0.625rem;
+        color: var(--text-tertiary);
+        cursor: default;
+    }
+
     .composer-toolbar,
     .composer-menu {
         position: relative;
@@ -1395,7 +1402,11 @@
             <div class="relative bg-surface rounded-2xl p-8 max-w-[400px] w-[90%] shadow-2xl" @click.stop>
                 <h2 id="api-key-modal-title" class="text-xl font-bold mb-2">{{ t('login.login.label_api_key') }}</h2>
                 <p class="text-sm text-fg-tertiary mb-4">{{ t('chat.api_key_prompt') }}</p>
-                <input type="password" x-model="apiKeyInput" autofocus @keydown.enter="saveApiKey"
+                <div x-show="apiKeyError" x-cloak role="alert"
+                    class="mb-4 px-3.5 py-2.5 rounded-xl border text-sm"
+                    style="background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text);"
+                    x-text="apiKeyError"></div>
+                <input type="password" x-model="apiKeyInput" @input="apiKeyError = ''" autofocus @keydown.enter="saveApiKey"
                     placeholder="{{ t('chat.api_key_placeholder') }}"
                     class="w-full px-4 py-3 border border-line rounded-xl mb-4 focus:outline-none focus:border-line-strong"
                     style="background: var(--bg-primary); color: var(--text-primary);">
@@ -1611,18 +1622,46 @@
                  role="log" aria-live="off" aria-label="{{ t('chat.messages_log_label') }}">
             <!-- Welcome Screen -->
             <div x-show="messages.length === 0" class="h-full flex items-center justify-center" x-cloak>
-                <div class="text-center max-w-lg px-4">
-                    <div class="flex items-center justify-center gap-3 mb-4">
+                <div class="text-center max-w-lg w-full px-4">
+                    <div class="flex items-center justify-center gap-3 mb-5">
                         <img x-show="activeTheme === 'light'" src="/admin/static/navbar-logo-light.svg" alt="oMLX"
                             class="w-[60px] h-[60px]">
                         <img x-show="activeTheme === 'dark'" src="/admin/static/navbar-logo-dark.svg" alt="oMLX"
                             class="w-[60px] h-[60px]" x-cloak>
                         <h1 class="text-2xl font-bold">{{ t('chat.welcome_heading') }}</h1>
                     </div>
-                    <p class="text-fg-tertiary mb-6 whitespace-pre-line">{{ t('chat.welcome_description') }}</p>
-                    <div class="p-4 bg-surface-alt rounded-xl text-sm text-fg-secondary">
-                        <i data-lucide="shield-check" class="w-4 h-4 inline mr-1"></i>
-                        {{ t('chat.welcome_privacy') }}
+                    <!-- Diagnostic empty or error state when no chat models loaded -->
+                    <div x-show="modelsLoadState === 'empty' || modelsLoadState === 'error'" x-cloak
+                        class="w-full max-w-[460px] mx-auto bg-surface-alt border border-line rounded-xl p-6 flex flex-col items-center text-center"
+                        role="status">
+                        <div class="w-10 h-10 rounded-lg bg-surface border border-line flex items-center justify-center mb-3.5 text-fg-secondary">
+                            <i x-show="modelsLoadState === 'empty'" data-lucide="package" class="w-5 h-5"></i>
+                            <i x-show="modelsLoadState === 'error'" data-lucide="alert-circle" class="w-5 h-5" style="color: var(--danger-text);"></i>
+                        </div>
+                        <h2 class="text-base font-semibold mb-1.5" style="color: var(--text-primary);"
+                            x-text="modelsLoadState === 'error' ? window.t('chat.models_error_title') : window.t('chat.models_empty_title')"></h2>
+                        <p class="text-sm text-fg-secondary mb-5"
+                            x-text="modelsLoadState === 'error'
+                                ? (modelsLoadError || window.t('chat.models_error_description'))
+                                : (hasOnlyNonChatModels ? window.t('chat.models_empty_non_chat_description') : window.t('chat.models_empty_description'))"></p>
+                        <div class="flex items-center justify-center gap-2.5 flex-wrap">
+                            <a href="/admin/dashboard?tab=models&modelsTab=downloader"
+                                class="inline-flex items-center justify-center bg-accent text-accent-fg hover:bg-accent-hover rounded-lg px-4 py-2 text-sm font-medium transition-colors">
+                                {{ t('chat.models_open_models') }}
+                            </a>
+                            <button type="button" @click="retryLoadModels()" :disabled="modelsLoadState === 'loading'"
+                                class="inline-flex items-center justify-center bg-surface text-fg border border-line hover:bg-surface-muted rounded-lg px-4 py-2 text-sm font-medium transition-colors disabled:opacity-50">
+                                {{ t('chat.models_retry') }}
+                            </button>
+                        </div>
+                    </div>
+                    <!-- Default welcome copy when models are ready or loading -->
+                    <div x-show="modelsLoadState !== 'empty' && modelsLoadState !== 'error'">
+                        <p class="text-fg-tertiary mb-6 whitespace-pre-line">{{ t('chat.welcome_description') }}</p>
+                        <div class="p-4 bg-surface-alt rounded-xl text-sm text-fg-secondary">
+                            <i data-lucide="shield-check" class="w-4 h-4 inline mr-1"></i>
+                            {{ t('chat.welcome_privacy') }}
+                        </div>
                     </div>
                 </div>
             </div>
@@ -2422,6 +2461,13 @@
                             </div>
                         </div>
 
+                        <!-- Muted model status pill when no chat model is loaded -->
+                        <span x-show="!currentModel || availableModels.length === 0" x-cloak
+                            class="composer-pill composer-pill--muted border border-line bg-surface-alt pointer-events-none select-none"
+                            role="status"
+                            x-text="modelsLoadState === 'loading' ? window.t('chat.composer.loading_models') : window.t('chat.composer.no_model_loaded')">
+                        </span>
+
                         <!-- Reasoning level -->
                         <div x-show="currentModel && reasoningStops().length > 0" x-cloak
                             class="composer-menu flex-shrink-0" x-data="{ open: false, advanced: false }"
@@ -3035,9 +3081,15 @@
     function chatApp() {
         return {
             // API Key
-            apiKeySet: false,
+            apiKeySet: Boolean({{ keyless_allowed | default(false) | tojson }} || {{ api_key | default('') | tojson }} || localStorage.getItem(API_KEY_STORAGE_KEY)),
             apiKeyDismissed: false,
             apiKeyInput: '',
+            apiKeyError: '',
+
+            // Models Load State
+            modelsLoadState: 'idle',
+            modelsLoadError: '',
+            hasOnlyNonChatModels: false,
 
             // UI State
             // Touch/coarse-pointer devices (phones, tablets) — NOT just narrow windows.
@@ -4618,13 +4670,17 @@
         this.$watch('apiKeySet', (v) => { if (!v) this.apiKeyDismissed = false; });
 
                 const serverApiKey = {{ api_key | tojson }};
+        const apiKeyConfigured = {{ api_key_configured | default(false) | tojson }};
+        const keylessAllowed = {{ keyless_allowed | default(false) | tojson }};
 
         if (serverApiKey) {
             localStorage.setItem(API_KEY_STORAGE_KEY, serverApiKey);
+        } else if (keylessAllowed && !apiKeyConfigured) {
+            localStorage.removeItem(API_KEY_STORAGE_KEY);
         }
 
         const storedKey = localStorage.getItem(API_KEY_STORAGE_KEY);
-        if (storedKey) {
+        if (keylessAllowed || serverApiKey || storedKey) {
             this.apiKeySet = true;
             await this.loadModels();
             if (this.currentModel) {
@@ -4714,7 +4770,7 @@
             async fetchModelTypes() {
         try {
             const resp = await fetch('/v1/models/status', {
-                headers: { 'Authorization': `Bearer ${this.getApiKey()}` }
+                headers: this.authHeaders()
             });
             if (!resp.ok) return;
             const data = await resp.json();
@@ -4777,7 +4833,7 @@
             async fetchMcpTools() {
         try {
             const resp = await fetch('/v1/mcp/tools', {
-                headers: { 'Authorization': `Bearer ${this.getApiKey()}` }
+                headers: this.authHeaders()
             });
             if (!resp.ok) return;
             const data = await resp.json();
@@ -5426,6 +5482,7 @@
 
     async saveApiKey() {
         if (!this.apiKeyInput.trim()) return;
+        this.apiKeyError = '';
         localStorage.setItem(API_KEY_STORAGE_KEY, this.apiKeyInput.trim());
         this.apiKeySet = true;
         this.apiKeyInput = '';
@@ -5437,11 +5494,28 @@
         } catch (e) {
             console.error('Failed to load models after saving API key:', e);
         }
-        this.loadChatHistory();
+        if (this.apiKeySet) {
+            this.loadChatHistory();
+            this.fetchMcpTools();
+        }
     },
 
     getApiKey() {
         return localStorage.getItem(API_KEY_STORAGE_KEY) || '';
+    },
+
+    authHeaders(extra = {}) {
+        const key = this.getApiKey();
+        return key
+            ? { ...extra, 'Authorization': `Bearer ${key}` }
+            : { ...extra };
+    },
+
+    async retryLoadModels() {
+        await this.loadModels();
+        if (this.currentModel) {
+            await this.loadModelCapabilities(this.currentModel);
+        }
     },
 
     combineAbortSignals(signals) {
@@ -5479,11 +5553,12 @@
     },
 
             async loadModels() {
+        this.modelsLoadState = 'loading';
+        this.modelsLoadError = '';
+        this.hasOnlyNonChatModels = false;
         try {
             this._adminModelsList = null;
-            const apiHeaders = this.getApiKey()
-                ? { 'Authorization': `Bearer ${this.getApiKey()}` }
-                : {};
+            const apiHeaders = this.authHeaders();
             // Fetch models, admin model list, active cluster handles, server
             // health, and integration settings in parallel.
             const [
@@ -5505,14 +5580,18 @@
 
             if (!modelsResponse.ok) {
                 if (modelsResponse.status === 401) {
-                    alert(window.t('chat.error.incorrect_api_key'));
                     localStorage.removeItem(API_KEY_STORAGE_KEY);
                     this.apiKeySet = false;
+                    this.apiKeyError = window.t('chat.error.incorrect_api_key');
+                    this.modelsLoadState = 'idle';
+                    this.modelsLoadError = '';
                     this.messages = [];
                     this.currentChatId = null;
                     return;
                 }
-                throw new Error('Failed to load models');
+                throw new Error(
+                    window.t('chat.models_error_status').replace('{status}', String(modelsResponse.status))
+                );
             }
 
             // Fetch model types first (needed for filtering and VLM detection)
@@ -5593,9 +5672,15 @@
                 defaultModel = healthData.default_model;
             }
 
+            this.hasOnlyNonChatModels = this.availableModels.length === 0 && allModels.length > 0;
             this.reconcileCurrentModelAfterLoad(defaultModel);
+            this.modelsLoadState = this.availableModels.length > 0 ? 'ready' : 'empty';
         } catch (error) {
             console.error('Error loading models:', error);
+            this.availableModels = [];
+            this.reconcileCurrentModelAfterLoad(null);
+            this.modelsLoadState = 'error';
+            this.modelsLoadError = error?.message || window.t('chat.models_error_description');
         }
     },
 
@@ -6587,7 +6672,7 @@
             const response = await fetch('/v1/audio/transcriptions', {
                 method: 'POST',
                 // No Content-Type header: the browser must set the multipart boundary
-                headers: { 'Authorization': `Bearer ${this.getApiKey()}` },
+                headers: this.authHeaders(),
                 body: form,
                 signal: stream.abortController.signal,
             });
@@ -7137,10 +7222,7 @@
         try {
             const response = await fetch('/v1/chat/completions', {
                 method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'Authorization': `Bearer ${this.getApiKey()}`
-                },
+                headers: this.authHeaders({ 'Content-Type': 'application/json' }),
                 body: JSON.stringify(requestBody),
                 signal: stream.abortController.signal
             });
@@ -7383,7 +7465,7 @@
                         try {
                             execResp = await fetch(webRoute || '/v1/mcp/execute', {
                                 method: 'POST',
-                                headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${this.getApiKey()}` },
+                                headers: this.authHeaders({ 'Content-Type': 'application/json' }),
                                 body: JSON.stringify(webRoute ? args : { tool_name: toolName, arguments: args }),
                                 signal: combinedSignal,
                             });
