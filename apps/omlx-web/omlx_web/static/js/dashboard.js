@@ -9125,7 +9125,7 @@
                 const token = this.hfToken.trim();
                 if (!repoId || !token) return;
                 await this.openModelDetail(repoId, 'files');
-                if (this.hfModelDetail && !this.hfModelDetail.gated && this.hfSaveTokenToSettings) {
+                if (this.hfModelDetail && !this.hfModelDetail.gated && !this.hfModelDetail.unavailable && this.hfSaveTokenToSettings) {
                     await this.saveHfToken(token);
                     this.hfSaveTokenToSettings = false;
                 }

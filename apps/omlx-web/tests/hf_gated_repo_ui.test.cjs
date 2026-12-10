@@ -109,6 +109,34 @@ test('retryGatedModelDetail keeps gated state on 403 and saves token only on suc
     assert.equal(app.hfSaveTokenToSettings, false);
 });
 
+test('retryGatedModelDetail does not save token on 404/unavailable retry', async () => {
+    const savedTokens = [];
+    const app = makeDashboard(async (_url, opts) => {
+        assert.equal(opts.headers['x-hf-token'], 'hf_unverified_token');
+        return {
+            ok: false,
+            status: 404,
+            json: async () => ({ detail: 'Repository not found' }),
+        };
+    });
+    app.saveHfToken = async (token) => { savedTokens.push(token); };
+
+    app.hfModelDetail = {
+        repo_id: 'meta-llama/Llama-3.1-8B-Instruct',
+        files: [],
+        gated: true,
+        unavailable: 'Initial gated error',
+    };
+    app.hfToken = 'hf_unverified_token';
+    app.hfSaveTokenToSettings = true;
+
+    await app.retryGatedModelDetail();
+    assert.equal(app.hfModelDetail.gated, undefined);
+    assert.equal(app.hfModelDetail.unavailable, 'Repository not found');
+    assert.deepEqual(savedTokens, []);
+    assert.equal(app.hfSaveTokenToSettings, true);
+});
+
 test('submitHFDownload forwards hf_token in request body', async () => {
     const requests = [];
     const app = makeDashboard(async (url, opts) => {
