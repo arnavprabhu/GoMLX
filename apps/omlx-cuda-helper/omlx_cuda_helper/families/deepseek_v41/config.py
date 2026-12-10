@@ -94,6 +94,8 @@ class Config:
             raise ValueError("Invalid attention head layout")
         if self.index_head_dim % 32 or self.n_shared_experts != 1:
             raise ValueError("Expected 32-aligned index heads and one shared expert")
+        if not 1 <= self.n_activated_experts <= self.n_routed_experts:
+            raise ValueError("Invalid routed expert count")
         if self.rope_head_dim % 2 or self.rope_head_dim > min(
             self.head_dim, self.index_head_dim
         ):
