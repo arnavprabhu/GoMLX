@@ -46,7 +46,7 @@ from typing import NamedTuple, Optional, Tuple
 
 import mlx.core as mx
 
-from omlx.custom_kernels.nax import is_nax_available
+from ._shared_metal import get_or_compile_kernel, nax_available
 
 
 class RecurrenceConfig(NamedTuple):
@@ -279,27 +279,24 @@ def _source(cfg: RecurrenceConfig) -> str:
 """
 
 
-_KERNELS: dict = {}
+_KERNELS: dict[str, object] = {}
 
 
 def _kernel(cfg: RecurrenceConfig):
-    kernel = _KERNELS.get(cfg)
-    if kernel is None:
-        kernel = mx.fast.metal_kernel(
-            name=(
-                f"omlx_glm53_kda_recurrence_tb{cfg.tb}_db{cfg.db}_r{cfg.rows}"
-                f"{'_pf' if cfg.prefetch else ''}"
-            ),
-            input_names=[
-                "q", "k", "v", "a", "beta", "A_log", "dt_bias", "lower_bound",
-                "state_in", "T",
-            ],
-            output_names=["y", "state_out"],
-            source=_source(cfg),
-            header=_HEADER,
-        )
-        _KERNELS[cfg] = kernel
-    return kernel
+    return get_or_compile_kernel(
+        _KERNELS,
+        (
+            f"omlx_glm53_kda_recurrence_tb{cfg.tb}_db{cfg.db}_r{cfg.rows}"
+            f"{'_pf' if cfg.prefetch else ''}"
+        ),
+        [
+            "q", "k", "v", "a", "beta", "A_log", "dt_bias", "lower_bound",
+            "state_in", "T",
+        ],
+        ["y", "state_out"],
+        lambda: _source(cfg),
+        _HEADER,
+    )
 
 
 def _launch_kda(kernel, q, k, v, a, beta, a_log, dt_bias, lower_bound, state, *, extra_template, grid, threadgroup):
@@ -632,25 +629,18 @@ def _percore_source(tb: int, max_rows: int) -> str:
 """
 
 
-_PC_KERNELS: dict = {}
-
-
 def _percore_kernel(tb: int, max_rows: int):
-    key = (tb, max_rows)
-    kernel = _PC_KERNELS.get(key)
-    if kernel is None:
-        kernel = mx.fast.metal_kernel(
-            name=f"omlx_glm53_kda_recurrence_percore_tb{tb}_r{max_rows}",
-            input_names=[
-                "q", "k", "v", "a", "beta", "A_log", "dt_bias", "lower_bound",
-                "state_in", "T",
-            ],
-            output_names=["y", "state_out"],
-            source=_percore_source(tb, max_rows),
-            header=_HEADER,
-        )
-        _PC_KERNELS[key] = kernel
-    return kernel
+    return get_or_compile_kernel(
+        _KERNELS,
+        f"omlx_glm53_kda_recurrence_percore_tb{tb}_r{max_rows}",
+        [
+            "q", "k", "v", "a", "beta", "A_log", "dt_bias", "lower_bound",
+            "state_in", "T",
+        ],
+        ["y", "state_out"],
+        lambda: _percore_source(tb, max_rows),
+        _HEADER,
+    )
 
 
 @functools.lru_cache(maxsize=None)
@@ -765,7 +755,7 @@ def kda_recurrence(
     return out
 
 
-_PERCORE_DEFAULT = is_nax_available()
+_PERCORE_DEFAULT = nax_available()
 if _PERCORE_DEFAULT:
     # Resolve the core count (~20 ms ioreg call) at import, i.e. at model
     # load, rather than inside the first prefill.

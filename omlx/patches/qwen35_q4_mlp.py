@@ -19,8 +19,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx_lm.models.activations import swiglu
 
-from omlx.custom_kernels.nax import is_nax_available
-
+from ._shared_metal import nax_available
 from .mlx_vlm_muse_glimmer_compat import is_applied as muse_glimmer_compat_applied
 from .qwen35_packed_linear import PackedLinear
 
@@ -164,7 +163,7 @@ def _is_supported_affine_linear_shape(
         return False
     if not _qmm_supports_group_size(int(group_size)):
         return False
-    if is_nax_available() and (group_size == 128 or not _native_qmm_has_nax()):
+    if nax_available() and (group_size == 128 or not _native_qmm_has_nax()):
         # Stock MLX uses NAX on M5. The custom tile has a NAX kernel only for
         # gs64, and only when the extension was built with an SDK that has it.
         return False
