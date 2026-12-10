@@ -48,7 +48,7 @@ class ContentBlockToolResult(BaseModel):
 
     type: Literal["tool_result"] = "tool_result"
     tool_use_id: str
-    content: str | list[dict[str, Any]] | dict[str, Any] | list[Any] | Any
+    content: str | list[dict[str, Any]] | dict[str, Any] | list[Any] | Any = ""
     is_error: bool | None = None
     cache_control: dict[str, str] | None = None
 
@@ -175,7 +175,7 @@ class AnthropicTool(BaseModel):
          as Claude for Excel/PowerPoint/Word and dropped before inference.
     """
 
-    name: str
+    name: str | None = None
     description: str | None = None
     input_schema: dict[str, Any] | None = None
     type: str | None = None
@@ -187,10 +187,17 @@ class AnthropicTool(BaseModel):
 
     @model_validator(mode="after")
     def _require_schema_or_type(self) -> "AnthropicTool":
-        if self.input_schema is None and self.type is None:
+        is_user_defined = self.type is None or self.type == "custom"
+        if self.input_schema is None and is_user_defined:
             raise ValueError(
                 "AnthropicTool requires either 'input_schema' (user-defined "
                 "tool) or 'type' (Anthropic server-side tool)."
+            )
+        if (self.input_schema is not None or is_user_defined) and (
+            not self.name or not self.name.strip()
+        ):
+            raise ValueError(
+                "AnthropicTool requires a non-empty 'name' for user-defined tools."
             )
         return self
 
