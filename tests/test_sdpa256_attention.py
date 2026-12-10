@@ -156,7 +156,7 @@ def test_metal_array_masks_take_the_fused_kernel(mask_kind, monkeypatch):
         raise AssertionError("a fused-supported array mask must not tile")
 
     monkeypatch.setattr(sdpa256.mx.metal, "is_available", lambda: True)
-    monkeypatch.setattr(sdpa256, "is_nax_available", lambda: True)
+    monkeypatch.setattr(sdpa256, "nax_available", lambda: True)
     monkeypatch.setattr(sdpa256.mx.fast, "scaled_dot_product_attention", fake_sdpa)
     monkeypatch.setattr(sdpa256, "_array_tiled_sdpa256", tiled)
 
@@ -188,7 +188,7 @@ def test_pre_nax_array_mask_runs_in_dispatch_budget_chunks(dtype, monkeypatch):
         return real(q, k, v, **kwargs)
 
     monkeypatch.setattr(sdpa256.mx.metal, "is_available", lambda: True)
-    monkeypatch.setattr(sdpa256, "is_nax_available", lambda: False)
+    monkeypatch.setattr(sdpa256, "nax_available", lambda: False)
     monkeypatch.setattr(sdpa256, "_DISPATCH_BUDGET", 4 * 48 * 256)
     monkeypatch.setattr(sdpa256.mx.fast, "scaled_dot_product_attention", counting)
 
@@ -214,7 +214,7 @@ def test_pre_nax_fp32_causal_chunks_end_keys_at_their_rows(q_len, k_len, monkeyp
     from omlx.patches import sdpa256_attention as sdpa256
 
     monkeypatch.setattr(sdpa256.mx.metal, "is_available", lambda: True)
-    monkeypatch.setattr(sdpa256, "is_nax_available", lambda: False)
+    monkeypatch.setattr(sdpa256, "nax_available", lambda: False)
     monkeypatch.setattr(sdpa256, "_DISPATCH_BUDGET", 4 * 32 * k_len)
     q, k, v = _qkv(q_len, k_len, n_q=4, n_kv=2, dtype=mx.float32)
     out = sdpa256._flash_sdpa256(q, k, v, SCALE_256, "causal")
@@ -717,7 +717,7 @@ def test_production_install_order_covers_vlm_language(
     monkeypatch.setattr(sdpa256, "_PATCHED", False, raising=False)
     monkeypatch.setattr(sdpa256, "_SDPA256_MIN_KV_LEN", 512, raising=False)
     monkeypatch.setattr(fa256, "_PATCHED", False, raising=False)
-    monkeypatch.setattr(fa256, "is_nax_available", lambda: False)
+    monkeypatch.setattr(fa256, "nax_available", lambda: False)
     monkeypatch.setattr(fa256, "_auto_dispatch_budget", lambda *a, **k: 0)
 
     steel_calls = {"n": 0}

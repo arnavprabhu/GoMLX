@@ -20,6 +20,8 @@ struct StatusScreen: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            topBanner
+
             // Same hero card the Server screen uses (omlx-screens.jsx:75
             // and :833 reuse `ServerHero`). Pass no VM — Status doesn't
             // expose port/host editors, so Restart just bounces the cached
@@ -56,12 +58,12 @@ struct StatusScreen: View {
                     .disabled(vm.stats == nil)
                 }
             }
-            StatTilesRow(stats: vm.stats)
+            StatTilesRow(stats: vm.stats, placeholder: tilePlaceholder)
 
             SectionHeader(String(localized: "status.speed.section_label",
                                   defaultValue: "Average Speed",
                                   comment: "Header label above average serving speed metrics"))
-            AverageSpeedTilesRow(stats: vm.stats)
+            AverageSpeedTilesRow(stats: vm.stats, placeholder: tilePlaceholder)
 
             SectionHeader(String(localized: "status.section.active_now",
                                   defaultValue: "Active Now",
@@ -127,8 +129,6 @@ struct StatusScreen: View {
                                   defaultValue: "Updates",
                                   comment: "Section header for the updates section"))
             UpdatesSection(updates: services.updates)
-
-            FooterBar(error: vm.lastError)
         }
         .task(id: vm.scope) {
             await vm.start(client: services.client)
@@ -191,6 +191,59 @@ struct StatusScreen: View {
                           defaultValue: "Cancel",
                           comment: "Common cancel button label"),
                    role: .cancel) {}
+        }
+    }
+
+    private var tilePlaceholder: StatTilePlaceholder {
+        if !services.hasServer {
+            return .offline
+        }
+        if services.serverState == .starting || (vm.isConnecting && vm.lastError == nil) {
+            return .loading
+        }
+        return .offline
+    }
+
+    @ViewBuilder
+    private var topBanner: some View {
+        if !services.hasServer {
+            ErrorBanner(
+                message: String(localized: "status.banner.setup_required",
+                                defaultValue: "Local server is not configured yet. Complete setup to start serving models.",
+                                comment: "Banner shown on StatusScreen when the user closed the Welcome wizard before starting the server"),
+                tone: .info,
+                icon: "sparkles",
+                retryLabel: String(localized: "status.banner.setup_button",
+                                   defaultValue: "Set Up Server",
+                                   comment: "Button label in the setup banner to reopen the Welcome wizard"),
+                onRetry: { services.openWelcome() }
+            )
+        } else if vm.stats == nil {
+            if services.serverState == .starting || (vm.isConnecting && vm.lastError == nil) {
+                ErrorBanner(
+                    message: String(localized: "status.banner.connecting",
+                                    defaultValue: "Connecting to local server…",
+                                    comment: "Banner shown on StatusScreen while waiting for the first stats response"),
+                    tone: .info,
+                    icon: "arrow.triangle.2.circlepath",
+                    onRetry: { Task { await vm.retryNow() } }
+                )
+            } else {
+                ErrorBanner(
+                    message: vm.lastError ?? String(localized: "status.banner.offline",
+                                                    defaultValue: "Server is offline. Start the server or retry to load metrics.",
+                                                    comment: "Banner shown on StatusScreen when the server is offline or unreachable"),
+                    tone: .error,
+                    onRetry: { Task { await vm.retryNow() } },
+                    onDismiss: vm.lastError != nil ? { vm.lastError = nil } : nil
+                )
+            }
+        } else if let error = vm.lastError {
+            ErrorBanner(
+                message: error,
+                onRetry: { Task { await vm.retryNow() } },
+                onDismiss: { vm.lastError = nil }
+            )
         }
     }
 }
@@ -332,8 +385,27 @@ private func formatByteCount(_ bytes: Int64) -> String {
 
 // MARK: - Stat tiles
 
+private enum StatTilePlaceholder {
+    case loading
+    case offline
+
+    var subtitle: String {
+        switch self {
+        case .loading:
+            return String(localized: "status.tile.loading",
+                          defaultValue: "Loading…",
+                          comment: "Placeholder subtitle inside a metric tile while connecting to the server")
+        case .offline:
+            return String(localized: "status.tile.offline",
+                          defaultValue: "Server offline",
+                          comment: "Placeholder subtitle inside a metric tile when the server is offline")
+        }
+    }
+}
+
 private struct StatTilesRow: View {
     let stats: StatsDTO?
+    var placeholder: StatTilePlaceholder = .offline
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
@@ -341,19 +413,22 @@ private struct StatTilesRow: View {
                 label: String(localized: "status.tile.total",
                               defaultValue: "Total Prefill Tokens",
                               comment: "Stat tile label for total prefill tokens processed"),
-                value: stats.map { CountFormat.count($0.totalPromptTokens) } ?? "—"
+                value: stats.map { CountFormat.count($0.totalPromptTokens) } ?? "—",
+                sub: stats == nil ? placeholder.subtitle : nil
             )
             StatTile(
                 label: String(localized: "status.tile.cached",
                               defaultValue: "Cached Tokens",
                               comment: "Stat tile label for cached tokens"),
-                value: stats.map { CountFormat.count($0.totalCachedTokens) } ?? "—"
+                value: stats.map { CountFormat.count($0.totalCachedTokens) } ?? "—",
+                sub: stats == nil ? placeholder.subtitle : nil
             )
             StatTile(
                 label: String(localized: "status.tile.cache_efficiency",
                               defaultValue: "Cache Efficiency",
                               comment: "Stat tile label for cache efficiency percentage"),
-                value: stats.map { String(format: "%.1f%%", $0.cacheEfficiency) } ?? "—"
+                value: stats.map { String(format: "%.1f%%", $0.cacheEfficiency) } ?? "—",
+                sub: stats == nil ? placeholder.subtitle : nil
             )
         }
         .padding(.horizontal, 14)
@@ -411,6 +486,7 @@ private struct StatTile: View {
 
 private struct AverageSpeedTilesRow: View {
     let stats: StatsDTO?
+    var placeholder: StatTilePlaceholder = .offline
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
@@ -418,13 +494,15 @@ private struct AverageSpeedTilesRow: View {
                 label: String(localized: "status.speed.prompt_processing.tile",
                               defaultValue: "Prompt Processing (excl. cached)",
                               comment: "Tile label for average prompt-processing speed excluding cached tokens"),
-                value: stats.map { String(format: "%.1f tok/s", $0.avgPrefillTps) } ?? "—"
+                value: stats.map { String(format: "%.1f tok/s", $0.avgPrefillTps) } ?? "—",
+                sub: stats == nil ? placeholder.subtitle : nil
             )
             StatTile(
                 label: String(localized: "status.speed.token_generation",
                               defaultValue: "Token Generation",
                               comment: "Label for average token-generation speed"),
-                value: stats.map { String(format: "%.1f tok/s", $0.avgGenerationTps) } ?? "—"
+                value: stats.map { String(format: "%.1f tok/s", $0.avgGenerationTps) } ?? "—",
+                sub: stats == nil ? placeholder.subtitle : nil
             )
         }
         .padding(.horizontal, 14)

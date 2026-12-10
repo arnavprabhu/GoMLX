@@ -57,6 +57,30 @@ final class WelcomeViewModelTests: XCTestCase {
         XCTAssertEqual(vm.portText, "8000")
     }
 
+    func testFreshInstallPrefillsValidRandomApiKey() {
+        let vm = makeVM(apiKey: nil)
+        XCTAssertTrue(vm.apiKey.hasPrefix(APIKeyGenerator.prefix))
+        XCTAssertTrue(vm.validateSetup())
+        XCTAssertNil(vm.lastError)
+    }
+
+    func testExistingApiKeyIsPreserved() {
+        let vm = makeVM(apiKey: "existing-key-123")
+        XCTAssertEqual(vm.apiKey, "existing-key-123")
+    }
+
+    func testEvaluateHealthStateDistinguishesRunningFailedStoppedAndStarting() {
+        XCTAssertEqual(WelcomeViewModel.evaluateHealthState(.running(pid: 42)), .healthy)
+        XCTAssertEqual(WelcomeViewModel.evaluateHealthState(.failed(message: "crash")), .failed("crash"))
+        if case .failed = WelcomeViewModel.evaluateHealthState(.stopped) {
+            // expected
+        } else {
+            XCTFail("Expected .stopped during startup to evaluate as .failed")
+        }
+        XCTAssertNil(WelcomeViewModel.evaluateHealthState(.starting))
+        XCTAssertNil(WelcomeViewModel.evaluateHealthState(.unresponsive(pid: 42)))
+    }
+
     // MARK: - validateSetup
 
     func testValidateSetupHappyPath() {

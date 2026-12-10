@@ -233,9 +233,9 @@ class TestVLMEngineSpecPrefillForwarding:
         engine._inject_specprefill_system_end(
             messages,
             list(range(10)),
-            template_tools,
-            ct_kwargs,
             kwargs,
+            template_tools=template_tools,
+            ct_kwargs=ct_kwargs,
             full_prompt_token_count=10,
         )
 

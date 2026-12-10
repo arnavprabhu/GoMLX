@@ -27,7 +27,7 @@ from ..model_settings import (
 from ..oqh.format import is_oqh_checkpoint
 from ..specprefill.draft import attach_specprefill_draft
 from ..speculative.dflash import detach_drafter
-from ..utils.prefix_tokens import encode_prompt, prefix_token_cache_for
+from ..utils.prefix_tokens import prefix_token_cache_for
 from ..utils.tokenizer import get_tokenizer_config, is_mimo_tool_template
 from .base import (
     GenerationOutput,
@@ -384,7 +384,7 @@ class BatchedEngine(_BatchedEngineBase):
         # depend on a later GC pass to reclaim the ANE allocation.
         self._release_ane_on_stop(self._model)
         if self._dflash_drafter is not None and self._model is not None:
-            detach_drafter(self._dflash_host())
+            detach_drafter(self._dflash_target_host())
         _clear_teardown_references(
             self,
             none_attrs=(
@@ -419,6 +419,11 @@ class BatchedEngine(_BatchedEngineBase):
             if tools and self.grammar_compiler is not None:
                 validate_tool_prefix(messages, tools, is_partial)
 
+    def _prepare_chat_prompt_messages(
+        self, messages: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        return self._preprocess_messages(messages)
+
     async def tokenize_chat(
         self,
         messages: list[dict[str, Any]],
@@ -439,33 +444,6 @@ class BatchedEngine(_BatchedEngineBase):
             add_special_tokens=add_special_tokens,
         )
         return token_ids
-
-    def prepare_chat_prompt(
-        self,
-        messages: list[dict[str, Any]],
-        tools: list[dict] | None = None,
-        chat_template_kwargs: dict[str, Any] | None = None,
-        is_partial: bool | None = None,
-        add_generation_prompt: bool | None = None,
-        add_special_tokens: bool | None = None,
-    ) -> tuple[str, list[int]]:
-        """Render and tokenize a chat prompt for reuse within one request."""
-        messages = self._preprocess_messages(messages)
-        template_tools = convert_tools_for_template(tools) if tools else None
-        prompt = self._apply_chat_template(
-            messages,
-            template_tools,
-            chat_template_kwargs=chat_template_kwargs,
-            is_partial=is_partial,
-            add_generation_prompt=add_generation_prompt,
-        )
-        if add_special_tokens is None:
-            return prompt, encode_prompt(
-                self._tokenizer, getattr(self, "_prefix_tokens", None), prompt
-            )
-        return prompt, list(
-            self._tokenizer.encode(prompt, add_special_tokens=add_special_tokens)
-        )
 
     async def generate(
         self,
@@ -563,9 +541,9 @@ class BatchedEngine(_BatchedEngineBase):
             self,
             messages,
             prompt,
-            template_tools,
-            ct_kwargs,
             kwargs,
+            template_tools=template_tools,
+            ct_kwargs=ct_kwargs,
             full_prompt_token_count=len(prepared[1]) if prepared is not None else None,
         )
         self._populate_chat_prompt_metadata(

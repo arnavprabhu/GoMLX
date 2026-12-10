@@ -80,7 +80,7 @@ from ..reasoning_effort import (
 from ..specprefill.draft import attach_specprefill_draft
 from ..speculative.dflash import detach_drafter
 from ..utils.prefix_tokens import MIN_CHARS as PREFIX_TOKENS_MIN_CHARS
-from ..utils.prefix_tokens import encode_prompt, prefix_token_cache_for
+from ..utils.prefix_tokens import prefix_token_cache_for
 from ..utils.image import (
     compute_per_image_hashes,
     extract_images_from_messages,
@@ -2457,7 +2457,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
         """The loaded mlx-vlm model (target for external drafters)."""
         return self._vlm_model
 
-    def _dflash_host(self) -> Any:
+    def _dflash_target_host(self) -> Any:
         return self._vlm_model.language_model
 
     def _dflash_attach_host(self) -> Any:
@@ -4423,6 +4423,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
             prompt_tokens=last_output.prompt_tokens,
             completion_tokens=last_output.completion_tokens,
             finish_reason=last_output.finish_reason,
+            matched_stop_sequence=last_output.matched_stop_sequence,
             cached_tokens=0,
         )
 
@@ -4448,9 +4449,9 @@ class VLMBatchedEngine(_BatchedEngineBase):
             self,
             messages,
             prompt,
-            template_tools,
-            ct_kwargs,
             kwargs,
+            template_tools=template_tools,
+            ct_kwargs=ct_kwargs,
             full_prompt_token_count=len(prompt) if isinstance(prompt, list) else None,
         )
         self._populate_chat_prompt_metadata(
@@ -5486,35 +5487,10 @@ class VLMBatchedEngine(_BatchedEngineBase):
                 self._diffusion_cancel_events.discard(cancel_event)
                 self._diffusion_active_requests -= 1
 
-    def prepare_chat_prompt(
-        self,
-        messages: list[dict[str, Any]],
-        tools: list[dict] | None = None,
-        chat_template_kwargs: dict[str, Any] | None = None,
-        is_partial: bool | None = None,
-    ) -> tuple[str, list[int]]:
-        """Render and tokenize the text-only prompt for reuse within one request.
-
-        Unlike ``BatchedEngine``, the result never reaches generation:
-        ``_prepare_vision_inputs`` renders through mlx-vlm and encodes without
-        special tokens. It only serves the context check, the preflight and
-        thinking detection.
-        """
-        # Extract text-only version for token counting through the same media
-        # split as the real request, so video parts are not rejected here
-        # before they reach the multimodal path.
-        _, text_messages, _, _, _ = self._extract_request_media(messages)
-
-        template_tools = convert_tools_for_template(tools) if tools else None
-        prompt = self._apply_chat_template(
-            text_messages,
-            template_tools,
-            chat_template_kwargs=chat_template_kwargs,
-            is_partial=is_partial,
-        )
-        return prompt, encode_prompt(
-            self._tokenizer, getattr(self, "_prefix_tokens", None), prompt
-        )
+    def _prepare_chat_prompt_messages(
+        self, messages: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        return self._extract_request_media(messages)[1]
 
     async def tokenize_chat(
         self,

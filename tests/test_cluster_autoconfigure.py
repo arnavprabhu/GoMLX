@@ -1978,3 +1978,57 @@ def test_the_probe_runs_standalone_under_a_bare_interpreter():
     report = json.loads(completed.stdout)
     assert report["found"] == ["json"]
     assert report["missing"] == ["module_that_does_not_exist"]
+
+
+def test_peer_import_issues_runs_in_parallel_with_bounded_concurrency_and_order(
+    tmp_path,
+):
+    import threading
+
+    from omlx.cluster.autoconfigure import _MAX_IMPORT_PROBE_WORKERS, peer_import_issues
+
+    lock = threading.Lock()
+    active = 0
+    max_active = 0
+    barrier = threading.Barrier(3, timeout=5.0)
+
+    def runner(argv, **_kwargs):
+        nonlocal active, max_active
+        target = argv[-2]
+        with lock:
+            active += 1
+            max_active = max(max_active, active)
+        try:
+            if target in {"peer-1", "peer-2", "peer-3"}:
+                barrier.wait()
+            if target == "peer-2":
+                raise OSError("ssh: connect to host peer-2: Host is down")
+            if target in {"peer-1", "peer-5", "peer-9"}:
+                report = {
+                    "python": "/peer/.venv/bin/python",
+                    "missing": ["mlx_vlm"],
+                    "uv": "/usr/local/bin/uv",
+                }
+                return subprocess.CompletedProcess(argv, 0, json.dumps(report), "")
+            return subprocess.CompletedProcess(
+                argv, 0, json.dumps({"python": "/peer/.venv/bin/python", "missing": []}), ""
+            )
+        finally:
+            with lock:
+                active -= 1
+
+    hosts = {f"node-{i}": f"peer-{i}" for i in range(1, 11)}
+    issues = peer_import_issues(
+        hosts,
+        model_path=_model_dir(tmp_path, model_type="minimax_m3_vl"),
+        runner=runner,
+    )
+
+    assert 3 <= max_active <= _MAX_IMPORT_PROBE_WORKERS
+    assert [(issue.node_id, issue.kind) for issue in issues] == [
+        ("node-1", "import_missing"),
+        ("node-2", "unreachable"),
+        ("node-5", "import_missing"),
+        ("node-9", "import_missing"),
+    ]
+

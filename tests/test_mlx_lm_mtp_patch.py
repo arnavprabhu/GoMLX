@@ -903,10 +903,23 @@ class TestDeepseekV4Model:
     def test_mtp_patch_materializes_backbone_and_mtp_cache(self):
         """DeepSeek-V4 MTP override must keep the base Metal leak fix."""
         import inspect
+        import sys
+
+        try:
+            from omlx.patches.deepseek_v4 import apply_deepseek_v4_patch
+        except ImportError:
+            pytest.skip("omlx.patches.deepseek_v4 not importable")
+        # apply_deepseek_v4_patch() returns False when already applied, so
+        # gate on sys.modules registration instead of its return value.
+        apply_deepseek_v4_patch()
+        if sys.modules.get("mlx_lm.models.deepseek_v4") is None:
+            pytest.skip("DeepSeek-V4 base patch refused to apply in this env")
 
         from omlx.patches.mlx_lm_mtp import deepseek_v4_model
 
-        call_source = inspect.getsource(deepseek_v4_model._patch_deepseek_v4_model_call)
+        assert deepseek_v4_model.apply() is True
+        dsv4 = sys.modules["mlx_lm.models.deepseek_v4"]
+        call_source = inspect.getsource(dsv4.DeepseekV4Model.__call__)
         model_source = inspect.getsource(deepseek_v4_model._patch_model)
 
         assert "materialize_cache_arrays(cache)" in call_source
@@ -6625,7 +6638,7 @@ def test_verify_qmm_routes_batched_rows_through_mma_kernel(
 
     qwen35_verify_qmm.apply_verify_qmm_patch()
     monkeypatch.setattr(qwen35_verify_qmm, "_is_armed", lambda: True)
-    monkeypatch.setattr(qwen35_verify_qmm, "is_nax_available", lambda: False)
+    monkeypatch.setattr(qwen35_verify_qmm, "nax_available", lambda: False)
     monkeypatch.setattr(qwen35_verify_qmm, "_MIN_MMA_ROUTE_N", 256)
     monkeypatch.setattr(qwen35_verify_qmm, "_MIN_ROUTE_N", 256)
     routed = []
@@ -6676,7 +6689,7 @@ def _batched_decode_spy(monkeypatch, nax=False, bits=4, out=288):
     """
     monkeypatch.setattr(nn.QuantizedLinear, "__call__", _stock_quantized_linear_call)
     monkeypatch.setattr(batched_decode_qmm, "_PATCHED", False)
-    monkeypatch.setattr(qwen35_verify_qmm, "is_nax_available", lambda: nax)
+    monkeypatch.setattr(qwen35_verify_qmm, "nax_available", lambda: nax)
     monkeypatch.setattr(qwen35_verify_qmm, "_MIN_ROUTE_N", 256)
     monkeypatch.setattr(qwen35_verify_qmm, "_MIN_SG8_ROUTE_N", 256)
     monkeypatch.setattr(qwen35_verify_qmm, "_MIN_MMA_ROUTE_N", 256)
@@ -7013,7 +7026,7 @@ def test_dense_rescore_falls_back_on_cpu(monkeypatch):
     ids = mx.array([[0, 7, 1024, 65535]], dtype=mx.int32)
     mx.eval(h_row, ids)
 
-    monkeypatch.setattr(bg, "_DENSE_RESCORE_KERNEL", None)
+    monkeypatch.delitem(bg._KERNELS, "omlx_mtp_dense_lm_head_rescore", raising=False)
 
     def _forbid_metal(*args, **kwargs):
         raise AssertionError("metal_kernel must not be invoked when default device is cpu")
