@@ -384,7 +384,6 @@ class TestRouteGate:
                 [object()],
                 [42],
                 lambda x: x,
-                object(),
                 logits_processors=[_make_budget_processor(4)],
             )
         assert uid is None
@@ -400,7 +399,6 @@ class TestRouteGate:
                 [object()],
                 [42],
                 lambda x: x,
-                object(),
                 logits_processors=[lambda toks, logits: logits],
             )
         assert uid is None
@@ -423,7 +421,6 @@ class TestRouteGate:
                 [object()],
                 [42],
                 lambda x: x,
-                object(),
                 logits_processors=[_make_budget_processor(4)],
             )
         assert uid is None
@@ -477,7 +474,6 @@ class TestRouteGate:
             [SimpleNamespace(state=mx.zeros(1), offset=3)],
             [42],
             _argmax_sampler,
-            object(),
             logits_processors=[proc],
         )
 
@@ -586,7 +582,6 @@ class TestPositionedHookVisibility:
                 [object()],
                 [42],
                 _argmax_sampler,
-                object(),
                 logits_processors=[_make_budget_processor(4)],
             )
         assert uid is None
@@ -612,7 +607,6 @@ class TestPositionedHookVisibility:
                 [object()],
                 [],
                 _argmax_sampler,
-                object(),
                 logits_processors=[_make_budget_processor(4)],
             )
         assert uid is None
@@ -669,7 +663,6 @@ async def test_contract_error_isolated_in_engine_loop(
             request,
             [],
             _argmax_sampler,
-            None,
             2,
             stop_token_ids={mock_tokenizer.eos_token_id},
         )

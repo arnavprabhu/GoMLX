@@ -3136,7 +3136,6 @@ class TestEnginePoolPrefillEviction:
             current_bytes=60 * gb,
             target_cap_bytes=40 * gb,
             predicted_transient_bytes=10 * gb,
-            requested_tokens=2048,
             reason="adaptive_prefill_throttle",
         )
 
@@ -3170,7 +3169,6 @@ class TestEnginePoolPrefillEviction:
             current_bytes=85 * gb,
             target_cap_bytes=40 * gb,
             predicted_transient_bytes=10 * gb,
-            requested_tokens=2048,
             reason="adaptive_prefill_throttle",
         )
 
@@ -3236,7 +3234,6 @@ class TestEnginePoolPrefillEviction:
             current_bytes=40 * gb,
             target_cap_bytes=45 * gb,
             predicted_transient_bytes=10 * gb,
-            requested_tokens=2048,
             reason=reason,
         )
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
@@ -3293,7 +3290,6 @@ class TestEnginePoolPrefillEviction:
             current_bytes=45 * gb,
             target_cap_bytes=40 * gb,
             predicted_transient_bytes=10 * gb,
-            requested_tokens=2048,
             reason="prefill_safety_cap",
         )
 
@@ -3337,7 +3333,6 @@ class TestEnginePoolPrefillEviction:
             current_bytes=45 * gb,
             target_cap_bytes=40 * gb,
             predicted_transient_bytes=10 * gb,
-            requested_tokens=2048,
             reason="prefill_safety_cap",
         )
 
@@ -3383,7 +3378,6 @@ class TestEnginePoolPrefillEviction:
             current_bytes=45 * gb,
             target_cap_bytes=40 * gb,
             predicted_transient_bytes=10 * gb,
-            requested_tokens=2048,
             reason="adaptive_prefill_throttle",
         )
 
@@ -3458,7 +3452,6 @@ class TestEnginePoolPrefillEviction:
             current_bytes=48 * gb,
             target_cap_bytes=40 * gb,
             predicted_transient_bytes=10 * gb,
-            requested_tokens=8192,
             reason="prefill_preflight",
         )
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
@@ -3528,7 +3521,6 @@ class TestEnginePoolPrefillEviction:
             current_bytes=52 * gb,
             target_cap_bytes=50 * gb,
             predicted_transient_bytes=10 * gb,
-            requested_tokens=8192,
             reason="prefill_preflight",
         )
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
@@ -3583,7 +3575,6 @@ class TestEnginePoolPrefillEviction:
                 current_bytes=phys[0],
                 target_cap_bytes=49 * gb,
                 predicted_transient_bytes=10 * gb,
-                requested_tokens=2048,
                 reason="adaptive_prefill_throttle",
             )
 
@@ -3652,7 +3643,6 @@ class TestEnginePoolPrefillEviction:
             current_bytes=45 * gb,
             target_cap_bytes=40 * gb,
             predicted_transient_bytes=10 * gb,
-            requested_tokens=2048,
             reason="prefill_safety_cap",
         )
 
@@ -3698,7 +3688,6 @@ class TestEnginePoolPrefillEviction:
             current_bytes=45 * gb,
             target_cap_bytes=40 * gb,
             predicted_transient_bytes=10 * gb,
-            requested_tokens=2048,
             reason="prefill_safety_cap",
         )
 
@@ -3742,7 +3731,6 @@ class TestEnginePoolPrefillEviction:
             current_bytes=45 * gb,
             target_cap_bytes=40 * gb,
             predicted_transient_bytes=10 * gb,
-            requested_tokens=2048,
             reason="prefill_safety_cap",
         )
 
@@ -3779,7 +3767,6 @@ class TestEnginePoolPrefillEviction:
             current_bytes=48 * gb,
             target_cap_bytes=40 * gb,
             predicted_transient_bytes=10 * gb,
-            requested_tokens=2048,
             reason="prefill_safety_cap",
         )
 
@@ -3835,7 +3822,6 @@ class TestEnginePoolPrefillEviction:
             current_bytes=20 * gb,
             target_cap_bytes=40 * gb,
             predicted_transient_bytes=10 * gb,
-            requested_tokens=2048,
             reason="prefill_safety_cap",
         )
 

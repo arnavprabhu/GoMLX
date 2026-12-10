@@ -1334,7 +1334,6 @@ class TestFirstChunkEvictionPreservesPrefix:
             current_bytes=1,
             target_cap_bytes=1,
             predicted_transient_bytes=1,
-            requested_tokens=4,
             reason="adaptive_prefill_throttle",
         )
         with patch.object(
@@ -2702,7 +2701,6 @@ def test_a_guard_pause_before_the_generation_prompt_keeps_the_pack(monkeypatch):
         current_bytes=1,
         target_cap_bytes=1,
         predicted_transient_bytes=1,
-        requested_tokens=3,
         reason="adaptive_prefill_throttle",
     )
     plan = Scheduler._plan_prefill_chunk
