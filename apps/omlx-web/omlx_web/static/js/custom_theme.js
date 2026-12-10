@@ -35,18 +35,19 @@
         dark: { soft: 0.15, line: 0.3, text: 0.35, toward: 'white' },
     };
     // [foreground, backgrounds, floor]: 4.5 is WCAG 1.4.3 AA, 3 is WCAG 1.4.11.
-    // Muted text and borders have no floor; stock draws them below 3:1.
+    // Borders have no floor; stock draws them below 3:1.
     const CONTRAST_RULES = [
         ['text-primary', SURFACES, 4.5],
         ['text-secondary', SURFACES, 4.5],
+        ['text-tertiary', SURFACES, 4.5],
+        ['text-muted', SURFACES, 4.5],
         ['link-color', SURFACES, 4.5],
+        ['text-danger', SURFACES, 4.5],
+        ['timeline-accent', SURFACES, 4.5],
         ['btn-primary-text', ['btn-primary', 'btn-primary-hover'], 4.5],
         ...STATUS.map(status => [`${status}-text`, [`${status}-soft`], 4.5]),
-        ['text-tertiary', SURFACES, 3],
-        ['text-danger', SURFACES, 3],
         ['focus-ring-color', SURFACES, 3],
         ['switch-on', SURFACES, 3],
-        ['timeline-accent', SURFACES, 3],
     ];
     // Not edited directly; resolved too so the previews can draw stock badges.
     const DERIVED = STATUS.flatMap(status => ['soft', 'line', 'text'].map(part => `${status}-${part}`));

@@ -6,6 +6,7 @@ final class StatusScreenVM {
     var scope: String = "session"
     var stats: StatsDTO?
     var lastError: String?
+    private(set) var isConnecting: Bool = true
     /// Loaded once on appear from `scheduler.max_concurrent_requests`.
     /// 8 is the server's default — used as the divisor before settings load
     /// so the % column doesn't read 0/0 on first paint.
@@ -66,6 +67,7 @@ final class StatusScreenVM {
 
     func start(client: OMLXClient) async {
         self.client = client
+        self.isConnecting = (stats == nil)
         metrics.start()
         // Load the scheduler cap once; failing silently is fine — the
         // default keeps the % column readable until the server responds.
@@ -89,8 +91,17 @@ final class StatusScreenVM {
         metrics.stop()
     }
 
+    func retryNow() async {
+        lastError = nil
+        if stats == nil {
+            isConnecting = true
+        }
+        await tick()
+    }
+
     private func tick() async {
         guard let client else { return }
+        defer { isConnecting = false }
         do {
             self.stats = try await client.getStats(scope: scope)
             self.lastError = nil

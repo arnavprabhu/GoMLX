@@ -24,17 +24,22 @@ The formula and workflow use Ruby and shell syntax, so these are text-level
 assertions that the guards stay present.
 """
 
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
-FORMULA_PATH = Path(__file__).resolve().parents[1] / "Formula" / "omlx.rb"
-WORKFLOW_PATH = (
-    Path(__file__).resolve().parents[1] / ".github" / "workflows" / "update-formula.yml"
-)
+REPO_ROOT = Path(__file__).resolve().parents[1]
+FORMULA_PATH = REPO_ROOT / "Formula" / "omlx.rb"
+WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "update-formula.yml"
+BUILD_WHEELS_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "build-wheels.yml"
+UPDATER_SCRIPT_PATH = REPO_ROOT / ".github" / "scripts" / "update_formula.py"
 
 MACOS_27_GUARD = 'MacOS.version >= "27"'
 SPACY_MODEL_SHA256 = "1932429db727d4bff3deed6b34cfc05df17794f4a52eeb26cf8928f7c1a0fb85"
+VALID_SHA256 = "a" * 64
 
 
 @pytest.fixture(scope="module")
@@ -47,17 +52,114 @@ def formula_update_workflow() -> str:
     return WORKFLOW_PATH.read_text()
 
 
-class TestFormulaReleaseUpdate:
-    def test_source_sha_update_is_scoped_to_top_level(self, formula_update_workflow):
-        """Release bumps must not replace checksums inside resource blocks."""
-        sha_update = next(
-            line.strip()
-            for line in formula_update_workflow.splitlines()
-            if line.lstrip().startswith("sed -i") and "steps.sha.outputs.sha256" in line
-        )
+def _run_updater(
+    formula_copy: Path,
+    *,
+    repo: str = "arnavprabhu/GoMLX",
+    tag: str = "v1.2.3",
+    sha256: str = VALID_SHA256,
+) -> subprocess.CompletedProcess[str]:
+    env = {
+        **os.environ,
+        "GITHUB_REPOSITORY": repo,
+        "RELEASE_TAG": tag,
+        "FORMULA_SHA256": sha256,
+    }
+    return subprocess.run(
+        [sys.executable, str(UPDATER_SCRIPT_PATH), str(formula_copy)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
 
-        assert "s|^  sha256" in sha_update
-        assert '"$|  sha256' in sha_update
+
+class TestFormulaReleaseUpdate:
+    def test_source_sha_update_is_scoped_to_top_level(self, formula, tmp_path):
+        """Release bumps must update only top-level url/sha256 and preserve resource blocks."""
+        formula_copy = tmp_path / "omlx.rb"
+        formula_copy.write_text(formula, encoding="utf-8")
+
+        result = _run_updater(formula_copy, repo="arnavprabhu/GoMLX", tag="v1.2.3", sha256=VALID_SHA256)
+        assert result.returncode == 0, result.stderr
+
+        updated_lines = formula_copy.read_text(encoding="utf-8").splitlines()
+        original_lines = formula.splitlines()
+        assert len(updated_lines) == len(original_lines)
+        assert updated_lines[3] == '  url "https://github.com/arnavprabhu/GoMLX/archive/refs/tags/v1.2.3.tar.gz"'
+        assert updated_lines[4] == f'  sha256 "{VALID_SHA256}"'
+        assert updated_lines[:3] == original_lines[:3]
+        assert updated_lines[5:] == original_lines[5:]
+
+    def test_updater_handles_sed_special_chars_in_tag_safely(self, formula, tmp_path):
+        """Tags with sed delimiters/backreferences must not corrupt the formula."""
+        formula_copy = tmp_path / "omlx.rb"
+        formula_copy.write_text(formula, encoding="utf-8")
+
+        result = _run_updater(formula_copy, tag="v1.2.3|rc1&test", sha256=VALID_SHA256)
+        assert result.returncode == 0, result.stderr
+
+        updated_lines = formula_copy.read_text(encoding="utf-8").splitlines()
+        assert (
+            updated_lines[3]
+            == '  url "https://github.com/arnavprabhu/GoMLX/archive/refs/tags/v1.2.3|rc1&test.tar.gz"'
+        )
+        assert updated_lines[4] == f'  sha256 "{VALID_SHA256}"'
+
+    @pytest.mark.parametrize(
+        ("repo", "tag", "sha256"),
+        [
+            ("arnavprabhu/GoMLX", "v1.2.3", "not-a-sha"),
+            ("arnavprabhu/GoMLX", "v1.2.3", "A" * 64),
+            ("arnavprabhu/GoMLX", 'v1.2.3"', VALID_SHA256),
+            ("arnavprabhu/GoMLX", "v1.2.3\ninjected", VALID_SHA256),
+            ('arnavprabhu/GoMLX"', "v1.2.3", VALID_SHA256),
+            ("arnavprabhu/GoMLX\nbad", "v1.2.3", VALID_SHA256),
+        ],
+    )
+    def test_updater_rejects_invalid_inputs_without_modifying_formula(
+        self, formula, tmp_path, repo, tag, sha256
+    ):
+        formula_copy = tmp_path / "omlx.rb"
+        formula_copy.write_text(formula, encoding="utf-8")
+
+        result = _run_updater(formula_copy, repo=repo, tag=tag, sha256=sha256)
+        assert result.returncode != 0
+        assert formula_copy.read_text(encoding="utf-8") == formula
+
+    def test_updater_fails_if_top_level_fields_missing(self, tmp_path):
+        formula_copy = tmp_path / "omlx.rb"
+        broken = 'class Omlx < Formula\n  license "Apache-2.0"\nend\n'
+        formula_copy.write_text(broken, encoding="utf-8")
+
+        result = _run_updater(formula_copy)
+        assert result.returncode != 0
+        assert formula_copy.read_text(encoding="utf-8") == broken
+
+    def test_release_workflows_scope_permissions_and_avoid_run_interpolation(
+        self, formula_update_workflow
+    ):
+        assert "\npermissions:\n  contents: read\n" in formula_update_workflow
+        assert "    permissions:\n      contents: write\n" in formula_update_workflow
+        assert "python3 .github/scripts/update_formula.py Formula/omlx.rb" in formula_update_workflow
+
+        for path in (WORKFLOW_PATH, BUILD_WHEELS_WORKFLOW_PATH):
+            lines = path.read_text(encoding="utf-8").splitlines()
+            in_run = False
+            run_indent = 0
+            for line in lines:
+                stripped = line.lstrip()
+                indent = len(line) - len(stripped)
+                if in_run and stripped and indent <= run_indent:
+                    in_run = False
+                if stripped.startswith("run:"):
+                    value = stripped[len("run:") :].strip()
+                    assert "${{" not in value, f"expression in run: in {path.name}: {line}"
+                    if value.startswith(("|", ">")):
+                        in_run = True
+                        run_indent = indent
+                elif in_run:
+                    assert "${{" not in line, f"expression in run: block in {path.name}: {line}"
 
     def test_spacy_model_checksum_is_independent(self, formula):
         """The bundled spaCy wheel checksum must survive source version bumps."""

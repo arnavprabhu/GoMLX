@@ -1,13 +1,6 @@
 {% import "components/ui.html" as ui %}
     <!-- Model Settings Modal -->
-    <dialog x-effect="showModelSettingsModal ? $el.showModal() : $el.close()" x-cloak
-         class="dashboard-dialog fixed inset-0 z-50 overflow-y-auto"
-         role="dialog" aria-modal="true" aria-labelledby="model-settings-modal-title"
-         @keydown.tab="trapDialogFocus($event)"
-         @cancel.prevent="closeModelSettings()">
-        <!-- Backdrop -->
-        <div class="fixed inset-0 bg-black/50" @click="closeModelSettings()"></div>
-
+    {% call ui.modal_dialog('showModelSettingsModal', 'closeModelSettings()', aria_labelledby='model-settings-modal-title', z_cls='z-50') %}
         <!-- Modal -->
         <div class="flex min-h-full items-center justify-center p-4">
             <div class="relative bg-white rounded-2xl shadow-2xl w-full max-w-4xl flex flex-col max-h-[calc(100vh-2rem)] overflow-hidden"
@@ -71,7 +64,7 @@
                     <div class="flex items-center justify-between mb-3 gap-3 flex-wrap">
                         <h3 class="text-xs font-bold uppercase tracking-widest text-neutral-400">{{ t('modal.model_settings.profiles.section_label') }}</h3>
                         <div class="flex items-center gap-2">
-                            <span x-show="profileError" x-cloak class="text-xs text-red-600" x-text="profileError"></span>
+                            {% call ui.status_banner('profileError', kind='alert', cls='text-xs text-red-600', attrs='x-text="profileError"', tag='span') %}{% endcall %}
                             <!-- Scope toggle -->
                             <div class="segmented segmented--sm">
                                 <button type="button" @click="setScope('preset')"
@@ -1471,4 +1464,4 @@
                 </div>
             </div>
         </div>
-    </dialog>
+    {% endcall %}

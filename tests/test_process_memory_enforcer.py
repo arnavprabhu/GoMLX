@@ -3492,3 +3492,62 @@ async def test_image_cache_reclaim_remeasures_retained_request_memory(mock_engin
         assert active_image.getpixel((0, 0)) == (0, 0, 255)
     finally:
         images.clear_image_decode_cache()
+
+
+async def test_check_and_enforce_resamples_metal_cap_off_event_loop(mock_engine_pool):
+    """Periodic metal cap sysctl resampling must run in a worker thread."""
+    import threading
+    import time
+
+    enforcer = _make_enforcer(
+        mock_engine_pool,
+        ceiling=100 * 1024**3,
+        soft_threshold=0.85,
+        hard_threshold=0.95,
+    )
+    enforcer._prefill_memory_guard = True
+    enforcer._effective_metal_cap_bytes = 48 * 1024**3
+    enforcer._metal_cap_resampled_at = (
+        time.monotonic() - pme._METAL_CAP_RESAMPLE_INTERVAL_S - 1.0
+    )
+
+    main_thread_id = threading.get_ident()
+    caller_thread_ids: list[int] = []
+
+    def slow_cap() -> int:
+        caller_thread_ids.append(threading.get_ident())
+        time.sleep(0.06)
+        return 64 * 1024**3
+
+    ticks = 0
+    max_gap_ms = 0.0
+    stop_heartbeat = asyncio.Event()
+
+    async def heartbeat():
+        nonlocal ticks, max_gap_ms
+        last = time.perf_counter()
+        while not stop_heartbeat.is_set():
+            await asyncio.sleep(0.002)
+            now = time.perf_counter()
+            gap_ms = (now - last) * 1000.0
+            if gap_ms > max_gap_ms:
+                max_gap_ms = gap_ms
+            last = now
+            ticks += 1
+
+    hb_task = asyncio.create_task(heartbeat())
+    try:
+        with (
+            patch.object(pme, "get_effective_metal_cap_bytes", side_effect=slow_cap),
+            patch.object(enforcer, "_current_usage_bytes", return_value=10 * 1024**3),
+        ):
+            await enforcer._check_and_enforce()
+    finally:
+        stop_heartbeat.set()
+        await hb_task
+
+    assert caller_thread_ids and caller_thread_ids[0] != main_thread_id
+    assert enforcer._effective_metal_cap_bytes == 64 * 1024**3
+    assert ticks >= 5
+    assert max_gap_ms < 25.0
+
