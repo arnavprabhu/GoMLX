@@ -6158,7 +6158,7 @@
     // ===== PROFILE Tab: Add New Profile =====
 
     addNewPromptProfile() {
-        let baseName = 'New Profile';
+        let baseName = window.t('chat.profile_new_default');
         let counter = 1;
         let name = baseName;
         while (this.promptProfiles.some(p => p.name === name)) {
@@ -6816,7 +6816,7 @@
                 }
             }
             if (finalText == null && !stream.streamingContent) {
-                throw new Error('Transcription stream ended without a result');
+                throw new Error(window.t('chat.error.transcription_empty_stream'));
             }
             chatSession.messages.push({
                 id: stream.targetMessageId,
@@ -7007,7 +7007,7 @@
                 this._finalizeMicTranscription(session, stream, chatSession);
             } else if (data.type === 'error') {
                 this._failMicTranscription(session, stream, chatSession,
-                    data.detail || 'Realtime transcription error');
+                    data.detail || window.t('chat.error.realtime_transcription_failed'));
             }
         };
         ws.onclose = () => {
@@ -7017,7 +7017,7 @@
                 this._finalizeMicTranscription(session, stream, chatSession);
             } else {
                 this._failMicTranscription(session, stream, chatSession,
-                    'Realtime transcription connection closed');
+                    window.t('chat.error.realtime_transcription_closed'));
             }
         };
         ws.onerror = () => {

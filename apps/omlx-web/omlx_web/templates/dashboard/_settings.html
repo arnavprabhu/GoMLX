@@ -61,20 +61,30 @@
                                     <select id="settings-ui-language" x-model="globalSettings.ui.language"
                                             @change="if (!globalDefaultsPending) saveLanguage(globalSettings.ui.language)"
                                             class="px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
-                                        <option value="en">{{ t('settings.language.en') }}</option>
-                                        <option value="de">{{ t('settings.language.de') }}</option>
-                                        <option value="zh">{{ t('settings.language.zh') }}</option>
-                                        <option value="zh-TW">{{ t('settings.language.zh-TW') }}</option>
-                                        <option value="ko">{{ t('settings.language.ko') }}</option>
-                                        <option value="ja">{{ t('settings.language.ja') }}</option>
-                                        <option value="ru">{{ t('settings.language.ru') }}</option>
-                                        <option value="es">{{ t('settings.language.es') }}</option>
-                                        <option value="fr">{{ t('settings.language.fr') }}</option>
-                                        <option value="pt-BR">{{ t('settings.language.pt-BR') }}</option>
-                                        <option value="cs">{{ t('settings.language.cs') }}</option>
-                                        <option value="it">{{ t('settings.language.it') }}</option>
+                                        <optgroup label="{{ t('settings.language.group_complete') }}">
+                                            {%- for item in complete_locales | default([]) %}
+                                            <option value="{{ item.code }}">{{ t('settings.language.' ~ item.code) }}</option>
+                                            {%- endfor %}
+                                        </optgroup>
+                                        {%- if partial_locales is defined and partial_locales %}
+                                        <optgroup label="{{ t('settings.language.group_partial') }}">
+                                            {%- for item in partial_locales %}
+                                            <option value="{{ item.code }}">{{ t('settings.language.' ~ item.code) }} — {{ item.percent }}%</option>
+                                            {%- endfor %}
+                                        </optgroup>
+                                        {%- endif %}
                                     </select>
                                 {% endcall %}
+                                {%- if current_locale_coverage is defined and not current_locale_coverage.complete %}
+                                <div class="px-4 sm:px-6 py-3.5">
+                                    <div role="status" class="bg-amber-50 border border-amber-200 rounded-xl px-4 py-3 flex items-center gap-3 text-amber-900">
+                                        <i data-lucide="info" class="w-4 h-4 text-amber-600 shrink-0" aria-hidden="true"></i>
+                                        <p class="text-xs sm:text-sm text-amber-900">
+                                            {{ t('settings.language.partial_notice').replace('{language}', t('settings.language.' ~ current_lang)).replace('{percent}', current_locale_coverage.percent | string) }}
+                                        </p>
+                                    </div>
+                                </div>
+                                {%- endif %}
                             </div>
                         </div>
 

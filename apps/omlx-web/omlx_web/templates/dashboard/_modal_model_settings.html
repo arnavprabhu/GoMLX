@@ -1332,7 +1332,7 @@
                                     @click="refreshPresets()"
                                     :aria-label="window.t('modal.model_settings.profiles.refresh_tooltip')"
                                     :disabled="refreshingPresets"
-                                    @mouseenter="showTip($event.currentTarget, 'Fetch latest presets from omlx.ai')"
+                                    @mouseenter="showTip($event.currentTarget, window.t('modal.model_settings.profiles.refresh_tooltip'))"
                                     @mouseleave="hideTip()"
                                     class="p-1.5 rounded-lg text-neutral-400 hover:text-neutral-700 hover:bg-neutral-200 transition-all disabled:opacity-50 flex-shrink-0">
                                 <svg aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"

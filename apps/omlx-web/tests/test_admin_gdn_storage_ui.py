@@ -44,10 +44,12 @@ def test_settings_template_exposes_gdn_storage_policy_and_codecs():
 
 
 def test_gdn_cache_policy_i18n_keys_exist_in_every_locale():
+    from omlx_web import routes as webui
+
     i18n_dir = ROOT / "omlx_web/i18n"
 
     for locale_path in sorted(i18n_dir.glob("*.json")):
-        translations = json.loads(locale_path.read_text())
+        translations = webui._load_locale(locale_path.stem)
         missing_keys = GDN_I18N_KEYS - translations.keys()
         assert not missing_keys, f"{locale_path.name} is missing {sorted(missing_keys)}"
 
