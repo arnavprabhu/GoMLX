@@ -1498,3 +1498,101 @@ def test_dflash_draft_for_expands_a_home_relative_path(tmp_path, monkeypatch):
     assert dflash_draft_for(settings, None) == str(tmp_path / "d")
     settings.dflash_draft_model = "z-lab/d"
     assert dflash_draft_for(settings, None) == "z-lab/d"
+
+
+class TestVLMChatTemplateSandbox:
+    def test_text_pre_load_does_not_import_jinja2_sandbox(self, tmp_path, monkeypatch):
+        """Cold import and for_vlm=False must not import jinja2.sandbox."""
+        _write_config(tmp_path, '{"model_type": "phi3_v"}')
+        monkeypatch.delitem(
+            sys.modules, "omlx.patches.mlx_vlm_chat_template_sandbox", raising=False
+        )
+        monkeypatch.delitem(sys.modules, "jinja2.sandbox", raising=False)
+
+        maybe_apply_pre_load_patches(str(tmp_path), for_vlm=False)
+
+        assert "omlx.patches.mlx_vlm_chat_template_sandbox" not in sys.modules
+        assert "jinja2.sandbox" not in sys.modules
+
+    @pytest.mark.parametrize(
+        "model_type",
+        ["phi3_v", "kimi_vl", "ernie4_5_moe_vl", "molmo", "molmo2", "locateanything"],
+    )
+    def test_pre_load_sandboxes_processor_once_and_blocks_unsafe_jinja(
+        self, tmp_path, monkeypatch, model_type
+    ):
+        from jinja2.exceptions import SecurityError
+
+        from omlx.patches.mlx_vlm_chat_template_sandbox import (
+            _PROCESSORS,
+            apply_chat_template_sandbox_patch,
+        )
+
+        module_name, class_name = _PROCESSORS[model_type]
+
+        class FakeProcessor:
+            def __init__(self, chat_template=None):
+                self.chat_template = chat_template
+                self.tokenizer = types.SimpleNamespace(
+                    chat_template=None,
+                    encode=lambda text: [len(text)],
+                )
+
+            def apply_chat_template(self, conversation, **kwargs):
+                return "unsandboxed"
+
+        fake_module = types.ModuleType(module_name)
+        setattr(fake_module, class_name, FakeProcessor)
+        monkeypatch.setitem(sys.modules, module_name, fake_module)
+
+        _write_config(tmp_path, json.dumps({"model_type": model_type}))
+        maybe_apply_pre_load_patches(str(tmp_path), for_vlm=True)
+
+        patched_fn = FakeProcessor.apply_chat_template
+        assert getattr(patched_fn, "_omlx_sandboxed", False) is True
+        # Idempotent: repeated call does not re-wrap.
+        assert apply_chat_template_sandbox_patch(model_type) is False
+        assert FakeProcessor.apply_chat_template is patched_fn
+
+        proc = FakeProcessor(
+            chat_template=(
+                "{% for m in messages %}"
+                "{% if m['role'] == 'skip' %}{% continue %}{% endif %}"
+                "{{ m['role'] }}: {{ m['content'] }}\n"
+                "{% endfor %}"
+                "{% if add_generation_prompt %}assistant: {% endif %}"
+            )
+        )
+        msgs = [
+            {"role": "skip", "content": "ignored"},
+            {"role": "user", "content": "hello"},
+        ]
+        rendered = proc.apply_chat_template(msgs, add_generation_prompt=True)
+        assert rendered == "user: hello\nassistant: "
+        assert proc.apply_chat_template(msgs, tokenize=True) == [len("user: hello\n")]
+
+        unsafe = FakeProcessor(
+            chat_template="{{ ''.__class__.__mro__[1].__subclasses__() }}"
+        )
+        with pytest.raises(SecurityError):
+            unsafe.apply_chat_template(msgs)
+
+        no_tpl = FakeProcessor(chat_template=None)
+        if model_type in {"molmo", "molmo2"}:
+            assert (
+                no_tpl.apply_chat_template(
+                    [{"role": "user", "content": "hi"}], add_generation_prompt=True
+                )
+                == "User: hi\nAssistant: "
+            )
+        else:
+            with pytest.raises(ValueError, match="No chat template found"):
+                no_tpl.apply_chat_template(msgs)
+
+    def test_unknown_model_type_returns_false(self):
+        from omlx.patches.mlx_vlm_chat_template_sandbox import (
+            apply_chat_template_sandbox_patch,
+        )
+
+        assert apply_chat_template_sandbox_patch(None) is False
+        assert apply_chat_template_sandbox_patch("llama") is False
