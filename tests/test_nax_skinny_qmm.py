@@ -49,7 +49,7 @@ def test_matches_reference_at_every_row_count(bits, dtype):
 
 
 def test_route_takes_only_supported_9_to_48_row_calls(monkeypatch):
-    monkeypatch.setattr(vq, "is_nax_available", lambda: True)
+    monkeypatch.setattr(vq, "nax_available", lambda: True)
     bf16 = mx.bfloat16
     for bits in nsq.BITS:
         for M in (9, 48):
@@ -66,7 +66,7 @@ def test_route_takes_only_supported_9_to_48_row_calls(monkeypatch):
         (17, 6144, 5120, 5, 64, mx.float32),
     ):
         assert not vq.skinny_eligible(*args), args
-    monkeypatch.setattr(vq, "is_nax_available", lambda: False)
+    monkeypatch.setattr(vq, "nax_available", lambda: False)
     assert not vq.skinny_eligible(17, 6144, 5120, 5, 64, bf16)
 
 

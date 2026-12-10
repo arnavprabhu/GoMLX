@@ -35,6 +35,7 @@ import mlx.core as mx
 from omlx.patches._shared_metal import (
     MPP_HEADER as _HEADER,
     build_nax_sparse_mla_512,
+    get_or_compile_kernel,
     nax_available as nax_sparse_attention_available,
 )
 
@@ -89,20 +90,18 @@ _SOURCE = build_nax_sparse_mla_512(
     out_scale_op="* inv",
 )
 
-_kernel = None
+_KERNELS: dict[str, object] = {}
 
 
 def _get_kernel():
-    global _kernel
-    if _kernel is None:
-        _kernel = mx.fast.metal_kernel(
-            name="omlx_dsv4_sparse_attention_nax",
-            input_names=["q", "kv", "pooled", "topk", "sinks", "params", "scalep"],
-            output_names=["out"],
-            header=_HEADER,
-            source=_SOURCE,
-        )
-    return _kernel
+    return get_or_compile_kernel(
+        _KERNELS,
+        "omlx_dsv4_sparse_attention_nax",
+        ["q", "kv", "pooled", "topk", "sinks", "params", "scalep"],
+        ["out"],
+        _SOURCE,
+        _HEADER,
+    )
 
 
 def nax_sparse_attention_ready(q_token_major: bool = False, p_lo: bool = True) -> bool:

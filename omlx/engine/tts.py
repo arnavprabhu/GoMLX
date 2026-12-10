@@ -288,6 +288,7 @@ class TTSEngine(BaseNonStreamingEngine):
         top_p: float | None = None,
         repetition_penalty: float | None = None,
         max_tokens: int | None = None,
+        cfg_scale: float | None = None,
         language: str | None = None,
         stream: bool = False,
         streaming_interval: float | None = None,
@@ -334,6 +335,8 @@ class TTSEngine(BaseNonStreamingEngine):
         ):
             if value is not None:
                 gen_kwargs[key] = value
+        if cfg_scale is not None and "cfg_scale" in gen_params:
+            gen_kwargs["cfg_scale"] = cfg_scale
         if extra_kwargs:
             gen_kwargs.update(extra_kwargs)
         return gen_kwargs
@@ -352,6 +355,7 @@ class TTSEngine(BaseNonStreamingEngine):
         repetition_penalty: float | None = None,
         max_tokens: int | None = None,
         language: str | None = None,
+        cfg_scale: float | None = None,
         **kwargs,
     ) -> bytes:
         """
@@ -411,6 +415,7 @@ class TTSEngine(BaseNonStreamingEngine):
                 top_p=top_p,
                 repetition_penalty=repetition_penalty,
                 max_tokens=max_tokens,
+                cfg_scale=cfg_scale,
                 language=language,
                 extra_kwargs=kwargs,
             )
@@ -468,6 +473,7 @@ class TTSEngine(BaseNonStreamingEngine):
         max_tokens: int | None = None,
         streaming_interval: float = 0.4,
         language: str | None = None,
+        cfg_scale: float | None = None,
         **kwargs,
     ) -> AsyncIterator[tuple[int, int, int, bytes]]:
         """Stream synthesized PCM chunks from models that natively support it."""
@@ -515,6 +521,7 @@ class TTSEngine(BaseNonStreamingEngine):
                     top_p=top_p,
                     repetition_penalty=repetition_penalty,
                     max_tokens=max_tokens,
+                    cfg_scale=cfg_scale,
                     language=language,
                     stream=True,
                     streaming_interval=streaming_interval,

@@ -183,3 +183,93 @@ def test_every_bundled_nax_qmm_tile_matches_stock(
     assert err <= 0.02 * scale, (
         f"variant {variant} q{bits}/gs{group_size}: max err {err} (scale {scale})"
     )
+
+
+def test_shared_metal_nax_available_sees_nax_monkeypatches(monkeypatch):
+    import omlx.custom_kernels.nax as nax_mod
+    from omlx.patches import _shared_metal
+
+    monkeypatch.setattr(nax_mod, "is_nax_available", lambda: True)
+    assert _shared_metal.nax_available() is True
+    monkeypatch.setattr(nax_mod, "is_nax_available", lambda: False)
+    assert _shared_metal.nax_available() is False
+
+
+def test_shared_metal_get_or_compile_kernel_evaluates_callable_once(monkeypatch):
+    import mlx.core as mx
+    from omlx.patches import _shared_metal
+
+    compiled = []
+
+    def fake_metal_kernel(**kwargs):
+        compiled.append(kwargs)
+        return ("kernel", kwargs["name"], kwargs["source"])
+
+    monkeypatch.setattr(mx.fast, "metal_kernel", fake_metal_kernel)
+    cache = {}
+    source_calls = 0
+
+    def build_source() -> str:
+        nonlocal source_calls
+        source_calls += 1
+        return f"src_{source_calls}"
+
+    k1 = _shared_metal.get_or_compile_kernel(
+        cache,
+        "omlx_test_callable_kernel",
+        input_names=["x"],
+        output_names=["y"],
+        source=build_source,
+        ensure_row_contiguous=False,
+    )
+    k2 = _shared_metal.get_or_compile_kernel(
+        cache,
+        "omlx_test_callable_kernel",
+        input_names=["x"],
+        output_names=["y"],
+        source=build_source,
+        ensure_row_contiguous=False,
+    )
+    assert k1 is k2
+    assert source_calls == 1
+    assert len(compiled) == 1
+    assert compiled[0]["source"] == "src_1"
+    assert compiled[0]["ensure_row_contiguous"] is False
+
+
+@pytest.mark.parametrize(
+    "arch,expected_gen,expected_class",
+    [
+        ("applegpu_g17x", 17, "x"),
+        ("applegpu_g16p", 16, "p"),
+        ("applegpu_g13g", 13, "g"),
+        ("unknown", None, "n"),
+        ("", None, ""),
+    ],
+)
+def test_shared_metal_gpu_arch_helpers(monkeypatch, arch, expected_gen, expected_class):
+    import mlx.core as mx
+    from omlx.patches import _shared_metal
+
+    _shared_metal.gpu_arch_name.cache_clear()
+    _shared_metal.gpu_arch_generation.cache_clear()
+    _shared_metal.gpu_arch_class.cache_clear()
+    try:
+        monkeypatch.setattr(mx, "device_info", lambda: {"architecture": arch})
+        assert _shared_metal.gpu_arch_name() == arch
+        assert _shared_metal.gpu_arch_generation() == expected_gen
+        assert _shared_metal.gpu_arch_class() == expected_class
+    finally:
+        _shared_metal.gpu_arch_name.cache_clear()
+        _shared_metal.gpu_arch_generation.cache_clear()
+        _shared_metal.gpu_arch_class.cache_clear()
+
+
+def test_inkling2_verify_attention_uses_gpu_arch_class(monkeypatch):
+    from omlx.patches.inkling2 import verify_attention
+
+    monkeypatch.setattr(verify_attention, "gpu_arch_class", lambda: "s")
+    assert verify_attention._two_pass(1024, 1) is True
+    assert verify_attention._blocks(16384, 8) == 256
+    monkeypatch.setattr(verify_attention, "gpu_arch_class", lambda: "d")
+    assert verify_attention._blocks(16384, 2) == 256

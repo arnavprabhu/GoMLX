@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import mlx.core as mx
@@ -44,7 +45,46 @@ def unpack_embedding(
     weight, *quantized = (part[tokens] for part in embedding)
     if not quantized:
         return weight
-    return tensors.unpack(weight, *quantized, quant)
+    scales = quantized[0]
+    biases = quantized[1] if len(quantized) > 1 else None
+    return tensors.unpack(weight, scales, biases, quant)
+
+
+def materialize_layer(build: Callable[[], Any], *, clear_cache: bool = True) -> Any:
+    """Build one layer, evaluate its parameters, and release temporary buffers."""
+    layer = build()
+    mx.eval(layer.parameters())
+    if clear_cache:
+        mx.clear_cache()
+    return layer
+
+
+def load_embedding(
+    model_dir: str | Path,
+    names: list[str],
+    config: dict[str, Any],
+    prefix: str,
+    *,
+    first: int = 0,
+) -> tuple[list[mx.array] | None, dict[str, Any] | None]:
+    """Load and evaluate embedding parts for stage 0, or (None, None) later."""
+    if first != 0:
+        return None, None
+    wanted = [n for n in names if checkpoint.layer_of(n) is None]
+    arrays = tensors.load(model_dir, wanted)
+    parts = load_embed_parts(arrays, prefix)
+    mx.eval(parts)
+    return parts, checkpoint.quantization(config, prefix)
+
+
+def capture_window(
+    capture: dict[str, Any] | None, start: int, length: int
+) -> dict[int, int] | None:
+    """Map each captured layer id to the first chunk row to keep, or None."""
+    if not capture or start + length <= capture["from"]:
+        return None
+    row = max(0, capture["from"] - start)
+    return {i: row for i in capture["layers"]}
 
 
 def two_pass_warm(step_fn: Callable[[], Any], *, synchronize: bool = True) -> float:
@@ -136,6 +176,9 @@ class BaseStage:
         self._after_add_layer(layer)
         getattr(self, self._layers_attr).append(layer)
         self.last += 1
+
+    def _embed(self, tokens: mx.array) -> mx.array:
+        return unpack_embedding(self.embedding, tokens, self.embedding_quant)
 
     def trim(self, job: Any, layers: int) -> None:
         del job[layers:]

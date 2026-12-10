@@ -429,6 +429,7 @@ class RequestOutput:
     # Status
     finished: bool = False
     finish_reason: str | None = None
+    matched_stop_sequence: str | None = None
     # Timing
     prompt_tokens: int = 0
     completion_tokens: int = 0

@@ -18,6 +18,8 @@ from collections.abc import Sequence
 
 import mlx.core as mx
 
+from .._shared_metal import gpu_arch_class
+
 
 _ROWWISE_KERNEL_EXACT: bool | None = None
 
@@ -129,8 +131,7 @@ def steel_rowwise_available() -> bool:
     not the probe.
     """
     try:
-        architecture = str(mx.device_info().get("architecture", ""))
-        if not architecture.endswith(("d", "g", "p")):
+        if gpu_arch_class() not in ("d", "g", "p"):
             return False
         from omlx.custom_kernels.attention import fast
 

@@ -36,7 +36,7 @@ bit for bit, except where the two key counts straddle a chunk-size step.
 from __future__ import annotations
 
 import math
-from functools import lru_cache
+from functools import cache
 
 import mlx.core as mx
 
@@ -352,7 +352,7 @@ _PASS2_SOURCE = r"""
 """
 
 
-@lru_cache(maxsize=None)
+@cache
 def _pass1_kernel():
     return mx.fast.metal_kernel(
         name="omlx_sdpa_flash_pass1",
@@ -363,7 +363,7 @@ def _pass1_kernel():
     )
 
 
-@lru_cache(maxsize=None)
+@cache
 def _pass2_kernel():
     return mx.fast.metal_kernel(
         name="omlx_sdpa_flash_pass2",
@@ -389,12 +389,12 @@ def _head_split(rows: int) -> int:
     return 2 if rows == 1 else 1
 
 
-@lru_cache(maxsize=None)
+@cache
 def _params_array(chunk: int):
     return mx.array([chunk], dtype=mx.int32)
 
 
-@lru_cache(maxsize=None)
+@cache
 def _scale_array(scale: float):
     return mx.array([scale], dtype=mx.float32)
 

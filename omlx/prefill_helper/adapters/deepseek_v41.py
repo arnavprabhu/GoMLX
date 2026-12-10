@@ -131,6 +131,15 @@ class DeepseekV41Adapter(StageAdapter):
             if "engram" in layer:
                 layer.engram.embed = _HostRows(lm._config.engram_head_dim)
 
+    @contextmanager
+    def use_first(self, lm: Any, k: int):
+        end = lm.end_idx
+        lm.end_idx = k
+        try:
+            yield
+        finally:
+            lm.end_idx = end
+
     def load_first(self, path: str, k: int, a8_min_tokens: int | None = None) -> Any:
         model, _ = load(
             path,

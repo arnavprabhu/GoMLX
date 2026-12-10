@@ -29,6 +29,7 @@ from ..oq import (
     _is_vision_tensor,
 )
 from ..patches.minimax_m3_dspark import bundled_dspark_path
+from ._path_confinement import resolve_confined_model_path
 
 logger = logging.getLogger(__name__)
 
@@ -549,12 +550,30 @@ class HFUploader:
         Raises:
             ValueError: If model path is invalid or upload is already queued.
         """
-        source = Path(model_path)
+        source = resolve_confined_model_path(
+            model_path, self._model_dirs, label="Model directory"
+        )
         if not source.exists() or not source.is_dir():
             raise ValueError(f"Model directory not found: {model_path}")
 
         if not (source / "config.json").exists():
             raise ValueError(f"Not a valid model directory (no config.json): {model_path}")
+
+        resolved_readme_source = ""
+        if readme_source_path:
+            readme_dir = resolve_confined_model_path(
+                readme_source_path, self._model_dirs, label="README source directory"
+            )
+            if not readme_dir.exists() or not readme_dir.is_dir():
+                raise ValueError(
+                    f"README source directory not found: {readme_source_path}"
+                )
+            source_readme = readme_dir / "README.md"
+            if source_readme.exists() or source_readme.is_symlink():
+                resolve_confined_model_path(
+                    source_readme, self._model_dirs, label="README file"
+                )
+            resolved_readme_source = str(readme_dir)
 
         repo_id = repo_id.strip()
         if "/" not in repo_id or len(repo_id.split("/")) != 2:
@@ -579,14 +598,21 @@ class HFUploader:
         task = UploadTask(
             task_id=task_id,
             model_name=model_name,
-            model_path=model_path,
+            model_path=str(source),
             repo_id=repo_id,
             total_size=total_size,
         )
         self._tasks[task_id] = task
 
         self._active_tasks[task_id] = asyncio.create_task(
-            self._run_upload(task_id, token, readme_source_path, auto_readme, redownload_notice, private)
+            self._run_upload(
+                task_id,
+                token,
+                resolved_readme_source,
+                auto_readme,
+                redownload_notice,
+                private,
+            )
         )
 
         logger.info(f"Upload queued: {model_name} -> {repo_id} (task_id={task_id})")
@@ -699,9 +725,18 @@ class HFUploader:
                 readme_in_model = model_path / "README.md"
                 readme_bytes: bytes | None = None
                 if readme_source_path:
-                    source_readme = Path(readme_source_path) / "README.md"
-                    if source_readme.exists():
-                        readme_bytes = source_readme.read_bytes()
+                    readme_dir = resolve_confined_model_path(
+                        readme_source_path,
+                        self._model_dirs,
+                        label="README source directory",
+                    )
+                    source_readme = readme_dir / "README.md"
+                    if source_readme.exists() or source_readme.is_symlink():
+                        resolved_readme = resolve_confined_model_path(
+                            source_readme, self._model_dirs, label="README file"
+                        )
+                        if resolved_readme.is_file():
+                            readme_bytes = resolved_readme.read_bytes()
                 elif auto_readme and not _has_meaningful_readme(model_path):
                     try:
                         with open(model_path / "config.json") as f:

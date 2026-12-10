@@ -30,15 +30,12 @@ from functools import lru_cache
 
 import mlx.core as mx
 
+from .._shared_metal import MPP_HEADER, get_or_compile_kernel, nax_available
+
 # Rows per call: bounds the [rows, P] bf16 score buffer (256 MiB).
 _MAX_SCORE_ELEMENTS = 1 << 27
 
 _HEAD_DIM = 128
-
-_HEADER = """
-#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
-using namespace mpp::tensor_ops;
-"""
 
 # One simdgroup owns a 32 (queries) x 32 (pooled keys) output block as 2x2
 # 16x16 fragments in the MLX NAX fragment layout: lane -> rows fm, fm + 8
@@ -176,32 +173,25 @@ _SOURCE = """
     }
 """
 
-_KERNEL = None
+_KERNELS: dict[str, object] = {}
 _WM = 2
 _WN = 2
 
 
 def _kernel():
-    global _KERNEL
-    if _KERNEL is None:
-        _KERNEL = mx.fast.metal_kernel(
-            name="omlx_glm_dsa_indexer_scores_nax",
-            input_names=["q", "k", "w", "params"],
-            output_names=["out"],
-            header=_HEADER,
-            source=_SOURCE,
-        )
-    return _KERNEL
+    return get_or_compile_kernel(
+        _KERNELS,
+        "omlx_glm_dsa_indexer_scores_nax",
+        ["q", "k", "w", "params"],
+        ["out"],
+        _SOURCE,
+        MPP_HEADER,
+    )
 
 
 @lru_cache(maxsize=1)
 def nax_indexer_available() -> bool:
-    try:
-        from omlx.custom_kernels.nax import is_nax_available
-
-        return bool(is_nax_available())
-    except Exception:  # noqa: BLE001
-        return False
+    return nax_available()
 
 
 def max_rows_per_call(pool_width: int) -> int:

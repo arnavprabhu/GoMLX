@@ -17,6 +17,7 @@ import platform
 import re
 import subprocess
 import sys
+import threading
 from dataclasses import dataclass
 
 try:
@@ -55,6 +56,23 @@ class HardwareInfo:
 # Core Detection Functions
 # =============================================================================
 
+_HW_CACHE_LOCK = threading.Lock()
+_CHIP_NAME_CACHE: str | None = None
+_TOTAL_MEMORY_BYTES_CACHE: int | None = None
+_GPU_CORE_COUNT_CACHE: int | None = None
+_IO_PLATFORM_UUID_CACHE: str | None = None
+
+
+def clear_hardware_cache() -> None:
+    """Clear cached immutable hardware detection results (for unit tests)."""
+    global _CHIP_NAME_CACHE, _TOTAL_MEMORY_BYTES_CACHE
+    global _GPU_CORE_COUNT_CACHE, _IO_PLATFORM_UUID_CACHE
+    with _HW_CACHE_LOCK:
+        _CHIP_NAME_CACHE = None
+        _TOTAL_MEMORY_BYTES_CACHE = None
+        _GPU_CORE_COUNT_CACHE = None
+        _IO_PLATFORM_UUID_CACHE = None
+
 
 def get_chip_name() -> str:
     """
@@ -63,6 +81,10 @@ def get_chip_name() -> str:
     Returns:
         Chip name (e.g., "Apple M4 Pro") or "Apple Silicon" as fallback.
     """
+    global _CHIP_NAME_CACHE
+    with _HW_CACHE_LOCK:
+        if _CHIP_NAME_CACHE is not None:
+            return _CHIP_NAME_CACHE
     try:
         result = subprocess.run(
             [_SYSCTL, "-n", "machdep.cpu.brand_string"],
@@ -70,9 +92,14 @@ def get_chip_name() -> str:
             text=True,
             check=True,
         )
-        return result.stdout.strip()
+        chip = result.stdout.strip()
+        if chip:
+            with _HW_CACHE_LOCK:
+                _CHIP_NAME_CACHE = chip
+            return chip
     except Exception:
-        return "Apple Silicon"
+        pass
+    return "Apple Silicon"
 
 
 def get_total_memory_bytes() -> int:
@@ -87,6 +114,11 @@ def get_total_memory_bytes() -> int:
     Returns:
         Total memory in bytes.
     """
+    global _TOTAL_MEMORY_BYTES_CACHE
+    with _HW_CACHE_LOCK:
+        if _TOTAL_MEMORY_BYTES_CACHE is not None:
+            return _TOTAL_MEMORY_BYTES_CACHE
+
     # Primary: sysctl
     try:
         result = subprocess.run(
@@ -95,7 +127,11 @@ def get_total_memory_bytes() -> int:
             text=True,
             check=True,
         )
-        return int(result.stdout.strip())
+        mem_bytes = int(result.stdout.strip())
+        if mem_bytes > 0:
+            with _HW_CACHE_LOCK:
+                _TOTAL_MEMORY_BYTES_CACHE = mem_bytes
+            return mem_bytes
     except Exception:
         pass
 
@@ -105,11 +141,15 @@ def get_total_memory_bytes() -> int:
             if mx.metal.is_available():
                 device_info = mx.device_info()
                 if "memory_size" in device_info:
-                    return int(device_info["memory_size"])
+                    mem_bytes = int(device_info["memory_size"])
+                    if mem_bytes > 0:
+                        with _HW_CACHE_LOCK:
+                            _TOTAL_MEMORY_BYTES_CACHE = mem_bytes
+                        return mem_bytes
         except Exception:
             pass
 
-    # Last resort: default
+    # Last resort: default (do not cache fallback)
     logger.warning(f"Using default memory size: {DEFAULT_MEMORY_BYTES // (1024**3)} GB")
     return DEFAULT_MEMORY_BYTES
 
@@ -253,6 +293,10 @@ _OWNER_HASH_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz"
 
 def get_gpu_core_count() -> int | None:
     """Get GPU core count via system_profiler."""
+    global _GPU_CORE_COUNT_CACHE
+    with _HW_CACHE_LOCK:
+        if _GPU_CORE_COUNT_CACHE is not None:
+            return _GPU_CORE_COUNT_CACHE
     try:
         result = subprocess.run(
             [_SYSTEM_PROFILER, "SPDisplaysDataType"],
@@ -264,7 +308,11 @@ def get_gpu_core_count() -> int | None:
             if "Total Number of Cores" in line:
                 match = re.search(r"(\d+)", line)
                 if match:
-                    return int(match.group(1))
+                    cores = int(match.group(1))
+                    if cores > 0:
+                        with _HW_CACHE_LOCK:
+                            _GPU_CORE_COUNT_CACHE = cores
+                        return cores
     except Exception:
         pass
     return None
@@ -296,6 +344,10 @@ def get_apple_gpu_generation() -> int:
 
 def get_io_platform_uuid() -> str | None:
     """Get IOPlatformUUID from ioreg (unique per device)."""
+    global _IO_PLATFORM_UUID_CACHE
+    with _HW_CACHE_LOCK:
+        if _IO_PLATFORM_UUID_CACHE is not None:
+            return _IO_PLATFORM_UUID_CACHE
     try:
         result = subprocess.run(
             [_IOREG, "-rd1", "-c", "IOPlatformExpertDevice"],
@@ -307,7 +359,11 @@ def get_io_platform_uuid() -> str | None:
             if "IOPlatformUUID" in line:
                 match = re.search(r'"IOPlatformUUID"\s*=\s*"([^"]+)"', line)
                 if match:
-                    return match.group(1)
+                    uuid = match.group(1)
+                    if uuid:
+                        with _HW_CACHE_LOCK:
+                            _IO_PLATFORM_UUID_CACHE = uuid
+                        return uuid
     except Exception:
         pass
     return None

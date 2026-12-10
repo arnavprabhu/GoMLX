@@ -85,13 +85,19 @@ using namespace metal;
 """
 
 
-@lru_cache(maxsize=None)
+_NAX_MODULE = None
+
+
 def nax_available() -> bool:
     """True when the host GPU exposes Apple M5 tensor-unit (NAX) kernels."""
+    global _NAX_MODULE
     try:
-        from omlx.custom_kernels.nax import is_nax_available
+        mod = _NAX_MODULE
+        if mod is None:
+            from omlx.custom_kernels import nax as mod
 
-        return bool(is_nax_available())
+            _NAX_MODULE = mod
+        return bool(mod.is_nax_available())
     except Exception:
         return False
 
@@ -538,13 +544,29 @@ def build_nax_dsplit_attention(
 """
 
 
+_GPU_ARCH_GEN_RE = re.compile(r"applegpu_g(\d+)")
+
+
+@lru_cache(maxsize=1)
+def gpu_arch_name() -> str:
+    """Return the active GPU architecture string (e.g. 'applegpu_g17d'), or ''."""
+    try:
+        return str(mx.device_info().get("architecture", ""))
+    except Exception:
+        return ""
+
+
+@lru_cache(maxsize=1)
+def gpu_arch_generation() -> int | None:
+    """Return the Apple GPU generation number (e.g. 15 for 'applegpu_g15d'), or None."""
+    match = _GPU_ARCH_GEN_RE.match(gpu_arch_name())
+    return int(match.group(1)) if match is not None else None
+
+
 @lru_cache(maxsize=1)
 def gpu_arch_class() -> str:
     """Return the final architecture character of the active GPU (e.g. 'd' or 's')."""
-    try:
-        return str(mx.device_info().get("architecture", ""))[-1:]
-    except Exception:
-        return ""
+    return gpu_arch_name()[-1:]
 
 
 def get_or_compile_kernel(
@@ -552,7 +574,7 @@ def get_or_compile_kernel(
     name: str,
     input_names: list[str],
     output_names: list[str],
-    source: str,
+    source: str | Callable[[], str],
     header: str = "",
     *,
     ensure_row_contiguous: bool = True,
@@ -560,12 +582,13 @@ def get_or_compile_kernel(
     """Return a cached Metal kernel compiled with ``mx.fast.metal_kernel``."""
     kernel = cache.get(name)
     if kernel is None:
+        src = source() if callable(source) else source
         kernel = mx.fast.metal_kernel(
             name=name,
             input_names=input_names,
             output_names=output_names,
             header=header,
-            source=source,
+            source=src,
             ensure_row_contiguous=ensure_row_contiguous,
         )
         cache[name] = kernel
