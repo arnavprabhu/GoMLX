@@ -1448,6 +1448,7 @@
                                             <span x-show="model.settings?.model_alias" x-cloak
                                                   class="badge bg-neutral-100 text-neutral-500 border-neutral-200 truncate max-w-[120px]"
                                                   x-text="model.settings?.model_alias"></span>
+                                            {{ ui.sym_block_badge('model.sym_block') }}
                                             <template x-for="engine in (model.external_engines || []).filter(e => e.compatible)" :key="engine.id">
                                                 <span class="badge bg-neutral-100 text-neutral-600 border-neutral-200"
                                                       @mouseenter="showTip($event.currentTarget, window.t('settings.models.table.external_engine_tooltip').replace('{engine}', engine.label))"
@@ -1622,6 +1623,8 @@
                                             </template>
                                         </div>
                                     </div>
+
+                                    {{ ui.model_action_error('model.id', 'mx-4 sm:mx-6 mb-3') }}
 
                                     <!-- Profile / preset / per-field chips -->
                                     <div x-show="(!model.model_type || model.model_type === 'llm' || model.model_type === 'vlm') && ((model.exposed_profiles && model.exposed_profiles.length) || (model.settings && (model.settings.max_context_window || model.settings.max_tokens || model.settings.temperature !== null || model.settings.top_p !== null || model.settings.top_k !== null || model.settings.min_p !== null || model.settings.repetition_penalty !== null || model.settings.presence_penalty !== null || model.settings.force_sampling || model.settings.max_tool_result_tokens || model.settings.reasoning_parser || model.settings.chat_template_kwargs || model.settings.enable_thinking === true)))"
