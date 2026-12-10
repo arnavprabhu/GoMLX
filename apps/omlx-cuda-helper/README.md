@@ -86,6 +86,7 @@ omlx-cuda-helper serve --name gpu-box --models-dir /data/omlx-models
 | `--control-port` | 8851 | Control channel |
 | `--data-port` | 8852 | Prefill data while a model is in use |
 | `--no-mdns` | off | Do not announce on the network |
+| `--allow-pair [SECONDS]` | off | Accept pairing invites from the oMLX Cluster tab for a bounded window (default 300 s) |
 | `--pair HOST[:PORT]` | none | Ask this oMLX to pair at start, for networks without mDNS |
 
 A model folder you put in the models folder yourself is used in place. oMLX lists and deletes only the copies it made there.
@@ -96,8 +97,8 @@ Compiled CUDA kernels are cached under `<state-dir>/cache`, one folder per MLX b
 
 ## Pair and use
 
-1. Start the helper. It appears under discovered devices in the Cluster tab of oMLX.
-2. Press **Pair** on it. The helper prints a line like `PAIRING CODE 123456` in its log; type the code on the Mac. The code expires after 10 minutes.
+1. Start the helper with `--allow-pair` (or `--pair HOST[:PORT]` to initiate pairing directly). It appears under discovered devices in the Cluster tab of oMLX.
+2. Press **Pair** on it while the pairing window is open. The helper prints a line like `PAIRING CODE 123456` in its log; type the code on the Mac. The code expires after 5 minutes.
 3. Run the Prefill Accelerator checks for the helper in the Cluster tab (control channel, link, model families, GPU memory, free disk).
 4. In a model's settings, under **Acceleration**, choose the helper as **Prefill Accelerator**. Missing model files are copied to the helper's models folder over the control channel; a stopped copy resumes.
 5. When the model is loaded the helper loads its layers and reports **Ready**. It frees its GPU memory when the Mac unloads the model, turns the accelerator off, or goes away.
@@ -131,7 +132,7 @@ The helper computes in the checkpoint's 16-bit float type like the Mac does, but
 
 ## Security
 
-- The pairing exchange uses plain HTTP on the local network, and the helper answers every pairing invite by printing a code. Run the helper only on a network you trust.
+- Pairing invites (`POST /api/cluster/pair/invited`) are disabled by default and return HTTP 403 unless the helper is started with `--allow-pair` (time-bounded window) or the operator initiates pairing with `--pair HOST[:PORT]`. The pairing exchange uses plain HTTP on the local network; run the helper only on a network you trust.
 - A paired Mac can use the helper's GPUs and write model files under the models folder. It gets no shell and no access outside that folder.
 
 ## Limits

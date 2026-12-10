@@ -3,6 +3,9 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import json
 import logging
 import os
@@ -21,11 +24,16 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from omlx_cuda_helper import families, gpus
+from omlx_cuda_helper import cli, families, gpus
 from omlx_cuda_helper.control import ControlServer
 from omlx_cuda_helper.discovery import Discovery, _InviteRateLimiter
 from omlx_cuda_helper.files import ModelStore
-from omlx_cuda_helper.pairing import Joiner, PairingError
+from omlx_cuda_helper.pairing import (
+    PBKDF2_ITERATIONS,
+    Joiner,
+    PairingError,
+    unwrap_cluster_key,
+)
 from omlx_cuda_helper.state import State
 from omlx_cuda_helper.supervisor import RESERVE_BYTES, Supervisor
 from omlx_cuda_helper.worker import Upstream
@@ -399,6 +407,7 @@ def test_invite_endpoint_rate_limits_validates_and_protects_active_session(tmp_p
         addresses=lambda: ["127.0.0.1"],
         control_port=lambda: 8851,
         on_invite=on_invite,
+        allow_invites=True,
         bind="127.0.0.1",
         http_port=0,
     )
@@ -469,6 +478,7 @@ def test_invite_endpoint_serializes_concurrent_invites(tmp_path):
         addresses=lambda: ["127.0.0.1"],
         control_port=lambda: 8851,
         on_invite=on_invite,
+        allow_invites=True,
         bind="127.0.0.1",
         http_port=0,
     )
@@ -493,6 +503,111 @@ def test_invite_endpoint_serializes_concurrent_invites(tmp_path):
     finally:
         release.set()
         discovery.stop()
+
+
+def test_invite_endpoint_rejects_unauthenticated_invites_by_default(tmp_path):
+    state = State(tmp_path / "helper", name="nvidia1")
+    invoked: list[tuple[str, str, int | None]] = []
+
+    discovery = Discovery(
+        state,
+        caps=lambda: CAPS,
+        addresses=lambda: ["127.0.0.1"],
+        control_port=lambda: 8851,
+        on_invite=lambda node_id, addr, port: invoked.append((node_id, addr, port)),
+        bind="127.0.0.1",
+        http_port=0,
+    )
+    discovery.start(mdns=False)
+    try:
+        invite_url = f"http://127.0.0.1:{discovery.http_port}/api/cluster/pair/invited"
+        status, _ = _post_json(
+            invite_url, {"node_id": "unauth-peer-marker", "http_port": 18002}
+        )
+        assert status == 403
+        assert invoked == []
+    finally:
+        discovery.stop()
+
+
+def test_invite_endpoint_closes_when_pairing_window_expires(tmp_path):
+    state = State(tmp_path / "helper", name="nvidia1")
+    window_open = True
+    invoked: list[str] = []
+
+    discovery = Discovery(
+        state,
+        caps=lambda: CAPS,
+        addresses=lambda: ["127.0.0.1"],
+        control_port=lambda: 8851,
+        on_invite=lambda node_id, _addr, _port: invoked.append(node_id),
+        allow_invites=lambda: window_open,
+        bind="127.0.0.1",
+        http_port=0,
+    )
+    discovery.start(mdns=False)
+    try:
+        invite_url = f"http://127.0.0.1:{discovery.http_port}/api/cluster/pair/invited"
+        status_open, _ = _post_json(
+            invite_url, {"node_id": "host-1", "http_port": 8000}
+        )
+        assert status_open == 202
+        _wait(lambda: invoked == ["host-1"] and not discovery._invite_lock.locked())
+
+        window_open = False
+        status_closed, _ = _post_json(
+            invite_url, {"node_id": "host-2", "http_port": 8001}
+        )
+        assert status_closed == 403
+        assert invoked == ["host-1"]
+    finally:
+        discovery.stop()
+
+
+def test_unwrap_cluster_key_enforces_pbkdf2_iteration_floor():
+    key = bytes(range(32))
+    code = "123456"
+    salt = b"0123456789abcdef"
+
+    def make_package(iterations: int) -> dict[str, object]:
+        wrap_key = hashlib.pbkdf2_hmac(
+            "sha256", code.encode(), salt, iterations, dklen=32
+        )
+        ciphertext = bytes(a ^ b for a, b in zip(key, wrap_key))
+        tag = hmac.new(
+            wrap_key, b"omlx-cluster-key-v1" + ciphertext, hashlib.sha256
+        ).digest()
+        return {
+            "kdf": "PBKDF2-HMAC-SHA256",
+            "iterations": iterations,
+            "salt": base64.b64encode(salt).decode(),
+            "ciphertext": base64.b64encode(ciphertext).decode(),
+            "tag": base64.b64encode(tag).decode(),
+        }
+
+    assert unwrap_cluster_key(make_package(PBKDF2_ITERATIONS), code) == key
+    for low_iterations in (1, 1000, PBKDF2_ITERATIONS - 1):
+        with pytest.raises(PairingError, match="unsupported cluster-key wrap"):
+            unwrap_cluster_key(make_package(low_iterations), code)
+
+
+def test_cli_allow_pair_flag_defaults_closed_and_validates_window(monkeypatch):
+    seen: list[int | None] = []
+
+    def fake_serve(args):
+        seen.append(args.allow_pair)
+        return 0
+
+    monkeypatch.setattr(cli, "serve", fake_serve)
+    assert cli.main(["serve"]) == 0
+    assert cli.main(["serve", "--allow-pair"]) == 0
+    assert cli.main(["serve", "--allow-pair", "120"]) == 0
+    assert seen == [None, cli.DEFAULT_PAIR_WINDOW_SECONDS, 120]
+
+    for bad in ("0", "-10"):
+        with pytest.raises(SystemExit) as exc:
+            cli.main(["serve", "--allow-pair", bad])
+        assert exc.value.code == 2
 
 
 def test_invite_rate_limiter_bounds_ip_table():
