@@ -60,7 +60,7 @@ from typing import Optional
 import mlx.core as mx
 import mlx.nn as nn
 
-from omlx.custom_kernels.nax import is_nax_available
+from omlx.patches._shared_metal import nax_available
 from omlx.patches.mimo_v2 import moe_decode, sdpa_flash
 from omlx.patches.mlx_lm_mtp import drafter_target
 
@@ -77,10 +77,7 @@ _SELECT_MAX_TOPK = 32
 
 def enabled() -> bool:
     """On M5 (NAX) GPUs, where the fused path is validated."""
-    try:
-        return bool(is_nax_available())
-    except Exception:  # noqa: BLE001
-        return False
+    return nax_available()
 
 
 # Key count from which ``sdpa_flash`` serves decode / verify attention.
