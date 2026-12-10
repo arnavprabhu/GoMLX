@@ -64,10 +64,18 @@ test('the stock theme meets every contrast floor', () => {
 });
 
 test('contrast checks flag every pair below its floor', () => {
-    const colors = {...stockColors('light'), 'link-color': '#777777', 'focus-ring-color': '#bbbbbb'};
+    const colors = {
+        ...stockColors('light'),
+        'link-color': '#777777',
+        'border-control': '#cccccc',
+        'focus-ring-color': '#bbbbbb',
+    };
     const failed = theme.contrastChecks(colors).filter(check => !check.ok);
-    assert.deepEqual(failed.map(check => [check.foreground, check.floor]),
-        [...Array(3).fill(['link-color', 4.5]), ...Array(3).fill(['focus-ring-color', 3])]);
+    assert.deepEqual(failed.map(check => [check.foreground, check.floor]), [
+        ...Array(3).fill(['link-color', 4.5]),
+        ...Array(3).fill(['border-control', 3]),
+        ...Array(3).fill(['focus-ring-color', 3]),
+    ]);
 });
 
 // Checks a generated dark palette the way the editor does: an unchanged status

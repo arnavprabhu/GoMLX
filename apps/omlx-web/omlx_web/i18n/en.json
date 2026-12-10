@@ -2567,6 +2567,7 @@
   "settings.theme.token.text-muted": "Muted text",
   "settings.theme.token.border-faint": "Subtle border",
   "settings.theme.token.border-normal": "Strong border",
+  "settings.theme.token.border-control": "Control border",
   "settings.theme.token.btn-primary": "Primary button",
   "settings.theme.token.btn-primary-hover": "Primary button (hover)",
   "settings.theme.token.btn-primary-text": "Primary button text",

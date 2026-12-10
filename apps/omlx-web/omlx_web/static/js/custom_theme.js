@@ -10,7 +10,7 @@
     const GROUPS = [
         { id: 'surfaces', tokens: ['bg-primary', 'bg-secondary', 'bg-tertiary'] },
         { id: 'text', tokens: ['text-primary', 'text-secondary', 'text-tertiary', 'text-muted'] },
-        { id: 'borders', tokens: ['border-faint', 'border-normal'] },
+        { id: 'borders', tokens: ['border-faint', 'border-normal', 'border-control'] },
         { id: 'controls', tokens: ['btn-primary', 'btn-primary-hover', 'btn-primary-text', 'switch-on', 'focus-ring-color'] },
         { id: 'status', tokens: ['success', 'warning', 'danger', 'info'] },
         { id: 'accents', tokens: ['timeline-accent', 'link-color', 'code-bg', 'text-danger'] },
@@ -35,7 +35,7 @@
         dark: { soft: 0.15, line: 0.3, text: 0.35, toward: 'white' },
     };
     // [foreground, backgrounds, floor]: 4.5 is WCAG 1.4.3 AA, 3 is WCAG 1.4.11.
-    // Borders have no floor; stock draws them below 3:1.
+    // Decorative borders have no floor; control borders require 3:1.
     const CONTRAST_RULES = [
         ['text-primary', SURFACES, 4.5],
         ['text-secondary', SURFACES, 4.5],
@@ -46,6 +46,7 @@
         ['timeline-accent', SURFACES, 4.5],
         ['btn-primary-text', ['btn-primary', 'btn-primary-hover'], 4.5],
         ...STATUS.map(status => [`${status}-text`, [`${status}-soft`], 4.5]),
+        ['border-control', SURFACES, 3],
         ['focus-ring-color', SURFACES, 3],
         ['switch-on', SURFACES, 3],
     ];

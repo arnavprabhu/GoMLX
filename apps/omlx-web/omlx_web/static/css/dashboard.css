@@ -1,24 +1,6 @@
     :root { accent-color: rgb(var(--palette-neutral-900)); }
     [data-theme="dark"] { accent-color: rgb(var(--palette-neutral-200)); }
 
-    /* Dark neutral channels. Not in theme.css: chat loads it without this file. */
-    [data-theme="dark"] {
-        --text-scale-300: var(--palette-zinc-450);
-        --text-scale-400: var(--palette-zinc-450);
-        --text-scale-500: var(--palette-zinc-450);
-        --text-scale-600: var(--palette-zinc-400);
-        --text-scale-700: var(--palette-zinc-400);
-        --text-scale-800: var(--palette-night-50);
-        --text-scale-900: var(--palette-night-50);
-        --surface-scale-white: var(--palette-night-850);
-        --surface-scale-50: var(--palette-night-800);
-        --surface-scale-100: var(--palette-night-700);
-        --surface-scale-200: var(--palette-night-700);
-        --border-scale-100: var(--palette-zinc-700);
-        --border-scale-200: var(--palette-zinc-700);
-        --border-scale-300: var(--palette-zinc-600);
-    }
-
     body {
         background-color: var(--bg-primary) !important;
         color: var(--text-primary) !important;
@@ -100,17 +82,22 @@
     [data-theme="dark"] .border-neutral-700 { border-color: rgb(var(--palette-zinc-700)) !important; }
 
     /* === Input fields === */
-    [data-theme="dark"] input:not([type="range"]),
-    [data-theme="dark"] select,
-    [data-theme="dark"] textarea:not(.bg-neutral-900) {
+    input:not([type="range"]):not([type="color"]):not([type="hidden"]):not(.border-0):not([aria-invalid="true"]),
+    select:not(.border-0):not([aria-invalid="true"]),
+    textarea:not(.bg-neutral-900):not(.border-0):not([aria-invalid="true"]) {
+        border-color: var(--border-control);
+    }
+    [data-theme="dark"] input:not([type="range"]):not([type="color"]):not([type="hidden"]):not(.border-0),
+    [data-theme="dark"] select:not(.border-0),
+    [data-theme="dark"] textarea:not(.bg-neutral-900):not(.border-0) {
         background-color: var(--bg-secondary) !important;
         color: var(--text-primary) !important;
-        border-color: var(--border-faint) !important;
+        border-color: var(--border-control) !important;
     }
-    [data-theme="dark"] input:not([type="range"]):focus,
-    [data-theme="dark"] select:focus,
-    [data-theme="dark"] textarea:not(.bg-neutral-900):focus {
-        border-color: var(--border-normal) !important;
+    [data-theme="dark"] input:not([type="range"]):not([type="color"]):not([type="hidden"]):not(.border-0):focus,
+    [data-theme="dark"] select:not(.border-0):focus,
+    [data-theme="dark"] textarea:not(.bg-neutral-900):not(.border-0):focus {
+        border-color: var(--focus-ring-color) !important;
     }
     [data-theme="dark"] select option {
         background-color: var(--bg-secondary);
@@ -128,12 +115,16 @@
     /* === Toggle switches and selected choices (ON state: bg-black) === */
     button.bg-black { background-color: var(--switch-on); }
     button.border-black { border-color: var(--switch-on); }
-    [data-theme="dark"] button.bg-black span.bg-white {
-        background-color: rgb(var(--palette-white));
+    button[role="switch"].switch-off,
+    button[role="switch"].bg-neutral-200 {
+        background-color: var(--switch-off-track);
+        box-shadow: inset 0 0 0 1px var(--switch-off-border);
     }
-    /* Toggle OFF state */
-    [data-theme="dark"] button[role="switch"].bg-neutral-200:not(:focus) {
-        box-shadow: inset 0 0 0 1px rgb(var(--palette-zinc-500));
+    button[role="switch"][aria-checked="false"] > span {
+        background-color: var(--switch-knob-off);
+    }
+    button[role="switch"][aria-checked="true"] > span {
+        background-color: var(--switch-knob-on);
     }
     [data-theme="dark"] button.hover\:border-neutral-400:hover {
         border-color: var(--text-muted) !important;
