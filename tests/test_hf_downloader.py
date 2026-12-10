@@ -2475,6 +2475,57 @@ class TestGetRecommendedModels:
         assert "ok" in names
         assert "broken" not in names
 
+    @pytest.mark.asyncio
+    async def test_merges_arnavprabhu_checkpoints_and_bypasses_min_downloads(self):
+        """Curated arnavprabhu MLX checkpoints merge with mlx-community regardless of download count."""
+        gomlx_small = _make_mock_model(
+            "arnavprabhu/LFM3-1.7B-GoMLX-W6S",
+            disk_size_bytes=int(1.65 * 1024**3),
+            downloads=12,
+            trending_score=1,
+        )
+        gomlx_too_big = _make_mock_model(
+            "arnavprabhu/Qwen4-35B-A3B-GoMLX-W8S-Q4",
+            disk_size_bytes=int(35.1 * 1024**3),
+            downloads=25,
+            trending_score=2,
+        )
+        community_model = _make_mock_model(
+            "mlx-community/Llama-3.2-3B-4bit",
+            disk_size_bytes=2 * 1024**3,
+            downloads=500,
+            trending_score=10,
+        )
+        community_low_dl = _make_mock_model(
+            "mlx-community/low-downloads",
+            disk_size_bytes=2 * 1024**3,
+            downloads=10,
+            trending_score=1,
+        )
+
+        def fake_list_models(**kwargs):
+            if kwargs.get("author") == "arnavprabhu":
+                return [gomlx_small, gomlx_too_big]
+            return [community_model, community_low_dl]
+
+        with patch("omlx.admin.hf_downloader.HfApi") as mock_api_cls:
+            mock_api = MagicMock()
+            mock_api.list_models.side_effect = fake_list_models
+            mock_api_cls.return_value = mock_api
+
+            result = await HFDownloader.get_recommended_models(
+                max_memory_bytes=16 * 1024**3,
+                model_format="mlx",
+            )
+
+        for category in ("trending", "popular"):
+            repo_ids = [m["repo_id"] for m in result[category]]
+            assert "arnavprabhu/LFM3-1.7B-GoMLX-W6S" in repo_ids
+            assert "mlx-community/Llama-3.2-3B-4bit" in repo_ids
+            assert "arnavprabhu/Qwen4-35B-A3B-GoMLX-W8S-Q4" not in repo_ids
+            assert "mlx-community/low-downloads" not in repo_ids
+
+
 
 # =============================================================================
 # Search Models Tests

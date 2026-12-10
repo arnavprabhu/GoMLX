@@ -7,6 +7,8 @@ from functools import cache
 
 import mlx.core as mx
 
+from .._shared_metal import get_or_compile_kernel
+
 KEYS_PER_SPLIT = 256
 _NSG = 8
 _ROWS = 4
@@ -161,20 +163,18 @@ _MERGE_SOURCE = """
     }
 """
 
-_kernels: dict = {}
+_KERNELS: dict[str, object] = {}
 
 
 def _kernel(name: str, source: str, inputs: list, outputs: list):
-    kern = _kernels.get(name)
-    if kern is None:
-        kern = _kernels[name] = mx.fast.metal_kernel(
-            name=f"inkling2_{name}",
-            input_names=inputs,
-            output_names=outputs,
-            source=source,
-            ensure_row_contiguous=False,
-        )
-    return kern
+    return get_or_compile_kernel(
+        _KERNELS,
+        f"inkling2_{name}",
+        inputs,
+        outputs,
+        source,
+        ensure_row_contiguous=False,
+    )
 
 
 def _block_rows(length: int) -> int:

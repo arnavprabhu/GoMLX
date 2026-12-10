@@ -163,7 +163,7 @@ _MAX_PENDING_WRITES = _compute_max_pending_writes()
 # allowed to unlink in one inline burst. Eviction normally returns ~1
 # entry; the cap exists for the ENOSPC-recovery path where the disk-usage
 # cache invalidates and the next ``_get_effective_max_size`` call can
-# shrink sharply — ``evict_until_size`` would then return hundreds of
+# shrink sharply -- ``_evict_tracked_until_size`` would then return hundreds of
 # entries at once and stall the inference thread on a syscall storm.
 # Deferred-but-not-unlinked entries are reinserted into the index so
 # subsequent saves drain the remainder; bounds per-call latency at the
@@ -1436,49 +1436,6 @@ class PagedSSDCacheIndex:
                 if meta is not None:
                     result.append(meta)
             return result
-
-    def evict_until_size(
-        self,
-        target_size: int,
-        max_count: int | None = None,
-    ) -> list[PagedSSDBlockMetadata]:
-        """
-        Evict LRU entries until total size is below target.
-
-        Args:
-            target_size: Target total size in bytes.
-            max_count: Optional cap on the number of entries removed in
-                one call. When the cap is hit before ``total_size`` drops
-                below ``target_size`` the call returns the partial slice
-                and leaves the remaining LRU entries in the index; the
-                caller is expected to retry on the next save. The cap is
-                pushed down here (rather than the caller popping a
-                surplus and reinserting it) so the index never exposes a
-                transient "evicted but not yet unlinked" gap that a
-                concurrent writer's ``contains()`` check could observe
-                as a deleted block.
-
-        Returns:
-            List of evicted metadata (files need to be deleted by caller).
-
-        Note:
-            Loop termination depends on ``remove()`` decrementing
-            ``_total_size`` for every popped entry. If a future refactor
-            moves the decrement to "after the on-disk unlink succeeds",
-            this loop must also gain a "skip entries already pulled this
-            pass" guard or it can spin forever when unlinks fail.
-        """
-        with self._lock:
-            evicted = []
-            while self._total_size > target_size and self._lru:
-                if max_count is not None and len(evicted) >= max_count:
-                    break
-                # Get LRU entry (first in OrderedDict)
-                block_hash = next(iter(self._lru))
-                metadata = self.remove(block_hash)
-                if metadata:
-                    evicted.append(metadata)
-            return evicted
 
     def contains(self, block_hash: bytes) -> bool:
         """Check if block exists in index."""
@@ -5162,40 +5119,6 @@ class PagedSSDCacheManager(CacheManager):
                     f"{self._tracked_ssd_size() - target_size} bytes remain "
                     f"above target for subsequent saves to drain"
                 )
-
-    def enforce_size_limit(self) -> int:
-        """
-        Enforce SSD cache size limit by evicting LRU files.
-
-        Returns:
-            Number of bytes freed.
-        """
-        # Decide what to evict under the lock, but perform unlinks outside
-        # it: a single unlink on a slow disk (NFS / encrypted FS / ENOSPC
-        # retry path) can block tens to hundreds of ms, and every
-        # _get_effective_max_size() / writer-thread cache-invalidation
-        # contends on self._lock. The index has its own internal lock
-        # protecting the LRU/size accounting.
-        with self._lock:
-            initial_size = self._tracked_ssd_size()
-            effective_max = self._get_effective_max_size()
-
-            if initial_size <= effective_max:
-                return 0
-
-            target_size = int(effective_max * 0.9)  # 90% of effective max
-            evicted = self._evict_tracked_until_size(target_size)
-
-        # Do NOT remove from hot cache — see _enforce_size_limit_for_new_block
-        for source_index, metadata in evicted:
-            self._unlink_evicted(metadata, source_index)
-
-        freed = initial_size - self._tracked_ssd_size()
-        logger.info(
-            f"SSD cache size enforcement: freed {format_bytes(freed)}, "
-            f"evicted {len(evicted)} files"
-        )
-        return freed
 
     def _unlink_evicted(
         self,
