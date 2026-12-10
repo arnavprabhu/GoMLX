@@ -283,3 +283,332 @@ def test_hit_leaving_one_token_restores_drafter_context(
     assert request.cached_tokens == prompt_length - 1
     assert drafter.prepared == [("hit", list(range(prompt_length)), prompt_length - 1)]
     scheduler._do_external_prefill.assert_not_called()
+
+
+def _make_ssd_scheduler(
+    tmp_path, mock_model, mock_tokenizer, monkeypatch, *, hot_cache_only: bool
+):
+    mock_model.config.num_hidden_layers = 1
+    scheduler = Scheduler(
+        model=mock_model,
+        tokenizer=mock_tokenizer,
+        config=SchedulerConfig(paged_cache_block_size=4),
+    )
+    paged = PagedCacheManager(
+        block_size=4, max_blocks=100, initial_blocks=100, model_name="test-model"
+    )
+    ssd = PagedSSDCacheManager(
+        cache_dir=tmp_path / ("hot" if hot_cache_only else "ssd"),
+        max_size_bytes=1024**2,
+        hot_cache_max_bytes=1024**2,
+        hot_cache_only=hot_cache_only,
+        expected_model_name="test-model",
+        expected_num_layers=1,
+        expected_block_size=4,
+    )
+    paged.set_paged_ssd_cache_manager(ssd)
+    prefix = BlockAwarePrefixCache(mock_model, paged, ssd)
+    scheduler.block_aware_cache = prefix
+    scheduler.paged_cache_manager = paged
+    scheduler.paged_ssd_cache_manager = ssd
+    scheduler.batch_generator = MagicMock()
+    scheduler.batch_generator.insert.return_value = [42]
+    monkeypatch.setattr(scheduler, "_ensure_batch_generator", MagicMock())
+    monkeypatch.setattr(
+        scheduler, "_build_sampler_and_processors", MagicMock(return_value=(None, []))
+    )
+    monkeypatch.setattr(scheduler, "_build_state_machine", MagicMock(return_value=None))
+    monkeypatch.setattr(
+        scheduler, "_preflight_memory_check", MagicMock(return_value=None)
+    )
+    monkeypatch.setattr(
+        scheduler,
+        "_do_external_prefill",
+        MagicMock(return_value=(mock_model.make_cache(), [8])),
+    )
+    return scheduler, paged, ssd, prefix
+
+
+def _store_kv_blocks(
+    prefix,
+    tokens,
+    *,
+    extra_keys=None,
+    extra_key_token_start=None,
+    extra_key_ranges=None,
+):
+    n = len(tokens)
+    keys = mx.arange(n, dtype=mx.float32).reshape(1, 1, n, 1)
+    cache_data = [
+        {"state": (keys, keys), "cache_type": "KVCache", "class_name": "KVCache"}
+    ]
+    table = prefix.store_cache(
+        "stored",
+        tokens,
+        cache_data,
+        extra_keys=extra_keys,
+        extra_key_token_start=extra_key_token_start,
+        extra_key_ranges=extra_key_ranges,
+    )
+    assert table is not None
+    prefix.clear_request_entry("stored")
+    return table
+
+
+def test_admission_reuses_prefix_lookup_once_and_records_paged_stats_once(
+    tmp_path, mock_model, mock_tokenizer, monkeypatch
+):
+    scheduler, paged, ssd, prefix = _make_ssd_scheduler(
+        tmp_path, mock_model, mock_tokenizer, monkeypatch, hot_cache_only=False
+    )
+    try:
+        tokens = list(range(8))
+        _store_kv_blocks(prefix, tokens)
+        paged.stats.hits = 0
+        paged.stats.misses = 0
+
+        with patch.object(
+            paged, "find_shared_prefix", wraps=paged.find_shared_prefix
+        ) as spy_find:
+            request = Request(
+                request_id="single-pass",
+                prompt=list(range(9)),
+                sampling_params=SamplingParams(max_tokens=1),
+            )
+            scheduler.add_request(request)
+            scheduled, rejected = scheduler._schedule_waiting()
+
+        assert scheduled == [request]
+        assert rejected == []
+        assert request.cached_tokens == 8
+        assert spy_find.call_count == 1
+        assert paged.stats.hits == 2
+        assert paged.stats.misses == 0
+        assert "single-pass" not in scheduler._pending_prefix_lookups
+
+        # Cold miss also walks once and records one miss.
+        paged.stats.hits = 0
+        paged.stats.misses = 0
+        with patch.object(
+            paged, "find_shared_prefix", wraps=paged.find_shared_prefix
+        ) as spy_miss:
+            miss_req = Request(
+                request_id="single-miss",
+                prompt=list(range(100, 109)),
+                sampling_params=SamplingParams(max_tokens=1),
+            )
+            scheduler.add_request(miss_req)
+            scheduler._schedule_waiting()
+
+        assert miss_req.cached_tokens == 0
+        assert spy_miss.call_count == 1
+        assert paged.stats.hits == 0
+        assert paged.stats.misses == 1
+    finally:
+        ssd.clear_hot_cache()
+        scheduler.shutdown()
+
+
+def test_hot_cache_only_bypasses_ssd_prefetch_hashing(
+    tmp_path, mock_model, mock_tokenizer, monkeypatch
+):
+    scheduler, paged, ssd, prefix = _make_ssd_scheduler(
+        tmp_path, mock_model, mock_tokenizer, monkeypatch, hot_cache_only=True
+    )
+    try:
+        assert ssd.is_hot_cache_only is True
+        _store_kv_blocks(prefix, list(range(8)))
+        paged.stats.hits = 0
+        paged.stats.misses = 0
+
+        with patch.object(
+            paged, "find_shared_prefix", wraps=paged.find_shared_prefix
+        ) as spy_find:
+            files, lookup = prefix.ssd_prefetch_candidates_with_lookup(list(range(9)))
+            assert files == []
+            assert lookup is None
+            assert spy_find.call_count == 0
+            assert paged.stats.hits == 0
+            assert paged.stats.misses == 0
+
+            request = Request(
+                request_id="hot-only",
+                prompt=list(range(9)),
+                sampling_params=SamplingParams(max_tokens=1),
+            )
+            scheduler.add_request(request)
+            scheduled, rejected = scheduler._schedule_waiting()
+
+        assert scheduled == [request]
+        assert rejected == []
+        assert request.cached_tokens == 8
+        assert spy_find.call_count == 1
+        assert paged.stats.hits == 2
+        assert paged.stats.misses == 0
+    finally:
+        ssd.clear_hot_cache()
+        scheduler.shutdown()
+
+
+def test_vlm_extra_keys_reused_in_single_pass_lookup(
+    tmp_path, mock_model, mock_tokenizer, monkeypatch
+):
+    scheduler, paged, ssd, prefix = _make_ssd_scheduler(
+        tmp_path, mock_model, mock_tokenizer, monkeypatch, hot_cache_only=False
+    )
+    try:
+        tokens = list(range(8))
+        _store_kv_blocks(
+            prefix,
+            tokens,
+            extra_keys=("img-a",),
+            extra_key_token_start=4,
+            extra_key_ranges=[(4, ("img-a",))],
+        )
+        paged.stats.hits = 0
+        paged.stats.misses = 0
+
+        with patch.object(
+            paged, "find_shared_prefix", wraps=paged.find_shared_prefix
+        ) as spy_find:
+            matching = Request(
+                request_id="vlm-hit",
+                prompt=list(range(9)),
+                sampling_params=SamplingParams(max_tokens=1),
+                vlm_image_hash="img-a",
+                vlm_cache_key_start=4,
+                vlm_cache_key_ranges=[(4, "img-a")],
+            )
+            scheduler.add_request(matching)
+            scheduler._schedule_waiting()
+
+        assert matching.cached_tokens == 8
+        assert spy_find.call_count == 1
+        assert paged.stats.hits == 2
+        assert paged.stats.misses == 0
+
+        # Mismatched image key only matches block 0 (before extra_key_token_start=4).
+        paged.stats.hits = 0
+        paged.stats.misses = 0
+        with patch.object(
+            paged, "find_shared_prefix", wraps=paged.find_shared_prefix
+        ) as spy_mismatch:
+            different_img = Request(
+                request_id="vlm-partial",
+                prompt=list(range(9)),
+                sampling_params=SamplingParams(max_tokens=1),
+                vlm_image_hash="img-b",
+                vlm_cache_key_start=4,
+                vlm_cache_key_ranges=[(4, "img-b")],
+            )
+            scheduler.add_request(different_img)
+            scheduler._schedule_waiting()
+
+        assert different_img.cached_tokens == 4
+        assert spy_mismatch.call_count == 1
+        assert paged.stats.hits == 1
+        assert paged.stats.misses == 1
+    finally:
+        ssd.clear_hot_cache()
+        scheduler.shutdown()
+
+
+def test_precomputed_lookup_handles_concurrent_eviction(
+    tmp_path, mock_model, mock_tokenizer, monkeypatch
+):
+    scheduler, paged, ssd, prefix = _make_ssd_scheduler(
+        tmp_path, mock_model, mock_tokenizer, monkeypatch, hot_cache_only=False
+    )
+    try:
+        tokens = list(range(8))
+        table = _store_kv_blocks(prefix, tokens)
+        block0_id, block1_id = table.block_ids
+
+        # Partial eviction: block 1 is reassigned between lookup and fetch_cache.
+        _files, lookup = prefix.ssd_prefetch_candidates_with_lookup(list(range(9)))
+        assert lookup is not None
+        assert lookup.shared_block_ids == [block0_id, block1_id]
+        paged.allocated_blocks[block1_id].block_hash = b"reassigned"
+
+        bt, remaining = prefix.fetch_cache(
+            "partial-evict",
+            list(range(9)),
+            record_stats=False,
+            precomputed_lookup=lookup,
+        )
+        assert bt is not None
+        assert bt.block_ids == [block0_id]
+        assert bt.num_tokens == 4
+        assert remaining == list(range(4, 9))
+        paged.delete_block_table("partial-evict")
+
+        # Total eviction: all blocks evicted before fetch_cache leaves no hollow table.
+        _files2, lookup2 = prefix.ssd_prefetch_candidates_with_lookup(list(range(9)))
+        assert lookup2 is not None
+        paged.allocated_blocks[block0_id].block_hash = b"reassigned-0"
+        bt2, remaining2 = prefix.fetch_cache(
+            "total-evict",
+            list(range(9)),
+            record_stats=False,
+            precomputed_lookup=lookup2,
+        )
+        assert bt2 is None
+        assert remaining2 == list(range(9))
+        assert "total-evict" not in paged.request_tables
+    finally:
+        ssd.clear_hot_cache()
+        scheduler.shutdown()
+
+
+def test_pending_prefix_lookups_cleaned_on_requeue_abort_reset_and_shutdown(
+    tmp_path, mock_model, mock_tokenizer, monkeypatch
+):
+    scheduler, paged, ssd, prefix = _make_ssd_scheduler(
+        tmp_path, mock_model, mock_tokenizer, monkeypatch, hot_cache_only=False
+    )
+    try:
+        _store_kv_blocks(prefix, list(range(8)))
+
+        # Requeue when batch_generator is None clears pending lookup.
+        req_requeue = Request(
+            request_id="requeue",
+            prompt=list(range(9)),
+            sampling_params=SamplingParams(max_tokens=1),
+        )
+        scheduler.batch_generator = None
+        scheduler.add_request(req_requeue)
+        scheduled, _ = scheduler._schedule_waiting()
+        assert scheduled == []
+        assert "requeue" not in scheduler._pending_prefix_lookups
+
+        # Abort bookkeeping clears pending lookup.
+        req_abort = Request(
+            request_id="abort-me",
+            prompt=list(range(9)),
+            prompt_token_ids=list(range(9)),
+            sampling_params=SamplingParams(max_tokens=1),
+        )
+        assert scheduler._should_defer_for_ssd_prefetch(req_abort) is False
+        assert "abort-me" in scheduler._pending_prefix_lookups
+        scheduler._clear_request_admission_bookkeeping("abort-me")
+        assert "abort-me" not in scheduler._pending_prefix_lookups
+
+        # reset() clears pending lookups.
+        assert scheduler._should_defer_for_ssd_prefetch(req_abort) is False
+        assert "abort-me" in scheduler._pending_prefix_lookups
+        scheduler.reset()
+        assert scheduler._pending_prefix_lookups == {}
+
+        # shutdown() clears pending lookups.
+        req_shutdown = Request(
+            request_id="shutdown-me",
+            prompt=list(range(9)),
+            prompt_token_ids=list(range(9)),
+            sampling_params=SamplingParams(max_tokens=1),
+        )
+        assert scheduler._should_defer_for_ssd_prefetch(req_shutdown) is False
+        assert "shutdown-me" in scheduler._pending_prefix_lookups
+        scheduler.shutdown()
+        assert scheduler._pending_prefix_lookups == {}
+    finally:
+        ssd.clear_hot_cache()

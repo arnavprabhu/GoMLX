@@ -939,12 +939,21 @@ class PagedCacheManager(CacheManager):
                 self.stats.misses += 1
             return block
 
+    def record_lookup_stats(self, hits: int, misses: int) -> None:
+        """Apply deferred lookup hit and miss counts under the cache lock."""
+        if not hits and not misses:
+            return
+        with self._lock:
+            self.stats.hits += hits
+            self.stats.misses += misses
+
     def get_computed_blocks(
         self,
         token_ids: List[int],
         extra_keys: Optional[Tuple[Any, ...]] = None,
         extra_key_token_start: Optional[int] = None,
         extra_key_ranges: Optional[List[Tuple[int, Tuple[Any, ...]]]] = None,
+        record_stats: bool = True,
     ) -> Tuple[List[CacheBlock], int]:
         """
         Find cached blocks for a token prefix (vLLM style).
@@ -1004,13 +1013,15 @@ class PagedCacheManager(CacheManager):
                             cached_block = block
 
                 if cached_block is None:
-                    self.stats.misses += 1
+                    if record_stats:
+                        self.stats.misses += 1
                     break  # Cache miss, stop here
 
                 cached_blocks.append(cached_block)
                 parent_hash = block_hash
                 num_cached_tokens += self.block_size
-                self.stats.hits += 1
+                if record_stats:
+                    self.stats.hits += 1
 
             # A tail under the last matched block (or the root) may still
             # cover the tokens that follow the grid walk.
@@ -1026,7 +1037,8 @@ class PagedCacheManager(CacheManager):
                 if tail_block is not None:
                     cached_blocks.append(tail_block)
                     num_cached_tokens += tail_block.token_count
-                    self.stats.hits += 1
+                    if record_stats:
+                        self.stats.hits += 1
 
             return cached_blocks, num_cached_tokens
 
@@ -1250,6 +1262,7 @@ class PagedCacheManager(CacheManager):
         extra_keys: Optional[Tuple[Any, ...]] = None,
         extra_key_token_start: Optional[int] = None,
         extra_key_ranges: Optional[List[Tuple[int, Tuple[Any, ...]]]] = None,
+        record_stats: bool = True,
     ) -> Tuple[List[int], List[Optional[BlockHash]], List[int]]:
         """
         Find shared prefix blocks for a token sequence.
@@ -1268,6 +1281,7 @@ class PagedCacheManager(CacheManager):
             extra_keys=extra_keys,
             extra_key_token_start=extra_key_token_start,
             extra_key_ranges=extra_key_ranges,
+            record_stats=record_stats,
         )
 
         shared_block_ids = [b.block_id for b in cached_blocks]

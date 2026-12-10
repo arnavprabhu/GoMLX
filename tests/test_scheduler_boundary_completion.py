@@ -852,3 +852,80 @@ def test_cold_ssd_prefix_is_read_before_its_request_is_admitted(
     finally:
         release.set()
         scheduler.shutdown()
+
+
+def test_ssd_deferral_discards_pending_lookup_and_promoted_reuses_lookup(
+    mock_tokenizer, tmp_path, monkeypatch
+):
+    model, scheduler, prefix = _chunked_scheduler_rig(mock_tokenizer, tmp_path, "gdn")
+    monkeypatch.setattr(Scheduler, "_SSD_PREFETCH_MIN_BYTES", 1)
+    release = threading.Event()
+    warm_files = PagedSSDCacheManager.warm_files
+
+    def held_warm_files(files, stop):
+        assert release.wait(30)
+        return warm_files(files, stop)
+
+    monkeypatch.setattr(
+        PagedSSDCacheManager, "warm_files", staticmethod(held_warm_files)
+    )
+    document = list(range(3, 16))
+    try:
+        _run_through_scheduler(scheduler, document, len(document) - 1, "store")
+        assert scheduler.paged_ssd_cache_manager.wait_for_pending_writes(10)
+
+        paged = scheduler.paged_cache_manager
+        paged.stats.hits = 0
+        paged.stats.misses = 0
+        lookup_prompts: list[list[int]] = []
+        orig_find = paged.find_shared_prefix
+
+        def counting_find(tokens, *args, **kwargs):
+            lookup_prompts.append(list(tokens))
+            return orig_find(tokens, *args, **kwargs)
+
+        monkeypatch.setattr(paged, "find_shared_prefix", counting_find)
+
+        cached = Request(
+            request_id="cached",
+            prompt=document[:12] + [30, 31],
+            sampling_params=SamplingParams(max_tokens=2, temperature=0),
+        )
+        other = Request(
+            request_id="other",
+            prompt=[40, 41, 42, 43, 44],
+            sampling_params=SamplingParams(max_tokens=2, temperature=0),
+        )
+        scheduler.add_request(cached)
+        scheduler.add_request(other)
+        for _ in range(50):
+            scheduler.step()
+            if other.is_finished():
+                break
+        assert other.num_output_tokens == 2
+        assert [request.request_id for request in scheduler.waiting] == ["cached"]
+        # Deferred request must not keep a stale pending lookup; probe-only
+        # check must not record PagedCacheStats for cached yet.
+        assert "cached" not in scheduler._pending_prefix_lookups
+        assert "other" not in scheduler._pending_prefix_lookups
+        assert lookup_prompts.count(other.prompt_token_ids) == 1
+        assert paged.stats.hits == 0
+        assert paged.stats.misses == 1
+
+        paged.stats.hits = 0
+        paged.stats.misses = 0
+        release.set()
+        scheduler._ssd_prefetches["cached"].future.result(timeout=30)
+        for _ in range(50):
+            scheduler.step()
+            if cached.is_finished():
+                break
+        assert cached.cached_tokens == 12
+        assert cached.num_output_tokens == 2
+        # Deferred request ran one probe during deferral and one fresh lookup on admission;
+        # only the admission lookup recorded PagedCacheStats (3 blocks of size 4 = 12 tokens).
+        assert lookup_prompts.count(cached.prompt_token_ids) == 2
+        assert paged.stats.hits == 3
+    finally:
+        release.set()
+        scheduler.shutdown()

@@ -117,6 +117,17 @@ _STORE_SAVE_CHUNK_SIZE = 16
 
 
 @dataclass(slots=True)
+class PrefixLookupResult:
+    """Reusable result of a single prefix lookup without pinning blocks."""
+
+    shared_block_ids: list[int]
+    shared_block_hashes: list[BlockHash | None]
+    prefix_index_match: tuple[int, tuple[int, ...], int, list[bytes]] | None
+    stat_hits: int
+    stat_misses: int
+
+
+@dataclass(slots=True)
 class _PendingSSDSave:
     block: CacheBlock
     block_tokens: list[int]
@@ -838,6 +849,54 @@ class BlockAwarePrefixCache(CacheManager):
             == self._canonical_layer_cache_types(layer_cache_types)
         )
 
+    def lookup_prefix(
+        self,
+        tokens: list[int],
+        extra_keys: tuple[Any, ...] | None = None,
+        extra_key_token_start: int | None = None,
+        extra_key_ranges: list[tuple[int, tuple[Any, ...]]] | None = None,
+        *,
+        record_stats: bool = True,
+    ) -> PrefixLookupResult:
+        """Run the paged-cache and prefix-index lookup once without pinning blocks."""
+        if not tokens:
+            return PrefixLookupResult([], [], None, 0, 0)
+
+        shared_block_ids, shared_block_hashes, remaining_tokens = (
+            self.paged_cache.find_shared_prefix(
+                tokens,
+                extra_keys=extra_keys,
+                extra_key_token_start=extra_key_token_start,
+                extra_key_ranges=extra_key_ranges,
+                record_stats=record_stats,
+            )
+        )
+        if self.paged_cache.enable_caching:
+            stat_hits = len(shared_block_ids)
+            num_cached_tokens = len(tokens) - len(remaining_tokens)
+            num_full_blocks = len(tokens) // self.paged_cache.block_size
+            stat_misses = (
+                1
+                if num_cached_tokens < num_full_blocks * self.paged_cache.block_size
+                else 0
+            )
+        else:
+            stat_hits = 0
+            stat_misses = 0
+
+        prefix_index_match = (
+            None
+            if shared_block_ids
+            else self._find_best_prefix_match(tokens, extra_keys=extra_keys)
+        )
+        return PrefixLookupResult(
+            shared_block_ids=shared_block_ids,
+            shared_block_hashes=shared_block_hashes,
+            prefix_index_match=prefix_index_match,
+            stat_hits=stat_hits,
+            stat_misses=stat_misses,
+        )
+
     def fetch_cache(
         self,
         request_id: str,
@@ -847,6 +906,7 @@ class BlockAwarePrefixCache(CacheManager):
         extra_key_ranges: list[tuple[int, tuple[Any, ...]]] | None = None,
         *,
         record_stats: bool = True,
+        precomputed_lookup: PrefixLookupResult | None = None,
     ) -> tuple[BlockTable | None, list[int]]:
         """
         Find cached prefix blocks for the given tokens.
@@ -858,6 +918,8 @@ class BlockAwarePrefixCache(CacheManager):
             record_stats: Count the index match immediately. Serving callers
                 pass False and call record_cache_result after restoring KV and
                 applying any generation-kickoff or minimum-prefix guards.
+            precomputed_lookup: Optional lookup result from an earlier
+                ssd_prefetch_candidates_with_lookup() call for this request.
 
         Returns:
             Tuple of (block_table, remaining_tokens)
@@ -867,13 +929,22 @@ class BlockAwarePrefixCache(CacheManager):
         if not tokens:
             return None, tokens
 
-        # Try to find shared prefix blocks
-        shared_block_ids, shared_block_hashes, _ = self.paged_cache.find_shared_prefix(
-            tokens,
-            extra_keys=extra_keys,
-            extra_key_token_start=extra_key_token_start,
-            extra_key_ranges=extra_key_ranges,
-        )
+        if precomputed_lookup is not None:
+            self.paged_cache.record_lookup_stats(
+                precomputed_lookup.stat_hits, precomputed_lookup.stat_misses
+            )
+            lookup = precomputed_lookup
+        else:
+            lookup = self.lookup_prefix(
+                tokens,
+                extra_keys=extra_keys,
+                extra_key_token_start=extra_key_token_start,
+                extra_key_ranges=extra_key_ranges,
+                record_stats=True,
+            )
+
+        shared_block_ids = lookup.shared_block_ids
+        shared_block_hashes = lookup.shared_block_hashes
 
         if shared_block_ids:
             # Create block table for this request with shared blocks
@@ -915,8 +986,12 @@ class BlockAwarePrefixCache(CacheManager):
             # a hollow hit.
             self.paged_cache.delete_block_table(request_id)
 
-        # Try prefix index for longer matches
-        best_match = self._find_best_prefix_match(tokens, extra_keys=extra_keys)
+        # Try prefix index for longer matches. When shared_block_ids was
+        # non-empty, lookup_prefix skipped the prefix index; only walk it now
+        # if every shared block failed acquisition above.
+        best_match = lookup.prefix_index_match
+        if best_match is None and shared_block_ids:
+            best_match = self._find_best_prefix_match(tokens, extra_keys=extra_keys)
         if best_match:
             prefix_len, matched_block_ids, num_blocks, chain_hashes = best_match
 
@@ -963,6 +1038,39 @@ class BlockAwarePrefixCache(CacheManager):
         logger.debug(f"Cache miss for {request_id}")
         return None, tokens
 
+    def ssd_prefetch_candidates_with_lookup(
+        self,
+        tokens: list[int],
+        extra_keys: tuple[Any, ...] | None = None,
+        extra_key_token_start: int | None = None,
+        extra_key_ranges: list[tuple[int, tuple[Any, ...]]] | None = None,
+    ) -> tuple[list[tuple[Path, int]], PrefixLookupResult | None]:
+        """Return SSD block files to warm alongside the reusable prefix lookup."""
+        if (
+            self.paged_ssd_cache is None
+            or self.paged_ssd_cache.is_hot_cache_only is True
+            or not tokens
+        ):
+            return [], None
+        lookup = self.lookup_prefix(
+            tokens,
+            extra_keys=extra_keys,
+            extra_key_token_start=extra_key_token_start,
+            extra_key_ranges=extra_key_ranges,
+            record_stats=False,
+        )
+        hashes: list[bytes]
+        if lookup.shared_block_hashes:
+            hashes = [bytes(h) for h in lookup.shared_block_hashes if h is not None]
+        elif lookup.prefix_index_match is not None:
+            _prefix_len, _block_ids, num_blocks, chain_hashes = (
+                lookup.prefix_index_match
+            )
+            hashes = chain_hashes[:num_blocks]
+        else:
+            return [], lookup
+        return self.paged_ssd_cache.prefetch_candidates(hashes), lookup
+
     def ssd_prefetch_candidates(
         self,
         tokens: list[int],
@@ -975,21 +1083,13 @@ class BlockAwarePrefixCache(CacheManager):
         Uses the same two lookups as fetch_cache(), but acquires no block and
         creates no block table.
         """
-        if self.paged_ssd_cache is None or not tokens:
-            return []
-        _ids, hashes, _ = self.paged_cache.find_shared_prefix(
+        files, _lookup = self.ssd_prefetch_candidates_with_lookup(
             tokens,
             extra_keys=extra_keys,
             extra_key_token_start=extra_key_token_start,
             extra_key_ranges=extra_key_ranges,
         )
-        if not hashes:
-            best_match = self._find_best_prefix_match(tokens, extra_keys=extra_keys)
-            if best_match is None:
-                return []
-            _prefix_len, _block_ids, num_blocks, chain_hashes = best_match
-            hashes = chain_hashes[:num_blocks]
-        return self.paged_ssd_cache.prefetch_candidates(list(hashes))
+        return files
 
     def record_cache_result(self, num_tokens: int, cached_tokens: int) -> None:
         """Record one lookup using the tokens the caller can actually reuse."""
