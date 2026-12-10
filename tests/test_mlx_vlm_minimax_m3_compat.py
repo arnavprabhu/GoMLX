@@ -940,3 +940,42 @@ def test_minimax_batch_verify_rollback_keeps_each_rows_accepted_prefix():
                 got.index_keys[..., : got.index_offset, :],
                 want.index_keys[..., : want.index_offset, :],
             ).item()
+
+
+def test_minimax_m3_preimported_upstream_is_replaced_with_warning():
+    import subprocess
+    import sys
+
+    script = """
+import importlib, logging
+from pathlib import Path
+
+records = []
+class Capture(logging.Handler):
+    def emit(self, record):
+        records.append((record.levelno, record.getMessage()))
+
+logging.getLogger("omlx.patches._shared_layers").addHandler(Capture())
+upstream = importlib.import_module("mlx_vlm.models.minimax_m3_vl")
+assert "mlx_vlm_minimax_m3_compat" not in str(upstream.__file__)
+
+from omlx.patches.mlx_vlm_minimax_m3_compat import (
+    _GOMLX_SUBMODULES,
+    _VENDOR_MLX_VLM,
+    apply_mlx_vlm_minimax_m3_compat_patch,
+)
+assert apply_mlx_vlm_minimax_m3_compat_patch() is True
+language = importlib.import_module("mlx_vlm.models.minimax_m3_vl.language")
+assert Path(language.__file__).resolve().is_relative_to(_VENDOR_MLX_VLM.resolve())
+assert any(lvl >= logging.WARNING and "minimax_m3_vl" in msg for lvl, msg in records)
+for alias, canonical in _GOMLX_SUBMODULES.items():
+    assert importlib.import_module(alias) is importlib.import_module(canonical)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
+
