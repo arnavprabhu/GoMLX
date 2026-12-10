@@ -32,11 +32,13 @@ dev-no-kernels:
 	$(PYTHON) -m pip install -e . --group dev
 	$(PYTHON) -m pip install --no-deps $(GRAMMAR_DEPS)
 
-# Install git pre-commit hooks from .pre-commit-config.yaml.
+# Install diff-scoped git pre-commit hooks from .pre-commit-config.yaml
+# (requires dev tools from make dev or make dev-no-kernels).
 hooks:
 	$(PYTHON) -m pre_commit install
 
-# Run all pre-commit hooks across the repository.
+# Run pre-commit hooks across the repository (Python static and governance hooks
+# check staged changes only via scripts/check_static.py and .github/scripts/check_guardrails.py).
 pre-commit:
 	$(PYTHON) -m pre_commit run --all-files
 

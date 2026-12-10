@@ -264,3 +264,155 @@ def test_targeted_file_check_enforces_full_file(tmp_path: Path) -> None:
         ["--check", "mypy", "--repo-root", str(repo), "pkg/target.py"]
     )
     assert rc != 0
+
+
+@_REQUIRES_ALL_TOOLS
+def test_staged_legacy_file_compliant_edit_passes_and_ignores_unstaged(
+    tmp_path: Path,
+) -> None:
+    legacy = (
+        "import sys\n"
+        "\n"
+        "\n"
+        "def legacy_bad(x:int)->int:\n"
+        "    return 'wrong'\n"
+        "\n"
+        "\n"
+        "def ok_helper(v: int) -> int:\n"
+        "    return v + 1\n"
+    )
+    other = "def other(v: int) -> int:\n    return v\n"
+    repo, _ = _init_repo(tmp_path, {"pkg/legacy.py": legacy, "pkg/other.py": other})
+
+    (repo / "pkg/legacy.py").write_text(
+        legacy.replace("    return v + 1\n", "    return v + 2\n"),
+        encoding="utf-8",
+    )
+    _git(repo, "add", "pkg/legacy.py")
+
+    # Unstaged edit to another tracked file and untracked file with violations
+    # must not be swept into --staged mode.
+    (repo / "pkg/other.py").write_text(
+        "import os\ndef other(v:int)->int:\n    return 'bad'\n",
+        encoding="utf-8",
+    )
+    (repo / "pkg/untracked_bad.py").write_text(
+        "import os\ndef bad(x:int)->int:\n    return 'bad'\n",
+        encoding="utf-8",
+    )
+
+    rc = check_static.main(["--check", "all", "--staged", "--repo-root", str(repo)])
+    assert rc == 0
+
+
+@pytest.mark.parametrize(
+    ("check_name", "replacement"),
+    [
+        ("ruff", "    unused = 1\n    return v + 2\n"),
+        ("black", "    return v+2\n"),
+        ("mypy", "    return 'bad-type'\n"),
+    ],
+)
+def test_staged_legacy_file_violation_on_changed_line_fails(
+    tmp_path: Path, check_name: str, replacement: str
+) -> None:
+    if shutil.which(check_name) is None:
+        pytest.skip(f"requires {check_name} on PATH")
+    legacy = (
+        "import sys\n"
+        "\n"
+        "\n"
+        "def legacy_bad(x:int)->int:\n"
+        "    return 'wrong'\n"
+        "\n"
+        "\n"
+        "def ok_helper(v: int) -> int:\n"
+        "    return v + 1\n"
+    )
+    repo, _ = _init_repo(tmp_path, {"pkg/legacy.py": legacy})
+    (repo / "pkg/legacy.py").write_text(
+        legacy.replace("    return v + 1\n", replacement),
+        encoding="utf-8",
+    )
+    _git(repo, "add", "pkg/legacy.py")
+
+    rc = check_static.main(
+        ["--check", check_name, "--staged", "--repo-root", str(repo)]
+    )
+    assert rc != 0
+
+
+@_REQUIRES_ALL_TOOLS
+@pytest.mark.parametrize(
+    ("content", "expected_zero"),
+    [
+        ("def add(a: int, b: int) -> int:\n    return a + b\n", True),
+        ("import os\n\n\ndef add(a: int, b: int) -> int:\n    return a + b\n", False),
+        ("def add(a:int,b:int)->int:\n    return a+b\n", False),
+        ("def add(a: int, b: int) -> int:\n    return 'not-an-int'\n", False),
+    ],
+)
+def test_staged_new_file_enforces_full_file(
+    tmp_path: Path, content: str, expected_zero: bool
+) -> None:
+    repo, _ = _init_repo(tmp_path, {})
+    target = repo / "pkg/new_mod.py"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding="utf-8")
+    _git(repo, "add", "pkg/new_mod.py")
+
+    rc = check_static.main(["--check", "all", "--staged", "--repo-root", str(repo)])
+    assert (rc == 0) is expected_zero
+
+
+@_REQUIRES_ALL_TOOLS
+def test_staged_partial_staging_checks_only_staged_lines(tmp_path: Path) -> None:
+    initial = (
+        "def first(v: int) -> int:\n"
+        "    return v + 1\n"
+        "\n"
+        "\n"
+        "def second(v: int) -> int:\n"
+        "    return v + 1\n"
+    )
+    repo, _ = _init_repo(tmp_path, {"pkg/partial.py": initial})
+
+    # Stage a compliant edit in `first`.
+    staged_content = initial.replace(
+        "def first(v: int) -> int:\n    return v + 1\n",
+        "def first(v: int) -> int:\n    return v + 2\n",
+    )
+    (repo / "pkg/partial.py").write_text(staged_content, encoding="utf-8")
+    _git(repo, "add", "pkg/partial.py")
+
+    # Add unstaged Ruff, Black, and Mypy violations in `second`.
+    unstaged_content = staged_content.replace(
+        "def second(v: int) -> int:\n    return v + 1\n",
+        "def second(v: int) -> int:\n    unused = 1\n    return 'bad'+str(v)\n",
+    )
+    (repo / "pkg/partial.py").write_text(unstaged_content, encoding="utf-8")
+
+    rc_partial = check_static.main(
+        ["--check", "all", "--staged", "--repo-root", str(repo)]
+    )
+    assert rc_partial == 0
+
+    # Once staged, the violations in `second` must fail.
+    _git(repo, "add", "pkg/partial.py")
+    rc_staged = check_static.main(
+        ["--check", "all", "--staged", "--repo-root", str(repo)]
+    )
+    assert rc_staged != 0
+
+
+def test_staged_excludes_vendor_files(tmp_path: Path) -> None:
+    bad_vendor = "import os\ndef bad(x:int)->int:\n    return 'wrong'\n"
+    repo, _ = _init_repo(tmp_path, {})
+    target = repo / "omlx/patches/demo_compat/vendor/mod.py"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(bad_vendor, encoding="utf-8")
+    _git(repo, "add", "omlx/patches/demo_compat/vendor/mod.py")
+
+    rc = check_static.main(["--check", "all", "--staged", "--repo-root", str(repo)])
+    assert rc == 0
+

@@ -268,10 +268,28 @@ def _parse_unified_diff(diff_text: str) -> dict[str, dict[int, str]]:
     return added
 
 
-def collect_diff(repo_root: Path, base: str | None, head: str | None) -> DiffData:
+def collect_diff(
+    repo_root: Path,
+    base: str | None,
+    head: str | None,
+    *,
+    staged: bool = False,
+) -> DiffData:
     """Collect changed file statuses and added lines from git."""
-    resolved_base, include_working_tree = _resolve_base_ref(repo_root, base, head)
     diff_data = DiffData()
+    if staged:
+        status_proc = _run_git(
+            repo_root, "diff", "--cached", "--name-status", "--no-color"
+        )
+        diff_data.changed_files.update(_parse_name_status(status_proc.stdout))
+
+        patch_proc = _run_git(
+            repo_root, "diff", "--cached", "--unified=0", "--no-color"
+        )
+        diff_data.added_lines.update(_parse_unified_diff(patch_proc.stdout))
+        return diff_data
+
+    resolved_base, include_working_tree = _resolve_base_ref(repo_root, base, head)
 
     if resolved_base is not None:
         range_args = (
@@ -318,28 +336,53 @@ def _is_production_python(path: str, production_roots: tuple[str, ...]) -> bool:
     return any(path.startswith(root.rstrip("/") + "/") for root in production_roots)
 
 
-def _comment_lines_matching_suppression(file_path: Path) -> set[int] | None:
-    """Return 1-based line numbers containing suppression comments using Python's tokenizer."""
+def _comment_lines_matching_suppression_source(source: str) -> set[int] | None:
+    """Return 1-based line numbers containing suppression comments in Python source."""
     try:
-        source = file_path.read_text(encoding="utf-8")
         matched: set[int] = set()
         tokens = tokenize.generate_tokens(io.StringIO(source).readline)
         for tok_type, tok_str, start, _, _ in tokens:
             if tok_type == tokenize.COMMENT and _SUPPRESSION_RE.search(tok_str):
                 matched.add(start[0])
         return matched
-    except (OSError, tokenize.TokenError, IndentationError):
+    except (tokenize.TokenError, IndentationError):
         return None
 
 
-def _check_denylist(repo_root: Path, policy: Policy, diff_data: DiffData) -> list[str]:
+def _comment_lines_matching_suppression(
+    repo_root: Path,
+    rel: str,
+    *,
+    staged: bool = False,
+) -> set[int] | None:
+    """Return 1-based line numbers containing suppression comments using Python's tokenizer."""
+    if staged:
+        proc = _run_git(repo_root, "show", f":{rel}", check=False)
+        if proc.returncode != 0:
+            return None
+        return _comment_lines_matching_suppression_source(proc.stdout)
+    try:
+        source = (repo_root / rel).read_text(encoding="utf-8")
+    except OSError:
+        return None
+    return _comment_lines_matching_suppression_source(source)
+
+
+def _check_denylist(
+    repo_root: Path,
+    policy: Policy,
+    diff_data: DiffData,
+    *,
+    staged: bool = False,
+) -> list[str]:
     violations: set[str] = set()
     for rel, status in diff_data.changed_files.items():
         if status != "deleted" and rel in policy.deleted_files_denylist:
             violations.add(rel)
-    for denied in policy.deleted_files_denylist:
-        if (repo_root / denied).exists():
-            violations.add(denied)
+    if not staged:
+        for denied in policy.deleted_files_denylist:
+            if (repo_root / denied).exists():
+                violations.add(denied)
     return [
         f"{path}: reintroduced file deleted in commit cf7d927d"
         for path in sorted(violations)
@@ -350,6 +393,8 @@ def _check_ratchets(
     repo_root: Path,
     policy: Policy,
     diff_data: DiffData,
+    *,
+    staged: bool = False,
 ) -> tuple[list[str], list[str]]:
     suppression_violations: list[str] = []
     flag_violations: list[str] = []
@@ -361,7 +406,9 @@ def _check_ratchets(
         if not line_map:
             continue
 
-        comment_suppression_lines = _comment_lines_matching_suppression(repo_root / rel)
+        comment_suppression_lines = _comment_lines_matching_suppression(
+            repo_root, rel, staged=staged
+        )
         for lineno in sorted(line_map):
             text = line_map[lineno]
             if comment_suppression_lines is not None:
@@ -457,6 +504,7 @@ def _check_mypy(repo_root: Path, diff_data: DiffData) -> list[str]:
     proc = subprocess.run(
         [
             *tool,
+            "--explicit-package-bases",
             "--follow-imports=silent",
             "--show-error-codes",
             "--no-error-summary",
@@ -512,14 +560,17 @@ def run_checks(
     *,
     base: str | None = None,
     head: str | None = None,
+    staged: bool = False,
     skip_tools: bool = False,
 ) -> CheckResult:
     """Run all governance checks and return structured findings."""
-    diff_data = collect_diff(repo_root, base, head)
+    diff_data = collect_diff(repo_root, base, head, staged=staged)
     result = CheckResult()
-    result.denylist_violations = _check_denylist(repo_root, policy, diff_data)
+    result.denylist_violations = _check_denylist(
+        repo_root, policy, diff_data, staged=staged
+    )
     result.suppression_violations, result.flag_violations = _check_ratchets(
-        repo_root, policy, diff_data
+        repo_root, policy, diff_data, staged=staged
     )
     if not skip_tools:
         result.ruff_violations = _check_ruff(repo_root, diff_data)
@@ -610,9 +661,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--summary-file", type=Path, default=None)
     parser.add_argument(
+        "--staged",
+        action="store_true",
+        help="Check staged changes in the git index (git diff --cached).",
+    )
+    parser.add_argument(
         "--skip-tools", action="store_true", help="Skip ruff and mypy checks."
     )
     args = parser.parse_args(argv)
+
+    if args.staged and (args.base != "auto" or args.head is not None):
+        parser.error("--staged cannot be combined with --base or --head")
 
     repo_root = args.repo_root.resolve()
     policy_path = args.policy or (repo_root / ".github" / "governance_policy.json")
@@ -623,6 +682,7 @@ def main(argv: list[str] | None = None) -> int:
         policy,
         base=args.base,
         head=args.head,
+        staged=args.staged,
         skip_tools=args.skip_tools,
     )
     _print_console_report(result)

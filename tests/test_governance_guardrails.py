@@ -480,3 +480,140 @@ def test_protected_capability_classification(path: str, expected: list[str]) -> 
         _GUARDRAILS.classify_protected_capabilities(path, policy.protected_capabilities)
         == expected
     )
+
+
+def test_staged_mode_catches_suppressions_flags_and_denylist(tmp_path: Path) -> None:
+    repo = _init_repo(
+        tmp_path,
+        {
+            "omlx/example.py": (
+                "import os\n\n" "def existing(x: int) -> int:\n" "    return x + 1\n"
+            )
+        },
+    )
+
+    noqa_comment = "#" + " noqa: F401"
+    new_flag = "OMLX" + "_STAGED_EXPERIMENTAL_FLAG"
+    (repo / "omlx/example.py").write_text(
+        "import os\n\n"
+        "def existing(x: int) -> int:\n"
+        "    return x + 1\n\n"
+        f"UNUSED = 1  {noqa_comment}\n"
+        f"FLAG = os.environ.get('{new_flag}')\n",
+        encoding="utf-8",
+    )
+    readded = (
+        repo
+        / "omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp/config.py"
+    )
+    readded.parent.mkdir(parents=True, exist_ok=True)
+    readded.write_text("VALUE = 1\n", encoding="utf-8")
+    _git(repo, "add", "omlx/example.py", str(readded.relative_to(repo)))
+
+    policy = _GUARDRAILS.load_policy(_POLICY_PATH)
+    result = _GUARDRAILS.run_checks(repo, policy, staged=True, skip_tools=True)
+
+    assert result.failed
+    assert len(result.suppression_violations) == 1
+    assert "omlx/example.py:6:" in result.suppression_violations[0]
+    assert len(result.flag_violations) == 1
+    assert new_flag in result.flag_violations[0]
+    assert len(result.denylist_violations) == 1
+    assert (
+        _GUARDRAILS.main(
+            [
+                "--repo-root",
+                str(repo),
+                "--policy",
+                str(_POLICY_PATH),
+                "--staged",
+                "--skip-tools",
+            ]
+        )
+        == 1
+    )
+
+
+def test_staged_mode_legacy_file_and_partial_staging(tmp_path: Path) -> None:
+    noqa_comment = "#" + " noqa: F401"
+    new_flag = "OMLX" + "_UNSTAGED_NEW_FLAG"
+    repo = _init_repo(
+        tmp_path,
+        {
+            "omlx/legacy.py": (
+                f"import sys  {noqa_comment}\n"
+                "import os\n\n"
+                "def helper(x: int) -> int:\n"
+                "    return x\n"
+            )
+        },
+    )
+
+    # Stage a compliant edit using a legacy flag.
+    staged_content = (
+        f"import sys  {noqa_comment}\n"
+        "import os\n\n"
+        "def helper(x: int) -> int:\n"
+        "    return x\n\n"
+        "def clean_addition() -> str:\n"
+        "    return os.environ.get('OMLX_PORT', '8000')\n"
+    )
+    (repo / "omlx/legacy.py").write_text(staged_content, encoding="utf-8")
+    _git(repo, "add", "omlx/legacy.py")
+
+    # Add unstaged violations (including shifted line numbers before the staged hunk),
+    # an untracked violating file, and an untracked denylist file.
+    unstaged_content = (
+        f"UNSTAGED = 1  {noqa_comment}\n"
+        f"UNSTAGED_FLAG = '{new_flag}'\n" + staged_content
+    )
+    (repo / "omlx/legacy.py").write_text(unstaged_content, encoding="utf-8")
+    (repo / "omlx/untracked_bad.py").write_text(
+        f"BAD = 1  {noqa_comment}\nFLAG = '{new_flag}'\n",
+        encoding="utf-8",
+    )
+    untracked_denied = (
+        repo
+        / "omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp/config.py"
+    )
+    untracked_denied.parent.mkdir(parents=True, exist_ok=True)
+    untracked_denied.write_text("VALUE = 1\n", encoding="utf-8")
+
+    policy = _GUARDRAILS.load_policy(_POLICY_PATH)
+    result = _GUARDRAILS.run_checks(repo, policy, staged=True, skip_tools=True)
+    assert not result.failed
+    assert result.denylist_violations == []
+    assert result.suppression_violations == []
+    assert result.flag_violations == []
+
+    # Staging the violating edits must fail.
+    _git(repo, "add", "omlx/legacy.py")
+    result_after = _GUARDRAILS.run_checks(repo, policy, staged=True, skip_tools=True)
+    assert result_after.failed
+    assert len(result_after.suppression_violations) == 1
+    assert len(result_after.flag_violations) == 1
+
+
+def test_staged_mode_new_file_checks_all_lines(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path, {"README.md": "hello\n"})
+    policy = _GUARDRAILS.load_policy(_POLICY_PATH)
+
+    clean_file = repo / "omlx/new_clean.py"
+    clean_file.parent.mkdir(parents=True, exist_ok=True)
+    clean_file.write_text("def ok() -> int:\n    return 1\n", encoding="utf-8")
+    _git(repo, "add", "omlx/new_clean.py")
+    assert not _GUARDRAILS.run_checks(repo, policy, staged=True, skip_tools=True).failed
+
+    noqa_comment = "#" + " noqa: F401"
+    new_flag = "OMLX" + "_BRAND_NEW_FLAG"
+    bad_file = repo / "omlx/new_bad.py"
+    bad_file.write_text(
+        f"import os  {noqa_comment}\nVAL = os.environ.get('{new_flag}')\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "omlx/new_bad.py")
+    result = _GUARDRAILS.run_checks(repo, policy, staged=True, skip_tools=True)
+    assert result.failed
+    assert len(result.suppression_violations) == 1
+    assert len(result.flag_violations) == 1
+
