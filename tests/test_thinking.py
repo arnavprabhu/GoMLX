@@ -391,6 +391,71 @@ class TestThinkingParser:
         assert t == ""
         assert c == "open but never closed"
 
+    def test_leading_only_whitespace_chunks_before_open_tag(self):
+        """Whitespace-only chunks before the first tag must not close tag detection."""
+        parser = ThinkingParser(leading_only=True)
+        assert parser.feed("   ") == ("", "   ")
+        assert parser.feed("\n\t") == ("", "\n\t")
+        assert parser.feed("<think>plan") == ("plan", "")
+        assert parser.feed(" more") == (" more", "")
+        assert parser.feed("</think>answer") == ("", "answer")
+        assert parser.feed(" <think>literal</think>") == ("", " <think>literal</think>")
+        assert parser.finish() == ("", "")
+
+    def test_leading_only_tag_free_content_disables_later_tags(self):
+        """Non-whitespace tag-free content in leading_only mode treats later tags as content."""
+        parser = ThinkingParser(leading_only=True)
+        assert parser.feed("  \n") == ("", "  \n")
+        assert parser.feed("hello world") == ("", "hello world")
+        assert parser.feed("<think>not thinking</think>") == (
+            "",
+            "<think>not thinking</think>",
+        )
+        assert parser.feed("tail") == ("", "tail")
+        assert parser.finish() == ("", "")
+
+    def test_leading_only_slice_scan_disables_same_chunk_tags(self):
+        """Non-whitespace prefix before '<think>' in the same chunk keeps the tag as content."""
+        parser = ThinkingParser(leading_only=True)
+        assert parser.feed("  prefix <think>literal</think>") == (
+            "",
+            "  prefix <think>literal</think>",
+        )
+        assert parser.feed("more") == ("", "more")
+        assert parser.finish() == ("", "")
+
+    def test_buffered_partial_tag_bypasses_fast_path(self):
+        """Tag-free chunk following a buffered partial tag must still combine with the buffer."""
+        parser = ThinkingParser(leading_only=True)
+        assert parser.feed("<thi") == ("", "")
+        assert parser.feed("nk>thought") == ("thought", "")
+        assert parser.feed(" continuation") == (" continuation", "")
+        assert parser.feed("</thi") == ("", "")
+        assert parser.feed("nk>body") == ("", "body")
+        assert parser.feed(" <think>kept</think>") == ("", " <think>kept</think>")
+        assert parser.finish() == ("", "")
+
+        non_tag = ThinkingParser()
+        assert non_tag.feed("a <thi") == ("", "a ")
+        assert non_tag.feed("ng else") == ("", "<thing else")
+        assert non_tag.finish() == ("", "")
+
+    def test_fast_path_unclosed_thinking_recovery(self):
+        """Tag-free chunks in thinking mode still accumulate for finish() recovery."""
+        parser = ThinkingParser(start_in_thinking=True, leading_only=True)
+        assert parser.feed("first part ") == ("first part ", "")
+        assert parser.feed("second part") == ("second part", "")
+        assert parser.finish() == ("", "first part second part")
+
+    def test_slice_scan_multiple_non_tag_angle_brackets(self):
+        """Chunks with multiple non-tag '<' characters preserve exact output."""
+        parser = ThinkingParser()
+        assert parser.feed("<think>a < b < c</think>x < y < z") == (
+            "a < b < c",
+            "x < y < z",
+        )
+        assert parser.finish() == ("", "")
+
 
 class TestCleanSpecialTokens:
     """Tests for clean_special_tokens (preserves think tags)."""

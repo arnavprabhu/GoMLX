@@ -15,8 +15,6 @@ import pytest
 import z3
 
 from omlx import oq
-from omlx.api.adapters.anthropic import AnthropicAdapter
-from omlx.api.adapters.base import StreamChunk
 from omlx.api.anthropic_models import AnthropicMessage, MessagesRequest
 from omlx.api.thinking import ThinkingParser, extract_thinking
 from omlx.api.tool_calling import ToolCallStreamFilter, _repair_json_value
@@ -448,41 +446,75 @@ def test_live_bug_a4_stop_string_on_closing_think_token():
 
 
 def test_live_bug_a5_anthropic_adapter_stream_blocks():
-    """BUG-A5 live: AnthropicAdapter.format_stream_chunk must not put input_json_delta on text block 0."""
-    adapter = AnthropicAdapter()
-    req = MessagesRequest(
-        model="claude-3-sonnet",
-        max_tokens=128,
-        messages=[AnthropicMessage(role="user", content="hi")],
-    )
-    chunk = StreamChunk(
-        is_first=True,
-        is_last=True,
-        text="",
-        reasoning_content="think",
-        tool_call_delta={"index": 0, "id": "call_1", "name": "fn", "arguments": "{}"},
-        finish_reason="tool_calls",
-        completion_tokens=5,
-    )
-    sse = adapter.format_stream_chunk(chunk, req)
-    # Parse SSE data payloads
-    payloads = []
-    for line in sse.splitlines():
-        if line.startswith("data: "):
-            payloads.append(json.loads(line[6:]))
+    """BUG-A5 live: stream_anthropic_messages must emit matching block and delta types."""
+    from omlx.server import stream_anthropic_messages
 
-    starts = {p["index"]: p["content_block"]["type"] for p in payloads if p.get("type") == "content_block_start"}
-    deltas = [(p["index"], p["delta"]["type"]) for p in payloads if p.get("type") == "content_block_delta"]
-    for idx, dtype in deltas:
-        btype = starts.get(idx)
-        expected_dtype = {
-            "text": "text_delta",
-            "thinking": "thinking_delta",
-            "tool_use": "input_json_delta",
-        }.get(btype)
-        assert dtype == expected_dtype, (
-            f"BUG-A5 unfixed: block {idx} ({btype}) emitted {dtype} (expected {expected_dtype})"
+    async def _run():
+        async def fake_stream_chat(**kwargs):
+            yield SimpleNamespace(
+                new_text="<think>think</think>",
+                new_token_ids=[1, 2],
+                prompt_tokens=5,
+                completion_tokens=5,
+                cached_tokens=0,
+                finished=True,
+                finish_reason="tool_calls",
+                tool_calls=[{"id": "call_1", "name": "fn", "arguments": "{}"}],
+                error_code=None,
+                error_message=None,
+            )
+
+        engine = SimpleNamespace(
+            tokenizer=None,
+            stream_chat=fake_stream_chat,
         )
+        req = MessagesRequest(
+            model="claude-3-sonnet",
+            max_tokens=128,
+            messages=[AnthropicMessage(role="user", content="hi")],
+        )
+        frames = [
+            frame
+            async for frame in stream_anthropic_messages(
+                engine,
+                [{"role": "user", "content": "hi"}],
+                req,
+            )
+        ]
+        payloads = []
+        for frame in frames:
+            for line in frame.splitlines():
+                if line.startswith("data: "):
+                    payloads.append(json.loads(line[6:]))
+
+        starts = {
+            p["index"]: p["content_block"]["type"]
+            for p in payloads
+            if p.get("type") == "content_block_start"
+        }
+        deltas = [
+            (p["index"], p["delta"]["type"])
+            for p in payloads
+            if p.get("type") == "content_block_delta"
+        ]
+        assert sorted(starts.keys()) == list(range(len(starts)))
+        assert "thinking" in starts.values()
+        assert "tool_use" in starts.values()
+        assert deltas
+        for idx, dtype in deltas:
+            btype = starts.get(idx)
+            expected_dtype = {
+                "text": "text_delta",
+                "thinking": "thinking_delta",
+                "tool_use": "input_json_delta",
+            }.get(btype)
+            assert dtype == expected_dtype, (
+                f"BUG-A5 unfixed: block {idx} ({btype}) emitted {dtype} (expected {expected_dtype})"
+            )
+        message_deltas = [p for p in payloads if p.get("type") == "message_delta"]
+        assert message_deltas and message_deltas[-1]["delta"]["stop_reason"] == "tool_use"
+
+    asyncio.run(_run())
 
 
 def test_live_bug_a6_responses_api_delta_done_consistency():
