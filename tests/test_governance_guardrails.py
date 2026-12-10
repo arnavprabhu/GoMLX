@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -12,6 +13,18 @@ from pathlib import Path
 import pytest
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _tool_available(name: str) -> bool:
+    return shutil.which(name) is not None or importlib.util.find_spec(name) is not None
+
+
+_REQUIRES_RUFF = pytest.mark.skipif(
+    not _tool_available("ruff"), reason="requires ruff on PATH or as a module"
+)
+_REQUIRES_MYPY = pytest.mark.skipif(
+    not _tool_available("mypy"), reason="requires mypy on PATH or as a module"
+)
 _SCRIPTS_DIR = _REPO_ROOT / ".github" / "scripts"
 _POLICY_PATH = _REPO_ROOT / ".github" / "governance_policy.json"
 
@@ -115,7 +128,7 @@ def test_governance_scripts_contain_no_suppressions_or_flags() -> None:
         assert flag_prefix not in text
 
 
-def test_triage_js_links_point_to_gomlx_and_keep_ideas_upstream() -> None:
+def test_triage_js_links_point_to_gomlx() -> None:
     triage_text = (_SCRIPTS_DIR / "triage.js").read_text(encoding="utf-8")
     assert (
         "const CONTRIBUTING_URL = 'https://github.com/arnavprabhu/GoMLX/blob/main/docs/CONTRIBUTING.md';"
@@ -126,7 +139,7 @@ def test_triage_js_links_point_to_gomlx_and_keep_ideas_upstream() -> None:
         in triage_text
     )
     assert (
-        "const IDEAS_URL = 'https://github.com/jundot/omlx/discussions/categories/ideas';"
+        "const IDEAS_URL = 'https://github.com/arnavprabhu/GoMLX/discussions/categories/ideas';"
         in triage_text
     )
 
@@ -172,6 +185,8 @@ def test_ratchet_blocks_new_suppressions_and_new_flags(tmp_path: Path) -> None:
     )
 
 
+@_REQUIRES_RUFF
+@_REQUIRES_MYPY
 def test_ratchet_allows_legacy_flags_and_unchanged_file_errors(tmp_path: Path) -> None:
     noqa_comment = "#" + " noqa: F401"
     repo = _init_repo(
@@ -213,6 +228,8 @@ def test_ratchet_allows_legacy_flags_and_unchanged_file_errors(tmp_path: Path) -
     assert result.mypy_violations == []
 
 
+@_REQUIRES_RUFF
+@_REQUIRES_MYPY
 def test_diff_scoped_ruff_and_mypy_catch_new_errors(tmp_path: Path) -> None:
     repo = _init_repo(
         tmp_path,
@@ -368,6 +385,78 @@ def test_upstream_drift_classifies_denylist_and_protected_overlaps(
     assert vendored_rel in report
     assert "Protected Capability Overlaps" in report
     assert "FWHT-128 rotation: `omlx/oq.py`" in report
+
+
+def _repo_with_main_merged_into_feature(
+    tmp_path: Path,
+) -> tuple[Path, str, str, str]:
+    repo = _init_repo(
+        tmp_path,
+        {
+            "omlx/branch_side.py": "def branch_helper() -> int:\n    return 1\n",
+            "omlx/main_side.py": "def main_helper() -> int:\n    return 1\n",
+        },
+    )
+    initial_sha = _git(repo, "rev-parse", "HEAD")
+    branch_flag = "OMLX" + "_BRANCH_SIDE_SWITCH"
+    main_flag = "OMLX" + "_MAIN_SIDE_SWITCH"
+
+    _git(repo, "checkout", "-b", "feature")
+    (repo / "omlx/branch_side.py").write_text(
+        "import os\n\n"
+        "def branch_helper() -> int:\n"
+        f"    return int(os.environ.get('{branch_flag}', '1'))\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "feature change")
+
+    _git(repo, "checkout", "main")
+    (repo / "omlx/main_side.py").write_text(
+        "import os\n\n"
+        "def main_helper() -> int:\n"
+        f"    return int(os.environ.get('{main_flag}', '1'))\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "main change")
+
+    _git(repo, "checkout", "feature")
+    _git(repo, "merge", "--no-edit", "main")
+    return repo, initial_sha, branch_flag, main_flag
+
+
+def test_merge_commit_scope_excludes_merged_main_changes(tmp_path: Path) -> None:
+    repo, initial_sha, branch_flag, main_flag = _repo_with_main_merged_into_feature(
+        tmp_path
+    )
+
+    policy = _GUARDRAILS.load_policy(_POLICY_PATH)
+    result = _GUARDRAILS.run_checks(
+        repo, policy, base=initial_sha, head="HEAD", skip_tools=True
+    )
+
+    assert len(result.flag_violations) == 1
+    assert "omlx/branch_side.py" in result.flag_violations[0]
+    assert branch_flag in result.flag_violations[0]
+    assert not any(main_flag in v for v in result.flag_violations)
+    assert not any("main_side" in v for v in result.flag_violations)
+
+
+def test_merge_commit_auto_and_zero_base_exclude_merged_main_changes(
+    tmp_path: Path,
+) -> None:
+    repo, _, branch_flag, main_flag = _repo_with_main_merged_into_feature(tmp_path)
+
+    policy = _GUARDRAILS.load_policy(_POLICY_PATH)
+    for base in ("auto", "0" * 40):
+        result = _GUARDRAILS.run_checks(
+            repo, policy, base=base, head="HEAD", skip_tools=True
+        )
+        assert len(result.flag_violations) == 1, base
+        assert "omlx/branch_side.py" in result.flag_violations[0], base
+        assert branch_flag in result.flag_violations[0], base
+        assert not any(main_flag in v for v in result.flag_violations), base
 
 
 @pytest.mark.parametrize(

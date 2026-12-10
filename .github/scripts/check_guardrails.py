@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import importlib.util
 import io
 import json
 import re
@@ -125,44 +126,87 @@ def _git_ref_exists(repo_root: Path, ref: str) -> bool:
     return proc.returncode == 0
 
 
+def _rev_parse(repo_root: Path, ref: str) -> str | None:
+    proc = _run_git(
+        repo_root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", check=False
+    )
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.strip() or None
+
+
+def _parents(repo_root: Path, ref: str) -> list[str]:
+    proc = _run_git(repo_root, "rev-list", "--parents", "-n", "1", ref, check=False)
+    if proc.returncode != 0:
+        return []
+    parts = proc.stdout.split()
+    return parts[1:] if parts else []
+
+
+def _is_ancestor(repo_root: Path, ancestor: str, descendant: str) -> bool:
+    proc = _run_git(
+        repo_root, "merge-base", "--is-ancestor", ancestor, descendant, check=False
+    )
+    return proc.returncode == 0
+
+
+def _branch_base(repo_root: Path, target: str) -> str | None:
+    """Merge-base of target with main/origin/main, skipping the target itself."""
+    target_sha = _rev_parse(repo_root, target)
+    for candidate in ("main", "origin/main"):
+        candidate_sha = _rev_parse(repo_root, candidate)
+        if candidate_sha is None or candidate_sha == target_sha:
+            continue
+        mb = _run_git(repo_root, "merge-base", candidate, target, check=False)
+        if mb.returncode == 0 and mb.stdout.strip():
+            return mb.stdout.strip()
+    return None
+
+
 def _resolve_base_ref(
     repo_root: Path, base: str | None, head: str | None
 ) -> tuple[str | None, bool]:
     """Return (resolved_base_commit, include_working_tree)."""
-    if base and base != "auto":
-        if base == _ZERO_SHA:
-            if _git_ref_exists(repo_root, "HEAD~1"):
-                return "HEAD~1", head is None
-            return None, head is None
+    target = head or "HEAD"
+    include_working_tree = head is None
+
+    if base and base != "auto" and base != _ZERO_SHA:
         if not _git_ref_exists(repo_root, base):
             raise RuntimeError(f"Base ref not found in git history: {base}")
-        if head:
-            mb = _run_git(repo_root, "merge-base", base, head, check=False)
-            if mb.returncode == 0 and mb.stdout.strip():
-                return mb.stdout.strip(), False
-            return base, False
-        mb = _run_git(repo_root, "merge-base", base, "HEAD", check=False)
-        if mb.returncode == 0 and mb.stdout.strip():
-            return mb.stdout.strip(), True
-        return base, True
+        mb = _run_git(repo_root, "merge-base", base, target, check=False)
+        if mb.returncode != 0 or not mb.stdout.strip():
+            return base, include_working_tree
+        resolved = mb.stdout.strip()
+        if len(_parents(repo_root, target)) >= 2:
+            # Tree-diffing a merge commit against a stale ancestor base
+            # sweeps in every change merged in from the base branch.
+            # Advance to the base-branch merge-base when one was merged in.
+            advanced = _branch_base(repo_root, target)
+            if (
+                advanced is not None
+                and advanced != resolved
+                and _is_ancestor(repo_root, resolved, advanced)
+            ):
+                resolved = advanced
+        return resolved, include_working_tree
 
-    if head is not None:
-        if _git_ref_exists(repo_root, "HEAD~1"):
-            return "HEAD~1", False
-        return None, False
+    if include_working_tree:
+        branch = _run_git(
+            repo_root, "rev-parse", "--abbrev-ref", "HEAD", check=False
+        ).stdout.strip()
+        if branch == "main":
+            return "HEAD", True
 
-    branch = _run_git(
-        repo_root, "rev-parse", "--abbrev-ref", "HEAD", check=False
-    ).stdout.strip()
-    if branch and branch != "main":
-        for candidate in ("main", "origin/main"):
-            if _git_ref_exists(repo_root, candidate):
-                mb = _run_git(repo_root, "merge-base", candidate, "HEAD", check=False)
-                if mb.returncode == 0 and mb.stdout.strip():
-                    return mb.stdout.strip(), True
-    if _git_ref_exists(repo_root, "HEAD"):
+    branch_base = _branch_base(repo_root, target)
+    if branch_base is not None:
+        return branch_base, include_working_tree
+
+    if include_working_tree and _git_ref_exists(repo_root, "HEAD"):
         return "HEAD", True
-    return None, True
+    parents = _parents(repo_root, target)
+    if parents:
+        return parents[0], include_working_tree
+    return None, include_working_tree
 
 
 def _normalize_status(code: str) -> str:
@@ -339,6 +383,14 @@ def _check_ratchets(
     return suppression_violations, flag_violations
 
 
+def _tool_argv(name: str) -> list[str] | None:
+    if shutil.which(name) is not None:
+        return [name]
+    if importlib.util.find_spec(name) is not None:
+        return [sys.executable, "-m", name]
+    return None
+
+
 def _check_ruff(repo_root: Path, diff_data: DiffData) -> list[str]:
     py_files = sorted(
         rel
@@ -347,12 +399,13 @@ def _check_ruff(repo_root: Path, diff_data: DiffData) -> list[str]:
     )
     if not py_files:
         return []
-    if shutil.which("ruff") is None:
+    tool = _tool_argv("ruff")
+    if tool is None:
         return ["ruff is not installed; install dev tools with `pip install ruff mypy`"]
 
     proc = subprocess.run(
         [
-            "ruff",
+            *tool,
             "check",
             "--output-format",
             "json",
@@ -397,12 +450,13 @@ def _check_mypy(repo_root: Path, diff_data: DiffData) -> list[str]:
     )
     if not py_files:
         return []
-    if shutil.which("mypy") is None:
+    tool = _tool_argv("mypy")
+    if tool is None:
         return ["mypy is not installed; install dev tools with `pip install ruff mypy`"]
 
     proc = subprocess.run(
         [
-            "mypy",
+            *tool,
             "--follow-imports=silent",
             "--show-error-codes",
             "--no-error-summary",
