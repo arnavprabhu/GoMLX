@@ -121,45 +121,75 @@ class BaseBenchmark(ABC):
         """Extract multiple choice answer from response.
 
         Strategy:
-        1. Look for explicit "answer is X" / "answer: X" patterns (last match)
-        2. Fall back to last valid letter in response
-        3. Case-insensitive
-
-        A letter written straight against Chinese, Japanese or Korean text
-        ("答案是B", "정답은 B입니다") is used only when nothing else matched.
+        1. LaTeX ``\\boxed{...}`` (last match)
+        2. Explicit "answer is X" / "answer: X" cues including markdown (last match)
+        3. Leading standalone or labeled letter (e.g. "B.", "(B)", "**B**:")
+        4. Uppercase word-boundary matches on original casing (last match)
+        5. Case-insensitive word-boundary fallback (last match)
+        6. First-character fallback
+        7. CJK-adjacent ASCII-boundary fallback (uppercase first, then case-insensitive)
         """
-        response_upper = response.strip().upper()
-        pattern_letters = "".join(valid_letters)
+        text = response.strip()
+        if not text or not valid_letters:
+            return ""
+        valid_upper = [letter.upper() for letter in valid_letters]
+        pattern_letters = "".join(valid_upper)
 
-        # 1. Look for "answer is X", "answer: X", "answer X" patterns — use LAST match
-        # response_upper is upper-cased, so the lower-case cue needs IGNORECASE.
+        # 1. LaTeX \boxed{X} / \boxed{\text{X}} / \boxed{(X)} — use LAST match.
+        boxed_matches = re.findall(
+            r"\\boxed\{\s*(?:\\text(?:bf|rm)?\{\s*)?\(?(["
+            + pattern_letters
+            + r"])\)?\.?\s*\}?\s*\}",
+            text,
+            re.IGNORECASE,
+        )
+        if boxed_matches:
+            return boxed_matches[-1].upper()
+
+        # 2. Explicit "answer is X" / "answer: X" cues, including markdown bold/code.
         answer_patterns = re.findall(
-            r"(?:answer\s*(?:is|:)\s*)([" + pattern_letters + r"])\b",
-            response_upper,
+            r"(?:answer\s*[*_`]*\s*(?:is|:)\s*[*_`]*\s*[*_`(\[]*)(["
+            + pattern_letters
+            + r"])\b",
+            text,
             re.IGNORECASE,
         )
         if answer_patterns:
-            return answer_patterns[-1]
+            return answer_patterns[-1].upper()
 
-        # 2. Fall back to last valid letter with word boundary
-        all_matches = re.findall(
-            r"\b([" + pattern_letters + r"])\b",
-            response_upper,
+        # 3. Leading standalone or labeled letter (e.g. "B", "B.", "(B)", "**C**:").
+        leading_match = re.match(
+            r"^\s*[*_`(\[]*([" + pattern_letters + r"])[*_`)\]]*(?:\s*$|\s*[.):\n])",
+            text,
+            re.IGNORECASE,
         )
+        if leading_match:
+            return leading_match.group(1).upper()
+
+        # 4. Uppercase word-boundary matches before case-insensitive fallback so
+        # lowercase articles like "a" do not shadow an uppercase choice letter.
+        upper_matches = re.findall(r"\b([" + pattern_letters + r"])\b", text)
+        if upper_matches:
+            return upper_matches[-1]
+
+        # 5. Case-insensitive word-boundary fallback.
+        response_upper = text.upper()
+        all_matches = re.findall(r"\b([" + pattern_letters + r"])\b", response_upper)
         if all_matches:
             return all_matches[-1]
 
-        # 3. Check first character
-        if response.strip() and response.strip()[0].upper() in valid_letters:
-            return response.strip()[0].upper()
+        # 6. First-character fallback.
+        if text[0].upper() in valid_upper:
+            return text[0].upper()
 
-        # 4. \b treats Han, kana and Hangul as word characters, so step 2 never
-        # sees the letter in "答案是B", "正解はBです" or "정답은 B입니다".
+        # 7. \b treats Han, kana and Hangul as word characters, so steps 4-5 never
+        # see the letter in "答案是B", "正解はBです" or "정답은 B입니다".
         # re.ASCII limits word characters to ASCII letters, digits and _.
+        ascii_upper = re.findall(r"\b([" + pattern_letters + r"])\b", text, re.ASCII)
+        if ascii_upper:
+            return ascii_upper[-1]
         ascii_matches = re.findall(
-            r"\b([" + pattern_letters + r"])\b",
-            response_upper,
-            re.ASCII,
+            r"\b([" + pattern_letters + r"])\b", response_upper, re.ASCII
         )
         if ascii_matches:
             return ascii_matches[-1]

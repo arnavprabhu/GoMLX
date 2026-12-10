@@ -3416,6 +3416,52 @@ class TestOQImatrixCollector:
         assert stats["p05_count"] >= 16
         assert _imatrix_expert_coverage_sufficient(stats) is True
 
+    def test_imatrix_coverage_stalled_detects_unchanged_zero_experts(self):
+        from omlx.oq import _imatrix_coverage_stalled
+
+        round1 = {"coverage": {"has_expert_counts": True, "zero_count_experts": 4}}
+        round2_progress = {"coverage": {"has_expert_counts": True, "zero_count_experts": 2}}
+        round3_stalled = {"coverage": {"has_expert_counts": True, "zero_count_experts": 2}}
+        round_done = {"coverage": {"has_expert_counts": True, "zero_count_experts": 0}}
+
+        assert _imatrix_coverage_stalled([]) is False
+        assert _imatrix_coverage_stalled([round1]) is False
+        assert _imatrix_coverage_stalled([round1, round2_progress]) is False
+        assert _imatrix_coverage_stalled([round1, round2_progress, round3_stalled]) is True
+        assert _imatrix_coverage_stalled([round3_stalled, round_done]) is False
+
+    def test_stream_quantize_preserves_bf16_for_hy_v4_engram_table(self):
+        from omlx.oq import _stream_quantize_tensors
+
+        class _Writer:
+            def __init__(self):
+                self.data = {}
+
+            def maybe_flush(self):
+                pass
+
+        config = {"model_type": "hy_v4_flash"}
+        engram_name = "model.layers.0.engram_layer.multi_head_embedding.embedding.weight"
+        linear_name = "model.layers.0.self_attn.q_proj.weight"
+        weights = {
+            engram_name: mx.ones((32, 96), dtype=mx.bfloat16),
+            linear_name: mx.ones((64, 64), dtype=mx.bfloat16),
+        }
+        writer = _Writer()
+        _stream_quantize_tensors(
+            weights,
+            writer,
+            config,
+            target_dtype=mx.float16,
+            cast_predicate=None,
+            base_spec=(4, 32, "affine"),
+            get_spec=lambda name, shape: (4, 32, "affine"),
+        )
+        engram_base = "model.layers.0.engram_layer.multi_head_embedding.embedding"
+        assert writer.data[f"{engram_base}.scales"].dtype == mx.bfloat16
+        assert writer.data[f"{engram_base}.biases"].dtype == mx.bfloat16
+        assert writer.data["model.layers.0.self_attn.q_proj.scales"].dtype == mx.float16
+
     def test_expert_coverage_requires_counts_for_moe_config(self):
         dense_only = {
             "dense": OQImatrixEntry(

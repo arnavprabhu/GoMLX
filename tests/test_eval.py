@@ -70,6 +70,19 @@ class TestMMLU:
         assert self.bench.extract_answer("ANSWER IS D. A is incorrect.", {}) == "D"
         assert self.bench.extract_answer("the answer is a, not b", {}) == "A"
 
+    def test_extract_answer_boxed_and_markdown_cues(self):
+        assert self.bench.extract_answer(r"Therefore $\boxed{C}$.", {}) == "C"
+        assert self.bench.extract_answer(r"Wait \boxed{A}, actually \boxed{\text{D}}", {}) == "D"
+        assert self.bench.extract_answer("The answer is **B**.", {}) == "B"
+        assert self.bench.extract_answer("**Answer:** C (not A)", {}) == "C"
+        assert self.bench.extract_answer("Final Answer: **(D)**", {}) == "D"
+
+    def test_extract_answer_leading_letter_and_uppercase_precedence(self):
+        assert self.bench.extract_answer("B. Because A is a distractor.", {}) == "B"
+        assert self.bench.extract_answer("(C) Because D is wrong.", {}) == "C"
+        assert self.bench.extract_answer("**D**: Because a cat sat.", {}) == "D"
+        assert self.bench.extract_answer("Option B is a great choice.", {}) == "B"
+
     def test_check_answer_correct(self):
         assert self.bench.check_answer("A", {"answer": "A"}) is True
 

@@ -26,6 +26,7 @@ import sys
 import tempfile
 import threading
 import time as _time
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -5133,6 +5134,22 @@ def _imatrix_expert_coverage_sufficient(
     )
 
 
+def _imatrix_coverage_stalled(rounds: Sequence[Mapping[str, object]]) -> bool:
+    if len(rounds) < 2:
+        return False
+    prev = rounds[-2].get("coverage")
+    curr = rounds[-1].get("coverage")
+    if not isinstance(prev, Mapping) or not isinstance(curr, Mapping):
+        return False
+    if not prev.get("has_expert_counts") or not curr.get("has_expert_counts"):
+        return False
+    prev_zero = prev.get("zero_count_experts", 0)
+    curr_zero = curr.get("zero_count_experts", 0)
+    if not isinstance(prev_zero, int) or not isinstance(curr_zero, int):
+        return False
+    return curr_zero > 0 and curr_zero >= prev_zero
+
+
 def _lookup_imatrix_importance(
     imatrix: OQImatrixData | None,
     tensor_name: str,
@@ -5971,11 +5988,16 @@ def _stream_quantize_tensors(
             if _should_quantize_tensor(tensor_name, shape) and not ngram_exempt:
                 bits, gs, qmode = get_spec(tensor_name, shape)
                 if bits is not None and len(shape) >= 2 and shape[-1] % gs == 0:
+                    tensor_dtype = (
+                        mx.bfloat16
+                        if _is_hy_v4_engram_table(tensor_name, config)
+                        else target_dtype
+                    )
                     if (
                         mx.issubdtype(w_mx.dtype, mx.floating)
-                        and w_mx.dtype != target_dtype
+                        and w_mx.dtype != tensor_dtype
                     ):
-                        w_mx = w_mx.astype(target_dtype)
+                        w_mx = w_mx.astype(tensor_dtype)
                     importance = None
                     if imatrix_data is not None and qmode == "affine":
                         importance = _lookup_imatrix_importance(
@@ -8230,7 +8252,7 @@ def _record_imatrix_round(
     rounds: list[dict[str, Any]],
     log_prefix: str,
     round_label: str | None = None,
-) -> tuple[dict[str, Any], bool, bool]:
+) -> tuple[dict[str, object], bool, bool, bool]:
     coverage, cov_ok, col_ok = _imatrix_round_status(
         collector.entries, processed_samples, num_samples, require_expert_counts
     )
@@ -8240,6 +8262,8 @@ def _record_imatrix_round(
         "collection_sufficient": col_ok,
         "coverage": coverage,
     })
+    stalled = _imatrix_coverage_stalled(rounds)
+    rounds[-1]["stalled"] = stalled
     if round_label is not None:
         logger.info(
             "%s: %s, %d/%d samples, zero experts=%d, p05=%.1f, sufficient=%s",
@@ -8247,7 +8271,15 @@ def _record_imatrix_round(
             int(coverage.get("zero_count_experts", 0)),
             float(coverage.get("p05_count", 0.0)), col_ok,
         )
-    return coverage, cov_ok, col_ok
+    if stalled:
+        logger.info(
+            "%s: expert coverage stalled at %d/%d samples (zero experts=%d); stopping adaptive calibration",
+            log_prefix,
+            processed_samples,
+            max_samples,
+            int(coverage.get("zero_count_experts", 0)),
+        )
+    return coverage, cov_ok, col_ok, stalled
 
 
 def _check_stream_active_memory(stage: str, layer_idx: int) -> int:
@@ -8423,11 +8455,18 @@ def _collect_imatrix_from_model(
 
             if int(processed_samples) == 0:
                 break
-            coverage, coverage_sufficient, collection_sufficient = _record_imatrix_round(
-                collector, processed_samples, max_samples, num_samples,
-                require_expert_counts, rounds, "oQe imatrix",
+            coverage, coverage_sufficient, collection_sufficient, stalled = (
+                _record_imatrix_round(
+                    collector,
+                    processed_samples,
+                    max_samples,
+                    num_samples,
+                    require_expert_counts,
+                    rounds,
+                    "oQe imatrix",
+                )
             )
-            if collection_sufficient:
+            if collection_sufficient or stalled:
                 break
             mx.synchronize()
             mx.clear_cache()
@@ -9513,11 +9552,19 @@ def _collect_imatrix_streaming(
         processed_samples = round_stop
         micro_batches += len(ranges)
         round_index += 1
-        coverage, coverage_sufficient, collection_sufficient = _record_imatrix_round(
-            collector, processed_samples, max_samples, num_samples,
-            require_expert_counts, rounds, "oQe imatrix streaming", f"round {round_index} done",
+        coverage, coverage_sufficient, collection_sufficient, stalled = (
+            _record_imatrix_round(
+                collector,
+                processed_samples,
+                max_samples,
+                num_samples,
+                require_expert_counts,
+                rounds,
+                "oQe imatrix streaming",
+                f"round {round_index} done",
+            )
         )
-        if collection_sufficient:
+        if collection_sufficient or stalled:
             break
 
     _warn_missing_expert_counts("oQe imatrix streaming", require_expert_counts, coverage)

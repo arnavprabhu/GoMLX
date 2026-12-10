@@ -86,7 +86,9 @@ def test_oqh_quantize_dequantize_and_pack_sym_weights_invariants(
     if bits == 4 and mx.metal.is_available():
         gram = mx.eye(in_dim, dtype=mx.float32)[None]
         signs = mx.ones((in_dim,), dtype=mx.float32)
-        q_packed, rscale, before, after = quantize(w, gram, bits=bits, signs=signs, block=128)
+        q_packed, rscale, before, after = quantize(
+            w, gram, bits=bits, signs=signs, block=128
+        )
         assert after <= before + 1e-4
         recon = dequantize(q_packed, rscale, bits=bits, signs=signs, block=128)
         mx.eval(recon)
@@ -98,11 +100,15 @@ def test_oqh_quantize_dequantize_and_pack_sym_weights_invariants(
 
     # universal_quant_predicate skips MoE router, vision, audio, and SSM dt_bias tensors
     assert (
-        universal_quant_predicate("model.layers.0.mlp.gate", object(), {"num_experts": 8}, oq_level=oq_level)
+        universal_quant_predicate(
+            "model.layers.0.mlp.gate", object(), {"num_experts": 8}, oq_level=oq_level
+        )
         is False
     )
     assert (
-        universal_quant_predicate("vision_tower.encoder.layers.0.fc1", object(), {}, oq_level=oq_level)
+        universal_quant_predicate(
+            "vision_tower.encoder.layers.0.fc1", object(), {}, oq_level=oq_level
+        )
         is False
     )
     # validate_gemma4_assistant_pair accepts matching hidden_size and rejects mismatch
@@ -114,7 +120,9 @@ def test_oqh_quantize_dequantize_and_pack_sym_weights_invariants(
     }
     validate_gemma4_assistant_pair(base_cfg, asst_cfg)
     try:
-        validate_gemma4_assistant_pair(base_cfg, {**asst_cfg, "backbone_hidden_size": 999})
+        validate_gemma4_assistant_pair(
+            base_cfg, {**asst_cfg, "backbone_hidden_size": 999}
+        )
         raise AssertionError("Expected ValueError on mismatched backbone_hidden_size")
     except ValueError:
         pass
@@ -148,10 +156,14 @@ def test_sym_fwht_involution_and_sym_block_linear_row_exactness(
     x = mx.random.normal((m, k), dtype=mx.bfloat16) * 0.25
     fwht_twice = fast.sym_fwht_128(fast.sym_fwht_128(x))
     mx.eval(x, fwht_twice)
-    inv_diff = float(mx.max(mx.abs(x.astype(mx.float32) - fwht_twice.astype(mx.float32))).item())
+    inv_diff = float(
+        mx.max(mx.abs(x.astype(mx.float32) - fwht_twice.astype(mx.float32))).item()
+    )
     assert inv_diff < 0.05
 
-    layer = SymBlockLinear(k, n, bits=bits, hadamard=True, dtype=mx.bfloat16, a8_min_tokens=16)
+    layer = SymBlockLinear(
+        k, n, bits=bits, hadamard=True, dtype=mx.bfloat16, a8_min_tokens=16
+    )
     w = mx.random.normal((n, k), dtype=mx.bfloat16) * 0.1
     packed, scales = pack_sym_weights(w, bits=bits, hadamard=True, mse_clip=True)
     layer.weight = packed
@@ -166,8 +178,10 @@ def test_sym_fwht_involution_and_sym_block_linear_row_exactness(
     assert bool(mx.all(mx.isfinite(y_serial)).item())
 
     diff = y_batch.astype(mx.float32) - y_serial.astype(mx.float32)
-    ref_rms = mx.maximum(mx.sqrt(mx.mean(y_serial.astype(mx.float32) ** 2)), mx.array(1e-6))
-    rel_rmse = float((mx.sqrt(mx.mean(diff ** 2)) / ref_rms).item())
+    ref_rms = mx.maximum(
+        mx.sqrt(mx.mean(y_serial.astype(mx.float32) ** 2)), mx.array(1e-6)
+    )
+    rel_rmse = float((mx.sqrt(mx.mean(diff**2)) / ref_rms).item())
     if m < layer.a8_min_tokens:
         max_abs = float(mx.max(mx.abs(diff)).item())
         assert max_abs < 0.05
@@ -225,16 +239,25 @@ def test_sym_switch_linear_rmsnorm_and_hessian_monotonicity(
     rot, plain = fast.sym_rmsnorm_fwht_128(x2d, nw, 1e-6)
     ref_rot = fast.sym_fwht_128(mx.fast.rms_norm(x2d, nw, 1e-6))
     mx.eval(rot, plain, ref_rot)
-    assert float(mx.max(mx.abs(rot.astype(mx.float32) - ref_rot.astype(mx.float32)))) < 0.04
+    assert (
+        float(mx.max(mx.abs(rot.astype(mx.float32) - ref_rot.astype(mx.float32))))
+        < 0.04
+    )
 
     # Hessian coordinate descent never worsens quadratic error
     w0 = mx.random.normal((n, k), dtype=mx.bfloat16) * 0.05
-    H = compute_block_hessian(mx.random.normal((16, k), dtype=mx.bfloat16), hadamard=True)
+    H = compute_block_hessian(
+        mx.random.normal((16, k), dtype=mx.bfloat16), hadamard=True
+    )
     p0, s0 = pack_sym_weights(w0, bits=bits, hadamard=True, mse_clip=False)
     p1, s1 = pack_sym_weights(w0, bits=bits, hadamard=True, mse_clip=False, hessian=H)
     w_rot = fast.sym_fwht_128(w0).astype(mx.float32).reshape(n, k // 128, 128)
-    e0 = w_rot - fast.sym_dequant(p0, s0, bits).astype(mx.float32).reshape(n, k // 128, 128)
-    e1 = w_rot - fast.sym_dequant(p1, s1, bits).astype(mx.float32).reshape(n, k // 128, 128)
+    e0 = w_rot - fast.sym_dequant(p0, s0, bits).astype(mx.float32).reshape(
+        n, k // 128, 128
+    )
+    e1 = w_rot - fast.sym_dequant(p1, s1, bits).astype(mx.float32).reshape(
+        n, k // 128, 128
+    )
     obj0 = sum(float(mx.sum(e0[:, g] * (e0[:, g] @ H[g]))) for g in range(k // 128))
     obj1 = sum(float(mx.sum(e1[:, g] * (e1[:, g] @ H[g]))) for g in range(k // 128))
     assert obj1 <= obj0 + 1e-4
@@ -268,7 +291,8 @@ def test_oq_imatrix_additivity_and_tracked_tensor_algebra(
     )
     entry_split = OQImatrixEntry(
         in_sum2=(xa * xa).sum(axis=0) + (xb * xb).sum(axis=0),
-        counts=np.full((dim,), rows_a, dtype=np.int64) + np.full((dim,), rows_b, dtype=np.int64),
+        counts=np.full((dim,), rows_a, dtype=np.int64)
+        + np.full((dim,), rows_b, dtype=np.int64),
     )
     assert np.allclose(entry_full.in_sum2, entry_split.in_sum2, rtol=1e-5, atol=1e-5)
     assert np.array_equal(entry_full.counts, entry_split.counts)
@@ -322,7 +346,9 @@ def test_qwen4_exp_text_only_sanitizer_and_model_type_invariants(
 
     fake_vlm_module = SimpleNamespace(ModelConfig=_FakeModelConfig, Model=_FakeModel)
 
-    def _fake_vlm_get_model_and_args(cfg: dict[str, object]) -> tuple[SimpleNamespace, dict[str, object]]:
+    def _fake_vlm_get_model_and_args(
+        cfg: dict[str, object],
+    ) -> tuple[SimpleNamespace, dict[str, object]]:
         called_vlm.append(cfg)
         return fake_vlm_module, cfg
 
@@ -330,8 +356,13 @@ def test_qwen4_exp_text_only_sanitizer_and_model_type_invariants(
         raise AssertionError("Qwen4-Exp must not fall back to mlx-lm sanitizer")
 
     with (
-        patch("omlx.patches.mlx_vlm_qwen4_exp_compat.apply_mlx_vlm_qwen4_exp_compat_patch", return_value=True),
-        patch("mlx_vlm.utils.get_model_and_args", side_effect=_fake_vlm_get_model_and_args),
+        patch(
+            "omlx.patches.mlx_vlm_qwen4_exp_compat.apply_mlx_vlm_qwen4_exp_compat_patch",
+            return_value=True,
+        ),
+        patch(
+            "mlx_vlm.utils.get_model_and_args", side_effect=_fake_vlm_get_model_and_args
+        ),
         patch("mlx_lm.utils._get_classes", side_effect=_forbid_mlx_lm),
     ):
         sanitizer = oq._build_model_sanitizer(config, text_only=text_only)
@@ -412,7 +443,9 @@ def test_qwen4_exp_imatrix_signature_and_final_mixer_capture_invariants(
 
     stats = {"tensors": 0, "kept": 0, "before": 0.0, "after": 0.0, "quantized": 0}
     with patch.object(oq, "_refine_captured", side_effect=_record_refine):
-        oq._refine_head(root, root.language_model.model.layers, [hidden], _MixerOnlyWriter(), stats)
+        oq._refine_head(
+            root, root.language_model.model.layers, [hidden], _MixerOnlyWriter(), stats
+        )
     assert captured_modules == [{mixer_key}]
 
 
@@ -423,7 +456,13 @@ def test_qwen4_exp_imatrix_signature_and_final_mixer_capture_invariants(
 
 @given(
     strings=st.lists(
-        st.text(alphabet=st.characters(whitelist_categories=("Lu", "Ll", "Nd"), max_codepoint=127), min_size=1, max_size=12),
+        st.text(
+            alphabet=st.characters(
+                whitelist_categories=("Lu", "Ll", "Nd"), max_codepoint=127
+            ),
+            min_size=1,
+            max_size=12,
+        ),
         min_size=1,
         max_size=8,
     ),
@@ -580,15 +619,26 @@ def test_sym_gather_qmm_nax_and_rmsnorm_a8_universal_properties(
         assert plain.shape == plain_ref.shape
         assert qa.shape == qa_ref.shape
         assert sa.shape == sa_ref.shape
-        assert float(mx.max(mx.abs(plain.astype(mx.float32) - plain_ref.astype(mx.float32))).item()) < 0.05
+        assert (
+            float(
+                mx.max(
+                    mx.abs(plain.astype(mx.float32) - plain_ref.astype(mx.float32))
+                ).item()
+            )
+            < 0.05
+        )
         assert float(mx.min(sa).item()) >= 0.0
         assert bool(mx.all(mx.isfinite(sa)).item())
-        deq = qa.reshape(m_tok, K // 128, 128).astype(mx.float32) * sa[..., None].astype(mx.float32)
-        deq_ref = qa_ref.reshape(m_tok, K // 128, 128).astype(mx.float32) * sa_ref[..., None].astype(mx.float32)
+        deq = qa.reshape(m_tok, K // 128, 128).astype(mx.float32) * sa[
+            ..., None
+        ].astype(mx.float32)
+        deq_ref = qa_ref.reshape(m_tok, K // 128, 128).astype(mx.float32) * sa_ref[
+            ..., None
+        ].astype(mx.float32)
         a8_rel = float(
             (
                 mx.sqrt(mx.mean((deq - deq_ref) ** 2))
-                / mx.maximum(mx.sqrt(mx.mean(deq_ref ** 2)), mx.array(1e-6))
+                / mx.maximum(mx.sqrt(mx.mean(deq_ref**2)), mx.array(1e-6))
             ).item()
         )
         assert a8_rel < 0.03
@@ -903,7 +953,9 @@ def test_sym_rate_distortion_knapsack_universal_properties(
 
 @settings(max_examples=20, deadline=None)
 @given(
-    target_bpw=st.floats(min_value=2.0, max_value=6.5, allow_nan=False, allow_infinity=False),
+    target_bpw=st.floats(
+        min_value=2.0, max_value=6.5, allow_nan=False, allow_infinity=False
+    ),
     n_layers=st.integers(min_value=1, max_value=8),
     seed=st.integers(min_value=0, max_value=10_000),
 )
@@ -1208,3 +1260,44 @@ StreamingQuantizerStateMachine.TestCase.settings = settings(
     deadline=None,
 )
 TestStreamingQuantizerStateMachine = StreamingQuantizerStateMachine.TestCase
+
+
+@settings(max_examples=40)
+@given(
+    zero_counts=st.lists(
+        st.integers(min_value=0, max_value=256), min_size=0, max_size=8
+    ),
+    has_prev_counts=st.booleans(),
+    has_curr_counts=st.booleans(),
+)
+def test_imatrix_coverage_stalled_monotonicity_invariants(
+    zero_counts: list[int],
+    has_prev_counts: bool,
+    has_curr_counts: bool,
+) -> None:
+    """_imatrix_coverage_stalled triggers iff >=2 counted rounds show non-decreasing >0 zero experts."""
+    rounds: list[dict[str, object]] = []
+    for idx, zero_count in enumerate(zero_counts):
+        has_counts = True
+        if len(zero_counts) >= 2 and idx == len(zero_counts) - 2:
+            has_counts = has_prev_counts
+        elif len(zero_counts) >= 1 and idx == len(zero_counts) - 1:
+            has_counts = has_curr_counts
+        rounds.append(
+            {
+                "processed_samples": (idx + 1) * 32,
+                "coverage": {
+                    "has_expert_counts": has_counts,
+                    "zero_count_experts": zero_count,
+                },
+            }
+        )
+
+    expected = (
+        len(zero_counts) >= 2
+        and has_prev_counts
+        and has_curr_counts
+        and zero_counts[-1] > 0
+        and zero_counts[-1] >= zero_counts[-2]
+    )
+    assert oq._imatrix_coverage_stalled(rounds) is expected
