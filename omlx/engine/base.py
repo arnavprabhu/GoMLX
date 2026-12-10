@@ -4,7 +4,6 @@ Base engine interface for oMLX inference.
 """
 
 import asyncio
-import copy
 import functools
 import hashlib
 import logging

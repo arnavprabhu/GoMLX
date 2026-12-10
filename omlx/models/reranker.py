@@ -190,7 +190,6 @@ class MLXRerankerModel:
     def _load_xlm_roberta(self) -> Tuple[Any, Any]:
         """Load XLMRoberta model using omlx native implementation."""
         import mlx.core as mx
-        from mlx.utils import tree_unflatten
         from transformers import AutoTokenizer
 
         from .xlm_roberta import Model, ModelArgs
