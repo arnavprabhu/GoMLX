@@ -274,6 +274,7 @@
 
             // Models
             models: [],
+            modelActionErrors: {},
             loadingModels: false,
             reloading: false,
             // Sort state persists across refreshes/restarts via localStorage.
@@ -1881,22 +1882,99 @@
                 }
             },
 
+            modelActionError(modelId) {
+                return (modelId && this.modelActionErrors[modelId]) || null;
+            },
+
+            setModelActionError(modelId, action, message) {
+                if (!modelId) return;
+                this.modelActionErrors = {
+                    ...this.modelActionErrors,
+                    [modelId]: { action, message: String(message || '') },
+                };
+            },
+
+            clearModelActionError(modelId) {
+                if (!modelId || !this.modelActionErrors[modelId]) return;
+                const next = { ...this.modelActionErrors };
+                delete next[modelId];
+                this.modelActionErrors = next;
+            },
+
+            async retryModelAction(modelId) {
+                const err = this.modelActionError(modelId);
+                this.clearModelActionError(modelId);
+                if (err && err.action === 'unload') {
+                    return this.unloadModel(modelId);
+                }
+                return this.loadModel(modelId);
+            },
+
+            symBlockBadgeLabel(symBlock) {
+                if (!symBlock || typeof symBlock !== 'object') return '';
+                const prefix = window.t('models.sym_block.badge_prefix');
+                const rawPreset = typeof symBlock.preset === 'string' ? symBlock.preset.trim() : '';
+                if (!rawPreset) return prefix;
+                const formatted = /^w\d+s$/i.test(rawPreset) ? rawPreset.toUpperCase() : rawPreset;
+                return `${prefix} ${formatted}`;
+            },
+
+            symBlockHadamardLabel(symBlock) {
+                if (!symBlock || typeof symBlock !== 'object' || !symBlock.hadamard) return '';
+                const gs = Number.isInteger(symBlock.group_size) && symBlock.group_size > 0 ? symBlock.group_size : 128;
+                return `FWHT-${gs}`;
+            },
+
+            symBlockTooltip(symBlock) {
+                if (!symBlock || typeof symBlock !== 'object') return '';
+                const gs = Number.isInteger(symBlock.group_size) && symBlock.group_size > 0 ? symBlock.group_size : 128;
+                const rawPreset = typeof symBlock.preset === 'string' ? symBlock.preset.trim() : '';
+                const preset = rawPreset ? (/^w\d+s$/i.test(rawPreset) ? rawPreset.toUpperCase() : rawPreset) : '';
+                const header = preset
+                    ? `${window.t('models.sym_block.tooltip_prefix')} ${preset}`
+                    : window.t('models.sym_block.tooltip_prefix');
+                const parts = [header];
+                if (symBlock.hadamard) parts.push(`FWHT-${gs}`);
+                parts.push(`GS=${gs}`);
+                parts.push(window.t('models.sym_block.nax_prefill'));
+                return parts.join(' · ');
+            },
+
             async loadModel(modelId) {
+                this.clearModelActionError(modelId);
                 const model = this.models.find(m => m.id === modelId);
                 if (model) model.is_loading = true;
                 const res = await this._apiJson(`/admin/api/models/${encodeURIComponent(modelId)}/load`, {
-                    method: 'POST', fallbackErrorKey: 'js.error.load_model_failed', alertError: true,
+                    method: 'POST', fallbackErrorKey: 'js.error.load_model_failed', formatError: true,
                 });
+                if (!res.ok && !res.redirected) {
+                    if (model) model.is_loading = false;
+                    this.setModelActionError(
+                        modelId,
+                        'load',
+                        res.errorMessage || window.t('js.error.load_model_failed'),
+                    );
+                } else if (res.ok) {
+                    this.clearModelActionError(modelId);
+                }
                 if (!res.redirected) await this.loadModels();
             },
 
             async unloadModel(modelId) {
+                this.clearModelActionError(modelId);
                 const res = await this._apiJson(`/admin/api/models/${encodeURIComponent(modelId)}/unload`, {
-                    method: 'POST', fallbackErrorKey: 'js.error.unload_model_failed', alertError: true,
+                    method: 'POST', fallbackErrorKey: 'js.error.unload_model_failed', formatError: true,
                 });
                 if (res.ok) {
+                    this.clearModelActionError(modelId);
                     const model = this.models.find(m => m.id === modelId);
                     if (model && res.data.status === 'ok') model.loaded = false;
+                } else if (!res.redirected) {
+                    this.setModelActionError(
+                        modelId,
+                        'unload',
+                        res.errorMessage || window.t('js.error.unload_model_failed'),
+                    );
                 }
                 if (!res.redirected) await this.loadModels();
             },
@@ -2675,18 +2753,23 @@
                         return { ok: false, redirected: true, data: {} };
                     }
                     const data = typeof r.json === 'function' ? await r.json().catch(() => ({})) : {};
+                    let errorMessage = '';
                     if (!r.ok && !ignoreStatuses.includes(r.status)) {
                         const raw = formatError ? this.formatApiError(data.detail) : data.detail;
-                        const msg = raw || (fallbackErrorKey ? window.t(fallbackErrorKey) : `HTTP ${r.status}`);
-                        if (errorField) this[errorField] = msg;
-                        if (alertError) window.omlxToast?.('error', msg);
+                        errorMessage = raw || (fallbackErrorKey ? window.t(fallbackErrorKey) : `HTTP ${r.status}`);
+                        if (errorField) this[errorField] = errorMessage;
+                        if (alertError) window.omlxToast?.('error', errorMessage);
                     }
-                    return { ok: r.ok, status: r.status, data };
+                    return { ok: r.ok, status: r.status, data, ...(errorMessage ? { errorMessage } : {}) };
                 } catch (e) {
-                    const msg = fallbackErrorKey ? window.t(fallbackErrorKey).replace('{message}', e.message || String(e)) : String(e);
+                    const detail = e && e.message ? e.message : String(e);
+                    const fallback = fallbackErrorKey ? window.t(fallbackErrorKey) : '';
+                    const msg = fallback
+                        ? (fallback.includes('{message}') ? fallback.replace('{message}', detail) : (detail ? `${fallback}: ${detail}` : fallback))
+                        : detail;
                     if (errorField) this[errorField] = msg;
                     if (alertError) window.omlxToast?.('error', fallbackErrorKey ? window.t(fallbackErrorKey) : msg);
-                    return { ok: false, error: e, data: {} };
+                    return { ok: false, error: e, errorMessage: msg, data: {} };
                 }
             },
 
@@ -7695,6 +7778,12 @@
                             aVal = a.size || 0;
                             bVal = b.size || 0;
                             break;
+                        case 'status': {
+                            const rank = s => (s === 'loaded' ? 2 : s === 'loading' ? 1 : s === 'unloaded' ? 0 : -1);
+                            aVal = rank(this.managerModelStatus(a.name));
+                            bVal = rank(this.managerModelStatus(b.name));
+                            break;
+                        }
                         default:
                             return 0;
                     }

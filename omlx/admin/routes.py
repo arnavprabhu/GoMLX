@@ -3087,6 +3087,7 @@ async def list_models(is_admin: bool = Depends(require_admin)):
             "source_repo_id": model_info.get("source_repo_id"),
             "model_format": model_info.get("model_format"),
             "source_path": model_info.get("source_path"),
+            "sym_block": model_info.get("sym_block"),
             "distributed": model_info.get("distributed", False),
             "cluster": model_info.get("cluster"),
             "last_access": model_info.get("last_access"),
@@ -7670,6 +7671,7 @@ def _build_active_models_data() -> dict:
                 "request_abort": request_abort,
                 "idle_seconds": idle_seconds,
                 "ttl_remaining_seconds": ttl_remaining_seconds,
+                "sym_block": model_info.get("sym_block"),
                 "cluster": (
                     {**model_info["cluster"], "live": cluster_live}
                     if model_info.get("cluster")

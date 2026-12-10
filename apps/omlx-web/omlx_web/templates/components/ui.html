@@ -43,7 +43,7 @@
 </button>
 {%- endmacro %}
 
-{% macro switch(expr, click_expr, disabled_expr='', active_class='bg-black', focus_ring='focus:ring-black', extra_cls='', aria_label='', aria_labelledby='', id_attr='', title_expr='') -%}
+{% macro switch(expr, click_expr, disabled_expr='', active_class='bg-black', focus_ring='', extra_cls='', aria_label='', aria_labelledby='', id_attr='', title_expr='') -%}
 <button type="button"
         {% if id_attr %}id="{{ id_attr }}"{% endif %}
         @click="{{ click_expr }}"
@@ -54,7 +54,7 @@
         {% if disabled_expr %}:class="[({{ expr }}) ? '{{ active_class }}' : 'bg-neutral-200', ({{ disabled_expr }}) ? 'opacity-40 cursor-not-allowed' : '']"{% else %}:class="({{ expr }}) ? '{{ active_class }}' : 'bg-neutral-200'"{% endif %}
         role="switch"
         :aria-checked="({{ expr }}) ? 'true' : 'false'"
-        class="relative w-11 h-6 rounded-full transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-offset-2 {{ focus_ring }} {{ extra_cls }}">
+        class="relative w-11 h-6 rounded-full transition-colors duration-300 {{ extra_cls }}">
     <span :class="({{ expr }}) ? 'translate-x-5' : 'translate-x-0'"
           class="block w-5 h-5 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"></span>
 </button>
@@ -186,6 +186,48 @@
     </div>
     {{ switch(expr, click_expr or (expr ~ ' = !' ~ expr), disabled_expr=disabled_expr, extra_cls=extra_cls, title_expr=title_expr, aria_label=aria_label, aria_labelledby='' if aria_label else lbl_id) }}
 </div>
+{%- endmacro %}
+
+{% macro sym_block_badge(sym_expr) -%}
+<template x-if="{{ sym_expr }}">
+    <span class="inline-flex items-center gap-1 flex-shrink-0">
+        <span class="badge bg-indigo-50 text-indigo-700 border-indigo-200 whitespace-nowrap"
+              @mouseenter="showTip($event.currentTarget, symBlockTooltip({{ sym_expr }}))"
+              @mouseleave="hideTip()"
+              @focus="showTip($event.currentTarget, symBlockTooltip({{ sym_expr }}))"
+              @blur="hideTip()"
+              :title="symBlockTooltip({{ sym_expr }})"
+              x-text="symBlockBadgeLabel({{ sym_expr }})"></span>
+        <span x-show="symBlockHadamardLabel({{ sym_expr }})" x-cloak
+              class="hidden md:inline-flex badge bg-neutral-100 text-neutral-600 border-neutral-200 whitespace-nowrap"
+              @mouseenter="showTip($event.currentTarget, symBlockTooltip({{ sym_expr }}))"
+              @mouseleave="hideTip()"
+              :title="symBlockTooltip({{ sym_expr }})"
+              x-text="symBlockHadamardLabel({{ sym_expr }})"></span>
+    </span>
+</template>
+{%- endmacro %}
+
+{% macro model_action_error(model_id_expr, wrapper_cls='mx-4 sm:mx-6 mb-3') -%}
+<template x-if="modelActionError({{ model_id_expr }})">
+    <div role="alert"
+         class="{{ wrapper_cls }} px-3.5 py-2 rounded-lg bg-red-50 border border-red-200 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 text-xs text-red-700">
+        <div class="flex items-center gap-2 min-w-0">
+            <svg aria-hidden="true" focusable="false" class="w-4 h-4 text-red-500 flex-shrink-0" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/></svg>
+            <span class="break-words" x-text="modelActionError({{ model_id_expr }})?.message"></span>
+        </div>
+        <div class="flex items-center gap-2 flex-shrink-0">
+            <button type="button"
+                    @click.stop="retryModelAction({{ model_id_expr }})"
+                    class="px-2.5 py-1 rounded-md bg-white border border-red-200 text-red-700 font-medium hover:bg-red-100 transition-colors"
+                    x-text="window.t('models.error.retry')"></button>
+            <button type="button"
+                    @click.stop="clearModelActionError({{ model_id_expr }})"
+                    class="px-2 py-1 rounded-md text-red-600 hover:text-red-800 hover:bg-red-100/60 font-medium transition-colors"
+                    x-text="window.t('models.error.dismiss')"></button>
+        </div>
+    </div>
+</template>
 {%- endmacro %}
 
 {#- Persistent live-region wrapper around an Alpine x-show status or error banner.

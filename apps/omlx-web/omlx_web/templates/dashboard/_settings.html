@@ -459,7 +459,7 @@
                                                    @blur="editingHotCache = false"
                                                    @keydown.enter="updateHotCacheFromInput($event.target.value); editingHotCache = false; $nextTick(() => $refs.hotCacheBtn?.focus())"
                                                    @keydown.escape="editingHotCache = false; $nextTick(() => $refs.hotCacheBtn?.focus())"
-                                                   class="w-12 px-1 text-sm text-right border border-neutral-900 rounded-lg focus:outline-none"
+                                                   class="w-12 px-1 text-sm text-right border border-neutral-900 rounded-lg"
                                                    min="0"
                                                    step="1"><span class="text-neutral-400 ml-1">GB)</span>
                                         </span>
@@ -502,7 +502,7 @@
                                                    @blur="editingCache = false"
                                                    @keydown.enter="updateCacheFromInput($event.target.value); editingCache = false; $nextTick(() => $refs.coldCacheBtn?.focus())"
                                                    @keydown.escape="editingCache = false; $nextTick(() => $refs.coldCacheBtn?.focus())"
-                                                   class="w-12 px-1 text-sm text-right border border-neutral-900 rounded-lg focus:outline-none"
+                                                   class="w-12 px-1 text-sm text-right border border-neutral-900 rounded-lg"
                                                    min="0"
                                                    step="1"><span class="text-neutral-400 ml-1" x-text="globalSettings.cache.ssd_cache_max_size === 'auto' ? 'GB' : 'GB)'"></span>
                                         </span>
@@ -883,7 +883,7 @@
                                     @click="restartServerStart()"
                                     :disabled="restartServer.status === 'restarting' || restartServer.status === 'waiting'"
                                     class="inline-flex items-center justify-center gap-2 px-6 py-3 bg-white text-neutral-700 text-sm font-semibold
-                                           border border-neutral-300 rounded-full hover:bg-neutral-50 focus:outline-none focus:ring-2
+                                           border border-neutral-300 rounded-full hover:bg-neutral-50 focus:ring-2
                                            focus:ring-neutral-300 focus:ring-offset-2 transition-all duration-200
                                            disabled:opacity-50 disabled:cursor-not-allowed">
                                 <i x-show="restartServer.status === 'restarting' || restartServer.status === 'waiting'" x-cloak
@@ -900,7 +900,7 @@
                                 @click="saveGlobalSettings"
                                 :disabled="saving || resettingGlobalSettings"
                                 class="px-8 py-3 bg-neutral-900 text-white text-sm font-semibold
-                                       rounded-full hover:bg-neutral-800 focus:outline-none focus:ring-2
+                                       rounded-full hover:bg-neutral-800 focus:ring-2
                                        focus:ring-neutral-900 focus:ring-offset-2 transition-all duration-200
                                        transform hover:scale-105 active:scale-95
                                        disabled:opacity-50 disabled:cursor-not-allowed disabled:transform-none"
@@ -1433,7 +1433,7 @@
                                                     @blur="hideTip()"
                                                     :aria-label="model.is_favorite ? window.t('settings.models.table.favorite_on_tooltip') : window.t('settings.models.table.favorite_off_tooltip')"
                                                     :class="model.is_favorite ? 'text-amber-400' : 'text-neutral-300 hover:text-neutral-600'"
-                                                    class="hidden sm:flex w-8 h-8 items-center justify-center flex-shrink-0 rounded-lg hover:bg-neutral-100 transition-colors focus:outline-none">
+                                                    class="hidden sm:flex w-8 h-8 items-center justify-center flex-shrink-0 rounded-lg hover:bg-neutral-100 transition-colors">
                                                     <svg aria-hidden="true" focusable="false" class="w-4 h-4" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" :fill="model.is_favorite ? 'currentColor' : 'none'" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
                                                 </button>
                                             </template>
@@ -1448,6 +1448,7 @@
                                             <span x-show="model.settings?.model_alias" x-cloak
                                                   class="badge bg-neutral-100 text-neutral-500 border-neutral-200 truncate max-w-[120px]"
                                                   x-text="model.settings?.model_alias"></span>
+                                            {{ ui.sym_block_badge('model.sym_block') }}
                                             <template x-for="engine in (model.external_engines || []).filter(e => e.compatible)" :key="engine.id">
                                                 <span class="badge bg-neutral-100 text-neutral-600 border-neutral-200"
                                                       @mouseenter="showTip($event.currentTarget, window.t('settings.models.table.external_engine_tooltip').replace('{engine}', engine.label))"
@@ -1548,7 +1549,7 @@
                                                     role="switch"
                                                     :aria-label="(model.pinned ? window.t('settings.models.table.pin_on_tooltip') : window.t('settings.models.table.pin_off_tooltip')) + ' (' + model.id + ')'"
                                                     :aria-checked="model.pinned ? 'true' : 'false'"
-                                                    class="relative w-11 h-6 flex-shrink-0 rounded-full transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-black"
+                                                    class="relative w-11 h-6 flex-shrink-0 rounded-full transition-colors duration-300 focus:ring-2 focus:ring-offset-2 focus:ring-black"
                                                 >
                                                     <span
                                                         :class="model.pinned ? 'translate-x-5' : 'translate-x-0'"
@@ -1575,7 +1576,7 @@
                                                     role="switch"
                                                     :aria-label="(!model.is_hidden ? window.t('settings.models.table.visible_on_tooltip') : window.t('settings.models.table.visible_off_tooltip')) + ' (' + model.id + ')'"
                                                     :aria-checked="!model.is_hidden ? 'true' : 'false'"
-                                                    class="relative w-11 h-6 flex-shrink-0 rounded-full transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-black"
+                                                    class="relative w-11 h-6 flex-shrink-0 rounded-full transition-colors duration-300 focus:ring-2 focus:ring-offset-2 focus:ring-black"
                                                 >
                                                     <span
                                                         :class="!model.is_hidden ? 'translate-x-5' : 'translate-x-0'"
@@ -1602,7 +1603,7 @@
                                                     :class="model.is_default
                                                         ? 'bg-black border-black'
                                                         : 'bg-white border-neutral-300 hover:border-neutral-400'"
-                                                    class="w-4 h-4 rounded-lg border-2 flex items-center justify-center transition-all duration-200 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-black"
+                                                    class="w-4 h-4 rounded-lg border-2 flex items-center justify-center transition-all duration-200 focus:ring-2 focus:ring-offset-2 focus:ring-black"
                                                 >
                                                     <span x-show="model.is_default" class="w-1.5 h-1.5 bg-white rounded-full"></span>
                                                 </button>
@@ -1622,6 +1623,8 @@
                                             </template>
                                         </div>
                                     </div>
+
+                                    {{ ui.model_action_error('model.id', 'mx-4 sm:mx-6 mb-3') }}
 
                                     <!-- Profile / preset / per-field chips -->
                                     <div x-show="(!model.model_type || model.model_type === 'llm' || model.model_type === 'vlm') && ((model.exposed_profiles && model.exposed_profiles.length) || (model.settings && (model.settings.max_context_window || model.settings.max_tokens || model.settings.temperature !== null || model.settings.top_p !== null || model.settings.top_k !== null || model.settings.min_p !== null || model.settings.repetition_penalty !== null || model.settings.presence_penalty !== null || model.settings.force_sampling || model.settings.max_tool_result_tokens || model.settings.reasoning_parser || model.settings.chat_template_kwargs || model.settings.enable_thinking === true)))"
@@ -1798,7 +1801,7 @@
                                     <button type="button" @click="resetCustomTheme()"
                                             :disabled="customThemeSaving || (!customThemeActive && !customThemeDirty)"
                                             class="inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-white text-neutral-700 text-sm font-semibold
-                                                   border border-neutral-300 rounded-full hover:bg-neutral-50 focus:outline-none focus:ring-2
+                                                   border border-neutral-300 rounded-full hover:bg-neutral-50 focus:ring-2
                                                    focus:ring-neutral-300 focus:ring-offset-2 transition-all duration-200
                                                    disabled:opacity-50 disabled:cursor-not-allowed">
                                         <i data-lucide="rotate-ccw" class="w-4 h-4 shrink-0"></i>
@@ -1813,7 +1816,7 @@
                                         <button type="button" @click="applyCustomTheme()"
                                                 :disabled="customThemeSaving || !customThemeDirty || !customThemeInputsValid"
                                                 class="px-5 py-2.5 bg-neutral-900 text-white text-sm font-semibold
-                                                       rounded-full hover:bg-neutral-800 focus:outline-none focus:ring-2
+                                                       rounded-full hover:bg-neutral-800 focus:ring-2
                                                        focus:ring-neutral-900 focus:ring-offset-2 transition-all duration-200
                                                        transform hover:scale-105 active:scale-95
                                                        disabled:opacity-50 disabled:cursor-not-allowed disabled:transform-none">
