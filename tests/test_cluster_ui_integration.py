@@ -89,7 +89,9 @@ def test_cancel_prevents_delayed_approval_from_completing_a_new_join(tmp_path):
     coordinator, joiner, enrollments, _ = _loopback_pair(tmp_path)
     shown = joiner.ui_session.begin("coordinator:8000")
     coordinator.approve(joiner.node_id, shown["code"])
-    approval = coordinator.join_status(joiner.node_id)
+    approval = coordinator.join_status(
+        joiner.node_id, status_token=joiner._local_status_token
+    )
     entered, release = Event(), Event()
 
     def delayed(*args):
@@ -338,6 +340,7 @@ def test_cancel_then_retry_same_coordinator_over_http(tmp_path, monkeypatch):
     with pytest.raises(PairingCodeError):
         coordinator.cancel_join_request(joiner.node_id, old_token)
     token = joiner.ui_session.attempt["cancel_token"]
+    status_token = joiner.ui_session.attempt["status_token"]
     coordinator._pending[joiner.node_id].approving = True
     with pytest.raises(PairingStateError):
         coordinator.cancel_join_request(joiner.node_id, token)
@@ -346,7 +349,10 @@ def test_cancel_then_retry_same_coordinator_over_http(tmp_path, monkeypatch):
     assert client.get("/api/cluster/pair/join").json()["state"] == "approved"
     assert len(enrollments) == 2
     assert client.post("/api/cluster/pair/join/cancel").status_code == 200
-    assert coordinator.join_status(joiner.node_id)["state"] == "approved"
+    assert (
+        coordinator.join_status(joiner.node_id, status_token=status_token)["state"]
+        == "approved"
+    )
 
 
 def test_lost_join_response_can_be_cancelled_before_retry(tmp_path):

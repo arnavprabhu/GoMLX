@@ -53,7 +53,7 @@ import uuid
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 from .registry import SSH_USER_PATTERN
 
@@ -63,9 +63,9 @@ logger = logging.getLogger(__name__)
 
 CODE_DIGITS = 6
 CODE_TTL_SECONDS = 10 * 60
-# How long the status poll hands an approved helper daemon its wrapped key.
-# The daemon polls every few seconds.
+# How long the status poll hands an approved joiner its wrapped key.
 AGENT_KEY_PACKAGE_SECONDS = 60
+PAIR_STATUS_TOKEN_HEADER = "X-Pair-Status-Token"
 MAX_CODE_ATTEMPTS = 3
 LOCKOUT_SECONDS = 10 * 60
 PBKDF2_ITERATIONS = 210_000
@@ -570,6 +570,7 @@ class _PendingRequest:
     locked_until: float | None = None
     approving: bool = False
     cancel_token_hash: str | None = None
+    status_token_hash: str = ""
 
     def to_dict(self, now: float) -> dict[str, Any]:
         locked = self.locked_until is not None and self.locked_until > now
@@ -691,9 +692,44 @@ def _default_http_post(url: str, payload: dict[str, Any], timeout: float) -> Any
         return json.loads(response.read().decode("utf-8"))
 
 
-def _default_http_get(url: str, timeout: float) -> Any:
-    with urllib.request.urlopen(url, timeout=timeout) as response:
+def _default_http_get(
+    url: str, timeout: float, headers: dict[str, str] | None = None
+) -> Any:
+    request = urllib.request.Request(url, headers=headers or {})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
         return json.loads(response.read().decode("utf-8"))
+
+
+def _is_hex64(value: object) -> TypeGuard[str]:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(c in "0123456789abcdef" for c in value)
+    )
+
+
+def _normalize_ip(
+    raw: str,
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    try:
+        parsed = ipaddress.ip_address(raw.strip().split("%", 1)[0])
+    except ValueError:
+        return None
+    if isinstance(parsed, ipaddress.IPv6Address) and parsed.ipv4_mapped is not None:
+        return parsed.ipv4_mapped
+    return parsed
+
+
+def _host_matches_addrs(client_host: str | None, addrs: Iterable[str]) -> bool:
+    if not client_host:
+        return True
+    observed = _normalize_ip(client_host)
+    if observed is None:
+        return True
+    recorded = [ip for addr in addrs if (ip := _normalize_ip(str(addr))) is not None]
+    if not recorded:
+        return True
+    return observed in recorded
 
 
 def _local_ssh_public_key() -> str | None:
@@ -827,7 +863,7 @@ class PairingManager:
         enrollment_driver: Callable[[dict[str, Any]], Any] | None = None,
         revocation_driver: Callable[[dict[str, Any]], Any] | None = None,
         http_post: Callable[[str, dict[str, Any], float], Any] | None = None,
-        http_get: Callable[[str, float], Any] | None = None,
+        http_get: Callable[..., Any] | None = None,
         clock: Callable[[], float] = time.time,
         audit: PairingAuditLog | Callable[..., Any] | None = None,
         join_watch_s: float | None = None,
@@ -862,8 +898,9 @@ class PairingManager:
         self._audit = audit
         self._lock = threading.RLock()
         self._pending: dict[str, _PendingRequest] = {}
-        self._denied: dict[str, float] = {}
+        self._denied: dict[str, tuple[float, str]] = {}
         self._local_code: dict[str, Any] | None = None
+        self._local_status_token: str | None = None
         from .pairing_session import PairingSession
 
         self.ui_session = PairingSession(self)
@@ -964,7 +1001,9 @@ class PairingManager:
             del self._pending[node_id]
             self._record_audit("join_request_expired", node_id=node_id)
         self._denied = {
-            node_id: ts for node_id, ts in self._denied.items() if ts + 3600 > now
+            node_id: entry
+            for node_id, entry in self._denied.items()
+            if entry[0] + 3600 > now
         }
 
     # -- joiner side ----------------------------------------------------------
@@ -996,6 +1035,8 @@ class PairingManager:
         ssh_public_key = normalize_ssh_public_key(self._ssh_key_provider() or "")
         ssh_host_public_key = self._local_ssh_host_key()
         code_salt = secrets.token_bytes(16)
+        status_token = secrets.token_hex(32)
+        self._local_status_token = status_token
         return {
             "node_id": self.node_id,
             "friendly_name": self.friendly_name,
@@ -1007,6 +1048,7 @@ class PairingManager:
                 ssh_host_public_key,
                 code_salt,
             ),
+            "status_token_hash": hashlib.sha256(status_token.encode()).hexdigest(),
             "code_salt": base64.b64encode(code_salt).decode("ascii"),
             "http_port": self.http_port,
             "addrs": self.local_addrs(),
@@ -1034,12 +1076,18 @@ class PairingManager:
         return {"state": "awaiting_approval", "response": response}
 
     def poll_join(
-        self, coordinator_addr: str, *, timeout: float = 5.0
+        self,
+        coordinator_addr: str,
+        *,
+        timeout: float = 5.0,
+        status_token: str | None = None,
     ) -> dict[str, Any]:
         """GET the coordinator's view of this node's pairing status."""
 
         url = f"http://{coordinator_addr}/api/cluster/pair/status/{self.node_id}"
-        return self._http_get(url, timeout)
+        token = status_token if status_token is not None else self._local_status_token
+        headers = {PAIR_STATUS_TOKEN_HEADER: token} if token else {}
+        return dict(self._http_get(url, timeout, headers))
 
     def complete_join(
         self, status: dict[str, Any], code: str | None = None
@@ -1154,6 +1202,7 @@ class PairingManager:
                 key_written = True
                 self._devices.put_paired(record)
                 self._local_code = None
+                self._local_status_token = None
         except Exception as exc:
             rollback_errors: list[str] = []
             if key_written:
@@ -1208,12 +1257,13 @@ class PairingManager:
         friendly_name = str(payload.get("friendly_name") or "").strip()
         code_hash = str(payload.get("code_hash") or "").strip()
         cancel_token_hash = payload.get("cancel_token_hash")
-        if cancel_token_hash is not None and (
-            not isinstance(cancel_token_hash, str)
-            or len(cancel_token_hash) != 64
-            or any(c not in "0123456789abcdef" for c in cancel_token_hash)
-        ):
+        if cancel_token_hash is not None and not _is_hex64(cancel_token_hash):
             raise PairingRequestError("invalid cancellation verifier")
+        status_token_hash = payload.get("status_token_hash")
+        if not _is_hex64(status_token_hash):
+            raise PairingRequestError(
+                "join request carries a malformed status_token_hash"
+            )
         code_salt_encoded = str(payload.get("code_salt") or "").strip()
         caps = payload.get("caps")
         addrs = payload.get("addrs") or []
@@ -1226,7 +1276,7 @@ class PairingManager:
             raise PairingRequestError("a node cannot join its own cluster")
         if not friendly_name or len(friendly_name) > 255:
             raise PairingRequestError("join request is missing a friendly_name")
-        if len(code_hash) != 64 or any(c not in "0123456789abcdef" for c in code_hash):
+        if not _is_hex64(code_hash):
             raise PairingRequestError("join request carries a malformed code_hash")
         try:
             code_salt = base64.b64decode(code_salt_encoded, validate=True)
@@ -1277,6 +1327,9 @@ class PairingManager:
                     and existing.ssh_host_public_key == ssh_host_public_key
                     and existing.addrs == normalized_addrs[:8]
                     and existing.cancel_token_hash == cancel_token_hash
+                    and hmac.compare_digest(
+                        existing.status_token_hash, status_token_hash
+                    )
                 )
                 if same_request:
                     return existing.to_dict(now)
@@ -1295,6 +1348,7 @@ class PairingManager:
                 code_hash=code_hash,
                 code_salt=code_salt,
                 cancel_token_hash=cancel_token_hash,
+                status_token_hash=status_token_hash,
                 addrs=normalized_addrs[:8],
                 http_port=int(http_port) if http_port is not None else None,
                 ssh_public_key=ssh_public_key,
@@ -1449,6 +1503,7 @@ class PairingManager:
             # The joiner retrieves this package via pair/status and unwraps it
             # with the code; safe to persist (0600) and serve.
             "cluster_key_package": package,
+            "status_token_hash": pending.status_token_hash,
             "coordinator": coordinator_material,
             # Keep endpoint metadata outside the v1 identity tag for compatibility.
             "coordinator_http_port": self.http_port,
@@ -1554,54 +1609,87 @@ class PairingManager:
             if pending.approving:
                 raise PairingStateError("approval is already in progress")
             self._pending.pop(node_id, None)
-            self._denied[node_id] = now
+            self._denied[node_id] = (now, pending.status_token_hash)
         self._record_audit("join_request_denied", node_id=node_id)
         return True
 
-    def join_status(self, node_id: str) -> dict[str, Any]:
+    def join_status(
+        self,
+        node_id: str,
+        *,
+        status_token: str | None = None,
+        client_host: str | None = None,
+    ) -> dict[str, Any]:
         """Coordinator-side status consumed by the joiner's poll loop.
 
-        The wrapped cluster key is safe to serve here: it is encrypted under
-        a PBKDF2 key derived from the code only the joiner operator can see.
+        Requires the originating joiner's per-request poll token, consumes
+        ``cluster_key_package`` on first verified retrieval, and expires
+        uncollected packages after ``AGENT_KEY_PACKAGE_SECONDS`` for all peers.
         """
+
+        if not _is_hex64(status_token):
+            raise PairingCodeError("missing or invalid status token")
+        token_proof = hashlib.sha256(status_token.encode()).hexdigest()
 
         with self._lock:
             now = self._clock()
             self._prune_pending(now)
             pending = self._pending.get(node_id)
-            denied = node_id in self._denied
-        if pending is not None:
-            return pending.to_dict(now)
-        key_record = self._key_store.get(node_id)
-        if key_record is not None:
-            device = self._devices.get(node_id) or {}
-            status: dict[str, Any] = {
-                "node_id": node_id,
-                "state": "approved",
-                "paired_at": key_record.get("paired_at"),
-                # Same coordinator block approve() returns: the joiner
-                # persists it via complete_join, so caps/ssh key must ride
-                # here too — the poll path is the only one the UI drives.
-                "coordinator": key_record.get("coordinator") or {},
-                "coordinator_http_port": key_record.get("coordinator_http_port"),
-                "coordinator_identity_tag": key_record.get("coordinator_identity_tag"),
-            }
-            package = key_record.get("cluster_key_package")
-            # For a helper daemon the key opens its control channel. Once the
-            # daemon has taken the package, only a search of the codes needs it.
-            taken = (
-                key_record.get("control") == "agent"
-                and now - float(key_record.get("paired_at") or 0.0)
-                > AGENT_KEY_PACKAGE_SECONDS
-            )
-            if package is not None and not taken:
-                status["cluster_key_package"] = package
-            if device:
-                status["friendly_name"] = device.get("friendly_name")
-            return status
-        if denied:
-            return {"node_id": node_id, "state": "denied"}
-        return {"node_id": node_id, "state": "unknown"}
+            if pending is not None:
+                if not hmac.compare_digest(pending.status_token_hash, token_proof):
+                    raise PairingCodeError("invalid status token")
+                if not _host_matches_addrs(client_host, pending.addrs):
+                    raise PairingCodeError("status poll address mismatch")
+                return pending.to_dict(now)
+
+            key_record = self._key_store.get(node_id)
+            if key_record is not None:
+                stored_hash = key_record.get("status_token_hash")
+                if not isinstance(stored_hash, str) or not hmac.compare_digest(
+                    stored_hash, token_proof
+                ):
+                    raise PairingCodeError("invalid status token")
+                recorded_addrs = key_record.get("addrs")
+                if isinstance(recorded_addrs, list) and not _host_matches_addrs(
+                    client_host, recorded_addrs
+                ):
+                    raise PairingCodeError("status poll address mismatch")
+                device = self._devices.get(node_id) or {}
+                status: dict[str, Any] = {
+                    "node_id": node_id,
+                    "state": "approved",
+                    "paired_at": key_record.get("paired_at"),
+                    "coordinator": key_record.get("coordinator") or {},
+                    "coordinator_http_port": key_record.get("coordinator_http_port"),
+                    "coordinator_identity_tag": key_record.get(
+                        "coordinator_identity_tag"
+                    ),
+                }
+                package = key_record.get("cluster_key_package")
+                paired_at_val = key_record.get("paired_at")
+                paired_at_ts = (
+                    float(paired_at_val)
+                    if isinstance(paired_at_val, (int, float))
+                    else 0.0
+                )
+                expired = now - paired_at_ts > AGENT_KEY_PACKAGE_SECONDS
+                if package is not None:
+                    updated = dict(key_record)
+                    updated.pop("cluster_key_package", None)
+                    self._key_store.set(node_id, updated)
+                    if not expired:
+                        status["cluster_key_package"] = package
+                if device:
+                    status["friendly_name"] = device.get("friendly_name")
+                return status
+
+            denied = self._denied.get(node_id)
+            if denied is not None:
+                _, denied_hash = denied
+                if not hmac.compare_digest(denied_hash, token_proof):
+                    raise PairingCodeError("invalid status token")
+                return {"node_id": node_id, "state": "denied"}
+            return {"node_id": node_id, "state": "unknown"}
 
     def unpair(self, node_id: str) -> dict[str, Any]:
         """Remove a paired device and revoke the trust installed at pairing.

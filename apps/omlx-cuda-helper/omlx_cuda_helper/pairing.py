@@ -31,6 +31,7 @@ CODE_TTL_SECONDS = 600.0
 _POLL_SECONDS = 2.0
 _WRAP_TAG_DOMAIN = b"omlx-cluster-key-v1"
 _WRAP_KDF = "PBKDF2-HMAC-SHA256"
+PAIR_STATUS_TOKEN_HEADER = "X-Pair-Status-Token"
 
 
 class PairingError(RuntimeError):
@@ -80,11 +81,17 @@ def identity_tag(cluster_key: bytes, coordinator: dict[str, Any]) -> str:
     ).hexdigest()
 
 
-def _http(url: str, body: dict[str, Any] | None = None, timeout: float = 5.0) -> dict:
+def _http(
+    url: str,
+    body: dict[str, Any] | None = None,
+    timeout: float = 5.0,
+    headers: dict[str, str] | None = None,
+) -> dict:
     data = None if body is None else json.dumps(body).encode()
-    request = urllib.request.Request(
-        url, data=data, headers={"Content-Type": "application/json"}
-    )
+    request_headers = {"Content-Type": "application/json"}
+    if headers:
+        request_headers.update(headers)
+    request = urllib.request.Request(url, data=data, headers=request_headers)
     with urllib.request.urlopen(request, timeout=timeout) as response:
         return json.loads(response.read(1 << 20))
 
@@ -157,6 +164,7 @@ class Joiner:
         code = f"{secrets.randbelow(10**6):06d}"
         salt = secrets.token_bytes(16)
         cancel = secrets.token_hex(32)
+        status_token = secrets.token_hex(32)
         attempt = {
             "base": base,
             "host_node_id": host_node_id,
@@ -164,6 +172,7 @@ class Joiner:
             "port": port,
             "code": code,
             "cancel": cancel,
+            "status_token": status_token,
             "expires": time.monotonic() + CODE_TTL_SECONDS,
             "stop": threading.Event(),
         }
@@ -190,6 +199,9 @@ class Joiner:
                     "code_hash": code_hash(code, self.state.node_id, salt),
                     "code_salt": base64.b64encode(salt).decode(),
                     "cancel_token_hash": hashlib.sha256(cancel.encode()).hexdigest(),
+                    "status_token_hash": hashlib.sha256(
+                        status_token.encode()
+                    ).hexdigest(),
                     "http_port": self.http_port,
                 },
                 10.0,
@@ -224,7 +236,12 @@ class Joiner:
                 logger.info("PAIRING expired: the code was not entered in time")
                 break
             try:
-                status = self._http(url, None, 5.0)
+                status = self._http(
+                    url,
+                    None,
+                    5.0,
+                    {PAIR_STATUS_TOKEN_HEADER: attempt["status_token"]},
+                )
             except (OSError, ValueError):
                 continue
             state = status.get("state")

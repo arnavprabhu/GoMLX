@@ -89,6 +89,7 @@ class PairingSession:
                     "expires_at": self.attempt["expires_at"],
                     "completing": False,
                 }
+                manager._local_status_token = self.attempt.get("status_token")
                 if self.attempt.get("state") == "awaiting_approval":
                     self._start_watch(self.attempt)
 
@@ -147,7 +148,7 @@ class PairingSession:
             result = empty | {
                 key: value
                 for key, value in self.attempt.items()
-                if key != "cancel_token"
+                if key not in {"cancel_token", "status_token"}
             }
             if result["state"] == "awaiting_approval":
                 remaining = max(0, int(result["expires_at"] - self.manager._clock()))
@@ -241,6 +242,7 @@ class PairingSession:
             payload["cancel_token_hash"] = hashlib.sha256(token.encode()).hexdigest()
             attempt = {
                 "cancel_token": token,
+                "status_token": self.manager._local_status_token,
                 "state": "awaiting_approval",
                 **shown,
                 "coordinator_addr": normalized,
@@ -322,7 +324,10 @@ class PairingSession:
             attempt = self.attempt
             self.polling = True
         try:
-            status = self.manager.poll_join(current["coordinator_addr"])
+            status = self.manager.poll_join(
+                current["coordinator_addr"],
+                status_token=attempt.get("status_token") if attempt else None,
+            )
             with self.lock:
                 if (
                     self.attempt is not attempt
