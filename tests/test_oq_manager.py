@@ -1035,7 +1035,9 @@ class TestOQPreflightGuardrails:
     """Preflight disk hard-block, RAM soft guardrail, and estimate fit fields."""
 
     @staticmethod
-    def _write_minimal_safetensors(path: Path, tensors: dict[str, tuple[str, list[int]]]):
+    def _write_minimal_safetensors(
+        path: Path, tensors: dict[str, tuple[str, list[int]]]
+    ):
         import struct
 
         header = {}
@@ -1207,6 +1209,7 @@ class TestOQPreflightGuardrails:
             assert "Insufficient free disk space" in exc_info.value.detail
         finally:
             admin_routes._oq_manager = prev_mgr
+
 
 class TestQuantOptionDefaults:
     def test_defaults_shared_across_request_and_task(self):

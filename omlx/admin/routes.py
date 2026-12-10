@@ -10017,9 +10017,7 @@ async def estimate_oq(
         raise HTTPException(status_code=400, detail=str(e))
 
     output_dir = (
-        _oq_manager._output_dir
-        if _oq_manager is not None
-        else resolved_model.parent
+        _oq_manager._output_dir if _oq_manager is not None else resolved_model.parent
     )
 
     if quant_format == "gomlx_sym":

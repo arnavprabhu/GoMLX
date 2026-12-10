@@ -1177,7 +1177,9 @@ def test_estimate_sym_block_int_hessian_refine_memory_mode(tmp_path):
         {"layers.0.self_attn.q_proj.weight": w, "lm_head.weight": w},
     )
     (src_dir / "config.json").write_text(
-        json.dumps({"model_type": "tiny_lm", "num_hidden_layers": 1, "hidden_size": 256})
+        json.dumps(
+            {"model_type": "tiny_lm", "num_hidden_layers": 1, "hidden_size": 256}
+        )
     )
 
     est_stream = estimate_sym_block_int(src_dir, preset="w6s", hessian_refine=False)

@@ -65,7 +65,9 @@ DISK_SAFETY_MARGIN = 0.05
 
 def compute_disk_required_bytes(estimated_output_bytes: int) -> int:
     """Return required free disk bytes including the 5% safety buffer."""
-    return int(math.ceil(max(0, int(estimated_output_bytes)) * (1.0 + DISK_SAFETY_MARGIN)))
+    return int(
+        math.ceil(max(0, int(estimated_output_bytes)) * (1.0 + DISK_SAFETY_MARGIN))
+    )
 
 
 def get_host_disk_free_bytes(target_dir: Path | str) -> int | None:
@@ -114,7 +116,9 @@ def build_hardware_fit(
     return {
         "disk_free_bytes": disk_free if disk_free is not None else 0,
         "disk_required_bytes": disk_required,
-        "disk_free_formatted": _format_size(disk_free) if disk_free is not None else "Unknown",
+        "disk_free_formatted": (
+            _format_size(disk_free) if disk_free is not None else "Unknown"
+        ),
         "disk_required_formatted": _format_size(disk_required),
         "fits_disk": fits_disk,
         "ram_available_bytes": ram_available if ram_available is not None else 0,
@@ -702,7 +706,14 @@ class OQManager:
             )
             est_output_bytes = int(est.get("output_size_bytes") or source_size)
             est_ram_bytes = int(est.get("memory_streaming_bytes") or 0)
-        except (ValueError, KeyError, OSError, json.JSONDecodeError, struct.error, ImportError):
+        except (
+            ValueError,
+            KeyError,
+            OSError,
+            json.JSONDecodeError,
+            struct.error,
+            ImportError,
+        ):
             est_output_bytes = source_size
             est_ram_bytes = 0
 
@@ -813,8 +824,18 @@ class OQManager:
             )
             est_output_bytes = int(est.get("estimated_size_bytes") or source_size)
             est_ram_bytes = int(est.get("memory_streaming") or 0)
-            mem_mode = str(est.get("memory_mode") or ("full_model" if hessian_refine else "streaming"))
-        except (ValueError, KeyError, OSError, json.JSONDecodeError, struct.error, ImportError):
+            mem_mode = str(
+                est.get("memory_mode")
+                or ("full_model" if hessian_refine else "streaming")
+            )
+        except (
+            ValueError,
+            KeyError,
+            OSError,
+            json.JSONDecodeError,
+            struct.error,
+            ImportError,
+        ):
             est_output_bytes = source_size
             est_ram_bytes = (
                 int(source_size * 1.35) + 512 * 1024 * 1024 if hessian_refine else 0
