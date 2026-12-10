@@ -5227,6 +5227,93 @@ def _finalize_nonstream_tool_calls_and_json(
     return cleaned_text, tool_calls, cleaned_thinking
 
 
+@dataclass
+class _NonstreamChatResult:
+    output: GenerationOutput
+    cleaned_text: str
+    tool_calls: list | None
+    cleaned_thinking: str
+    elapsed: float
+    metric_prefill_duration: float
+    metric_gen_duration: float
+    ttft: float | None
+    tokens_per_sec: float
+    speed_text: str
+
+
+async def _run_nonstream_chat_and_extract(
+    engine: BaseEngine,
+    lease: _LLMEngineLease,
+    messages: list,
+    chat_kwargs: dict,
+    *,
+    resolved_model: str | None,
+    tools: object,
+    response_format=None,
+    restore_before_json: bool = False,
+) -> _NonstreamChatResult:
+    await _raise_if_llm_lease_abort_requested(lease)
+    start_time = time.perf_counter()
+
+    output = await engine.chat(messages=messages, **chat_kwargs)
+
+    (
+        elapsed,
+        metric_prefill_duration,
+        metric_gen_duration,
+        ttft,
+        tokens_per_sec,
+    ) = _record_generation_metrics(
+        engine,
+        prompt_tokens=output.prompt_tokens,
+        completion_tokens=output.completion_tokens,
+        cached_tokens=output.cached_tokens,
+        start_time=start_time,
+        first_token_time=getattr(output, "first_token_at", None),
+        resolved_model=resolved_model,
+        output=output,
+    )
+    speed_text = _format_generation_speed_for_log(
+        output,
+        tokens_per_sec,
+        is_diffusion=getattr(engine, "is_diffusion_model", False),
+    )
+
+    raw_text = clean_special_tokens(output.text) if output.text else ""
+    start_in_thinking = _chat_prompt_opens_thinking(engine, messages, chat_kwargs)
+    thinking_content, regular_content = extract_thinking(
+        raw_text,
+        leading_only=_leading_thinking_only(engine),
+        truncated=output.finish_reason == "length",
+        start_in_thinking=start_in_thinking,
+    )
+    cleaned_text, tool_calls, cleaned_thinking = (
+        _finalize_nonstream_tool_calls_and_json(
+            engine,
+            output,
+            thinking_content,
+            regular_content,
+            tools,
+            start_in_thinking=start_in_thinking,
+            response_format=response_format,
+            resolved_model=resolved_model,
+            restore_before_json=restore_before_json,
+        )
+    )
+    return _NonstreamChatResult(
+        output=output,
+        cleaned_text=cleaned_text,
+        tool_calls=tool_calls,
+        cleaned_thinking=cleaned_thinking,
+        elapsed=elapsed,
+        metric_prefill_duration=metric_prefill_duration,
+        metric_gen_duration=metric_gen_duration,
+        ttft=ttft,
+        tokens_per_sec=tokens_per_sec,
+        speed_text=speed_text,
+    )
+
+
 def _flush_stream_text_filters(
     thinking_parser: ThinkingParser,
     thinking_filter: ToolCallStreamFilter | None,
@@ -5547,6 +5634,34 @@ class _ChatTemplateMessages:
     native_reasoning: bool
 
 
+_UNSET_ENTRY = object()
+
+
+def _resolve_native_reasoning(
+    resolved_model: str | None,
+    engine: BaseEngine,
+    entry: object = _UNSET_ENTRY,
+) -> bool:
+    if entry is _UNSET_ENTRY:
+        entry = (
+            get_engine_pool().get_entry(resolved_model)
+            if resolved_model is not None
+            else None
+        )
+    return uses_native_reasoning_content(
+        resolved_model,
+        config_model_type=(
+            getattr(entry, "config_model_type", None) if entry is not None else None
+        ),
+        engine_model_type=getattr(engine, "model_type", None),
+        preserve_thinking_default=(
+            getattr(entry, "preserve_thinking_default", None)
+            if entry is not None
+            else None
+        ),
+    )
+
+
 def _extract_chat_messages(
     request: ChatCompletionRequest,
     engine: BaseEngine,
@@ -5558,19 +5673,7 @@ def _extract_chat_messages(
     # Templates that expose message.reasoning_content natively (Qwen 3.6+)
     # get reasoning as a separate field; others fall back to <think> inlined
     # in content.
-    _entry = get_engine_pool().get_entry(resolved_model)
-    native_reasoning = uses_native_reasoning_content(
-        resolved_model,
-        config_model_type=(
-            getattr(_entry, "config_model_type", None) if _entry is not None else None
-        ),
-        engine_model_type=getattr(engine, "model_type", None),
-        preserve_thinking_default=(
-            getattr(_entry, "preserve_thinking_default", None)
-            if _entry is not None
-            else None
-        ),
-    )
+    native_reasoning = _resolve_native_reasoning(resolved_model, engine)
     extracted = _apply_message_extractor(engine, request.messages, max_tool_result_tokens)
     if extracted is not None:
         messages = extracted
@@ -5848,63 +5951,25 @@ async def create_chat_completion(
 
         # Non-streaming response with keepalive during prefill
         async def _build_chat_completion():
-            await _raise_if_llm_lease_abort_requested(lease)
-            start_time = time.perf_counter()
-
-            output = await engine.chat(messages=messages, **chat_kwargs)
-
-            (
-                elapsed,
-                metric_prefill_duration,
-                metric_gen_duration,
-                ttft,
-                tokens_per_sec,
-            ) = _record_generation_metrics(
+            result = await _run_nonstream_chat_and_extract(
                 engine,
-                prompt_tokens=output.prompt_tokens,
-                completion_tokens=output.completion_tokens,
-                cached_tokens=output.cached_tokens,
-                start_time=start_time,
-                first_token_time=getattr(output, "first_token_at", None),
+                lease,
+                messages,
+                chat_kwargs,
                 resolved_model=resolved_model,
-                output=output,
+                tools=tools_for_template,
+                response_format=response_format,
             )
-            speed_text = _format_generation_speed_for_log(
-                output,
-                tokens_per_sec,
-                is_diffusion=getattr(engine, "is_diffusion_model", False),
-            )
+            output = result.output
+            cleaned_text = result.cleaned_text
+            tool_calls = result.tool_calls
+            cleaned_thinking = result.cleaned_thinking
             logger.info(
                 f"Chat completion: model={resolved_model}, "
-                f"{output.completion_tokens} tokens in {elapsed:.2f}s "
-                f"({speed_text}), prompt: {output.prompt_tokens}, "
+                f"{output.completion_tokens} tokens in {result.elapsed:.2f}s "
+                f"({result.speed_text}), prompt: {output.prompt_tokens}, "
                 f"finish_reason={output.finish_reason}, max_tokens={max_tokens}, "
                 f"request_max_tokens={request.max_tokens}"
-            )
-
-            # Separate thinking from content
-            raw_text = clean_special_tokens(output.text) if output.text else ""
-            thinking_content, regular_content = extract_thinking(
-                raw_text,
-                leading_only=_leading_thinking_only(engine),
-                truncated=output.finish_reason == "length",
-                start_in_thinking=_chat_prompt_opens_thinking(
-                    engine, messages, chat_kwargs
-                ),
-            )
-            cleaned_text, tool_calls, cleaned_thinking = (
-                _finalize_nonstream_tool_calls_and_json(
-                    engine,
-                    output,
-                    thinking_content,
-                    regular_content,
-                    tools_for_template,
-                    start_in_thinking=_chat_prompt_opens_thinking(
-                        engine, messages, chat_kwargs
-                    ),
-                    response_format=response_format,
-                    resolved_model=resolved_model,
-                )
             )
 
             # A length stop can cut a later call, so it wins over tool_calls.
@@ -5942,10 +6007,10 @@ async def create_chat_completion(
                     output.completion_tokens,
                     output.cached_tokens,
                     model_load_duration=model_load_duration,
-                    total_duration=elapsed,
-                    ttft=ttft,
-                    prefill_duration=metric_prefill_duration,
-                    generation_duration=metric_gen_duration,
+                    total_duration=result.elapsed,
+                    ttft=result.ttft,
+                    prefill_duration=result.metric_prefill_duration,
+                    generation_duration=result.metric_gen_duration,
                     reasoning_tokens=reasoning_token_count,
                 ),
             ).model_dump_json(exclude_none=True)
@@ -8075,17 +8140,8 @@ async def _prepare_anthropic_prompt(
     # Convert Anthropic format to internal format
     # Harmony models need special handling to preserve tool format
     is_vlm = _engine_accepts_images(engine)
-    native_reasoning = uses_native_reasoning_content(
-        resolved_model,
-        config_model_type=(
-            getattr(_entry, "config_model_type", None) if _entry is not None else None
-        ),
-        engine_model_type=getattr(engine, "model_type", None),
-        preserve_thinking_default=(
-            getattr(_entry, "preserve_thinking_default", None)
-            if _entry is not None
-            else None
-        ),
+    native_reasoning = _resolve_native_reasoning(
+        resolved_model, engine, entry=_entry
     )
     if engine.model_type == "gpt_oss":
         messages = convert_anthropic_to_internal_harmony(
@@ -8299,48 +8355,22 @@ async def create_anthropic_message(
 
         # Non-streaming response with keepalive during prefill
         async def _build_anthropic_message():
-            await _raise_if_llm_lease_abort_requested(lease)
-            start_time = time.perf_counter()
-
-            output = await engine.chat(messages=messages, **chat_kwargs)
-
-            elapsed, _, _, _, tokens_per_sec = _record_generation_metrics(
+            result = await _run_nonstream_chat_and_extract(
                 engine,
-                prompt_tokens=output.prompt_tokens,
-                completion_tokens=output.completion_tokens,
-                cached_tokens=output.cached_tokens,
-                start_time=start_time,
-                first_token_time=getattr(output, "first_token_at", None),
+                lease,
+                messages,
+                chat_kwargs,
                 resolved_model=resolved_model,
+                tools=internal_tools,
             )
+            output = result.output
+            cleaned_text = result.cleaned_text
+            tool_calls = result.tool_calls
+            cleaned_thinking = result.cleaned_thinking
             logger.info(
                 f"Anthropic message: model={resolved_model}, "
-                f"{output.completion_tokens} tokens in {elapsed:.2f}s "
-                f"({tokens_per_sec:.1f} tok/s)"
-            )
-
-            # Separate thinking from content
-            raw_text = clean_special_tokens(output.text) if output.text else ""
-            thinking_content, regular_content = extract_thinking(
-                raw_text,
-                leading_only=_leading_thinking_only(engine),
-                truncated=output.finish_reason == "length",
-                start_in_thinking=_chat_prompt_opens_thinking(
-                    engine, messages, chat_kwargs
-                ),
-            )
-            cleaned_text, tool_calls, cleaned_thinking = (
-                _finalize_nonstream_tool_calls_and_json(
-                    engine,
-                    output,
-                    thinking_content,
-                    regular_content,
-                    internal_tools,
-                    start_in_thinking=_chat_prompt_opens_thinking(
-                        engine, messages, chat_kwargs
-                    ),
-                    resolved_model=resolved_model,
-                )
+                f"{output.completion_tokens} tokens in {result.elapsed:.2f}s "
+                f"({result.speed_text})"
             )
 
             response = convert_internal_to_anthropic_response(
@@ -8889,13 +8919,8 @@ async def create_response(
 
         chat_kwargs["preserve_reasoning"] = cache_reasoning_output(
             ms,
-            native_reasoning=uses_native_reasoning_content(
-                resolved_model,
-                config_model_type=getattr(_entry, "config_model_type", None),
-                engine_model_type=getattr(engine, "model_type", None),
-                preserve_thinking_default=getattr(
-                    _entry, "preserve_thinking_default", None
-                ),
+            native_reasoning=_resolve_native_reasoning(
+                resolved_model, engine, entry=_entry
             ),
             chat_template_kwargs=merged_ct_kwargs,
         )
@@ -8939,49 +8964,24 @@ async def create_response(
 
         # Non-streaming with keepalive during prefill
         async def _build_responses_api():
-            await _raise_if_llm_lease_abort_requested(lease)
-            start_time = time.perf_counter()
-            output = await engine.chat(messages=messages, **chat_kwargs)
-
-            elapsed, _, _, _, tokens_per_sec = _record_generation_metrics(
+            result = await _run_nonstream_chat_and_extract(
                 engine,
-                prompt_tokens=output.prompt_tokens,
-                completion_tokens=output.completion_tokens,
-                cached_tokens=output.cached_tokens,
-                start_time=start_time,
-                first_token_time=getattr(output, "first_token_at", None),
+                lease,
+                messages,
+                chat_kwargs,
                 resolved_model=resolved_model,
+                tools=tools_for_template,
+                response_format=response_format,
+                restore_before_json=True,
             )
+            output = result.output
+            cleaned_text = result.cleaned_text
+            tool_calls = result.tool_calls
+            cleaned_thinking = result.cleaned_thinking
             logger.info(
                 f"Responses API: model={resolved_model}, "
-                f"{output.completion_tokens} tokens in {elapsed:.2f}s "
-                f"({tokens_per_sec:.1f} tok/s)"
-            )
-
-            # Process output text
-            raw_text = clean_special_tokens(output.text) if output.text else ""
-            thinking_content, regular_content = extract_thinking(
-                raw_text,
-                leading_only=_leading_thinking_only(engine),
-                truncated=output.finish_reason == "length",
-                start_in_thinking=_chat_prompt_opens_thinking(
-                    engine, messages, chat_kwargs
-                ),
-            )
-            cleaned_text, tool_calls, cleaned_thinking = (
-                _finalize_nonstream_tool_calls_and_json(
-                    engine,
-                    output,
-                    thinking_content,
-                    regular_content,
-                    tools_for_template,
-                    start_in_thinking=_chat_prompt_opens_thinking(
-                        engine, messages, chat_kwargs
-                    ),
-                    response_format=response_format,
-                    resolved_model=resolved_model,
-                    restore_before_json=True,
-                )
+                f"{output.completion_tokens} tokens in {result.elapsed:.2f}s "
+                f"({result.speed_text})"
             )
 
             # Build output items
