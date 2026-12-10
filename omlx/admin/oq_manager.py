@@ -10,6 +10,9 @@ import enum
 import hashlib
 import json
 import logging
+import math
+import shutil
+import struct
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -56,6 +59,77 @@ _ACTIVE_STATUSES = {
     QuantStatus.QUANTIZING,
     QuantStatus.SAVING,
 }
+
+DISK_SAFETY_MARGIN = 0.05
+
+
+def compute_disk_required_bytes(estimated_output_bytes: int) -> int:
+    """Return required free disk bytes including the 5% safety buffer."""
+    return int(
+        math.ceil(max(0, int(estimated_output_bytes)) * (1.0 + DISK_SAFETY_MARGIN))
+    )
+
+
+def get_host_disk_free_bytes(target_dir: Path | str) -> int | None:
+    """Return live free disk bytes on the volume backing target_dir."""
+    try:
+        check_path = Path(target_dir).expanduser().resolve()
+        while not check_path.exists() and check_path.parent != check_path:
+            check_path = check_path.parent
+        return int(shutil.disk_usage(check_path).free)
+    except OSError as exc:
+        logger.warning("Failed to query free disk space for %s: %s", target_dir, exc)
+        return None
+
+
+def get_host_ram_available_bytes() -> int | None:
+    """Return live available host RAM in bytes via psutil_compat."""
+    try:
+        from ..utils import psutil_compat
+
+        return int(psutil_compat.virtual_memory().available)
+    except Exception as exc:
+        logger.debug("Failed to query available host RAM: %s", exc)
+        return None
+
+
+def build_hardware_fit(
+    output_dir: Path | str,
+    estimated_output_bytes: int,
+    ram_required_bytes: int,
+    *,
+    memory_mode: str = "streaming",
+) -> dict:
+    """Build live host disk and RAM fit metadata for quantization estimates."""
+    disk_required = compute_disk_required_bytes(estimated_output_bytes)
+    disk_free = get_host_disk_free_bytes(output_dir)
+    fits_disk = True if disk_free is None else disk_free >= disk_required
+
+    ram_required = max(0, int(ram_required_bytes))
+    ram_available = get_host_ram_available_bytes()
+    fits_ram = (
+        True
+        if ram_available is None or ram_required == 0
+        else ram_available >= ram_required
+    )
+
+    return {
+        "disk_free_bytes": disk_free if disk_free is not None else 0,
+        "disk_required_bytes": disk_required,
+        "disk_free_formatted": (
+            _format_size(disk_free) if disk_free is not None else "Unknown"
+        ),
+        "disk_required_formatted": _format_size(disk_required),
+        "fits_disk": fits_disk,
+        "ram_available_bytes": ram_available if ram_available is not None else 0,
+        "ram_required_bytes": ram_required,
+        "ram_available_formatted": (
+            _format_size(ram_available) if ram_available is not None else "Unknown"
+        ),
+        "ram_required_formatted": _format_size(ram_required),
+        "fits_ram": fits_ram,
+        "memory_mode": memory_mode,
+    }
 
 
 @dataclass(frozen=True)
@@ -389,6 +463,39 @@ class OQManager:
 
         return await asyncio.to_thread(_scan)
 
+    def _validate_preflight(
+        self,
+        estimated_output_bytes: int,
+        ram_required_bytes: int,
+        *,
+        allow_low_memory: bool = False,
+        memory_mode: str = "streaming",
+    ) -> None:
+        """Enforce hard disk-space check and soft RAM guardrail before queuing."""
+        disk_required = compute_disk_required_bytes(estimated_output_bytes)
+        disk_free = get_host_disk_free_bytes(self._output_dir)
+        if disk_free is not None and disk_free < disk_required:
+            raise ValueError(
+                f"Insufficient free disk space on {self._output_dir}: "
+                f"need at least {_format_size(disk_required)} (includes 5% safety buffer), "
+                f"only {_format_size(disk_free)} available."
+            )
+
+        ram_required = max(0, int(ram_required_bytes))
+        ram_available = get_host_ram_available_bytes()
+        if (
+            not allow_low_memory
+            and ram_required > 0
+            and ram_available is not None
+            and ram_available < ram_required
+        ):
+            mode_label = "full-model" if memory_mode == "full_model" else "streaming"
+            raise ValueError(
+                f"Estimated {mode_label} memory ({_format_size(ram_required)}) exceeds "
+                f"currently available RAM ({_format_size(ram_available)}). "
+                "Confirm low-memory override (allow_low_memory=true) to start anyway."
+            )
+
     async def start_quantization(
         self,
         model_path: str,
@@ -409,6 +516,7 @@ class OQManager:
         preserve_ngram_table: bool = QUANT_DEFAULTS.preserve_ngram_table,
         hadamard: bool = QUANT_DEFAULTS.oq_hadamard,
         trust_remote_code: bool = False,
+        allow_low_memory: bool = False,
     ) -> QuantTask:
         """Start a quantization job.
 
@@ -582,6 +690,40 @@ class OQManager:
                     )
                 )
 
+        from ..oq import estimate_bpw_and_size
+
+        try:
+            est = await asyncio.to_thread(
+                estimate_bpw_and_size,
+                str(source),
+                oq_level,
+                group_size=group_size,
+                preserve_mtp=preserve_mtp,
+                preserve_ngram_table=preserve_ngram_table,
+                text_only=text_only,
+                dtype=dtype,
+                mtp_assistant_model_path=resolved_assistant,
+            )
+            est_output_bytes = int(est.get("output_size_bytes") or source_size)
+            est_ram_bytes = int(est.get("memory_streaming_bytes") or 0)
+        except (
+            ValueError,
+            KeyError,
+            OSError,
+            json.JSONDecodeError,
+            struct.error,
+            ImportError,
+        ):
+            est_output_bytes = source_size
+            est_ram_bytes = 0
+
+        self._validate_preflight(
+            est_output_bytes,
+            est_ram_bytes,
+            allow_low_memory=allow_low_memory,
+            memory_mode="streaming",
+        )
+
         task_id = str(uuid.uuid4())
         task = QuantTask(
             task_id=task_id,
@@ -631,9 +773,15 @@ class OQManager:
         quantize_experts: bool = QUANT_DEFAULTS.sym_quantize_experts,
         hessian_refine: bool = QUANT_DEFAULTS.sym_hessian_refine,
         include_quantized: bool = QUANT_DEFAULTS.sym_include_quantized,
+        allow_low_memory: bool = False,
     ) -> QuantTask:
         """Start a GoMLX Symmetric Block-Integer quantization task."""
-        from ..sym_block_int import _AUTO_BUDGET_BPW, PRESETS, _sym_eff_bits
+        from ..sym_block_int import (
+            _AUTO_BUDGET_BPW,
+            PRESETS,
+            _sym_eff_bits,
+            estimate_sym_block_int,
+        )
 
         if preset not in PRESETS:
             raise ValueError(
@@ -664,6 +812,42 @@ class OQManager:
         for existing in self._tasks.values():
             if existing.output_path == str(output_path) and existing.status in _ACTIVE_STATUSES:
                 raise ValueError(f"Another quantization is writing to {output_path}")
+
+        try:
+            est = await asyncio.to_thread(
+                estimate_sym_block_int,
+                str(source),
+                preset,
+                quantize_experts=quantize_experts,
+                include_quantized=include_quantized,
+                hessian_refine=hessian_refine,
+            )
+            est_output_bytes = int(est.get("estimated_size_bytes") or source_size)
+            est_ram_bytes = int(est.get("memory_streaming") or 0)
+            mem_mode = str(
+                est.get("memory_mode")
+                or ("full_model" if hessian_refine else "streaming")
+            )
+        except (
+            ValueError,
+            KeyError,
+            OSError,
+            json.JSONDecodeError,
+            struct.error,
+            ImportError,
+        ):
+            est_output_bytes = source_size
+            est_ram_bytes = (
+                int(source_size * 1.35) + 512 * 1024 * 1024 if hessian_refine else 0
+            )
+            mem_mode = "full_model" if hessian_refine else "streaming"
+
+        self._validate_preflight(
+            est_output_bytes,
+            est_ram_bytes,
+            allow_low_memory=allow_low_memory,
+            memory_mode=mem_mode,
+        )
 
         dense_bits, _ = PRESETS[preset]
         task_id = str(uuid.uuid4())

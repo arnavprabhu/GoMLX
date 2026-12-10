@@ -1156,6 +1156,98 @@ def test_sym_switch_glu_decode_shares_fwht_across_up_and_gate():
         assert spy_fwht.call_count == 1
 
 
+@requires_sym_kernels
+def test_estimate_sym_block_int_hessian_refine_memory_mode(tmp_path):
+    import asyncio
+    import shutil
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from fastapi import HTTPException
+
+    from omlx.admin import routes
+    from omlx.admin.oq_manager import OQManager
+
+    src_dir = tmp_path / "Tiny-Hessian"
+    src_dir.mkdir()
+    w = mx.random.normal((128, 256)).astype(mx.bfloat16) * 0.05
+    mx.eval(w)
+    mx.save_safetensors(
+        str(src_dir / "model.safetensors"),
+        {"layers.0.self_attn.q_proj.weight": w, "lm_head.weight": w},
+    )
+    (src_dir / "config.json").write_text(
+        json.dumps(
+            {"model_type": "tiny_lm", "num_hidden_layers": 1, "hidden_size": 256}
+        )
+    )
+
+    est_stream = estimate_sym_block_int(src_dir, preset="w6s", hessian_refine=False)
+    est_hessian = estimate_sym_block_int(src_dir, preset="w6s", hessian_refine=True)
+    assert est_stream["memory_mode"] == "streaming"
+    assert est_hessian["memory_mode"] == "full_model"
+    assert est_hessian["memory_streaming"] > est_hessian["source_size_bytes"]
+    assert est_hessian["memory_streaming"] > est_stream["memory_streaming"]
+
+    async def _run():
+        mgr = OQManager([str(tmp_path)])
+        prev = routes._oq_manager
+        routes._oq_manager = mgr
+        try:
+            with patch(
+                "omlx.utils.psutil_compat.virtual_memory",
+                return_value=SimpleNamespace(available=64 * 1024**3),
+            ):
+                api_stream = await routes.estimate_oq(
+                    model_path=str(src_dir),
+                    quant_format="gomlx_sym",
+                    sym_preset="w6s",
+                    sym_hessian_refine=False,
+                    is_admin=True,
+                )
+                api_hessian = await routes.estimate_oq(
+                    model_path=str(src_dir),
+                    quant_format="gomlx_sym",
+                    sym_preset="w6s",
+                    sym_hessian_refine=True,
+                    is_admin=True,
+                )
+            assert api_stream["memory_mode"] == "streaming"
+            assert api_hessian["memory_mode"] == "full_model"
+            assert api_hessian["ram_required_bytes"] > api_hessian["source_size_bytes"]
+            for key in (
+                "disk_free_bytes",
+                "disk_required_bytes",
+                "fits_disk",
+                "ram_available_bytes",
+                "ram_required_bytes",
+                "fits_ram",
+                "memory_mode",
+            ):
+                assert key in api_stream
+                assert key in api_hessian
+
+            # Low disk space rejects POST /api/oq/start with HTTP 400
+            with patch.object(
+                shutil,
+                "disk_usage",
+                return_value=shutil._ntuple_diskusage(total=1024, used=1000, free=24),
+            ):
+                req = routes.OQStartRequest(
+                    model_path=str(src_dir),
+                    quant_format="gomlx_sym",
+                    sym_preset="w6s",
+                )
+                with pytest.raises(HTTPException) as exc_info:
+                    await routes.start_oq_quantization(req, is_admin=True)
+                assert exc_info.value.status_code == 400
+                assert "Insufficient free disk space" in exc_info.value.detail
+        finally:
+            routes._oq_manager = prev
+
+    asyncio.run(_run())
+
+
 @pytest.mark.parametrize(
     "preset", ["auto_45", "auto_47", "auto_50", "auto_60", "v4_2bpw", "v4_4bpw"]
 )

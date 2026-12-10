@@ -664,6 +664,7 @@
             oqSelectedModelPath: '',
             oqLevel: 4,
             oqStarting: false,
+            oqAllowLowMemory: false,
             oqTasks: [],
             oqError: '',
             oqSuccess: '',
@@ -8643,6 +8644,33 @@
                 return Boolean(m && (m.num_experts || 0) > 0);
             },
 
+            symExpertsLockedOn() {
+                return this.symPreset === 'moe_w6_w4' || this.symPreset === 'moe_w8_w4';
+            },
+
+            oqFitsDisk() {
+                if (!this.oqEstimate || this.oqEstimate.fits_disk == null) return true;
+                return Boolean(this.oqEstimate.fits_disk);
+            },
+
+            oqFitsRam() {
+                if (!this.oqEstimate || this.oqEstimate.fits_ram == null) return true;
+                return Boolean(this.oqEstimate.fits_ram);
+            },
+
+            oqCanStart() {
+                if (this.oqStarting || !this.oqSelectedModelPath) return false;
+                if (!this.oqFitsDisk()) return false;
+                if (!this.oqFitsRam() && !this.oqAllowLowMemory) return false;
+                return true;
+            },
+
+            oqMemoryModeLabel() {
+                return this.oqEstimate?.memory_mode === 'full_model'
+                    ? window.t('models.oq.memory_mode_full')
+                    : window.t('models.oq.memory_mode_streaming');
+            },
+
             oqOutputOptions() {
                 if (this.quantFormat === 'gomlx_sym') {
                     const meta = this.symPresetMeta(this.symPreset);
@@ -8650,8 +8678,9 @@
                         quant_format: 'gomlx_sym',
                         model_path: this.oqSelectedModelPath,
                         sym_preset: this.symPreset,
-                        sym_quantize_experts: Boolean(this.symQuantizeExperts || meta?.defaults?.quantize_experts),
-                        sym_include_quantized: Boolean(meta?.defaults?.include_quantized || meta?.source_pool === 'mlx_quantized'),
+                        sym_quantize_experts: Boolean(this.symQuantizeExperts || this.symExpertsLockedOn() || meta?.defaults?.quantize_experts),
+                        sym_include_quantized: Boolean(meta?.defaults?.include_quantized || meta?.source_pool === 'mlx_quantized' || this.symPreset === 'dense_w6s' || this.symPreset === 'dense_w8s'),
+                        sym_hessian_refine: this.symHessianRefine,
                     };
                 }
                 return {
@@ -8669,7 +8698,7 @@
             },
 
             async startOQQuantization() {
-                if (!this.oqSelectedModelPath || this.oqStarting) return;
+                if (!this.oqCanStart()) return;
                 this.oqError = '';
                 this.oqSuccess = '';
                 this.oqStarting = true;
@@ -8681,11 +8710,13 @@
                             hadamard: this.symHadamard,
                             sym_mse_clip: this.symMseClip,
                             sym_hessian_refine: this.symHessianRefine,
+                            allow_low_memory: this.oqAllowLowMemory,
                         };
                     } else {
                         payload = {
                             ...this.oqOutputOptions(),
                             sensitivity_model_path: this.oqSensitivityModelPath,
+                            allow_low_memory: this.oqAllowLowMemory,
                         };
                         if (this.oqEnhanced) {
                             payload.enhanced = true;
@@ -8700,6 +8731,7 @@
                         fallbackErrorKey: 'js.error.start_quantization_failed', redirectOn401: false,
                     });
                     if (ok) {
+                        this.oqAllowLowMemory = false;
                         const pool = this.quantFormat === 'gomlx_sym' ? this.symSourceModels() : this.oqModels;
                         const model = pool.find(m => m.path === this.oqSelectedModelPath);
                         const name = model ? model.name : this.oqSelectedModelPath;
@@ -8868,7 +8900,7 @@
                 // Use precise estimate from API if available
                 if (this.oqEstimate) {
                     // If sensitivity model selected, memory ≈ sensitivity model size × 1.5
-                    if (this.oqSensitivityModelPath) {
+                    if (this.quantFormat === 'oq' && this.oqSensitivityModelPath) {
                         const sensModel = this.oqAllModels.find(m => m.path === this.oqSensitivityModelPath);
                         if (sensModel) {
                             const bytes = Math.round(sensModel.size * 1.5) + 5 * 1024 * 1024 * 1024;
@@ -8876,7 +8908,7 @@
                             return (bytes / (1024 * 1024)).toFixed(0) + ' MB';
                         }
                     }
-                    return this.oqEstimate.memory_streaming_formatted || '';
+                    return this.oqEstimate.ram_required_formatted || this.oqEstimate.memory_streaming_formatted || '';
                 }
                 // Fallback to rough model-level estimate
                 const pool = this.quantFormat === 'gomlx_sym' ? this.symSourceModels() : this.oqModels;
@@ -8898,12 +8930,13 @@
             },
 
             oqRefreshEstimate(options = this.oqOutputOptions()) {
-                // Debounce: wait 300ms after last change
+                // Debounce: wait 200ms after last change (within 300ms target)
                 if (this._oqEstimateTimer) clearTimeout(this._oqEstimateTimer);
                 const revision = (this._oqEstimateRevision || 0) + 1;
                 this._oqEstimateRevision = revision;
                 this.oqEstimate = null;
                 this.oqEstimateError = '';
+                this.oqAllowLowMemory = false;
                 if (!options.model_path) return;
                 const params = new URLSearchParams(options);
                 this._oqEstimateTimer = setTimeout(async () => {
@@ -8922,7 +8955,7 @@
                             this.oqEstimateError = window.t('js.error.connection_error');
                         }
                     }
-                }, 300);
+                }, 200);
             },
 
             // =================================================================

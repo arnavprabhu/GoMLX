@@ -1078,6 +1078,7 @@ class OQStartRequest(BaseModel):
     sym_quantize_experts: bool = QUANT_DEFAULTS.sym_quantize_experts
     sym_hessian_refine: bool = QUANT_DEFAULTS.sym_hessian_refine
     sym_include_quantized: bool = QUANT_DEFAULTS.sym_include_quantized
+    allow_low_memory: bool = False
 
 
 class HFUploadRequest(BaseModel):
@@ -9989,6 +9990,7 @@ async def estimate_oq(
     sym_preset: str = QUANT_DEFAULTS.sym_preset,
     sym_quantize_experts: bool = QUANT_DEFAULTS.sym_quantize_experts,
     sym_include_quantized: bool = QUANT_DEFAULTS.sym_include_quantized,
+    sym_hessian_refine: bool = QUANT_DEFAULTS.sym_hessian_refine,
     preserve_mtp: bool = QUANT_DEFAULTS.preserve_mtp,
     preserve_ngram_table: bool = QUANT_DEFAULTS.preserve_ngram_table,
     text_only: bool = QUANT_DEFAULTS.text_only,
@@ -9997,6 +9999,8 @@ async def estimate_oq(
     is_admin: bool = Depends(require_admin),
 ):
     """Estimate effective bpw and output size for a model at given oQ or GoMLX preset."""
+    from .oq_manager import _format_size, build_hardware_fit
+
     model_dirs = _get_configured_model_dirs()
     try:
         resolved_model = resolve_confined_model_path(
@@ -10014,9 +10018,12 @@ async def estimate_oq(
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
+    output_dir = (
+        _oq_manager._output_dir if _oq_manager is not None else resolved_model.parent
+    )
+
     if quant_format == "gomlx_sym":
         from ..sym_block_int import PRESETS, estimate_sym_block_int
-        from .oq_manager import _format_size
 
         if sym_preset not in PRESETS:
             raise HTTPException(
@@ -10030,12 +10037,20 @@ async def estimate_oq(
                 sym_preset,
                 quantize_experts=sym_quantize_experts,
                 include_quantized=sym_include_quantized,
+                hessian_refine=sym_hessian_refine,
+            )
+            fit = build_hardware_fit(
+                output_dir,
+                int(est["estimated_size_bytes"]),
+                int(est["memory_streaming"]),
+                memory_mode=str(est.get("memory_mode", "streaming")),
             )
             return {
                 **est,
                 "output_size_bytes": est["estimated_size_bytes"],
                 "output_size_formatted": _format_size(est["estimated_size_bytes"]),
                 "memory_streaming_formatted": _format_size(est["memory_streaming"]),
+                **fit,
             }
         except Exception as e:
             raise HTTPException(status_code=400, detail=str(e))
@@ -10055,7 +10070,13 @@ async def estimate_oq(
                 str(resolved_assistant) if resolved_assistant is not None else ""
             ),
         )
-        return result
+        fit = build_hardware_fit(
+            output_dir,
+            int(result.get("output_size_bytes") or 0),
+            int(result.get("memory_streaming_bytes") or 0),
+            memory_mode="streaming",
+        )
+        return {**result, **fit}
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -10092,6 +10113,7 @@ async def start_oq_quantization(
                 quantize_experts=request.sym_quantize_experts,
                 hessian_refine=request.sym_hessian_refine,
                 include_quantized=request.sym_include_quantized,
+                allow_low_memory=request.allow_low_memory,
             )
             return {"success": True, "task": task.to_dict()}
         except ValueError as e:
@@ -10180,6 +10202,7 @@ async def start_oq_quantization(
             preserve_ngram_table=request.preserve_ngram_table,
             hadamard=hadamard,
             trust_remote_code=trust_remote_code,
+            allow_low_memory=request.allow_low_memory,
         )
         return {"success": True, "task": task.to_dict()}
     except ValueError as e:
