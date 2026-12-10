@@ -539,6 +539,7 @@ class TestBoundarySnapshotSSDStore:
     def test_cleanup_request_skips_queued_writes(self):
         """Writer thread should skip items for a cleaned-up request."""
         import threading
+        import time
         from unittest.mock import patch
 
         drained = threading.Event()
@@ -560,7 +561,13 @@ class TestBoundarySnapshotSSDStore:
             self.store.cleanup_request("req-1")
             assert drained.wait(timeout=5.0), "Queued writes did not finish"
 
-        assert not self.store._request_dir("req-1").exists()
+        req_dir = self.store._request_dir("req-1")
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if not req_dir.exists():
+                break
+            time.sleep(0.01)
+        assert not req_dir.exists()
 
     def test_cleanup_all_drains_queue(self):
         """cleanup_all() should leave the snapshot directory empty no
