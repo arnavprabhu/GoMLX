@@ -31,8 +31,12 @@ permissions:
 jobs:
   drift-report:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      upstream_repo: ${{ steps.fetch-upstream.outputs.upstream_repo }}
+      upstream_branch: ${{ steps.fetch-upstream.outputs.upstream_branch }}
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -43,17 +47,36 @@ jobs:
           python-version: "3.11"
 
       - name: Fetch upstream repository
+        id: fetch-upstream
         env:
           UPSTREAM_REPO: ${{ inputs.upstream_repo || 'jundot/omlx' }}
           UPSTREAM_BRANCH: ${{ inputs.upstream_branch || 'main' }}
         run: |
-          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
-          git fetch --no-tags upstream "${UPSTREAM_BRANCH}"
+          repo_re='^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]+$'
+          branch_re='^[A-Za-z0-9][A-Za-z0-9._/-]*$'
+
+          if [[ ! "$UPSTREAM_REPO" =~ $repo_re ]] || [[ "$UPSTREAM_REPO" == *".."* ]] || [[ "${UPSTREAM_REPO#*/}" == "." ]]; then
+            echo "Invalid upstream_repo: ${UPSTREAM_REPO}" >&2
+            exit 1
+          fi
+
+          if [[ ! "$UPSTREAM_BRANCH" =~ $branch_re ]] || [[ "$UPSTREAM_BRANCH" == *".."* ]] || ! git check-ref-format --branch "$UPSTREAM_BRANCH" >/dev/null; then
+            echo "Invalid upstream_branch: ${UPSTREAM_BRANCH}" >&2
+            exit 1
+          fi
+
+          {
+            echo "upstream_repo=${UPSTREAM_REPO}"
+            echo "upstream_branch=${UPSTREAM_BRANCH}"
+          } >> "$GITHUB_OUTPUT"
+
+          git remote add -- upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch --no-tags -- upstream "${UPSTREAM_BRANCH}"
 
       - name: Classify unmerged upstream commits
         env:
-          UPSTREAM_REPO: ${{ inputs.upstream_repo || 'jundot/omlx' }}
-          UPSTREAM_BRANCH: ${{ inputs.upstream_branch || 'main' }}
+          UPSTREAM_REPO: ${{ steps.fetch-upstream.outputs.upstream_repo }}
+          UPSTREAM_BRANCH: ${{ steps.fetch-upstream.outputs.upstream_branch }}
         run: |
           python .github/scripts/upstream_drift.py \
             --local-ref HEAD \
@@ -65,7 +88,7 @@ jobs:
 
       - name: Upload drift report artifact
         if: inputs.update_issue == true || vars.UPSTREAM_DRIFT_ISSUE == 'true'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: upstream-drift-report
           path: ${{ runner.temp }}/upstream-drift-report.md
@@ -75,12 +98,13 @@ jobs:
     needs: drift-report
     if: inputs.update_issue == true || vars.UPSTREAM_DRIFT_ISSUE == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
       issues: write
     steps:
       - name: Download drift report artifact
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: upstream-drift-report
           path: ${{ runner.temp }}
@@ -89,12 +113,16 @@ jobs:
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           REPORT_PATH: ${{ runner.temp }}/upstream-drift-report.md
+          UPSTREAM_REPO: ${{ needs.drift-report.outputs.upstream_repo }}
+          UPSTREAM_BRANCH: ${{ needs.drift-report.outputs.upstream_branch }}
         with:
           script: |
             const fs = require('fs');
             const { owner, repo } = context.repo;
             const marker = '<!-- gomlx-upstream-drift-report -->';
-            const title = 'Upstream drift report: jundot/omlx';
+            const upstreamRepo = process.env.UPSTREAM_REPO || 'jundot/omlx';
+            const upstreamBranch = process.env.UPSTREAM_BRANCH || 'main';
+            const title = `Upstream drift report: ${upstreamRepo} (${upstreamBranch})`;
             const report = fs.readFileSync(process.env.REPORT_PATH, 'utf8');
             const body = `${marker}\n${report}`;
 

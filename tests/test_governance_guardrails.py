@@ -387,6 +387,65 @@ def test_upstream_drift_classifies_denylist_and_protected_overlaps(
     assert "FWHT-128 rotation: `omlx/oq.py`" in report
 
 
+def test_upstream_drift_accepts_slash_delimited_branch_ref(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path, {"README.md": "base\n"})
+    _git(repo, "checkout", "-b", "release/v1.0")
+    (repo / "README.md").write_text("base\nrelease note\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "release branch commit")
+    _git(repo, "checkout", "main")
+
+    policy = _GUARDRAILS.load_policy(_POLICY_PATH)
+    commits = _DRIFT.collect_upstream_drift(
+        repo,
+        policy,
+        local_ref="HEAD",
+        upstream_ref="release/v1.0",
+    )
+
+    assert len(commits) == 1
+    assert commits[0].subject == "release branch commit"
+
+
+@pytest.mark.parametrize(
+    "bad_ref",
+    [
+        "",
+        "--all",
+        "-n1",
+        "--format=evil",
+        "main..upstream",
+        "main other",
+        "main\n--all",
+        "upstream/",
+        "upstream//main",
+        "upstream/main.lock",
+        "main;touch",
+    ],
+)
+def test_upstream_drift_rejects_malformed_or_option_like_refs(
+    tmp_path: Path, bad_ref: str
+) -> None:
+    repo = _init_repo(tmp_path, {"README.md": "base\n"})
+    policy = _GUARDRAILS.load_policy(_POLICY_PATH)
+
+    with pytest.raises(ValueError, match="local_ref"):
+        _DRIFT.collect_upstream_drift(
+            repo,
+            policy,
+            local_ref=bad_ref,
+            upstream_ref="main",
+        )
+
+    with pytest.raises(ValueError, match="upstream_ref"):
+        _DRIFT.collect_upstream_drift(
+            repo,
+            policy,
+            local_ref="HEAD",
+            upstream_ref=bad_ref,
+        )
+
+
 def _repo_with_main_merged_into_feature(
     tmp_path: Path,
 ) -> tuple[Path, str, str, str]:
