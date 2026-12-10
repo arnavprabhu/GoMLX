@@ -27,13 +27,13 @@
 
                         <!-- Local Models Section -->
                         <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden">
-                            <div class="flex items-center justify-between px-4 sm:px-6 py-4 bg-neutral-100 border-b border-neutral-200">
-                                <div class="flex items-center gap-3">
-                                    <i data-lucide="hard-drive" class="w-4 h-4 text-neutral-500"></i>
+                            <div class="flex flex-wrap items-center justify-between gap-2 px-4 sm:px-6 py-4 bg-neutral-100 border-b border-neutral-200">
+                                <div class="flex items-center gap-2.5 min-w-0">
+                                    <i data-lucide="hard-drive" class="w-4 h-4 text-neutral-500 flex-shrink-0"></i>
                                     <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('models.manager.local_models') }}</span>
-                                    <span class="text-xs text-neutral-400" x-text="window.t('models.manager.models_count').replace('{count}', sortedManagerModels.length)"></span>
+                                    <span class="text-xs text-neutral-400 tabular-nums" x-text="window.t('models.manager.models_count').replace('{count}', sortedManagerModels.length)"></span>
                                 </div>
-                                <div class="flex items-center gap-1">
+                                <div class="flex items-center gap-1 flex-wrap">
                                     <span x-show="hfUpdatesStatus" x-cloak class="hidden sm:inline text-xs text-neutral-400 mr-1" x-text="hfUpdatesStatus"></span>
                                     <button x-show="hfUpdateRepoIds.length > 0" x-cloak
                                             @click="checkHFUpdates()" :disabled="hfUpdatesChecking"
@@ -43,7 +43,7 @@
                                         <span class="inline-flex" :class="hfUpdatesChecking && 'animate-pulse'"><i data-lucide="cloud-download" class="w-3.5 h-3.5"></i></span>
                                         <span x-text="hfUpdatesChecking ? window.t('models.manager.checking_updates') : window.t('models.manager.check_updates')"></span>
                                     </button>
-                                    <button @click="loadHFModels()"
+                                    <button @click="Promise.all([loadModels(), loadHFModels()])"
                                             class="px-3 py-1.5 text-xs font-medium text-neutral-500 hover:text-neutral-700
                                                    hover:bg-neutral-100 rounded-full transition-all flex items-center gap-1.5">
                                         <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>
@@ -53,7 +53,7 @@
                             </div>
 
                             <!-- Search + reset sort toolbar -->
-                            <div x-show="hfModels.length > 0" class="flex flex-col sm:flex-row sm:items-center gap-3 px-4 sm:px-6 py-3 border-b border-neutral-100">
+                            <div x-show="unifiedManagerModels.length > 0" class="flex flex-col sm:flex-row sm:items-center gap-3 px-4 sm:px-6 py-3 border-b border-neutral-100">
                                 <div class="relative flex-1">
                                     <i data-lucide="search" class="w-4 h-4 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"></i>
                                     <input type="text" x-model="managerSearch"
@@ -63,168 +63,407 @@
                                     {{ ui.icon_button('x', "managerSearch = ''", aria_label=t('chat.clear_search'), show_expr='managerSearch', cls='absolute right-1.5 top-1/2 -translate-y-1/2 min-w-6 min-h-6 flex items-center justify-center p-0.5 rounded-lg text-neutral-400 hover:text-neutral-700 hover:bg-neutral-100 transition-all', icon_cls='w-3.5 h-3.5') }}
                                 </div>
                                 <button @click="resetManagerSort()" :disabled="isManagerSortDefault"
-                                        class="px-3 py-2 text-xs font-medium text-neutral-500 hover:text-neutral-700 hover:bg-neutral-100 rounded-full transition-all flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap">
+                                        class="px-3 py-2 text-xs font-medium text-neutral-500 hover:text-neutral-700 hover:bg-neutral-100 rounded-full transition-all flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap self-start sm:self-auto">
                                     <i data-lucide="arrow-up-down" class="w-3.5 h-3.5"></i>
                                     <span x-text="window.t('models.manager.reset_sort')"></span>
                                 </button>
                             </div>
 
-                            <!-- Empty (no models on disk) -->
-                            <template x-if="hfModels.length === 0">
+                            <!-- Empty (no models) -->
+                            <template x-if="unifiedManagerModels.length === 0">
                                 <div class="px-6 py-12 text-center">
                                     <i data-lucide="inbox" class="w-8 h-8 text-neutral-300 mx-auto mb-3"></i>
                                     <p class="text-sm text-neutral-500">{{ t('models.manager.no_models') }}</p>
                                 </div>
                             </template>
 
-                            <!-- Table -->
-                            <div x-show="hfModels.length > 0" class="overflow-x-auto">
-                                <!-- Table Header -->
-                                <div class="flex items-center gap-4 px-4 sm:px-6 py-3 bg-neutral-50 border-b border-neutral-200 text-xs font-bold uppercase tracking-wider text-neutral-500">
+                            <!-- Table / Mobile Stacked Cards -->
+                            <div x-show="unifiedManagerModels.length > 0" class="sm:overflow-x-auto">
+                                <!-- Desktop Table Header -->
+                                <div class="hidden sm:flex items-center gap-3 px-4 sm:px-6 py-3 bg-neutral-50 border-b border-neutral-200 text-xs font-bold uppercase tracking-wider text-neutral-500">
                                     {{ ui.sort_button('name', t('models.manager.table.model'), 'toggleManagerSort', 'managerSortBy', 'managerSortOrder', 'flex-1 min-w-0 flex items-center gap-1 text-left') }}
-                                    {{ ui.sort_button('type', t('models.manager.table.type'), 'toggleManagerSort', 'managerSortBy', 'managerSortOrder', 'hidden sm:flex w-20 text-center items-center justify-center gap-1') }}
-                                    {{ ui.sort_button('size', t('models.manager.table.size'), 'toggleManagerSort', 'managerSortBy', 'managerSortOrder', 'hidden sm:flex w-24 text-center items-center justify-center gap-1') }}
+                                    {{ ui.sort_button('type', t('models.manager.table.type'), 'toggleManagerSort', 'managerSortBy', 'managerSortOrder', 'w-20 text-center flex items-center justify-center gap-1') }}
+                                    {{ ui.sort_button('size', t('models.manager.table.size'), 'toggleManagerSort', 'managerSortBy', 'managerSortOrder', 'w-36 lg:w-44 text-center flex items-center justify-center gap-1') }}
                                     {{ ui.sort_button('status', t('models.manager.table.status'), 'toggleManagerSort', 'managerSortBy', 'managerSortOrder', 'w-24 text-center flex items-center justify-center gap-1') }}
+                                    {{ ui.sort_button('pinned', t('settings.models.table.pin'), 'toggleManagerSort', 'managerSortBy', 'managerSortOrder', 'w-12 text-center flex items-center justify-center gap-1') }}
+                                    {{ ui.sort_button('is_hidden', t('settings.models.table.visible'), 'toggleManagerSort', 'managerSortBy', 'managerSortOrder', 'w-12 text-center flex items-center justify-center gap-1') }}
+                                    {{ ui.sort_button('is_default', t('settings.models.table.default'), 'toggleManagerSort', 'managerSortBy', 'managerSortOrder', 'w-14 text-center flex items-center justify-center gap-1') }}
                                     <div class="w-20 text-center"></div>
                                 </div>
 
-                                <!-- Table Body -->
+                                <!-- Body -->
                                 <div class="divide-y divide-neutral-100">
                                     <div x-show="sortedManagerModels.length === 0" class="px-6 py-10 text-center text-sm text-neutral-500"
                                          x-text="window.t('models.manager.no_match')"></div>
                                     <template x-for="model in sortedManagerModels" :key="model.name">
                                         <div class="hover:bg-neutral-50 transition-colors">
-                                        <div class="flex items-center gap-4 px-4 sm:px-6 py-3">
-                                            <!-- Name -->
-                                            <div class="min-w-0 flex-1 flex flex-wrap sm:flex-nowrap items-center gap-x-2 gap-y-1">
-                                                <template x-if="managerModelInfo(model.name)">
-                                                    <button
-                                                        type="button"
-                                                        @click.stop="updateModelSetting(model.name, 'is_favorite', !managerModelInfo(model.name)?.is_favorite)"
-                                                        @mouseenter="showTip($event.currentTarget, managerModelInfo(model.name)?.is_favorite ? window.t('settings.models.table.favorite_on_tooltip') : window.t('settings.models.table.favorite_off_tooltip'))"
-                                                        @mouseleave="hideTip()"
-                                                        @focus="showTip($event.currentTarget, managerModelInfo(model.name)?.is_favorite ? window.t('settings.models.table.favorite_on_tooltip') : window.t('settings.models.table.favorite_off_tooltip'))"
-                                                        @blur="hideTip()"
-                                                        :aria-label="managerModelInfo(model.name)?.is_favorite ? window.t('settings.models.table.favorite_on_tooltip') : window.t('settings.models.table.favorite_off_tooltip')"
-                                                        :class="managerModelInfo(model.name)?.is_favorite ? 'text-amber-400' : 'text-neutral-300 hover:text-neutral-600 hover:bg-neutral-100'"
-                                                        class="hidden sm:flex min-w-6 min-h-6 items-center justify-center p-1 rounded-md flex-shrink-0 transition-all">
-                                                        <svg aria-hidden="true" focusable="false" class="w-3.5 h-3.5" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" :fill="managerModelInfo(model.name)?.is_favorite ? 'currentColor' : 'none'" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
-                                                    </button>
-                                                </template>
-                                                <span class="w-full sm:w-auto text-sm font-medium text-neutral-900 truncate"
-                                                      :title="model.display_name || model.name"
-                                                      x-text="model.display_name || model.name"></span>
-                                                <template x-if="managerModelInfo(model.name)?.settings?.model_alias">
-                                                    <span class="badge bg-neutral-100 text-neutral-500 border-neutral-200 truncate max-w-[120px]"
-                                                          x-text="managerModelInfo(model.name)?.settings?.model_alias"></span>
-                                                </template>
-                                                {{ ui.sym_block_badge('managerModelInfo(model.name)?.sym_block') }}
-                                                <template x-if="model.source_type === 'hf_cache'">
-                                                    <span class="badge bg-neutral-100 text-neutral-500 border-neutral-200 flex-shrink-0 whitespace-nowrap"
-                                                          :title="window.t('models.manager.hf_cache_tooltip')"
-                                                          x-text="window.t('models.manager.hf_cache_badge')"></span>
-                                                </template>
-                                                <template x-if="model.model_format === 'gguf'">
-                                                    <span class="badge bg-neutral-100 text-neutral-500 border-neutral-200 flex-shrink-0 whitespace-nowrap"
-                                                          :title="window.t('settings.models.table.gguf_tooltip')">GGUF</span>
-                                                </template>
-                                                <template x-if="managerModelInfo(model.name)?.settings?.lora_adapter">
-                                                    <span class="badge bg-neutral-100 text-neutral-500 border-neutral-200 flex-shrink-0 whitespace-nowrap"
-                                                          :title="managerModelInfo(model.name)?.settings?.lora_adapter">LoRA</span>
-                                                </template>
-                                                <button type="button" x-data="{ copied: false }" x-show="model.model_format !== 'lora'"
-                                                        @click.stop="copyToClipboard(apiModelName(model.name)); copied = true; setTimeout(() => copied = false, 2000)"
-                                                        class="min-w-6 min-h-6 flex items-center justify-center p-1 rounded-md transition-all flex-shrink-0"
-                                                        :class="copied ? 'text-green-500' : 'text-neutral-300 hover:text-neutral-600 hover:bg-neutral-100'"
-                                                        :title="window.t('models.manager.copy_model_name_tooltip')"
-                                                        :aria-label="window.t('models.manager.copy_model_name_tooltip')">
-                                                    <svg aria-hidden="true" focusable="false" x-show="!copied" class="w-3.5 h-3.5" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
-                                                    <svg aria-hidden="true" focusable="false" x-show="copied" x-cloak class="w-3.5 h-3.5" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>
-                                                </button>
-                                                <button x-show="hfUpdateFor(model)" x-cloak
-                                                        @click.stop="openModelDetail(model.repo_id, 'files')"
-                                                        class="flex-shrink-0"
-                                                        :title="hfUpdateFor(model) ? window.t('models.manager.update_tooltip').replace('{files}', hfUpdateFor(model).files).replace('{size}', formatFileSize(hfUpdateFor(model).size)) : ''">
-                                                    <span class="badge bg-amber-50 text-amber-700 border-amber-200 hover:bg-amber-100 transition-colors"
-                                                          x-text="window.t('models.manager.update_available')"></span>
-                                                </button>
-                                            </div>
-                                            <!-- Type -->
-                                            <div class="hidden sm:flex w-20 justify-center flex-shrink-0">
-                                                <span class="badge bg-neutral-100 text-neutral-500 border-neutral-200 uppercase tracking-wide"
-                                                      :title="model.model_format === 'lora' ? window.t('models.manager.lora_tooltip') : ''"
-                                                      x-text="model.model_format === 'lora' ? 'lora' : (managerModelInfo(model.name)?.model_type || 'llm')"></span>
-                                            </div>
-                                            <!-- Size -->
-                                            <div class="hidden sm:block w-24 text-center text-xs text-neutral-500 tabular-nums flex-shrink-0" x-text="model.size_formatted"></div>
-                                            <!-- Interactive Status -->
-                                            <div class="w-24 flex justify-center flex-shrink-0"
-                                                 x-data="{ hover: false }"
-                                                 @mouseenter="hover = true" @mouseleave="hover = false">
-                                                <template x-if="model.model_format !== 'lora' && managerModelStatus(model.name) === 'loading'">
-                                                    <span class="badge gap-1 bg-amber-100 text-amber-700 whitespace-nowrap">
-                                                        <svg aria-hidden="true" focusable="false" class="w-3 h-3 animate-spin" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
-                                                            <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
-                                                            <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"></path>
-                                                        </svg>
-                                                        <span x-text="window.t('settings.models.table.status_loading')"></span>
-                                                    </span>
-                                                </template>
-                                                <template x-if="model.model_format !== 'lora' && !managerModelInfo(model.name)?.virtual && managerModelStatus(model.name) === 'loaded'">
-                                                    <button type="button"
-                                                            @click.stop="unloadModel(model.name)"
-                                                            :class="hover
-                                                                ? 'bg-red-100 text-red-700 cursor-pointer'
-                                                                : 'bg-neutral-900 text-white'"
-                                                            class="inline-flex items-center px-2.5 py-0.5 text-xs font-medium rounded-full gap-1.5 transition-all whitespace-nowrap">
-                                                        <span :class="hover ? 'bg-red-500' : 'bg-white'" class="w-1.5 h-1.5 rounded-full"></span>
-                                                        <span x-text="hover ? window.t('settings.models.table.status_unload') : window.t('settings.models.table.status_loaded')"></span>
-                                                    </button>
-                                                </template>
-                                                <template x-if="model.model_format !== 'lora' && managerModelInfo(model.name)?.virtual && managerModelStatus(model.name) === 'loaded'">
-                                                    <span class="badge gap-1 bg-neutral-900 text-white whitespace-nowrap">
-                                                        <span class="w-1.5 h-1.5 rounded-full bg-white"></span>
-                                                        <span x-text="window.t('settings.models.table.status_loaded')"></span>
-                                                    </span>
-                                                </template>
-                                                <template x-if="model.model_format !== 'lora' && !managerModelInfo(model.name)?.virtual && managerModelStatus(model.name) === 'unloaded'">
-                                                    <button type="button"
-                                                            @click.stop="loadModel(model.name)"
-                                                            :title="window.t('settings.models.table.status_ready')"
-                                                            :class="hover
-                                                                ? 'bg-green-100 text-green-700 border-green-200 cursor-pointer'
-                                                                : 'bg-white text-neutral-700 border-neutral-200'"
-                                                            class="inline-flex items-center px-2.5 py-0.5 text-xs font-medium rounded-full gap-1.5 border transition-all whitespace-nowrap">
-                                                        <span :class="hover ? 'bg-green-500' : 'bg-neutral-400'" class="w-1.5 h-1.5 rounded-full"></span>
-                                                        <span x-text="window.t('settings.models.table.status_load')"></span>
-                                                    </button>
-                                                </template>
-                                            </div>
-                                            <!-- Actions: as wide as the header column so rows without settings align -->
-                                            <div class="flex items-center justify-end gap-1 shrink-0 min-w-20">
-                                                <template x-if="managerModelInfo(model.name)">
-                                                    {{ ui.icon_button('settings-2', 'openModelSettingsFromManager(model.name)', aria_label_expr="window.t('models.manager.settings_tooltip')", title_expr="window.t('models.manager.settings_tooltip')", cls='p-1.5 text-neutral-400 hover:text-neutral-700 hover:bg-neutral-100 rounded-lg transition-all', icon_cls='w-4 h-4') }}
-                                                </template>
-                                                <template x-if="hfDeleteConfirm !== model.name">
-                                                    {{ ui.icon_button('trash-2', 'hfDeleteConfirm = model.name', aria_label_expr="window.t('models.manager.delete_tooltip')", title_expr="window.t('models.manager.delete_tooltip')", cls='p-1.5 text-neutral-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition-all', icon_cls='w-4 h-4') }}
-                                                </template>
-                                                <template x-if="hfDeleteConfirm === model.name">
-                                                    <div class="flex items-center gap-1.5">
-                                                        <span class="text-xs text-red-600 hidden sm:inline"
-                                                              x-text="model.source_type === 'hf_cache' ? window.t('models.manager.delete_confirm_hf_cache') : window.t('models.manager.delete_confirm')"></span>
-                                                        <button @click="deleteHFModel(model.name)"
-                                                                class="px-2 py-1 text-xs font-medium text-white bg-red-500 hover:bg-red-600 rounded-lg transition-all">
-                                                            {{ t('models.manager.delete_yes') }}
-                                                        </button>
-                                                        <button @click="hfDeleteConfirm = null"
-                                                                class="px-2 py-1 text-xs font-medium text-neutral-600 hover:bg-neutral-100 rounded-lg transition-all">
-                                                            {{ t('models.manager.delete_no') }}
-                                                        </button>
+                                            <!-- Main Row (Desktop) / Card Body (Mobile) -->
+                                            <div class="flex flex-col sm:flex-row sm:items-center gap-2.5 sm:gap-3 px-4 sm:px-6 py-3.5 sm:py-3">
+                                                <!-- Mobile Top Row (Name + Status) / Desktop Contents -->
+                                                <div class="flex items-start justify-between gap-3 sm:contents">
+                                                    <!-- Name + Badges -->
+                                                    <div class="min-w-0 flex-1 flex items-start sm:items-center gap-2 sm:order-1">
+                                                        <template x-if="!model.virtual && model.model_format !== 'lora' && managerModelInfo(model.name)">
+                                                            <button
+                                                                type="button"
+                                                                @click.stop="updateModelSetting(model.name, 'is_favorite', !managerModelInfo(model.name)?.is_favorite)"
+                                                                @mouseenter="showTip($event.currentTarget, managerModelInfo(model.name)?.is_favorite ? window.t('settings.models.table.favorite_on_tooltip') : window.t('settings.models.table.favorite_off_tooltip'))"
+                                                                @mouseleave="hideTip()"
+                                                                @focus="showTip($event.currentTarget, managerModelInfo(model.name)?.is_favorite ? window.t('settings.models.table.favorite_on_tooltip') : window.t('settings.models.table.favorite_off_tooltip'))"
+                                                                @blur="hideTip()"
+                                                                :aria-label="(managerModelInfo(model.name)?.is_favorite ? window.t('settings.models.table.favorite_on_tooltip') : window.t('settings.models.table.favorite_off_tooltip')) + ' (' + model.name + ')'"
+                                                                :aria-pressed="managerModelInfo(model.name)?.is_favorite ? 'true' : 'false'"
+                                                                :class="managerModelInfo(model.name)?.is_favorite ? 'text-amber-400' : 'text-neutral-300 hover:text-neutral-600 hover:bg-neutral-100'"
+                                                                class="hidden sm:flex min-w-7 min-h-7 items-center justify-center p-1 rounded-md flex-shrink-0 transition-all">
+                                                                <svg aria-hidden="true" focusable="false" class="w-4 h-4" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" :fill="managerModelInfo(model.name)?.is_favorite ? 'currentColor' : 'none'" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
+                                                            </button>
+                                                        </template>
+                                                        <template x-if="model.virtual">
+                                                            <div class="hidden sm:flex w-7 h-7 bg-neutral-100 rounded-lg items-center justify-center flex-shrink-0">
+                                                                <i data-lucide="box" class="w-3.5 h-3.5 text-neutral-500"></i>
+                                                            </div>
+                                                        </template>
+                                                        <div class="min-w-0 flex-1 flex flex-wrap items-center gap-x-2 gap-y-1.5 sm:gap-y-1">
+                                                            <span class="text-sm font-semibold sm:font-medium text-neutral-900 break-words sm:truncate max-w-full"
+                                                                  :title="model.display_name || model.name"
+                                                                  x-text="model.display_name || model.name"></span>
+                                                            <button type="button" x-data="{ copied: false }" x-show="model.model_format !== 'lora'"
+                                                                    @click.stop="copyToClipboard(apiModelName(model.name)); copied = true; setTimeout(() => copied = false, 2000)"
+                                                                    class="min-w-6 min-h-6 flex items-center justify-center p-1 rounded-md transition-all flex-shrink-0"
+                                                                    :class="copied ? 'text-green-500' : 'text-neutral-300 hover:text-neutral-600 hover:bg-neutral-100'"
+                                                                    :title="window.t('models.manager.copy_model_name_tooltip')"
+                                                                    :aria-label="window.t('models.manager.copy_model_name_tooltip')">
+                                                                <svg aria-hidden="true" focusable="false" x-show="!copied" class="w-3.5 h-3.5" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
+                                                                <svg aria-hidden="true" focusable="false" x-show="copied" x-cloak class="w-3.5 h-3.5" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>
+                                                            </button>
+                                                            <!-- Mobile-only Type + Size summary -->
+                                                            <div class="w-full flex sm:hidden items-center flex-wrap gap-1.5">
+                                                                <span class="badge bg-neutral-100 text-neutral-600 border-neutral-200 uppercase tracking-wide"
+                                                                      :title="model.model_format === 'lora' ? window.t('models.manager.lora_tooltip') : ''"
+                                                                      x-text="model.model_format === 'lora' ? 'lora' : (managerModelInfo(model.name)?.model_type || model.model_type || 'llm')"></span>
+                                                                <span class="text-xs text-neutral-500 tabular-nums" x-text="modelSizeLabel(model)"></span>
+                                                            </div>
+                                                            <template x-if="managerModelInfo(model.name)?.settings?.model_alias">
+                                                                <span class="badge bg-neutral-100 text-neutral-500 border-neutral-200 truncate max-w-[120px]"
+                                                                      x-text="managerModelInfo(model.name)?.settings?.model_alias"></span>
+                                                            </template>
+                                                            {{ ui.sym_block_badge('managerModelInfo(model.name)?.sym_block') }}
+                                                            <template x-for="engine in (model.external_engines || []).filter(e => e.compatible)" :key="engine.id">
+                                                                <span class="badge bg-neutral-100 text-neutral-600 border-neutral-200 flex-shrink-0 whitespace-nowrap"
+                                                                      @mouseenter="showTip($event.currentTarget, window.t('settings.models.table.external_engine_tooltip').replace('{engine}', engine.label))"
+                                                                      @mouseleave="hideTip()"
+                                                                      x-text="engine.label"></span>
+                                                            </template>
+                                                            <template x-if="model.source_type === 'hf_cache'">
+                                                                <span class="badge bg-neutral-100 text-neutral-500 border-neutral-200 flex-shrink-0 whitespace-nowrap"
+                                                                      :title="window.t('models.manager.hf_cache_tooltip')"
+                                                                      x-text="window.t('models.manager.hf_cache_badge')"></span>
+                                                            </template>
+                                                            <template x-if="model.model_format === 'gguf'">
+                                                                <span class="badge bg-neutral-100 text-neutral-500 border-neutral-200 flex-shrink-0 whitespace-nowrap"
+                                                                      :title="window.t('settings.models.table.gguf_tooltip')">GGUF</span>
+                                                            </template>
+                                                            <template x-if="managerModelInfo(model.name)?.settings?.lora_adapter">
+                                                                <span class="badge bg-neutral-100 text-neutral-500 border-neutral-200 flex-shrink-0 whitespace-nowrap"
+                                                                      :title="managerModelInfo(model.name)?.settings?.lora_adapter">LoRA</span>
+                                                            </template>
+                                                            <span x-show="model.is_helper" x-cloak
+                                                                  class="badge bg-amber-50 text-amber-700 border-amber-200 flex-shrink-0 whitespace-nowrap"
+                                                                  @mouseenter="showTip($event.currentTarget, window.t('settings.models.table.helper_tooltip'))"
+                                                                  @mouseleave="hideTip()"
+                                                                  x-text="window.t('settings.models.table.helper_badge')"></span>
+                                                            <span x-show="model.is_hidden" x-cloak
+                                                                  class="badge bg-neutral-100 text-neutral-500 border-neutral-200 flex-shrink-0 whitespace-nowrap"
+                                                                  @mouseenter="showTip($event.currentTarget, window.t('settings.models.table.hidden_tooltip'))"
+                                                                  @mouseleave="hideTip()"
+                                                                  x-text="window.t('settings.models.table.hidden_badge')"></span>
+                                                            <button type="button" x-show="hfUpdateFor(model)" x-cloak
+                                                                    @click.stop="openModelDetail(model.repo_id, 'files')"
+                                                                    class="flex-shrink-0"
+                                                                    :title="hfUpdateFor(model) ? window.t('models.manager.update_tooltip').replace('{files}', hfUpdateFor(model).files).replace('{size}', formatFileSize(hfUpdateFor(model).size)) : ''">
+                                                                <span class="badge bg-amber-50 text-amber-700 border-amber-200 hover:bg-amber-100 transition-colors"
+                                                                      x-text="window.t('models.manager.update_available')"></span>
+                                                            </button>
+                                                        </div>
                                                     </div>
-                                                </template>
+
+                                                    <!-- Interactive Status -->
+                                                    <div class="shrink-0 sm:w-24 flex justify-center sm:order-4"
+                                                         x-data="{ hover: false }"
+                                                         @mouseenter="hover = true" @mouseleave="hover = false">
+                                                        <template x-if="model.model_format !== 'lora' && managerModelStatus(model.name) === 'loading'">
+                                                            <span class="badge gap-1 bg-amber-100 text-amber-700 whitespace-nowrap min-h-[36px] sm:min-h-0 px-3 sm:px-2.5">
+                                                                <svg aria-hidden="true" focusable="false" class="w-3 h-3 animate-spin" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+                                                                    <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                                                                    <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"></path>
+                                                                </svg>
+                                                                <span x-text="window.t('settings.models.table.status_loading')"></span>
+                                                            </span>
+                                                        </template>
+                                                        <template x-if="model.model_format !== 'lora' && !managerModelInfo(model.name)?.virtual && managerModelStatus(model.name) === 'loaded'">
+                                                            <button type="button"
+                                                                    @click.stop="unloadModel(model.name)"
+                                                                    :class="hover
+                                                                        ? 'bg-red-100 text-red-700 cursor-pointer'
+                                                                        : 'bg-neutral-900 text-white'"
+                                                                    class="inline-flex items-center min-h-[36px] sm:min-h-0 px-3 sm:px-2.5 py-1 sm:py-0.5 text-xs font-medium rounded-full gap-1.5 transition-all whitespace-nowrap">
+                                                                <span :class="hover ? 'bg-red-500' : 'bg-white'" class="w-1.5 h-1.5 rounded-full"></span>
+                                                                <span x-text="hover ? window.t('settings.models.table.status_unload') : window.t('settings.models.table.status_loaded')"></span>
+                                                            </button>
+                                                        </template>
+                                                        <template x-if="model.model_format !== 'lora' && managerModelInfo(model.name)?.virtual && managerModelStatus(model.name) === 'loaded'">
+                                                            <span class="badge gap-1 bg-neutral-900 text-white whitespace-nowrap min-h-[36px] sm:min-h-0 px-3 sm:px-2.5">
+                                                                <span class="w-1.5 h-1.5 rounded-full bg-white"></span>
+                                                                <span x-text="window.t('settings.models.table.status_loaded')"></span>
+                                                            </span>
+                                                        </template>
+                                                        <template x-if="model.model_format !== 'lora' && !managerModelInfo(model.name)?.virtual && managerModelStatus(model.name) === 'unloaded'">
+                                                            <button type="button"
+                                                                    @click.stop="loadModel(model.name)"
+                                                                    :title="window.t('settings.models.table.status_ready')"
+                                                                    :class="hover
+                                                                        ? 'bg-green-100 text-green-700 border-green-200 cursor-pointer'
+                                                                        : 'bg-white text-neutral-700 border-neutral-200'"
+                                                                    class="inline-flex items-center min-h-[36px] sm:min-h-0 px-3 sm:px-2.5 py-1 sm:py-0.5 text-xs font-medium rounded-full gap-1.5 border transition-all whitespace-nowrap">
+                                                                <span :class="hover ? 'bg-green-500' : 'bg-neutral-400'" class="w-1.5 h-1.5 rounded-full"></span>
+                                                                <span x-text="window.t('settings.models.table.status_load')"></span>
+                                                            </button>
+                                                        </template>
+                                                    </div>
+                                                </div>
+
+                                                <!-- Desktop Type -->
+                                                <div class="hidden sm:flex w-20 justify-center flex-shrink-0 sm:order-2">
+                                                    <span class="badge bg-neutral-100 text-neutral-500 border-neutral-200 uppercase tracking-wide"
+                                                          :title="model.model_format === 'lora' ? window.t('models.manager.lora_tooltip') : ''"
+                                                          x-text="model.model_format === 'lora' ? 'lora' : (managerModelInfo(model.name)?.model_type || model.model_type || 'llm')"></span>
+                                                </div>
+
+                                                <!-- Desktop Size (observed + estimated) -->
+                                                <div class="hidden sm:block w-36 lg:w-44 text-center text-xs text-neutral-500 tabular-nums flex-shrink-0 sm:order-3"
+                                                     x-text="modelSizeLabel(model)"></div>
+
+                                                <!-- Desktop Pin Toggle -->
+                                                <div class="hidden sm:flex w-12 justify-center flex-shrink-0 sm:order-5">
+                                                    <template x-if="!model.virtual && model.model_format !== 'lora' && managerModelInfo(model.name)">
+                                                        <button
+                                                            type="button"
+                                                            @click.stop="updateModelSetting(model.name, 'is_pinned', !model.pinned)"
+                                                            @mouseenter="showTip($event.currentTarget, model.pinned ? window.t('settings.models.table.pin_on_tooltip') : window.t('settings.models.table.pin_off_tooltip'))"
+                                                            @mouseleave="hideTip()"
+                                                            @focus="showTip($event.currentTarget, model.pinned ? window.t('settings.models.table.pin_on_tooltip') : window.t('settings.models.table.pin_off_tooltip'))"
+                                                            @blur="hideTip()"
+                                                            :class="model.pinned ? 'bg-black' : 'bg-neutral-200'"
+                                                            role="switch"
+                                                            :aria-label="(model.pinned ? window.t('settings.models.table.pin_on_tooltip') : window.t('settings.models.table.pin_off_tooltip')) + ' (' + model.name + ')'"
+                                                            :aria-checked="model.pinned ? 'true' : 'false'"
+                                                            class="relative w-11 h-6 flex-shrink-0 rounded-full transition-colors duration-300 focus:ring-2 focus:ring-offset-2 focus:ring-black"
+                                                        >
+                                                            <span
+                                                                :class="model.pinned ? 'translate-x-5' : 'translate-x-0'"
+                                                                class="block w-5 h-5 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"
+                                                            ></span>
+                                                        </button>
+                                                    </template>
+                                                    <template x-if="model.virtual || model.model_format === 'lora' || !managerModelInfo(model.name)">
+                                                        <span class="text-xs text-neutral-300">—</span>
+                                                    </template>
+                                                </div>
+
+                                                <!-- Desktop Visibility Toggle (on = visible in /v1/models) -->
+                                                <div class="hidden sm:flex w-12 justify-center flex-shrink-0 sm:order-6">
+                                                    <template x-if="!model.virtual && model.model_format !== 'lora' && managerModelInfo(model.name)">
+                                                        <button
+                                                            type="button"
+                                                            @click.stop="updateModelSetting(model.name, 'is_hidden', !model.is_hidden)"
+                                                            @mouseenter="showTip($event.currentTarget, !model.is_hidden ? window.t('settings.models.table.visible_on_tooltip') : window.t('settings.models.table.visible_off_tooltip'))"
+                                                            @mouseleave="hideTip()"
+                                                            @focus="showTip($event.currentTarget, !model.is_hidden ? window.t('settings.models.table.visible_on_tooltip') : window.t('settings.models.table.visible_off_tooltip'))"
+                                                            @blur="hideTip()"
+                                                            :class="!model.is_hidden ? 'bg-black' : 'bg-neutral-200'"
+                                                            role="switch"
+                                                            :aria-label="(!model.is_hidden ? window.t('settings.models.table.visible_on_tooltip') : window.t('settings.models.table.visible_off_tooltip')) + ' (' + model.name + ')'"
+                                                            :aria-checked="!model.is_hidden ? 'true' : 'false'"
+                                                            class="relative w-11 h-6 flex-shrink-0 rounded-full transition-colors duration-300 focus:ring-2 focus:ring-offset-2 focus:ring-black"
+                                                        >
+                                                            <span
+                                                                :class="!model.is_hidden ? 'translate-x-5' : 'translate-x-0'"
+                                                                class="block w-5 h-5 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"
+                                                            ></span>
+                                                        </button>
+                                                    </template>
+                                                    <template x-if="model.virtual || model.model_format === 'lora' || !managerModelInfo(model.name)">
+                                                        <span class="text-xs text-neutral-300">—</span>
+                                                    </template>
+                                                </div>
+
+                                                <!-- Desktop Default Radio (only for LLM/VLM models) -->
+                                                <div class="hidden sm:flex w-14 justify-center flex-shrink-0 sm:order-7">
+                                                    <template x-if="!model.virtual && model.model_format !== 'lora' && managerModelInfo(model.name) && (!model.model_type || model.model_type === 'llm' || model.model_type === 'vlm')">
+                                                        <button
+                                                            type="button"
+                                                            @click.stop="updateModelSetting(model.name, 'is_default', true)"
+                                                            @mouseenter="showTip($event.currentTarget, model.is_default ? window.t('settings.models.table.default_on_tooltip') : window.t('settings.models.table.default_off_tooltip'))"
+                                                            @mouseleave="hideTip()"
+                                                            @focus="showTip($event.currentTarget, model.is_default ? window.t('settings.models.table.default_on_tooltip') : window.t('settings.models.table.default_off_tooltip'))"
+                                                            @blur="hideTip()"
+                                                            role="switch"
+                                                            :aria-checked="model.is_default ? 'true' : 'false'"
+                                                            :aria-label="(model.is_default ? window.t('settings.models.table.default_on_tooltip') : window.t('settings.models.table.default_off_tooltip')) + ' (' + model.name + ')'"
+                                                            :class="model.is_default
+                                                                ? 'bg-black border-black'
+                                                                : 'bg-white border-neutral-300 hover:border-neutral-400'"
+                                                            class="w-4 h-4 rounded-lg border-2 flex items-center justify-center transition-all duration-200 focus:ring-2 focus:ring-offset-2 focus:ring-black"
+                                                        >
+                                                            <span x-show="model.is_default" class="w-1.5 h-1.5 bg-white rounded-full"></span>
+                                                        </button>
+                                                    </template>
+                                                    <template x-if="model.virtual || model.model_format === 'lora' || !managerModelInfo(model.name) || (model.model_type && model.model_type !== 'llm' && model.model_type !== 'vlm')">
+                                                        <span class="text-xs text-neutral-300">—</span>
+                                                    </template>
+                                                </div>
+
+                                                <!-- Mobile Quick-Action Bar / Desktop Actions -->
+                                                <div class="flex flex-wrap items-center justify-between gap-2 pt-1 sm:pt-0 sm:contents">
+                                                    <!-- Mobile-only inline toggles (Favorite, Pin, API, Default) -->
+                                                    <div class="flex sm:hidden items-center gap-1.5 flex-wrap">
+                                                        <template x-if="!model.virtual && model.model_format !== 'lora' && managerModelInfo(model.name)">
+                                                            <button
+                                                                type="button"
+                                                                @click.stop="updateModelSetting(model.name, 'is_favorite', !managerModelInfo(model.name)?.is_favorite)"
+                                                                role="switch"
+                                                                :aria-checked="managerModelInfo(model.name)?.is_favorite ? 'true' : 'false'"
+                                                                :aria-label="(managerModelInfo(model.name)?.is_favorite ? window.t('settings.models.table.favorite_on_tooltip') : window.t('settings.models.table.favorite_off_tooltip')) + ' (' + model.name + ')'"
+                                                                :class="managerModelInfo(model.name)?.is_favorite ? 'text-amber-500 bg-amber-50 border-amber-200' : 'text-neutral-400 bg-neutral-50 border-neutral-200 hover:text-neutral-700'"
+                                                                class="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg border transition-all">
+                                                                <svg aria-hidden="true" focusable="false" class="w-4 h-4" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" :fill="managerModelInfo(model.name)?.is_favorite ? 'currentColor' : 'none'" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
+                                                            </button>
+                                                        </template>
+                                                        <template x-if="!model.virtual && model.model_format !== 'lora' && managerModelInfo(model.name)">
+                                                            <button
+                                                                type="button"
+                                                                @click.stop="updateModelSetting(model.name, 'is_pinned', !model.pinned)"
+                                                                role="switch"
+                                                                :aria-checked="model.pinned ? 'true' : 'false'"
+                                                                :aria-label="(model.pinned ? window.t('settings.models.table.pin_on_tooltip') : window.t('settings.models.table.pin_off_tooltip')) + ' (' + model.name + ')'"
+                                                                :class="model.pinned ? 'bg-neutral-900 text-white border-neutral-900' : 'bg-neutral-100 text-neutral-600 border-neutral-200'"
+                                                                class="min-h-[36px] px-3 rounded-full border text-xs font-medium transition-all">
+                                                                {{ t('settings.models.table.pin') }}
+                                                            </button>
+                                                        </template>
+                                                        <template x-if="!model.virtual && model.model_format !== 'lora' && managerModelInfo(model.name)">
+                                                            <button
+                                                                type="button"
+                                                                @click.stop="updateModelSetting(model.name, 'is_hidden', !model.is_hidden)"
+                                                                role="switch"
+                                                                :aria-checked="!model.is_hidden ? 'true' : 'false'"
+                                                                :aria-label="(!model.is_hidden ? window.t('settings.models.table.visible_on_tooltip') : window.t('settings.models.table.visible_off_tooltip')) + ' (' + model.name + ')'"
+                                                                :class="!model.is_hidden ? 'bg-neutral-900 text-white border-neutral-900' : 'bg-neutral-100 text-neutral-600 border-neutral-200'"
+                                                                class="min-h-[36px] px-3 rounded-full border text-xs font-medium transition-all">
+                                                                {{ t('settings.models.table.visible') }}
+                                                            </button>
+                                                        </template>
+                                                        <template x-if="!model.virtual && model.model_format !== 'lora' && managerModelInfo(model.name) && (!model.model_type || model.model_type === 'llm' || model.model_type === 'vlm')">
+                                                            <button
+                                                                type="button"
+                                                                @click.stop="updateModelSetting(model.name, 'is_default', true)"
+                                                                role="switch"
+                                                                :aria-checked="model.is_default ? 'true' : 'false'"
+                                                                :aria-label="(model.is_default ? window.t('settings.models.table.default_on_tooltip') : window.t('settings.models.table.default_off_tooltip')) + ' (' + model.name + ')'"
+                                                                :class="model.is_default ? 'bg-neutral-900 text-white border-neutral-900' : 'bg-neutral-100 text-neutral-600 border-neutral-200'"
+                                                                class="min-h-[36px] px-3 rounded-full border text-xs font-medium transition-all">
+                                                                {{ t('settings.models.table.default') }}
+                                                            </button>
+                                                        </template>
+                                                    </div>
+
+                                                    <!-- Actions: Settings + Delete -->
+                                                    <div class="flex items-center justify-end gap-1 shrink-0 ml-auto sm:ml-0 sm:min-w-20 sm:order-8">
+                                                        <template x-if="!model.virtual && model.model_format !== 'lora' && managerModelInfo(model.name)">
+                                                            {{ ui.icon_button('settings-2', 'openModelSettingsFromManager(model.name)', aria_label_expr="window.t('models.manager.settings_tooltip')", title_expr="window.t('models.manager.settings_tooltip')", cls='min-w-[36px] min-h-[36px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-1.5 text-neutral-400 hover:text-neutral-700 hover:bg-neutral-100 rounded-lg transition-all', icon_cls='w-4 h-4') }}
+                                                        </template>
+                                                        <template x-if="!model.virtual && model.has_disk_entry && hfDeleteConfirm !== model.name">
+                                                            {{ ui.icon_button('trash-2', 'hfDeleteConfirm = model.name', aria_label_expr="window.t('models.manager.delete_tooltip')", title_expr="window.t('models.manager.delete_tooltip')", cls='min-w-[36px] min-h-[36px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-1.5 text-neutral-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition-all', icon_cls='w-4 h-4') }}
+                                                        </template>
+                                                        <template x-if="!model.virtual && model.has_disk_entry && hfDeleteConfirm === model.name">
+                                                            <div class="flex items-center gap-1.5 flex-wrap justify-end">
+                                                                <span class="text-xs text-red-600"
+                                                                      x-text="model.source_type === 'hf_cache' ? window.t('models.manager.delete_confirm_hf_cache') : window.t('models.manager.delete_confirm')"></span>
+                                                                <button type="button" @click="deleteHFModel(model.name)"
+                                                                        class="min-h-[36px] sm:min-h-0 px-3 sm:px-2 py-1 text-xs font-medium text-white bg-red-500 hover:bg-red-600 rounded-lg transition-all">
+                                                                    {{ t('models.manager.delete_yes') }}
+                                                                </button>
+                                                                <button type="button" @click="hfDeleteConfirm = null"
+                                                                        class="min-h-[36px] sm:min-h-0 px-3 sm:px-2 py-1 text-xs font-medium text-neutral-600 hover:bg-neutral-100 rounded-lg transition-all">
+                                                                    {{ t('models.manager.delete_no') }}
+                                                                </button>
+                                                            </div>
+                                                        </template>
+                                                        <template x-if="model.virtual">
+                                                            <span class="hidden sm:inline text-xs text-neutral-300">—</span>
+                                                        </template>
+                                                    </div>
+                                                </div>
                                             </div>
-                                        </div>
-                                        {{ ui.model_action_error('model.name') }}
+
+                                            <!-- Profile / preset / per-field chips -->
+                                            <div x-show="model.model_format !== 'lora' && (!model.model_type || model.model_type === 'llm' || model.model_type === 'vlm') && ((model.exposed_profiles && model.exposed_profiles.length) || (model.settings && (model.settings.max_context_window || model.settings.max_tokens || (model.settings.temperature !== null && model.settings.temperature !== undefined) || (model.settings.top_p !== null && model.settings.top_p !== undefined) || (model.settings.top_k !== null && model.settings.top_k !== undefined) || (model.settings.min_p !== null && model.settings.min_p !== undefined) || (model.settings.repetition_penalty !== null && model.settings.repetition_penalty !== undefined) || (model.settings.presence_penalty !== null && model.settings.presence_penalty !== undefined) || model.settings.force_sampling || model.settings.max_tool_result_tokens || model.settings.reasoning_parser || model.settings.chat_template_kwargs || model.settings.enable_thinking === true)))"
+                                                 x-cloak
+                                                 class="px-4 sm:px-6 pb-3.5 sm:pb-3 -mt-1">
+                                                <div class="sm:ml-9 flex flex-wrap gap-1.5 sm:gap-2">
+                                                    <!-- 1. API-exposed profile pills -->
+                                                    <template x-for="profile in (model.exposed_profiles || [])" :key="profile.name">
+                                                        <span class="badge gap-1 bg-emerald-50 text-emerald-700 border-emerald-200"
+                                                              @mouseenter="showTip($event.currentTarget, profileTooltip(profile))"
+                                                              @mouseleave="hideTip()">
+                                                            <span class="badge bg-white/70"
+                                                                  :class="profile.has_engine_fields ? 'text-amber-700' : 'text-emerald-700'">API</span>
+                                                            <span x-text="profile.api_name || profile.name"></span>
+                                                        </span>
+                                                    </template>
+                                                    <!-- 2. Preset pill (cyan) if settings match a preset exactly -->
+                                                    <template x-if="!model.settings?.active_profile_name && matchedPreset(model.settings)">
+                                                        <span class="badge gap-1 bg-cyan-50 text-cyan-700 border-cyan-200">
+                                                            <i data-lucide="settings" class="w-3 h-3"></i>
+                                                            <span x-text="matchedPreset(model.settings).display_name || matchedPreset(model.settings).name"></span>
+                                                        </span>
+                                                    </template>
+                                                    <!-- 3. Per-field chips -->
+                                                    {% for cond, cls, lbl, val in [
+                                                        ('model.settings?.max_context_window', 'bg-amber-50 text-amber-700 border-amber-200', 'ctx_window', 'model.settings.max_context_window'),
+                                                        ('model.settings?.max_tokens', 'bg-neutral-100 text-neutral-600 border-neutral-200', 'max_tokens', 'model.settings.max_tokens'),
+                                                        ('model.settings?.temperature !== null && model.settings?.temperature !== undefined', 'bg-orange-50 text-orange-700 border-orange-200', 'temp', 'model.settings.temperature'),
+                                                        ('model.settings?.top_p !== null && model.settings?.top_p !== undefined', 'bg-green-50 text-green-700 border-green-200', 'top_p', 'model.settings.top_p'),
+                                                        ('model.settings?.top_k !== null && model.settings?.top_k !== undefined', 'bg-purple-50 text-purple-700 border-purple-200', 'top_k', 'model.settings.top_k'),
+                                                        ('model.settings?.min_p !== null && model.settings?.min_p !== undefined', 'bg-indigo-50 text-indigo-700 border-indigo-200', 'min_p', 'model.settings.min_p'),
+                                                        ('model.settings?.repetition_penalty !== null && model.settings?.repetition_penalty !== undefined', 'bg-pink-50 text-pink-700 border-pink-200', 'rep_penalty', 'model.settings.repetition_penalty'),
+                                                        ('model.settings?.presence_penalty !== null && model.settings?.presence_penalty !== undefined', 'bg-rose-50 text-rose-700 border-rose-200', 'presence_penalty', 'model.settings.presence_penalty'),
+                                                        ('model.settings?.max_tool_result_tokens', 'bg-teal-50 text-teal-700 border-teal-200', 'tool_result_tokens', 'model.settings.max_tool_result_tokens'),
+                                                        ('model.settings?.reasoning_parser', 'bg-violet-50 text-violet-700 border-violet-200', 'reasoning_parser', 'model.settings.reasoning_parser'),
+                                                    ] %}
+                                                    <template x-if="{{ cond }}">
+                                                        <span class="badge {{ cls }}">{{ lbl }}: <span class="ml-1" x-text="{{ val }}"></span></span>
+                                                    </template>
+                                                    {% endfor %}
+                                                    {% for cond, cls, lbl in [
+                                                        ('model.settings?.enable_thinking === true', 'bg-sky-50 text-sky-700 border-sky-200', 'thinking'),
+                                                        ('model.settings?.force_sampling', 'bg-red-50 text-red-700 border-red-200', 'force_sampling'),
+                                                    ] %}
+                                                    <template x-if="{{ cond }}">
+                                                        <span class="badge {{ cls }}">{{ lbl }}</span>
+                                                    </template>
+                                                    {% endfor %}
+                                                    <template x-if="model.settings?.chat_template_kwargs">
+                                                        <template x-for="[k, v] in Object.entries(model.settings.chat_template_kwargs)" :key="k">
+                                                            <span class="badge bg-indigo-50 text-indigo-700 border-indigo-200">
+                                                                <span x-text="k"></span>: <span class="ml-1" x-text="v"></span>
+                                                            </span>
+                                                        </template>
+                                                    </template>
+                                                </div>
+                                            </div>
+
+                                            {{ ui.model_action_error('model.name') }}
                                         </div>
                                     </template>
                                 </div>
