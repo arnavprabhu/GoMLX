@@ -1888,3 +1888,130 @@ def test_v4_sqnr_hierarchy_w2n_w2v8_w25v4_w3n_w3v4_w4n_w5n():
     assert sqnrs[23] > sqnrs[25] + 2.5
     assert sqnrs[5] > sqnrs[14] + 5.0
     assert sqnrs[6] > sqnrs[5] + 4.0
+
+
+def test_safetensors_shard_writer_single_shard(tmp_path):
+    a = mx.array([1.0, 2.0, 3.0, 4.0], dtype=mx.float32)
+    b = mx.array([5.0, 6.0], dtype=mx.float16)
+
+    writer = sbi._SafetensorsShardWriter(tmp_path, max_shard_bytes=1024 * 1024)
+    writer.add("a.weight", a)
+    writer.add("b.weight", b)
+    writer.finalize()
+
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["model.safetensors"]
+    loaded = mx.load(str(tmp_path / "model.safetensors"))
+    assert set(loaded.keys()) == {"a.weight", "b.weight"}
+    assert bool(mx.array_equal(loaded["a.weight"], a).item())
+    assert bool(mx.array_equal(loaded["b.weight"], b).item())
+
+
+def test_safetensors_shard_writer_multi_shard_and_index(tmp_path):
+    t1 = mx.array([1.0, 2.0, 3.0, 4.0], dtype=mx.float32)
+    t2 = mx.array([5.0, 6.0, 7.0, 8.0], dtype=mx.float32)
+    t3 = mx.array([9.0, 10.0, 11.0, 12.0], dtype=mx.float32)
+
+    writer = sbi._SafetensorsShardWriter(tmp_path, max_shard_bytes=20)
+    writer.add("t1.weight", t1)
+    writer.add("t2.weight", t2)
+    writer.add("t3.weight", t3)
+    writer.finalize()
+
+    expected_files = [
+        "model-00001-of-00003.safetensors",
+        "model-00002-of-00003.safetensors",
+        "model-00003-of-00003.safetensors",
+        "model.safetensors.index.json",
+    ]
+    assert sorted(p.name for p in tmp_path.iterdir()) == expected_files
+
+    expected_index = {
+        "metadata": {"total_size": t1.nbytes + t2.nbytes + t3.nbytes},
+        "weight_map": {
+            "t1.weight": "model-00001-of-00003.safetensors",
+            "t2.weight": "model-00002-of-00003.safetensors",
+            "t3.weight": "model-00003-of-00003.safetensors",
+        },
+    }
+    raw_index = (tmp_path / "model.safetensors.index.json").read_text()
+    assert raw_index == json.dumps(expected_index, indent=2) + "\n"
+
+    for key, expected_arr in (("t1.weight", t1), ("t2.weight", t2), ("t3.weight", t3)):
+        shard_file = expected_index["weight_map"][key]
+        loaded = mx.load(str(tmp_path / shard_file))
+        assert set(loaded.keys()) == {key}
+        assert bool(mx.array_equal(loaded[key], expected_arr).item())
+
+
+def test_safetensors_shard_writer_explicit_intermediate_flush(tmp_path):
+    ple = mx.array([1.0, 2.0], dtype=mx.float32)
+    layer = mx.array([3.0, 4.0], dtype=mx.float32)
+
+    writer = sbi._SafetensorsShardWriter(tmp_path, max_shard_bytes=1024 * 1024)
+    writer.add("ple.weight", ple)
+    writer.flush(force_single=False)
+
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["model-00001.tmp.safetensors"]
+
+    writer.add("layer.0.weight", layer)
+    writer.finalize()
+
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "model-00001-of-00002.safetensors",
+        "model-00002-of-00002.safetensors",
+        "model.safetensors.index.json",
+    ]
+    expected_index = {
+        "metadata": {"total_size": ple.nbytes + layer.nbytes},
+        "weight_map": {
+            "ple.weight": "model-00001-of-00002.safetensors",
+            "layer.0.weight": "model-00002-of-00002.safetensors",
+        },
+    }
+    raw_index = (tmp_path / "model.safetensors.index.json").read_text()
+    assert raw_index == json.dumps(expected_index, indent=2) + "\n"
+
+    s1 = mx.load(str(tmp_path / "model-00001-of-00002.safetensors"))
+    s2 = mx.load(str(tmp_path / "model-00002-of-00002.safetensors"))
+    assert bool(mx.array_equal(s1["ple.weight"], ple).item())
+    assert bool(mx.array_equal(s2["layer.0.weight"], layer).item())
+
+
+def test_save_sym_block_int_checkpoint_multi_shard(tmp_path):
+    src = tmp_path / "src"
+    out = tmp_path / "out"
+    src.mkdir()
+    (src / "config.json").write_text(json.dumps({"model_type": "tiny"}))
+
+    class TinyModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w1 = mx.array([1.0, 2.0, 3.0, 4.0], dtype=mx.float32)
+            self.w2 = mx.array([5.0, 6.0, 7.0, 8.0], dtype=mx.float32)
+
+    model = TinyModel()
+    save_sym_block_int_checkpoint(
+        model,
+        src,
+        out,
+        {"quant_method": SYM_QUANT_METHOD, "layers": {}},
+        preserve_mtp=False,
+        max_shard_bytes=20,
+    )
+
+    assert sorted(p.name for p in out.iterdir()) == [
+        "config.json",
+        "model-00001-of-00002.safetensors",
+        "model-00002-of-00002.safetensors",
+        "model.safetensors.index.json",
+    ]
+    expected_index = {
+        "metadata": {"total_size": model.w1.nbytes + model.w2.nbytes},
+        "weight_map": {
+            "w1": "model-00001-of-00002.safetensors",
+            "w2": "model-00002-of-00002.safetensors",
+        },
+    }
+    assert (out / "model.safetensors.index.json").read_text() == (
+        json.dumps(expected_index, indent=2) + "\n"
+    )
