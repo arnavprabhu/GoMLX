@@ -146,7 +146,9 @@ def test_global_toast_stack_confirm_dialog_and_stale_metrics():
         page.evaluate("""() => {
             window.omlxToast('info', 'Hover pausable', { duration: 350 });
         }""")
-        hover_toast = page.locator('[data-omlx-toast="info"]', has_text="Hover pausable")
+        hover_toast = page.locator(
+            '[data-omlx-toast="info"]', has_text="Hover pausable"
+        )
         playwright.expect(hover_toast).to_be_visible()
         hover_toast.hover()
         page.wait_for_timeout(500)
@@ -158,7 +160,9 @@ def test_global_toast_stack_confirm_dialog_and_stale_metrics():
         page.evaluate("""() => {
             window.omlxToast('success', 'Focus pausable', { duration: 350 });
         }""")
-        focus_toast = page.locator('[data-omlx-toast="success"]', has_text="Focus pausable")
+        focus_toast = page.locator(
+            '[data-omlx-toast="success"]', has_text="Focus pausable"
+        )
         playwright.expect(focus_toast).to_be_visible()
         focus_toast.locator("button").focus()
         page.wait_for_timeout(500)
@@ -296,7 +300,10 @@ def test_chat_structured_error_card_retry_and_toasts():
         # Click Retry -> re-runs turn and renders recovered assistant response
         error_card.locator("[data-chat-error-retry]").click()
         playwright.expect(
-            page.locator(".assistant-message .message-body.markdown-content:visible", has_text="Recovered response after retry.")
+            page.locator(
+                ".assistant-message .message-body.markdown-content:visible",
+                has_text="Recovered response after retry.",
+            )
         ).to_be_visible()
         assert completion_calls["count"] == 2
 
@@ -306,8 +313,12 @@ def test_chat_structured_error_card_retry_and_toasts():
             app._copyText = () => Promise.resolve();
             app.copyMessage('Hello world');
         }""")
-        playwright.expect(page.locator('[data-omlx-toast="success"]', has_text="Copied to clipboard.")).to_be_visible()
-        playwright.expect(page.locator("#omlx-sr-polite")).to_have_text("Copied to clipboard.")
+        playwright.expect(
+            page.locator('[data-omlx-toast="success"]', has_text="Copied to clipboard.")
+        ).to_be_visible()
+        playwright.expect(page.locator("#omlx-sr-polite")).to_have_text(
+            "Copied to clipboard."
+        )
 
         # Code-block copy button triggers polite live-region announcement
         page.evaluate("""() => {

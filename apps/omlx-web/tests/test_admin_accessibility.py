@@ -667,9 +667,13 @@ def test_no_x_show_directly_on_live_regions_and_no_alert_role_on_buttons():
             attr_map = dict(attrs)
             role = attr_map.get("role")
             if "x-show" in attr_map and role in {"alert", "status"}:
-                self.x_show_live.append(f"line {self.getpos()[0]}: <{tag} role={role!r}>")
+                self.x_show_live.append(
+                    f"line {self.getpos()[0]}: <{tag} role={role!r}>"
+                )
             if tag == "button" and role == "alert":
-                self.alert_buttons.append(f"line {self.getpos()[0]}: <button role='alert'>")
+                self.alert_buttons.append(
+                    f"line {self.getpos()[0]}: <button role='alert'>"
+                )
 
     x_show_violations = []
     button_violations = []
@@ -678,22 +682,31 @@ def test_no_x_show_directly_on_live_regions_and_no_alert_role_on_buttons():
             continue
         parser = _LiveRegionAuditParser()
         parser.feed(page.read_text(encoding="utf-8"))
-        x_show_violations += [f"{page.relative_to(ROOT)} {v}" for v in parser.x_show_live]
-        button_violations += [f"{page.relative_to(ROOT)} {v}" for v in parser.alert_buttons]
+        x_show_violations += [
+            f"{page.relative_to(ROOT)} {v}" for v in parser.x_show_live
+        ]
+        button_violations += [
+            f"{page.relative_to(ROOT)} {v}" for v in parser.alert_buttons
+        ]
 
     for template_name in ("dashboard.html", "chat.html", "login.html"):
         parser = _LiveRegionAuditParser()
         parser.feed(_render_template(template_name))
-        x_show_violations += [f"rendered:{template_name} {v}" for v in parser.x_show_live]
-        button_violations += [f"rendered:{template_name} {v}" for v in parser.alert_buttons]
+        x_show_violations += [
+            f"rendered:{template_name} {v}" for v in parser.x_show_live
+        ]
+        button_violations += [
+            f"rendered:{template_name} {v}" for v in parser.alert_buttons
+        ]
 
     assert not x_show_violations, (
         "x-show must not be placed directly on role=alert/status elements:\n"
         + "\n".join(x_show_violations)
     )
-    assert not button_violations, (
-        "interactive <button> elements must not carry role=alert:\n"
-        + "\n".join(button_violations)
+    assert (
+        not button_violations
+    ), "interactive <button> elements must not carry role=alert:\n" + "\n".join(
+        button_violations
     )
 
 
