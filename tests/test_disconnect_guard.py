@@ -182,3 +182,162 @@ class TestDisconnectGuard:
         else:
             unload.assert_not_awaited()
             assert pool._find_lru_victim() == "model"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", ["normal", "disconnect", "exception"])
+    async def test_release_after_stream_closes_generator_before_lease_release(
+        self, mode
+    ):
+        """Wrapped generator must finish aclose() before lease.release() runs."""
+        events: list[str] = []
+        started = asyncio.Event()
+
+        class _TrackingLease:
+            async def release(self):
+                events.append("lease.release")
+
+        async def wrapped_gen():
+            try:
+                events.append("gen.start")
+                started.set()
+                if mode == "normal":
+                    yield "data: ok\n\n"
+                elif mode == "exception":
+                    yield "data: first\n\n"
+                    raise RuntimeError("boom")
+                else:
+                    yield "data: first\n\n"
+                    await anyio.sleep_forever()
+            finally:
+                await anyio.sleep(0.01)
+                events.append("gen.closed")
+
+        stream = server._release_after_stream(wrapped_gen(), _TrackingLease())
+        if mode == "normal":
+            chunks = [chunk async for chunk in stream]
+            assert chunks == ["data: ok\n\n"]
+        elif mode == "exception":
+            with pytest.raises(RuntimeError, match="boom"):
+                async for _ in stream:
+                    pass
+        else:
+            async def consume():
+                try:
+                    async for _ in stream:
+                        await anyio.sleep_forever()
+                finally:
+                    await stream.aclose()
+
+            async with anyio.create_task_group() as task_group:
+                task_group.start_soon(consume)
+                await started.wait()
+                await anyio.sleep(0.01)
+                task_group.cancel_scope.cancel()
+
+        assert "gen.closed" in events
+        assert "lease.release" in events
+        assert events.index("gen.closed") < events.index("lease.release")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "reason,expected_status",
+        [("manual unload", 409), ("hard memory pressure", 507)],
+    )
+    async def test_precommit_lease_abort_returns_http_status_before_streaming_response(
+        self, reason, expected_status
+    ):
+        """Pre-commit lease abort must raise HTTP 409/507 before StreamingResponse starts."""
+        from types import SimpleNamespace
+        from fastapi import HTTPException
+
+        class _AbortingLease:
+            def __init__(self):
+                self.released = False
+
+            def abort_reason(self):
+                return reason
+
+            async def release(self):
+                self.released = True
+
+        async def never_runs():
+            yield "data: should-not-run\n\n"
+
+        http_request = SimpleNamespace(
+            headers={},
+            scope={},
+            url=SimpleNamespace(path="/v1/chat/completions"),
+            is_disconnected=AsyncMock(return_value=False),
+        )
+        engine = SimpleNamespace(supports_request_scoped_abort=False)
+
+        with pytest.raises(HTTPException) as exc_info:
+            await server._streaming_sse_response(
+                never_runs(),
+                http_request,
+                engine,
+                _AbortingLease(),
+                "req-abort-sse",
+                keepalive_chunk=None,
+            )
+        assert exc_info.value.status_code == expected_status
+
+        lease_json = _AbortingLease()
+
+        async def slow_json():
+            await asyncio.sleep(10)
+            return '{"ok": true}'
+
+        with pytest.raises(HTTPException) as exc_info_json:
+            await server._json_response_or_keepalive(
+                http_request, slow_json(), lease=lease_json
+            )
+        assert exc_info_json.value.status_code == expected_status
+        assert lease_json.released is True
+
+    @pytest.mark.asyncio
+    async def test_completion_stream_disconnect_closes_engine_stream_generate(self):
+        """Disconnecting during /v1/completions must aclose() engine.stream_generate()."""
+        from types import SimpleNamespace
+        from omlx.api.openai_models import CompletionRequest
+        from omlx.engine.base import GenerationOutput
+
+        closed = asyncio.Event()
+        yielded = asyncio.Event()
+
+        async def fake_stream_generate(**kwargs):
+            try:
+                yield GenerationOutput(
+                    text="hi", new_text="hi", prompt_tokens=3, completion_tokens=1
+                )
+                yielded.set()
+                await anyio.sleep_forever()
+            finally:
+                closed.set()
+
+        engine = SimpleNamespace(
+            tokenizer=None,
+            model_type="llama",
+            stream_generate=fake_stream_generate,
+        )
+        request = CompletionRequest(model="test-model", prompt="Hello", stream=True)
+        lease = MagicMock()
+        lease.release = AsyncMock()
+        lease.abort_reason = MagicMock(return_value=None)
+
+        stream = server._release_after_stream(
+            server.stream_completion(engine, "Hello", request),
+            lease,
+        )
+
+        async def consume():
+            async for _ in stream:
+                pass
+
+        async with anyio.create_task_group() as task_group:
+            task_group.start_soon(consume)
+            await yielded.wait()
+            task_group.cancel_scope.cancel()
+
+        assert closed.is_set()
+        lease.release.assert_awaited_once()
