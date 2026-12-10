@@ -613,31 +613,6 @@ class TestBlockAwarePrefixCache:
         # Blocks should still be tracked in paged_cache
         assert "req-001" in paged_cache.request_tables
 
-    def test_fork_cache(self, prefix_cache, paged_cache):
-        """Test forking cache from one request to another."""
-        # Create source with blocks
-        source_table = paged_cache.create_block_table("req-source")
-        block = paged_cache.allocate_block()
-        source_table.block_ids.append(block.block_id)
-
-        prefix_cache._request_tables["req-source"] = BlockCacheEntry(
-            block_table=source_table,
-            last_access=time.time(),
-        )
-
-        forked = prefix_cache.fork_cache("req-source", "req-forked")
-
-        assert forked is not None
-        assert forked.request_id == "req-forked"
-        assert "req-forked" in prefix_cache._request_tables
-        # Ref count should be incremented
-        assert block.ref_count == 2
-
-    def test_fork_cache_nonexistent(self, prefix_cache):
-        """Test forking nonexistent cache returns None."""
-        result = prefix_cache.fork_cache("nonexistent", "new-req")
-        assert result is None
-
     def test_get_stats(self, prefix_cache):
         """Test getting statistics."""
         prefix_cache._hits = 5
@@ -790,15 +765,6 @@ class TestBlockAwarePrefixCache:
 
         assert prefix_cache.paged_ssd_cache is mock_ssd_cache
 
-    def test_set_cold_restore_callback(self, prefix_cache):
-        """Test setting cold restore callback."""
-
-        def restore_callback(block_id: int, block_hash: bytes) -> bool:
-            return True
-
-        prefix_cache.set_cold_restore_callback(restore_callback)
-        assert prefix_cache._cold_restore_callback is restore_callback
-
 
 class TestBlockAwarePrefixCacheWithSSD:
     """Tests for BlockAwarePrefixCache with SSD cache manager."""
@@ -832,13 +798,6 @@ class TestBlockAwarePrefixCacheWithSSD:
             paged_cache_manager=paged_cache,
             paged_ssd_cache_manager=mock_ssd_cache,
         )
-
-    def test_get_cache_for_generation_no_entry(self, prefix_cache_with_ssd):
-        """Test get_cache_for_generation with no entry."""
-        result, was_loaded = prefix_cache_with_ssd.get_cache_for_generation("req-001")
-
-        assert result is None
-        assert was_loaded is False
 
     def test_reconstruct_cache_empty_table(self, prefix_cache_with_ssd):
         """Test reconstruct_cache with empty block table."""

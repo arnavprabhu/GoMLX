@@ -411,6 +411,7 @@
                 port: 8000,
                 api_key_set: false,
                 engines: {},
+                custom_kernels: null,
                 active_models: {
                     models: [],
                     model_memory_used: 0,
@@ -599,6 +600,10 @@
             onboardingDismissed: false,
             onboardingReadyDismissed: false,
 
+            // Native Metal kernel warning banner (dismissible per session).
+            kernelWarningDismissed: false,
+            kernelFixCopied: false,
+
             // ModelScope Downloader state
             downloaderSource: 'hf',
             msAvailable: false,
@@ -639,6 +644,7 @@
             // oQ / GoMLX Quantizer state
             quantFormat: 'oq',
             symPreset: 'w6s',
+            symPresets: [],
             symHadamard: true,
             symMseClip: true,
             symQuantizeExperts: false,
@@ -2277,7 +2283,7 @@
                     specprefill_threshold: s.specprefill_threshold || null,
                     dflash_enabled: s.dflash_enabled || false,
                     dflash_draft_model: s.dflash_draft_model || '',
-                    dflash_draft_quant_enabled: s.dflash_draft_quant_enabled || false,
+                    dflash_draft_quant_enabled: s.dflash_draft_quant_enabled !== false,
                     dflash_draft_quant_weight_bits: s.dflash_draft_quant_weight_bits || 4,
                     dflash_draft_quant_group_size: s.dflash_draft_quant_group_size || 64,
                     dflash_draft_window_size: s.dflash_draft_window_size ?? null,
@@ -3556,7 +3562,7 @@
                         : null,
                     dflash_enabled: ms.dflash_enabled,
                     dflash_draft_model: ms.dflash_draft_model || null,
-                    dflash_draft_quant_enabled: ms.dflash_enabled && !!ms.dflash_draft_quant_enabled,
+                    dflash_draft_quant_enabled: ms.dflash_enabled ? !!ms.dflash_draft_quant_enabled : null,
                     dflash_draft_quant_weight_bits: ms.dflash_enabled && ms.dflash_draft_quant_enabled
                         ? parseInt(ms.dflash_draft_quant_weight_bits)
                         : null,
@@ -3645,7 +3651,7 @@
                         external_engine: null,
                         dflash_enabled: false,
                         dflash_draft_model: null,
-                        dflash_draft_quant_enabled: false,
+                        dflash_draft_quant_enabled: null,
                         dflash_draft_quant_weight_bits: null,
                         dflash_draft_quant_group_size: null,
                         dflash_draft_window_size: null,
@@ -3959,9 +3965,9 @@
                         this.modelSettings.specprefill_threshold = null;
                         this.modelSettings.dflash_enabled = false;
                         this.modelSettings.dflash_draft_model = null;
-                        this.modelSettings.dflash_draft_quant_enabled = false;
-                        this.modelSettings.dflash_draft_quant_weight_bits = null;
-                        this.modelSettings.dflash_draft_quant_group_size = null;
+                        this.modelSettings.dflash_draft_quant_enabled = true;
+                        this.modelSettings.dflash_draft_quant_weight_bits = 4;
+                        this.modelSettings.dflash_draft_quant_group_size = 64;
                         this.modelSettings.dflash_draft_window_size = null;
                         this.modelSettings.dflash_block_size = null;
                         this.modelSettings.dflash_verify_mode = 'adaptive';
@@ -5260,6 +5266,16 @@
                 } else {
                     this._copyFallback(text);
                 }
+            },
+
+            copyKernelRecoveryCommand() {
+                const cmd = this.stats.custom_kernels?.recovery_command;
+                if (!cmd) return;
+                this.copyToClipboard(cmd);
+                this.kernelFixCopied = true;
+                setTimeout(() => {
+                    this.kernelFixCopied = false;
+                }, 2000);
             },
 
             // Name clients send for a model: its alias when set, as /v1/models lists it.
@@ -8103,11 +8119,27 @@
             // =================================================================
 
             async loadOQModels() {
+                if (this.symPresets.length === 0) {
+                    this.loadSymPresets();
+                }
                 const { ok, data } = await this._apiJson('/admin/api/oq/models', { redirectOn401: false });
                 if (ok) {
                     this.oqModels = data.models || [];
                     this.oqAllModels = data.all_models || [];
                     this.oqModelsLoaded = true;
+                }
+            },
+
+            async loadSymPresets() {
+                const { ok, data } = await this._apiJson('/admin/api/oq/presets', { redirectOn401: false });
+                if (ok && Array.isArray(data.presets)) {
+                    this.symPresets = data.presets;
+                    if (
+                        this.symPresets.length > 0 &&
+                        !this.symPresets.some(p => p.id === this.symPreset)
+                    ) {
+                        this.symPreset = this.symPresets[0].id;
+                    }
                 }
             },
 
@@ -8119,18 +8151,8 @@
             },
 
             symPresetLabel(preset) {
-                const labels = {
-                    w6s: 'GoMLX W6S (Beats FP8)',
-                    w8s: 'GoMLX W8S (Max Quality)',
-                    hybrid_w6_w4: 'GoMLX Hybrid W6/W4',
-                    hybrid_w8_w4: 'GoMLX Hybrid W8/W4',
-                    moe_w6_w4: 'GoMLX MoE W6/W4 (Switch)',
-                    moe_w8_w4: 'GoMLX MoE W8/W4 (Switch)',
-                    w4s: 'GoMLX W4S (Fastest)',
-                    dense_w6s: 'GoMLX Dense W6S (Hybrid MoE)',
-                    dense_w8s: 'GoMLX Dense W8S (Hybrid MoE)',
-                };
-                return labels[preset] || preset;
+                const match = this.symPresets.find(p => p.id === preset);
+                return match ? match.label : preset;
             },
 
             symSelectedModelHasExperts() {
@@ -8754,7 +8776,7 @@
             recFilteredSection(sectionKey) {
                 const items = this.recommendations?.sections?.[sectionKey] || [];
                 if (this.recommendationsFormatFilter === 'all') return items;
-                return items.filter(item => (item.quant_format || 'oq') === this.recommendationsFormatFilter);
+                return items.filter(item => (item.quant_family || item.quant_format || 'oq') === this.recommendationsFormatFilter);
             },
 
             recFilterEmptyText() {
@@ -8772,7 +8794,7 @@
                 const smartest = Math.max(...best.map(b => b.smarts), -Infinity);
                 const names = this.recFilteredSection('unlock')
                     .filter(u => u.kind === 'fits' && u.smarts > smartest && !best.some(b => b.name === u.name))
-                    .map(u => `${u.name} ${u.format_label || ('oQ' + u.level + 'e')}`);
+                    .map(u => `${u.name} ${u.format_label || u.quant_label || ('oQ' + u.level + 'e')}`);
                 if (!names.length) return window.t('models.recommend.bigger.empty');
                 return window.t('models.recommend.bigger.empty_unlock').replace('{models}', names.join(', '));
             },

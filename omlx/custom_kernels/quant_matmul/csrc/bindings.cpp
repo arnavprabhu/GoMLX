@@ -604,6 +604,7 @@ NB_MODULE(_ext, m) {
       "weight"_a,
       "scales"_a,
       "bits"_a,
+      "out_dtype_mode"_a = -1,
       "stream"_a = nb::none());
   m.def(
       "sym_qmv",
@@ -665,6 +666,7 @@ NB_MODULE(_ext, m) {
       "bits"_a,
       "routes_per_x"_a = 1,
       "order_mode"_a = 0,
+      "out_dtype_mode"_a = -1,
       "stream"_a = nb::none());
   m.def(
       "moe_weighted_sum",
