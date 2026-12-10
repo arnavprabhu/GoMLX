@@ -111,6 +111,29 @@ def test_live_bug_03_enforcer_watermark_ordering():
         f"hard={enforcer._hard_threshold}"
     )
 
+    # Tiny hard_threshold in (0, 1e-6): pre-fix max(1e-6, hard - 0.01) inverted soft > hard.
+    s_tiny = z3.Solver()
+    hard_tiny = z3.Real("hard_tiny")
+    soft_tiny = z3.Real("soft_tiny")
+    s_tiny.add(hard_tiny > 0, hard_tiny < z3.RealVal("1e-6"), soft_tiny > hard_tiny, soft_tiny <= 1)
+    s_tiny.add(z3_max(z3.RealVal("1e-6"), hard_tiny - z3.RealVal("0.01")) > hard_tiny)
+    m_tiny = assert_sat_counterexample(s_tiny, "BUG-03-tiny-hard-live-synth")
+    hard_val = m_tiny.eval(hard_tiny, model_completion=True).as_fraction()
+    soft_val = m_tiny.eval(soft_tiny, model_completion=True).as_fraction()
+    hard_f = float(hard_val.numerator) / float(hard_val.denominator)
+    soft_f = float(soft_val.numerator) / float(soft_val.denominator)
+
+    enforcer_tiny = ProcessMemoryEnforcer(
+        pool,
+        memory_guard_tier="balanced",
+        soft_threshold=soft_f,
+        hard_threshold=hard_f,
+    )
+    assert 0 < enforcer_tiny._soft_threshold <= enforcer_tiny._hard_threshold <= 1.0, (
+        f"INV-MEM-03 unfixed for tiny hard_threshold={hard_f}: "
+        f"soft={enforcer_tiny._soft_threshold} > hard={enforcer_tiny._hard_threshold}"
+    )
+
 
 def test_live_bug_04_shared_hot_cache_budget():
     """BUG-04 live: SharedHotCacheBudget must never exceed max_bytes or evict valid blocks for oversized inserts."""
@@ -151,6 +174,35 @@ def test_live_bug_04_shared_hot_cache_budget():
     assert fit_budget.total_bytes == 60 <= max_bytes
     assert (owner, b"new") not in fit_victims
     assert fit_victims == [(owner, b"old")]
+
+    # 4) Fitting child block preserves prefix-chain reachability:
+    #    - When only its ancestor is cached, evict the tail (b2) so root b1 stays reachable.
+    #    - When an unrelated older leaf exists, evict that leaf and keep chain b1 -> b2.
+    child_budget = SharedHotCacheBudget(max_bytes)
+    child_budget.put(owner, b"b1", 60, parent_hash=None)
+    child_victims = child_budget.put(owner, b"b2", 60, parent_hash=b"b1")
+    assert child_budget.total_bytes == 60 <= max_bytes
+    assert child_victims == [(owner, b"b2")]
+
+    chain_budget = SharedHotCacheBudget(max_bytes)
+    chain_budget.put(owner, b"unrelated", 50, parent_hash=None)
+    chain_budget.put(owner, b"b1", 40, parent_hash=None)
+    chain_victims = chain_budget.put(owner, b"b2", 40, parent_hash=b"b1")
+    assert chain_budget.total_bytes == 80 <= max_bytes
+    assert (owner, b"b2") not in chain_victims
+    assert chain_victims == [(owner, b"unrelated")]
+
+    # 5) Multi-owner colliding block_hash must evict the other owner's entry to stay within max_bytes
+    other_owner = SimpleNamespace(
+        _hot_cache_remove=lambda h, update_budget=True: None,
+        _handle_hot_cache_eviction=lambda h, e: None,
+    )
+    multi_budget = SharedHotCacheBudget(max_bytes)
+    multi_budget.put(owner, b"shared", 60, parent_hash=None)
+    multi_victims = multi_budget.put(other_owner, b"shared", 60, parent_hash=None)
+    assert multi_budget.total_bytes == 60 <= max_bytes
+    assert (other_owner, b"shared") not in multi_victims
+    assert multi_victims == [(owner, b"shared")]
 
 
 def test_live_bug_05_guard_prefill_chunk_small_chunk():
@@ -597,6 +649,67 @@ def test_live_inv_auth_01_local_origin_and_cross_site_lockout():
     assert auth._client_key(cross_origin) == "cross-site"
     assert auth.is_local_origin(dns_rebound) is False
     assert auth._client_key(dns_rebound) == "cross-site"
+
+
+def test_live_inv_eng_04_prefill_headroom_eviction_ladder_return():
+    """Live conformance for INV-ENG-04: insufficient_headroom returns True when a non-eviction rung frees memory."""
+    from collections import OrderedDict
+    from unittest.mock import AsyncMock
+
+    import omlx.engine_pool as engine_pool_mod
+    from omlx.engine_pool import EnginePool
+
+    # Synthesize counterexample: no model evicted, non-eviction rung frees memory.
+    s = z3.Solver()
+    evicted_any, hot_rel = z3.Bools("evicted_any hot_rel")
+    s.add(z3.Not(evicted_any), hot_rel)
+    assert_sat_counterexample(s, "INV-ENG-04-live-synth")
+
+    gb = 1024**3
+
+    def _make_stub_pool(*, hot_gain: int) -> EnginePool:
+        pool = EnginePool.__new__(EnginePool)
+        pool._lock = asyncio.Lock()
+        pool._prefill_headroom_recurring = OrderedDict()
+        pool._current_model_memory = 45 * gb
+        pool._scheduler_config = SimpleNamespace(hot_cache_budget=None)
+        pool._hot_cache_bytes = lambda: 0
+        pool._reclaim_pooled_buffers_for_prefill = AsyncMock(return_value=0)
+        pool._release_offload_slots_for_headroom = AsyncMock(return_value=0)
+        pool._release_hot_cache_for_prefill = AsyncMock(return_value=hot_gain)
+        pool._find_lru_prefill_eviction_victim = lambda exclude_model_id: None
+        pool._release_ane_prefill_for_headroom = AsyncMock(return_value=0)
+        pool._unload_engine = AsyncMock()
+        return pool
+
+    req = SimpleNamespace(
+        request_id="inv-eng-04-req",
+        target_cap_bytes=40 * gb,
+        predicted_transient_bytes=10 * gb,
+        reason="prefill_preflight",
+    )
+
+    async def _run():
+        # Non-eviction rung frees 2GB of hot cache, but 45 + 10 > 42 stays insufficient.
+        pool_with_action = _make_stub_pool(hot_gain=2 * gb)
+        # No rung frees memory and headroom stays insufficient.
+        pool_no_action = _make_stub_pool(hot_gain=0)
+        with (
+            patch.object(engine_pool_mod.mx, "get_active_memory", return_value=0),
+            patch.object(engine_pool_mod.mx, "get_cache_memory", return_value=0),
+            patch.object(engine_pool_mod, "_settled_phys_footprint", return_value=45 * gb),
+        ):
+            acted = await pool_with_action._evict_idle_lru_for_prefill("target", req)
+            idle = await pool_no_action._evict_idle_lru_for_prefill("target", req)
+        return acted, idle
+
+    acted, idle = asyncio.run(_run())
+    assert acted is True, (
+        "INV-ENG-04 unfixed: insufficient_headroom returned False after hot-cache release"
+    )
+    assert idle is False, (
+        "INV-ENG-04 regression: insufficient_headroom returned True when no rung freed memory"
+    )
 
 
 def test_live_inv_q19_q20_sym_gather_rmsnorm_and_hessian():

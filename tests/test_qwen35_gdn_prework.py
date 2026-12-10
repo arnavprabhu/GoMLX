@@ -1892,18 +1892,18 @@ def test_build_qwen4_verify_plan_returns_14_tuple_for_all_backends(backend):
         assert out_batch is out_rows
 
 
-def test_ultra_without_nax_delegates_to_verify_qmm_is_nax_available(monkeypatch):
+def test_ultra_without_nax_delegates_to_verify_qmm_nax_available(monkeypatch):
     from omlx.patches import qwen35_verify_qmm
 
     monkeypatch.setattr(prework_mod, "gpu_arch_class", lambda: "d")
-    monkeypatch.setattr(qwen35_verify_qmm, "is_nax_available", lambda: False)
+    monkeypatch.setattr(qwen35_verify_qmm, "nax_available", lambda: False)
     assert prework_mod._ultra_without_nax() is True
 
-    monkeypatch.setattr(qwen35_verify_qmm, "is_nax_available", lambda: True)
+    monkeypatch.setattr(qwen35_verify_qmm, "nax_available", lambda: True)
     assert prework_mod._ultra_without_nax() is False
 
     monkeypatch.setattr(prework_mod, "gpu_arch_class", lambda: "s")
-    monkeypatch.setattr(qwen35_verify_qmm, "is_nax_available", lambda: False)
+    monkeypatch.setattr(qwen35_verify_qmm, "nax_available", lambda: False)
     assert prework_mod._ultra_without_nax() is False
 
 

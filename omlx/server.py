@@ -2077,11 +2077,14 @@ def _strip_synthetic_think_prefix(chunk_text: str, think_tag: str) -> str:
 
 def _resolve_thinking_budget(request, model_id: str | None) -> int | None:
     """Resolve thinking budget: request param > model settings > None."""
+    thinking = getattr(request, "thinking", None)
+    if getattr(thinking, "type", None) == "disabled":
+        return None
     # Check request-level override (OpenAI format)
     req_budget = getattr(request, "thinking_budget", None)
     # For Anthropic: check thinking.budget_tokens
-    if req_budget is None and hasattr(request, "thinking") and request.thinking:
-        req_budget = getattr(request.thinking, "budget_tokens", None)
+    if req_budget is None and thinking:
+        req_budget = getattr(thinking, "budget_tokens", None)
     if req_budget is not None:
         return req_budget
     ms = get_model_settings_for_request(model_id)
@@ -3213,7 +3216,7 @@ async def _with_sse_keepalive(
 
 
 async def _run_with_disconnect_guard(
-    http_request: FastAPIRequest,
+    http_request: FastAPIRequest | None,
     coro,
     poll_interval: float = 1.0,
 ):
@@ -3226,19 +3229,26 @@ async def _run_with_disconnect_guard(
     to free scheduler/GPU resources.
     """
     task = asyncio.create_task(coro)
-    while not task.done():
-        done, _ = await asyncio.wait({task}, timeout=poll_interval)
-        if done:
-            break
-        if await http_request.is_disconnected():
-            logger.info("Client disconnected, cancelling generation task")
+    try:
+        while not task.done():
+            done, _ = await asyncio.wait({task}, timeout=poll_interval)
+            if done:
+                break
+            if http_request is not None and await http_request.is_disconnected():
+                logger.info("Client disconnected, cancelling generation task")
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+                return None
+        return task.result()
+    finally:
+        if not task.done():
             task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
-            return None
-    return task.result()
+            with anyio.CancelScope(shield=True):
+                with suppress(BaseException):
+                    await task
 
 
 # Below this, prefer racing the coroutine to a real HTTP status code over
@@ -3247,6 +3257,13 @@ async def _run_with_disconnect_guard(
 # disconnect_poll cadence -- short enough that ordinary requests never
 # notice it, long enough that it isn't just a formality.
 _JSON_KEEPALIVE_GRACE_S = 2.0
+
+
+def _json_keepalive_mode() -> str:
+    global_settings = _server_state.global_settings
+    if global_settings is not None:
+        return getattr(global_settings.server, "json_keepalive_mode", "off")
+    return "off"
 
 
 async def _with_json_keepalive(
@@ -3308,18 +3325,25 @@ async def _with_json_keepalive(
             return
         except RequestAbortedError as e:
             logger.warning("JSON keepalive request aborted: %s", e)
-            yield json.dumps(_openai_error_body(str(e), 409))
+            body = (
+                _error_body_for(http_request, str(e), 409)
+                if http_request is not None
+                else _openai_error_body(str(e), 409)
+            )
+            yield json.dumps(body)
             return
         except HTTPException as e:
             # Headers are already sent; preserve the API error in the body.
             logger.warning(
                 "JSON keepalive request failed (%d): %s", e.status_code, e.detail
             )
-            yield json.dumps(
-                _openai_error_body(
-                    e.detail, e.status_code, code=getattr(e, "code", None)
-                )
+            code = getattr(e, "code", None)
+            body = (
+                _error_body_for(http_request, e.detail, e.status_code, code=code)
+                if http_request is not None
+                else _openai_error_body(e.detail, e.status_code, code=code)
             )
+            yield json.dumps(body)
             return
         except Exception as e:
             handler = next(
@@ -3351,20 +3375,30 @@ async def _json_response_or_keepalive(
     headers: dict | None = None,
     lease: "_LLMEngineLease | None" = None,
 ) -> Response:
-    """Resolve a non-streaming JSON-body coroutine, preferring a real HTTP
-    status code over the keepalive-streaming fallback.
+    """Resolve a non-streaming JSON-body coroutine.
 
-    Most rejections (validation, guard checks) resolve in well under a
-    second. Racing the coroutine against ``_JSON_KEEPALIVE_GRACE_S`` lets
-    those return a plain ``Response``/``JSONResponse`` with the correct
-    status code (e.g. 400 for a memory-guard rejection) instead of the
-    keepalive wrapper's forced 200 -- a request that fails fast must not
-    look like a success to the client. Only requests still running past
-    the grace period fall back to keepalive streaming, where any later
-    failure can only be signaled via the JSON body: the status line ships
-    with the first keepalive byte and cannot be revised afterward, an
-    HTTP/ASGI constraint, not a choice.
+    In the default ``"off"`` mode, runs ``coro`` under disconnect detection,
+    releases ``lease`` on exit, lets exceptions propagate to FastAPI's
+    exception handlers for real HTTP 4xx/5xx status codes, and returns a
+    plain ``Response``.
+
+    In opt-in ``"space"`` mode, races ``coro`` against
+    ``_JSON_KEEPALIVE_GRACE_S`` and falls back to leading-space keepalive
+    streaming for long-running requests.
     """
+    if _json_keepalive_mode() != "space":
+        try:
+            result = await _run_with_disconnect_guard(http_request, coro)
+        finally:
+            if lease is not None:
+                with anyio.CancelScope(shield=True):
+                    await lease.release()
+        return Response(
+            content=result if result is not None else b"",
+            media_type=media_type,
+            headers=headers,
+        )
+
     task = asyncio.ensure_future(coro)
     try:
         done, _pending = await asyncio.wait(
@@ -5466,12 +5500,11 @@ def _merge_chat_template_kwargs(
     # kwarg is True.  Set it before grammar compilation, which reads the
     # thinking state to build the reasoning phase.
     thinking_budget = _resolve_thinking_budget(request, request.model)
-    if (
-        thinking_budget is not None
-        and thinking_budget > 0
-        and "enable_thinking" not in merged_ct_kwargs
-    ):
-        merged_ct_kwargs["enable_thinking"] = True
+    if thinking_budget is not None and "enable_thinking" not in merged_ct_kwargs:
+        if thinking_budget > 0:
+            merged_ct_kwargs["enable_thinking"] = True
+        elif thinking_budget == 0:
+            merged_ct_kwargs["enable_thinking"] = False
     return merged_ct_kwargs, thinking_budget
 
 
@@ -8031,16 +8064,15 @@ async def _prepare_anthropic_prompt(
     # Detect and strip partial mode at the API boundary — exactly once.
     is_partial = detect_and_strip_partial(messages)
 
-    # Auto-set enable_thinking in chat template kwargs when a positive thinking
-    # budget is active but enable_thinking was not already set (e.g. via
-    # the Anthropic thinking.type field above or model settings).
+    # Auto-set enable_thinking in chat template kwargs when a thinking budget
+    # is active but enable_thinking was not already set (e.g. via the
+    # Anthropic thinking.type field above or model settings).
     thinking_budget = _resolve_thinking_budget(request, request.model)
-    if (
-        thinking_budget is not None
-        and thinking_budget > 0
-        and "enable_thinking" not in merged_ct_kwargs
-    ):
-        merged_ct_kwargs["enable_thinking"] = True
+    if thinking_budget is not None and "enable_thinking" not in merged_ct_kwargs:
+        if thinking_budget > 0:
+            merged_ct_kwargs["enable_thinking"] = True
+        elif thinking_budget == 0:
+            merged_ct_kwargs["enable_thinking"] = False
 
     _apply_preserve_thinking_default(resolved_model, merged_ct_kwargs)
 

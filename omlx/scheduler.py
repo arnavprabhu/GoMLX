@@ -9486,10 +9486,6 @@ class Scheduler:
             grammar_allows_thinking
             and sampling_params.thinking_budget is not None
             and request is not None
-            and (
-                getattr(request, "needs_think_prefix", False)
-                or self._get_output_parser_thinking_end_text() is not None
-            )
         ):
             request_think_end_id = getattr(request, "think_end_token_id", None)
             if request_think_end_id is not None:
@@ -9497,11 +9493,6 @@ class Scheduler:
             else:
                 think_end_ids = self._resolve_think_end_token_ids()
             if think_end_ids:
-                from .api.thinking import ThinkingBudgetProcessor
-
-                think_start_id = self._get_think_token_id("think_start_id")
-                # An optional reasoning phase is opened by the model with the
-                # parser's marker, which can differ from the tokenizer's.
                 optional_thinking = (
                     getattr(
                         sampling_params.compiled_grammar,
@@ -9510,33 +9501,55 @@ class Scheduler:
                     )
                     is True
                 )
-                if optional_thinking or think_start_id is None:
-                    parser_start = self._get_output_parser_thinking_start_text()
-                    start_ids = (
-                        self._encode_thinking_marker(parser_start)
-                        if parser_start
-                        else None
+                start_in_thinking = (
+                    bool(getattr(request, "needs_think_prefix", False))
+                    and not optional_thinking
+                )
+
+                # Resolve open-think token sequence (parser marker takes
+                # precedence over tokenizer attributes / literal "<think>").
+                think_start_ids: list[int] | None = None
+                parser_start = self._get_output_parser_thinking_start_text()
+                if parser_start:
+                    think_start_ids = self._encode_thinking_marker(parser_start)
+                if not think_start_ids:
+                    think_start_id = self._get_think_token_id("think_start_id")
+                    if isinstance(think_start_id, int) and not isinstance(
+                        think_start_id, bool
+                    ):
+                        think_start_ids = [think_start_id]
+                if not think_start_ids:
+                    think_start_str = getattr(self.tokenizer, "think_start", None)
+                    if not isinstance(think_start_str, str) or not think_start_str:
+                        think_start_str = "<think>"
+                    think_start_ids = self._encode_thinking_marker(think_start_str)
+
+                if start_in_thinking or think_start_ids:
+                    from .api.thinking import ThinkingBudgetProcessor
+
+                    leading_ids, trailing_ids = self._resolve_think_close_pattern(
+                        self._get_output_parser_thinking_end_text()
                     )
-                    if start_ids and len(start_ids) == 1:
-                        think_start_id = start_ids[0]
-                leading_ids, trailing_ids = self._resolve_think_close_pattern(
-                    self._get_output_parser_thinking_end_text()
-                )
-                parser_trailing_ids = (
-                    self._resolve_output_parser_thinking_trailing_ids()
-                )
-                if parser_trailing_ids is not None:
-                    trailing_ids = parser_trailing_ids
-                processor = ThinkingBudgetProcessor(
-                    think_end_token_ids=think_end_ids,
-                    budget=sampling_params.thinking_budget,
-                    think_start_token_id=think_start_id,
-                    leading_token_ids=leading_ids,
-                    trailing_token_ids=trailing_ids,
-                    token_to_piece=self._thinking_budget_token_to_piece,
-                    start_in_thinking=not optional_thinking,
-                )
-                logits_processors.append(processor)
+                    parser_trailing_ids = (
+                        self._resolve_output_parser_thinking_trailing_ids()
+                    )
+                    if parser_trailing_ids is not None:
+                        trailing_ids = parser_trailing_ids
+                    processor = ThinkingBudgetProcessor(
+                        think_end_token_ids=think_end_ids,
+                        budget=sampling_params.thinking_budget,
+                        think_start_token_id=(
+                            think_start_ids[0]
+                            if think_start_ids and len(think_start_ids) == 1
+                            else None
+                        ),
+                        think_start_token_ids=think_start_ids,
+                        leading_token_ids=leading_ids,
+                        trailing_token_ids=trailing_ids,
+                        token_to_piece=self._thinking_budget_token_to_piece,
+                        start_in_thinking=start_in_thinking,
+                    )
+                    logits_processors.append(processor)
 
         # Add grammar constraint processor for structured output.
         # Reasoning-aware grammars handle thinking/output phases through
