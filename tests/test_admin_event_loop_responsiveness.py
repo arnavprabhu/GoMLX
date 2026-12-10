@@ -193,6 +193,99 @@ class TestAdminMetadataCaching:
             assert config_reads == 3
             assert res4["models"][0]["activation_fp16_supported"] is True
 
+    async def test_mtp_sidecar_addition_invalidates_compat_cache(self, tmp_path):
+        model_dir = tmp_path / "mimo-model"
+        model_dir.mkdir()
+        (model_dir / "config.json").write_text(
+            json.dumps(
+                {
+                    "model_type": "mimo_v2",
+                    "num_hidden_layers": 1,
+                    "mtp_num_hidden_layers": 1,
+                }
+            )
+        )
+        _write_safetensors_shard(model_dir / "model.safetensors", dtype="F16")
+
+        pool = MagicMock()
+        pool.get_status.return_value = {
+            "models": [
+                {
+                    "id": "mimo-model",
+                    "model_path": str(model_dir),
+                    "config_model_type": "mimo_v2",
+                    "engine_type": "batched",
+                    "estimated_size": 1024,
+                }
+            ]
+        }
+        pool._fallback_admission_ceiling.return_value = 0
+        pool.splash_target.return_value = (None, "unavailable")
+        pool.splash_draft_to_download.return_value = None
+        manager = MagicMock()
+        manager.get_all_settings.return_value = {}
+        manager.list_profiles.return_value = []
+        state = MagicMock(default_model=None)
+
+        sig_before = admin_routes._model_compat_signature(str(model_dir))
+
+        with (
+            patch.object(admin_routes, "_get_engine_pool", return_value=pool),
+            patch.object(admin_routes, "_get_settings_manager", return_value=manager),
+            patch.object(admin_routes, "_get_server_state", return_value=state),
+            patch.object(admin_routes, "_get_global_settings", return_value=None),
+            patch.object(admin_routes, "get_apple_gpu_generation", return_value=13),
+        ):
+            res1 = await admin_routes.list_models(is_admin=True)
+            assert res1["models"][0]["mtp_compatible"] is False
+
+            res2 = await admin_routes.list_models(is_admin=True)
+            assert res2["models"][0]["mtp_compatible"] is False
+
+            # Adding mtp/model_mtp.safetensors must invalidate the cached
+            # compat result instead of leaving mtp_compatible stale.
+            mtp_dir = model_dir / "mtp"
+            mtp_dir.mkdir()
+            mtp_path = mtp_dir / "model_mtp.safetensors"
+            header = json.dumps(
+                {"mtp.weight": {"dtype": "BF16", "shape": [1], "data_offsets": [0, 2]}}
+            ).encode("utf-8")
+            mtp_path.write_bytes(struct.pack("<Q", len(header)) + header + b"\x00\x00")
+            st_mtp = mtp_path.stat()
+            os.utime(
+                mtp_path, ns=(st_mtp.st_atime_ns, st_mtp.st_mtime_ns + 1_000_000_000)
+            )
+
+            sig_after_add = admin_routes._model_compat_signature(str(model_dir))
+            assert sig_after_add != sig_before
+            mtp_stat = mtp_path.stat()
+            assert (
+                "mtp/model_mtp.safetensors",
+                mtp_stat.st_mtime_ns,
+                mtp_stat.st_size,
+            ) in sig_after_add
+
+            res3 = await admin_routes.list_models(is_admin=True)
+            assert res3["models"][0]["mtp_compatible"] is True
+
+            # Updating the sidecar file in place must also change the signature.
+            _write_safetensors_shard(mtp_path, dtype="F16")
+            st_mtp = mtp_path.stat()
+            os.utime(
+                mtp_path, ns=(st_mtp.st_atime_ns, st_mtp.st_mtime_ns + 1_000_000_000)
+            )
+            assert admin_routes._model_compat_signature(str(model_dir)) != sig_after_add
+
+            # Files inside dspark/ must be part of the signature too.
+            dspark_dir = model_dir / "dspark"
+            dspark_dir.mkdir()
+            _write_safetensors_shard(dspark_dir / "model-dspark.safetensors")
+            sig_after_dspark = admin_routes._model_compat_signature(str(model_dir))
+            assert any(
+                name.startswith("dspark/")
+                for name, _mtime_ns, _size in sig_after_dspark
+            )
+
 
 class TestEventLoopResponsiveness:
     """Measure event-loop heartbeat lag (< 10 ms) across all offloaded paths."""

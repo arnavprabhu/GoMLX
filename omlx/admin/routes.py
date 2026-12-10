@@ -1121,12 +1121,19 @@ def _model_compat_signature(model_path: str) -> tuple:
     if not model_path:
         return ()
     entries: list[tuple[str, int, int]] = []
+    subdirs: list[tuple[str, str]] = []
     try:
         with os.scandir(model_path) as it:
             for entry in it:
                 name = entry.name
                 if (
-                    name in ("config.json", "model.safetensors.index.json", "dspark")
+                    name
+                    in (
+                        "config.json",
+                        "model.safetensors.index.json",
+                        "dspark",
+                        "mtp",
+                    )
                     or name.endswith(".safetensors")
                     or name.endswith(".mtplx")
                 ):
@@ -1135,8 +1142,25 @@ def _model_compat_signature(model_path: str) -> tuple:
                     except OSError:
                         continue
                     entries.append((name, st.st_mtime_ns, st.st_size))
+                    if name in ("mtp", "dspark"):
+                        subdirs.append((name, entry.path))
     except OSError:
         return ()
+    for subdir_name, subdir_path in subdirs:
+        try:
+            with os.scandir(subdir_path) as it:
+                for sub_entry in it:
+                    try:
+                        if not sub_entry.is_file():
+                            continue
+                        st = sub_entry.stat()
+                    except OSError:
+                        continue
+                    entries.append(
+                        (f"{subdir_name}/{sub_entry.name}", st.st_mtime_ns, st.st_size)
+                    )
+        except OSError:
+            continue
     entries.sort()
     return tuple(entries)
 
