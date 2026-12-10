@@ -56,6 +56,7 @@ from .exceptions import (
     is_cache_corruption_error,
 )
 from .model_settings import is_qwen4_exp_model_type
+from .server_metrics import get_server_metrics
 from .patches.inkling2 import INKLING2_MODEL_TYPES
 from .patches.inkling2.kernels import (
     prefill_mask_elements as inkling2_prefill_mask_elements,
@@ -398,7 +399,7 @@ def _safe_sync_stream(stream=None):
     proceed; re-raise anything else so real GPU errors stay visible.
     """
     _ensure_metal_sync_loaded()
-    target = stream if stream is not None else _default_generation_stream
+    target = stream if stream is not None else _ensure_default_generation_stream()
     try:
         mx.synchronize(target)
     except RuntimeError as e:
@@ -1575,7 +1576,6 @@ def _ensure_cache_imports_loaded() -> dict[str, Any]:
 
 _LAZY_METAL_SYNC_EXPORTS = frozenset(
     {
-        "_default_generation_stream",
         "_mx_buffer_access_lock",
         "_sync_and_clear_cache",
         "clear_thread_streams",
@@ -1617,6 +1617,17 @@ _LAZY_CACHE_TYPE_EXPORTS = frozenset(
         "HAS_CACHE_TYPE_HANDLERS",
     }
 )
+
+
+def _ensure_default_generation_stream() -> Any:
+    g = globals()
+    if "_default_generation_stream" in g:
+        return g["_default_generation_stream"]
+    with _mlx_lm_lock:
+        if "_default_generation_stream" not in g:
+            mod = importlib.import_module("omlx.utils.metal_sync")
+            g["_default_generation_stream"] = mod._default_generation_stream
+    return g["_default_generation_stream"]
 
 
 def _ensure_metal_sync_loaded() -> dict[str, Any]:
@@ -1722,6 +1733,8 @@ def __getattr__(name: str) -> Any:
         g = _ensure_cache_imports_loaded()
         if name in g:
             return g[name]
+    if name == "_default_generation_stream":
+        return _ensure_default_generation_stream()
     if name in _LAZY_METAL_SYNC_EXPORTS:
         g = _ensure_metal_sync_loaded()
         if name in g:
@@ -2934,7 +2947,9 @@ class Scheduler:
         # Rust RefCell.  See: https://github.com/huggingface/tokenizers/issues/537
         self.tokenizer = copy.deepcopy(tokenizer)
         self.config = copy.copy(config) if config else SchedulerConfig()
-        self._stream = stream if stream is not None else _default_generation_stream
+        self._stream = (
+            stream if stream is not None else _ensure_default_generation_stream()
+        )
         serial_model_type = _serial_model_type(model)
         self._serialize_requests = serial_model_type is not None
         if self._serialize_requests and self.config.max_num_seqs > 1:
@@ -3408,8 +3423,6 @@ class Scheduler:
                     try:
                         if hasattr(model.config, "model_dump"):
                             model_config = model.config.model_dump()
-                        elif hasattr(model.config, "dict"):
-                            model_config = model.config.dict()
                         elif isinstance(model.config, dict):
                             model_config = model.config
                         else:
@@ -6556,7 +6569,7 @@ class Scheduler:
                 if to_eval:
                     mx.eval(*to_eval)
                 # Return replaced buffers in bounded chunks without per-layer GPU syncs.
-                _sync_and_clear_cache(self._stream)
+                _ensure_metal_sync_loaded()["_sync_and_clear_cache"](self._stream)
         self._prefill_chunk_pool = None
         logger.info(
             "Reserved prefill capacity for %d tokens across %d caches (+%.2fGB)",
@@ -9187,6 +9200,7 @@ class Scheduler:
             matched_outputs.reverse()
 
             stop_string = state.strings[matched_sequence]
+            terminal_output.matched_stop_sequence = stop_string
 
             def strip_matched_prefix(text: str) -> str:
                 for prefix_len in range(len(stop_string), 0, -1):
@@ -9488,10 +9502,6 @@ class Scheduler:
             grammar_allows_thinking
             and sampling_params.thinking_budget is not None
             and request is not None
-            and (
-                getattr(request, "needs_think_prefix", False)
-                or self._get_output_parser_thinking_end_text() is not None
-            )
         ):
             request_think_end_id = getattr(request, "think_end_token_id", None)
             if request_think_end_id is not None:
@@ -9499,11 +9509,6 @@ class Scheduler:
             else:
                 think_end_ids = self._resolve_think_end_token_ids()
             if think_end_ids:
-                from .api.thinking import ThinkingBudgetProcessor
-
-                think_start_id = self._get_think_token_id("think_start_id")
-                # An optional reasoning phase is opened by the model with the
-                # parser's marker, which can differ from the tokenizer's.
                 optional_thinking = (
                     getattr(
                         sampling_params.compiled_grammar,
@@ -9512,33 +9517,55 @@ class Scheduler:
                     )
                     is True
                 )
-                if optional_thinking or think_start_id is None:
-                    parser_start = self._get_output_parser_thinking_start_text()
-                    start_ids = (
-                        self._encode_thinking_marker(parser_start)
-                        if parser_start
-                        else None
+                start_in_thinking = (
+                    bool(getattr(request, "needs_think_prefix", False))
+                    and not optional_thinking
+                )
+
+                # Resolve open-think token sequence (parser marker takes
+                # precedence over tokenizer attributes / literal "<think>").
+                think_start_ids: list[int] | None = None
+                parser_start = self._get_output_parser_thinking_start_text()
+                if parser_start:
+                    think_start_ids = self._encode_thinking_marker(parser_start)
+                if not think_start_ids:
+                    think_start_id = self._get_think_token_id("think_start_id")
+                    if isinstance(think_start_id, int) and not isinstance(
+                        think_start_id, bool
+                    ):
+                        think_start_ids = [think_start_id]
+                if not think_start_ids:
+                    think_start_str = getattr(self.tokenizer, "think_start", None)
+                    if not isinstance(think_start_str, str) or not think_start_str:
+                        think_start_str = "<think>"
+                    think_start_ids = self._encode_thinking_marker(think_start_str)
+
+                if start_in_thinking or think_start_ids:
+                    from .api.thinking import ThinkingBudgetProcessor
+
+                    leading_ids, trailing_ids = self._resolve_think_close_pattern(
+                        self._get_output_parser_thinking_end_text()
                     )
-                    if start_ids and len(start_ids) == 1:
-                        think_start_id = start_ids[0]
-                leading_ids, trailing_ids = self._resolve_think_close_pattern(
-                    self._get_output_parser_thinking_end_text()
-                )
-                parser_trailing_ids = (
-                    self._resolve_output_parser_thinking_trailing_ids()
-                )
-                if parser_trailing_ids is not None:
-                    trailing_ids = parser_trailing_ids
-                processor = ThinkingBudgetProcessor(
-                    think_end_token_ids=think_end_ids,
-                    budget=sampling_params.thinking_budget,
-                    think_start_token_id=think_start_id,
-                    leading_token_ids=leading_ids,
-                    trailing_token_ids=trailing_ids,
-                    token_to_piece=self._thinking_budget_token_to_piece,
-                    start_in_thinking=not optional_thinking,
-                )
-                logits_processors.append(processor)
+                    parser_trailing_ids = (
+                        self._resolve_output_parser_thinking_trailing_ids()
+                    )
+                    if parser_trailing_ids is not None:
+                        trailing_ids = parser_trailing_ids
+                    processor = ThinkingBudgetProcessor(
+                        think_end_token_ids=think_end_ids,
+                        budget=sampling_params.thinking_budget,
+                        think_start_token_id=(
+                            think_start_ids[0]
+                            if think_start_ids and len(think_start_ids) == 1
+                            else None
+                        ),
+                        think_start_token_ids=think_start_ids,
+                        leading_token_ids=leading_ids,
+                        trailing_token_ids=trailing_ids,
+                        token_to_piece=self._thinking_budget_token_to_piece,
+                        start_in_thinking=start_in_thinking,
+                    )
+                    logits_processors.append(processor)
 
         # Add grammar constraint processor for structured output.
         # Reasoning-aware grammars handle thinking/output phases through
@@ -14087,6 +14114,11 @@ class Scheduler:
                 request_id,
                 message,
             )
+            get_server_metrics().record_preflight_rejection(
+                "admission_paused"
+                if getattr(self, "_admission_paused", False)
+                else "hard_limit"
+            )
             raise PrefillMemoryExceededError(
                 message=message,
                 request_id=request_id,
@@ -14109,6 +14141,11 @@ class Scheduler:
             cached_tokens,
             request_id,
             safety_rejection.message,
+        )
+        get_server_metrics().record_preflight_rejection(
+            "admission_paused"
+            if getattr(self, "_admission_paused", False)
+            else "hard_limit"
         )
         raise PrefillMemoryExceededError(
             message=safety_rejection.message,
@@ -14328,6 +14365,7 @@ class Scheduler:
                 )
                 stalled = self._memory_admission_stall_output("admission_paused")
                 if stalled is not None:
+                    get_server_metrics().record_preflight_rejection("admission_paused")
                     rejected_outputs.append(stalled)
                 break
 
@@ -14591,6 +14629,11 @@ class Scheduler:
                 self._pause_for_prefill_eviction(request, e.request)
                 break
             if preflight_rejection is not None:
+                get_server_metrics().record_preflight_rejection(
+                    "admission_paused"
+                    if getattr(self, "_admission_paused", False)
+                    else "hard_limit"
+                )
                 logger.warning(
                     f"Request {request.request_id} rejected by prefill "
                     f"memory guard: {preflight_rejection.message}"
@@ -15133,6 +15176,7 @@ class Scheduler:
             # Only append token if not stopping due to EOS token
             new_text = ""
             stop_prefix_chars = None
+            matched_stop_sequence: str | None = None
 
             # Check if this request uses a protocol-specific output parser
             parser_session = self._get_output_parser_session(request_id)
@@ -15271,12 +15315,15 @@ class Scheduler:
                     floor = stop_state.search_start if stop_state is not None else 0
                 prev_len = len(full_text) - len(new_text)
                 matches = [
-                    full_text.find(ss, max(floor, prev_len - len(ss) + 1))
+                    (pos, ss)
                     for ss in stop_strs
                     if ss
+                    and (pos := full_text.find(ss, max(floor, prev_len - len(ss) + 1)))
+                    >= 0
                 ]
-                match = min((pos for pos in matches if pos >= 0), default=None)
-                if match is not None:
+                earliest = min(matches, key=lambda item: item[0], default=None)
+                if earliest is not None:
+                    match, matched_stop_sequence = earliest
                     is_finished = True
                     is_stop = True
                     response.finish_reason = "stop"
@@ -15326,6 +15373,7 @@ class Scheduler:
                 logprobs=token_logprobs,
                 # Only the terminal chunk's cumulative ids are read.
                 output_token_ids=list(request.output_token_ids) if is_finished else [],
+                matched_stop_sequence=matched_stop_sequence,
                 prompt_tokens=request.num_prompt_tokens,
                 completion_tokens=request.num_output_tokens,
                 generated_at=output_generated_at,
@@ -15428,12 +15476,18 @@ class Scheduler:
                         else ""
                     )
                     final_text = pending_text + output.new_text
-                    matches = [final_text.find(ss) for ss in stop_strs if ss]
-                    cut = min((pos for pos in matches if pos >= 0), default=None)
-                    if cut is not None:
+                    matches = [
+                        (pos, ss)
+                        for ss in stop_strs
+                        if ss and (pos := final_text.find(ss)) >= 0
+                    ]
+                    earliest = min(matches, key=lambda item: item[0], default=None)
+                    if earliest is not None:
+                        cut, matched_stop_sequence = earliest
                         is_stop = True
                         request.set_finished(RequestStatus.FINISHED_STOPPED)
                         response.finish_reason = output.finish_reason = "stop"
+                        output.matched_stop_sequence = matched_stop_sequence
                         stop_prefix_chars = max(0, len(pending_text) - cut)
                         output.new_text = output.new_text[
                             : max(0, cut - len(pending_text))
@@ -15466,14 +15520,18 @@ class Scheduler:
                                 + stop_state.answer_token_prefix_chars
                             )
                     matches = [
-                        output.output_text.find(ss, answer_start)
+                        (pos, ss)
                         for ss in request.sampling_params.stop or []
                         if ss
+                        and (pos := output.output_text.find(ss, answer_start)) >= 0
                     ]
-                    cut = min((pos for pos in matches if pos >= 0), default=None)
-                    if cut is not None:
+                    earliest = min(matches, key=lambda item: item[0], default=None)
+                    if earliest is not None:
+                        cut, matched_ss = earliest
                         output.output_text = output.output_text[:cut]
                         request.output_text = output.output_text
+                        if output.matched_stop_sequence is None:
+                            output.matched_stop_sequence = matched_ss
 
                 # Extract cache for future reuse.
                 # In the new API, prompt_cache is a direct value (not callable).

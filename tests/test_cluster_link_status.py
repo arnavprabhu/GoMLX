@@ -498,3 +498,135 @@ def test_the_detected_link_speed_is_carried_into_the_explanation():
     assert link.link_speed_gbps == 120
     assert "120 Gb/s" in link.reason
     assert link.to_dict()["source"]["address"] == "10.0.1.1"
+
+
+def test_detect_transports_queries_tb_speed_once_per_source_host(monkeypatch):
+    class FakeConfig:
+        class Host:
+            def __init__(self, **kwargs):
+                self.__dict__.update(kwargs)
+
+        @staticmethod
+        def extract_connectivity(hosts, verbose=False):
+            return hosts, {}
+
+        @staticmethod
+        def make_connectivity_matrix(hosts, reverse):
+            n = len(hosts)
+            return [[i != j for j in range(n)] for i in range(n)]
+
+    speed_calls = []
+    monkeypatch.setattr("omlx.cluster.transport._import_mlx_config", lambda: FakeConfig)
+    monkeypatch.setattr(
+        "omlx.cluster.transport._extract_tb_link_speed",
+        lambda host: speed_calls.append(host) or 120,
+    )
+    monkeypatch.setattr(
+        "omlx.cluster.transport._rdma_available",
+        lambda hosts, ssh_prefix="": True,
+    )
+
+    hosts = ["127.0.0.1", "b.local", "c.local", "d.local"]
+    transports = detect_transports(hosts)
+
+    assert sorted(speed_calls) == sorted(hosts)
+    assert len(speed_calls) == len(hosts)
+    tb_links = [item for item in transports if item.kind == "thunderbolt"]
+    assert len(tb_links) == len(hosts) * (len(hosts) - 1)
+    assert all(item.link_speed_gbps == 120 and item.tb_version == "TB5" for item in tb_links)
+
+
+def test_local_tb_link_speed_runs_system_profiler_locally_without_ssh(monkeypatch):
+    import json
+
+    from omlx.cluster import transport
+
+    calls = []
+    payload = {
+        "SPThunderboltDataType": [
+            {"receptacle_1_tag": {"current_speed_key": "Up to 120 Gb/s"}}
+        ]
+    }
+
+    def fake_run(argv, **_kwargs):
+        calls.append(list(argv))
+        assert argv[0] != "ssh", f"local host must not use ssh: {argv}"
+        return subprocess.CompletedProcess(argv, 0, json.dumps(payload), "")
+
+    monkeypatch.setattr("omlx.cluster.transport.subprocess.run", fake_run)
+
+    assert transport._extract_tb_link_speed("127.0.0.1") == 120
+    assert calls == [["system_profiler", "SPThunderboltDataType", "-json"]]
+
+
+def test_probe_host_interfaces_coalesces_remote_commands_into_one_ssh_call(monkeypatch):
+    import json
+
+    from omlx.cluster.transport import probe_host_interfaces
+
+    ssh_calls = []
+    probe_payload = {
+        "ifconfig": {"rc": 0, "out": _LAPTOP_IFCONFIG, "err": ""},
+        "ports": {"rc": 0, "out": _LAPTOP_PORTS, "err": ""},
+        "ibv": {"rc": 0, "out": "device node_GUID\nrdma_en4 abc123\n", "err": ""},
+    }
+
+    def fake_ssh(target, *remote_args, **_kwargs):
+        ssh_calls.append((target, remote_args))
+        return subprocess.CompletedProcess(
+            ["ssh", target, *remote_args],
+            0,
+            "Welcome to Studio\n" + json.dumps(probe_payload) + "\n",
+            "",
+        )
+
+    monkeypatch.setattr("omlx.cluster.transport.run_ssh_command", fake_ssh)
+
+    probed = probe_host_interfaces("Studio.local")
+
+    assert len(ssh_calls) == 1
+    assert ssh_calls[0][0] == "Studio.local"
+    assert ssh_calls[0][1][0].startswith("/usr/bin/python3 -c ")
+    assert probed.rdma_interfaces == frozenset({"en4"})
+    assert probed.thunderbolt_interfaces == frozenset({"en4", "en6"})
+    assert any(a.interface == "en4" and a.address == "10.0.1.1" for a in probed.addresses)
+
+
+def test_verify_host_reachability_batch_checks_all_targets_in_one_ssh_call(monkeypatch):
+    import json
+
+    from omlx.cluster.transport import verify_host_reachability_batch
+
+    ssh_calls = []
+
+    def fake_ssh(target, *remote_args, **_kwargs):
+        ssh_calls.append((target, remote_args))
+        payload = [
+            {"ok": True},
+            {"ok": False, "kind": "route", "selected": "en0"},
+            {"ok": False, "kind": "ping"},
+        ]
+        return subprocess.CompletedProcess(
+            ["ssh", target, *remote_args],
+            0,
+            "Banner line\n" + json.dumps(payload) + "\n",
+            "",
+        )
+
+    monkeypatch.setattr("omlx.cluster.transport.run_ssh_command", fake_ssh)
+
+    targets = [
+        ("en4", "10.0.1.1", "10.0.1.2"),
+        ("en5", "10.0.2.1", "10.0.2.3"),
+        ("en6", "10.0.3.1", "10.0.3.4"),
+    ]
+    results = verify_host_reachability_batch("Studio.local", targets)
+
+    assert len(ssh_calls) == 1
+    assert ssh_calls[0][1][0].startswith("/usr/bin/python3 -c ")
+    assert results[targets[0]] == (True, "")
+    assert results[targets[1]][0] is False
+    assert "route uses en0" in results[targets[1]][1]
+    assert results[targets[2]][0] is False
+    assert "did not answer on that address" in results[targets[2]][1]
+

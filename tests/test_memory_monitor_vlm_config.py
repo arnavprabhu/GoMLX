@@ -172,6 +172,45 @@ def test_qwen4_prefill_profile_gathered_core_caps_score_matrix():
     assert gathered < 12 * 1024**3
 
 
+@pytest.mark.parametrize(
+    "global_layer_type",
+    ["full_attention", "indexed_attention", "qwen_sparse_attention"],
+)
+def test_qwen4_prefill_profile_counts_all_global_attention_layer_types(
+    global_layer_type,
+):
+    from omlx.memory_monitor import make_prefill_memory_profile
+
+    layer_types = [
+        "linear_attention",
+        "linear_attention",
+        "linear_attention",
+        global_layer_type,
+    ] * 3 + ["linear_attention"] * 4
+    config = SimpleNamespace(
+        model_type="qwen4_exp",
+        num_hidden_layers=16,
+        num_attention_heads=24,
+        num_key_value_heads=2,
+        head_dim=256,
+        indexer_n_heads=4,
+        indexer_head_dim=128,
+        indexer_budget=2048,
+        indexer_compress_ratio=4,
+        full_attention_interval=4,
+        layer_types=layer_types,
+    )
+    profile = make_prefill_memory_profile(config, compute_dtype_size=2)
+    assert profile is not None
+    assert profile.qsa_layers == 3
+
+    for empty_layers in (None, []):
+        fallback_cfg = SimpleNamespace(**{**config.__dict__, "layer_types": empty_layers})
+        fallback = make_prefill_memory_profile(fallback_cfg, compute_dtype_size=2)
+        assert fallback is not None
+        assert fallback.qsa_layers == 4
+
+
 class TestSetModelInfoForMonitorVLMWalk:
     """``_set_model_info_for_monitor`` must prefer LM dimensions from a
     nested sub-config when one exists, otherwise fall back to top-level."""

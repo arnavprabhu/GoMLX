@@ -162,3 +162,68 @@ def test_responses_stream_start_state_follows_rendered_prompt_only():
         isinstance(name, ast.Name) and name.id == "native_reasoning"
         for name in ast.walk(node)
     ), "stream_responses_api must decide its start state from the prompt alone"
+
+
+def test_resolve_stream_terminal_tool_calls_forwards_start_in_thinking():
+    """Streaming terminal tool resolution must require and forward start_in_thinking."""
+    node = _server_stream_node("_resolve_stream_terminal_tool_calls")
+    kwonly_defaults = dict(zip(node.args.kwonlyargs, node.args.kw_defaults))
+    start_arg = next(
+        (arg for arg in node.args.kwonlyargs if arg.arg == "start_in_thinking"),
+        None,
+    )
+    assert start_arg is not None, (
+        "_resolve_stream_terminal_tool_calls must accept keyword-only start_in_thinking"
+    )
+    assert kwonly_defaults[start_arg] is None, (
+        "_resolve_stream_terminal_tool_calls must require start_in_thinking with no default"
+    )
+
+    extract_calls = [
+        call
+        for call in ast.walk(node)
+        if isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Name)
+        and call.func.id == "extract_thinking"
+    ]
+    assert extract_calls, "_resolve_stream_terminal_tool_calls must call extract_thinking"
+    for call in extract_calls:
+        flags = [kw.value for kw in call.keywords if kw.arg == "start_in_thinking"]
+        assert len(flags) == 1
+        assert isinstance(flags[0], ast.Name) and flags[0].id == "start_in_thinking"
+
+
+def test_stream_endpoints_pass_start_in_thinking_during_finalization():
+    """All three streaming endpoints must forward start_in_thinking at finalization."""
+    for name in (
+        "stream_chat_completion",
+        "stream_anthropic_messages",
+        "stream_responses_api",
+    ):
+        node = _server_stream_node(name)
+        resolve_calls = [
+            call
+            for call in ast.walk(node)
+            if isinstance(call, ast.Call)
+            and isinstance(call.func, ast.Name)
+            and call.func.id == "_resolve_stream_terminal_tool_calls"
+        ]
+        assert resolve_calls, f"{name} must call _resolve_stream_terminal_tool_calls"
+        for call in resolve_calls:
+            flags = [kw.value for kw in call.keywords if kw.arg == "start_in_thinking"]
+            assert len(flags) == 1, f"{name} must pass start_in_thinking to finalization"
+            assert isinstance(flags[0], ast.Name) and flags[0].id == "start_in_thinking"
+
+        extract_calls = [
+            call
+            for call in ast.walk(node)
+            if isinstance(call, ast.Call)
+            and isinstance(call.func, ast.Name)
+            and call.func.id == "extract_thinking"
+        ]
+        if name == "stream_responses_api":
+            assert extract_calls, "stream_responses_api no-tools branch must call extract_thinking"
+        for call in extract_calls:
+            flags = [kw.value for kw in call.keywords if kw.arg == "start_in_thinking"]
+            assert len(flags) == 1, f"{name} must pass start_in_thinking to extract_thinking"
+            assert isinstance(flags[0], ast.Name) and flags[0].id == "start_in_thinking"

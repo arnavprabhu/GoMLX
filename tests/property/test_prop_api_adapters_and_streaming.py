@@ -42,6 +42,7 @@ from omlx.api.responses_utils import (
     split_namespace_tool_name,
 )
 from omlx.api.utils import (
+    _LONE_SURROGATE_RE,
     clean_output_text,
     find_lone_surrogate,
     prepare_system_messages_for_template,
@@ -161,6 +162,35 @@ def test_find_lone_surrogate_and_prepare_system_messages(
     )
     assert isinstance(out, list) and len(out) >= 2
     assert clean_output_text("hello") == "hello"
+
+
+@given(
+    ascii_text=st.text(
+        alphabet=st.characters(min_codepoint=0, max_codepoint=127),
+        min_size=0,
+        max_size=64,
+    ),
+    mixed=st.text(
+        alphabet=st.characters(blacklist_categories=()),
+        min_size=0,
+        max_size=32,
+    ),
+    surrogate_cp=st.one_of(st.none(), st.integers(min_value=0xD800, max_value=0xDFFF)),
+)
+def test_find_lone_surrogate_ascii_fast_path_matches_regex(
+    ascii_text: str,
+    mixed: str,
+    surrogate_cp: int | None,
+) -> None:
+    assert find_lone_surrogate(ascii_text) is None
+    assert find_lone_surrogate({"messages": [{"content": (ascii_text, [ascii_text])}]}) is None
+
+    candidate = mixed if surrogate_cp is None else f"{ascii_text}{mixed}{chr(surrogate_cp)}"
+    has_surrogate = _LONE_SURROGATE_RE.search(candidate) is not None
+    assert find_lone_surrogate(candidate) == ("body" if has_surrogate else None)
+    assert find_lone_surrogate({"messages": [{"content": (ascii_text, candidate)}]}) == (
+        "messages[0].content[1]" if has_surrogate else None
+    )
 
 
 # ---------------------------------------------------------------------------
