@@ -72,7 +72,7 @@ def resolve_stream_protocol(
 
 @dataclass
 class ResponsesStreamState:
-    """Share response identity and event ordering with prefill keepalives and errors."""
+    """Share response identity and event ordering with keepalives until the first output item opens."""
 
     sequence_number: int = 0
     response: dict | None = None
@@ -83,8 +83,8 @@ class ResponsesStreamState:
         return self.sequence_number
 
     def keepalive(self) -> str | None:
-        # response.created must come first. Once model output starts, do not
-        # send the initial empty-output snapshot over an active response.
+        # response.created must come first. prefilling stays True until the first
+        # output item opens so empty-output snapshots never overwrite active output.
         if self.response is None or not self.prefilling:
             return None
         return format_sse_event(

@@ -900,6 +900,177 @@ async def test_no_empty_response_snapshot_after_output_starts(responses_route):
         await stream.aclose()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case,request_kwargs,chunk_text",
+    [
+        (
+            "buffered_json",
+            {"text": {"format": {"type": "json_object"}}},
+            '{"ok": true}',
+        ),
+        (
+            "buffered_tools",
+            {
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "get_weather",
+                        "parameters": {"type": "object", "properties": {}},
+                    }
+                ]
+            },
+            "Checking weather",
+        ),
+    ],
+)
+async def test_keepalive_continues_during_buffered_generation(
+    responses_route, monkeypatch, case, request_kwargs, chunk_text
+):
+    route = responses_route
+    route.finish.clear()
+    first_processed = asyncio.Event()
+    if case == "buffered_tools":
+        monkeypatch.setattr(
+            server,
+            "_create_stream_tool_filters",
+            lambda *args, **kwargs: (None, None, False),
+        )
+
+    async def buffered_stream_chat(**kwargs):
+        try:
+            route.started.set()
+            await route.ready.wait()
+            yield GenerationOutput(
+                text=chunk_text,
+                new_text=chunk_text,
+                prompt_tokens=10,
+                completion_tokens=1,
+            )
+            first_processed.set()
+            await route.finish.wait()
+        finally:
+            route.closed.set()
+
+    route.engine.stream_chat = buffered_stream_chat
+    stream = await route.create(**request_kwargs)
+    pending = None
+    try:
+        events = [_event(await anext(stream)), _event(await anext(stream))]
+        assert [e["type"] for e in events] == [
+            "response.created",
+            "response.in_progress",
+        ]
+        route.ready.set()
+        pending = asyncio.create_task(anext(stream))
+        await asyncio.wait_for(first_processed.wait(), timeout=1)
+        hb = _event(await asyncio.wait_for(pending, timeout=1))
+        pending = None
+        assert hb["type"] == "response.in_progress"
+        assert hb["response"]["output"] == []
+        events.append(hb)
+        hb2 = _event(await asyncio.wait_for(anext(stream), timeout=1))
+        assert hb2["type"] == "response.in_progress"
+        assert hb2["response"]["output"] == []
+        events.append(hb2)
+        route.finish.set()
+        events.extend([_event(frame) async for frame in stream])
+    finally:
+        route.finish.set()
+        if pending is not None and not pending.done():
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+        await stream.aclose()
+
+    assert [e["sequence_number"] for e in events] == list(range(1, len(events) + 1))
+    terminal = events[-1]
+    assert terminal["type"] == "response.completed"
+    assert terminal["response"]["output"][0]["content"][0]["text"] == chunk_text
+    assert route.closed.is_set()
+    route.release.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_keepalive_stops_when_reasoning_opens_before_buffered_json(
+    responses_route,
+):
+    route = responses_route
+    route.finish.clear()
+    json_buffered = asyncio.Event()
+
+    async def reasoning_then_json_stream_chat(**kwargs):
+        try:
+            route.started.set()
+            await route.ready.wait()
+            yield GenerationOutput(
+                text="<think>plan</think>",
+                new_text="<think>plan</think>",
+                prompt_tokens=10,
+                completion_tokens=1,
+            )
+            yield GenerationOutput(
+                text='<think>plan</think>{"ok": ',
+                new_text='{"ok": ',
+                prompt_tokens=10,
+                completion_tokens=2,
+            )
+            json_buffered.set()
+            await route.finish.wait()
+            yield GenerationOutput(
+                text='<think>plan</think>{"ok": true}',
+                new_text="true}",
+                prompt_tokens=10,
+                completion_tokens=3,
+            )
+        finally:
+            route.closed.set()
+
+    route.engine.tokenizer = SimpleNamespace(encode=lambda text, **kwargs: text.split())
+    route.engine.stream_chat = reasoning_then_json_stream_chat
+    stream = await route.create(text={"format": {"type": "json_object"}})
+    pending = None
+    try:
+        events = [_event(await anext(stream)), _event(await anext(stream))]
+        assert [e["type"] for e in events] == [
+            "response.created",
+            "response.in_progress",
+        ]
+        route.ready.set()
+        while True:
+            ev = _event(await asyncio.wait_for(anext(stream), timeout=1))
+            events.append(ev)
+            if ev["type"] == "response.reasoning_summary_text.delta":
+                break
+        pending = asyncio.create_task(anext(stream))
+        await asyncio.wait_for(json_buffered.wait(), timeout=1)
+        done, _ = await asyncio.wait({pending}, timeout=0.05)
+        assert not done, "Empty response snapshot emitted after reasoning item opened"
+        route.finish.set()
+        first_after = _event(await asyncio.wait_for(pending, timeout=1))
+        events.append(first_after)
+        tail = [_event(frame) async for frame in stream]
+        events.extend(tail)
+        assert all(e["type"] != "response.in_progress" for e in [first_after, *tail])
+    finally:
+        route.finish.set()
+        if pending is not None and not pending.done():
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+        await stream.aclose()
+
+    assert [e["sequence_number"] for e in events] == list(range(1, len(events) + 1))
+    terminal = events[-1]
+    assert terminal["type"] == "response.completed"
+    output_types = [item["type"] for item in terminal["response"]["output"]]
+    assert output_types == ["reasoning", "message"]
+    assert terminal["response"]["output"][0]["summary"][0]["text"] == "plan"
+    assert terminal["response"]["output"][1]["content"][0]["text"] == '{"ok": true}'
+    assert route.closed.is_set()
+    route.release.assert_awaited_once()
+
+
 class TestStreamLifecycleProtocolFraming:
     """Protocol-aware SSE and JSON error framing via omlx.api.stream_lifecycle."""
 
