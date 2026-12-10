@@ -1068,7 +1068,9 @@ def test_progressive_model_settings_modal_structure_and_i18n():
     # No alert() calls remain inside saveModelSettings() or _applySettingsResponse()
     save_fn = js.split("async saveModelSettings()", 1)[1].split("async ", 1)[0]
     assert "alert(" not in save_fn
-    apply_fn = js.split("_applySettingsResponse(data)", 1)[1].split("\n            async ", 1)[0]
+    apply_fn = js.split("_applySettingsResponse(data)", 1)[1].split(
+        "\n            async ", 1
+    )[0]
     assert "alert(" not in apply_fn
 
     # All new i18n keys exist in every locale
@@ -1091,4 +1093,3 @@ def test_progressive_model_settings_modal_structure_and_i18n():
         catalog = json.loads(path.read_text(encoding="utf-8"))
         for key in new_keys:
             assert key in catalog, f"{path.name} is missing {key}"
-
