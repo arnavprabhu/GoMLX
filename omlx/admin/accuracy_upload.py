@@ -18,30 +18,20 @@ import asyncio
 import gzip
 import json
 import logging
-import uuid
 from typing import Any
 
 import requests
 
-from .._version import __version__
-from ..utils.hardware import (
-    compute_owner_hash,
-    get_chip_name,
-    get_gpu_core_count,
-    get_io_platform_uuid,
-    get_os_version,
-    get_total_memory_gb,
-    parse_chip_info,
+from ._bench_shared import (
+    collect_upload_metadata,
+    parse_upload_response,
+    read_upload_settings_snapshot,
+    sanitize_upload_error,
 )
 from .benchmark import (
     _derive_feature_flags,
-    _detect_quantization,
     _filter_uploaded_settings,
-    _prefill_helper_details,
-    _sanitize_upload_error,
     _setting_feature_flags,
-    _upload_model_name,
-    _upload_model_repo,
 )
 
 logger = logging.getLogger(__name__)
@@ -73,76 +63,36 @@ def build_upload_context(request: Any, engine_pool: Any) -> dict:
     Settings can change mid-run; scores are tied to whatever was active when
     the run began, same rationale as the throughput bench snapshot.
     """
-    chip_string = get_chip_name()
-    chip_name, chip_variant = parse_chip_info(chip_string)
-    memory_gb = round(get_total_memory_gb())
-    gpu_cores = get_gpu_core_count()
-
-    owner_hash_full = None
-    io_uuid = get_io_platform_uuid()
-    if io_uuid:
-        owner_hash_full = compute_owner_hash(io_uuid, chip_name, gpu_cores, memory_gb)
-
+    metadata = collect_upload_metadata(request.model_id, engine_pool)
     entry = engine_pool.get_entry(request.model_id)
-    model_path = entry.model_path if entry else ""
-    # Org-qualified repo id, e.g. "mlx-community/Qwen3-4bit" (#1808). None
-    # for flat layouts; the model name then falls back to the model id, and
-    # for HF-cache models the repo's own leaf replaces the "org--name" id.
-    model_repo = _upload_model_repo(
+    ms, _model_type, feature_flags, model_settings = read_upload_settings_snapshot(
+        engine_pool,
         request.model_id,
-        entry=entry,
-        model_dirs=getattr(engine_pool, "_model_dirs", None),
+        entry,
+        derive_feature_flags=_derive_feature_flags,
+        filter_uploaded_settings=_filter_uploaded_settings,
+        setting_feature_flags=_setting_feature_flags,
+        include_entry_helper=True,
+        log_prefix="Accuracy upload",
     )
-
-    feature_flags: list[dict] = []
-    model_settings: dict | None = None
-    lora_adapter = None
-    sm = getattr(engine_pool, "_settings_manager", None)
-    if sm is not None:
-        try:
-            ms = sm.get_settings(request.model_id)
-            lora_adapter = getattr(ms, "lora_adapter", None)
-            model_type = (
-                str(getattr(entry, "config_model_type", "") or "")
-                .replace("-", "_")
-                .lower()
-            )
-            helper = _prefill_helper_details(getattr(entry, "engine", None))
-            feature_flags = _derive_feature_flags(ms) + _setting_feature_flags(
-                ms, model_type, helper_a8=bool(helper and helper["a8"])
-            )
-            model_settings = _filter_uploaded_settings(ms, model_type)
-            if helper is not None and model_settings is not None:
-                feature_flags.append(
-                    {"key": "prefill_accelerator", "label": "Prefill Accelerator"}
-                )
-                model_settings["prefill_accelerator"] = {
-                    key: value for key, value in helper.items() if key != "a8"
-                }
-        except Exception as e:  # noqa: BLE001
-            logger.warning(
-                f"Accuracy upload: failed to read settings for "
-                f"{request.model_id}: {e}"
-            )
+    lora_adapter = getattr(ms, "lora_adapter", None)
 
     return {
-        "chip_name": chip_name,
-        "chip_variant": chip_variant,
-        "memory_gb": memory_gb,
-        "gpu_cores": gpu_cores,
-        "omlx_version": __version__,
-        "os_version": get_os_version(),
-        "model_name": _upload_model_name(
-            model_repo if model_repo else request.model_id
-        ),
-        "model_repo": model_repo,
-        "quantization": _detect_quantization(model_path),
+        "chip_name": metadata["chip_name"],
+        "chip_variant": metadata["chip_variant"],
+        "memory_gb": metadata["memory_gb"],
+        "gpu_cores": metadata["gpu_cores"],
+        "omlx_version": metadata["omlx_version"],
+        "os_version": metadata["os_version"],
+        "model_name": metadata["model_name"],
+        "model_repo": metadata["model_repo"],
+        "quantization": metadata["quantization"],
         "sampling_profile": request.sampling_profile,
         "batch_size": request.batch_size,
         "feature_flags": feature_flags,
         "model_settings": model_settings,
-        "submission_group": str(uuid.uuid4()),
-        "owner_hash_full": owner_hash_full,
+        "submission_group": metadata["submission_group"],
+        "owner_hash_full": metadata["owner_hash_full"],
         # Not uploaded: the leaderboard files scores under the base checkpoint.
         "lora_adapter": lora_adapter,
     }
@@ -299,21 +249,9 @@ async def _do_upload(ctx: dict, result_data: dict) -> dict:
         requests.post, OMLX_AI_INTEL_API_URL, json=payload, timeout=15
     )
 
-    if resp.status_code == 409:
-        data = resp.json()
-        # Deterministic re-runs reproduce correct_count exactly, so a
-        # duplicate is expected and counts as success. Raw upload is skipped —
-        # the existing row already has (or intentionally lacks) its raw.
-        return {
-            "id": data.get("existing_id"),
-            "url": data.get("existing_url"),
-            "duplicate": True,
-        }
-    if resp.status_code != 201:
-        return {"error": _sanitize_upload_error(resp)}
-
-    data = resp.json()
-    outcome: dict = {"id": data.get("id"), "url": data.get("url")}
+    ok, outcome = parse_upload_response(resp)
+    if not ok or outcome.get("duplicate"):
+        return outcome
 
     if raw_gzip and ctx.get("owner_hash_full"):
         owner_display = ctx["owner_hash_full"][:-1]
@@ -333,7 +271,7 @@ async def _do_upload(ctx: dict, result_data: dict) -> dict:
             if resp2.status_code != 200:
                 logger.warning(
                     "Accuracy upload: raw upload failed "
-                    f"({_sanitize_upload_error(resp2)})"
+                    f"({sanitize_upload_error(resp2)})"
                 )
         except Exception as e:  # noqa: BLE001
             logger.warning(f"Accuracy upload: raw upload failed: {e}")

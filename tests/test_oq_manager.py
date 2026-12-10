@@ -1031,6 +1031,140 @@ class TestOQManagerUnreadableEntries:
         assert sorted(m["name"] for m in source_models) == ["Llama-3B", "Qwen-7B"]
 
 
+class TestQuantOptionDefaults:
+    def test_defaults_shared_across_request_and_task(self):
+        from omlx.admin.oq_manager import (
+            QUANT_DEFAULTS,
+            QuantTask,
+            default_hadamard_for_format,
+        )
+
+        req = admin_routes.OQStartRequest(model_path="/tmp/model")
+        task = QuantTask(
+            task_id="t1",
+            model_name="m",
+            model_path="/tmp/model",
+            oq_level=4.0,
+            output_name="out",
+            output_path="/tmp/out",
+        )
+
+        assert req.hadamard is None
+        assert default_hadamard_for_format("oq") is False
+        assert default_hadamard_for_format("gomlx_sym") is True
+        assert req.sym_preset == QUANT_DEFAULTS.sym_preset == "w6s"
+        for field_name in (
+            "quant_format",
+            "group_size",
+            "sensitivity_model_path",
+            "text_only",
+            "dtype",
+            "preserve_mtp",
+            "auto_proxy_sensitivity",
+            "enhanced",
+            "imatrix_cache_path",
+            "imatrix_reuse_cache",
+            "imatrix_strict",
+            "imatrix_num_samples",
+            "imatrix_seq_length",
+            "mtp_assistant_model_path",
+            "preserve_ngram_table",
+            "sym_mse_clip",
+            "sym_quantize_experts",
+            "sym_hessian_refine",
+            "sym_include_quantized",
+        ):
+            assert getattr(req, field_name) == getattr(QUANT_DEFAULTS, field_name)
+            assert getattr(task, field_name) == getattr(QUANT_DEFAULTS, field_name)
+
+    @pytest.mark.asyncio
+    async def test_start_route_oq_hadamard_default_and_override(
+        self, fp_model_dir, tmp_path, monkeypatch
+    ):
+        source = fp_model_dir / "Llama-3B"
+        calls = []
+
+        def _fake_quantize(model_path, output_path, *args, **kwargs):
+            calls.append(kwargs)
+            Path(output_path).mkdir(parents=True)
+
+        monkeypatch.setattr("omlx.oq.quantize_oq_streaming", _fake_quantize)
+        manager = OQManager(model_dirs=[str(fp_model_dir)])
+        settings_manager = ModelSettingsManager(tmp_path)
+        pool = SimpleNamespace(
+            _entries={"Llama-3B": SimpleNamespace(model_path=str(source))}
+        )
+        monkeypatch.setattr(admin_routes, "_oq_manager", manager)
+        monkeypatch.setattr(admin_routes, "_get_engine_pool", lambda: pool)
+        monkeypatch.setattr(
+            admin_routes, "_get_settings_manager", lambda: settings_manager
+        )
+
+        res_default = await admin_routes.start_oq_quantization(
+            admin_routes.OQStartRequest(model_path=str(source), oq_level=4)
+        )
+        await manager._active_tasks[res_default["task"]["task_id"]]
+        assert res_default["task"]["hadamard"] is False
+
+        res_explicit = await admin_routes.start_oq_quantization(
+            admin_routes.OQStartRequest(
+                model_path=str(source), oq_level=4, hadamard=True
+            )
+        )
+        await manager._active_tasks[res_explicit["task"]["task_id"]]
+        assert res_explicit["task"]["hadamard"] is True
+        assert [call["hadamard"] for call in calls] == [False, True]
+
+
+class TestSymPresetManifest:
+    """Backend SymBlock preset manifest stays derived from sym_block_int.py."""
+
+    def test_manifest_matches_sym_block_int_constants(self):
+        from omlx.sym_block_int import (
+            PRESETS,
+            _AUTO_BUDGET_BPW,
+            _DENSE_ONLY_PRESETS,
+            _MOE_EXPERT_PRESETS,
+        )
+
+        manifest = admin_routes._build_sym_preset_manifest()
+        assert len(manifest) == len(PRESETS)
+        assert manifest[0]["id"] == "w6s"
+        assert {entry["id"] for entry in manifest} == set(PRESETS)
+
+        for entry in manifest:
+            pid = entry["id"]
+            dense_bits, mlp_bits = PRESETS[pid]
+            is_dense_only = pid in _DENSE_ONLY_PRESETS
+            is_moe_preset = pid in _MOE_EXPERT_PRESETS
+            assert entry["i18n_key"] == f"models.oq.sym_preset.{pid}"
+            assert entry["source_pool"] == (
+                "mlx_quantized" if is_dense_only else "full_precision"
+            )
+            assert entry["dense_bits"] == dense_bits
+            assert entry["mlp_bits"] == mlp_bits
+            assert entry["target_bpw"] == _AUTO_BUDGET_BPW.get(pid)
+            assert entry["supports_experts"] is (not is_dense_only)
+            assert entry["defaults"] == {
+                "hadamard": True,
+                "mse_clip": True,
+                "quantize_experts": is_moe_preset,
+                "hessian_refine": False,
+                "include_quantized": is_dense_only,
+            }
+
+    @pytest.mark.asyncio
+    async def test_list_oq_models_includes_sym_presets(self, fp_model_dir, monkeypatch):
+        manager = OQManager(model_dirs=[str(fp_model_dir)])
+        monkeypatch.setattr(admin_routes, "_oq_manager", manager)
+
+        payload = await admin_routes.list_oq_models(is_admin=True)
+        assert "models" in payload
+        assert "all_models" in payload
+        assert "sym_presets" in payload
+        assert payload["sym_presets"] == admin_routes._build_sym_preset_manifest()
+
+
 class TestOQPathConfinement:
     """Verify oQ estimate/start routes and OQManager confine all model paths."""
 

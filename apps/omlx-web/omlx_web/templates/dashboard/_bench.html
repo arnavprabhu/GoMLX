@@ -23,8 +23,8 @@
                     <div class="mb-8">
                         <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
                             <div>
-                                <h2 class="text-xs font-bold uppercase tracking-widest text-neutral-400 mb-2">{{ t('bench.section_label') }}</h2>
-                                <h3 class="text-2xl font-bold tracking-tight text-neutral-900">{{ t('bench.heading') }}</h3>
+                                <p class="text-xs font-bold uppercase tracking-widest text-neutral-400 mb-2">{{ t('bench.section_label') }}</p>
+                                <h2 class="text-2xl font-bold tracking-tight text-neutral-900">{{ t('bench.heading') }}</h2>
                             </div>
                             <a x-show="benchDeviceInfo?.owner_hash"
                                x-cloak
@@ -207,7 +207,7 @@
                                             :aria-label="t('bench.queue.remove') + ': ' + q.model_id"
                                             :title="t('bench.queue.remove')"
                                             class="ml-1 text-neutral-500 hover:text-red-500 transition-colors">
-                                        <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+                                        <svg aria-hidden="true" focusable="false" class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
                                     </button>
                                 </div>
                             </template>

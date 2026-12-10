@@ -976,7 +976,7 @@ assert.equal(app.statsNumberScale, 'exact');
 def test_model_settings_header_wraps_only_below_sm():
     header = _section(_model_settings_template(), "<!-- Title bar;", "</h4>")
     actions = _section(
-        _model_settings_template(), "</h4>", '<i data-lucide="x"'
+        _model_settings_template(), "</h4>", 'x-ref="modelSettingsBody"'
     )
     assert "max-sm:flex-wrap" in header
     assert "flex-shrink-0 max-sm:flex-shrink" in actions
@@ -1037,3 +1037,59 @@ def test_reranker_context_window_i18n_key_exists_in_every_locale():
     for path in sorted(i18n_dir.glob("*.json")):
         catalog = json.loads(path.read_text())
         assert key in catalog, f"{path.name} is missing {key}"
+
+
+def test_progressive_model_settings_modal_structure_and_i18n():
+    root = Path(__file__).resolve().parents[1]
+    templates_dir = root / "omlx_web/templates"
+    modal_html = _model_settings_template()
+    dashboard_html = (templates_dir / "dashboard.html").read_text(encoding="utf-8")
+    js = _dashboard_script()
+
+    # 3 top-level tabs and tabpanels
+    for tab in ("essentials", "performance", "experimental"):
+        assert f'id="ms-tab-{tab}"' in modal_html
+        assert f'id="ms-panel-{tab}"' in modal_html
+        assert f'aria-controls="ms-panel-{tab}"' in modal_html
+
+    # Experimental opt-in warning banner
+    assert "modal.model_settings.experimental_warning_title" in modal_html
+    assert "modal.model_settings.experimental_warning_body" in modal_html
+
+    # Inline Presets & Snapshots drawer replaces stacked _modal_settings_apply.html
+    assert 'id="ms-presets-drawer"' in modal_html
+    assert 'id="ms-snapshot-flow"' in modal_html
+    assert not (templates_dir / "dashboard/_modal_settings_apply.html").exists()
+    assert "_modal_settings_apply.html" not in dashboard_html
+
+    # Dashboard header reload status banner exists
+    assert "dashboardStatusBanner" in dashboard_html
+
+    # No alert() calls remain inside saveModelSettings() or _applySettingsResponse()
+    save_fn = js.split("async saveModelSettings()", 1)[1].split("async ", 1)[0]
+    assert "alert(" not in save_fn
+    apply_fn = js.split("_applySettingsResponse(data)", 1)[1].split(
+        "\n            async ", 1
+    )[0]
+    assert "alert(" not in apply_fn
+
+    # All new i18n keys exist in every locale
+    new_keys = (
+        "modal.model_settings.tab.essentials",
+        "modal.model_settings.tab.performance",
+        "modal.model_settings.tab.experimental",
+        "modal.model_settings.presets_drawer_button",
+        "modal.model_settings.presets_drawer_title",
+        "modal.model_settings.presets_drawer_close",
+        "modal.model_settings.snapshot_actions_label",
+        "modal.model_settings.actions.optimal_subtitle",
+        "modal.model_settings.experimental_warning_title",
+        "modal.model_settings.experimental_warning_body",
+        "modal.model_settings.status.all_validated",
+        "modal.model_settings.status.dismiss",
+        "modal.model_settings.close_modal",
+    )
+    for path in sorted((root / "omlx_web/i18n").glob("*.json")):
+        catalog = json.loads(path.read_text(encoding="utf-8"))
+        for key in new_keys:
+            assert key in catalog, f"{path.name} is missing {key}"
