@@ -3837,6 +3837,10 @@ function clusterWizard() {
         // Feedback — toasts, never modals
         // =====================================================================
         notify(type, message, timeoutMs = 6000) {
+            if (typeof window !== 'undefined' && typeof window.omlxToast === 'function') {
+                window.omlxToast(type, message, { duration: timeoutMs });
+                return;
+            }
             const id = ++this.toastSeq;
             this.toasts.push({ id, type, message });
             if (typeof window.omlxAnnounce === 'function') {
@@ -3953,7 +3957,7 @@ function clusterWizard() {
         },
 
         copyInstallCommand() {
-            const command = 'brew install jundot/omlx/omlx';
+            const command = 'brew install arnavprabhu/GoMLX/omlx';
             const done = () => {
                 this.installCommandCopied = true;
                 if (typeof window.omlxAnnounce === 'function') {

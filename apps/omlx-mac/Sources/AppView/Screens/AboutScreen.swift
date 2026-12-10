@@ -50,9 +50,7 @@ private struct HeroCard: View {
                 .interpolation(.high)
                 .frame(width: 69, height: 69)
             VStack(alignment: .leading, spacing: 4) {
-                Text(String(localized: "common.app_name",
-                            defaultValue: "oMLX",
-                            comment: "Product name shown as the About screen title"))
+                Text(DistributionConfig.productName())
                     .font(.omlxText(DesignTokens.FontSize.title1, weight: .semibold))
                     .foregroundStyle(theme.text)
                 Text(String(localized: "about.hero.tagline",
@@ -98,7 +96,7 @@ private struct ProjectSection: View {
                                  defaultValue: "Source, issues, and roadmap",
                                  comment: "Sublabel under the GitHub Repository link on the About screen"),
                 icon: "chevron.left.forwardslash.chevron.right",
-                url: URL(string: "https://github.com/jundot/omlx")!
+                url: DistributionConfig.repositoryURL()
             )
             LinkRow(
                 label: String(localized: "about.project.releases.label",
@@ -108,7 +106,7 @@ private struct ProjectSection: View {
                                  defaultValue: "Download the latest CLI and macOS app",
                                  comment: "Sublabel under the Releases link on the About screen"),
                 icon: "shippingbox",
-                url: URL(string: "https://github.com/jundot/omlx/releases")!
+                url: DistributionConfig.releasesPageURL()
             )
             LinkRow(
                 label: String(localized: "about.project.docs.label",
@@ -118,7 +116,7 @@ private struct ProjectSection: View {
                                  defaultValue: "Setup, model management, integrations",
                                  comment: "Sublabel under the Documentation link on the About screen"),
                 icon: "book.closed",
-                url: URL(string: "https://github.com/jundot/omlx")!
+                url: DistributionConfig.documentationURL()
             )
             LinkRow(
                 label: String(localized: "about.project.issue.label",
@@ -128,7 +126,7 @@ private struct ProjectSection: View {
                                  defaultValue: "Bugs and feature requests on GitHub",
                                  comment: "Sublabel under the Report an Issue link on the About screen"),
                 icon: "exclamationmark.bubble",
-                url: URL(string: "https://github.com/jundot/omlx/issues/new")!,
+                url: DistributionConfig.newIssueURL(),
                 isLast: true
             )
         }
@@ -183,6 +181,13 @@ private struct CreditsSection: View {
     }
 
     private let credits: [Credit] = [
+        Credit(
+            name: "oMLX (Upstream)",
+            role: String(localized: "about.credits.omlx_upstream.role",
+                         defaultValue: "Upstream serving engine, admin dashboard, and macOS app",
+                         comment: "About screen Credits row: attribution for upstream jundot/omlx"),
+            url: URL(string: "https://github.com/jundot/omlx")!
+        ),
         Credit(
             name: "MLX",
             role: String(localized: "about.credits.mlx.role",

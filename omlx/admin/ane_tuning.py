@@ -25,6 +25,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, field_validator
 
+from ._bench_shared import cleanup_old_runs_from, get_active_run_from
 from .benchmark import (
     BenchmarkContextProfile,
     _generate_prompt,
@@ -252,14 +253,19 @@ def get_run(tuning_id: str) -> ANETuningRun | None:
 
 
 def get_active_run() -> ANETuningRun | None:
-    return next((run for run in _runs.values() if run.status == "running"), None)
+    return get_active_run_from(_runs)
 
 
-def cleanup_old_runs(max_age_seconds: float = 3600.0) -> None:
-    cutoff = time.time() - max_age_seconds
-    for tuning_id, run in list(_runs.items()):
-        if run.status != "running" and run.created_at < cutoff:
-            _runs.pop(tuning_id, None)
+def cleanup_old_runs(
+    max_age_seconds: float = 3600.0,
+    *,
+    max_runs: int | None = None,
+) -> None:
+    cleanup_old_runs_from(
+        _runs,
+        max_runs=max_runs,
+        max_age_seconds=max_age_seconds,
+    )
 
 
 def run_snapshot(run: ANETuningRun) -> dict[str, Any]:

@@ -119,7 +119,7 @@ test('templates wire interactive status, LoRA/virtual guards, inline errors, and
     assert.match(modelsHtml, /@click\.stop="unloadModel\(model\.name\)"/);
     assert.match(modelsHtml, /model\.model_format !== 'lora'/);
     assert.match(modelsHtml, /!managerModelInfo\(model\.name\)\?\.virtual/);
-    assert.match(modelsHtml, /@click="openModelSettingsFromManager\(model\.name\)"/);
+    assert.match(modelsHtml, /ui\.icon_button\('settings-2', 'openModelSettingsFromManager\(model\.name\)'/);
     assert.match(modelsHtml, /ui\.sym_block_badge\('managerModelInfo\(model\.name\)\?\.sym_block'\)/);
     assert.match(modelsHtml, /ui\.model_action_error\('model\.name'\)/);
 
