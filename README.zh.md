@@ -74,16 +74,22 @@
 
 ## 安装
 
-### macOS 应用
+### 从源码安装（GoMLX）
 
-从 [Releases](https://github.com/jundot/omlx/releases) 下载 `.dmg`，拖到 Applications 即可。应用支持自动更新，后续升级只需一键完成。macOS 应用也会安装轻量的 `~/.omlx/bin/omlx` CLI shim，因此可以从终端命令或 Apple Shortcuts 控制由应用管理的服务器。
+```bash
+git clone https://github.com/arnavprabhu/GoMLX.git
+cd GoMLX
+make install                # 以 editable 模式安装（含 Web UI 和原生自定义内核）
+# 没有完整 Xcode 时，用 make install-no-kernels 安装不含内核的版本
+make mcp                    # 可选：添加 MCP 支持，重启 `omlx serve` 后加载
+```
 
 ### Homebrew
 
 ```bash
-brew tap jundot/omlx https://github.com/jundot/omlx
-brew install omlx --with-custom-kernel   # 包含原生自定义内核（需要完整 Xcode）
-# 没有完整 Xcode 时，用 brew install omlx 安装不含内核的版本
+brew tap arnavprabhu/GoMLX https://github.com/arnavprabhu/GoMLX
+brew install arnavprabhu/GoMLX/omlx --with-custom-kernel   # 包含原生自定义内核（需要完整 Xcode）
+# 没有完整 Xcode 时，用 brew install arnavprabhu/GoMLX/omlx 安装不含内核的版本
 
 # 升级到最新版本
 brew update && brew upgrade omlx
@@ -96,15 +102,9 @@ brew services start omlx
 omlx restart
 ```
 
-### 从源码安装
+### macOS 应用（从源码构建）
 
-```bash
-git clone https://github.com/jundot/omlx.git
-cd omlx
-make install                # 以 editable 模式安装（含 Web UI 和原生自定义内核）
-# 没有完整 Xcode 时，用 make install-no-kernels 安装不含内核的版本
-make mcp                    # 可选：添加 MCP 支持，重启 `omlx serve` 后加载
-```
+使用 `make app` 从源码构建 GoMLX macOS 菜单栏应用，或前往 [GoMLX Releases](https://github.com/arnavprabhu/GoMLX/releases) 查看发行版本。macOS 应用也会安装轻量的 `~/.omlx/bin/omlx` CLI shim，因此可以从终端命令或 Apple Shortcuts 控制由应用管理的服务器。
 
 需要 macOS 15.0+ (Sequoia)、Python 3.11–3.13 和 Apple Silicon（M1/M2/M3/M4/M5）。
 
@@ -392,8 +392,8 @@ FastAPI Server (OpenAI / Anthropic API)
 ### CLI 服务器
 
 ```bash
-git clone https://github.com/jundot/omlx.git
-cd omlx
+git clone https://github.com/arnavprabhu/GoMLX.git
+cd GoMLX
 make dev
 pytest -m "not slow"
 ```

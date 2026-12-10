@@ -442,3 +442,74 @@ struct AppConfig: Sendable, Equatable, Codable {
         )
     }
 }
+
+/// Centralized distribution identity read from Info.plist with GoMLX defaults.
+enum DistributionConfig: Sendable {
+    static let defaultProductName = "GoMLX"
+    static let defaultGitHubRepo = "arnavprabhu/GoMLX"
+    static let defaultBundleIdentifier = "app.omlx"
+
+    static let productNameInfoKey = "OMLXProductName"
+    static let githubRepoInfoKey = "OMLXGitHubRepo"
+    static let releaseSigningTeamIDInfoKey = "OMLXReleaseSigningTeamID"
+
+    private static func cleanedInfoValue(_ key: String, in info: [String: Any]?) -> String? {
+        guard let raw = info?[key] as? String else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || (trimmed.hasPrefix("$(") && trimmed.hasSuffix(")")) {
+            return nil
+        }
+        return trimmed
+    }
+
+    static func productName(info: [String: Any]? = Bundle.main.infoDictionary) -> String {
+        cleanedInfoValue(productNameInfoKey, in: info) ?? defaultProductName
+    }
+
+    static func githubRepo(info: [String: Any]? = Bundle.main.infoDictionary) -> String {
+        guard let configured = cleanedInfoValue(githubRepoInfoKey, in: info) else {
+            return defaultGitHubRepo
+        }
+        let normalized = configured.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return normalized.isEmpty ? defaultGitHubRepo : normalized
+    }
+
+    static func releaseSigningTeamID(info: [String: Any]? = Bundle.main.infoDictionary) -> String? {
+        cleanedInfoValue(releaseSigningTeamIDInfoKey, in: info)
+    }
+
+    static func hasReleaseSigningTeamID(info: [String: Any]? = Bundle.main.infoDictionary) -> Bool {
+        releaseSigningTeamID(info: info) != nil
+    }
+
+    static func bundleIdentifier(info: [String: Any]? = Bundle.main.infoDictionary) -> String {
+        cleanedInfoValue("CFBundleIdentifier", in: info) ?? defaultBundleIdentifier
+    }
+
+    static func repositoryURL(info: [String: Any]? = Bundle.main.infoDictionary) -> URL {
+        URL(string: "https://github.com/\(githubRepo(info: info))")!
+    }
+
+    static func releasesPageURL(info: [String: Any]? = Bundle.main.infoDictionary) -> URL {
+        URL(string: "https://github.com/\(githubRepo(info: info))/releases")!
+    }
+
+    static func documentationURL(info: [String: Any]? = Bundle.main.infoDictionary) -> URL {
+        repositoryURL(info: info)
+    }
+
+    static func newIssueURL(info: [String: Any]? = Bundle.main.infoDictionary) -> URL {
+        URL(string: "https://github.com/\(githubRepo(info: info))/issues/new")!
+    }
+
+    static func releasesAPIURL(info: [String: Any]? = Bundle.main.infoDictionary) -> URL {
+        URL(string: "https://api.github.com/repos/\(githubRepo(info: info))/releases?per_page=20")!
+    }
+
+    static func releaseRequirement(info: [String: Any]? = Bundle.main.infoDictionary) -> String? {
+        guard let teamID = releaseSigningTeamID(info: info) else { return nil }
+        let identifier = bundleIdentifier(info: info)
+        return #"=anchor apple generic and identifier "\#(identifier)" and certificate leaf[subject.OU] = "\#(teamID)""#
+    }
+}
+

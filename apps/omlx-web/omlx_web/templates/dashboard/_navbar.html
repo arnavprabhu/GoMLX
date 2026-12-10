@@ -8,8 +8,8 @@
                     <img x-show="activeTheme === 'dark'" src="/admin/static/navbar-logo-dark.svg" alt="oMLX" class="w-9 h-9" x-cloak>
                 </a>
                 <div class="flex items-center gap-2">
-                    <a href="/admin/dashboard" class="inline-flex items-center min-h-6 min-w-6 font-bold tracking-tight text-xl leading-none">oMLX</a>
-                    <a :href="updateAvailable && releaseUrl ? releaseUrl : 'https://github.com/jundot/omlx'" target="_blank"
+                    <a href="/admin/dashboard" class="inline-flex items-center min-h-6 min-w-6 font-bold tracking-tight text-xl leading-none">{{ product_name | default('GoMLX') }}</a>
+                    <a :href="updateAvailable && releaseUrl ? releaseUrl : '{{ repo_url | default('https://github.com/arnavprabhu/GoMLX') }}'" target="_blank"
                        class="relative inline-flex items-center min-h-6 min-w-6 text-caption text-neutral-500 dark:text-neutral-400 leading-none hover:text-neutral-700 dark:hover:text-neutral-300"
                        @mouseenter="versionHover = true" @mouseleave="versionHover = false">
                         v{{ version }}

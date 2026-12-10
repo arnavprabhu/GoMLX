@@ -923,6 +923,12 @@ _web_ui = _load_web_ui()
 if _web_ui is None:
     set_web_ui_enabled(False)
 else:
+    from ._distribution import (
+        HOMEBREW_INSTALL_COMMAND,
+        PRODUCT_NAME,
+        REPO_URL,
+    )
+
     _web_ui.set_host(
         _web_ui.WebUIHost(
             version=__version__,
@@ -932,6 +938,9 @@ else:
             main_api_key=configured_api_key,
             custom_theme=configured_custom_theme,
             accepts_keyless_api=_accepts_requests_without_key,
+            product_name=PRODUCT_NAME,
+            repo_url=REPO_URL,
+            homebrew_install_command=HOMEBREW_INSTALL_COMMAND,
         )
     )
     # Before admin_router so the page routes keep their original order.
