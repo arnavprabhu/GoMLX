@@ -499,3 +499,70 @@ def test_chat_settings_are_unified_in_right_drawer():
         assert translations["chat.show_settings_tooltip"] != translations["chat.chat_settings"]
         assert translations["chat.close_settings_tooltip"] != translations["chat.chat_settings"]
 
+
+def test_per_chat_menu_exports_markdown_above_rename_and_delete():
+    html = _template()
+    menu = _section(
+        html,
+        'x-show="chatMenuId === chat.id"',
+        "<!-- Sidebar Footer -->",
+    )
+
+    export_action = "chatMenuId = null; exportChatAsMarkdown(chat)"
+    rename_action = "chatMenuId = null; startRenamingChat(chat)"
+    delete_action = "chatMenuId = null; deleteChat(chat.id)"
+
+    assert export_action in menu
+    assert "t('chat.export_markdown')" in menu
+    assert (
+        menu.index(export_action)
+        < menu.index(rename_action)
+        < menu.index(delete_action)
+    )
+
+
+def test_keyboard_shortcuts_modal_lists_all_eight_shortcuts():
+    html = _template()
+    modal = _section(
+        html,
+        "<!-- Keyboard Shortcuts Help -->",
+        "{% endblock %}",
+    )
+
+    expected_keys = [
+        "chat.shortcut_send",
+        "chat.shortcut_newline",
+        "chat.shortcut_stop",
+        "chat.shortcut_help",
+        "chat.shortcut_search",
+        "chat.shortcut_new_chat",
+        "chat.shortcut_toggle_sidebar",
+        "chat.shortcut_export_markdown",
+        "chat.shortcut_cmd_k",
+        "chat.shortcut_cmd_shift_o",
+        "chat.shortcut_cmd_b",
+        "chat.shortcut_cmd_shift_e",
+    ]
+    for key in expected_keys:
+        assert key in modal
+
+
+def test_markdown_export_and_shortcut_i18n_keys_resolve_in_every_locale():
+    from omlx_web import routes as webui
+
+    required_keys = {
+        "chat.export_markdown",
+        "chat.no_messages_to_export",
+        "chat.shortcut_search",
+        "chat.shortcut_new_chat",
+        "chat.shortcut_toggle_sidebar",
+        "chat.shortcut_export_markdown",
+        "chat.shortcut_cmd_k",
+        "chat.shortcut_cmd_shift_o",
+        "chat.shortcut_cmd_b",
+        "chat.shortcut_cmd_shift_e",
+    }
+    for locale_path in I18N_DIR.glob("*.json"):
+        translations = webui._load_locale(locale_path.stem)
+        missing = required_keys - translations.keys()
+        assert not missing, f"{locale_path.name} is missing {sorted(missing)}"
