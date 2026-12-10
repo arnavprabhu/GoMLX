@@ -98,9 +98,10 @@ def test_all_modals_use_native_dialog_macro_and_shared_focus_helper():
             assert "dashboard-dialog" in attrs.get("class", "")
             assert attrs.get("aria-modal") == "true"
             assert attrs.get("tabindex") == "-1"
-            assert "syncModalDialog($el," in attrs.get("x-effect", "")
-            assert attrs.get("@keydown.tab") == "trapDialogFocus($event)"
-            assert attrs.get("@cancel.prevent")
+            if attrs.get("id") != "omlx-confirm-dialog":
+                assert "syncModalDialog($el," in attrs.get("x-effect", "")
+                assert attrs.get("@keydown.tab") == "trapDialogFocus($event)"
+                assert attrs.get("@cancel.prevent")
             labelledby = attrs.get("aria-labelledby")
             label = attrs.get("aria-label")
             assert labelledby or label

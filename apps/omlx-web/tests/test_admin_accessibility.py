@@ -448,9 +448,12 @@ def test_cluster_toasts_use_region_without_duplicate_live_roles():
     cluster_html = (ROOT / "omlx_web/templates/dashboard/_cluster.html").read_text(
         encoding="utf-8"
     )
+    assert "data-cluster-toasts" not in cluster_html
+
+    base_html = (ROOT / "omlx_web/templates/base.html").read_text(encoding="utf-8")
     toast_block = re.search(
-        r"<div[^>]*data-cluster-toasts[^>]*>.*?</template>\s*</div>",
-        cluster_html,
+        r"<div[^>]*id=\"omlx-toast-stack\"[^>]*>",
+        base_html,
         re.DOTALL,
     )
     assert toast_block is not None
