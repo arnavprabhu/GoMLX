@@ -560,3 +560,250 @@ def test_packaging_pyproject_venvstacks_and_formula_consistency(dep_idx: int) ->
     assert venvstacks["runtimes"][0]["python_implementation"].startswith("cpython@3.11")
     assert "macosx_arm64" in venvstacks["frameworks"][0]["platforms"]
     assert "class Omlx" in formula_text
+
+
+# ---------------------------------------------------------------------------
+# Family 11.x: Qwen4 Batched GDN Verify & QSA Prefix Compaction Properties
+# ---------------------------------------------------------------------------
+
+
+@settings(max_examples=25, deadline=None)
+@given(
+    backend=st.sampled_from(["symblock", "dense", "quantized"]),
+    batch=st.integers(min_value=1, max_value=6),
+    steps=st.integers(min_value=2, max_value=6),
+    row_exact=st.booleans(),
+    keep_seeds=st.lists(st.integers(min_value=0, max_value=100), min_size=6, max_size=6),
+)
+def test_prop_qwen4_batched_verify_plan_and_deferred_rollback(
+    backend: str,
+    batch: int,
+    steps: int,
+    row_exact: bool,
+    keep_seeds: list[int],
+) -> None:
+    """14-tuple verify plans and per-row deferred rollback hold across all 3 backends."""
+    import mlx.nn as nn
+
+    from omlx.patches import qwen35_gdn_prework as prework_mod
+    from omlx.patches import qwen35_gdn_verify_fused as verify_fused
+    from omlx.sym_block_int import SymBlockLinear
+
+    hidden, hk, hv, dk, dv = 512, 2, 8, 128, 128
+    c_dim, val_dim = 2 * hk * dk + hv * dv, hv * dv
+    dtype = mx.bfloat16
+
+    class Qwen4ExpGatedDeltaNet(nn.Module):
+        pass
+
+    Qwen4ExpGatedDeltaNet.__module__ = "mlx_vlm.models.qwen4_exp.language"
+    mod = Qwen4ExpGatedDeltaNet()
+    mod.eval()
+    mod.hidden_size = hidden
+    mod.num_k_heads = hk
+    mod.num_v_heads = hv
+    mod.head_k_dim = dk
+    mod.head_v_dim = dv
+    mod.conv_dim = c_dim
+    mod.value_dim = val_dim
+    mod.conv_kernel_size = 4
+    mod.conv1d = SimpleNamespace(weight=mx.zeros((c_dim, 4, 1), dtype=dtype), bias=None)
+    mod.norm = SimpleNamespace(weight=mx.ones((dv,), dtype=dtype), eps=1e-6, activation="sigmoid")
+    mod.A_log = mx.zeros((hv,), dtype=dtype)
+    mod.dt_bias = mx.zeros((hv,), dtype=dtype)
+
+    if backend == "symblock":
+        mod.in_proj_qkv = SymBlockLinear(hidden, c_dim, bits=6, hadamard=True, dtype=dtype)
+        mod.in_proj_z = SymBlockLinear(hidden, val_dim, bits=6, hadamard=True, dtype=dtype)
+        mod.in_proj_b = nn.Linear(hidden, hv, bias=False)
+        mod.in_proj_b.weight = mx.zeros((hv, hidden), dtype=dtype)
+        mod.in_proj_a = nn.Linear(hidden, hv, bias=False)
+        mod.in_proj_a.weight = mx.zeros((hv, hidden), dtype=dtype)
+        mod.out_proj = SymBlockLinear(val_dim, hidden, bits=6, hadamard=True, dtype=dtype)
+    elif backend == "dense":
+        for name, out_d, in_d in (
+            ("in_proj_qkv", c_dim, hidden),
+            ("in_proj_z", val_dim, hidden),
+            ("in_proj_b", hv, hidden),
+            ("in_proj_a", hv, hidden),
+            ("out_proj", hidden, val_dim),
+        ):
+            lin = nn.Linear(in_d, out_d, bias=False)
+            lin.weight = mx.zeros((out_d, in_d), dtype=dtype)
+            setattr(mod, name, lin)
+    else:
+        for name, out_d, in_d in (
+            ("in_proj_qkv", c_dim, hidden),
+            ("in_proj_z", val_dim, hidden),
+            ("in_proj_b", hv, hidden),
+            ("in_proj_a", hv, hidden),
+            ("out_proj", hidden, val_dim),
+        ):
+            lin = nn.Linear(in_d, out_d, bias=False)
+            lin.weight = mx.zeros((out_d, in_d), dtype=dtype)
+            qlin = nn.QuantizedLinear.from_linear(lin, group_size=64, bits=4)
+            qlin.scales = qlin.scales.astype(dtype)
+            qlin.biases = qlin.biases.astype(dtype)
+            setattr(mod, name, qlin)
+
+    plan = prework_mod._build_qwen4_verify_plan(mod)
+    assert plan is not None and len(plan) == 14
+    if backend == "symblock":
+        assert plan[12] is plan[0] and plan[13] is plan[1]
+
+    keeps = [seed % (steps + 1) for seed in keep_seeds[:batch]]
+    start = mx.zeros((batch, hv, dv, dk), dtype=mx.float32)
+    final = mx.ones((batch, hv, dv, dk), dtype=mx.float32)
+    cache = [None, start]
+    resolved_arg: list[object] = []
+
+    def resolver(k):
+        resolved_arg.append(k)
+        return mx.full(start.shape, 0.5, dtype=mx.float32)
+
+    record = ("deferred", start, final, steps, resolver)
+    verify_fused._commit_deferred(cache, 1, record, keeps)
+    if all(k == 0 for k in keeps):
+        assert cache[1] is start and not resolved_arg
+    elif all(k == steps for k in keeps):
+        assert cache[1] is final and not resolved_arg
+    elif len(set(keeps)) == 1:
+        assert resolved_arg == [keeps[0]]
+    else:
+        assert resolved_arg == [keeps]
+
+
+@settings(max_examples=25, deadline=None)
+@given(
+    quantized=st.booleans(),
+    chunks=st.lists(st.integers(min_value=1, max_value=12), min_size=1, max_size=4),
+    ratio=st.sampled_from([2, 4]),
+    target_frac=st.floats(min_value=0.0, max_value=1.0, allow_nan=False, allow_infinity=False),
+)
+def test_prop_qsa_cache_prefix_compaction_exact_nbytes(
+    quantized: bool,
+    chunks: list[int],
+    ratio: int,
+    target_frac: float,
+) -> None:
+    """QSAKVCache and QSAQuantizedKVCache compact snapshots to exact logical retained bytes."""
+    import importlib
+
+    from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
+    from omlx.patches.mlx_lm_mtp import prompt_priming
+
+    compat.apply_mlx_vlm_qwen4_exp_compat_patch()
+    q4_lang = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
+
+    total = sum(chunks)
+    target = int(round(target_frac * total))
+    cache = (
+        q4_lang.QSAQuantizedKVCache(group_size=32, bits=8)
+        if quantized
+        else q4_lang.QSAKVCache()
+    )
+    raw = mx.arange(total * 8, dtype=mx.float32).reshape(1, total, 8)
+    kv_k = mx.arange(total * 32, dtype=mx.float32).reshape(1, 1, total, 32)
+    kv_v = (kv_k + 1.0).astype(mx.float32)
+
+    pos = 0
+    for chunk in chunks:
+        end = pos + chunk
+        cache.update_and_fetch(kv_k[:, :, pos:end], kv_v[:, :, pos:end])
+        cache.update_indexer(raw[:, pos:end], mx.arange(pos, end, dtype=mx.int32)[None])
+        pos = end
+    cache.pooled_indexer_keys(ratio, lambda x: x, lambda x, _p: x, cache_tag=cache)
+
+    snapped = prompt_priming._cache_at_offset([cache], target)
+    assert snapped is not None and len(snapped) == 1
+    snap = snapped[0]
+    assert snap.offset == target
+    assert snap._index_offset == target
+
+    if target == 0:
+        assert snap.nbytes == 0
+        assert snap.keys is None and snap.values is None
+        assert snap._index_keys is None and snap._pooled_index_keys is None
+        return
+
+    if quantized:
+        assert all(arr.shape[2] == target for arr in snap.keys)
+        assert all(arr.shape[2] == target for arr in snap.values)
+        kv_bytes = sum(arr.nbytes for arr in snap.keys) + sum(
+            arr.nbytes for arr in snap.values
+        )
+    else:
+        assert snap.keys.shape == (1, 1, target, 32)
+        assert snap.values.shape == (1, 1, target, 32)
+        kv_bytes = snap.keys.nbytes + snap.values.nbytes
+
+    pooled_blocks = target // ratio
+    assert snap._pooled_index_offset == pooled_blocks
+    pooled_bytes = 0 if pooled_blocks == 0 else snap._pooled_index_keys.nbytes
+    expected_bytes = (
+        kv_bytes + snap._index_keys.nbytes + snap._index_position_ids.nbytes + pooled_bytes
+    )
+    assert snap.nbytes == expected_bytes
+    mx.eval(snap.index_keys)
+    assert mx.array_equal(snap.index_keys, raw[:, :target]).item()
+
+
+@settings(max_examples=25)
+@given(
+    cfgs=st.lists(
+        st.one_of(
+            st.just(0.0),
+            st.just(1.0),
+            st.floats(min_value=0.0, max_value=1e-5, allow_nan=False, allow_infinity=False),
+            st.floats(min_value=1e-4, max_value=20.0, allow_nan=False, allow_infinity=False),
+        ),
+        min_size=1,
+        max_size=12,
+    ),
+    steps=st.integers(min_value=1, max_value=16),
+)
+def test_ming3_and_tiny_flow_cache_cardinality_and_graph_reuse(
+    cfgs: list[float],
+    steps: int,
+) -> None:
+    from omlx.patches.mlx_audio_ming3 import _Ming3State, _TinyFlowState
+
+    ming3_builds: list[tuple] = []
+    ming3_state = _Ming3State.__new__(_Ming3State)
+    ming3_state._cfm = {}
+
+    def _fake_build_cfm(step_count, dtype):
+        token = ("cfm", step_count, dtype, len(ming3_builds))
+        ming3_builds.append(token)
+        return token
+
+    ming3_state._build_cfm = _fake_build_cfm
+
+    cfm_fns = [ming3_state.cfm(steps, mx.bfloat16) for _ in cfgs]
+    assert len(ming3_builds) == 1
+    assert len(ming3_state._cfm) == 1
+    assert all(fn == cfm_fns[0] for fn in cfm_fns)
+
+    tiny_builds: list[tuple] = []
+    tiny_state = _TinyFlowState.__new__(_TinyFlowState)
+    tiny_state._fns = {}
+
+    def _fake_build_tiny(branch, step_count, dtype):
+        token = ("tiny", branch, step_count, dtype, len(tiny_builds))
+        tiny_builds.append(token)
+        return token
+
+    tiny_state._build = _fake_build_tiny
+
+    expected_branches = set()
+    for cfg in cfgs:
+        expected_branch = "cond" if cfg == 1 else "null" if cfg < 1e-5 else "both"
+        expected_branches.add(expected_branch)
+        fn = tiny_state.sampler(cfg, steps, mx.bfloat16)
+        assert fn[1] == expected_branch
+
+    assert len(tiny_state._fns) == len(expected_branches) <= 3
+    assert len(tiny_builds) == len(expected_branches)
+    assert set(tiny_state._fns.keys()) == {
+        (branch, steps, mx.bfloat16) for branch in expected_branches
+    }

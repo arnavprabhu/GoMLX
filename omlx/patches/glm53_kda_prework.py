@@ -29,6 +29,8 @@ import logging
 
 import mlx.core as mx
 
+from ._shared_metal import get_or_compile_kernel
+
 from .glm53_kda_recurrence import kda_recurrence
 
 logger = logging.getLogger(__name__)
@@ -145,27 +147,26 @@ _NORM_GATE_SOURCE = """
     }
 """
 
-_KERNELS = None
+_KERNELS: dict[str, object] = {}
 
 
 def _kernels():
-    global _KERNELS
-    if _KERNELS is None:
-        _KERNELS = (
-            mx.fast.metal_kernel(
-                name="omlx_glm53_kda_prefill_prework",
-                input_names=["qkv", "conv_state", "conv_w", "q_scale", "s_len"],
-                output_names=["q_out", "k_out", "v_out", "conv_out"],
-                source=_PREWORK_SOURCE,
-            ),
-            mx.fast.metal_kernel(
-                name="omlx_glm53_kda_prefill_norm_gate",
-                input_names=["y", "z", "norm_w", "eps"],
-                output_names=["out"],
-                source=_NORM_GATE_SOURCE,
-            ),
-        )
-    return _KERNELS
+    return (
+        get_or_compile_kernel(
+            _KERNELS,
+            "omlx_glm53_kda_prefill_prework",
+            ["qkv", "conv_state", "conv_w", "q_scale", "s_len"],
+            ["q_out", "k_out", "v_out", "conv_out"],
+            _PREWORK_SOURCE,
+        ),
+        get_or_compile_kernel(
+            _KERNELS,
+            "omlx_glm53_kda_prefill_norm_gate",
+            ["y", "z", "norm_w", "eps"],
+            ["out"],
+            _NORM_GATE_SOURCE,
+        ),
+    )
 
 
 def kda_prework_fused(mixed, conv_state, conv_w, q_scale, length, heads, dim):
