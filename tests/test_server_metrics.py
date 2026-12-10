@@ -506,3 +506,116 @@ class TestServerMetricsSingleton:
         assert m1 is not m2
         snapshot = m2.get_snapshot()
         assert snapshot["total_tokens_served"] == 0
+
+
+class TestGenerationMetricsAndResponsesTTFT:
+    """Tests for _record_generation_metrics speed denominator and Responses stream TTFT."""
+
+    def test_non_diffusion_tokens_per_sec_uses_gen_duration(self, monkeypatch):
+        from types import SimpleNamespace
+        from omlx.server import _record_generation_metrics
+
+        reset_server_metrics()
+        monkeypatch.setattr("omlx.server.time.perf_counter", lambda: 110.0)
+        engine = SimpleNamespace(is_diffusion_model=False)
+
+        total_dur, metric_prefill, metric_gen, ttft, tps = _record_generation_metrics(
+            engine,
+            prompt_tokens=200,
+            completion_tokens=40,
+            cached_tokens=0,
+            start_time=100.0,
+            first_token_time=108.0,
+            resolved_model="test-llm",
+        )
+        assert total_dur == pytest.approx(10.0)
+        assert ttft == pytest.approx(8.0)
+        assert metric_prefill == pytest.approx(8.0)
+        assert metric_gen == pytest.approx(2.0)
+        # Must divide by gen_duration (2.0s -> 20 tok/s), NOT total_duration (10.0s -> 4 tok/s).
+        assert tps == pytest.approx(20.0)
+
+    def test_diffusion_tokens_per_sec_uses_total_duration(self, monkeypatch):
+        from types import SimpleNamespace
+        from omlx.server import _record_generation_metrics
+
+        reset_server_metrics()
+        monkeypatch.setattr("omlx.server.time.perf_counter", lambda: 110.0)
+        engine = SimpleNamespace(is_diffusion_model=True)
+
+        total_dur, _, _, _, tps = _record_generation_metrics(
+            engine,
+            prompt_tokens=200,
+            completion_tokens=40,
+            cached_tokens=0,
+            start_time=100.0,
+            first_token_time=108.0,
+            resolved_model="test-diff",
+        )
+        assert total_dur == pytest.approx(10.0)
+        assert tps == pytest.approx(4.0)
+
+    @pytest.mark.asyncio
+    async def test_stream_responses_api_records_ttft_on_tool_only_stream(self, monkeypatch):
+        from types import SimpleNamespace
+        from omlx.api.responses_models import ResponsesRequest
+        from omlx.server import stream_responses_api
+
+        reset_server_metrics()
+        recorded: list[dict] = []
+
+        def fake_record(*args, **kwargs):
+            recorded.append(kwargs)
+            return (10.0, 1.5, 8.5, 1.5, 4.0)
+
+        monkeypatch.setattr("omlx.server._record_generation_metrics", fake_record)
+        monkeypatch.setattr("omlx.server.time.perf_counter", lambda: 110.0)
+
+        tool_chunk = SimpleNamespace(
+            new_text="",
+            text="",
+            tool_calls=[
+                SimpleNamespace(
+                    id="call_1",
+                    name="get_weather",
+                    arguments='{"city":"SF"}',
+                )
+            ],
+            prompt_tokens=50,
+            completion_tokens=12,
+            cached_tokens=0,
+            finish_reason="tool_calls",
+            finished=True,
+            first_token_at=101.5,
+            generated_at=102.0,
+        )
+
+        class FakeStreamEngine:
+            model_name = "test-model"
+            model_type = "llama"
+            is_diffusion_model = False
+            supports_native_response_format = False
+            tokenizer = SimpleNamespace(
+                think_start=None,
+                think_end=None,
+                tool_call_start=None,
+                tool_call_end=None,
+            )
+
+            async def stream_chat(self, **kwargs):
+                yield tool_chunk
+
+        req = ResponsesRequest(model="test-model", input="weather in SF", stream=True)
+        events = [
+            ev
+            async for ev in stream_responses_api(
+                FakeStreamEngine(),
+                [{"role": "user", "content": "weather in SF"}],
+                req,
+                "test-model",
+                100.0,
+            )
+        ]
+        assert events
+        assert len(recorded) == 1
+        assert recorded[0]["first_token_time"] == pytest.approx(101.5)

@@ -431,6 +431,7 @@ async def _stream_speech_response(
                     top_p=request.top_p,
                     repetition_penalty=request.repetition_penalty,
                     max_tokens=request.max_tokens,
+                    cfg_scale=request.cfg_scale,
                     streaming_interval=streaming_interval,
                 ):
                     fmt = (sample_rate, channels, sample_width)
@@ -480,6 +481,7 @@ async def _stream_speech_response(
                 top_p=request.top_p,
                 repetition_penalty=request.repetition_penalty,
                 max_tokens=request.max_tokens,
+                cfg_scale=request.cfg_scale,
             )
             sample_rate, channels, sample_width, pcm_bytes = wav_bytes_to_pcm_frames(wav_bytes)
             fmt = (sample_rate, channels, sample_width)
@@ -1709,6 +1711,7 @@ async def create_speech(request: AudioSpeechRequest):
             top_p=request.top_p,
             repetition_penalty=request.repetition_penalty,
             max_tokens=request.max_tokens,
+            cfg_scale=request.cfg_scale,
         )
     except (HTTPException, InvalidRequestError):
         raise
