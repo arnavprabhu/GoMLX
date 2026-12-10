@@ -1619,8 +1619,10 @@ class HFDownloader(_BaseDownloader):
         """
         api, _endpoint = _get_hf_api()
 
-        async def _list(sort: str) -> tuple[list, bool]:
-            kwargs = {
+        _curated_mlx_authors = frozenset({"arnavprabhu"})
+
+        async def _list(sort: str, author: str | None = None) -> tuple[list, bool]:
+            kwargs: dict[str, object] = {
                 "sort": sort,
                 "limit": limit,
                 "expand": [
@@ -1631,7 +1633,9 @@ class HFDownloader(_BaseDownloader):
                     "trendingScore",
                 ],
             }
-            if model_format == "mlx":
+            if author is not None:
+                kwargs["author"] = author
+            elif model_format == "mlx":
                 kwargs["author"] = "mlx-community"
             elif model_format == "gguf":
                 kwargs["filter"] = "gguf"
@@ -1642,15 +1646,53 @@ class HFDownloader(_BaseDownloader):
                 timeout=_HF_API_TIMEOUT,
             )
 
-        (trending_models, trending_rejected), (popular_models, popular_rejected) = (
-            await asyncio.gather(
+        if model_format == "mlx":
+            (
+                (trending_models, trending_rejected),
+                (popular_models, popular_rejected),
+                curated_result,
+            ) = await asyncio.gather(
                 _list("trendingScore"),
                 _list("downloads"),
+                asyncio.gather(
+                    *(_list("downloads", author=a) for a in sorted(_curated_mlx_authors)),
+                    return_exceptions=True,
+                ),
             )
-        )
+            curated_models: list = []
+            curated_rejected = False
+            for author_result in curated_result:
+                if isinstance(author_result, BaseException):
+                    logger.warning(
+                        "Could not list curated MLX checkpoints: %s", author_result
+                    )
+                    continue
+                curated_models.extend(author_result[0])
+                curated_rejected = curated_rejected or author_result[1]
+
+            def _merge_unique(primary: list, secondary: list) -> list:
+                seen: set[str] = set()
+                merged = []
+                for m in primary + secondary:
+                    if m.id not in seen:
+                        seen.add(m.id)
+                        merged.append(m)
+                return merged
+
+            trending_models = _merge_unique(curated_models, trending_models)
+            popular_models = _merge_unique(curated_models, popular_models)
+        else:
+            (trending_models, trending_rejected), (popular_models, popular_rejected) = (
+                await asyncio.gather(
+                    _list("trendingScore"),
+                    _list("downloads"),
+                )
+            )
+            curated_rejected = False
 
         def _eligible(model) -> bool:
-            if (model.downloads or 0) < _MIN_DOWNLOADS:
+            is_curated = model.id.split("/", 1)[0] in _curated_mlx_authors
+            if not is_curated and (model.downloads or 0) < _MIN_DOWNLOADS:
                 return False
             has_safetensors = bool(
                 _safetensors_parameters(getattr(model, "safetensors", None))
@@ -1663,9 +1705,15 @@ class HFDownloader(_BaseDownloader):
             return has_safetensors or has_gguf
 
         need_blob: list[str] = []
+        seen_blob: set[str] = set()
         for models in (trending_models, popular_models):
             for model in models:
-                if _eligible(model) and _needs_u32_blob_fetch(model):
+                if (
+                    model.id not in seen_blob
+                    and _eligible(model)
+                    and _needs_u32_blob_fetch(model)
+                ):
+                    seen_blob.add(model.id)
                     need_blob.append(model.id)
         blob_sizes = await _blob_bytes_for_repos(api, need_blob)
 
@@ -1697,7 +1745,7 @@ class HFDownloader(_BaseDownloader):
         return {
             "trending": _build(trending_models)[:result_limit],
             "popular": _build(popular_models)[:result_limit],
-            "hf_token_invalid": trending_rejected or popular_rejected,
+            "hf_token_invalid": trending_rejected or popular_rejected or curated_rejected,
         }
 
     @staticmethod

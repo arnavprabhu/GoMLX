@@ -7,8 +7,8 @@ import logging
 
 import mlx.core as mx
 
-from ...custom_kernels.nax import is_nax_available
 from ...utils import nax_attention
+from .._shared_metal import MPP_HEADER, get_or_compile_kernel, nax_available
 from ..qwen35_verify_qmm import is_row_exact_armed
 from . import verify_attention
 from .fused import _THREADGROUP_BYTES
@@ -21,7 +21,7 @@ _MASK_BUDGET = 1 << 29
 
 
 _ATTN_RES_TG = 256
-_attn_res_kernels: dict = {}
+_KERNELS: dict[str, object] = {}
 # Fused kernels whose threadgroup this GPU accepts, by variant. A pipeline's
 # thread limit depends on its register use, so it is found by launching each
 # variant once (M1 Pro accepts 576 threads for some attn_res variants and only
@@ -83,19 +83,17 @@ def _attn_res_kernel(blocks: int, queries: int):
     query, softmax over sources, then the weighted sum, without stacking the
     sources.
     """
-    key = (blocks, queries)
-    kernel = _attn_res_kernels.get(key)
-    if kernel is not None:
-        return kernel
     srcs = [f"b{i}" for i in range(blocks)] + ["p"]
-    loads = "\n".join(
-        f"        float s{i} = {name}[base + h];" for i, name in enumerate(srcs)
-    )
-    dots = "\n".join(
-        f"        acc[{i} * Q + qi] += s{i} * qv;" for i in range(len(srcs))
-    )
-    mix = " + ".join(f"w[{i} * Q + qi] * s{i}" for i in range(len(srcs)))
-    source = f"""
+
+    def _build_source() -> str:
+        loads = "\n".join(
+            f"        float s{i} = {name}[base + h];" for i, name in enumerate(srcs)
+        )
+        dots = "\n".join(
+            f"        acc[{i} * Q + qi] += s{i} * qv;" for i in range(len(srcs))
+        )
+        mix = " + ".join(f"w[{i} * Q + qi] * s{i}" for i in range(len(srcs)))
+        return f"""
     constexpr uint NS = {len(srcs)};
     uint row = threadgroup_position_in_grid.x;
     uint tid = thread_position_in_threadgroup.x;
@@ -119,14 +117,14 @@ def _attn_res_kernel(blocks: int, queries: int):
         }}
     }}
 """
-    kernel = mx.fast.metal_kernel(
-        name=f"omlx_inkling2_attn_res_{blocks}_{queries}",
+
+    return get_or_compile_kernel(
+        _KERNELS,
+        f"omlx_inkling2_attn_res_{blocks}_{queries}",
         input_names=[*srcs, "query", "scale"],
         output_names=["out"],
-        source=source,
+        source=_build_source,
     )
-    _attn_res_kernels[key] = kernel
-    return kernel
 
 
 def attn_res_mix(blocks: list, partial_n: mx.array, query: mx.array, scale: float):
@@ -222,7 +220,6 @@ inline float omlx_inkling2_rms_inv(
     return inv_mean[0];
 }
 """
-_attn_res_fused_kernels: dict = {}
 
 
 def _rms_threads(hidden: int) -> int:
@@ -235,10 +232,12 @@ def _attn_res_fused_kernel(
 ):
     """``attn_res_mix`` with its input unit-RMS and, given ``norm``, its output
     RMSNorm and cast in one kernel."""
-    key = (blocks, queries, norm, f32, pout)
-    kernel = _attn_res_fused_kernels.get(key)
-    if kernel is not None:
-        return kernel
+    name = (
+        f"omlx_inkling2_attn_res_fused_{blocks}_{queries}_"
+        f"{int(norm)}{int(f32)}{int(pout)}"
+    )
+    if name in _KERNELS:
+        return _KERNELS[name]
     nsrc = blocks + 1
     srcs = [f"b{i}" for i in range(blocks)]
 
@@ -365,15 +364,14 @@ def _attn_res_fused_kernel(
         outputs.append("out32")
     if pout:
         outputs.append("pn")
-    kernel = mx.fast.metal_kernel(
-        name=f"omlx_inkling2_attn_res_fused_{blocks}_{queries}_{int(norm)}{int(f32)}{int(pout)}",
+    return get_or_compile_kernel(
+        _KERNELS,
+        name,
         input_names=inputs,
         output_names=outputs,
         source=source,
         header=_RMS_INV_HEADER,
     )
-    _attn_res_fused_kernels[key] = kernel
-    return kernel
 
 
 def attn_res_fused(
@@ -698,14 +696,10 @@ _LOOP_GATES_BF16_SOURCE = """
         }
     }
 """
-_loop_kernels: dict = {}
 
 
 def _loop_kernel(kind: str, f32: bool = False):
-    key = (kind, f32)
-    kernel = _loop_kernels.get(key)
-    if kernel is not None:
-        return kernel
+    name = f"omlx_inkling2_loop_{kind}{int(f32)}"
     if kind == "in":
         names, outs, source = ["x", "m"], ["z"], _LOOP_IN_SOURCE
     elif kind == "low":
@@ -722,16 +716,15 @@ def _loop_kernel(kind: str, f32: bool = False):
         )
         names = ["gates", "x", "m", "norm_w", "eps"]
         outs = ["out", "out32"] if f32 else ["out"]
-        source = _LOOP_OUT_SOURCE.replace("{f32_store}", store)
-    kernel = mx.fast.metal_kernel(
-        name=f"omlx_inkling2_loop_{kind}{int(f32)}",
+        source = lambda: _LOOP_OUT_SOURCE.replace("{f32_store}", store)
+    return get_or_compile_kernel(
+        _KERNELS,
+        name,
         input_names=names,
         output_names=outs,
         source=source,
         header=_RMS_INV_HEADER if kind in ("in", "out") else "",
     )
-    _loop_kernels[key] = kernel
-    return kernel
 
 
 def loop_bf16_supported(hidden: int, rank: int) -> bool:
@@ -1165,7 +1158,6 @@ def _build_attn_source(is_decode: bool) -> str:
 
 
 _FLASH_SOURCE = _build_attn_source(False)
-_flash_kernel = None
 _FLASH_MIN_QUERIES = 32
 _DECODE_PART_SOURCE = _build_attn_source(True)
 
@@ -1221,7 +1213,6 @@ _DECODE_FOLD_SOURCE = """
         }
     }
 """
-_decode_fold_kernel = None
 # Distances per chunk for full and sliding layers. They stay fixed per layer
 # because a row's bits depend on its chunk layout.
 _DECODE_CHUNK = 1024
@@ -1345,33 +1336,29 @@ _VERIFY_MAX_ROW_GROUPS = 32
 _VERIFY_GROUPS_PER_TG = 8
 _WINDOW_ROWS_MAX = 8
 _SHARED_VERIFY_MAX = 8
-_decode_parts = {}
 
 
 def _decode_part(name, source, inputs, header=""):
-    if name not in _decode_parts:
-        _decode_parts[name] = mx.fast.metal_kernel(
-            name=f"omlx_inkling2_{name}",
-            input_names=["q", *inputs, "rel", "dims", "scale"],
-            output_names=["part_o", "part_m", "part_l"],
-            header=header,
-            source=source(),
-            ensure_row_contiguous=False,
-        )
-    return _decode_parts[name]
+    return get_or_compile_kernel(
+        _KERNELS,
+        f"omlx_inkling2_{name}",
+        input_names=["q", *inputs, "rel", "dims", "scale"],
+        output_names=["part_o", "part_m", "part_l"],
+        header=header,
+        source=source,
+        ensure_row_contiguous=False,
+    )
 
 
 def _decode_fold():
-    global _decode_fold_kernel
-    if _decode_fold_kernel is None:
-        _decode_fold_kernel = mx.fast.metal_kernel(
-            name="omlx_inkling2_flash_decode_fold",
-            input_names=["part_o", "part_m", "part_l", "sink", "fdims"],
-            output_names=["out"],
-            source=_DECODE_FOLD_SOURCE,
-            ensure_row_contiguous=False,
-        )
-    return _decode_fold_kernel
+    return get_or_compile_kernel(
+        _KERNELS,
+        "omlx_inkling2_flash_decode_fold",
+        input_names=["part_o", "part_m", "part_l", "sink", "fdims"],
+        output_names=["out"],
+        source=_DECODE_FOLD_SOURCE,
+        ensure_row_contiguous=False,
+    )
 
 
 def _flash_decode(
@@ -1568,11 +1555,6 @@ def _q8_part_source() -> str:
 """
     return src[:head] + staging + src[tail:]
 
-
-_MPP_HEADER = """
-#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
-using namespace mpp::tensor_ops;
-"""
 
 _Q8_NAX_PART_SOURCE = """
     constexpr int BK = 32;
@@ -1803,7 +1785,7 @@ def _q8_nax_attention(q, k, v, rel, sink, scale, left_padding, tails):
         "flash_decode_part_q8_nax",
         lambda: _Q8_NAX_PART_SOURCE,
         ["k", "v", "ks", "vs"],
-        header=_MPP_HEADER,
+        header=MPP_HEADER,
     )
     parts = part(
         inputs=[
@@ -1858,7 +1840,7 @@ def gqa_flash_decode_attention_q8(
     hkv = k.indices.shape[1]
     g = hq // hkv
     # Metal: 32 KB of threadgroup memory holds Q for at most 7 16-row fragments.
-    if is_nax_available() and not window and d == 128 and max(length, 16) * g <= 7 * 16:
+    if nax_available() and not window and d == 128 and max(length, 16) * g <= 7 * 16:
         return _q8_nax_attention(q, k, v, rel, sink, scale, left_padding, tails)
     return _flash_decode(
         _q8_part,
@@ -1879,7 +1861,7 @@ def gqa_flash_decode_attention_q8(
 def _use_flash(length: int, window: int) -> bool:
     if length < _FLASH_MIN_QUERIES or mx.default_device() != mx.gpu:
         return False
-    return bool(window) or not is_nax_available()
+    return bool(window) or not nax_available()
 
 
 def prefill_mask_elements() -> int | None:
@@ -1889,24 +1871,23 @@ def prefill_mask_elements() -> int | None:
 
 def flash_banded_attention(q, k, v, rel, sink, *, scale, window, left_padding=None):
     """``banded_sink_attention`` for BF16/FP16 prefill blocks; same arguments and result."""
-    global _flash_kernel
     b, hq, length, d = q.shape
     hkv, s = k.shape[1], k.shape[2]
-    if _flash_kernel is None:
-        _flash_kernel = mx.fast.metal_kernel(
-            name="omlx_inkling2_flash_banded",
-            input_names=["q", "k", "v", "rel", "sink", "dims", "scale"],
-            output_names=["out"],
-            source=_FLASH_SOURCE,
-            ensure_row_contiguous=False,
-        )
+    kernel = get_or_compile_kernel(
+        _KERNELS,
+        "omlx_inkling2_flash_banded",
+        input_names=["q", "k", "v", "rel", "sink", "dims", "scale"],
+        output_names=["out"],
+        source=_FLASH_SOURCE,
+        ensure_row_contiguous=False,
+    )
     lp = (
         left_padding.astype(mx.int32)
         if left_padding is not None
         else mx.zeros((b,), dtype=mx.int32)
     )
     dims = mx.concatenate([mx.array([length, s], dtype=mx.int32), lp])
-    out = _flash_kernel(
+    out = kernel(
         inputs=[
             q,
             k,
@@ -2150,14 +2131,12 @@ _QKV_POST_SOURCE = """
         }
     }
 """
-_qkv_post_kernel = None
 
 
 def qkv_post(q, k, v, r, q_scale, r_scale, qk_clip, r_clip, tau, heads, kv_heads):
     """``Inkling2Attention.project``'s clips, v unit-RMS and log scaling as one
     kernel, or None when unsupported. Returns q, k, v as [B, L, H, D] and r as
     [B, L, Hq, R] in q's dtype."""
-    global _qkv_post_kernel
     b, length, dq = q.shape
     dkv = k.shape[-1]
     head_dim = dq // heads
@@ -2172,25 +2151,25 @@ def qkv_post(q, k, v, r, q_scale, r_scale, qk_clip, r_clip, tau, heads, kv_heads
         or v.dtype != mx.float32
     ):
         return None
-    if _qkv_post_kernel is None:
-        _qkv_post_kernel = mx.fast.metal_kernel(
-            name="omlx_inkling2_qkv_post",
-            input_names=[
-                "q",
-                "k",
-                "v",
-                "r",
-                "q_scale",
-                "r_scale",
-                "qk_clip",
-                "r_clip",
-                "tau",
-            ],
-            output_names=["qo", "ko", "vo", "ro"],
-            source=_QKV_POST_SOURCE,
-            header=_RMS_INV_HEADER,
-            ensure_row_contiguous=False,
-        )
+    kernel = get_or_compile_kernel(
+        _KERNELS,
+        "omlx_inkling2_qkv_post",
+        input_names=[
+            "q",
+            "k",
+            "v",
+            "r",
+            "q_scale",
+            "r_scale",
+            "qk_clip",
+            "r_clip",
+            "tau",
+        ],
+        output_names=["qo", "ko", "vo", "ro"],
+        source=_QKV_POST_SOURCE,
+        header=_RMS_INV_HEADER,
+        ensure_row_contiguous=False,
+    )
     has_tau = tau is not None
     # 0-d arrays would be bound by value; the kernel indexes them.
     qk_clip = qk_clip.reshape(1)
@@ -2201,7 +2180,7 @@ def qkv_post(q, k, v, r, q_scale, r_scale, qk_clip, r_clip, tau, heads, kv_heads
         tau = qk_clip.reshape(1, 1)
     dtype = q.dtype
     tasks = heads + 2 * kv_heads + (heads + 31) // 32
-    return _qkv_post_kernel(
+    return kernel(
         inputs=[q, k, v, r, q_scale, r_scale, qk_clip, r_clip, tau],
         template=[
             ("T", dtype),
@@ -2241,7 +2220,6 @@ _OUTPUT_GATE_SOURCE = """
     const float p = o * s;
     gated[((size_t)b * L + t) * (H * D) + c] = T(p);
 """
-_output_gate_kernel = None
 
 
 def output_gate_reference(out: mx.array, gate: mx.array) -> mx.array:
@@ -2257,20 +2235,19 @@ def output_gate(out: mx.array, gate: mx.array) -> mx.array:
     """The attention output ``out`` [B, H, L, D] as [B, L, H * D], gated by
     ``sigmoid(gate)`` in FP32 and cast to ``gate``'s dtype, as one kernel.
     ``gate`` [B, L, H * D] may be a column slice; it is read in place."""
-    global _output_gate_kernel
     if mx.default_device() != mx.gpu:
         return output_gate_reference(out, gate)
-    if _output_gate_kernel is None:
-        _output_gate_kernel = mx.fast.metal_kernel(
-            name="omlx_inkling2_output_gate",
-            input_names=["out", "gate"],
-            output_names=["gated"],
-            source=_OUTPUT_GATE_SOURCE,
-            ensure_row_contiguous=False,
-        )
+    kernel = get_or_compile_kernel(
+        _KERNELS,
+        "omlx_inkling2_output_gate",
+        input_names=["out", "gate"],
+        output_names=["gated"],
+        source=_OUTPUT_GATE_SOURCE,
+        ensure_row_contiguous=False,
+    )
     b, heads, length, head_dim = out.shape
     width = heads * head_dim
-    return _output_gate_kernel(
+    return kernel(
         inputs=[out, gate],
         template=[("T", gate.dtype)],
         grid=(width, length, b),
@@ -2322,7 +2299,6 @@ _ROUTER_SOURCE = """
         }
     }
 """
-_router_kernel = None
 
 
 def route_topk(logits: mx.array, bias: mx.array, top_k: int, route_scale: float):
@@ -2330,7 +2306,6 @@ def route_topk(logits: mx.array, bias: mx.array, top_k: int, route_scale: float)
 
     ``logits``: [N, E] FP32. Returns ([N, K] uint32 indices, [N, K] FP32).
     """
-    global _router_kernel
     rows, experts = logits.shape
     if mx.default_device() != mx.gpu or experts % 32:
         scores = mx.sigmoid(logits)
@@ -2338,14 +2313,14 @@ def route_topk(logits: mx.array, bias: mx.array, top_k: int, route_scale: float)
         w = mx.take_along_axis(scores, inds, axis=-1)
         w = w / (mx.sum(w, axis=-1, keepdims=True) + 1e-20) * route_scale
         return inds, w
-    if _router_kernel is None:
-        _router_kernel = mx.fast.metal_kernel(
-            name="omlx_inkling2_route_topk",
-            input_names=["logits", "bias", "route_scale"],
-            output_names=["inds", "weights"],
-            source=_ROUTER_SOURCE,
-        )
-    inds, weights = _router_kernel(
+    kernel = get_or_compile_kernel(
+        _KERNELS,
+        "omlx_inkling2_route_topk",
+        input_names=["logits", "bias", "route_scale"],
+        output_names=["inds", "weights"],
+        source=_ROUTER_SOURCE,
+    )
+    inds, weights = kernel(
         inputs=[
             logits.astype(mx.float32),
             bias.astype(mx.float32),
@@ -2492,21 +2467,16 @@ def short_conv_reference(x, w, state, scale, residual=None, out_dtype=None, dtyp
     return out.astype(out_dtype or x.dtype), xp
 
 
-_SHORT_CONV_KERNELS: dict[str, Any] = {}
-
-
 def _get_short_conv_kernel(name: str, extra_inputs: list[str], source: str):
-    kernel = _SHORT_CONV_KERNELS.get(name)
-    if kernel is None:
-        kernel = _SHORT_CONV_KERNELS[name] = mx.fast.metal_kernel(
-            name=name,
-            input_names=["x", "w", "state", "residual", "scale", *extra_inputs],
-            output_names=["out", "xp"],
-            header=_SHORT_CONV_HEADER,
-            source=source,
-            ensure_row_contiguous=False,
-        )
-    return kernel
+    return get_or_compile_kernel(
+        _KERNELS,
+        name,
+        input_names=["x", "w", "state", "residual", "scale", *extra_inputs],
+        output_names=["out", "xp"],
+        header=_SHORT_CONV_HEADER,
+        source=source,
+        ensure_row_contiguous=False,
+    )
 
 
 def short_conv(
@@ -2657,7 +2627,6 @@ _DYNAMIC_CONV_SOURCE = _CONV_WINDOW_SETUP.replace("const device X*", "const devi
     const float o = res * scale[0];
     out[((size_t)b * L + t) * C + c] = O(float(T(o)));
 """
-_dynamic_conv_kernel = None
 
 
 def dynamic_conv_reference(x, dyn, static_w, state, heads, scale, out_dtype=None):
@@ -2696,22 +2665,21 @@ def dynamic_conv(
     rounded to ``x``'s dtype, cast to ``out_dtype`` (default ``x.dtype``),
     and the FP32 padded window ``[state, x]``.
     """
-    global _dynamic_conv_kernel
     out_dtype = out_dtype or x.dtype
     if mx.default_device() != mx.gpu:
         return dynamic_conv_reference(x, dyn, static_w, state, heads, scale, out_dtype)
-    if _dynamic_conv_kernel is None:
-        _dynamic_conv_kernel = mx.fast.metal_kernel(
-            name="omlx_inkling2_dynamic_conv",
-            input_names=["x", "dyn", "static_w", "state", "scale"],
-            output_names=["out", "xp"],
-            header=_SHORT_CONV_HEADER,
-            source=_DYNAMIC_CONV_SOURCE,
-            ensure_row_contiguous=False,
-        )
+    kernel = get_or_compile_kernel(
+        _KERNELS,
+        "omlx_inkling2_dynamic_conv",
+        input_names=["x", "dyn", "static_w", "state", "scale"],
+        output_names=["out", "xp"],
+        header=_SHORT_CONV_HEADER,
+        source=_DYNAMIC_CONV_SOURCE,
+        ensure_row_contiguous=False,
+    )
     b, length, channels = x.shape
     k = static_w.shape[0]
-    out, xp = _dynamic_conv_kernel(
+    out, xp = kernel(
         inputs=[x, dyn, static_w, state, mx.array([scale], dtype=mx.float32)],
         template=[
             ("T", x.dtype),
