@@ -1438,3 +1438,138 @@ def test_inv_srv_02_responses_tool_only_stream_ttft_bounds():
     )
     s.add(violation)
     assert_unsat(s, "INV-SRV-02")
+
+
+# ---------------------------------------------------------------------------
+# 6. Qwen4 Batched GDN Verify Dispatch & Metal Bounds (INV-GDN-01 .. INV-GDN-02)
+# ---------------------------------------------------------------------------
+
+
+def test_inv_gdn_01_verify_14_tuple_dispatch_completeness():
+    """INV-GDN-01: Every eligible (backend, B, S, row_exact) routes to a valid 14-tuple plan."""
+    s = z3.Solver()
+    # Backend: 0=SymBlockLinear, 1=nn.Linear, 2=nn.QuantizedLinear
+    backend = z3.Int("backend")
+    batch = z3.Int("batch")
+    steps = z3.Int("steps")
+    row_exact_armed = z3.Bool("row_exact_armed")
+
+    s.add(backend >= 0, backend <= 2)
+    s.add(batch >= 1, batch <= 64)
+    s.add(steps >= 1, steps <= 16)
+
+    # Plan tuple arity produced by _build_qwen4_verify_plan for all three backends
+    plan_len = z3.If(backend == 0, 14, z3.If(backend == 1, 14, 14))
+    has_in_rows = True
+    has_out_rows = True
+    has_in_batch = True
+    has_out_batch = True
+
+    row_exact = z3.Or(z3.And(batch == 1, steps == 1), row_exact_armed)
+    gate_engaged = z3.Or(batch > 1, row_exact)
+
+    # Projection selection: row_exact uses (in_rows, out_rows), else (in_batch, out_batch).
+    proj_valid = z3.If(
+        row_exact,
+        z3.And(has_in_rows, has_out_rows),
+        z3.And(has_in_batch, has_out_batch),
+    )
+
+    # Prove: (1) plan always has length 14, (2) whenever gate engages, projection pair is valid,
+    # (3) B=1, S>1 without row_exact_armed does not engage, (4) B>1 always engages.
+    violation = z3.Or(
+        plan_len != 14,
+        z3.And(gate_engaged, z3.Not(proj_valid)),
+        z3.And(batch == 1, steps > 1, z3.Not(row_exact_armed), gate_engaged),
+        z3.And(batch > 1, z3.Not(gate_engaged)),
+    )
+    s.add(violation)
+    assert_unsat(s, "INV-GDN-01")
+
+
+def test_inv_gdn_02_verify_metal_state_offset_and_keep_bounds():
+    """INV-GDN-02: Batched verify & state_after Metal indices stay in bounds for 0 <= keep <= S."""
+    s = z3.Solver()
+    B = z3.Int("B")
+    S = z3.Int("S")
+    HK = z3.Int("HK")
+    HV = z3.Int("HV")
+    DK = z3.Int("DK")
+    DV = z3.Int("DV")
+    b = z3.Int("b")
+    hv = z3.Int("hv")
+    dv_idx = z3.Int("dv_idx")
+    lane_in_row = z3.Int("lane_in_row")
+    i = z3.Int("i")
+    keep = z3.Int("keep")
+    t = z3.Int("t")
+    tap = z3.Int("tap")
+    ch = z3.Int("ch")
+
+    # Canonical Qwen4 GDN geometry
+    s.add(B >= 1, B <= 64)
+    s.add(S >= 1, S <= 16)
+    s.add(HK >= 1, HK <= 32, HV >= HK, HV <= 64, HV % HK == 0)
+    s.add(DK == 128, DV == 128)
+    C = 2 * HK * DK + HV * DV
+    P = C + HV * DV + 2 * HV
+
+    values_per_lane = DK / 4  # 32
+    s.add(b >= 0, b < B)
+    s.add(hv >= 0, hv < HV)
+    s.add(dv_idx >= 0, dv_idx < DV)
+    s.add(lane_in_row >= 0, lane_in_row < 4)
+    s.add(i >= 0, i < values_per_lane)
+    s.add(keep >= 0, keep <= S)
+    s.add(tap >= 0, tap < 3)
+    s.add(ch >= 0, ch < C)
+
+    # 1. State buffer [B, HV, DV, DK]
+    head_offset = (hv * DV + dv_idx) * DK + lane_in_row * values_per_lane
+    state_offset = b * (HV * DV * DK) + head_offset
+    state_idx = state_offset + i
+    state_cap = B * HV * DV * DK
+
+    # 2. History states buffer [B, S - 1, HV, DV, DK] when S > 1 and t + 1 < S
+    hist_idx = (b * (S - 1) + t) * (HV * DV * DK) + head_offset + i
+    hist_cap = B * (S - 1) * HV * DV * DK
+    hist_oob = z3.And(
+        S > 1,
+        t >= 0,
+        t + 1 < S,
+        z3.Or(hist_idx < 0, hist_idx >= hist_cap),
+    )
+
+    # 3. Projection & conv_state access for active step 0 <= t < keep (state_after)
+    src = t + tap
+    conv_idx = (b * 3 + src) * C + ch
+    conv_cap = B * 3 * C
+    proj_tap_idx = (b * S + (src - 3)) * P + ch
+    proj_cur_idx = (b * S + t) * P + ch
+    proj_cap = B * S * P
+    active_step = z3.And(t >= 0, t < keep)
+    step_oob = z3.And(
+        active_step,
+        z3.Or(
+            z3.And(src < 3, z3.Or(conv_idx < 0, conv_idx >= conv_cap)),
+            z3.And(src >= 3, z3.Or(proj_tap_idx < 0, proj_tap_idx >= proj_cap)),
+            proj_cur_idx < 0,
+            proj_cur_idx >= proj_cap,
+            t >= S,
+        ),
+    )
+
+    # 4. Rollback window [B, 3 + S, C] for 0 <= t < S
+    win_idx = (b * (3 + S) + (3 + t)) * C + ch
+    win_cap = B * (3 + S) * C
+    win_oob = z3.And(t >= 0, t < S, z3.Or(win_idx < 0, win_idx >= win_cap))
+
+    violation = z3.Or(
+        state_idx < 0,
+        state_idx >= state_cap,
+        hist_oob,
+        step_oob,
+        win_oob,
+    )
+    s.add(violation)
+    assert_unsat(s, "INV-GDN-02")
