@@ -7,6 +7,7 @@ Wraps ``mlx._distributed_utils.config`` to discover available transports
 
 from __future__ import annotations
 
+import contextvars
 import ipaddress
 import json
 import re
@@ -14,6 +15,7 @@ import shlex
 import subprocess
 import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from typing import Any
@@ -24,6 +26,64 @@ from .ssh_policy import apply_cluster_ssh_policy, run_ssh_command
 _TB4_MAX_SPEED_GTBS = 40  # TB4 is up to 40 Gb/s
 _TB5_MIN_SPEED_GTBS = 80  # TB5 starts at 80 Gb/s
 _MLX_CONFIG_RUN_LOCK = threading.Lock()
+_MAX_PROBE_WORKERS = 8
+
+
+@dataclass
+class ClusterProbeSession:
+    """Request-scoped snapshot of live host probes for one autoconfigure call."""
+
+    interfaces: dict[str, HostInterfaces] = field(default_factory=dict)
+    tb_speeds: dict[str, int | None] = field(default_factory=dict)
+    directional_checks: dict[tuple[str, str, str, str], tuple[bool, str]] = field(
+        default_factory=dict
+    )
+    verified_links: dict[tuple[tuple[str, str, str], ...], tuple[bool, str]] = field(
+        default_factory=dict
+    )
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+
+_ACTIVE_PROBE_SESSION: contextvars.ContextVar[ClusterProbeSession | None] = (
+    contextvars.ContextVar("_ACTIVE_PROBE_SESSION", default=None)
+)
+
+
+def active_probe_session() -> ClusterProbeSession | None:
+    """Return the active request-scoped probe session, or None outside a request."""
+
+    return _ACTIVE_PROBE_SESSION.get()
+
+
+@contextmanager
+def cluster_probe_session() -> Iterator[ClusterProbeSession]:
+    """Scope live host probe deduplication strictly to one HTTP request."""
+
+    session = ClusterProbeSession()
+    token = _ACTIVE_PROBE_SESSION.set(session)
+    try:
+        yield session
+    finally:
+        _ACTIVE_PROBE_SESSION.reset(token)
+
+
+def _map_bounded(
+    fn: Callable[[Any], Any],
+    items: Sequence[Any],
+    *,
+    max_workers: int = _MAX_PROBE_WORKERS,
+) -> list[Any]:
+    """Execute ``fn`` over ``items`` concurrently with bounded workers and input order."""
+
+    if len(items) <= 1:
+        return [fn(item) for item in items]
+    workers = max(1, min(max_workers, len(items)))
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = [
+            executor.submit(contextvars.copy_context().run, fn, item)
+            for item in items
+        ]
+        return [future.result() for future in futures]
 
 
 @dataclass(frozen=True)
@@ -162,12 +222,39 @@ def _extract_tb_link_speed(ssh_hostname: str) -> int | None:
     are allowed to propagate rather than being swallowed a second time here.
     """
 
-    output = _run_ssh(ssh_hostname, "system_profiler SPThunderboltDataType -json")
+    session = active_probe_session()
+    if session is not None:
+        with session.lock:
+            if ssh_hostname in session.tb_speeds:
+                return session.tb_speeds[ssh_hostname]
+
+    if ssh_hostname in _LOCAL_HOSTS:
+        result = subprocess.run(
+            ["system_profiler", "SPThunderboltDataType", "-json"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        if getattr(result, "returncode", 0) != 0:
+            raise RuntimeError(
+                f"Local command failed on {ssh_hostname}: "
+                f"system_profiler SPThunderboltDataType -json\n"
+                f"stderr: {str(result.stderr or '').strip()}"
+            )
+        output = result.stdout
+    else:
+        output = _run_ssh(ssh_hostname, "system_profiler SPThunderboltDataType -json")
+
     data = json.loads(output)
     speeds: list[int] = []
     for bus in data.get("SPThunderboltDataType", []):
         speeds.extend(_receptacle_speeds(bus))
-    return max(speeds) if speeds else None
+    fastest = max(speeds) if speeds else None
+    if session is not None:
+        with session.lock:
+            session.tb_speeds[ssh_hostname] = fastest
+    return fastest
 
 
 _LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
@@ -208,12 +295,22 @@ def _rdma_devices(ssh_hostname: str) -> list[str]:
     ]
 
 
+_DEFAULT_RDMA_DEVICES = _rdma_devices
+
+
 def _rdma_available(hosts: list[str] | tuple[str, ...], *, ssh_prefix: str = "") -> bool:
     """True when every host reports at least one RDMA device."""
 
-    return bool(hosts) and all(
-        _rdma_devices(f"{ssh_prefix}{host}") for host in hosts
-    )
+    if not hosts:
+        return False
+    targets = [f"{ssh_prefix}{host}" for host in hosts]
+    session = active_probe_session()
+    if session is not None and _rdma_devices is _DEFAULT_RDMA_DEVICES:
+        probed = _map_bounded(probe_host_interfaces, targets)
+        return all(bool(item.rdma_interfaces) for item in probed)
+    if len(targets) == 1:
+        return bool(_rdma_devices(targets[0]))
+    return all(bool(devices) for devices in _map_bounded(_rdma_devices, targets))
 
 
 def detect_transports(
@@ -262,28 +359,39 @@ def detect_transports(
         connectivity = config.make_connectivity_matrix(tb_hosts, uuid_reverse_index)
 
         # Extract transport info from the connectivity matrix
+        tb_edges: list[tuple[int, int]] = []
         for i, _host in enumerate(hosts):
-            for j, peer_host in enumerate(hosts):
+            for j, _peer_host in enumerate(hosts):
                 if i == j:
                     continue
                 # Check if there's a TB connection between host i and host j
                 if connectivity and i < len(connectivity):
                     row = connectivity[i]
                     if j < len(row) and row[j]:
-                        # TB connection exists
-                        physical_edges.add((i, j))
-                        link_speed = _extract_tb_link_speed(f"{ssh_prefix}{hosts[i]}")
-                        tb_version = _detect_tb_version(link_speed)
-                        transports.append(
-                            TransportInfo(
-                                kind="thunderbolt",
-                                interface=f"Thunderbolt {j}",
-                                peer_node_id=peer_host,
-                                source_node_id=hosts[i],
-                                link_speed_gbps=link_speed,
-                                tb_version=tb_version,
-                            )
-                        )
+                        tb_edges.append((i, j))
+
+        if tb_edges:
+            unique_sources = list(
+                dict.fromkeys(f"{ssh_prefix}{hosts[i]}" for i, _ in tb_edges)
+            )
+            speeds_by_source = dict(
+                zip(unique_sources, _map_bounded(_extract_tb_link_speed, unique_sources))
+            )
+            for i, j in tb_edges:
+                physical_edges.add((i, j))
+                source_target = f"{ssh_prefix}{hosts[i]}"
+                link_speed = speeds_by_source[source_target]
+                tb_version = _detect_tb_version(link_speed)
+                transports.append(
+                    TransportInfo(
+                        kind="thunderbolt",
+                        interface=f"Thunderbolt {j}",
+                        peer_node_id=hosts[j],
+                        source_node_id=hosts[i],
+                        link_speed_gbps=link_speed,
+                        tb_version=tb_version,
+                    )
+                )
     except Exception:
         probe_failed = True
 
@@ -298,9 +406,10 @@ def detect_transports(
             # device" into a fictional full mesh: on three Macs that routes
             # ranks over ports which are not physically connected.
             if not rdma_edges:
-                interfaces = [
-                    probe_host_interfaces(f"{ssh_prefix}{host}") for host in hosts
-                ]
+                interfaces = _map_bounded(
+                    probe_host_interfaces,
+                    [f"{ssh_prefix}{host}" for host in hosts],
+                )
                 for i, source in enumerate(interfaces):
                     for j, peer in enumerate(interfaces):
                         if i == j:
@@ -631,39 +740,107 @@ def parse_wifi_interfaces(output: str) -> frozenset[str]:
     return _hardware_port_devices(output, "Wi-Fi")
 
 
-def _read(ssh_hostname: str, command: list[str]) -> str:
-    """Run one read-only command on a host, returning "" when it cannot run."""
+_HOST_INTERFACE_PROBE_SCRIPT = (
+    "import json,subprocess\n"
+    "def r(cmd):\n"
+    " try:\n"
+    "  p=subprocess.run(cmd,capture_output=True,text=True,check=False,timeout=25)\n"
+    "  return {'rc':p.returncode,'out':p.stdout,'err':p.stderr}\n"
+    " except Exception as e:\n"
+    "  return {'rc':-1,'out':'','err':str(e)}\n"
+    "print(json.dumps({"
+    "'ifconfig':r(['ifconfig','-a']),"
+    "'ports':r(['networksetup','-listallhardwareports']),"
+    "'ibv':r(['ibv_devices'])"
+    "}))\n"
+)
 
-    try:
-        if ssh_hostname in _LOCAL_HOSTS:
-            result = subprocess.run(
-                command, capture_output=True, text=True, check=False, timeout=30
-            )
-        else:
-            result = run_ssh_command(
-                ssh_hostname, *command, connect_timeout=10, timeout=30
-            )
-    except (OSError, subprocess.SubprocessError):
-        return ""
-    return result.stdout
+
+def _parse_probe_json(stdout: str) -> Any:
+    """Parse JSON from the last non-empty stdout line, ignoring login banners."""
+
+    lines = [line for line in stdout.splitlines() if line.strip()]
+    if not lines:
+        raise ValueError("probe returned empty output")
+    return json.loads(lines[-1])
 
 
 def probe_host_interfaces(ssh_hostname: str) -> HostInterfaces:
     """Read one host's live addressing, in full, in one pass.
 
-    ``ifconfig -a`` costs the same round trip as a single interface, and asking
-    for everything at once is what lets the caller find a link it did not
-    already know the name of.
+    Coalesces ``ifconfig -a``, ``networksetup -listallhardwareports``, and
+    ``ibv_devices`` into one read-only invocation per host.
     """
 
-    ifconfig = _read(ssh_hostname, ["ifconfig", "-a"])
-    addresses = parse_interface_addresses(ifconfig)
-    ports = _read(ssh_hostname, ["networksetup", "-listallhardwareports"])
-    return HostInterfaces(
+    session = active_probe_session()
+    if session is not None:
+        with session.lock:
+            cached = session.interfaces.get(ssh_hostname)
+            if cached is not None:
+                return cached
+
+    command = ("/usr/bin/python3", "-c", _HOST_INTERFACE_PROBE_SCRIPT)
+    try:
+        if ssh_hostname in _LOCAL_HOSTS:
+            result = subprocess.run(
+                list(command),
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+        else:
+            result = run_ssh_command(
+                ssh_hostname,
+                shlex.join(command),
+                connect_timeout=10,
+                timeout=30,
+            )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(
+            f"Host interface probe failed for {ssh_hostname}: {exc}"
+        ) from exc
+
+    if getattr(result, "returncode", 0) != 0:
+        detail = str(result.stderr or result.stdout or "").strip()
+        raise RuntimeError(
+            f"Host interface probe failed for {ssh_hostname}"
+            + (f": {detail[-400:]}" if detail else "")
+        )
+
+    try:
+        payload = _parse_probe_json(result.stdout)
+        if not isinstance(payload, dict):
+            raise ValueError("host interface probe payload is not an object")
+    except ValueError as exc:
+        raise RuntimeError(
+            f"Host interface probe returned invalid JSON for {ssh_hostname}: {exc}"
+        ) from exc
+
+    ifconfig_entry = payload.get("ifconfig") or {}
+    ports_entry = payload.get("ports") or {}
+    ibv_entry = payload.get("ibv") or {}
+
+    if ibv_entry.get("rc", -1) != 0:
+        detail = str(ibv_entry.get("err") or ibv_entry.get("out") or "").strip()
+        raise RuntimeError(
+            f"RDMA device probe failed for {ssh_hostname}"
+            + (f": {detail[-400:]}" if detail else "")
+        )
+
+    ifconfig = str(ifconfig_entry.get("out") or "")
+    ports = str(ports_entry.get("out") or "")
+    rdma_devices = [
+        token
+        for token in str(ibv_entry.get("out") or "").split()
+        if token.startswith("rdma_")
+    ]
+
+    probed = HostInterfaces(
         host=ssh_hostname,
-        addresses=addresses,
+        addresses=parse_interface_addresses(ifconfig),
         rdma_interfaces=frozenset(
-            device.removeprefix("rdma_") for device in _rdma_devices(ssh_hostname)
+            device.removeprefix("rdma_") for device in rdma_devices
         ),
         thunderbolt_interfaces=parse_thunderbolt_interfaces(ports),
         wifi_interfaces=parse_wifi_interfaces(ports),
@@ -671,6 +848,10 @@ def probe_host_interfaces(ssh_hostname: str) -> HostInterfaces:
         link_local_addresses=parse_link_local_addresses(ifconfig),
         media_speeds=parse_media_speeds(ifconfig),
     )
+    if session is not None:
+        with session.lock:
+            session.interfaces[ssh_hostname] = probed
+    return probed
 
 
 def _pair_kind(
@@ -896,6 +1077,8 @@ LinkCommandRunner = Callable[
 def _run_link_command(
     ssh_hostname: str,
     command: Sequence[str],
+    *,
+    timeout: float = 8,
 ) -> subprocess.CompletedProcess[str]:
     """Run one bounded link check locally or through the paired SSH identity."""
 
@@ -906,14 +1089,14 @@ def _run_link_command(
                 capture_output=True,
                 text=True,
                 check=False,
-                timeout=8,
+                timeout=timeout,
             )
         # ssh joins remote arguments into one string for the peer's shell.
         return run_ssh_command(
             ssh_hostname,
             shlex.join(command),
             connect_timeout=5,
-            timeout=8,
+            timeout=timeout,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return subprocess.CompletedProcess(list(command), 255, "", str(exc))
@@ -927,6 +1110,150 @@ def _route_interface(output: str) -> str:
         if separator and key.strip().lower() == "interface":
             return value.strip()
     return ""
+
+
+_BATCH_REACHABILITY_PROBE_SCRIPT = (
+    "import json,socket,subprocess,sys\n"
+    "def ri(out):\n"
+    " for line in out.splitlines():\n"
+    "  k,sep,v=line.partition(':')\n"
+    "  if sep and k.strip().lower()=='interface':\n"
+    "   return v.strip()\n"
+    " return ''\n"
+    "targets=json.loads(sys.argv[1])\n"
+    "results=[]\n"
+    "for iface,src,dst in targets:\n"
+    " try:\n"
+    "  rt=subprocess.run(['/sbin/route','-n','get',dst],"
+    "capture_output=True,text=True,check=False,timeout=8)\n"
+    "  rc,out=rt.returncode,rt.stdout\n"
+    " except Exception:\n"
+    "  rc,out=255,''\n"
+    " sel=ri(out) if rc==0 else ''\n"
+    " if sel!=iface:\n"
+    "  if rc!=0:\n"
+    "   try:\n"
+    "    s=socket.create_connection((dst,22),timeout=3,source_address=(src,0))\n"
+    "    s.close()\n"
+    "    results.append({'ok':True})\n"
+    "    continue\n"
+    "   except Exception:\n"
+    "    pass\n"
+    "  results.append({'ok':False,'kind':'route','selected':sel})\n"
+    "  continue\n"
+    " try:\n"
+    "  pg=subprocess.run(['/sbin/ping','-n','-c','1','-W','1000',dst],"
+    "capture_output=True,text=True,check=False,timeout=8)\n"
+    "  prc=pg.returncode\n"
+    " except Exception:\n"
+    "  prc=255\n"
+    " if prc!=0:\n"
+    "  results.append({'ok':False,'kind':'ping'})\n"
+    " else:\n"
+    "  results.append({'ok':True})\n"
+    "print(json.dumps(results))\n"
+)
+
+
+def _format_directional_failure(
+    local_host: str,
+    local_interface: str,
+    remote_address: str,
+    entry: Mapping[str, Any],
+) -> str:
+    """Format a batched directional probe failure identically to serial checks."""
+
+    if entry.get("kind") == "ping":
+        return (
+            f"{local_host} routes {remote_address} over {local_interface}, "
+            "but the peer did not answer on that address."
+        )
+    selected = str(entry.get("selected") or "")
+    detail = (
+        f"route uses {selected}"
+        if selected
+        else "the host reported no usable route"
+    )
+    return (
+        f"{local_host} cannot use {local_interface} to reach "
+        f"{remote_address}: {detail}."
+    )
+
+
+def verify_host_reachability_batch(
+    ssh_hostname: str,
+    targets: Sequence[tuple[str, str, str]],
+) -> dict[tuple[str, str, str], tuple[bool, str]]:
+    """Verify multiple ``(interface, source_address, remote_address)`` targets on one host."""
+
+    unique_targets = list(dict.fromkeys(targets))
+    if not unique_targets:
+        return {}
+
+    session = active_probe_session()
+    results: dict[tuple[str, str, str], tuple[bool, str]] = {}
+    missing: list[tuple[str, str, str]] = []
+    if session is not None:
+        with session.lock:
+            for target in unique_targets:
+                key = (ssh_hostname, *target)
+                cached = session.directional_checks.get(key)
+                if cached is not None:
+                    results[target] = cached
+                else:
+                    missing.append(target)
+    else:
+        missing = unique_targets
+
+    if not missing:
+        return results
+
+    timeout = min(45.0, max(15.0, 5.0 * len(missing)))
+    completed = _run_link_command(
+        ssh_hostname,
+        (
+            "/usr/bin/python3",
+            "-c",
+            _BATCH_REACHABILITY_PROBE_SCRIPT,
+            json.dumps(missing),
+        ),
+        timeout=timeout,
+    )
+
+    entries: list[Mapping[str, Any]] | None = None
+    if completed.returncode == 0:
+        with suppress(ValueError):
+            parsed = _parse_probe_json(completed.stdout)
+            if isinstance(parsed, list) and len(parsed) == len(missing):
+                entries = parsed
+
+    if entries is None:
+        entries = [{"ok": False, "kind": "route", "selected": ""} for _ in missing]
+
+    computed: dict[tuple[str, str, str], tuple[bool, str]] = {}
+    for target, entry in zip(missing, entries):
+        interface, _src_addr, remote_address = target
+        if isinstance(entry, Mapping) and entry.get("ok") is True:
+            outcome = (True, "")
+        else:
+            outcome = (
+                False,
+                _format_directional_failure(
+                    ssh_hostname,
+                    interface,
+                    remote_address,
+                    entry if isinstance(entry, Mapping) else {},
+                ),
+            )
+        computed[target] = outcome
+        results[target] = outcome
+
+    if session is not None:
+        with session.lock:
+            for target, outcome in computed.items():
+                session.directional_checks[(ssh_hostname, *target)] = outcome
+
+    return results
 
 
 def verify_link_reachability(
@@ -946,10 +1273,18 @@ def verify_link_reachability(
     source, peer = link.source, link.peer
     if source is None or peer is None:
         return False, link.reason or "the selected link has no endpoints"
-    run = runner or _run_link_command
+
     directions = ((source, peer), (peer, source))
+    if runner is None:
+        for local, remote in directions:
+            target = (local.interface, local.address, remote.address)
+            ok, reason = verify_host_reachability_batch(local.host, (target,))[target]
+            if not ok:
+                return False, reason
+        return True, link.reason
+
     for local, remote in directions:
-        route = run(local.host, ("/sbin/route", "-n", "get", remote.address))
+        route = runner(local.host, ("/sbin/route", "-n", "get", remote.address))
         selected = _route_interface(route.stdout) if route.returncode == 0 else ""
         if selected != local.interface:
             # When ``route -n get`` itself fails, binding a TCP connection to
@@ -962,7 +1297,7 @@ def verify_link_reachability(
                 "s.close()"
             )
             if route.returncode != 0:
-                bound = run(
+                bound = runner(
                     local.host,
                     # Absolute like the other remote stdlib probes: a bare
                     # python3 resolves through the login shell's PATH.
@@ -979,7 +1314,7 @@ def verify_link_reachability(
                 f"{local.host} cannot use {local.interface} to reach "
                 f"{remote.address}: {detail}."
             )
-        ping = run(
+        ping = runner(
             local.host,
             ("/sbin/ping", "-n", "-c", "1", "-W", "1000", remote.address),
         )
