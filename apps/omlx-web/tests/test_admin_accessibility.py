@@ -68,7 +68,9 @@ def test_focus_ring_uses_theme_aware_two_pixel_outline():
     assert "scroll-margin-top:" in body
     assert "var(--text-primary" not in body
     assert "[data-enhanced-readability] :focus-visible" not in BASE
-    assert re.search(r"input:focus\s*,\s*select:focus\s*,\s*textarea:focus", BASE) is None
+    assert (
+        re.search(r"input:focus\s*,\s*select:focus\s*,\s*textarea:focus", BASE) is None
+    )
 
 
 def test_focus_ring_contrasts_with_login_backgrounds():
@@ -93,9 +95,9 @@ def test_no_low_contrast_important_focus_overrides():
         ("dashboard.css", DASHBOARD),
         ("login.html", LOGIN),
     ):
-        assert low_contrast_shadow.search(source) is None, (
-            f"{name} contains a low-contrast !important focus box-shadow override"
-        )
+        assert (
+            low_contrast_shadow.search(source) is None
+        ), f"{name} contains a low-contrast !important focus box-shadow override"
 
     for tag in re.findall(
         r"<(?:button|input|select|textarea|a)\b[^>]*>", LOGIN, re.DOTALL
