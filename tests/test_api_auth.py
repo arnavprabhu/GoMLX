@@ -735,18 +735,51 @@ class TestUnauthenticatedInference:
         assert client.get("/admin/api/global-settings").status_code == 401
 
     @pytest.mark.parametrize("token", ["sub-key-1234", "wrong-key"])
+    @pytest.mark.parametrize(
+        "method,path",
+        [
+            ("GET", "/admin/api/global-settings"),
+            ("POST", "/admin/api/models/nonexistent-marker/load"),
+            ("POST", "/admin/api/models/nonexistent-marker/import-mtplx"),
+        ],
+    )
     def test_admin_api_rejects_other_bearer_keys(
-        self, configured_server, token, caplog
+        self, configured_server, method, path, token, caplog
     ):
         server, settings = configured_server
         settings.auth.sub_keys = [SubKeyEntry(key="sub-key-1234", name="sub")]
-        response = TestClient(server.app, follow_redirects=False).get(
-            "/admin/api/global-settings",
+        response = TestClient(server.app, follow_redirects=False).request(
+            method,
+            path,
             headers={"Authorization": f"Bearer {token}", "Accept": "text/html"},
         )
         # A rejected key gets 401 even from a browser, never the login redirect.
         assert response.status_code == 401
         assert "Rejected admin API key" in caplog.text
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "/admin/api/models/nonexistent-marker/load",
+            "/admin/api/models/nonexistent-marker/import-mtplx",
+        ],
+    )
+    def test_admin_model_routes_accept_main_key_and_reject_sub_key(
+        self, configured_server, monkeypatch, path
+    ):
+        server, settings = configured_server
+        settings.auth.sub_keys = [SubKeyEntry(key="sub-key-1234", name="sub")]
+        pool = SimpleNamespace(get_entry=lambda _model_id: None)
+        monkeypatch.setattr(admin_routes, "_get_engine_pool", lambda: pool)
+        client = TestClient(server.app, follow_redirects=False)
+
+        sub_resp = client.post(path, headers={"Authorization": "Bearer sub-key-1234"})
+        main_resp = client.post(
+            path, headers={"Authorization": "Bearer management-key"}
+        )
+
+        assert sub_resp.status_code == 401
+        assert main_resp.status_code == 404
 
     def test_tool_routes_execute_without_key(self, configured_server, monkeypatch):
         from types import SimpleNamespace
@@ -827,8 +860,10 @@ class TestApiKeyLockout:
         assert admin.status_code == 401
         cli = client.post("/admin/api/models/m/load", headers=wrong)
         assert cli.status_code == 401
+        mtplx = client.post("/admin/api/models/m/import-mtplx", headers=wrong)
+        assert mtplx.status_code == 401
         assert _verify_ws_api_key(ws_client, "wrong-key") is False
-        for _ in range(auth.KEY_FAILURES_PER_LOCKOUT - 5):
+        for _ in range(auth.KEY_FAILURES_PER_LOCKOUT - 6):
             assert client.get("/v1/models/status", headers=wrong).status_code == 401
 
         locked = client.get("/v1/models/status", headers=good)
