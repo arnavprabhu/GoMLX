@@ -137,9 +137,9 @@ class TestBenchmarkSSEReplay:
 
         # Should return immediately — no timeout — because the run is
         # already terminal.
-        start = asyncio.get_event_loop().time()
+        start = asyncio.get_running_loop().time()
         events = await _drain(run, timeout=5.0)
-        elapsed = asyncio.get_event_loop().time() - start
+        elapsed = asyncio.get_running_loop().time() - start
 
         assert events[-1]["type"] == "upload_done"
         assert elapsed < 0.5, "stream blocked after terminal event"
@@ -158,9 +158,9 @@ class TestBenchmarkSSEReplay:
             run, {"type": "upload_skipped", "reason": "external_endpoint"}
         )
 
-        start = asyncio.get_event_loop().time()
+        start = asyncio.get_running_loop().time()
         events = await _drain(run, timeout=5.0)
-        elapsed = asyncio.get_event_loop().time() - start
+        elapsed = asyncio.get_running_loop().time() - start
 
         assert events[-1]["type"] == "upload_skipped"
         assert run.terminal is True

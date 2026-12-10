@@ -1218,7 +1218,7 @@ class EngineCore:
                     if output.finished:
                         break
 
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     logger.warning(f"Timeout waiting for request {request_id}")
                     break
 

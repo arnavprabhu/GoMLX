@@ -11,7 +11,7 @@ oQh routed experts.
 
 import zlib
 from dataclasses import replace
-from functools import lru_cache
+from functools import cache
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -90,7 +90,7 @@ def _oqh_experts(weight, bits, key, row_parallel):
     return m
 
 
-@lru_cache(maxsize=None)
+@cache
 def _parameter(seed, name, shape):
     rng = np.random.default_rng(seed + zlib.crc32(name.encode()))
     data = rng.normal(0, 0.03, shape).astype(np.float32)
