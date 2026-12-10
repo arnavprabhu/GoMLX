@@ -24,11 +24,14 @@ struct SecurityScreen: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            ErrorBanner(
+                message: vm.lastError,
+                onRetry: { Task { await vm.load(client: services.client) } },
+                onDismiss: { vm.lastError = nil }
+            )
             APIKeySection(vm: vm, client: services.client)
             AuthenticationSection(vm: vm, client: services.client)
             SubKeysSection(vm: vm, client: services.client)
-
-            FooterBar(error: vm.lastError)
         }
         .task { await vm.load(client: services.client) }
     }

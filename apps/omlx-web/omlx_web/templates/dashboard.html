@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% import "components/ui.html" as ui %}
 
 {% block title %}{{ t('dashboard.title') }}{% endblock %}
 
@@ -58,12 +59,7 @@
     {% include "dashboard/_modal_settings_apply.html" %}
 
     <!-- HF Mirror Settings Modal -->
-    <dialog x-effect="showHfMirrorModal ? $el.showModal() : $el.close()" x-cloak
-         class="dashboard-dialog fixed inset-0 z-50 overflow-y-auto"
-         role="dialog" aria-modal="true" aria-labelledby="hf-mirror-modal-title"
-         @keydown.tab="trapDialogFocus($event)"
-         @cancel.prevent="showHfMirrorModal = false">
-        <div class="fixed inset-0 bg-black/50" @click="showHfMirrorModal = false"></div>
+    {% call ui.modal_dialog('showHfMirrorModal', 'showHfMirrorModal = false', aria_labelledby='hf-mirror-modal-title', z_cls='z-50') %}
         <div class="flex min-h-full items-center justify-center p-4">
             <div class="relative bg-white rounded-2xl shadow-2xl max-w-md w-[28rem] overflow-hidden"
                  @click.stop>
@@ -75,10 +71,10 @@
                     </button>
                 </div>
                 <div class="px-6 py-5">
-                    <label class="block text-sm font-medium text-neutral-700 mb-1.5">{{ t('settings.huggingface.endpoint') }}</label>
+                    <label for="hf-mirror-endpoint" class="block text-sm font-medium text-neutral-700 mb-1.5">{{ t('settings.huggingface.endpoint') }}</label>
                     <p class="text-xs text-neutral-400 mb-1.5">{{ t('settings.huggingface.endpoint_hint') }}</p>
                     <p class="text-xs text-neutral-400 mb-3">{{ t('settings.huggingface.endpoint_clear_hint') }}</p>
-                    <input type="text" x-model="hfMirrorEndpoint" autofocus
+                    <input id="hf-mirror-endpoint" type="text" x-model="hfMirrorEndpoint" autofocus
                            placeholder="https://huggingface.co"
                            @keydown.enter="saveHfMirrorEndpoint()"
                            class="w-full px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all font-mono text-xs">
@@ -100,7 +96,7 @@
                 </div>
             </div>
         </div>
-    </dialog>
+    {% endcall %}
 
     <!-- Floating tooltip shared by preset/profile/API pills. -->
     <div x-ref="floatingTooltip" x-show="tip.visible" x-cloak x-text="tip.text"

@@ -9,12 +9,17 @@ import shutil
 import struct
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
+import pytest
 from hypothesis import given, settings, strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, invariant, rule
 
+from omlx import oq
 from omlx.gguf import (
     GgufError,
     _Reader,
@@ -24,7 +29,10 @@ from omlx.gguf import (
     projector_rank,
     split_file_groups,
 )
+from omlx.model_discovery import VLM_NATIVE_TEXT_MODEL_TYPES, detect_model_type
+from omlx.model_settings import QWEN4_EXP_MODEL_TYPES
 from omlx.oq import (
+    OQImatrixCollector,
     OQImatrixEntry,
     _TrackedTensor,
     resolve_output_name,
@@ -56,21 +64,23 @@ from omlx.sym_block_int import (
     in_dim=st.sampled_from([128, 256]),
     bits=st.sampled_from([4, 6, 8]),
     oq_level=st.sampled_from([3, 4, 5, 6, 8]),
+    seed=st.integers(min_value=0, max_value=2**31 - 1),
 )
 def test_oqh_quantize_dequantize_and_pack_sym_weights_invariants(
     out_dim: int,
     in_dim: int,
     bits: int,
     oq_level: int,
+    seed: int,
 ) -> None:
-    mx.random.seed(42)
+    mx.random.seed(seed)
     w = mx.random.normal((out_dim, in_dim), dtype=mx.float32) * 0.1
     packed, scales = pack_sym_weights(w, bits=bits, hadamard=True, mse_clip=True)
     mx.eval(packed, scales)
     assert packed.shape[0] == out_dim
     assert bool(mx.all(mx.isfinite(scales)).item())
 
-    if bits == 4:
+    if bits == 4 and mx.metal.is_available():
         gram = mx.eye(in_dim, dtype=mx.float32)[None]
         signs = mx.ones((in_dim,), dtype=mx.float32)
         q_packed, rscale, before, after = quantize(w, gram, bits=bits, signs=signs, block=128)
@@ -112,20 +122,26 @@ def test_oqh_quantize_dequantize_and_pack_sym_weights_invariants(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.skipif(
+    not fast.sym_int_available(),
+    reason="GoMLX symmetric block-integer native kernels unavailable",
+)
 @settings(max_examples=8)
 @given(
     m=st.integers(min_value=1, max_value=18),
     k=st.sampled_from([128, 256]),
     n=st.sampled_from([64, 128]),
     bits=st.sampled_from([4, 6, 8]),
+    seed=st.integers(min_value=0, max_value=2**31 - 1),
 )
 def test_sym_fwht_involution_and_sym_block_linear_row_exactness(
     m: int,
     k: int,
     n: int,
     bits: int,
+    seed: int,
 ) -> None:
-    mx.random.seed(13)
+    mx.random.seed(seed)
     x = mx.random.normal((m, k), dtype=mx.bfloat16) * 0.25
     fwht_twice = fast.sym_fwht_128(fast.sym_fwht_128(x))
     mx.eval(x, fwht_twice)
@@ -146,7 +162,21 @@ def test_sym_fwht_involution_and_sym_block_linear_row_exactness(
     assert bool(mx.all(mx.isfinite(y_batch)).item())
     assert bool(mx.all(mx.isfinite(y_serial)).item())
 
+    diff = y_batch.astype(mx.float32) - y_serial.astype(mx.float32)
+    ref_rms = mx.maximum(mx.sqrt(mx.mean(y_serial.astype(mx.float32) ** 2)), mx.array(1e-6))
+    rel_rmse = float((mx.sqrt(mx.mean(diff ** 2)) / ref_rms).item())
+    if m < layer.a8_min_tokens:
+        max_abs = float(mx.max(mx.abs(diff)).item())
+        assert max_abs < 0.05
+        assert rel_rmse < 0.015
+    else:
+        assert rel_rmse < 0.03
 
+
+@pytest.mark.skipif(
+    not fast.sym_int_available(),
+    reason="GoMLX symmetric block-integer native kernels unavailable",
+)
 @settings(max_examples=12)
 @given(
     n_experts=st.integers(min_value=2, max_value=4),
@@ -155,6 +185,7 @@ def test_sym_fwht_involution_and_sym_block_linear_row_exactness(
     k=st.sampled_from([128, 256]),
     n=st.sampled_from([64, 128]),
     bits=st.sampled_from([4, 6, 8]),
+    seed=st.integers(min_value=0, max_value=2**31 - 1),
 )
 def test_sym_switch_linear_rmsnorm_and_hessian_monotonicity(
     n_experts: int,
@@ -163,8 +194,9 @@ def test_sym_switch_linear_rmsnorm_and_hessian_monotonicity(
     k: int,
     n: int,
     bits: int,
+    seed: int,
 ) -> None:
-    mx.random.seed(19)
+    mx.random.seed(seed)
     sw = SymSwitchLinear(k, n, n_experts, bits=bits, hadamard=True, dtype=mx.bfloat16)
     pw_list, sc_list = [], []
     for _ in range(n_experts):
@@ -214,13 +246,15 @@ def test_sym_switch_linear_rmsnorm_and_hessian_monotonicity(
     rows_a=st.integers(min_value=1, max_value=16),
     rows_b=st.integers(min_value=1, max_value=16),
     dim=st.integers(min_value=4, max_value=32),
+    seed=st.integers(min_value=0, max_value=2**31 - 1),
 )
 def test_oq_imatrix_additivity_and_tracked_tensor_algebra(
     rows_a: int,
     rows_b: int,
     dim: int,
+    seed: int,
 ) -> None:
-    rng = np.random.default_rng(17)
+    rng = np.random.default_rng(seed)
     xa = rng.normal(size=(rows_a, dim)).astype(np.float32)
     xb = rng.normal(size=(rows_b, dim)).astype(np.float32)
     x_all = np.concatenate([xa, xb], axis=0)
@@ -244,6 +278,141 @@ def test_oq_imatrix_additivity_and_tracked_tensor_algebra(
     assert t_rs.sources == ["w0"]
 
 
+@settings(max_examples=12)
+@given(
+    model_type=st.sampled_from(sorted(QWEN4_EXP_MODEL_TYPES)),
+    text_only=st.booleans(),
+    has_vision=st.booleans(),
+)
+def test_qwen4_exp_text_only_sanitizer_and_model_type_invariants(
+    model_type: str,
+    text_only: bool,
+    has_vision: bool,
+) -> None:
+    assert model_type in VLM_NATIVE_TEXT_MODEL_TYPES
+
+    config: dict[str, object] = {"model_type": model_type}
+    if has_vision:
+        config["vision_config"] = {"hidden_size": 64}
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="omlx_prop_qwen4_type_"))
+    try:
+        (tmp_dir / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        detected = detect_model_type(tmp_dir)
+        assert detected == ("vlm" if has_vision else "llm")
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    called_vlm: list[dict[str, object]] = []
+
+    class _FakeModelConfig:
+        vision_config = None
+        text_config = None
+
+        @classmethod
+        def from_dict(cls, _cfg: dict[str, object]) -> "_FakeModelConfig":
+            return cls()
+
+    class _FakeModel:
+        def sanitize(self, weights: dict[str, object]) -> dict[str, object]:
+            return weights
+
+    fake_vlm_module = SimpleNamespace(ModelConfig=_FakeModelConfig, Model=_FakeModel)
+
+    def _fake_vlm_get_model_and_args(cfg: dict[str, object]) -> tuple[SimpleNamespace, dict[str, object]]:
+        called_vlm.append(cfg)
+        return fake_vlm_module, cfg
+
+    def _forbid_mlx_lm(_cfg: dict[str, object]) -> tuple[type, type]:
+        raise AssertionError("Qwen4-Exp must not fall back to mlx-lm sanitizer")
+
+    with (
+        patch("omlx.patches.mlx_vlm_qwen4_exp_compat.apply_mlx_vlm_qwen4_exp_compat_patch", return_value=True),
+        patch("mlx_vlm.utils.get_model_and_args", side_effect=_fake_vlm_get_model_and_args),
+        patch("mlx_lm.utils._get_classes", side_effect=_forbid_mlx_lm),
+    ):
+        sanitizer = oq._build_model_sanitizer(config, text_only=text_only)
+        assert sanitizer is not None
+        assert len(called_vlm) == 1
+        sample_weights = {"model.embed_tokens.weight": mx.zeros((2, 2))}
+        assert sanitizer(sample_weights) is sample_weights
+
+
+@settings(max_examples=12)
+@given(
+    model_type=st.sampled_from(sorted(QWEN4_EXP_MODEL_TYPES)),
+    skip_lm_head=st.booleans(),
+    seq_len=st.integers(min_value=1, max_value=6),
+    hidden_size=st.sampled_from([16, 32]),
+)
+def test_qwen4_exp_imatrix_signature_and_final_mixer_capture_invariants(
+    model_type: str,
+    skip_lm_head: bool,
+    seq_len: int,
+    hidden_size: int,
+) -> None:
+    tmp_dir = Path(tempfile.mkdtemp(prefix="omlx_prop_qwen4_sig_"))
+    try:
+        (tmp_dir / "config.json").write_text(
+            json.dumps({"model_type": model_type}), encoding="utf-8"
+        )
+        sig = oq._source_imatrix_signature(
+            tmp_dir,
+            {"model_type": model_type},
+            num_samples=2,
+            seq_length=seq_len,
+            calib_dataset="wikitext",
+        )
+        assert sig["layer_walk"] == "qwen4_mtp_final_mixer_lm_head_v2"
+        assert sig["layer_walk"] != "qwen4_mtp_batch_positions_v1"
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    class _TinyMixer(nn.Module):
+        def __init__(self, width: int) -> None:
+            super().__init__()
+            self.proj = nn.Linear(width, width, bias=False)
+
+        def _forward(self, x: mx.array) -> mx.array:
+            return self.proj(x)
+
+    mixer = _TinyMixer(hidden_size)
+    root = nn.Module()
+    root.language_model = nn.Module()
+    root.language_model.model = nn.Module()
+    root.language_model.model.hyper_connection_mixer = mixer
+    root.language_model.model.layers = []
+    root.language_model.lm_head = nn.Linear(hidden_size, 16, bias=False)
+
+    skip = frozenset({"language_model.lm_head"}) if skip_lm_head else frozenset()
+    collector = OQImatrixCollector(skip=skip)
+    collector.install(root)
+    hidden = mx.random.normal((1, seq_len, hidden_size))
+    mixer_key = "language_model.model.hyper_connection_mixer.proj"
+    try:
+        captured_head = oq._collect_qwen4_exp_lm_head_imatrix(root, hidden, collector)
+        assert captured_head is (not skip_lm_head)
+        assert ("language_model.lm_head" in collector.entries) is (not skip_lm_head)
+        assert mixer_key in collector.entries
+    finally:
+        collector.restore(root)
+
+    captured_modules: list[set[str]] = []
+
+    def _record_refine(gram_collector, modules, _writer, _stats) -> None:
+        captured_modules.append(set(modules.keys()))
+        assert mixer_key in gram_collector.grams
+
+    class _MixerOnlyWriter:
+        def spec(self, name: str) -> tuple[int, int] | None:
+            return (4, 32) if name == mixer_key else None
+
+    stats = {"tensors": 0, "kept": 0, "before": 0.0, "after": 0.0, "quantized": 0}
+    with patch.object(oq, "_refine_captured", side_effect=_record_refine):
+        oq._refine_head(root, root.language_model.model.layers, [hidden], _MixerOnlyWriter(), stats)
+    assert captured_modules == [{mixer_key}]
+
+
 # ---------------------------------------------------------------------------
 # Family 8.4: GGUF Binary Parsing, Split Variants & Projector Discovery
 # ---------------------------------------------------------------------------
@@ -256,10 +425,14 @@ def test_oq_imatrix_additivity_and_tracked_tensor_algebra(
         max_size=8,
     ),
     truncate_by=st.integers(min_value=1, max_value=16),
+    local_projector=st.booleans(),
+    include_sibling_projector=st.booleans(),
 )
 def test_gguf_reader_roundtrip_skip_strings_and_split_discovery(
     strings: list[str],
     truncate_by: int,
+    local_projector: bool,
+    include_sibling_projector: bool,
 ) -> None:
     # Build an array of strings (GGUF ARRAY=9, item type STRING=8)
     buf = bytearray()
@@ -287,21 +460,37 @@ def test_gguf_reader_roundtrip_skip_strings_and_split_discovery(
     except GgufError:
         pass
 
-    # Split variant + projector discovery inside tmp_path
+    # Split variant + projector discovery inside tmp_path:
+    # subfolder projectors pair with their own split variant, falling back to root projectors,
+    # and sibling variant projectors must never bleed across variants.
     tmp_dir = Path(tempfile.mkdtemp(prefix="omlx_prop_gguf_"))
     try:
         split_dir = tmp_dir / "Q4_K_M"
         split_dir.mkdir(parents=True)
         (split_dir / "model-Q4_K_M-00001-of-00002.gguf").write_bytes(b"GGUF")
         (split_dir / "model-Q4_K_M-00002-of-00002.gguf").write_bytes(b"GGUF")
-        (tmp_dir / "mmproj-model-f16.gguf").write_bytes(b"GGUF")
+        root_proj = tmp_dir / "mmproj-model-f16.gguf"
+        root_proj.write_bytes(b"GGUF")
+        local_proj = split_dir / "mmproj-local-f16.gguf"
+        if local_projector:
+            local_proj.write_bytes(b"GGUF")
+        if include_sibling_projector:
+            sib_dir = tmp_dir / "Q8_0"
+            sib_dir.mkdir(parents=True)
+            (sib_dir / "model-Q8_0-00001-of-00002.gguf").write_bytes(b"GGUF")
+            (sib_dir / "model-Q8_0-00002-of-00002.gguf").write_bytes(b"GGUF")
+            (sib_dir / "mmproj-sibling-f16.gguf").write_bytes(b"GGUF")
         assert file_kind("mmproj-model-f16.gguf") == "mmproj"
         assert is_split_variant("Q4_K_M/model-Q4_K_M-00001-of-00002.gguf")
         assert not is_split_variant("model-Q4_K_M-00001-of-00002.gguf")
-        models = find_models(tmp_dir)
-        assert len(models) == 1
-        assert len(models[0].parts) == 2
-        assert len(models[0].projectors) == 1
+        models = {m.parts[0].parent.name: m for m in find_models(tmp_dir)}
+        q4_model = models["Q4_K_M"]
+        assert len(q4_model.parts) == 2
+        expected_proj = (local_proj,) if local_projector else (root_proj,)
+        assert q4_model.projectors == expected_proj
+        if include_sibling_projector:
+            q8_model = models["Q8_0"]
+            assert q8_model.projectors == (tmp_dir / "Q8_0/mmproj-sibling-f16.gguf",)
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -313,6 +502,7 @@ def test_gguf_reader_roundtrip_skip_strings_and_split_discovery(
     num_experts=st.sampled_from([4, 8]),
     bits=st.sampled_from([4, 6, 8]),
     sorted_flag=st.booleans(),
+    seed=st.integers(min_value=0, max_value=2**31 - 1),
 )
 def test_sym_gather_qmm_nax_and_rmsnorm_a8_universal_properties(
     m_tok: int,
@@ -320,10 +510,11 @@ def test_sym_gather_qmm_nax_and_rmsnorm_a8_universal_properties(
     num_experts: int,
     bits: int,
     sorted_flag: bool,
+    seed: int,
 ) -> None:
     if not (fast.sym_int_nax_available() and fast.has_symbol("sym_gather_qmm_nax")):
-        return
-    mx.random.seed(123)
+        pytest.skip("NAX kernels unavailable")
+    mx.random.seed(seed)
     N, K = 128, 256
     sw = SymSwitchLinear(K, N, num_experts, bits=bits, hadamard=True)
     sw.nax_min_routes = 1  # Always exercise the NAX gather path
@@ -376,6 +567,28 @@ def test_sym_gather_qmm_nax_and_rmsnorm_a8_universal_properties(
         / mx.maximum(mx.sqrt(mx.mean(ref.astype(mx.float32) ** 2)), mx.array(1e-6))
     )
     assert rel < 0.025
+
+    if fast.has_symbol("sym_rmsnorm_a8_stage_a"):
+        nw = mx.random.normal((K,)).astype(mx.bfloat16)
+        plain, qa, sa = fast.sym_rmsnorm_a8_stage_a(x_tok, nw, 1e-6, hadamard=True)
+        plain_ref = mx.fast.rms_norm(x_tok, nw, 1e-6)
+        qa_ref, sa_ref = fast.sym_a8_stage_a(plain_ref, hadamard=True)
+        mx.eval(plain, qa, sa, plain_ref, qa_ref, sa_ref)
+        assert plain.shape == plain_ref.shape
+        assert qa.shape == qa_ref.shape
+        assert sa.shape == sa_ref.shape
+        assert float(mx.max(mx.abs(plain.astype(mx.float32) - plain_ref.astype(mx.float32))).item()) < 0.05
+        assert float(mx.min(sa).item()) >= 0.0
+        assert bool(mx.all(mx.isfinite(sa)).item())
+        deq = qa.reshape(m_tok, K // 128, 128).astype(mx.float32) * sa[..., None].astype(mx.float32)
+        deq_ref = qa_ref.reshape(m_tok, K // 128, 128).astype(mx.float32) * sa_ref[..., None].astype(mx.float32)
+        a8_rel = float(
+            (
+                mx.sqrt(mx.mean((deq - deq_ref) ** 2))
+                / mx.maximum(mx.sqrt(mx.mean(deq_ref ** 2)), mx.array(1e-6))
+            ).item()
+        )
+        assert a8_rel < 0.03
 
 
 @settings(max_examples=20, deadline=None)
