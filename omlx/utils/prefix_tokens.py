@@ -34,10 +34,14 @@ class PrefixTokenCache:
 
     @staticmethod
     def _shared_chars(a: str, b: str) -> int:
-        lo, hi = 0, min(len(a), len(b))
+        if len(a) > len(b):
+            a, b = b, a
+        if b.startswith(a):
+            return len(a)
+        lo, hi = 0, len(a) - 1
         while lo < hi:
             mid = (lo + hi + 1) // 2
-            if a[:mid] == b[:mid]:
+            if a[lo:mid] == b[lo:mid]:
                 lo = mid
             else:
                 hi = mid - 1
@@ -69,10 +73,19 @@ class PrefixTokenCache:
         with self._lock:
             items = list(self._items)
         best, shared = None, 0
-        for item in items:
-            n = self._shared_chars(item[0], text)
-            if n > shared:
-                best, shared = item, n
+        text_len = len(text)
+        if text_len >= MIN_CHARS:
+            for item in items:
+                cached = item[0]
+                if len(cached) < MIN_CHARS or len(cached) <= shared:
+                    continue
+                if cached[shared] != text[shared]:
+                    continue
+                n = self._shared_chars(cached, text)
+                if n > shared:
+                    best, shared = item, n
+                    if shared == text_len:
+                        break
         result = None
         if shared >= MIN_CHARS:
             result = self._reuse(text, best, shared)
