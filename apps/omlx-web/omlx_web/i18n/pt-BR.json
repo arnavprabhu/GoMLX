@@ -2614,5 +2614,9 @@
   "chat.confirm_clear_all_title": "Clear chat history",
   "a11y.skip_to_main": "Ir para o conteúdo principal",
   "navbar.primary_nav_label": "Navegação principal",
-  "chat.sidebar_nav_label": "Histórico de conversas"
+  "chat.sidebar_nav_label": "Histórico de conversas",
+  "chat.open_sidebar": "Abrir barra lateral",
+  "navbar.mobile_menu": "Alternar menu de navegação",
+  "settings.model.remove_directory": "Remover diretório",
+  "modal.model_settings.remove_kwarg": "Remover parâmetro"
 }
