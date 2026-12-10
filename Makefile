@@ -9,7 +9,7 @@ GRAMMAR_DEPS = $(shell $(PYTHON) -c "import tomllib; \
 	reqs = tomllib.load(open('pyproject.toml', 'rb'))['project']['optional-dependencies']['grammar']; \
 	print(' '.join(repr(r) for r in reqs))")
 
-.PHONY: install install-no-kernels mcp dev dev-no-kernels hooks pre-commit kernels clean-kernels lint format-check typecheck web app
+.PHONY: install install-no-kernels mcp dev dev-no-kernels hooks pre-commit kernels clean-kernels lint format-check typecheck web app check-guardrails
 
 # Editable install of the server and the web UI, then the native custom kernels.
 install: install-no-kernels
@@ -74,3 +74,7 @@ web:
 # Build a runnable macOS app bundle with freshly compiled native custom kernels.
 app:
 	apps/omlx-mac/Scripts/build.sh release --with-custom-kernel
+
+# Run PR governance guardrails locally (same checker used by CI).
+check-guardrails:
+	$(PYTHON) .github/scripts/check_guardrails.py $(if $(BASE),--base $(BASE),)
