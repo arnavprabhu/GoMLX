@@ -5,7 +5,6 @@ Persistent KV uses packed FP8/FP4 bytes and one-byte scales. Activation-only
 round trips remain available for projection arithmetic and numerical tests.
 """
 
-import re
 from functools import cache
 
 import mlx.core as mx
@@ -13,6 +12,7 @@ import mlx.nn as nn
 
 from omlx.custom_kernels.quant_matmul import fast as quant_fast
 
+from .._shared_metal import gpu_arch_generation
 from ..deepseek_v4.switch_layers import _AFFINE_NATIVE_MIN_ROUTES, QuantizedSwitchLinear
 from .a8 import dense_a8
 from .activation import pack_fp8_activation, quantize_fp8_activation
@@ -23,8 +23,8 @@ from .gemv import mxfp8_gemv
 def _affine_blocks_beat_stock():
     """Whether the native affine block-list kernels beat mx.gather_qmm for sorted prefill
     routes: from ~1024 routes on M1 Ultra (#3409), never from the M3 GPU (g15) on."""
-    match = re.match(r"applegpu_g(\d+)", mx.device_info().get("architecture", ""))
-    return match is None or int(match.group(1)) < 15
+    gen = gpu_arch_generation()
+    return gen is None or gen < 15
 
 
 def _normal_power_of_two(exponent):

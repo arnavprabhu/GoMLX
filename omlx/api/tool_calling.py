@@ -881,12 +881,12 @@ def _find_marker_span_end(
     exists.  Every other case falls back to the historical first-match
     behaviour, so this can only change outputs that are broken today.
     """
-    if end_marker == "</function>":
+    if end_marker in ("</function>", "</invoke>"):
         cursor = payload_start
         n = len(text)
         while cursor < n:
             cdata_start = text.find("<![CDATA[", cursor)
-            close_tag = text.find("</function>", cursor)
+            close_tag = text.find(end_marker, cursor)
             if close_tag < 0:
                 return None
             if cdata_start >= 0 and cdata_start < close_tag:
@@ -895,7 +895,7 @@ def _find_marker_span_end(
                     return None
                 cursor = cdata_end + len("]]>")
                 continue
-            return close_tag, close_tag + len("</function>")
+            return close_tag, close_tag + len(end_marker)
         return None
 
     plain = text.find(end_marker, payload_start)
@@ -2743,12 +2743,29 @@ class ToolCallStreamFilter:
             marker = ""
         if marker_end is None:
             marker_end = ""
+        tool_parser = getattr(tokenizer, "tool_parser", None)
+        tool_parser_module = getattr(tool_parser, "__module__", "")
+        chat_template = getattr(tokenizer, "chat_template", None)
+        supports_xml_function = (
+            (isinstance(tool_parser, str) and "qwen3_coder" in tool_parser)
+            or (
+                isinstance(tool_parser_module, str)
+                and "qwen3_coder" in tool_parser_module
+            )
+            or (
+                isinstance(chat_template, str)
+                and _XML_FUNCTION_OPEN in chat_template
+            )
+            or not marker
+            or marker == "<tool_call>"
+        )
         self._marker_pairs: List[Tuple[str, str]] = [
             ("]<]minimax[>[<tool_call>", "]<]minimax[>[</tool_call>"),
             ("<|tool_call_start|>", "<|tool_call_end|>"),
             ("<tool_call>", "</tool_call>"),
-            (_XML_FUNCTION_OPEN, _XML_FUNCTION_CLOSE),
         ]
+        if supports_xml_function:
+            self._marker_pairs.append((_XML_FUNCTION_OPEN, _XML_FUNCTION_CLOSE))
         self._suppress_after_markers: List[str] = []
         if tools:
             if isinstance(tools, (set, frozenset)):
@@ -2759,9 +2776,7 @@ class ToolCallStreamFilter:
                 self._registered_tool_names = _extract_tool_names(tools)
         else:
             self._registered_tool_names = set()
-        self._bare_invoke = is_mimo_tool_template(
-            getattr(tokenizer, "chat_template", None)
-        )
+        self._bare_invoke = is_mimo_tool_template(chat_template)
         self._attr_func_in_cdata = False
         if marker:
             if marker_end:
@@ -2898,15 +2913,17 @@ class ToolCallStreamFilter:
             return False
         if self._opens_payload_at(tail, 0):
             return True
-        start = len(self._opener_at(tail, 0))
+        opener = self._opener_at(tail, 0)
+        start = len(opener)
         # A declared tool name is call evidence only in call position, right
         # after the opener (`<tool_call>write(...`, `<tool_call>name\n<arg_key>`,
         # MiniCPM5 `<function name="write">`).
         # Coding-agent tool names are common words (read, write, edit, bash):
         # anywhere else they are prose, and counting them failed quoted markers.
-        for name in self._registered_tool_names:
-            if re.match(rf"\s*[\"']?{re.escape(name)}(?![\w-])", tail[start:]):
-                return True
+        if opener != _XML_FUNCTION_OPEN:
+            for name in self._registered_tool_names:
+                if re.match(rf"\s*[\"']?{re.escape(name)}(?![\w-])", tail[start:]):
+                    return True
         # One forward cursor per marker keeps marker-heavy tails linear.
         cursors = {
             marker: tail.find(marker, start)
@@ -3616,9 +3633,41 @@ class ToolCallStreamFilter:
         way as a truncated call, so the text after the marker decides.
         """
         opener = self._opener_at(text, index)
-        if opener == _XML_FUNCTION_OPEN:
-            return True
         pos = index + len(opener)
+        if opener == _XML_FUNCTION_OPEN:
+            gt_idx = text.find(">", pos)
+            if gt_idx < 0:
+                partial = text[pos:]
+                if any(ch.isspace() for ch in partial) or "<" in partial:
+                    return False
+                if self._registered_tool_names:
+                    return any(
+                        name.startswith(partial)
+                        for name in self._registered_tool_names
+                    )
+                return True
+            func_name = text[pos:gt_idx]
+            if (
+                not func_name
+                or any(ch.isspace() for ch in func_name)
+                or "<" in func_name
+            ):
+                return False
+            if (
+                self._registered_tool_names
+                and func_name not in self._registered_tool_names
+            ):
+                return False
+            after = _skip_ws(text, gt_idx + 1)
+            if after >= len(text):
+                return True
+            tail_after = text[after:]
+            return (
+                text.startswith(_XML_PARAMETER_OPEN, after)
+                or _XML_PARAMETER_OPEN.startswith(tail_after)
+                or text.startswith(_XML_FUNCTION_CLOSE, after)
+                or _XML_FUNCTION_CLOSE.startswith(tail_after)
+            )
         while pos < len(text) and text[pos].isspace():
             pos += 1
         if pos >= len(text) or text[pos] in "<{[":
@@ -3661,7 +3710,7 @@ class ToolCallStreamFilter:
             # falls back to the historical first close marker.  Keeping the
             # two paths identical means the content shown at EOF always
             # matches what the final parse extracts.
-            if marker == _XML_FUNCTION_CLOSE:
+            if start_marker == _XML_FUNCTION_OPEN:
                 end = _naked_function_end(candidate, pos)
                 found = None if end is None else (end - len(marker), end)
             else:
@@ -3680,7 +3729,7 @@ class ToolCallStreamFilter:
                 break
             pos = found[1]
             self._record_completed_envelope(candidate[env_start:pos])
-            if marker == _XML_FUNCTION_CLOSE:
+            if start_marker == _XML_FUNCTION_OPEN:
                 # A complete naked call reaches EOF recovery when its value held
                 # an unclosed `<parameter=`, so the depth scan never closed it
                 # live. Swallow the orphan wrapper close it may carry, as the
@@ -3707,6 +3756,7 @@ class ToolCallStreamFilter:
                 env_start = idx
                 pos = idx + consume_len
                 if close is not None:
+                    start_marker = candidate[idx : idx + consume_len]
                     marker = close
                     entered_envelope = True
                     break
@@ -4226,6 +4276,8 @@ def parse_json_output(
 
 def build_json_system_prompt(
     response_format: Optional[Union[ResponseFormat, Dict[str, Any]]] = None,
+    *,
+    tools_available: bool = False,
 ) -> Optional[str]:
     """
     Build a system prompt instruction for JSON output.
@@ -4235,6 +4287,8 @@ def build_json_system_prompt(
 
     Args:
         response_format: ResponseFormat specification
+        tools_available: When True, allow intermediate tool calls before the
+            final JSON answer.
 
     Returns:
         System prompt instruction string, or None if not needed
@@ -4261,6 +4315,12 @@ def build_json_system_prompt(
         return None
 
     if format_type == "json_object":
+        if tools_available:
+            return (
+                "You may call available tools when needed before answering. "
+                "When you provide your final response, respond with valid JSON only "
+                "and do not include any explanation or text outside the JSON object."
+            )
         return (
             "You must respond with valid JSON only. "
             "Do not include any explanation or text outside the JSON object."
@@ -4272,12 +4332,23 @@ def build_json_system_prompt(
         name = json_schema_spec.get("name", "response")
         description = json_schema_spec.get("description", "")
 
-        prompt = f"You must respond with valid JSON matching the '{name}' schema."
+        if tools_available:
+            prompt = (
+                "You may call available tools when needed before answering. "
+                f"When you provide your final response, respond with valid JSON matching the '{name}' schema."
+            )
+        else:
+            prompt = f"You must respond with valid JSON matching the '{name}' schema."
         if description:
             prompt += f" {description}"
+        tail = (
+            "For your final response, output only the JSON object, no additional text or explanation."
+            if tools_available
+            else "Respond with only the JSON object, no additional text or explanation."
+        )
         prompt += (
             f"\n\nJSON Schema:\n```json\n{json.dumps(schema, indent=2)}\n```\n\n"
-            "Respond with only the JSON object, no additional text or explanation."
+            f"{tail}"
         )
         return prompt
 
