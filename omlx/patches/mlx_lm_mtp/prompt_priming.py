@@ -297,7 +297,9 @@ def _eligible_host(model: Any) -> Any | None:
     return None
 
 
-def _clone_mtp_cache(cache: List[Any]) -> List[Any]:
+def _clone_mtp_cache(
+    cache: List[Any], *, target: Optional[int] = None
+) -> List[Any]:
     """Detach an MTP cache so later decode writes cannot mutate a snapshot."""
     import copy
 
@@ -309,10 +311,23 @@ def _clone_mtp_cache(cache: List[Any]) -> List[Any]:
         subs = getattr(entry, "caches", None)
         if subs is not None:
             return type(entry)(*[clone_one(sub) for sub in subs])
+        if target is not None:
+            clone_prefix = getattr(entry, "_omlx_clone_prefix", None)
+            if callable(clone_prefix):
+                return clone_prefix(target)
         clone = copy.copy(entry)
         for attr, value in vars(entry).items():
             if isinstance(value, mx.array):
                 setattr(clone, attr, value + 0)
+            elif isinstance(value, tuple):
+                setattr(
+                    clone,
+                    attr,
+                    tuple(
+                        item + 0 if isinstance(item, mx.array) else item
+                        for item in value
+                    ),
+                )
             elif isinstance(value, list):
                 setattr(clone, attr, list(value))
         return clone
@@ -338,7 +353,7 @@ def _cache_at_offset(cache: List[Any], target: int) -> Optional[List[Any]]:
     """Return a detached, exactly trimmed MTP cache or fail closed."""
     if target < 0 or not cache:
         return None
-    cloned = _clone_mtp_cache(cache)
+    cloned = _clone_mtp_cache(cache, target=target)
     saw_offset = False
     for entry in _iter_cache_entries(cloned, flatten=True):
         if (
