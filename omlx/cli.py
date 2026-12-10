@@ -2188,6 +2188,45 @@ Example directory structure:
         default=None,
         help="Optional system prompt",
     )
+    think_group = run_parser.add_mutually_exclusive_group()
+    think_group.add_argument(
+        "--think",
+        dest="enable_thinking",
+        action="store_true",
+        default=None,
+        help="Enable model thinking/reasoning mode",
+    )
+    think_group.add_argument(
+        "--no-think",
+        dest="enable_thinking",
+        action="store_false",
+        default=None,
+        help="Disable model thinking/reasoning mode",
+    )
+    run_parser.add_argument(
+        "--temperature",
+        type=float,
+        default=None,
+        help="Sampling temperature",
+    )
+    run_parser.add_argument(
+        "--max-tokens",
+        type=int,
+        default=None,
+        help="Maximum number of tokens to generate",
+    )
+    run_parser.add_argument(
+        "--verbose",
+        action="store_true",
+        default=False,
+        help="Print token usage and generation speed statistics to stderr",
+    )
+    run_parser.add_argument(
+        "--no-pull",
+        action="store_true",
+        default=False,
+        help="Do not automatically pull missing org/repo models",
+    )
     _add_connection_args(run_parser)
 
     # Split launch's forwarding separator before argparse. parse_known_args()
