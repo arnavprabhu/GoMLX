@@ -41,7 +41,8 @@ def _load_normalize_module():
 
 
 def _read_json(path: Path) -> dict[str, str]:
-    return json.loads(path.read_text(encoding="utf-8"))
+    data: dict[str, str] = json.loads(path.read_text(encoding="utf-8"))
+    return data
 
 
 def test_all_supported_locales_have_zero_missing_keys_at_runtime():
@@ -56,7 +57,9 @@ def test_all_supported_locales_have_zero_missing_keys_at_runtime():
     for lang in webui.SUPPORTED_LANGUAGES:
         loaded = webui._load_locale(lang)
         missing = en_keys - set(loaded.keys())
-        assert not missing, f"Locale {lang!r} missing keys at runtime: {sorted(missing)[:5]}"
+        assert (
+            not missing
+        ), f"Locale {lang!r} missing keys at runtime: {sorted(missing)[:5]}"
 
 
 def test_non_english_catalogs_are_sparse_and_have_no_english_prose_backfills():
@@ -69,7 +72,9 @@ def test_non_english_catalogs_are_sparse_and_have_no_english_prose_backfills():
             continue
         catalog = _read_json(I18N_DIR / f"{lang}.json")
         stale = set(catalog.keys()) - en_keys
-        assert not stale, f"{lang}.json contains stale keys not in en.json: {sorted(stale)[:5]}"
+        assert (
+            not stale
+        ), f"{lang}.json contains stale keys not in en.json: {sorted(stale)[:5]}"
 
         backfilled = [
             key
@@ -95,13 +100,15 @@ def test_locale_coverage_meets_complete_threshold_and_baseline_floors():
 
     for lang, floor in PARTIAL_LOCALE_FLOORS.items():
         info = coverage[lang]
-        assert info["percent"] >= floor, (
-            f"Partial locale {lang!r} dropped to {info['percent']}% (floor {floor}%)"
-        )
+        assert (
+            info["percent"] >= floor
+        ), f"Partial locale {lang!r} dropped to {info['percent']}% (floor {floor}%)"
         assert info["complete"] is False
 
 
-def test_normalize_i18n_keeps_catalogs_sparse_and_prunes_stale_and_english_prose(tmp_path):
+def test_normalize_i18n_keeps_catalogs_sparse_and_prunes_stale_and_english_prose(
+    tmp_path,
+):
     normalize_mod = _load_normalize_module()
 
     en_payload = {
@@ -141,11 +148,19 @@ def test_normalize_i18n_keeps_catalogs_sparse_and_prunes_stale_and_english_prose
 def test_audited_templates_and_scripts_have_no_hardcoded_english_regressions():
     en_data = _read_json(I18N_DIR / "en.json")
 
-    active_models = (TEMPLATES_DIR / "dashboard" / "blocks" / "_active_models.html").read_text(
-        encoding="utf-8"
-    )
-    for forbidden in ("'Loading'", "+ ' left'", "+ ' PP'", "'draft scored '", "'selected '"):
-        assert forbidden not in active_models, f"Hardcoded {forbidden!r} in _active_models.html"
+    active_models = (
+        TEMPLATES_DIR / "dashboard" / "blocks" / "_active_models.html"
+    ).read_text(encoding="utf-8")
+    for forbidden in (
+        "'Loading'",
+        "+ ' left'",
+        "+ ' PP'",
+        "'draft scored '",
+        "'selected '",
+    ):
+        assert (
+            forbidden not in active_models
+        ), f"Hardcoded {forbidden!r} in _active_models.html"
     for expected_key in (
         "status.active_models.loading",
         "status.active_models.prefill_short",
@@ -159,7 +174,9 @@ def test_audited_templates_and_scripts_have_no_hardcoded_english_regressions():
         assert expected_key in active_models
         assert expected_key in en_data
 
-    models_html = (TEMPLATES_DIR / "dashboard" / "_models.html").read_text(encoding="utf-8")
+    models_html = (TEMPLATES_DIR / "dashboard" / "_models.html").read_text(
+        encoding="utf-8"
+    )
     for forbidden in (
         ">W6S — Beats FP8 (GS=128)<",
         ">W8S — Max Quality &amp; Prefill<",
@@ -225,8 +242,15 @@ def _render_settings_for_locale(lang: str) -> str:
         webui.templates.env.globals["current_lang"] = lang
         webui._refresh_coverage_globals(lang)
         template = webui.templates.get_template("dashboard/_settings.html")
-        scope = {"type": "http", "method": "GET", "path": "/admin/dashboard", "headers": []}
-        return template.render({"request": Request(scope), "version": "0.0.0-test"})
+        scope = {
+            "type": "http",
+            "method": "GET",
+            "path": "/admin/dashboard",
+            "headers": [],
+        }
+        return str(
+            template.render({"request": Request(scope), "version": "0.0.0-test"})
+        )
     finally:
         webui.templates.env.globals["t"] = prev_t
         webui.templates.env.globals["locale_data"] = prev_data

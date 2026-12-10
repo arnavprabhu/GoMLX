@@ -109,7 +109,9 @@ def _split_locale_groups(
     complete = [item for item in coverage.values() if item["complete"]]
     partial = [item for item in coverage.values() if not item["complete"]]
     # Keep English first in Complete, then order remaining locales by coverage descending.
-    complete.sort(key=lambda item: (item["code"] != "en", -item["percent"], item["code"]))
+    complete.sort(
+        key=lambda item: (item["code"] != "en", -item["percent"], item["code"])
+    )
     partial.sort(key=lambda item: (-item["percent"], item["code"]))
     return complete, partial
 

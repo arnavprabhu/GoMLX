@@ -46,6 +46,8 @@ class TestI18nKeys:
         base = set(json.loads((I18N_DIR / "en.json").read_text(encoding="utf-8")))
         for locale_path in sorted(I18N_DIR.glob("*.json")):
             raw_keys = set(json.loads(locale_path.read_text(encoding="utf-8")))
-            assert raw_keys <= base, f"{locale_path.name} has stale keys: {sorted(raw_keys - base)}"
+            assert (
+                raw_keys <= base
+            ), f"{locale_path.name} has stale keys: {sorted(raw_keys - base)}"
             runtime_keys = set(webui._load_locale(locale_path.stem))
             assert runtime_keys == base, locale_path.name

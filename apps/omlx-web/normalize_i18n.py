@@ -71,14 +71,18 @@ def is_verbatim_english_prose(key: str, value: object, en_value: object) -> bool
     # Native language names (e.g. settings.language.pt-BR) are always allowed.
     if key.startswith("settings.language.") and key.count(".") == 2:
         suffix = key.split(".")[-1]
-        if suffix not in {"section_label", "label", "group_complete", "group_partial", "partial_notice"}:
+        if suffix not in {
+            "section_label",
+            "label",
+            "group_complete",
+            "group_partial",
+            "partial_notice",
+        }:
             return False
     # Single-word cognates/acronyms/units are not multi-word prose.
     if len(en_value.strip().split()) < 2:
         return False
-    if en_value in ALLOWED_SHARED_ENGLISH_VALUES:
-        return False
-    return True
+    return en_value not in ALLOWED_SHARED_ENGLISH_VALUES
 
 
 def normalize(i18n_dir: Path | None = None) -> dict[str, dict[str, int]]:
