@@ -457,3 +457,41 @@ def test_final_turn_start_and_opened_think_end_invariants(
         last_open = max((i for i, t in enumerate(span) if t == 20), default=-1)
         expected_open = last_open >= 0 and 21 not in span[last_open + 1 :]
         assert sched_open is expected_open
+
+
+@given(
+    start_marker=st.sampled_from(["<tool_call>", "[TOOL_CALLS]", "<|tool_call_start|>", "<|call|>"]),
+    tools_available=st.booleans(),
+    schema_name=st.from_regex(r"[a-z][a-z0-9_]{1,12}", fullmatch=True),
+)
+def test_tool_call_grammar_alternative_and_json_prompt_invariants(
+    start_marker: str,
+    tools_available: bool,
+    schema_name: str,
+) -> None:
+    import re
+
+    from omlx.api.grammar import with_tool_call_alternative
+    from omlx.api.tool_calling import build_json_system_prompt
+
+    fmt = {"type": "json_schema", "json_schema": {"type": "object"}}
+    wrapped = with_tool_call_alternative(fmt, start_marker)
+    assert wrapped["type"] == "or"
+    assert wrapped["elements"][0] is fmt
+    assert wrapped["elements"][1]["type"] == "sequence"
+    pattern = wrapped["elements"][1]["elements"][0]["pattern"]
+    assert re.fullmatch(pattern, start_marker) is not None
+    assert re.fullmatch(pattern, f"\n  {start_marker}") is not None
+    assert re.fullmatch(pattern, "plain text") is None
+
+    rf = {
+        "type": "json_schema",
+        "json_schema": {
+            "name": schema_name,
+            "schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}},
+        },
+    }
+    prompt = build_json_system_prompt(rf, tools_available=tools_available)
+    assert prompt is not None
+    assert schema_name in prompt
+    assert ("tools" in prompt.lower()) is tools_available
