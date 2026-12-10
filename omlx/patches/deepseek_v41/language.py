@@ -1174,9 +1174,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             except (IndexError, TypeError, ValueError):
                 history = None
         batch = int(next_ids.shape[0])
-        if history is None or history.ndim != 2 or history.shape[0] != batch:
-            history = np.full((batch, depth), -1, dtype=np.int64)
-        elif history.shape[1] != depth:
+        if history is None or history.ndim != 2 or history.shape[0] != batch or history.shape[1] != depth:
             history = np.full((batch, depth), -1, dtype=np.int64)
         if not current_ids_are_empty:
             if current_ids.shape[0] != batch:

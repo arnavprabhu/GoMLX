@@ -21,8 +21,8 @@ def _native_qmm(linear: nn.QuantizedLinear, x: mx.array):
         return None
 
     try:
-        from omlx.patches.qwen35_q4_mlp import _is_supported_affine_linear
         from omlx.custom_kernels.quant_matmul import fast
+        from omlx.patches.qwen35_q4_mlp import _is_supported_affine_linear
 
         name = f"affine_q{bits}_qmm_t"
         if not fast.has_symbol(name) or not _is_supported_affine_linear(linear, x):

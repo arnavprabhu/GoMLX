@@ -177,6 +177,8 @@
             activeTab: 'global',
             settingsDropdown: false,
             themeDropdown: false,
+            tabDropdownLeft: { models: 0, settings: 0, bench: 0 },
+            _tabDropdownCloseTimer: null,
 
             // Global settings
             globalSettings: {
@@ -525,6 +527,7 @@
 
             // HF Downloader state
             hfRepoId: '',
+            hfToken: '',
             hfDownloading: false,
             hfTasks: [],
             hfModels: [],
@@ -582,6 +585,7 @@
             hfModelDetail: null,
             hfModelDetailLoading: false,
             hfDetailTab: 'card',
+            hfSaveTokenToSettings: false,
             // File name -> picked for download, for the detail modal's Files tab.
             hfSelectedFiles: {},
 
@@ -691,6 +695,7 @@
             uploadModalRepoId: '',
             uploadReadmeSource: '',
             uploadAutoReadme: true,
+            uploadRedownloadNotice: false,
             uploadPrivate: false,
             uploadStarting: false,
 
@@ -1064,9 +1069,80 @@
                 this.syncTabStateToUrl();
             },
 
+            activeMainTabTitle() {
+                const keys = {
+                    status: 'navbar.tab.status',
+                    cluster: 'navbar.tab.cluster',
+                    models: 'navbar.tab.models',
+                    settings: 'navbar.tab.settings',
+                    logs: 'navbar.tab.logs',
+                    bench: 'navbar.tab.bench',
+                };
+                return window.t(keys[this.mainTab] || 'navbar.tab.status');
+            },
+
+            openTabDropdown(name, triggerEl, focusFirst = false) {
+                this.cancelCloseTabDropdown();
+                const pill = triggerEl?.closest('[data-nav-pill]');
+                if (pill && triggerEl) {
+                    const pillRect = pill.getBoundingClientRect();
+                    const triggerRect = triggerEl.getBoundingClientRect();
+                    this.tabDropdownLeft[name] = triggerRect.left - pillRect.left + triggerRect.width / 2;
+                }
+                this.modelsDropdown = name === 'models';
+                this.settingsDropdown = name === 'settings';
+                this.benchDropdown = name === 'bench';
+                if (focusFirst) {
+                    this.$nextTick(() => {
+                        requestAnimationFrame(() => {
+                            const firstItem = document.querySelector(`#${name}-dropdown-menu button`);
+                            if (firstItem) firstItem.focus();
+                        });
+                    });
+                }
+            },
+
+            scheduleCloseTabDropdown(name) {
+                this.cancelCloseTabDropdown();
+                this._tabDropdownCloseTimer = setTimeout(() => {
+                    this[`${name}Dropdown`] = false;
+                }, 120);
+            },
+
+            cancelCloseTabDropdown() {
+                if (this._tabDropdownCloseTimer) {
+                    clearTimeout(this._tabDropdownCloseTimer);
+                    this._tabDropdownCloseTimer = null;
+                }
+            },
+
+            closeTabDropdowns(restoreFocus = false) {
+                this.cancelCloseTabDropdown();
+                const openName = this.modelsDropdown ? 'models'
+                    : this.settingsDropdown ? 'settings'
+                    : this.benchDropdown ? 'bench' : null;
+                this.modelsDropdown = this.settingsDropdown = this.benchDropdown = false;
+                if (restoreFocus && openName) {
+                    const trigger = document.getElementById(`tab-${openName}`);
+                    if (trigger) trigger.focus();
+                }
+            },
+
             handleMainTabKeydown(event) {
                 if (!event.target.matches('[role="tab"]')
                     || event.altKey || event.ctrlKey || event.metaKey) return;
+                if (event.key === 'ArrowDown') {
+                    const dropdownTabs = {
+                        'tab-models': 'models',
+                        'tab-settings': 'settings',
+                        'tab-bench': 'bench',
+                    };
+                    const dropdownName = dropdownTabs[event.target.id];
+                    if (!dropdownName) return;
+                    event.preventDefault();
+                    this.openTabDropdown(dropdownName, event.target, true);
+                    return;
+                }
                 if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
                 const tabs = Array.from(event.currentTarget.querySelectorAll('[role="tab"]'))
                     .filter(tab => !tab.disabled && tab.getClientRects().length);
@@ -1077,23 +1153,9 @@
                 if (event.key === 'Home') next = 0;
                 else if (event.key === 'End') next = tabs.length - 1;
                 else next = (index + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
-                this.modelsDropdown = this.settingsDropdown = this.benchDropdown = false;
+                this.closeTabDropdowns(false);
                 tabs[next].focus();
                 tabs[next].click();
-            },
-
-            trapDialogFocus(event) {
-                const dialog = event.currentTarget;
-                const controls = Array.from(dialog.querySelectorAll(
-                    'a[href], button, input, select, textarea, [tabindex]'
-                )).filter(el => el.tabIndex >= 0 && !el.matches(':disabled')
-                    && el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden');
-                const index = controls.indexOf(document.activeElement);
-                if (!controls.length || (event.shiftKey ? index <= 0 : index === controls.length - 1)) {
-                    event.preventDefault();
-                    const target = event.shiftKey ? controls.at(-1) : controls[0];
-                    (target || dialog.querySelector('[autofocus]')).focus();
-                }
             },
 
             setSettingsTab(tab) {
@@ -1242,22 +1304,12 @@
                 this.setModelsTab('downloader');
             },
 
-           async checkForUpdate() {
-                try {
-                    const resp = await fetch('/admin/api/update-check');
-                    if (resp.ok) {
-                        const data = await resp.json();
-                        this.updateAvailable = data.update_available;
-                        this.latestVersion = data.latest_version;
-                        this.releaseUrl = data.release_url;
-                    }
-                } catch (e) {
-                    // Silently ignore - not critical
-                }
+            checkForUpdate() {
+                return window.omlxCommon.checkForUpdate(this);
             },
 
             startUpdateCheckTimer() {
-                this._updateCheckTimer = setInterval(() => this.checkForUpdate(), 3600000);
+                window.omlxCommon.startUpdateCheckTimer(this);
             },
 
             stopUpdateCheckTimer() {
@@ -5258,12 +5310,19 @@
             },
 
             copyToClipboard(text) {
+                const announce = () => {
+                    if (typeof window.omlxAnnounce === 'function') {
+                        window.omlxAnnounce(window.t('cluster.common.copied'), 'polite');
+                    }
+                };
                 if (navigator.clipboard && window.isSecureContext) {
-                    navigator.clipboard.writeText(text).catch(() => {
+                    navigator.clipboard.writeText(text).then(announce).catch(() => {
                         this._copyFallback(text);
+                        announce();
                     });
                 } else {
                     this._copyFallback(text);
+                    announce();
                 }
             },
 
@@ -5283,18 +5342,7 @@
             },
 
             _copyFallback(text) {
-                const textarea = document.createElement('textarea');
-                textarea.value = text;
-                textarea.style.position = 'fixed';
-                textarea.style.opacity = '0';
-                document.body.appendChild(textarea);
-                textarea.select();
-                try {
-                    document.execCommand('copy');
-                } catch (err) {
-                    console.error('Failed to copy:', err);
-                }
-                document.body.removeChild(textarea);
+                window.omlxCommon.copyFallback(text);
             },
 
             async logout() {
@@ -5484,6 +5532,9 @@
                     return;
                 }
                 this.benchBenchId = res.data.bench_id;
+                if (typeof window.omlxAnnounce === 'function') {
+                    window.omlxAnnounce(window.t('bench.progress.starting'), 'polite');
+                }
                 this.connectBenchSSE(res.data.bench_id);
             },
 
@@ -5612,6 +5663,9 @@
                             this.benchRunning = false;
                             this.benchProgress = null;
                             close();
+                            if (typeof window.omlxAnnounce === 'function') {
+                                window.omlxAnnounce(window.t('bench.progress.completed'), 'polite');
+                            }
                             this._benchFollowQueue();
                         } else if (data.type === 'upload_skipped') {
                             this.benchUploadSkipped = {
@@ -5622,6 +5676,9 @@
                             this.benchRunning = false;
                             this.benchProgress = null;
                             close();
+                            if (typeof window.omlxAnnounce === 'function') {
+                                window.omlxAnnounce(window.t('bench.progress.completed'), 'polite');
+                            }
                             this.loadModels();
                             this._benchFollowQueue();
                         } else if (data.type === 'error') {
@@ -5648,6 +5705,9 @@
                 try {
                     await fetch(`/admin/api/bench/${this.benchBenchId}/cancel`, { method: 'POST' });
                     this.benchQueue = [];
+                    if (typeof window.omlxAnnounce === 'function') {
+                        window.omlxAnnounce(window.t('bench.progress.cancelled'), 'polite');
+                    }
                 } catch (err) {
                     console.error('Failed to cancel benchmark:', err);
                 }
@@ -5673,6 +5733,9 @@
                     return;
                 }
                 this.ctxBenchBenchId = res.data.bench_id;
+                if (typeof window.omlxAnnounce === 'function') {
+                    window.omlxAnnounce(window.t('ctx_bench.progress.starting'), 'polite');
+                }
                 this.connectContextBenchSSE(res.data.bench_id);
             },
 
@@ -5693,6 +5756,9 @@
                             this.ctxBenchRunning = false;
                             this.ctxBenchProgress = null;
                             close();
+                            if (typeof window.omlxAnnounce === 'function') {
+                                window.omlxAnnounce(window.t('ctx_bench.progress.completed'), 'polite');
+                            }
                             // The applied setting changed the model row.
                             this.loadModels();
                         } else if (data.type === 'error') {
@@ -5716,6 +5782,9 @@
             async cancelContextBenchmark() {
                 if (!this.ctxBenchBenchId) return;
                 await this._apiJson(`/admin/api/bench/context/${this.ctxBenchBenchId}/cancel`, { method: 'POST', redirectOn401: false });
+                if (typeof window.omlxAnnounce === 'function') {
+                    window.omlxAnnounce(window.t('ctx_bench.progress.cancelled'), 'polite');
+                }
                 // SSE handler will update state when the error event arrives
             },
 
@@ -5966,6 +6035,9 @@
             benchCopyText(text = this.benchBuildText(), key = true) {
                 const onSuccess = () => {
                     this.benchCopied = key;
+                    if (typeof window.omlxAnnounce === 'function') {
+                        window.omlxAnnounce(window.t('bench.results.text_export.copied'), 'polite');
+                    }
                     setTimeout(() => { this.benchCopied = false; }, 2000);
                 };
                 if (navigator.clipboard && window.isSecureContext) {
@@ -6284,6 +6356,9 @@
                     // Connect SSE to current run
                     if (data.current_bench_id) {
                         this.accCurrentBenchId = data.current_bench_id;
+                        if (typeof window.omlxAnnounce === 'function') {
+                            window.omlxAnnounce(window.t('acc_bench.progress.starting'), 'polite');
+                        }
                         this.connectAccSSE(data.current_bench_id);
                     }
                 } catch (err) {
@@ -6344,6 +6419,9 @@
                             case 'done':
                                 this.accProgress = null;
                                 close();
+                                if (typeof window.omlxAnnounce === 'function') {
+                                    window.omlxAnnounce(window.t('acc_bench.progress.completed'), 'polite');
+                                }
                                 // Check for next in queue
                                 this._pollForNextRun();
                                 break;
@@ -6408,6 +6486,9 @@
                 if (this.accEventSource) {
                     this.accEventSource.close();
                     this.accEventSource = null;
+                }
+                if (typeof window.omlxAnnounce === 'function') {
+                    window.omlxAnnounce(window.t('acc_bench.progress.cancelled'), 'polite');
                 }
             },
 
@@ -6537,6 +6618,9 @@
                 const text = this.accBuildText();
                 const onSuccess = () => {
                     this.accCopied = true;
+                    if (typeof window.omlxAnnounce === 'function') {
+                        window.omlxAnnounce(window.t('bench.results.text_export.copied'), 'polite');
+                    }
                     setTimeout(() => { this.accCopied = false; }, 2000);
                 };
                 if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -7020,6 +7104,9 @@
                 if (!text) return;
                 const onSuccess = () => {
                     this.wiredLimitCopied = true;
+                    if (typeof window.omlxAnnounce === 'function') {
+                        window.omlxAnnounce(window.t('cluster.common.copied'), 'polite');
+                    }
                     setTimeout(() => { this.wiredLimitCopied = false; }, 2000);
                 };
                 if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -7394,9 +7481,7 @@
 
             // Theme select
             setTheme(theme) {
-                this.theme = theme;
-                localStorage.setItem(THEME_STORAGE_KEY, this.theme);
-                this.applyTheme();
+                window.omlxCommon.setTheme(this, theme, THEME_STORAGE_KEY);
             },
 
             setEnhancedReadability(enabled) {
@@ -7670,6 +7755,9 @@
                 try {
                     await navigator.clipboard.writeText(this.customThemeJson);
                     this.customThemeJsonCopied = true;
+                    if (typeof window.omlxAnnounce === 'function') {
+                        window.omlxAnnounce(window.t('settings.theme.json.copied'), 'polite');
+                    }
                     clearTimeout(this._customThemeJsonCopiedTimer);
                     this._customThemeJsonCopiedTimer = setTimeout(() => { this.customThemeJsonCopied = false; }, 2000);
                 } catch (error) {
@@ -7775,29 +7863,7 @@
             },
 
             applyTheme() {
-                // Clean up existing listener
-                if (this.systemThemeListener) {
-                    window.matchMedia('(prefers-color-scheme: dark)').removeEventListener('change', this.systemThemeListener);
-                    this.systemThemeListener = null;
-                }
-
-                if (this.theme === 'auto') {
-                    // Detect system theme
-                    const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-                    this.activeTheme = prefersDark ? 'dark' : 'light';
-                    document.documentElement.setAttribute('data-theme', this.activeTheme);
-
-                    // Add listener for system theme changes
-                    this.systemThemeListener = (e) => {
-                        this.activeTheme = e.matches ? 'dark' : 'light';
-                        document.documentElement.setAttribute('data-theme', this.activeTheme);
-                    };
-                    window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', this.systemThemeListener);
-                } else {
-                    // Use explicit theme
-                    this.activeTheme = this.theme;
-                    document.documentElement.setAttribute('data-theme', this.activeTheme);
-                }
+                window.omlxCommon.applyTheme(this);
             },
 
             // =================================================================
@@ -7911,6 +7977,7 @@
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({
                             repo_id: repoId,
+                            hf_token: this.hfToken.trim(),
                             files,
                         }),
                         signal: controller.signal,
@@ -8565,21 +8632,24 @@
                 setTimeout(() => { this[field] = ''; }, 5000);
             },
 
-            async _fetchHubJson(url, { timeoutMs = 20000, errorField = 'hfError', fallbackErrorKey, timeoutKey, connectKey, onError } = {}) {
+            async _fetchHubJson(url, { timeoutMs = 20000, errorField = 'hfError', fallbackErrorKey, timeoutKey, connectKey, headers, onError } = {}) {
                 const controller = new AbortController();
                 const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
                 const report = onError || ((msg) => this.setTimedError(errorField, msg));
                 try {
-                    const response = await fetch(url, { signal: controller.signal });
+                    const response = await fetch(url, {
+                        signal: controller.signal,
+                        ...(headers ? { headers } : {}),
+                    });
                     if (response.ok) return await response.json();
                     if (response.status === 401) {
                         window.location.href = '/admin';
                         return null;
                     }
                     const data = await response.json().catch(() => ({}));
-                    report(data.detail || window.t(fallbackErrorKey));
+                    report(data.detail || window.t(fallbackErrorKey), response.status);
                 } catch (err) {
-                    report(err.name === 'AbortError' ? window.t(timeoutKey) : window.t(connectKey));
+                    report(err.name === 'AbortError' ? window.t(timeoutKey) : window.t(connectKey), 0);
                     console.error(`Request failed (${url}):`, err);
                 } finally {
                     clearTimeout(timeoutId);
@@ -9078,7 +9148,14 @@
                 this.hfModelDetail = null;
                 this.hfDetailTab = tab;
                 this.hfSelectedFiles = {};
-                const unavailable = (message) => {
+                const unavailable = (message, status) => {
+                    if (status === 403) {
+                        this.hfDetailTab = 'files';
+                        this.hfModelDetail = { repo_id: repoId, files: [], tags: [], layout: 'other',
+                                               downloads: 0, likes: 0, download_all_size: 0,
+                                               unavailable: message, gated: true };
+                        return;
+                    }
                     if (tab !== 'files') {
                         this.setTimedError('hfError', message);
                         return;
@@ -9089,11 +9166,13 @@
                 };
                 try {
                     const params = new URLSearchParams({ repo_id: repoId });
+                    const token = this.hfToken.trim();
                     const data = await this._fetchHubJson(`/admin/api/hf/model-info?${params}`, {
                         timeoutMs: 15000,
                         fallbackErrorKey: 'js.error.fetch_model_info_failed',
                         timeoutKey: 'js.error.hf_timeout',
                         connectKey: 'js.error.hf_connect_failed',
+                        headers: token ? { 'x-hf-token': token } : undefined,
                         onError: unavailable,
                     });
                     if (data) {
@@ -9105,9 +9184,21 @@
                 }
             },
 
+            async retryGatedModelDetail() {
+                const repoId = this.hfModelDetail?.repo_id;
+                const token = this.hfToken.trim();
+                if (!repoId || !token) return;
+                await this.openModelDetail(repoId, 'files');
+                if (this.hfModelDetail && !this.hfModelDetail.gated && !this.hfModelDetail.unavailable && this.hfSaveTokenToSettings) {
+                    await this.saveHfToken(token);
+                    this.hfSaveTokenToSettings = false;
+                }
+            },
+
             closeModelDetail() {
                 this.hfModelDetail = null;
                 this.hfModelDetailLoading = false;
+                this.hfSaveTokenToSettings = false;
                 this.msModelDetail = null;
                 this.msModelDetailLoading = false;
             },
