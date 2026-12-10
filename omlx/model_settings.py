@@ -16,6 +16,7 @@ from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
+from .exceptions import InvalidRequestError
 from .model_profiles import (
     MODEL_SPECIFIC_PROFILE_FIELDS,
     RENAMED_FIELDS,
@@ -25,8 +26,8 @@ from .model_profiles import (
     normalize_turboquant_kv_bits,
     rename_legacy_fields,
     slugify_profile_api_name,
-    validate_profile_name,
     utcnow,
+    validate_profile_name,
 )
 
 logger = logging.getLogger(__name__)
@@ -2167,6 +2168,11 @@ def merge_chat_template_request_kwargs(
             merged["preserve_thinking"] = settings.preserve_thinking
 
     if request_ct_kwargs:
+        if "chat_template" in request_ct_kwargs:
+            raise InvalidRequestError(
+                "Overriding 'chat_template' via chat_template_kwargs is not allowed.",
+                field="chat_template_kwargs",
+            )
         for key, value in request_ct_kwargs.items():
             if key not in forced_keys:
                 merged[key] = value

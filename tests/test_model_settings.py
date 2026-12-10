@@ -763,6 +763,37 @@ class TestModelSettingsManager:
 
         assert merged == {"enable_thinking": True, "custom_flag": "request"}
 
+    @pytest.mark.parametrize("forced", [[], ["chat_template"]])
+    @pytest.mark.parametrize("template_value", ["{{ messages }}", "", None])
+    def test_merge_chat_template_request_kwargs_rejects_chat_template_override(
+        self, forced, template_value
+    ):
+        """Request-level chat_template overrides are always rejected with HTTP 400."""
+        from omlx.exceptions import InvalidRequestError
+        from omlx.model_settings import (
+            merge_chat_template_kwargs,
+            merge_chat_template_request_kwargs,
+        )
+
+        settings = ModelSettings(
+            chat_template_kwargs={"enable_thinking": True},
+            forced_ct_kwargs=forced,
+        )
+
+        with pytest.raises(InvalidRequestError) as exc_info:
+            merge_chat_template_request_kwargs(
+                settings,
+                {"chat_template": template_value, "enable_thinking": False},
+            )
+        assert exc_info.value.field == "chat_template_kwargs"
+
+        with pytest.raises(InvalidRequestError) as exc_info2:
+            merge_chat_template_kwargs(
+                None,
+                {"chat_template": template_value},
+            )
+        assert exc_info2.value.field == "chat_template_kwargs"
+
     @pytest.mark.parametrize("budget", [None, 0, 1])
     @pytest.mark.parametrize("enabled", [None, True, False])
     def test_budget_respects_explicit_thinking_mode(self, budget, enabled):
