@@ -56,6 +56,13 @@ oQh is a variant of oQe for the Qwen3.5, Qwen3.6 and Qwen3.8 dense and MoE model
 
 oQh is an oMLX format. It needs the oQh kernels, which `make install`, `make dev` and the app build include. mlx-lm, mlx-vlm and other MLX apps cannot load it, and Splash, A8 prefill and ANE prefill do not run it. The Prefill Accelerator runs oQh models on Mac helpers and on CUDA helpers that list the model's family as oQh capable (Qwen3.5 / 3.6 / 3.8 dense, Qwen3.8 Flash-Next, GLM-5.3 and DeepSeek V4.1). In a cluster, GLM-5.3 and DeepSeek V4.1 oQh models run tensor parallel on up to two nodes; other oQh models do not run tensor parallel. MoE expert offload streams the oQh routed experts of DeepSeek V4.1: it reads each projection's row scales and the shared rotation signs from the checkpoint and runs the same kernels as a resident model.
 
+### GoMLX oQh v1 scope and SymBlock-primary policy
+
+GoMLX keeps **SymBlock** (`omlx/sym_block_int.py` and `omlx/custom_kernels/quant_matmul/`) as its primary quantization stack and supports **oQh format version 1 (`FORMAT_VERSION = 1`) only**. Upstream `jundot/omlx` oQh v2 trellis commits (`d9ee525c`, `1179a5a5`, `337b3d96`, `2797855e`, `58f6304d`) and `omlx/custom_kernels/trellis/` are intentionally excluded from GoMLX.
+
+- **Loading upstream oQh v2 checkpoints:** GoMLX fails fast during config validation in `omlx/oqh/loading.py` (`require_native`) with a `ValueError` explaining that GoMLX supports oQh v1 only and uses GoMLX SymBlock as its primary quantization stack.
+- **Syncing upstream fixes:** Maintainers syncing from `jundot/omlx` should cherry-pick non-trellis commits onto GoMLX `main`, skip the five excluded oQh v2 commits above, and verify with `python -m pytest tests/test_oqh.py`.
+
 How it differs from oQe:
 
 - Affine quantization stores a scale and an offset for every group of 64 weights, about 0.5 bits per weight. oQh rotates the input of each decoder linear layer with a signed Walsh-Hadamard transform and stores the weights in that rotated basis as integer codes with one scale per output row.
