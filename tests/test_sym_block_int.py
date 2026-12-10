@@ -1888,3 +1888,312 @@ def test_v4_sqnr_hierarchy_w2n_w2v8_w25v4_w3n_w3v4_w4n_w5n():
     assert sqnrs[23] > sqnrs[25] + 2.5
     assert sqnrs[5] > sqnrs[14] + 5.0
     assert sqnrs[6] > sqnrs[5] + 4.0
+
+
+def test_sharded_safetensors_writer_single_empty_and_multishard(tmp_path):
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    empty_writer = sbi._ShardedSafetensorsWriter(empty_dir, max_shard_bytes=1024)
+    empty_writer.flush(force_single=False)
+    empty_writer.finalize()
+    assert list(empty_dir.iterdir()) == []
+
+    single_dir = tmp_path / "single"
+    single_dir.mkdir()
+    a = mx.arange(16, dtype=mx.float32)
+    b = mx.ones((4, 4), dtype=mx.float16)
+    single_writer = sbi._ShardedSafetensorsWriter(single_dir, max_shard_bytes=10_000)
+    single_writer.emit("a.weight", a)
+    single_writer.emit("b.weight", b)
+    single_writer.finalize()
+    assert (single_dir / "model.safetensors").exists()
+    assert not (single_dir / "model.safetensors.index.json").exists()
+    loaded_single = mx.load(str(single_dir / "model.safetensors"))
+    assert set(loaded_single.keys()) == {"a.weight", "b.weight"}
+    assert bool(mx.array_equal(loaded_single["a.weight"], a).item())
+    assert bool(mx.array_equal(loaded_single["b.weight"], b).item())
+
+    flushed_single_dir = tmp_path / "flushed_single"
+    flushed_single_dir.mkdir()
+    flushed_writer = sbi._ShardedSafetensorsWriter(
+        flushed_single_dir, max_shard_bytes=10_000
+    )
+    flushed_writer.emit("a.weight", a)
+    flushed_writer.flush(force_single=False)
+    flushed_writer.finalize()
+    assert (flushed_single_dir / "model.safetensors").exists()
+    assert not (flushed_single_dir / "model.safetensors.index.json").exists()
+    assert list(flushed_single_dir.glob("*.tmp.safetensors")) == []
+
+    multi_dir = tmp_path / "multi"
+    multi_dir.mkdir()
+    t0 = mx.arange(32, dtype=mx.float32)  # 128 bytes
+    t1 = mx.arange(32, 64, dtype=mx.float32)  # 128 bytes
+    t2 = mx.arange(64, 96, dtype=mx.float32)  # 128 bytes
+    multi_writer = sbi._ShardedSafetensorsWriter(multi_dir, max_shard_bytes=150)
+    multi_writer.emit("t0.weight", t0)
+    multi_writer.emit("t1.weight", t1)
+    multi_writer.emit("t2.weight", t2)
+    multi_writer.finalize()
+
+    assert not (multi_dir / "model.safetensors").exists()
+    assert list(multi_dir.glob("*.tmp.safetensors")) == []
+    index = json.loads((multi_dir / "model.safetensors.index.json").read_text())
+    assert index["metadata"]["total_size"] == t0.nbytes + t1.nbytes + t2.nbytes
+    assert index["weight_map"] == {
+        "t0.weight": "model-00001-of-00003.safetensors",
+        "t1.weight": "model-00002-of-00003.safetensors",
+        "t2.weight": "model-00003-of-00003.safetensors",
+    }
+    for key, expected in (("t0.weight", t0), ("t1.weight", t1), ("t2.weight", t2)):
+        shard_path = multi_dir / index["weight_map"][key]
+        assert shard_path.exists()
+        got = mx.load(str(shard_path))[key]
+        assert bool(mx.array_equal(got, expected).item())
+
+
+def test_refit_block_scales_full_h_3d_parity_and_finite_guards():
+    mx.random.seed(11)
+    batch_e, n_out, k_in = 3, 6, 256
+    n_groups = k_in // sbi.SYM_GROUP_SIZE
+    w3 = mx.random.normal((batch_e, n_out, k_in)).astype(mx.float32) * 0.2
+    q3 = mx.clip(
+        mx.round(mx.random.normal((batch_e, n_out, k_in)) * 2.0), -7.0, 7.0
+    ).astype(mx.float32)
+    cur_s3 = mx.full((batch_e, n_out, n_groups), 0.05, dtype=mx.float32)
+    a_mat = mx.random.normal((batch_e, k_in, k_in)).astype(mx.float32) * 0.05
+    h3 = (
+        mx.matmul(mx.swapaxes(a_mat, -1, -2), a_mat)
+        + mx.eye(k_in, dtype=mx.float32)[None]
+    )
+    rhs3 = mx.random.normal((batch_e, n_out, k_in)).astype(mx.float32) * 0.02
+    mx.eval(w3, q3, cur_s3, h3, rhs3)
+
+    for rhs_arg in (None, rhs3):
+        got_3d = sbi._refit_block_scales_full_h(
+            w3, q3, cur_s3, h3, mx.float16, rhs=rhs_arg
+        )
+        expected_2d = mx.stack(
+            [
+                sbi._refit_block_scales_full_h(
+                    w3[e],
+                    q3[e],
+                    cur_s3[e],
+                    h3[e],
+                    mx.float16,
+                    rhs=(None if rhs_arg is None else rhs_arg[e]),
+                )
+                for e in range(batch_e)
+            ],
+            axis=0,
+        )
+        mx.eval(got_3d, expected_2d)
+        assert got_3d.shape == (batch_e, n_out, n_groups)
+        np.testing.assert_allclose(
+            np.array(got_3d), np.array(expected_2d), rtol=1e-5, atol=1e-5
+        )
+
+    bad_rhs_2d = mx.full((n_out, k_in), float("nan"), dtype=mx.float32)
+    guarded_2d = sbi._refit_block_scales_full_h(
+        w3[0], q3[0], cur_s3[0], h3[0], mx.float16, rhs=bad_rhs_2d
+    )
+    mx.eval(guarded_2d)
+    assert bool(mx.all(mx.isfinite(guarded_2d)).item())
+    np.testing.assert_array_equal(np.array(guarded_2d), np.array(cur_s3[0]))
+
+    bad_rhs_3d = mx.concatenate(
+        [
+            mx.full((1, n_out, k_in), float("inf"), dtype=mx.float32),
+            mx.full((1, n_out, k_in), float("nan"), dtype=mx.float32),
+            rhs3[2:3],
+        ],
+        axis=0,
+    )
+    guarded_3d = sbi._refit_block_scales_full_h(
+        w3, q3, cur_s3, h3, mx.float16, rhs=bad_rhs_3d
+    )
+    ref_expert2 = sbi._refit_block_scales_full_h(
+        w3[2], q3[2], cur_s3[2], h3[2], mx.float16, rhs=rhs3[2]
+    )
+    mx.eval(guarded_3d, ref_expert2)
+    assert bool(mx.all(mx.isfinite(guarded_3d)).item())
+    np.testing.assert_array_equal(np.array(guarded_3d[0]), np.array(cur_s3[0]))
+    np.testing.assert_array_equal(np.array(guarded_3d[1]), np.array(cur_s3[1]))
+    np.testing.assert_allclose(
+        np.array(guarded_3d[2]), np.array(ref_expert2), rtol=1e-5, atol=1e-5
+    )
+
+
+def test_prepare_expert_batch_gram_parity():
+    from omlx import _sym_streaming
+
+    mx.random.seed(19)
+    n_experts, n_out, k_in = 3, 4, 256
+    n_groups = k_in // sbi.SYM_GROUP_SIZE
+    w_all = mx.random.normal((n_experts, n_out, k_in)).astype(mx.float16) * 0.1
+    base = mx.random.normal((k_in, k_in)).astype(mx.float32) * 0.05
+    h_sh = base.T @ base + mx.eye(k_in, dtype=mx.float32)
+    h_qq_list = [h_sh * (1.0 + 0.2 * e) for e in range(n_experts)]
+    h_qb_list = [
+        h_sh * (1.0 + 0.1 * e) + 0.01 * mx.eye(k_in, dtype=mx.float32)
+        for e in range(n_experts)
+    ]
+    counts_list = [0, 32, 128]
+    prior_n = 64.0
+    shrink = 1.0
+
+    wf_no_had, h_no_had, rhs_zero, h_diag_no_had = (
+        _sym_streaming._prepare_expert_batch_gram(
+            w_all,
+            0,
+            n_experts,
+            h_qq_list,
+            h_qb_list,
+            counts_list,
+            h_sh,
+            hadamard=False,
+            alpha=0.0,
+            shrink=shrink,
+            prior_n=prior_n,
+        )
+    )
+    mx.eval(wf_no_had, h_no_had, h_diag_no_had)
+    assert rhs_zero is None
+    assert wf_no_had.shape == (n_experts, n_out, n_groups, sbi.SYM_GROUP_SIZE)
+    assert h_no_had.shape == (n_experts, k_in, k_in)
+    assert h_diag_no_had.shape == (n_experts, 1, n_groups, sbi.SYM_GROUP_SIZE)
+    np.testing.assert_allclose(
+        np.array(wf_no_had.reshape(n_experts, n_out, k_in)),
+        np.array(w_all.astype(mx.float32)),
+        rtol=1e-6,
+        atol=1e-6,
+    )
+
+    alpha = 0.5
+    wf_had, h_had, rhs_had, h_diag_had = _sym_streaming._prepare_expert_batch_gram(
+        w_all,
+        0,
+        n_experts,
+        h_qq_list,
+        h_qb_list,
+        counts_list,
+        h_sh,
+        hadamard=True,
+        alpha=alpha,
+        shrink=shrink,
+        prior_n=prior_n,
+    )
+    assert rhs_had is not None
+    mx.eval(wf_had, h_had, rhs_had, h_diag_had)
+
+    expected_wf = mx.hadamard_transform(
+        w_all.astype(mx.float32).reshape(
+            n_experts * n_out, n_groups, sbi.SYM_GROUP_SIZE
+        )
+    ).reshape(n_experts, n_out, n_groups, sbi.SYM_GROUP_SIZE)
+    np.testing.assert_allclose(
+        np.array(wf_had), np.array(expected_wf), rtol=1e-5, atol=1e-5
+    )
+
+    exp_h0 = sbi._shrink_sym_gram(h_sh, shrink)[0]
+    np.testing.assert_allclose(
+        np.array(h_had[0]), np.array(exp_h0), rtol=1e-5, atol=1e-5
+    )
+    np.testing.assert_array_equal(
+        np.array(rhs_had[0]), np.zeros((n_out, k_in), dtype=np.float32)
+    )
+
+    raw_qq1 = (h_qq_list[1] + prior_n * h_sh) / (32.0 + prior_n)
+    raw_qb1 = (h_qb_list[1] + prior_n * h_sh) / (32.0 + prior_n)
+    exp_h1 = sbi._shrink_sym_gram(raw_qq1, shrink)[0]
+    exp_rhs1 = alpha * (expected_wf[1].reshape(n_out, k_in) @ (raw_qb1.T - raw_qq1))
+    mx.eval(exp_h1, exp_rhs1)
+    np.testing.assert_allclose(
+        np.array(h_had[1]), np.array(exp_h1), rtol=1e-5, atol=1e-5
+    )
+    np.testing.assert_allclose(
+        np.array(rhs_had[1]), np.array(exp_rhs1), rtol=1e-5, atol=1e-5
+    )
+
+
+def test_streaming_cross_shard_deferred_scales_first_and_multishard_output(tmp_path):
+    mx.random.seed(123)
+    w_src = mx.random.normal((128, 256)).astype(mx.float16) * 0.05
+    w_q, w_s, w_b = mx.quantize(w_src, group_size=64, bits=4, mode="affine")
+    w_lm = mx.random.normal((128, 256)).astype(mx.float16) * 0.05
+    mx.eval(w_q, w_s, w_b, w_lm)
+
+    cfg = {
+        "model_type": "tiny_lm",
+        "num_hidden_layers": 1,
+        "hidden_size": 256,
+        "quantization": {"group_size": 64, "bits": 4, "mode": "affine"},
+    }
+
+    src_single = tmp_path / "src_single"
+    src_single.mkdir()
+    (src_single / "config.json").write_text(json.dumps(cfg))
+    _write_ordered_safetensors(
+        src_single / "model.safetensors",
+        [
+            ("layers.0.self_attn.q_proj.weight", w_q),
+            ("layers.0.self_attn.q_proj.scales", w_s),
+            ("layers.0.self_attn.q_proj.biases", w_b),
+            ("lm_head.weight", w_lm),
+        ],
+    )
+    out_single = tmp_path / "out_single"
+    qcfg_single = quantize_checkpoint_streaming(
+        src_single, out_single, preset="w6s", include_quantized=True, mse_clip=False
+    )
+    single_weights = mx.load(str(out_single / "model.safetensors"))
+
+    src_cross = tmp_path / "src_cross_scales_first"
+    src_cross.mkdir()
+    (src_cross / "config.json").write_text(json.dumps(cfg))
+    _write_ordered_safetensors(
+        src_cross / "model-00001-of-00003.safetensors",
+        [("layers.0.self_attn.q_proj.scales", w_s)],
+    )
+    _write_ordered_safetensors(
+        src_cross / "model-00002-of-00003.safetensors",
+        [("layers.0.self_attn.q_proj.biases", w_b)],
+    )
+    _write_ordered_safetensors(
+        src_cross / "model-00003-of-00003.safetensors",
+        [("layers.0.self_attn.q_proj.weight", w_q), ("lm_head.weight", w_lm)],
+    )
+    (src_cross / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "metadata": {},
+                "weight_map": {
+                    "layers.0.self_attn.q_proj.scales": "model-00001-of-00003.safetensors",
+                    "layers.0.self_attn.q_proj.biases": "model-00002-of-00003.safetensors",
+                    "layers.0.self_attn.q_proj.weight": "model-00003-of-00003.safetensors",
+                    "lm_head.weight": "model-00003-of-00003.safetensors",
+                },
+            }
+        )
+    )
+
+    out_multi = tmp_path / "out_multi"
+    qcfg_multi = quantize_checkpoint_streaming(
+        src_cross,
+        out_multi,
+        preset="w6s",
+        include_quantized=True,
+        mse_clip=False,
+        max_shard_bytes=16_384,
+    )
+    assert qcfg_multi == qcfg_single
+    assert (out_multi / "model.safetensors.index.json").exists()
+    assert not (out_multi / "model.safetensors").exists()
+
+    index = json.loads((out_multi / "model.safetensors.index.json").read_text())
+    assert set(index["weight_map"].keys()) == set(single_weights.keys())
+    reloaded: dict[str, mx.array] = {}
+    for shard_name in sorted(set(index["weight_map"].values())):
+        reloaded.update(mx.load(str(out_multi / shard_name)))
+    for k, expected in single_weights.items():
+        assert bool(mx.array_equal(reloaded[k], expected).item())

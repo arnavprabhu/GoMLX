@@ -596,28 +596,28 @@ def _refit_block_scales_full_h(
     *,
     rhs: mx.array | None = None,
 ) -> mx.array:
-    G = int(cur_s.shape[1])
+    n_groups = int(cur_s.shape[-1])
     B = SYM_GROUP_SIZE
     err2 = w2 - q_cur * mx.repeat(cur_s, B, axis=-1)
-    grad = err2 @ H0
+    grad = mx.matmul(err2, H0)
     if rhs is not None:
         grad = grad + rhs
     new_s_cols: list[mx.array] = []
-    for g in range(G):
+    for g in range(n_groups):
         c0, c1 = g * B, (g + 1) * B
-        qg = q_cur[:, c0:c1]
-        Hgg = H0[c0:c1, c0:c1]
-        den = mx.sum((qg @ Hgg) * qg, axis=-1)
-        num = mx.sum(grad[:, c0:c1] * qg, axis=-1)
+        qg = q_cur[..., c0:c1]
+        h_gg = H0[..., c0:c1, c0:c1]
+        den = mx.sum(mx.matmul(qg, h_gg) * qg, axis=-1)
+        num = mx.sum(grad[..., c0:c1] * qg, axis=-1)
         ds = mx.where(den > 1e-12, num / mx.maximum(den, 1e-12), 0.0)
-        sg = cur_s[:, g]
+        sg = cur_s[..., g]
         s_cand = mx.maximum(sg + ds, 0.0).astype(scale_dtype).astype(mx.float32)
         eff_ds = s_cand - sg
         d_obj = eff_ds * (eff_ds * den - 2.0 * num)
         accept = mx.isfinite(s_cand) & mx.isfinite(d_obj) & (d_obj < 0.0)
         eff_ds = mx.where(accept, eff_ds, 0.0)
         new_s_cols.append(sg + eff_ds)
-        grad = grad - (eff_ds[:, None] * qg) @ H0[c0:c1, :]
+        grad = grad - mx.matmul(eff_ds[..., None] * qg, H0[..., c0:c1, :])
         if g % 16 == 15:
             mx.eval(grad, new_s_cols)
     out = mx.stack(new_s_cols, axis=-1)
@@ -2726,6 +2726,102 @@ def _plan_streaming_tensors(
     return plans
 
 
+def _load_streaming_plan(
+    src_path: Path,
+    *,
+    preset: str,
+    include_quantized: bool,
+    quantize_experts: bool,
+    preserve_mtp: bool,
+) -> tuple[
+    dict[str, Any],
+    list[Path],
+    dict[str, tuple[Path, str, list[int]]],
+    dict[str, dict[str, Any]],
+]:
+    config = json.loads((src_path / "config.json").read_text())
+    shards, headers = _read_safetensors_headers(src_path)
+    if not headers:
+        raise ValueError(f"No safetensors weights found in {src_path}")
+    plans = _plan_streaming_tensors(
+        config,
+        headers,
+        preset=preset,
+        include_quantized=include_quantized,
+        quantize_experts=quantize_experts,
+        preserve_mtp=preserve_mtp,
+    )
+    return config, shards, headers, plans
+
+
+class _ShardedSafetensorsWriter:
+    def __init__(self, out_path: Path, max_shard_bytes: int) -> None:
+        self.out_path = out_path
+        self.max_shard_bytes = max_shard_bytes
+        self.out_shards: list[str] = []
+        self._cur_shard: dict[str, mx.array] = {}
+        self._cur_bytes = 0
+        self.weight_map: dict[str, str] = {}
+        self.total_size = 0
+
+    def flush(self, force_single: bool = False) -> None:
+        if not self._cur_shard:
+            return
+        idx = len(self.out_shards) + 1
+        fname = (
+            "model.safetensors"
+            if (force_single and idx == 1)
+            else f"model-{idx:05d}.tmp.safetensors"
+        )
+        mx.eval(*self._cur_shard.values())
+        mx.save_safetensors(str(self.out_path / fname), self._cur_shard)
+        self.out_shards.append(fname)
+        for k, arr in self._cur_shard.items():
+            self.weight_map[k] = fname
+            self.total_size += arr.nbytes
+        self._cur_shard = {}
+        self._cur_bytes = 0
+        mx.clear_cache()
+
+    def emit(self, key: str, arr: mx.array) -> None:
+        if self._cur_bytes > 0 and self._cur_bytes + arr.nbytes > self.max_shard_bytes:
+            self.flush(force_single=False)
+        self._cur_shard[key] = arr
+        self._cur_bytes += arr.nbytes
+
+    def finalize(self) -> None:
+        self.flush(force_single=(len(self.out_shards) == 0))
+        if len(self.out_shards) == 1 and self.out_shards[0] != "model.safetensors":
+            tmp_name = self.out_shards[0]
+            (self.out_path / tmp_name).rename(self.out_path / "model.safetensors")
+            self.out_shards[0] = "model.safetensors"
+            for k in self.weight_map:
+                self.weight_map[k] = "model.safetensors"
+            return
+        if len(self.out_shards) > 1:
+            final_map: dict[str, str] = {}
+            rename_map: dict[str, str] = {}
+            for idx, tmp_name in enumerate(self.out_shards, start=1):
+                final_name = (
+                    f"model-{idx:05d}-of-{len(self.out_shards):05d}.safetensors"
+                )
+                (self.out_path / tmp_name).rename(self.out_path / final_name)
+                rename_map[tmp_name] = final_name
+            for k, tmp_name in self.weight_map.items():
+                final_map[k] = rename_map[tmp_name]
+            self.weight_map = final_map
+            (self.out_path / "model.safetensors.index.json").write_text(
+                json.dumps(
+                    {
+                        "metadata": {"total_size": self.total_size},
+                        "weight_map": final_map,
+                    },
+                    indent=2,
+                )
+                + "\n"
+            )
+
+
 def estimate_sym_block_int(
     model_path: str | Path,
     preset: str = "w6s",
@@ -2737,13 +2833,8 @@ def estimate_sym_block_int(
 ) -> dict[str, Any]:
     """Estimate output size and effective BPW from safetensors headers without loading weights."""
     src_path = Path(model_path)
-    config = json.loads((src_path / "config.json").read_text())
-    shards, headers = _read_safetensors_headers(src_path)
-    if not headers:
-        raise ValueError(f"No safetensors weights found in {src_path}")
-    plans = _plan_streaming_tensors(
-        config,
-        headers,
+    config, shards, headers, plans = _load_streaming_plan(
+        src_path,
         preset=preset,
         include_quantized=include_quantized,
         quantize_experts=quantize_experts,
@@ -3858,20 +3949,14 @@ def quantize_checkpoint_streaming(
 
     src_path = Path(src_dir)
     out_path = Path(out_dir)
-    config = json.loads((src_path / "config.json").read_text())
-    has_src_mlx_quant = isinstance(config.get("quantization"), dict)
-    shards, headers = _read_safetensors_headers(src_path)
-    if not headers:
-        raise ValueError(f"No safetensors weights found in {src_path}")
-
-    plans = _plan_streaming_tensors(
-        config,
-        headers,
+    config, shards, headers, plans = _load_streaming_plan(
+        src_path,
         preset=preset,
         include_quantized=include_quantized,
         quantize_experts=quantize_experts,
         preserve_mtp=preserve_mtp,
     )
+    has_src_mlx_quant = isinstance(config.get("quantization"), dict)
     _copy_non_weight_files(src_path, out_path)
 
     layer_specs: dict[str, dict[str, Any]] = {}
@@ -3897,42 +3982,31 @@ def quantize_checkpoint_streaming(
 
     total_keys = max(1, len(headers))
     processed = 0
-    out_shards: list[str] = []
-    cur_shard: dict[str, mx.array] = {}
-    cur_bytes = 0
-    weight_map: dict[str, str] = {}
-    total_size = 0
-
-    def _flush_shard(force_single: bool = False) -> None:
-        nonlocal cur_shard, cur_bytes, total_size
-        if not cur_shard:
-            return
-        idx = len(out_shards) + 1
-        fname = (
-            "model.safetensors"
-            if (force_single and idx == 1)
-            else f"model-{idx:05d}.tmp.safetensors"
-        )
-        mx.eval(*cur_shard.values())
-        mx.save_safetensors(str(out_path / fname), cur_shard)
-        out_shards.append(fname)
-        for k, arr in cur_shard.items():
-            weight_map[k] = fname
-            total_size += arr.nbytes
-        cur_shard = {}
-        cur_bytes = 0
-        mx.clear_cache()
-
-    def _add_tensor(key: str, arr: mx.array) -> None:
-        nonlocal cur_bytes
-        if cur_bytes > 0 and cur_bytes + arr.nbytes > max_shard_bytes:
-            _flush_shard(force_single=False)
-        cur_shard[key] = arr
-        cur_bytes += arr.nbytes
+    writer = _ShardedSafetensorsWriter(out_path, max_shard_bytes)
 
     converted_set = set(plans.keys())
     deferred_mlx: dict[str, dict[str, mx.array]] = {}
     packed_mlx: set[str] = set()
+
+    def _try_pack_deferred_mlx(pfx: str) -> None:
+        buf = deferred_mlx[pfx]
+        if "weight" not in buf or "scales" not in buf:
+            return
+        spec = plans[pfx]
+        if (
+            spec["src_mode"] != "affine"
+            or "biases" in buf
+            or f"{pfx}.biases" not in headers
+        ):
+            _pack_mlx_deferred(
+                pfx,
+                spec,
+                deferred_mlx.pop(pfx),
+                hadamard,
+                mse_clip,
+                writer.emit,
+            )
+            packed_mlx.add(pfx)
 
     for shard in shards:
         shard_data = mx.load(str(shard))
@@ -3955,22 +4029,7 @@ def quantize_checkpoint_streaming(
                     if pfx in packed_mlx:
                         continue
                     deferred_mlx.setdefault(pfx, {})[suffix] = shard_data[key]
-                    if "weight" in deferred_mlx[pfx] and "scales" in deferred_mlx[pfx]:
-                        spec = plans[pfx]
-                        if (
-                            spec["src_mode"] != "affine"
-                            or "biases" in deferred_mlx[pfx]
-                            or f"{pfx}.biases" not in headers
-                        ):
-                            _pack_mlx_deferred(
-                                pfx,
-                                spec,
-                                deferred_mlx.pop(pfx),
-                                hadamard,
-                                mse_clip,
-                                _add_tensor,
-                            )
-                            packed_mlx.add(pfx)
+                    _try_pack_deferred_mlx(pfx)
                     continue
 
             if key.endswith(".weight"):
@@ -3986,55 +4045,25 @@ def quantize_checkpoint_streaming(
                             buf["scales"] = shard_data[f"{pfx}.scales"]
                         if f"{pfx}.biases" in shard_data:
                             buf["biases"] = shard_data[f"{pfx}.biases"]
-                        if "scales" in buf and (
-                            spec["src_mode"] != "affine"
-                            or "biases" in buf
-                            or f"{pfx}.biases" not in headers
-                        ):
-                            _pack_mlx_deferred(
-                                pfx,
-                                spec,
-                                deferred_mlx.pop(pfx),
-                                hadamard,
-                                mse_clip,
-                                _add_tensor,
-                            )
-                            packed_mlx.add(pfx)
+                        _try_pack_deferred_mlx(pfx)
                     else:
                         w = shard_data[key]
                         dt = mx.float16 if spec["dtype"] == "float16" else mx.bfloat16
                         _pack_float_tensor(
-                            pfx, w.astype(dt), spec, hadamard, mse_clip, _add_tensor
+                            pfx, w.astype(dt), spec, hadamard, mse_clip, writer.emit
                         )
                     continue
 
-            _add_tensor(key, shard_data[key])
+            writer.emit(key, shard_data[key])
         del shard_data
         mx.clear_cache()
 
     for pfx, buf in list(deferred_mlx.items()):
-        _pack_mlx_deferred(pfx, plans[pfx], buf, hadamard, mse_clip, _add_tensor)
+        _pack_mlx_deferred(pfx, plans[pfx], buf, hadamard, mse_clip, writer.emit)
 
     if progress_cb is not None:
         progress_cb("saving", 95.0, "Finalizing checkpoint shards...")
-    _flush_shard(force_single=(len(out_shards) == 0))
-
-    if len(out_shards) > 1:
-        final_map: dict[str, str] = {}
-        rename_map: dict[str, str] = {}
-        for idx, tmp_name in enumerate(out_shards, start=1):
-            final_name = f"model-{idx:05d}-of-{len(out_shards):05d}.safetensors"
-            (out_path / tmp_name).rename(out_path / final_name)
-            rename_map[tmp_name] = final_name
-        for k, tmp_name in weight_map.items():
-            final_map[k] = rename_map[tmp_name]
-        (out_path / "model.safetensors.index.json").write_text(
-            json.dumps(
-                {"metadata": {"total_size": total_size}, "weight_map": final_map},
-                indent=2,
-            )
-            + "\n"
-        )
+    writer.finalize()
 
     preserve_mlx = has_src_mlx_quant and (
         preset in _DENSE_ONLY_PRESETS or include_quantized
