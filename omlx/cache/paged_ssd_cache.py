@@ -1615,9 +1615,11 @@ class GDNCheckpointIndex:
             self._lru[key] = metadata.last_access
 
     def get_lru_entries(self, count: int) -> list[GDNCheckpointMetadata]:
+        if count <= 0:
+            return []
         with self._lock:
             result = []
-            for key in list(self._lru)[:count]:
+            for key in itertools.islice(self._lru, count):
                 metadata = self._index.get(key)
                 if metadata is not None:
                     result.append(metadata)

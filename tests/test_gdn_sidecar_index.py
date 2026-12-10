@@ -4,11 +4,15 @@
 import hashlib
 import json
 import os
+import threading
 import time
+from collections import OrderedDict
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
+from omlx.cache import paged_ssd_cache
 from omlx.cache.paged_ssd_cache import (
     _READABLE_CACHE_FORMAT_VERSIONS,
     PagedSSDBlockMetadata,
@@ -626,3 +630,149 @@ def test_sidecar_signature_canonicalizes_wrapper_class_names(tmp_path):
         assert manager.has_gdn_checkpoint(b"source", cold_signature)
     finally:
         manager.close()
+
+
+def _make_gdn_metadata(
+    source_hash: bytes,
+    *,
+    signature_digest: str = "sig-v1",
+    last_access: float = 1.0,
+    file_size: int = 16,
+) -> paged_ssd_cache.GDNCheckpointMetadata:
+    return paged_ssd_cache.GDNCheckpointMetadata(
+        source_block_hash=source_hash,
+        cache_signature_digest=signature_digest,
+        file_path=Path(f"/tmp/{signature_digest}_{source_hash.hex()}.safetensors"),
+        file_size=file_size,
+        token_count=2048,
+        model_name="model",
+        block_size=2048,
+        created_at=last_access,
+        last_access=last_access,
+    )
+
+
+def test_gdn_checkpoint_index_get_lru_entries_order_and_bounds():
+    index = paged_ssd_cache.GDNCheckpointIndex(max_size_bytes=1024)
+
+    assert index.get_lru_entries(-5) == []
+    assert index.get_lru_entries(0) == []
+    assert index.get_lru_entries(1) == []
+    assert index.get_lru_entries(10) == []
+
+    meta_a = _make_gdn_metadata(b"a", last_access=10.0)
+    meta_b = _make_gdn_metadata(b"b", last_access=20.0)
+    meta_c = _make_gdn_metadata(b"c", last_access=30.0)
+    index.add(meta_a)
+    index.add(meta_b)
+    index.add(meta_c)
+
+    assert index.get_lru_entries(0) == []
+    assert index.get_lru_entries(-1) == []
+    assert [e.source_block_hash for e in index.get_lru_entries(1)] == [b"a"]
+    assert [e.source_block_hash for e in index.get_lru_entries(2)] == [b"a", b"b"]
+    assert [e.source_block_hash for e in index.get_lru_entries(10)] == [
+        b"a",
+        b"b",
+        b"c",
+    ]
+
+    index.touch(b"a", "sig-v1")
+    assert [e.source_block_hash for e in index.get_lru_entries(3)] == [
+        b"b",
+        b"c",
+        b"a",
+    ]
+
+    removed = index.remove_key(meta_b.key)
+    assert removed is meta_b
+    assert [e.source_block_hash for e in index.get_lru_entries(3)] == [b"c", b"a"]
+
+    meta_d = _make_gdn_metadata(b"d", last_access=5.0)
+    meta_e = _make_gdn_metadata(b"e", last_access=5.0, signature_digest="sig-a")
+    index.add(meta_d)
+    index.add(meta_e)
+    index.sort_lru_by_last_access()
+    assert [
+        (e.cache_signature_digest, e.source_block_hash)
+        for e in index.get_lru_entries(4)
+    ] == [
+        ("sig-a", b"e"),
+        ("sig-v1", b"d"),
+        ("sig-v1", b"c"),
+        ("sig-v1", b"a"),
+    ]
+
+
+def test_gdn_checkpoint_index_get_lru_entries_thread_safety():
+    index = paged_ssd_cache.GDNCheckpointIndex(max_size_bytes=1024 * 1024)
+    for i in range(64):
+        index.add(_make_gdn_metadata(f"init-{i}".encode(), last_access=float(i)))
+
+    stop_event = threading.Event()
+    errors: list[BaseException] = []
+
+    def reader() -> None:
+        try:
+            while not stop_event.is_set():
+                entries = index.get_lru_entries(1)
+                assert len(entries) <= 1
+                batch = index.get_lru_entries(5)
+                assert len(batch) <= 5
+        except BaseException as exc:
+            errors.append(exc)
+
+    def writer(worker_id: int) -> None:
+        try:
+            for step in range(200):
+                key_bytes = f"w{worker_id}-{step % 32}".encode()
+                index.add(_make_gdn_metadata(key_bytes, last_access=float(step)))
+                index.touch(key_bytes, "sig-v1")
+                if step % 3 == 0:
+                    index.remove_key(("sig-v1", key_bytes))
+                if step % 25 == 0:
+                    index.sort_lru_by_last_access()
+        except BaseException as exc:
+            errors.append(exc)
+
+    readers = [threading.Thread(target=reader) for _ in range(2)]
+    writers = [threading.Thread(target=writer, args=(i,)) for i in range(2)]
+    for t in readers + writers:
+        t.start()
+    for t in writers:
+        t.join()
+    stop_event.set()
+    for t in readers:
+        t.join()
+
+    assert errors == []
+
+
+def test_gdn_checkpoint_index_get_lru_entries_does_not_scan_full_lru():
+    class CountingOrderedDict(OrderedDict[tuple[str, bytes], float]):
+        def __init__(self) -> None:
+            super().__init__()
+            self.iter_steps = 0
+
+        def __iter__(self) -> Iterator[tuple[str, bytes]]:
+            for key in super().__iter__():
+                self.iter_steps += 1
+                yield key
+
+    index = paged_ssd_cache.GDNCheckpointIndex(max_size_bytes=1024 * 1024)
+    counting_lru = CountingOrderedDict()
+    index._lru = counting_lru
+    for i in range(1000):
+        index.add(_make_gdn_metadata(i.to_bytes(4, "big"), last_access=float(i)))
+
+    counting_lru.iter_steps = 0
+    one = index.get_lru_entries(1)
+    assert [e.source_block_hash for e in one] == [(0).to_bytes(4, "big")]
+    assert counting_lru.iter_steps == 1
+
+    counting_lru.iter_steps = 0
+    five = index.get_lru_entries(5)
+    assert [e.source_block_hash for e in five] == [
+        i.to_bytes(4, "big") for i in range(5)
+    ]
+    assert counting_lru.iter_steps == 5
