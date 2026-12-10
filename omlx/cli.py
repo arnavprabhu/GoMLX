@@ -61,6 +61,7 @@ def _has_cli_overrides(args) -> bool:
         "host",
         "log_level",
         "sse_keepalive_mode",
+        "json_keepalive_mode",
         "max_audio_upload_size",
         "max_image_upload_size",
         "max_image_side_length",
@@ -1448,6 +1449,9 @@ def main():
         epilog="""
 Examples:
   omlx serve --model-dir ~/.omlx/models --port 8000
+  omlx pull mlx-community/Qwen3-8B-4bit
+  omlx ls
+  omlx run Qwen3-8B-4bit "Hello!"
   omlx quantize ~/.omlx/models/my-model ~/.omlx/models/my-model-w6s --preset w6s
   omlx launch codex --model qwen3.5
         """,
@@ -1534,6 +1538,16 @@ Example directory structure:
         "protocol-aware no-op events compatible with strict clients like "
         "OpenClaw / WorkBuddy; 'comment' emits the legacy ': keep-alive' SSE "
         "comment; 'off' disables keepalive entirely",
+    )
+    serve_parser.add_argument(
+        "--json-keepalive-mode",
+        type=str,
+        choices=["off", "space"],
+        default=None,
+        help="Non-streaming JSON keepalive mode (default: off). 'off' returns "
+        "plain JSON responses with real HTTP status codes; 'space' streams "
+        "leading whitespace after the grace period for proxies with short "
+        "read timeouts",
     )
     serve_parser.add_argument(
         "--max-audio-upload-size",
@@ -2040,6 +2054,140 @@ Example directory structure:
         help="Drop multi-token prediction (MTP) head weights instead of keeping them",
     )
 
+    def _add_connection_args(subparser: argparse.ArgumentParser) -> None:
+        subparser.add_argument(
+            "--host",
+            type=str,
+            default=None,
+            help="oMLX server host (default: OMLX_HOST, settings, or 127.0.0.1)",
+        )
+        subparser.add_argument(
+            "--port",
+            type=int,
+            default=None,
+            help="oMLX server port (default: OMLX_PORT, settings, or 8000)",
+        )
+        subparser.add_argument(
+            "--api-key",
+            type=str,
+            default=None,
+            help="API key for oMLX server authentication (default: OMLX_API_KEY or settings)",
+        )
+
+    ls_parser = subparsers.add_parser(
+        "ls",
+        help="List discovered models on the running oMLX server",
+        description="List discovered models with format, size, and load state.",
+    )
+    ls_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON",
+    )
+    _add_connection_args(ls_parser)
+
+    ps_parser = subparsers.add_parser(
+        "ps",
+        help="List currently loaded or loading models and active requests",
+        description="Display loaded or loading models, memory usage, and active request counts.",
+    )
+    ps_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON",
+    )
+    _add_connection_args(ps_parser)
+
+    pull_parser = subparsers.add_parser(
+        "pull",
+        help="Download a model from HuggingFace or ModelScope via the server",
+        description="Start a model download on the running server and display live progress.",
+    )
+    pull_parser.add_argument(
+        "repo_id",
+        type=str,
+        help="Repository ID to download (e.g. mlx-community/Qwen3-8B-4bit)",
+    )
+    pull_parser.add_argument(
+        "--source",
+        choices=["hf", "ms"],
+        default="hf",
+        help="Download source: hf (HuggingFace, default) or ms (ModelScope)",
+    )
+    pull_parser.add_argument(
+        "--token",
+        type=str,
+        default="",
+        help="Optional HuggingFace or ModelScope access token",
+    )
+    _add_connection_args(pull_parser)
+
+    load_parser = subparsers.add_parser(
+        "load",
+        help="Load a model into server memory",
+        description="Manually load a discovered model into memory on the running server.",
+    )
+    load_parser.add_argument(
+        "model_id",
+        type=str,
+        help="Model ID to load",
+    )
+    _add_connection_args(load_parser)
+
+    unload_parser = subparsers.add_parser(
+        "unload",
+        help="Unload a model from server memory",
+        description="Manually unload a loaded model from memory on the running server.",
+    )
+    unload_parser.add_argument(
+        "model_id",
+        type=str,
+        help="Model ID to unload",
+    )
+    _add_connection_args(unload_parser)
+
+    rm_parser = subparsers.add_parser(
+        "rm",
+        help="Remove a downloaded model from disk via the server",
+        description="Cancel active downloads, unload if loaded, and delete a model from disk.",
+    )
+    rm_parser.add_argument(
+        "model_id",
+        type=str,
+        help="Model ID to remove",
+    )
+    rm_parser.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        help="Skip confirmation prompt",
+    )
+    _add_connection_args(rm_parser)
+
+    run_parser = subparsers.add_parser(
+        "run",
+        help="Run a one-shot prompt or interactive chat against a model",
+        description="Stream chat completions from a model in one-shot or interactive REPL mode.",
+    )
+    run_parser.add_argument(
+        "model_id",
+        type=str,
+        help="Model ID to run",
+    )
+    run_parser.add_argument(
+        "prompt",
+        nargs="?",
+        default=None,
+        help="Optional prompt for one-shot mode (omit for interactive chat)",
+    )
+    run_parser.add_argument(
+        "--system",
+        type=str,
+        default=None,
+        help="Optional system prompt",
+    )
+    _add_connection_args(run_parser)
+
     # Split launch's forwarding separator before argparse. parse_known_args()
     # inconsistently retains it when known options precede it, and stripping it
     # afterward cannot distinguish it from a separator intended for the tool.
@@ -2074,6 +2222,27 @@ Example directory structure:
             sys.exit(diagnose_command(args))
         elif args.command == "cluster":
             sys.exit(cluster_command(args))
+        elif args.command in {"ls", "ps", "pull", "load", "unload", "rm", "run"}:
+            from .cli_models import (
+                load_command,
+                ls_command,
+                ps_command,
+                pull_command,
+                rm_command,
+                run_command,
+                unload_command,
+            )
+
+            handlers = {
+                "ls": ls_command,
+                "ps": ps_command,
+                "pull": pull_command,
+                "load": load_command,
+                "unload": unload_command,
+                "rm": rm_command,
+                "run": run_command,
+            }
+            sys.exit(handlers[args.command](args))
         elif args.command == "quantize":
             sys.exit(quantize_command(args))
         else:

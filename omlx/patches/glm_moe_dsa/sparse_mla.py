@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from functools import lru_cache
+from functools import cache
 from typing import Optional
 
 import mlx.core as mx
@@ -10,7 +10,7 @@ import mlx.core as mx
 from .kernels import fast as glm_fast
 
 
-@lru_cache(maxsize=None)
+@cache
 def _make_topk_indices_to_block_masks_kernel():
     if not mx.metal.is_available():
         return None
@@ -224,7 +224,7 @@ def exact_block_token_attention(
         return None
 
 
-@lru_cache(maxsize=None)
+@cache
 def _make_index_score_reduce_kernel():
     if not mx.metal.is_available():
         return None

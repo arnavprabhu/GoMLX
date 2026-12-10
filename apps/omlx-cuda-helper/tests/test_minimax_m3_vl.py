@@ -13,7 +13,7 @@ mx = pytest.importorskip("mlx.core")
 
 from omlx_cuda_helper import families  # noqa: E402
 from omlx_cuda_helper.families import minimax_m3_vl  # noqa: E402
-from omlx_cuda_helper.families.minimax_m3_vl.stage import load_stage  # noqa: E402
+from omlx_cuda_helper.families.minimax_m3_vl.stage import Stage as load_stage  # noqa: E402
 
 # Recorded by tests/fixtures/record_prefill_contract.py in the oMLX tree.
 FIXTURE = Path(__file__).parents[3] / "tests/fixtures/prefill_contract/minimax_m3_vl"

@@ -61,4 +61,6 @@ def test_stream_error_keeps_the_reasoning_already_streamed():
 def test_stream_error_still_reports_when_nothing_was_streamed():
     branch = _stream_error_branch()
 
-    assert "Error: ${error.message}" in branch
+    assert "_error: this.extractStructuredError(error)" in branch
+    assert "content: partialContent" in branch
+    assert "Error: ${error.message}" not in branch

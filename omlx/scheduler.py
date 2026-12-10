@@ -56,6 +56,7 @@ from .exceptions import (
     is_cache_corruption_error,
 )
 from .model_settings import is_qwen4_exp_model_type
+from .server_metrics import get_server_metrics
 from .patches.inkling2 import INKLING2_MODEL_TYPES
 from .patches.inkling2.kernels import (
     prefill_mask_elements as inkling2_prefill_mask_elements,
@@ -3408,8 +3409,6 @@ class Scheduler:
                     try:
                         if hasattr(model.config, "model_dump"):
                             model_config = model.config.model_dump()
-                        elif hasattr(model.config, "dict"):
-                            model_config = model.config.dict()
                         elif isinstance(model.config, dict):
                             model_config = model.config
                         else:
@@ -4843,9 +4842,8 @@ class Scheduler:
             return 0
 
         horizon = _cache_base_sizes(prompt_cache) + prefill_tokens + 1
-        dense_bytes = horizon * sum(
-            _turboquant_dense_bytes_per_token(c, dtype) for _, c in restored
-        )
+        layer_bpt = [_turboquant_dense_bytes_per_token(c, dtype) for _, c in restored]
+        dense_bytes = horizon * sum(layer_bpt)
         target = Scheduler._prefill_peak_target(self)
         if target > 0:
             current = self._current_usage_bytes()
@@ -4867,19 +4865,36 @@ class Scheduler:
                 )
                 return 0
 
+        scratch_limit = 64 * 1024**2
+        layer_scratch_bytes = [
+            int(c.offset) * bpt * mx.float32.size // int(dtype.size)
+            for (_, c), bpt in zip(restored, layer_bpt, strict=True)
+        ]
+        if target <= 0 or sum(layer_scratch_bytes) <= scratch_limit:
+            chunk_size = len(restored)
+        else:
+            chunk_size = min(16, max(1, scratch_limit // max(layer_scratch_bytes)))
+
         started = time.perf_counter()
         with mx.stream(self._stream):
-            for i, cache_obj in restored:
-                keys, values = cache_obj.dequantize()
-                dense = dense_type()
-                dense.keys = keys.astype(dtype)
-                dense.values = values.astype(dtype)
-                dense.offset = int(cache_obj.offset)
-                mx.eval(dense.keys, dense.values)
-                setattr(dense, _RESTORED_TQ_PREFIX_ATTR, cache_obj)
-                prompt_cache[i] = dense
-                # Return this layer's float32 dequantize buffers before the
-                # next layer allocates its own.
+            for idx in range(0, len(restored), chunk_size):
+                chunk_entries = []
+                to_eval = []
+                for i, cache_obj in restored[idx : idx + chunk_size]:
+                    keys, values = cache_obj.dequantize()
+                    dense = dense_type()
+                    dense.keys = keys.astype(dtype)
+                    dense.values = values.astype(dtype)
+                    del keys, values
+                    dense.offset = int(cache_obj.offset)
+                    chunk_entries.append((i, cache_obj, dense))
+                    to_eval.extend((dense.keys, dense.values))
+                mx.eval(*to_eval)
+                for i, cache_obj, dense in chunk_entries:
+                    setattr(dense, _RESTORED_TQ_PREFIX_ATTR, cache_obj)
+                    prompt_cache[i] = dense
+                # Return this chunk's float32 dequantize buffers before the
+                # next chunk allocates its own.
                 _sync_and_clear_cache(self._stream)
         logger.info(
             "TurboQuant: dequantized %d restored TurboQuant layers "
@@ -9171,6 +9186,7 @@ class Scheduler:
             matched_outputs.reverse()
 
             stop_string = state.strings[matched_sequence]
+            terminal_output.matched_stop_sequence = stop_string
 
             def strip_matched_prefix(text: str) -> str:
                 for prefix_len in range(len(stop_string), 0, -1):
@@ -9472,10 +9488,6 @@ class Scheduler:
             grammar_allows_thinking
             and sampling_params.thinking_budget is not None
             and request is not None
-            and (
-                getattr(request, "needs_think_prefix", False)
-                or self._get_output_parser_thinking_end_text() is not None
-            )
         ):
             request_think_end_id = getattr(request, "think_end_token_id", None)
             if request_think_end_id is not None:
@@ -9483,11 +9495,6 @@ class Scheduler:
             else:
                 think_end_ids = self._resolve_think_end_token_ids()
             if think_end_ids:
-                from .api.thinking import ThinkingBudgetProcessor
-
-                think_start_id = self._get_think_token_id("think_start_id")
-                # An optional reasoning phase is opened by the model with the
-                # parser's marker, which can differ from the tokenizer's.
                 optional_thinking = (
                     getattr(
                         sampling_params.compiled_grammar,
@@ -9496,33 +9503,55 @@ class Scheduler:
                     )
                     is True
                 )
-                if optional_thinking or think_start_id is None:
-                    parser_start = self._get_output_parser_thinking_start_text()
-                    start_ids = (
-                        self._encode_thinking_marker(parser_start)
-                        if parser_start
-                        else None
+                start_in_thinking = (
+                    bool(getattr(request, "needs_think_prefix", False))
+                    and not optional_thinking
+                )
+
+                # Resolve open-think token sequence (parser marker takes
+                # precedence over tokenizer attributes / literal "<think>").
+                think_start_ids: list[int] | None = None
+                parser_start = self._get_output_parser_thinking_start_text()
+                if parser_start:
+                    think_start_ids = self._encode_thinking_marker(parser_start)
+                if not think_start_ids:
+                    think_start_id = self._get_think_token_id("think_start_id")
+                    if isinstance(think_start_id, int) and not isinstance(
+                        think_start_id, bool
+                    ):
+                        think_start_ids = [think_start_id]
+                if not think_start_ids:
+                    think_start_str = getattr(self.tokenizer, "think_start", None)
+                    if not isinstance(think_start_str, str) or not think_start_str:
+                        think_start_str = "<think>"
+                    think_start_ids = self._encode_thinking_marker(think_start_str)
+
+                if start_in_thinking or think_start_ids:
+                    from .api.thinking import ThinkingBudgetProcessor
+
+                    leading_ids, trailing_ids = self._resolve_think_close_pattern(
+                        self._get_output_parser_thinking_end_text()
                     )
-                    if start_ids and len(start_ids) == 1:
-                        think_start_id = start_ids[0]
-                leading_ids, trailing_ids = self._resolve_think_close_pattern(
-                    self._get_output_parser_thinking_end_text()
-                )
-                parser_trailing_ids = (
-                    self._resolve_output_parser_thinking_trailing_ids()
-                )
-                if parser_trailing_ids is not None:
-                    trailing_ids = parser_trailing_ids
-                processor = ThinkingBudgetProcessor(
-                    think_end_token_ids=think_end_ids,
-                    budget=sampling_params.thinking_budget,
-                    think_start_token_id=think_start_id,
-                    leading_token_ids=leading_ids,
-                    trailing_token_ids=trailing_ids,
-                    token_to_piece=self._thinking_budget_token_to_piece,
-                    start_in_thinking=not optional_thinking,
-                )
-                logits_processors.append(processor)
+                    parser_trailing_ids = (
+                        self._resolve_output_parser_thinking_trailing_ids()
+                    )
+                    if parser_trailing_ids is not None:
+                        trailing_ids = parser_trailing_ids
+                    processor = ThinkingBudgetProcessor(
+                        think_end_token_ids=think_end_ids,
+                        budget=sampling_params.thinking_budget,
+                        think_start_token_id=(
+                            think_start_ids[0]
+                            if think_start_ids and len(think_start_ids) == 1
+                            else None
+                        ),
+                        think_start_token_ids=think_start_ids,
+                        leading_token_ids=leading_ids,
+                        trailing_token_ids=trailing_ids,
+                        token_to_piece=self._thinking_budget_token_to_piece,
+                        start_in_thinking=start_in_thinking,
+                    )
+                    logits_processors.append(processor)
 
         # Add grammar constraint processor for structured output.
         # Reasoning-aware grammars handle thinking/output phases through
@@ -14071,6 +14100,11 @@ class Scheduler:
                 request_id,
                 message,
             )
+            get_server_metrics().record_preflight_rejection(
+                "admission_paused"
+                if getattr(self, "_admission_paused", False)
+                else "hard_limit"
+            )
             raise PrefillMemoryExceededError(
                 message=message,
                 request_id=request_id,
@@ -14093,6 +14127,11 @@ class Scheduler:
             cached_tokens,
             request_id,
             safety_rejection.message,
+        )
+        get_server_metrics().record_preflight_rejection(
+            "admission_paused"
+            if getattr(self, "_admission_paused", False)
+            else "hard_limit"
         )
         raise PrefillMemoryExceededError(
             message=safety_rejection.message,
@@ -14312,6 +14351,7 @@ class Scheduler:
                 )
                 stalled = self._memory_admission_stall_output("admission_paused")
                 if stalled is not None:
+                    get_server_metrics().record_preflight_rejection("admission_paused")
                     rejected_outputs.append(stalled)
                 break
 
@@ -14575,6 +14615,11 @@ class Scheduler:
                 self._pause_for_prefill_eviction(request, e.request)
                 break
             if preflight_rejection is not None:
+                get_server_metrics().record_preflight_rejection(
+                    "admission_paused"
+                    if getattr(self, "_admission_paused", False)
+                    else "hard_limit"
+                )
                 logger.warning(
                     f"Request {request.request_id} rejected by prefill "
                     f"memory guard: {preflight_rejection.message}"
@@ -15117,6 +15162,7 @@ class Scheduler:
             # Only append token if not stopping due to EOS token
             new_text = ""
             stop_prefix_chars = None
+            matched_stop_sequence: str | None = None
 
             # Check if this request uses a protocol-specific output parser
             parser_session = self._get_output_parser_session(request_id)
@@ -15255,12 +15301,15 @@ class Scheduler:
                     floor = stop_state.search_start if stop_state is not None else 0
                 prev_len = len(full_text) - len(new_text)
                 matches = [
-                    full_text.find(ss, max(floor, prev_len - len(ss) + 1))
+                    (pos, ss)
                     for ss in stop_strs
                     if ss
+                    and (pos := full_text.find(ss, max(floor, prev_len - len(ss) + 1)))
+                    >= 0
                 ]
-                match = min((pos for pos in matches if pos >= 0), default=None)
-                if match is not None:
+                earliest = min(matches, key=lambda item: item[0], default=None)
+                if earliest is not None:
+                    match, matched_stop_sequence = earliest
                     is_finished = True
                     is_stop = True
                     response.finish_reason = "stop"
@@ -15310,6 +15359,7 @@ class Scheduler:
                 logprobs=token_logprobs,
                 # Only the terminal chunk's cumulative ids are read.
                 output_token_ids=list(request.output_token_ids) if is_finished else [],
+                matched_stop_sequence=matched_stop_sequence,
                 prompt_tokens=request.num_prompt_tokens,
                 completion_tokens=request.num_output_tokens,
                 generated_at=output_generated_at,
@@ -15412,12 +15462,18 @@ class Scheduler:
                         else ""
                     )
                     final_text = pending_text + output.new_text
-                    matches = [final_text.find(ss) for ss in stop_strs if ss]
-                    cut = min((pos for pos in matches if pos >= 0), default=None)
-                    if cut is not None:
+                    matches = [
+                        (pos, ss)
+                        for ss in stop_strs
+                        if ss and (pos := final_text.find(ss)) >= 0
+                    ]
+                    earliest = min(matches, key=lambda item: item[0], default=None)
+                    if earliest is not None:
+                        cut, matched_stop_sequence = earliest
                         is_stop = True
                         request.set_finished(RequestStatus.FINISHED_STOPPED)
                         response.finish_reason = output.finish_reason = "stop"
+                        output.matched_stop_sequence = matched_stop_sequence
                         stop_prefix_chars = max(0, len(pending_text) - cut)
                         output.new_text = output.new_text[
                             : max(0, cut - len(pending_text))
@@ -15450,14 +15506,18 @@ class Scheduler:
                                 + stop_state.answer_token_prefix_chars
                             )
                     matches = [
-                        output.output_text.find(ss, answer_start)
+                        (pos, ss)
                         for ss in request.sampling_params.stop or []
                         if ss
+                        and (pos := output.output_text.find(ss, answer_start)) >= 0
                     ]
-                    cut = min((pos for pos in matches if pos >= 0), default=None)
-                    if cut is not None:
+                    earliest = min(matches, key=lambda item: item[0], default=None)
+                    if earliest is not None:
+                        cut, matched_ss = earliest
                         output.output_text = output.output_text[:cut]
                         request.output_text = output.output_text
+                        if output.matched_stop_sequence is None:
+                            output.matched_stop_sequence = matched_ss
 
                 # Extract cache for future reuse.
                 # In the new API, prompt_cache is a direct value (not callable).

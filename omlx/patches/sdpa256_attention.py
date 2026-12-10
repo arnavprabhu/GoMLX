@@ -30,9 +30,7 @@ import time
 
 import mlx.core as mx
 
-from omlx.custom_kernels.nax import is_nax_available
-
-from ._shared_metal import install_sdpa_hook
+from ._shared_metal import gpu_arch_name, install_sdpa_hook, nax_available
 
 logger = logging.getLogger(__name__)
 
@@ -269,7 +267,7 @@ def _flash_sdpa256(queries, keys, values, scale, mask, sinks=None):
         and queries.shape[-2] > keys.shape[-2]
     )
     if mx.metal.is_available() and native_shape and _NATIVE_FORCE_FUSED:
-        chunked = not is_nax_available() and (
+        chunked = not nax_available() and (
             isinstance(mask, mx.array)
             or mx.result_type(queries.dtype, keys.dtype, values.dtype) == mx.float32
         )
@@ -303,11 +301,7 @@ def _flash_sdpa256(queries, keys, values, scale, mask, sinks=None):
 
 @functools.cache
 def _vector_thread_limited_gpu() -> bool:
-    try:
-        architecture = str(mx.device_info().get("architecture", ""))
-    except Exception:
-        return False
-    return architecture.startswith(("applegpu_g13", "applegpu_g14"))
+    return gpu_arch_name().startswith(("applegpu_g13", "applegpu_g14"))
 
 
 def _over_vector_thread_limit(queries, keys, mask) -> bool:
