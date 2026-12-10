@@ -261,9 +261,11 @@ def _generate_model_card(
     )
     if engram and all(table.get("mode") == "mxfp8" for table in engram):
         lines += ["N-gram (Engram) tables are kept at the original FP8 precision.", ""]
+    from .._distribution import PRODUCT_NAME, REPO_URL
+
     lines += [
-        "This model was quantized using [oQ](https://github.com/jundot/omlx) "
-        f"(oMLX v{__version__}) mixed-precision quantization.",
+        f"This model was quantized using [oQ]({REPO_URL}) "
+        f"({PRODUCT_NAME} v{__version__}) mixed-precision quantization.",
         "",
     ]
 

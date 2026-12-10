@@ -3957,7 +3957,7 @@ function clusterWizard() {
         },
 
         copyInstallCommand() {
-            const command = 'brew install jundot/omlx/omlx';
+            const command = 'brew install arnavprabhu/GoMLX/omlx';
             const done = () => {
                 this.installCommandCopied = true;
                 if (typeof window.omlxAnnounce === 'function') {
