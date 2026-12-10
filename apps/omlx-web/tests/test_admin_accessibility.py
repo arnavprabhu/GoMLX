@@ -1054,4 +1054,3 @@ def test_remediated_templates_do_not_dim_text_with_opacity():
     assert "opacity-70" not in bench_acc
     assert "opacity-60" not in cluster
     assert "opacity:0.5;" not in CHAT
-
