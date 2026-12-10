@@ -14,6 +14,8 @@ from functools import cache
 
 import mlx.core as mx
 
+from .._shared_metal import gpu_arch_class
+
 # Lightning MTP copy blocks verify up to 16 rows.
 MAX_ROWS = 16
 # Rows one simdgroup carries; more cost occupancy on M1-class GPUs.
@@ -331,20 +333,15 @@ def _pass2():
     )
 
 
-@cache
-def _arch_suffix() -> str:
-    return str(mx.device_info().get("architecture", ""))[-1:]
-
-
 def _two_pass(n_keys: int, gqa: int) -> bool:
     """MLX 0.32.4's route to ``sdpa_vector_2pass`` for one decode row."""
-    devc = _arch_suffix()
+    devc = gpu_arch_class()
     return (devc in ("d", "s") and n_keys >= 1024) or (gqa > 1 and n_keys >= 4096)
 
 
 def _blocks(n_keys: int, gqa: int) -> int:
     """MLX 0.32.4's block count for a one-row (``n_simds == gqa``) call."""
-    devc = _arch_suffix()
+    devc = gpu_arch_class()
     n_simds = gqa
     if devc == "s":
         blocks = 64

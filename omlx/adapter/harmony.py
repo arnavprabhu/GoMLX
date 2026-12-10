@@ -77,6 +77,11 @@ def _message_content_text(msg: Any) -> str:
     return text
 
 
+def _is_function_recipient(recipient: str | None) -> bool:
+    """Return True when the Harmony recipient targets a tool function."""
+    return isinstance(recipient, str) and recipient.startswith("functions.")
+
+
 def _is_tool_call_message(msg: Any) -> bool:
     """Return True when a parsed message is a genuine tool invocation.
 
@@ -87,7 +92,7 @@ def _is_tool_call_message(msg: Any) -> bool:
     addressed to a tool both stay in the reasoning output (#2032).
     """
     recipient = getattr(msg, "recipient", None)
-    if not (isinstance(recipient, str) and recipient.startswith("functions.")):
+    if not _is_function_recipient(recipient):
         return False
     channel = getattr(msg, "channel", None)
     if channel == "commentary":
@@ -231,6 +236,7 @@ class HarmonyStreamingParser:
     _parser: StreamableParser = field(init=False, repr=False)
     _stop_tokens: set[int] = field(init=False, default_factory=set)
     _special_tokens: set[int] = field(init=False, default_factory=set)
+    _call_token_id: int | None = field(init=False, default=None)
 
     # <think> tag state
     _in_think_tag: bool = field(init=False, default=False)
@@ -250,6 +256,8 @@ class HarmonyStreamingParser:
         self._parser = StreamableParser(self._encoding, None, strict=False)
         self._stop_tokens = set(self._encoding.stop_tokens_for_assistant_actions())
         self._special_tokens = _get_special_token_ids(self.tokenizer)
+        call_tokens = self._encoding.encode("<|call|>", allowed_special="all")
+        self._call_token_id = call_tokens[0] if len(call_tokens) == 1 else None
 
         # Prime the parser with "<|start|>assistant" tokens.  The chat
         # template already includes these in the prompt, so the model's
@@ -294,6 +302,9 @@ class HarmonyStreamingParser:
         is_special_token = token_id in self._special_tokens
         is_stop = token_id in self._stop_tokens
         was_analysis = self._prev_channel == "analysis"
+        was_analysis_tool_call = was_analysis and _is_function_recipient(
+            self._parser.current_recipient
+        )
 
         # Passthrough: parser crashed earlier, buffer all tokens silently.
         # Tokens are still tracked by the scheduler for non-streaming tool
@@ -315,16 +326,29 @@ class HarmonyStreamingParser:
             return control_text, None, None, is_stop
 
         channel = self._parser.current_channel
+        is_analysis_tool_call = channel == "analysis" and _is_function_recipient(
+            self._parser.current_recipient
+        )
         control_text = ""
 
         # Harmony uses the same end token for analysis, final, and tool/action
         # messages. Ending analysis should let generation continue into the
-        # final channel; ending other channels should stop the request.
-        if was_analysis and is_stop:
+        # final channel; <|call|> and analysis tool calls keep is_stop.
+        if (
+            was_analysis
+            and is_stop
+            and token_id != self._call_token_id
+            and not was_analysis_tool_call
+        ):
             is_stop = False
 
         # Handle channel transitions for <think> tags
-        if channel != self._prev_channel:
+        if is_analysis_tool_call:
+            if self._in_think_tag:
+                control_text += _THINK_CLOSE
+                self._in_think_tag = False
+            self._prev_channel = channel
+        elif channel != self._prev_channel:
             # Close previous analysis channel
             if self._in_think_tag and self._prev_channel == "analysis":
                 control_text += _THINK_CLOSE
@@ -337,6 +361,10 @@ class HarmonyStreamingParser:
 
         # Special tokens should never be streamed or stored
         if is_special_token:
+            return control_text, None, None, is_stop
+
+        # Analysis-channel tool calls (to=functions.*) stay buffered like commentary
+        if is_analysis_tool_call:
             return control_text, None, None, is_stop
 
         # Route based on channel

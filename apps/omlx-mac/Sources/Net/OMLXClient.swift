@@ -344,6 +344,10 @@ final class OMLXClient: ObservableObject {
         ])
     }
 
+    func getHFRecommendations() async throws -> HFRecommendationsResponse {
+        try await request("GET", path: AdminAPI.hfRecommendations, body: nil, timeout: 60)
+    }
+
     /// Search HF Hub for repos matching a free-text query. Same endpoint the
     /// browser admin panel uses for its model picker (dashboard.js:3879).
     /// Defaults match the JS caller: trending sort, MLX-only filter, cap 20

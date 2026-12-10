@@ -41,9 +41,10 @@ Every change in GoMLX should advance four core engineering priorities:
 
 ## Commands
 
-- `make dev` installs the server, the web UI and the dev tools, then builds the native custom kernels. On a Mac without full Xcode, use `make dev-no-kernels`.
+- `make dev` installs the server, the web UI, the dev/test tools (`--group dev`), and the pinned grammar packages (`--no-deps`), then builds the native custom kernels. On a Mac without full Xcode, use `make dev-no-kernels`. To match CI without extra dev tools, run `python -m pip install -e ".[mcp]" --group test` and install `[project.optional-dependencies].grammar` with `--no-deps`.
+- `make hooks` installs the git pre-commit hooks from `.pre-commit-config.yaml` (run once after `make dev` or `make dev-no-kernels`). Hooks run automatically on staged files during `git commit`. Run `pre-commit run` to check staged files manually or `make lint` (`pre-commit run --all-files`) to check all tracked files.
 - After editing C++/Metal/header files under `omlx/custom_kernels/`, rebuild the native extensions (`OMLX_WITH_CUSTOM_KERNEL=1 python setup.py build_ext --inplace` or `make dev`), verify live Metal execution, and remove intermediate `build/temp.*` directories while keeping built `.so`/`.metallib` binaries.
-- `python -m pytest tests/test_<area>.py` runs the tests for the code you changed. Run those first, then `python -m pytest tests/formal/`, `python -m pytest tests/property/`, and `python -m pytest`. The default run skips tests marked `slow` and `integration`. Full verification requires `pytest-asyncio`, `hypothesis`, `z3-solver`, and optional `mcp`.
+- `python -m pytest tests/test_<area>.py` runs the tests for the code you changed. Run those first, then `python -m pytest tests/formal/`, `python -m pytest tests/property/`, and `python -m pytest`. The default run skips tests marked `slow` and `integration`. Full verification requires the `test` group (`pytest-asyncio`, `hypothesis`, `z3-solver`), optional `mcp`, and the `--no-deps` grammar pins (installed by `make dev-no-kernels` or the CI commands above).
 - `make web` rebuilds the web UI CSS and normalizes the translation files. Run it after you edit a template, JavaScript or `apps/omlx-web/omlx_web/i18n/en.json`.
 - `make app` builds the macOS app. Run it when you change `apps/omlx-mac/`.
 

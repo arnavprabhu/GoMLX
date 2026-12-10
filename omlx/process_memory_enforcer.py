@@ -532,7 +532,7 @@ class ProcessMemoryEnforcer:
         hard = min(1.0, self._get_hard_threshold())
         soft = self._get_soft_threshold()
         if soft > hard:
-            soft = max(1e-6, hard - 0.01)
+            soft = min(hard, max(1e-6, hard - 0.01))
         self._hard_threshold = hard
         self._soft_threshold = soft
         self._prefill_headroom_safety = self._get_prefill_headroom_safety()
@@ -1078,14 +1078,15 @@ class ProcessMemoryEnforcer:
             return self._refresh_effective_metal_cap_bytes()
         return self._effective_metal_cap_bytes
 
-    def _resample_metal_cap_if_due(self) -> None:
+    async def _resample_metal_cap_if_due(self) -> None:
         """Re-sample the cached Metal cap so a runtime sysctl raise lands (#4849)."""
         now = time.monotonic()
         if now - self._metal_cap_resampled_at < _METAL_CAP_RESAMPLE_INTERVAL_S:
             return
         self._metal_cap_resampled_at = now
         previous = self._effective_metal_cap_bytes
-        current = self._refresh_effective_metal_cap_bytes()
+        current = await asyncio.to_thread(get_effective_metal_cap_bytes)
+        self._effective_metal_cap_bytes = current
         if previous and current and current != previous:
             logger.info(
                 "Memory guard: kernel Metal cap changed at runtime, %s -> %s",
@@ -1769,7 +1770,7 @@ class ProcessMemoryEnforcer:
         # admission_paused, even when usage stays below the soft mark.
         if self._prefill_memory_guard:
             # Re-read first so a changed cap reaches the schedulers in this tick.
-            self._resample_metal_cap_if_due()
+            await self._resample_metal_cap_if_due()
         self._propagate_memory_limit()
 
         ceiling = self._get_hard_limit_bytes()

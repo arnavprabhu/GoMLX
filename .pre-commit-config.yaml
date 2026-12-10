@@ -1,0 +1,46 @@
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: check-yaml
+      - id: check-json
+      - id: check-toml
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: check-merge-conflict
+      - id: check-added-large-files
+
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.11.4
+    hooks:
+      - id: ruff
+        exclude: ^omlx/patches/[^/]+/vendor/
+
+  - repo: https://github.com/psf/black-pre-commit-mirror
+    rev: 25.1.0
+    hooks:
+      - id: black
+        args: [--check]
+        exclude: ^omlx/patches/[^/]+/vendor/
+
+  - repo: https://github.com/python-jsonschema/check-jsonschema
+    rev: 0.32.1
+    hooks:
+      - id: check-github-workflows
+        files: ^\.github/workflows/.*\.ya?ml$
+
+  - repo: local
+    hooks:
+      - id: omlx-web-i18n
+        name: Normalize omlx-web i18n catalogs
+        entry: python3 apps/omlx-web/normalize_i18n.py
+        language: system
+        pass_filenames: false
+        files: ^apps/omlx-web/omlx_web/i18n/.*\.json$
+
+      - id: omlx-web-css
+        name: Build omlx-web Tailwind CSS
+        entry: python3 apps/omlx-web/build_css.py
+        language: system
+        pass_filenames: false
+        files: ^apps/omlx-web/(omlx_web/templates/.*\.html|omlx_web/static/js/.*\.js|src/input\.css|tailwind\.config\.js)$

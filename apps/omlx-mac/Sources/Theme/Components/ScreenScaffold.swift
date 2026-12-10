@@ -88,6 +88,94 @@ struct MessageBanner: View {
     }
 }
 
+/// Top-of-screen alert banner with status icon, message, optional Retry
+/// action, and optional Dismiss button. Collapses to nothing when `message`
+/// is nil or empty.
+struct ErrorBanner: View {
+    enum Tone: Sendable {
+        case error
+        case warning
+        case info
+    }
+
+    let message: String?
+    var tone: Tone = .error
+    var icon: String? = nil
+    var retryLabel: String = String(localized: "common.retry",
+                                    defaultValue: "Retry",
+                                    comment: "Button label to retry a failed operation")
+    var onRetry: (() -> Void)? = nil
+    var onDismiss: (() -> Void)? = nil
+
+    @Environment(\.omlxTheme) private var theme
+
+    private var trimmedMessage: String? {
+        guard let message else { return nil }
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private var tint: Color {
+        switch tone {
+        case .error:   return theme.redDot
+        case .warning: return theme.amberDot
+        case .info:    return theme.blueDot
+        }
+    }
+
+    private var resolvedIcon: String {
+        if let icon { return icon }
+        switch tone {
+        case .error, .warning: return "exclamationmark.triangle.fill"
+        case .info:            return "info.circle.fill"
+        }
+    }
+
+    var body: some View {
+        if let text = trimmedMessage {
+            HStack(alignment: .center, spacing: 10) {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: resolvedIcon)
+                        .foregroundStyle(tint)
+                        .font(.system(size: 13, weight: .semibold))
+                        .padding(.top, 1)
+                    Text(text)
+                        .font(.omlxText(DesignTokens.FontSize.callout))
+                        .foregroundStyle(theme.text)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 8)
+                if onRetry != nil || onDismiss != nil {
+                    HStack(spacing: 6) {
+                        if let onRetry {
+                            Button(retryLabel, action: onRetry)
+                                .buttonStyle(.omlx(.normal, size: .small))
+                        }
+                        if let onDismiss {
+                            Button(String(localized: "common.dismiss",
+                                          defaultValue: "Dismiss",
+                                          comment: "Button label to dismiss a top alert banner"),
+                                   action: onDismiss)
+                                .buttonStyle(.omlx(.plain, size: .small))
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(tint.opacity(0.09))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(tint.opacity(0.28), lineWidth: 1)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .padding(.horizontal, 14)
+            .padding(.top, 4)
+            .padding(.bottom, 10)
+        }
+    }
+}
+
 /// Single-line tertiary hint with a leading info icon. Used wherever a
 /// screen wants to drop an inline tip below a section (Welcome's
 /// Storage/API-key reminders, ServerScreen's "restart to apply" note,
@@ -113,36 +201,22 @@ struct HintLine: View {
 
 /// Bottom action bar shared by screens with a trailing primary action
 /// (Apply and friends): optional hint on the left that wraps under width
-/// pressure, action buttons flush right, optional error line underneath.
-/// One component so the button/note relationship is identical everywhere.
+/// pressure, action buttons flush right.
 struct FooterBar<Actions: View>: View {
     var hint: String? = nil
-    var error: String? = nil
     @ViewBuilder var actions: () -> Actions
 
-    @Environment(\.omlxTheme) private var theme
-
     private var hasHint: Bool { !(hint ?? "").isEmpty }
-    private var hasError: Bool { !(error ?? "").isEmpty }
     private var hasActions: Bool { Actions.self != EmptyView.self }
 
     var body: some View {
-        if hasHint || hasError || hasActions {
-            VStack(alignment: .leading, spacing: 6) {
-                if hasHint || hasActions {
-                    HStack(alignment: .center, spacing: 12) {
-                        if let hint, hasHint {
-                            HintLine(text: hint)
-                        }
-                        Spacer(minLength: 0)
-                        actions()
-                    }
+        if hasHint || hasActions {
+            HStack(alignment: .center, spacing: 12) {
+                if let hint, hasHint {
+                    HintLine(text: hint)
                 }
-                if let error, hasError {
-                    Text(error)
-                        .font(.omlxText(DesignTokens.FontSize.subheadline))
-                        .foregroundStyle(theme.redDot)
-                }
+                Spacer(minLength: 0)
+                actions()
             }
             .padding(.horizontal, 14)
             .padding(.top, 8)
@@ -151,9 +225,8 @@ struct FooterBar<Actions: View>: View {
 }
 
 extension FooterBar where Actions == EmptyView {
-    /// Error-only (or hint-only) footer — the standard trailing status line
-    /// under a screen. Renders nothing while there is nothing to show.
-    init(hint: String? = nil, error: String? = nil) {
-        self.init(hint: hint, error: error) { EmptyView() }
+    /// Hint-only footer. Renders nothing while there is no hint to show.
+    init(hint: String? = nil) {
+        self.init(hint: hint) { EmptyView() }
     }
 }

@@ -158,6 +158,9 @@ class RequestOutputCollector:
             error=new.error or existing.error,
             error_code=new.error_code or existing.error_code,
             error_metadata=new.error_metadata or existing.error_metadata,
+            matched_stop_sequence=(
+                new.matched_stop_sequence or existing.matched_stop_sequence
+            ),
         )
 
     def clear(self) -> None:
