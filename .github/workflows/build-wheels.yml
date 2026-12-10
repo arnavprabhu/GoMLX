@@ -15,11 +15,12 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   build-wheels:
     runs-on: macos-26
+    timeout-minutes: 45
     env:
       # Compile the separate NAX library with SDK 26.5; ordinary kernels
       # retain their macOS 15.0 deployment target.
@@ -112,19 +113,39 @@ jobs:
     if: github.event_name == 'release'
     needs: build-wheels
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           path: dist
           merge-multiple: true
 
-      - name: Attach wheels to the release
+      - name: Generate SHA-256 checksums
+        working-directory: dist
+        run: |
+          shopt -s nullglob
+          wheels=( *.whl )
+          if [ "${#wheels[@]}" -eq 0 ]; then
+            echo "No wheel files found in dist/" >&2
+            exit 1
+          fi
+          printf '%s\0' "${wheels[@]}" | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*.whl
+
+      - name: Attach wheels and checksums to the release
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
           TARGET_REPO: ${{ github.repository }}
         run: |
-          gh release upload "$RELEASE_TAG" dist/*.whl \
+          gh release upload "$RELEASE_TAG" dist/*.whl dist/SHA256SUMS \
             --repo "$TARGET_REPO" --clobber

@@ -749,3 +749,240 @@ class TestModelCacheConfigCacheList:
         config = ModelCacheConfig.from_cache_list([mock_cache_list])
 
         assert config.get_max_window_size() == 256
+
+
+class TestLayerCacheConfig:
+    """Tests for LayerCacheConfig."""
+
+    def test_creation(self):
+        """Test creating layer config."""
+        config = LayerCacheConfig(
+            layer_idx=5,
+            cache_type=CacheType.KVCACHE,
+            supports_block_slicing=True,
+            class_name="KVCache",
+        )
+
+        assert config.layer_idx == 5
+        assert config.cache_type == CacheType.KVCACHE
+        assert config.supports_block_slicing is True
+        assert config.class_name == "KVCache"
+
+    def test_handler_property(self):
+        """Test handler property returns correct handler."""
+        config = LayerCacheConfig(
+            layer_idx=0,
+            cache_type=CacheType.KVCACHE,
+            supports_block_slicing=True,
+            class_name="KVCache",
+        )
+
+        handler = config.handler
+
+        assert handler is not None
+        assert handler.cache_type == CacheType.KVCACHE
+
+    def test_arrays_cache_layer(self):
+        """Test config for ArraysCache layer."""
+        config = LayerCacheConfig(
+            layer_idx=1,
+            cache_type=CacheType.ARRAYS_CACHE,
+            supports_block_slicing=False,
+            class_name="ArraysCache",
+        )
+
+        assert config.supports_block_slicing is False
+        assert config.handler.cache_type == CacheType.ARRAYS_CACHE
+
+
+class TestModelCacheConfig:
+    """Tests for ModelCacheConfig."""
+
+    def test_default_values(self):
+        """Test default values."""
+        config = ModelCacheConfig()
+
+        assert config.model_name == ""
+        assert config.num_layers == 0
+        assert config.layer_configs == []
+        assert config.is_hybrid is False
+        assert config.sliceable_layer_count == 0
+
+    def test_from_cache_list_empty(self):
+        """Test from_cache_list with empty list."""
+        config = ModelCacheConfig.from_cache_list([], model_name="test")
+
+        assert config.model_name == "test"
+        assert config.num_layers == 0
+
+    def test_from_cache_list_kvcache_only(self):
+        """Test from_cache_list with KVCache only."""
+        mock_caches = []
+        for i in range(4):
+            mock = MagicMock()
+            mock.__class__.__name__ = "KVCache"
+            mock_caches.append(mock)
+
+        config = ModelCacheConfig.from_cache_list(mock_caches, model_name="test-model")
+
+        assert config.num_layers == 4
+        assert config.is_hybrid is False
+        assert config.sliceable_layer_count == 4
+
+    def test_from_cache_list_hybrid(self):
+        """Test from_cache_list with mixed cache types."""
+        mock_caches = []
+
+        # KVCache layer
+        mock_kv = MagicMock()
+        mock_kv.__class__.__name__ = "KVCache"
+        mock_caches.append(mock_kv)
+
+        # ArraysCache layer
+        mock_arrays = MagicMock()
+        mock_arrays.__class__.__name__ = "ArraysCache"
+        mock_arrays.cache = [MagicMock(), MagicMock()]
+        mock_caches.append(mock_arrays)
+
+        config = ModelCacheConfig.from_cache_list(mock_caches)
+
+        assert config.num_layers == 2
+        assert config.is_hybrid is True
+        assert config.sliceable_layer_count == 1
+
+    def test_from_type_list(self):
+        """Test from_type_list."""
+        type_names = ["KVCache", "KVCache", "ArraysCache", "KVCache"]
+
+        config = ModelCacheConfig.from_type_list(type_names, model_name="test")
+
+        assert config.num_layers == 4
+        assert config.is_hybrid is True
+        assert config.sliceable_layer_count == 3
+
+    def test_from_type_list_empty(self):
+        """Test from_type_list with empty list."""
+        config = ModelCacheConfig.from_type_list([])
+
+        assert config.num_layers == 0
+
+    def test_get_sliceable_layers(self):
+        """Test get_sliceable_layers."""
+        type_names = ["KVCache", "ArraysCache", "KVCache", "RotatingKVCache"]
+        config = ModelCacheConfig.from_type_list(type_names)
+
+        sliceable = config.get_sliceable_layers()
+
+        # KVCache layers only (indices 0 and 2)
+        assert 0 in sliceable
+        assert 2 in sliceable
+        assert 1 not in sliceable  # ArraysCache
+        assert 3 not in sliceable  # RotatingKVCache
+
+    def test_get_non_sliceable_layers(self):
+        """Test get_non_sliceable_layers."""
+        type_names = ["KVCache", "ArraysCache", "KVCache", "ArraysCache"]
+        config = ModelCacheConfig.from_type_list(type_names)
+
+        non_sliceable = config.get_non_sliceable_layers()
+
+        assert 1 in non_sliceable
+        assert 3 in non_sliceable
+        assert len(non_sliceable) == 2
+
+    def test_get_layer_type(self):
+        """Test get_layer_type."""
+        type_names = ["KVCache", "ArraysCache"]
+        config = ModelCacheConfig.from_type_list(type_names)
+
+        assert config.get_layer_type(0) == CacheType.KVCACHE
+        assert config.get_layer_type(1) == CacheType.ARRAYS_CACHE
+        # Out of bounds returns default
+        assert config.get_layer_type(99) == CacheType.KVCACHE
+
+    def test_get_layer_handler(self):
+        """Test get_layer_handler."""
+        type_names = ["KVCache", "ArraysCache"]
+        config = ModelCacheConfig.from_type_list(type_names)
+
+        handler0 = config.get_layer_handler(0)
+        handler1 = config.get_layer_handler(1)
+
+        assert handler0.cache_type == CacheType.KVCACHE
+        assert handler1.cache_type == CacheType.ARRAYS_CACHE
+
+    def test_get_type_names(self):
+        """Test get_type_names."""
+        type_names = ["KVCache", "ArraysCache", "RotatingKVCache"]
+        config = ModelCacheConfig.from_type_list(type_names)
+
+        names = config.get_type_names()
+
+        assert names == ["KVCache", "ArraysCache", "RotatingKVCache"]
+
+    def test_supports_full_block_slicing(self):
+        """Test supports_full_block_slicing."""
+        # All KVCache
+        config1 = ModelCacheConfig.from_type_list(["KVCache", "KVCache"])
+        assert config1.supports_full_block_slicing() is True
+
+        # Mixed
+        config2 = ModelCacheConfig.from_type_list(["KVCache", "ArraysCache"])
+        assert config2.supports_full_block_slicing() is False
+
+    def test_has_rotating_layers(self):
+        """Test has_rotating_layers."""
+        config1 = ModelCacheConfig.from_type_list(["KVCache", "KVCache"])
+        assert config1.has_rotating_layers() is False
+
+        config2 = ModelCacheConfig.from_type_list(["KVCache", "RotatingKVCache"])
+        assert config2.has_rotating_layers() is True
+
+    def test_repr(self):
+        """Test string representation."""
+        config = ModelCacheConfig.from_type_list(
+            ["KVCache", "ArraysCache", "KVCache"],
+            model_name="test-model",
+        )
+
+        repr_str = repr(config)
+
+        assert "test-model" in repr_str
+        assert "layers=3" in repr_str
+        assert "hybrid=True" in repr_str
+
+
+class TestCreateDefaultKVCacheConfig:
+    """Tests for create_default_kvcache_config helper."""
+
+    def test_creates_all_kvcache(self):
+        """Test creating all-KVCache config."""
+        config = create_default_kvcache_config(num_layers=32, model_name="llama")
+
+        assert config.num_layers == 32
+        assert config.model_name == "llama"
+        assert config.is_hybrid is False
+        assert config.sliceable_layer_count == 32
+
+    def test_all_layers_kvcache(self):
+        """Test all layers are KVCache type."""
+        config = create_default_kvcache_config(num_layers=4)
+
+        for layer_config in config.layer_configs:
+            assert layer_config.cache_type == CacheType.KVCACHE
+            assert layer_config.supports_block_slicing is True
+            assert layer_config.class_name == "KVCache"
+
+    def test_layer_indices_correct(self):
+        """Test layer indices are sequential."""
+        config = create_default_kvcache_config(num_layers=4)
+
+        for i, layer_config in enumerate(config.layer_configs):
+            assert layer_config.layer_idx == i
+
+    def test_zero_layers(self):
+        """Test with zero layers."""
+        config = create_default_kvcache_config(num_layers=0)
+
+        assert config.num_layers == 0
+        assert len(config.layer_configs) == 0
