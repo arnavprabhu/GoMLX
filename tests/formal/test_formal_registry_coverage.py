@@ -3,11 +3,11 @@
 
 Modeled on tests/property/test_catalog_coverage.py, this gate enforces:
 1. 100% 1:1 registry mapping between formal_invariant_registry.json and every
-   proof test in test_formal_runtime_invariants.py (35) and
+   proof test in test_formal_runtime_invariants.py (37) and
    test_formal_math_api_invariants.py (43).
 2. Every proof_node, non-null live_test_node, and production_target resolves
    to an existing Python test function / source file.
-3. 100% live conformance pairing for every runtime (35/35) and quantization
+3. 100% live conformance pairing for every runtime (37/37) and quantization
    (26/26) invariant.
 4. Non-vacuity and mutation discipline: every proof test calls
    assert_proven_invariant and zero proof tests call bare assert_unsat.
@@ -72,24 +72,24 @@ def test_formal_invariant_registry_complete_and_paired() -> None:
     metadata = registry["metadata"]
     invariants = registry["invariants"]
 
-    assert metadata["total_runtime_invariants"] == 35
+    assert metadata["total_runtime_invariants"] == 37
     assert metadata["total_math_api_invariants"] == 43
     assert metadata["total_quantization_invariants"] == 26
     assert metadata["total_api_invariants"] == 17
-    assert metadata["total_invariants"] == 78
-    assert len(invariants) == 78
+    assert metadata["total_invariants"] == 80
+    assert len(invariants) == 80
 
     runtime_ids = [k for k, v in invariants.items() if v["category"] == "runtime"]
     quant_ids = [k for k, v in invariants.items() if v["category"] == "quantization"]
     api_ids = [k for k, v in invariants.items() if v["category"] == "api"]
-    assert len(runtime_ids) == 35
+    assert len(runtime_ids) == 37
     assert len(quant_ids) == 26
     assert len(api_ids) == 17
 
     discovered_proof_nodes: set[str] = set()
     for pf in _PROOF_FILES:
         discovered_proof_nodes |= _collect_top_level_test_nodes(pf)
-    assert len(discovered_proof_nodes) == 78
+    assert len(discovered_proof_nodes) == 80
 
     registered_proof_nodes: set[str] = set()
     for inv_id, spec in invariants.items():

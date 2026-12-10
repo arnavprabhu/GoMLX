@@ -397,3 +397,45 @@ def test_sse_keepalive_chunk_framing_and_model_metadata(
         payload = json.loads(frame[len("data: ") : -2])
         assert payload["id"] == rid
         assert payload["model"] == model
+
+
+@given(
+    prefill_ms=st.integers(min_value=1, max_value=5000),
+    decode_ms=st.integers(min_value=1, max_value=5000),
+    completion_tokens=st.integers(min_value=1, max_value=4096),
+    is_diffusion=st.booleans(),
+)
+def test_generation_metrics_decode_speed_denominator_invariants(
+    prefill_ms: int,
+    decode_ms: int,
+    completion_tokens: int,
+    is_diffusion: bool,
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from omlx.server import _record_generation_metrics
+    from omlx.server_metrics import reset_server_metrics
+
+    reset_server_metrics()
+    start_time = 1000.0
+    first_token_time = start_time + prefill_ms / 1000.0
+    end_time = first_token_time + decode_ms / 1000.0
+    engine = SimpleNamespace(is_diffusion_model=is_diffusion)
+
+    with patch("omlx.server.time.perf_counter", return_value=end_time):
+        total_dur, _prefill, gen_dur, ttft, tps = _record_generation_metrics(
+            engine,
+            prompt_tokens=128,
+            completion_tokens=completion_tokens,
+            cached_tokens=0,
+            start_time=start_time,
+            first_token_time=first_token_time,
+            resolved_model="prop-model",
+        )
+
+    expected_denom = total_dur if is_diffusion else gen_dur
+    assert math.isclose(ttft, prefill_ms / 1000.0, rel_tol=1e-9, abs_tol=1e-9)
+    assert math.isclose(tps, completion_tokens / expected_denom, rel_tol=1e-9, abs_tol=1e-9)
+    if not is_diffusion:
+        assert tps > completion_tokens / total_dur
