@@ -2906,4 +2906,3 @@ def test_discover_populates_sym_block_metadata(tmp_path):
         "group_size": 128,
     }
     assert models["Plain-Llama"].sym_block is None
-
