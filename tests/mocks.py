@@ -168,17 +168,6 @@ class MockPagedCacheManager:
         """
         self.request_tables.pop(request_id, None)
 
-    def get_evictable_blocks(self, count: int) -> List[Any]:
-        """Get evictable blocks in LRU order.
-
-        Args:
-            count: Number of blocks to get
-
-        Returns:
-            List of evictable blocks
-        """
-        return []
-
     def evict_block_permanently(self, block_id: int) -> bool:
         """Evict a block permanently.
 
@@ -207,7 +196,6 @@ class MockBlockAwarePrefixCache:
 
     def __init__(self, **kwargs: Any):
         self._entries: Dict[str, Any] = {}
-        self._cold_restore_callback: Optional[Callable] = None
 
     def fetch_cache(
         self, request_id: str, tokens: List[int]
@@ -274,14 +262,6 @@ class MockBlockAwarePrefixCache:
             Dictionary of cache statistics
         """
         return {"entries": len(self._entries)}
-
-    def set_cold_restore_callback(self, callback: Callable) -> None:
-        """Set callback for restoring blocks from cold storage.
-
-        Args:
-            callback: The callback function
-        """
-        self._cold_restore_callback = callback
 
     def set_paged_ssd_cache_manager(self, manager: Any) -> None:
         """Set the SSD cache manager.
