@@ -88,6 +88,9 @@ jobs:
           fi
           python scripts/check_static.py --check all --base "$BASE_SHA" --head HEAD
 
+      - name: Check Homebrew formula syntax
+        run: ruby -c Formula/omlx.rb
+
   test:
     runs-on: macos-15
     timeout-minutes: 30
