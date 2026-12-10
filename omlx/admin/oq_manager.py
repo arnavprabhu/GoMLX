@@ -778,9 +778,11 @@ class OQManager:
         """Start a GoMLX Symmetric Block-Integer quantization task."""
         from ..sym_block_int import (
             _AUTO_BUDGET_BPW,
+            _V4_PRESETS,
             PRESETS,
             _sym_eff_bits,
             estimate_sym_block_int,
+            supports_v4_streaming,
         )
 
         if preset not in PRESETS:
@@ -824,10 +826,25 @@ class OQManager:
             )
             est_output_bytes = int(est.get("estimated_size_bytes") or source_size)
             est_ram_bytes = int(est.get("memory_streaming") or 0)
-            mem_mode = str(
-                est.get("memory_mode")
-                or ("full_model" if hessian_refine else "streaming")
+            v4_streaming = (
+                (preset in _V4_PRESETS or hessian_refine)
+                and not include_quantized
+                and supports_v4_streaming(source)
             )
+            default_mode = (
+                "streaming"
+                if v4_streaming
+                else (
+                    "full_model"
+                    if (
+                        hessian_refine
+                        or preset in _AUTO_BUDGET_BPW
+                        or preset in _V4_PRESETS
+                    )
+                    else "streaming"
+                )
+            )
+            mem_mode = str(est.get("memory_mode") or default_mode)
         except (
             ValueError,
             KeyError,
@@ -837,10 +854,26 @@ class OQManager:
             ImportError,
         ):
             est_output_bytes = source_size
-            est_ram_bytes = (
-                int(source_size * 1.35) + 512 * 1024 * 1024 if hessian_refine else 0
+            v4_streaming = (
+                (preset in _V4_PRESETS or hessian_refine)
+                and not include_quantized
+                and supports_v4_streaming(source)
             )
-            mem_mode = "full_model" if hessian_refine else "streaming"
+            if v4_streaming:
+                est_ram_bytes = max(
+                    256 * 1024 * 1024,
+                    min(source_size, int(source_size * 0.15) + 512 * 1024 * 1024),
+                )
+                mem_mode = "streaming"
+            elif hessian_refine:
+                est_ram_bytes = int(source_size * 1.35) + 512 * 1024 * 1024
+                mem_mode = "full_model"
+            elif preset in _AUTO_BUDGET_BPW or preset in _V4_PRESETS:
+                est_ram_bytes = max(256 * 1024 * 1024, source_size)
+                mem_mode = "full_model"
+            else:
+                est_ram_bytes = 0
+                mem_mode = "streaming"
 
         self._validate_preflight(
             est_output_bytes,

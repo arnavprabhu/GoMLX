@@ -162,6 +162,18 @@ final class QuantizationScreenVM {
             return String(localized: "quant.sym.preset.auto_60",
                           defaultValue: "Auto 6.0 bpw — Target 6.0 bits per weight",
                           comment: "GoMLX SymBlock preset picker option")
+        case "w3v4":
+            return String(localized: "quant.sym.preset.w3v4",
+                          defaultValue: "W3V4 — Vector 3-bit (groups of 4)",
+                          comment: "GoMLX SymBlock preset picker option")
+        case "w25v4":
+            return String(localized: "quant.sym.preset.w25v4",
+                          defaultValue: "W25V4 — Vector 2.5-bit (groups of 4)",
+                          comment: "GoMLX SymBlock preset picker option")
+        case "w2v8":
+            return String(localized: "quant.sym.preset.w2v8",
+                          defaultValue: "W2V8 — Vector 2-bit (groups of 8)",
+                          comment: "GoMLX SymBlock preset picker option")
         case "v4_2bpw":
             return String(localized: "quant.sym.preset.v4_2bpw",
                           defaultValue: "V4 ~2.5 bpw — Ultra-compact mixed precision",
@@ -246,7 +258,19 @@ final class QuantizationScreenVM {
                 let bytes = Int64(Double(sens.size) * 1.5) + 5 * 1024 * 1024 * 1024
                 return formatBytes(bytes)
             }
-            if let m = est.memoryStreamingFormatted, !m.isEmpty { return m }
+            if let m = est.memoryStreamingFormatted, !m.isEmpty {
+                if let mode = est.memoryMode {
+                    let modeLabel = mode == "full_model"
+                        ? String(localized: "quant.memory_mode.full_model",
+                                 defaultValue: "Full-model",
+                                 comment: "Memory mode badge when full-model RAM is required")
+                        : String(localized: "quant.memory_mode.streaming",
+                                 defaultValue: "Streaming",
+                                 comment: "Memory mode badge when low-RAM streaming is active")
+                    return "\(m) (\(modeLabel))"
+                }
+                return m
+            }
         }
         return activeSourceModels.first(where: { $0.path == selectedModelPath })?
             .memoryStreaming?.peakFormatted ?? ""

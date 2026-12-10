@@ -10,8 +10,10 @@ const source = fs.readFileSync(
     path.join(__dirname, '../omlx_web/static/js/dashboard.js'), 'utf8'
 );
 
-// _models.html renders presets dynamically from symPresets without hardcoded jargon.
-assert.ok(template.includes('x-for="preset in symPresets"'));
+// _models.html renders grouped presets dynamically from symPresetGroups() without hardcoded jargon.
+assert.ok(template.includes('x-for="group in symPresetGroups()"'));
+assert.ok(template.includes('x-for="preset in group.presets"'));
+assert.ok(template.includes('symPresetIsVq()'));
 assert.ok(!template.includes('GS=128'));
 assert.ok(!template.includes('SymSwitchLinear'));
 

@@ -1488,7 +1488,8 @@ def test_web_ui_sym_presets_match_backend_presets():
 
     assert "/admin/api/oq/presets" in dashboard_js
     assert "symPresets: []" in dashboard_js
-    assert 'x-for="preset in symPresets"' in models_html
+    assert 'x-for="group in symPresetGroups()"' in models_html
+    assert 'x-for="preset in group.presets"' in models_html
     assert ':value="preset.id"' in models_html
     assert '<option value="w6s">' not in models_html
 
@@ -1553,7 +1554,7 @@ def test_preset_metadata_matches_presets_and_has_no_jargon():
     from omlx.sym_block_int import _AUTO_BUDGET_BPW, PRESET_METADATA, PRESETS
 
     assert tuple(PRESET_METADATA.keys()) == tuple(PRESETS.keys())
-    assert len(PRESET_METADATA) == len(PRESETS) == 20
+    assert len(PRESET_METADATA) == len(PRESETS) == 23
     forbidden = ("GS=128", "SymSwitchLinear", "SymBlockLinear", "QuantizedLinear", "SwitchLinear", "FWHT-128")
     for preset_id, meta in PRESET_METADATA.items():
         assert isinstance(meta["label"], str) and meta["label"]
@@ -1654,7 +1655,7 @@ def test_admin_api_list_oq_presets():
     resp = asyncio.run(routes.list_oq_presets(is_admin=True))
     presets = resp["presets"]
     assert [p["id"] for p in presets] == list(PRESETS.keys())
-    assert len(presets) == len(PRESETS) == 20
+    assert len(presets) == len(PRESETS) == 23
     for item in presets:
         meta = PRESET_METADATA[item["id"]]
         assert item["label"] == meta["label"]
@@ -1888,3 +1889,183 @@ def test_v4_sqnr_hierarchy_w2n_w2v8_w25v4_w3n_w3v4_w4n_w5n():
     assert sqnrs[23] > sqnrs[25] + 2.5
     assert sqnrs[5] > sqnrs[14] + 5.0
     assert sqnrs[6] > sqnrs[5] + 4.0
+
+
+def test_vq_presets_and_yaqa_fisher_tiers():
+    import inspect
+
+    from omlx import _sym_streaming
+
+    assert sbi.PRESETS["w2v8"] == (22, 22)
+    assert sbi.PRESETS["w25v4"] == (25, 25)
+    assert sbi.PRESETS["w3v4"] == (23, 23)
+    for preset_id in ("w2v8", "w25v4", "w3v4"):
+        assert preset_id in sbi._V4_PRESETS
+        assert preset_id in sbi.PRESET_METADATA
+        assert sbi.PRESET_METADATA[preset_id]["requires_calibration"] is False
+
+    assert sbi._v4_yaqa_tiers(sbi._AUTO_BUDGET_BPW["v4_2bpw"]) == (
+        22,
+        25,
+        23,
+        14,
+        5,
+        6,
+        8,
+    )
+    assert sbi._v4_yaqa_tiers(sbi._AUTO_BUDGET_BPW["v4_4bpw"]) == (23, 14, 5, 6, 8)
+    sig = inspect.signature(_sym_streaming.compute_streaming_teacher_and_fisher)
+    assert sig.parameters["tiers"].default == (22, 25, 23, 14, 5, 6, 8)
+
+
+@pytest.mark.parametrize(
+    "model_type, expected",
+    [
+        ("qwen3_5", True),
+        ("qwen3_5_moe", True),
+        ("qwen3_6", True),
+        ("qwen4_exp", True),
+        ("qwen4_moe", True),
+        ("llama", False),
+        ("mistral", False),
+        ("gemma3", False),
+    ],
+)
+def test_supports_v4_streaming_detection(model_type, expected):
+    assert sbi.supports_v4_streaming({"model_type": model_type}) is expected
+    assert (
+        sbi.supports_v4_streaming(
+            {"model_type": "vlm", "text_config": {"model_type": model_type}}
+        )
+        is expected
+    )
+
+
+@pytest.mark.parametrize("preset", ["w3v4", "w25v4", "w2v8", "v4_2bpw", "v4_4bpw"])
+def test_streaming_routes_v4_presets_to_v4_streaming_on_supported_family(
+    tmp_path, preset
+):
+    from unittest.mock import patch
+
+    from omlx import _sym_streaming
+
+    src_dir = tmp_path / "qwen35"
+    out_dir = tmp_path / "out"
+    src_dir.mkdir()
+    (src_dir / "config.json").write_text(json.dumps({"model_type": "qwen3_5"}))
+
+    captured: dict[str, object] = {}
+
+    def _fake_v4_streaming(s_dir, o_dir, **kwargs):
+        captured["src_dir"] = s_dir
+        captured["out_dir"] = o_dir
+        captured["kwargs"] = kwargs
+        return {
+            "quant_method": SYM_QUANT_METHOD,
+            "preset": kwargs["preset"],
+            "layers": {},
+        }
+
+    with patch.object(
+        _sym_streaming,
+        "quantize_checkpoint_v4_streaming",
+        side_effect=_fake_v4_streaming,
+    ):
+        result = sbi.quantize_checkpoint_streaming(
+            src_dir, out_dir, preset=preset, hadamard=True, mse_clip=True
+        )
+
+    assert result["preset"] == preset
+    assert captured["src_dir"] == src_dir
+    assert captured["out_dir"] == out_dir
+    assert captured["kwargs"]["preset"] == preset
+
+
+def test_streaming_falls_back_with_full_model_warning_on_unsupported_family(
+    tmp_path, caplog
+):
+    from unittest.mock import patch
+
+    src_dir = tmp_path / "llama"
+    out_dir = tmp_path / "out"
+    src_dir.mkdir()
+    (src_dir / "config.json").write_text(json.dumps({"model_type": "llama"}))
+
+    events: list[tuple[str, float, str]] = []
+
+    def _cb(phase: str, pct: float, detail: str = "") -> None:
+        events.append((phase, pct, detail))
+
+    def _fake_quantize_checkpoint(s_dir, o_dir, **kwargs):
+        assert kwargs["streaming"] is False
+        return {
+            "quant_method": SYM_QUANT_METHOD,
+            "preset": kwargs["preset"],
+            "layers": {},
+        }
+
+    with (
+        caplog.at_level("WARNING"),
+        patch.object(sbi, "quantize_checkpoint", side_effect=_fake_quantize_checkpoint),
+    ):
+        result = sbi.quantize_checkpoint_streaming(
+            src_dir, out_dir, preset="w3v4", progress_cb=_cb
+        )
+
+    assert result["preset"] == "w3v4"
+    assert any("Full-model" in rec.message for rec in caplog.records)
+    assert any("Full-model" in detail for _, _, detail in events)
+
+
+def test_estimate_sym_block_int_reports_streaming_vs_full_model_for_v4(tmp_path):
+    for name, model_type, expected_mode in (
+        ("qwen35", "qwen3_5", "streaming"),
+        ("qwen4", "qwen4_exp", "streaming"),
+        ("llama", "llama", "full_model"),
+    ):
+        src_dir = tmp_path / name
+        src_dir.mkdir()
+        tensors = {
+            "model.layers.0.self_attn.q_proj.weight": mx.zeros(
+                (128, 256), dtype=mx.bfloat16
+            ),
+            "model.layers.0.mlp.down_proj.weight": mx.zeros(
+                (128, 256), dtype=mx.bfloat16
+            ),
+        }
+        mx.eval(*tensors.values())
+        mx.save_safetensors(str(src_dir / "model.safetensors"), tensors)
+        (src_dir / "config.json").write_text(
+            json.dumps(
+                {"model_type": model_type, "num_hidden_layers": 2, "hidden_size": 256}
+            )
+        )
+        for preset in ("w3v4", "v4_2bpw"):
+            est = sbi.estimate_sym_block_int(src_dir, preset)
+            assert est["memory_mode"] == expected_mode
+            assert est["memory_streaming"] >= 256 * 1024 * 1024
+
+
+def test_v4_streaming_progress_callback_adapter():
+    from omlx import _sym_streaming
+
+    tuple_events: list[tuple[str, float, str]] = []
+
+    def _tuple_cb(phase: str, pct: float, detail: str = "") -> None:
+        tuple_events.append((phase, pct, detail))
+
+    emit_tuple = _sym_streaming._make_progress_emitter(_tuple_cb)
+    assert emit_tuple is not None
+    emit_tuple("quantizing", 42.5, "V4 GPTAQ layer 12/32 (1.10s)")
+    assert tuple_events == [("quantizing", 42.5, "V4 GPTAQ layer 12/32 (1.10s)")]
+
+    msg_events: list[str] = []
+
+    def _legacy_cb(msg: str) -> None:
+        msg_events.append(msg)
+
+    emit_legacy = _sym_streaming._make_progress_emitter(_legacy_cb)
+    assert emit_legacy is not None
+    emit_legacy("quantizing", 42.5, "V4 GPTAQ layer 12/32 (1.10s)")
+    assert msg_events == ["V4 GPTAQ layer 12/32 (1.10s)"]
+    assert _sym_streaming._make_progress_emitter(None) is None

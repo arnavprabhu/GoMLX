@@ -9899,14 +9899,29 @@ async def check_update(
 # =============================================================================
 
 
+def _sym_preset_group(preset_id: str) -> str:
+    if preset_id in ("v4_2bpw", "v4_4bpw", "v4_8bpw"):
+        return "v4_auto"
+    if preset_id in ("w3v4", "w25v4", "w2v8"):
+        return "v4_vq"
+    if preset_id in ("w5n", "w4n", "w3n", "w2n"):
+        return "v4_nonuniform"
+    if preset_id.startswith(("hybrid_", "moe_", "dense_")):
+        return "hybrid_moe"
+    if preset_id.startswith("auto_"):
+        return "auto"
+    return "standard"
+
+
 def _build_sym_preset_manifest() -> list[dict[str, object]]:
     """Build the GoMLX SymBlock preset manifest directly from sym_block_int constants."""
     from ..sym_block_int import (
-        PRESET_METADATA,
-        PRESETS,
         _AUTO_BUDGET_BPW,
         _DENSE_ONLY_PRESETS,
         _MOE_EXPERT_PRESETS,
+        _V4_VQ_PRESETS,
+        PRESET_METADATA,
+        PRESETS,
     )
 
     ordered_ids = (
@@ -9919,12 +9934,16 @@ def _build_sym_preset_manifest() -> list[dict[str, object]]:
         dense_bits, mlp_bits = PRESETS[preset_id]
         is_dense_only = preset_id in _DENSE_ONLY_PRESETS
         is_moe_preset = preset_id in _MOE_EXPERT_PRESETS
+        group_id = _sym_preset_group(preset_id)
         meta = PRESET_METADATA.get(preset_id, {})
         manifest.append(
             {
                 "id": preset_id,
                 "label": meta.get("label", preset_id),
                 "i18n_key": f"models.oq.sym_preset.{preset_id}",
+                "group": group_id,
+                "group_i18n_key": f"models.oq.sym_group.{group_id}",
+                "is_vq": preset_id in _V4_VQ_PRESETS,
                 "source_pool": "mlx_quantized" if is_dense_only else "full_precision",
                 "dense_bits": dense_bits,
                 "mlp_bits": mlp_bits,

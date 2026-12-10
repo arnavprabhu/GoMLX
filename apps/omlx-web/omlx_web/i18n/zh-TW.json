@@ -1569,5 +1569,14 @@
   "chat.open_sidebar": "開啟側邊欄",
   "navbar.mobile_menu": "切換導覽選單",
   "settings.model.remove_directory": "移除目錄",
-  "modal.model_settings.remove_kwarg": "移除參數"
+  "modal.model_settings.remove_kwarg": "移除參數",
+  "models.oq.sym_preset.w3v4": "W3V4 — 3 位元向量量化（4 權重分組）",
+  "models.oq.sym_preset.w25v4": "W25V4 — 2.5 位元向量量化（4 權重分組）",
+  "models.oq.sym_preset.w2v8": "W2V8 — 2 位元向量量化（8 權重分組）",
+  "models.oq.sym_group.v4_auto": "V4 自動位元分配",
+  "models.oq.sym_group.v4_vq": "V4.6 向量量化",
+  "models.oq.sym_group.v4_nonuniform": "V4 非均勻量化",
+  "models.oq.sym_group.standard": "標準",
+  "models.oq.sym_group.hybrid_moe": "混合與 MoE",
+  "models.oq.sym_group.auto": "自動位元分配"
 }

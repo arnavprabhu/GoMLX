@@ -1565,5 +1565,14 @@
   "chat.open_sidebar": "Открыть боковую панель",
   "navbar.mobile_menu": "Переключить меню навигации",
   "settings.model.remove_directory": "Удалить каталог",
-  "modal.model_settings.remove_kwarg": "Удалить параметр"
+  "modal.model_settings.remove_kwarg": "Удалить параметр",
+  "models.oq.sym_preset.w3v4": "W3V4 — Векторный 3-бит (группы по 4)",
+  "models.oq.sym_preset.w25v4": "W25V4 — Векторный 2.5-бит (группы по 4)",
+  "models.oq.sym_preset.w2v8": "W2V8 — Векторный 2-бит (группы по 8)",
+  "models.oq.sym_group.v4_auto": "V4 Авто-бюджет",
+  "models.oq.sym_group.v4_vq": "V4.6 Векторное квантование",
+  "models.oq.sym_group.v4_nonuniform": "V4 Неравномерное",
+  "models.oq.sym_group.standard": "Стандартные",
+  "models.oq.sym_group.hybrid_moe": "Гибридные и MoE",
+  "models.oq.sym_group.auto": "Авто-бюджет"
 }

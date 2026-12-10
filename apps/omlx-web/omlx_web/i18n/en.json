@@ -2733,5 +2733,14 @@
   "chat.open_sidebar": "Open sidebar",
   "navbar.mobile_menu": "Toggle navigation menu",
   "settings.model.remove_directory": "Remove directory",
-  "modal.model_settings.remove_kwarg": "Remove parameter"
+  "modal.model_settings.remove_kwarg": "Remove parameter",
+  "models.oq.sym_preset.w3v4": "W3V4 — Vector 3-bit (groups of 4)",
+  "models.oq.sym_preset.w25v4": "W25V4 — Vector 2.5-bit (groups of 4)",
+  "models.oq.sym_preset.w2v8": "W2V8 — Vector 2-bit (groups of 8)",
+  "models.oq.sym_group.v4_auto": "V4 Auto-Budget",
+  "models.oq.sym_group.v4_vq": "V4.6 Vector Quantized",
+  "models.oq.sym_group.v4_nonuniform": "V4 Non-Uniform",
+  "models.oq.sym_group.standard": "Standard",
+  "models.oq.sym_group.hybrid_moe": "Hybrid & MoE",
+  "models.oq.sym_group.auto": "Auto-Budget"
 }

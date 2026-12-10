@@ -10,6 +10,7 @@ coordinate descent run cleanly inside unified memory (< 8 GB peak RAM).
 from __future__ import annotations
 
 import gc
+import inspect
 import json
 import logging
 import re
@@ -28,6 +29,43 @@ logger = logging.getLogger(__name__)
 
 _LAYER_IDX_RE = re.compile(r"\.layers\.(\d+)\.")
 _PLE_SHARD_RE = re.compile(r"ngram_embedding\.shard_(\d+)\.weight$")
+
+
+def _make_progress_emitter(
+    progress_cb: Callable[..., None] | None,
+) -> Callable[[str, float, str], None] | None:
+    """Adapt either 3-arg (phase, pct, detail) or legacy 1-arg (msg) callbacks."""
+    if progress_cb is None:
+        return None
+    accepts_tuple = True
+    try:
+        params = list(inspect.signature(progress_cb).parameters.values())
+        has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+        positional = [
+            p
+            for p in params
+            if p.kind
+            in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            )
+        ]
+        if not has_varargs and len(positional) == 1:
+            accepts_tuple = False
+    except (TypeError, ValueError):
+        accepts_tuple = True
+
+    if accepts_tuple:
+
+        def _emit_tuple(phase: str, pct: float, detail: str) -> None:
+            progress_cb(phase, pct, detail)
+
+        return _emit_tuple
+
+    def _emit_msg(_phase: str, _pct: float, detail: str) -> None:
+        progress_cb(detail)
+
+    return _emit_msg
 
 
 def _build_model_shell(src_path: Path, is_vlm: bool | None = None) -> tuple[nn.Module, Any, bool]:
@@ -365,13 +403,14 @@ def compute_streaming_teacher_and_fisher(
     eval_batches: list[mx.array],
     fisher_batches: list[mx.array],
     *,
-    tiers: tuple[int, ...] = (2, 3, 14, 6, 8),
+    tiers: tuple[int, ...] = (22, 25, 23, 14, 5, 6, 8),
     hadamard: bool = True,
     scale_dtype: mx.Dtype = mx.float16,
     min_output_dims: int = 64,
-    progress_cb: Callable[[str], None] | None = None,
+    progress_cb: Callable[..., None] | None = None,
 ) -> tuple[list[mx.array], dict[str, tuple[dict[int, float], int]]]:
     """One forward + reverse streaming pass (<6 GB RAM) yielding exact BF16 teacher logits & YAQA KL-Fisher."""
+    emit_progress = _make_progress_emitter(progress_cb)
     src_path = Path(src_dir)
     model, _, _ = _build_model_shell(src_path)
     family, lm, layers, lyr_pfx = _detect_model_family(model)
@@ -410,8 +449,12 @@ def compute_streaming_teacher_and_fisher(
     ple_f_by_layer: dict[int, list[mx.array]] = {}
     if family == "qwen4_exp" and reader.num_ple_shards > 0:
         for l_idx in getattr(lm_model, "_ple_layer_ids", ()):
-            if progress_cb:
-                progress_cb(f"Streaming {reader.num_ple_shards} BF16 PLE shards for layer {l_idx}...")
+            if emit_progress:
+                emit_progress(
+                    "calibrating",
+                    8.0,
+                    f"Streaming {reader.num_ple_shards} BF16 PLE shards for layer {l_idx}...",
+                )
             # Load layer_multipliers & weight_scale needed by _ngram_indices
             w_ple_meta = reader.load_layer(l_idx)
             layers[l_idx].load_weights(
@@ -460,8 +503,15 @@ def compute_streaming_teacher_and_fisher(
         _reset_module_to_empty(lyr)
         del w_l
         mx.clear_cache()
-        if progress_cb and (l_idx == 0 or (l_idx + 1) % 8 == 0 or l_idx == num_layers - 1):
-            progress_cb(f"Forward BF16 layer {l_idx + 1}/{num_layers} ({time.perf_counter() - t0:.2f}s)")
+        if emit_progress and (
+            l_idx == 0 or (l_idx + 1) % 8 == 0 or l_idx == num_layers - 1
+        ):
+            pct = 8.0 + 10.0 * ((l_idx + 1) / max(1, num_layers))
+            emit_progress(
+                "calibrating",
+                pct,
+                f"Forward BF16 layer {l_idx + 1}/{num_layers} ({time.perf_counter() - t0:.2f}s)",
+            )
 
     # 3. Tail: norm / hyper_connection_mixer + lm_head -> exact teacher logits & dL/dH_L
     tail_w = reader.load_tail()
@@ -654,8 +704,14 @@ def compute_streaming_teacher_and_fisher(
             _reset_module_to_empty(lyr)
             del w_l, fisher_acc, params_l
             mx.clear_cache()
-            if progress_cb and (l_idx == num_layers - 1 or l_idx % 8 == 0):
-                progress_cb(f"Backward YAQA Fisher layer {l_idx + 1}/{num_layers} ({time.perf_counter() - t0:.2f}s)")
+            if emit_progress and (l_idx == num_layers - 1 or l_idx % 8 == 0):
+                done = num_layers - l_idx
+                pct = 18.0 + 12.0 * (done / max(1, num_layers))
+                emit_progress(
+                    "calibrating",
+                    pct,
+                    f"Backward YAQA Fisher layer {l_idx + 1}/{num_layers} ({time.perf_counter() - t0:.2f}s)",
+                )
     finally:
         if hc_fused_mod is not None:
             hc_fused_mod._DISABLED = hc_prev_disabled
@@ -1103,6 +1159,7 @@ def quantize_checkpoint_v4_streaming(
     calib_batches: list[mx.array] | None = None,
     hadamard: bool = True,
     mse_clip: bool = True,
+    target_bpw: float | None = None,
     scale_dtype: mx.Dtype = mx.float16,
     embed_bits: int = 6,
     embed_gs: int = 64,
@@ -1116,20 +1173,47 @@ def quantize_checkpoint_v4_streaming(
     alpha_by_bits: dict[int, float] | None = None,
     shrink_by_bits: dict[int, float] | None = None,
     max_shard_bytes: int = 4_500_000_000,
-    progress_cb: Callable[[str], None] | None = None,
+    progress_cb: Callable[..., None] | None = None,
 ) -> dict[str, Any]:
     """Stream-quantize large BF16 models (Qwen3.8-27B / Qwen4-35B-A3B) via GoMLX V4 GPTAQ."""
+    emit_progress = _make_progress_emitter(progress_cb)
     src_path = Path(src_dir)
     out_path = Path(out_dir)
     sbi._copy_non_weight_files(src_path, out_path)
     config = json.loads((src_path / "config.json").read_text())
 
+    if emit_progress:
+        emit_progress("loading", 5.0, "Initializing V4 streaming model shell...")
     model, processor, resolved_vlm = _build_model_shell(src_path)
     tok = getattr(processor, "tokenizer", processor)
     if calib_batches is None:
         calib_batches = sbi._load_sym_calibration_batches(
             tok, num_samples=64, seq_length=512, batch_size=4
         )
+    resolved_bpw = (
+        float(target_bpw)
+        if target_bpw is not None
+        else sbi._AUTO_BUDGET_BPW.get(preset)
+    )
+    if bit_plan is None and resolved_bpw is not None and calib_batches:
+        tiers = sbi._v4_yaqa_tiers(resolved_bpw)
+        if emit_progress:
+            emit_progress(
+                "calibrating",
+                8.0,
+                f"Profiling streaming YAQA Fisher sensitivity ({resolved_bpw:.2f} bpw)...",
+            )
+        probe_bs = [b[:4, :256] for b in calib_batches[:6]]
+        _, sens = compute_streaming_teacher_and_fisher(
+            src_path,
+            eval_batches=probe_bs[:1],
+            fisher_batches=probe_bs,
+            tiers=tiers,
+            hadamard=hadamard,
+            scale_dtype=scale_dtype,
+            progress_cb=emit_progress,
+        )
+        bit_plan = sbi._solve_bit_knapsack(sens, resolved_bpw, tiers=tiers)
     family, lm, layers, lyr_pfx = _detect_model_family(model)
     lm_model = getattr(lm, "model", lm)
     reader = _StreamingShardReader(src_path, model)
@@ -1213,9 +1297,11 @@ def quantize_checkpoint_v4_streaming(
     ple_q_by_layer: dict[int, list[mx.array]] = {}
     if family == "qwen4_exp" and reader.num_ple_shards > 0:
         for l_idx in getattr(lm_model, "_ple_layer_ids", ()):
-            if progress_cb:
-                progress_cb(
-                    f"Streaming & quantizing {reader.num_ple_shards} PLE shards (Q{ple_bits} gs={ple_gs})..."
+            if emit_progress:
+                emit_progress(
+                    "quantizing",
+                    32.0,
+                    f"Streaming & quantizing {reader.num_ple_shards} PLE shards (Q{ple_bits} gs={ple_gs})...",
                 )
             w_ple_meta = reader.load_layer(l_idx)
             layers[l_idx].load_weights(
@@ -1699,8 +1785,16 @@ def quantize_checkpoint_v4_streaming(
         _reset_module_to_empty(lyr)
         del w_l, bf16_linears, quantized_done
         mx.clear_cache()
-        if progress_cb and (l_idx == 0 or (l_idx + 1) % 4 == 0 or l_idx == num_layers - 1):
-            progress_cb(f"V4 GPTAQ layer {l_idx + 1}/{num_layers} ({time.perf_counter() - t0:.2f}s)")
+        if emit_progress and (
+            l_idx == 0 or (l_idx + 1) % 4 == 0 or l_idx == num_layers - 1
+        ):
+            base_pct = 35.0 if resolved_bpw is not None else 10.0
+            pct = base_pct + (88.0 - base_pct) * ((l_idx + 1) / max(1, num_layers))
+            emit_progress(
+                "quantizing",
+                pct,
+                f"V4 GPTAQ layer {l_idx + 1}/{num_layers} ({time.perf_counter() - t0:.2f}s)",
+            )
 
     # 4. Tail: norm / hyper_connection_mixer + lm_head (SymBlockLinear with real H_final GPTAQ!)
     tail_w = reader.load_tail()
@@ -1731,8 +1825,12 @@ def quantize_checkpoint_v4_streaming(
     w_head = tail_w[f"{head_pfx}.weight"]
     out_d_h, in_d_h = int(w_head.shape[0]), int(w_head.shape[1])
     if lm_head_bits in sbi.SYM_SUPPORTED_BITS and in_d_h % sbi.SYM_GROUP_SIZE == 0 and out_d_h % 64 == 0:
-        if progress_cb:
-            progress_cb(f"Quantizing lm_head as SymBlockLinear W{lm_head_bits}S + full-H refit...")
+        if emit_progress:
+            emit_progress(
+                "quantizing",
+                90.0,
+                f"Quantizing lm_head as SymBlockLinear W{lm_head_bits}S + full-H refit...",
+            )
         h_qq = mx.zeros((in_d_h, in_d_h), dtype=mx.float32)
         h_qb = mx.zeros((in_d_h, in_d_h), dtype=mx.float32)
         cnt = 0
@@ -1832,6 +1930,8 @@ def quantize_checkpoint_v4_streaming(
         del mtp_w
         mx.clear_cache()
 
+    if emit_progress:
+        emit_progress("saving", 95.0, "Finalizing checkpoint shards...")
     _flush_shard(force_single=(len(out_shards) == 0))
     if len(out_shards) > 1:
         final_map: dict[str, str] = {}
@@ -1865,6 +1965,8 @@ def quantize_checkpoint_v4_streaming(
         "preserve_mtp": bool(preserve_mtp),
         "layers": layer_specs,
     }
+    if resolved_bpw is not None:
+        quant_config["target_bpw"] = resolved_bpw
     if switch_specs:
         quant_config["switch_layers"] = switch_specs
     if has_mlx_q:
