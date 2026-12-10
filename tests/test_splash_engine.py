@@ -3106,3 +3106,42 @@ class TestLaterSystem:
         ]
 
         assert engine.count_chat_tokens(messages) == len("<system>lead\n\nnote<user>hi")
+
+
+@pytest.mark.parametrize(
+    "global_layer_type",
+    ["full_attention", "indexed_attention", "qwen_sparse_attention"],
+)
+def test_kv_bytes_per_token_counts_all_global_attention_layer_types(
+    global_layer_type,
+):
+    text = {
+        "model_type": "qwen4_exp_text",
+        "num_hidden_layers": 16,
+        "full_attention_interval": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 256,
+        "layer_types": [
+            "linear_attention",
+            "linear_attention",
+            "linear_attention",
+            global_layer_type,
+        ]
+        * 3
+        + ["linear_attention"] * 4,
+    }
+    expected_bf16 = 3 * 2 * 2 * 256 * 2
+    assert splash_mod._kv_bytes_per_token(text, "bf16") == expected_bf16
+
+    for empty_layers in (None, []):
+        fallback = {**text, "layer_types": empty_layers}
+        assert splash_mod._kv_bytes_per_token(fallback, "bf16") == 4 * 2 * 2 * 256 * 2
+
+    inkling = {
+        **text,
+        "model_type": splash_mod._INKLING2_TEXT_TYPE,
+    }
+    assert (
+        splash_mod._kv_bytes_per_token(inkling, "bf16")
+        == splash_mod._INKLING2_FULL_ATTENTION_VISITS * 2 * 2 * 256 * 2
+    )

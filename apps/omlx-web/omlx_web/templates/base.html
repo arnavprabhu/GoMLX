@@ -40,6 +40,9 @@
     <!-- Lucide Icons -->
     <script src="/admin/static/js/lucide.min.js"></script>
 
+    <!-- Shared UI helpers -->
+    <script src="{{ static('js/common.js') }}"></script>
+
     <script>
         // Apply theme immediately to prevent flash of wrong theme
         (function() {
@@ -288,6 +291,40 @@
             setInterval(function() {
                 if (document.querySelector('i[data-lucide]')) processAll();
             }, 300);
+        })();
+    </script>
+
+    <div id="omlx-live-polite" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+    <div id="omlx-live-assertive" class="sr-only" role="alert" aria-live="assertive" aria-atomic="true"></div>
+
+    <script>
+        (function() {
+            var pendingFrames = { polite: null, assertive: null };
+            var schedule = typeof window.requestAnimationFrame === 'function'
+                ? function(cb) { return window.requestAnimationFrame(cb); }
+                : function(cb) { return window.setTimeout(cb, 0); };
+            var cancel = typeof window.cancelAnimationFrame === 'function'
+                ? function(id) { window.cancelAnimationFrame(id); }
+                : function(id) { window.clearTimeout(id); };
+
+            window.omlxAnnounce = function(message, politeness) {
+                var text = message == null ? '' : String(message).trim();
+                if (!text) return;
+                var mode = politeness === 'assertive' ? 'assertive' : 'polite';
+                var region = document.getElementById(
+                    mode === 'assertive' ? 'omlx-live-assertive' : 'omlx-live-polite'
+                );
+                if (!region) return;
+                if (pendingFrames[mode] !== null) {
+                    cancel(pendingFrames[mode]);
+                    pendingFrames[mode] = null;
+                }
+                region.textContent = '';
+                pendingFrames[mode] = schedule(function() {
+                    pendingFrames[mode] = null;
+                    region.textContent = text;
+                });
+            };
         })();
     </script>
 

@@ -123,7 +123,7 @@
                 </div>
 
                 <!-- Error -->
-                <div x-show="settingsApply.phase === 'error'" class="space-y-3">
+                {% call ui.status_banner("settingsApply.phase === 'error'", kind='alert', cls='space-y-3') %}
                     <p class="text-sm font-medium text-neutral-900">{{ t('modal.model_settings.actions.error_title') }}</p>
                     <p class="text-sm text-red-600 break-words" x-text="settingsApply.error"></p>
                     <div class="flex items-center justify-end gap-3">
@@ -134,7 +134,7 @@
                         <button type="button" @click="closeSettingsApply()"
                                 class="px-6 py-2.5 bg-neutral-900 text-white text-sm font-semibold rounded-full hover:bg-neutral-800 transition-all">{{ t('modal.model_settings.actions.close') }}</button>
                     </div>
-                </div>
+                {% endcall %}
             </div>
         </div>
     {% endcall %}
