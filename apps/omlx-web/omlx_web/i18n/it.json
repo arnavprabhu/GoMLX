@@ -2467,5 +2467,8 @@
   "cluster.cuda_guide.windows_firewall": "In PowerShell come amministratore, consenti a questo Mac di raggiungere l'helper.",
   "cluster.cuda_guide.windows_run": "Avvia l'helper in PowerShell. Chiede a questo Mac di abbinarsi: digita in questa pagina il codice dal suo log. Se questo Mac ha più di un indirizzo, usa quello che il PC riesce a raggiungere.",
   "cluster.cuda_guide.spark_run": "DGX OS include Docker e NVIDIA Container Toolkit. Avvia l'helper. Compare in questa pagina: premi Abbina e digita il codice dal suo log.",
-  "cluster.device_card.helper_ready": "{name} può accelerare i prompt lunghi per i modelli su questo Mac."
+  "cluster.device_card.helper_ready": "{name} può accelerare i prompt lunghi per i modelli su questo Mac.",
+  "a11y.skip_to_main": "Vai al contenuto principale",
+  "navbar.primary_nav_label": "Navigazione principale",
+  "chat.sidebar_nav_label": "Cronologia chat"
 }

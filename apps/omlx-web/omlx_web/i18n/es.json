@@ -1311,5 +1311,8 @@
   "cluster.membership.add_device": "Añadir este Mac",
   "cluster.cuda_guide.os_linux": "Linux",
   "cluster.cuda_guide.os_windows": "Windows",
-  "cluster.cuda_guide.os_spark": "DGX Spark"
+  "cluster.cuda_guide.os_spark": "DGX Spark",
+  "a11y.skip_to_main": "Ir al contenido principal",
+  "navbar.primary_nav_label": "Navegación principal",
+  "chat.sidebar_nav_label": "Historial de chat"
 }

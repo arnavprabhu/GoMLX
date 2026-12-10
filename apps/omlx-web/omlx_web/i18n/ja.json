@@ -1290,5 +1290,8 @@
   "cluster.membership.add_device": "この Mac を追加",
   "cluster.cuda_guide.os_linux": "Linux",
   "cluster.cuda_guide.os_windows": "Windows",
-  "cluster.cuda_guide.os_spark": "DGX Spark"
+  "cluster.cuda_guide.os_spark": "DGX Spark",
+  "a11y.skip_to_main": "メインコンテンツへスキップ",
+  "navbar.primary_nav_label": "メインナビゲーション",
+  "chat.sidebar_nav_label": "チャット履歴"
 }
