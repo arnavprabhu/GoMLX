@@ -25,6 +25,7 @@ The processor supports two usage modes:
 """
 
 import logging
+import re
 
 import mlx.core as mx
 import numpy as np
@@ -34,6 +35,22 @@ logger = logging.getLogger(__name__)
 # xgrammar keeps each compiled grammar for the compiler lifetime. Bound its LRU
 # so distinct schemas cannot grow the process footprint without limit.
 GRAMMAR_CACHE_LIMIT_BYTES = 1024**3
+
+
+def with_tool_call_alternative(
+    fmt: dict,
+    tool_call_start: str,
+    tool_call_end: str | None = None,
+) -> dict:
+    """Allow a tool call branch alongside a structured output format."""
+    tool_branch: dict = {
+        "type": "sequence",
+        "elements": [
+            {"type": "regex", "pattern": rf"[ \t\r\n]*{re.escape(tool_call_start)}"},
+            {"type": "any_text"},
+        ],
+    }
+    return {"type": "or", "elements": [fmt, tool_branch]}
 
 
 def create_grammar_compiler(

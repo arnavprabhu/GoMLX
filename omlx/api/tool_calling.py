@@ -4227,6 +4227,8 @@ def parse_json_output(
 
 def build_json_system_prompt(
     response_format: ResponseFormat | dict[str, Any] | None = None,
+    *,
+    tools_available: bool = False,
 ) -> str | None:
     """
     Build a system prompt instruction for JSON output.
@@ -4236,6 +4238,8 @@ def build_json_system_prompt(
 
     Args:
         response_format: ResponseFormat specification
+        tools_available: When True, allow intermediate tool calls before the
+            final JSON answer.
 
     Returns:
         System prompt instruction string, or None if not needed
@@ -4262,6 +4266,12 @@ def build_json_system_prompt(
         return None
 
     if format_type == "json_object":
+        if tools_available:
+            return (
+                "You may call available tools when needed before answering. "
+                "When you provide your final response, respond with valid JSON only "
+                "and do not include any explanation or text outside the JSON object."
+            )
         return (
             "You must respond with valid JSON only. "
             "Do not include any explanation or text outside the JSON object."
@@ -4273,12 +4283,23 @@ def build_json_system_prompt(
         name = json_schema_spec.get("name", "response")
         description = json_schema_spec.get("description", "")
 
-        prompt = f"You must respond with valid JSON matching the '{name}' schema."
+        if tools_available:
+            prompt = (
+                "You may call available tools when needed before answering. "
+                f"When you provide your final response, respond with valid JSON matching the '{name}' schema."
+            )
+        else:
+            prompt = f"You must respond with valid JSON matching the '{name}' schema."
         if description:
             prompt += f" {description}"
+        tail = (
+            "For your final response, output only the JSON object, no additional text or explanation."
+            if tools_available
+            else "Respond with only the JSON object, no additional text or explanation."
+        )
         prompt += (
             f"\n\nJSON Schema:\n```json\n{json.dumps(schema, indent=2)}\n```\n\n"
-            "Respond with only the JSON object, no additional text or explanation."
+            f"{tail}"
         )
         return prompt
 
