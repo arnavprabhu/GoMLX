@@ -282,8 +282,8 @@ target-version = ["py311", "py312", "py313"]
 line-length = 88
 select = ["E", "F", "W", "I", "N", "UP", "B", "SIM"]
 ignore = ["E501", "B905"]
-# Vendored upstream files (mlx-vlm copies under patches) keep their
-# original formatting for pin-bump diffability.
+# Only upstream-derived mlx-vlm model files remain under patches/*/vendor;
+# GoMLX-authored kernel and sparse-attention modules live outside vendor/ and are linted.
 extend-exclude = ["omlx/patches/*/vendor"]
 
 [tool.mypy]
