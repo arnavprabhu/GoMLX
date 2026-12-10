@@ -91,6 +91,7 @@ def _run_node_harness(script: str) -> dict:
         _extract_method(source, "stopStatsPolling()"),
     ]
     visibility_snippet = _extract_visibility_listener(source)
+    methods_js = ",\n        ".join(methods)
 
     harness = f"""
 const listeners = {{}};
@@ -211,7 +212,7 @@ function createApp() {{
             this.loadModelsCalls += 1;
         }},
         async loadModelCapabilities() {{}},
-        {",\n        ".join(methods)},
+        {methods_js},
     }};
     (function() {{
         {visibility_snippet}
