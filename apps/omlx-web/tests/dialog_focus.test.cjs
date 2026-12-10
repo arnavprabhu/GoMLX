@@ -1,0 +1,160 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { syncModalDialog, trapDialogFocus } = require('../omlx_web/static/js/dialog_focus.js');
+
+function makeFocusable(name, { tabIndex = 0, disabled = false, visible = true, connected = true } = {}) {
+    const el = {
+        name,
+        tabIndex,
+        isConnected: connected,
+        focusedCount: 0,
+        focus() {
+            this.focusedCount += 1;
+            global.document.activeElement = this;
+        },
+        matches(sel) {
+            return sel === ':disabled' && disabled;
+        },
+        getClientRects() {
+            return visible ? [{}] : [];
+        },
+    };
+    return el;
+}
+
+function makeDialog(name, { controls = [], autofocus = null } = {}) {
+    const dialog = {
+        name,
+        open: false,
+        showCalls: 0,
+        closeCalls: 0,
+        focusedCount: 0,
+        contains(node) {
+            return node === this || controls.includes(node) || node === autofocus;
+        },
+        showModal() {
+            this.open = true;
+            this.showCalls += 1;
+            const target = autofocus || controls[0] || this;
+            target.focus();
+        },
+        close() {
+            this.open = false;
+            this.closeCalls += 1;
+        },
+        focus() {
+            this.focusedCount += 1;
+            global.document.activeElement = this;
+        },
+        querySelectorAll() {
+            return controls;
+        },
+        querySelector(sel) {
+            return sel === '[autofocus]' ? autofocus : null;
+        },
+    };
+    return dialog;
+}
+
+function setupDom(initialActive = null) {
+    const body = { name: 'body', isConnected: true };
+    global.document = {
+        body,
+        activeElement: initialActive || body,
+    };
+    global.getComputedStyle = () => ({ visibility: 'visible' });
+    return body;
+}
+
+test('syncModalDialog saves activeElement on open and restores focus on close', () => {
+    const opener = makeFocusable('opener');
+    setupDom(opener);
+    const firstBtn = makeFocusable('first');
+    const dialog = makeDialog('modal', { controls: [firstBtn] });
+
+    syncModalDialog(dialog, true);
+    assert.equal(dialog.open, true);
+    assert.equal(dialog.showCalls, 1);
+    assert.equal(global.document.activeElement, firstBtn);
+
+    // Re-evaluating x-effect while already open must not clobber opener or re-call showModal.
+    syncModalDialog(dialog, true);
+    assert.equal(dialog.showCalls, 1);
+
+    syncModalDialog(dialog, false);
+    assert.equal(dialog.open, false);
+    assert.equal(dialog.closeCalls, 1);
+    assert.equal(global.document.activeElement, opener);
+});
+
+test('syncModalDialog restores nested dialog focus in LIFO order', () => {
+    const pageTrigger = makeFocusable('pageTrigger');
+    setupDom(pageTrigger);
+    const nestedTrigger = makeFocusable('nestedTrigger');
+    const outerDialog = makeDialog('outer', { controls: [nestedTrigger] });
+    const innerHeading = makeFocusable('innerHeading', { tabIndex: -1 });
+    const innerDialog = makeDialog('inner', { controls: [], autofocus: innerHeading });
+
+    syncModalDialog(outerDialog, true);
+    nestedTrigger.focus();
+    syncModalDialog(innerDialog, true);
+    assert.equal(global.document.activeElement, innerHeading);
+
+    syncModalDialog(innerDialog, false);
+    assert.equal(innerDialog.open, false);
+    assert.equal(global.document.activeElement, nestedTrigger);
+
+    syncModalDialog(outerDialog, false);
+    assert.equal(outerDialog.open, false);
+    assert.equal(global.document.activeElement, pageTrigger);
+});
+
+test('syncModalDialog skips restoring focus when opener is disconnected', () => {
+    const opener = makeFocusable('opener', { connected: true });
+    setupDom(opener);
+    const dialog = makeDialog('modal', { controls: [makeFocusable('btn')] });
+
+    syncModalDialog(dialog, true);
+    opener.isConnected = false;
+    syncModalDialog(dialog, false);
+    assert.equal(opener.focusedCount, 0);
+});
+
+test('trapDialogFocus wraps forward and backward across tabbable controls', () => {
+    setupDom();
+    const first = makeFocusable('first');
+    const last = makeFocusable('last');
+    const dialog = makeDialog('modal', { controls: [first, last] });
+
+    last.focus();
+    let prevented = false;
+    trapDialogFocus({ currentTarget: dialog, shiftKey: false, preventDefault() { prevented = true; } });
+    assert.equal(prevented, true);
+    assert.equal(global.document.activeElement, first);
+
+    prevented = false;
+    trapDialogFocus({ currentTarget: dialog, shiftKey: true, preventDefault() { prevented = true; } });
+    assert.equal(prevented, true);
+    assert.equal(global.document.activeElement, last);
+});
+
+test('trapDialogFocus preserves [autofocus] heading when no tabbable controls exist', () => {
+    setupDom();
+    const heading = makeFocusable('heading', { tabIndex: -1 });
+    const dialog = makeDialog('loading-modal', { controls: [], autofocus: heading });
+
+    let prevented = false;
+    trapDialogFocus({ currentTarget: dialog, shiftKey: false, preventDefault() { prevented = true; } });
+    assert.equal(prevented, true);
+    assert.equal(global.document.activeElement, heading);
+});
+
+test('trapDialogFocus falls back to dialog container without throwing when no controls or autofocus exist', () => {
+    setupDom();
+    const dialog = makeDialog('empty-loading-modal', { controls: [], autofocus: null });
+
+    let prevented = false;
+    trapDialogFocus({ currentTarget: dialog, shiftKey: false, preventDefault() { prevented = true; } });
+    assert.equal(prevented, true);
+    assert.equal(global.document.activeElement, dialog);
+});

@@ -44,7 +44,7 @@ qwen4_language = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
 qwen4_model = importlib.import_module("mlx_vlm.models.qwen4_exp.qwen4_exp")
 
 
-def _tiny_config():
+def _tiny_config(global_layer_type: str = "full_attention"):
     compat.apply_mlx_vlm_qwen4_exp_compat_patch()
     from mlx_vlm.models import qwen4_exp
 
@@ -69,7 +69,7 @@ def _tiny_config():
         hc_count=2,
         hc_lowrank=8,
         head_dim=8,
-        layer_types=["linear_attention", "full_attention"],
+        layer_types=["linear_attention", global_layer_type],
         ple_layer_ids=[1],
         ple_embed_dim=32,
         ple_conv_kernel_size=3,
@@ -246,13 +246,46 @@ def test_media_markers_expand_in_token_space():
     assert spliced == [50, *image_block, 51, *video_blocks, 52]
 
 
-def test_qwen4_exp_config_normalizes_reference_layer_type():
-    config = _tiny_config()
+@pytest.mark.parametrize("layer_type", ["full_attention", "indexed_attention"])
+def test_qwen4_exp_config_normalizes_reference_layer_type(layer_type):
+    from mlx_vlm.models import qwen4_exp
+
+    config = _tiny_config(global_layer_type=layer_type)
     assert config.text_config.layer_types == [
         "linear_attention",
         "qwen_sparse_attention",
     ]
     assert config.text_config.rope_parameters["type"] == "default"
+
+    raw = dict(config.text_config.__dict__)
+    raw["layer_types"] = ["linear_attention", layer_type]
+    raw["rope_parameters"] = {
+        "rope_type": "default",
+        "mrope_section": [2, 1, 1],
+        "rope_theta": 10_000,
+        "partial_rotary_factor": 1.0,
+    }
+    from_dict_cfg = qwen4_exp.TextConfig.from_dict(raw)
+    assert from_dict_cfg.layer_types == [
+        "linear_attention",
+        "qwen_sparse_attention",
+    ]
+    assert from_dict_cfg.rope_parameters["type"] == "default"
+
+
+def test_qwen4_exp_config_preserves_none_fallback_and_rejects_unknown_layer_type():
+    from mlx_vlm.models import qwen4_exp
+
+    base = dict(_tiny_config().text_config.__dict__)
+    base["layer_types"] = None
+    base["full_attention_interval"] = 2
+    fallback_cfg = qwen4_exp.TextConfig.from_dict(base)
+    assert fallback_cfg.layer_types == ["linear_attention", "qwen_sparse_attention"]
+
+    bad = dict(base)
+    bad["layer_types"] = ["linear_attention", "unknown_attention"]
+    with pytest.raises(ValueError, match="Unsupported Qwen4-Exp layer types"):
+        qwen4_exp.TextConfig.from_dict(bad)
 
 
 def test_yarn_window_adds_rope_parameters_only_past_the_native_window(tmp_path):
@@ -3031,3 +3064,42 @@ def test_ple_depthwise_conv_validation_mismatch_disables_kernel(_depthwise_conv_
     assert mx.array_equal(out, conv(x)).item()
     assert language._DEPTHWISE_CONV_STATE["enabled"] is False
     assert language._DEPTHWISE_CONV_STATE["validated"] is False
+
+
+def test_qwen4_exp_preimported_upstream_is_replaced_with_warning():
+    import subprocess
+    import sys
+
+    script = """
+import importlib, logging
+from pathlib import Path
+
+records = []
+class Capture(logging.Handler):
+    def emit(self, record):
+        records.append((record.levelno, record.getMessage()))
+
+logging.getLogger("omlx.patches._shared_layers").addHandler(Capture())
+upstream = importlib.import_module("mlx_vlm.models.qwen4_exp")
+assert "mlx_vlm_qwen4_exp_compat" not in str(upstream.__file__)
+
+from omlx.patches.mlx_vlm_qwen4_exp_compat import (
+    _GOMLX_SUBMODULES,
+    _VENDOR_MLX_VLM,
+    apply_mlx_vlm_qwen4_exp_compat_patch,
+)
+assert apply_mlx_vlm_qwen4_exp_compat_patch() is True
+language = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
+assert Path(language.__file__).resolve().is_relative_to(_VENDOR_MLX_VLM.resolve())
+assert any(lvl >= logging.WARNING and "qwen4_exp" in msg for lvl, msg in records)
+for alias, canonical in _GOMLX_SUBMODULES.items():
+    assert importlib.import_module(alias) is importlib.import_module(canonical)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
+

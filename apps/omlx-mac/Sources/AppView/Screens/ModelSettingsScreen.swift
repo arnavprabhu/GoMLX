@@ -25,8 +25,12 @@ struct ModelSettingsScreen: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
+                ErrorBanner(
+                    message: vm.lastError,
+                    onRetry: { Task { await vm.load(modelID: modelID, client: services.client) } },
+                    onDismiss: { vm.lastError = nil }
+                )
                 page
-                FooterBar(error: vm.lastError)
             }
             .frame(maxWidth: 720, alignment: .topLeading)
             .frame(maxWidth: .infinity, alignment: .top)

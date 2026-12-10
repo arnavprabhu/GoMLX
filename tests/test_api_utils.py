@@ -7,6 +7,7 @@ text processing, content extraction, and format conversion.
 """
 
 import base64
+import json
 import logging
 
 import pytest
@@ -2050,6 +2051,63 @@ class TestConvertInternalToAnthropicResponse:
         # Should have at least one content block
         assert len(result.content) >= 1
 
+    def test_response_with_stop_sequence(self):
+        """Test converting response stopped by a matched stop sequence."""
+        result = convert_internal_to_anthropic_response(
+            text="Hello",
+            model="claude-3",
+            prompt_tokens=10,
+            completion_tokens=5,
+            finish_reason="stop",
+            stop_sequence="</stop>",
+        )
+
+        assert result.stop_reason == "stop_sequence"
+        assert result.stop_sequence == "</stop>"
+
+    def test_response_stop_sequence_suppressed_by_length_and_tool_calls(self):
+        """length and tool_use take precedence over stop_sequence."""
+        length_result = convert_internal_to_anthropic_response(
+            text="Hello",
+            model="claude-3",
+            prompt_tokens=10,
+            completion_tokens=5,
+            finish_reason="length",
+            stop_sequence="</stop>",
+        )
+        assert length_result.stop_reason == "max_tokens"
+        assert length_result.stop_sequence is None
+
+        tool_calls = [
+            ToolCall(
+                id="toolu_123",
+                type="function",
+                function=FunctionCall(name="get_weather", arguments='{"city": "NYC"}'),
+            )
+        ]
+        tool_result = convert_internal_to_anthropic_response(
+            text="",
+            model="claude-3",
+            prompt_tokens=10,
+            completion_tokens=5,
+            finish_reason="stop",
+            tool_calls=tool_calls,
+            stop_sequence="</stop>",
+        )
+        assert tool_result.stop_reason == "tool_use"
+        assert tool_result.stop_sequence is None
+
+        empty_stop_result = convert_internal_to_anthropic_response(
+            text="Hello",
+            model="claude-3",
+            prompt_tokens=10,
+            completion_tokens=5,
+            finish_reason="stop",
+            stop_sequence="",
+        )
+        assert empty_stop_result.stop_reason == "end_turn"
+        assert empty_stop_result.stop_sequence is None
+
     def test_no_cache_control_legacy_shape(self):
         """No cache_control: usage keeps the legacy shape (input=prompt, cache=0).
 
@@ -2243,6 +2301,32 @@ class TestMapFinishReasonToStopReason:
         result = map_finish_reason_to_stop_reason("unknown", False)
         assert result == "end_turn"
 
+    def test_stop_with_stop_sequence_maps_to_stop_sequence(self):
+        """stop with a non-empty matched stop sequence maps to stop_sequence."""
+        assert map_finish_reason_to_stop_reason("stop", False, "END") == "stop_sequence"
+        assert (
+            map_finish_reason_to_stop_reason("stop_sequence", False, "END")
+            == "stop_sequence"
+        )
+        assert (
+            map_finish_reason_to_stop_reason("stop_sequence", False, None)
+            == "stop_sequence"
+        )
+
+    def test_stop_with_empty_stop_sequence_maps_to_end_turn(self):
+        """Empty stop_sequence is ignored."""
+        assert map_finish_reason_to_stop_reason("stop", False, "") == "end_turn"
+
+    def test_precedence_over_stop_sequence(self):
+        """length and has_tool_calls win over stop_sequence."""
+        assert map_finish_reason_to_stop_reason("length", False, "END") == "max_tokens"
+        assert map_finish_reason_to_stop_reason("length", True, "END") == "max_tokens"
+        assert map_finish_reason_to_stop_reason("stop", True, "END") == "tool_use"
+        assert (
+            map_finish_reason_to_stop_reason("stop_sequence", True, "END")
+            == "tool_use"
+        )
+
 
 class TestSSEEventFormatters:
     """Tests for SSE event formatting functions."""
@@ -2363,6 +2447,78 @@ class TestSSEEventFormatters:
         assert "event: error" in result
         assert "api_error" in result
         assert "Something went wrong" in result
+
+    @pytest.mark.asyncio
+    async def test_stream_anthropic_messages_emits_matched_stop_sequence(self):
+        """stream_anthropic_messages forwards matched_stop_sequence to message_delta."""
+        from omlx.engine.base import GenerationOutput
+        from omlx.server import stream_anthropic_messages
+
+        class _FakeEngine:
+            tokenizer = None
+
+            def __init__(self, chunks):
+                self._chunks = chunks
+
+            async def stream_chat(self, messages, **kwargs):
+                for chunk in self._chunks:
+                    yield chunk
+
+        request = MessagesRequest(
+            model="test-model",
+            max_tokens=64,
+            messages=[AnthropicMessage(role="user", content="Hi")],
+            stop_sequences=["STOP_HERE"],
+            stream=True,
+        )
+
+        engine = _FakeEngine(
+            [
+                GenerationOutput(
+                    text="Hello",
+                    new_text="Hello",
+                    prompt_tokens=4,
+                    completion_tokens=2,
+                    finished=True,
+                    finish_reason="stop",
+                    matched_stop_sequence="STOP_HERE",
+                )
+            ]
+        )
+        events = [
+            ev
+            async for ev in stream_anthropic_messages(
+                engine, [{"role": "user", "content": "Hi"}], request
+            )
+        ]
+        delta_events = [
+            json.loads(ev.split("data: ", 1)[1])
+            for ev in events
+            if ev.startswith("event: message_delta\n")
+        ]
+        assert len(delta_events) == 1
+        assert delta_events[0]["delta"] == {
+            "stop_reason": "stop_sequence",
+            "stop_sequence": "STOP_HERE",
+        }
+
+        empty_engine = _FakeEngine([])
+        empty_events = [
+            ev
+            async for ev in stream_anthropic_messages(
+                empty_engine, [{"role": "user", "content": "Hi"}], request
+            )
+        ]
+        empty_deltas = [
+            json.loads(ev.split("data: ", 1)[1])
+            for ev in empty_events
+            if ev.startswith("event: message_delta\n")
+        ]
+        assert len(empty_deltas) == 1
+        assert empty_deltas[0]["delta"] == {
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+        }
 
 
 class TestExtractHarmonyMessages:

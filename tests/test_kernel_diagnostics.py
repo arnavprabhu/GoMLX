@@ -388,7 +388,8 @@ class TestAdminDashboardKernelContract:
         routes_src = (
             Path(__file__).resolve().parent.parent / "omlx" / "admin" / "routes.py"
         ).read_text(encoding="utf-8")
-        assert '"engines": _get_engine_info(),' in routes_src
+        assert "engines = await asyncio.to_thread(_get_engine_info)" in routes_src
+        assert '"engines": engines,' in routes_src
         assert '"custom_kernels": native_kernel_health(),' in routes_src
 
     def test_dashboard_templates_and_i18n_keys_present(self):

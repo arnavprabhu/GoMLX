@@ -2324,6 +2324,108 @@ def test_nonstream_recovery_reads_reasoning_the_prompt_opened():
     ) == (None, False)
 
 
+@pytest.mark.parametrize(
+    "path", ["/v1/chat/completions", "/v1/messages", "/v1/responses"]
+)
+def test_nonstream_routes_detect_prompt_thinking_once_and_record_diffusion_durations(
+    monkeypatch, prepared_chat_engine, path
+):
+    engine = prepared_chat_engine
+    engine.is_diffusion_model = True
+    engine.preflight_chat = AsyncMock()
+    output = GenerationOutput(
+        text="Internal reasoning</think>Final answer.",
+        new_text="Internal reasoning</think>Final answer.",
+        prompt_tokens=100,
+        completion_tokens=50,
+        prompt_tps=200.0,
+        generation_tps=25.0,
+        finish_reason="stop",
+    )
+    engine.chat = AsyncMock(return_value=output)
+
+    pool = _mock_pool()
+    pool.preload_pinned_models = AsyncMock()
+    pool.check_ttl_expirations = AsyncMock()
+    pool.shutdown = AsyncMock()
+    pool.get_entry.return_value = None
+    state = ServerState()
+    state.engine_pool = pool
+    monkeypatch.setattr(srv, "_server_state", state)
+    monkeypatch.setattr(srv, "get_engine_for_model", AsyncMock(return_value=engine))
+    monkeypatch.setattr(srv, "resolve_model_id", lambda name: name)
+    monkeypatch.setattr(srv, "get_model_settings_for_request", lambda name: None)
+    monkeypatch.setattr(srv, "validate_context_window", MagicMock())
+    monkeypatch.setitem(
+        srv.app.dependency_overrides, srv.verify_inference_api_key, lambda: True
+    )
+
+    thinking_calls = []
+
+    def detect_prompt_thinking(eng, messages, kwargs):
+        thinking_calls.append((eng, messages, kwargs))
+        return True
+
+    monkeypatch.setattr(srv, "_chat_prompt_opens_thinking", detect_prompt_thinking)
+    metrics = MagicMock()
+    monkeypatch.setattr(srv, "get_server_metrics", lambda: metrics)
+
+    body = {"model": "test-model", "stream": False}
+    if path == "/v1/responses":
+        body.update(input="Hello", store=False)
+    else:
+        body.update(messages=[{"role": "user", "content": "Hello"}], max_tokens=16)
+
+    with TestClient(srv.app, raise_server_exceptions=False) as client:
+        response = client.post(path, json=body)
+
+    assert response.status_code == 200, response.text
+    assert len(thinking_calls) == 1
+    metrics.record_request_complete.assert_called_once()
+    recorded = metrics.record_request_complete.call_args.kwargs
+    assert recorded["prefill_duration"] == pytest.approx(0.5)
+    assert recorded["generation_duration"] == pytest.approx(2.0)
+
+    payload = response.json()
+    if path == "/v1/chat/completions":
+        msg = payload["choices"][0]["message"]
+        assert msg["content"] == "Final answer."
+        assert msg["reasoning_content"] == "Internal reasoning"
+    elif path == "/v1/messages":
+        blocks = {b["type"]: b for b in payload["content"]}
+        assert blocks["thinking"]["thinking"] == "Internal reasoning"
+        assert blocks["text"]["text"] == "Final answer."
+    else:
+        items = {item["type"]: item for item in payload["output"]}
+        assert items["reasoning"]["summary"][0]["text"] == "Internal reasoning"
+        assert items["message"]["content"][0]["text"] == "Final answer."
+
+
+def test_resolve_native_reasoning_handles_missing_and_none_entries(monkeypatch):
+    pool = _mock_pool()
+    pool.get_entry.return_value = None
+    state = ServerState()
+    state.engine_pool = pool
+    monkeypatch.setattr(srv, "_server_state", state)
+    engine = SimpleNamespace(model_type="llama")
+
+    assert srv._resolve_native_reasoning("test-model", engine) is False
+    pool.get_entry.assert_called_once_with("test-model")
+
+    pool.get_entry.reset_mock()
+    assert srv._resolve_native_reasoning(None, engine) is False
+    pool.get_entry.assert_not_called()
+
+    assert srv._resolve_native_reasoning("test-model", engine, entry=None) is False
+    pool.get_entry.assert_not_called()
+
+    qwen_entry = SimpleNamespace(
+        config_model_type="qwen3_5", preserve_thinking_default=True
+    )
+    assert srv._resolve_native_reasoning("test-model", engine, entry=qwen_entry) is True
+    pool.get_entry.assert_not_called()
+
+
 class _PromptOpenedLeadingOnlyTokenizer:
     name_or_path = "Qwen/Qwen3-8B"
     think_start = "<think>"

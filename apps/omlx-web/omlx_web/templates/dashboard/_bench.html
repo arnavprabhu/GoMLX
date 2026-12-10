@@ -23,8 +23,8 @@
                     <div class="mb-8">
                         <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
                             <div>
-                                <h2 class="text-xs font-bold uppercase tracking-widest text-neutral-400 mb-2">{{ t('bench.section_label') }}</h2>
-                                <h3 class="text-2xl font-bold tracking-tight text-neutral-900">{{ t('bench.heading') }}</h3>
+                                <p class="text-xs font-bold uppercase tracking-widest text-neutral-400 mb-2">{{ t('bench.section_label') }}</p>
+                                <h2 class="text-2xl font-bold tracking-tight text-neutral-900">{{ t('bench.heading') }}</h2>
                             </div>
                             <a x-show="benchDeviceInfo?.owner_hash"
                                x-cloak
@@ -67,18 +67,13 @@
 
                     <!-- Configuration Card -->
                     <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden mb-6">
-                        <div class="flex items-center justify-between px-6 py-4 bg-neutral-100 border-b border-neutral-200">
-                            <div class="flex items-center gap-3">
-                                <i data-lucide="settings-2" class="w-4 h-4 text-neutral-500"></i>
-                                <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('bench.config.section_label') }}</span>
-                            </div>
-                        </div>
+                        {{ ui.section_head('settings-2', 'bench.config.section_label') }}
 
                         <div class="px-6 py-5 space-y-5">
                             <!-- Model Selector -->
                             <div>
-                                <label class="block text-sm font-medium text-neutral-700 mb-2">{{ t('bench.config.model') }}</label>
-                                <select x-model="benchModelId"
+                                <label for="bench-model-select" class="block text-sm font-medium text-neutral-700 mb-2">{{ t('bench.config.model') }}</label>
+                                <select id="bench-model-select" x-model="benchModelId"
                                         :disabled="benchExternalEnabled"
                                         class="w-full max-w-md px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent bg-white disabled:opacity-50">
                                     <option value="">{{ t('bench.config.model_placeholder') }}</option>
@@ -92,8 +87,8 @@
 
                             <!-- Context Profile -->
                             <div>
-                                <label class="block text-sm font-medium text-neutral-700 mb-2">{{ t('bench.config.context_profile') }}</label>
-                                <select x-model="benchContextProfile"
+                                <label for="bench-context-profile" class="block text-sm font-medium text-neutral-700 mb-2">{{ t('bench.config.context_profile') }}</label>
+                                <select id="bench-context-profile" x-model="benchContextProfile"
                                         class="w-full max-w-md px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent bg-white disabled:opacity-50">
                                     <option value="code_python">{{ t('bench.config.context.code_python') }}</option>
                                     <option value="code_mixed">{{ t('bench.config.context.code_mixed') }}</option>
@@ -180,7 +175,7 @@
                                             </span>
                                         </label>
                                         <div x-show="benchExternalEnabled" x-cloak class="mt-3 space-y-3 pl-6">
-                                            {{ ui.external_endpoint_fields() }}
+                                            {{ ui.external_endpoint_fields('bench-external') }}
                                         </div>
                                     </div>
                                 </div>
@@ -233,7 +228,12 @@
                                     </button>
                                 </div>
                             </div>
-                            <div class="w-full bg-neutral-200 rounded-full h-2">
+                            <div class="w-full bg-neutral-200 rounded-full h-2"
+                                 role="progressbar"
+                                 aria-valuemin="0"
+                                 aria-valuemax="100"
+                                 :aria-valuenow="Math.round(benchProgress?.total > 0 ? (benchProgress.current / benchProgress.total * 100) : 0)"
+                                 aria-label="{{ t('bench.progress.aria_label') }}">
                                 <div class="bg-neutral-900 h-2 rounded-full transition-all duration-500"
                                      :style="'width: ' + (benchProgress?.total > 0 ? (benchProgress.current / benchProgress.total * 100) : 0) + '%'"></div>
                             </div>
@@ -249,12 +249,12 @@
                     </div>
 
                     <!-- Error -->
-                    <div x-show="benchError" x-cloak class="bg-red-50 border border-red-200 rounded-2xl px-6 py-4 mb-6">
+                    {% call ui.status_banner('benchError', kind='alert', cls='bg-red-50 border border-red-200 rounded-2xl px-6 py-4 mb-6') %}
                         <div class="flex items-center gap-2 text-red-700">
                             <i data-lucide="alert-circle" class="w-4 h-4"></i>
                             <span class="text-sm font-medium" x-text="benchError"></span>
                         </div>
-                    </div>
+                    {% endcall %}
 
                     <div x-show="benchUploadFlags.length || benchUnattached.length" x-cloak
                          class="bg-white rounded-2xl border border-neutral-200 px-6 py-4 mb-6 space-y-2">
@@ -272,12 +272,7 @@
 
                     <!-- Single Request Results -->
                     <div x-show="benchSingleResults.length > 0" x-cloak class="bg-white rounded-2xl border border-neutral-200 overflow-hidden mb-6">
-                        <div class="flex items-center justify-between px-6 py-4 bg-neutral-100 border-b border-neutral-200">
-                            <div class="flex items-center gap-3">
-                                <i data-lucide="zap" class="w-4 h-4 text-neutral-500"></i>
-                                <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('bench.results.single.section_label') }}</span>
-                            </div>
-                        </div>
+                        {{ ui.section_head('zap', 'bench.results.single.section_label') }}
                         <div class="overflow-x-auto">
                             <table class="w-full text-sm">
                                 <thead>
@@ -381,6 +376,7 @@
                             <div class="bg-neutral-900 rounded-b-2xl">
                                 <textarea
                                     x-ref="benchTextarea"
+                                    aria-label="{{ t('bench.results.text_export.section_label') }}"
                                     :value="benchBuildText()"
                                     readonly
                                     class="w-full h-[400px] px-4 py-4 bg-neutral-900 text-green-400 font-mono text-xs leading-relaxed resize-none focus:outline-none"
@@ -481,6 +477,7 @@
                                     </button>
                                 </summary>
                                 <textarea :value="c.text" readonly
+                                          aria-label="{{ t('bench.results.text_export.section_label') }}"
                                           class="w-full h-[300px] px-4 py-4 bg-neutral-900 text-green-400 font-mono text-xs leading-relaxed resize-none focus:outline-none"></textarea>
                             </details>
                         </template>
@@ -558,13 +555,7 @@
                 </div>
 
                 <!-- Benchmark run confirmation (every bench unloads the resident models) -->
-                <dialog x-effect="benchConfirm ? $el.showModal() : $el.close()" x-cloak
-                        class="dashboard-dialog fixed inset-0 z-[60] overflow-y-auto"
-                        role="alertdialog" aria-modal="true"
-                        aria-labelledby="bench-confirm-title" aria-describedby="bench-confirm-body"
-                        @keydown.tab="trapDialogFocus($event)"
-                        @cancel.prevent="benchConfirm = null">
-                    <div class="fixed inset-0 bg-black/50" @click="benchConfirm = null"></div>
+                {% call ui.modal_dialog('benchConfirm', 'benchConfirm = null', aria_labelledby='bench-confirm-title', aria_describedby='bench-confirm-body', role='alertdialog', z_cls='z-[60]') %}
                     <div class="flex min-h-full items-center justify-center p-4">
                         <div class="relative bg-white rounded-2xl shadow-2xl w-full max-w-md p-6 text-center" @click.stop>
                             <div class="mx-auto mb-4 w-12 h-12 rounded-full bg-amber-50 text-amber-700 flex items-center justify-center">
@@ -585,7 +576,7 @@
                             </div>
                         </div>
                     </div>
-                </dialog>
+                {% endcall %}
 
                 <!-- Accuracy tab -->
                 {% include "dashboard/_bench_accuracy.html" %}

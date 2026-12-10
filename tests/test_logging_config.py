@@ -37,6 +37,18 @@ class TestAdminStatsAccessFilter:
         )
         assert self.filter.filter(record) is False
 
+    def test_suppresses_admin_activity(self):
+        record = self._make_record(
+            '127.0.0.1 - "GET /admin/api/activity HTTP/1.1" 200'
+        )
+        assert self.filter.filter(record) is False
+
+    def test_suppresses_admin_activity_with_params(self):
+        record = self._make_record(
+            '127.0.0.1 - "GET /admin/api/activity?ts=123 HTTP/1.1" 200'
+        )
+        assert self.filter.filter(record) is False
+
     def test_suppresses_admin_login(self):
         record = self._make_record(
             '127.0.0.1 - "POST /admin/api/login HTTP/1.1" 200'
