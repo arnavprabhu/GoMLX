@@ -2192,6 +2192,16 @@
   "chat.welcome_heading": "Chatea con oMLX",
   "chat.welcome_description": "Inicia una conversación con tus modelos MLX locales.\nSelecciona un modelo abajo para comenzar.",
   "chat.welcome_privacy": "Todas las conversaciones se ejecutan localmente en tu dispositivo.",
+  "chat.models_empty_title": "No chat models available",
+  "chat.models_empty_description": "Install or load a chat model in the Models tab to start chatting.",
+  "chat.models_empty_non_chat_description": "Only non-chat models (such as embedding or audio models) are installed. Install or load a chat model in the Models tab to start chatting.",
+  "chat.models_error_title": "Couldn't load models",
+  "chat.models_error_description": "Unable to load models from the server. Check that oMLX is running and try again.",
+  "chat.models_error_status": "Server returned HTTP {status} while loading models.",
+  "chat.models_open_models": "Open Models",
+  "chat.models_retry": "Retry",
+  "chat.composer.no_model_loaded": "No model loaded",
+  "chat.composer.loading_models": "Loading models...",
   "chat.input_placeholder": "Escribe un mensaje... (Shift+Enter para nueva línea)",
   "chat.input_placeholder_mobile": "Escribe un mensaje...",
   "chat.edit_cancel": "Cancelar",
@@ -2614,5 +2624,8 @@
   "acc_bench.progress.cancelled": "Accuracy benchmark cancelled",
   "chat.messages_log_label": "Chat messages",
   "chat.status.completed": "Response completed",
-  "chat.status.stopped": "Response stopped"
+  "chat.status.stopped": "Response stopped",
+  "a11y.skip_to_main": "Ir al contenido principal",
+  "navbar.primary_nav_label": "Navegación principal",
+  "chat.sidebar_nav_label": "Historial de chat"
 }

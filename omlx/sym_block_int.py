@@ -455,7 +455,7 @@ def _hessian_refine_codes(
 ) -> mx.array:
     """Vectorized coordinate-descent rounding minimizing ``Tr((W - Wq) H (W - Wq)^T)``."""
     lo = -qmax if qmin is None else float(qmin)
-    N, G, B = int(wf.shape[0]), int(wf.shape[1]), int(wf.shape[2])
+    _, G, B = int(wf.shape[0]), int(wf.shape[1]), int(wf.shape[2])
     if hessian.shape != (G, B, B):
         raise ValueError(
             f"Expected hessian shape ({G}, {B}, {B}), got {hessian.shape}"
@@ -2619,6 +2619,7 @@ def _plan_streaming_tensors(
     min_output_dims: int = 64,
     include_quantized: bool = False,
     quantize_experts: bool = False,
+    preserve_mtp: bool = True,
 ) -> dict[str, dict[str, Any]]:
     """Classify safetensors module prefixes into SymBlockLinear / SymSwitchLinear plans."""
     if preset not in PRESETS:
@@ -2635,6 +2636,8 @@ def _plan_streaming_tensors(
     plans: dict[str, dict[str, Any]] = {}
     for key, (_shard, dt_name, shape) in headers.items():
         if not key.endswith(".weight"):
+            continue
+        if not preserve_mtp and _is_mtp_key(key):
             continue
         mod_path = key[: -len(".weight")]
         if "embed" in mod_path or mod_path.endswith("lm_head") or "norm" in mod_path:
@@ -2716,6 +2719,7 @@ def estimate_sym_block_int(
     quantize_experts: bool = False,
     include_quantized: bool = False,
     hessian_refine: bool = False,
+    preserve_mtp: bool = True,
 ) -> dict[str, Any]:
     """Estimate output size and effective BPW from safetensors headers without loading weights."""
     src_path = Path(model_path)
@@ -2729,13 +2733,25 @@ def estimate_sym_block_int(
         preset=preset,
         include_quantized=include_quantized,
         quantize_experts=quantize_experts,
+        preserve_mtp=preserve_mtp,
     )
+    mlx_quant = (
+        config.get("quantization")
+        if isinstance(config.get("quantization"), dict)
+        else None
+    )
+    default_gs = int(mlx_quant.get("group_size", 64)) if mlx_quant else 64
+    auto_bpw = _AUTO_BUDGET_BPW.get(preset)
     source_bytes = sum(s.stat().st_size for s in shards)
     est_bytes = 0
     total_params = 0
+    total_tensors = 0
     converted_prefixes = set(plans.keys())
 
     for key, (_shard, dt_name, shape) in headers.items():
+        if not preserve_mtp and _is_mtp_key(key):
+            continue
+        total_tensors += 1
         if key.endswith(".scales") or key.endswith(".biases"):
             pfx = key.rsplit(".", 1)[0]
             if pfx in converted_prefixes:
@@ -2746,19 +2762,22 @@ def estimate_sym_block_int(
             if spec is not None:
                 mult = max(1, int(spec["num_experts"])) if spec["is_switch"] else 1
                 elems = mult * int(spec["out_dims"]) * int(spec["in_dims"])
-                packed_bytes = (
-                    mult
-                    * int(spec["out_dims"])
-                    * _sym_pack_words(int(spec["in_dims"]), int(spec["bits"]))
-                    * 4
-                )
-                scale_bytes = (
-                    mult
-                    * int(spec["out_dims"])
-                    * (int(spec["in_dims"]) // SYM_GROUP_SIZE)
-                    * 2
-                )
-                est_bytes += packed_bytes + scale_bytes
+                if auto_bpw is not None:
+                    est_bytes += int(round((elems * auto_bpw) / 8.0))
+                else:
+                    packed_bytes = (
+                        mult
+                        * int(spec["out_dims"])
+                        * _sym_pack_words(int(spec["in_dims"]), int(spec["bits"]))
+                        * 4
+                    )
+                    scale_bytes = (
+                        mult
+                        * int(spec["out_dims"])
+                        * (int(spec["in_dims"]) // SYM_GROUP_SIZE)
+                        * 2
+                    )
+                    est_bytes += packed_bytes + scale_bytes
                 total_params += elems
                 continue
         elem_size = _SAFETENSORS_DTYPE_BYTES.get(dt_name, 2)
@@ -2767,6 +2786,27 @@ def estimate_sym_block_int(
             n *= d
         est_bytes += n * elem_size
         if not key.endswith(".scales") and not key.endswith(".biases"):
+            if key.endswith(".weight") and dt_name == "U32":
+                pfx = key[: -len(".weight")]
+                scales_entry = headers.get(f"{pfx}.scales")
+                if scales_entry is not None and shape and scales_entry[2]:
+                    mod_q = (
+                        mlx_quant.get(pfx)
+                        if mlx_quant and isinstance(mlx_quant.get(pfx), dict)
+                        else None
+                    )
+                    src_gs = (
+                        int(mod_q.get("group_size", default_gs))
+                        if mod_q
+                        else default_gs
+                    )
+                    if src_gs > 0:
+                        logical_n = 1
+                        for d in shape[:-1]:
+                            logical_n *= d
+                        logical_n *= scales_entry[2][-1] * src_gs
+                        total_params += logical_n
+                        continue
             total_params += n
 
     effective_bpw = round((est_bytes * 8.0) / max(1, total_params), 2)
@@ -2783,7 +2823,7 @@ def estimate_sym_block_int(
         "estimated_size_bytes": est_bytes,
         "source_size_bytes": source_bytes,
         "converted_tensors": len(plans),
-        "total_tensors": len(headers),
+        "total_tensors": total_tensors,
         "memory_streaming": memory_bytes,
         "memory_mode": memory_mode,
     }
@@ -3652,6 +3692,11 @@ def _pack_mlx_deferred(
     mse_clip: bool,
     emit: Callable[[str, mx.array], None],
 ) -> None:
+    missing = [k for k in ("weight", "scales") if k not in buf]
+    if missing:
+        raise ValueError(
+            f"Corrupt MLX quantized tensor {pfx!r}: missing {', '.join(missing)}"
+        )
     w = mx.dequantize(
         buf["weight"],
         buf["scales"],
@@ -3710,6 +3755,7 @@ def quantize_checkpoint_streaming(
         preset=preset,
         include_quantized=include_quantized,
         quantize_experts=quantize_experts,
+        preserve_mtp=preserve_mtp,
     )
     _copy_non_weight_files(src_path, out_path)
 
@@ -3771,6 +3817,7 @@ def quantize_checkpoint_streaming(
 
     converted_set = set(plans.keys())
     deferred_mlx: dict[str, dict[str, mx.array]] = {}
+    packed_mlx: set[str] = set()
 
     for shard in shards:
         shard_data = mx.load(str(shard))
@@ -3780,11 +3827,18 @@ def quantize_checkpoint_streaming(
                 processed == 1 or processed % 8 == 0 or processed == total_keys
             ):
                 pct = 5.0 + 88.0 * (processed / total_keys)
-                progress_cb("quantizing", pct, f"Tensor {processed}/{total_keys}: {key}")
+                progress_cb(
+                    "quantizing", pct, f"Tensor {processed}/{total_keys}: {key}"
+                )
+
+            if not preserve_mtp and _is_mtp_key(key):
+                continue
 
             if key.endswith((".scales", ".biases")):
                 pfx, suffix = key.rsplit(".", 1)
                 if pfx in converted_set and plans[pfx]["is_mlx_q"]:
+                    if pfx in packed_mlx:
+                        continue
                     deferred_mlx.setdefault(pfx, {})[suffix] = shard_data[key]
                     if "weight" in deferred_mlx[pfx] and "scales" in deferred_mlx[pfx]:
                         spec = plans[pfx]
@@ -3801,6 +3855,7 @@ def quantize_checkpoint_streaming(
                                 mse_clip,
                                 _add_tensor,
                             )
+                            packed_mlx.add(pfx)
                     continue
 
             if key.endswith(".weight"):
@@ -3808,6 +3863,8 @@ def quantize_checkpoint_streaming(
                 spec = plans.get(pfx)
                 if spec is not None:
                     if spec["is_mlx_q"]:
+                        if pfx in packed_mlx:
+                            continue
                         buf = deferred_mlx.setdefault(pfx, {})
                         buf["weight"] = shard_data[key]
                         if f"{pfx}.scales" in shard_data:
@@ -3827,6 +3884,7 @@ def quantize_checkpoint_streaming(
                                 mse_clip,
                                 _add_tensor,
                             )
+                            packed_mlx.add(pfx)
                     else:
                         w = shard_data[key]
                         dt = mx.float16 if spec["dtype"] == "float16" else mx.bfloat16
@@ -3834,9 +3892,6 @@ def quantize_checkpoint_streaming(
                             pfx, w.astype(dt), spec, hadamard, mse_clip, _add_tensor
                         )
                     continue
-
-            if not preserve_mtp and _is_mtp_key(key):
-                continue
 
             _add_tensor(key, shard_data[key])
         del shard_data

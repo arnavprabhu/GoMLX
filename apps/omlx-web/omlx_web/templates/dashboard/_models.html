@@ -10,9 +10,9 @@
                     <div x-show="modelsTab === 'manager'" x-cloak>
                         <!-- Header -->
                         <div class="mb-8">
-                            <h2 class="text-xs font-bold uppercase tracking-widest text-neutral-400 mb-2">{{ t('models.manager.section_label') }}</h2>
+                            <p class="text-xs font-bold uppercase tracking-widest text-neutral-400 mb-2">{{ t('models.manager.section_label') }}</p>
                             <div class="flex items-center gap-3">
-                                <h3 class="text-2xl font-bold tracking-tight text-neutral-900">{{ t('models.manager.heading') }}</h3>
+                                <h2 class="text-2xl font-bold tracking-tight text-neutral-900">{{ t('models.manager.heading') }}</h2>
                                 <button @click="reloadModels()"
                                         :disabled="reloading"
                                         class="px-3 py-1.5 text-xs font-medium text-neutral-500 hover:text-neutral-700
@@ -57,6 +57,7 @@
                                 <div class="relative flex-1">
                                     <i data-lucide="search" class="w-4 h-4 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"></i>
                                     <input type="text" x-model="managerSearch"
+                                           aria-label="{{ t('models.manager.search_placeholder') }}"
                                            :placeholder="window.t('models.manager.search_placeholder')"
                                            class="w-full pl-9 pr-9 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
                                     <button x-show="managerSearch" @click="managerSearch = ''"
@@ -208,9 +209,9 @@
                     <div x-show="modelsTab === 'downloader'" x-cloak>
                         <!-- Header -->
                         <div class="mb-8">
-                            <h2 class="text-xs font-bold uppercase tracking-widest text-neutral-400 mb-2">{{ t('models.downloader.section_label') }}</h2>
+                            <p class="text-xs font-bold uppercase tracking-widest text-neutral-400 mb-2">{{ t('models.downloader.section_label') }}</p>
                             <div class="flex items-center gap-3">
-                                <h3 class="text-2xl font-bold tracking-tight text-neutral-900">{{ t('models.downloader.heading') }}</h3>
+                                <h2 class="text-2xl font-bold tracking-tight text-neutral-900">{{ t('models.downloader.heading') }}</h2>
                                 <div class="relative group">
                                     <button @click="openHfMirrorModal()"
                                             class="p-1.5 rounded-lg text-neutral-400 hover:text-neutral-700 hover:bg-neutral-100 transition-all">
@@ -264,8 +265,8 @@
                             <div class="px-6 py-5">
                                 <div class="flex flex-col sm:flex-row sm:items-end gap-4">
                                     <div class="flex-1">
-                                        <label class="block text-xs font-medium text-neutral-500 uppercase tracking-wider mb-1.5">{{ t('models.downloader.repo_id') }}</label>
-                                        <input type="text" x-model="hfRepoId"
+                                        <label for="models-hf-repo-id" class="block text-xs font-medium text-neutral-500 uppercase tracking-wider mb-1.5">{{ t('models.downloader.repo_id') }}</label>
+                                        <input id="models-hf-repo-id" type="text" x-model="hfRepoId"
                                                @keydown.enter="startHFDownload()"
                                                placeholder="mlx-community/Llama-3-8B-4bit"
                                                class="w-full px-4 py-2.5 border border-neutral-200 rounded-lg text-sm
@@ -274,11 +275,11 @@
                                         >
                                     </div>
                                     <div class="w-full sm:w-48">
-                                        <label class="block text-xs font-medium text-neutral-500 uppercase tracking-wider mb-1.5">
+                                        <label for="models-hf-token" class="block text-xs font-medium text-neutral-500 uppercase tracking-wider mb-1.5">
                                             <span>{{ t('models.downloader.hf_token') }}</span>
                                             <span class="text-neutral-400 normal-case">{{ t('models.downloader.hf_token_optional') }}</span>
                                         </label>
-                                        <input type="password" x-model="hfToken"
+                                        <input id="models-hf-token" type="password" x-model="hfToken"
                                                @keydown.enter="startHFDownload()"
                                                placeholder="{{ t('models.downloader.hf_token_placeholder') }}"
                                                class="w-full px-4 py-2.5 border border-neutral-200 rounded-lg text-sm
@@ -318,6 +319,7 @@
                                     <!-- Search input with history -->
                                     <div class="md:flex-1 relative">
                                         <input type="text" x-model="hfSearchQuery"
+                                               aria-label="{{ t('models.search.placeholder') }}"
                                                @input="debounceSearch()"
                                                @keydown.enter="if (!$event.isComposing && $event.keyCode !== 229) immediateSearch()"
                                                @focus="hfSearchHistoryOpen = true"
@@ -344,6 +346,7 @@
                                         <!-- Sort dropdown -->
                                         <div class="flex-1 md:flex-none md:w-52">
                                             <select x-model="hfSearchSort"
+                                                    aria-label="{{ t('models.search.section_label') }}"
                                                     @change="if (hfSearchQuery.trim()) immediateSearch()"
                                                     class="w-full px-4 py-2.5 border border-neutral-200 rounded-lg text-sm
                                                            focus:ring-2 focus:ring-neutral-900 focus:border-transparent
@@ -387,9 +390,9 @@
                                     <div class="grid grid-cols-2 md:grid-cols-4 gap-4">
                                         <!-- Min Params -->
                                         <div>
-                                            <label class="block text-xs font-medium text-neutral-500 uppercase tracking-wider mb-1.5">{{ t('models.search.filter.min_params') }}</label>
+                                            <label for="models-hf-min-params" class="block text-xs font-medium text-neutral-500 uppercase tracking-wider mb-1.5">{{ t('models.search.filter.min_params') }}</label>
                                             <div class="flex items-center gap-1">
-                                                <input type="number" x-model="hfSearchMinParams"
+                                                <input id="models-hf-min-params" type="number" x-model="hfSearchMinParams"
                                                        @input="debounceSearch()"
                                                        placeholder="0"
                                                        class="w-full px-3 py-2 border border-neutral-200 rounded-lg text-sm bg-white focus:ring-2 focus:ring-neutral-900 focus:border-transparent">
@@ -398,9 +401,9 @@
                                         </div>
                                         <!-- Max Params -->
                                         <div>
-                                            <label class="block text-xs font-medium text-neutral-500 uppercase tracking-wider mb-1.5">{{ t('models.search.filter.max_params') }}</label>
+                                            <label for="models-hf-max-params" class="block text-xs font-medium text-neutral-500 uppercase tracking-wider mb-1.5">{{ t('models.search.filter.max_params') }}</label>
                                             <div class="flex items-center gap-1">
-                                                <input type="number" x-model="hfSearchMaxParams"
+                                                <input id="models-hf-max-params" type="number" x-model="hfSearchMaxParams"
                                                        @input="debounceSearch()"
                                                        placeholder="∞"
                                                        class="w-full px-3 py-2 border border-neutral-200 rounded-lg text-sm bg-white focus:ring-2 focus:ring-neutral-900 focus:border-transparent">
@@ -409,9 +412,9 @@
                                         </div>
                                         <!-- Min Size -->
                                         <div>
-                                            <label class="block text-xs font-medium text-neutral-500 uppercase tracking-wider mb-1.5">{{ t('models.search.filter.min_size') }}</label>
+                                            <label for="models-hf-min-size" class="block text-xs font-medium text-neutral-500 uppercase tracking-wider mb-1.5">{{ t('models.search.filter.min_size') }}</label>
                                             <div class="flex items-center gap-1">
-                                                <input type="number" x-model="hfSearchMinSize"
+                                                <input id="models-hf-min-size" type="number" x-model="hfSearchMinSize"
                                                        @input="debounceSearch()"
                                                        placeholder="0"
                                                        class="w-full px-3 py-2 border border-neutral-200 rounded-lg text-sm bg-white focus:ring-2 focus:ring-neutral-900 focus:border-transparent">
@@ -420,9 +423,9 @@
                                         </div>
                                         <!-- Max Size -->
                                         <div>
-                                            <label class="block text-xs font-medium text-neutral-500 uppercase tracking-wider mb-1.5">{{ t('models.search.filter.max_size') }}</label>
+                                            <label for="models-hf-max-size" class="block text-xs font-medium text-neutral-500 uppercase tracking-wider mb-1.5">{{ t('models.search.filter.max_size') }}</label>
                                             <div class="flex items-center gap-1">
-                                                <input type="number" x-model="hfSearchMaxSize"
+                                                <input id="models-hf-max-size" type="number" x-model="hfSearchMaxSize"
                                                        @input="debounceSearch()"
                                                        placeholder="∞"
                                                        class="w-full px-3 py-2 border border-neutral-200 rounded-lg text-sm bg-white focus:ring-2 focus:ring-neutral-900 focus:border-transparent">
@@ -779,8 +782,8 @@
                                         <div class="px-6 py-5">
                                             <div class="flex flex-col sm:flex-row sm:items-end gap-4">
                                                 <div class="flex-1">
-                                                    <label class="block text-xs font-medium text-neutral-500 uppercase tracking-wider mb-1.5">{{ t('models.downloader.repo_id') }}</label>
-                                                    <input type="text" x-model="msRepoId"
+                                                    <label for="models-ms-repo-id" class="block text-xs font-medium text-neutral-500 uppercase tracking-wider mb-1.5">{{ t('models.downloader.repo_id') }}</label>
+                                                    <input id="models-ms-repo-id" type="text" x-model="msRepoId"
                                                            @keydown.enter="startMSDownload()"
                                                            placeholder="mlx-community/Qwen2.5-7B-Instruct-MLX"
                                                            class="w-full px-4 py-2.5 border border-neutral-200 rounded-lg text-sm
@@ -788,11 +791,11 @@
                                                                   bg-white font-mono text-xs">
                                                 </div>
                                                 <div class="w-full sm:w-48">
-                                                    <label class="block text-xs font-medium text-neutral-500 uppercase tracking-wider mb-1.5">
-                                                        <span x-text="window.t('models.downloader.ms_token')"></span>
-                                                        <span class="text-neutral-400 normal-case" x-text="window.t('models.downloader.ms_token_optional')"></span>
+                                                    <label for="models-ms-token" class="block text-xs font-medium text-neutral-500 uppercase tracking-wider mb-1.5">
+                                                        <span x-text="window.t('models.downloader.ms_token')">{{ t('models.downloader.ms_token') }}</span>
+                                                        <span class="text-neutral-400 normal-case" x-text="window.t('models.downloader.ms_token_optional')">{{ t('models.downloader.ms_token_optional') }}</span>
                                                     </label>
-                                                    <input type="password" x-model="msToken"
+                                                    <input id="models-ms-token" type="password" x-model="msToken"
                                                            @keydown.enter="startMSDownload()"
                                                            :placeholder="window.t('models.downloader.ms_token_placeholder')"
                                                            class="w-full px-4 py-2.5 border border-neutral-200 rounded-lg text-sm
@@ -831,6 +834,7 @@
                                                 <!-- Search input with history -->
                                                 <div class="flex-1 relative">
                                                     <input type="text" x-model="msSearchQuery"
+                                                           aria-label="{{ t('models.search.ms_placeholder') }}"
                                                            @input="msDebounceSearch()"
                                                            @keydown.enter="if (!$event.isComposing && $event.keyCode !== 229) mImmediateSearch()"
                                                            @focus="msSearchHistoryOpen = true"
@@ -855,6 +859,7 @@
                                                 <!-- Sort dropdown -->
                                                 <div class="w-52">
                                                     <select x-model="msSearchSort"
+                                                            aria-label="{{ t('models.search.ms_section_label') }}"
                                                             @change="if (msSearchQuery.trim()) mImmediateSearch()"
                                                             class="w-full px-4 py-2.5 border border-neutral-200 rounded-lg text-sm
                                                                    focus:ring-2 focus:ring-neutral-900 focus:border-transparent
@@ -1035,8 +1040,8 @@
                          x-effect="quantFormat; symPreset; symQuantizeExperts; symHessianRefine; oqSelectedModelPath; oqLevel; oqPreserveNgram; oqApplyModelPolicy(); oqRefreshEstimate()">
                         <!-- Header -->
                         <div class="mb-8">
-                            <h2 class="text-xs font-bold uppercase tracking-widest text-neutral-400 mb-2">{{ t('models.oq.section_label') }}</h2>
-                            <h3 class="text-2xl font-bold tracking-tight text-neutral-900">{{ t('models.oq.heading') }}</h3>
+                            <p class="text-xs font-bold uppercase tracking-widest text-neutral-400 mb-2">{{ t('models.oq.section_label') }}</p>
+                            <h2 class="text-2xl font-bold tracking-tight text-neutral-900">{{ t('models.oq.heading') }}</h2>
                             <p class="text-sm text-neutral-500 mt-2">{{ t('models.oq.description') }}</p>
                         </div>
 
@@ -1066,8 +1071,8 @@
                                 <div class="flex items-end gap-4 flex-wrap">
                                     <!-- Model Selector -->
                                     <div class="flex-1">
-                                        <label class="block text-xs font-medium text-neutral-500 uppercase tracking-wider mb-1.5">{{ t('models.oq.select_model') }} <span class="normal-case font-normal" x-text="quantFormat === 'gomlx_sym' && (symPreset === 'dense_w6s' || symPreset === 'dense_w8s') ? t('models.oq.sym_mlx_quantized_only') : t('models.oq.full_precision_only')"></span></label>
-                                        <select x-model="oqSelectedModelPath"
+                                        <label for="models-oq-select-model" class="block text-xs font-medium text-neutral-500 uppercase tracking-wider mb-1.5">{{ t('models.oq.select_model') }} <span class="normal-case font-normal" x-text="quantFormat === 'gomlx_sym' && (symPreset === 'dense_w6s' || symPreset === 'dense_w8s') ? t('models.oq.sym_mlx_quantized_only') : t('models.oq.full_precision_only')"></span></label>
+                                        <select id="models-oq-select-model" x-model="oqSelectedModelPath"
                                                 class="w-full px-4 py-2.5 bg-white border border-neutral-300 rounded-lg text-sm text-neutral-900 focus:outline-none focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
                                             <option value="">{{ t('models.oq.select_placeholder') }}</option>
                                             <template x-for="m in (quantFormat === 'gomlx_sym' ? symSourceModels() : oqModels)" :key="m.path">
@@ -1078,7 +1083,7 @@
                                     <!-- Sensitivity Model (optional, oQ only) -->
                                     <div class="flex-1" x-show="quantFormat === 'oq' && oqSelectedModelPath && oqSensitivityModelCandidates().length > 0 && !(oqSelectedModelType() === 'deepseek_v41' && oqLevel === 4)" x-cloak>
                                         <div class="flex items-center gap-1.5 mb-1.5">
-                                            <label class="block text-xs font-medium text-neutral-500 uppercase tracking-wider">{{ t('models.oq.sensitivity_model') }}</label>
+                                            <label for="models-oq-sensitivity-model" class="block text-xs font-medium text-neutral-500 uppercase tracking-wider">{{ t('models.oq.sensitivity_model') }}</label>
                                             <span class="cursor-help" @mouseenter="$refs.sensTip.style.display='block'" @mouseleave="$refs.sensTip.style.display='none'">
                                                 <svg class="w-4 h-4 text-neutral-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"></path>
@@ -1088,7 +1093,7 @@
                                                 {{ t('models.oq.sensitivity_model_hint') }}
                                             </div>
                                         </div>
-                                        <select x-model="oqSensitivityModelPath"
+                                        <select id="models-oq-sensitivity-model" x-model="oqSensitivityModelPath"
                                                 class="w-full px-4 py-2.5 bg-white border border-neutral-300 rounded-lg text-sm text-neutral-900 focus:outline-none focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
                                             <option value="">{{ t('models.oq.sensitivity_none') }}</option>
                                             <template x-for="m in oqSensitivityModelCandidates()" :key="m.path">
@@ -1098,8 +1103,8 @@
                                     </div>
                                     <!-- oQ Level Selector -->
                                     <div class="w-40 shrink-0" x-show="quantFormat === 'oq'">
-                                        <label class="block text-xs font-medium text-neutral-500 uppercase tracking-wider mb-1.5">{{ t('models.oq.level') }}</label>
-                                        <select x-model.number="oqLevel"
+                                        <label for="models-oq-level" class="block text-xs font-medium text-neutral-500 uppercase tracking-wider mb-1.5">{{ t('models.oq.level') }}</label>
+                                        <select id="models-oq-level" x-model.number="oqLevel"
                                                 class="w-full px-4 py-2.5 bg-white border border-neutral-300 rounded-lg text-sm text-neutral-900 focus:outline-none focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
                                             <template x-for="level in oqAvailableLevels()" :key="level">
                                                 <option :value="level" x-text="oqLevelLabel(level)" :selected="level === oqLevel"></option>
@@ -1108,8 +1113,8 @@
                                     </div>
                                     <!-- GoMLX SymBlock Preset Selector -->
                                     <div class="w-60 shrink-0" x-show="quantFormat === 'gomlx_sym'" x-cloak>
-                                        <label class="block text-xs font-medium text-neutral-500 uppercase tracking-wider mb-1.5">{{ t('models.oq.sym_preset') }}</label>
-                                        <select x-model="symPreset"
+                                        <label for="models-sym-preset" class="block text-xs font-medium text-neutral-500 uppercase tracking-wider mb-1.5">{{ t('models.oq.sym_preset') }}</label>
+                                        <select id="models-sym-preset" x-model="symPreset"
                                                 @change="if ((symPreset === 'dense_w6s' || symPreset === 'dense_w8s') && !symSourceModels().some(m => m.path === oqSelectedModelPath)) oqSelectedModelPath = ''"
                                                 class="w-full px-4 py-2.5 bg-white border border-neutral-300 rounded-lg text-sm text-neutral-900 focus:outline-none focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
                                             <template x-for="preset in symPresets" :key="preset.id">
@@ -1183,14 +1188,14 @@
                                             <span class="text-sm text-neutral-600">{{ t('models.oq.sym_hadamard_label') }}</span>
                                             <p class="text-xs text-neutral-400 mt-0.5 leading-relaxed">{{ t('models.oq.sym_hadamard_help') }}</p>
                                         </div>
-                                        {{ ui.switch('symHadamard', 'symHadamard = !symHadamard', extra_cls='flex-shrink-0') }}
+                                        {{ ui.switch('symHadamard', 'symHadamard = !symHadamard', extra_cls='flex-shrink-0', aria_label=t('models.oq.sym_hadamard_label')) }}
                                     </div>
                                     <div class="flex items-center justify-between">
                                         <div class="flex-1 min-w-0 pr-3">
                                             <span class="text-sm text-neutral-600">{{ t('models.oq.sym_mse_clip_label') }}</span>
                                             <p class="text-xs text-neutral-400 mt-0.5 leading-relaxed">{{ t('models.oq.sym_mse_clip_help') }}</p>
                                         </div>
-                                        {{ ui.switch('symMseClip', 'symMseClip = !symMseClip', extra_cls='flex-shrink-0') }}
+                                        {{ ui.switch('symMseClip', 'symMseClip = !symMseClip', extra_cls='flex-shrink-0', aria_label=t('models.oq.sym_mse_clip_label')) }}
                                     </div>
                                     <div x-show="symPreset !== 'dense_w6s' && symPreset !== 'dense_w8s' && symSelectedModelHasExperts()" x-cloak class="flex items-center justify-between">
                                         <div class="flex-1 min-w-0 pr-3">
@@ -1203,14 +1208,14 @@
                                             </div>
                                             <p class="text-xs text-neutral-400 mt-0.5 leading-relaxed">{{ t('models.oq.sym_experts_help') }}</p>
                                         </div>
-                                        {{ ui.switch('symExpertsLockedOn() || symQuantizeExperts', 'if (!symExpertsLockedOn()) symQuantizeExperts = !symQuantizeExperts', disabled_expr='symExpertsLockedOn()', extra_cls='flex-shrink-0') }}
+                                        {{ ui.switch('symExpertsLockedOn() || symQuantizeExperts', 'if (!symExpertsLockedOn()) symQuantizeExperts = !symQuantizeExperts', disabled_expr='symExpertsLockedOn()', extra_cls='flex-shrink-0', aria_label=t('models.oq.sym_experts_label')) }}
                                     </div>
                                     <div class="flex items-center justify-between">
                                         <div class="flex-1 min-w-0 pr-3">
                                             <span class="text-sm text-neutral-600">{{ t('models.oq.sym_hessian_label') }}</span>
                                             <p class="text-xs text-neutral-400 mt-0.5 leading-relaxed">{{ t('models.oq.sym_hessian_help') }}</p>
                                         </div>
-                                        {{ ui.switch('symHessianRefine', 'symHessianRefine = !symHessianRefine', extra_cls='flex-shrink-0') }}
+                                        {{ ui.switch('symHessianRefine', 'symHessianRefine = !symHessianRefine', extra_cls='flex-shrink-0', aria_label=t('models.oq.sym_hessian_label')) }}
                                     </div>
                                 </div>
                                 <!-- Enhanced quantization (oQe) -->
@@ -1220,7 +1225,7 @@
                                             <span class="text-sm text-neutral-600">{{ t('models.oq.enhanced_label') }}</span>
                                             <p class="text-xs text-neutral-400 mt-0.5 leading-relaxed">{{ t('models.oq.enhanced_help') }}</p>
                                         </div>
-                                        {{ ui.switch('oqEnhanced', 'oqEnhanced = !oqEnhanced', extra_cls='flex-shrink-0') }}
+                                        {{ ui.switch('oqEnhanced', 'oqEnhanced = !oqEnhanced', extra_cls='flex-shrink-0', aria_label=t('models.oq.enhanced_label')) }}
                                     </div>
                                     <div x-show="oqEnhanced" x-cloak x-transition class="pl-4 border-l border-neutral-200 space-y-3">
                                         <div x-show="oqSelectedModelSupportsOqh()" class="flex items-center justify-between">
@@ -1228,18 +1233,18 @@
                                                 <span class="text-sm text-neutral-600">{{ t('models.oq.hadamard_label') }}</span>
                                                 <p class="text-xs text-neutral-400 mt-0.5 leading-relaxed">{{ t('models.oq.hadamard_help') }}</p>
                                             </div>
-                                            {{ ui.switch('oqHadamard', 'oqHadamard = !oqHadamard', extra_cls='flex-shrink-0') }}
+                                            {{ ui.switch('oqHadamard', 'oqHadamard = !oqHadamard', extra_cls='flex-shrink-0', aria_label=t('models.oq.hadamard_label')) }}
                                         </div>
                                         <div class="flex items-center justify-between">
                                             <div class="flex-1 min-w-0 pr-3">
                                                 <span class="text-sm text-neutral-600">{{ t('models.oq.imatrix_reuse_cache') }}</span>
                                                 <p class="text-xs text-neutral-400 mt-0.5 leading-relaxed">{{ t('models.oq.imatrix_reuse_cache_help') }}</p>
                                             </div>
-                                            {{ ui.switch('oqeReuseImatrixCache', 'oqeReuseImatrixCache = !oqeReuseImatrixCache', extra_cls='flex-shrink-0') }}
+                                            {{ ui.switch('oqeReuseImatrixCache', 'oqeReuseImatrixCache = !oqeReuseImatrixCache', extra_cls='flex-shrink-0', aria_label=t('models.oq.imatrix_reuse_cache')) }}
                                         </div>
                                         <div>
-                                            <label class="block text-xs font-medium text-neutral-500 uppercase tracking-wider mb-1.5">{{ t('models.oq.imatrix_cache_path') }}</label>
-                                            <input type="text"
+                                            <label for="models-oq-imatrix-cache-path" class="block text-xs font-medium text-neutral-500 uppercase tracking-wider mb-1.5">{{ t('models.oq.imatrix_cache_path') }}</label>
+                                            <input id="models-oq-imatrix-cache-path" type="text"
                                                    x-model="oqeImatrixCachePath"
                                                    :placeholder="t('models.oq.imatrix_cache_path_placeholder')"
                                                    class="w-full px-4 py-2.5 bg-white border border-neutral-300 rounded-lg text-sm text-neutral-900 focus:outline-none focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
@@ -1249,7 +1254,7 @@
                                                 <span class="text-sm text-neutral-600">{{ t('models.oq.imatrix_strict') }}</span>
                                                 <p class="text-xs text-neutral-400 mt-0.5 leading-relaxed">{{ t('models.oq.imatrix_strict_help') }}</p>
                                             </div>
-                                            {{ ui.switch('oqeStrictImatrix', 'oqeStrictImatrix = !oqeStrictImatrix', extra_cls='flex-shrink-0') }}
+                                            {{ ui.switch('oqeStrictImatrix', 'oqeStrictImatrix = !oqeStrictImatrix', extra_cls='flex-shrink-0', aria_label=t('models.oq.imatrix_strict')) }}
                                         </div>
                                     </div>
                                 </div>
@@ -1264,7 +1269,7 @@
                                         <!-- Text Only (VLM only) -->
                                         <div x-show="oqSelectedModelIsVLM() && oqSelectedModelType() !== 'deepseek_v41'" x-cloak class="flex items-center justify-between">
                                             <span class="text-sm text-neutral-600">{{ t('models.oq.text_only') }}</span>
-                                            {{ ui.switch('oqTextOnly', 'oqTextOnly = !oqTextOnly') }}
+                                            {{ ui.switch('oqTextOnly', 'oqTextOnly = !oqTextOnly', aria_label=t('models.oq.text_only')) }}
                                         </div>
                                         <p x-show="oqTextOnly && oqSelectedModelIsVLM()" x-cloak class="text-xs text-amber-700 leading-relaxed">{{ t('models.oq.text_only_hint') }}</p>
                                         <div x-show="oqSelectedModelHasBundledDspark()" x-cloak>
@@ -1280,7 +1285,7 @@
                                                    x-cloak
                                                    class="text-xs text-amber-700 mt-1 leading-relaxed">{{ t('models.oq.preserve_mtp_unavailable') }}</p>
                                             </div>
-                                            {{ ui.switch('oqPreserveMtp', 'if (oqSelectedModelHasMtp()) oqPreserveMtp = !oqPreserveMtp', disabled_expr='!oqSelectedModelHasMtp()', extra_cls='flex-shrink-0') }}
+                                            {{ ui.switch('oqPreserveMtp', 'if (oqSelectedModelHasMtp()) oqPreserveMtp = !oqPreserveMtp', disabled_expr='!oqSelectedModelHasMtp()', extra_cls='flex-shrink-0', aria_label=t('models.oq.preserve_mtp')) }}
                                         </div>
                                         <!-- Keep the original DeepSeek V4.1 Engram tables (-ngram) -->
                                         <div x-show="oqSelectedModelType() === 'deepseek_v41'" x-cloak class="flex items-center justify-between">
@@ -1288,7 +1293,7 @@
                                                 <span class="text-sm text-neutral-600">{{ t('models.oq.preserve_ngram') }}</span>
                                                 <p class="text-xs text-neutral-400 mt-0.5 leading-relaxed">{{ t('models.oq.preserve_ngram_help') }}</p>
                                             </div>
-                                            {{ ui.switch('oqPreserveNgram', 'oqPreserveNgram = !oqPreserveNgram', extra_cls='flex-shrink-0') }}
+                                            {{ ui.switch('oqPreserveNgram', 'oqPreserveNgram = !oqPreserveNgram', extra_cls='flex-shrink-0', aria_label=t('models.oq.preserve_ngram')) }}
                                         </div>
                                         <!-- Combine an MTP head: gemma4 assistant checkpoint, or a
                                              same-geometry donor's native mtp.* head for qwen3.5/3.6 -->
@@ -1298,6 +1303,8 @@
                                             <span x-show="oqSelectedModelType() !== 'gemma4'" class="text-sm text-neutral-600">{{ t('models.oq.combine_mtp_donor') }}</span>
                                             <p x-show="oqSelectedModelType() !== 'gemma4'" class="text-xs text-neutral-400 mt-0.5 leading-relaxed">{{ t('models.oq.combine_mtp_donor_help') }}</p>
                                             <select x-model="oqMtpAssistantPath"
+                                                    aria-label="{{ t('models.oq.combine_mtp_donor') }}"
+                                                    :aria-label="oqSelectedModelType() === 'gemma4' ? window.t('models.oq.combine_assistant') : window.t('models.oq.combine_mtp_donor')"
                                                     class="mt-2 w-full px-3 py-2 text-sm border border-neutral-200 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-black/10">
                                                 <option value="">{{ t('models.oq.combine_assistant_none') }}</option>
                                                 <template x-for="m in oqMtpAssistantCandidates()" :key="m.path">
@@ -1421,7 +1428,7 @@
                                     :aria-expanded="oqAboutOpen.toString()"
                                     aria-controls="oq-about-panel">
                                 <div>
-                                    <h4 class="text-sm font-semibold text-neutral-700">{{ t('models.oq.about_heading') }}</h4>
+                                    <h3 class="text-sm font-semibold text-neutral-700">{{ t('models.oq.about_heading') }}</h3>
                                     <p class="mt-1 text-xs text-neutral-500">{{ t('models.oq.about_subtitle') }}</p>
                                 </div>
                                 <i data-lucide="chevron-down"
@@ -1434,7 +1441,7 @@
                                  x-transition
                                  class="px-6 py-5 border-t border-neutral-200 text-sm text-neutral-500 leading-relaxed space-y-6">
                                 <div>
-                                    <h4 class="text-lg font-bold text-neutral-800">{{ t('models.oq.about_universal_heading') }}</h4>
+                                    <h3 class="text-lg font-bold text-neutral-800">{{ t('models.oq.about_universal_heading') }}</h3>
                                     <blockquote class="mt-3 border-l-2 border-neutral-300 pl-4 text-neutral-600 italic font-semibold">
                                         <p>{{ t('models.oq.about_quote_1') }}</p>
                                         <p class="mt-1">{{ t('models.oq.about_quote_2') }}</p>
@@ -1443,12 +1450,12 @@
                                 </div>
 
                                 <div>
-                                    <h5 class="text-base font-bold text-neutral-700">{{ t('models.oq.about_mixed_heading') }}</h5>
+                                    <h4 class="text-base font-bold text-neutral-700">{{ t('models.oq.about_mixed_heading') }}</h4>
                                     <p class="mt-2">{{ t('models.oq.about_mixed_body') }}</p>
                                 </div>
 
                                 <div>
-                                    <h5 class="text-base font-bold text-neutral-700">{{ t('models.oq.about_standard_heading') }}</h5>
+                                    <h4 class="text-base font-bold text-neutral-700">{{ t('models.oq.about_standard_heading') }}</h4>
                                     <div class="mt-3 space-y-3">
                                         <div class="flex gap-3">
                                             <i data-lucide="activity" class="w-4 h-4 text-neutral-400 shrink-0 mt-0.5"></i>
@@ -1475,7 +1482,7 @@
                                 </div>
 
                                 <div>
-                                    <h5 class="text-base font-bold text-neutral-700">{{ t('models.oq.about_oqe_heading') }}</h5>
+                                    <h4 class="text-base font-bold text-neutral-700">{{ t('models.oq.about_oqe_heading') }}</h4>
                                     <p class="mt-2">{{ t('models.oq.about_oqe_body') }}</p>
                                     <div class="mt-3 overflow-x-auto">
                                         <table class="w-full text-xs">
@@ -1506,7 +1513,7 @@
                                 </div>
 
                                 <div>
-                                    <h5 class="text-base font-bold text-neutral-700">{{ t('models.oq.about_sym_heading') }}</h5>
+                                    <h4 class="text-base font-bold text-neutral-700">{{ t('models.oq.about_sym_heading') }}</h4>
                                     <p class="mt-2">{{ t('models.oq.about_sym_body') }}</p>
                                     <p class="mt-2 text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">{{ t('models.oq.about_sym_hessian_note') }}</p>
                                     <div class="mt-3 overflow-x-auto">
@@ -1534,7 +1541,7 @@
                                 </div>
 
                                 <div>
-                                    <h5 class="text-base font-bold text-neutral-700">{{ t('models.oq.about_how_heading') }}</h5>
+                                    <h4 class="text-base font-bold text-neutral-700">{{ t('models.oq.about_how_heading') }}</h4>
                                     <div class="mt-3 space-y-3">
                                         <div class="flex gap-3">
                                             <span class="w-5 h-5 rounded-full bg-neutral-200 text-neutral-700 text-xs font-semibold inline-flex items-center justify-center shrink-0">1</span>
@@ -1575,25 +1582,25 @@
                     <div x-show="modelsTab === 'uploader'" x-cloak>
                         <!-- Header -->
                         <div class="mb-8">
-                            <h2 class="text-xs font-bold uppercase tracking-widest text-neutral-400 mb-2" x-text="window.t('models.uploader.section_label')"></h2>
-                            <h3 class="text-2xl font-bold tracking-tight text-neutral-900" x-text="window.t('models.uploader.heading')"></h3>
+                            <p class="text-xs font-bold uppercase tracking-widest text-neutral-400 mb-2" x-text="window.t('models.uploader.section_label')"></p>
+                            <h2 class="text-2xl font-bold tracking-tight text-neutral-900" x-text="window.t('models.uploader.heading')"></h2>
                             <p class="text-sm text-neutral-500 mt-2" x-text="window.t('models.uploader.description')"></p>
                         </div>
 
                         <!-- HF Credentials Card -->
                         <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden mb-6 p-6">
-                            <h4 class="text-sm font-semibold text-neutral-900 mb-4 flex items-center gap-2">
+                            <h3 class="text-sm font-semibold text-neutral-900 mb-4 flex items-center gap-2">
                                 <i data-lucide="key" class="w-4 h-4 text-neutral-400"></i>
                                 <span x-text="window.t('models.uploader.hf_token_label')"></span>
-                            </h4>
+                            </h3>
                             <p x-show="uploadTokenValidated" x-cloak class="flex items-center gap-2 text-sm text-green-700">
                                 <i data-lucide="check" class="w-4 h-4"></i>
                                 <span x-text="window.t('models.uploader.validated').replace('{username}', uploadHfUsername)"></span>
                             </p>
                             <!-- Namespace selector (shown after validation) -->
                             <div x-show="uploadTokenValidated" x-cloak class="mt-4">
-                                <label class="text-xs font-medium text-neutral-500 mb-1.5 block" x-text="window.t('models.uploader.namespace_label')"></label>
-                                <select x-model="uploadHfNamespace"
+                                <label for="models-upload-namespace" class="text-xs font-medium text-neutral-500 mb-1.5 block" x-text="window.t('models.uploader.namespace_label')">{{ t('models.uploader.namespace_label') }}</label>
+                                <select id="models-upload-namespace" x-model="uploadHfNamespace"
                                         class="w-full max-w-xs px-3 py-2 text-sm rounded-lg border border-neutral-200
                                                focus:border-neutral-400 focus:ring-1 focus:ring-neutral-400 outline-none
                                                bg-neutral-50 transition-all">
@@ -1616,11 +1623,11 @@
                         <div x-show="uploadTokenValidated" x-cloak>
                             <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden mb-6">
                                 <div class="px-4 sm:px-6 py-4 border-b border-neutral-100 flex items-center justify-between">
-                                    <h4 class="text-sm font-semibold text-neutral-900 flex items-center gap-2">
+                                    <h3 class="text-sm font-semibold text-neutral-900 flex items-center gap-2">
                                         <i data-lucide="package" class="w-4 h-4 text-neutral-400"></i>
                                         <span x-text="window.t('models.uploader.oq_models_label')"></span>
                                         <span class="text-xs font-normal text-neutral-400" x-text="'(' + uploadOqModels.length + ')'"></span>
-                                    </h4>
+                                    </h3>
                                     <button @click="loadUploadOqModels()"
                                             class="px-3 py-1.5 text-xs font-medium text-neutral-500 hover:text-neutral-700
                                                    hover:bg-neutral-100 rounded-lg transition-all flex items-center gap-1.5">
@@ -1657,10 +1664,10 @@
                         <div x-show="uploadTasks.length > 0" x-cloak>
                             <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden">
                                 <div class="px-4 sm:px-6 py-4 border-b border-neutral-100">
-                                    <h4 class="text-sm font-semibold text-neutral-900 flex items-center gap-2">
+                                    <h3 class="text-sm font-semibold text-neutral-900 flex items-center gap-2">
                                         <i data-lucide="list" class="w-4 h-4 text-neutral-400"></i>
                                         <span x-text="window.t('models.uploader.queue_section')"></span>
-                                    </h4>
+                                    </h3>
                                 </div>
                                 <template x-for="task in uploadTasks" :key="task.task_id">
                                     <div class="px-4 sm:px-6 py-4 border-b border-neutral-50 last:border-b-0">
@@ -1743,16 +1750,16 @@
                                         </div>
                                         <!-- Repo name -->
                                         <div>
-                                            <label class="text-xs font-medium text-neutral-500 mb-1.5 block" x-text="window.t('models.uploader.modal_repo_label')"></label>
-                                            <input type="text" x-model="uploadModalRepoId"
+                                            <label for="models-upload-repo-id" class="text-xs font-medium text-neutral-500 mb-1.5 block" x-text="window.t('models.uploader.modal_repo_label')">{{ t('models.uploader.modal_repo_label') }}</label>
+                                            <input id="models-upload-repo-id" type="text" x-model="uploadModalRepoId"
                                                    class="w-full px-3 py-2 text-sm rounded-lg border border-neutral-200
                                                           focus:border-neutral-400 focus:ring-1 focus:ring-neutral-400 outline-none
                                                           bg-neutral-50 transition-all">
                                         </div>
                                         <!-- README source -->
                                         <div>
-                                            <label class="text-xs font-medium text-neutral-500 mb-1.5 block" x-text="window.t('models.uploader.modal_readme_label')"></label>
-                                            <select x-model="uploadReadmeSource"
+                                            <label for="models-upload-readme-source" class="text-xs font-medium text-neutral-500 mb-1.5 block" x-text="window.t('models.uploader.modal_readme_label')">{{ t('models.uploader.modal_readme_label') }}</label>
+                                            <select id="models-upload-readme-source" x-model="uploadReadmeSource"
                                                     class="w-full px-3 py-2 text-sm rounded-lg border border-neutral-200
                                                            focus:border-neutral-400 focus:ring-1 focus:ring-neutral-400 outline-none
                                                            bg-neutral-50 transition-all">
@@ -1766,16 +1773,16 @@
                                         <template x-if="uploadReadmeSource === ''">
                                             <div class="flex items-center justify-between">
                                                 <div>
-                                                    <label class="text-xs font-medium text-neutral-500" x-text="window.t('models.uploader.modal_redownload_label')"></label>
+                                                    <label id="models-upload-redownload-label" for="models-upload-redownload" class="text-xs font-medium text-neutral-500" x-text="window.t('models.uploader.modal_redownload_label')">{{ t('models.uploader.modal_redownload_label') }}</label>
                                                     <p class="text-caption text-neutral-400 mt-0.5" x-text="window.t('models.uploader.modal_redownload_hint')"></p>
                                                 </div>
-                                                {{ ui.switch('uploadRedownloadNotice', 'uploadRedownloadNotice = !uploadRedownloadNotice', extra_cls='flex-shrink-0 ml-3') }}
+                                                {{ ui.switch('uploadRedownloadNotice', 'uploadRedownloadNotice = !uploadRedownloadNotice', extra_cls='flex-shrink-0 ml-3', id_attr='models-upload-redownload', aria_labelledby='models-upload-redownload-label') }}
                                             </div>
                                         </template>
                                         <!-- Private toggle -->
                                         <div class="flex items-center justify-between">
-                                            <label class="text-xs font-medium text-neutral-500" x-text="window.t('models.uploader.modal_private_label')"></label>
-                                            {{ ui.switch('uploadPrivate', 'uploadPrivate = !uploadPrivate', extra_cls='flex-shrink-0') }}
+                                            <label id="models-upload-private-label" for="models-upload-private" class="text-xs font-medium text-neutral-500" x-text="window.t('models.uploader.modal_private_label')">{{ t('models.uploader.modal_private_label') }}</label>
+                                            {{ ui.switch('uploadPrivate', 'uploadPrivate = !uploadPrivate', extra_cls='flex-shrink-0', id_attr='models-upload-private', aria_labelledby='models-upload-private-label') }}
                                         </div>
                                     </div>
                                     <!-- Modal footer -->
