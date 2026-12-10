@@ -24,7 +24,9 @@ _SUPPRESSION_RE = re.compile(
     re.IGNORECASE,
 )
 _HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
-_MYPY_ERROR_RE = re.compile(r"^(?P<path>.+?):(?P<line>\d+):(?:\d+:)?\s*error:\s*(?P<msg>.+)$")
+_MYPY_ERROR_RE = re.compile(
+    r"^(?P<path>.+?):(?P<line>\d+):(?:\d+:)?\s*error:\s*(?P<msg>.+)$"
+)
 
 
 @dataclass
@@ -102,7 +104,9 @@ def classify_protected_capabilities(
     return matched
 
 
-def _run_git(repo_root: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+def _run_git(
+    repo_root: Path, *args: str, check: bool = True
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["git", *args],
         cwd=repo_root,
@@ -115,11 +119,15 @@ def _run_git(repo_root: Path, *args: str, check: bool = True) -> subprocess.Comp
 def _git_ref_exists(repo_root: Path, ref: str) -> bool:
     if not ref or ref == _ZERO_SHA:
         return False
-    proc = _run_git(repo_root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", check=False)
+    proc = _run_git(
+        repo_root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", check=False
+    )
     return proc.returncode == 0
 
 
-def _resolve_base_ref(repo_root: Path, base: str | None, head: str | None) -> tuple[str | None, bool]:
+def _resolve_base_ref(
+    repo_root: Path, base: str | None, head: str | None
+) -> tuple[str | None, bool]:
     """Return (resolved_base_commit, include_working_tree)."""
     if base and base != "auto":
         if base == _ZERO_SHA:
@@ -143,7 +151,9 @@ def _resolve_base_ref(repo_root: Path, base: str | None, head: str | None) -> tu
             return "HEAD~1", False
         return None, False
 
-    branch = _run_git(repo_root, "rev-parse", "--abbrev-ref", "HEAD", check=False).stdout.strip()
+    branch = _run_git(
+        repo_root, "rev-parse", "--abbrev-ref", "HEAD", check=False
+    ).stdout.strip()
     if branch and branch != "main":
         for candidate in ("main", "origin/main"):
             if _git_ref_exists(repo_root, candidate):
@@ -220,11 +230,17 @@ def collect_diff(repo_root: Path, base: str | None, head: str | None) -> DiffDat
     diff_data = DiffData()
 
     if resolved_base is not None:
-        range_args = [resolved_base] if include_working_tree else [resolved_base, head or "HEAD"]
-        status_proc = _run_git(repo_root, "diff", "--name-status", "--no-color", *range_args)
+        range_args = (
+            [resolved_base] if include_working_tree else [resolved_base, head or "HEAD"]
+        )
+        status_proc = _run_git(
+            repo_root, "diff", "--name-status", "--no-color", *range_args
+        )
         diff_data.changed_files.update(_parse_name_status(status_proc.stdout))
 
-        patch_proc = _run_git(repo_root, "diff", "--unified=0", "--no-color", *range_args)
+        patch_proc = _run_git(
+            repo_root, "diff", "--unified=0", "--no-color", *range_args
+        )
         diff_data.added_lines.update(_parse_unified_diff(patch_proc.stdout))
 
     if include_working_tree:
@@ -335,7 +351,15 @@ def _check_ruff(repo_root: Path, diff_data: DiffData) -> list[str]:
         return ["ruff is not installed; install dev tools with `pip install ruff mypy`"]
 
     proc = subprocess.run(
-        ["ruff", "check", "--output-format", "json", "--no-fix", "--force-exclude", *py_files],
+        [
+            "ruff",
+            "check",
+            "--output-format",
+            "json",
+            "--no-fix",
+            "--force-exclude",
+            *py_files,
+        ],
         cwd=repo_root,
         capture_output=True,
         text=True,
@@ -397,7 +421,12 @@ def _check_mypy(repo_root: Path, diff_data: DiffData) -> list[str]:
             continue
         raw_path = match.group("path")
         try:
-            rel = (repo_root / raw_path).resolve().relative_to(repo_root.resolve()).as_posix()
+            rel = (
+                (repo_root / raw_path)
+                .resolve()
+                .relative_to(repo_root.resolve())
+                .as_posix()
+            )
         except ValueError:
             rel = Path(raw_path).as_posix()
         lineno = int(match.group("line"))
@@ -416,7 +445,9 @@ def _check_protected_capabilities(
     impacts: list[tuple[str, str, str]] = []
     for rel in sorted(diff_data.changed_files):
         status = diff_data.changed_files[rel]
-        for capability in classify_protected_capabilities(rel, policy.protected_capabilities):
+        for capability in classify_protected_capabilities(
+            rel, policy.protected_capabilities
+        ):
             impacts.append((capability, status, rel))
     return impacts
 
@@ -520,9 +551,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo-root", type=Path, default=Path.cwd())
     parser.add_argument("--policy", type=Path, default=None)
     parser.add_argument("--base", default="auto", help="Base git ref for diff checks.")
-    parser.add_argument("--head", default=None, help="Head git ref (omit for working tree).")
+    parser.add_argument(
+        "--head", default=None, help="Head git ref (omit for working tree)."
+    )
     parser.add_argument("--summary-file", type=Path, default=None)
-    parser.add_argument("--skip-tools", action="store_true", help="Skip ruff and mypy checks.")
+    parser.add_argument(
+        "--skip-tools", action="store_true", help="Skip ruff and mypy checks."
+    )
     args = parser.parse_args(argv)
 
     repo_root = args.repo_root.resolve()

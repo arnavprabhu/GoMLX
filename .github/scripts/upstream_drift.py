@@ -73,7 +73,9 @@ def collect_upstream_drift(
         denylist_hits = sorted(f for f in files if f in policy.deleted_files_denylist)
         protected_hits: list[tuple[str, str]] = []
         for rel in sorted(files):
-            for capability in classify_protected_capabilities(rel, policy.protected_capabilities):
+            for capability in classify_protected_capabilities(
+                rel, policy.protected_capabilities
+            ):
                 protected_hits.append((capability, rel))
         commits.append(
             UpstreamCommit(
@@ -125,7 +127,9 @@ def format_drift_report(
         for commit in denylist_commits:
             paths = ", ".join(f"`{p}`" for p in commit.denylist_hits)
             subject = commit.subject.replace("|", "\\|")
-            lines.append(f"| `{commit.short_sha}` | {commit.date} | {subject} | {paths} |")
+            lines.append(
+                f"| `{commit.short_sha}` | {commit.date} | {subject} | {paths} |"
+            )
 
     if protected_commits:
         lines.extend(
@@ -138,9 +142,13 @@ def format_drift_report(
             ]
         )
         for commit in protected_commits:
-            details = ", ".join(f"{cap}: `{path}`" for cap, path in commit.protected_hits)
+            details = ", ".join(
+                f"{cap}: `{path}`" for cap, path in commit.protected_hits
+            )
             subject = commit.subject.replace("|", "\\|")
-            lines.append(f"| `{commit.short_sha}` | {commit.date} | {subject} | {details} |")
+            lines.append(
+                f"| `{commit.short_sha}` | {commit.date} | {subject} | {details} |"
+            )
 
     lines.extend(["", "### Unmerged Upstream Commits", ""])
     if not commits:
@@ -156,10 +164,14 @@ def format_drift_report(
                 tags.append("protected-capability")
             classification = ", ".join(tags) if tags else "standard"
             subject = commit.subject.replace("|", "\\|")
-            lines.append(f"| `{commit.short_sha}` | {commit.date} | {classification} | {subject} |")
+            lines.append(
+                f"| `{commit.short_sha}` | {commit.date} | {classification} | {subject} |"
+            )
         if len(commits) > max_listed:
             lines.append("")
-            lines.append(f"_Showing first {max_listed} of {len(commits)} unmerged commits._")
+            lines.append(
+                f"_Showing first {max_listed} of {len(commits)} unmerged commits._"
+            )
 
     lines.append("")
     return "\n".join(lines)
@@ -167,7 +179,9 @@ def format_drift_report(
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for upstream drift classification."""
-    parser = argparse.ArgumentParser(description="Report unmerged upstream commits and conflict surfaces.")
+    parser = argparse.ArgumentParser(
+        description="Report unmerged upstream commits and conflict surfaces."
+    )
     parser.add_argument("--repo-root", type=Path, default=Path.cwd())
     parser.add_argument("--policy", type=Path, default=None)
     parser.add_argument("--local-ref", default="HEAD")

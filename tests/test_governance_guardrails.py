@@ -27,7 +27,9 @@ def _load_script_module(name: str, path: Path):
     return mod
 
 
-_GUARDRAILS = _load_script_module("check_guardrails", _SCRIPTS_DIR / "check_guardrails.py")
+_GUARDRAILS = _load_script_module(
+    "check_guardrails", _SCRIPTS_DIR / "check_guardrails.py"
+)
 _DRIFT = _load_script_module("upstream_drift", _SCRIPTS_DIR / "upstream_drift.py")
 
 
@@ -49,17 +51,17 @@ def _init_repo(tmp_path: Path, initial_files: dict[str, str]) -> Path:
     _git(repo, "config", "user.email", "test@example.com")
     _git(repo, "config", "user.name", "Test User")
     pyproject = (
-        '[tool.ruff]\n'
-        'line-length = 88\n'
+        "[tool.ruff]\n"
+        "line-length = 88\n"
         'select = ["E", "F", "W", "I", "N", "UP", "B", "SIM"]\n'
         'ignore = ["E501", "B905"]\n'
         'extend-exclude = ["omlx/patches/*/vendor"]\n'
-        '\n'
-        '[tool.mypy]\n'
+        "\n"
+        "[tool.mypy]\n"
         'python_version = "3.11"\n'
-        'warn_return_any = true\n'
-        'warn_unused_configs = true\n'
-        'ignore_missing_imports = true\n'
+        "warn_return_any = true\n"
+        "warn_unused_configs = true\n"
+        "ignore_missing_imports = true\n"
     )
     (repo / "pyproject.toml").write_text(pyproject, encoding="utf-8")
     for rel, content in initial_files.items():
@@ -79,7 +81,9 @@ def test_governance_policy_matches_expected_baselines() -> None:
 
     assert len(denylist) == 32
     assert len(set(denylist)) == 32
-    vendored = [p for p in denylist if "/vendor/" in p and p.startswith("omlx/patches/")]
+    vendored = [
+        p for p in denylist if "/vendor/" in p and p.startswith("omlx/patches/")
+    ]
     assert len(vendored) == 30
     assert (
         "omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp/config.py"
@@ -101,7 +105,10 @@ def test_governance_scripts_contain_no_suppressions_or_flags() -> None:
     noqa_token = "#" + " noqa"
     type_ignore_token = "#" + " type: ignore"
     flag_prefix = "OMLX" + "_"
-    for script in (_SCRIPTS_DIR / "check_guardrails.py", _SCRIPTS_DIR / "upstream_drift.py"):
+    for script in (
+        _SCRIPTS_DIR / "check_guardrails.py",
+        _SCRIPTS_DIR / "upstream_drift.py",
+    ):
         text = script.read_text(encoding="utf-8")
         assert noqa_token not in text
         assert type_ignore_token not in text
@@ -129,9 +136,7 @@ def test_ratchet_blocks_new_suppressions_and_new_flags(tmp_path: Path) -> None:
         tmp_path,
         {
             "omlx/example.py": (
-                "import os\n\n"
-                "def existing(x: int) -> int:\n"
-                "    return x + 1\n"
+                "import os\n\n" "def existing(x: int) -> int:\n" "    return x + 1\n"
             )
         },
     )
@@ -153,14 +158,18 @@ def test_ratchet_blocks_new_suppressions_and_new_flags(tmp_path: Path) -> None:
     _git(repo, "commit", "-m", "add violations")
 
     policy = _GUARDRAILS.load_policy(_POLICY_PATH)
-    result = _GUARDRAILS.run_checks(repo, policy, base=base_sha, head="HEAD", skip_tools=True)
+    result = _GUARDRAILS.run_checks(
+        repo, policy, base=base_sha, head="HEAD", skip_tools=True
+    )
 
     assert result.failed
     assert len(result.suppression_violations) == 2
     assert any("omlx/example.py:6:" in v for v in result.suppression_violations)
     assert any("omlx/example.py:7:" in v for v in result.suppression_violations)
     assert len(result.flag_violations) == 1
-    assert f"omlx/example.py:8: new OMLX_* flag '{new_flag}'" in result.flag_violations[0]
+    assert (
+        f"omlx/example.py:8: new OMLX_* flag '{new_flag}'" in result.flag_violations[0]
+    )
 
 
 def test_ratchet_allows_legacy_flags_and_unchanged_file_errors(tmp_path: Path) -> None:
@@ -193,7 +202,9 @@ def test_ratchet_allows_legacy_flags_and_unchanged_file_errors(tmp_path: Path) -
     _git(repo, "commit", "-m", "clean addition in legacy file")
 
     policy = _GUARDRAILS.load_policy(_POLICY_PATH)
-    result = _GUARDRAILS.run_checks(repo, policy, base=base_sha, head="HEAD", skip_tools=False)
+    result = _GUARDRAILS.run_checks(
+        repo, policy, base=base_sha, head="HEAD", skip_tools=False
+    )
 
     assert not result.failed
     assert result.suppression_violations == []
@@ -207,8 +218,7 @@ def test_diff_scoped_ruff_and_mypy_catch_new_errors(tmp_path: Path) -> None:
         tmp_path,
         {
             "omlx/typed_mod.py": (
-                "def add(a: int, b: int) -> int:\n"
-                "    return a + b\n"
+                "def add(a: int, b: int) -> int:\n" "    return a + b\n"
             )
         },
     )
@@ -226,25 +236,37 @@ def test_diff_scoped_ruff_and_mypy_catch_new_errors(tmp_path: Path) -> None:
     _git(repo, "commit", "-m", "introduce ruff and mypy errors")
 
     policy = _GUARDRAILS.load_policy(_POLICY_PATH)
-    result = _GUARDRAILS.run_checks(repo, policy, base=base_sha, head="HEAD", skip_tools=False)
+    result = _GUARDRAILS.run_checks(
+        repo, policy, base=base_sha, head="HEAD", skip_tools=False
+    )
 
     assert result.failed
-    assert any("omlx/typed_mod.py:1:" in v and "F401" in v for v in result.ruff_violations)
-    assert any("omlx/typed_mod.py:7:" in v and "return-value" in v for v in result.mypy_violations)
+    assert any(
+        "omlx/typed_mod.py:1:" in v and "F401" in v for v in result.ruff_violations
+    )
+    assert any(
+        "omlx/typed_mod.py:7:" in v and "return-value" in v
+        for v in result.mypy_violations
+    )
 
 
 def test_denylist_blocks_reintroduced_cf7d927d_file(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path, {"README.md": "hello\n"})
     base_sha = _git(repo, "rev-parse", "HEAD")
 
-    readded = repo / "omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp/config.py"
+    readded = (
+        repo
+        / "omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp/config.py"
+    )
     readded.parent.mkdir(parents=True, exist_ok=True)
     readded.write_text("VALUE = 1\n", encoding="utf-8")
     _git(repo, "add", ".")
     _git(repo, "commit", "-m", "reintroduce vendored config")
 
     policy = _GUARDRAILS.load_policy(_POLICY_PATH)
-    result = _GUARDRAILS.run_checks(repo, policy, base=base_sha, head="HEAD", skip_tools=True)
+    result = _GUARDRAILS.run_checks(
+        repo, policy, base=base_sha, head="HEAD", skip_tools=True
+    )
 
     assert result.failed
     assert result.denylist_violations == [
@@ -264,14 +286,18 @@ def test_protected_capability_summary_table(tmp_path: Path) -> None:
     )
     base_sha = _git(repo, "rev-parse", "HEAD")
 
-    (repo / "omlx/custom_kernels/nax_tiles.py").write_text("TILE = 2\n", encoding="utf-8")
+    (repo / "omlx/custom_kernels/nax_tiles.py").write_text(
+        "TILE = 2\n", encoding="utf-8"
+    )
     (repo / "omlx/oq.py").write_text("OQ = 2\n", encoding="utf-8")
     (repo / "omlx/sym_block_int.py").unlink()
     _git(repo, "add", "-A")
     _git(repo, "commit", "-m", "touch protected capabilities")
 
     policy = _GUARDRAILS.load_policy(_POLICY_PATH)
-    result = _GUARDRAILS.run_checks(repo, policy, base=base_sha, head="HEAD", skip_tools=True)
+    result = _GUARDRAILS.run_checks(
+        repo, policy, base=base_sha, head="HEAD", skip_tools=True
+    )
 
     assert not result.failed
     assert result.protected_impacts == [
@@ -281,12 +307,17 @@ def test_protected_capability_summary_table(tmp_path: Path) -> None:
     ]
     summary = _GUARDRAILS.format_markdown_summary(result)
     assert "### Protected Capability Impact (Review Notice)" in summary
-    assert "| Metal 4 NAX kernels | `modified` | `omlx/custom_kernels/nax_tiles.py` |" in summary
+    assert (
+        "| Metal 4 NAX kernels | `modified` | `omlx/custom_kernels/nax_tiles.py` |"
+        in summary
+    )
     assert "| FWHT-128 rotation | `modified` | `omlx/oq.py` |" in summary
     assert "| SymBlock | `deleted` | `omlx/sym_block_int.py` |" in summary
 
 
-def test_upstream_drift_classifies_denylist_and_protected_overlaps(tmp_path: Path) -> None:
+def test_upstream_drift_classifies_denylist_and_protected_overlaps(
+    tmp_path: Path,
+) -> None:
     repo = _init_repo(
         tmp_path,
         {
@@ -323,7 +354,9 @@ def test_upstream_drift_classifies_denylist_and_protected_overlaps(tmp_path: Pat
 
     assert len(commits) == 3
     by_subject = {c.subject: c for c in commits}
-    assert by_subject["upstream touches deleted vendored config"].denylist_hits == [vendored_rel]
+    assert by_subject["upstream touches deleted vendored config"].denylist_hits == [
+        vendored_rel
+    ]
     assert by_subject["upstream touches FWHT oq.py"].protected_hits == [
         ("FWHT-128 rotation", "omlx/oq.py")
     ]
@@ -354,4 +387,7 @@ def test_upstream_drift_classifies_denylist_and_protected_overlaps(tmp_path: Pat
 )
 def test_protected_capability_classification(path: str, expected: list[str]) -> None:
     policy = _GUARDRAILS.load_policy(_POLICY_PATH)
-    assert _GUARDRAILS.classify_protected_capabilities(path, policy.protected_capabilities) == expected
+    assert (
+        _GUARDRAILS.classify_protected_capabilities(path, policy.protected_capabilities)
+        == expected
+    )
