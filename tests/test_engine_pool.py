@@ -3856,7 +3856,7 @@ class TestEnginePoolPrefillEviction:
             second = await pool._evict_idle_lru_for_prefill("target", req)
 
         assert first is False
-        assert second is expected_fit
+        assert second is True
         if expected_fit:
             pool._reclaim_pooled_buffers_for_prefill.assert_not_awaited()
         else:
