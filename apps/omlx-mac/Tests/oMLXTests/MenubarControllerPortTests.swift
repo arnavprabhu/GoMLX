@@ -180,6 +180,15 @@ private final class MenubarStatsURLProtocol: URLProtocol, @unchecked Sendable {
         } else if url.path == "/admin/api/activity" {
             Self.requestRecorder.recordActivityRequest()
             statusCode = Self.requestRecorder.currentActivityResponseStatusCode()
+        } else if url.path == "/admin/api/auto-login-code" {
+            if request.httpMethod != "POST" {
+                statusCode = 405
+            } else if let apiKey = Self.requestRecorder.currentRequiredPublicStatusAPIKey(),
+                      request.value(forHTTPHeaderField: "Authorization") != "Bearer \(apiKey)" {
+                statusCode = 401
+            } else {
+                statusCode = 200
+            }
         } else {
             statusCode = 200
         }
@@ -209,6 +218,10 @@ private final class MenubarStatsURLProtocol: URLProtocol, @unchecked Sendable {
             """#
         case ("/admin/api/stats", "alltime"):
             payload = #"{"total_requests":3}"#
+        case ("/admin/api/auto-login-code", _):
+            payload = statusCode == 200
+                ? #"{"code":"one-time-handoff-code","expires_in":30}"#
+                : #"{"detail":"Invalid API key"}"#
         default:
             payload = "{}"
         }
@@ -651,14 +664,15 @@ final class MenubarControllerPortTests: XCTestCase {
 
     // MARK: - webAdminURL
     //
-    // The "Open Web Dashboard" menubar item routes through the server's
-    // /admin/auto-login endpoint so the dashboard opens without the manual
-    // login form. The action method itself needs a live NSStatusBar, so we
-    // test the pure URL builder it delegates to.
+    // The "Open Web Dashboard" menubar item mints a short-lived one-time code
+    // via POST /admin/api/auto-login-code (sending the main key in the
+    // Authorization header) and opens /admin/auto-login with only that code.
 
-    func testWebAdminURLUsesAutoLoginWithRedirect() throws {
+    func testWebAdminURLUsesAutoLoginCodeWithRedirect() throws {
         let url = try XCTUnwrap(
-            MenubarController.webAdminURL(host: "127.0.0.1", port: 8000, apiKey: "secret")
+            MenubarController.webAdminURL(
+                host: "127.0.0.1", port: 8000, autoLoginCode: "one-time-code"
+            )
         )
         let comps = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false))
         XCTAssertEqual(comps.scheme, "http")
@@ -667,41 +681,78 @@ final class MenubarControllerPortTests: XCTestCase {
         XCTAssertEqual(comps.path, "/admin/auto-login")
         let items = comps.queryItems ?? []
         XCTAssertEqual(items.first { $0.name == "redirect" }?.value, "/admin/dashboard")
-        XCTAssertEqual(items.first { $0.name == "key" }?.value, "secret")
+        XCTAssertEqual(items.first { $0.name == "code" }?.value, "one-time-code")
+        XCTAssertNil(items.first { $0.name == "key" })
     }
 
     func testWebAdminURLBuildsIPv6Host() throws {
         let url = try XCTUnwrap(
-            MenubarController.webAdminURL(host: "[::1]", port: 8000, apiKey: nil)
+            MenubarController.webAdminURL(host: "[::1]", port: 8000, autoLoginCode: nil)
         )
         XCTAssertTrue(url.absoluteString.hasPrefix("http://[::1]:8000/admin/auto-login"))
     }
 
-    func testWebAdminURLPercentEncodesKey() throws {
-        // A key with URL-reserved characters must survive intact — raw
-        // string interpolation would corrupt it; URLComponents encodes it.
+    func testWebAdminURLPercentEncodesCode() throws {
         let url = try XCTUnwrap(
-            MenubarController.webAdminURL(host: "127.0.0.1", port: 8000, apiKey: "a+b/c&d")
+            MenubarController.webAdminURL(
+                host: "127.0.0.1", port: 8000, autoLoginCode: "a+b/c&d"
+            )
         )
-        // The decoded query item value round-trips to the original key.
         let comps = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false))
-        XCTAssertEqual(comps.queryItems?.first { $0.name == "key" }?.value, "a+b/c&d")
-        // And the raw URL string carries the encoded form, not the literal.
-        XCTAssertTrue(url.absoluteString.contains("key=a%2Bb/c%26d"),
-                      "key should be percent-encoded in the URL string, got \(url.absoluteString)")
+        XCTAssertEqual(comps.queryItems?.first { $0.name == "code" }?.value, "a+b/c&d")
+        XCTAssertTrue(url.absoluteString.contains("code=a%2Bb/c%26d"),
+                      "code should be percent-encoded in the URL string, got \(url.absoluteString)")
     }
 
-    func testWebAdminURLOmitsKeyWhenMissing() throws {
-        for key in [nil, ""] as [String?] {
+    func testWebAdminURLOmitsCodeWhenMissing() throws {
+        for code in [nil, ""] as [String?] {
             let url = try XCTUnwrap(
-                MenubarController.webAdminURL(host: "127.0.0.1", port: 8000, apiKey: key)
+                MenubarController.webAdminURL(host: "127.0.0.1", port: 8000, autoLoginCode: code)
             )
             let comps = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false))
-            XCTAssertNil(comps.queryItems?.first { $0.name == "key" },
-                         "empty/nil key must not emit a key= param (server redirects to login instead)")
+            XCTAssertNil(comps.queryItems?.first { $0.name == "code" },
+                         "empty/nil code must not emit a code= param (server redirects to login instead)")
+            XCTAssertNil(comps.queryItems?.first { $0.name == "key" })
             XCTAssertEqual(comps.queryItems?.first { $0.name == "redirect" }?.value,
                            "/admin/dashboard")
         }
+    }
+
+    func testWebAdminURLMintsOneTimeCodeOverBearerAuth() async throws {
+        let sessionConfiguration = URLSessionConfiguration.ephemeral
+        sessionConfiguration.protocolClasses = [MenubarStatsURLProtocol.self]
+        let session = URLSession(configuration: sessionConfiguration)
+        MenubarStatsURLProtocol.setRequiredPublicStatusAPIKey("secret-main-key")
+
+        let url = try XCTUnwrap(
+            await MenubarController.webAdminURL(
+                host: "127.0.0.1",
+                port: 8000,
+                apiKey: "secret-main-key",
+                redirect: "/admin/dashboard",
+                session: session
+            )
+        )
+        let comps = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false))
+        XCTAssertEqual(comps.path, "/admin/auto-login")
+        XCTAssertEqual(comps.queryItems?.first { $0.name == "code" }?.value, "one-time-handoff-code")
+        XCTAssertNil(comps.queryItems?.first { $0.name == "key" })
+        XCTAssertFalse(url.absoluteString.contains("secret-main-key"))
+
+        let rejected = try XCTUnwrap(
+            await MenubarController.webAdminURL(
+                host: "127.0.0.1",
+                port: 8000,
+                apiKey: "wrong-key",
+                redirect: "/admin/dashboard",
+                session: session
+            )
+        )
+        let rejectedComps = try XCTUnwrap(
+            URLComponents(url: rejected, resolvingAgainstBaseURL: false)
+        )
+        XCTAssertNil(rejectedComps.queryItems?.first { $0.name == "code" })
+        XCTAssertNil(rejectedComps.queryItems?.first { $0.name == "key" })
     }
 
     // MARK: - menuAvailability

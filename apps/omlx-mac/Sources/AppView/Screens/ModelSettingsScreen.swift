@@ -84,11 +84,13 @@ struct ModelSettingsScreen: View {
                         PrefillAcceleratorGroup(vm: vm, client: services.client) {
                             // Pairing lives in the web dashboard's Cluster tab.
                             let config = services.config
-                            if let url = MenubarController.webAdminURL(
-                                host: config.host, port: config.port, apiKey: config.apiKey,
-                                redirect: "/admin/dashboard?tab=cluster"
-                            ) {
-                                NSWorkspace.shared.open(url)
+                            Task { @MainActor in
+                                if let url = await MenubarController.webAdminURL(
+                                    host: config.host, port: config.port, apiKey: config.apiKey,
+                                    redirect: "/admin/dashboard?tab=cluster"
+                                ) {
+                                    NSWorkspace.shared.open(url)
+                                }
                             }
                         }
                     }

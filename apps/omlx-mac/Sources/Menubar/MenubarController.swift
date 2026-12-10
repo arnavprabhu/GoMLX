@@ -1069,8 +1069,13 @@ final class MenubarController: NSObject {
         guard serverIsRunning else { return }
         let host = MenubarController.displayHost(server: server, fallback: config.host)
         let port = MenubarController.displayPort(server: server, fallback: config.port)
-        guard let url = MenubarController.webAdminURL(host: host, port: port, apiKey: config.apiKey) else { return }
-        NSWorkspace.shared.open(url)
+        let apiKey = config.apiKey
+        Task { @MainActor in
+            guard let url = await MenubarController.webAdminURL(
+                host: host, port: port, apiKey: apiKey
+            ) else { return }
+            NSWorkspace.shared.open(url)
+        }
     }
 
     @objc private func openChat() {
@@ -1450,23 +1455,20 @@ extension MenubarController {
         server?.host ?? fallback
     }
 
-    /// Builds the browser URL for the web admin dashboard. Uses the
-    /// `/admin/auto-login` endpoint so the dashboard opens without the
-    /// manual login form: the server validates the main API key, sets the
-    /// session cookie, then redirects to `redirect`. A missing/stale key
-    /// makes the endpoint redirect to the login page instead — a graceful
-    /// fallback, so we still emit the URL.
-    ///
-    /// `URLComponents.queryItems` percent-encodes the key, so a key
-    /// containing `&`, `=`, `/`, spaces etc. is transmitted intact. The one
-    /// exception is `+`: URLComponents leaves it unescaped and servers
-    /// decode `+` as a space (form-urlencoded semantics), which would
-    /// corrupt a key containing `+`. We escape it explicitly below.
+    private struct AutoLoginCodeResponse: Decodable {
+        let code: String
+    }
+
+    /// Builds the browser URL for the web admin dashboard using a short-lived
+    /// one-time auto-login code rather than the long-lived main API key.
     ///
     /// Internal (not private) so `MenubarControllerPortTests` can exercise
     /// it without a live `NSStatusBar`.
     static func webAdminURL(
-        host: String, port: Int, apiKey: String?, redirect: String = "/admin/dashboard"
+        host: String,
+        port: Int,
+        autoLoginCode: String? = nil,
+        redirect: String = "/admin/dashboard"
     ) -> URL? {
         guard let baseURL = AppConfig.httpURL(
             host: AppConfig.connectableHost(for: host),
@@ -1478,13 +1480,46 @@ extension MenubarController {
         }
         comps.path = "/admin/auto-login"
         var items = [URLQueryItem(name: "redirect", value: redirect)]
-        if let key = apiKey, !key.isEmpty {
-            items.append(URLQueryItem(name: "key", value: key))
+        if let code = autoLoginCode, !code.isEmpty {
+            items.append(URLQueryItem(name: "code", value: code))
         }
         comps.queryItems = items
         comps.percentEncodedQuery = comps.percentEncodedQuery?
             .replacingOccurrences(of: "+", with: "%2B")
         return comps.url
+    }
+
+    /// Mints a short-lived one-time code via `POST /admin/api/auto-login-code`
+    /// using `Authorization: Bearer` and returns the `/admin/auto-login` URL.
+    /// Falls back to a codeless URL (which redirects to the manual login page)
+    /// when no API key is configured or the mint request fails.
+    static func webAdminURL(
+        host: String,
+        port: Int,
+        apiKey: String?,
+        redirect: String = "/admin/dashboard",
+        session: URLSession = .shared
+    ) async -> URL? {
+        var mintedCode: String?
+        if let key = apiKey, !key.isEmpty,
+           let endpoint = AppConfig.httpURL(
+               host: AppConfig.connectableHost(for: host),
+               port: port,
+               path: "/admin/api/auto-login-code"
+           ) {
+            var request = URLRequest(url: endpoint)
+            request.httpMethod = "POST"
+            request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+            request.timeoutInterval = 5
+            if let (data, response) = try? await session.data(for: request),
+               let http = response as? HTTPURLResponse,
+               http.statusCode == 200,
+               let decoded = try? JSONDecoder().decode(AutoLoginCodeResponse.self, from: data),
+               !decoded.code.isEmpty {
+                mintedCode = decoded.code
+            }
+        }
+        return webAdminURL(host: host, port: port, autoLoginCode: mintedCode, redirect: redirect)
     }
 
     static func shouldShowGenericFailureAlert(message: String) -> Bool {
