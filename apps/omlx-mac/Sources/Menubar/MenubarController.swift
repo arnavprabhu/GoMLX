@@ -622,6 +622,25 @@ final class MenubarController: NSObject {
         }
     }
 
+    static func nativeKernelWarningText(for stats: MenubarStatsPoller.Stats?) -> String? {
+        guard let stats, !stats.missingNativeKernels.isEmpty else {
+            return nil
+        }
+        let active = stats.activeNativeKernelCount
+        let total = stats.totalNativeKernelCount
+        let missing = stats.missingNativeKernels.joined(separator: ", ")
+        return String(
+            format: String(
+                localized: "menubar.stats.native_kernels_missing",
+                defaultValue: "⚠ Native Kernels: %lld/%lld active (missing: %@)",
+                comment: "Warning row inside the Serving Stats submenu when native Metal kernels are unavailable"
+            ),
+            active,
+            total,
+            missing
+        )
+    }
+
     private func rebuildStatsSubmenu() {
         statsSubmenu.removeAllItems()
 
@@ -642,6 +661,12 @@ final class MenubarController: NSObject {
                                                  defaultValue: "Loading stats…",
                                                  comment: "Disabled placeholder shown while stats are loading")))
             return
+        }
+
+        let kernelStats = session?.customKernels != nil ? session : alltime
+        if let warningText = Self.nativeKernelWarningText(for: kernelStats) {
+            statsSubmenu.addItem(disabled(warningText))
+            statsSubmenu.addItem(.separator())
         }
 
         if let liveActivity {

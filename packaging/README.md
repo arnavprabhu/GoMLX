@@ -62,4 +62,4 @@ packaging/
 
 Drag `apps/omlx-mac/build/Stage/oMLX.app` to `/Applications`, or `open` it in place. The app shows up in the menu bar. Finish the first-run wizard (storage and API key), then start the server.
 
-The DMGs on the [Releases](https://github.com/jundot/omlx/releases) page come from a maintainer pipeline outside this repo. This section is for developers building from source.
+The DMGs on the [Releases](https://github.com/arnavprabhu/GoMLX/releases) page come from a maintainer pipeline outside this repo. This section is for developers building from source.

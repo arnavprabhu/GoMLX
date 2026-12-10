@@ -75,16 +75,22 @@
 
 ## Installation
 
-### Application macOS
+### Depuis les sources (GoMLX)
 
-Téléchargez le `.dmg` depuis les [Releases](https://github.com/jundot/omlx/releases), glissez-le dans Applications, c'est tout. L'application inclut une mise à jour automatique intégrée, les futures mises à jour se font en un clic. L'application macOS installe aussi un shim CLI léger dans `~/.omlx/bin/omlx`, ce qui permet de contrôler le serveur géré par l'app depuis le terminal ou Apple Shortcuts.
+```bash
+git clone https://github.com/arnavprabhu/GoMLX.git
+cd GoMLX
+make install                # Installation editable avec l'interface web et les kernels natifs
+# Sans Xcode complet : make install-no-kernels installe sans les kernels
+make mcp                    # Optionnel : support MCP, redémarrer `omlx serve` pour le charger
+```
 
 ### Homebrew
 
 ```bash
-brew tap jundot/omlx https://github.com/jundot/omlx
-brew install omlx --with-custom-kernel   # Avec les kernels natifs (Xcode complet requis)
-# Sans Xcode complet : brew install omlx installe sans les kernels
+brew tap arnavprabhu/GoMLX https://github.com/arnavprabhu/GoMLX
+brew install arnavprabhu/GoMLX/omlx --with-custom-kernel   # Avec les kernels natifs (Xcode complet requis)
+# Sans Xcode complet : brew install arnavprabhu/GoMLX/omlx installe sans les kernels
 
 # Mettre à jour vers la dernière version
 brew update && brew upgrade omlx
@@ -97,15 +103,9 @@ brew services start omlx
 omlx restart
 ```
 
-### Depuis les sources
+### Application macOS (Compilation depuis les sources)
 
-```bash
-git clone https://github.com/jundot/omlx.git
-cd omlx
-make install                # Installation editable avec l'interface web et les kernels natifs
-# Sans Xcode complet : make install-no-kernels installe sans les kernels
-make mcp                    # Optionnel : support MCP, redémarrer `omlx serve` pour le charger
-```
+Compilez l'application macOS GoMLX depuis les sources avec `make app` ou consultez [GoMLX Releases](https://github.com/arnavprabhu/GoMLX/releases). L'application macOS installe aussi un shim CLI léger dans `~/.omlx/bin/omlx`, ce qui permet de contrôler le serveur géré par l'app depuis le terminal ou Apple Shortcuts.
 
 Nécessite macOS 15.0+ (Sequoia), Python 3.11–3.13, et Apple Silicon (M1/M2/M3/M4/M5).
 
@@ -386,8 +386,8 @@ Les kernels natifs demandent Xcode complet avec la toolchain Metal (`xcodebuild 
 ### Serveur CLI
 
 ```bash
-git clone https://github.com/jundot/omlx.git
-cd omlx
+git clone https://github.com/arnavprabhu/GoMLX.git
+cd GoMLX
 make dev
 pytest -m "not slow"
 ```

@@ -628,7 +628,11 @@ def test_web_i18n_locale_key_parity_and_placeholders(
     locale_path: Path,
     sample_keys: list[str],
 ) -> None:
-    locale_data = json.loads(locale_path.read_text(encoding="utf-8"))
+    from omlx_web import routes as webui
+
+    raw_data = json.loads(locale_path.read_text(encoding="utf-8"))
+    assert set(raw_data.keys()) <= set(_EN_I18N.keys())
+    locale_data = webui._load_locale(locale_path.stem)
     assert set(locale_data.keys()) == set(_EN_I18N.keys())
     for key in sample_keys:
         expected_ph = set(_PLACEHOLDER_RE.findall(str(_EN_I18N[key])))

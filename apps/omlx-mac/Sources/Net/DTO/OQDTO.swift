@@ -22,6 +22,7 @@ struct OQModelInfo: Codable, Equatable, Sendable, Identifiable {
     let sizeFormatted: String
     let modelType: String
     let isQuantized: Bool
+    let isMlxQuantized: Bool?
     let isVlm: Bool
     let hasMtpHeads: Bool
     let oqhSupported: Bool?
@@ -42,9 +43,58 @@ struct OQMemoryEstimate: Codable, Equatable, Sendable {
     let peakFormatted: String
 }
 
+/// Default tuning flags for a GoMLX SymBlock preset from the backend manifest.
+struct OQSymPresetDefaults: Codable, Equatable, Sendable {
+    let hadamard: Bool
+    let mseClip: Bool
+    let quantizeExperts: Bool
+    let hessianRefine: Bool
+    let includeQuantized: Bool
+}
+
+/// One GoMLX SymBlock preset entry served by `GET /admin/api/oq/models`.
+struct OQSymPresetInfo: Codable, Equatable, Sendable, Identifiable {
+    let id: String
+    let i18nKey: String
+    let sourcePool: String
+    let denseBits: Int
+    let mlpBits: Int
+    let targetBpw: Double?
+    let supportsExperts: Bool
+    let defaults: OQSymPresetDefaults
+
+    var isHybrid: Bool { sourcePool == "mlx_quantized" }
+
+    /// Fallback preset manifest used when connected to an older server that
+    /// omits `sym_presets` from `GET /admin/api/oq/models`.
+    static let fallbackManifest: [OQSymPresetInfo] = [
+        OQSymPresetInfo(id: "w6s", i18nKey: "models.oq.sym_preset.w6s", sourcePool: "full_precision", denseBits: 6, mlpBits: 6, targetBpw: nil, supportsExperts: true, defaults: OQSymPresetDefaults(hadamard: true, mseClip: true, quantizeExperts: false, hessianRefine: false, includeQuantized: false)),
+        OQSymPresetInfo(id: "w8s", i18nKey: "models.oq.sym_preset.w8s", sourcePool: "full_precision", denseBits: 8, mlpBits: 8, targetBpw: nil, supportsExperts: true, defaults: OQSymPresetDefaults(hadamard: true, mseClip: true, quantizeExperts: false, hessianRefine: false, includeQuantized: false)),
+        OQSymPresetInfo(id: "w5n", i18nKey: "models.oq.sym_preset.w5n", sourcePool: "full_precision", denseBits: 5, mlpBits: 5, targetBpw: nil, supportsExperts: true, defaults: OQSymPresetDefaults(hadamard: true, mseClip: true, quantizeExperts: false, hessianRefine: false, includeQuantized: false)),
+        OQSymPresetInfo(id: "w4s", i18nKey: "models.oq.sym_preset.w4s", sourcePool: "full_precision", denseBits: 4, mlpBits: 4, targetBpw: nil, supportsExperts: true, defaults: OQSymPresetDefaults(hadamard: true, mseClip: true, quantizeExperts: false, hessianRefine: false, includeQuantized: false)),
+        OQSymPresetInfo(id: "w4n", i18nKey: "models.oq.sym_preset.w4n", sourcePool: "full_precision", denseBits: 14, mlpBits: 14, targetBpw: nil, supportsExperts: true, defaults: OQSymPresetDefaults(hadamard: true, mseClip: true, quantizeExperts: false, hessianRefine: false, includeQuantized: false)),
+        OQSymPresetInfo(id: "w3n", i18nKey: "models.oq.sym_preset.w3n", sourcePool: "full_precision", denseBits: 3, mlpBits: 3, targetBpw: nil, supportsExperts: true, defaults: OQSymPresetDefaults(hadamard: true, mseClip: true, quantizeExperts: false, hessianRefine: false, includeQuantized: false)),
+        OQSymPresetInfo(id: "w2n", i18nKey: "models.oq.sym_preset.w2n", sourcePool: "full_precision", denseBits: 2, mlpBits: 2, targetBpw: nil, supportsExperts: true, defaults: OQSymPresetDefaults(hadamard: true, mseClip: true, quantizeExperts: false, hessianRefine: false, includeQuantized: false)),
+        OQSymPresetInfo(id: "hybrid_w6_w4", i18nKey: "models.oq.sym_preset.hybrid_w6_w4", sourcePool: "full_precision", denseBits: 6, mlpBits: 4, targetBpw: nil, supportsExperts: true, defaults: OQSymPresetDefaults(hadamard: true, mseClip: true, quantizeExperts: false, hessianRefine: false, includeQuantized: false)),
+        OQSymPresetInfo(id: "hybrid_w8_w4", i18nKey: "models.oq.sym_preset.hybrid_w8_w4", sourcePool: "full_precision", denseBits: 8, mlpBits: 4, targetBpw: nil, supportsExperts: true, defaults: OQSymPresetDefaults(hadamard: true, mseClip: true, quantizeExperts: false, hessianRefine: false, includeQuantized: false)),
+        OQSymPresetInfo(id: "moe_w6_w4", i18nKey: "models.oq.sym_preset.moe_w6_w4", sourcePool: "full_precision", denseBits: 6, mlpBits: 4, targetBpw: nil, supportsExperts: true, defaults: OQSymPresetDefaults(hadamard: true, mseClip: true, quantizeExperts: true, hessianRefine: false, includeQuantized: false)),
+        OQSymPresetInfo(id: "moe_w8_w4", i18nKey: "models.oq.sym_preset.moe_w8_w4", sourcePool: "full_precision", denseBits: 8, mlpBits: 4, targetBpw: nil, supportsExperts: true, defaults: OQSymPresetDefaults(hadamard: true, mseClip: true, quantizeExperts: true, hessianRefine: false, includeQuantized: false)),
+        OQSymPresetInfo(id: "dense_w6s", i18nKey: "models.oq.sym_preset.dense_w6s", sourcePool: "mlx_quantized", denseBits: 6, mlpBits: 6, targetBpw: nil, supportsExperts: false, defaults: OQSymPresetDefaults(hadamard: true, mseClip: true, quantizeExperts: false, hessianRefine: false, includeQuantized: true)),
+        OQSymPresetInfo(id: "dense_w8s", i18nKey: "models.oq.sym_preset.dense_w8s", sourcePool: "mlx_quantized", denseBits: 8, mlpBits: 8, targetBpw: nil, supportsExperts: false, defaults: OQSymPresetDefaults(hadamard: true, mseClip: true, quantizeExperts: false, hessianRefine: false, includeQuantized: true)),
+        OQSymPresetInfo(id: "auto_45", i18nKey: "models.oq.sym_preset.auto_45", sourcePool: "full_precision", denseBits: 6, mlpBits: 4, targetBpw: 4.5, supportsExperts: true, defaults: OQSymPresetDefaults(hadamard: true, mseClip: true, quantizeExperts: false, hessianRefine: false, includeQuantized: false)),
+        OQSymPresetInfo(id: "auto_47", i18nKey: "models.oq.sym_preset.auto_47", sourcePool: "full_precision", denseBits: 6, mlpBits: 4, targetBpw: 4.71, supportsExperts: true, defaults: OQSymPresetDefaults(hadamard: true, mseClip: true, quantizeExperts: false, hessianRefine: false, includeQuantized: false)),
+        OQSymPresetInfo(id: "auto_50", i18nKey: "models.oq.sym_preset.auto_50", sourcePool: "full_precision", denseBits: 6, mlpBits: 4, targetBpw: 5.0, supportsExperts: true, defaults: OQSymPresetDefaults(hadamard: true, mseClip: true, quantizeExperts: false, hessianRefine: false, includeQuantized: false)),
+        OQSymPresetInfo(id: "auto_60", i18nKey: "models.oq.sym_preset.auto_60", sourcePool: "full_precision", denseBits: 6, mlpBits: 6, targetBpw: 6.0, supportsExperts: true, defaults: OQSymPresetDefaults(hadamard: true, mseClip: true, quantizeExperts: false, hessianRefine: false, includeQuantized: false)),
+        OQSymPresetInfo(id: "v4_2bpw", i18nKey: "models.oq.sym_preset.v4_2bpw", sourcePool: "full_precision", denseBits: 3, mlpBits: 2, targetBpw: 2.45, supportsExperts: true, defaults: OQSymPresetDefaults(hadamard: true, mseClip: true, quantizeExperts: false, hessianRefine: false, includeQuantized: false)),
+        OQSymPresetInfo(id: "v4_4bpw", i18nKey: "models.oq.sym_preset.v4_4bpw", sourcePool: "full_precision", denseBits: 6, mlpBits: 14, targetBpw: 4.125, supportsExperts: true, defaults: OQSymPresetDefaults(hadamard: true, mseClip: true, quantizeExperts: false, hessianRefine: false, includeQuantized: false)),
+        OQSymPresetInfo(id: "v4_8bpw", i18nKey: "models.oq.sym_preset.v4_8bpw", sourcePool: "full_precision", denseBits: 8, mlpBits: 8, targetBpw: nil, supportsExperts: true, defaults: OQSymPresetDefaults(hadamard: true, mseClip: true, quantizeExperts: false, hessianRefine: false, includeQuantized: false)),
+    ]
+}
+
 struct OQModelsResponse: Codable, Sendable {
     let models: [OQModelInfo]
     let allModels: [OQModelInfo]
+    let symPresets: [OQSymPresetInfo]?
 }
 
 // MARK: - Estimate
@@ -65,6 +115,7 @@ struct OQEstimateResponse: Codable, Equatable, Sendable {
 /// `convertToSnakeCase` encoder.
 struct OQStartRequest: Encodable, Sendable {
     let modelPath: String
+    let quantFormat: String
     let oqLevel: Double
     let groupSize: Int
     let sensitivityModelPath: String
@@ -77,6 +128,53 @@ struct OQStartRequest: Encodable, Sendable {
     let imatrixCachePath: String
     let imatrixReuseCache: Bool
     let imatrixStrict: Bool
+    let symPreset: String
+    let symMseClip: Bool
+    let symQuantizeExperts: Bool
+    let symHessianRefine: Bool
+    let symIncludeQuantized: Bool
+
+    init(
+        modelPath: String,
+        quantFormat: String = "oq",
+        oqLevel: Double,
+        groupSize: Int,
+        sensitivityModelPath: String,
+        textOnly: Bool,
+        dtype: String,
+        preserveMtp: Bool,
+        preserveNgramTable: Bool,
+        enhanced: Bool,
+        hadamard: Bool,
+        imatrixCachePath: String,
+        imatrixReuseCache: Bool,
+        imatrixStrict: Bool,
+        symPreset: String = "w6s",
+        symMseClip: Bool = true,
+        symQuantizeExperts: Bool = false,
+        symHessianRefine: Bool = false,
+        symIncludeQuantized: Bool = false
+    ) {
+        self.modelPath = modelPath
+        self.quantFormat = quantFormat
+        self.oqLevel = oqLevel
+        self.groupSize = groupSize
+        self.sensitivityModelPath = sensitivityModelPath
+        self.textOnly = textOnly
+        self.dtype = dtype
+        self.preserveMtp = preserveMtp
+        self.preserveNgramTable = preserveNgramTable
+        self.enhanced = enhanced
+        self.hadamard = hadamard
+        self.imatrixCachePath = imatrixCachePath
+        self.imatrixReuseCache = imatrixReuseCache
+        self.imatrixStrict = imatrixStrict
+        self.symPreset = symPreset
+        self.symMseClip = symMseClip
+        self.symQuantizeExperts = symQuantizeExperts
+        self.symHessianRefine = symHessianRefine
+        self.symIncludeQuantized = symIncludeQuantized
+    }
 }
 
 struct OQStartResponse: Decodable, Sendable {

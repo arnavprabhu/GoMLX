@@ -38,8 +38,10 @@ def test_external_accuracy_diagnostic_i18n_keys_exist_in_every_locale():
         "acc_bench.results.parse_errors",
         "acc_bench.results.reliability_warning",
     }
+    from omlx_web import routes as webui
+
     for locale_path in I18N_DIR.glob("*.json"):
-        translations = json.loads(locale_path.read_text())
+        translations = webui._load_locale(locale_path.stem)
         missing = keys - translations.keys()
         assert not missing, f"{locale_path.name} is missing {sorted(missing)}"
 
@@ -133,8 +135,10 @@ def test_local_truncation_i18n_keys_exist_in_every_locale():
         "acc_bench.config.max_tokens",
         "acc_bench.config.max_tokens_hint",
     }
+    from omlx_web import routes as webui
+
     for locale_path in I18N_DIR.glob("*.json"):
-        translations = json.loads(locale_path.read_text())
+        translations = webui._load_locale(locale_path.stem)
         missing = keys - translations.keys()
         assert not missing, f"{locale_path.name} is missing {sorted(missing)}"
 
@@ -279,8 +283,10 @@ def test_accuracy_extra_body_i18n_keys_exist_in_every_locale():
         "js.error.external_extra_body_object_required",
         "js.error.external_extra_body_protected",
     }
+    from omlx_web import routes as webui
+
     for locale_path in I18N_DIR.glob("*.json"):
-        translations = json.loads(locale_path.read_text())
+        translations = webui._load_locale(locale_path.stem)
         missing = keys - translations.keys()
         assert not missing, f"{locale_path.name} is missing {sorted(missing)}"
 
