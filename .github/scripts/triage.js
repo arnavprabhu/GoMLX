@@ -1,8 +1,9 @@
-// Issue and PR triage rules. See docs/CONTRIBUTING.md and discussion #4256.
+// Issue and PR triage rules. See docs/CONTRIBUTING.md.
 
-const POLICY = '#4256';
 const CONTRIBUTING_URL = 'https://github.com/arnavprabhu/GoMLX/blob/main/docs/CONTRIBUTING.md';
 const IDEAS_URL = 'https://github.com/arnavprabhu/GoMLX/discussions/categories/ideas';
+const POLICY_URL = process.env.TRIAGE_POLICY_URL?.trim() || `${CONTRIBUTING_URL}#issue-and-pr-lifecycle`;
+const TLDR_POLICY_URL = process.env.TRIAGE_TLDR_POLICY_URL?.trim() || `${CONTRIBUTING_URL}#ai-assisted-contributions`;
 
 const TRUSTED_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR', 'CONTRIBUTOR']);
 const LARGE_PR_LINES = 1000;
@@ -35,7 +36,7 @@ const PR_CLOSE_REASONS = {
 };
 const PR_CLOSE_TAIL =
   "This isn't a judgment on the change. If you'd like to continue, rebase on current `main` and open a new PR. " +
-  `See ${POLICY} for the policy.`;
+  `See ${POLICY_URL} for the policy.`;
 
 const TEMPLATE_URL = 'https://github.com/arnavprabhu/GoMLX/blob/main/.github/pull_request_template.md';
 const TLDR_SINCE = Date.parse('2026-11-25T08:08:53Z');
@@ -45,7 +46,7 @@ const TLDR_BOX = 'I wrote the TL;DR myself. No AI wrote or edited it.';
 const TLDR_CLOSE_TAIL =
   `Fix the description with the [PR template](${TEMPLATE_URL}) and this PR reopens automatically ` +
   "(GitHub can't reopen it if you force-push the branch while it's closed). " +
-  'The TL;DR and the tick must come from you, not from an AI. See #5646.';
+  `The TL;DR and the tick must come from you, not from an AI. See ${TLDR_POLICY_URL}.`;
 const CHECKLIST_BOXES = [
   ['CONTRIBUTING.md', '"I read CONTRIBUTING.md"'],
   ['I understand every change', '"I understand every change in this PR and can explain it in review"'],
@@ -346,7 +347,7 @@ module.exports = async ({ github, context, core }) => {
       const message =
         `Closing this because its last activity was before ${line.version} (released ${released}), ` +
         "and a lot has changed since then. If it still happens on the latest release, or you think it needs another look, " +
-        `please open a new issue and link this one. See ${POLICY} for the policy.`;
+        `please open a new issue and link this one. See ${POLICY_URL} for the policy.`;
       const outdated = issues.filter(
         (i) =>
           !linked.has(i.number) &&
