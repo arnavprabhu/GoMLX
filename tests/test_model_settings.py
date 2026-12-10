@@ -1174,3 +1174,81 @@ def test_oq_a8_is_a_model_specific_profile_field():
     for name in ("a8_prefill_enabled", "a8_prefill_min_tokens"):
         assert name in MODEL_SPECIFIC_PROFILE_FIELDS
         assert name not in UNIVERSAL_FIELDS_SET
+
+
+def test_reads_do_not_block_during_os_fsync(tmp_path, monkeypatch):
+    """get_settings and get_settings_for_request must not block while fsync runs."""
+    import os
+    import threading
+
+    mgr = ModelSettingsManager(tmp_path)
+    mgr.set_settings("m1", ModelSettings(temperature=0.5))
+
+    in_fsync = threading.Event()
+    release_fsync = threading.Event()
+    real_fsync = os.fsync
+
+    def gated_fsync(fd):
+        in_fsync.set()
+        assert release_fsync.wait(timeout=5.0), "test timed out waiting to release fsync"
+        return real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", gated_fsync)
+
+    writer_error = []
+
+    def writer():
+        try:
+            mgr.set_settings("m1", ModelSettings(temperature=0.9))
+        except Exception as exc:
+            writer_error.append(exc)
+
+    thread = threading.Thread(target=writer)
+    thread.start()
+    try:
+        assert in_fsync.wait(timeout=2.0), "writer did not reach os.fsync"
+        # Both read paths must return immediately without waiting on fsync.
+        s1 = mgr.get_settings("m1")
+        s2 = mgr.get_settings_for_request("m1")
+        assert s1.temperature == 0.9
+        assert s2.temperature == 0.9
+    finally:
+        release_fsync.set()
+        thread.join(timeout=5.0)
+
+    assert not writer_error
+    reloaded = ModelSettingsManager(tmp_path)
+    assert reloaded.get_settings("m1").temperature == 0.9
+
+
+def test_concurrent_set_settings_persist_latest_state_atomically(tmp_path):
+    """Concurrent writers must never corrupt settings.json or reorder snapshots."""
+    import json
+    import threading
+
+    mgr = ModelSettingsManager(tmp_path)
+    errors = []
+
+    def worker(worker_id: int):
+        try:
+            for step in range(15):
+                mgr.set_settings(
+                    f"model-{worker_id}",
+                    ModelSettings(max_tokens=100 + worker_id * 100 + step),
+                )
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15.0)
+
+    assert not errors
+    raw = json.loads(mgr.settings_file.read_text(encoding="utf-8"))
+    for worker_id in range(4):
+        expected_max_tokens = 100 + worker_id * 100 + 14
+        assert raw["models"][f"model-{worker_id}"]["max_tokens"] == expected_max_tokens
+        assert mgr.get_settings(f"model-{worker_id}").max_tokens == expected_max_tokens
+

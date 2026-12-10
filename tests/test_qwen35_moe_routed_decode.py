@@ -268,7 +268,7 @@ def test_fp32_folded_routing_matches_the_routing_launch(bits):
         output_dtypes=[f32, mx.uint32, f32],
     )
     router.softmax_topk_rows(logits.astype(mx.bfloat16), top_k)
-    ref_inds, ref_scores = router._SOFTMAX_TOPK_ROWS_KERNEL(
+    ref_inds, ref_scores = router._KERNELS["omlx_qwen35_moe_router_softmax_topk_rows"](
         inputs=[logits],
         template=[("T", f32), ("NE", experts), ("K", top_k)],
         grid=(32, rows, 1),

@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import importlib
 from dataclasses import dataclass
+from pathlib import Path
 from types import ModuleType
+from typing import Any
 
 
 @dataclass(frozen=True)
@@ -46,5 +48,14 @@ def planner(model_type: str) -> ModuleType:
 
 
 def stage_module(model_type: str) -> ModuleType:
-    """The family's GPU part: ``load_stage(model_dir, first, last)``."""
+    """The family's GPU part: ``Stage(model_dir, first, last)``."""
     return importlib.import_module(FAMILIES[model_type].module + ".stage")
+
+
+def load_stage(
+    model_type: str, model_dir: str | Path, first: int, last: int
+) -> Any:
+    """Instantiate the stage for ``model_type`` over layers ``[first, last)``."""
+    mod = stage_module(model_type)
+    loader = getattr(mod, "load_stage", None) or mod.Stage
+    return loader(model_dir, first, last)

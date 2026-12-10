@@ -574,3 +574,29 @@ def _hermetic_metal_release_accounting(monkeypatch):
     if metal_sync is not None:
         metal_sync._residuals.clear()
         metal_sync._last_unreleased = (0.0, 0)
+
+
+@pytest.fixture(autouse=True)
+def _reset_metadata_caches():
+    """Keep process-level hardware, package, and compat caches hermetic per test."""
+
+    def _clear():
+        hardware = sys.modules.get("omlx.utils.hardware")
+        if hardware is not None and hasattr(hardware, "clear_hardware_cache"):
+            hardware.clear_hardware_cache()
+        admin_routes = sys.modules.get("omlx.admin.routes")
+        if admin_routes is not None:
+            if hasattr(admin_routes, "_clear_engine_info_cache"):
+                admin_routes._clear_engine_info_cache()
+            if hasattr(admin_routes, "_clear_model_compat_cache"):
+                admin_routes._clear_model_compat_cache()
+        moe_compat = sys.modules.get("omlx.patches.moe_offload_compat")
+        if moe_compat is not None and hasattr(
+            moe_compat, "clear_moe_offload_compat_cache"
+        ):
+            moe_compat.clear_moe_offload_compat_cache()
+
+    _clear()
+    yield
+    _clear()
+

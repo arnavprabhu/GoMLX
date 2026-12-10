@@ -239,3 +239,75 @@ class TestDefaultMemoryBytes:
     def test_default_memory_bytes_value(self):
         """Test that DEFAULT_MEMORY_BYTES is 8 GB."""
         assert DEFAULT_MEMORY_BYTES == 8 * 1024**3
+
+
+class TestHardwareCaching:
+    """Verify process-lifetime caching of successful hardware lookups."""
+
+    def test_successful_lookups_are_cached_and_clearable(self):
+        from omlx.utils.hardware import (
+            clear_hardware_cache,
+            get_gpu_core_count,
+            get_io_platform_uuid,
+        )
+
+        responses = {
+            "machdep.cpu.brand_string": "Apple M4 Max\n",
+            "hw.memsize": f"{128 * 1024**3}\n",
+            "SPDisplaysDataType": "      Total Number of Cores: 40\n",
+            "IOPlatformExpertDevice": '      "IOPlatformUUID" = "UUID-ABCD-1234"\n',
+        }
+
+        def fake_run(cmd, **kwargs):
+            for key, stdout in responses.items():
+                if key in cmd:
+                    return MagicMock(stdout=stdout, returncode=0)
+            raise RuntimeError(f"Unexpected cmd: {cmd}")
+
+        with patch("subprocess.run", side_effect=fake_run) as mock_run:
+            assert get_chip_name() == "Apple M4 Max"
+            assert get_total_memory_bytes() == 128 * 1024**3
+            assert get_gpu_core_count() == 40
+            assert get_io_platform_uuid() == "UUID-ABCD-1234"
+            assert mock_run.call_count == 4
+
+            # Subsequent calls reuse the cached values without spawning subprocesses.
+            assert get_chip_name() == "Apple M4 Max"
+            assert get_total_memory_bytes() == 128 * 1024**3
+            assert get_gpu_core_count() == 40
+            assert get_io_platform_uuid() == "UUID-ABCD-1234"
+            assert mock_run.call_count == 4
+
+            clear_hardware_cache()
+            assert get_chip_name() == "Apple M4 Max"
+            assert mock_run.call_count == 5
+
+    def test_transient_failures_are_not_cached_and_recover(self):
+        from omlx.utils.hardware import get_gpu_core_count, get_io_platform_uuid
+
+        with (
+            patch("subprocess.run", side_effect=OSError("transient failure")),
+            patch("omlx.utils.hardware.HAS_MLX", False),
+        ):
+            assert get_chip_name() == "Apple Silicon"
+            assert get_total_memory_bytes() == DEFAULT_MEMORY_BYTES
+            assert get_gpu_core_count() is None
+            assert get_io_platform_uuid() is None
+
+        def fake_run(cmd, **kwargs):
+            if "machdep.cpu.brand_string" in cmd:
+                return MagicMock(stdout="Apple M4 Pro\n", returncode=0)
+            if "hw.memsize" in cmd:
+                return MagicMock(stdout=f"{48 * 1024**3}\n", returncode=0)
+            if "SPDisplaysDataType" in cmd:
+                return MagicMock(stdout="Total Number of Cores: 20\n", returncode=0)
+            return MagicMock(
+                stdout='"IOPlatformUUID" = "RECOVERED-UUID"\n', returncode=0
+            )
+
+        with patch("subprocess.run", side_effect=fake_run):
+            assert get_chip_name() == "Apple M4 Pro"
+            assert get_total_memory_bytes() == 48 * 1024**3
+            assert get_gpu_core_count() == 20
+            assert get_io_platform_uuid() == "RECOVERED-UUID"
+

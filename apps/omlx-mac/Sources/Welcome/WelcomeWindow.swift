@@ -24,15 +24,18 @@ final class WelcomeWindowController: NSObject, NSWindowDelegate {
     private var vm: WelcomeViewModel?
     private weak var services: AppServices?
     private weak var server: ServerProcess?
+    private let openAppView: () -> Void
     private let didFinish: (AppConfig, ServerProcess?) -> Void
 
     init(
         services: AppServices,
         server: ServerProcess?,
+        openAppView: @escaping () -> Void = {},
         didFinish: @escaping (AppConfig, ServerProcess?) -> Void
     ) {
         self.services = services
         self.server = server
+        self.openAppView = openAppView
         self.didFinish = didFinish
         super.init()
     }
@@ -49,6 +52,10 @@ final class WelcomeWindowController: NSObject, NSWindowDelegate {
         vm.onFinish = { [weak self] config, server in
             guard let self else { return }
             self.didFinish(config, server)
+        }
+        vm.onOpenAppView = { [weak self] in
+            self?.openAppView()
+            self?.close()
         }
         vm.onOpenDashboard = { [weak self] in
             self?.close()
@@ -102,9 +109,8 @@ final class WelcomeWindowController: NSObject, NSWindowDelegate {
         }
     }
 
-    /// Closing before Start Server is cancellation, not partial setup. Do not
-    /// write settings.json or create the base path; AppDelegate will terminate
-    /// so the next launch starts from the Welcome intro again.
+    /// Closing before Start Server opens the native app in an unconfigured
+    /// state rather than terminating.
     private func handleWillClose() {
         NotificationCenter.default.post(
             name: WelcomeWindowController.willCloseNotification,
@@ -121,6 +127,12 @@ enum WelcomeStep: Equatable, Sendable {
     case complete
 }
 
+enum StartupHealthResult: Equatable, Sendable {
+    case healthy
+    case failed(String)
+    case timedOut
+}
+
 @MainActor
 final class WelcomeViewModel: ObservableObject {
     @Published var step: WelcomeStep = .intro
@@ -129,10 +141,13 @@ final class WelcomeViewModel: ObservableObject {
     @Published var portText: String
     @Published var apiKey: String = ""
     @Published var lastError: String?
+    @Published var apiKeyWarning: String?
+    @Published var startupFailed: Bool = false
     @Published var isStarting: Bool = false
     @Published var startCompleted: Bool = false
 
     var onFinish: ((AppConfig, ServerProcess?) -> Void)?
+    var onOpenAppView: (() -> Void)?
     var onOpenDashboard: (() -> Void)?
     var onClose: (() -> Void)?
 
@@ -146,7 +161,8 @@ final class WelcomeViewModel: ObservableObject {
         self.basePath = cfg.basePath.isEmpty ? AppConfig.defaultBasePath() : cfg.basePath
         self.modelDir = cfg.modelDir
         self.portText = String(cfg.port)
-        self.apiKey = cfg.apiKey ?? ""
+        let existingKey = cfg.apiKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.apiKey = existingKey.isEmpty ? APIKeyGenerator.random() : existingKey
     }
 
     /// Single-page validation gate — runs Storage + API-key checks in
@@ -257,6 +273,9 @@ final class WelcomeViewModel: ObservableObject {
     func startServer() async -> Bool {
         guard let services else { return false }
         isStarting = true
+        lastError = nil
+        apiKeyWarning = nil
+        startupFailed = false
         defer { isStarting = false }
 
         // 1. Persist AppConfig.
@@ -337,6 +356,7 @@ final class WelcomeViewModel: ObservableObject {
                 return false
             }
         }
+        self.server = proc
         services.bind(server: proc)
 
         // 3. Start the server (port-conflict surfaces inline; user can edit
@@ -346,6 +366,7 @@ final class WelcomeViewModel: ObservableObject {
             case .started, .alreadyRunning:
                 break
             case .portConflict(let conflict):
+                startupFailed = true
                 lastError = conflict.isOMLX
                     ? String(localized: "welcome.error.port_in_use_omlx",
                              defaultValue: "Port \(String(config.port)) is already in use (oMLX server already running).",
@@ -356,28 +377,56 @@ final class WelcomeViewModel: ObservableObject {
                 return false
             }
         } catch {
+            startupFailed = true
             lastError = String(localized: "welcome.error.start_server_failed",
                                defaultValue: "Failed to start server: \(error.localizedDescription)",
                                comment: "Welcome wizard: ServerProcess.start() threw; placeholder is the system error message")
             return false
         }
 
-        // 4. Best-effort post-start fix-ups: setup-api-key (or login if the
-        // server already had one) + hf_endpoint patch. None of these are
-        // fatal on first run — the user can re-do them in Security /
-        // Server screens.
-        // Give the server a beat to bind, then wait until the health-check
-        // loop has confirmed /health 200 (cap 8s so a hung server doesn't
-        // freeze the wizard).
+        // 4. Verify the server becomes healthy before advancing to completion.
+        // Give the server a beat to bind, then wait until /health confirms
+        // `.running` (cap 8s so a hung server doesn't freeze the wizard).
         try? await Task.sleep(for: .milliseconds(500))
-        await waitUntilHealthyOrTimeout(proc: proc, timeout: 8)
+        let health = await waitUntilHealthyOrTimeout(proc: proc, timeout: 8)
+        switch health {
+        case .healthy:
+            break
+        case .failed(let reason):
+            await proc.stop()
+            startupFailed = true
+            lastError = String(localized: "welcome.error.startup_failed",
+                               defaultValue: "Server failed to start: \(reason)",
+                               comment: "Welcome wizard: server crashed or failed during startup; placeholder is the failure reason")
+            return false
+        case .timedOut:
+            await proc.stop()
+            startupFailed = true
+            lastError = String(localized: "welcome.error.startup_timeout",
+                               defaultValue: "Server did not become healthy within 8 seconds. Check the server logs or try another port.",
+                               comment: "Welcome wizard: server did not answer /health before timeout")
+            return false
+        }
 
-        _ = await setupServerApiKey(client: services.client, key: trimmedKey)
+        let apiKeyConfigured = await setupServerApiKey(client: services.client, key: trimmedKey)
+        if !apiKeyConfigured {
+            apiKeyWarning = String(localized: "welcome.warning.api_key_setup_failed",
+                                   defaultValue: "The server started, but applying the API key failed. You can verify or update it in Security settings.",
+                                   comment: "Warning shown on the Welcome completion step when setup-api-key failed")
+        }
 
         startCompleted = true
         step = .complete
         onFinish?(config, proc)
         return true
+    }
+
+    func openApp() {
+        onOpenAppView?()
+    }
+
+    func openServerLogs() {
+        MenubarController.openLogFile(server?.serverLogURL ?? ServerProcess.defaultLogURL())
     }
 
     /// Opens the admin dashboard after the setup step has started the server.
@@ -411,12 +460,33 @@ final class WelcomeViewModel: ObservableObject {
         }
     }
 
-    private func waitUntilHealthyOrTimeout(proc: ServerProcess, timeout: TimeInterval) async {
+    static func evaluateHealthState(_ state: ServerProcess.State) -> StartupHealthResult? {
+        switch state {
+        case .running:
+            return .healthy
+        case .failed(let message):
+            return .failed(message)
+        case .stopped:
+            return .failed(String(localized: "welcome.error.server_exited",
+                                  defaultValue: "The server process exited before becoming ready.",
+                                  comment: "Welcome wizard: server process stopped during startup"))
+        case .starting, .stopping, .unresponsive:
+            return nil
+        }
+    }
+
+    private func waitUntilHealthyOrTimeout(proc: ServerProcess, timeout: TimeInterval) async -> StartupHealthResult {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
-            if case .running = proc.state { return }
+            if let result = Self.evaluateHealthState(proc.state) {
+                return result
+            }
             try? await Task.sleep(for: .milliseconds(200))
         }
+        if let result = Self.evaluateHealthState(proc.state) {
+            return result
+        }
+        return .timedOut
     }
 }
 
@@ -613,14 +683,15 @@ private struct WelcomeSetupBody: View {
                                          defaultValue: "This key is also your Web Dashboard login password.",
                                          comment: "Sublabel explaining API key usage")
                     ) {
-                        HStack(spacing: 0) {
-                            TextInput("welcome.api_key.placeholder", text: $vm.apiKey, placeholder: "sk-omlx-…", isSecure: !keyVisible, mono: true, width: .controlMedium)
+                        HStack(spacing: 4) {
+                            TextInput("welcome.api_key.placeholder", text: $vm.apiKey, placeholder: "sk-omlx-…", isSecure: !keyVisible, mono: true, width: 170)
                             Button {
                                 keyVisible.toggle()
                             } label: {
                                 Image(systemName: keyVisible ? "eye.slash" : "eye")
                                     .font(.system(size: 13, weight: .semibold))
                             }
+                            .buttonStyle(.omlx(.plain, size: .small))
                             .disabled(vm.isStarting)
                             .help(keyVisible
                                   ? String(localized: "welcome.api_key.hide",
@@ -634,13 +705,18 @@ private struct WelcomeSetupBody: View {
                                 vm.apiKey = APIKeyGenerator.random()
                                 keyVisible = true
                             } label: {
-                                Image(systemName: "arrow.triangle.2.circlepath")
+                                Label(String(localized: "welcome.api_key.generate_button",
+                                             defaultValue: "Generate",
+                                             comment: "Button label to generate a new random API key in the Welcome wizard"),
+                                      systemImage: "arrow.triangle.2.circlepath")
+                                    .labelStyle(.titleAndIcon)
                             }
+                            .buttonStyle(.omlx(.normal, size: .small))
+                            .disabled(vm.isStarting)
                             .help(String(localized: "security.api_key.generate",
                                          defaultValue: "Generate a random key",
                                          comment: "Tooltip on the API key regenerate button"))
                         }
-                        .buttonStyle(.omlx(.plain, size: .small))
                     }
                 }
                 .background(WelcomeStyle.panel)
@@ -686,19 +762,28 @@ private struct WelcomeCompleteBody: View {
                     .font(.omlxDisplay(30, weight: .semibold))
                     .foregroundStyle(WelcomeStyle.text)
                 Text(String(localized: "welcome.complete.description",
-                            defaultValue: "oMLX is running locally at http://127.0.0.1:\(vm.portText). Open the web dashboard to download GoMLX-optimized models from the Recommended tab, manage settings, and connect your coding tools.",
+                            defaultValue: "oMLX is running locally at http://127.0.0.1:\(vm.portText). Open oMLX to download GoMLX-optimized models from the Recommended tab, manage settings, and connect your coding tools.",
                             comment: "Description on the Welcome completion page"))
                     .font(.omlxText(14))
                     .foregroundStyle(WelcomeStyle.muted)
                     .multilineTextAlignment(.center)
                     .lineSpacing(3)
                     .frame(maxWidth: 500)
-                Text(String(localized: "welcome.complete.status",
-                            defaultValue: "Server started. Dashboard is ready.",
-                            comment: "Short success status on the Welcome completion page"))
-                    .font(.omlxText(DesignTokens.FontSize.callout, weight: .medium))
-                    .foregroundStyle(WelcomeStyle.faint)
-                    .padding(.top, 4)
+                if let warning = vm.apiKeyWarning {
+                    ErrorBanner(
+                        message: warning,
+                        tone: .warning
+                    )
+                    .frame(maxWidth: 520)
+                    .padding(.top, 6)
+                } else {
+                    Text(String(localized: "welcome.complete.status",
+                                defaultValue: "Server started. Ready to use.",
+                                comment: "Short success status on the Welcome completion page"))
+                        .font(.omlxText(DesignTokens.FontSize.callout, weight: .medium))
+                        .foregroundStyle(WelcomeStyle.faint)
+                        .padding(.top, 4)
+                }
             }
             Spacer(minLength: 40)
         }
@@ -731,12 +816,23 @@ private struct WelcomeFooter: View {
             Spacer()
 
             if let error = vm.lastError {
-                Text(error)
-                    .font(.omlxText(11.5))
-                    .foregroundStyle(Color(nsColor: .systemRed))
-                    .lineLimit(2)
-                    .multilineTextAlignment(.trailing)
-                    .frame(maxWidth: 320, alignment: .trailing)
+                HStack(spacing: 8) {
+                    Text(error)
+                        .font(.omlxText(11.5))
+                        .foregroundStyle(Color(nsColor: .systemRed))
+                        .lineLimit(2)
+                        .multilineTextAlignment(.trailing)
+                        .frame(maxWidth: vm.startupFailed ? 240 : 320, alignment: .trailing)
+                    if vm.startupFailed {
+                        Button(String(localized: "welcome.button.view_logs",
+                                      defaultValue: "View Logs",
+                                      comment: "Footer button shown when server startup fails in Welcome wizard")) {
+                            vm.openServerLogs()
+                        }
+                        .buttonStyle(.omlx(.normal, size: .small))
+                        .disabled(vm.isStarting)
+                    }
+                }
             }
 
             primaryButton
@@ -771,10 +867,14 @@ private struct WelcomeFooter: View {
                     ? String(localized: "welcome.button.starting",
                              defaultValue: "Starting Server...",
                              comment: "Footer button label shown while the server is being spawned")
-                    : String(localized: "welcome.button.start_server",
-                             defaultValue: "Start Server",
-                             comment: "Primary footer button that spawns the server"),
-                systemImage: vm.isStarting ? nil : "arrow.right",
+                    : (vm.startupFailed
+                       ? String(localized: "common.retry",
+                                defaultValue: "Retry",
+                                comment: "Button label to retry a failed operation")
+                       : String(localized: "welcome.button.start_server",
+                                defaultValue: "Start Server",
+                                comment: "Primary footer button that spawns the server")),
+                systemImage: vm.isStarting ? nil : (vm.startupFailed ? "arrow.clockwise" : "arrow.right"),
                 isBusy: vm.isStarting,
                 width: 160
             ) {
@@ -786,14 +886,23 @@ private struct WelcomeFooter: View {
             .disabled(vm.isStarting)
 
         case .complete:
-            WelcomeCTA(
-                title: String(localized: "welcome.button.open_dashboard",
+            HStack(spacing: 10) {
+                Button(String(localized: "welcome.button.open_dashboard",
                               defaultValue: "Open Web Dashboard",
-                              comment: "Footer button that opens the local web dashboard"),
-                systemImage: "arrow.up.right",
-                width: 210
-            ) {
-                _ = vm.openWebDashboard()
+                              comment: "Secondary footer button that opens the local web dashboard")) {
+                    _ = vm.openWebDashboard()
+                }
+                .buttonStyle(.omlx(.normal))
+
+                WelcomeCTA(
+                    title: String(localized: "welcome.button.open_app",
+                                  defaultValue: "Open oMLX",
+                                  comment: "Primary footer button that opens the native oMLX window"),
+                    systemImage: "arrow.right",
+                    width: 148
+                ) {
+                    vm.openApp()
+                }
             }
         }
     }

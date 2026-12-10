@@ -52162,7 +52162,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX is running locally at http://127.0.0.1:%@. Open the web dashboard to download GoMLX-optimized models from the Recommended tab, manage settings, and connect your coding tools."
+            "value" : "oMLX is running locally at http://127.0.0.1:%@. Open oMLX to download GoMLX-optimized models from the Recommended tab, manage settings, and connect your coding tools."
           }
         },
         "it" : {
@@ -62464,6 +62464,198 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "复制命令"
+          }
+        }
+      }
+    },
+    "common.dismiss" : {
+      "comment" : "Button label to dismiss a top alert banner",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dismiss"
+          }
+        }
+      }
+    },
+    "common.retry" : {
+      "comment" : "Button label to retry a failed operation",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Retry"
+          }
+        }
+      }
+    },
+    "downloads.search.error" : {
+      "comment" : "Inline error message shown inside the autocomplete dropdown when model search fails",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Could not reach %@ search. You can still paste a full repo ID to download."
+          }
+        }
+      }
+    },
+    "status.banner.connecting" : {
+      "comment" : "Banner shown on StatusScreen while waiting for the first stats response",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connecting to local server…"
+          }
+        }
+      }
+    },
+    "status.banner.offline" : {
+      "comment" : "Banner shown on StatusScreen when the server is offline or unreachable",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Server is offline. Start the server or retry to load metrics."
+          }
+        }
+      }
+    },
+    "status.banner.setup_button" : {
+      "comment" : "Button label in the setup banner to reopen the Welcome wizard",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Set Up Server"
+          }
+        }
+      }
+    },
+    "status.banner.setup_required" : {
+      "comment" : "Banner shown on StatusScreen when the user closed the Welcome wizard before starting the server",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Local server is not configured yet. Complete setup to start serving models."
+          }
+        }
+      }
+    },
+    "status.tile.loading" : {
+      "comment" : "Placeholder subtitle inside a metric tile while connecting to the server",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Loading…"
+          }
+        }
+      }
+    },
+    "status.tile.offline" : {
+      "comment" : "Placeholder subtitle inside a metric tile when the server is offline",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Server offline"
+          }
+        }
+      }
+    },
+    "welcome.api_key.generate_button" : {
+      "comment" : "Button label to generate a new random API key in the Welcome wizard",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Generate"
+          }
+        }
+      }
+    },
+    "welcome.button.open_app" : {
+      "comment" : "Primary footer button that opens the native oMLX window",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Open oMLX"
+          }
+        }
+      }
+    },
+    "welcome.button.view_logs" : {
+      "comment" : "Footer button shown when server startup fails in Welcome wizard",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "View Logs"
+          }
+        }
+      }
+    },
+    "welcome.error.server_exited" : {
+      "comment" : "Welcome wizard: server process stopped during startup",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The server process exited before becoming ready."
+          }
+        }
+      }
+    },
+    "welcome.error.startup_failed" : {
+      "comment" : "Welcome wizard: server crashed or failed during startup; placeholder is the failure reason",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Server failed to start: %@"
+          }
+        }
+      }
+    },
+    "welcome.error.startup_timeout" : {
+      "comment" : "Welcome wizard: server did not answer /health before timeout",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Server did not become healthy within 8 seconds. Check the server logs or try another port."
+          }
+        }
+      }
+    },
+    "welcome.warning.api_key_setup_failed" : {
+      "comment" : "Warning shown on the Welcome completion step when setup-api-key failed",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The server started, but applying the API key failed. You can verify or update it in Security settings."
           }
         }
       }

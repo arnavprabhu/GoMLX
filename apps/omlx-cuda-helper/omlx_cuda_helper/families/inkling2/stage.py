@@ -15,9 +15,17 @@ import mlx.core as mx
 import numpy as np
 
 from ... import checkpoint
-from ...tensors import from_host, load, to_host, unpack
+from ...tensors import from_host, load, to_host
 from ...wire import HostArray
-from .._stage_base import BaseStage, device_name, two_pass_warm
+from .._stage_base import (
+    BaseStage,
+    capture_window,
+    device_name,
+    load_embed_parts,
+    materialize_layer,
+    two_pass_warm,
+    unpack_embedding,
+)
 from . import is_source, kernels, local_name, owner, text_config
 from .layers import Cache, Config, Layer, source_layer, unit_rms
 
@@ -39,42 +47,31 @@ class Stage(BaseStage):
                 names.setdefault(layer, []).append(name)
 
         def load_layer(i: int) -> Layer:
-            raw = {local_name(n): v for n, v in load(model_dir, names[i]).items()}
-            if source:
-                weights, path = source_layer(raw, i, self.cfg), ""
-            else:
-                prefix = f"layers.{i}."
-                weights = {n[len(prefix) :]: v for n, v in raw.items()}
-                path = f"model.layers.{i}."
-            layer = Layer(weights, self.cfg, i, config, path)
-            mx.eval(layer.parameters())
-            # The packed tensors of unpacked linears are no longer needed.
-            del raw, weights
-            mx.clear_cache()
-            return layer
+            def build() -> Layer:
+                raw = {local_name(n): v for n, v in load(model_dir, names[i]).items()}
+                if source:
+                    weights, path = source_layer(raw, i, self.cfg), ""
+                else:
+                    prefix = f"layers.{i}."
+                    weights = {n[len(prefix) :]: v for n, v in raw.items()}
+                    path = f"model.layers.{i}."
+                return Layer(weights, self.cfg, i, config, path)
+
+            return materialize_layer(build)
 
         self._load_layer = load_layer
         self.layers = [load_layer(i) for i in range(first, last)]
         self.embedding = None
         if first == 0:
             raw = {local_name(n): v for n, v in load(model_dir, names[None]).items()}
-            self.embedding = {
-                part: raw[f"embed.{part}"]
-                for part in ("weight", "scales", "biases")
-                if f"embed.{part}" in raw
-            }
+            self.embedding = load_embed_parts(raw, "embed")
             self.embedding_quant = checkpoint.quantization(config, "model.embed")
             self.embed_norm = raw["embed_norm.weight"]
-            mx.eval(list(self.embedding.values()), self.embed_norm)
+            mx.eval(self.embedding, self.embed_norm)
         self.dtype = self.layers[0].mlp_norm.dtype
 
     def _embed(self, tokens: mx.array) -> mx.array:
-        parts = {name: part[tokens] for name, part in self.embedding.items()}
-        rows = parts["weight"]
-        if "scales" in parts:
-            rows = unpack(
-                rows, parts["scales"], parts.get("biases"), self.embedding_quant
-            )
+        rows = unpack_embedding(self.embedding, tokens, self.embedding_quant)
         return mx.fast.rms_norm(rows, self.embed_norm, self.cfg.eps)
 
     def new_job(self, layers: int) -> list[Cache]:
@@ -149,10 +146,7 @@ class Stage(BaseStage):
             h = from_host(boundary["h"])
             received = {n: v for n, v in boundary.items() if n.startswith("blk.")}
         entered = {int(n[4:]): from_host(v) for n, v in received.items()}
-        keep = None
-        if capture and start + h.shape[1] > capture["from"]:
-            row = max(0, capture["from"] - start)
-            keep = {i: row for i in capture["layers"]}
+        keep = capture_window(capture, start, h.shape[1])
         h, state, kept = self._forward(job, h, entered, keep)
         out = {f"cap.{i}": to_host(rows) for i, rows in kept.items()}
         out["h"] = to_host(h)
@@ -162,7 +156,3 @@ class Stage(BaseStage):
             if f"blk.{i}" not in received:
                 out[f"blk.{i}"] = to_host(value)
         return out, {name: to_host(a) for name, a in state.items()}
-
-
-def load_stage(model_dir: str | Path, first: int, last: int) -> Stage:
-    return Stage(model_dir, first, last)
