@@ -12,6 +12,7 @@ import logging
 from starlette.requests import Headers
 from starlette.responses import JSONResponse
 
+from ..server_metrics import classify_route_group, get_server_metrics
 from ..settings import get_settings
 
 logger = logging.getLogger(__name__)
@@ -47,6 +48,7 @@ def _too_large_response(scope, limit: int) -> JSONResponse:
     """Build a route-appropriate HTTP 413 response."""
     message = f"Request body exceeds the maximum allowed size of {limit} bytes."
     path = scope.get("path", "")
+    get_server_metrics().record_http_error(413, classify_route_group(path))
     if path.startswith("/v1/messages"):
         content = {
             "type": "error",

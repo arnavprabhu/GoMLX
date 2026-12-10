@@ -802,3 +802,432 @@ class TestGenerationMetricsAndResponsesTTFT:
         assert events
         assert len(recorded) == 1
         assert recorded[0]["first_token_time"] == pytest.approx(101.5)
+
+
+class TestBodyLimitReliabilityMetrics:
+    """Regression tests for HTTP 413 telemetry in RequestBodySizeLimitMiddleware."""
+
+    @staticmethod
+    def _build_client(max_bytes: int = 32):
+        from fastapi import FastAPI, Request
+        from fastapi.testclient import TestClient
+
+        from omlx.api.body_limit import RequestBodySizeLimitMiddleware
+
+        test_app = FastAPI()
+        test_app.add_middleware(RequestBodySizeLimitMiddleware, max_bytes=max_bytes)
+
+        @test_app.post("/v1/messages")
+        @test_app.post("/v1/chat/completions")
+        @test_app.post("/v1/responses")
+        async def _echo(request: Request):
+            await request.body()
+            return {"ok": True}
+
+        return TestClient(test_app)
+
+    @pytest.mark.parametrize(
+        ("path", "route"),
+        [
+            ("/v1/messages", "messages"),
+            ("/v1/chat/completions", "chat"),
+            ("/v1/responses", "responses"),
+        ],
+    )
+    def test_content_length_413_records_http_error(self, path: str, route: str):
+        reset_server_metrics()
+        client = self._build_client(max_bytes=32)
+
+        resp = client.post(path, content=b"x" * 64)
+
+        assert resp.status_code == 413
+        http_errors = get_server_metrics().get_snapshot()["reliability"]["http_errors"]
+        assert http_errors["total"] == 1
+        assert http_errors["4xx"] == 1
+        assert http_errors["5xx"] == 0
+        assert http_errors["by_route"][route] == {"4xx": 1, "5xx": 0}
+
+    @pytest.mark.parametrize(
+        ("path", "route"),
+        [
+            ("/v1/messages", "messages"),
+            ("/v1/chat/completions", "chat"),
+            ("/v1/responses", "responses"),
+        ],
+    )
+    def test_chunked_413_records_http_error(self, path: str, route: str):
+        reset_server_metrics()
+        client = self._build_client(max_bytes=32)
+
+        def _chunks():
+            yield b"a" * 20
+            yield b"b" * 20
+
+        resp = client.post(path, content=_chunks())
+
+        assert resp.status_code == 413
+        http_errors = get_server_metrics().get_snapshot()["reliability"]["http_errors"]
+        assert http_errors["total"] == 1
+        assert http_errors["4xx"] == 1
+        assert http_errors["5xx"] == 0
+        assert http_errors["by_route"][route] == {"4xx": 1, "5xx": 0}
+
+
+class TestNonstreamToolFailureMetrics:
+    """Regression tests for non-streaming tool-call failure telemetry."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("route", ["chat", "messages", "responses"])
+    async def test_nonstream_tool_call_error_records_tool_failure(
+        self, route: str, monkeypatch
+    ):
+        from types import SimpleNamespace
+
+        import omlx.server as srv
+
+        reset_server_metrics()
+
+        fake_output = SimpleNamespace(
+            text='{"name": "broken_tool", "arguments": "{invalid"}',
+            tool_calls=None,
+            prompt_tokens=10,
+            completion_tokens=5,
+            cached_tokens=0,
+            finish_reason="stop",
+            first_token_at=None,
+        )
+
+        class _FakeEngine:
+            model_name = "test-model"
+            is_diffusion_model = False
+            tokenizer = SimpleNamespace(
+                think_start=None,
+                think_end=None,
+                tool_call_start=None,
+                tool_call_end=None,
+            )
+
+            async def chat(self, **kwargs):
+                return fake_output
+
+        monkeypatch.setattr(
+            srv,
+            "_tool_call_failure",
+            lambda *args, **kwargs: {
+                "error": {
+                    "message": "malformed tool call",
+                    "type": "server_error",
+                    "code": "tool_call_parse_error",
+                }
+            },
+        )
+
+        with pytest.raises(srv._ToolCallGenerationError):
+            await srv._run_nonstream_chat_and_extract(
+                _FakeEngine(),
+                srv._LLMEngineLease(),
+                [{"role": "user", "content": "run tool"}],
+                {},
+                resolved_model="test-model",
+                tools=[{"type": "function", "function": {"name": "broken_tool"}}],
+                route_group=route,
+            )
+
+        tool_failures = get_server_metrics().get_snapshot()["reliability"][
+            "tool_failures"
+        ]
+        assert tool_failures["total"] == 1
+        assert tool_failures["by_route"][route] == 1
+
+    def test_nonstream_builders_pass_bounded_route_groups(self):
+        import ast
+
+        server_src = (
+            Path(__file__).resolve().parents[1] / "omlx" / "server.py"
+        ).read_text()
+        tree = ast.parse(server_src)
+        expected = {
+            "_build_chat_completion": "chat",
+            "_build_anthropic_message": "messages",
+            "_build_responses_api": "responses",
+        }
+        found: dict[str, str | None] = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.AsyncFunctionDef) and node.name in expected:
+                for sub in ast.walk(node):
+                    if (
+                        isinstance(sub, ast.Call)
+                        and isinstance(sub.func, ast.Name)
+                        and sub.func.id == "_run_nonstream_chat_and_extract"
+                    ):
+                        kw = next(
+                            (k for k in sub.keywords if k.arg == "route_group"),
+                            None,
+                        )
+                        found[node.name] = (
+                            kw.value.value
+                            if kw is not None and isinstance(kw.value, ast.Constant)
+                            else None
+                        )
+        assert found == expected
+
+
+class TestSpaceKeepaliveReliabilityMetrics:
+    """Regression tests for reliability counters under json_keepalive_mode='space'."""
+
+    @staticmethod
+    def _make_request(path: str, method: str = "POST", *, disconnected: bool = False):
+        from starlette.requests import Request
+
+        scope = {
+            "type": "http",
+            "method": method,
+            "path": path,
+            "headers": [],
+            "query_string": b"",
+            "scheme": "http",
+            "server": ("testserver", 80),
+        }
+
+        async def _receive():
+            return {"type": "http.disconnect" if disconnected else "http.request"}
+
+        req = Request(scope, receive=_receive)
+
+        async def _is_disconnected():
+            return disconnected
+
+        req.is_disconnected = _is_disconnected
+        return req
+
+    @staticmethod
+    def _enable_space_mode(monkeypatch):
+        import omlx.server as srv
+        from omlx.settings import GlobalSettings
+
+        settings = GlobalSettings()
+        settings.server.json_keepalive_mode = "space"
+        monkeypatch.setattr(srv._server_state, "global_settings", settings)
+
+    @pytest.mark.asyncio
+    async def test_fast_path_prefill_memory_error_records_http_error(self, monkeypatch):
+        import omlx.server as srv
+        from omlx.scheduler import PrefillMemoryExceededError
+
+        reset_server_metrics()
+        self._enable_space_mode(monkeypatch)
+
+        async def _raise_fast():
+            raise PrefillMemoryExceededError(
+                message="Prefill context too large",
+                request_id="req-fast",
+                estimated_bytes=200,
+                limit_bytes=100,
+            )
+
+        resp = await srv._json_response_or_keepalive(
+            self._make_request("/v1/chat/completions"), _raise_fast()
+        )
+
+        assert resp.status_code == 400
+        rel = get_server_metrics().get_snapshot()["reliability"]
+        assert rel["http_errors"]["total"] == 1
+        assert rel["http_errors"]["4xx"] == 1
+        assert rel["http_errors"]["by_route"]["chat"] == {"4xx": 1, "5xx": 0}
+        assert rel["stream_aborts"]["total"] == 0
+
+    @pytest.mark.asyncio
+    async def test_post_grace_client_disconnect_records_stream_abort(self):
+        import asyncio
+
+        import omlx.server as srv
+
+        reset_server_metrics()
+
+        async def _slow():
+            await asyncio.sleep(5)
+            return '{"ok": true}'
+
+        chunks = [
+            chunk
+            async for chunk in srv._with_json_keepalive(
+                self._make_request("/v1/chat/completions", disconnected=True),
+                _slow(),
+                disconnect_poll=0.001,
+            )
+        ]
+
+        assert chunks == [" "]
+        rel = get_server_metrics().get_snapshot()["reliability"]
+        assert rel["stream_aborts"]["total"] == 1
+        assert rel["stream_aborts"]["client_disconnect"] == 1
+        assert rel["http_errors"]["total"] == 0
+
+    @pytest.mark.asyncio
+    async def test_post_grace_prefill_memory_error_records_once(self):
+        import omlx.server as srv
+        from omlx.scheduler import PrefillMemoryExceededError
+
+        reset_server_metrics()
+
+        async def _fail():
+            raise PrefillMemoryExceededError(
+                message="Prefill context too large",
+                request_id="req-slow",
+                estimated_bytes=200,
+                limit_bytes=100,
+            )
+
+        chunks = [
+            chunk
+            async for chunk in srv._with_json_keepalive(
+                self._make_request("/v1/messages"),
+                _fail(),
+                disconnect_poll=0.001,
+            )
+        ]
+
+        assert json.loads("".join(chunks))["error"]["code"] == "prefill_memory_exceeded"
+        rel = get_server_metrics().get_snapshot()["reliability"]
+        assert rel["http_errors"]["total"] == 1
+        assert rel["http_errors"]["4xx"] == 1
+        assert rel["http_errors"]["by_route"]["messages"] == {"4xx": 1, "5xx": 0}
+        assert rel["stream_aborts"]["total"] == 1
+        assert rel["stream_aborts"]["prefill_rejected"] == 1
+
+    @pytest.mark.asyncio
+    async def test_post_grace_request_aborted_records_once(self):
+        import omlx.server as srv
+
+        reset_server_metrics()
+
+        async def _fail():
+            raise srv.RequestAbortedError("model unloaded")
+
+        chunks = [
+            chunk
+            async for chunk in srv._with_json_keepalive(
+                self._make_request("/v1/chat/completions"),
+                _fail(),
+                disconnect_poll=0.001,
+            )
+        ]
+
+        assert json.loads("".join(chunks))["error"]["message"]
+        rel = get_server_metrics().get_snapshot()["reliability"]
+        assert rel["http_errors"]["total"] == 1
+        assert rel["http_errors"]["4xx"] == 1
+        assert rel["http_errors"]["by_route"]["chat"] == {"4xx": 1, "5xx": 0}
+        assert rel["stream_aborts"]["total"] == 1
+        assert rel["stream_aborts"]["stream_error"] == 1
+
+    @pytest.mark.asyncio
+    async def test_post_grace_http_exception_records_once(self):
+        from fastapi import HTTPException
+
+        import omlx.server as srv
+
+        reset_server_metrics()
+
+        async def _fail():
+            raise HTTPException(status_code=503, detail="engine busy")
+
+        chunks = [
+            chunk
+            async for chunk in srv._with_json_keepalive(
+                self._make_request("/v1/responses"),
+                _fail(),
+                disconnect_poll=0.001,
+            )
+        ]
+
+        assert json.loads("".join(chunks))["error"]["message"] == "engine busy"
+        rel = get_server_metrics().get_snapshot()["reliability"]
+        assert rel["http_errors"]["total"] == 1
+        assert rel["http_errors"]["5xx"] == 1
+        assert rel["http_errors"]["by_route"]["responses"] == {"4xx": 0, "5xx": 1}
+        assert rel["stream_aborts"]["total"] == 1
+        assert rel["stream_aborts"]["stream_error"] == 1
+
+    @pytest.mark.asyncio
+    async def test_post_grace_admin_401_preserves_suppression(self):
+        from fastapi import HTTPException
+
+        import omlx.server as srv
+
+        reset_server_metrics()
+
+        async def _fail():
+            raise HTTPException(status_code=401, detail="session expired")
+
+        chunks = [
+            chunk
+            async for chunk in srv._with_json_keepalive(
+                self._make_request("/admin/api/status"),
+                _fail(),
+                disconnect_poll=0.001,
+            )
+        ]
+
+        assert chunks
+        rel = get_server_metrics().get_snapshot()["reliability"]
+        assert rel["http_errors"]["total"] == 0
+        assert rel["stream_aborts"]["total"] == 1
+        assert rel["stream_aborts"]["stream_error"] == 1
+
+    @pytest.mark.asyncio
+    async def test_post_grace_handled_exception_does_not_double_count(self):
+        import omlx.server as srv
+
+        reset_server_metrics()
+
+        async def _fail():
+            raise RuntimeError("boom")
+
+        chunks = [
+            chunk
+            async for chunk in srv._with_json_keepalive(
+                self._make_request("/v1/chat/completions"),
+                _fail(),
+                disconnect_poll=0.001,
+            )
+        ]
+
+        assert json.loads("".join(chunks))["error"]["type"] == "server_error"
+        rel = get_server_metrics().get_snapshot()["reliability"]
+        assert rel["http_errors"]["total"] == 1
+        assert rel["http_errors"]["5xx"] == 1
+        assert rel["http_errors"]["by_route"]["chat"] == {"4xx": 0, "5xx": 1}
+        assert rel["stream_aborts"]["total"] == 1
+        assert rel["stream_aborts"]["stream_error"] == 1
+
+    @pytest.mark.asyncio
+    async def test_post_grace_unmatched_exception_fallback_records_once(
+        self, monkeypatch
+    ):
+        import omlx.server as srv
+
+        reset_server_metrics()
+        monkeypatch.setattr(srv.app, "exception_handlers", {})
+
+        async def _fail():
+            raise RuntimeError("unhandled fallback boom")
+
+        chunks = [
+            chunk
+            async for chunk in srv._with_json_keepalive(
+                self._make_request("/v1/messages"),
+                _fail(),
+                disconnect_poll=0.001,
+            )
+        ]
+
+        assert (
+            json.loads("".join(chunks))["error"]["message"] == "unhandled fallback boom"
+        )
+        rel = get_server_metrics().get_snapshot()["reliability"]
+        assert rel["http_errors"]["total"] == 1
+        assert rel["http_errors"]["5xx"] == 1
+        assert rel["http_errors"]["by_route"]["messages"] == {"4xx": 0, "5xx": 1}
+        assert rel["stream_aborts"]["total"] == 1
+        assert rel["stream_aborts"]["stream_error"] == 1
