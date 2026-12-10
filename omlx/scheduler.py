@@ -9185,6 +9185,7 @@ class Scheduler:
             matched_outputs.reverse()
 
             stop_string = state.strings[matched_sequence]
+            terminal_output.matched_stop_sequence = stop_string
 
             def strip_matched_prefix(text: str) -> str:
                 for prefix_len in range(len(stop_string), 0, -1):
@@ -15144,6 +15145,7 @@ class Scheduler:
             # Only append token if not stopping due to EOS token
             new_text = ""
             stop_prefix_chars = None
+            matched_stop_sequence: str | None = None
 
             # Check if this request uses a protocol-specific output parser
             parser_session = self._get_output_parser_session(request_id)
@@ -15282,12 +15284,15 @@ class Scheduler:
                     floor = stop_state.search_start if stop_state is not None else 0
                 prev_len = len(full_text) - len(new_text)
                 matches = [
-                    full_text.find(ss, max(floor, prev_len - len(ss) + 1))
+                    (pos, ss)
                     for ss in stop_strs
                     if ss
+                    and (pos := full_text.find(ss, max(floor, prev_len - len(ss) + 1)))
+                    >= 0
                 ]
-                match = min((pos for pos in matches if pos >= 0), default=None)
-                if match is not None:
+                earliest = min(matches, key=lambda item: item[0], default=None)
+                if earliest is not None:
+                    match, matched_stop_sequence = earliest
                     is_finished = True
                     is_stop = True
                     response.finish_reason = "stop"
@@ -15337,6 +15342,7 @@ class Scheduler:
                 logprobs=token_logprobs,
                 # Only the terminal chunk's cumulative ids are read.
                 output_token_ids=list(request.output_token_ids) if is_finished else [],
+                matched_stop_sequence=matched_stop_sequence,
                 prompt_tokens=request.num_prompt_tokens,
                 completion_tokens=request.num_output_tokens,
                 generated_at=output_generated_at,
@@ -15439,12 +15445,18 @@ class Scheduler:
                         else ""
                     )
                     final_text = pending_text + output.new_text
-                    matches = [final_text.find(ss) for ss in stop_strs if ss]
-                    cut = min((pos for pos in matches if pos >= 0), default=None)
-                    if cut is not None:
+                    matches = [
+                        (pos, ss)
+                        for ss in stop_strs
+                        if ss and (pos := final_text.find(ss)) >= 0
+                    ]
+                    earliest = min(matches, key=lambda item: item[0], default=None)
+                    if earliest is not None:
+                        cut, matched_stop_sequence = earliest
                         is_stop = True
                         request.set_finished(RequestStatus.FINISHED_STOPPED)
                         response.finish_reason = output.finish_reason = "stop"
+                        output.matched_stop_sequence = matched_stop_sequence
                         stop_prefix_chars = max(0, len(pending_text) - cut)
                         output.new_text = output.new_text[
                             : max(0, cut - len(pending_text))
@@ -15477,14 +15489,18 @@ class Scheduler:
                                 + stop_state.answer_token_prefix_chars
                             )
                     matches = [
-                        output.output_text.find(ss, answer_start)
+                        (pos, ss)
                         for ss in request.sampling_params.stop or []
                         if ss
+                        and (pos := output.output_text.find(ss, answer_start)) >= 0
                     ]
-                    cut = min((pos for pos in matches if pos >= 0), default=None)
-                    if cut is not None:
+                    earliest = min(matches, key=lambda item: item[0], default=None)
+                    if earliest is not None:
+                        cut, matched_ss = earliest
                         output.output_text = output.output_text[:cut]
                         request.output_text = output.output_text
+                        if output.matched_stop_sequence is None:
+                            output.matched_stop_sequence = matched_ss
 
                 # Extract cache for future reuse.
                 # In the new API, prompt_cache is a direct value (not callable).

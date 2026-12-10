@@ -7923,8 +7923,19 @@ async def stream_anthropic_messages(
         return
 
     # 6. Send message_delta with stop_reason and actual token counts
+    final_finish_reason = last_output.finish_reason if last_output else "stop"
+    matched_stop_sequence = (
+        getattr(last_output, "matched_stop_sequence", None) if last_output else None
+    )
     stop_reason = map_finish_reason_to_stop_reason(
-        output.finish_reason if output else "stop", bool(tool_calls)
+        final_finish_reason,
+        bool(tool_calls),
+        stop_sequence=matched_stop_sequence,
+    )
+    emitted_stop_sequence = (
+        matched_stop_sequence
+        if stop_reason == "stop_sequence" and matched_stop_sequence
+        else None
     )
     # Use actual token counts from the last output
     actual_input_tokens = last_output.prompt_tokens if last_output else 0
@@ -7933,6 +7944,7 @@ async def stream_anthropic_messages(
     yield create_message_delta_event(
         stop_reason=stop_reason,
         output_tokens=actual_output_tokens,
+        stop_sequence=emitted_stop_sequence,
         input_tokens=actual_input_tokens,
         cached_tokens=actual_cached_tokens,
         request_uses_cache_control=uses_cache_control,
@@ -8304,6 +8316,7 @@ async def create_anthropic_message(
                 thinking=cleaned_thinking if cleaned_thinking else None,
                 cached_tokens=output.cached_tokens,
                 request_uses_cache_control=request_has_cache_control(request),
+                stop_sequence=getattr(output, "matched_stop_sequence", None),
             )
 
             return response.model_dump_json()
