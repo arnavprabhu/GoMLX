@@ -281,6 +281,66 @@ def _cleanup_tempfile(path: Optional[str]) -> None:
             pass
 
 
+async def _load_http_audio_engine(
+    model_id: str,
+    expected_type: type,
+    role_label: str,
+):
+    pool = _get_engine_pool()
+    resolved_model = _resolve_model(model_id)
+
+    try:
+        engine = await pool.get_engine(resolved_model)
+    except ModelNotFoundError as exc:
+        avail = ", ".join(exc.available_models) if exc.available_models else "(none)"
+        raise HTTPException(
+            status_code=404,
+            detail=f"Model '{resolved_model}' not found. Available: {avail}",
+        ) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    if not isinstance(engine, expected_type):
+        engine = _lfm3_speech(engine)
+    if engine is None:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Model '{resolved_model}' is not a {role_label} model",
+        )
+    return engine, resolved_model
+
+
+class _StagedUpload:
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self._released = False
+
+    def release(self) -> str:
+        self._released = True
+        return self.path
+
+
+@contextlib.asynccontextmanager
+async def _staged_audio_upload(file: UploadFile) -> AsyncIterator[_StagedUpload]:
+    # Remap video container extensions to .m4a so mlx-audio routes them
+    # through ffmpeg instead of miniaudio (which cannot decode containers).
+    suffix = os.path.splitext(file.filename or "audio.wav")[1] or ".wav"
+    if suffix.lower() in _VIDEO_CONTAINERS:
+        suffix = ".m4a"
+    tmp_path: str | None = None
+    upload: _StagedUpload | None = None
+    try:
+        content = await _read_upload(file)
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+            tmp_path = tmp.name
+            tmp.write(content)
+        upload = _StagedUpload(tmp_path)
+        yield upload
+    finally:
+        if upload is None or not upload._released:
+            _cleanup_tempfile(tmp_path)
+
+
 def _resolve_tts_streaming_interval(request: AudioSpeechRequest) -> float:
     """Return a native TTS streaming interval that is safe for mlx-audio."""
     if request.streaming_interval is None:
@@ -390,6 +450,7 @@ async def _stream_speech_response(
                     top_p=request.top_p,
                     repetition_penalty=request.repetition_penalty,
                     max_tokens=request.max_tokens,
+                    cfg_scale=request.cfg_scale,
                     streaming_interval=streaming_interval,
                 ):
                     fmt = (sample_rate, channels, sample_width)
@@ -439,6 +500,7 @@ async def _stream_speech_response(
                 top_p=request.top_p,
                 repetition_penalty=request.repetition_penalty,
                 max_tokens=request.max_tokens,
+                cfg_scale=request.cfg_scale,
             )
             sample_rate, channels, sample_width, pcm_bytes = wav_bytes_to_pcm_frames(wav_bytes)
             fmt = (sample_rate, channels, sample_width)
@@ -573,7 +635,6 @@ async def create_transcription(
     existing response shape for every current caller.
     """
     from omlx.engine.stt import STTEngine
-    from omlx.exceptions import ModelNotFoundError
 
     diarized = response_format == "diarized_json"
     if diarized and (stream or chunking_strategy not in (None, "auto")):
@@ -582,28 +643,9 @@ async def create_transcription(
             detail="Diarized transcription supports non-streaming requests with automatic or omitted chunking only.",
         )
 
-    pool = _get_engine_pool()
-    resolved_model = _resolve_model(model)
-
-    # Load the engine via pool (handles model loading and LRU eviction)
-    try:
-        engine = await pool.get_engine(resolved_model)
-    except ModelNotFoundError as exc:
-        avail = ", ".join(exc.available_models) if exc.available_models else "(none)"
-        raise HTTPException(
-            status_code=404,
-            detail=f"Model '{resolved_model}' not found. Available: {avail}",
-        ) from exc
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
-
-    if not isinstance(engine, STTEngine):
-        engine = _lfm3_speech(engine)
-    if engine is None:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Model '{resolved_model}' is not a speech-to-text model",
-        )
+    engine, resolved_model = await _load_http_audio_engine(
+        model, STTEngine, "speech-to-text"
+    )
     if diarized and not (
         isinstance(engine, STTEngine) and engine.supports_diarization()
     ):
@@ -612,75 +654,58 @@ async def create_transcription(
             detail=f"Model '{resolved_model}' does not return timed speaker labels.",
         )
 
-    # Save uploaded file to a temp path so the engine can open it by path.
-    # Remap video container extensions to .m4a so mlx-audio routes them
-    # through ffmpeg instead of miniaudio (which can't decode containers).
-    suffix = os.path.splitext(file.filename or "audio.wav")[1] or ".wav"
-    if suffix.lower() in _VIDEO_CONTAINERS:
-        suffix = ".m4a"
-    tmp_path = None
     try:
-        content = await _read_upload(file)
-        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-            tmp_path = tmp.name
-            tmp.write(content)
+        async with _staged_audio_upload(file) as upload:
+            # Effective max_tokens precedence: request > per-model setting (if any) >
+            # model's own ``generate(max_tokens=...)`` default. The per-model lookup
+            # mirrors how chat completions reads ModelSettings.max_tokens for LLMs;
+            # for STT, settings.json's ``max_tokens`` (e.g. raised to 65536 for
+            # VibeVoice-ASR) becomes the durable default for that model.
+            effective_max_tokens = max_tokens
+            if effective_max_tokens is None:
+                sm = _get_settings_manager()
+                if sm is not None:
+                    try:
+                        ms = sm.get_settings(resolved_model)
+                        if (
+                            ms is not None
+                            and getattr(ms, "max_tokens", None) is not None
+                        ):
+                            effective_max_tokens = ms.max_tokens
+                    except Exception:
+                        pass
 
-        # Effective max_tokens precedence: request > per-model setting (if any) >
-        # model's own ``generate(max_tokens=...)`` default. The per-model lookup
-        # mirrors how chat completions reads ModelSettings.max_tokens for LLMs;
-        # for STT, settings.json's ``max_tokens`` (e.g. raised to 65536 for
-        # VibeVoice-ASR) becomes the durable default for that model.
-        effective_max_tokens = max_tokens
-        if effective_max_tokens is None:
-            sm = _get_settings_manager()
-            if sm is not None:
-                try:
-                    ms = sm.get_settings(resolved_model)
-                    if ms is not None and getattr(ms, "max_tokens", None) is not None:
-                        effective_max_tokens = ms.max_tokens
-                except Exception:
-                    pass
+            transcribe_kwargs: dict = {"language": language}
+            if diarized:
+                transcribe_kwargs["diarize"] = True
+            if prompt is not None:
+                transcribe_kwargs["prompt"] = prompt
+            if effective_max_tokens is not None:
+                transcribe_kwargs["max_tokens"] = effective_max_tokens
+            if word_timestamps:
+                transcribe_kwargs["word_timestamps"] = True
 
-        transcribe_kwargs: dict = {"language": language}
-        if diarized:
-            transcribe_kwargs["diarize"] = True
-        if prompt is not None:
-            transcribe_kwargs["prompt"] = prompt
-        if effective_max_tokens is not None:
-            transcribe_kwargs["max_tokens"] = effective_max_tokens
-        if word_timestamps:
-            transcribe_kwargs["word_timestamps"] = True
+            if stream:
+                # Word timestamps only exist in the JSON segment response;
+                # SSE streaming emits plain text deltas (matching OpenAI, which
+                # also rejects timestamp granularity with stream=true).
+                transcribe_kwargs.pop("word_timestamps", None)
+                events = _stream_transcription_events(
+                    engine, upload.path, resolved_model, transcribe_kwargs
+                )
+                upload.release()
+                first_event = await events.__anext__()
+                return StreamingResponse(
+                    _stream_with_prefetched_chunk(first_event, events),
+                    media_type="text/event-stream",
+                    headers={"X-Accel-Buffering": "no", "Cache-Control": "no-cache"},
+                )
 
-        if stream:
-            # Word timestamps only exist in the JSON segment response;
-            # SSE streaming emits plain text deltas (matching OpenAI, which
-            # also rejects timestamp granularity with stream=true).
-            transcribe_kwargs.pop("word_timestamps", None)
-            # The event generator owns tmp_path from here: its finally block
-            # deletes the file once the stream completes or errors — the
-            # route's finally must not remove it while chunks are pending.
-            events = _stream_transcription_events(
-                engine, tmp_path, resolved_model, transcribe_kwargs
-            )
-            tmp_path = None
-            first_event = await events.__anext__()
-            return StreamingResponse(
-                _stream_with_prefetched_chunk(first_event, events),
-                media_type="text/event-stream",
-                headers={"X-Accel-Buffering": "no", "Cache-Control": "no-cache"},
-            )
-
-        result = await engine.transcribe(tmp_path, **transcribe_kwargs)
+            result = await engine.transcribe(upload.path, **transcribe_kwargs)
     except HTTPException:
         raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
-    finally:
-        if tmp_path and os.path.exists(tmp_path):
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
 
     _record_audio_request(resolved_model)
 
@@ -1613,7 +1638,6 @@ def _transcode_speech_output(wav_bytes: bytes, response_format: str) -> bytes:
 async def create_speech(request: AudioSpeechRequest):
     """OpenAI-compatible text-to-speech endpoint."""
     from omlx.engine.tts import TTSEngine
-    from omlx.exceptions import ModelNotFoundError
 
     if not request.input or not request.input.strip():
         raise HTTPException(status_code=400, detail="'input' field must not be empty")
@@ -1663,27 +1687,9 @@ async def create_speech(request: AudioSpeechRequest):
 
     audio_bytes = _decode_ref_audio_base64(request)
 
-    pool = _get_engine_pool()
-    resolved_model = _resolve_model(request.model)
-
-    try:
-        engine = await pool.get_engine(resolved_model)
-    except ModelNotFoundError as exc:
-        avail = ", ".join(exc.available_models) if exc.available_models else "(none)"
-        raise HTTPException(
-            status_code=404,
-            detail=f"Model '{resolved_model}' not found. Available: {avail}",
-        ) from exc
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
-
-    if not isinstance(engine, TTSEngine):
-        engine = _lfm3_speech(engine)
-    if engine is None:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Model '{resolved_model}' is not a text-to-speech model",
-        )
+    engine, resolved_model = await _load_http_audio_engine(
+        request.model, TTSEngine, "text-to-speech"
+    )
 
     ref_audio_path = _write_ref_audio_tempfile(audio_bytes)
 
@@ -1724,6 +1730,7 @@ async def create_speech(request: AudioSpeechRequest):
             top_p=request.top_p,
             repetition_penalty=request.repetition_penalty,
             max_tokens=request.max_tokens,
+            cfg_scale=request.cfg_scale,
         )
     except (HTTPException, InvalidRequestError):
         raise
@@ -1760,55 +1767,18 @@ async def process_audio(
     SAMAudio, LFM2.5-Audio), and returns WAV bytes of the processed audio.
     """
     from omlx.engine.sts import STSEngine
-    from omlx.exceptions import ModelNotFoundError
 
-    pool = _get_engine_pool()
-    resolved_model = _resolve_model(model)
+    engine, resolved_model = await _load_http_audio_engine(
+        model, STSEngine, "speech-to-speech / audio processing"
+    )
 
-    # Load the engine via pool (handles model loading and LRU eviction)
     try:
-        engine = await pool.get_engine(resolved_model)
-    except ModelNotFoundError as exc:
-        avail = ", ".join(exc.available_models) if exc.available_models else "(none)"
-        raise HTTPException(
-            status_code=404,
-            detail=f"Model '{resolved_model}' not found. Available: {avail}",
-        ) from exc
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
-
-    if not isinstance(engine, STSEngine):
-        engine = _lfm3_speech(engine)
-    if engine is None:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Model '{resolved_model}' is not a speech-to-speech / audio processing model",
-        )
-
-    # Save uploaded file to a temp path so the engine can open it by path.
-    # Remap video container extensions to .m4a so mlx-audio routes them
-    # through ffmpeg instead of miniaudio (which can't decode containers).
-    suffix = os.path.splitext(file.filename or "audio.wav")[1] or ".wav"
-    if suffix.lower() in _VIDEO_CONTAINERS:
-        suffix = ".m4a"
-    tmp_path = None
-    try:
-        content = await _read_upload(file)
-        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-            tmp_path = tmp.name
-            tmp.write(content)
-
-        wav_bytes = await engine.process(tmp_path)
+        async with _staged_audio_upload(file) as upload:
+            wav_bytes = await engine.process(upload.path)
     except HTTPException:
         raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
-    finally:
-        if tmp_path and os.path.exists(tmp_path):
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
 
     _record_audio_request(resolved_model)
 

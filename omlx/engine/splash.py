@@ -45,6 +45,7 @@ import httpx
 from ..api.utils import _consolidate_system_messages
 from ..exceptions import InvalidRequestError
 from ..gguf import SPLIT_VARIANT, tensor_bytes
+from ..model_settings import GLOBAL_ATTENTION_LAYER_TYPES
 from ..oqh.format import is_oqh_config
 from ..patches.mlx_vlm_qwen4_exp_compat.residency import qwen4_exp_residency_estimate
 from ..request import DecodeMarks, add_decode_mark, live_decode_rate
@@ -850,7 +851,7 @@ def _weight_bytes(path: Path, splash_version: str | None = None) -> int:
 
 def _kv_bytes_per_token(text: dict, kv_format: str) -> int:
     layer_types = text.get("layer_types") or []
-    layers = sum(1 for kind in layer_types if kind == "full_attention")
+    layers = sum(1 for kind in layer_types if kind in GLOBAL_ATTENTION_LAYER_TYPES)
     if text.get("model_type") == _INKLING2_TEXT_TYPE:
         layers = _INKLING2_FULL_ATTENTION_VISITS
     elif not layers:

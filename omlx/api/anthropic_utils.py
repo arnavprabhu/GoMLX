@@ -712,7 +712,9 @@ def _extract_tool_result_content(
     Returns:
         Extracted text, potentially truncated if max_tokens is set.
     """
-    if isinstance(content, str):
+    if content is None:
+        result_text = ""
+    elif isinstance(content, str):
         result_text = content
     elif isinstance(content, list):
         # List of content blocks
@@ -720,13 +722,13 @@ def _extract_tool_result_content(
         for item in content:
             if isinstance(item, dict):
                 if item.get("type") == "text":
-                    text_parts.append(item.get("text", ""))
+                    text_parts.append(item.get("text") or "")
             elif isinstance(item, str):
                 text_parts.append(item)
         result_text = "\n".join(text_parts)
     elif isinstance(content, dict):
         if content.get("type") == "text":
-            result_text = content.get("text", "")
+            result_text = content.get("text") or ""
         else:
             result_text = json.dumps(content)
     else:
@@ -755,19 +757,25 @@ def _extract_tool_result_content(
 # model. See https://docs.anthropic.com for the canonical tool families.
 SERVER_SIDE_TOOL_TYPE_PREFIXES = (
     "web_search_",
+    "web_fetch_",
     "code_execution_",
     "bash_",
     "text_editor_",
     "computer_",
+    "memory_",
+    "tool_search_tool_",
+    "mcp_toolset",
 )
 
 
 def _is_server_side_tool(tool_dict: dict[str, Any]) -> bool:
     """Return True if the tool dict is an Anthropic server-side tool."""
     tool_type = tool_dict.get("type")
-    if not isinstance(tool_type, str):
+    if not isinstance(tool_type, str) or not tool_type or tool_type == "custom":
         return False
-    return tool_type.startswith(SERVER_SIDE_TOOL_TYPE_PREFIXES)
+    if tool_type.startswith(SERVER_SIDE_TOOL_TYPE_PREFIXES):
+        return True
+    return tool_dict.get("input_schema") is None
 
 
 def convert_anthropic_tools_to_internal(
@@ -804,15 +812,15 @@ def convert_anthropic_tools_to_internal(
             continue
 
         if _is_server_side_tool(tool_dict):
-            dropped.append(f"{tool_dict.get('type')}:{tool_dict.get('name', '')}")
+            dropped.append(f"{tool_dict.get('type')}:{tool_dict.get('name') or ''}")
             continue
 
         internal_tools.append(
             {
                 "type": "function",
                 "function": {
-                    "name": tool_dict.get("name", ""),
-                    "description": tool_dict.get("description", ""),
+                    "name": tool_dict.get("name") or "",
+                    "description": tool_dict.get("description") or "",
                     "parameters": tool_dict.get("input_schema") or {},
                 },
             }
@@ -843,6 +851,7 @@ def convert_internal_to_anthropic_response(
     thinking: str | None = None,
     cached_tokens: int = 0,
     request_uses_cache_control: bool = False,
+    stop_sequence: str | None = None,
 ) -> MessagesResponse:
     """
     Convert internal output to Anthropic MessagesResponse.
@@ -917,7 +926,12 @@ def convert_internal_to_anthropic_response(
         content.append(ContentBlockText(type="text", text=""))
 
     # Map finish reason to stop reason
-    stop_reason = map_finish_reason_to_stop_reason(finish_reason, bool(tool_calls))
+    stop_reason = map_finish_reason_to_stop_reason(
+        finish_reason, bool(tool_calls), stop_sequence=stop_sequence
+    )
+    resolved_stop_sequence = (
+        stop_sequence if stop_reason == "stop_sequence" and stop_sequence else None
+    )
 
     # Anthropic's three input-side fields are a disjoint partition of the
     # prompt and only carry non-zero values when the request opted into
@@ -939,6 +953,7 @@ def convert_internal_to_anthropic_response(
         model=model,
         content=content,
         stop_reason=stop_reason,
+        stop_sequence=resolved_stop_sequence,
         usage=AnthropicUsage(
             input_tokens=input_display,
             output_tokens=completion_tokens,
@@ -949,17 +964,20 @@ def convert_internal_to_anthropic_response(
 
 
 def map_finish_reason_to_stop_reason(
-    finish_reason: str | None, has_tool_calls: bool
+    finish_reason: str | None,
+    has_tool_calls: bool,
+    stop_sequence: str | None = None,
 ) -> str | None:
     """
     Map internal finish_reason to Anthropic stop_reason.
 
-    Internal: "stop", "length", "tool_calls"
+    Internal: "stop", "length", "tool_calls", "stop_sequence"
     Anthropic: "end_turn", "max_tokens", "stop_sequence", "tool_use"
 
     Args:
         finish_reason: Internal finish reason
         has_tool_calls: Whether the response contains tool calls
+        stop_sequence: Matched stop sequence string, if any
 
     Returns:
         Anthropic stop_reason
@@ -974,10 +992,14 @@ def map_finish_reason_to_stop_reason(
     if finish_reason is None:
         return None
 
+    if finish_reason == "stop_sequence" or (finish_reason == "stop" and stop_sequence):
+        return "stop_sequence"
+
     mapping = {
         "stop": "end_turn",
         "length": "max_tokens",
         "tool_calls": "tool_use",
+        "stop_sequence": "stop_sequence",
     }
 
     return mapping.get(finish_reason, "end_turn")

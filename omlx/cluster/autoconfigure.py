@@ -20,6 +20,7 @@ import shlex
 import subprocess
 import sys
 from collections.abc import Callable, Collection, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import cache, lru_cache
 from importlib import metadata
@@ -1206,6 +1207,83 @@ def _install_command(
     return f'ssh {ssh_target} "{inner}"'
 
 
+_MAX_IMPORT_PROBE_WORKERS = 8
+
+
+def _probe_peer_imports(
+    node_id: str,
+    ssh_target: str,
+    *,
+    by_module: Mapping[str, Any],
+    peer_python: str,
+    runner: Callable[..., subprocess.CompletedProcess[str]],
+    timeout: float,
+) -> PreflightIssue | None:
+    from .launch import DistributedLaunchError, _run_cluster_ssh
+
+    command = shlex.join(
+        [peer_python, "-c", _IMPORT_PROBE, ",".join(sorted(by_module))]
+    )
+    try:
+        completed = _run_cluster_ssh(
+            ssh_target, command, timeout=timeout, runner=runner
+        )
+    except (DistributedLaunchError, ValueError) as exc:
+        return PreflightIssue(
+            node_id,
+            "unreachable",
+            str(exc),
+            remediation=f"ssh {ssh_target} true",
+        )
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout).strip()[:500]
+        return PreflightIssue(
+            node_id,
+            "unreachable",
+            f"{peer_python} could not run on this peer: {detail}",
+            remediation=f'ssh {ssh_target} "{peer_python} -V"',
+        )
+    try:
+        # A login banner or an MOTD lands ahead of the payload.
+        report = json.loads(completed.stdout.strip().splitlines()[-1])
+        if not isinstance(report, dict):
+            raise ValueError("import report is not an object")
+    except (ValueError, IndexError):
+        return PreflightIssue(
+            node_id,
+            "unreachable",
+            "peer did not return an import report",
+            remediation=f"ssh {ssh_target} true",
+        )
+
+    missing = [
+        by_module[module]
+        for module in report.get("missing", ())
+        if module in by_module
+    ]
+    if not missing:
+        return None
+    # The peer reports the interpreter it actually ran under, so the fix
+    # names that one rather than the path we hoped it would be.
+    peer_python = report.get("python") or peer_python
+    return PreflightIssue(
+        node_id,
+        "import_missing",
+        f"{peer_python} cannot import "
+        + "; ".join(
+            f"{requirement.module} ({requirement.reason})"
+            for requirement in missing
+        ),
+        remediation=_install_command(
+            ssh_target,
+            python_executable=peer_python,
+            distributions=[requirement.distribution for requirement in missing],
+            uv=report.get("uv"),
+            pip=report.get("pip"),
+        ),
+    )
+
+
 def peer_import_issues(
     hosts: Mapping[str, str],
     *,
@@ -1226,87 +1304,36 @@ def peer_import_issues(
     check trusts is a peer the launch will also trust.
     """
 
-    from .launch import DistributedLaunchError, _run_cluster_ssh
-
     requirements = required_imports(model_path)
     if not requirements:
         return ()
     by_module = {requirement.module: requirement for requirement in requirements}
-    issues: list[PreflightIssue] = []
-    for node_id, ssh_target in hosts.items():
-        if ssh_target in _LOCAL_SSH_TARGETS:
-            continue
-        peer_python = (python_by_node or {}).get(node_id) or python_executable
-        command = shlex.join(
-            [peer_python, "-c", _IMPORT_PROBE, ",".join(sorted(by_module))]
-        )
-        try:
-            completed = _run_cluster_ssh(
-                ssh_target, command, timeout=timeout, runner=runner
-            )
-        except (DistributedLaunchError, ValueError) as exc:
-            issues.append(
-                PreflightIssue(
-                    node_id,
-                    "unreachable",
-                    str(exc),
-                    remediation=f"ssh {ssh_target} true",
-                )
-            )
-            continue
-        if completed.returncode != 0:
-            detail = (completed.stderr or completed.stdout).strip()[:500]
-            issues.append(
-                PreflightIssue(
-                    node_id,
-                    "unreachable",
-                    f"{peer_python} could not run on this peer: {detail}",
-                    remediation=f'ssh {ssh_target} "{peer_python} -V"',
-                )
-            )
-            continue
-        try:
-            # A login banner or an MOTD lands ahead of the payload.
-            report = json.loads(completed.stdout.strip().splitlines()[-1])
-            if not isinstance(report, dict):
-                raise ValueError("import report is not an object")
-        except (ValueError, IndexError):
-            issues.append(
-                PreflightIssue(
-                    node_id,
-                    "unreachable",
-                    "peer did not return an import report",
-                    remediation=f"ssh {ssh_target} true",
-                )
-            )
-            continue
+    remote_peers = [
+        (node_id, ssh_target)
+        for node_id, ssh_target in hosts.items()
+        if ssh_target not in _LOCAL_SSH_TARGETS
+    ]
+    if not remote_peers:
+        return ()
 
-        missing = [
-            by_module[module]
-            for module in report.get("missing", ())
-            if module in by_module
-        ]
-        if not missing:
-            continue
-        # The peer reports the interpreter it actually ran under, so the fix
-        # names that one rather than the path we hoped it would be.
-        peer_python = report.get("python") or peer_python
-        issues.append(
-            PreflightIssue(
-                node_id,
-                "import_missing",
-                f"{peer_python} cannot import "
-                + "; ".join(
-                    f"{requirement.module} ({requirement.reason})"
-                    for requirement in missing
-                ),
-                remediation=_install_command(
-                    ssh_target,
-                    python_executable=peer_python,
-                    distributions=[requirement.distribution for requirement in missing],
-                    uv=report.get("uv"),
-                    pip=report.get("pip"),
-                ),
-            )
+    def _check(item: tuple[str, str]) -> PreflightIssue | None:
+        node_id, ssh_target = item
+        peer_python = (python_by_node or {}).get(node_id) or python_executable
+        return _probe_peer_imports(
+            node_id,
+            ssh_target,
+            by_module=by_module,
+            peer_python=peer_python,
+            runner=runner,
+            timeout=timeout,
         )
-    return tuple(issues)
+
+    if len(remote_peers) == 1:
+        issue = _check(remote_peers[0])
+        return (issue,) if issue is not None else ()
+
+    workers = min(_MAX_IMPORT_PROBE_WORKERS, len(remote_peers))
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = [executor.submit(_check, item) for item in remote_peers]
+        results = [future.result() for future in futures]
+    return tuple(issue for issue in results if issue is not None)

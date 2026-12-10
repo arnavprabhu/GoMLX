@@ -60,7 +60,11 @@ def pytorch_version() -> str | None:
 
 
 def transformers_engine_problem(
-    engine_type: str, enabled: bool, model_path: str
+    engine_type: str,
+    enabled: bool,
+    model_path: str,
+    *,
+    parsed_config: dict | None = None,
 ) -> str:
     """Why the Transformers engine cannot serve the model of ``engine_type`` at
     ``model_path``.
@@ -75,7 +79,11 @@ def transformers_engine_problem(
     path = Path(model_path)
     if not any(path.glob("*.safetensors")) and not any(path.glob("pytorch_model*.bin")):
         return "The Transformers engine needs safetensors or PyTorch weight files"
-    config = json.loads((path / "config.json").read_text())
+    config = (
+        parsed_config
+        if parsed_config is not None
+        else json.loads((path / "config.json").read_text())
+    )
     quantization = config.get("quantization_config") or config.get("quantization")
     if quantization and "quant_method" not in quantization:
         return (
@@ -96,10 +104,16 @@ def transformers_engine_problem(
     return ""
 
 
-def transformers_engine_note(model_path: str) -> str:
+def transformers_engine_note(
+    model_path: str, *, parsed_config: dict | None = None
+) -> str:
     """A caveat to show next to the Transformers engine for the model at
     ``model_path``; empty when there is none."""
-    config = json.loads((Path(model_path) / "config.json").read_text())
+    config = (
+        parsed_config
+        if parsed_config is not None
+        else json.loads((Path(model_path) / "config.json").read_text())
+    )
     if "minimax" in _config_model_types(config):
         return (
             "Transformers serves this model, but continuing a cached prompt runs "
