@@ -121,6 +121,7 @@ _REQUIRES_SYM_KERNELS = pytest.mark.skipif(
     reason="GoMLX symmetric block-integer native kernels unavailable",
 )
 
+
 @_REQUIRES_SYM_KERNELS
 @settings(max_examples=8)
 @given(
