@@ -185,8 +185,8 @@ def test_tune_sets_matching_socket_options() -> None:
         host_wire.tune(client)
         helper_wire.tune(server)
 
-        assert client.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY) == 1
-        assert server.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY) == 1
+        assert client.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY) != 0
+        assert server.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY) != 0
         assert client.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE) != 0
         assert server.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE) != 0
         assert client.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF) == (
