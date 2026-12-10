@@ -1,4 +1,3 @@
-from typing import List
 
 import mlx.core as mx
 from mlx.utils import tree_map
@@ -28,7 +27,7 @@ class QuantizedKVCache(_UpstreamQuantizedKVCache):
     def update_and_fetch(self, keys, values):
         if not self.geometric_growth:
             return super().update_and_fetch(keys, values)
-        B, n_kv_heads, num_steps, k_head_dim = keys.shape
+        batch, n_kv_heads, num_steps, k_head_dim = keys.shape
         v_head_dim = values.shape[-1]
         prev = self.offset
 
@@ -39,7 +38,7 @@ class QuantizedKVCache(_UpstreamQuantizedKVCache):
             capacity = ((needed + self.step - 1) // self.step) * self.step
             if old_capacity and self._geometric_capacity_managed:
                 capacity = max(capacity, 2 * old_capacity)
-            shape = (B, n_kv_heads, capacity)
+            shape = (batch, n_kv_heads, capacity)
 
             def init_quant(dim):
                 return (
@@ -89,15 +88,15 @@ class KVCache(_UpstreamKVCache):
             return super().update_and_fetch(keys, values)
         prev = self.offset
         if self.keys is None or (prev + keys.shape[2]) > self.keys.shape[2]:
-            B, n_kv_heads, _, k_head_dim = keys.shape
+            batch, n_kv_heads, _, k_head_dim = keys.shape
             v_head_dim = values.shape[3]
             old_capacity = 0 if self.keys is None else self.keys.shape[2]
             needed = prev + keys.shape[2]
             capacity = ((needed + self.step - 1) // self.step) * self.step
             if old_capacity and self._geometric_capacity_managed:
                 capacity = max(capacity, 2 * old_capacity)
-            new_k = mx.zeros((B, n_kv_heads, capacity, k_head_dim), keys.dtype)
-            new_v = mx.zeros((B, n_kv_heads, capacity, v_head_dim), values.dtype)
+            new_k = mx.zeros((batch, n_kv_heads, capacity, k_head_dim), keys.dtype)
+            new_v = mx.zeros((batch, n_kv_heads, capacity, v_head_dim), values.dtype)
             if self.keys is not None:
                 new_k[..., :prev, :] = self.keys[..., :prev, :]
                 new_v[..., :prev, :] = self.values[..., :prev, :]
@@ -126,14 +125,14 @@ class KVCache(_UpstreamKVCache):
         return quant_cache
 
     @classmethod
-    def merge(_, caches):
+    def merge(cls, caches):
         return BatchKVCache.merge(caches)
 
 
 class BatchKVCache(_BaseCache):
     step = 256
 
-    def __init__(self, left_padding: List[int]):
+    def __init__(self, left_padding: list[int]):
         self.keys = None
         self.values = None
         self.left_padding = mx.array(left_padding)
@@ -144,11 +143,11 @@ class BatchKVCache(_BaseCache):
     def update_and_fetch(self, keys, values):
         prev = self._idx
         if self.keys is None or (prev + keys.shape[2]) > self.keys.shape[2]:
-            B, n_kv_heads, _, k_head_dim = keys.shape
+            batch, n_kv_heads, _, k_head_dim = keys.shape
             v_head_dim = values.shape[3]
             n_steps = (self.step + keys.shape[2] - 1) // self.step
-            k_shape = (B, n_kv_heads, n_steps * self.step, k_head_dim)
-            v_shape = (B, n_kv_heads, n_steps * self.step, v_head_dim)
+            k_shape = (batch, n_kv_heads, n_steps * self.step, k_head_dim)
+            v_shape = (batch, n_kv_heads, n_steps * self.step, v_head_dim)
             new_k = mx.zeros(k_shape, keys.dtype)
             new_v = mx.zeros(v_shape, values.dtype)
             if self.keys is not None:
@@ -210,9 +209,9 @@ class BatchKVCache(_BaseCache):
         self.offset -= n
         return n
 
-    def make_mask(self, N: int, return_array: bool = False, **kwargs):
+    def make_mask(self, n: int, return_array: bool = False, **kwargs):
         return create_causal_mask(
-            N, offset=self._idx, left_padding=self.left_padding, **kwargs
+            n, offset=self._idx, left_padding=self.left_padding, **kwargs
         )
 
     def filter(self, batch_indices):
@@ -239,21 +238,21 @@ class BatchKVCache(_BaseCache):
             return
 
         max_idx = max(self._idx, other._idx)
-        L1 = L2 = 0
+        len1 = len2 = 0
         if self.keys is not None:
-            B, H, L1, D = self.keys.shape
-            M = self.values.shape[3]
+            _batch, heads, len1, k_dim = self.keys.shape
+            v_dim = self.values.shape[3]
         if other.keys is not None:
-            B, H, L2, D = other.keys.shape
-            M = other.values.shape[3]
-        max_size = max(L1, L2)
+            _batch, heads, len2, k_dim = other.keys.shape
+            v_dim = other.values.shape[3]
+        max_size = max(len1, len2)
 
         def pad(c):
             k, v = c.keys, c.values
             if k is None:
-                Bc = c.offset.shape[0]
-                k = mx.array([]).reshape(Bc, H, 0, D)
-                v = mx.array([]).reshape(Bc, H, 0, M)
+                batch_c = c.offset.shape[0]
+                k = mx.array([]).reshape(batch_c, heads, 0, k_dim)
+                v = mx.array([]).reshape(batch_c, heads, 0, v_dim)
             left = max_idx - c._idx
             right = max_size - k.shape[2] - left
             if right < 0:
@@ -289,14 +288,14 @@ class BatchKVCache(_BaseCache):
             return BatchKVCache([0] * len(caches))
 
         padding = [max_length - length for length in lengths]
-        B = len(caches)
-        H = max(c.keys.shape[1] for c in caches if c.keys is not None)
-        Dk = max(c.keys.shape[3] for c in caches if c.keys is not None)
-        Dv = max(c.values.shape[3] for c in caches if c.values is not None)
+        batch = len(caches)
+        heads = max(c.keys.shape[1] for c in caches if c.keys is not None)
+        dk = max(c.keys.shape[3] for c in caches if c.keys is not None)
+        dv = max(c.values.shape[3] for c in caches if c.values is not None)
         dt = next(iter(c.keys.dtype for c in caches if c.keys is not None))
 
-        keys = mx.zeros((B, H, max_length, Dk), dtype=dt)
-        values = mx.zeros((B, H, max_length, Dv), dtype=dt)
+        keys = mx.zeros((batch, heads, max_length, dk), dtype=dt)
+        values = mx.zeros((batch, heads, max_length, dv), dtype=dt)
         for i, (p, c) in enumerate(zip(padding, caches)):
             if c.keys is None:
                 continue

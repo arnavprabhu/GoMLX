@@ -30,8 +30,6 @@ import mlx.nn as nn
 from mlx.utils import tree_flatten, tree_unflatten
 
 from .model_settings import is_qwen4_exp_model_type
-from .oqh import runtime as oqh_runtime
-from .patches.inkling2.model import Inkling2Attention
 
 CONFIG_FILE = "adapter_config.json"
 PEFT_WEIGHTS = "adapter_model.safetensors"
@@ -488,11 +486,14 @@ def apply_adapter(model: nn.Module, path: str | Path) -> int:
             attn = getattr(parent, "attn", None)
             segment = name[len("self_attn.") : -len(".linear")]
             if (
-                isinstance(attn, Inkling2Attention)
+                attn is not None
                 and spec.format == "peft"
                 and segment in ("q_proj", "k_proj", "v_proj", "o_proj")
             ):
-                inkling = attn
+                from .patches.inkling2.model import Inkling2Attention
+
+                if isinstance(attn, Inkling2Attention):
+                    inkling = attn
         sidecar = inkling is not None and segment != "o_proj"
         target = "attn.o_proj" if inkling is not None else name
         if sidecar:
@@ -553,6 +554,8 @@ def apply_adapter(model: nn.Module, path: str | Path) -> int:
             object.__setattr__(wrapped, "_omlx_lora_signature", signature)
         layer.update_modules(tree_unflatten([(name, wrapped)]))
     # oQh fused MLPs and GoMLX SymBlock fused norms read unwrapped projections.
+    from .oqh import runtime as oqh_runtime
+
     oqh_runtime.release_wrapped(model)
     from . import sym_block_int
 
