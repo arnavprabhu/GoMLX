@@ -9,6 +9,7 @@ Note: Configuration validation tests are in test_config.py.
 import argparse
 import json
 import os
+import signal
 import socket
 import ssl
 import subprocess
@@ -182,6 +183,327 @@ class TestLifecycleCommand:
 
         assert cli.lifecycle_command(self._args("start")) == 0
         run_brew.assert_called_once_with("start")
+
+    def test_pip_start_spawns_daemon_writes_pid_and_waits_for_health(
+        self, monkeypatch, tmp_path, capsys
+    ):
+        """Source/pip start spawns detached omlx serve, writes PID, and polls /health."""
+        import omlx.cli_models as cli_models
+        import omlx.settings as settings
+        import omlx.utils.install as install
+        from omlx import cli
+
+        monkeypatch.setattr(install, "is_app_bundle", lambda: False)
+        monkeypatch.setattr(install, "is_homebrew", lambda: False)
+        monkeypatch.setattr(settings, "resolve_default_base_path", lambda: tmp_path)
+        monkeypatch.setattr(
+            cli_models,
+            "resolve_connection",
+            lambda _args: ("http://127.0.0.1:8123", ""),
+        )
+        proc = MagicMock()
+        proc.pid = 42424
+        proc.poll.return_value = None
+        popen = MagicMock(return_value=proc)
+        monkeypatch.setattr(cli.subprocess, "Popen", popen)
+        health = MagicMock(side_effect=[False, True])
+        monkeypatch.setattr(cli, "_check_daemon_health", health)
+        monkeypatch.setattr(cli.time, "sleep", lambda _s: None)
+
+        assert cli.lifecycle_command(self._args("start", timeout=5.0)) == 0
+
+        popen.assert_called_once()
+        assert popen.call_args.args[0] == [sys.executable, "-m", "omlx.cli", "serve"]
+        assert popen.call_args.kwargs["start_new_session"] is True
+        assert popen.call_args.kwargs["stdin"] == subprocess.DEVNULL
+        assert popen.call_args.kwargs["stderr"] == subprocess.STDOUT
+        assert (tmp_path / "server.pid").read_text(encoding="utf-8").strip() == "42424"
+        assert health.call_count == 2
+        health.assert_called_with("http://127.0.0.1:8123")
+        out = capsys.readouterr().out
+        assert "8123" in out
+        assert str(tmp_path / "logs" / "server.log") in out
+
+    def test_pip_start_no_wait_skips_health_poll(self, monkeypatch, tmp_path, capsys):
+        """`omlx start --no-wait` records the PID and returns without polling /health."""
+        import omlx.cli_models as cli_models
+        import omlx.settings as settings
+        import omlx.utils.install as install
+        from omlx import cli
+
+        monkeypatch.setattr(install, "is_app_bundle", lambda: False)
+        monkeypatch.setattr(install, "is_homebrew", lambda: False)
+        monkeypatch.setattr(settings, "resolve_default_base_path", lambda: tmp_path)
+        monkeypatch.setattr(
+            cli_models,
+            "resolve_connection",
+            lambda _args: ("http://127.0.0.1:8000", ""),
+        )
+        proc = MagicMock()
+        proc.pid = 51515
+        monkeypatch.setattr(cli.subprocess, "Popen", MagicMock(return_value=proc))
+        health = MagicMock()
+        monkeypatch.setattr(cli, "_check_daemon_health", health)
+
+        assert cli.lifecycle_command(self._args("start", no_wait=True)) == 0
+
+        health.assert_not_called()
+        assert (tmp_path / "server.pid").read_text(encoding="utf-8").strip() == "51515"
+        out = capsys.readouterr().out
+        assert "8000" in out
+        assert str(tmp_path / "logs" / "server.log") in out
+
+    def test_pip_start_already_running_does_not_spawn(
+        self, monkeypatch, tmp_path, capsys
+    ):
+        """`omlx start` does not spawn a second server when an omlx PID is alive."""
+        import omlx.cli_models as cli_models
+        import omlx.settings as settings
+        import omlx.utils.install as install
+        from omlx import cli
+
+        (tmp_path / "server.pid").write_text("9001\n", encoding="utf-8")
+        monkeypatch.setattr(install, "is_app_bundle", lambda: False)
+        monkeypatch.setattr(install, "is_homebrew", lambda: False)
+        monkeypatch.setattr(settings, "resolve_default_base_path", lambda: tmp_path)
+        monkeypatch.setattr(
+            cli_models,
+            "resolve_connection",
+            lambda _args: ("http://127.0.0.1:8000", ""),
+        )
+        monkeypatch.setattr(cli, "_is_omlx_process", lambda pid: pid == 9001)
+        popen = MagicMock()
+        monkeypatch.setattr(cli.subprocess, "Popen", popen)
+
+        assert cli.lifecycle_command(self._args("start")) == 0
+
+        popen.assert_not_called()
+        out = capsys.readouterr().out
+        assert "already running" in out
+        assert "9001" in out
+        assert str(tmp_path / "logs" / "server.log") in out
+
+    def test_pip_start_replaces_stale_pid_file(self, monkeypatch, tmp_path):
+        """`omlx start` cleans up a stale PID file before launching a new daemon."""
+        import omlx.cli_models as cli_models
+        import omlx.settings as settings
+        import omlx.utils.install as install
+        from omlx import cli
+
+        (tmp_path / "server.pid").write_text("99999\n", encoding="utf-8")
+        monkeypatch.setattr(install, "is_app_bundle", lambda: False)
+        monkeypatch.setattr(install, "is_homebrew", lambda: False)
+        monkeypatch.setattr(settings, "resolve_default_base_path", lambda: tmp_path)
+        monkeypatch.setattr(
+            cli_models,
+            "resolve_connection",
+            lambda _args: ("http://127.0.0.1:8000", ""),
+        )
+        monkeypatch.setattr(cli, "_is_omlx_process", lambda _pid: False)
+        proc = MagicMock()
+        proc.pid = 77777
+        proc.poll.return_value = None
+        monkeypatch.setattr(cli.subprocess, "Popen", MagicMock(return_value=proc))
+        monkeypatch.setattr(cli, "_check_daemon_health", lambda _url: True)
+
+        assert cli.lifecycle_command(self._args("start")) == 0
+        assert (tmp_path / "server.pid").read_text(encoding="utf-8").strip() == "77777"
+
+    def test_pip_start_early_exit_removes_pid_file_and_prints_log_path(
+        self, monkeypatch, tmp_path, capsys
+    ):
+        """If the daemon exits during health polling, remove PID file and fail."""
+        import omlx.cli_models as cli_models
+        import omlx.settings as settings
+        import omlx.utils.install as install
+        from omlx import cli
+
+        monkeypatch.setattr(install, "is_app_bundle", lambda: False)
+        monkeypatch.setattr(install, "is_homebrew", lambda: False)
+        monkeypatch.setattr(settings, "resolve_default_base_path", lambda: tmp_path)
+        monkeypatch.setattr(
+            cli_models,
+            "resolve_connection",
+            lambda _args: ("http://127.0.0.1:8000", ""),
+        )
+        proc = MagicMock()
+        proc.pid = 33333
+        proc.poll.return_value = 2
+        monkeypatch.setattr(cli.subprocess, "Popen", MagicMock(return_value=proc))
+
+        assert cli.lifecycle_command(self._args("start", timeout=2.0)) == 1
+        assert not (tmp_path / "server.pid").exists()
+        out = capsys.readouterr().out
+        assert "exited early" in out
+        assert str(tmp_path / "logs" / "server.log") in out
+
+    def test_pip_start_timeout_prints_log_path_and_fails(
+        self, monkeypatch, tmp_path, capsys
+    ):
+        """Startup timeout returns exit code 1 and points the user to server.log."""
+        import omlx.cli_models as cli_models
+        import omlx.settings as settings
+        import omlx.utils.install as install
+        from omlx import cli
+
+        monkeypatch.setattr(install, "is_app_bundle", lambda: False)
+        monkeypatch.setattr(install, "is_homebrew", lambda: False)
+        monkeypatch.setattr(settings, "resolve_default_base_path", lambda: tmp_path)
+        monkeypatch.setattr(
+            cli_models,
+            "resolve_connection",
+            lambda _args: ("http://127.0.0.1:8000", ""),
+        )
+        proc = MagicMock()
+        proc.pid = 44444
+        proc.poll.return_value = None
+        monkeypatch.setattr(cli.subprocess, "Popen", MagicMock(return_value=proc))
+        monkeypatch.setattr(cli, "_check_daemon_health", lambda _url: False)
+        now = iter([0.0, 0.5, 2.0])
+        monkeypatch.setattr(cli.time, "monotonic", lambda: next(now))
+        monkeypatch.setattr(cli.time, "sleep", lambda _s: None)
+
+        assert cli.lifecycle_command(self._args("start", timeout=1.0)) == 1
+        assert (tmp_path / "server.pid").exists()
+        out = capsys.readouterr().out
+        assert "did not become ready" in out
+        assert str(tmp_path / "logs" / "server.log") in out
+
+    def test_pip_stop_sends_sigterm_and_removes_pid_file(
+        self, monkeypatch, tmp_path, capsys
+    ):
+        """`omlx stop` verifies the PID, sends SIGTERM, and removes server.pid."""
+        import omlx.settings as settings
+        import omlx.utils.install as install
+        from omlx import cli
+
+        (tmp_path / "server.pid").write_text("12345\n", encoding="utf-8")
+        monkeypatch.setattr(install, "is_app_bundle", lambda: False)
+        monkeypatch.setattr(install, "is_homebrew", lambda: False)
+        monkeypatch.setattr(settings, "resolve_default_base_path", lambda: tmp_path)
+        alive = iter([True, False])
+        monkeypatch.setattr(cli, "_is_omlx_process", lambda _pid: next(alive))
+        kill_mock = MagicMock()
+        monkeypatch.setattr(cli.os, "kill", kill_mock)
+
+        assert cli.lifecycle_command(self._args("stop")) == 0
+        kill_mock.assert_called_once_with(12345, signal.SIGTERM)
+        assert not (tmp_path / "server.pid").exists()
+        assert capsys.readouterr().out.strip() == "oMLX stopped"
+
+    def test_pip_stop_escalates_to_sigkill_after_graceful_timeout(
+        self, monkeypatch, tmp_path, capsys
+    ):
+        """`omlx stop` sends SIGKILL if the process ignores SIGTERM past shutdown timeout."""
+        import omlx.settings as settings
+        import omlx.utils.install as install
+        from omlx import cli
+
+        (tmp_path / "server.pid").write_text("23456\n", encoding="utf-8")
+        monkeypatch.setattr(install, "is_app_bundle", lambda: False)
+        monkeypatch.setattr(install, "is_homebrew", lambda: False)
+        monkeypatch.setattr(settings, "resolve_default_base_path", lambda: tmp_path)
+        monkeypatch.setattr(cli, "_is_omlx_process", lambda _pid: True)
+        kill_mock = MagicMock()
+        monkeypatch.setattr(cli.os, "kill", kill_mock)
+        now = iter([0.0, 2.0, float(settings.GRACEFUL_SHUTDOWN_TIMEOUT_S) + 2.0])
+        monkeypatch.setattr(cli.time, "monotonic", lambda: next(now))
+        monkeypatch.setattr(cli.time, "sleep", lambda _s: None)
+
+        assert cli.lifecycle_command(self._args("stop")) == 0
+        assert [c.args for c in kill_mock.call_args_list] == [
+            (23456, signal.SIGTERM),
+            (23456, signal.SIGKILL),
+        ]
+        assert not (tmp_path / "server.pid").exists()
+        assert capsys.readouterr().out.strip() == "oMLX stopped"
+
+    def test_pip_stop_removes_stale_pid_without_signaling(
+        self, monkeypatch, tmp_path, capsys
+    ):
+        """`omlx stop` must never signal a stale or reused non-omlx PID."""
+        import omlx.settings as settings
+        import omlx.utils.install as install
+        from omlx import cli
+
+        (tmp_path / "server.pid").write_text("54321\n", encoding="utf-8")
+        monkeypatch.setattr(install, "is_app_bundle", lambda: False)
+        monkeypatch.setattr(install, "is_homebrew", lambda: False)
+        monkeypatch.setattr(settings, "resolve_default_base_path", lambda: tmp_path)
+        monkeypatch.setattr(cli, "_is_omlx_process", lambda _pid: False)
+        kill_mock = MagicMock()
+        monkeypatch.setattr(cli.os, "kill", kill_mock)
+
+        assert cli.lifecycle_command(self._args("stop")) == 0
+        kill_mock.assert_not_called()
+        assert not (tmp_path / "server.pid").exists()
+        assert "stale PID" in capsys.readouterr().out
+
+    def test_pip_stop_without_pid_file_is_success(self, monkeypatch, tmp_path):
+        """`omlx stop` succeeds cleanly when no server.pid exists."""
+        import omlx.settings as settings
+        import omlx.utils.install as install
+        from omlx import cli
+
+        monkeypatch.setattr(install, "is_app_bundle", lambda: False)
+        monkeypatch.setattr(install, "is_homebrew", lambda: False)
+        monkeypatch.setattr(settings, "resolve_default_base_path", lambda: tmp_path)
+        kill_mock = MagicMock()
+        monkeypatch.setattr(cli.os, "kill", kill_mock)
+
+        assert cli.lifecycle_command(self._args("stop")) == 0
+        kill_mock.assert_not_called()
+
+    def test_pip_restart_stops_then_starts_with_same_flags(self, monkeypatch):
+        """`omlx restart` runs stop then start with the same timeout and no_wait."""
+        import omlx.utils.install as install
+        from omlx import cli
+
+        monkeypatch.setattr(install, "is_app_bundle", lambda: False)
+        monkeypatch.setattr(install, "is_homebrew", lambda: False)
+        calls: list[tuple[str, object]] = []
+
+        def fake_stop() -> int:
+            calls.append(("stop", None))
+            return 0
+
+        def fake_start(args, *, timeout: float, no_wait: bool) -> int:
+            calls.append(("start", (args.command, timeout, no_wait)))
+            return 0
+
+        monkeypatch.setattr(cli, "_daemon_stop", fake_stop)
+        monkeypatch.setattr(cli, "_daemon_start", fake_start)
+
+        assert (
+            cli.lifecycle_command(self._args("restart", timeout=15.0, no_wait=True))
+            == 0
+        )
+        assert calls == [("stop", None), ("start", ("restart", 15.0, True))]
+
+    @pytest.mark.parametrize(
+        ("ps_stdout", "expected"),
+        [
+            ("S omlx-server\n", True),
+            ("Ss /usr/bin/python3 -m omlx.cli serve\n", True),
+            ("S /usr/bin/python3 -m http.server 8000\n", False),
+            ("Z omlx-server\n", False),
+            ("", False),
+        ],
+    )
+    def test_is_omlx_process_verifies_cmdline_and_state(
+        self, monkeypatch, ps_stdout, expected
+    ):
+        """Process verification matches live omlx processes and rejects others/zombies."""
+        from omlx import cli
+
+        monkeypatch.setattr(cli.os, "kill", lambda _pid, _sig: None)
+        monkeypatch.setattr(
+            cli.subprocess,
+            "run",
+            lambda *_a, **_kw: SimpleNamespace(returncode=0, stdout=ps_stdout),
+        )
+
+        assert cli._is_omlx_process(12345) is expected
 
 
 class TestCLIEntryPoint:
@@ -1073,6 +1395,41 @@ class TestLaunchCommandFunction:
         requests_get.assert_not_called()
         integration.launch.assert_not_called()
         assert "not enabled" in capsys.readouterr().out
+
+    def test_launch_command_unreachable_server_suggests_start_or_serve(self, capsys):
+        """Unreachable server prompt suggests both `omlx start` and `omlx serve`."""
+        from omlx.cli import launch_command
+
+        integration = MagicMock()
+        integration.display_name = "OpenCode"
+        integration.is_installed.return_value = True
+
+        settings = MagicMock()
+        settings.server.host = "127.0.0.1"
+        settings.server.port = 8000
+        settings.tls.enabled = False
+
+        args = argparse.Namespace(
+            tool="opencode",
+            host=None,
+            port=None,
+            api_key=None,
+            model=None,
+            tools_profile="coding",
+        )
+
+        with (
+            patch("requests.get", side_effect=OSError("connection refused")),
+            patch("omlx.integrations.get_integration", return_value=integration),
+            patch("omlx.settings.GlobalSettings.load", return_value=settings),
+            pytest.raises(SystemExit) as exc,
+        ):
+            launch_command(args)
+
+        assert exc.value.code == 1
+        out = capsys.readouterr().out
+        assert "omlx start" in out
+        assert "omlx serve" in out
 
 
 class TestLaunchArgvParsing:

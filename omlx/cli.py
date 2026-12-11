@@ -21,8 +21,14 @@ import errno
 import faulthandler
 import math
 import os
+import signal
 import socket
+import subprocess
 import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 from ._version import __version__
@@ -636,7 +642,7 @@ def launch_command(args, extra_args: list[str] | None = None):
         resp.raise_for_status()
     except Exception:
         print(f"oMLX server is not running at {base_url}")
-        print("Start the server first: omlx start")
+        print("Start the server with `omlx start` or `omlx serve` and try again.")
         sys.exit(1)
     try:
         default_model = _optional_str(resp.json().get("default_model")) or ""
@@ -898,6 +904,191 @@ def _run_brew_services(command: str) -> int:
     return result.returncode
 
 
+def _daemon_pid_path() -> Path:
+    from .settings import resolve_default_base_path
+
+    return resolve_default_base_path() / "server.pid"
+
+
+def _read_daemon_pid(pid_path: Path) -> int | None:
+    try:
+        raw = pid_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    try:
+        pid = int(raw)
+    except ValueError:
+        return None
+    return pid if pid > 0 else None
+
+
+def _remove_pid_file(pid_path: Path) -> None:
+    with contextlib.suppress(OSError):
+        pid_path.unlink(missing_ok=True)
+
+
+def _is_omlx_process(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    try:
+        result = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "state=,command="],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (subprocess.SubprocessError, OSError):
+        return False
+    if result.returncode != 0:
+        return False
+    line = result.stdout.strip()
+    if not line:
+        return False
+    parts = line.split(None, 1)
+    if len(parts) < 2:
+        return False
+    state, cmdline = parts
+    if state.startswith("Z"):
+        return False
+    return "omlx" in cmdline.lower()
+
+
+def _check_daemon_health(base_url: str, timeout: float = 2.0) -> bool:
+    url = f"{base_url.rstrip('/')}/health"
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            return 200 <= int(resp.status) < 300
+    except (urllib.error.URLError, OSError):
+        return False
+
+
+def _daemon_start(args: object, *, timeout: float, no_wait: bool) -> int:
+    from .cli_models import resolve_connection
+
+    pid_path = _daemon_pid_path()
+    log_path = pid_path.parent / "logs" / "server.log"
+    base_url, _ = resolve_connection(args)
+    parsed = urllib.parse.urlparse(base_url)
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+
+    if pid_path.exists():
+        existing_pid = _read_daemon_pid(pid_path)
+        if existing_pid is not None and _is_omlx_process(existing_pid):
+            print(f"oMLX server is already running (PID {existing_pid}) on port {port}")
+            print(f"Logs: {log_path}")
+            return 0
+        _remove_pid_file(pid_path)
+
+    pid_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with open(log_path, "ab") as log_file:
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "omlx.cli", "serve"],
+            stdin=subprocess.DEVNULL,
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            close_fds=True,
+        )
+
+    pid_path.write_text(f"{proc.pid}\n", encoding="utf-8")
+
+    if no_wait:
+        print(f"oMLX server starting on port {port} (PID {proc.pid})")
+        print(f"Logs: {log_path}")
+        return 0
+
+    deadline = time.monotonic() + timeout
+    while True:
+        rc = proc.poll()
+        if rc is not None:
+            _remove_pid_file(pid_path)
+            print(f"oMLX server exited early (code {rc}). Check logs: {log_path}")
+            return 1
+        if _check_daemon_health(base_url):
+            print(f"oMLX server running on port {port} (PID {proc.pid})")
+            print(f"Logs: {log_path}")
+            return 0
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(0.25, remaining))
+
+    rc = proc.poll()
+    if rc is not None:
+        _remove_pid_file(pid_path)
+        print(f"oMLX server exited early (code {rc}). Check logs: {log_path}")
+        return 1
+
+    print(
+        f"oMLX server did not become ready within {int(timeout)}s. "
+        f"Check logs: {log_path}"
+    )
+    return 1
+
+
+def _daemon_stop() -> int:
+    from .settings import GRACEFUL_SHUTDOWN_TIMEOUT_S
+
+    pid_path = _daemon_pid_path()
+    if not pid_path.exists():
+        print("oMLX server is not running")
+        return 0
+
+    pid = _read_daemon_pid(pid_path)
+    if pid is None or not _is_omlx_process(pid):
+        _remove_pid_file(pid_path)
+        print("oMLX server is not running (removed stale PID file)")
+        return 0
+
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        _remove_pid_file(pid_path)
+        print("oMLX stopped")
+        return 0
+    except PermissionError as exc:
+        print(f"Failed to stop oMLX server (PID {pid}): {exc}")
+        return 1
+
+    deadline = time.monotonic() + GRACEFUL_SHUTDOWN_TIMEOUT_S + 1.0
+    while True:
+        if not _is_omlx_process(pid):
+            _remove_pid_file(pid_path)
+            print("oMLX stopped")
+            return 0
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(0.2, remaining))
+
+    if _is_omlx_process(pid):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except PermissionError as exc:
+            print(f"Failed to kill oMLX server (PID {pid}): {exc}")
+            return 1
+
+    _remove_pid_file(pid_path)
+    print("oMLX stopped")
+    return 0
+
+
+def _daemon_restart(args: object, *, timeout: float, no_wait: bool) -> int:
+    stop_rc = _daemon_stop()
+    if stop_rc != 0:
+        return stop_rc
+    return _daemon_start(args, timeout=timeout, no_wait=no_wait)
+
+
 def lifecycle_command(args) -> int:
     """Run background lifecycle commands for the current installation."""
     from .utils.install import is_app_bundle, is_homebrew
@@ -947,10 +1138,11 @@ def lifecycle_command(args) -> int:
         return _run_brew_services(mapping[command])
 
     if command == "start":
-        print("Background start is available for the macOS app and Homebrew installs.")
-        print("For this install, run foreground server mode with: omlx serve")
-    else:
-        print("Background stop/restart requires the macOS app or Homebrew service.")
+        return _daemon_start(args, timeout=timeout, no_wait=no_wait)
+    if command == "stop":
+        return _daemon_stop()
+    if command == "restart":
+        return _daemon_restart(args, timeout=timeout, no_wait=no_wait)
     return 1
 
 
