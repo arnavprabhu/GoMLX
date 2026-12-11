@@ -1048,7 +1048,7 @@ class BlockAwarePrefixCache(CacheManager):
         """Return SSD block files to warm alongside the reusable prefix lookup."""
         if (
             self.paged_ssd_cache is None
-            or self.paged_ssd_cache.is_hot_cache_only is True
+            or getattr(self.paged_ssd_cache, "is_hot_cache_only", False) is True
             or not tokens
         ):
             return [], None
