@@ -1382,7 +1382,7 @@
                         <button @click="resetSort()" :disabled="isModelsSortDefault"
                                 class="px-3 py-2 text-xs font-medium text-neutral-500 hover:text-neutral-700 hover:bg-neutral-100 rounded-full transition-all flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap">
                             <i data-lucide="arrow-up-down" class="w-3.5 h-3.5"></i>
-                            <span x-text="window.t('settings.models.reset_sort')" :lang="window.tLang('settings.models.reset_sort') || null\"></span>
+                            <span x-text="window.t('settings.models.reset_sort')" :lang="window.tLang('settings.models.reset_sort') || null"></span>
                         </button>
                     </div>
 
@@ -1426,7 +1426,7 @@
                         <!-- Table Body -->
                         <div class="divide-y divide-neutral-100">
                             <div x-show="sortedModels.length === 0" class="px-6 py-10 text-center text-sm text-neutral-500"
-                                 x-text="window.t('settings.models.no_match')" :lang="window.tLang('settings.models.no_match') || null\"></div>
+                                 x-text="window.t('settings.models.no_match')" :lang="window.tLang('settings.models.no_match') || null"></div>
                             <template x-for="model in sortedModels" :key="model.id">
                                 <div class="hover:bg-neutral-50 transition-colors">
                                     <!-- Main Row -->
@@ -1473,12 +1473,12 @@
                                                   class="badge bg-amber-50 text-amber-700 border-amber-200"
                                                   @mouseenter="showTip($event.currentTarget, window.t('settings.models.table.helper_tooltip'))"
                                                   @mouseleave="hideTip()"
-                                                  x-text="window.t('settings.models.table.helper_badge')" :lang="window.tLang('settings.models.table.helper_badge') || null\"></span>
+                                                  x-text="window.t('settings.models.table.helper_badge')" :lang="window.tLang('settings.models.table.helper_badge') || null"></span>
                                             <span x-show="model.is_hidden" x-cloak
                                                   class="badge bg-neutral-100 text-neutral-500 border-neutral-200"
                                                   @mouseenter="showTip($event.currentTarget, window.t('settings.models.table.hidden_tooltip'))"
                                                   @mouseleave="hideTip()"
-                                                  x-text="window.t('settings.models.table.hidden_badge')" :lang="window.tLang('settings.models.table.hidden_badge') || null\"></span>
+                                                  x-text="window.t('settings.models.table.hidden_badge')" :lang="window.tLang('settings.models.table.hidden_badge') || null"></span>
                                             <button type="button" x-data="{ copied: false }"
                                                     @click.stop="copyToClipboard(apiModelName(model.id)); copied = true; setTimeout(() => copied = false, 2000)"
                                                     class="p-1 rounded-md transition-all flex-shrink-0"
@@ -1512,7 +1512,7 @@
                                                         <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
                                                         <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"></path>
                                                     </svg>
-                                                    <span x-text="window.t('settings.models.table.status_loading')" :lang="window.tLang('settings.models.table.status_loading') || null\"></span>
+                                                    <span x-text="window.t('settings.models.table.status_loading')" :lang="window.tLang('settings.models.table.status_loading') || null"></span>
                                                 </span>
                                             </template>
                                             <!-- Loaded state -->
@@ -1529,7 +1529,7 @@
                                             <template x-if="model.virtual && !model.is_loading && model.loaded">
                                                 <span class="badge gap-1 bg-neutral-900 text-white">
                                                     <span class="w-1.5 h-1.5 rounded-full bg-white"></span>
-                                                    <span x-text="window.t('settings.models.table.status_loaded')" :lang="window.tLang('settings.models.table.status_loaded') || null\"></span>
+                                                    <span x-text="window.t('settings.models.table.status_loaded')" :lang="window.tLang('settings.models.table.status_loaded') || null"></span>
                                                 </span>
                                             </template>
                                             <!-- Ready state -->

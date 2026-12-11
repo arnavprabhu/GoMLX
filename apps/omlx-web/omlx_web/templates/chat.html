@@ -1489,7 +1489,7 @@
         <div x-ref="chatList" class="flex-1 min-h-0 overflow-y-auto custom-scrollbar px-3">
             <div x-show="chatSearchQuery && filteredChatHistory().length === 0"
                 class="px-3 py-4 text-center text-xs" style="color: var(--text-tertiary);">
-                <span x-text="window.t('chat.no_chats_match')" :lang="window.tLang('chat.no_chats_match') || null\"></span>
+                <span x-text="window.t('chat.no_chats_match')" :lang="window.tLang('chat.no_chats_match') || null"></span>
                 "<span x-text="chatSearchQuery"></span>"
             </div>
             <template x-for="chat in filteredChatHistory()" :key="chat.id">
@@ -1783,7 +1783,7 @@
                                                         class="w-20 h-20 bg-surface-muted border border-dashed border-line-strong rounded-lg flex flex-col items-center justify-center text-fg-muted text-caption gap-0.5">
                                                         <i data-lucide="image" class="w-5 h-5"></i>
                                                         <span
-                                                            x-text="window.t('chat.image_not_available')" :lang="window.tLang('chat.image_not_available') || null\"></span>
+                                                            x-text="window.t('chat.image_not_available')" :lang="window.tLang('chat.image_not_available') || null"></span>
                                                     </div>
                                                 </template>
                                             </div>
@@ -2016,13 +2016,13 @@
                                                 class="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-left hover:bg-surface-muted"
                                                 style="color: var(--text-primary);">
                                                 <i data-lucide="sparkles" class="w-3.5 h-3.5"></i>
-                                                <span x-text="window.t('chat.regenerate_creative')" :lang="window.tLang('chat.regenerate_creative') || null\"></span>
+                                                <span x-text="window.t('chat.regenerate_creative')" :lang="window.tLang('chat.regenerate_creative') || null"></span>
                                             </button>
                                             <template x-if="availableModels.length > 1">
                                                 <div class="max-h-40 overflow-y-auto custom-scrollbar">
                                                     <div class="px-3 pt-1 pb-0.5 text-caption font-bold uppercase tracking-wider"
                                                         style="color: var(--text-tertiary);"
-                                                        x-text="window.t('chat.regenerate_with')" :lang="window.tLang('chat.regenerate_with') || null\"></div>
+                                                        x-text="window.t('chat.regenerate_with')" :lang="window.tLang('chat.regenerate_with') || null"></div>
                                                     <template x-for="m in availableModels" :key="m.id">
                                                         <button x-show="m.id !== currentModel"
                                                             @click="regenerateMessage(index, { model: m.id }); contextOpen = false"
@@ -2271,7 +2271,7 @@
                     style="color: var(--text-primary);"
                     :title="window.t('chat.jump_to_latest')">
                     <i data-lucide="arrow-down" class="w-3.5 h-3.5"></i>
-                    <span x-text="window.t('chat.jump_to_latest')" :lang="window.tLang('chat.jump_to_latest') || null\"></span>
+                    <span x-text="window.t('chat.jump_to_latest')" :lang="window.tLang('chat.jump_to_latest') || null"></span>
                 </button>
             </div>
             <div class="max-w-4xl mx-auto">
@@ -2294,7 +2294,7 @@
                             class="mx-2 mt-2 px-2.5 py-1.5 rounded-lg text-xs flex items-center gap-1.5 border"
                             style="color: var(--text-secondary); background-color: var(--bg-tertiary); border-color: var(--border-faint);">
                             <i data-lucide="alert-triangle" class="w-3.5 h-3.5 flex-shrink-0" style="color: var(--text-tertiary);"></i>
-                            <span><span x-text="uploadImages.length"></span> <span x-text="window.t('chat.many_images_warning')" :lang="window.tLang('chat.many_images_warning') || null\"></span></span>
+                            <span><span x-text="uploadImages.length"></span> <span x-text="window.t('chat.many_images_warning')" :lang="window.tLang('chat.many_images_warning') || null"></span></span>
                         </div>
                     </div>
 
@@ -2662,7 +2662,7 @@
                 <!-- Placeholder when no token count exists yet (new chat, or cut off mid-prefill) -->
                 <div x-show="currentModel && contextTokensUsed() === 0 && !isCurrentChatStreaming()" x-cloak
                     class="mt-1.5 px-1 text-caption" style="color: var(--text-tertiary);"
-                    x-text="window.t('chat.context_pending')" :lang="window.tLang('chat.context_pending') || null\"></div>
+                    x-text="window.t('chat.context_pending')" :lang="window.tLang('chat.context_pending') || null"></div>
             </div>
         </div>
     </main>
@@ -2923,7 +2923,7 @@
                                 <div class="svg-allow-label">
                                     <i data-lucide="wand-sparkles" class="w-4 h-4 shrink-0" style="color: var(--text-tertiary);"></i>
                                     <span class="text-xs font-medium truncate" style="color: var(--text-primary);"
-                                        x-text="window.t('chat.allow_svg')" :lang="window.tLang('chat.allow_svg') || null\"></span>
+                                        x-text="window.t('chat.allow_svg')" :lang="window.tLang('chat.allow_svg') || null"></span>
                                 </div>
                                 <button type="button" role="switch" class="svg-allow-switch"
                                     :class="{ 'is-on': allowSvg }"
@@ -2933,7 +2933,7 @@
                                     <span class="svg-allow-switch-knob" aria-hidden="true"></span>
                                 </button>
                             </div>
-                            <p class="svg-allow-warning" x-text="window.t('chat.allow_svg_warning')" :lang="window.tLang('chat.allow_svg_warning') || null\"></p>
+                            <p class="svg-allow-warning" x-text="window.t('chat.allow_svg_warning')" :lang="window.tLang('chat.allow_svg_warning') || null"></p>
                         </div>
                     </div>
                 </div>
@@ -2946,7 +2946,7 @@
                         <div class="svg-allow-row">
                             <div class="svg-allow-label">
                                 <i data-lucide="arrow-down-to-line" class="w-4 h-4 shrink-0" style="color: var(--text-tertiary);"></i>
-                                <span class="text-xs font-medium truncate" style="color: var(--text-primary);" x-text="window.t('chat.show_jump_button')" :lang="window.tLang('chat.show_jump_button') || null\"></span>
+                                <span class="text-xs font-medium truncate" style="color: var(--text-primary);" x-text="window.t('chat.show_jump_button')" :lang="window.tLang('chat.show_jump_button') || null"></span>
                             </div>
                             <button type="button" role="switch" class="svg-allow-switch"
                                 :class="{ 'is-on': chatSettings.showScrollButton }"
@@ -2956,11 +2956,11 @@
                                 <span class="svg-allow-switch-knob" aria-hidden="true"></span>
                             </button>
                         </div>
-                        <p class="svg-allow-warning" x-text="window.t('chat.scroll_behavior_hint')" :lang="window.tLang('chat.scroll_behavior_hint') || null\"></p>
+                        <p class="svg-allow-warning" x-text="window.t('chat.scroll_behavior_hint')" :lang="window.tLang('chat.scroll_behavior_hint') || null"></p>
                         <div class="pt-3 border-t border-line space-y-1.5">
                             <div class="flex items-center justify-between gap-3">
                                 <label class="text-xs font-medium" style="color: var(--text-primary);"
-                                    for="max-tool-rounds" x-text="window.t('chat.max_tool_rounds')" :lang="window.tLang('chat.max_tool_rounds') || null\">{{ t_html('chat.max_tool_rounds') }}</label>
+                                    for="max-tool-rounds" x-text="window.t('chat.max_tool_rounds')" :lang="window.tLang('chat.max_tool_rounds') || null">{{ t_html('chat.max_tool_rounds') }}</label>
                                 <input id="max-tool-rounds" type="number" min="1" max="100" step="1"
                                     x-model.number="chatSettings.maxToolRounds"
                                     @change="chatSettings.maxToolRounds = normalizeMaxToolRounds(chatSettings.maxToolRounds); saveChatSettings()"
@@ -2968,7 +2968,7 @@
                                     style="color: var(--text-primary);">
                             </div>
                             <p class="text-caption" style="color: var(--text-tertiary);"
-                                x-text="window.t('chat.max_tool_rounds_hint')" :lang="window.tLang('chat.max_tool_rounds_hint') || null\"></p>
+                                x-text="window.t('chat.max_tool_rounds_hint')" :lang="window.tLang('chat.max_tool_rounds_hint') || null"></p>
                         </div>
                     </div>
                 </div>

@@ -635,7 +635,7 @@
                             <div class="flex items-start justify-between gap-3">
                                 <div class="min-w-0">
                                     <span id="mms-thinking-budget-label" class="text-sm font-medium text-neutral-700">{{ t_html('modal.model_settings.thinking_budget') }}</span>
-                                    <p class="text-xs text-neutral-500 mt-0.5" x-text="window.t('modal.model_settings.thinking_budget_hint')" :lang="window.tLang('modal.model_settings.thinking_budget_hint') || null\"></p>
+                                    <p class="text-xs text-neutral-500 mt-0.5" x-text="window.t('modal.model_settings.thinking_budget_hint')" :lang="window.tLang('modal.model_settings.thinking_budget_hint') || null"></p>
                                 </div>
                                 {{ ui.switch("modelSettings.enableThinkingBudget", "modelSettings.enableThinkingBudget = !modelSettings.enableThinkingBudget; if (!modelSettings.enableThinkingBudget) modelSettings.thinking_budget_tokens = null;", aria_labelledby="mms-thinking-budget-label", extra_cls="flex-shrink-0 mt-0.5") }}
                             </div>

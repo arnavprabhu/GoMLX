@@ -65,7 +65,7 @@
                                 <button @click="resetManagerSort()" :disabled="isManagerSortDefault"
                                         class="px-3 py-2 text-xs font-medium text-neutral-500 hover:text-neutral-700 hover:bg-neutral-100 rounded-full transition-all flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap">
                                     <i data-lucide="arrow-up-down" class="w-3.5 h-3.5"></i>
-                                    <span x-text="window.t('models.manager.reset_sort')" :lang="window.tLang('models.manager.reset_sort') || null\"></span>
+                                    <span x-text="window.t('models.manager.reset_sort')" :lang="window.tLang('models.manager.reset_sort') || null"></span>
                                 </button>
                             </div>
 
@@ -91,7 +91,7 @@
                                 <!-- Table Body -->
                                 <div class="divide-y divide-neutral-100">
                                     <div x-show="sortedManagerModels.length === 0" class="px-6 py-10 text-center text-sm text-neutral-500"
-                                         x-text="window.t('models.manager.no_match')" :lang="window.tLang('models.manager.no_match') || null\"></div>
+                                         x-text="window.t('models.manager.no_match')" :lang="window.tLang('models.manager.no_match') || null"></div>
                                     <template x-for="model in sortedManagerModels" :key="model.name">
                                         <div class="hover:bg-neutral-50 transition-colors">
                                         <div class="flex items-center gap-4 px-4 sm:px-6 py-3">
@@ -122,7 +122,7 @@
                                                 <template x-if="model.source_type === 'hf_cache'">
                                                     <span class="badge bg-neutral-100 text-neutral-500 border-neutral-200 flex-shrink-0 whitespace-nowrap"
                                                           :title="window.t('models.manager.hf_cache_tooltip')"
-                                                          x-text="window.t('models.manager.hf_cache_badge')" :lang="window.tLang('models.manager.hf_cache_badge') || null\"></span>
+                                                          x-text="window.t('models.manager.hf_cache_badge')" :lang="window.tLang('models.manager.hf_cache_badge') || null"></span>
                                                 </template>
                                                 <template x-if="model.model_format === 'gguf'">
                                                     <span class="badge bg-neutral-100 text-neutral-500 border-neutral-200 flex-shrink-0 whitespace-nowrap"
@@ -146,7 +146,7 @@
                                                         class="flex-shrink-0"
                                                         :title="hfUpdateFor(model) ? window.t('models.manager.update_tooltip').replace('{files}', hfUpdateFor(model).files).replace('{size}', formatFileSize(hfUpdateFor(model).size)) : ''">
                                                     <span class="badge bg-amber-50 text-amber-700 border-amber-200 hover:bg-amber-100 transition-colors"
-                                                          x-text="window.t('models.manager.update_available')" :lang="window.tLang('models.manager.update_available') || null\"></span>
+                                                          x-text="window.t('models.manager.update_available')" :lang="window.tLang('models.manager.update_available') || null"></span>
                                                 </button>
                                             </div>
                                             <!-- Type -->
@@ -167,7 +167,7 @@
                                                             <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
                                                             <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"></path>
                                                         </svg>
-                                                        <span x-text="window.t('settings.models.table.status_loading')" :lang="window.tLang('settings.models.table.status_loading') || null\"></span>
+                                                        <span x-text="window.t('settings.models.table.status_loading')" :lang="window.tLang('settings.models.table.status_loading') || null"></span>
                                                     </span>
                                                 </template>
                                                 <template x-if="model.model_format !== 'lora' && !managerModelInfo(model.name)?.virtual && managerModelStatus(model.name) === 'loaded'">
@@ -184,7 +184,7 @@
                                                 <template x-if="model.model_format !== 'lora' && managerModelInfo(model.name)?.virtual && managerModelStatus(model.name) === 'loaded'">
                                                     <span class="badge gap-1 bg-neutral-900 text-white whitespace-nowrap">
                                                         <span class="w-1.5 h-1.5 rounded-full bg-white"></span>
-                                                        <span x-text="window.t('settings.models.table.status_loaded')" :lang="window.tLang('settings.models.table.status_loaded') || null\"></span>
+                                                        <span x-text="window.t('settings.models.table.status_loaded')" :lang="window.tLang('settings.models.table.status_loaded') || null"></span>
                                                     </span>
                                                 </template>
                                                 <template x-if="model.model_format !== 'lora' && !managerModelInfo(model.name)?.virtual && managerModelStatus(model.name) === 'unloaded'">
@@ -196,7 +196,7 @@
                                                                 : 'bg-white text-neutral-700 border-neutral-200'"
                                                             class="inline-flex items-center px-2.5 py-0.5 text-xs font-medium rounded-full gap-1.5 border transition-all whitespace-nowrap">
                                                         <span :class="hover ? 'bg-green-500' : 'bg-neutral-400'" class="w-1.5 h-1.5 rounded-full"></span>
-                                                        <span x-text="window.t('settings.models.table.status_load')" :lang="window.tLang('settings.models.table.status_load') || null\"></span>
+                                                        <span x-text="window.t('settings.models.table.status_load')" :lang="window.tLang('settings.models.table.status_load') || null"></span>
                                                     </button>
                                                 </template>
                                             </div>
@@ -557,27 +557,27 @@
                                                 {% macro memory_fit_badge(size_expr, guard='') %}
                                                 <span x-show="{{ guard }}getMemoryFitStatus({{ size_expr }}) === 'safe'" x-cloak
                                                       :title="getMemoryFitTooltip({{ size_expr }})"
-                                                      class="badge bg-white text-emerald-700 border-neutral-200 shrink-0 gap-1.5">
+                                                      {% if t_lang('models.browse.fits') %}lang="{{ t_lang('models.browse.fits') }}" {% endif %}class="badge bg-white text-emerald-700 border-neutral-200 shrink-0 gap-1.5">
                                                     <span class="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0"></span>
-                                                    {{ t_html('models.browse.fits') }}
+                                                    {{ t('models.browse.fits') }}
                                                 </span>
                                                 <span x-show="{{ guard }}getMemoryFitStatus({{ size_expr }}) === 'warning'" x-cloak
                                                       :title="getMemoryFitTooltip({{ size_expr }})"
-                                                      class="badge bg-amber-50 text-amber-700 border-amber-200 shrink-0">
-                                                    {{ t_html('models.browse.tight_fit') }}
+                                                      {% if t_lang('models.browse.tight_fit') %}lang="{{ t_lang('models.browse.tight_fit') }}" {% endif %}class="badge bg-amber-50 text-amber-700 border-amber-200 shrink-0">
+                                                    {{ t('models.browse.tight_fit') }}
                                                 </span>
                                                 <span x-show="{{ guard }}getMemoryFitStatus({{ size_expr }}) === 'danger'" x-cloak
                                                       :title="getMemoryFitTooltip({{ size_expr }})"
-                                                      class="badge bg-red-50 text-red-700 border-red-200 shrink-0">
-                                                    {{ t_html('models.browse.wont_fit') }}
+                                                      {% if t_lang('models.browse.wont_fit') %}lang="{{ t_lang('models.browse.wont_fit') }}" {% endif %}class="badge bg-red-50 text-red-700 border-red-200 shrink-0">
+                                                    {{ t('models.browse.wont_fit') }}
                                                 </span>
                                                 {% endmacro %}
                                                 {% macro hf_action_badges(pad='px-3 py-1.5') %}
                                                 {{ memory_fit_badge('model.size') }}
                                                 <span x-show="isModelDownloaded(model.repo_id)" x-cloak
-                                                      class="badge bg-green-50 text-green-700 border-green-200 shrink-0 gap-1">
+                                                      {% if t_lang('models.browse.downloaded') %}lang="{{ t_lang('models.browse.downloaded') }}" {% endif %}class="badge bg-green-50 text-green-700 border-green-200 shrink-0 gap-1">
                                                     <i data-lucide="check" class="w-3 h-3"></i>
-                                                    {{ t_html('models.browse.downloaded') }}
+                                                    {{ t('models.browse.downloaded') }}
                                                 </span>
                                                 <button @click="downloadRecommended(model.repo_id)"
                                                         x-show="!isModelDownloaded(model.repo_id)"
@@ -810,7 +810,7 @@
                             <!-- MS Unavailable Banner -->
                             <div x-show="!msAvailable" class="bg-amber-50 border border-amber-200 rounded-2xl p-6 mb-6 text-center">
                                 <i data-lucide="alert-triangle" class="w-8 h-8 text-amber-400 mx-auto mb-3"></i>
-                                <p class="text-sm text-amber-700" x-text="window.t('models.downloader.ms_unavailable')" :lang="window.tLang('models.downloader.ms_unavailable') || null\"></p>
+                                <p class="text-sm text-amber-700" x-text="window.t('models.downloader.ms_unavailable')" :lang="window.tLang('models.downloader.ms_unavailable') || null"></p>
                             </div>
 
                             <template x-if="msAvailable">
@@ -831,8 +831,8 @@
                                                 </div>
                                                 <div class="w-full sm:w-48">
                                                     <label for="models-ms-token" class="block text-xs font-medium text-neutral-500 uppercase tracking-wider mb-1.5">
-                                                        <span x-text="window.t('models.downloader.ms_token')" :lang="window.tLang('models.downloader.ms_token') || null\">{{ t_html('models.downloader.ms_token') }}</span>
-                                                        <span class="text-neutral-400 normal-case" x-text="window.t('models.downloader.ms_token_optional')" :lang="window.tLang('models.downloader.ms_token_optional') || null\">{{ t_html('models.downloader.ms_token_optional') }}</span>
+                                                        <span x-text="window.t('models.downloader.ms_token')" :lang="window.tLang('models.downloader.ms_token') || null">{{ t_html('models.downloader.ms_token') }}</span>
+                                                        <span class="text-neutral-400 normal-case" x-text="window.t('models.downloader.ms_token_optional')" :lang="window.tLang('models.downloader.ms_token_optional') || null">{{ t_html('models.downloader.ms_token_optional') }}</span>
                                                     </label>
                                                     <input id="models-ms-token" type="password" x-model="msToken"
                                                            @keydown.enter="startMSDownload()"
@@ -866,7 +866,7 @@
                                         <!-- No overflow-hidden on this card (the suggestion dropdown must escape it), so the header rounds its own top corners -->
                                         <div class="flex items-center gap-3 px-4 sm:px-6 py-4 bg-neutral-100 border-b border-neutral-200 rounded-t-2xl">
                                             <i data-lucide="search" class="w-4 h-4 text-neutral-500"></i>
-                                            <span class="text-xs font-bold uppercase tracking-wider text-neutral-600" x-text="window.t('models.search.ms_section_label')" :lang="window.tLang('models.search.ms_section_label') || null\"></span>
+                                            <span class="text-xs font-bold uppercase tracking-wider text-neutral-600" x-text="window.t('models.search.ms_section_label')" :lang="window.tLang('models.search.ms_section_label') || null"></span>
                                         </div>
                                         <div class="px-6 py-5">
                                             <div class="flex items-center gap-3">
@@ -1016,9 +1016,9 @@
                                                             <div class="flex items-center gap-2 shrink-0 ml-4">
                                                                 {{ memory_fit_badge('model.size') }}
                                                                 <span x-show="isModelDownloaded(model.repo_id)" x-cloak
-                                                                      class="badge bg-green-50 text-green-700 border-green-200 shrink-0 gap-1">
+                                                                      {% if t_lang('models.browse.downloaded') %}lang="{{ t_lang('models.browse.downloaded') }}" {% endif %}class="badge bg-green-50 text-green-700 border-green-200 shrink-0 gap-1">
                                                                     <i data-lucide="check" class="w-3 h-3"></i>
-                                                                    {{ t_html('models.browse.downloaded') }}
+                                                                    {{ t('models.browse.downloaded') }}
                                                                 </span>
                                                                 <button @click="downloadMsModel(model.repo_id)"
                                                                         x-show="!isModelDownloaded(model.repo_id)"
@@ -1617,16 +1617,16 @@
                     <div x-show="modelsTab === 'uploader'" x-cloak>
                         <!-- Header -->
                         <div class="mb-8">
-                            <p class="text-xs font-bold uppercase tracking-widest text-neutral-400 mb-2" x-text="window.t('models.uploader.section_label')" :lang="window.tLang('models.uploader.section_label') || null\"></p>
-                            <h2 class="text-2xl font-bold tracking-tight text-neutral-900" x-text="window.t('models.uploader.heading')" :lang="window.tLang('models.uploader.heading') || null\"></h2>
-                            <p class="text-sm text-neutral-500 mt-2" x-text="window.t('models.uploader.description')" :lang="window.tLang('models.uploader.description') || null\"></p>
+                            <p class="text-xs font-bold uppercase tracking-widest text-neutral-400 mb-2" x-text="window.t('models.uploader.section_label')" :lang="window.tLang('models.uploader.section_label') || null"></p>
+                            <h2 class="text-2xl font-bold tracking-tight text-neutral-900" x-text="window.t('models.uploader.heading')" :lang="window.tLang('models.uploader.heading') || null"></h2>
+                            <p class="text-sm text-neutral-500 mt-2" x-text="window.t('models.uploader.description')" :lang="window.tLang('models.uploader.description') || null"></p>
                         </div>
 
                         <!-- HF Credentials Card -->
                         <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden mb-6 p-6">
                             <h3 class="text-sm font-semibold text-neutral-900 mb-4 flex items-center gap-2">
                                 <i data-lucide="key" class="w-4 h-4 text-neutral-400"></i>
-                                <span x-text="window.t('models.uploader.hf_token_label')" :lang="window.tLang('models.uploader.hf_token_label') || null\"></span>
+                                <span x-text="window.t('models.uploader.hf_token_label')" :lang="window.tLang('models.uploader.hf_token_label') || null"></span>
                             </h3>
                             <p x-show="uploadTokenValidated" x-cloak class="flex items-center gap-2 text-sm text-green-700">
                                 <i data-lucide="check" class="w-4 h-4"></i>
@@ -1634,7 +1634,7 @@
                             </p>
                             <!-- Namespace selector (shown after validation) -->
                             <div x-show="uploadTokenValidated" x-cloak class="mt-4">
-                                <label for="models-upload-namespace" class="text-xs font-medium text-neutral-500 mb-1.5 block" x-text="window.t('models.uploader.namespace_label')" :lang="window.tLang('models.uploader.namespace_label') || null\">{{ t_html('models.uploader.namespace_label') }}</label>
+                                <label for="models-upload-namespace" class="text-xs font-medium text-neutral-500 mb-1.5 block" x-text="window.t('models.uploader.namespace_label')" :lang="window.tLang('models.uploader.namespace_label') || null">{{ t_html('models.uploader.namespace_label') }}</label>
                                 <select id="models-upload-namespace" x-model="uploadHfNamespace"
                                         class="w-full max-w-xs px-3 py-2 text-sm rounded-lg border border-neutral-200
                                                focus:border-neutral-400 focus:ring-1 focus:ring-neutral-400 outline-none
@@ -1649,7 +1649,7 @@
                             {% call ui.status_banner('uploadError', kind='alert', cls='mt-3 px-3 py-2 text-xs text-red-700 bg-red-50 rounded-lg border border-red-100', attrs='x-text="uploadError"') %}{% endcall %}
                             <button x-show="!uploadTokenValidated" x-cloak @click="setSettingsTab('global')"
                                     class="mt-2 text-xs font-medium text-neutral-600 underline hover:text-neutral-900"
-                                    x-text="window.t('models.uploader.open_settings')" :lang="window.tLang('models.uploader.open_settings') || null\"></button>
+                                    x-text="window.t('models.uploader.open_settings')" :lang="window.tLang('models.uploader.open_settings') || null"></button>
                             <!-- Success message -->
                             {% call ui.status_banner('uploadSuccess', kind='status', cls='mt-3 px-3 py-2 text-xs text-green-700 bg-green-50 rounded-lg border border-green-100', attrs='x-text="uploadSuccess"') %}{% endcall %}
                         </div>
@@ -1660,7 +1660,7 @@
                                 <div class="px-4 sm:px-6 py-4 border-b border-neutral-100 flex items-center justify-between">
                                     <h3 class="text-sm font-semibold text-neutral-900 flex items-center gap-2">
                                         <i data-lucide="package" class="w-4 h-4 text-neutral-400"></i>
-                                        <span x-text="window.t('models.uploader.oq_models_label')" :lang="window.tLang('models.uploader.oq_models_label') || null\"></span>
+                                        <span x-text="window.t('models.uploader.oq_models_label')" :lang="window.tLang('models.uploader.oq_models_label') || null"></span>
                                         <span class="text-xs font-normal text-neutral-400" x-text="'(' + uploadOqModels.length + ')'"></span>
                                     </h3>
                                     {{ ui.icon_button('rotate-cw', 'loadUploadOqModels()', aria_label=t('models.manager.refresh'), cls='px-3 py-1.5 text-xs font-medium text-neutral-500 hover:text-neutral-700 hover:bg-neutral-100 rounded-lg transition-all flex items-center gap-1.5', icon_cls='w-3.5 h-3.5') }}
@@ -1668,7 +1668,7 @@
                                 <!-- Empty state -->
                                 <div x-show="uploadOqModels.length === 0" class="px-6 py-12 text-center">
                                     <i data-lucide="package-x" class="w-8 h-8 text-neutral-300 mx-auto mb-3"></i>
-                                    <p class="text-sm text-neutral-500" x-text="window.t('models.uploader.no_oq_models')" :lang="window.tLang('models.uploader.no_oq_models') || null\"></p>
+                                    <p class="text-sm text-neutral-500" x-text="window.t('models.uploader.no_oq_models')" :lang="window.tLang('models.uploader.no_oq_models') || null"></p>
                                 </div>
                                 <!-- Model list -->
                                 <div x-show="uploadOqModels.length > 0">
@@ -1692,7 +1692,7 @@
                                 <div class="px-4 sm:px-6 py-4 border-b border-neutral-100">
                                     <h3 class="text-sm font-semibold text-neutral-900 flex items-center gap-2">
                                         <i data-lucide="list" class="w-4 h-4 text-neutral-400"></i>
-                                        <span x-text="window.t('models.uploader.queue_section')" :lang="window.tLang('models.uploader.queue_section') || null\"></span>
+                                        <span x-text="window.t('models.uploader.queue_section')" :lang="window.tLang('models.uploader.queue_section') || null"></span>
                                     </h3>
                                 </div>
                                 <template x-for="task in uploadTasks" :key="task.task_id">
@@ -1767,7 +1767,7 @@
                                 <div class="relative bg-white rounded-2xl shadow-2xl w-full max-w-md overflow-hidden" @click.stop>
                                     <!-- Modal header -->
                                     <div class="px-6 py-4 border-b border-neutral-100">
-                                        <h3 id="upload-modal-title" class="text-base font-semibold text-neutral-900" x-text="window.t('models.uploader.modal_title')" :lang="window.tLang('models.uploader.modal_title') || null\"></h3>
+                                        <h3 id="upload-modal-title" class="text-base font-semibold text-neutral-900" x-text="window.t('models.uploader.modal_title')" :lang="window.tLang('models.uploader.modal_title') || null"></h3>
                                     </div>
                                     <!-- Modal body -->
                                     <div class="px-6 py-5 space-y-4">
@@ -1778,7 +1778,7 @@
                                         </div>
                                         <!-- Repo name -->
                                         <div>
-                                            <label for="models-upload-repo-id" class="text-xs font-medium text-neutral-500 mb-1.5 block" x-text="window.t('models.uploader.modal_repo_label')" :lang="window.tLang('models.uploader.modal_repo_label') || null\">{{ t_html('models.uploader.modal_repo_label') }}</label>
+                                            <label for="models-upload-repo-id" class="text-xs font-medium text-neutral-500 mb-1.5 block" x-text="window.t('models.uploader.modal_repo_label')" :lang="window.tLang('models.uploader.modal_repo_label') || null">{{ t_html('models.uploader.modal_repo_label') }}</label>
                                             <input id="models-upload-repo-id" type="text" x-model="uploadModalRepoId"
                                                    class="w-full px-3 py-2 text-sm rounded-lg border border-neutral-200
                                                           focus:border-neutral-400 focus:ring-1 focus:ring-neutral-400 outline-none
@@ -1786,12 +1786,12 @@
                                         </div>
                                         <!-- README source -->
                                         <div>
-                                            <label for="models-upload-readme-source" class="text-xs font-medium text-neutral-500 mb-1.5 block" x-text="window.t('models.uploader.modal_readme_label')" :lang="window.tLang('models.uploader.modal_readme_label') || null\">{{ t_html('models.uploader.modal_readme_label') }}</label>
+                                            <label for="models-upload-readme-source" class="text-xs font-medium text-neutral-500 mb-1.5 block" x-text="window.t('models.uploader.modal_readme_label')" :lang="window.tLang('models.uploader.modal_readme_label') || null">{{ t_html('models.uploader.modal_readme_label') }}</label>
                                             <select id="models-upload-readme-source" x-model="uploadReadmeSource"
                                                     class="w-full px-3 py-2 text-sm rounded-lg border border-neutral-200
                                                            focus:border-neutral-400 focus:ring-1 focus:ring-neutral-400 outline-none
                                                            bg-neutral-50 transition-all">
-                                                <option value="" x-text="window.t('models.uploader.modal_readme_none')" :lang="window.tLang('models.uploader.modal_readme_none') || null\"></option>
+                                                <option value="" x-text="window.t('models.uploader.modal_readme_none')" :lang="window.tLang('models.uploader.modal_readme_none') || null"></option>
                                                 <template x-for="m in uploadAllModels.filter(m => m.has_readme)" :key="m.path">
                                                     <option :value="m.path" x-text="m.name"></option>
                                                 </template>
@@ -1801,15 +1801,15 @@
                                         <template x-if="uploadReadmeSource === ''">
                                             <div class="flex items-center justify-between">
                                                 <div>
-                                                    <label id="models-upload-redownload-label" for="models-upload-redownload" class="text-xs font-medium text-neutral-500" x-text="window.t('models.uploader.modal_redownload_label')" :lang="window.tLang('models.uploader.modal_redownload_label') || null\">{{ t_html('models.uploader.modal_redownload_label') }}</label>
-                                                    <p class="text-caption text-neutral-400 mt-0.5" x-text="window.t('models.uploader.modal_redownload_hint')" :lang="window.tLang('models.uploader.modal_redownload_hint') || null\"></p>
+                                                    <label id="models-upload-redownload-label" for="models-upload-redownload" class="text-xs font-medium text-neutral-500" x-text="window.t('models.uploader.modal_redownload_label')" :lang="window.tLang('models.uploader.modal_redownload_label') || null">{{ t_html('models.uploader.modal_redownload_label') }}</label>
+                                                    <p class="text-caption text-neutral-400 mt-0.5" x-text="window.t('models.uploader.modal_redownload_hint')" :lang="window.tLang('models.uploader.modal_redownload_hint') || null"></p>
                                                 </div>
                                                 {{ ui.switch('uploadRedownloadNotice', 'uploadRedownloadNotice = !uploadRedownloadNotice', extra_cls='flex-shrink-0 ml-3', id_attr='models-upload-redownload', aria_labelledby='models-upload-redownload-label') }}
                                             </div>
                                         </template>
                                         <!-- Private toggle -->
                                         <div class="flex items-center justify-between">
-                                            <label id="models-upload-private-label" for="models-upload-private" class="text-xs font-medium text-neutral-500" x-text="window.t('models.uploader.modal_private_label')" :lang="window.tLang('models.uploader.modal_private_label') || null\">{{ t_html('models.uploader.modal_private_label') }}</label>
+                                            <label id="models-upload-private-label" for="models-upload-private" class="text-xs font-medium text-neutral-500" x-text="window.t('models.uploader.modal_private_label')" :lang="window.tLang('models.uploader.modal_private_label') || null">{{ t_html('models.uploader.modal_private_label') }}</label>
                                             {{ ui.switch('uploadPrivate', 'uploadPrivate = !uploadPrivate', extra_cls='flex-shrink-0', id_attr='models-upload-private', aria_labelledby='models-upload-private-label') }}
                                         </div>
                                     </div>
@@ -1817,7 +1817,7 @@
                                     <div class="px-6 py-4 border-t border-neutral-100 flex items-center justify-end gap-2 bg-neutral-50">
                                         <button @click="uploadModalOpen = false"
                                                 class="px-4 py-2 text-xs font-medium text-neutral-600 hover:bg-neutral-100 rounded-full transition-all">
-                                            <span x-text="window.t('models.uploader.modal_cancel')" :lang="window.tLang('models.uploader.modal_cancel') || null\"></span>
+                                            <span x-text="window.t('models.uploader.modal_cancel')" :lang="window.tLang('models.uploader.modal_cancel') || null"></span>
                                         </button>
                                         <button @click="startUpload()"
                                                 :disabled="!uploadModalRepoId || uploadStarting"
@@ -1829,7 +1829,7 @@
                                             <template x-if="!uploadStarting">
                                                 <i data-lucide="cloud-upload" class="w-3.5 h-3.5"></i>
                                             </template>
-                                            <span x-text="window.t('models.uploader.modal_confirm')" :lang="window.tLang('models.uploader.modal_confirm') || null\"></span>
+                                            <span x-text="window.t('models.uploader.modal_confirm')" :lang="window.tLang('models.uploader.modal_confirm') || null"></span>
                                         </button>
                                     </div>
                                 </div>
@@ -2028,9 +2028,9 @@
                                             </span>
                                         </template>
                                         <span x-show="hfModelDetail.layout !== 'gguf' && isModelDownloaded(hfModelDetail.repo_id) && !hfShowsUpdate()" x-cloak
-                                              class="badge bg-green-50 text-green-700 border-green-200 shrink-0 gap-1">
+                                              {% if t_lang('models.browse.downloaded') %}lang="{{ t_lang('models.browse.downloaded') }}" {% endif %}class="badge bg-green-50 text-green-700 border-green-200 shrink-0 gap-1">
                                             <i data-lucide="check" class="w-3 h-3"></i>
-                                            {{ t_html('models.browse.downloaded') }}
+                                            {{ t('models.browse.downloaded') }}
                                         </span>
                                         <template x-if="hfShowsUpdate()">
                                             <button @click="submitHFDownload(hfModelDetail.update_files)"
@@ -2132,7 +2132,7 @@
                                     <a :href="'https://modelscope.cn/models/' + msModelDetail.repo_id" target="_blank" rel="noopener noreferrer"
                                        class="text-xs text-neutral-700 underline hover:text-neutral-900 flex items-center gap-1.5 transition-colors">
                                         <i data-lucide="external-link" class="w-3.5 h-3.5"></i>
-                                        <span x-text="window.t('models.detail.view_on_ms')" :lang="window.tLang('models.detail.view_on_ms') || null\"></span>
+                                        <span x-text="window.t('models.detail.view_on_ms')" :lang="window.tLang('models.detail.view_on_ms') || null"></span>
                                     </a>
                                     <div class="flex items-center gap-2">
                                         <button @click="closeModelDetail()"
@@ -2140,9 +2140,9 @@
                                             {{ t_html('models.detail.close') }}
                                         </button>
                                         <span x-show="isModelDownloaded(msModelDetail.repo_id)" x-cloak
-                                              class="badge bg-green-50 text-green-700 border-green-200 shrink-0 gap-1">
+                                              {% if t_lang('models.browse.downloaded') %}lang="{{ t_lang('models.browse.downloaded') }}" {% endif %}class="badge bg-green-50 text-green-700 border-green-200 shrink-0 gap-1">
                                             <i data-lucide="check" class="w-3 h-3"></i>
-                                            {{ t_html('models.browse.downloaded') }}
+                                            {{ t('models.browse.downloaded') }}
                                         </span>
                                         <button @click="downloadMsModel(msModelDetail.repo_id); closeModelDetail();"
                                                 x-show="!isModelDownloaded(msModelDetail.repo_id)"
