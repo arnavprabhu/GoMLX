@@ -193,9 +193,22 @@ test('all 12 locales have plain-language translated SymBlock strings with zero k
     const files = fs.readdirSync(i18nDir).filter(f => f.endsWith('.json'));
     assert.equal(files.length, 12);
 
+    const brandKeys = ['models.oq.format_gomlx_sym', 'models.oq.about_table_sym'];
     for (const file of files) {
         const data = JSON.parse(fs.readFileSync(path.join(i18nDir, file), 'utf8'));
-        for (const key of ['models.oq.format_gomlx_sym', 'models.oq.about_table_sym', ...descriptiveKeys]) {
+        const merged = file === 'en.json' ? data : { ...en, ...data };
+        for (const key of brandKeys) {
+            assert.equal(typeof merged[key], 'string', `${file} missing ${key}`);
+            assert.ok(merged[key].trim().length > 0, `${file} has empty ${key}`);
+            for (const jargon of forbiddenJargon) {
+                assert.equal(
+                    merged[key].includes(jargon),
+                    false,
+                    `${file}[${key}] contains forbidden jargon: ${jargon}`
+                );
+            }
+        }
+        for (const key of descriptiveKeys) {
             assert.equal(typeof data[key], 'string', `${file} missing ${key}`);
             assert.ok(data[key].trim().length > 0, `${file} has empty ${key}`);
             for (const jargon of forbiddenJargon) {
