@@ -26,7 +26,7 @@ import gc
 import os
 import sys
 from pathlib import Path
-from typing import Iterator, List, Optional
+from typing import Optional
 
 import pytest
 
@@ -136,135 +136,6 @@ def test_model_path(model_dir: Path) -> Path:
     if path is None:
         pytest.skip(f"No suitable test model found in {model_dir}")
     return path
-
-
-class TestMLXLanguageModel:
-    """Tests for MLXLanguageModel with real models."""
-
-    def test_model_loading(self, test_model_path: Path):
-        """Test that model loads correctly."""
-        from omlx.models.llm import MLXLanguageModel
-
-        model = MLXLanguageModel(str(test_model_path))
-        model.load()
-
-        assert model._loaded is True
-        assert model.model is not None
-        assert model.tokenizer is not None
-
-        # Check model info
-        info = model.get_model_info()
-        assert info["loaded"] is True
-        # vocab_size may not be present for all model types
-        if "vocab_size" in info:
-            assert info["vocab_size"] > 0
-
-        # Cleanup
-        del model
-        gc.collect()
-
-    def test_basic_generation(self, test_model_path: Path):
-        """Test basic text generation."""
-        from omlx.models.llm import MLXLanguageModel
-
-        model = MLXLanguageModel(str(test_model_path))
-        model.load()
-
-        output = model.generate(
-            prompt="The capital of France is",
-            max_tokens=10,
-            temperature=0.0,  # Greedy for deterministic output
-        )
-
-        assert output.text is not None
-        assert len(output.text) > 0
-        assert len(output.tokens) > 0
-        assert output.finish_reason in ("stop", "length")
-
-        # Cleanup
-        del model
-        gc.collect()
-
-    def test_streaming_generation(self, test_model_path: Path):
-        """Test streaming text generation."""
-        from omlx.models.llm import MLXLanguageModel
-
-        model = MLXLanguageModel(str(test_model_path))
-        model.load()
-
-        chunks: List[str] = []
-        for output in model.stream_generate(
-            prompt="Hello, my name is",
-            max_tokens=20,
-            temperature=0.7,
-        ):
-            chunks.append(output.text)
-            if output.finished:
-                assert output.finish_reason is not None
-                break
-
-        assert len(chunks) > 0
-        full_text = "".join(chunks)
-        assert len(full_text) > 0
-
-        # Cleanup
-        del model
-        gc.collect()
-
-    def test_chat_completion(self, test_model_path: Path):
-        """Test chat completion with message format."""
-        from omlx.models.llm import MLXLanguageModel
-
-        model = MLXLanguageModel(str(test_model_path))
-        model.load()
-
-        messages = [
-            {"role": "user", "content": "What is 2 + 2?"}
-        ]
-
-        output = model.chat(
-            messages=messages,
-            max_tokens=50,
-            temperature=0.0,
-        )
-
-        assert output.text is not None
-        assert len(output.text) > 0
-        # Model should mention "4" somewhere in response
-        # (This is a weak check, but tests the flow)
-
-        # Cleanup
-        del model
-        gc.collect()
-
-    def test_utf8_generation_cjk(self, test_model_path: Path):
-        """Test UTF-8 streaming for CJK characters."""
-        from omlx.models.llm import MLXLanguageModel
-
-        model = MLXLanguageModel(str(test_model_path))
-        model.load()
-
-        # Use a prompt that should elicit CJK output
-        # (Results depend on model, but tests UTF-8 handling)
-        chunks: List[str] = []
-        for output in model.stream_generate(
-            prompt="Translate to Japanese: Hello",
-            max_tokens=30,
-            temperature=0.7,
-        ):
-            chunks.append(output.text)
-            # Each chunk should be valid UTF-8
-            try:
-                output.text.encode('utf-8')
-            except UnicodeEncodeError:
-                pytest.fail(f"Invalid UTF-8 in chunk: {output.text!r}")
-
-            if output.finished:
-                break
-
-        # Cleanup
-        del model
-        gc.collect()
 
 
 class TestSchedulerWithRealModel:
@@ -397,69 +268,129 @@ class TestMemoryHandling:
     def test_model_memory_footprint(self, test_model_path: Path):
         """Test that model loading doesn't cause memory issues."""
         import mlx.core as mx
+        from mlx_lm import load
 
-        from omlx.models.llm import MLXLanguageModel
+        from omlx.request import Request, SamplingParams
+        from omlx.scheduler import Scheduler, SchedulerConfig
 
         # Get initial memory state
         mx.clear_cache()
         gc.collect()
 
-        model = MLXLanguageModel(str(test_model_path))
-        model.load()
-
-        # Generate some tokens to allocate KV cache
-        for _ in model.stream_generate(
-            prompt="Test prompt",
-            max_tokens=50,
-        ):
-            pass
-
-        # Force memory evaluation
-        mx.eval()
-
-        # Model should be usable after generation
-        output = model.generate(
-            prompt="Another test",
-            max_tokens=10,
+        model, tokenizer = load(str(test_model_path))
+        config = SchedulerConfig(
+            max_num_seqs=4,
+            max_num_batched_tokens=1024,
+            completion_batch_size=4,
         )
-        assert output.text is not None
+        scheduler = Scheduler(
+            config=config,
+            model=model,
+            tokenizer=tokenizer,
+        )
 
-        # Cleanup
-        del model
-        gc.collect()
-        mx.clear_cache()
+        try:
+            # Generate some tokens to allocate KV cache
+            scheduler.add_request(
+                Request(
+                    request_id="mem-footprint-1",
+                    prompt="Test prompt",
+                    sampling_params=SamplingParams(max_tokens=50),
+                )
+            )
+            for _ in range(100):
+                step_result = scheduler.step()
+                if "mem-footprint-1" in step_result.finished_request_ids:
+                    break
+
+            # Force memory evaluation
+            mx.eval()
+
+            # Model should be usable after generation
+            scheduler.add_request(
+                Request(
+                    request_id="mem-footprint-2",
+                    prompt="Another test",
+                    sampling_params=SamplingParams(max_tokens=10),
+                )
+            )
+            outputs = []
+            for _ in range(50):
+                step_result = scheduler.step()
+                outputs.extend(step_result.outputs)
+                if "mem-footprint-2" in step_result.finished_request_ids:
+                    break
+            assert len(outputs) > 0
+        finally:
+            scheduler.shutdown()
+            del scheduler, model, tokenizer
+            gc.collect()
+            mx.clear_cache()
 
     def test_repeated_generation_no_leak(self, test_model_path: Path):
         """Test that repeated generations don't leak memory."""
         import mlx.core as mx
+        from mlx_lm import load
 
-        from omlx.models.llm import MLXLanguageModel
+        from omlx.request import Request, SamplingParams
+        from omlx.scheduler import Scheduler, SchedulerConfig
 
-        model = MLXLanguageModel(str(test_model_path))
-        model.load()
-
-        # Run multiple generations
-        for i in range(5):
-            output = model.generate(
-                prompt=f"Generation test {i}:",
-                max_tokens=20,
-                temperature=0.7,
-            )
-            assert output.text is not None
-
-            # Clear intermediate cache
-            mx.clear_cache()
-
-        # Final generation should still work
-        final = model.generate(
-            prompt="Final test:",
-            max_tokens=10,
+        model, tokenizer = load(str(test_model_path))
+        config = SchedulerConfig(
+            max_num_seqs=4,
+            max_num_batched_tokens=1024,
+            completion_batch_size=4,
         )
-        assert final.text is not None
+        scheduler = Scheduler(
+            config=config,
+            model=model,
+            tokenizer=tokenizer,
+        )
 
-        # Cleanup
-        del model
-        gc.collect()
+        try:
+            # Run multiple generations
+            for i in range(5):
+                req_id = f"mem-repeat-{i}"
+                scheduler.add_request(
+                    Request(
+                        request_id=req_id,
+                        prompt=f"Generation test {i}:",
+                        sampling_params=SamplingParams(
+                            max_tokens=20,
+                            temperature=0.7,
+                        ),
+                    )
+                )
+                outputs = []
+                for _ in range(50):
+                    step_result = scheduler.step()
+                    outputs.extend(step_result.outputs)
+                    if req_id in step_result.finished_request_ids:
+                        break
+                assert len(outputs) > 0
+
+                # Clear intermediate cache
+                mx.clear_cache()
+
+            # Final generation should still work
+            scheduler.add_request(
+                Request(
+                    request_id="mem-repeat-final",
+                    prompt="Final test:",
+                    sampling_params=SamplingParams(max_tokens=10),
+                )
+            )
+            final_outputs = []
+            for _ in range(50):
+                step_result = scheduler.step()
+                final_outputs.extend(step_result.outputs)
+                if "mem-repeat-final" in step_result.finished_request_ids:
+                    break
+            assert len(final_outputs) > 0
+        finally:
+            scheduler.shutdown()
+            del scheduler, model, tokenizer
+            gc.collect()
 
 
 class TestTokenizerIntegration:

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import importlib.util
 import json
@@ -18,7 +19,8 @@ from unittest.mock import patch
 
 import mlx.core as mx
 import pytest
-from hypothesis import given, settings, strategies as st
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from omlx import _torch_stub
 from omlx.admin.routes import normalize_update_channel
@@ -27,7 +29,8 @@ from omlx.eval.sandbox import limited_python_command
 from omlx.exceptions import InvalidRequestError
 from omlx.integrations.base import backup_then_write, bracket_host
 from omlx.mcp.client import _sdk_attr
-from omlx.mcp.executor import ToolExecutor
+from omlx.mcp.manager import MCPClientManager
+from omlx.mcp.types import MCPConfig
 from omlx.patches.lfm3_rope import rope_periods
 from omlx.patches.moe_expert_offload import (
     estimate_offload_admission_bytes,
@@ -596,14 +599,14 @@ def test_mcp_sdk_attr_camel_snake_parity_and_executor_unknown_tool(
     assert _sdk_attr(obj, "structuredContent", "structured_content") == {"ok": True}
     assert _sdk_attr(obj, "missing_a", "missing_b", default="fallback") == "fallback"
 
-    fake_mgr = SimpleNamespace(
-        config=SimpleNamespace(default_timeout=5.0),
-        tools={},
-        get_tool=lambda name: None,
+    manager = MCPClientManager(MCPConfig(servers={}, default_timeout=5.0))
+    assert manager.config.default_timeout == 5.0
+    result = asyncio.run(manager.execute_tool(tool_name, {}))
+    assert result.is_error is True
+    assert result.tool_name == tool_name
+    assert (
+        result.error_message == f"Tool '{tool_name}' not found in any connected server"
     )
-    executor = ToolExecutor(fake_mgr)
-    assert executor.default_timeout == 5.0
-    assert executor.manager.get_tool(tool_name) is None
 
 
 # ---------------------------------------------------------------------------

@@ -92,8 +92,10 @@ def test_governance_policy_matches_expected_baselines() -> None:
     legacy_flags = policy["legacy_omlx_flags"]
     protected = policy["protected_capabilities"]
 
-    assert len(denylist) == 32
-    assert len(set(denylist)) == 32
+    assert len(denylist) == 34
+    assert len(set(denylist)) == 34
+    assert "omlx/mcp/executor.py" in denylist
+    assert "omlx/models/llm.py" in denylist
     vendored = [
         p for p in denylist if "/vendor/" in p and p.startswith("omlx/patches/")
     ]
