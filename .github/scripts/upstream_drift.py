@@ -23,6 +23,12 @@ class UpstreamCommit:
     files: list[str] = field(default_factory=list)
     denylist_hits: list[str] = field(default_factory=list)
     protected_hits: list[tuple[str, str]] = field(default_factory=list)
+    added_lines: int = 0
+    deleted_lines: int = 0
+
+    @property
+    def net_loc(self) -> int:
+        return self.added_lines - self.deleted_lines
 
 
 def _run_git(repo_root: Path, *args: str) -> str:
@@ -34,6 +40,27 @@ def _run_git(repo_root: Path, *args: str) -> str:
         check=True,
     )
     return proc.stdout
+
+
+def _parse_commit_numstat(output: str) -> tuple[list[str], int, int]:
+    """Parse `git diff-tree --numstat` output into (files, added_lines, deleted_lines)."""
+    files: list[str] = []
+    added_total = 0
+    deleted_total = 0
+    for line in output.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("\t", 2)
+        if len(parts) < 3:
+            continue
+        added_raw, deleted_raw, path = parts
+        rel = path.strip()
+        if rel:
+            files.append(rel)
+        if added_raw != "-" and deleted_raw != "-":
+            added_total += int(added_raw)
+            deleted_total += int(deleted_raw)
+    return files, added_total, deleted_total
 
 
 def collect_upstream_drift(
@@ -61,15 +88,17 @@ def collect_upstream_drift(
         if len(parts) != 4:
             continue
         sha, short_sha, commit_date, subject = parts
-        files_out = _run_git(
+        numstat_out = _run_git(
             repo_root,
             "diff-tree",
             "--no-commit-id",
-            "--name-only",
+            "--numstat",
+            "--no-renames",
             "-r",
+            "--root",
             sha,
         )
-        files = [f.strip() for f in files_out.splitlines() if f.strip()]
+        files, added_lines, deleted_lines = _parse_commit_numstat(numstat_out)
         denylist_hits = sorted(f for f in files if f in policy.deleted_files_denylist)
         protected_hits: list[tuple[str, str]] = []
         for rel in sorted(files):
@@ -86,6 +115,8 @@ def collect_upstream_drift(
                 files=files,
                 denylist_hits=denylist_hits,
                 protected_hits=protected_hits,
+                added_lines=added_lines,
+                deleted_lines=deleted_lines,
             )
         )
     return commits
@@ -101,6 +132,9 @@ def format_drift_report(
     """Render a read-only Markdown drift report."""
     denylist_commits = [c for c in commits if c.denylist_hits]
     protected_commits = [c for c in commits if c.protected_hits]
+    total_added = sum(c.added_lines for c in commits)
+    total_deleted = sum(c.deleted_lines for c in commits)
+    total_net = total_added - total_deleted
 
     lines = [
         f"## Upstream Drift Report (`{upstream_repo}` `{upstream_branch}`)",
@@ -110,6 +144,7 @@ def format_drift_report(
         "| Metric | Count |",
         "| --- | ---: |",
         f"| Unmerged commits | {len(commits)} |",
+        f"| Total LOC delta (added / deleted / net) | +{total_added} / -{total_deleted} ({total_net:+d}) |",
         f"| Commits colliding with deleted vendored/denylisted paths (`cf7d927d`) | {len(denylist_commits)} |",
         f"| Commits touching protected GoMLX capability surfaces | {len(protected_commits)} |",
     ]
@@ -154,8 +189,8 @@ def format_drift_report(
     if not commits:
         lines.append("No unmerged upstream commits found.")
     else:
-        lines.append("| Commit | Date | Classification | Subject |")
-        lines.append("| --- | --- | --- | --- |")
+        lines.append("| Commit | Date | Net LOC | Classification | Subject |")
+        lines.append("| --- | --- | ---: | --- | --- |")
         for commit in commits[:max_listed]:
             tags: list[str] = []
             if commit.denylist_hits:
@@ -164,8 +199,11 @@ def format_drift_report(
                 tags.append("protected-capability")
             classification = ", ".join(tags) if tags else "standard"
             subject = commit.subject.replace("|", "\\|")
+            loc_cell = (
+                f"{commit.net_loc:+d} (+{commit.added_lines}/-{commit.deleted_lines})"
+            )
             lines.append(
-                f"| `{commit.short_sha}` | {commit.date} | {classification} | {subject} |"
+                f"| `{commit.short_sha}` | {commit.date} | {loc_cell} | {classification} | {subject} |"
             )
         if len(commits) > max_listed:
             lines.append("")

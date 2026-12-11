@@ -129,5 +129,44 @@
       "omlx/sym_block_int.py",
       "omlx/admin/**"
     ]
+  },
+  "duplicate_window_lines": 12,
+  "excluded_path_patterns": [
+    "tests/**",
+    "**/tests/**",
+    "Tests/**",
+    "**/Tests/**",
+    "vendor/**",
+    "**/vendor/**",
+    "**/*.min.js",
+    "**/*.min.css",
+    "**/*.umd.js",
+    "apps/omlx-web/omlx_web/static/js/gridstack-all.js",
+    "apps/omlx-web/omlx_web/static/css/tailwind.css"
+  ],
+  "web_ui_roots": [
+    "apps/omlx-web"
+  ],
+  "web_ui_extensions": [
+    ".html",
+    ".js",
+    ".css",
+    ".cjs",
+    ".mjs",
+    ".ts",
+    ".tsx"
+  ],
+  "loc_budgets": {
+    "production_python": {
+      "warn_net_loc": 250,
+      "max_net_loc": 800
+    },
+    "web_ui": {
+      "warn_net_loc": 250,
+      "max_net_loc": 800
+    },
+    "exemption_markers": [
+      "LOC-Budget-Exempt:"
+    ]
   }
 }
