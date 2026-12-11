@@ -164,7 +164,6 @@ class TestPagedCacheStats:
         assert stats.free_blocks == 0
         assert stats.shared_blocks == 0
         assert stats.total_tokens_cached == 0
-        assert stats.cow_copies == 0
 
     def test_with_values(self):
         """Test initialization with values."""
@@ -174,7 +173,6 @@ class TestPagedCacheStats:
             free_blocks=500,
             shared_blocks=50,
             total_tokens_cached=32000,
-            cow_copies=10,
         )
 
         assert stats.total_blocks == 1000
@@ -182,7 +180,6 @@ class TestPagedCacheStats:
         assert stats.free_blocks == 500
         assert stats.shared_blocks == 50
         assert stats.total_tokens_cached == 32000
-        assert stats.cow_copies == 10
 
     def test_utilization(self):
         """Test utilization property."""
@@ -204,7 +201,6 @@ class TestPagedCacheStats:
             evictions=10,
             total_blocks=1000,
             allocated_blocks=500,
-            cow_copies=20,
         )
 
         stats.reset()
@@ -213,7 +209,6 @@ class TestPagedCacheStats:
         assert stats.hits == 0
         assert stats.misses == 0
         assert stats.evictions == 0
-        assert stats.cow_copies == 0
 
         # Capacity metrics preserved
         assert stats.total_blocks == 1000
@@ -483,12 +478,10 @@ class TestStatsIntegration:
         assert stats.free_blocks == 850
         assert stats.utilization == pytest.approx(0.15)
 
-        # Simulate sharing (COW)
+        # Simulate sharing
         stats.shared_blocks += 10
-        stats.cow_copies += 10
 
         assert stats.shared_blocks == 10
-        assert stats.cow_copies == 10
 
     def test_paged_ssd_cache_io_tracking(self):
         """Test tracking SSD I/O operations."""

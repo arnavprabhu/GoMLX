@@ -145,7 +145,6 @@ class PagedCacheStats(BaseCacheStats):
     free_blocks: int = 0
     shared_blocks: int = 0  # Blocks with ref_count > 1
     total_tokens_cached: int = 0
-    cow_copies: int = 0  # Copy-on-write operations
 
     @property
     def utilization(self) -> float:
@@ -158,11 +157,6 @@ class PagedCacheStats(BaseCacheStats):
         if self.total_blocks == 0:
             return 0.0
         return self.allocated_blocks / self.total_blocks
-
-    def reset(self) -> None:
-        """Reset runtime statistics (not capacity metrics)."""
-        super().reset()
-        self.cow_copies = 0
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert stats to dictionary."""
