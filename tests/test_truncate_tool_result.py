@@ -332,6 +332,109 @@ class TestHarmonyTruncation:
         assert isinstance(content, str)
         assert "<truncated " in content
 
+    def test_mixed_user_turn_emits_tool_results_before_user_text(self, tokenizer):
+        """Mixed user turns emit role=tool before role=user and preserve assistant boundaries."""
+        from omlx.api.anthropic_utils import (
+            _PRESERVE_ROLE_BOUNDARY,
+            convert_anthropic_to_internal_harmony,
+        )
+
+        request = MagicMock(spec=[])
+        request.system = None
+        assistant_msg = MagicMock(spec=[])
+        assistant_msg.role = "assistant"
+        assistant_msg.content = [
+            {"type": "text", "text": "Checking files."},
+            {
+                "type": "tool_use",
+                "id": "call_1",
+                "name": "list_files",
+                "input": {"path": "."},
+            },
+        ]
+        user_msg = MagicMock(spec=[])
+        user_msg.role = "user"
+        user_msg.content = [
+            {"type": "text", "text": "Summarize what you found."},
+            {
+                "type": "tool_result",
+                "tool_use_id": "call_1",
+                "content": '["a.py", "b.py"]',
+            },
+        ]
+        request.messages = [assistant_msg, user_msg]
+
+        messages = convert_anthropic_to_internal_harmony(
+            request, max_tool_result_tokens=100, tokenizer=tokenizer
+        )
+
+        assert [m["role"] for m in messages] == ["assistant", "tool", "user"]
+        assert messages[0][_PRESERVE_ROLE_BOUNDARY] is True
+        assert messages[0]["tool_calls"][0]["id"] == "call_1"
+        assert messages[1]["tool_call_id"] == "call_1"
+        assert messages[1]["content"] == ["a.py", "b.py"]
+        assert messages[2]["content"] == "Summarize what you found."
+
+    def test_consecutive_assistant_tool_calls_not_merged(self, tokenizer):
+        """Assistant turns carrying tool_calls keep separate role boundaries."""
+        from omlx.api.anthropic_utils import convert_anthropic_to_internal_harmony
+
+        request = MagicMock(spec=[])
+        request.system = None
+        first_assistant = MagicMock(spec=[])
+        first_assistant.role = "assistant"
+        first_assistant.content = [
+            {
+                "type": "tool_use",
+                "id": "call_1",
+                "name": "ping",
+                "input": {},
+            }
+        ]
+        second_assistant = MagicMock(spec=[])
+        second_assistant.role = "assistant"
+        second_assistant.content = "Follow-up."
+        request.messages = [first_assistant, second_assistant]
+
+        messages = convert_anthropic_to_internal_harmony(
+            request, max_tool_result_tokens=100, tokenizer=tokenizer
+        )
+
+        assert len(messages) == 2
+        assert messages[0]["role"] == "assistant"
+        assert messages[0]["tool_calls"][0]["id"] == "call_1"
+        assert messages[1] == {"role": "assistant", "content": "Follow-up."}
+
+    @pytest.mark.parametrize(
+        "raw_json,expected",
+        [
+            ("[]", []),
+            ("[1, 2, 3]", [1, 2, 3]),
+            ('[{"id": 1}]', [{"id": 1}]),
+            ("{}", {}),
+            ("0", 0),
+            ("false", False),
+            ("42", 42),
+            ("true", True),
+            ("3.14", 3.14),
+        ],
+    )
+    def test_harmony_tool_result_preserves_json_arrays_and_scalars(
+        self, tokenizer, raw_json, expected
+    ):
+        """JSON arrays, falsy scalars, and truthy primitives survive conversion with and without truncation."""
+        from omlx.api.anthropic_utils import convert_anthropic_to_internal_harmony
+
+        request = self._make_request(raw_json)
+        for max_tokens, tok in [(None, None), (100, tokenizer)]:
+            messages = convert_anthropic_to_internal_harmony(
+                request, max_tool_result_tokens=max_tokens, tokenizer=tok
+            )
+            assert len(messages) == 1
+            actual = messages[0]["content"]
+            assert actual == expected
+            assert type(actual) is type(expected)
+
 
 # =============================================================================
 # OpenAI Path Integration Tests
@@ -436,6 +539,39 @@ class TestOpenAITruncation:
         content = result[0]["content"]
         assert isinstance(content, dict)
         assert content == data
+
+    @pytest.mark.parametrize(
+        "raw_value",
+        [
+            [],
+            [1, 2, 3],
+            ["a", "b"],
+            [{"id": 1}],
+            {},
+            0,
+            False,
+            0.0,
+            42,
+            True,
+            3.14,
+        ],
+    )
+    def test_extract_harmony_messages_preserves_arrays_and_primitives(
+        self, tokenizer, raw_value
+    ):
+        """Parsed JSON arrays and primitives stay intact with and without truncation."""
+        from omlx.api.utils import extract_harmony_messages
+
+        messages = [{"role": "tool", "tool_call_id": "call-123", "content": raw_value}]
+
+        for max_tokens, tok in [(None, None), (100, tokenizer)]:
+            result = extract_harmony_messages(
+                messages, max_tool_result_tokens=max_tokens, tokenizer=tok
+            )
+            assert len(result) == 1
+            actual = result[0]["content"]
+            assert actual == raw_value
+            assert type(actual) is type(raw_value)
 
 
 # =============================================================================

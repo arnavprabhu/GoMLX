@@ -8191,11 +8191,11 @@ async def _prepare_anthropic_prompt(
             consolidate_system_messages=False,
         )
 
-    # Apply model-specific message extraction (e.g. Gemma 4 converts
-    # role=tool messages into tool_responses on assistant turns).
-    extracted = _apply_message_extractor(engine, messages, max_tool_result_tokens)
-    if extracted is not None:
-        messages = extracted
+        # Apply model-specific message extraction (e.g. Gemma 4 converts
+        # role=tool messages into tool_responses on assistant turns).
+        extracted = _apply_message_extractor(engine, messages, max_tool_result_tokens)
+        if extracted is not None:
+            messages = extracted
 
     # Detect and strip partial mode at the API boundary — exactly once.
     is_partial = detect_and_strip_partial(messages)
