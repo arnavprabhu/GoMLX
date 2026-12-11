@@ -8,6 +8,7 @@ import logging
 import os
 import shutil
 import socket
+import struct
 import sys
 import tempfile
 import threading
@@ -21,7 +22,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from omlx_cuda_helper import families, gpus
+from omlx_cuda_helper import families, gpus, wire
 from omlx_cuda_helper.control import ControlServer
 from omlx_cuda_helper.discovery import Discovery, _InviteRateLimiter
 from omlx_cuda_helper.files import ModelStore
@@ -560,3 +561,125 @@ def test_joiner_protects_active_attempt_and_allows_refresh_or_expiry(tmp_path):
         ]
     finally:
         joiner.cancel()
+
+
+def _send_framed_header(sock: socket.socket, payload: dict) -> None:
+    header = json.dumps(payload).encode()
+    sock.sendall(struct.pack("<I", len(header)) + header)
+
+
+@pytest.mark.parametrize(
+    "arrays",
+    [
+        [{"name": "a", "dtype": "u8", "np": "u1", "shape": [-1]}],
+        [
+            {"name": "a", "dtype": "u8", "np": "u1", "shape": [65536]},
+            {"name": "b", "dtype": "u8", "np": "u1", "shape": [-65536]},
+        ],
+        [{"name": "a", "dtype": "u8", "np": "u1", "shape": [True]}],
+        [{"name": "a", "dtype": "u8", "np": "u1", "shape": [False]}],
+        [{"name": "a", "dtype": "u8", "np": "u1", "shape": [1.0]}],
+        [{"name": "a", "dtype": "u8", "np": "u1", "shape": [1.5]}],
+        [{"name": "a", "dtype": "u8", "np": "u1", "shape": 4}],
+        {"not": "a list"},
+    ],
+)
+def test_wire_recv_rejects_malformed_shapes(arrays):
+    client, server = socket.socketpair()
+    try:
+        _send_framed_header(
+            client, {"meta": {"op": "control", "v": 1}, "arrays": arrays}
+        )
+        with pytest.raises(wire.ProtocolError, match="malformed frame header"):
+            wire.recv(server, max_bytes=0)
+    finally:
+        client.close()
+        server.close()
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        [1 << 32, 1 << 32],
+        [],
+    ],
+)
+def test_wire_recv_enforces_max_bytes_for_overflow_and_scalar_shapes(shape):
+    client, server = socket.socketpair()
+    try:
+        _send_framed_header(
+            client,
+            {
+                "meta": {"op": "control", "v": 1},
+                "arrays": [{"name": "a", "dtype": "u8", "np": "u1", "shape": shape}],
+            },
+        )
+        with pytest.raises(wire.ProtocolError, match="frame payload too large"):
+            wire.recv(server, max_bytes=0)
+    finally:
+        client.close()
+        server.close()
+
+
+def test_wire_recv_accepts_valid_empty_zero_scalar_and_positive_shapes():
+    client, server = socket.socketpair()
+    try:
+        wire.send(client, {"op": "empty"}, {})
+        meta, arrays = wire.recv(server, max_bytes=0)
+        assert meta == {"op": "empty"} and arrays == {}
+
+        zero = np.empty((0,), dtype=np.uint8)
+        wire.send(client, {"op": "zero"}, {"z": (zero, "uint8")})
+        meta, arrays = wire.recv(server, max_bytes=0)
+        assert meta == {"op": "zero"} and arrays["z"][0].shape == (0,)
+
+        _send_framed_header(
+            client,
+            {
+                "meta": {"op": "scalar"},
+                "arrays": [{"name": "s", "dtype": "uint8", "np": "|u1", "shape": []}],
+            },
+        )
+        client.sendall(b"\x07")
+        meta, arrays = wire.recv(server, max_bytes=1)
+        assert meta == {"op": "scalar"}
+        assert arrays["s"][0].shape == () and int(arrays["s"][0]) == 7
+
+        positive = np.arange(6, dtype=np.int32).reshape(2, 3)
+        wire.send(client, {"op": "pos"}, {"p": (positive, "int32")})
+        meta, arrays = wire.recv(server, max_bytes=positive.nbytes)
+        assert meta == {"op": "pos"}
+        np.testing.assert_array_equal(arrays["p"][0], positive)
+    finally:
+        client.close()
+        server.close()
+
+
+@pytest.mark.parametrize(
+    "arrays",
+    [
+        [
+            {"name": "a", "dtype": "u8", "np": "u1", "shape": [65536]},
+            {"name": "b", "dtype": "u8", "np": "u1", "shape": [-65536]},
+        ],
+        [{"name": "a", "dtype": "u8", "np": "u1", "shape": [1 << 32, 1 << 32]}],
+    ],
+)
+def test_control_server_rejects_unauthenticated_invalid_shapes_immediately(
+    tmp_path, arrays
+):
+    state = State(tmp_path / "state", name="nvidia1")
+    supervisor = Supervisor(None, tmp_path / "run")
+    control = ControlServer(
+        state, ModelStore(tmp_path / "models"), supervisor, {}, bind="127.0.0.1"
+    )
+    control.start()
+    try:
+        with socket.create_connection(("127.0.0.1", control.port), timeout=5.0) as sock:
+            _send_framed_header(
+                sock, {"meta": {"op": "control", "v": 1}, "arrays": arrays}
+            )
+            sock.settimeout(0.8)
+            assert sock.recv(1) == b""
+    finally:
+        control.stop()
