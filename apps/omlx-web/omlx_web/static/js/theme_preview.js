@@ -49,6 +49,7 @@
         'text-muted': 'Muted text',
         'border-faint': 'Subtle border',
         'border-normal': 'Strong border',
+        'border-control': 'Control border',
         'btn-primary': 'Primary button',
         'btn-primary-hover': 'Primary button (hover)',
         'btn-primary-text': 'Primary button text',
@@ -208,8 +209,9 @@
         hit(trackX + 2, navMid - 7, tabs[0], 14, 'text-primary');
         t(labels.tabSettings, trackX + 4 + tabs[0] + tabs[1] / 2, navMid, { size: 9, color: c['text-secondary'], align: 'center' });
         hit(trackX + 4 + tabs[0], navMid - 7, tabs[1], 14, 'text-secondary');
-        ctx.fillStyle = c['border-faint'];
+        ctx.fillStyle = c['border-normal'];
         ctx.fillRect(0, 39, CARD_W, 1);
+        hit(0, 37, CARD_W, 5, 'border-normal');
 
         // Hero
         const left = 11;
@@ -244,8 +246,8 @@
         let mid = cardY + rowH / 2;
         const port = t(labels.port, left + 9, mid, { size: 9.5, color: c['text-secondary'] });
         hit(left + 9, mid - 7, port, 14, 'text-secondary');
-        pill(ctx, right - 58, mid - 8, 58, 16, 4.5, c['bg-primary'], c['border-normal']);
-        hit(right - 58, mid - 8, 58, 16, 'border-normal');
+        pill(ctx, right - 58, mid - 8, 58, 16, 4.5, c['bg-primary'], c['border-control']);
+        hit(right - 58, mid - 8, 58, 16, 'border-control');
         t('8000', right - 6, mid, { size: 9.5, color: c['text-primary'], align: 'right' });
         mid += rowH;
         ctx.font = `400 9.5px ${MONO}`;

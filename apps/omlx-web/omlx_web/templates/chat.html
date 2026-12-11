@@ -669,12 +669,14 @@
         border-radius: 9999px;
         padding: 0;
         cursor: pointer;
-        background: var(--border-normal);
-        transition: background-color 0.2s ease;
+        background: var(--switch-off-track);
+        box-shadow: inset 0 0 0 1px var(--switch-off-border);
+        transition: background-color 0.2s ease, box-shadow 0.2s ease;
     }
 
     .svg-allow-switch.is-on {
         background: var(--timeline-accent);
+        box-shadow: none;
     }
 
     .svg-allow-switch-knob {
@@ -684,13 +686,14 @@
         width: 0.875rem;
         height: 0.875rem;
         border-radius: 50%;
-        background: rgb(var(--palette-white));
+        background: var(--switch-knob-off);
         box-shadow: 0 1px 2px rgb(var(--palette-black) / 0.15);
-        transition: transform 0.2s ease;
+        transition: transform 0.2s ease, background-color 0.2s ease;
     }
 
     .svg-allow-switch.is-on .svg-allow-switch-knob {
         transform: translateX(0.875rem);
+        background: var(--switch-knob-on);
     }
 
     .svg-allow-warning {
@@ -897,14 +900,14 @@
 
     /* Input area */
     .input-container {
-        border: 1px solid var(--border-normal);
+        border: 1px solid var(--border-control);
         border-radius: 1.5rem;
         background: var(--bg-primary);
         transition: border-color 0.2s;
     }
 
     .input-container:focus-within {
-        border-color: var(--text-tertiary);
+        border-color: var(--focus-ring-color);
     }
 
     .input-container textarea {
@@ -2149,7 +2152,7 @@
                             <template x-for="(entry, idx) in (currentStream()?.statusLog || [])" :key="idx">
                                 <div class="flex items-center gap-2 text-xs font-mono"
                                     style="color:var(--text-tertiary);">
-                                    <span x-text="entry.t" style="min-width:6ch;flex-shrink:0;opacity:0.5;"></span>
+                                    <span x-text="entry.t" style="min-width:6ch;flex-shrink:0;"></span>
                                     <!-- Inline SVGs avoid Lucide re-init issues inside x-for -->
                                     <span x-show="entry.icon === 'wrench'" style="flex-shrink:0;display:inline-flex;">
                                         <svg aria-hidden="true" focusable="false" width="12" height="12" viewBox="0 0 24 24" fill="none"

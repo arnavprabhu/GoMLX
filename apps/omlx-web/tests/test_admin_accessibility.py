@@ -959,3 +959,98 @@ def test_decorative_inline_svgs_are_hidden_from_assistive_tech():
         "decorative inline <svg> elements must set aria-hidden='true' and focusable='false':\n"
         + "\n".join(unhidden)
     )
+
+
+def test_dark_neutral_channels_centralized_in_theme_css():
+    for channel in (
+        "--text-scale-300",
+        "--text-scale-400",
+        "--text-scale-500",
+        "--text-scale-600",
+        "--text-scale-700",
+        "--text-scale-800",
+        "--text-scale-900",
+        "--surface-scale-white",
+        "--surface-scale-50",
+        "--surface-scale-100",
+        "--surface-scale-200",
+        "--border-scale-100",
+        "--border-scale-200",
+        "--border-scale-300",
+    ):
+        assert f"{channel}:" not in DASHBOARD
+        _css_palette_channel(THEME, r'\[data-theme="dark"\]', channel)
+
+    dark_bg = _css_color(THEME, r'\[data-theme="dark"\]', "--bg-primary")
+    dark_text_500 = _css_palette_channel(
+        THEME, r'\[data-theme="dark"\]', "--text-scale-500"
+    )
+    assert _contrast_ratio(dark_text_500, dark_bg) >= 4.5
+
+
+def test_control_border_and_switch_tokens_meet_non_text_contrast():
+    surfaces = ("--bg-primary", "--bg-secondary", "--bg-tertiary")
+    for selector in (r":root", r'\[data-theme="dark"\]'):
+        border_ctrl = _css_color(THEME, selector, "--border-control")
+        for surface in surfaces:
+            bg = _css_color(THEME, selector, surface)
+            assert _contrast_ratio(border_ctrl, bg) >= 3.0
+
+    light_bg = _css_color(THEME, r":root", "--bg-primary")
+    light_off_track = _css_color(THEME, r":root", "--switch-off-track")
+    light_knob_off = _css_color(THEME, r":root", "--switch-knob-off")
+    light_knob_on = _css_color(THEME, r":root", "--switch-knob-on")
+    light_switch_on = _css_color(THEME, r":root", "--switch-on")
+    light_accent = _css_color(THEME, r":root", "--timeline-accent")
+    assert _contrast_ratio(light_off_track, light_bg) >= 3.0
+    assert _contrast_ratio(light_knob_off, light_off_track) >= 3.0
+    assert _contrast_ratio(light_knob_on, light_switch_on) >= 3.0
+    assert _contrast_ratio(light_knob_on, light_accent) >= 3.0
+
+    dark_bg = _css_color(THEME, r'\[data-theme="dark"\]', "--bg-primary")
+    dark_off_track = _css_color(THEME, r'\[data-theme="dark"\]', "--switch-off-track")
+    dark_border_ctrl = _css_color(THEME, r'\[data-theme="dark"\]', "--border-control")
+    dark_knob_off = _css_color(THEME, r'\[data-theme="dark"\]', "--switch-knob-off")
+    dark_knob_on = _css_color(THEME, r'\[data-theme="dark"\]', "--switch-knob-on")
+    dark_switch_on = _css_color(THEME, r'\[data-theme="dark"\]', "--switch-on")
+    dark_accent = _css_color(THEME, r'\[data-theme="dark"\]', "--timeline-accent")
+    assert _contrast_ratio(dark_border_ctrl, dark_bg) >= 3.0
+    assert _contrast_ratio(dark_border_ctrl, dark_off_track) >= 3.0
+    assert _contrast_ratio(dark_knob_off, dark_off_track) >= 3.0
+    assert _contrast_ratio(dark_knob_on, dark_switch_on) >= 3.0
+    assert _contrast_ratio(dark_knob_on, dark_accent) >= 3.0
+
+    assert "border-color: var(--border-control);" in DASHBOARD
+    assert "border: 1px solid var(--border-control);" in CHAT
+    assert "background: var(--switch-off-track);" in CHAT
+    assert "background: var(--switch-knob-on);" in CHAT
+    assert "switch-off" in UI_MACROS
+
+
+def test_amber_and_red_status_fallbacks_meet_aa_contrast():
+    light_amber = _status_fallback_color(r"\.text-amber-500")
+    amber_50 = _palette_hex("amber-50")
+    assert _contrast_ratio(light_amber, amber_50) >= 4.5
+
+    dark_amber = _status_fallback_color(r'\[data-theme="dark"\] \.text-amber-500')
+    dark_bg = _css_color(THEME, r'\[data-theme="dark"\]', "--bg-primary")
+    assert _contrast_ratio(dark_amber, dark_bg) >= 4.5
+
+    light_red = _status_fallback_color(r"\.text-red-400")
+    light_bg = _css_color(THEME, r":root", "--bg-primary")
+    assert _contrast_ratio(light_red, light_bg) >= 4.5
+
+    dark_red = _status_fallback_color(r'\[data-theme="dark"\] \.text-red-400')
+    assert _contrast_ratio(dark_red, dark_bg) >= 4.5
+
+
+def test_remediated_templates_do_not_dim_text_with_opacity():
+    bench_acc = (ROOT / "omlx_web/templates/dashboard/_bench_accuracy.html").read_text(
+        encoding="utf-8"
+    )
+    cluster = (ROOT / "omlx_web/templates/dashboard/_cluster.html").read_text(
+        encoding="utf-8"
+    )
+    assert "opacity-70" not in bench_acc
+    assert "opacity-60" not in cluster
+    assert "opacity:0.5;" not in CHAT

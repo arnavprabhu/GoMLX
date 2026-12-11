@@ -923,7 +923,9 @@
                                         : 'border-neutral-200 text-neutral-600 hover:bg-neutral-50'">
                                 <span class="block text-xs font-semibold" x-text="option.label"></span>
                                 <span class="block text-caption mt-0.5 opacity-80" x-text="option.limits"></span>
-                                <span class="block text-caption mt-1 opacity-60" x-text="option.detail"></span>
+                                <span class="block text-caption mt-1"
+                                      :class="executionProfile === option.key ? 'text-neutral-200' : 'text-neutral-500'"
+                                      x-text="option.detail"></span>
                             </button>
                         </template>
                     </div>

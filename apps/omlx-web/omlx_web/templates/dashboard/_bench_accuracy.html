@@ -176,7 +176,9 @@
                                                                 <!-- Benchmark name -->
                                                                 <span class="block text-lg font-bold mb-1" x-text="b.label"></span>
                                                                 <!-- Description -->
-                                                                <span class="block text-caption mb-3 opacity-70" x-text="b.desc"></span>
+                                                                <span class="block text-caption mb-3"
+                                                                      :class="accBenchmarks[b.key] ? 'text-neutral-200' : 'text-neutral-500'"
+                                                                      x-text="b.desc"></span>
                                                             </button>
                                                             <!-- Sample size selector -->
                                                             <select x-model.number="accSampleSizes[b.key]"
