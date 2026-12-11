@@ -959,3 +959,102 @@ def test_decorative_inline_svgs_are_hidden_from_assistive_tech():
         "decorative inline <svg> elements must set aria-hidden='true' and focusable='false':\n"
         + "\n".join(unhidden)
     )
+
+
+def test_credential_input_macro_enforces_required_args_and_autocomplete():
+    from jinja2 import UndefinedError
+
+    env = Environment(loader=FileSystemLoader(str(ROOT / "omlx_web/templates")))
+
+    def render_macro(call: str) -> str:
+        return str(
+            env.from_string('{% import "components/ui.html" as ui %}' + call).render()
+        )
+
+    rendered = render_macro(
+        "{{ ui.credential_input(id='pw', model_expr='secret', autocomplete='new-password', "
+        "invalid_expr='err', error_id='pw_err', hint_id='pw_hint') }}"
+    )
+    assert 'id="pw"' in rendered
+    assert 'x-model="secret"' in rendered
+    assert 'autocomplete="new-password"' in rendered
+    assert ":aria-invalid=\"err ? 'true' : 'false'\"" in rendered
+    assert ":aria-describedby=\"err ? 'pw_hint pw_err' : 'pw_hint'\"" in rendered
+
+    banner = render_macro(
+        "{% call ui.status_banner('err', kind='alert', id_attr='pw_err') %}Bad{% endcall %}"
+    )
+    assert 'role="alert" aria-live="assertive" aria-atomic="true"' in banner
+    assert 'id="pw_err" x-show="err"' in banner
+    assert banner.index("aria-live=") < banner.index('x-show="err"')
+
+    for invalid_call in (
+        "{{ ui.credential_input(id='', model_expr='secret', autocomplete='current-password') }}",
+        "{{ ui.credential_input(id='pw', model_expr='', autocomplete='current-password') }}",
+        "{{ ui.credential_input(id='pw', model_expr='secret', autocomplete='off') }}",
+    ):
+        with pytest.raises(UndefinedError):
+            render_macro(invalid_call)
+
+
+def test_auth_forms_use_credential_input_and_programmatic_error_links():
+    login_src = (ROOT / "omlx_web/templates/login.html").read_text(encoding="utf-8")
+    chat_src = (ROOT / "omlx_web/templates/chat.html").read_text(encoding="utf-8")
+
+    assert login_src.count("ui.credential_input(") == 3
+    assert "ui.credential_input(" in chat_src
+    assert "ui.status_banner('apiKeyError'" in chat_src
+    assert "this.apiKeyDismissed = false;" in chat_src
+
+    class _IdAttrParser(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.by_id: dict[str, tuple[str, dict[str, str]]] = {}
+
+        def handle_starttag(self, tag, attrs):
+            attr_map = {k: (v or "") for k, v in attrs}
+            elem_id = attr_map.get("id", "").strip()
+            if elem_id:
+                self.by_id[elem_id] = (tag, attr_map)
+
+    login_parser = _IdAttrParser()
+    login_parser.feed(_render_template("login.html"))
+    for expected_id in (
+        "setup_error",
+        "setup_api_key",
+        "setup_api_key_confirm",
+        "setup_api_key_hint",
+        "login_error",
+        "api_key",
+    ):
+        assert expected_id in login_parser.by_id, f"login.html missing #{expected_id}"
+
+    setup_key = login_parser.by_id["setup_api_key"][1]
+    assert setup_key["autocomplete"] == "new-password"
+    assert "errorField === 'setup_api_key'" in setup_key[":aria-invalid"]
+    assert "setup_api_key_hint" in setup_key[":aria-describedby"]
+    assert "setup_error" in setup_key[":aria-describedby"]
+    assert setup_key["@input"] == "clearError()"
+
+    setup_confirm = login_parser.by_id["setup_api_key_confirm"][1]
+    assert setup_confirm["autocomplete"] == "new-password"
+    assert "errorField === 'setup_api_key_confirm'" in setup_confirm[":aria-invalid"]
+    assert "setup_api_key_hint" in setup_confirm[":aria-describedby"]
+    assert "setup_error" in setup_confirm[":aria-describedby"]
+    assert setup_confirm["@input"] == "clearError()"
+
+    login_key = login_parser.by_id["api_key"][1]
+    assert login_key["autocomplete"] == "current-password"
+    assert login_key[":aria-invalid"] == "error ? 'true' : 'false'"
+    assert login_key[":aria-describedby"] == "error ? 'login_error' : null"
+    assert login_key["@input"] == "clearError()"
+
+    chat_parser = _IdAttrParser()
+    chat_parser.feed(_render_template("chat.html"))
+    assert "chat_api_key_error" in chat_parser.by_id
+    assert "chat_api_key" in chat_parser.by_id
+    chat_key = chat_parser.by_id["chat_api_key"][1]
+    assert chat_key["autocomplete"] == "current-password"
+    assert chat_key[":aria-invalid"] == "apiKeyError ? 'true' : 'false'"
+    assert chat_key[":aria-describedby"] == "apiKeyError ? 'chat_api_key_error' : null"
+    assert chat_key["@input"] == "apiKeyError = ''"

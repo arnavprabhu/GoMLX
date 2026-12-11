@@ -722,3 +722,189 @@ def test_chat_rendered_svgs_and_icon_buttons_accessibility(chat_page):
     ):
         btn = page.locator(selector).first
         expect(btn).to_have_attribute("aria-label", re.compile(r".+"))
+
+
+@pytest.mark.integration
+def test_auth_credential_inputs_validation_and_focus_recovery():
+    playwright = pytest.importorskip("playwright.sync_api")
+
+    with playwright.sync_playwright() as driver:
+        browser = driver.chromium.launch(channel="chrome")
+
+        # 1. Setup screen validation and focus recovery
+        setup_html = _render_template("login.html", api_key_configured=False)
+        page = browser.new_page(viewport={"width": 1280, "height": 900})
+        page.set_default_timeout(5000)
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+
+        def route_setup(route):
+            path = urlparse(route.request.url).path
+            if path == "/admin/api/setup-api-key":
+                route.fulfill(
+                    status=400,
+                    json={"detail": "Server rejected key"},
+                )
+            else:
+                _route_static_and_html(setup_html)(route)
+
+        page.route("**/*", route_setup)
+        page.goto("http://omlx.test/admin/login")
+
+        setup_key = page.locator("#setup_api_key")
+        setup_confirm = page.locator("#setup_api_key_confirm")
+        setup_error = page.locator("#setup_error")
+        submit_btn = page.locator('button[type="submit"]')
+
+        playwright.expect(setup_key).to_have_attribute("autocomplete", "new-password")
+        playwright.expect(setup_confirm).to_have_attribute(
+            "autocomplete", "new-password"
+        )
+        playwright.expect(setup_key).to_have_attribute("aria-invalid", "false")
+        playwright.expect(setup_confirm).to_have_attribute("aria-invalid", "false")
+        playwright.expect(setup_key).to_have_attribute(
+            "aria-describedby", "setup_api_key_hint"
+        )
+        playwright.expect(setup_confirm).to_have_attribute(
+            "aria-describedby", "setup_api_key_hint"
+        )
+        playwright.expect(setup_error).not_to_be_visible()
+
+        # Length error -> focuses #setup_api_key
+        setup_key.fill("abc")
+        setup_confirm.fill("abc")
+        submit_btn.click()
+        playwright.expect(setup_error).to_be_visible()
+        playwright.expect(setup_key).to_have_attribute("aria-invalid", "true")
+        playwright.expect(setup_confirm).to_have_attribute("aria-invalid", "false")
+        playwright.expect(setup_key).to_have_attribute(
+            "aria-describedby", "setup_api_key_hint setup_error"
+        )
+        playwright.expect(setup_key).to_be_focused()
+
+        # Input clears error state
+        setup_key.type("d")
+        playwright.expect(setup_error).not_to_be_visible()
+        playwright.expect(setup_key).to_have_attribute("aria-invalid", "false")
+        playwright.expect(setup_key).to_have_attribute(
+            "aria-describedby", "setup_api_key_hint"
+        )
+
+        # Whitespace error -> focuses #setup_api_key
+        setup_key.fill("bad key")
+        setup_confirm.fill("bad key")
+        submit_btn.click()
+        playwright.expect(setup_error).to_be_visible()
+        playwright.expect(setup_key).to_have_attribute("aria-invalid", "true")
+        playwright.expect(setup_confirm).to_have_attribute("aria-invalid", "false")
+        playwright.expect(setup_key).to_be_focused()
+
+        # Confirmation mismatch -> focuses #setup_api_key_confirm
+        setup_key.fill("valid-key-1234")
+        setup_confirm.fill("different-key-5678")
+        submit_btn.click()
+        playwright.expect(setup_error).to_be_visible()
+        playwright.expect(setup_confirm).to_have_attribute("aria-invalid", "true")
+        playwright.expect(setup_key).to_have_attribute("aria-invalid", "false")
+        playwright.expect(setup_confirm).to_have_attribute(
+            "aria-describedby", "setup_api_key_hint setup_error"
+        )
+        playwright.expect(setup_confirm).to_be_focused()
+
+        # Server error -> focuses #setup_api_key
+        setup_confirm.fill("valid-key-1234")
+        submit_btn.click()
+        playwright.expect(setup_error).to_have_text("Server rejected key")
+        playwright.expect(setup_key).to_have_attribute("aria-invalid", "true")
+        playwright.expect(setup_key).to_be_focused()
+        page.close()
+        assert not errors
+
+        # 2. Login screen error binding and focus recovery
+        login_html = _render_template("login.html", api_key_configured=True)
+        page = browser.new_page(viewport={"width": 1280, "height": 900})
+        page.set_default_timeout(5000)
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+
+        def route_login(route):
+            path = urlparse(route.request.url).path
+            if path == "/admin/api/login":
+                route.fulfill(status=401, json={"detail": "Invalid API key"})
+            else:
+                _route_static_and_html(login_html)(route)
+
+        page.route("**/*", route_login)
+        page.goto("http://omlx.test/admin/login")
+
+        api_key = page.locator("#api_key")
+        login_error = page.locator("#login_error")
+        playwright.expect(api_key).to_have_attribute("autocomplete", "current-password")
+        playwright.expect(api_key).to_have_attribute("aria-invalid", "false")
+        assert api_key.get_attribute("aria-describedby") is None
+
+        api_key.fill("wrong-key")
+        page.locator('button[type="submit"]').click()
+        playwright.expect(login_error).to_be_visible()
+        playwright.expect(api_key).to_have_attribute("aria-invalid", "true")
+        playwright.expect(api_key).to_have_attribute("aria-describedby", "login_error")
+        playwright.expect(api_key).to_be_focused()
+
+        api_key.type("x")
+        playwright.expect(login_error).not_to_be_visible()
+        playwright.expect(api_key).to_have_attribute("aria-invalid", "false")
+        assert api_key.get_attribute("aria-describedby") is None
+        page.close()
+        assert not errors
+
+        # 3. Chat API key modal HTTP 401 reopening and focus recovery
+        chat_html = _render_template("chat.html", api_key="")
+        page = browser.new_page(viewport={"width": 1440, "height": 1000})
+        page.set_default_timeout(5000)
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+
+        def route_chat_401(route):
+            path = urlparse(route.request.url).path
+            if path == "/v1/models":
+                route.fulfill(status=401, json={"detail": "Unauthorized"})
+            else:
+                _route_static_and_html(chat_html)(route)
+
+        page.route("**/*", route_chat_401)
+        page.goto("http://omlx.test/admin/chat")
+
+        dialog = page.locator('dialog[aria-labelledby="api-key-modal-title"]')
+        chat_key = page.locator("#chat_api_key")
+        chat_error = page.locator("#chat_api_key_error")
+        playwright.expect(dialog).to_be_visible()
+        playwright.expect(chat_key).to_have_attribute(
+            "autocomplete", "current-password"
+        )
+
+        # Dismiss modal, then trigger loadModels() 401 -> must reopen and focus #chat_api_key
+        page.keyboard.press("Escape")
+        playwright.expect(dialog).not_to_be_visible()
+        page.evaluate(
+            "() => Alpine.$data(document.querySelector('[x-data=\"chatApp()\"]')).loadModels()"
+        )
+        playwright.expect(dialog).to_be_visible()
+        playwright.expect(chat_error).to_be_visible()
+        assert chat_error.evaluate(
+            "el => el.parentElement.getAttribute('role') === 'alert' "
+            "&& el.parentElement.getAttribute('aria-live') === 'assertive'"
+        )
+        playwright.expect(chat_key).to_have_attribute("aria-invalid", "true")
+        playwright.expect(chat_key).to_have_attribute(
+            "aria-describedby", "chat_api_key_error"
+        )
+        playwright.expect(chat_key).to_be_focused()
+
+        chat_key.type("k")
+        playwright.expect(chat_error).not_to_be_visible()
+        playwright.expect(chat_key).to_have_attribute("aria-invalid", "false")
+        assert chat_key.get_attribute("aria-describedby") is None
+
+        page.close()
+        browser.close()
+        assert not errors

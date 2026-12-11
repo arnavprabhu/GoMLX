@@ -60,7 +60,7 @@
 
                 <form @submit.prevent="setup">
                     <!-- Error Message -->
-                    {% call ui.status_banner('error', kind='alert', cls='mb-6 p-4 bg-neutral-50 border border-neutral-200 rounded-xl', transitions=True) %}
+                    {% call ui.status_banner('error', kind='alert', id_attr='setup_error', cls='mb-6 p-4 bg-neutral-50 border border-neutral-200 rounded-xl', transitions=True) %}
                         <p class="text-sm text-neutral-700" x-text="error"></p>
                     {% endcall %}
 
@@ -70,18 +70,22 @@
                             {{ t('login.setup.label_api_key') }}
                         </label>
                         <div class="flex gap-1.5">
-                            <input
-                                :type="showSetupKey ? 'text' : 'password'"
-                                id="setup_api_key"
-                                x-model="apiKey"
-                                x-init="$el.focus()"
-                                placeholder="{{ t('login.setup.placeholder_new') }}"
-                                class="flex-1 px-4 py-3 border border-neutral-200 rounded-lg text-sm
-                                       placeholder-neutral-400 focus:ring-2 focus:ring-neutral-900
-                                       focus:border-transparent transition-all duration-200"
-                                :disabled="loading"
-                                required
-                            >
+                            {{ ui.credential_input(
+                                id='setup_api_key',
+                                model_expr='apiKey',
+                                autocomplete='new-password',
+                                type_expr="showSetupKey ? 'text' : 'password'",
+                                placeholder=t('login.setup.placeholder_new'),
+                                cls='flex-1 px-4 py-3 border border-neutral-200 rounded-lg text-sm placeholder-neutral-400 focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all duration-200',
+                                disabled_expr='loading',
+                                required=True,
+                                invalid_expr="error && errorField === 'setup_api_key'",
+                                error_expr='error',
+                                error_id='setup_error',
+                                hint_id='setup_api_key_hint',
+                                input_expr='clearError()',
+                                attrs='x-init="$el.focus()"'
+                            ) }}
                             <button type="button" @click="showSetupKey = !showSetupKey"
                                     class="px-2.5 py-3 text-neutral-400 bg-neutral-50
                                            border border-neutral-200 rounded-lg hover:bg-neutral-100
@@ -113,21 +117,25 @@
                         <label for="setup_api_key_confirm" class="block text-xs font-bold uppercase tracking-wider text-neutral-500 mb-3">
                             {{ t('login.setup.label_confirm') }}
                         </label>
-                        <input
-                            :type="showSetupKey ? 'text' : 'password'"
-                            id="setup_api_key_confirm"
-                            x-model="apiKeyConfirm"
-                            placeholder="{{ t('login.setup.placeholder_confirm') }}"
-                            class="w-full px-4 py-3 border border-neutral-200 rounded-lg text-sm
-                                   placeholder-neutral-400 focus:ring-2 focus:ring-neutral-900
-                                   focus:border-transparent transition-all duration-200"
-                            :disabled="loading"
-                            required
-                        >
+                        {{ ui.credential_input(
+                            id='setup_api_key_confirm',
+                            model_expr='apiKeyConfirm',
+                            autocomplete='new-password',
+                            type_expr="showSetupKey ? 'text' : 'password'",
+                            placeholder=t('login.setup.placeholder_confirm'),
+                            cls='w-full px-4 py-3 border border-neutral-200 rounded-lg text-sm placeholder-neutral-400 focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all duration-200',
+                            disabled_expr='loading',
+                            required=True,
+                            invalid_expr="error && errorField === 'setup_api_key_confirm'",
+                            error_expr='error',
+                            error_id='setup_error',
+                            hint_id='setup_api_key_hint',
+                            input_expr='clearError()'
+                        ) }}
                     </div>
 
                     <!-- Validation Hints -->
-                    <p class="text-xs text-neutral-400 mb-6">{{ t('login.setup.validation_hint') }}</p>
+                    <p id="setup_api_key_hint" class="text-xs text-neutral-400 mb-6">{{ t('login.setup.validation_hint') }}</p>
 
                     <!-- Submit Button -->
                     <button
@@ -156,7 +164,7 @@
             <div class="bg-white rounded-2xl shadow-xl border border-neutral-200 p-8 card-hover animate-fade-in-up" style="animation-delay: 0.1s;">
                 <form @submit.prevent="login">
                     <!-- Error Message -->
-                    {% call ui.status_banner('error', kind='alert', cls='mb-6 p-4 bg-neutral-50 border border-neutral-200 rounded-xl', transitions=True) %}
+                    {% call ui.status_banner('error', kind='alert', id_attr='login_error', cls='mb-6 p-4 bg-neutral-50 border border-neutral-200 rounded-xl', transitions=True) %}
                         <p class="text-sm text-neutral-700" x-text="error"></p>
                     {% endcall %}
 
@@ -165,18 +173,19 @@
                         <label for="api_key" class="block text-xs font-bold uppercase tracking-wider text-neutral-500 mb-3">
                             {{ t('login.login.label_api_key') }}
                         </label>
-                        <input
-                            type="password"
-                            id="api_key"
-                            x-model="apiKey"
-                            x-init="$el.focus()"
-                            placeholder="{{ t('login.login.placeholder') }}"
-                            class="w-full px-4 py-3 border border-neutral-200 rounded-lg text-sm
-                                   placeholder-neutral-400 focus:ring-2 focus:ring-neutral-900
-                                   focus:border-transparent transition-all duration-200"
-                            :disabled="loading"
-                            required
-                        >
+                        {{ ui.credential_input(
+                            id='api_key',
+                            model_expr='apiKey',
+                            autocomplete='current-password',
+                            placeholder=t('login.login.placeholder'),
+                            cls='w-full px-4 py-3 border border-neutral-200 rounded-lg text-sm placeholder-neutral-400 focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all duration-200',
+                            disabled_expr='loading',
+                            required=True,
+                            invalid_expr='error',
+                            error_id='login_error',
+                            input_expr='clearError()',
+                            attrs='x-init="$el.focus()"'
+                        ) }}
                     </div>
 
                     <!-- Remember Me -->
@@ -233,8 +242,18 @@
             apiKeyConfirm: '',
             remember: false,
             error: '',
+            errorField: '',
             loading: false,
             showSetupKey: false,
+
+            clearError() {
+                this.error = '';
+                this.errorField = '';
+            },
+
+            focusField(id) {
+                this.$nextTick(() => document.getElementById(id)?.focus());
+            },
 
             generateRandomKey() {
                 const chars = 'abcdefghijklmnopqrstuvwxyz0123456789';
@@ -244,10 +263,11 @@
                 this.apiKey = key;
                 this.apiKeyConfirm = key;
                 this.showSetupKey = true;
+                this.clearError();
             },
 
             async login() {
-                this.error = '';
+                this.clearError();
                 this.loading = true;
 
                 try {
@@ -265,31 +285,39 @@
                         window.location.href = '/admin/dashboard';
                     } else {
                         this.error = data.detail || data.message || window.t('login.error.invalid_api_key');
+                        this.errorField = 'api_key';
                     }
                 } catch (err) {
                     this.error = window.t('login.error.connect_failed');
+                    this.errorField = 'api_key';
                     console.error('Login error:', err);
                 } finally {
                     this.loading = false;
                     // The input loses focus while it is disabled for the request.
-                    if (this.error) this.$nextTick(() => document.getElementById('api_key').focus());
+                    if (this.error) this.focusField('api_key');
                 }
             },
 
             async setup() {
-                this.error = '';
+                this.clearError();
 
                 // Client-side validation
                 if (this.apiKey.length < 4) {
                     this.error = window.t('login.error.min_length');
+                    this.errorField = 'setup_api_key';
+                    this.focusField('setup_api_key');
                     return;
                 }
                 if (/\s/.test(this.apiKey)) {
                     this.error = window.t('login.error.no_whitespace');
+                    this.errorField = 'setup_api_key';
+                    this.focusField('setup_api_key');
                     return;
                 }
                 if (this.apiKey !== this.apiKeyConfirm) {
                     this.error = window.t('login.error.mismatch');
+                    this.errorField = 'setup_api_key_confirm';
+                    this.focusField('setup_api_key_confirm');
                     return;
                 }
 
@@ -313,13 +341,15 @@
                         window.location.href = '/admin/dashboard';
                     } else {
                         this.error = data.detail || data.message || window.t('login.error.setup_failed');
+                        this.errorField = 'setup_api_key';
                     }
                 } catch (err) {
                     this.error = window.t('login.error.connect_failed');
+                    this.errorField = 'setup_api_key';
                     console.error('Setup error:', err);
                 } finally {
                     this.loading = false;
-                    if (this.error) this.$nextTick(() => document.getElementById('setup_api_key').focus());
+                    if (this.error) this.focusField(this.errorField || 'setup_api_key');
                 }
             }
         }
