@@ -6,6 +6,8 @@
   "deleted_files_denylist": [
     "omlx/cluster/minimax_decode_smoke_worker.py",
     "omlx/eval/data/jmmlu_dev.jsonl",
+    "omlx/mcp/executor.py",
+    "omlx/models/llm.py",
     "omlx/patches/mlx_vlm_inkling_compat/vendor/mlx_vlm/models/activations.py",
     "omlx/patches/mlx_vlm_inkling_compat/vendor/mlx_vlm/models/inkling/README.md",
     "omlx/patches/mlx_vlm_inkling_compat/vendor/mlx_vlm/models/inkling/__init__.py",
