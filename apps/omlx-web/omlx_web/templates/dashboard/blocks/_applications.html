@@ -192,8 +192,8 @@
                 <div class="mt-2.5 flex items-center justify-between gap-3">
                     <label for="openclaw-tools-profile" class="text-xs text-neutral-500">{{ t('status.integrations.tools_profile') }}</label>
                     <select id="openclaw-tools-profile"
-                            x-model="globalSettings.integrations.openclaw_tools_profile"
-                            @change="saveIntegrationSettings()"
+                            :value="globalSettings.integrations.openclaw_tools_profile"
+                            @change="updateIntegrationSetting('openclaw_tools_profile', $event.target.value, { targetEl: $event.target })"
                             class="text-xs border border-neutral-200 rounded-lg px-2 py-1 text-neutral-600 bg-white">
                         <option value="minimal">{{ t('status.integrations.tools_profile_minimal') }}</option>
                         <option value="coding">{{ t('status.integrations.tools_profile_coding') }}</option>
