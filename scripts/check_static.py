@@ -134,10 +134,15 @@ def collect_diff_scope(
     base: str | None,
     head: str | None,
     exclude_patterns: list[str],
+    *,
+    staged: bool = False,
 ) -> DiffScope:
     """Compute newly added Python files and modified line ranges from git diff."""
     scope = DiffScope()
-    if base is not None:
+    if staged:
+        diff_args = ["--cached"]
+        include_untracked = False
+    elif base is not None:
         effective_head = head or "HEAD"
         resolved_base = _resolve_explicit_base(base, effective_head, repo_root)
         if resolved_base is None:
@@ -462,6 +467,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Git head commit/ref for diff-scoped checks (used with --base).",
     )
     parser.add_argument(
+        "--staged",
+        action="store_true",
+        help="Check staged changes in the git index (git diff --cached).",
+    )
+    parser.add_argument(
         "--repo-root",
         type=Path,
         default=Path.cwd(),
@@ -474,12 +484,21 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    if args.staged and (args.base is not None or args.head is not None or args.paths):
+        parser.error("--staged cannot be combined with --base, --head, or paths")
+
     repo_root = args.repo_root.resolve()
     exclude_patterns = load_exclude_patterns(repo_root)
     if args.paths:
         scope = collect_target_scope(repo_root, args.paths, exclude_patterns)
     else:
-        scope = collect_diff_scope(repo_root, args.base, args.head, exclude_patterns)
+        scope = collect_diff_scope(
+            repo_root,
+            args.base,
+            args.head,
+            exclude_patterns,
+            staged=args.staged,
+        )
 
     if not scope.all_files:
         print("No changed Python files to check.")
