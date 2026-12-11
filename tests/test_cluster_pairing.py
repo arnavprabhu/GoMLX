@@ -234,6 +234,14 @@ def test_wrap_rejects_oversized_iteration_counts():
         unwrap_cluster_key(package, "123456")
 
 
+def test_wrap_rejects_low_iteration_counts():
+    package = wrap_cluster_key(b"\x01" * 32, "123456")
+    for low_iterations in (1, 1000, PBKDF2_ITERATIONS - 1):
+        package["iterations"] = low_iterations
+        with pytest.raises(PairingRequestError):
+            unwrap_cluster_key(package, "123456")
+
+
 # --- Loopback happy path -------------------------------------------------------
 
 
