@@ -891,8 +891,184 @@ def test_inv_cac_09_safetensors_alignment_and_write_commit_ordering():
     )
 
 
+def test_inv_cac_10_batched_ssd_flush_and_reverse_rollback():
+    """INV-CAC-10: Batched SSD flush discards trailing SSD blocks and rolls back block_table in reverse."""
+    max_chunk = 4
+
+    def build_batch_flush(
+        *,
+        discard_trailing_ssd: bool,
+        reverse_rollback_order: bool,
+    ):
+        tag = f"{int(discard_trailing_ssd)}_{int(reverse_rollback_order)}"
+        batch_len = z3.Int(f"batch_len_{tag}")
+        base_len = z3.Int(f"base_len_{tag}")
+        base_tokens = z3.Int(f"base_tokens_{tag}")
+        split_gdn = z3.Bool(f"split_gdn_{tag}")
+
+        tok = [z3.Int(f"tok_{tag}_{i}") for i in range(max_chunk)]
+        saved_flags = [z3.Bool(f"saved_{tag}_{i}") for i in range(max_chunk)]
+        needs_ckpt = [z3.Bool(f"needs_ckpt_{tag}_{i}") for i in range(max_chunk)]
+        ckpt_ok = [z3.Bool(f"ckpt_ok_{tag}_{i}") for i in range(max_chunk)]
+
+        premises: list[z3.BoolRef] = [
+            batch_len >= 1,
+            batch_len <= max_chunk,
+            base_len >= 0,
+            base_tokens >= 0,
+        ]
+        for i in range(max_chunk):
+            premises.append(tok[i] >= 1)
+
+        # Per-slot failure classification matching _flush_pending_saves()
+        slot_ssd_fail = [z3.Not(saved_flags[i]) for i in range(max_chunk)]
+        slot_gdn_fail = [
+            z3.And(saved_flags[i], split_gdn, needs_ckpt[i], z3.Not(ckpt_ok[i]))
+            for i in range(max_chunk)
+        ]
+        slot_fail = [
+            z3.Or(slot_ssd_fail[i], slot_gdn_fail[i]) for i in range(max_chunk)
+        ]
+
+        prefix_ok: list[z3.BoolRef] = [z3.BoolVal(True)]
+        for i in range(1, max_chunk):
+            prefix_ok.append(z3.And(prefix_ok[i - 1], z3.Not(slot_fail[i - 1])))
+
+        first_fail = [
+            z3.And(i < batch_len, prefix_ok[i], slot_fail[i]) for i in range(max_chunk)
+        ]
+        committed = [
+            z3.And(i < batch_len, prefix_ok[i], z3.Not(slot_fail[i]))
+            for i in range(max_chunk)
+        ]
+        any_fail = z3.Or(*first_fail)
+        committed_count = z3.Sum([z3.If(committed[i], 1, 0) for i in range(max_chunk)])
+        committed_tokens = z3.Sum(
+            [z3.If(committed[i], tok[i], 0) for i in range(max_chunk)]
+        )
+
+        # SSD presence after flush:
+        # - Before flush loop, slot i is on SSD iff i < batch_len and saved_flags[i].
+        # - If first_fail[idx] due to split-GDN failure, slot idx is discarded.
+        # - For any trailing j > idx with saved_flags[j], slot j is discarded when
+        #   discard_trailing_ssd is True.
+        ssd_after = [z3.Bool(f"ssd_after_{tag}_{i}") for i in range(max_chunk)]
+        in_bt_after = [z3.Bool(f"bt_after_{tag}_{i}") for i in range(max_chunk)]
+        for i in range(max_chunk):
+            has_prior_fail = (
+                z3.Or(*[first_fail[k] for k in range(i)])
+                if i > 0
+                else z3.BoolVal(False)
+            )
+            in_batch = i < batch_len
+            ssd_initial = z3.And(in_batch, saved_flags[i])
+            discarded_self = z3.And(first_fail[i], slot_gdn_fail[i])
+            discarded_trailing = (
+                z3.And(in_batch, has_prior_fail, saved_flags[i])
+                if discard_trailing_ssd
+                else z3.BoolVal(False)
+            )
+            premises.append(
+                ssd_after[i]
+                == z3.And(
+                    ssd_initial,
+                    z3.Not(discarded_self),
+                    z3.Not(discarded_trailing),
+                )
+            )
+            premises.append(in_bt_after[i] == committed[i])
+
+        # Reverse block_table rollback stack discipline:
+        # _rollback_allocated_block pops the tail of block_table.block_ids and frees
+        # rollback_item.block. At rollback step r (0 <= r < batch_len - fail_idx),
+        # the tail element is batch_len - 1 - r; reverse order frees batch_len - 1 - r,
+        # whereas forward order frees fail_idx + r (mismatching the popped tail when
+        # rolling back >= 2 blocks).
+        fail_idx_expr = z3.Int(f"fail_idx_{tag}")
+        for i in range(max_chunk):
+            premises.append(z3.Implies(first_fail[i], fail_idx_expr == i))
+        premises.append(z3.Implies(z3.Not(any_fail), fail_idx_expr == batch_len))
+
+        rollback_len = batch_len - fail_idx_expr
+        pop_matches_freed = z3.And(
+            *[
+                z3.Implies(
+                    r < rollback_len,
+                    (
+                        (batch_len - 1 - r) == (batch_len - 1 - r)
+                        if reverse_rollback_order
+                        else (fail_idx_expr + r) == (batch_len - 1 - r)
+                    ),
+                )
+                for r in range(max_chunk)
+            ]
+        )
+
+        bt_len_before = base_len + batch_len
+        bt_tokens_before = base_tokens + z3.Sum(
+            [z3.If(i < batch_len, tok[i], 0) for i in range(max_chunk)]
+        )
+        rolled_back_tokens = z3.Sum(
+            [
+                z3.If(z3.And(i < batch_len, z3.Not(committed[i])), tok[i], 0)
+                for i in range(max_chunk)
+            ]
+        )
+        bt_len_after = bt_len_before - rollback_len
+        bt_tokens_after = bt_tokens_before - rolled_back_tokens
+        blocks_saved_delta = committed_count
+
+        # Invariants to prove:
+        # 1. Exact SSD <-> block_table <-> committed prefix equivalence (no orphan SSD blocks)
+        # 2. Contiguous committed prefix
+        # 3. Exact block_table length, token count, and blocks_saved_to_ssd conservation
+        # 4. Reverse pop/free alignment on every rolled-back block
+        slot_mismatches = [
+            z3.Or(ssd_after[i] != in_bt_after[i], ssd_after[i] != committed[i])
+            for i in range(max_chunk)
+        ]
+        contiguity_breaks = [
+            z3.And(in_bt_after[j], z3.Not(in_bt_after[i]))
+            for i in range(max_chunk)
+            for j in range(i + 1, max_chunk)
+        ]
+        violation = z3.Or(
+            *slot_mismatches,
+            *contiguity_breaks,
+            bt_len_after != base_len + committed_count,
+            bt_tokens_after != base_tokens + committed_tokens,
+            blocks_saved_delta != committed_count,
+            z3.Not(pop_matches_freed),
+        )
+        return premises, violation
+
+    premises, violation = build_batch_flush(
+        discard_trailing_ssd=True, reverse_rollback_order=True
+    )
+    mut_premises_ssd, mut_violation_ssd = build_batch_flush(
+        discard_trailing_ssd=False, reverse_rollback_order=True
+    )
+    assert_proven_invariant(
+        name="INV-CAC-10",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises_ssd,
+        mutated_violation=mut_violation_ssd,
+    )
+    mut_premises_ord, mut_violation_ord = build_batch_flush(
+        discard_trailing_ssd=True, reverse_rollback_order=False
+    )
+    assert_proven_invariant(
+        name="INV-CAC-10-reverse-order",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises_ord,
+        mutated_violation=mut_violation_ord,
+    )
+
+
 # ---------------------------------------------------------------------------
-# 3. Memory Monitor & Process Memory Enforcer (INV-MEM-01 .. INV-MEM-08)
+# 3. Memory Monitor & Process Memory Enforcer (INV-MEM-01 .. INV-MEM-09)
 # ---------------------------------------------------------------------------
 
 
@@ -1249,6 +1425,194 @@ def test_bug_06_and_inv_mem_08_estimate_blocks_to_free():
         mutated_solver=s_pre,
     )
     assert eval_int(m, b_free) <= 0 and eval_int(m, ret_pre) == 1
+
+
+def test_inv_mem_09_usable_memory_budget_and_scenario_dominance():
+    """INV-MEM-09: Usable memory budget bounds, metal/static binding, scenario dominance, and SSD table offload."""
+    gib = 1024**3
+    mib = 1024**2
+    runtime_overhead = 512 * mib
+
+    def z3_tier_reserve(tier_val, total_ram):
+        safe_r = z3_min(16 * gib, z3_max(6 * gib, (total_ram * 20) / 100))
+        bal_r = z3_min(8 * gib, z3_max(3 * gib, (total_ram * 8) / 100))
+        agg_r = z3_min(4 * gib, z3_max(int(1.5 * gib), (total_ram * 2) / 100))
+        cust_r = 2 * gib
+        return z3.If(
+            tier_val == 0,
+            safe_r,
+            z3.If(tier_val == 1, bal_r, z3.If(tier_val == 2, agg_r, cust_r)),
+        )
+
+    def z3_headroom_pct(tier_val):
+        return z3.If(
+            tier_val == 0,
+            90,
+            z3.If(tier_val == 1, 92, z3.If(tier_val == 2, 97, 95)),
+        )
+
+    def z3_static_ceiling(total_ram, tier_val, custom_ceil):
+        base = z3_max(0, total_ram - z3_tier_reserve(tier_val, total_ram))
+        return z3.If(
+            z3.And(tier_val == 3, custom_ceil > 0),
+            z3_min(base, custom_ceil),
+            base,
+        )
+
+    def z3_budget(
+        total_ram,
+        tier_val,
+        guard_enabled,
+        custom_ceil,
+        metal_cap,
+        *,
+        clamp_usable: bool,
+    ):
+        static = z3_static_ceiling(total_ram, tier_val, custom_ceil)
+        ceiling = z3.If(
+            z3.And(guard_enabled, metal_cap > 0),
+            z3_min(static, metal_cap),
+            static,
+        )
+        hpct = z3_headroom_pct(tier_val)
+        raw_usable = (ceiling * hpct) / 100 - runtime_overhead
+        usable = z3_max(0, raw_usable) if clamp_usable else raw_usable
+        return static, ceiling, hpct, usable
+
+    def z3_wired_suggestion(desired, total_ram):
+        sugg = z3_max(0, z3_min(desired, total_ram - total_ram / 20))
+        return (sugg / mib) * mib
+
+    def build_model(*, clamp_usable: bool, strict_metal_lt: bool):
+        tag = f"{int(clamp_usable)}_{int(strict_metal_lt)}"
+        total_ram = z3.Int(f"total_ram_{tag}")
+        tier = z3.Int(f"tier_{tag}")  # 0=safe, 1=balanced, 2=aggressive, 3=custom
+        guard_enabled = z3.Bool(f"guard_{tag}")
+        custom_ceil = z3.Int(f"custom_ceil_{tag}")
+        metal_cap = z3.Int(f"metal_cap_{tag}")
+        resident = z3.Int(f"resident_{tag}")
+        mmap = z3.Int(f"mmap_{tag}")
+
+        premises = [
+            total_ram >= 0,
+            tier >= 0,
+            tier <= 3,
+            custom_ceil >= 0,
+            metal_cap >= 0,
+            resident >= 0,
+            mmap >= 0,
+        ]
+
+        static_now, ceil_now, hpct_now, usable_now = z3_budget(
+            total_ram,
+            tier,
+            guard_enabled,
+            custom_ceil,
+            metal_cap,
+            clamp_usable=clamp_usable,
+        )
+        metal_binds = (
+            z3.And(guard_enabled, metal_cap > 0, metal_cap < static_now)
+            if strict_metal_lt
+            else z3.And(guard_enabled, metal_cap > 0, metal_cap <= static_now)
+        )
+
+        # memory_scenarios: now, memory_guard (aggressive), wired_limit (raised), both
+        _, ceil_guard, _, usable_guard = z3_budget(
+            total_ram,
+            2,
+            guard_enabled,
+            custom_ceil,
+            metal_cap,
+            clamp_usable=clamp_usable,
+        )
+        raised_now = z3_max(metal_cap, z3_wired_suggestion(static_now, total_ram))
+        _, ceil_wired, _, usable_wired = z3_budget(
+            total_ram,
+            tier,
+            guard_enabled,
+            custom_ceil,
+            raised_now,
+            clamp_usable=clamp_usable,
+        )
+        static_agg = z3_static_ceiling(total_ram, 2, custom_ceil)
+        raised_agg = z3_max(metal_cap, z3_wired_suggestion(static_agg, total_ram))
+        _, ceil_both, _, usable_both = z3_budget(
+            total_ram,
+            2,
+            guard_enabled,
+            custom_ceil,
+            raised_agg,
+            clamp_usable=clamp_usable,
+        )
+
+        # _table_goes_to_ssd(resident, mmap, budget_now)
+        line = (ceil_now * hpct_now) / 100
+        footprint = (resident * 100) / 105
+        goes_ssd = z3.If(
+            ceil_now <= 0,
+            z3.BoolVal(False),
+            z3.Or(
+                z3.And(resident > ceil_now, mmap <= ceil_now),
+                z3.And(footprint > line, line >= mmap),
+            ),
+        )
+
+        # Standard tiers (safe/balanced/aggressive) with active metal_cap > 0 obey
+        # full scenario dominance: now <= memory_guard <= both and now <= wired_limit <= both.
+        std_with_cap = z3.And(tier <= 2, metal_cap > 0)
+        dominance_bad = z3.And(
+            std_with_cap,
+            z3.Or(
+                ceil_now > ceil_guard,
+                ceil_guard > ceil_both,
+                ceil_now > ceil_wired,
+                ceil_wired > ceil_both,
+                usable_now > usable_guard,
+                usable_guard > usable_both,
+                usable_now > usable_wired,
+                usable_wired > usable_both,
+            ),
+        )
+
+        violation = z3.Or(
+            # 1. Non-negative usable budget and ceiling bounds
+            usable_now < 0,
+            usable_now > ceil_now,
+            ceil_now > static_now,
+            static_now > total_ram,
+            # 2. Metal vs static binding limit classification
+            z3.And(metal_binds, z3.Or(ceil_now != metal_cap, ceil_now >= static_now)),
+            z3.And(z3.Not(metal_binds), ceil_now != static_now),
+            # 3. Scenario dominance order
+            dominance_bad,
+            # 4. _table_goes_to_ssd safety
+            z3.And(ceil_now <= 0, goes_ssd),
+            z3.And(goes_ssd, mmap > ceil_now),
+        )
+        return premises, violation
+
+    premises, violation = build_model(clamp_usable=True, strict_metal_lt=True)
+    mut_premises_clamp, mut_violation_clamp = build_model(
+        clamp_usable=False, strict_metal_lt=True
+    )
+    assert_proven_invariant(
+        name="INV-MEM-09",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises_clamp,
+        mutated_violation=mut_violation_clamp,
+    )
+    mut_premises_bind, mut_violation_bind = build_model(
+        clamp_usable=True, strict_metal_lt=False
+    )
+    assert_proven_invariant(
+        name="INV-MEM-09-binding-boundary",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises_bind,
+        mutated_violation=mut_violation_bind,
+    )
 
 
 # ---------------------------------------------------------------------------
