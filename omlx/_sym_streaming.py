@@ -1138,49 +1138,17 @@ def quantize_checkpoint_v4_streaming(
     a_map = alpha_by_bits if alpha_by_bits is not None else sbi._DEFAULT_GPTAQ_ALPHA
     s_map = shrink_by_bits if shrink_by_bits is not None else sbi._DEFAULT_GPTAQ_SHRINK
 
-    # Output shard writer
-    out_shards: list[str] = []
-    cur_shard: dict[str, mx.array] = {}
-    cur_bytes = 0
-    weight_map: dict[str, str] = {}
-    total_size = 0
+    writer = sbi._SafetensorsShardWriter(out_path, max_shard_bytes)
     mlx_quant_meta: dict[str, Any] = {"group_size": 64, "bits": 6, "mode": "affine"}
     layer_specs: dict[str, dict[str, Any]] = {}
     switch_specs: dict[str, dict[str, Any]] = {}
 
-    def _flush_shard(force_single: bool = False) -> None:
-        nonlocal cur_shard, cur_bytes, total_size
-        if not cur_shard:
-            return
-        idx = len(out_shards) + 1
-        fname = (
-            "model.safetensors"
-            if (force_single and idx == 1)
-            else f"model-{idx:05d}.tmp.safetensors"
-        )
-        mx.eval(*cur_shard.values())
-        mx.save_safetensors(str(out_path / fname), cur_shard)
-        out_shards.append(fname)
-        for k, arr in cur_shard.items():
-            weight_map[k] = fname
-            total_size += arr.nbytes
-        cur_shard = {}
-        cur_bytes = 0
-        mx.clear_cache()
-
-    def _emit(key: str, arr: mx.array) -> None:
-        nonlocal cur_bytes
-        if cur_bytes > 0 and cur_bytes + arr.nbytes > max_shard_bytes:
-            _flush_shard(force_single=False)
-        cur_shard[key] = arr
-        cur_bytes += arr.nbytes
-
     def _emit_mlx_q(pfx: str, w: mx.array, bits: int, gs: int) -> mx.array:
         wq, sc, bi = mx.quantize(w, group_size=gs, bits=bits, mode="affine")
         mx.eval(wq, sc, bi)
-        _emit(f"{pfx}.weight", wq)
-        _emit(f"{pfx}.scales", sc)
-        _emit(f"{pfx}.biases", bi)
+        writer.add(f"{pfx}.weight", wq)
+        writer.add(f"{pfx}.scales", sc)
+        writer.add(f"{pfx}.biases", bi)
         mlx_quant_meta[pfx] = {"bits": bits, "group_size": gs, "mode": "affine"}
         return mx.dequantize(wq, sc, bi, group_size=gs, bits=bits, mode="affine").astype(w.dtype)
 
@@ -1191,7 +1159,7 @@ def quantize_checkpoint_v4_streaming(
     if embed_bits > 0 and int(w_emb_bf16.shape[-1]) % embed_gs == 0:
         w_emb_q = _emit_mlx_q(emb_pfx, w_emb_bf16, embed_bits, embed_gs)
     else:
-        _emit(f"{emb_pfx}.weight", w_emb_bf16)
+        writer.add(f"{emb_pfx}.weight", w_emb_bf16)
         w_emb_q = w_emb_bf16
 
     H_bf16: list[mx.array] = []
@@ -1228,10 +1196,10 @@ def quantize_checkpoint_v4_streaming(
                 s_idx: int, w_s: mx.array, sc_s: mx.array | None, bi_s: mx.array | None
             ) -> None:
                 sp = f"{ple_pfx}.{s_idx}"
-                _emit(f"{sp}.weight", w_s)
+                writer.add(f"{sp}.weight", w_s)
                 if sc_s is not None and bi_s is not None:
-                    _emit(f"{sp}.scales", sc_s)
-                    _emit(f"{sp}.biases", bi_s)
+                    writer.add(f"{sp}.scales", sc_s)
+                    writer.add(f"{sp}.biases", bi_s)
                     mlx_quant_meta[sp] = {"bits": ple_bits, "group_size": ple_gs, "mode": "affine"}
 
             pb, pq = _compute_ple_embeddings_streaming(
@@ -1244,7 +1212,7 @@ def quantize_checkpoint_v4_streaming(
             )
             ple_bf16_by_layer[l_idx] = pb
             ple_q_by_layer[l_idx] = pq if pq is not None else pb
-            _flush_shard(force_single=False)
+            writer.flush(force_single=False)
             _reset_module_to_empty(layers[l_idx])
             del w_ple_meta
             mx.clear_cache()
@@ -1693,7 +1661,7 @@ def quantize_checkpoint_v4_streaming(
             ):
                 _emit_mlx_q(f"{pfx}.{mod_sp}", arr, 8, 64)
             else:
-                _emit(full_k, arr)
+                writer.add(full_k, arr)
 
         # Free layer l_idx RAM!
         _reset_module_to_empty(lyr)
@@ -1713,7 +1681,7 @@ def quantize_checkpoint_v4_streaming(
             if sp_k.endswith(".weight") and arr.ndim == 2 and int(arr.shape[-1]) % 64 == 0:
                 _emit_mlx_q(full_k[: -len(".weight")], arr, 8, 64)
             else:
-                _emit(full_k, arr)
+                writer.add(full_k, arr)
         H_final_b = [lm_model.hyper_connection_mixer(h) for h in H_bf16]
         H_final_q = [lm_model.hyper_connection_mixer(h) for h in H_q]
         _reset_module_to_empty(lm_model.hyper_connection_mixer)
@@ -1722,7 +1690,7 @@ def quantize_checkpoint_v4_streaming(
         lm_model.norm.load_weights(_strip_prefix(tail_w, norm_pfx), strict=True)
         mx.eval(lm_model.norm.parameters())
         for sp_k, arr in tree_flatten(lm_model.norm.parameters()):
-            _emit(f"{norm_pfx}.{sp_k}", arr)
+            writer.add(f"{norm_pfx}.{sp_k}", arr)
         H_final_b = [lm_model.norm(h) for h in H_bf16]
         H_final_q = [lm_model.norm(h) for h in H_q]
         _reset_module_to_empty(lm_model.norm)
@@ -1774,8 +1742,8 @@ def quantize_checkpoint_v4_streaming(
             sc_parts.append(sc_c)
         pw_h = mx.contiguous(mx.concatenate(pw_parts, axis=0))
         sc_h = mx.contiguous(mx.concatenate(sc_parts, axis=0))
-        _emit(f"{head_pfx}.weight", pw_h)
-        _emit(f"{head_pfx}.scales", sc_h)
+        writer.add(f"{head_pfx}.weight", pw_h)
+        writer.add(f"{head_pfx}.scales", sc_h)
         layer_specs[head_pfx] = {
             "bits": lm_head_bits,
             "hadamard": hadamard,
@@ -1787,7 +1755,7 @@ def quantize_checkpoint_v4_streaming(
     elif lm_head_bits > 0:
         _emit_mlx_q(head_pfx, w_head, lm_head_bits, 64)
     else:
-        _emit(f"{head_pfx}.weight", w_head)
+        writer.add(f"{head_pfx}.weight", w_head)
     del tail_w, H_bf16, H_q, H_final_b, H_final_q
     mx.clear_cache()
 
@@ -1803,7 +1771,7 @@ def quantize_checkpoint_v4_streaming(
         ):
             _emit_mlx_q(k[: -len(".weight")], arr, vision_bits, 64)
         else:
-            _emit(k, arr)
+            writer.add(k, arr)
     del vis_w
     mx.clear_cache()
 
@@ -1828,27 +1796,11 @@ def quantize_checkpoint_v4_streaming(
             ):
                 _emit_mlx_q(k[: -len(".weight")], arr, mtp_bits, 64)
             else:
-                _emit(k, arr)
+                writer.add(k, arr)
         del mtp_w
         mx.clear_cache()
 
-    _flush_shard(force_single=(len(out_shards) == 0))
-    if len(out_shards) > 1:
-        final_map: dict[str, str] = {}
-        rename_map: dict[str, str] = {}
-        for idx, tmp_name in enumerate(out_shards, start=1):
-            final_name = f"model-{idx:05d}-of-{len(out_shards):05d}.safetensors"
-            (out_path / tmp_name).rename(out_path / final_name)
-            rename_map[tmp_name] = final_name
-        for k, tmp_name in weight_map.items():
-            final_map[k] = rename_map[tmp_name]
-        (out_path / "model.safetensors.index.json").write_text(
-            json.dumps(
-                {"metadata": {"total_size": total_size}, "weight_map": final_map},
-                indent=2,
-            )
-            + "\n"
-        )
+    writer.finalize()
 
     has_mlx_q = len(mlx_quant_meta) > 3
     quant_config: dict[str, Any] = {
