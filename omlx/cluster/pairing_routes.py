@@ -43,7 +43,7 @@ pair_router = APIRouter(prefix="/api/cluster", tags=["cluster-pairing"])
 pair_admin_router = APIRouter(prefix="/api/cluster", tags=["cluster-pairing-admin"])
 
 _get_pairing_manager: Any = get_pairing_manager
-pair_request_rate_limiter = ProbeRateLimiter(rate_per_second=0.5, burst=8)
+pair_request_rate_limiter = ProbeRateLimiter(rate_per_second=0.2, burst=3)
 pair_status_rate_limiter = ProbeRateLimiter(rate_per_second=5.0, burst=20)
 pair_invite_rate_limiter = ProbeRateLimiter(rate_per_second=0.5, burst=4)
 
@@ -169,6 +169,7 @@ async def cluster_pair_request(body: PairRequestBody, request: Request):
         # Never enroll an arbitrary address supplied in the public JSON body.
         # The HTTP source is the only coordinator-observed endpoint.
         payload["addrs"] = [source]
+    payload["source_ip"] = source or "unknown"
     try:
         snapshot = await asyncio.to_thread(manager.handle_join_request, payload)
     except PairingError as exc:
@@ -285,7 +286,9 @@ async def cluster_pair_status(node_id: str, request: Request):
         raise HTTPException(status_code=429, detail="pair status rate limit exceeded")
     if not node_id or len(node_id) > 255:
         raise HTTPException(status_code=400, detail="invalid node_id")
-    return await asyncio.to_thread(manager.join_status, node_id)
+    return await asyncio.to_thread(
+        manager.join_status, node_id, source_ip=source or "unknown"
+    )
 
 
 @pair_admin_router.post("/pair/approve")

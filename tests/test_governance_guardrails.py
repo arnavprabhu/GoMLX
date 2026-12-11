@@ -267,6 +267,44 @@ def test_diff_scoped_ruff_and_mypy_catch_new_errors(tmp_path: Path) -> None:
     )
 
 
+@_REQUIRES_RUFF
+@_REQUIRES_MYPY
+def test_diff_scoped_mypy_handles_namespace_test_imports(tmp_path: Path) -> None:
+    repo = _init_repo(
+        tmp_path,
+        {
+            "tests/helper_mod.py": "def value() -> int:\n    return 1\n",
+            "tests/consumer_mod.py": (
+                "from tests.helper_mod import value\n\n"
+                "def check() -> int:\n"
+                "    return value()\n"
+            ),
+        },
+    )
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    (repo / "tests/helper_mod.py").write_text(
+        "def value() -> int:\n    return 2\n",
+        encoding="utf-8",
+    )
+    (repo / "tests/consumer_mod.py").write_text(
+        "from tests.helper_mod import value\n\n"
+        "def check() -> int:\n"
+        "    return value() + 1\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "update namespace test modules")
+
+    policy = _GUARDRAILS.load_policy(_POLICY_PATH)
+    result = _GUARDRAILS.run_checks(
+        repo, policy, base=base_sha, head="HEAD", skip_tools=False
+    )
+
+    assert not result.failed
+    assert result.mypy_violations == []
+
+
 def test_denylist_blocks_reintroduced_cf7d927d_file(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path, {"README.md": "hello\n"})
     base_sha = _git(repo, "rev-parse", "HEAD")

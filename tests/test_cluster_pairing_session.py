@@ -142,12 +142,12 @@ def test_rejected_rejoin_does_not_claim_ownership_of_old_request(tmp_path):
     coordinator, joiner, *_ = _loopback_pair(tmp_path)
     joiner.start_join()  # An older process did not persist its UI session.
     coordinator.handle_join_request(joiner.build_join_request())
-    old_request = coordinator._pending[joiner.node_id]
+    old_request = coordinator._pending[(joiner.node_id, "127.0.0.1")]
     with pytest.raises(PairingRequestError, match="deny it on that Mac"):
         joiner.ui_session.begin("coordinator:8000")
     assert "cancel_token" not in joiner.ui_session.attempt
     assert joiner.ui_session.cancel()["state"] == "idle"
-    assert coordinator._pending[joiner.node_id] is old_request
+    assert coordinator._pending[(joiner.node_id, "127.0.0.1")] is old_request
     assert coordinator.deny(joiner.node_id)
     assert joiner.ui_session.begin("coordinator:8000")["state"] == "awaiting_approval"
 
@@ -242,12 +242,12 @@ def test_superseded_proof_cannot_remove_new_peer_request(tmp_path):
     old_attempt = dict(joiner.ui_session.attempt)
     joiner.ui_session.cancel()
     joiner.ui_session.begin("coordinator:8000")
-    new_request = coordinator._pending[joiner.node_id]
+    new_request = coordinator._pending[(joiner.node_id, "127.0.0.1")]
     # Simulate an old saved proof meeting a peer that has a newer request.
     joiner.ui_session.attempt = old_attempt
     assert joiner.ui_session.cancel()["state"] == "idle"
     assert not joiner.ui_session.withdrawals
-    assert coordinator._pending[joiner.node_id] is new_request
+    assert coordinator._pending[(joiner.node_id, "127.0.0.1")] is new_request
 
 
 @pytest.mark.parametrize(
