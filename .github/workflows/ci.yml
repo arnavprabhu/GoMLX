@@ -125,6 +125,11 @@ jobs:
         run: python -m pytest tests/property/test_catalog_coverage.py
 
       - name: Run unit tests
+        env:
+          HYPOTHESIS_PROFILE: >-
+            ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+            && matrix.python-version == '3.11'
+            && 'deep' || 'ci' }}
         run: >-
           python -m pytest
           -m "not slow and not integration"

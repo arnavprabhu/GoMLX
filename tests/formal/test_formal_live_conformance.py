@@ -1951,31 +1951,31 @@ def test_live_inv_q24_direct_gptaq_foldable_norm_and_yaqa_knapsack():
         pack_sym_weights,
     )
 
-    if not fast.sym_int_available():
-        pytest.skip("sym_int native kernels unavailable")
+    if fast.sym_int_available():
+        mx.random.seed(2027)
+        n_out, k_in = 64, 256
+        w = mx.random.normal((n_out, k_in)).astype(mx.bfloat16) * 0.05
+        x_b = mx.random.normal((96, k_in)).astype(mx.float32)
+        x_q = x_b + 0.1 * mx.random.normal((96, k_in)).astype(mx.float32)
+        xb_r = mx.hadamard_transform(x_b.reshape(96, 2, 128)).reshape(96, k_in)
+        xq_r = mx.hadamard_transform(x_q.reshape(96, 2, 128)).reshape(96, k_in)
+        h_qq = (xq_r.T @ xq_r) / 96.0
+        h_qb = (xq_r.T @ xb_r) / 96.0
+        h_reg = _shrink_sym_gram(h_qq, 1.0)
+        w_rot = mx.hadamard_transform(
+            w.astype(mx.float32).reshape(n_out, 2, 128)
+        ).reshape(n_out, k_in)
+        asym_rhs = 0.5 * (w_rot @ (h_qb.T - h_qq))
 
-    mx.random.seed(2027)
-    N, K = 64, 256
-    w = mx.random.normal((N, K)).astype(mx.bfloat16) * 0.05
-    x_b = mx.random.normal((96, K)).astype(mx.float32)
-    x_q = x_b + 0.1 * mx.random.normal((96, K)).astype(mx.float32)
-    xb_r = mx.hadamard_transform(x_b.reshape(96, 2, 128)).reshape(96, K)
-    xq_r = mx.hadamard_transform(x_q.reshape(96, 2, 128)).reshape(96, K)
-    h_qq = (xq_r.T @ xq_r) / 96.0
-    h_qb = (xq_r.T @ xb_r) / 96.0
-    h_reg = _shrink_sym_gram(h_qq, 1.0)
-    w_rot = mx.hadamard_transform(w.astype(mx.float32).reshape(N, 2, 128)).reshape(N, K)
-    asym_rhs = 0.5 * (w_rot @ (h_qb.T - h_qq))
-
-    pw0, sc0 = pack_sym_weights(w, 4, hadamard=True, mse_clip=True)
-    pw1, sc1 = pack_sym_weights(
-        w, 4, hadamard=True, mse_clip=True, hessian=h_reg, asym_rhs=asym_rhs
-    )
-    d0 = fast.sym_dequant(pw0, sc0, 4).astype(mx.float32) - w_rot
-    d1 = fast.sym_dequant(pw1, sc1, 4).astype(mx.float32) - w_rot
-    obj0 = float(mx.sum(d0 * (d0 @ h_reg[0] - 2.0 * asym_rhs)).item())
-    obj1 = float(mx.sum(d1 * (d1 @ h_reg[0] - 2.0 * asym_rhs)).item())
-    assert obj1 <= obj0 + 1e-5
+        pw0, sc0 = pack_sym_weights(w, 4, hadamard=True, mse_clip=True)
+        pw1, sc1 = pack_sym_weights(
+            w, 4, hadamard=True, mse_clip=True, hessian=h_reg, asym_rhs=asym_rhs
+        )
+        d0 = fast.sym_dequant(pw0, sc0, 4).astype(mx.float32) - w_rot
+        d1 = fast.sym_dequant(pw1, sc1, 4).astype(mx.float32) - w_rot
+        obj0 = float(mx.sum(d0 * (d0 @ h_reg[0] - 2.0 * asym_rhs)).item())
+        obj1 = float(mx.sum(d1 * (d1 @ h_reg[0] - 2.0 * asym_rhs)).item())
+        assert obj1 <= obj0 + 1e-5
 
     # Multi-step knapsack budget conservation
     sens = {
@@ -2055,12 +2055,8 @@ def test_live_inv_q25_v4_nonuniform_and_vq_kernels_and_monotonic_cd():
 
 def test_live_inv_q26_streaming_deferred_mlx_order_invariance(tmp_path):
     """Live conformance for INV-Q26: weight-first deferred MLX keys pack exactly once."""
-    from omlx.custom_kernels.quant_matmul import fast
     from omlx.sym_block_int import _pack_mlx_deferred, quantize_checkpoint_streaming
     from tests.test_sym_block_int import _write_ordered_safetensors
-
-    if not fast.sym_int_available():
-        pytest.skip("sym_int native kernels unavailable")
 
     mx.random.seed(99)
     w_src = mx.random.normal((128, 256)).astype(mx.float16) * 0.05
