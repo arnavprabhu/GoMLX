@@ -492,7 +492,7 @@ def _read_pyproject_requirements() -> dict[str, list[str]]:
     return out
 
 
-def _generate_venvstacks_toml() -> Path:
+def _generate_venvstacks_toml(out_path: Path | None = None) -> Path:
     """Render the venvstacks layer template + pyproject.toml deps into a
     resolved venvstacks.toml the rest of the build pipeline can consume.
 
@@ -508,7 +508,8 @@ def _generate_venvstacks_toml() -> Path:
     import tomllib
 
     template_path = SCRIPT_DIR / "venvstacks.toml"
-    out_path = SCRIPT_DIR / "_venvstacks_resolved.toml"
+    if out_path is None:
+        out_path = SCRIPT_DIR / "_venvstacks_resolved.toml"
     pp_reqs = _read_pyproject_requirements()
 
     template_text = template_path.read_text()
@@ -756,8 +757,23 @@ def build_venvstacks():
     return EXPORT_DIR
 
 
-# mlx-audio git commit — aligned with pyproject.toml [audio] extra
-_MLX_AUDIO_GIT = "git+https://github.com/Neywa-Labs/mlx-audio@1157775c1999654b1ebde41ed03d88108e23f88b"
+def _mlx_audio_git_url() -> str:
+    """Extract the pinned mlx-audio git URL from pyproject.toml."""
+    pp_reqs = _read_pyproject_requirements()
+    scoped_reqs = set(pp_reqs["project"]) | set(pp_reqs.get("audio", []))
+    urls = {
+        git_url
+        for full_req, git_url in _parse_git_requirements(
+            SCRIPT_DIR.parent / "pyproject.toml"
+        )
+        if full_req in scoped_reqs
+        and full_req.split("@", 1)[0].strip().lower().split("[", 1)[0] == "mlx-audio"
+    }
+    if len(urls) != 1:
+        raise RuntimeError(
+            f"Expected one mlx-audio git URL in pyproject.toml, found: {sorted(urls)}"
+        )
+    return next(iter(urls))
 
 
 def _install_mlx_audio(export_dir: Path):
@@ -769,11 +785,18 @@ def _install_mlx_audio(export_dir: Path):
     audio_wheels.mkdir()
 
     # Build wheel
-    run_cmd([
-        sys.executable, "-m", "pip", "wheel",
-        "--no-deps", "--wheel-dir", str(audio_wheels),
-        _MLX_AUDIO_GIT,
-    ])
+    run_cmd(
+        [
+            sys.executable,
+            "-m",
+            "pip",
+            "wheel",
+            "--no-deps",
+            "--wheel-dir",
+            str(audio_wheels),
+            _mlx_audio_git_url(),
+        ]
+    )
 
     # Install into framework site-packages
     fw_site = (

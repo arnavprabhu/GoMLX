@@ -1,0 +1,211 @@
+name: Build macOS DMG
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-dmg:
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install packaging dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -c "import subprocess, sys, tomllib; reqs = [r for r in tomllib.load(open('pyproject.toml', 'rb'))['dependency-groups']['dev'] if isinstance(r, str) and r.split('>')[0].split('<')[0].split('=')[0].strip() in {'venvstacks', 'pbs-installer'}]; subprocess.check_call([sys.executable, '-m', 'pip', 'install', *reqs])"
+
+      - name: Build oMLX.app with native custom kernels
+        run: |
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+          apps/omlx-mac/Scripts/build.sh release --with-custom-kernel
+
+      - name: Verify staged oMLX.app bundle
+        run: |
+          APP_PATH="apps/omlx-mac/build/Stage/oMLX.app"
+          test -d "$APP_PATH"
+          test -f "$APP_PATH/Contents/Resources/omlx_web/templates/dashboard.html"
+          find "$APP_PATH/Contents/Resources/omlx/custom_kernels" -name "*.so" | grep -q . || { echo "No custom kernel .so files in app bundle" >&2; exit 1; }
+          find "$APP_PATH/Contents/Resources/omlx/custom_kernels" -name "*.metallib" | grep -q . || { echo "No custom kernel .metallib files in app bundle" >&2; exit 1; }
+          codesign --verify --strict "$APP_PATH"
+
+      - name: Optional Developer ID signing
+        id: sign
+        env:
+          APPLE_DEVELOPER_ID_CERT_P12: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12 }}
+          APPLE_DEVELOPER_ID_CERT_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          if [ -z "$APPLE_DEVELOPER_ID_CERT_P12" ] || [ -z "$APPLE_DEVELOPER_ID_CERT_PASSWORD" ] || [ -z "$APPLE_SIGNING_IDENTITY" ]; then
+            echo "Developer ID secrets not configured; keeping ad-hoc signature from build.sh."
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          APP_PATH="apps/omlx-mac/build/Stage/oMLX.app"
+          KEYCHAIN_PATH="$RUNNER_TEMP/omlx-signing.keychain-db"
+          KEYCHAIN_PASS="$(uuidgen)"
+          CERT_PATH="$RUNNER_TEMP/developer-id.p12"
+
+          printf '%s' "$APPLE_DEVELOPER_ID_CERT_P12" | base64 --decode > "$CERT_PATH"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$APPLE_DEVELOPER_ID_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+
+          while IFS= read -r -d '' bin_path; do
+            if file -b "$bin_path" | grep -q "Mach-O"; then
+              codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$bin_path"
+            fi
+          done < <(
+            find "$APP_PATH/Contents/Resources/Python" "$APP_PATH/Contents/Resources/omlx" \
+              \( -path "*/.dSYM/*" -o -path "*/__pycache__/*" \) -prune -o \
+              -type f \( -name "*.so" -o -name "*.dylib" -o -name "*.bundle" -o -perm -100 -o -perm -010 -o -perm -001 \) -print0
+          )
+
+          codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$APP_PATH/Contents/MacOS/omlx-cli"
+          codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$APP_PATH/Contents/MacOS/omlx-cluster-python"
+          codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$APP_PATH"
+          codesign --verify --deep --strict "$APP_PATH"
+          rm -f "$CERT_PATH"
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Create versioned DMG
+        id: dmg
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          if [ "$EVENT_NAME" = "release" ] && [ -n "$RELEASE_TAG" ]; then
+            APP_VERSION="${RELEASE_TAG#v}"
+          else
+            APP_VERSION="$(python -c "import pathlib, re; m = re.search(r'__version__\s*=\s*\"([^\"]+)\"', pathlib.Path('omlx/_version.py').read_text()); assert m; print(m.group(1))")"
+          fi
+
+          mkdir -p dist
+          DMG_STAGE="$RUNNER_TEMP/dmg-stage"
+          rm -rf "$DMG_STAGE"
+          mkdir -p "$DMG_STAGE"
+          ditto "apps/omlx-mac/build/Stage/oMLX.app" "$DMG_STAGE/oMLX.app"
+          ln -s /Applications "$DMG_STAGE/Applications"
+
+          DMG_PATH="dist/oMLX-${APP_VERSION}-arm64.dmg"
+          hdiutil create \
+            -volname "oMLX" \
+            -srcfolder "$DMG_STAGE" \
+            -ov \
+            -format UDZO \
+            "$DMG_PATH"
+
+          echo "dmg_path=$DMG_PATH" >> "$GITHUB_OUTPUT"
+
+      - name: Optional DMG signing and Apple notarization
+        env:
+          APP_SIGNED: ${{ steps.sign.outputs.signed }}
+          DMG_PATH: ${{ steps.dmg.outputs.dmg_path }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          if [ "$APP_SIGNED" != "true" ]; then
+            echo "Skipping DMG Developer ID signing and notarization (ad-hoc build)."
+            exit 0
+          fi
+
+          codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$DMG_PATH"
+
+          if [ -z "$APPLE_ID" ] || [ -z "$APPLE_TEAM_ID" ] || [ -z "$APPLE_APP_SPECIFIC_PASSWORD" ]; then
+            echo "Notarization secrets not configured; skipping notarization."
+            exit 0
+          fi
+
+          xcrun notarytool submit "$DMG_PATH" \
+            --apple-id "$APPLE_ID" \
+            --team-id "$APPLE_TEAM_ID" \
+            --password "$APPLE_APP_SPECIFIC_PASSWORD" \
+            --wait
+          xcrun stapler staple "$DMG_PATH"
+
+      - name: Clean up signing keychain
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/omlx-signing.keychain-db" 2>/dev/null || true
+          rm -f "$RUNNER_TEMP/developer-id.p12"
+
+      - name: Upload DMG artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-dmg
+          path: dist/*.dmg
+          if-no-files-found: error
+
+  attach-dmg-to-release:
+    needs: build-dmg
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-dmg
+          path: dist
+
+      - name: Generate SHA-256 checksums
+        working-directory: dist
+        run: |
+          shopt -s nullglob
+          dmgs=( *.dmg )
+          if [ "${#dmgs[@]}" -eq 0 ]; then
+            echo "No DMG files found in dist/" >&2
+            exit 1
+          fi
+          printf '%s\0' "${dmgs[@]}" | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS-dmg
+          cat SHA256SUMS-dmg
+
+      - name: Upload DMG checksum artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-dmg-checksums
+          path: dist/SHA256SUMS-dmg
+          if-no-files-found: error
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*.dmg
+
+      - name: Attach DMG and checksums to the release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          TARGET_REPO: ${{ github.repository }}
+        run: |
+          gh release upload "$RELEASE_TAG" dist/*.dmg dist/SHA256SUMS-dmg \
+            --repo "$TARGET_REPO" --clobber

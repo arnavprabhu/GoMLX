@@ -73,6 +73,12 @@ jobs:
       - name: Test static check runner
         run: python -m pytest -o addopts="" --noconftest -v tests/test_check_static.py
 
+      - name: Check packaging pin parity
+        run: python scripts/check_packaging_parity.py
+
+      - name: Test packaging parity checker
+        run: python -m pytest -o addopts="" --noconftest -v tests/test_packaging_parity.py
+
       - name: Run diff-scoped Ruff, Black, and Mypy
         env:
           EVENT_NAME: ${{ github.event_name }}
