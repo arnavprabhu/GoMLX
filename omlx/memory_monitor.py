@@ -18,10 +18,7 @@ import time
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Optional, Protocol
-
-if TYPE_CHECKING:
-    from omlx.cache.paged_cache import PagedCacheManager
+from typing import Any, Optional, Protocol
 
 from omlx.exceptions import PrefillMemoryExceededError, describe_ceiling_binding
 from omlx.model_settings import (
@@ -308,16 +305,6 @@ class MemoryMonitor:
         # Fixed per-sequence recurrent state (GDN/Mamba ArraysCache),
         # measured once from a live cache after the first prefill chunk.
         self._fixed_state_bytes: int = 0
-        # PagedCacheManager for KV cache memory measurement
-        self._paged_cache_manager: Optional["PagedCacheManager"] = None
-        self._block_size: int = 256  # Default block size
-
-        # Baseline memory (model weights) - set after model load
-        self._baseline_memory: int = 0
-
-        # Request stats (set by scheduler for logging)
-        self._running_requests: int = 0
-        self._waiting_requests: int = 0
 
         if self._eviction_enabled:
             logger.info(
@@ -337,58 +324,6 @@ class MemoryMonitor:
             Maximum memory in bytes that can be used.
         """
         return get_max_working_set_bytes()
-
-    def set_paged_cache_manager(
-        self, manager: "PagedCacheManager", block_size: int = 64
-    ) -> None:
-        """
-        Set PagedCacheManager for memory monitoring.
-
-        Args:
-            manager: PagedCacheManager instance
-            block_size: Number of tokens per block
-        """
-        self._paged_cache_manager = manager
-        self._block_size = block_size
-        logger.info(
-            f"PagedCacheManager connected for memory monitoring "
-            f"(block_size={block_size})"
-        )
-
-    def set_baseline_memory(self) -> None:
-        """
-        Set baseline memory after model load.
-
-        Call this after loading the model to capture the baseline memory usage
-        (model weights, etc.). The KV cache memory is calculated as:
-        active_memory - baseline_memory
-
-        This allows accurate detection of memory pressure from KV cache growth
-        while ignoring static model memory.
-        """
-        if HAS_MLX_METAL:
-            try:
-                self._baseline_memory = mx.get_active_memory()
-                logger.info(
-                    f"Baseline memory set: {format_bytes(self._baseline_memory)}"
-                )
-            except Exception as e:
-                logger.warning(f"Failed to set baseline memory: {e}")
-                self._baseline_memory = 0
-        else:
-            self._baseline_memory = 0
-            logger.warning("MLX Metal not available, baseline memory set to 0")
-
-    def set_request_stats(self, running: int, waiting: int) -> None:
-        """
-        Update request stats for logging.
-
-        Args:
-            running: Number of currently running requests
-            waiting: Number of waiting requests
-        """
-        self._running_requests = running
-        self._waiting_requests = waiting
 
     def _get_current_memory_usage(self) -> int:
         """
@@ -434,31 +369,6 @@ class MemoryMonitor:
             self._last_check_time = current_time
 
             return self._last_memory_info
-
-    def is_under_pressure(self) -> bool:
-        """
-        Check if memory pressure exists.
-
-        In paged SSD-only mode, always returns False since KV cache data
-        is stored on paged SSD, not GPU memory.
-
-        Returns:
-            False in paged SSD-only mode.
-        """
-        return False
-
-    def bytes_to_free(self) -> int:
-        """
-        Calculate bytes needed to free.
-
-        In paged SSD-only mode, always returns 0 since KV cache data
-        is stored on paged SSD, not GPU memory.
-
-        Returns:
-            0 in paged SSD-only mode.
-        """
-        # In paged SSD-only mode, no memory to free from KV cache
-        return 0
 
     def clear_ane_prefill_transient(self) -> None:
         """Stop reserving ANE prefill memory after the banks are shed.
