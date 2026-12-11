@@ -40,7 +40,7 @@ repos:
 
       - id: omlx-web-css
         name: Build omlx-web Tailwind CSS
-        entry: python3 apps/omlx-web/build_css.py
+        entry: python3 apps/omlx-web/build_css.py --no-download
         language: system
         pass_filenames: false
         files: ^apps/omlx-web/(omlx_web/templates/.*\.html|omlx_web/static/js/.*\.js|src/input\.css|tailwind\.config\.js)$
