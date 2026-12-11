@@ -3,12 +3,12 @@
 
 Modeled on tests/property/test_catalog_coverage.py, this gate enforces:
 1. 100% 1:1 registry mapping between formal_invariant_registry.json and every
-   proof test in test_formal_runtime_invariants.py (39) and
-   test_formal_math_api_invariants.py (46).
+   proof test in test_formal_runtime_invariants.py,
+   test_formal_math_api_invariants.py, and test_formal_speculative_invariants.py.
 2. Every proof_node, non-null live_test_node, and production_target resolves
    to an existing Python test function / source file.
-3. 100% live conformance pairing for every runtime (39/39) and quantization
-   (29/29) invariant.
+3. 100% live conformance pairing for every runtime, quantization, and
+   speculative invariant.
 4. Non-vacuity and mutation discipline: every proof test calls
    assert_proven_invariant and zero proof tests call bare assert_unsat.
 5. Zero xfail markers or pytest.xfail calls anywhere in tests/formal/.
@@ -27,6 +27,7 @@ _REGISTRY_PATH = _FORMAL_DIR / "formal_invariant_registry.json"
 _PROOF_FILES = (
     _FORMAL_DIR / "test_formal_runtime_invariants.py",
     _FORMAL_DIR / "test_formal_math_api_invariants.py",
+    _FORMAL_DIR / "test_formal_speculative_invariants.py",
 )
 _LIVE_FILE = _FORMAL_DIR / "test_formal_live_conformance.py"
 
@@ -67,29 +68,37 @@ def _call_name(call_node: ast.Call) -> str | None:
 
 
 def test_formal_invariant_registry_complete_and_paired() -> None:
-    """Every runtime and math/API invariant is registered, resolvable, and paired."""
+    """Every runtime, math/API, and speculative invariant is registered, resolvable, and paired."""
     registry = json.loads(_REGISTRY_PATH.read_text(encoding="utf-8"))
     metadata = registry["metadata"]
     invariants = registry["invariants"]
 
-    assert metadata["total_runtime_invariants"] == 39
-    assert metadata["total_math_api_invariants"] == 46
-    assert metadata["total_quantization_invariants"] == 29
-    assert metadata["total_api_invariants"] == 17
-    assert metadata["total_invariants"] == 85
-    assert len(invariants) == 85
+    discovered_proof_nodes: set[str] = set()
+    for pf in _PROOF_FILES:
+        discovered_proof_nodes |= _collect_top_level_test_nodes(pf)
+    assert discovered_proof_nodes, "No formal proof tests discovered"
 
     runtime_ids = [k for k, v in invariants.items() if v["category"] == "runtime"]
     quant_ids = [k for k, v in invariants.items() if v["category"] == "quantization"]
     api_ids = [k for k, v in invariants.items() if v["category"] == "api"]
-    assert len(runtime_ids) == 39
-    assert len(quant_ids) == 29
-    assert len(api_ids) == 17
+    spec_ids = [k for k, v in invariants.items() if v["category"] == "speculative"]
 
-    discovered_proof_nodes: set[str] = set()
-    for pf in _PROOF_FILES:
-        discovered_proof_nodes |= _collect_top_level_test_nodes(pf)
-    assert len(discovered_proof_nodes) == 85
+    assert len(runtime_ids) > 0
+    assert len(quant_ids) > 0
+    assert len(api_ids) > 0
+    assert len(spec_ids) > 0
+    assert len(runtime_ids) + len(quant_ids) + len(api_ids) + len(spec_ids) == len(
+        invariants
+    ), "Registry contains entries with unrecognized category"
+
+    assert metadata["total_runtime_invariants"] == len(runtime_ids)
+    assert metadata["total_quantization_invariants"] == len(quant_ids)
+    assert metadata["total_api_invariants"] == len(api_ids)
+    assert metadata["total_math_api_invariants"] == len(quant_ids) + len(api_ids)
+    assert metadata["total_speculative_invariants"] == len(spec_ids)
+    assert (
+        metadata["total_invariants"] == len(invariants) == len(discovered_proof_nodes)
+    )
 
     registered_proof_nodes: set[str] = set()
     for inv_id, spec in invariants.items():
@@ -102,9 +111,9 @@ def test_formal_invariant_registry_complete_and_paired() -> None:
         }, f"Unexpected schema keys for {inv_id}: {sorted(spec.keys())}"
 
         proof_node = spec["proof_node"]
-        assert proof_node not in registered_proof_nodes, (
-            f"Duplicate proof_node mapping for {inv_id}: {proof_node}"
-        )
+        assert (
+            proof_node not in registered_proof_nodes
+        ), f"Duplicate proof_node mapping for {inv_id}: {proof_node}"
         registered_proof_nodes.add(proof_node)
         _resolve_node_target(proof_node)
 
@@ -114,7 +123,7 @@ def test_formal_invariant_registry_complete_and_paired() -> None:
         )
 
         live_node = spec["live_test_node"]
-        if spec["category"] in ("runtime", "quantization"):
+        if spec["category"] in ("runtime", "quantization", "speculative"):
             assert live_node is not None, (
                 f"{spec['category']} invariant {inv_id} is missing a live_test_node"
             )
