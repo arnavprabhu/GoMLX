@@ -894,7 +894,6 @@ from .admin.auth import (
     verify_any_api_key,
 )
 from .admin.routes import (
-    can_setup_keyless_local,
     configured_api_key,
     configured_custom_theme,
     configured_ui_language,
@@ -932,6 +931,7 @@ else:
         PRODUCT_NAME,
         REPO_URL,
     )
+    from .admin.routes import can_setup_keyless_local
 
     _web_ui.set_host(
         _web_ui.WebUIHost(

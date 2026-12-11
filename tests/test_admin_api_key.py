@@ -846,9 +846,7 @@ class TestSetupKeylessLocalEndpoint:
         original = _patch_getter(None)
         try:
             with pytest.raises(HTTPException) as exc_info:
-                asyncio.run(
-                    admin_routes.setup_keyless_local(_loopback_http_request())
-                )
+                asyncio.run(admin_routes.setup_keyless_local(_loopback_http_request()))
             assert exc_info.value.status_code == 503
             assert "not initialized" in exc_info.value.detail
         finally:
@@ -862,9 +860,7 @@ class TestSetupKeylessLocalEndpoint:
         original = _patch_getter(mock_settings)
         try:
             with pytest.raises(HTTPException) as exc_info:
-                asyncio.run(
-                    admin_routes.setup_keyless_local(_loopback_http_request())
-                )
+                asyncio.run(admin_routes.setup_keyless_local(_loopback_http_request()))
             assert exc_info.value.status_code == 403
             assert "only available over loopback" in exc_info.value.detail
             assert mock_settings.auth.skip_api_key_verification is False
@@ -921,9 +917,7 @@ class TestSetupKeylessLocalEndpoint:
         original = _patch_getter(mock_settings)
         try:
             with pytest.raises(HTTPException) as exc_info:
-                asyncio.run(
-                    admin_routes.setup_keyless_local(_loopback_http_request())
-                )
+                asyncio.run(admin_routes.setup_keyless_local(_loopback_http_request()))
             assert exc_info.value.status_code == 400
             assert "already configured" in exc_info.value.detail
             assert mock_settings.auth.skip_api_key_verification is False

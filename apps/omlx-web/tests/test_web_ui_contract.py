@@ -81,7 +81,9 @@ class TestLoginPage:
         assert resp.status_code == 200
         assert "loginForm(true)" in resp.text
 
-    def test_fresh_loopback_setup_shows_keyless_option_and_copy_button(self, web, monkeypatch):
+    def test_fresh_loopback_setup_shows_keyless_option_and_copy_button(
+        self, web, monkeypatch
+    ):
         _, settings = web
         settings.auth.api_key = None
         monkeypatch.setattr(server._server_state, "api_key", None)
