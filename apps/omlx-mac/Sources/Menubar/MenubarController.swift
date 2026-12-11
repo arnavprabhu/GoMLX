@@ -132,7 +132,7 @@ final class MenubarController: NSObject {
         let menubarIconSize = NSSize(width: 18, height: 18)
         let fallback = NSImage(
             systemSymbolName: "cube.transparent",
-            accessibilityDescription: "oMLX"
+            accessibilityDescription: DistributionConfig.productName()
         )
 
         let outline = NSImage(named: "MenubarOutline") ?? fallback
@@ -150,8 +150,8 @@ final class MenubarController: NSObject {
         statusItem.behavior = []
         statusItem.menu = menu
         statusItem.button?.image = outline
-        statusItem.button?.setAccessibilityLabel("oMLX")
-        statusItem.button?.toolTip = "oMLX"
+        statusItem.button?.setAccessibilityLabel(DistributionConfig.productName())
+        statusItem.button?.toolTip = DistributionConfig.productName()
         // This menu is state-driven by refreshMenuState(). If AppKit's
         // automatic target/action enabling stays on, stopped-server items
         // such as Web Dashboard and Chat can be re-enabled while opening.
@@ -319,7 +319,7 @@ final class MenubarController: NSObject {
         menu.addItem(webAdminItem)
 
         chatItem = item(String(localized: "menubar.item.chat",
-                               defaultValue: "Chat with oMLX",
+                               defaultValue: "Chat with \(DistributionConfig.productName())",
                                comment: "Menubar item that opens the browser-based chat dashboard"),
                         action: #selector(openChat),
                         symbol: "message")
@@ -343,7 +343,7 @@ final class MenubarController: NSObject {
         menu.addItem(adminPanelItem)
 
         let about = item(String(localized: "menubar.item.about",
-                                defaultValue: "About oMLX",
+                                defaultValue: "About \(DistributionConfig.productName())",
                                 comment: "Menubar item that opens the standard About window"),
                          action: #selector(showAbout),
                          symbol: "info.circle")
@@ -352,7 +352,7 @@ final class MenubarController: NSObject {
         menu.addItem(.separator())
 
         let quit = item(String(localized: "menubar.item.quit",
-                               defaultValue: "Quit oMLX",
+                               defaultValue: "Quit \(DistributionConfig.productName())",
                                comment: "Menubar item that terminates the app (Cmd-Q)"),
                         action: #selector(quitApp),
                         symbol: "power",
@@ -444,7 +444,7 @@ final class MenubarController: NSObject {
             updateItem.isHidden = false
             updateItem.isEnabled = info.dmgURL != nil
             updateItem.title = String(localized: "menubar.item.install_update_version",
-                                      defaultValue: "Install oMLX \(info.version)…",
+                                      defaultValue: "Install \(DistributionConfig.productName()) \(info.version)…",
                                       comment: "Menubar update item when an app update is available; placeholder is the version")
         case .downloading(let pct):
             updateItem.isHidden = false
@@ -471,7 +471,7 @@ final class MenubarController: NSObject {
             }
             return (
                 String(localized: "menubar.header.stopped",
-                       defaultValue: "oMLX stopped",
+                       defaultValue: "\(DistributionConfig.productName()) stopped",
                        comment: "Menubar status header when the server is stopped"),
                 .secondaryLabelColor
             )
@@ -798,8 +798,8 @@ final class MenubarController: NSObject {
         newStatusItem.behavior = []
         newStatusItem.isVisible = true
         newStatusItem.menu = menu
-        newStatusItem.button?.setAccessibilityLabel("oMLX")
-        newStatusItem.button?.toolTip = "oMLX"
+        newStatusItem.button?.setAccessibilityLabel(DistributionConfig.productName())
+        newStatusItem.button?.toolTip = DistributionConfig.productName()
         statusItem = newStatusItem
         refreshMenuState()
         return newStatusItem
@@ -966,7 +966,7 @@ final class MenubarController: NSObject {
         let canAct = conflict.isOMLX && conflict.pid != nil
         alert.informativeText = conflict.isOMLX
             ? String(localized: "menubar.alert.port_in_use.omlx",
-                     defaultValue: "Another oMLX server is already running on this port (\(pidStr)). Stop it before starting a new instance, or change the port in Settings.",
+                     defaultValue: "Another \(DistributionConfig.productName()) server is already running on this port (\(pidStr)). Stop it before starting a new instance, or change the port in Settings.",
                      comment: "Port-conflict alert body when the conflicting process is another oMLX instance")
             : String(localized: "menubar.alert.port_in_use.other",
                      defaultValue: "Another process (\(pidStr)) is listening on port \(String(port)). Choose a different port in Settings or terminate that process.",
@@ -1034,7 +1034,7 @@ final class MenubarController: NSObject {
 
         let alert = NSAlert()
         alert.messageText = String(localized: "menubar.alert.server_failed.title",
-                                   defaultValue: "oMLX Server Failed to Start",
+                                   defaultValue: "\(DistributionConfig.productName()) Server Failed to Start",
                                    comment: "Title for the server startup failure alert")
         alert.informativeText = parts.joined(separator: "\n\n")
         alert.addButton(withTitle: String(localized: "menubar.alert.open_log",
@@ -1506,7 +1506,7 @@ extension MenubarController {
             return nil
         }
         return String(localized: "menubar.alert.server_failed.access_hint",
-                      defaultValue: "Check that the configured model directory is mounted and readable. If it is on an external or protected location, grant oMLX access in macOS Privacy & Security settings.",
+                      defaultValue: "Check that the configured model directory is mounted and readable. If it is on an external or protected location, grant \(DistributionConfig.productName()) access in macOS Privacy & Security settings.",
                       comment: "Hint shown when the server failure log suggests a model directory permission problem")
     }
 

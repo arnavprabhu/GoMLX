@@ -928,6 +928,7 @@ if _web_ui is None:
 else:
     from ._distribution import (
         HOMEBREW_INSTALL_COMMAND,
+        HOMEBREW_UPGRADE_COMMAND,
         PRODUCT_NAME,
         REPO_URL,
     )
@@ -944,6 +945,7 @@ else:
             product_name=PRODUCT_NAME,
             repo_url=REPO_URL,
             homebrew_install_command=HOMEBREW_INSTALL_COMMAND,
+            homebrew_upgrade_command=HOMEBREW_UPGRADE_COMMAND,
         )
     )
     # Before admin_router so the page routes keep their original order.

@@ -1578,25 +1578,25 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX"
+            "value" : "%@"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX"
+            "value" : "%@"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX"
+            "value" : "%@"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX"
+            "value" : "%@"
           }
         }
       }
@@ -2723,31 +2723,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Holt das oMLX-Symbol in die Menüleiste zurück, wenn es dort entfernt wurde. Unabhängig vom Dock-Symbol."
+            "value" : "Holt das %@-Symbol in die Menüleiste zurück, wenn es dort entfernt wurde. Unabhängig vom Dock-Symbol."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Bring the oMLX icon back if it was removed from the menu bar. Separate from the Dock icon."
+            "value" : "Bring the %@ icon back if it was removed from the menu bar. Separate from the Dock icon."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Riporta l'icona di oMLX nella barra dei menu se è stata rimossa. È indipendente dall'icona nel Dock."
+            "value" : "Riporta l'icona di %@ nella barra dei menu se è stata rimossa. È indipendente dall'icona nel Dock."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Вернуть значок oMLX, если он был удалён из строки меню. Не связано со значком в Dock."
+            "value" : "Вернуть значок %@, если он был удалён из строки меню. Не связано со значком в Dock."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "如果 oMLX 图标已从菜单栏移除，将其恢复。与 Dock 图标独立。"
+            "value" : "如果 %@ 图标已从菜单栏移除，将其恢复。与 Dock 图标独立。"
           }
         }
       }
@@ -4991,31 +4991,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Copyright © oMLX contributors. Licensed under the Apache License, Version 2.0. See the LICENSE file in the repository for the full text."
+            "value" : "Copyright © %@ contributors. Licensed under the Apache License, Version 2.0. See the LICENSE file in the repository for the full text."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Copyright © oMLX contributors. Licensed under the Apache License, Version 2.0. See the LICENSE file in the repository for the full text."
+            "value" : "Copyright © %@ contributors. Licensed under the Apache License, Version 2.0. See the LICENSE file in the repository for the full text."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Copyright © dei contributori di oMLX. Concesso in licenza secondo la Apache License, versione 2.0. Il testo completo si trova nel file LICENSE del repository."
+            "value" : "Copyright © dei contributori di %@. Concesso in licenza secondo la Apache License, versione 2.0. Il testo completo si trova nel file LICENSE del repository."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Copyright © участники проекта oMLX. Распространяется по лицензии Apache License, Version 2.0. Полный текст см. в файле LICENSE в репозитории."
+            "value" : "Copyright © участники проекта %@. Распространяется по лицензии Apache License, Version 2.0. Полный текст см. в файле LICENSE в репозитории."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Copyright © oMLX 贡献者。依据 Apache License 2.0 许可。完整文本请参见仓库中的 LICENSE 文件。"
+            "value" : "Copyright © %@ 贡献者。依据 Apache License 2.0 许可。完整文本请参见仓库中的 LICENSE 文件。"
           }
         }
       }
@@ -10643,31 +10643,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Splash-Ergebnisse werden nicht gesendet, weil sie die Splash-Engine statt oMLX messen."
+            "value" : "Splash-Ergebnisse werden nicht gesendet, weil sie die Splash-Engine statt %@ messen."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Splash results are not submitted because they measure the Splash engine, not oMLX."
+            "value" : "Splash results are not submitted because they measure the Splash engine, not %@."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "I risultati di Splash non vengono inviati perché misurano il motore Splash, non oMLX."
+            "value" : "I risultati di Splash non vengono inviati perché misurano il motore Splash, non %@."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Результаты Splash не отправляются, потому что они измеряют движок Splash, а не oMLX."
+            "value" : "Результаты Splash не отправляются, потому что они измеряют движок Splash, а не %@."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Splash 结果不会提交，因为它们测量的是 Splash 引擎，而不是 oMLX。"
+            "value" : "Splash 结果不会提交，因为它们测量的是 Splash 引擎，而不是 %@。"
           }
         }
       }
@@ -14988,25 +14988,25 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Modell und Launcher-Befehl für jedes Tool, das mit oMLX kommuniziert."
+            "value" : "Modell und Launcher-Befehl für jedes Tool, das mit %@ kommuniziert."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Model and launcher command for each tool that talks to oMLX."
+            "value" : "Model and launcher command for each tool that talks to %@."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "每个对接 oMLX 的工具的默认模型与启动命令。"
+            "value" : "每个对接 %@ 的工具的默认模型与启动命令。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "每個對接 oMLX 的工具的預設模型與啟動指令。"
+            "value" : "每個對接 %@ 的工具的預設模型與啟動指令。"
           }
         }
       }
@@ -15216,31 +15216,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Richtet die echte claude-Binary auf den lokalen oMLX-Server."
+            "value" : "Richtet die echte claude-Binary auf den lokalen %@-Server."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Points the real `claude` binary at your local oMLX server."
+            "value" : "Points the real `claude` binary at your local %@ server."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Indirizza il vero binario `claude` al tuo server oMLX locale."
+            "value" : "Indirizza il vero binario `claude` al tuo server %@ locale."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Направляет настоящий бинарник `claude` на локальный сервер oMLX."
+            "value" : "Направляет настоящий бинарник `claude` на локальный сервер %@."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "将真正的 `claude` 二进制文件指向你的本地 oMLX 服务器。"
+            "value" : "将真正的 `claude` 二进制文件指向你的本地 %@ 服务器。"
           }
         }
       }
@@ -16032,25 +16032,25 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Der Prefix-Cache von Splash im SSD-Cache-Ordner von oMLX. Bleibt das Feld leer, gilt die Größe des oMLX-SSD-Cache. 0 schaltet ihn ab."
+            "value" : "Der Prefix-Cache von Splash im SSD-Cache-Ordner von %1$@. Bleibt das Feld leer, gilt die Größe des %1$@-SSD-Cache. 0 schaltet ihn ab."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Splash's prefix cache in the oMLX SSD cache folder. Empty uses the oMLX SSD cache size; 0 turns it off."
+            "value" : "Splash's prefix cache in the %1$@ SSD cache folder. Empty uses the %1$@ SSD cache size; 0 turns it off."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Cache dei prefissi di Splash nella cartella della cache SSD di oMLX. Se vuoto, usa la dimensione della cache SSD di oMLX; 0 la disattiva."
+            "value" : "Cache dei prefissi di Splash nella cartella della cache SSD di %1$@. Se vuoto, usa la dimensione della cache SSD di %1$@; 0 la disattiva."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Splash 在 oMLX SSD 缓存文件夹中的前缀缓存。留空则沿用 oMLX 的 SSD 缓存大小；0 表示关闭。"
+            "value" : "Splash 在 %1$@ SSD 缓存文件夹中的前缀缓存。留空则沿用 %1$@ 的 SSD 缓存大小；0 表示关闭。"
           }
         }
       }
@@ -16518,13 +16518,13 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Es wird geprüft, ob oMLX damit startet…"
+            "value" : "Es wird geprüft, ob %@ damit startet…"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Checking that oMLX starts with it…"
+            "value" : "Checking that %@ starts with it…"
           }
         }
       }
@@ -16842,13 +16842,13 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Experimentell. Chat-Modelle (bei unterstützten Vision-Modellen mit Bildeingabe), Embedding-Modelle und Reranker mit Hugging Face Transformers auf PyTorch statt MLX im oMLX-Server ausführen. Die Engine wird pro Modell unter Modelleinstellungen → Erweiterte Einstellungen ausgewählt."
+            "value" : "Experimentell. Chat-Modelle (bei unterstützten Vision-Modellen mit Bildeingabe), Embedding-Modelle und Reranker mit Hugging Face Transformers auf PyTorch statt MLX im %@-Server ausführen. Die Engine wird pro Modell unter Modelleinstellungen → Erweiterte Einstellungen ausgewählt."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Experimental. Runs chat models (with image input on supported vision models), embedding models and rerankers with Hugging Face Transformers on PyTorch instead of MLX, inside the oMLX server. Choose it per model in Model Settings → Advanced."
+            "value" : "Experimental. Runs chat models (with image input on supported vision models), embedding models and rerankers with Hugging Face Transformers on PyTorch instead of MLX, inside the %@ server. Choose it per model in Model Settings → Advanced."
           }
         }
       }
@@ -18264,31 +18264,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Auf diesem Port läuft bereits ein anderer oMLX-Server (%@). Stoppen Sie ihn, bevor Sie eine neue Instanz starten, oder ändern Sie den Port in den Einstellungen."
+            "value" : "Auf diesem Port läuft bereits ein anderer %1$@-Server (%2$@). Stoppen Sie ihn, bevor Sie eine neue Instanz starten, oder ändern Sie den Port in den Einstellungen."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "new",
-            "value" : "Another oMLX server is already running on this port (%@). Stop it before starting a new instance, or change the port in Settings."
+            "value" : "Another %1$@ server is already running on this port (%2$@). Stop it before starting a new instance, or change the port in Settings."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Un altro server oMLX è già in esecuzione su questa porta (%@). Arrestalo prima di avviare una nuova istanza oppure cambia la porta in Impostazioni."
+            "value" : "Un altro server %1$@ è già in esecuzione su questa porta (%2$@). Arrestalo prima di avviare una nuova istanza oppure cambia la porta in Impostazioni."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "На этом порту (%@) уже запущен другой сервер oMLX. Остановите его перед запуском нового экземпляра или измените порт в настройках."
+            "value" : "На этом порту (%2$@) уже запущен другой сервер %1$@. Остановите его перед запуском нового экземпляра или измените порт в настройках."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "另一个 oMLX 服务器已在该端口上运行（%@）。请先停止它再启动新实例，或在设置中更改端口。"
+            "value" : "另一个 %1$@ 服务器已在该端口上运行（%2$@）。请先停止它再启动新实例，或在设置中更改端口。"
           }
         }
       }
@@ -18372,31 +18372,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Prüfen Sie, ob das eingestellte Modellverzeichnis eingebunden und lesbar ist. Liegt es an einem externen oder geschützten Ort, erteilen Sie oMLX in den Systemeinstellungen unter Datenschutz & Sicherheit Zugriff."
+            "value" : "Prüfen Sie, ob das eingestellte Modellverzeichnis eingebunden und lesbar ist. Liegt es an einem externen oder geschützten Ort, erteilen Sie %@ in den Systemeinstellungen unter Datenschutz & Sicherheit Zugriff."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "new",
-            "value" : "Check that the configured model directory is mounted and readable. If it is on an external or protected location, grant oMLX access in macOS Privacy & Security settings."
+            "value" : "Check that the configured model directory is mounted and readable. If it is on an external or protected location, grant %@ access in macOS Privacy & Security settings."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Verifica che la directory dei modelli configurata sia montata e leggibile. Se si trova in una posizione esterna o protetta, consenti l'accesso a oMLX nelle impostazioni Privacy e sicurezza di macOS."
+            "value" : "Verifica che la directory dei modelli configurata sia montata e leggibile. Se si trova in una posizione esterna o protetta, consenti l'accesso a %@ nelle impostazioni Privacy e sicurezza di macOS."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Проверьте, что настроенный каталог моделей подключен и доступен для чтения. Если он находится на внешнем или защищенном диске, выдайте oMLX доступ в настройках macOS «Конфиденциальность и безопасность»."
+            "value" : "Проверьте, что настроенный каталог моделей подключен и доступен для чтения. Если он находится на внешнем или защищенном диске, выдайте %@ доступ в настройках macOS «Конфиденциальность и безопасность»."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请确认已配置的模型目录已挂载且可读。如果位于外部或受保护的位置，请在 macOS 隐私与安全性设置中授予 oMLX 访问权限。"
+            "value" : "请确认已配置的模型目录已挂载且可读。如果位于外部或受保护的位置，请在 macOS 隐私与安全性设置中授予 %@ 访问权限。"
           }
         }
       }
@@ -18480,31 +18480,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX-Server konnte nicht starten"
+            "value" : "%@-Server konnte nicht starten"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "new",
-            "value" : "oMLX Server Failed to Start"
+            "value" : "%@ Server Failed to Start"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Impossibile avviare il server oMLX"
+            "value" : "Impossibile avviare il server %@"
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Не удалось запустить сервер oMLX"
+            "value" : "Не удалось запустить сервер %@"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX 服务器启动失败"
+            "value" : "%@ 服务器启动失败"
           }
         }
       }
@@ -18696,31 +18696,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX gestoppt"
+            "value" : "%@ gestoppt"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX stopped"
+            "value" : "%@ stopped"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX arrestato"
+            "value" : "%@ arrestato"
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX остановлен"
+            "value" : "%@ остановлен"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX 已停止"
+            "value" : "%@ 已停止"
           }
         }
       }
@@ -18804,31 +18804,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Über oMLX"
+            "value" : "Über %@"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "About oMLX"
+            "value" : "About %@"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Informazioni su oMLX"
+            "value" : "Informazioni su %@"
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "О приложении oMLX"
+            "value" : "О приложении %@"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "关于 oMLX"
+            "value" : "关于 %@"
           }
         }
       }
@@ -18840,31 +18840,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Chatten mit oMLX"
+            "value" : "Chatten mit %@"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Chat with oMLX"
+            "value" : "Chat with %@"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Chatta con oMLX"
+            "value" : "Chatta con %@"
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Чат с oMLX"
+            "value" : "Чат с %@"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "与 oMLX 聊天"
+            "value" : "与 %@ 聊天"
           }
         }
       }
@@ -18948,31 +18948,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX %@ installieren…"
+            "value" : "%1$@ %2$@ installieren…"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "new",
-            "value" : "Install oMLX %@…"
+            "value" : "Install %1$@ %2$@…"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Installa oMLX %@…"
+            "value" : "Installa %1$@ %2$@…"
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Установить oMLX %@…"
+            "value" : "Установить %1$@ %2$@…"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "安装 oMLX %@…"
+            "value" : "安装 %1$@ %2$@…"
           }
         }
       }
@@ -18984,31 +18984,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX beenden"
+            "value" : "%@ beenden"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Quit oMLX"
+            "value" : "Quit %@"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Esci da oMLX"
+            "value" : "Esci da %@"
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Выйти из oMLX"
+            "value" : "Выйти из %@"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "退出 oMLX"
+            "value" : "退出 %@"
           }
         }
       }
@@ -21964,31 +21964,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Lässt nur 2 % des Arbeitsspeichers (1,5–4 GB) für macOS übrig und komprimiert gegebenenfalls den Speicher anderer Apps, damit oMLX nahezu den gesamten Arbeitsspeicher nutzen kann."
+            "value" : "Lässt nur 2 % des Arbeitsspeichers (1,5–4 GB) für macOS übrig und komprimiert gegebenenfalls den Speicher anderer Apps, damit %@ nahezu den gesamten Arbeitsspeicher nutzen kann."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "new",
-            "value" : "Leaves only 2% of RAM (1.5-4 GB) for macOS and may compress other apps' memory, so oMLX can use nearly all RAM."
+            "value" : "Leaves only 2% of RAM (1.5-4 GB) for macOS and may compress other apps' memory, so %@ can use nearly all RAM."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Lascia a macOS solo il 2% della RAM (1.5-4 GB) e può comprimere la memoria delle altre app, così oMLX può usare quasi tutta la RAM."
+            "value" : "Lascia a macOS solo il 2% della RAM (1.5-4 GB) e può comprimere la memoria delle altre app, così %@ può usare quasi tutta la RAM."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Оставляет macOS только 2% RAM (1,5-4 ГБ) и может сжимать память других приложений, чтобы oMLX использовал почти всю RAM."
+            "value" : "Оставляет macOS только 2% RAM (1,5-4 ГБ) и может сжимать память других приложений, чтобы %@ использовал почти всю RAM."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "只为 macOS 保留 2% 内存（1.5–4 GB），并可压缩其他应用的内存，让 oMLX 几乎可以使用全部内存。"
+            "value" : "只为 macOS 保留 2% 内存（1.5–4 GB），并可压缩其他应用的内存，让 %@ 几乎可以使用全部内存。"
           }
         }
       }
@@ -22036,31 +22036,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Hält während des Betriebs von oMLX etwa 8 % des Arbeitsspeichers (3–8 GB) für alltägliche Apps frei."
+            "value" : "Hält während des Betriebs von %@ etwa 8 % des Arbeitsspeichers (3–8 GB) für alltägliche Apps frei."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "new",
-            "value" : "Keeps about 8% of RAM (3-8 GB) free for everyday apps while oMLX runs."
+            "value" : "Keeps about 8% of RAM (3-8 GB) free for everyday apps while %@ runs."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Mantiene libero circa l'8% della RAM (3-8 GB) per le app di tutti i giorni mentre oMLX è in esecuzione."
+            "value" : "Mantiene libero circa l'8% della RAM (3-8 GB) per le app di tutti i giorni mentre %@ è in esecuzione."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Оставляет свободными около 8% RAM (3-8 ГБ) для обычных приложений, пока работает oMLX."
+            "value" : "Оставляет свободными около 8% RAM (3-8 ГБ) для обычных приложений, пока работает %@."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "保留约 8% 内存（3–8 GB）空闲，供 oMLX 运行时的日常应用使用。"
+            "value" : "保留约 8% 内存（3–8 GB）空闲，供 %@ 运行时的日常应用使用。"
           }
         }
       }
@@ -22180,31 +22180,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Hält etwa 20 % des Arbeitsspeichers (6–16 GB) frei, damit auch aufwendigere Apps neben oMLX laufen können."
+            "value" : "Hält etwa 20 % des Arbeitsspeichers (6–16 GB) frei, damit auch aufwendigere Apps neben %@ laufen können."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "new",
-            "value" : "Keeps about 20% of RAM (6-16 GB) free so heavier apps can run alongside oMLX."
+            "value" : "Keeps about 20% of RAM (6-16 GB) free so heavier apps can run alongside %@."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Mantiene libero circa il 20% della RAM (6-16 GB), così le app più pesanti possono funzionare insieme a oMLX."
+            "value" : "Mantiene libero circa il 20% della RAM (6-16 GB), così le app più pesanti possono funzionare insieme a %@."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Оставляет свободными около 20% RAM (6-16 ГБ), чтобы рядом с oMLX могли работать тяжёлые приложения."
+            "value" : "Оставляет свободными около 20% RAM (6-16 ГБ), чтобы рядом с %@ могли работать тяжёлые приложения."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "保留约 20% 内存（6–16 GB）空闲，让较重的应用也能与 oMLX 同时运行。"
+            "value" : "保留约 20% 内存（6–16 GB）空闲，让较重的应用也能与 %@ 同时运行。"
           }
         }
       }
@@ -26104,31 +26104,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oQ: Universelle dynamische Quantisierung von oMLX"
+            "value" : "oQ: Universelle dynamische Quantisierung von %@"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oQ: oMLX Universal Dynamic Quantization"
+            "value" : "oQ: %@ Universal Dynamic Quantization"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oQ: quantizzazione dinamica universale di oMLX"
+            "value" : "oQ: quantizzazione dinamica universale di %@"
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oQ: универсальное динамическое квантование oMLX"
+            "value" : "oQ: универсальное динамическое квантование %@"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oQ：oMLX 通用动态量化"
+            "value" : "oQ：%@ 通用动态量化"
           }
         }
       }
@@ -26176,31 +26176,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oQ erzeugt standardmäßige mlx-lm-Modelle, die überall funktionieren: in oMLX, mlx-lm, LM Studio und jeder App, die das MLX-safetensors-Format unterstützt."
+            "value" : "oQ erzeugt standardmäßige mlx-lm-Modelle, die überall funktionieren: in %@, mlx-lm, LM Studio und jeder App, die das MLX-safetensors-Format unterstützt."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oQ produces standard mlx-lm models that work everywhere — oMLX, mlx-lm, LM Studio, and any app that supports MLX safetensors format."
+            "value" : "oQ produces standard mlx-lm models that work everywhere — %@, mlx-lm, LM Studio, and any app that supports MLX safetensors format."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oQ produce modelli mlx-lm standard che funzionano ovunque — oMLX, mlx-lm, LM Studio e qualsiasi app che supporti il formato safetensors di MLX."
+            "value" : "oQ produce modelli mlx-lm standard che funzionano ovunque — %@, mlx-lm, LM Studio e qualsiasi app che supporti il formato safetensors di MLX."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oQ создаёт стандартные модели mlx-lm, которые работают везде — в oMLX, mlx-lm, LM Studio и любом приложении с поддержкой формата MLX safetensors."
+            "value" : "oQ создаёт стандартные модели mlx-lm, которые работают везде — в %@, mlx-lm, LM Studio и любом приложении с поддержкой формата MLX safetensors."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oQ 生成标准 mlx-lm 模型，可在任何地方运行 — oMLX、mlx-lm、LM Studio 以及任何支持 MLX safetensors 格式的应用。"
+            "value" : "oQ 生成标准 mlx-lm 模型，可在任何地方运行 — %@、mlx-lm、LM Studio 以及任何支持 MLX safetensors 格式的应用。"
           }
         }
       }
@@ -37145,25 +37145,25 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Im Web-Dashboard auf beiden Macs unter Einstellungen > Erweitert die verteilte Inferenz aktivieren, oMLX neu starten und dann im Cluster-Tab einen Mac koppeln."
+            "value" : "Im Web-Dashboard auf beiden Macs unter Einstellungen > Erweitert die verteilte Inferenz aktivieren, %@ neu starten und dann im Cluster-Tab einen Mac koppeln."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "In the web dashboard, turn on Global Settings > Advanced > Enable Distributed Inference on both Macs and restart oMLX, then pair a Mac in the Cluster tab."
+            "value" : "In the web dashboard, turn on Global Settings > Advanced > Enable Distributed Inference on both Macs and restart %@, then pair a Mac in the Cluster tab."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Nella dashboard web, attiva Impostazioni globali > Avanzate > Abilita inferenza distribuita su entrambi i Mac e riavvia oMLX, poi abbina un Mac nella scheda Cluster."
+            "value" : "Nella dashboard web, attiva Impostazioni globali > Avanzate > Abilita inferenza distribuita su entrambi i Mac e riavvia %@, poi abbina un Mac nella scheda Cluster."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "在 Web 控制台中，于两台 Mac 上开启“全局设置 → 高级 → 启用分布式推理”并重启 oMLX，然后在“集群”标签中配对一台 Mac。"
+            "value" : "在 Web 控制台中，于两台 Mac 上开启“全局设置 → 高级 → 启用分布式推理”并重启 %@，然后在“集群”标签中配对一台 Mac。"
           }
         }
       }
@@ -39203,25 +39203,25 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Dieses Modell mit einer anderen Inferenz-Engine in einem eigenen Prozess statt mit den MLX-Engines von oMLX ausführen."
+            "value" : "Dieses Modell mit einer anderen Inferenz-Engine in einem eigenen Prozess statt mit den MLX-Engines von %@ ausführen."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Serve this model with another inference engine instead of oMLX's MLX engines."
+            "value" : "Serve this model with another inference engine instead of %@'s MLX engines."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Esegue questo modello con un altro motore di inferenza in un processo dedicato, anziché con i motori MLX di oMLX."
+            "value" : "Esegue questo modello con un altro motore di inferenza in un processo dedicato, anziché con i motori MLX di %@."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "在独立进程中用其他推理引擎为此模型提供服务，而不是使用 oMLX 的 MLX 引擎。"
+            "value" : "在独立进程中用其他推理引擎为此模型提供服务，而不是使用 %@ 的 MLX 引擎。"
           }
         }
       }
@@ -47270,31 +47270,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX-Version"
+            "value" : "%@-Version"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX Version"
+            "value" : "%@ Version"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Versione di oMLX"
+            "value" : "Versione di %@"
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Версия oMLX"
+            "value" : "Версия %@"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX 版本"
+            "value" : "%@ 版本"
           }
         }
       }
@@ -49351,31 +49351,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX %@ ist verfügbar"
+            "value" : "%1$@ %2$@ ist verfügbar"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "new",
-            "value" : "oMLX %@ is available"
+            "value" : "%1$@ %2$@ is available"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX %@ è disponibile"
+            "value" : "%1$@ %2$@ è disponibile"
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Доступен oMLX %@"
+            "value" : "Доступен %1$@ %2$@"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX %@ 已可用"
+            "value" : "%1$@ %2$@ 已可用"
           }
         }
       }
@@ -50104,31 +50104,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX ist aktuell"
+            "value" : "%@ ist aktuell"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX is up to date"
+            "value" : "%@ is up to date"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX è aggiornato"
+            "value" : "%@ è aggiornato"
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Установлена последняя версия oMLX"
+            "value" : "Установлена последняя версия %@"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX 已是最新版本"
+            "value" : "%@ 已是最新版本"
           }
         }
       }
@@ -51472,31 +51472,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX beendet sich, installiert das Update und startet neu."
+            "value" : "%@ beendet sich, installiert das Update und startet neu."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX will quit, install the update, and relaunch."
+            "value" : "%@ will quit, install the update, and relaunch."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX si chiuderà, installerà l'aggiornamento e si riavvierà."
+            "value" : "%@ si chiuderà, installerà l'aggiornamento e si riavvierà."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX завершит работу, установит обновление и запустится снова."
+            "value" : "%@ завершит работу, установит обновление и запустится снова."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX 将退出、安装更新并重新启动。"
+            "value" : "%@ 将退出、安装更新并重新启动。"
           }
         }
       }
@@ -51580,31 +51580,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX %@ ist verfügbar"
+            "value" : "%1$@ %2$@ ist verfügbar"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX %@ is available"
+            "value" : "%1$@ %2$@ is available"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX %@ è disponibile"
+            "value" : "%1$@ %2$@ è disponibile"
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Доступен oMLX %@"
+            "value" : "Доступен %1$@ %2$@"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX %@ 可用"
+            "value" : "%1$@ %2$@ 可用"
           }
         }
       }
@@ -52192,31 +52192,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX läuft lokal unter http://127.0.0.1:%@. Öffnen Sie das Web-Dashboard, um das erste Modell herunterzuladen, Einstellungen zu verwalten und Coding-Tools zu verbinden."
+            "value" : "%1$@ läuft lokal unter http://127.0.0.1:%2$@. Öffnen Sie das Web-Dashboard, um das erste Modell herunterzuladen, Einstellungen zu verwalten und Coding-Tools zu verbinden."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX is running locally at http://127.0.0.1:%@. Open the web dashboard to download your first model, manage settings, and connect your coding tools."
+            "value" : "%1$@ is running locally at http://127.0.0.1:%2$@. Open the web dashboard to download your first model, manage settings, and connect your coding tools."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX è in esecuzione in locale su http://127.0.0.1:%@. Apri la dashboard web per scaricare il tuo primo modello, gestire le impostazioni e collegare i tuoi strumenti di sviluppo."
+            "value" : "%1$@ è in esecuzione in locale su http://127.0.0.1:%2$@. Apri la dashboard web per scaricare il tuo primo modello, gestire le impostazioni e collegare i tuoi strumenti di sviluppo."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX работает локально по адресу http://127.0.0.1:%@. Откройте веб-панель, чтобы скачать первую модель, управлять настройками и подключить инструменты для разработки."
+            "value" : "%1$@ работает локально по адресу http://127.0.0.1:%2$@. Откройте веб-панель, чтобы скачать первую модель, управлять настройками и подключить инструменты для разработки."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX 正在本地 http://127.0.0.1:%@ 上运行。打开 Web 控制台下载第一个模型、管理设置并连接你的编程工具。"
+            "value" : "%1$@ 正在本地 http://127.0.0.1:%2$@ 上运行。打开 Web 控制台下载第一个模型、管理设置并连接你的编程工具。"
           }
         }
       }
@@ -52552,31 +52552,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Port %@ ist bereits belegt (oMLX-Server läuft bereits)."
+            "value" : "Port %1$@ ist bereits belegt (%2$@-Server läuft bereits)."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "new",
-            "value" : "Port %@ is already in use (oMLX server already running)."
+            "value" : "Port %1$@ is already in use (%2$@ server already running)."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "La porta %@ è già in uso (server oMLX già in esecuzione)."
+            "value" : "La porta %1$@ è già in uso (server %2$@ già in esecuzione)."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Порт %@ уже занят (сервер oMLX уже запущен)."
+            "value" : "Порт %1$@ уже занят (сервер %2$@ уже запущен)."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "端口 %@ 已被占用（oMLX 服务器已在运行）。"
+            "value" : "端口 %1$@ 已被占用（%2$@ 服务器已在运行）。"
           }
         }
       }
@@ -52840,31 +52840,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX"
+            "value" : "%@"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX"
+            "value" : "%@"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX"
+            "value" : "%@"
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX"
+            "value" : "%@"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX"
+            "value" : "%@"
           }
         }
       }
@@ -52948,31 +52948,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX bindet beim ersten Start an 127.0.0.1, damit Clients auf diesem Mac den Server nutzen können, ohne ihn im Netzwerk freizugeben."
+            "value" : "%@ bindet beim ersten Start an 127.0.0.1, damit Clients auf diesem Mac den Server nutzen können, ohne ihn im Netzwerk freizugeben."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX binds to 127.0.0.1 on first run, so clients on this Mac can use it without exposing the server to your network."
+            "value" : "%@ binds to 127.0.0.1 on first run, so clients on this Mac can use it without exposing the server to your network."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Al primo avvio oMLX si collega a 127.0.0.1, così i client su questo Mac possono usarlo senza esporre il server sulla rete."
+            "value" : "Al primo avvio %@ si collega a 127.0.0.1, così i client su questo Mac possono usarlo senza esporre il server sulla rete."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "При первом запуске oMLX привязывается к 127.0.0.1, поэтому клиенты на этом Mac могут использовать его без публикации сервера в сеть."
+            "value" : "При первом запуске %@ привязывается к 127.0.0.1, поэтому клиенты на этом Mac могут использовать его без публикации сервера в сеть."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX 首次运行时绑定 127.0.0.1，因此本机上的客户端可以使用它，而不会将服务器暴露给网络。"
+            "value" : "%@ 首次运行时绑定 127.0.0.1，因此本机上的客户端可以使用它，而不会将服务器暴露给网络。"
           }
         }
       }
@@ -53200,31 +53200,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Willkommen bei oMLX"
+            "value" : "Willkommen bei %@"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Welcome to oMLX"
+            "value" : "Welcome to %@"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Benvenuto in oMLX"
+            "value" : "Benvenuto in %@"
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Добро пожаловать в oMLX"
+            "value" : "Добро пожаловать в %@"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "欢迎使用 oMLX"
+            "value" : "欢迎使用 %@"
           }
         }
       }
@@ -55756,31 +55756,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Der oMLX-Server ist nicht erreichbar. Prüfen, ob er läuft."
+            "value" : "Der %@-Server ist nicht erreichbar. Prüfen, ob er läuft."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Can't reach the oMLX server. Make sure it is running."
+            "value" : "Can't reach the %@ server. Make sure it is running."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Impossibile raggiungere il server oMLX. Verifica che sia in esecuzione."
+            "value" : "Impossibile raggiungere il server %@. Verifica che sia in esecuzione."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Не удаётся подключиться к серверу oMLX. Убедитесь, что он запущен."
+            "value" : "Не удаётся подключиться к серверу %@. Убедитесь, что он запущен."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "无法连接到 oMLX 服务器。请确认它正在运行。"
+            "value" : "无法连接到 %@ 服务器。请确认它正在运行。"
           }
         }
       }
@@ -55960,25 +55960,25 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Der Server auf diesem Mac oder ein anderer oMLX-Server im Netzwerk, zum Beispiel ein Mac Studio."
+            "value" : "Der Server auf diesem Mac oder ein anderer %@-Server im Netzwerk, zum Beispiel ein Mac Studio."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The server on this Mac, or another oMLX server on your network, such as a Mac Studio."
+            "value" : "The server on this Mac, or another %@ server on your network, such as a Mac Studio."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Il server su questo Mac, oppure un altro server oMLX sulla tua rete, come un Mac Studio."
+            "value" : "Il server su questo Mac, oppure un altro server %@ sulla tua rete, come un Mac Studio."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "这台 Mac 上的服务器，或网络中的另一台 oMLX 服务器，例如 Mac Studio。"
+            "value" : "这台 Mac 上的服务器，或网络中的另一台 %@ 服务器，例如 Mac Studio。"
           }
         }
       }
@@ -58948,31 +58948,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Damit nicht bei jeder Unterhaltung gefragt wird, Systemeinstellungen > Datenschutz & Sicherheit öffnen und dort für oMLX „Immer erlauben“ wählen."
+            "value" : "Damit nicht bei jeder Unterhaltung gefragt wird, Systemeinstellungen > Datenschutz & Sicherheit öffnen und dort für %@ „Immer erlauben“ wählen."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "To stop the question on every conversation, open System Settings > Privacy & Security and choose Always Allow for oMLX."
+            "value" : "To stop the question on every conversation, open System Settings > Privacy & Security and choose Always Allow for %@."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Per non ricevere la domanda a ogni conversazione, apri Impostazioni di Sistema > Privacy e sicurezza e scegli Consenti sempre per oMLX."
+            "value" : "Per non ricevere la domanda a ogni conversazione, apri Impostazioni di Sistema > Privacy e sicurezza e scegli Consenti sempre per %@."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Чтобы вопрос не появлялся в каждом разговоре, откройте Системные настройки > Конфиденциальность и безопасность и выберите «Всегда разрешать» для oMLX."
+            "value" : "Чтобы вопрос не появлялся в каждом разговоре, откройте Системные настройки > Конфиденциальность и безопасность и выберите «Всегда разрешать» для %@."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "若不想每次聊天都被询问，请打开“系统设置 → 隐私与安全性”，为 oMLX 选择“始终允许”。"
+            "value" : "若不想每次聊天都被询问，请打开“系统设置 → 隐私与安全性”，为 %@ 选择“始终允许”。"
           }
         }
       }
@@ -59092,31 +59092,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "macOS fragt nach, bevor oMLX die Zwischenablage für {clipboard} liest."
+            "value" : "macOS fragt nach, bevor %@ die Zwischenablage für {clipboard} liest."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "macOS asks before oMLX reads the clipboard for {clipboard}."
+            "value" : "macOS asks before %@ reads the clipboard for {clipboard}."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "macOS chiede conferma prima che oMLX legga gli appunti per {clipboard}."
+            "value" : "macOS chiede conferma prima che %@ legga gli appunti per {clipboard}."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "macOS спрашивает разрешение, прежде чем oMLX прочитает буфер обмена для {clipboard}."
+            "value" : "macOS спрашивает разрешение, прежде чем %@ прочитает буфер обмена для {clipboard}."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX 为 {clipboard} 读取剪贴板前，macOS 会先询问。"
+            "value" : "%@ 为 {clipboard} 读取剪贴板前，macOS 会先询问。"
           }
         }
       }
@@ -59380,31 +59380,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX neu starten"
+            "value" : "%@ neu starten"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Restart oMLX"
+            "value" : "Restart %@"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Riavvia oMLX"
+            "value" : "Riavvia %@"
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Перезапустить oMLX"
+            "value" : "Перезапустить %@"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "重新启动 oMLX"
+            "value" : "重新启动 %@"
           }
         }
       }
@@ -59524,31 +59524,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Auf „Systemeinstellungen öffnen“ klicken und dann oMLX unter Bildschirm- & Systemaudioaufnahme einschalten."
+            "value" : "Auf „Systemeinstellungen öffnen“ klicken und dann %@ unter Bildschirm- & Systemaudioaufnahme einschalten."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Click Open System Settings, then turn on oMLX in Screen & System Audio Recording."
+            "value" : "Click Open System Settings, then turn on %@ in Screen & System Audio Recording."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Fai clic su Apri Impostazioni di Sistema, poi attiva oMLX in Registrazione schermo e audio di sistema."
+            "value" : "Fai clic su Apri Impostazioni di Sistema, poi attiva %@ in Registrazione schermo e audio di sistema."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Нажмите «Открыть Системные настройки» и включите oMLX в разделе «Запись экрана и системного звука»."
+            "value" : "Нажмите «Открыть Системные настройки» и включите %@ в разделе «Запись экрана и системного звука»."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "点击“打开系统设置”，然后在“录屏与系统录音”中打开 oMLX。"
+            "value" : "点击“打开系统设置”，然后在“录屏与系统录音”中打开 %@。"
           }
         }
       }
@@ -59560,31 +59560,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Die Berechtigung gilt erst nach einem Neustart von oMLX. Wenn macOS fragt, „Beenden & neu öffnen“ wählen oder neben der Warnung auf „oMLX neu starten“ klicken."
+            "value" : "Die Berechtigung gilt erst nach einem Neustart von %1$@. Wenn macOS fragt, „Beenden & neu öffnen“ wählen oder neben der Warnung auf „%1$@ neu starten“ klicken."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The permission applies after oMLX restarts. Choose Quit & Reopen when macOS asks, or click Restart oMLX next to the warning."
+            "value" : "The permission applies after %1$@ restarts. Choose Quit & Reopen when macOS asks, or click Restart %1$@ next to the warning."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Il permesso si applica dopo il riavvio di oMLX. Scegli Esci e riapri quando macOS lo chiede, oppure fai clic su Riavvia oMLX accanto all'avviso."
+            "value" : "Il permesso si applica dopo il riavvio di %1$@. Scegli Esci e riapri quando macOS lo chiede, oppure fai clic su Riavvia %1$@ accanto all'avviso."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Разрешение вступит в силу после перезапуска oMLX. Выберите «Завершить и открыть снова», когда macOS спросит, или нажмите «Перезапустить oMLX» рядом с предупреждением."
+            "value" : "Разрешение вступит в силу после перезапуска %1$@. Выберите «Завершить и открыть снова», когда macOS спросит, или нажмите «Перезапустить %1$@» рядом с предупреждением."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "权限在 oMLX 重新启动后生效。macOS 询问时选择“退出并重新打开”，或点击警告旁的“重新启动 oMLX”。"
+            "value" : "权限在 %1$@ 重新启动后生效。macOS 询问时选择“退出并重新打开”，或点击警告旁的“重新启动 %1$@”。"
           }
         }
       }
@@ -60280,31 +60280,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Nimmt einen Screenshot auf, wenn nach etwas auf dem Bildschirm gefragt wird. oMLX-Fenster werden ausgelassen."
+            "value" : "Nimmt einen Screenshot auf, wenn nach etwas auf dem Bildschirm gefragt wird. %@-Fenster werden ausgelassen."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Takes a screenshot when you ask about something on your screen. oMLX windows are left out."
+            "value" : "Takes a screenshot when you ask about something on your screen. %@ windows are left out."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Esegue uno screenshot quando chiedi di qualcosa sullo schermo. Le finestre di oMLX sono escluse."
+            "value" : "Esegue uno screenshot quando chiedi di qualcosa sullo schermo. Le finestre di %@ sono escluse."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Делает снимок экрана, когда вы спрашиваете о том, что на нём. Окна oMLX в снимок не попадают."
+            "value" : "Делает снимок экрана, когда вы спрашиваете о том, что на нём. Окна %@ в снимок не попадают."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "当你询问屏幕上的内容时截取屏幕，不包含 oMLX 窗口。"
+            "value" : "当你询问屏幕上的内容时截取屏幕，不包含 %@ 窗口。"
           }
         }
       }
@@ -60856,31 +60856,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX kann das Mikrofon nicht verwenden. In den Systemeinstellungen einschalten."
+            "value" : "%@ kann das Mikrofon nicht verwenden. In den Systemeinstellungen einschalten."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX can't use the microphone. Turn it on in System Settings."
+            "value" : "%@ can't use the microphone. Turn it on in System Settings."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX non può usare il microfono. Attivalo in Impostazioni di Sistema."
+            "value" : "%@ non può usare il microfono. Attivalo in Impostazioni di Sistema."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX не может использовать микрофон. Включите доступ в Системных настройках."
+            "value" : "%@ не может использовать микрофон. Включите доступ в Системных настройках."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX 无法使用麦克风。请在“系统设置”中开启。"
+            "value" : "%@ 无法使用麦克风。请在“系统设置”中开启。"
           }
         }
       }
@@ -61108,31 +61108,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Wenn der Zugriff zuvor abgelehnt wurde, Systemeinstellungen > Datenschutz & Sicherheit > Mikrofon öffnen und oMLX einschalten."
+            "value" : "Wenn der Zugriff zuvor abgelehnt wurde, Systemeinstellungen > Datenschutz & Sicherheit > Mikrofon öffnen und %@ einschalten."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "If you denied it before, open System Settings > Privacy & Security > Microphone and turn on oMLX."
+            "value" : "If you denied it before, open System Settings > Privacy & Security > Microphone and turn on %@."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Se lo hai negato in precedenza, apri Impostazioni di Sistema > Privacy e sicurezza > Microfono e attiva oMLX."
+            "value" : "Se lo hai negato in precedenza, apri Impostazioni di Sistema > Privacy e sicurezza > Microfono e attiva %@."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Если вы уже запретили доступ, откройте Системные настройки > Конфиденциальность и безопасность > Микрофон и включите oMLX."
+            "value" : "Если вы уже запретили доступ, откройте Системные настройки > Конфиденциальность и безопасность > Микрофон и включите %@."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "如果之前拒绝过，请打开“系统设置 → 隐私与安全性 → 麦克风”并开启 oMLX。"
+            "value" : "如果之前拒绝过，请打开“系统设置 → 隐私与安全性 → 麦克风”并开启 %@。"
           }
         }
       }
@@ -62080,31 +62080,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX unter Systemeinstellungen > Bildschirm- & Systemaudioaufnahme erlauben und dann oMLX neu starten."
+            "value" : "%1$@ unter Systemeinstellungen > Bildschirm- & Systemaudioaufnahme erlauben und dann %1$@ neu starten."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Allow oMLX in System Settings > Screen & System Audio Recording, then restart oMLX."
+            "value" : "Allow %1$@ in System Settings > Screen & System Audio Recording, then restart %1$@."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Consenti oMLX in Impostazioni di Sistema > Registrazione schermo e audio di sistema, poi riavvia oMLX."
+            "value" : "Consenti %1$@ in Impostazioni di Sistema > Registrazione schermo e audio di sistema, poi riavvia %1$@."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Разрешите oMLX в «Системные настройки > Запись экрана и системного звука», затем перезапустите oMLX."
+            "value" : "Разрешите %1$@ в «Системные настройки > Запись экрана и системного звука», затем перезапустите %1$@."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请在“系统设置 → 录屏与系统录音”中允许 oMLX，然后重新启动 oMLX。"
+            "value" : "请在“系统设置 → 录屏与系统录音”中允许 %1$@，然后重新启动 %1$@。"
           }
         }
       }
@@ -62631,7 +62631,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Open oMLX"
+            "value" : "Open %@"
           }
         }
       }

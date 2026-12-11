@@ -295,7 +295,7 @@ final class AskAIConversation {
             switch urlError.code {
             case .cannotConnectToHost, .cannotFindHost, .networkConnectionLost, .notConnectedToInternet:
                 return String(localized: "askai.error.server_unreachable",
-                              defaultValue: "Can't reach the oMLX server. Make sure it is running.",
+                              defaultValue: "Can't reach the \(DistributionConfig.productName()) server. Make sure it is running.",
                               comment: "Error when the chat request cannot connect to the local server")
             case .timedOut:
                 return String(localized: "askai.error.timed_out",

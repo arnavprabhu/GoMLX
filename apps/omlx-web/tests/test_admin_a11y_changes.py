@@ -113,7 +113,10 @@ def test_all_modals_use_native_dialog_macro_and_shared_focus_helper():
 def _render_template(template_name, **context):
     from jinja2 import Environment, FileSystemLoader
 
-    locale = json.loads((I18N / "en.json").read_text(encoding="utf-8"))
+    locale = {
+        k: v.replace("{product_name}", "GoMLX") if isinstance(v, str) else v
+        for k, v in json.loads((I18N / "en.json").read_text(encoding="utf-8")).items()
+    }
     env = Environment(loader=FileSystemLoader(TEMPLATES), autoescape=True)
     env.globals.update(
         t=lambda key: locale.get(key, key),
@@ -329,7 +332,7 @@ def test_skip_link_landmarks_and_headings_on_chat_and_login():
             page.keyboard.press("Enter")
             playwright.expect(page.locator("main#main-content")).to_be_focused()
             headings = _assert_heading_outline(page)
-            assert headings[0] == {"level": 1, "text": "oMLX"}
+            assert headings[0] == {"level": 1, "text": "GoMLX"}
             page.close()
             assert not errors
 
@@ -347,7 +350,7 @@ def test_skip_link_landmarks_and_headings_on_chat_and_login():
         page.keyboard.press("Enter")
         playwright.expect(page.locator("main#main-content")).to_be_focused()
         empty_headings = _assert_heading_outline(page)
-        assert empty_headings[0] == {"level": 1, "text": "Chat with oMLX"}
+        assert empty_headings[0] == {"level": 1, "text": "Chat with GoMLX"}
 
         page.evaluate("""() => {
             const data = Alpine.$data(document.querySelector('[x-data]'));
@@ -463,7 +466,7 @@ def test_dashboard_controls_meet_minimum_target_size(keyboard_page, theme):
     expect(page.locator("html")).to_have_attribute("data-theme", theme)
 
     nav = page.locator("nav")
-    brand = nav.locator('a[href="/admin/dashboard"]', has_text="oMLX")
+    brand = nav.locator('a[href="/admin/dashboard"]', has_text="GoMLX")
     version = nav.locator('a[href*="github.com/jundot/omlx"]')
     brand_box = _assert_min_target_size(brand)
     version_box = _assert_min_target_size(version)

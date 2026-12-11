@@ -157,7 +157,7 @@ private struct LicenseSection: View {
                             .foregroundStyle(theme.text)
                     }
                     Text(String(localized: "about.license.notice",
-                                defaultValue: "Copyright © oMLX contributors. Licensed under the Apache License, Version 2.0. See the LICENSE file in the repository for the full text.",
+                                defaultValue: "Copyright © \(DistributionConfig.productName()) contributors. Licensed under the Apache License, Version 2.0. See the LICENSE file in the repository for the full text.",
                                 comment: "Copyright + license notice paragraph on the About screen"))
                         .font(.omlxText(11.5))
                         .foregroundStyle(theme.textSecondary)

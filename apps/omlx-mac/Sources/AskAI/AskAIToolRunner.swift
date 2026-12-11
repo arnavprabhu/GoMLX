@@ -194,7 +194,7 @@ struct AskAIToolRunner: AskAIToolRunning {
 
     private func web(_ path: String, body: [String: String]) async -> AskAIToolResult {
         guard let url = endpoint.httpURL(path: path) else {
-            return AskAITool.failure("request_failed", "The oMLX server address is invalid.")
+            return AskAITool.failure("request_failed", "The \(DistributionConfig.productName()) server address is invalid.")
         }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -207,7 +207,7 @@ struct AskAIToolRunner: AskAIToolRunning {
             let (data, response) = try await Self.session.data(for: request)
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             guard status == 200 else {
-                return AskAITool.failure("request_failed", "The oMLX server answered HTTP \(status).")
+                return AskAITool.failure("request_failed", "The \(DistributionConfig.productName()) server answered HTTP \(status).")
             }
             let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
             let ok = payload?["ok"] as? Bool == true
@@ -226,8 +226,8 @@ struct AskAIToolRunner: AskAIToolRunning {
             return AskAITool.failure(
                 "permission_denied",
                 """
-                oMLX does not have screen recording permission. Tell the user to allow oMLX in \
-                System Settings, Privacy & Security, Screen & System Audio Recording, then restart oMLX.
+                \(DistributionConfig.productName()) does not have screen recording permission. Tell the user to allow \(DistributionConfig.productName()) in \
+                System Settings, Privacy & Security, Screen & System Audio Recording, then restart \(DistributionConfig.productName()).
                 """,
                 needsUserAction: true
             )

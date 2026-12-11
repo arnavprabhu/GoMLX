@@ -816,7 +816,7 @@ process.stdout.write(JSON.stringify({
     assert result["state"] == "accelerator"
     assert result["rows"] == [
         ["Control channel", "Reached 192.168.1.230:8851"],
-        ["Helper version", "0.1.0 works with this oMLX version"],
+        ["Helper version", "0.1.0 works with this GoMLX version"],
         ["GPU memory for layers", "94.8 GB free (GPUs: 2)"],
     ]
 
@@ -1493,7 +1493,12 @@ def _run_wizard(body: str) -> dict:
     # the real English catalog so runtime assertions still read the shipped
     # strings. A missing key falls through as the key itself, which makes a
     # forgotten catalog entry visible rather than silently blank.
-    catalog = json.loads((ROOT / "omlx_web/i18n/en.json").read_text(encoding="utf-8"))
+    catalog = {
+        k: v.replace("{product_name}", "GoMLX") if isinstance(v, str) else v
+        for k, v in json.loads(
+            (ROOT / "omlx_web/i18n/en.json").read_text(encoding="utf-8")
+        ).items()
+    }
     script = f"""
 {_read(JAVASCRIPT)}
 const __catalog = {json.dumps(catalog, ensure_ascii=False)};

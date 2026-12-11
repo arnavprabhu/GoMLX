@@ -1448,7 +1448,7 @@ private struct AboutSection: View {
             VStack(alignment: .leading, spacing: 10) {
                 Text(
                     String(localized: "quant.about.intro_title",
-                        defaultValue: "oQ: oMLX Universal Dynamic Quantization",
+                        defaultValue: "oQ: \(DistributionConfig.productName()) Universal Dynamic Quantization",
                         comment: "Large heading inside the expanded About oQ card")
                 )
                 .font(.omlxText(16, weight: .bold))
@@ -1463,7 +1463,7 @@ private struct AboutSection: View {
                         )
                         quote(
                             String(localized: "quant.about.quote.works_everywhere",
-                                defaultValue: "oQ produces standard mlx-lm models that work everywhere — oMLX, mlx-lm, LM Studio, and any app that supports MLX safetensors format.",
+                                defaultValue: "oQ produces standard mlx-lm models that work everywhere — \(DistributionConfig.productName()), mlx-lm, LM Studio, and any app that supports MLX safetensors format.",
                                 comment: "Quoted line inside the About oQ card")
                         )
                         quote(

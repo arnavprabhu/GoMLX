@@ -110,7 +110,7 @@ class TestProtectedPages:
         assert resp.status_code == 200
         assert '<html lang="en">' in resp.text
         assert "window._t = {" in resp.text
-        assert "Dashboard - oMLX Admin" in resp.text
+        assert "Dashboard - GoMLX Admin" in resp.text
         assert __version__ in resp.text
         assert "/admin/static/js/dashboard.js?v=" in resp.text
 
@@ -165,7 +165,7 @@ class TestProtectedPages:
             assert resp.status_code == 200, resp.text
             page = client.get("/admin/dashboard", headers=HTML).text
             assert '<html lang="ko">' in page
-            assert "대시보드 - oMLX 관리자" in page
+            assert "대시보드 - GoMLX 관리자" in page
         finally:
             client.post("/admin/api/global-settings", json={"ui_language": "en"})
         page = client.get("/admin/dashboard", headers=HTML).text

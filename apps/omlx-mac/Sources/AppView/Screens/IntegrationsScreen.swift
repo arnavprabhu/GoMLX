@@ -180,7 +180,7 @@ private struct ExternalEnginesSection: View {
                               defaultValue: "SSD Cache",
                               comment: "Row label for the Splash SSD cache size"),
                 sublabel: String(localized: "integrations.splash.ssd_cache.sub",
-                                 defaultValue: "Splash's prefix cache in the oMLX SSD cache folder. Empty uses the oMLX SSD cache size; 0 turns it off.",
+                                 defaultValue: "Splash's prefix cache in the \(DistributionConfig.productName()) SSD cache folder. Empty uses the \(DistributionConfig.productName()) SSD cache size; 0 turns it off.",
                                  comment: "Sublabel for the Splash SSD cache size"),
                 warning: String(localized: "integrations.splash.ssd_cache.warning",
                                 defaultValue: "Applies to each Splash model, and a model's cache stays after it unloads, so the total can grow to this size times the number of Splash models you use. Set a size when you use more than one.",
@@ -297,7 +297,7 @@ private struct TransformersEngineSection: View {
         SectionHeader(
             "Transformers",
             subtitle: String(localized: "integrations.transformers.sub",
-                             defaultValue: "Experimental. Runs chat models (with image input on supported vision models), embedding models and rerankers with Hugging Face Transformers on PyTorch instead of MLX, inside the oMLX server. Choose it per model in Model Settings → Advanced.",
+                             defaultValue: "Experimental. Runs chat models (with image input on supported vision models), embedding models and rerankers with Hugging Face Transformers on PyTorch instead of MLX, inside the \(DistributionConfig.productName()) server. Choose it per model in Model Settings → Advanced.",
                              comment: "Subtitle for the Transformers engine section")
         )
 
@@ -384,7 +384,7 @@ private struct LatestTransformersRows: View {
         if latest.state == "installing" {
             if latest.downloadBytes > 0, latest.downloadedBytes >= latest.downloadBytes {
                 return String(localized: "integrations.transformers.latest.checking",
-                              defaultValue: "Checking that oMLX starts with it…",
+                              defaultValue: "Checking that \(DistributionConfig.productName()) starts with it…",
                               comment: "Latest transformers row while the downloaded packages are import-checked")
             }
             let done = formatBytes(Int64(latest.downloadedBytes))
@@ -741,7 +741,7 @@ private struct ApplicationsSection: View {
                    defaultValue: "Applications",
                    comment: "Section header for the per-tool launcher grid"),
             subtitle: String(localized: "integrations.section.applications.sub",
-                             defaultValue: "Model and launcher command for each tool that talks to oMLX.",
+                             defaultValue: "Model and launcher command for each tool that talks to \(DistributionConfig.productName()).",
                              comment: "Subtitle for the Applications section")
         )
 
@@ -1215,7 +1215,7 @@ private struct ClaudeApplicationPanel: View {
 
     private var envRecipeLocal: String {
         String(localized: "integrations.setup.advanced.local",
-               defaultValue: "Points the real `claude` binary at your local oMLX server.",
+               defaultValue: "Points the real `claude` binary at your local \(DistributionConfig.productName()) server.",
                comment: "Explanation of the advanced env recipe in local mode")
     }
 }

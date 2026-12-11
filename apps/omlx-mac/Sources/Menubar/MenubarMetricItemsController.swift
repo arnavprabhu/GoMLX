@@ -91,7 +91,7 @@ final class MenubarMetricItemsController: NSObject, NSPopoverDelegate {
                     generationValue: generationValue,
                     darkMenubar: darkMenubar
                 )
-                button.toolTip = "oMLX · \(spec.kind.displayName)"
+                button.toolTip = "\(DistributionConfig.productName()) · \(spec.kind.displayName)"
                 entries[spec.kind]?.lastSignature = signature
             }
         }
@@ -133,7 +133,7 @@ final class MenubarMetricItemsController: NSObject, NSPopoverDelegate {
             button.target = self
             button.action = #selector(metricButtonClicked(_:))
             button.identifier = NSUserInterfaceItemIdentifier(spec.kind.rawValue)
-            button.setAccessibilityLabel("oMLX \(spec.tag)")
+            button.setAccessibilityLabel("\(DistributionConfig.productName()) \(spec.tag)")
         }
         return ItemEntry(item: item, popover: popover, lastSignature: nil)
     }

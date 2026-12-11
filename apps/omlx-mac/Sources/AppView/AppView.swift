@@ -247,7 +247,7 @@ private struct UpdateConfirmationSheet: View {
                      gradient: SquircleGradient.update)
             VStack(alignment: .leading, spacing: 4) {
                 Text(String(localized: "update.confirm.title",
-                            defaultValue: "oMLX \(update.version) is available",
+                            defaultValue: "\(DistributionConfig.productName()) \(update.version) is available",
                             comment: "Update confirmation sheet title; placeholder is the version"))
                     .font(.omlxText(DesignTokens.FontSize.title2, weight: .semibold))
                     .foregroundStyle(theme.text)
@@ -330,7 +330,7 @@ private struct UpdateConfirmationSheet: View {
                     .font(.omlxText(DesignTokens.FontSize.subheadline))
                     .foregroundStyle(theme.textSecondary)
                 Text(String(localized: "update.confirm.restart_notice",
-                            defaultValue: "oMLX will quit, install the update, and relaunch.",
+                            defaultValue: "\(DistributionConfig.productName()) will quit, install the update, and relaunch.",
                             comment: "Notice explaining what happens after confirming an update"))
                     .font(.omlxText(DesignTokens.FontSize.subheadline))
                     .foregroundStyle(theme.textTertiary)

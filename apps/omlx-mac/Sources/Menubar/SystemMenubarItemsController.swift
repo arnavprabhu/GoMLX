@@ -65,7 +65,7 @@ final class SystemMenubarItemsController: NSObject, NSPopoverDelegate {
             button.image = MenubarMetricGlyph.barsImage(
                 segments: segments, darkMenubar: darkMenubar
             )
-            button.toolTip = "oMLX · " + segments
+            button.toolTip = "\(DistributionConfig.productName()) · " + segments
                 .map { "\($0.tag) \(StatsFormat.percent($0.fraction))" }
                 .joined(separator: " · ")
             lastSignature = signature
@@ -138,7 +138,7 @@ final class SystemMenubarItemsController: NSObject, NSPopoverDelegate {
         if let button = item.button {
             button.target = self
             button.action = #selector(systemButtonClicked(_:))
-            button.setAccessibilityLabel("oMLX system stats")
+            button.setAccessibilityLabel("\(DistributionConfig.productName()) system stats")
         }
         self.statusItem = item
         self.popover = popover
