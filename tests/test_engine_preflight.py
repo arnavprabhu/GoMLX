@@ -13,6 +13,7 @@ the exception into HTTP 400. We exercise the contract by:
 - Confirming the exception type propagates.
 """
 
+import asyncio
 import concurrent.futures
 import threading
 import time
@@ -24,7 +25,7 @@ import pytest
 from omlx.engine.base import _run_scheduler_preflight_with_cleanup_retry
 from omlx.engine.batched import BatchedEngine
 from omlx.engine.vlm import VLMBatchedEngine
-from omlx.exceptions import PrefillMemoryExceededError
+from omlx.exceptions import InvalidRequestError, PrefillMemoryExceededError
 from omlx.scheduler import Scheduler
 
 _GB = 1024**3
@@ -776,6 +777,195 @@ async def test_vlm_preflight_chat_swallows_tokenizer_errors(caplog):
 
     assert not raise_called["yes"]
     assert any("tokenizer.encode raised" in r.message for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_vlm_preflight_chat_offloads_media_decode_and_keeps_loop_responsive(
+    monkeypatch,
+):
+    """Media extraction in preflight_chat must run off the event-loop thread so
+    concurrent coroutines (e.g. a 5 ms heartbeat) continue ticking."""
+    from omlx.engine.vlm import _IMAGE_TOKEN_UPPER_BOUND_FALLBACK
+
+    scheduler = _make_scheduler()
+    engine = _build_engine_with_stub_scheduler(VLMBatchedEngine, scheduler)
+    engine._tokenizer.encode = MagicMock(return_value=list(range(123)))
+
+    seen: dict = {}
+    monkeypatch.setattr(
+        scheduler,
+        "preflight_or_raise",
+        lambda num_prompt_tokens, **kwargs: seen.__setitem__(
+            "num_prompt_tokens", num_prompt_tokens
+        ),
+    )
+
+    event_loop_thread = threading.get_ident()
+    decode_threads: list[int] = []
+    decode_started = threading.Event()
+    release_decode = threading.Event()
+    orig_extract = engine._extract_request_media
+
+    def _blocking_extract(messages):
+        decode_threads.append(threading.get_ident())
+        decode_started.set()
+        assert release_decode.wait(timeout=2.0), "event loop did not tick during decode"
+        return orig_extract(messages)
+
+    monkeypatch.setattr(engine, "_extract_request_media", _blocking_extract)
+
+    ticks = 0
+    stop = False
+
+    async def _heartbeat():
+        nonlocal ticks
+        while not stop:
+            await asyncio.sleep(0.005)
+            if decode_started.is_set():
+                ticks += 1
+                if ticks >= 3:
+                    release_decode.set()
+
+    hb_task = asyncio.create_task(_heartbeat())
+    try:
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "describe"},
+                    {"type": "image_url", "image_url": {"url": _TINY_PNG_DATA_URI}},
+                ],
+            }
+        ]
+        await engine.preflight_chat(messages=messages)
+    finally:
+        release_decode.set()
+        stop = True
+        await hb_task
+
+    assert len(decode_threads) == 1
+    assert decode_threads[0] != event_loop_thread
+    assert ticks >= 3
+    assert seen["num_prompt_tokens"] == 123 + _IMAGE_TOKEN_UPPER_BOUND_FALLBACK
+
+
+@pytest.mark.asyncio
+async def test_vlm_preflight_chat_offloads_diffusion_media_extraction(monkeypatch):
+    """Diffusion preflight extracts media off the event-loop thread and skips
+    scheduler prefill checks."""
+    import omlx.engine.vlm as vlm_mod
+
+    scheduler = _make_scheduler()
+    engine = _build_engine_with_stub_scheduler(VLMBatchedEngine, scheduler)
+    engine._diffusion_family = "block"
+    validate_mock = MagicMock()
+    monkeypatch.setattr(engine, "_validate_diffusion_request", validate_mock)
+    preflight_mock = MagicMock()
+    monkeypatch.setattr(scheduler, "preflight_or_raise", preflight_mock)
+
+    event_loop_thread = threading.get_ident()
+    extract_threads: list[int] = []
+
+    def _spy_extract(messages):
+        extract_threads.append(threading.get_ident())
+        return messages, [], []
+
+    monkeypatch.setattr(vlm_mod, "extract_images_from_messages", _spy_extract)
+
+    await engine.preflight_chat(messages=[{"role": "user", "content": "draw a cat"}])
+
+    assert len(extract_threads) == 1
+    assert extract_threads[0] != event_loop_thread
+    validate_mock.assert_called_once()
+    preflight_mock.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_vlm_preflight_chat_offloads_native_video_estimation(monkeypatch):
+    """Native video token estimation runs off the event-loop thread and adds
+    its estimate to the scheduler prompt token count."""
+    import omlx.engine.vlm as vlm_mod
+
+    scheduler = _make_scheduler()
+    engine = _build_engine_with_stub_scheduler(VLMBatchedEngine, scheduler)
+    engine._native_video = True
+    video_processor = object()
+    engine._processor = SimpleNamespace(video_processor=video_processor)
+    engine._tokenizer.encode = MagicMock(return_value=list(range(200)))
+
+    seen: dict = {}
+    monkeypatch.setattr(
+        scheduler,
+        "preflight_or_raise",
+        lambda num_prompt_tokens, **kwargs: seen.__setitem__(
+            "num_prompt_tokens", num_prompt_tokens
+        ),
+    )
+
+    event_loop_thread = threading.get_ident()
+    video_threads: list[int] = []
+
+    monkeypatch.setattr(
+        vlm_mod,
+        "extract_media_from_messages",
+        lambda msgs: (msgs, [], [], ["data:video/mp4;base64,AAAA"]),
+    )
+
+    def _spy_estimate(uri, proc):
+        video_threads.append(threading.get_ident())
+        assert uri == "data:video/mp4;base64,AAAA"
+        assert proc is video_processor
+        return 420
+
+    monkeypatch.setattr(vlm_mod, "estimate_native_video_tokens", _spy_estimate)
+
+    await engine.preflight_chat(
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "watch"},
+                    {
+                        "type": "video_url",
+                        "video_url": {"url": "data:video/mp4;base64,AAAA"},
+                    },
+                ],
+            }
+        ]
+    )
+
+    assert len(video_threads) == 1
+    assert video_threads[0] != event_loop_thread
+    assert seen["num_prompt_tokens"] == 200 + 420
+
+
+@pytest.mark.asyncio
+async def test_vlm_preflight_chat_propagates_invalid_request_error_from_worker(
+    monkeypatch,
+):
+    """InvalidRequestError raised during off-loop preflight validation
+    propagates cleanly to the caller."""
+    scheduler = _make_scheduler()
+    engine = _build_engine_with_stub_scheduler(VLMBatchedEngine, scheduler)
+    engine._vlm_model = SimpleNamespace(
+        config=SimpleNamespace(model_type="gemma4", vision_config=None)
+    )
+    preflight_mock = MagicMock()
+    monkeypatch.setattr(scheduler, "preflight_or_raise", preflight_mock)
+
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "describe"},
+                {"type": "image_url", "image_url": {"url": _TINY_PNG_DATA_URI}},
+            ],
+        }
+    ]
+    with pytest.raises(InvalidRequestError, match="does not support image input"):
+        await engine.preflight_chat(messages=messages)
+
+    preflight_mock.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

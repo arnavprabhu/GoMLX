@@ -4734,47 +4734,12 @@ class VLMBatchedEngine(_BatchedEngineBase):
             **kwargs,
         )
 
-    async def preflight_chat(
+    def _compute_preflight_prompt_tokens(
         self,
         messages: list[dict[str, Any]],
-        tools: list[dict] | None = None,
-        request_id: str | None = None,
-        **kwargs,
-    ) -> None:
-        """Early prefill memory check for chat completions (VLM path).
-
-        The actual VLM prompt is built by ``_process_chat_messages`` →
-        ``_prepare_vision_inputs``, which expands each image content-part
-        into 256–1280 model-specific image-placeholder tokens before the
-        chat template runs. Doing that work here would require image
-        decoding + the heavy preprocessor pipeline; for preflight we only
-        need a conservative upper bound on the prompt size, so we instead:
-
-          1. Apply the *text-only* chat template (cheap).
-          2. Count its tokens.
-          3. Add a per-image upper-bound budget (``_IMAGE_TOKEN_UPPER_BOUND``)
-             for each image-bearing content part — over-counts somewhat
-             on small images (false-positive 400s for borderline-and-image
-             cases) but never under-counts, which is the property the
-             guard needs to stay safe against the Apple IOGPUFamily
-             panic path.
-
-        Tools (when supplied as Pydantic ``ToolDefinition`` objects by
-        direct API callers) must be converted to dict form for the
-        template — ``BatchedEngine.preflight_chat`` does this and we
-        mirror it here. Without conversion the template's ``TypeError``
-        retry path silently drops tools entirely, which not only
-        miscalibrates the token count but also bypasses the actual
-        tool-prompt rendering on the real chat path.
-
-        Raises ``PrefillMemoryExceededError`` if the conservative estimate
-        would exceed the configured memory ceiling. See
-        ``BatchedEngine.preflight_chat`` for the upstream rationale
-        (avoiding the ``StreamingResponse`` 200 commit so HTTP 400
-        actually reaches the client).
-        """
-        if not self._loaded:
-            await self.start()
+        tools: list[dict] | None,
+        kwargs: dict[str, Any],
+    ) -> int | None:
         if self.is_diffusion_model:
             _, _, audio = extract_images_from_messages(messages)
             self._validate_diffusion_request(
@@ -4783,7 +4748,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
                 stop=kwargs.get("stop"),
                 kwargs=kwargs,
             )
-            return
+            return None
         template_tools = convert_tools_for_template(tools) if tools else None
         ct_kwargs = kwargs.get("chat_template_kwargs")
         partial = kwargs.get("is_partial")
@@ -4833,7 +4798,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
                     "surface the error",
                     type(e).__name__,
                 )
-                return
+                return None
         # Use the decoded dimensions, including resizing and EXIF orientation,
         # so the memory estimate matches the images passed to the processor.
         image_tokens = _count_image_tokens_real(
@@ -4852,6 +4817,57 @@ class VLMBatchedEngine(_BatchedEngineBase):
                 estimate_native_video_tokens(uri, video_processor) for uri in videos
             )
         num_tokens += video_tokens
+        return num_tokens
+
+    async def preflight_chat(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict] | None = None,
+        request_id: str | None = None,
+        **kwargs,
+    ) -> None:
+        """Early prefill memory check for chat completions (VLM path).
+
+        The actual VLM prompt is built by ``_process_chat_messages`` →
+        ``_prepare_vision_inputs``, which expands each image content-part
+        into 256–1280 model-specific image-placeholder tokens before the
+        chat template runs. Doing that work here would require image
+        decoding + the heavy preprocessor pipeline; for preflight we only
+        need a conservative upper bound on the prompt size, so we instead:
+
+          1. Apply the *text-only* chat template (cheap).
+          2. Count its tokens.
+          3. Add a per-image upper-bound budget (``_IMAGE_TOKEN_UPPER_BOUND``)
+             for each image-bearing content part — over-counts somewhat
+             on small images (false-positive 400s for borderline-and-image
+             cases) but never under-counts, which is the property the
+             guard needs to stay safe against the Apple IOGPUFamily
+             panic path.
+
+        Tools (when supplied as Pydantic ``ToolDefinition`` objects by
+        direct API callers) must be converted to dict form for the
+        template — ``BatchedEngine.preflight_chat`` does this and we
+        mirror it here. Without conversion the template's ``TypeError``
+        retry path silently drops tools entirely, which not only
+        miscalibrates the token count but also bypasses the actual
+        tool-prompt rendering on the real chat path.
+
+        Raises ``PrefillMemoryExceededError`` if the conservative estimate
+        would exceed the configured memory ceiling. See
+        ``BatchedEngine.preflight_chat`` for the upstream rationale
+        (avoiding the ``StreamingResponse`` 200 commit so HTTP 400
+        actually reaches the client).
+        """
+        if not self._loaded:
+            await self.start()
+        num_tokens = await asyncio.to_thread(
+            self._compute_preflight_prompt_tokens,
+            messages,
+            tools,
+            kwargs,
+        )
+        if num_tokens is None:
+            return
         scheduler = getattr(getattr(self._engine, "engine", None), "scheduler", None)
         if scheduler is None:
             _warn_scheduler_unreachable_once(self, "preflight_chat")
