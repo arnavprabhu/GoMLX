@@ -135,4 +135,29 @@ final class WelcomeViewModelTests: XCTestCase {
         XCTAssertFalse(vm.validateSetup())
         XCTAssertEqual(vm.lastError, Self.localized("welcome.error.key_non_ascii", "API key must contain only printable ASCII."))
     }
+
+    func testKeylessLocalModeSkipsApiKeyValidationAndClearsConfiguredKey() {
+        let vm = makeVM()
+        vm.keylessLocalMode = true
+        vm.apiKey = ""
+        XCTAssertTrue(vm.validateSetup())
+        XCTAssertNil(vm.lastError)
+        XCTAssertNil(vm.configuredApiKey)
+    }
+
+    func testKeylessLocalModeStillValidatesStorage() {
+        let vm = makeVM()
+        vm.keylessLocalMode = true
+        vm.apiKey = ""
+        vm.portText = "0"
+        XCTAssertFalse(vm.validateSetup())
+        XCTAssertEqual(vm.lastError, Self.localized("welcome.error.port_out_of_range", "Port must be a number between 1 and 65535."))
+    }
+
+    func testConfiguredApiKeyReturnsTrimmedKeyWhenNotKeyless() {
+        let vm = makeVM()
+        vm.keylessLocalMode = false
+        vm.apiKey = "  omlx-secret-123  "
+        XCTAssertEqual(vm.configuredApiKey, "omlx-secret-123")
+    }
 }

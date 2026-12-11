@@ -931,6 +931,7 @@ else:
         PRODUCT_NAME,
         REPO_URL,
     )
+    from .admin.routes import can_setup_keyless_local
 
     _web_ui.set_host(
         _web_ui.WebUIHost(
@@ -941,6 +942,7 @@ else:
             main_api_key=configured_api_key,
             custom_theme=configured_custom_theme,
             accepts_keyless_api=_accepts_requests_without_key,
+            can_setup_keyless_local=can_setup_keyless_local,
             product_name=PRODUCT_NAME,
             repo_url=REPO_URL,
             homebrew_install_command=HOMEBREW_INSTALL_COMMAND,

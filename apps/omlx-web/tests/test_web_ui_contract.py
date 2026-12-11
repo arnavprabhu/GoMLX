@@ -81,6 +81,64 @@ class TestLoginPage:
         assert resp.status_code == 200
         assert "loginForm(true)" in resp.text
 
+    def test_fresh_loopback_setup_shows_keyless_option_and_copy_button(
+        self, web, monkeypatch
+    ):
+        _, settings = web
+        settings.auth.api_key = None
+        monkeypatch.setattr(server._server_state, "api_key", None)
+        local_client = TestClient(
+            server.app,
+            base_url="http://127.0.0.1:8000",
+            client=("127.0.0.1", 50000),
+            follow_redirects=False,
+        )
+        resp = local_client.get("/admin", headers=HTML)
+        assert resp.status_code == 200
+        assert "Continue without API key (localhost only)" in resp.text
+        assert 'id="setup_copy_api_key"' in resp.text
+        assert "Copy to clipboard" in resp.text
+        assert "Copied!" in resp.text
+
+        setup_resp = local_client.post(
+            "/admin/api/setup-keyless-local",
+            headers={"Origin": "http://127.0.0.1:8000"},
+        )
+        assert setup_resp.status_code == 200, setup_resp.text
+        assert setup_resp.json()["success"] is True
+        assert settings.auth.skip_api_key_verification is True
+
+        redirect_resp = local_client.get("/admin", headers=HTML)
+        assert redirect_resp.status_code == 302
+        assert redirect_resp.headers["location"] == "/admin/dashboard"
+
+    def test_fresh_network_bind_hides_keyless_option_and_rejects_endpoint(
+        self, web, monkeypatch
+    ):
+        _, settings = web
+        settings.auth.api_key = None
+        settings.server.host = "0.0.0.0"
+        monkeypatch.setattr(server._server_state, "api_key", None)
+        monkeypatch.setattr(server._server_state, "bind_host", "0.0.0.0")
+        local_client = TestClient(
+            server.app,
+            base_url="http://127.0.0.1:8000",
+            client=("127.0.0.1", 50000),
+            follow_redirects=False,
+        )
+        resp = local_client.get("/admin", headers=HTML)
+        assert resp.status_code == 200
+        main_html = resp.text.split("<main", 1)[1].split("</main>", 1)[0]
+        assert "Continue without API key (localhost only)" not in main_html
+        assert 'id="setup_keyless_local"' not in resp.text
+
+        setup_resp = local_client.post(
+            "/admin/api/setup-keyless-local",
+            headers={"Origin": "http://127.0.0.1:8000"},
+        )
+        assert setup_resp.status_code == 403
+        assert settings.auth.skip_api_key_verification is False
+
 
 class TestProtectedPages:
     @pytest.mark.parametrize("path", ["/admin/dashboard", "/admin/chat"])

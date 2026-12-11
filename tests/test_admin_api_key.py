@@ -837,6 +837,124 @@ class TestSetupApiKeyEndpoint:
             _restore_getter(original)
 
 
+class TestSetupKeylessLocalEndpoint:
+    """Tests for POST /admin/api/setup-keyless-local endpoint logic."""
+
+    def test_setup_keyless_returns_503_when_settings_unavailable(self):
+        from fastapi import HTTPException
+
+        original = _patch_getter(None)
+        try:
+            with pytest.raises(HTTPException) as exc_info:
+                asyncio.run(admin_routes.setup_keyless_local(_loopback_http_request()))
+            assert exc_info.value.status_code == 503
+            assert "not initialized" in exc_info.value.detail
+        finally:
+            _restore_getter(original)
+
+    def test_setup_keyless_rejects_non_loopback_bind(self):
+        from fastapi import HTTPException
+
+        mock_settings = _mock_global_settings(api_key=None)
+        mock_settings.server.host = "0.0.0.0"
+        original = _patch_getter(mock_settings)
+        try:
+            with pytest.raises(HTTPException) as exc_info:
+                asyncio.run(admin_routes.setup_keyless_local(_loopback_http_request()))
+            assert exc_info.value.status_code == 403
+            assert "only available over loopback" in exc_info.value.detail
+            assert mock_settings.auth.skip_api_key_verification is False
+            mock_settings.save.assert_not_called()
+        finally:
+            _restore_getter(original)
+
+    def test_setup_keyless_rejects_non_loopback_client(self):
+        from fastapi import HTTPException
+
+        mock_settings = _mock_global_settings(api_key=None)
+        remote_request = SimpleNamespace(
+            client=SimpleNamespace(host="192.168.1.50"),
+            url=SimpleNamespace(hostname="127.0.0.1"),
+            headers={},
+        )
+        original = _patch_getter(mock_settings)
+        try:
+            with pytest.raises(HTTPException) as exc_info:
+                asyncio.run(admin_routes.setup_keyless_local(remote_request))
+            assert exc_info.value.status_code == 403
+            assert "only available over loopback" in exc_info.value.detail
+            assert mock_settings.auth.skip_api_key_verification is False
+            mock_settings.save.assert_not_called()
+        finally:
+            _restore_getter(original)
+
+    def test_setup_keyless_rejects_cross_site_origin(self):
+        from fastapi import HTTPException
+        from starlette.datastructures import Headers
+
+        mock_settings = _mock_global_settings(api_key=None)
+        cross_site_request = SimpleNamespace(
+            client=SimpleNamespace(host="127.0.0.1"),
+            url=SimpleNamespace(hostname="127.0.0.1", netloc="127.0.0.1:8000"),
+            headers=Headers(
+                {"origin": "https://evil.example", "sec-fetch-site": "cross-site"}
+            ),
+        )
+        original = _patch_getter(mock_settings)
+        try:
+            with pytest.raises(HTTPException) as exc_info:
+                asyncio.run(admin_routes.setup_keyless_local(cross_site_request))
+            assert exc_info.value.status_code == 403
+            assert mock_settings.auth.skip_api_key_verification is False
+            mock_settings.save.assert_not_called()
+        finally:
+            _restore_getter(original)
+
+    def test_setup_keyless_rejects_when_key_already_set(self):
+        from fastapi import HTTPException
+
+        mock_settings = _mock_global_settings(api_key="existing-key")
+        original = _patch_getter(mock_settings)
+        try:
+            with pytest.raises(HTTPException) as exc_info:
+                asyncio.run(admin_routes.setup_keyless_local(_loopback_http_request()))
+            assert exc_info.value.status_code == 400
+            assert "already configured" in exc_info.value.detail
+            assert mock_settings.auth.skip_api_key_verification is False
+            mock_settings.save.assert_not_called()
+        finally:
+            _restore_getter(original)
+
+    def test_setup_keyless_success_persists_skip_verification(self):
+        from unittest.mock import patch
+
+        from omlx.utils.network import network_auth_error
+
+        mock_settings = _mock_global_settings(api_key=None)
+        mock_server_state = MagicMock()
+        mock_server_state.api_key = None
+        original = _patch_getter(mock_settings)
+        try:
+            with patch("omlx.server._server_state", mock_server_state):
+                result = asyncio.run(
+                    admin_routes.setup_keyless_local(_loopback_http_request())
+                )
+                assert result["success"] is True
+                assert mock_settings.auth.skip_api_key_verification is True
+                assert mock_settings.auth.api_key is None
+                assert mock_server_state.api_key is None
+                mock_settings.save.assert_called_once()
+                err = network_auth_error(
+                    "0.0.0.0",
+                    mock_settings.auth.api_key,
+                    mock_settings.auth.skip_api_key_verification,
+                )
+                assert err is not None
+                assert "non-loopback host" in err
+        finally:
+            _restore_getter(original)
+
+
 class TestLoginEndpoint:
     """Tests for POST /admin/api/login endpoint logic."""
 

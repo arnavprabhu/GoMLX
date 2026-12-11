@@ -95,6 +95,7 @@ enum AdminAPI {
 
     // PR 9
     static let setupApiKey     = "\(prefix)/setup-api-key"
+    static let setupKeylessLocal = "\(prefix)/setup-keyless-local"
     static let revealApiKey    = "\(prefix)/auth/api-key"
     static let subKeys         = "\(prefix)/sub-keys"
 

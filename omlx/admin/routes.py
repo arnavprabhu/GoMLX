@@ -2263,6 +2263,20 @@ def is_admin_request(request: Request) -> bool:
     )
 
 
+def can_setup_keyless_local(request: Request) -> bool:
+    """Return whether initial loopback-only keyless setup is allowed for this request."""
+    global_settings = _get_global_settings() if _get_global_settings else None
+    if global_settings is None or global_settings.auth.api_key:
+        return False
+    peer_host = getattr(getattr(request, "client", None), "host", None)
+    return bool(
+        is_loopback_bind(_active_bind_host(global_settings))
+        and isinstance(peer_host, str)
+        and is_loopback_bind_host(peer_host)
+        and is_local_origin(request)
+    )
+
+
 def configured_api_key() -> str | None:
     """Return the main API key, or None when none is configured."""
     global_settings = _get_global_settings()
@@ -2565,6 +2579,49 @@ async def setup_api_key(
     )
 
     return {"success": True, "message": "API key configured successfully"}
+
+
+@router.post("/api/setup-keyless-local")
+async def setup_keyless_local(http_request: Request):
+    """Enable loopback-only keyless access during initial setup."""
+    from ..server import _server_state
+
+    global_settings = _get_global_settings() if _get_global_settings else None
+    if global_settings is None:
+        raise HTTPException(status_code=503, detail="Server not initialized")
+
+    peer_host = getattr(getattr(http_request, "client", None), "host", None)
+    if (
+        not is_loopback_bind(_active_bind_host(global_settings))
+        or not isinstance(peer_host, str)
+        or not is_loopback_bind_host(peer_host)
+        or not is_local_origin(http_request)
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Keyless local setup is only available over loopback.",
+        )
+
+    if global_settings.auth.api_key:
+        raise HTTPException(
+            status_code=400,
+            detail="API key is already configured. Use settings to change it.",
+        )
+
+    previous_skip = global_settings.auth.skip_api_key_verification
+    global_settings.auth.skip_api_key_verification = True
+    _server_state.api_key = None
+
+    try:
+        await _save_global_settings_async(global_settings)
+    except Exception as e:
+        global_settings.auth.skip_api_key_verification = previous_skip
+        raise HTTPException(
+            status_code=500, detail=f"Failed to save settings: {e}"
+        ) from e
+
+    logger.info("Loopback keyless access enabled via initial setup")
+    return {"success": True, "message": "Keyless local access enabled"}
 
 
 @router.post("/api/auth/api-key")
