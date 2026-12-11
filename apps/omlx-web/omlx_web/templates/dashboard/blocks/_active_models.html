@@ -12,7 +12,7 @@
     <div class="lg:hidden flex flex-col gap-2 px-4 py-4 bg-neutral-100 border-b border-neutral-200 rounded-t-2xl">
         <div class="flex items-center gap-3">
             <i data-lucide="activity" class="w-4 h-4 text-neutral-500"></i>
-            <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('status.active_models.section_label') }}</span>
+            <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t_html('status.active_models.section_label') }}</span>
         </div>
         <div class="flex flex-col gap-1.5 w-full min-w-0">
             <div class="w-full h-2.5 gauge-track rounded-full overflow-hidden relative shrink-0">
@@ -31,7 +31,7 @@
     <div class="hidden lg:flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4 bg-neutral-100 border-b border-neutral-200 rounded-t-2xl">
         <div class="flex items-center gap-3">
             <i data-lucide="activity" class="w-4 h-4 text-neutral-500"></i>
-            <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('status.active_models.section_label') }}</span>
+            <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t_html('status.active_models.section_label') }}</span>
         </div>
         <div class="flex items-center gap-3">
             <!-- Memory progress bar -->
@@ -54,7 +54,7 @@
         <!-- Empty state -->
         <div x-show="!stats.active_models.models || stats.active_models.models.length === 0"
              class="px-6 py-8 text-center text-sm text-neutral-400">
-            {{ t('status.active_models.no_models') }}
+            {{ t_html('status.active_models.no_models') }}
         </div>
         <!-- Model rows -->
         <template x-for="m in (stats.active_models.models || [])" :key="m.id">
@@ -82,7 +82,7 @@
                                   x-text="m.cluster ? clusterBadgeLabel(m.cluster) : ''"></span>
                             <span x-show="m.cluster?.live?.stale"
                                   class="badge bg-amber-50 text-amber-700 border-amber-200"
-                                  x-text="window.t('cluster.badge.stale')"></span>
+                                  x-text="window.t('cluster.badge.stale')" :lang="window.tLang('cluster.badge.stale') || null\"></span>
                         </div>
                         <div class="mt-1.5 space-y-1 min-w-0">
                             <template x-if="m.is_loading">
@@ -148,7 +148,7 @@
                                       x-text="clusterBadgeLabel(m.cluster)"></span>
                                 <span x-show="m.cluster?.live?.stale" x-cloak
                                       class="badge bg-amber-50 text-amber-700 border-amber-200 whitespace-nowrap"
-                                      x-text="window.t('cluster.badge.stale')"></span>
+                                      x-text="window.t('cluster.badge.stale')" :lang="window.tLang('cluster.badge.stale') || null\"></span>
                             </span>
                         </template>
                     </div>
@@ -180,7 +180,7 @@
                             <template x-if="!m.is_loading && (!m.prefilling || m.prefilling.length === 0) && m.active_requests === 0">
                                 <div class="flex items-center gap-1.5 flex-wrap">
                                     <span class="w-2 h-2 rounded-full bg-neutral-300"></span>
-                                    <span class="text-xs text-neutral-400">{{ t('status.active_models.idle') }}</span>
+                                    <span class="text-xs text-neutral-400">{{ t_html('status.active_models.idle') }}</span>
                                     <template x-if="m.idle_seconds != null">
                                         <span class="text-caption text-neutral-400" x-text="formatDurationShort(m.idle_seconds)"></span>
                                     </template>
@@ -203,7 +203,7 @@
                             </button>
                             <div x-show="showTip" x-cloak
                                  class="absolute top-1/2 -translate-y-1/2 right-full mr-1.5 px-2 py-1 text-caption font-medium text-white bg-neutral-800 rounded whitespace-nowrap z-10"
-                                 x-text="window.t('status.active_models.unload')"></div>
+                                 x-text="window.t('status.active_models.unload')" :lang="window.tLang('status.active_models.unload') || null\"></div>
                         </div>
                     </div>
                 </div>
@@ -238,7 +238,7 @@
                                 <span class="text-caption font-mono text-neutral-400 w-16 truncate" x-text="gen.request_id.substring(0, 8)"></span>
                                 <span class="inline-flex items-center gap-2 min-w-[104px] whitespace-nowrap">
                                     <span class="w-2 h-2 rounded-full flex-shrink-0 bg-green-400 animate-pulse"></span>
-                                    <span class="text-caption text-green-700 font-medium" x-text="window.t('status.active_models.generating')"></span>
+                                    <span class="text-caption text-green-700 font-medium" x-text="window.t('status.active_models.generating')" :lang="window.tLang('status.active_models.generating') || null\"></span>
                                 </span>
                                 <span class="text-caption text-neutral-400 w-16 whitespace-nowrap ml-2" x-text="formatTokenCount(gen.generated_tokens || 0) + ' tok'"></span>
                                 <span x-show="gen.tokens_per_second > 0" class="text-caption text-neutral-400 w-20 whitespace-nowrap"

@@ -47,6 +47,8 @@ def test_all_modals_use_native_dialog_macro_and_shared_focus_helper():
     env = Environment(loader=FileSystemLoader(TEMPLATES), autoescape=True)
     env.globals.update(
         t=lambda key: locale.get(key, key),
+        t_lang=lambda key: None,
+        t_html=lambda key: locale.get(key, key),
         static=lambda path: f"/admin/static/{path}",
         locale_data=locale,
         current_lang="en",
@@ -117,6 +119,8 @@ def _render_template(template_name, **context):
     env = Environment(loader=FileSystemLoader(TEMPLATES), autoescape=True)
     env.globals.update(
         t=lambda key: locale.get(key, key),
+        t_lang=lambda key: None,
+        t_html=lambda key: locale.get(key, key),
         static=lambda path: f"/admin/static/{path}",
         custom_theme=lambda: None,
         locale_data=locale,
@@ -496,6 +500,8 @@ def test_chat_sidebar_controls_meet_minimum_target_size(theme):
     env = Environment(loader=FileSystemLoader(TEMPLATES), autoescape=True)
     env.globals.update(
         t=lambda key: locale.get(key, key),
+        t_lang=lambda key: None,
+        t_html=lambda key: locale.get(key, key),
         static=lambda path: f"/admin/static/{path}",
         custom_theme=lambda: None,
         locale_data=locale,
@@ -600,6 +606,8 @@ def chat_page():
     env = Environment(loader=FileSystemLoader(TEMPLATES), autoescape=True)
     env.globals.update(
         t=lambda key: locale.get(key, key),
+        t_lang=lambda key: None,
+        t_html=lambda key: locale.get(key, key),
         static=lambda path: f"/admin/static/{path}",
         locale_data=locale,
         current_lang="en",

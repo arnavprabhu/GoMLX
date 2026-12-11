@@ -48,12 +48,12 @@
 
 {% macro tier_select(tier, label_key, hint_key=None) %}
 <div>
-    <label for="claude-{{ tier }}-model" class="mb-1.5 block text-caption font-bold uppercase tracking-wider text-neutral-400">{{ t(label_key) }}</label>
+    <label for="claude-{{ tier }}-model" class="mb-1.5 block text-caption font-bold uppercase tracking-wider text-neutral-400">{{ t_html(label_key) }}</label>
     <select id="claude-{{ tier }}-model"
             x-model="globalSettings.claude_code.{{ tier }}_model"
             @change="globalSettings.claude_code.{{ tier }}_model = globalSettings.claude_code.{{ tier }}_model || null; saveClaudeCodeSettings()"
             class="w-full rounded-lg border border-neutral-200 bg-white px-3 py-2 text-sm transition-all focus:border-neutral-900 focus:ring-2 focus:ring-neutral-900">
-        <option value="">{{ t('status.claude_code.select_model') }}</option>
+        <option value=""{% if t_lang('status.claude_code.select_model') %} lang="en"{% endif %}>{{ t('status.claude_code.select_model') }}</option>
         <template x-for="m in llmModels" :key="m.id">
             <option :value="m.id" x-text="m.id"></option>
         </template>
@@ -61,9 +61,9 @@
     <div x-show="globalSettings.claude_code.{{ tier }}_model && llmModels.length > 0 && !llmModels.find(m => m.id === globalSettings.claude_code.{{ tier }}_model)"
          x-cloak class="mt-1 flex items-center gap-1.5 text-xs text-amber-700">
         <i data-lucide="alert-triangle" class="w-3 h-3 flex-shrink-0"></i>
-        <span>{{ t('status.claude_code.model_unavailable') }}</span>
+        <span>{{ t_html('status.claude_code.model_unavailable') }}</span>
     </div>
-    {% if hint_key %}<p class="mt-1 text-xs text-neutral-400">{{ t(hint_key) }}</p>{% endif %}
+    {% if hint_key %}<p class="mt-1 text-xs text-neutral-400">{{ t_html(hint_key) }}</p>{% endif %}
 </div>
 {% endmacro %}
 
@@ -74,7 +74,7 @@
     <div class="flex items-center justify-between px-6 py-4 bg-neutral-100 border-b border-neutral-200">
         <div class="flex items-center gap-3">
             <i data-lucide="layout-grid" class="w-4 h-4 text-neutral-500"></i>
-            <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('status.integrations.section_label') }}</span>
+            <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t_html('status.integrations.section_label') }}</span>
         </div>
     </div>
     <div class="px-4 py-4 sm:px-6 sm:py-5">
@@ -82,15 +82,15 @@
         <div class="grid grid-cols-[repeat(auto-fit,minmax(5.5rem,1fr))] gap-1.5"
              role="group"
              aria-label="{{ t('status.integrations.section_label') }}">
-            {{ tool_tile('claude', 'claude.png', t('status.integrations.claude_code')) }}
-            {{ tool_tile('codex', 'codex.png', t('status.integrations.codex')) }}
-            {{ tool_tile('dsh', 'dsh.png', t('status.integrations.dsh')) }}
-            {{ tool_tile('opencode', 'opencode.png', t('status.integrations.opencode')) }}
-            {{ tool_tile('openclaw', 'openclaw.png', t('status.integrations.openclaw')) }}
-            {{ tool_tile('hermes', 'hermes.svg', t('status.integrations.hermes_agent'), 'object-cover dark:invert') }}
-            {{ tool_tile('pi', 'pi.svg', t('status.integrations.pi')) }}
-            {{ tool_tile('vibe', 'vibe.svg', t('status.integrations.vibe'), 'object-contain') }}
-            {{ tool_tile('copilot', 'copilot.svg', t('status.integrations.copilot_cli')) }}
+            {{ tool_tile('claude', 'claude.png', t_html('status.integrations.claude_code')) }}
+            {{ tool_tile('codex', 'codex.png', t_html('status.integrations.codex')) }}
+            {{ tool_tile('dsh', 'dsh.png', t_html('status.integrations.dsh')) }}
+            {{ tool_tile('opencode', 'opencode.png', t_html('status.integrations.opencode')) }}
+            {{ tool_tile('openclaw', 'openclaw.png', t_html('status.integrations.openclaw')) }}
+            {{ tool_tile('hermes', 'hermes.svg', t_html('status.integrations.hermes_agent'), 'object-cover dark:invert') }}
+            {{ tool_tile('pi', 'pi.svg', t_html('status.integrations.pi')) }}
+            {{ tool_tile('vibe', 'vibe.svg', t_html('status.integrations.vibe'), 'object-contain') }}
+            {{ tool_tile('copilot', 'copilot.svg', t_html('status.integrations.copilot_cli')) }}
         </div>
 
         <div x-show="tool" x-cloak x-transition.opacity.duration.150ms
@@ -98,12 +98,12 @@
 
             <!-- Claude Code -->
             <div data-tool-panel="claude" id="integration-panel-claude" x-show="tool === 'claude'" class="space-y-3">
-                {{ panel_head('claude.png', t('status.integrations.claude_code')) }}
+                {{ panel_head('claude.png', t_html('status.integrations.claude_code')) }}
                 {{ command_bar('claudeCommand') }}
 
                 <div class="flex flex-col gap-3 sm:flex-row sm:items-start">
                     <div class="sm:w-44 sm:shrink-0">
-                        <div class="mb-1.5 text-caption font-bold uppercase tracking-wider text-neutral-400">{{ t('status.claude_code.mode') }}</div>
+                        <div class="mb-1.5 text-caption font-bold uppercase tracking-wider text-neutral-400">{{ t_html('status.claude_code.mode') }}</div>
                         <div class="flex items-center gap-2.5">
                             <button type="button" role="switch"
                                     aria-label="{{ t('status.claude_code.mode') }}"
@@ -118,7 +118,7 @@
                         </div>
                     </div>
                     <div class="min-w-0 flex-1">
-                        <div class="mb-1.5 text-caption font-bold uppercase tracking-wider text-neutral-400">{{ t('status.claude_code.command') }}</div>
+                        <div class="mb-1.5 text-caption font-bold uppercase tracking-wider text-neutral-400">{{ t_html('status.claude_code.command') }}</div>
                         {{ command_bar('claudeCodeCommandDisplay', 'await claudeCodeCommand()') }}
                     </div>
                 </div>
@@ -128,7 +128,7 @@
                     <div x-show="llmModels.length === 0" x-cloak
                          class="mb-3 flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-xs text-amber-700">
                         <i data-lucide="alert-triangle" class="w-3.5 h-3.5 flex-shrink-0"></i>
-                        <span>{{ t('status.claude_code.no_models_warning') }}</span>
+                        <span>{{ t_html('status.claude_code.no_models_warning') }}</span>
                     </div>
                     <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
                         {{ tier_select('opus', 'status.claude_code.opus_tier') }}
@@ -149,13 +149,13 @@
                             <span :class="globalSettings.claude_code.desktop_enabled ? 'translate-x-5' : 'translate-x-0'"
                                   class="ml-0.5 mt-0.5 inline-block h-5 w-5 transform rounded-full bg-white shadow transition duration-200"></span>
                         </button>
-                        <span class="text-sm font-medium text-neutral-700">{{ t('status.claude_code.desktop') }}</span>
+                        <span class="text-sm font-medium text-neutral-700">{{ t_html('status.claude_code.desktop') }}</span>
                         <span class="rounded-full px-2 py-0.5 text-xs"
                               :class="claudeDesktop.configured ? 'bg-green-100 text-green-700' : 'bg-neutral-100 text-neutral-500'"
                               x-text="claudeDesktop.configured ? window.t('status.claude_code.desktop_configured') : window.t('status.claude_code.desktop_not_configured')"></span>
                     </div>
-                    <p class="mt-1.5 text-xs text-neutral-400">{{ t('status.claude_code.desktop_hint') }}</p>
-                    <p class="mt-1 text-xs text-neutral-400">{{ t('status.claude_code.desktop_side_effect') }}</p>
+                    <p class="mt-1.5 text-xs text-neutral-400">{{ t_html('status.claude_code.desktop_hint') }}</p>
+                    <p class="mt-1 text-xs text-neutral-400">{{ t_html('status.claude_code.desktop_side_effect') }}</p>
                     <div class="mt-2 flex flex-wrap items-center gap-2">
                         <button type="button" @click="reapplyClaudeDesktopConfig()" :disabled="claudeDesktop.working"
                                 class="rounded-lg border border-neutral-200 bg-white px-3 py-1.5 text-xs font-medium transition-all hover:bg-neutral-50 disabled:opacity-50">
@@ -172,44 +172,44 @@
             </div>
 
             <div data-tool-panel="codex" id="integration-panel-codex" x-show="tool === 'codex'" class="space-y-2.5">
-                {{ panel_head('codex.png', t('status.integrations.codex')) }}
+                {{ panel_head('codex.png', t_html('status.integrations.codex')) }}
                 <div>
                     <div class="mb-1 text-caption font-bold uppercase tracking-wider text-neutral-400">CLI</div>
                     {{ command_bar('codexCommand') }}
                 </div>
                 <div>
-                    <div class="mb-1 text-caption font-bold uppercase tracking-wider text-neutral-400">{{ t('status.integrations.app') }}</div>
+                    <div class="mb-1 text-caption font-bold uppercase tracking-wider text-neutral-400">{{ t_html('status.integrations.app') }}</div>
                     {{ command_bar('codexAppCommand') }}
                 </div>
             </div>
 
-            {{ tool_panel('dsh', 'dsh.png', t('status.integrations.dsh'), 'dshCommand') }}
-            {{ tool_panel('opencode', 'opencode.png', t('status.integrations.opencode'), 'opencodeCommand') }}
+            {{ tool_panel('dsh', 'dsh.png', t_html('status.integrations.dsh'), 'dshCommand') }}
+            {{ tool_panel('opencode', 'opencode.png', t_html('status.integrations.opencode'), 'opencodeCommand') }}
 
             <div data-tool-panel="openclaw" id="integration-panel-openclaw" x-show="tool === 'openclaw'">
-                {{ panel_head('openclaw.png', t('status.integrations.openclaw')) }}
+                {{ panel_head('openclaw.png', t_html('status.integrations.openclaw')) }}
                 <div class="mt-2">{{ command_bar('openclawCommand') }}</div>
                 <div class="mt-2.5 flex items-center justify-between gap-3">
-                    <label for="openclaw-tools-profile" class="text-xs text-neutral-500">{{ t('status.integrations.tools_profile') }}</label>
+                    <label for="openclaw-tools-profile" class="text-xs text-neutral-500">{{ t_html('status.integrations.tools_profile') }}</label>
                     <select id="openclaw-tools-profile"
                             x-model="globalSettings.integrations.openclaw_tools_profile"
                             @change="saveIntegrationSettings()"
                             class="text-xs border border-neutral-200 rounded-lg px-2 py-1 text-neutral-600 bg-white">
-                        <option value="minimal">{{ t('status.integrations.tools_profile_minimal') }}</option>
-                        <option value="coding">{{ t('status.integrations.tools_profile_coding') }}</option>
-                        <option value="messaging">{{ t('status.integrations.tools_profile_messaging') }}</option>
-                        <option value="full">{{ t('status.integrations.tools_profile_full') }}</option>
+                        <option value="minimal"{% if t_lang('status.integrations.tools_profile_minimal') %} lang="en"{% endif %}>{{ t('status.integrations.tools_profile_minimal') }}</option>
+                        <option value="coding"{% if t_lang('status.integrations.tools_profile_coding') %} lang="en"{% endif %}>{{ t('status.integrations.tools_profile_coding') }}</option>
+                        <option value="messaging"{% if t_lang('status.integrations.tools_profile_messaging') %} lang="en"{% endif %}>{{ t('status.integrations.tools_profile_messaging') }}</option>
+                        <option value="full"{% if t_lang('status.integrations.tools_profile_full') %} lang="en"{% endif %}>{{ t('status.integrations.tools_profile_full') }}</option>
                     </select>
                 </div>
             </div>
 
-            {{ tool_panel('hermes', 'hermes.svg', t('status.integrations.hermes_agent'), 'hermesCommand', 'object-cover dark:invert') }}
-            {{ tool_panel('pi', 'pi.svg', t('status.integrations.pi'), 'piCommand') }}
-            {{ tool_panel('vibe', 'vibe.svg', t('status.integrations.vibe'), 'vibeCommand', 'object-contain') }}
-            {{ tool_panel('copilot', 'copilot.svg', t('status.integrations.copilot_cli'), 'copilotCommand') }}
+            {{ tool_panel('hermes', 'hermes.svg', t_html('status.integrations.hermes_agent'), 'hermesCommand', 'object-cover dark:invert') }}
+            {{ tool_panel('pi', 'pi.svg', t_html('status.integrations.pi'), 'piCommand') }}
+            {{ tool_panel('vibe', 'vibe.svg', t_html('status.integrations.vibe'), 'vibeCommand', 'object-contain') }}
+            {{ tool_panel('copilot', 'copilot.svg', t_html('status.integrations.copilot_cli'), 'copilotCommand') }}
 
         </div>
 
-        <p x-show="!tool" class="mt-3 px-1 text-xs text-neutral-400">{{ t('status.integrations.pick_tool') }}</p>
+        <p x-show="!tool" class="mt-3 px-1 text-xs text-neutral-400">{{ t_html('status.integrations.pick_tool') }}</p>
     </div>
 </div>

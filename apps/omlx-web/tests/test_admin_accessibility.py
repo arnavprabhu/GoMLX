@@ -527,6 +527,8 @@ def _render_template(template_name: str) -> str:
 
     env = Environment(loader=FileSystemLoader(str(ROOT / "omlx_web/templates")))
     env.globals["t"] = _translate
+    env.globals["t_lang"] = lambda key: None
+    env.globals["t_html"] = _translate
     env.globals["static"] = lambda path: f"/static/{path}"
     env.globals["custom_theme"] = lambda: {}
     return env.get_template(template_name).render(
@@ -959,3 +961,118 @@ def test_decorative_inline_svgs_are_hidden_from_assistive_tech():
         "decorative inline <svg> elements must set aria-hidden='true' and focusable='false':\n"
         + "\n".join(unhidden)
     )
+
+
+def test_base_exposes_client_fallback_helpers_and_lang_aware_announcer():
+    import shutil
+    import subprocess
+
+    assert "window._tFallback" in BASE
+    assert "window.tLang" in BASE
+    assert "Alpine.directive('i18n'" in BASE
+    assert "region.setAttribute('lang', resolvedLang)" in BASE
+    assert "region.removeAttribute('lang')" in BASE
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not installed")
+
+    announcer_match = re.search(
+        r"<script>\s*(\(function\(\)\s*\{\s*var pendingFrames.*?\}\)\(\);)\s*</script>",
+        BASE,
+        re.DOTALL,
+    )
+    assert announcer_match is not None, "announcer script block not found in base.html"
+    announcer_js = announcer_match.group(1)
+
+    feedback_js = (ROOT / "omlx_web/static/js/feedback.js").read_text(encoding="utf-8")
+    script = f"""
+const assert = require('assert');
+function makeEl(id) {{
+    const map = new Map();
+    const el = {{
+        id,
+        className: '',
+        textContent: '',
+        children: [],
+        parentNode: null,
+        setAttribute(k, v) {{ map.set(k, String(v)); }},
+        getAttribute(k) {{ return map.has(k) ? map.get(k) : null; }},
+        removeAttribute(k) {{ map.delete(k); }},
+        appendChild(child) {{ child.parentNode = el; el.children.push(child); return child; }},
+        removeChild(child) {{ el.children = el.children.filter(c => c !== child); child.parentNode = null; }},
+        addEventListener() {{}},
+        querySelector() {{ return null; }},
+    }};
+    return el;
+}}
+const polite = makeEl('omlx-live-polite');
+const assertive = makeEl('omlx-live-assertive');
+const toastStack = makeEl('omlx-toast-stack');
+const elements = {{ 'omlx-live-polite': polite, 'omlx-live-assertive': assertive, 'omlx-toast-stack': toastStack }};
+const scheduled = [];
+global.window = {{
+    _t: {{ 'translated.key': 'こんにちは', 'fallback.key': 'English fallback' }},
+    _tFallback: new Set(['fallback.key']),
+    _currentLang: 'ja',
+    requestAnimationFrame(cb) {{ scheduled.push(cb); return scheduled.length; }},
+    cancelAnimationFrame() {{}},
+    setTimeout,
+    clearTimeout,
+}};
+global.window.t = function(k) {{ return window._t[k] !== undefined ? window._t[k] : k; }};
+global.window.tLang = function(k) {{
+    if (window._currentLang !== 'en' && window._tFallback && window._tFallback.has(k)) return 'en';
+    return '';
+}};
+global.document = {{
+    getElementById(id) {{ return elements[id] || null; }},
+    createElement(tag) {{ return makeEl(tag); }},
+    body: makeEl('body'),
+}};
+eval({json.dumps(announcer_js)});
+
+assert.strictEqual(window.tLang('fallback.key'), 'en');
+assert.strictEqual(window.tLang('translated.key'), '');
+
+// Announce fallback key -> sets lang='en' before updating text
+let langWhenTextSet = null;
+Object.defineProperty(polite, 'textContent', {{
+    get() {{ return this._text || ''; }},
+    set(val) {{
+        if (val) langWhenTextSet = this.getAttribute('lang');
+        this._text = val;
+    }},
+}});
+window.omlxAnnounce(window.t('fallback.key'), 'polite', window.tLang('fallback.key'));
+scheduled.shift()();
+assert.strictEqual(polite.textContent, 'English fallback');
+assert.strictEqual(polite.getAttribute('lang'), 'en');
+assert.strictEqual(langWhenTextSet, 'en');
+
+// Next announcement without fallback lang clears lang attribute
+window.omlxAnnounce(window.t('translated.key'), 'polite', window.tLang('translated.key'));
+scheduled.shift()();
+assert.strictEqual(polite.textContent, 'こんにちは');
+assert.strictEqual(polite.getAttribute('lang'), null);
+
+// Assertive region with fallback lang
+window.omlxAnnounce('Error fallback', 'assertive', 'en');
+scheduled.shift()();
+assert.strictEqual(assertive.textContent, 'Error fallback');
+assert.strictEqual(assertive.getAttribute('lang'), 'en');
+
+// Toast with options.lang
+eval({json.dumps(feedback_js)});
+window.omlxToast('info', 'English toast', {{ lang: window.tLang('fallback.key'), duration: 0 }});
+const toastWrapper = toastStack.children[0];
+const toastTextEl = toastWrapper.children[0].children[1];
+assert.strictEqual(toastTextEl.getAttribute('lang'), 'en');
+assert.strictEqual(toastTextEl.textContent, 'English toast');
+
+// In 'en' locale, tLang always returns ''
+window._currentLang = 'en';
+assert.strictEqual(window.tLang('fallback.key'), '');
+"""
+    proc = subprocess.run([node, "-e", script], capture_output=True, text=True)
+    assert proc.returncode == 0, f"node check failed:\n{proc.stderr}\n{proc.stdout}"

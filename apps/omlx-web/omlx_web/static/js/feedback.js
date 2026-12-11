@@ -43,6 +43,23 @@
     const activeToasts = [];
     let toastSeq = 0;
 
+    function applyLang(el, lang) {
+        if (!el) return;
+        const resolved = typeof lang === 'string' ? lang.trim() : '';
+        if (resolved) {
+            el.setAttribute('lang', resolved);
+        } else {
+            el.removeAttribute('lang');
+        }
+    }
+
+    function translateLang(key) {
+        if (typeof window.tLang === 'function') {
+            return window.tLang(key) || '';
+        }
+        return '';
+    }
+
     function translate(key, fallback) {
         if (typeof window.t === 'function') {
             const val = window.t(key);
@@ -105,9 +122,13 @@
             : DEFAULT_DURATION_MS[normalizedType];
         const dedupeKey = options.dedupeKey != null ? String(options.dedupeKey) : `${normalizedType}:${text}`;
 
+        const toastLang = typeof options.lang === 'string' ? options.lang.trim() : '';
         const existing = activeToasts.find((item) => item.dedupeKey === dedupeKey);
         if (existing) {
-            if (existing.textEl) existing.textEl.textContent = text;
+            if (existing.textEl) {
+                applyLang(existing.textEl, toastLang);
+                existing.textEl.textContent = text;
+            }
             scheduleDismiss(existing, duration);
             return existing.id;
         }
@@ -138,6 +159,7 @@
 
         const textEl = document.createElement('span');
         textEl.className = 'flex-1 min-w-0 break-words';
+        applyLang(textEl, toastLang);
         textEl.textContent = text;
 
         const dismissBtn = document.createElement('button');
@@ -250,18 +272,31 @@
         const confirmBtn = dialog.querySelector('[data-confirm-accept]');
 
         const isDanger = opts.variant === 'danger';
+        const titleKey = isDanger ? 'feedback.confirm.danger_title' : 'feedback.confirm.title';
+        const confirmKey = isDanger ? 'feedback.confirm.danger_button' : 'feedback.confirm.ok';
+        const cancelKey = 'feedback.confirm.cancel';
         const defaultTitle = isDanger
-            ? translate('feedback.confirm.danger_title', 'Confirm action')
-            : translate('feedback.confirm.title', 'Confirm');
+            ? translate(titleKey, 'Confirm action')
+            : translate(titleKey, 'Confirm');
         const defaultConfirm = isDanger
-            ? translate('feedback.confirm.danger_button', 'Continue')
-            : translate('feedback.confirm.ok', 'Confirm');
-        const defaultCancel = translate('feedback.confirm.cancel', 'Cancel');
+            ? translate(confirmKey, 'Continue')
+            : translate(confirmKey, 'Confirm');
+        const defaultCancel = translate(cancelKey, 'Cancel');
 
-        if (titleEl) titleEl.textContent = opts.title || defaultTitle;
-        if (messageEl) messageEl.textContent = opts.message || '';
-        if (cancelBtn) cancelBtn.textContent = opts.cancelLabel || defaultCancel;
+        if (titleEl) {
+            applyLang(titleEl, opts.title ? (opts.titleLang || '') : translateLang(titleKey));
+            titleEl.textContent = opts.title || defaultTitle;
+        }
+        if (messageEl) {
+            applyLang(messageEl, opts.messageLang || '');
+            messageEl.textContent = opts.message || '';
+        }
+        if (cancelBtn) {
+            applyLang(cancelBtn, opts.cancelLabel ? (opts.cancelLang || '') : translateLang(cancelKey));
+            cancelBtn.textContent = opts.cancelLabel || defaultCancel;
+        }
         if (confirmBtn) {
+            applyLang(confirmBtn, opts.confirmLabel ? (opts.confirmLang || '') : translateLang(confirmKey));
             confirmBtn.textContent = opts.confirmLabel || defaultConfirm;
             confirmBtn.className = isDanger
                 ? 'px-5 py-2.5 text-sm font-medium text-white bg-red-600 rounded-full hover:bg-red-700 transition-colors'

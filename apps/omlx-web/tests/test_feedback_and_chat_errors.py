@@ -21,6 +21,8 @@ def _render_template(template_name: str, extra_context: dict | None = None) -> s
     env = Environment(loader=FileSystemLoader(TEMPLATES), autoescape=True)
     env.globals.update(
         t=lambda key: locale.get(key, key),
+        t_lang=lambda key: None,
+        t_html=lambda key: locale.get(key, key),
         static=lambda path: f"/admin/static/{path}",
         locale_data=locale,
         locale_json=json.dumps(locale),

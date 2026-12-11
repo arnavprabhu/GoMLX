@@ -61,7 +61,13 @@ def test_each_command_renders_and_copies_in_its_own_panel():
         loader=FileSystemLoader(ROOT / "omlx_web/templates"), autoescape=True
     )
     missing = []
-    env.globals["t"] = lambda key: EN.get(key) or missing.append(key) or key
+
+    def _t(key):
+        return EN.get(key) or missing.append(key) or key
+
+    env.globals["t"] = _t
+    env.globals["t_lang"] = lambda key: None
+    env.globals["t_html"] = _t
     card = _Card()
     card.feed(env.get_template("dashboard/blocks/_applications.html").render())
 
