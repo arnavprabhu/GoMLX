@@ -782,6 +782,18 @@ def maybe_apply_pre_load_patches(
                 )
 
     model_type = config.get("model_type")
+    if for_vlm:
+        from ..patches.mlx_vlm_chat_template_sandbox import (
+            apply_chat_template_sandbox_patch,
+        )
+
+        if apply_chat_template_sandbox_patch(model_type):
+            logger.info(
+                "Chat template sandbox patch applied for %s (%s)",
+                model_name,
+                model_type,
+            )
+
     if for_vlm and (
         model_type in {"qwen3_5", "qwen3_5_moe"} or is_qwen4_exp_model_type(model_type)
     ):

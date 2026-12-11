@@ -16,7 +16,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from hypothesis import given, settings, strategies as st
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, invariant, rule
 
 from omlx import cli
@@ -49,6 +50,7 @@ from omlx.admin.benchmark import (
 )
 from omlx.admin.hf_downloader import DownloadStatus, DownloadTask, _SpeedMeter
 from omlx.admin.routes import _normalize_profile_settings
+from omlx.exceptions import InvalidRequestError
 from omlx.model_discovery import (
     detect_model_type,
     detect_thinking_default,
@@ -56,7 +58,9 @@ from omlx.model_discovery import (
     estimate_model_size,
     is_ernie5_5_release_config,
 )
+from omlx.model_settings import ModelSettings as PerModelSettings
 from omlx.model_settings import (
+    merge_chat_template_request_kwargs,
     resolve_lora_conflicts,
     resolve_qwen35_prefill_conflicts,
     resolve_vlm_mtp_conflicts,
@@ -64,7 +68,6 @@ from omlx.model_settings import (
 )
 from omlx.settings import GlobalSettings, ModelSettings, ServerSettings, SubKeyEntry
 from omlx.usage_history import UsageHistory
-
 
 # ---------------------------------------------------------------------------
 # Family 10.1: Admin Routes, Model Profiles, Recipes & Usage Metrics
@@ -211,6 +214,44 @@ def test_settings_persistence_and_conflict_resolution_idempotence(
     else:
         with pytest.raises(ValueError):
             validate_kv_compression_settings(scheme, bits)
+
+
+@settings(max_examples=25)
+@given(
+    model_flag=st.booleans(),
+    req_flag=st.booleans(),
+    force_thinking=st.booleans(),
+    force_chat_template=st.booleans(),
+    include_chat_template=st.booleans(),
+    template_payload=st.one_of(st.none(), st.text(max_size=40)),
+)
+def test_merge_chat_template_request_kwargs_rejects_chat_template_override(
+    model_flag: bool,
+    req_flag: bool,
+    force_thinking: bool,
+    force_chat_template: bool,
+    include_chat_template: bool,
+    template_payload: str | None,
+) -> None:
+    forced: list[str] = []
+    if force_thinking:
+        forced.append("enable_thinking")
+    if force_chat_template:
+        forced.append("chat_template")
+    ms = PerModelSettings(
+        chat_template_kwargs={"enable_thinking": model_flag},
+        forced_ct_kwargs=forced,
+    )
+    req_kwargs: dict[str, object] = {"enable_thinking": req_flag}
+    if include_chat_template:
+        req_kwargs["chat_template"] = template_payload
+        with pytest.raises(InvalidRequestError) as exc_info:
+            merge_chat_template_request_kwargs(ms, req_kwargs)
+        assert exc_info.value.field == "chat_template_kwargs"
+    else:
+        merged = merge_chat_template_request_kwargs(ms, req_kwargs)
+        expected = model_flag if force_thinking else req_flag
+        assert merged["enable_thinking"] is expected
 
 
 # ---------------------------------------------------------------------------
