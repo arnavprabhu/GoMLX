@@ -5,7 +5,8 @@
     "total_math_api_invariants": 46,
     "total_quantization_invariants": 29,
     "total_api_invariants": 17,
-    "total_invariants": 85
+    "total_speculative_invariants": 10,
+    "total_invariants": 95
   },
   "invariants": {
     "INV-SCH-01": {
@@ -602,6 +603,76 @@
       "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_a17_reasoning_effort_harmony_normalization",
       "live_test_node": null,
       "production_target": "omlx/api/openai_models.py"
+    },
+    "INV-SPEC-01": {
+      "category": "speculative",
+      "subsystem": "speculative_mtp",
+      "proof_node": "tests/formal/test_formal_speculative_invariants.py::test_inv_spec_01_rotating_kv_undo_chaining_and_cleanup",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_spec_01_rotating_kv_undo_chaining_and_cleanup",
+      "production_target": "omlx/patches/mlx_lm_mtp/cache_rollback.py"
+    },
+    "INV-SPEC-02": {
+      "category": "speculative",
+      "subsystem": "speculative_mtp",
+      "proof_node": "tests/formal/test_formal_speculative_invariants.py::test_inv_spec_02_rotating_kv_trim_replay_conservation",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_spec_02_rotating_kv_trim_replay_conservation",
+      "production_target": "omlx/patches/mlx_lm_mtp/cache_rollback.py"
+    },
+    "INV-SPEC-03": {
+      "category": "speculative",
+      "subsystem": "speculative_mtp",
+      "proof_node": "tests/formal/test_formal_speculative_invariants.py::test_inv_spec_03_batch_policy_cooldown_backoff_and_parking_gates",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_spec_03_batch_policy_cooldown_backoff_and_parking_gates",
+      "production_target": "omlx/patches/mlx_lm_mtp/batch_policy.py"
+    },
+    "INV-SPEC-04": {
+      "category": "speculative",
+      "subsystem": "speculative_mtp",
+      "proof_node": "tests/formal/test_formal_speculative_invariants.py::test_inv_spec_04_park_memory_cohort_monotonicity_and_retirement",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_spec_04_park_memory_cohort_monotonicity_and_retirement",
+      "production_target": "omlx/patches/mlx_lm_mtp/batch_policy.py"
+    },
+    "INV-SPEC-05": {
+      "category": "speculative",
+      "subsystem": "speculative_dflash",
+      "proof_node": "tests/formal/test_formal_speculative_invariants.py::test_inv_spec_05_dflash_vocab_tile_alignment_and_disjoint_ranges",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_spec_05_dflash_vocab_tile_alignment_and_disjoint_ranges",
+      "production_target": "omlx/speculative/dflash/vocabulary.py"
+    },
+    "INV-SPEC-06": {
+      "category": "speculative",
+      "subsystem": "speculative_dflash",
+      "proof_node": "tests/formal/test_formal_speculative_invariants.py::test_inv_spec_06_dflash_vocab_group_bounds_and_zero_start_guard",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_spec_06_dflash_vocab_group_bounds_and_zero_start_guard",
+      "production_target": "omlx/speculative/dflash/vocabulary.py"
+    },
+    "INV-SPEC-07": {
+      "category": "speculative",
+      "subsystem": "speculative_dflash",
+      "proof_node": "tests/formal/test_formal_speculative_invariants.py::test_inv_spec_07_dflash_cost_table_rollback_and_context_bucketing",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_spec_07_dflash_cost_table_rollback_and_context_bucketing",
+      "production_target": "omlx/speculative/dflash/depth.py"
+    },
+    "INV-SPEC-08": {
+      "category": "speculative",
+      "subsystem": "speculative_dflash",
+      "proof_node": "tests/formal/test_formal_speculative_invariants.py::test_inv_spec_08_dflash_depth_controller_bounds_and_exit_gating",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_spec_08_dflash_depth_controller_bounds_and_exit_gating",
+      "production_target": "omlx/speculative/dflash/depth.py"
+    },
+    "INV-SPEC-09": {
+      "category": "speculative",
+      "subsystem": "speculative_specprefill",
+      "proof_node": "tests/formal/test_formal_speculative_invariants.py::test_inv_spec_09_specprefill_two_stage_admission_and_zero_threshold",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_spec_09_specprefill_two_stage_admission_and_zero_threshold",
+      "production_target": "omlx/specprefill/policy.py"
+    },
+    "INV-SPEC-10": {
+      "category": "speculative",
+      "subsystem": "speculative_specprefill",
+      "proof_node": "tests/formal/test_formal_speculative_invariants.py::test_inv_spec_10_specprefill_target_kickoff_and_tracker_conservation",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_spec_10_specprefill_target_kickoff_and_tracker_conservation",
+      "production_target": "omlx/specprefill/planning.py"
     }
   }
 }

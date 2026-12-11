@@ -2445,3 +2445,501 @@ def test_live_inv_gdn_02_verify_metal_state_offset_and_keep_bounds():
 
     max_win_idx = ((b_val - 1) * (3 + s_val) + (3 + s_val - 1)) * c_dim + (c_dim - 1)
     assert 0 <= max_win_idx < win_cap
+
+
+# ---------------------------------------------------------------------------
+# Speculative Decoding Live Conformance (INV-SPEC-01 .. INV-SPEC-10)
+# ---------------------------------------------------------------------------
+
+
+def _make_wrapped_rotating_cache():
+    """Build a fresh isolated RotatingKVCache test double wrapped by _wrap_rotating."""
+    from omlx.patches.mlx_lm_mtp.cache_rollback import _wrap_rotating
+
+    class _DummyRotatingKVCache:
+        def __init__(self, initial_offset: int):
+            self.keys = mx.zeros((1, 1, initial_offset, 2), dtype=mx.float32)
+            self.values = mx.zeros((1, 1, initial_offset, 2), dtype=mx.float32)
+            self.offset = initial_offset
+            self._idx = initial_offset
+
+        def update_and_fetch(self, keys, values):
+            self.keys = mx.concatenate([self.keys, keys], axis=2)
+            self.values = mx.concatenate([self.values, values], axis=2)
+            self.offset += keys.shape[2]
+            self._idx = self.offset
+            return self.keys, self.values
+
+        def is_trimmable(self):
+            # Simulate a rotated cache that stock trim cannot handle natively.
+            return False
+
+        def trim(self, n):
+            return 0
+
+    _wrap_rotating(_DummyRotatingKVCache, ("keys", "values", "offset", "_idx"))
+    return _DummyRotatingKVCache
+
+
+def test_live_inv_spec_01_rotating_kv_undo_chaining_and_cleanup():
+    """INV-SPEC-01 live: RotatingKVCache undo log chains when armed+dc and clears when disarmed."""
+    from omlx.patches.mlx_lm_mtp.cache_rollback import set_undo_armed
+
+    s = z3.Solver()
+    init_off, n_chain = z3.Ints("init_off n_chain")
+    s.add(init_off >= 2, init_off <= 8, n_chain >= 2, n_chain <= 5)
+    m = assert_sat_counterexample(s, "INV-SPEC-01-live-synth")
+    init_val = eval_int(m, init_off)
+    chain_val = eval_int(m, n_chain)
+
+    cache_cls = _make_wrapped_rotating_cache()
+    cache = cache_cls(init_val)
+    try:
+        set_undo_armed(True)
+        for step in range(chain_val):
+            k = mx.full((1, 1, 1, 2), float(step + 1), dtype=mx.float32)
+            v = mx.full((1, 1, 1, 2), float(step + 1), dtype=mx.float32)
+            cache.update_and_fetch(k, v)
+            assert cache._mtp_undo is not None
+            snap, buf_k, buf_v, dc = cache._mtp_undo
+            assert snap["offset"] == init_val
+            assert buf_k.shape[2] == step + 1
+            assert buf_v.shape[2] == step + 1
+            assert dc is True
+            assert cache.is_trimmable() is True
+
+        # Disarmed update must clear _mtp_undo rather than chaining or retaining stale state.
+        set_undo_armed(False)
+        k_extra = mx.ones((1, 1, 1, 2), dtype=mx.float32)
+        cache.update_and_fetch(k_extra, k_extra)
+        assert cache._mtp_undo is None
+        assert cache.is_trimmable() is False
+    finally:
+        set_undo_armed(False)
+
+
+def test_live_inv_spec_02_rotating_kv_trim_replay_conservation():
+    """INV-SPEC-02 live: RotatingKVCache.trim(n) replays k = buf - n steps and rejects k < 0."""
+    from omlx.patches.mlx_lm_mtp.cache_rollback import set_undo_armed
+
+    s = z3.Solver()
+    init_off, buf_steps, n_trim, n_over = z3.Ints("init_off buf_steps n_trim n_over")
+    s.add(
+        init_off >= 2,
+        init_off <= 6,
+        buf_steps >= 3,
+        buf_steps <= 6,
+        n_trim >= 1,
+        n_trim < buf_steps,
+        n_over == buf_steps + 1,
+    )
+    m = assert_sat_counterexample(s, "INV-SPEC-02-live-synth")
+    init_val = eval_int(m, init_off)
+    buf_val = eval_int(m, buf_steps)
+    trim_val = eval_int(m, n_trim)
+    over_val = eval_int(m, n_over)
+
+    cache_cls = _make_wrapped_rotating_cache()
+    try:
+        # Case 1: valid partial trim (k = buf_val - trim_val > 0)
+        cache = cache_cls(init_val)
+        set_undo_armed(True)
+        k_block = mx.arange(buf_val * 2, dtype=mx.float32).reshape(1, 1, buf_val, 2)
+        cache.update_and_fetch(k_block, k_block)
+        assert cache.offset == init_val + buf_val
+        trimmed = cache.trim(trim_val)
+        assert trimmed == trim_val
+        assert cache.offset == init_val + (buf_val - trim_val)
+        assert cache._mtp_undo is None
+
+        # Case 2: full rejection trim (k == 0)
+        cache_zero = cache_cls(init_val)
+        cache_zero.update_and_fetch(k_block, k_block)
+        assert cache_zero.trim(buf_val) == buf_val
+        assert cache_zero.offset == init_val
+        assert cache_zero._mtp_undo is None
+
+        # Case 3: over-trim (k < 0) returns 0, preserves offset, and clears _mtp_undo
+        cache_over = cache_cls(init_val)
+        cache_over.update_and_fetch(k_block, k_block)
+        pre_offset = cache_over.offset
+        assert cache_over.trim(over_val) == 0
+        assert cache_over.offset == pre_offset
+        assert cache_over._mtp_undo is None
+    finally:
+        set_undo_armed(False)
+
+
+def test_live_inv_spec_03_batch_policy_cooldown_backoff_and_parking_gates():
+    """INV-SPEC-03 live: BatchPolicy enforces cooldown cap 4096, parking thresholds, and held_up."""
+    from omlx.patches.mlx_lm_mtp.batch_policy import BatchPolicy
+
+    s = z3.Solver()
+    cd = z3.Int("cd")
+    s.add(cd >= 2049, cd <= 4096, cd * 2 > 4096)
+    m = assert_sat_counterexample(s, "INV-SPEC-03-live-synth")
+    cd_val = eval_int(m, cd)
+
+    pol = BatchPolicy(uids=(1, 2), max_depth=4)
+    # Threshold boundaries for should_park
+    pol.losing = 15
+    pol.clear_losing = 3
+    assert pol.should_park() is False
+    pol.losing = 16
+    assert pol.should_park() is True
+    pol.losing = 0
+    pol.clear_losing = 4
+    assert pol.should_park() is True
+
+    # Threshold boundary for held_up
+    pol.decisions = 31
+    assert pol.held_up() is False
+    pol.decisions = 32
+    assert pol.held_up() is True
+
+    # Cooldown backoff cap at 4096 and post-park reset
+    pol.cooldown = cd_val
+    pol.park()
+    assert pol.remaining == cd_val
+    assert pol.cooldown == 4096
+    assert pol.decisions == 0
+    assert pol.losing == 0
+    assert pol.clear_losing == 0
+    assert pol.should_park() is False
+    assert pol.held_up() is False
+
+    # Fixed policy never parks and never reports held_up
+    fixed_pol = BatchPolicy(uids=(1, 2), max_depth=4, fixed=True)
+    fixed_pol.losing = 100
+    fixed_pol.clear_losing = 100
+    fixed_pol.decisions = 100
+    assert fixed_pol.should_park() is False
+    assert fixed_pol.held_up() is False
+
+
+def test_live_inv_spec_04_park_memory_cohort_monotonicity_and_retirement():
+    """INV-SPEC-04 live: ParkMemory seeds/retires monotonically on k <= rows."""
+    from omlx.patches.mlx_lm_mtp.batch_policy import BatchPolicy, ParkMemory
+
+    s = z3.Solver()
+    k_small, k_mid, k_large = z3.Ints("k_small k_mid k_large")
+    s.add(k_small >= 1, k_small < k_mid, k_mid < k_large, k_large <= 8)
+    m = assert_sat_counterexample(s, "INV-SPEC-04-live-synth")
+    r_small = eval_int(m, k_small)
+    r_mid = eval_int(m, k_mid)
+    r_large = eval_int(m, k_large)
+
+    mem = ParkMemory()
+    mem.tick()
+
+    # Record a park verdict at r_mid rows
+    mid_pol = BatchPolicy(uids=tuple(range(r_mid)), max_depth=4)
+    mid_pol.park()
+    mem.parked(mid_pol)
+
+    # Smaller cohort (r_small < r_mid) must NOT be seeded as parked
+    small_pol = BatchPolicy(uids=tuple(range(r_small)), max_depth=4)
+    mem.seed(small_pol)
+    assert small_pol.remaining == 0
+
+    # Larger cohort (r_large > r_mid) inherits active park verdict
+    large_pol = BatchPolicy(uids=tuple(range(r_large)), max_depth=4)
+    mem.seed(large_pol)
+    assert large_pol.remaining == mid_pol.remaining
+    assert large_pol.cooldown == mid_pol.cooldown
+
+    # Add a verdict at r_large as well, then retire a held_up cohort of size r_mid:
+    # r_mid verdict is cleared (k <= r_mid), while r_large verdict (k > r_mid) survives.
+    mem.parked(large_pol)
+    mid_held = BatchPolicy(uids=tuple(range(r_mid)), max_depth=4)
+    mid_held.decisions = 32
+    mem.retired(mid_held)
+    assert r_mid not in mem._verdicts
+    assert r_large in mem._verdicts
+
+
+def test_live_inv_spec_05_dflash_vocab_tile_alignment_and_disjoint_ranges():
+    """INV-SPEC-05 live: DFlash _tile_ceil and plan_segments produce 64-aligned disjoint segments."""
+    from omlx.speculative.dflash.vocabulary import (
+        _KERNEL_TILE_ROWS,
+        _tile_ceil,
+        plan_segments,
+    )
+
+    s = z3.Solver()
+    raw_v, extra_tail = z3.Ints("raw_v extra_tail")
+    s.add(
+        raw_v >= 1,
+        raw_v <= 500,
+        raw_v % _KERNEL_TILE_ROWS != 0,
+        extra_tail >= 1,
+        extra_tail <= 120,
+    )
+    m = assert_sat_counterexample(s, "INV-SPEC-05-live-synth")
+    v_val = eval_int(m, raw_v)
+    tail_extra = eval_int(m, extra_tail)
+
+    aligned = _tile_ceil(v_val)
+    assert aligned % _KERNEL_TILE_ROWS == 0
+    assert v_val <= aligned < v_val + _KERNEL_TILE_ROWS
+
+    # Two distinct dominant-script runs (>= 8192 tokens each) plus a tail
+    run1_len = 8192 + 37  # intentionally non-tile-aligned boundary
+    run2_len = 8192 + 27
+    first_added = run1_len + run2_len
+    vocab_size = first_added + tail_extra
+    scripts = ["latin"] * run1_len + ["cyrillic"] * run2_len + ["common"] * tail_extra
+    segments, segment_of, always = plan_segments(scripts, first_added)
+    assert len(segments) >= 2
+    assert segments[0].start == 0
+    assert 0 in always
+
+    tail_start = (min(vocab_size, first_added) // _KERNEL_TILE_ROWS) * _KERNEL_TILE_ROWS
+    assert tail_start % _KERNEL_TILE_ROWS == 0
+
+    range_segs = [
+        seg for seg in segments if seg.ids is None and not seg.name.startswith("added[")
+    ]
+    assert len(range_segs) >= 2
+    prev_stop = 0
+    for seg in range_segs:
+        assert seg.start % _KERNEL_TILE_ROWS == 0
+        assert seg.stop % _KERNEL_TILE_ROWS == 0
+        assert prev_stop <= seg.start <= seg.stop <= tail_start
+        prev_stop = seg.stop
+
+    # Tail segment is disjoint from all ranges and included in always
+    tail_segs = [seg for seg in segments if seg.name.startswith("added[")]
+    assert len(tail_segs) == 1
+    assert tail_segs[0].start == tail_start
+    assert tail_segs[0].stop == vocab_size
+    assert (len(segments) - 1) in always
+    assert segment_of.shape == (vocab_size,)
+
+
+def test_live_inv_spec_06_dflash_vocab_group_bounds_and_zero_start_guard():
+    """INV-SPEC-06 live: plan_segments returns empty when segments[0].start != 0 and caps scattered groups."""
+    from omlx.speculative.dflash.vocabulary import (
+        _GROUP_MAX_ROWS,
+        _KERNEL_TILE_ROWS,
+        plan_segments,
+    )
+
+    s = z3.Solver()
+    prefix_gap, scattered_n = z3.Ints("prefix_gap scattered_n")
+    s.add(
+        prefix_gap >= 1024, prefix_gap <= 2048, scattered_n >= 128, scattered_n <= 256
+    )
+    m = assert_sat_counterexample(s, "INV-SPEC-06-live-synth")
+    gap_val = eval_int(m, prefix_gap)
+    scat_val = eval_int(m, scattered_n)
+
+    # Non-zero-start run: first gap_val tokens are mixed/None so first range starts > 0
+    scripts_no_zero = [None] * gap_val + ["latin"] * 8192 + ["common"] * 64
+    segs_empty, _seg_of_empty, always_empty = plan_segments(
+        scripts_no_zero, gap_val + 8192
+    )
+    assert segs_empty == []
+    assert always_empty == []
+
+    # Valid zero-start run with scattered group < _GROUP_MAX_ROWS
+    first_added = 8192 + scat_val
+    scripts_valid = ["latin"] * 8192 + ["arabic"] * scat_val + ["common"] * 64
+    segs, seg_of, always = plan_segments(scripts_valid, first_added)
+    assert segs and segs[0].start == 0
+    assert 0 in always
+    tail_start = (
+        min(len(scripts_valid), first_added) // _KERNEL_TILE_ROWS
+    ) * _KERNEL_TILE_ROWS
+    group_segs = [seg for seg in segs if seg.ids is not None]
+    assert len(group_segs) >= 1
+    for gseg in group_segs:
+        assert 0 < gseg.rows <= _GROUP_MAX_ROWS
+        assert int(gseg.ids.max()) < tail_start
+    assert seg_of.shape == (len(scripts_valid),)
+
+
+def test_live_inv_spec_07_dflash_cost_table_rollback_and_context_bucketing():
+    """INV-SPEC-07 live: CostTable.costs clamps rollback subtraction >= 0 and DepthStats.table buckets 4x."""
+    from omlx.speculative.dflash.depth import CostTable, DepthStats
+
+    # Synthesize counterexample where after_reject < rollback (pre-fix yielded negative cost)
+    s = z3.Solver()
+    ar_ms, rb_ms = z3.Reals("ar_ms rb_ms")
+    s.add(ar_ms >= 1, ar_ms < rb_ms, rb_ms <= 20)
+    m = assert_sat_counterexample(s, "INV-SPEC-07-live-synth")
+    ar_frac = m.eval(ar_ms, model_completion=True).as_fraction()
+    rb_frac = m.eval(rb_ms, model_completion=True).as_fraction()
+    ar_val = float(ar_frac.numerator) / float(ar_frac.denominator)
+    rb_val = float(rb_frac.numerator) / float(rb_frac.denominator)
+
+    # Zero-count fallback path
+    t_zero = CostTable(rollback=rb_val)
+    t_zero.after_reject[2] = ar_val
+    assert t_zero.costs[2] >= 0.0
+
+    # Weighted-average path with rejected samples only
+    t_weighted = CostTable(rollback=rb_val)
+    t_weighted.after_reject[2] = ar_val
+    t_weighted.counts[(2, True)] = 3
+    assert t_weighted.costs[2] >= 0.0
+
+    # DepthStats 4x context bucketing boundaries: 0, 4096, 16384, 65536
+    stats = DepthStats(positions=4)
+    t0 = stats.table(0)
+    t0_hi = stats.table(4095)
+    t1 = stats.table(4096)
+    t2 = stats.table(16384)
+    t3 = stats.table(65536)
+    t3_hi = stats.table(200000)
+    assert t0 is t0_hi
+    assert t0 is not t1
+    assert t1 is not t2
+    assert t2 is not t3
+    assert t3 is t3_hi
+    assert set(stats.tables.keys()) == {0, 1, 2, 3}
+
+
+def test_live_inv_spec_08_dflash_depth_controller_bounds_and_exit_gating():
+    """INV-SPEC-08 live: DraftDepthController clamps depth bounds and gates should_exit on both streaks."""
+    from omlx.speculative.dflash.depth import DepthStats, DraftDepthController
+
+    s = z3.Solver()
+    positions, raw_max, raw_used = z3.Ints("positions raw_max raw_used")
+    s.add(positions == 4, raw_max > positions, raw_used > positions)
+    m = assert_sat_counterexample(s, "INV-SPEC-08-live-synth")
+    pos_val = eval_int(m, positions)
+    raw_max_val = eval_int(m, raw_max)
+    raw_used_val = eval_int(m, raw_used)
+
+    stats = DepthStats(positions=pos_val)
+    ctrl = DraftDepthController(stats, max_depth=raw_max_val)
+    assert 1 <= ctrl.max_depth <= pos_val
+
+    # Force a clearly losing baseline: plain step (depth 0) is fast (1.0 ms), spec depths are slow (50.0 ms)
+    tbl = ctrl.table
+    tbl.samples[0] = 5
+    tbl.clean[0] = 1.0
+    tbl.counts[(0, False)] = 5
+    for d in range(1, ctrl.max_depth + 1):
+        tbl.samples[d] = 5
+        tbl.clean[d] = 50.0
+        tbl.counts[(d, False)] = 5
+    ctrl._warmup = []
+
+    # Plain-only losing observations increment exit_streak but NOT _streak_spec -> must not exit
+    for _ in range(ctrl.EXIT_STREAK):
+        ctrl.observe(0, 0, 1.0, time_sample=True)
+    assert ctrl.exit_streak >= ctrl.EXIT_STREAK
+    assert ctrl._streak_spec == 0
+    assert ctrl.should_exit() is False
+
+    # Speculative losing observations (with clamped raw_used) advance _streak_spec until EXIT_CONFIRM
+    for _ in range(ctrl.EXIT_CONFIRM - 1):
+        ctrl.observe(raw_used_val, 0, 50.0, time_sample=True)
+        assert 0 <= ctrl.cur <= ctrl.max_depth
+    assert ctrl.should_exit() is False
+    ctrl.observe(raw_used_val, 0, 50.0, time_sample=True)
+    assert ctrl.exit_streak >= ctrl.EXIT_STREAK
+    assert ctrl._streak_spec >= ctrl.EXIT_CONFIRM
+    assert ctrl.should_exit() is True
+
+
+def test_live_inv_spec_09_specprefill_two_stage_admission_and_zero_threshold():
+    """INV-SPEC-09 live: plan_specprefill_scoring honors explicit threshold=0 and two-stage checks."""
+    from omlx.specprefill.policy import plan_specprefill_scoring
+
+    # Synthesize counterexample where requested_threshold=0 with rem_len <= default_threshold
+    s = z3.Solver()
+    rem_len, sys_end, cached, def_thresh = z3.Ints("rem_len sys_end cached def_thresh")
+    s.add(
+        def_thresh == 16,
+        rem_len >= 2,
+        rem_len <= def_thresh,
+        sys_end >= 0,
+        cached >= 0,
+        rem_len - z3_max(0, sys_end - cached) > 0,
+    )
+    m = assert_sat_counterexample(s, "INV-SPEC-09-live-synth")
+    rem_val = eval_int(m, rem_len)
+    sys_val = eval_int(m, sys_end)
+    cached_val = eval_int(m, cached)
+    def_val = eval_int(m, def_thresh)
+
+    tokens = list(range(rem_val))
+    plan = plan_specprefill_scoring(
+        remaining_tokens=tokens,
+        system_prompt_end=sys_val,
+        cached_tokens=cached_val,
+        requested_threshold=0,
+        requested_keep_pct=0.25,
+        default_threshold=def_val,
+        default_keep_pct=0.2,
+    )
+    assert plan is not None
+    expected_eff_sys = max(0, sys_val - cached_val)
+    assert plan.effective_system == expected_eff_sys
+    assert plan.n_to_score == rem_val - expected_eff_sys
+    assert plan.n_to_score > 0
+    assert plan.keep_pct == 0.25
+
+    # Stage-2 rejection: total remaining > threshold, but after excluding uncached system prefix <= threshold
+    rejected = plan_specprefill_scoring(
+        remaining_tokens=list(range(20)),
+        system_prompt_end=15,
+        cached_tokens=0,
+        requested_threshold=10,
+        requested_keep_pct=None,
+        default_threshold=def_val,
+        default_keep_pct=0.2,
+    )
+    assert rejected is None
+
+
+def test_live_inv_spec_10_specprefill_target_kickoff_and_tracker_conservation():
+    """INV-SPEC-10 live: plan_specprefill_target removes kickoff index once and conserves tracker count."""
+    from omlx.specprefill.planning import plan_specprefill_target
+
+    s = z3.Solver()
+    sys_cnt, conv_cnt, sel_extra = z3.Ints("sys_cnt conv_cnt sel_extra")
+    s.add(
+        sys_cnt >= 0,
+        sys_cnt <= 16,
+        conv_cnt >= 4,
+        conv_cnt <= 32,
+        sel_extra >= 1,
+        sel_extra < conv_cnt,
+    )
+    m = assert_sat_counterexample(s, "INV-SPEC-10-live-synth")
+    sys_val = eval_int(m, sys_cnt)
+    conv_val = eval_int(m, conv_cnt)
+    extra_val = eval_int(m, sel_extra)
+
+    all_tokens = list(range(sys_val + conv_val))
+    kickoff = conv_val - 1
+
+    # With kickoff index included
+    sel_with = list(range(extra_val)) + [kickoff]
+    plan_with = plan_specprefill_target(
+        all_tokens=all_tokens,
+        system_token_count=sys_val,
+        selected_indices=sel_with,
+        position_offset=sys_val,
+    )
+    assert plan_with.conversation_token_count == conv_val
+    assert plan_with.generation_kickoff_index == kickoff
+    assert plan_with.remove_kickoff_index is True
+    assert plan_with.sparse_selected_token_count == len(sel_with) - 1
+    assert plan_with.total_tracker_prefill_count == sys_val + len(sel_with) - 1
+
+    # Without kickoff index
+    sel_without = list(range(extra_val))
+    plan_without = plan_specprefill_target(
+        all_tokens=all_tokens,
+        system_token_count=sys_val,
+        selected_indices=sel_without,
+        position_offset=sys_val,
+    )
+    assert plan_without.remove_kickoff_index is False
+    assert plan_without.sparse_selected_token_count == len(sel_without)
+    assert plan_without.total_tracker_prefill_count == sys_val + len(sel_without)

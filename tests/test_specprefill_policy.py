@@ -75,7 +75,7 @@ def test_system_prefix_exclusion_preserves_the_scoring_slice(
 
 @pytest.mark.parametrize(
     ("requested_threshold", "token_count", "should_admit"),
-    [(None, 8, False), (0, 8, False), (4, 5, True), (12, 10, False)],
+    [(None, 8, False), (0, 8, True), (0, 0, False), (4, 5, True), (12, 10, False)],
 )
 def test_default_and_override_thresholds_control_admission(
     requested_threshold: int | None, token_count: int, should_admit: bool
@@ -90,7 +90,7 @@ def test_default_and_override_thresholds_control_admission(
 
 @pytest.mark.parametrize(
     ("requested_keep_pct", "expected_keep_pct"),
-    [(None, DEFAULT_KEEP_PCT), (0, DEFAULT_KEEP_PCT), (0.35, 0.35)],
+    [(None, DEFAULT_KEEP_PCT), (0, 0), (0.35, 0.35)],
 )
 def test_keep_percentage_uses_default_or_override(
     requested_keep_pct: float | None, expected_keep_pct: float

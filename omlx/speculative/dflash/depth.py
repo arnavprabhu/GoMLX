@@ -68,11 +68,13 @@ class CostTable:
             rejected = self.counts.get((d, True), 0) if d in self.after_reject else 0
             total = clean + rejected
             if not total:
-                costs[d] = self.clean.get(d, self.after_reject.get(d, 0.0) - rollback)
+                costs[d] = self.clean.get(
+                    d, max(0.0, self.after_reject.get(d, 0.0) - rollback)
+                )
                 continue
             costs[d] = (
                 clean * self.clean.get(d, 0.0)
-                + rejected * (self.after_reject.get(d, 0.0) - rollback)
+                + rejected * max(0.0, self.after_reject.get(d, 0.0) - rollback)
             ) / total
         return costs
 
