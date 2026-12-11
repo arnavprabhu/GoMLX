@@ -2,10 +2,10 @@
   "metadata": {
     "schema_version": 1,
     "total_runtime_invariants": 39,
-    "total_math_api_invariants": 46,
-    "total_quantization_invariants": 29,
+    "total_math_api_invariants": 49,
+    "total_quantization_invariants": 32,
     "total_api_invariants": 17,
-    "total_invariants": 85
+    "total_invariants": 88
   },
   "invariants": {
     "INV-SCH-01": {
@@ -483,6 +483,27 @@
       "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_bug_q9_and_inv_q28_estimate_u32_logical_params_and_auto_bpw",
       "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q28_estimate_u32_logical_params_and_auto_bpw",
       "production_target": "omlx/sym_block_int.py"
+    },
+    "INV-Q29": {
+      "category": "quantization",
+      "subsystem": "sym_streaming",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_bug_q10_and_inv_q29_v4_streaming_key_partition_completeness",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q29_v4_streaming_key_partition_completeness",
+      "production_target": "omlx/_sym_streaming.py"
+    },
+    "INV-Q30": {
+      "category": "quantization",
+      "subsystem": "sym_streaming",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_bug_q11_and_inv_q30_v4_streaming_shard_finalization",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q30_v4_streaming_shard_finalization",
+      "production_target": "omlx/_sym_streaming.py"
+    },
+    "INV-Q31": {
+      "category": "quantization",
+      "subsystem": "sym_streaming",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_bug_q12_and_inv_q31_v4_batched_expert_scale_refit_and_cd_rollback",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q31_v4_batched_expert_scale_refit_and_cd_rollback",
+      "production_target": "omlx/_sym_streaming.py"
     },
     "INV-A1": {
       "category": "api",

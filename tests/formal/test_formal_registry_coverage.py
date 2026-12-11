@@ -4,11 +4,11 @@
 Modeled on tests/property/test_catalog_coverage.py, this gate enforces:
 1. 100% 1:1 registry mapping between formal_invariant_registry.json and every
    proof test in test_formal_runtime_invariants.py (39) and
-   test_formal_math_api_invariants.py (46).
+   test_formal_math_api_invariants.py (49).
 2. Every proof_node, non-null live_test_node, and production_target resolves
    to an existing Python test function / source file.
 3. 100% live conformance pairing for every runtime (39/39) and quantization
-   (29/29) invariant.
+   (32/32) invariant.
 4. Non-vacuity and mutation discipline: every proof test calls
    assert_proven_invariant and zero proof tests call bare assert_unsat.
 5. Zero xfail markers or pytest.xfail calls anywhere in tests/formal/.
@@ -73,23 +73,23 @@ def test_formal_invariant_registry_complete_and_paired() -> None:
     invariants = registry["invariants"]
 
     assert metadata["total_runtime_invariants"] == 39
-    assert metadata["total_math_api_invariants"] == 46
-    assert metadata["total_quantization_invariants"] == 29
+    assert metadata["total_math_api_invariants"] == 49
+    assert metadata["total_quantization_invariants"] == 32
     assert metadata["total_api_invariants"] == 17
-    assert metadata["total_invariants"] == 85
-    assert len(invariants) == 85
+    assert metadata["total_invariants"] == 88
+    assert len(invariants) == 88
 
     runtime_ids = [k for k, v in invariants.items() if v["category"] == "runtime"]
     quant_ids = [k for k, v in invariants.items() if v["category"] == "quantization"]
     api_ids = [k for k, v in invariants.items() if v["category"] == "api"]
     assert len(runtime_ids) == 39
-    assert len(quant_ids) == 29
+    assert len(quant_ids) == 32
     assert len(api_ids) == 17
 
     discovered_proof_nodes: set[str] = set()
     for pf in _PROOF_FILES:
         discovered_proof_nodes |= _collect_top_level_test_nodes(pf)
-    assert len(discovered_proof_nodes) == 85
+    assert len(discovered_proof_nodes) == 88
 
     registered_proof_nodes: set[str] = set()
     for inv_id, spec in invariants.items():

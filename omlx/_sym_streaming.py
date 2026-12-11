@@ -12,6 +12,7 @@ from __future__ import annotations
 import gc
 import json
 import logging
+import math
 import re
 import time
 from pathlib import Path
@@ -26,7 +27,7 @@ from .custom_kernels.quant_matmul import fast
 
 logger = logging.getLogger(__name__)
 
-_LAYER_IDX_RE = re.compile(r"\.layers\.(\d+)\.")
+_LAYER_IDX_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
 _PLE_SHARD_RE = re.compile(r"ngram_embedding\.shard_(\d+)\.weight$")
 
 
@@ -124,6 +125,7 @@ class _StreamingShardReader:
             elif (
                 key.endswith(("lm_head.weight", "lm_head.bias"))
                 or ".norm." in key
+                or key.startswith("norm.")
                 or "hyper_connection_mixer" in key
             ):
                 self._tail_keys.append(key)
@@ -192,6 +194,9 @@ class _StreamingShardReader:
 
     def load_mtp_raw(self) -> dict[str, mx.array]:
         return self._load_raw_keys(self._mtp_keys)
+
+    def load_other(self) -> dict[str, mx.array]:
+        return self._sanitize(self._load_raw_keys(self._other_keys))
 
     @property
     def num_ple_shards(self) -> int:
@@ -777,6 +782,10 @@ def _pack_batched_experts_v4(
                 r = mx.matmul(err, H_b)
                 if rhs_b is not None:
                     r = r - rhs_b
+                before = last = float(
+                    mx.sum(err * (r - rhs_b if rhs_b is not None else r))
+                )
+                base_scale = max(abs(before), float(mx.sum(err * err)), 1e-12)
                 for _ in range(n_sweeps):
                     q_blks, i_blks, s_blks = [], [], []
                     for g in range(n_cd_groups):
@@ -817,9 +826,21 @@ def _pack_batched_experts_v4(
                         s_blks.append(ns.reshape(B_e, N, nvec_cd))
                         if g % 8 == 7:
                             mx.eval(r, q_blks, i_blks, s_blks)
-                    q3 = mx.concatenate(q_blks, axis=-1)
-                    idx_f = mx.concatenate(i_blks, axis=-1)
-                    sgn_f = mx.concatenate(s_blks, axis=-1)
+                    q3_cand = mx.concatenate(q_blks, axis=-1)
+                    idx_f_cand = mx.concatenate(i_blks, axis=-1)
+                    sgn_f_cand = mx.concatenate(s_blks, axis=-1)
+                    err_now = s_full * q3_cand - w3
+                    obj = float(
+                        mx.sum(err_now * (r - rhs_b if rhs_b is not None else r))
+                    )
+                    if not math.isfinite(obj) or obj > last:
+                        break
+                    q3 = q3_cand
+                    idx_f = idx_f_cand
+                    sgn_f = sgn_f_cand
+                    if last - obj <= 1e-4 * base_scale:
+                        break
+                    last = obj
                 mx.eval(q3, idx_f, sgn_f)
                 if mse_clip:
                     err2 = w3 - q3 * mx.repeat(cur_s, sbi.SYM_GROUP_SIZE, axis=-1)
@@ -838,7 +859,10 @@ def _pack_batched_experts_v4(
                         s_cand = mx.maximum(sg + ds, 0.0).astype(scale_dtype).astype(mx.float32)
                         eff_ds = s_cand - sg
                         d_obj = eff_ds * (eff_ds * den - 2.0 * num)
-                        eff_ds = mx.where(d_obj < 0.0, eff_ds, 0.0)
+                        accept = (
+                            mx.isfinite(s_cand) & mx.isfinite(d_obj) & (d_obj < 0.0)
+                        )
+                        eff_ds = mx.where(accept, eff_ds, 0.0)
                         new_s_cols.append(sg + eff_ds)
                         grad = grad - mx.matmul(eff_ds[:, :, None] * qg, H_b[:, c0:c1, :])
                     cur_s = mx.stack(new_s_cols, axis=-1)
@@ -997,6 +1021,8 @@ def _pack_batched_experts_v4(
             r = mx.matmul(err, H_b)
             if rhs_b is not None:
                 r = r - rhs_b
+            before = last = float(mx.sum(err * (r - rhs_b if rhs_b is not None else r)))
+            base_scale = max(abs(before), float(mx.sum(err * err)), 1e-12)
             for _ in range(n_sweeps):
                 blocks: list[mx.array] = []
                 for g in range(n_cd_groups):
@@ -1046,7 +1072,20 @@ def _pack_batched_experts_v4(
                     blocks.append(new_c.reshape(B_e, N, gs_cd))
                     if g % 8 == 7:
                         mx.eval(r, blocks)
-                u_b = mx.concatenate(blocks, axis=-1)
+                u_b_cand = mx.concatenate(blocks, axis=-1)
+                q_cand = (
+                    lut[u_b_cand.astype(mx.int32)]
+                    if (is_nu and lut is not None)
+                    else (u_b_cand + qmin)
+                )
+                err_now = s_full * q_cand - w3
+                obj = float(mx.sum(err_now * (r - rhs_b if rhs_b is not None else r)))
+                if not math.isfinite(obj) or obj > last:
+                    break
+                u_b = u_b_cand
+                if last - obj <= 1e-4 * base_scale:
+                    break
+                last = obj
             mx.eval(u_b)
 
             if mse_clip:
@@ -1067,7 +1106,8 @@ def _pack_batched_experts_v4(
                     s_cand = mx.maximum(sg + ds, 0.0).astype(scale_dtype).astype(mx.float32)
                     eff_ds = s_cand - sg
                     d_obj = eff_ds * (eff_ds * den - 2.0 * num)
-                    eff_ds = mx.where(d_obj < 0.0, eff_ds, 0.0)
+                    accept = mx.isfinite(s_cand) & mx.isfinite(d_obj) & (d_obj < 0.0)
+                    eff_ds = mx.where(accept, eff_ds, 0.0)
                     new_s_cols.append(sg + eff_ds)
                     grad = grad - mx.matmul(eff_ds[:, :, None] * qg, H_b[:, c0:c1, :])
                 cur_s = mx.stack(new_s_cols, axis=-1)
@@ -1092,6 +1132,42 @@ def _pack_batched_experts_v4(
         mx.contiguous(mx.concatenate(pw_chunks, axis=0)),
         mx.contiguous(mx.concatenate(sc_chunks, axis=0)),
     )
+
+
+def _finalize_output_shards(
+    out_path: Path,
+    out_shards: list[str],
+    weight_map: dict[str, str],
+    total_size: int,
+) -> list[str]:
+    """Rename temporary output shards to final safetensors filenames and write index if sharded."""
+    if len(out_shards) > 1:
+        final_map: dict[str, str] = {}
+        rename_map: dict[str, str] = {}
+        final_shards: list[str] = []
+        for idx, tmp_name in enumerate(out_shards, start=1):
+            final_name = f"model-{idx:05d}-of-{len(out_shards):05d}.safetensors"
+            (out_path / tmp_name).rename(out_path / final_name)
+            rename_map[tmp_name] = final_name
+            final_shards.append(final_name)
+        for k, tmp_name in weight_map.items():
+            final_map[k] = rename_map[tmp_name]
+        (out_path / "model.safetensors.index.json").write_text(
+            json.dumps(
+                {"metadata": {"total_size": total_size}, "weight_map": final_map},
+                indent=2,
+            )
+            + "\n"
+        )
+        return final_shards
+    if len(out_shards) == 1 and out_shards[0] != "model.safetensors":
+        tmp_name = out_shards[0]
+        (out_path / tmp_name).rename(out_path / "model.safetensors")
+        out_shards[0] = "model.safetensors"
+        for k in list(weight_map.keys()):
+            if weight_map[k] == tmp_name:
+                weight_map[k] = "model.safetensors"
+    return list(out_shards)
 
 
 def quantize_checkpoint_v4_streaming(
@@ -1832,23 +1908,15 @@ def quantize_checkpoint_v4_streaming(
         del mtp_w
         mx.clear_cache()
 
+    # 7. Remaining non-layer / auxiliary tensors
+    other_w = reader.load_other()
+    for k, arr in other_w.items():
+        _emit(k, arr)
+    del other_w
+    mx.clear_cache()
+
     _flush_shard(force_single=(len(out_shards) == 0))
-    if len(out_shards) > 1:
-        final_map: dict[str, str] = {}
-        rename_map: dict[str, str] = {}
-        for idx, tmp_name in enumerate(out_shards, start=1):
-            final_name = f"model-{idx:05d}-of-{len(out_shards):05d}.safetensors"
-            (out_path / tmp_name).rename(out_path / final_name)
-            rename_map[tmp_name] = final_name
-        for k, tmp_name in weight_map.items():
-            final_map[k] = rename_map[tmp_name]
-        (out_path / "model.safetensors.index.json").write_text(
-            json.dumps(
-                {"metadata": {"total_size": total_size}, "weight_map": final_map},
-                indent=2,
-            )
-            + "\n"
-        )
+    out_shards = _finalize_output_shards(out_path, out_shards, weight_map, total_size)
 
     has_mlx_q = len(mlx_quant_meta) > 3
     quant_config: dict[str, Any] = {
