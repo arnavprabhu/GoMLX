@@ -1491,7 +1491,7 @@ def _render_strict_chat_template(messages: list[dict]) -> str:
         "{%- set ns.prev_role = m['role'] -%}"
         "{%- endfor -%}"
     )
-    return template.render(messages=messages)
+    return str(template.render(messages=messages))
 
 
 class TestResponsesMessageNormalization:
