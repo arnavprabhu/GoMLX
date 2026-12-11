@@ -2570,5 +2570,11 @@
   "chat.open_sidebar": "打开侧边栏",
   "navbar.mobile_menu": "切换导航菜单",
   "settings.model.remove_directory": "移除目录",
-  "modal.model_settings.remove_kwarg": "移除参数"
+  "modal.model_settings.remove_kwarg": "移除参数",
+  "chat.recovery.api_key_title": "需要 API 密钥",
+  "chat.recovery.api_key_description": "请输入 API 密钥以继续对话。",
+  "chat.recovery.enter_api_key": "输入 API 密钥",
+  "chat.recovery.refresh_failed_title": "无法刷新模型列表",
+  "chat.recovery.dismiss": "关闭",
+  "chat.composer.retry_models": "重试加载模型"
 }

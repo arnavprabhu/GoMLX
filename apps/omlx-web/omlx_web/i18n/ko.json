@@ -1613,5 +1613,11 @@
   "chat.open_sidebar": "사이드바 열기",
   "navbar.mobile_menu": "탐색 메뉴 전환",
   "settings.model.remove_directory": "디렉토리 제거",
-  "modal.model_settings.remove_kwarg": "매개변수 제거"
+  "modal.model_settings.remove_kwarg": "매개변수 제거",
+  "chat.recovery.api_key_title": "API 키 필요",
+  "chat.recovery.api_key_description": "채팅을 계속하려면 API 키를 입력하세요.",
+  "chat.recovery.enter_api_key": "API 키 입력",
+  "chat.recovery.refresh_failed_title": "모델을 새로고침하지 못했습니다",
+  "chat.recovery.dismiss": "닫기",
+  "chat.composer.retry_models": "모델 다시 시도"
 }

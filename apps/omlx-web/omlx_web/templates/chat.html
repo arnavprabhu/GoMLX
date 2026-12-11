@@ -1413,7 +1413,7 @@
                     class="mb-4 px-3.5 py-2.5 rounded-xl border text-sm"
                     style="background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text);"
                     x-text="apiKeyError"></div>
-                <input type="password" x-model="apiKeyInput" @input="apiKeyError = ''" autofocus @keydown.enter="saveApiKey"
+                <input type="password" x-ref="apiKeyInput" x-model="apiKeyInput" @input="apiKeyError = ''" autofocus @keydown.enter="saveApiKey"
                     aria-label="{{ t('login.login.label_api_key') }}"
                     placeholder="{{ t('chat.api_key_placeholder') }}"
                     class="w-full px-4 py-3 border border-line rounded-xl mb-4 focus:border-line-strong"
@@ -2275,6 +2275,66 @@
                 </button>
             </div>
             <div class="max-w-4xl mx-auto">
+                <!-- Inline Recovery Banners -->
+                <div x-show="!apiKeySet && apiKeyDismissed" x-cloak role="alert"
+                    class="mb-2 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 px-3.5 py-2 rounded-xl border text-xs"
+                    style="background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text);">
+                    <div class="flex items-center gap-2 min-w-0 flex-1">
+                        <i data-lucide="key" class="w-4 h-4 flex-shrink-0"></i>
+                        <div class="flex flex-wrap sm:flex-nowrap items-baseline gap-x-2 gap-y-0.5 min-w-0">
+                            <span class="font-semibold flex-shrink-0">{{ t('chat.recovery.api_key_title') }}</span>
+                            <span class="opacity-90 truncate" x-text="apiKeyError || window.t('chat.recovery.api_key_description')"></span>
+                        </div>
+                    </div>
+                    <div class="flex items-center gap-2 flex-shrink-0">
+                        <button type="button" @click="openApiKeyModal()"
+                            class="inline-flex items-center justify-center bg-accent text-accent-fg hover:bg-accent-hover rounded-lg px-3 py-1 text-xs font-medium transition-colors">
+                            {{ t('chat.recovery.enter_api_key') }}
+                        </button>
+                    </div>
+                </div>
+                <div x-show="apiKeySet && modelsLoadState === 'error' && messages.length > 0" x-cloak role="alert"
+                    class="mb-2 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 px-3.5 py-2 rounded-xl border text-xs"
+                    style="background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text);">
+                    <div class="flex items-center gap-2 min-w-0 flex-1">
+                        <i data-lucide="alert-circle" class="w-4 h-4 flex-shrink-0"></i>
+                        <div class="flex flex-wrap sm:flex-nowrap items-baseline gap-x-2 gap-y-0.5 min-w-0">
+                            <span class="font-semibold flex-shrink-0">{{ t('chat.models_error_title') }}</span>
+                            <span class="opacity-90 truncate" x-text="modelsLoadError || window.t('chat.models_error_description')"></span>
+                        </div>
+                    </div>
+                    <div class="flex items-center gap-2 flex-shrink-0">
+                        <a href="/admin/dashboard?tab=models&modelsTab=downloader"
+                            class="inline-flex items-center justify-center bg-surface text-fg border border-line hover:bg-surface-muted rounded-lg px-2.5 py-1 text-xs font-medium transition-colors">
+                            {{ t('chat.models_open_models') }}
+                        </a>
+                        <button type="button" @click="retryLoadModels()" :disabled="modelsLoadState === 'loading'"
+                            class="inline-flex items-center justify-center bg-accent text-accent-fg hover:bg-accent-hover rounded-lg px-3 py-1 text-xs font-medium transition-colors disabled:opacity-50">
+                            {{ t('chat.models_retry') }}
+                        </button>
+                    </div>
+                </div>
+                <div x-show="apiKeySet && modelsRefreshError && currentModel && modelsLoadState !== 'error'" x-cloak role="status"
+                    class="mb-2 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 px-3.5 py-2 rounded-xl bg-surface-alt border border-line text-xs text-fg-secondary">
+                    <div class="flex items-center gap-2 min-w-0 flex-1">
+                        <i data-lucide="alert-triangle" class="w-4 h-4 flex-shrink-0" style="color: var(--text-tertiary);"></i>
+                        <div class="flex flex-wrap sm:flex-nowrap items-baseline gap-x-2 gap-y-0.5 min-w-0">
+                            <span class="font-semibold flex-shrink-0" style="color: var(--text-primary);">{{ t('chat.recovery.refresh_failed_title') }}</span>
+                            <span class="truncate" x-text="modelsRefreshError"></span>
+                        </div>
+                    </div>
+                    <div class="flex items-center gap-1.5 flex-shrink-0">
+                        <button type="button" @click="retryLoadModels({ background: true })"
+                            class="inline-flex items-center justify-center bg-surface text-fg border border-line hover:bg-surface-muted rounded-lg px-2.5 py-1 text-xs font-medium transition-colors">
+                            {{ t('chat.models_retry') }}
+                        </button>
+                        <button type="button" @click="modelsRefreshError = ''"
+                            class="inline-flex items-center justify-center p-1 rounded-lg text-fg-tertiary hover:text-fg hover:bg-surface-muted transition-colors"
+                            title="{{ t('chat.recovery.dismiss') }}" aria-label="{{ t('chat.recovery.dismiss') }}">
+                            <i data-lucide="x" class="w-3.5 h-3.5"></i>
+                        </button>
+                    </div>
+                </div>
                 <div class="input-container" :class="{ 'drag-over': isDragOver }" @dragover.prevent="isDragOver = true"
                     @dragleave.prevent="isDragOver = false" @drop.prevent="isDragOver = false; handleDrop($event)">
                     <!-- Hidden file input for image upload (multiple) -->
@@ -2478,7 +2538,7 @@
                         <div class="flex-1 min-w-0"></div>
 
                         <!-- Model picker -->
-                        <div x-show="currentModel && availableModels.length > 0" x-cloak
+                        <div x-show="apiKeySet && currentModel && availableModels.length > 0" x-cloak
                             class="composer-menu min-w-0" style="max-width: 15rem;" x-data="{ open: false }"
                             @click.outside="open = false"
                             @keydown.escape="if (open) { open = false; $event.stopPropagation(); }">
@@ -2507,8 +2567,23 @@
                             </div>
                         </div>
 
+                        <!-- Interactive recovery pill when API key is missing or model loading failed -->
+                        <button type="button" x-show="!apiKeySet" x-cloak @click="openApiKeyModal()"
+                            class="composer-pill border border-line bg-surface-alt hover:bg-surface-muted"
+                            style="color: var(--text-primary);">
+                            <i data-lucide="key" class="w-3.5 h-3.5 flex-shrink-0" style="color: var(--text-tertiary);"></i>
+                            <span>{{ t('chat.recovery.enter_api_key') }}</span>
+                        </button>
+                        <button type="button" x-show="apiKeySet && modelsLoadState === 'error' && (!currentModel || availableModels.length === 0)" x-cloak
+                            @click="retryLoadModels()"
+                            class="composer-pill border border-line bg-surface-alt hover:bg-surface-muted"
+                            style="color: var(--text-primary);">
+                            <i data-lucide="refresh-cw" class="w-3.5 h-3.5 flex-shrink-0" style="color: var(--text-tertiary);"></i>
+                            <span>{{ t('chat.composer.retry_models') }}</span>
+                        </button>
+
                         <!-- Muted model status pill when no chat model is loaded -->
-                        <span x-show="!currentModel || availableModels.length === 0" x-cloak
+                        <span x-show="apiKeySet && modelsLoadState !== 'error' && (!currentModel || availableModels.length === 0)" x-cloak
                             class="composer-pill composer-pill--muted border border-line bg-surface-alt pointer-events-none select-none"
                             role="status"
                             x-text="modelsLoadState === 'loading' ? window.t('chat.composer.loading_models') : window.t('chat.composer.no_model_loaded')">
@@ -3149,6 +3224,7 @@
             // Models Load State
             modelsLoadState: 'idle',
             modelsLoadError: '',
+            modelsRefreshError: '',
             hasOnlyNonChatModels: false,
 
             // UI State
@@ -4821,7 +4897,7 @@
             clearTimeout(this._modelsVisibilityTimer);
             this._modelsVisibilityTimer = setTimeout(async () => {
                 try {
-                    await this.loadModels();
+                    await this.loadModels({ background: true });
                     if (this.currentModel) {
                         await this.loadModelCapabilities(this.currentModel);
                     }
@@ -5563,6 +5639,23 @@
         reader.readAsText(file);
     },
 
+    openApiKeyModal() {
+        this.apiKeyDismissed = false;
+        this.$nextTick?.(() => {
+            this.$refs?.apiKeyInput?.focus();
+        });
+    },
+
+    handleUnauthorized(message) {
+        const errorMessage = message || window.t('chat.error.incorrect_api_key');
+        window.omlxToast?.('error', errorMessage);
+        localStorage.removeItem(API_KEY_STORAGE_KEY);
+        this.apiKeySet = false;
+        this.apiKeyDismissed = false;
+        this.apiKeyError = errorMessage;
+        this.modelsRefreshError = '';
+    },
+
     async saveApiKey() {
         if (!this.apiKeyInput.trim()) return;
         this.apiKeyError = '';
@@ -5594,8 +5687,8 @@
             : { ...extra };
     },
 
-    async retryLoadModels() {
-        await this.loadModels();
+    async retryLoadModels(options = {}) {
+        await this.loadModels(options);
         if (this.currentModel) {
             await this.loadModelCapabilities(this.currentModel);
         }
@@ -5635,10 +5728,13 @@
         return { signal: controller.signal, dispose };
     },
 
-            async loadModels() {
-        this.modelsLoadState = 'loading';
-        this.modelsLoadError = '';
-        this.hasOnlyNonChatModels = false;
+            async loadModels({ background = false } = {}) {
+        if (!background) {
+            this.modelsLoadState = 'loading';
+            this.modelsLoadError = '';
+            this.modelsRefreshError = '';
+            this.hasOnlyNonChatModels = false;
+        }
         try {
             this._adminModelsList = null;
             const apiHeaders = this.authHeaders();
@@ -5663,14 +5759,11 @@
 
             if (!modelsResponse.ok) {
                 if (modelsResponse.status === 401) {
-                    window.omlxToast?.('error', window.t('chat.error.incorrect_api_key'));
-                    localStorage.removeItem(API_KEY_STORAGE_KEY);
-                    this.apiKeySet = false;
-                    this.apiKeyError = window.t('chat.error.incorrect_api_key');
-                    this.modelsLoadState = 'idle';
-                    this.modelsLoadError = '';
-                    this.messages = [];
-                    this.currentChatId = null;
+                    this.handleUnauthorized();
+                    if (!background) {
+                        this.modelsLoadState = 'idle';
+                        this.modelsLoadError = '';
+                    }
                     return;
                 }
                 throw new Error(
@@ -5759,12 +5852,20 @@
             this.hasOnlyNonChatModels = this.availableModels.length === 0 && allModels.length > 0;
             this.reconcileCurrentModelAfterLoad(defaultModel);
             this.modelsLoadState = this.availableModels.length > 0 ? 'ready' : 'empty';
+            this.modelsLoadError = '';
+            this.modelsRefreshError = '';
         } catch (error) {
             console.error('Error loading models:', error);
+            const errorMessage = error?.message || window.t('chat.models_error_description');
+            if (background && this.availableModels.length > 0 && this.currentModel) {
+                this.modelsRefreshError = errorMessage;
+                return;
+            }
             this.availableModels = [];
             this.reconcileCurrentModelAfterLoad(null);
             this.modelsLoadState = 'error';
-            this.modelsLoadError = error?.message || window.t('chat.models_error_description');
+            this.modelsLoadError = errorMessage;
+            this.modelsRefreshError = '';
         }
     },
 
@@ -6778,10 +6879,14 @@
                     payload = JSON.parse(errorText);
                     detail = payload?.error?.message || payload?.detail;
                 } catch (e) { }
-                throw this.createStructuredError(payload || errorText, response.status, {
+                const structured = this.createStructuredError(payload || errorText, response.status, {
                     fallbackMessage: typeof detail === 'string' && detail ? detail : null,
                     rawText: errorText,
                 });
+                if (response.status === 401) {
+                    this.handleUnauthorized(structured.message || window.t('chat.error.incorrect_api_key'));
+                }
+                throw structured;
             }
 
             const reader = response.body.getReader();
@@ -7317,7 +7422,11 @@
 
             if (!response.ok) {
                 const errorText = await response.text();
-                throw this.createStructuredError(errorText, response.status);
+                const structured = this.createStructuredError(errorText, response.status);
+                if (response.status === 401) {
+                    this.handleUnauthorized(structured.message || window.t('chat.error.incorrect_api_key'));
+                }
+                throw structured;
             }
 
             const reader = response.body.getReader();

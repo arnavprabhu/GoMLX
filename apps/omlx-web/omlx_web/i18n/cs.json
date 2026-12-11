@@ -2353,5 +2353,11 @@
   "chat.open_sidebar": "Otevřít postranní panel",
   "navbar.mobile_menu": "Přepnout navigační nabídku",
   "settings.model.remove_directory": "Odebrat adresář",
-  "modal.model_settings.remove_kwarg": "Odebrat parametr"
+  "modal.model_settings.remove_kwarg": "Odebrat parametr",
+  "chat.recovery.api_key_title": "Vyžadován klíč API",
+  "chat.recovery.api_key_description": "Pro pokračování v chatu zadejte svůj klíč API.",
+  "chat.recovery.enter_api_key": "Zadat klíč API",
+  "chat.recovery.refresh_failed_title": "Nepodařilo se obnovit modely",
+  "chat.recovery.dismiss": "Zavřít",
+  "chat.composer.retry_models": "Znovu načíst modely"
 }

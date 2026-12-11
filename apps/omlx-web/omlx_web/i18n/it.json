@@ -2544,5 +2544,11 @@
   "chat.open_sidebar": "Apri barra laterale",
   "navbar.mobile_menu": "Attiva/disattiva menu di navigazione",
   "settings.model.remove_directory": "Rimuovi directory",
-  "modal.model_settings.remove_kwarg": "Rimuovi parametro"
+  "modal.model_settings.remove_kwarg": "Rimuovi parametro",
+  "chat.recovery.api_key_title": "Chiave API richiesta",
+  "chat.recovery.api_key_description": "Inserisci la tua chiave API per riprendere la chat.",
+  "chat.recovery.enter_api_key": "Inserisci chiave API",
+  "chat.recovery.refresh_failed_title": "Impossibile aggiornare i modelli",
+  "chat.recovery.dismiss": "Chiudi",
+  "chat.composer.retry_models": "Riprova modelli"
 }

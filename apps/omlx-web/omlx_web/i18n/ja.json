@@ -1369,5 +1369,11 @@
   "chat.open_sidebar": "サイドバーを開く",
   "navbar.mobile_menu": "ナビゲーションメニューを切り替え",
   "settings.model.remove_directory": "ディレクトリを削除",
-  "modal.model_settings.remove_kwarg": "パラメータを削除"
+  "modal.model_settings.remove_kwarg": "パラメータを削除",
+  "chat.recovery.api_key_title": "APIキーが必要です",
+  "chat.recovery.api_key_description": "チャットを再開するにはAPIキーを入力してください。",
+  "chat.recovery.enter_api_key": "APIキーを入力",
+  "chat.recovery.refresh_failed_title": "モデルを更新できませんでした",
+  "chat.recovery.dismiss": "閉じる",
+  "chat.composer.retry_models": "モデルを再読み込み"
 }

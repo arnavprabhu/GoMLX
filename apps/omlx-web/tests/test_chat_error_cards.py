@@ -20,6 +20,12 @@ REQUIRED_ERROR_CARD_KEYS = [
     "chat.error_card.retry_disabled_audio",
     "chat.resend",
     "chat.resend_tooltip",
+    "chat.recovery.api_key_title",
+    "chat.recovery.api_key_description",
+    "chat.recovery.enter_api_key",
+    "chat.recovery.refresh_failed_title",
+    "chat.recovery.dismiss",
+    "chat.composer.retry_models",
 ]
 
 
@@ -40,6 +46,14 @@ def test_chat_template_wires_error_card_and_resend_controls():
         "var(--danger-text)",
         "&& !msg._error",
         "!this.isErrorOnlyMessage(m)",
+        "openApiKeyModal()",
+        "handleUnauthorized(",
+        "loadModels({ background: true })",
+        "modelsRefreshError",
+        "chat.recovery.api_key_title",
+        "chat.recovery.enter_api_key",
+        "chat.recovery.refresh_failed_title",
+        "chat.composer.retry_models",
     ):
         assert snippet in html, f"Expected '{snippet}' in chat.html"
 

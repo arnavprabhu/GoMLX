@@ -2397,5 +2397,11 @@
   "chat.open_sidebar": "Seitenleiste öffnen",
   "navbar.mobile_menu": "Navigationsmenü umschalten",
   "settings.model.remove_directory": "Verzeichnis entfernen",
-  "modal.model_settings.remove_kwarg": "Parameter entfernen"
+  "modal.model_settings.remove_kwarg": "Parameter entfernen",
+  "chat.recovery.api_key_title": "API-Schlüssel erforderlich",
+  "chat.recovery.api_key_description": "Geben Sie Ihren API-Schlüssel ein, um weiterzuchatten.",
+  "chat.recovery.enter_api_key": "API-Schlüssel eingeben",
+  "chat.recovery.refresh_failed_title": "Modelle konnten nicht aktualisiert werden",
+  "chat.recovery.dismiss": "Schließen",
+  "chat.composer.retry_models": "Modelle erneut laden"
 }

@@ -1383,5 +1383,11 @@
   "chat.open_sidebar": "Ouvrir la barre latérale",
   "navbar.mobile_menu": "Basculer le menu de navigation",
   "settings.model.remove_directory": "Supprimer le répertoire",
-  "modal.model_settings.remove_kwarg": "Supprimer le paramètre"
+  "modal.model_settings.remove_kwarg": "Supprimer le paramètre",
+  "chat.recovery.api_key_title": "Clé API requise",
+  "chat.recovery.api_key_description": "Saisissez votre clé API pour reprendre la discussion.",
+  "chat.recovery.enter_api_key": "Saisir la clé API",
+  "chat.recovery.refresh_failed_title": "Impossible d'actualiser les modèles",
+  "chat.recovery.dismiss": "Ignorer",
+  "chat.composer.retry_models": "Réessayer les modèles"
 }

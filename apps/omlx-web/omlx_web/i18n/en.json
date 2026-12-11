@@ -2733,5 +2733,11 @@
   "chat.open_sidebar": "Open sidebar",
   "navbar.mobile_menu": "Toggle navigation menu",
   "settings.model.remove_directory": "Remove directory",
-  "modal.model_settings.remove_kwarg": "Remove parameter"
+  "modal.model_settings.remove_kwarg": "Remove parameter",
+  "chat.recovery.api_key_title": "API key required",
+  "chat.recovery.api_key_description": "Enter your API key to resume chatting.",
+  "chat.recovery.enter_api_key": "Enter API key",
+  "chat.recovery.refresh_failed_title": "Couldn't refresh models",
+  "chat.recovery.dismiss": "Dismiss",
+  "chat.composer.retry_models": "Retry models"
 }

@@ -1569,5 +1569,11 @@
   "chat.open_sidebar": "開啟側邊欄",
   "navbar.mobile_menu": "切換導覽選單",
   "settings.model.remove_directory": "移除目錄",
-  "modal.model_settings.remove_kwarg": "移除參數"
+  "modal.model_settings.remove_kwarg": "移除參數",
+  "chat.recovery.api_key_title": "需要 API 金鑰",
+  "chat.recovery.api_key_description": "請輸入 API 金鑰以繼續對話。",
+  "chat.recovery.enter_api_key": "輸入 API 金鑰",
+  "chat.recovery.refresh_failed_title": "無法重新整理模型清單",
+  "chat.recovery.dismiss": "關閉",
+  "chat.composer.retry_models": "重試載入模型"
 }
