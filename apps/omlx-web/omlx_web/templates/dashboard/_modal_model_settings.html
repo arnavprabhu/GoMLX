@@ -1334,6 +1334,8 @@
                                     :disabled="refreshingPresets"
                                     @mouseenter="showTip($event.currentTarget, window.t('modal.model_settings.profiles.refresh_tooltip'))"
                                     @mouseleave="hideTip()"
+                                    @focus="showTip($event.currentTarget, window.t('modal.model_settings.profiles.refresh_tooltip'))"
+                                    @blur="hideTip(true)"
                                     class="p-1.5 rounded-lg text-neutral-400 hover:text-neutral-700 hover:bg-neutral-200 transition-all disabled:opacity-50 flex-shrink-0">
                                 <svg aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"
                                      :class="refreshingPresets ? 'animate-spin' : ''" class="w-3.5 h-3.5">
@@ -1359,6 +1361,8 @@
                                     <button type="button" @click="applyPresetToForm(p)"
                                             @mouseenter="showTip($event.currentTarget, p.description)"
                                             @mouseleave="hideTip()"
+                                            @focus="showTip($event.currentTarget, p.description)"
+                                            @blur="hideTip(true)"
                                             class="px-3 py-1 text-xs font-medium rounded-full border border-neutral-200 bg-white text-neutral-700 hover:bg-neutral-100 transition-all"
                                             x-text="p.display_name || p.name"></button>
                                 </template>
@@ -1450,6 +1454,8 @@
                                         <button type="button" @click="applyProfileToForm(p)"
                                                 @mouseenter="showTip($event.currentTarget, profileTooltip(p))"
                                                 @mouseleave="hideTip()"
+                                                @focus="showTip($event.currentTarget, profileTooltip(p))"
+                                                @blur="hideTip(true)"
                                                 :class="activeProfileName === p.name
                                                     ? 'bg-emerald-500 text-white border border-emerald-500'
                                                     : 'bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100'"

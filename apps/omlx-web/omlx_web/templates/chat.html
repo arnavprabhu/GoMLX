@@ -1446,19 +1446,21 @@
                     </a>
                     <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5">
                         <a href="/admin/dashboard" class="inline-flex items-center min-h-6 min-w-6 font-semibold leading-tight" title="{{ t('chat.go_to_admin') }}">{{ t('chat.brand') }}</a>
+                        {% call ui.tooltip(
+                            tip_id='chat-version-tooltip',
+                            text_expr="updateAvailable && latestVersion ? window.t('navbar.update_available').replace('{version}', latestVersion) : window.t('navbar.go_to_github')"
+                        ) %}
                         <a :href="updateAvailable && releaseUrl ? releaseUrl : '{{ repo_url | default('https://github.com/arnavprabhu/GoMLX') }}'" target="_blank"
                            class="relative inline-flex items-center min-h-6 min-w-6 text-caption leading-none hover:opacity-80 transition-opacity"
                            style="color: var(--text-muted);"
-                           @mouseenter="versionHover = true" @mouseleave="versionHover = false">
+                           aria-describedby="chat-version-tooltip"
+                           @focus="show()"
+                           @blur="hide()">
                             v{{ version }}
                             <span x-show="updateAvailable" x-cloak
                                   class="inline-block w-1.5 h-1.5 bg-green-500 rounded-full ml-0.5 align-middle"></span>
-                            <span x-show="versionHover" x-cloak
-                                  class="absolute left-1/2 -translate-x-1/2 top-full mt-1 px-2 py-1 text-caption text-white bg-neutral-800 rounded whitespace-nowrap z-50"
-                                  x-text="updateAvailable && latestVersion
-                                      ? window.t('navbar.update_available').replace('{version}', latestVersion)
-                                      : window.t('navbar.go_to_github')"></span>
                         </a>
+                        {% endcall %}
                     </div>
                 </div>
                 {{ ui.icon_button('panel-left-close', 'sidebarOpen = false', aria_label_expr="window.t('chat.close_sidebar')", title_expr="window.t('chat.close_sidebar')", cls='p-1 hover:bg-surface-alt rounded-lg transition-colors', icon_cls='w-4 h-4', icon_style='color: var(--text-tertiary);') }}
@@ -2244,7 +2246,7 @@
                     @mouseenter="showDotTooltip($event, messages[dot.index], dot.index)"
                     @mouseleave="hideDotTooltip()"
                     @focus="showDotTooltip($event, messages[dot.index], dot.index)"
-                    @blur="hideDotTooltip()"
+                    @blur="hideDotTooltip(true)"
                     @click="scrollToMessage(dot.index)">
                     <span class="timeline-dot"
                         :class="timelineActive === dot.index ? 'timeline-dot-active' : ''"></span>
@@ -2254,8 +2256,11 @@
     </div>
 
         <!-- Timeline tooltip -->
-        <div x-show="timelineTooltip.show" x-transition
-            class="fixed pointer-events-none z-50"
+        <div id="chat-timeline-tooltip" role="tooltip"
+            x-show="timelineTooltip.show" x-transition x-cloak
+            @mouseenter="cancelHideDotTooltip()"
+            @mouseleave="hideDotTooltip()"
+            class="fixed z-50"
             :style="'left:' + timelineTooltip.x + 'px;top:' + timelineTooltip.y + 'px;'">
             <div class="timeline-tooltip-content" x-html="timelineTooltip.content"></div>
         </div>
@@ -2632,9 +2637,12 @@
                 <div x-show="currentModel && contextTokensUsed() > 0" x-cloak
                     class="flex items-center justify-end gap-3 mt-1.5 px-1">
                     <!-- Context capsule -->
-                    <div class="relative flex-shrink-0" x-data="{ ctxHover: false }"
-                        @mouseenter="ctxHover = true" @mouseleave="ctxHover = false">
-                        <span class="flex items-center gap-2 rounded-full border border-line bg-surface-muted"
+                    <div class="relative flex-shrink-0" x-data="omlxTooltip('chat-context-tooltip')"
+                        @mouseenter="show()" @mouseleave="scheduleHide()">
+                        <span tabindex="0"
+                            aria-describedby="chat-context-tooltip"
+                            @focus="show()" @blur="hide()"
+                            class="flex items-center gap-2 rounded-full border border-line bg-surface-muted"
                             style="padding: 4px 6px 4px 11px;">
                             <span class="tabular-nums" style="font-size: 11px; color: var(--text-secondary);"
                                 x-text="contextTokensUsed().toLocaleString() + ' ' + window.t('chat.tokens_unit')"></span>
@@ -2653,8 +2661,10 @@
                             </svg>
                         </span>
                         <!-- Hover tooltip with exact usage -->
-                        <div x-show="ctxHover" x-transition.opacity x-cloak
-                            class="absolute right-0 mb-1.5 whitespace-nowrap px-2 py-1 rounded-lg text-caption tabular-nums shadow-lg border border-line bg-surface pointer-events-none"
+                        <div id="chat-context-tooltip" role="tooltip"
+                            x-show="open" x-transition.opacity x-cloak
+                            @mouseenter="cancelHide()" @mouseleave="scheduleHide()"
+                            class="absolute right-0 mb-1.5 whitespace-nowrap px-2 py-1 rounded-lg text-caption tabular-nums shadow-lg border border-line bg-surface"
                             style="bottom: 100%; z-index: 40; color: var(--text-primary);"
                             x-text="contextTokensUsed().toLocaleString() + ' / ' + contextWindowForCurrentModel().toLocaleString() + ' ' + window.t('chat.context_abbr') + ' (' + contextUsagePercent() + '%)'"></div>
                     </div>
@@ -8138,19 +8148,59 @@
     },
 
     showDotTooltip(event, msg, index) {
+        this.cancelHideDotTooltip();
+        const ctrl = typeof window !== 'undefined' ? window.omlxMenuTooltip : null;
+        if (!this._dotTooltipEscapeRegistered && ctrl) {
+            this._dotTooltipEscapeRegistered = true;
+            ctrl.registerDismissible(() => {
+                if (!this.timelineTooltip.show) return false;
+                this.hideDotTooltip(true);
+                return true;
+            });
+        }
+        const trigger = event.currentTarget;
+        if (this._dotTooltipTriggerEl && this._dotTooltipTriggerEl !== trigger) {
+            ctrl?.unlinkDescribedBy(this._dotTooltipTriggerEl, 'chat-timeline-tooltip');
+        }
+        this._dotTooltipTriggerEl = trigger;
+        ctrl?.linkDescribedBy(trigger, 'chat-timeline-tooltip');
         const excerpt = this.getTextContent(msg.content)?.slice(0, 120) || '';
         const userIcon = '<svg aria-hidden="true" focusable="false" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="display:inline-block;vertical-align:middle;margin-right:4px;"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>';
         const botIcon = '<svg aria-hidden="true" focusable="false" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="display:inline-block;vertical-align:middle;margin-right:4px;"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M9 9h6v6H9z"/><path d="M15 2v2"/><path d="M9 2v2"/><path d="M15 20v2"/><path d="M9 20v2"/></svg>';
         const icon = msg.role === 'user' ? userIcon : botIcon;
         this.timelineTooltip.content = `<span style="font-size:11px;">${icon}${this.escapeHtml(excerpt)}${excerpt.length >= 120 ? '...' : ''}</span>`;
-        const rect = event.currentTarget.getBoundingClientRect();
+        const rect = trigger.getBoundingClientRect();
         this.timelineTooltip.x = rect.right + 8;
         this.timelineTooltip.y = rect.top + rect.height / 2 - 16;
         this.timelineTooltip.show = true;
     },
 
-    hideDotTooltip() {
-        this.timelineTooltip.show = false;
+    cancelHideDotTooltip() {
+        if (this._dotTooltipHideTimer) {
+            clearTimeout(this._dotTooltipHideTimer);
+            this._dotTooltipHideTimer = null;
+        }
+    },
+
+    hideDotTooltip(immediate = false) {
+        this.cancelHideDotTooltip();
+        const ctrl = typeof window !== 'undefined' ? window.omlxMenuTooltip : null;
+        const close = () => {
+            this.timelineTooltip.show = false;
+            if (this._dotTooltipTriggerEl) {
+                ctrl?.unlinkDescribedBy(this._dotTooltipTriggerEl, 'chat-timeline-tooltip');
+                this._dotTooltipTriggerEl = null;
+            }
+        };
+        if (immediate) {
+            close();
+            return;
+        }
+        const delay = ctrl?.DEFAULT_CLOSE_DELAY_MS ?? 150;
+        this._dotTooltipHideTimer = setTimeout(() => {
+            this._dotTooltipHideTimer = null;
+            close();
+        }, delay);
     },
 
     scrollToMessage(index) {

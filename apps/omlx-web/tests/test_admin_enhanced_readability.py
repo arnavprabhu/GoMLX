@@ -108,7 +108,9 @@ def test_no_jinja_block_in_comment():
 def test_dashboard_theme_menu_controls_same_readability_setting():
     assert DASHBOARD_NAV.count("setEnhancedReadability(!enhancedReadability)") == 2
     assert "chat.enhanced_readability" in DASHBOARD_NAV
-    assert '@focusin="themeDropdown = true"' in DASHBOARD_NAV
+    assert '@focusin="themeDropdown = true"' not in DASHBOARD_NAV
+    assert 'role="menuitemcheckbox"' in DASHBOARD_NAV
+    assert ":aria-checked=\"enhancedReadability ? 'true' : 'false'\"" in DASHBOARD_NAV
     assert ":aria-expanded=\"themeDropdown ? 'true' : 'false'\"" in DASHBOARD_NAV
     assert "enhancedReadability:" in DASHBOARD_JS
     assert "localStorage.getItem(ENHANCED_READABILITY_KEY) === 'on'" in DASHBOARD_JS

@@ -7,7 +7,7 @@
     ('applications', '_applications.html'),
     ('engine_versions', '_engine_versions.html'),
 ] %}
-            <div x-show="mainTab === 'status'" x-cloak role="tabpanel" id="panel-status" aria-labelledby="tab-status">
+            <div x-show="mainTab === 'status'" x-cloak id="panel-status">
                 <div class="animate-fade-in-up">
                     <!-- Native Metal kernel health warning banner (dismissible per session). -->
                     <template x-if="stats.custom_kernels && !stats.custom_kernels.all_available && !kernelWarningDismissed">
