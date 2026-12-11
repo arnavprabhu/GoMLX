@@ -942,7 +942,7 @@ def test_tool_calls_and_thinking_switches():
     for kwargs, expected in (
         ({"reasoning_effort": "none"}, "no_think"),
         ({"enable_thinking": False}, "no_think"),
-        ({"reasoning_effort": "high", "enable_thinking": False}, "high"),
+        ({"reasoning_effort": "high", "enable_thinking": False}, "no_think"),
         ({"enable_thinking": True}, None),
     ):
         kwargs = dict(kwargs)

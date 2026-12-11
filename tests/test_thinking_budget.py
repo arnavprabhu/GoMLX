@@ -1337,3 +1337,242 @@ class TestResolveThinkClosePattern:
         template = "{{ '<channel|>' }} {{ '\\n<channel|>\\n\\n' }}"
         scheduler = self._make_scheduler(template)
         assert scheduler._resolve_think_close_pattern("<channel|>") == ([198], [271])
+
+
+class TestUnifiedThinkingIntentAndBudgetResolution:
+    """Regression tests for shared thinking-intent and budget resolution."""
+
+    @pytest.mark.asyncio
+    async def test_anthropic_disabled_clears_inherited_reasoning_effort_and_vlm_normalizers(
+        self, monkeypatch
+    ):
+        from types import SimpleNamespace
+
+        import omlx.server as server_mod
+        from omlx.api.anthropic_models import (
+            MessagesRequest as AnthropicMessagesRequest,
+        )
+        from omlx.engine.vlm import _apply_template_thinking_mode
+
+        ms = ModelSettings(
+            chat_template_kwargs={"reasoning_effort": "high"},
+            thinking_budget_enabled=True,
+            thinking_budget_tokens=2048,
+        )
+        monkeypatch.setattr(server_mod, "get_model_settings_for_request", lambda _: ms)
+        monkeypatch.setattr(
+            server_mod,
+            "get_engine_pool",
+            lambda: SimpleNamespace(get_entry=lambda _: None),
+        )
+        monkeypatch.setattr(
+            server_mod, "_apply_preserve_thinking_default", lambda *_: None
+        )
+        monkeypatch.setattr(
+            server_mod, "_resolve_tools_for_template", lambda *_, **__: None
+        )
+
+        async def _noop_probe(*_):
+            return None
+
+        monkeypatch.setattr(
+            server_mod, "_ensure_tokenizer_for_system_probe", _noop_probe
+        )
+        monkeypatch.setattr(
+            server_mod,
+            "prepare_system_messages_for_template",
+            lambda msgs, *_, **__: msgs,
+        )
+
+        engine = SimpleNamespace(model_type="qwen4_moe", tokenizer=None)
+        req = AnthropicMessagesRequest(
+            model="test-model",
+            max_tokens=64,
+            messages=[{"role": "user", "content": "hi"}],
+            thinking={"type": "disabled"},
+        )
+        prompt = await server_mod._prepare_anthropic_prompt(req, engine, "test-model")
+        assert prompt.thinking_budget is None
+        assert prompt.chat_template_kwargs["enable_thinking"] is False
+        assert "reasoning_effort" not in prompt.chat_template_kwargs
+
+        for model_type, expected_effort in (
+            ("hy_v4_vl", "no_think"),
+            ("hy_v4_flash", "no_think"),
+            ("inkling2", "none"),
+            ("qwen4_moe", "off"),
+        ):
+            ct = dict(prompt.chat_template_kwargs)
+            _apply_template_thinking_mode(model_type, ct)
+            assert ct.get("reasoning_effort") == expected_effort
+
+            # Even if a non-off reasoning_effort reaches a normalizer alongside
+            # enable_thinking=False, reasoning must remain disabled.
+            direct = {"enable_thinking": False, "reasoning_effort": "high"}
+            _apply_template_thinking_mode(model_type, direct)
+            assert direct.get("reasoning_effort") == expected_effort
+
+    def test_openai_and_responses_opt_out_suppress_inherited_budget_and_pass_transformers(
+        self, monkeypatch
+    ):
+        from types import SimpleNamespace
+
+        import omlx.engine.transformers_llm as transformers_llm_mod
+        import omlx.server as server_mod
+        from omlx.api.openai_models import ChatCompletionRequest
+        from omlx.api.responses_models import ResponsesRequest
+        from omlx.exceptions import InvalidRequestError
+        from omlx.request import Request, SamplingParams
+
+        ms = ModelSettings(thinking_budget_enabled=True, thinking_budget_tokens=2048)
+        monkeypatch.setattr(server_mod, "get_model_settings_for_request", lambda _: ms)
+
+        openai_enable_false = ChatCompletionRequest(
+            model="test-model",
+            messages=[{"role": "user", "content": "hi"}],
+            enable_thinking=False,
+        )
+        ct1, budget1 = server_mod._merge_chat_template_kwargs(openai_enable_false, ms)
+        assert ct1["enable_thinking"] is False
+        assert budget1 is None
+        assert (
+            server_mod._resolve_thinking_budget(openai_enable_false, "test-model")
+            is None
+        )
+
+        openai_effort_none = ChatCompletionRequest(
+            model="test-model",
+            messages=[{"role": "user", "content": "hi"}],
+            reasoning_effort="none",
+        )
+        ct2, budget2 = server_mod._merge_chat_template_kwargs(openai_effort_none, ms)
+        assert ct2["enable_thinking"] is False
+        assert budget2 is None
+        assert (
+            server_mod._resolve_thinking_budget(openai_effort_none, "test-model")
+            is None
+        )
+
+        responses_effort_none = ResponsesRequest(
+            model="test-model",
+            input="hi",
+            reasoning={"effort": "none"},
+        )
+        ct3, budget3 = server_mod._merge_chat_template_kwargs(
+            responses_effort_none,
+            ms,
+            effort=responses_effort_none.reasoning.get("effort"),
+        )
+        assert ct3["enable_thinking"] is False
+        assert budget3 is None
+        assert (
+            server_mod._resolve_thinking_budget(responses_effort_none, "test-model")
+            is None
+        )
+
+        # Verify _TorchRunner.add accepts the resolved opt-out budget (None)
+        # without raising InvalidRequestError, while a leaked budget would fail.
+        monkeypatch.setattr(
+            transformers_llm_mod,
+            "torch",
+            SimpleNamespace(
+                Generator=lambda **_: SimpleNamespace(manual_seed=lambda _: None)
+            ),
+        )
+        monkeypatch.setattr(
+            transformers_llm_mod,
+            "create_streaming_detokenizer",
+            lambda *_, **__: SimpleNamespace(reset=lambda: None),
+        )
+        runner = transformers_llm_mod._TorchRunner.__new__(
+            transformers_llm_mod._TorchRunner
+        )
+        runner.model = SimpleNamespace(device="cpu")
+        runner.prefix_cache = None
+        runner._tokenizer = SimpleNamespace(
+            encode=lambda text, **_: [1, 2, 3],
+            convert_tokens_to_ids=lambda _: None,
+            eos_token_id=0,
+        )
+        runner._model_path = ""
+        runner._parser = None
+        runner._think_start = ()
+        runner._think_end = ()
+        runner._think_pairs = {}
+        runner._incoming = []
+        runner._active = []
+        runner._aborts = set()
+
+        with pytest.raises(InvalidRequestError, match="thinking_budget"):
+            runner.add(
+                Request(
+                    request_id="req-leaked",
+                    prompt="hi",
+                    sampling_params=SamplingParams(thinking_budget=2048),
+                )
+            )
+
+        runner.add(
+            Request(
+                request_id="req-opt-out",
+                prompt="hi",
+                sampling_params=SamplingParams(thinking_budget=budget3),
+            )
+        )
+        assert len(runner._incoming) == 1
+
+    def test_zero_budget_overrides_non_forced_model_default_but_respects_locks(
+        self, monkeypatch
+    ):
+        import omlx.server as server_mod
+        from omlx.api.openai_models import ChatCompletionRequest
+
+        ms_non_forced = ModelSettings(
+            chat_template_kwargs={"enable_thinking": True, "reasoning_effort": "high"}
+        )
+        monkeypatch.setattr(
+            server_mod, "get_model_settings_for_request", lambda _: ms_non_forced
+        )
+        req_zero = ChatCompletionRequest(
+            model="test-model",
+            messages=[{"role": "user", "content": "hi"}],
+            thinking_budget=0,
+        )
+        merged, budget = server_mod._merge_chat_template_kwargs(req_zero, ms_non_forced)
+        assert budget == 0
+        assert merged["enable_thinking"] is False
+        assert "reasoning_effort" not in merged
+
+        ms_forced = ModelSettings(
+            chat_template_kwargs={"enable_thinking": True},
+            forced_ct_kwargs=["enable_thinking"],
+        )
+        monkeypatch.setattr(
+            server_mod, "get_model_settings_for_request", lambda _: ms_forced
+        )
+        merged_forced, budget_forced = server_mod._merge_chat_template_kwargs(
+            req_zero, ms_forced
+        )
+        assert budget_forced == 0
+        assert merged_forced["enable_thinking"] is True
+
+        req_explicit_true = ChatCompletionRequest(
+            model="test-model",
+            messages=[{"role": "user", "content": "hi"}],
+            thinking_budget=0,
+            chat_template_kwargs={"enable_thinking": True},
+        )
+        merged_explicit, budget_explicit = server_mod._merge_chat_template_kwargs(
+            req_explicit_true, ms_non_forced
+        )
+        assert budget_explicit == 0
+        assert merged_explicit["enable_thinking"] is True
+
+    def test_anthropic_thinking_config_rejects_negative_budget(self):
+        from pydantic import ValidationError
+
+        from omlx.api.anthropic_models import ThinkingConfig
+
+        with pytest.raises(ValidationError):
+            ThinkingConfig(type="enabled", budget_tokens=-1)
+        assert ThinkingConfig(type="enabled", budget_tokens=0).budget_tokens == 0

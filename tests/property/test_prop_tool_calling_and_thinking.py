@@ -484,3 +484,154 @@ def test_tool_call_grammar_alternative_and_json_prompt_invariants(
     assert prompt is not None
     assert schema_name in prompt
     assert ("tools" in prompt.lower()) is tools_available
+
+
+@given(
+    default_effort=st.sampled_from([None, "low", "medium", "high", "xhigh", 0.5]),
+    default_enable=st.sampled_from([None, True, False]),
+    default_budget=st.sampled_from([None, 512, 2048]),
+    forced_enable=st.booleans(),
+    forced_effort=st.booleans(),
+    opt_out_kind=st.sampled_from(
+        [
+            "anthropic_disabled",
+            "openai_enable_false",
+            "ct_enable_false",
+            "openai_effort_none",
+            "openai_effort_off",
+            "responses_effort_none",
+            "zero_budget",
+        ]
+    ),
+)
+def test_unified_thinking_resolver_opt_out_and_forced_lock_invariants(
+    default_effort: str | float | None,
+    default_enable: bool | None,
+    default_budget: int | None,
+    forced_enable: bool,
+    forced_effort: bool,
+    opt_out_kind: str,
+) -> None:
+    from omlx.api.thinking import (
+        is_thinking_off_effort,
+        resolve_thinking_intent_and_budget,
+    )
+    from omlx.model_settings import ModelSettings
+
+    ms_ct: dict[str, object] = {}
+    if default_effort is not None:
+        ms_ct["reasoning_effort"] = default_effort
+    if default_enable is not None:
+        ms_ct["enable_thinking"] = default_enable
+    forced: list[str] = []
+    if forced_enable:
+        forced.append("enable_thinking")
+    if forced_effort:
+        forced.append("reasoning_effort")
+
+    ms = ModelSettings(
+        chat_template_kwargs=ms_ct or None,
+        forced_ct_kwargs=forced,
+        thinking_budget_enabled=default_budget is not None,
+        thinking_budget_tokens=default_budget,
+    )
+
+    if opt_out_kind == "anthropic_disabled":
+        req = SimpleNamespace(
+            thinking=SimpleNamespace(type="disabled", budget_tokens=None),
+            output_config=SimpleNamespace(effort="high"),
+            chat_template_kwargs=None,
+        )
+    elif opt_out_kind == "openai_enable_false":
+        req = SimpleNamespace(
+            enable_thinking=False,
+            reasoning_effort=None,
+            thinking_budget=None,
+            chat_template_kwargs=None,
+        )
+    elif opt_out_kind == "ct_enable_false":
+        req = SimpleNamespace(
+            enable_thinking=None,
+            reasoning_effort=None,
+            thinking_budget=None,
+            chat_template_kwargs={"enable_thinking": False},
+        )
+    elif opt_out_kind == "openai_effort_none":
+        req = SimpleNamespace(
+            enable_thinking=None,
+            reasoning_effort="none",
+            thinking_budget=None,
+            chat_template_kwargs=None,
+        )
+    elif opt_out_kind == "openai_effort_off":
+        req = SimpleNamespace(
+            enable_thinking=None,
+            reasoning_effort="off",
+            thinking_budget=None,
+            chat_template_kwargs=None,
+        )
+    elif opt_out_kind == "responses_effort_none":
+        req = SimpleNamespace(
+            reasoning={"effort": "none"},
+            chat_template_kwargs=None,
+        )
+    else:
+        req = SimpleNamespace(
+            enable_thinking=None,
+            reasoning_effort=None,
+            thinking_budget=0,
+            chat_template_kwargs=None,
+        )
+
+    resolved = resolve_thinking_intent_and_budget(req, ms)
+    ct = resolved.chat_template_kwargs
+
+    # Operator locks always win.
+    if forced_enable and default_enable is not None:
+        assert ct.get("enable_thinking") is default_enable
+    if forced_effort and default_effort is not None:
+        assert ct.get("reasoning_effort") == default_effort
+
+    # Without an enable_thinking lock, every opt-out disables thinking.
+    if not forced_enable:
+        assert ct.get("enable_thinking") is False
+        if opt_out_kind == "zero_budget":
+            assert resolved.thinking_budget == 0
+        else:
+            assert resolved.thinking_budget is None
+        if not forced_effort and "reasoning_effort" in ct:
+            assert is_thinking_off_effort(ct["reasoning_effort"])
+
+
+@given(
+    model_type=st.sampled_from(["hy_v4_vl", "hy_v4_flash", "inkling2", "qwen4_moe"]),
+    inherited_effort=st.sampled_from(
+        ["low", "medium", "high", "xhigh", "minimal", "max"]
+    ),
+)
+def test_vlm_reasoning_normalizers_honor_enable_thinking_false(
+    model_type: str,
+    inherited_effort: str,
+) -> None:
+    from omlx.engine.vlm import _apply_template_thinking_mode
+
+    expected = {
+        "hy_v4_vl": "no_think",
+        "hy_v4_flash": "no_think",
+        "inkling2": "none",
+        "qwen4_moe": "off",
+    }[model_type]
+    ct = {"enable_thinking": False, "reasoning_effort": inherited_effort}
+    _apply_template_thinking_mode(model_type, ct)
+    assert ct.get("reasoning_effort") == expected
+
+
+@given(budget=st.integers(max_value=-1))
+def test_anthropic_thinking_config_rejects_all_negative_budgets(budget: int) -> None:
+    import pytest
+    from pydantic import ValidationError
+
+    from omlx.api.anthropic_models import ThinkingConfig
+
+    with pytest.raises(ValidationError):
+        ThinkingConfig(type="enabled", budget_tokens=budget)

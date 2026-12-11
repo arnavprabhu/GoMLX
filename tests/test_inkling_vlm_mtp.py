@@ -1910,7 +1910,7 @@ def test_inkling2_loop_projection_slices_match_the_stacked_call(
     [
         ({"enable_thinking": False}, "none"),
         ({"reasoning_effort": "off", "enable_thinking": False}, "none"),
-        ({"enable_thinking": False, "reasoning_effort": "low"}, "low"),
+        ({"enable_thinking": False, "reasoning_effort": "low"}, "none"),
         ({"enable_thinking": True}, None),
     ],
 )
