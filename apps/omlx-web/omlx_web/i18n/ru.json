@@ -1565,5 +1565,11 @@
   "chat.open_sidebar": "Открыть боковую панель",
   "navbar.mobile_menu": "Переключить меню навигации",
   "settings.model.remove_directory": "Удалить каталог",
-  "modal.model_settings.remove_kwarg": "Удалить параметр"
+  "modal.model_settings.remove_kwarg": "Удалить параметр",
+  "chat.recovery.api_key_title": "Требуется API-ключ",
+  "chat.recovery.api_key_description": "Введите API-ключ, чтобы продолжить чат.",
+  "chat.recovery.enter_api_key": "Ввести API-ключ",
+  "chat.recovery.refresh_failed_title": "Не удалось обновить модели",
+  "chat.recovery.dismiss": "Скрыть",
+  "chat.composer.retry_models": "Повторить загрузку"
 }
