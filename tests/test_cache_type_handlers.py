@@ -391,6 +391,69 @@ class TestMiniMaxM3CacheHandlers:
         assert restored.state == ((keys, values, offset, left_padding), index_keys)
         assert restored.index_offset == 9
 
+    def test_batch_cache_state_info_extract_and_reconstruct(self, monkeypatch):
+        self._install_fake_minimax_module(monkeypatch)
+        keys = MagicMock()
+        values = MagicMock()
+        offset = MagicMock()
+        left_padding = MagicMock()
+        index_keys = MagicMock()
+        index_keys.shape = (2, 4, 9, 64)
+        cache = MagicMock()
+        cache.state = ((keys, values, offset, left_padding), index_keys)
+
+        handler = MiniMaxM3BatchKVCacheHandler()
+
+        assert handler.get_state_info().state_keys == tuple(
+            info.name for info in handler.get_state_axis_info()
+        )
+        assert handler.get_state_info().state_keys == (
+            "keys",
+            "values",
+            "offset",
+            "left_padding",
+            "index_keys",
+        )
+
+        extracted = handler.extract_state(cache)
+        assert extracted == {
+            "keys": keys,
+            "values": values,
+            "offset": offset,
+            "left_padding": left_padding,
+            "index_keys": index_keys,
+            "states": (keys, values, offset, left_padding, index_keys),
+            "is_full_state": True,
+            "cache_type": CacheType.MINIMAX_M3_BATCH_KVCACHE.value,
+        }
+
+        restored_from_states = handler.reconstruct_cache(extracted, meta_state=(9,))
+        assert restored_from_states.left_padding_arg is left_padding
+        assert restored_from_states.state == (
+            (keys, values, offset, left_padding),
+            index_keys,
+        )
+
+        named_only = {k: v for k, v in extracted.items() if k != "states"}
+        restored_from_named = handler.reconstruct_cache(named_only, meta_state=(9,))
+        assert restored_from_named.left_padding_arg is left_padding
+        assert restored_from_named.state == (
+            (keys, values, offset, left_padding),
+            index_keys,
+        )
+
+    def test_missing_mlx_vlm_returns_none_for_minimax_handlers(self, monkeypatch):
+        monkeypatch.setitem(sys.modules, "mlx_vlm", None)
+        monkeypatch.setitem(sys.modules, "mlx_vlm.models.minimax_m3_vl.language", None)
+
+        assert MiniMaxM3KVCacheHandler().deserialize_state((None, None, None)) is None
+        assert (
+            MiniMaxM3BatchKVCacheHandler().deserialize_state(
+                (None, None, None, None, None)
+            )
+            is None
+        )
+
     def test_restored_single_caches_merge_and_extract_for_batch_requests(self):
         mx = pytest.importorskip("mlx.core")
         # Upstream mlx-vlm also ships minimax_m3_vl. Importing it first would

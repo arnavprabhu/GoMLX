@@ -1,9 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Regression tests for mixed Qwen4 QSA text/MRoPE cache positions."""
 
+import sys
+import types
+
 import mlx.core as mx
 import pytest
 
+from omlx.cache import type_handlers
 from omlx.cache.type_handlers import Qwen4QSAKVCacheHandler
 
 
@@ -155,6 +159,92 @@ def test_state_info_lists_every_qsa_state_element():
         "values",
         "index_keys",
         "index_position_ids",
+    )
+
+
+def test_batch_state_info_lists_every_qsa_batch_state_element():
+    handler = type_handlers.Qwen4BatchQSAKVCacheHandler()
+
+    assert handler.get_state_info().state_keys == tuple(
+        info.name for info in handler.get_state_axis_info()
+    )
+    assert handler.get_state_info().state_keys == (
+        "keys",
+        "values",
+        "offset",
+        "left_padding",
+        "index_keys",
+        "index_position_ids",
+    )
+
+
+def test_qwen4_single_extract_state_preserves_offset_without_is_full_state():
+    keys = mx.zeros((1, 1, 4, 1))
+    values = mx.zeros((1, 1, 4, 1))
+    index_keys = mx.zeros((1, 4, 1))
+    position_ids = mx.arange(4, dtype=mx.int32).reshape(1, 4)
+    cache = types.SimpleNamespace(
+        state=(keys, values, index_keys, position_ids),
+        offset=4,
+    )
+
+    extracted = Qwen4QSAKVCacheHandler().extract_state(cache)
+
+    assert extracted["offset"] == 4
+    assert "is_full_state" not in extracted
+    assert extracted["cache_type"] == "QSAKVCache"
+    assert extracted["index_position_ids"].shape == (1, 1, 4)
+
+
+def test_qwen4_batch_extract_and_reconstruct_cache():
+    keys = mx.zeros((2, 1, 4, 1))
+    values = mx.zeros((2, 1, 4, 1))
+    offset = mx.array([4, 4], dtype=mx.int32)
+    left_padding = mx.array([0, 1], dtype=mx.int32)
+    index_keys = mx.zeros((2, 4, 1))
+    position_ids = mx.zeros((2, 4), dtype=mx.int32)
+    cache = types.SimpleNamespace(
+        state=((keys, values, offset, left_padding), index_keys, position_ids)
+    )
+
+    handler = type_handlers.Qwen4BatchQSAKVCacheHandler()
+    extracted = handler.extract_state(cache)
+
+    assert extracted["keys"] is keys
+    assert extracted["values"] is values
+    assert extracted["offset"] is offset
+    assert extracted["left_padding"] is left_padding
+    assert extracted["index_keys"] is index_keys
+    assert extracted["index_position_ids"].shape == (2, 1, 4)
+    assert extracted["is_full_state"] is True
+    assert extracted["cache_type"] == "BatchQSAKVCache"
+
+    for state_input in (
+        extracted,
+        {k: v for k, v in extracted.items() if k != "states"},
+    ):
+        restored = handler.reconstruct_cache(state_input)
+        assert restored is not None
+        kv_state, restored_index_keys, restored_positions = restored.state
+        assert kv_state[0].shape == keys.shape
+        assert kv_state[1].shape == values.shape
+        assert kv_state[2].tolist() == [4, 4]
+        assert kv_state[3].tolist() == [0, 1]
+        assert restored_index_keys.shape == index_keys.shape
+        assert restored_positions.shape == (2, 4)
+
+
+def test_missing_mlx_vlm_returns_none_for_qwen4_handlers(monkeypatch):
+    monkeypatch.setitem(sys.modules, "mlx_vlm", None)
+    monkeypatch.setitem(sys.modules, "mlx_vlm.models.qwen4_exp.language", None)
+
+    invalid_single_state = _state(mx.zeros((1, 2, 4), dtype=mx.int32))["states"]
+    assert Qwen4QSAKVCacheHandler().deserialize_state(invalid_single_state) is None
+    assert (
+        type_handlers.Qwen4BatchQSAKVCacheHandler().deserialize_state(
+            (None, None, None, None, None, None)
+        )
+        is None
     )
 
 
