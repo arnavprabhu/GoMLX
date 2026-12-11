@@ -134,6 +134,10 @@ struct GlobalSettingsDTO: Codable, Equatable, Sendable {
         let omlxWiredLimitRequestBytes: Int64?
         /// Ceiling each memory guard tier would set right now, keyed by tier.
         var memoryGuardPreview: [String: MemoryGuardTierPreview]? = nil
+        var usableMemoryBytes: Int64? = nil
+        var usableMemoryFormatted: String? = nil
+        var memoryCeilingBytes: Int64? = nil
+        var memoryBindingLimit: String? = nil
     }
 
     /// One tier of `system.memory_guard_preview` (server-side enforcer math).

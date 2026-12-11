@@ -17,23 +17,24 @@ struct StatusPill: View {
 
     let status: Status
     var compact: Bool = false
+    var dense: Bool = false
 
     @Environment(\.omlxTheme) private var theme
 
     var body: some View {
         let cfg = config
-        HStack(spacing: 5) {
+        HStack(spacing: dense ? 4 : 5) {
             Circle()
                 .fill(cfg.dot)
-                .frame(width: 6, height: 6)
+                .frame(width: dense ? 5 : 6, height: dense ? 5 : 6)
             if !compact {
                 Text(cfg.label)
-                    .font(.omlxText(DesignTokens.FontSize.subheadline, weight: .medium))
+                    .font(.omlxText(dense ? DesignTokens.FontSize.caption : DesignTokens.FontSize.subheadline, weight: .medium))
                     .foregroundStyle(cfg.text)
             }
         }
-        .padding(.horizontal, compact ? 6 : 8)
-        .padding(.vertical, 2.5)
+        .padding(.horizontal, compact ? 6 : (dense ? 6 : 8))
+        .padding(.vertical, dense ? 1.5 : 2.5)
         .background(
             Capsule().fill(cfg.bg)
         )

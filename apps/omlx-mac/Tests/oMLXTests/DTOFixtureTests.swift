@@ -334,4 +334,67 @@ final class DTOFixtureTests: XCTestCase {
         XCTAssertEqual(active.speedText, "512 B/s")
         XCTAssertEqual(active.etaText, "2m 5s")
     }
+
+    // MARK: - SymBlock and usable memory fields
+
+    func testModelDTODecodesSymBlockAndOmitsCleanly() throws {
+        let withSymBlock = """
+        {
+          "id": "Qwen3-32B-SymBlock-W6S",
+          "loaded": false,
+          "is_loading": false,
+          "estimated_size": 23400000000,
+          "sym_block": {
+            "preset": "w6s",
+            "hadamard": true,
+            "group_size": 128
+          }
+        }
+        """
+        let decoded = try Self.makeDecoder().decode(ModelDTO.self, from: Data(withSymBlock.utf8))
+        XCTAssertEqual(decoded.symBlock, SymBlockMetadataDTO(preset: "w6s", hadamard: true, groupSize: 128))
+
+        let withoutSymBlock = """
+        {
+          "id": "Llama-3.3-70B-Instruct-4bit",
+          "loaded": false,
+          "is_loading": false,
+          "estimated_size": 42500000000
+        }
+        """
+        let legacy = try Self.makeDecoder().decode(ModelDTO.self, from: Data(withoutSymBlock.utf8))
+        XCTAssertNil(legacy.symBlock)
+    }
+
+    func testGlobalSettingsSystemInfoDecodesUsableMemoryFields() throws {
+        let json = """
+        {
+          "total_memory_bytes": 34359738368,
+          "total_memory": "32.00 GB",
+          "usable_memory_bytes": 22548578304,
+          "usable_memory_formatted": "21.00 GB",
+          "memory_ceiling_bytes": 25769803776,
+          "memory_binding_limit": "metal"
+        }
+        """
+        let info = try Self.makeDecoder().decode(GlobalSettingsDTO.SystemInfo.self, from: Data(json.utf8))
+        XCTAssertEqual(info.totalMemoryBytes, 34_359_738_368)
+        XCTAssertEqual(info.totalMemory, "32.00 GB")
+        XCTAssertEqual(info.usableMemoryBytes, 22_548_578_304)
+        XCTAssertEqual(info.usableMemoryFormatted, "21.00 GB")
+        XCTAssertEqual(info.memoryCeilingBytes, 25_769_803_776)
+        XCTAssertEqual(info.memoryBindingLimit, "metal")
+
+        let legacyJson = """
+        {
+          "total_memory_bytes": 34359738368,
+          "total_memory": "32.00 GB"
+        }
+        """
+        let legacyInfo = try Self.makeDecoder().decode(GlobalSettingsDTO.SystemInfo.self, from: Data(legacyJson.utf8))
+        XCTAssertNil(legacyInfo.usableMemoryBytes)
+        XCTAssertNil(legacyInfo.usableMemoryFormatted)
+        XCTAssertNil(legacyInfo.memoryCeilingBytes)
+        XCTAssertNil(legacyInfo.memoryBindingLimit)
+    }
 }

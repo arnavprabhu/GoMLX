@@ -28,6 +28,7 @@
 		2BB00000000000000000000C /* CodeChip.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2CC00000000000000000000C /* CodeChip.swift */; };
 		2BB00000000000000000000D /* ScreenScaffold.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2CC00000000000000000000D /* ScreenScaffold.swift */; };
 		2BB00000000000000000000E /* CountFormat.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2CC00000000000000000000E /* CountFormat.swift */; };
+		2BB00000000000000000000F /* ModelBadges.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2CC00000000000000000000F /* ModelBadges.swift */; };
 		3BB000000000000000000001 /* AppConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3CC000000000000000000001 /* AppConfig.swift */; };
 		3BB000000000000000000002 /* MenubarStatsPoller.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3CC000000000000000000002 /* MenubarStatsPoller.swift */; };
 		3BB000000000000000000003 /* MenubarVisibilityWatcher.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3CC000000000000000000003 /* MenubarVisibilityWatcher.swift */; };
@@ -79,6 +80,7 @@
 		8BB000000000000000000008 /* ProfileViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8CC000000000000000000008 /* ProfileViews.swift */; };
 		8BB000000000000000000009 /* ProfileWorkingState.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8CC000000000000000000009 /* ProfileWorkingState.swift */; };
 		8BB00000000000000000000A /* MSTaskDTO.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8CC00000000000000000000A /* MSTaskDTO.swift */; };
+		8BB00000000000000000000B /* MemoryFit.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8CC00000000000000000000B /* MemoryFit.swift */; };
 		9BB000000000000000000001 /* SubKeyDTO.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9CC000000000000000000001 /* SubKeyDTO.swift */; };
 		9BB000000000000000000002 /* OQDTO.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9CC000000000000000000002 /* OQDTO.swift */; };
 		9BB000000000000000000003 /* HFUploadDTO.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9CC000000000000000000003 /* HFUploadDTO.swift */; };
@@ -140,6 +142,7 @@
 		DBB000000000000000000115 /* AppUpdaterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DCC000000000000000000115 /* AppUpdaterTests.swift */; };
 		DBB000000000000000000116 /* CountFormatTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DCC000000000000000000116 /* CountFormatTests.swift */; };
 		DBB000000000000000000117 /* IntegrationsScreenVMTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DCC000000000000000000117 /* IntegrationsScreenVMTests.swift */; };
+		DBB000000000000000000118 /* MemoryFitAndSymBlockTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DCC000000000000000000118 /* MemoryFitAndSymBlockTests.swift */; };
 		EBB000000000000000000001 /* MarkdownUI in Frameworks */ = {isa = PBXBuildFile; productRef = ECC000000000000000000001 /* MarkdownUI */; };
 		FAB000000000000000000001 /* AskAISettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = FAC000000000000000000001 /* AskAISettings.swift */; };
 		FAB000000000000000000002 /* GlobalHotKey.swift in Sources */ = {isa = PBXBuildFile; fileRef = FAC000000000000000000002 /* GlobalHotKey.swift */; };
@@ -199,6 +202,7 @@
 		2CC00000000000000000000B /* StatusPill.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatusPill.swift; sourceTree = "<group>"; };
 		2CC00000000000000000000C /* CodeChip.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CodeChip.swift; sourceTree = "<group>"; };
 		2CC00000000000000000000D /* ScreenScaffold.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScreenScaffold.swift; sourceTree = "<group>"; };
+		2CC00000000000000000000F /* ModelBadges.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelBadges.swift; sourceTree = "<group>"; };
 		3CC000000000000000000001 /* AppConfig.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppConfig.swift; sourceTree = "<group>"; };
 		3CC000000000000000000002 /* MenubarStatsPoller.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenubarStatsPoller.swift; sourceTree = "<group>"; };
 		3CC000000000000000000003 /* MenubarVisibilityWatcher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenubarVisibilityWatcher.swift; sourceTree = "<group>"; };
@@ -250,6 +254,7 @@
 		8CC000000000000000000008 /* ProfileViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProfileViews.swift; sourceTree = "<group>"; };
 		8CC000000000000000000009 /* ProfileWorkingState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProfileWorkingState.swift; sourceTree = "<group>"; };
 		8CC00000000000000000000A /* MSTaskDTO.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MSTaskDTO.swift; sourceTree = "<group>"; };
+		8CC00000000000000000000B /* MemoryFit.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MemoryFit.swift; sourceTree = "<group>"; };
 		9CC000000000000000000001 /* SubKeyDTO.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SubKeyDTO.swift; sourceTree = "<group>"; };
 		9CC000000000000000000002 /* OQDTO.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OQDTO.swift; sourceTree = "<group>"; };
 		9CC000000000000000000003 /* HFUploadDTO.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HFUploadDTO.swift; sourceTree = "<group>"; };
@@ -312,6 +317,7 @@
 		DCC000000000000000000115 /* AppUpdaterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppUpdaterTests.swift; sourceTree = "<group>"; };
 		DCC000000000000000000116 /* CountFormatTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CountFormatTests.swift; sourceTree = "<group>"; };
 		DCC000000000000000000117 /* IntegrationsScreenVMTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IntegrationsScreenVMTests.swift; sourceTree = "<group>"; };
+		DCC000000000000000000118 /* MemoryFitAndSymBlockTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MemoryFitAndSymBlockTests.swift; sourceTree = "<group>"; };
 		FAC000000000000000000001 /* AskAISettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AskAISettings.swift; sourceTree = "<group>"; };
 		FAC000000000000000000002 /* GlobalHotKey.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GlobalHotKey.swift; sourceTree = "<group>"; };
 		FAC000000000000000000003 /* HotKeyRecorder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HotKeyRecorder.swift; sourceTree = "<group>"; };
@@ -407,6 +413,7 @@
 				DCC000000000000000000115 /* AppUpdaterTests.swift */,
 				DCC000000000000000000116 /* CountFormatTests.swift */,
 				DCC000000000000000000117 /* IntegrationsScreenVMTests.swift */,
+				DCC000000000000000000118 /* MemoryFitAndSymBlockTests.swift */,
 				FAC00000000000000000000C /* AskAITests.swift */,
 			);
 			path = oMLXTests;
@@ -512,6 +519,7 @@
 				2CC000000000000000000009 /* Row.swift */,
 				2CC00000000000000000000A /* SectionHeader.swift */,
 				2CC00000000000000000000B /* StatusPill.swift */,
+				2CC00000000000000000000F /* ModelBadges.swift */,
 				2CC00000000000000000000C /* CodeChip.swift */,
 				2CC00000000000000000000D /* ScreenScaffold.swift */,
 			);
@@ -619,6 +627,7 @@
 				9CC000000000000000000006 /* PresetBundleStore.swift */,
 				8CC000000000000000000007 /* SystemMetricsPoller.swift */,
 				8CC0000000000000000000F7 /* LogRecords.swift */,
+				8CC00000000000000000000B /* MemoryFit.swift */,
 			);
 			path = Utils;
 			sourceTree = "<group>";
@@ -817,6 +826,7 @@
 				2BB00000000000000000000D /* ScreenScaffold.swift in Sources */,
 				2BB00000000000000000000E /* CountFormat.swift in Sources */,
 				2BB00000000000000000000B /* StatusPill.swift in Sources */,
+				2BB00000000000000000000F /* ModelBadges.swift in Sources */,
 				AAD9D5172FE283D100FAEA05 /* ServerScreenVM.swift in Sources */,
 				2BB00000000000000000000C /* CodeChip.swift in Sources */,
 				3BB000000000000000000001 /* AppConfig.swift in Sources */,
@@ -885,6 +895,7 @@
 				8BB000000000000000000005 /* ChatTemplateKwargs.swift in Sources */,
 				8BB000000000000000000007 /* SystemMetricsPoller.swift in Sources */,
 				8BB0000000000000000000F7 /* LogRecords.swift in Sources */,
+				8BB00000000000000000000B /* MemoryFit.swift in Sources */,
 				8BB000000000000000000008 /* ProfileViews.swift in Sources */,
 				8BB000000000000000000009 /* ProfileWorkingState.swift in Sources */,
 				9BB000000000000000000001 /* SubKeyDTO.swift in Sources */,
@@ -934,6 +945,7 @@
 				DBB000000000000000000115 /* AppUpdaterTests.swift in Sources */,
 				DBB000000000000000000116 /* CountFormatTests.swift in Sources */,
 				DBB000000000000000000117 /* IntegrationsScreenVMTests.swift in Sources */,
+				DBB000000000000000000118 /* MemoryFitAndSymBlockTests.swift in Sources */,
 				FAB00000000000000000000C /* AskAITests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

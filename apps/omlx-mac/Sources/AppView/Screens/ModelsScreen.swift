@@ -27,11 +27,13 @@ struct ModelsScreen: View {
 
             ActiveModelsSection(
                 models: vm.activeModels,
+                memoryBudget: vm.memoryBudget,
                 onUnload: { id in vm.unload(id: id, client: services.client) }
             )
 
             LibrarySection(
                 models: vm.libraryModels,
+                memoryBudget: vm.memoryBudget,
                 isModelLoaded: { id in vm.activeModels.contains(where: { $0.id == id }) },
                 deletingID: vm.deletingID,
                 updates: vm,
@@ -97,6 +99,7 @@ struct ModelsScreen: View {
 
 private struct ActiveModelsSection: View {
     let models: [ModelDTO]
+    let memoryBudget: MemoryBudgetContext
     let onUnload: (String) -> Void
 
     @Environment(\.omlxTheme) private var theme
@@ -141,6 +144,8 @@ private struct ActiveModelsSection: View {
                             if let alias = m.displayAlias {
                                 ModelAliasText(alias: alias)
                             }
+                            SymBlockBadge(symBlock: m.symBlock)
+                            MemoryFitBadge(sizeBytes: m.estimatedSize, budget: memoryBudget, dense: true)
                             Spacer(minLength: 8)
                             ActiveBadge(model: m)
                             Text(m.estimatedSizeFormatted ?? formatBytes(m.estimatedSize))
@@ -192,6 +197,7 @@ private struct ActiveBadge: View {
 
 private struct LibrarySection: View {
     let models: [ModelDTO]
+    let memoryBudget: MemoryBudgetContext
     let isModelLoaded: (String) -> Bool
     let deletingID: String?
     let updates: ModelsScreenVM
@@ -208,13 +214,19 @@ private struct LibrarySection: View {
         models.reduce(0) { $0 + $1.estimatedSize }
     }
 
+    private var librarySubtitle: String {
+        let base = String(localized: "models.library.subtitle",
+                          defaultValue: "Models: \(models.count) · \(formatBytes(totalSize)) on disk",
+                          comment: "Subtitle for the Model Library section. Placeholders: model count, total bytes on disk")
+        guard let budget = memoryBudget.usableOfTotalLabel else { return base }
+        return "\(base) · \(budget)"
+    }
+
     var body: some View {
         SectionHeader(String(localized: "models.library.title",
                                     defaultValue: "Model Library",
                                     comment: "Section heading for the on-disk model library"),
-                      subtitle: String(localized: "models.library.subtitle",
-                                       defaultValue: "Models: \(models.count) · \(formatBytes(totalSize)) on disk",
-                                       comment: "Subtitle for the Model Library section. Placeholders: model count, total bytes on disk")) {
+                      subtitle: librarySubtitle) {
             Button(action: onCheckUpdates) {
                 HStack(spacing: 5) {
                     if updates.isCheckingUpdates {
@@ -261,6 +273,7 @@ private struct LibrarySection: View {
                 ForEach(Array(models.enumerated()), id: \.element.id) { idx, m in
                     LibraryRow(
                         model: m,
+                        memoryBudget: memoryBudget,
                         isLast: idx == models.count - 1,
                         isLoaded: isModelLoaded(m.id),
                         deletingID: deletingID,
@@ -280,6 +293,7 @@ private struct LibrarySection: View {
 /// Clicking the row opens model settings. Copy and remove show only while the pointer is over the row.
 private struct LibraryRow: View {
     let model: ModelDTO
+    let memoryBudget: MemoryBudgetContext
     let isLast: Bool
     let isLoaded: Bool
     let deletingID: String?
@@ -327,9 +341,13 @@ private struct LibraryRow: View {
                         .foregroundStyle(theme.text)
                         .lineLimit(1)
                         .truncationMode(.tail)
+                    SymBlockBadge(symBlock: model.symBlock)
                     updateBadge
                 }
-                details
+                HStack(spacing: 6) {
+                    details
+                    MemoryFitBadge(sizeBytes: model.estimatedSize, budget: memoryBudget, dense: true)
+                }
             }
             Spacer(minLength: 8)
             HStack(spacing: 10) {

@@ -4,6 +4,7 @@ import SwiftUI
 @Observable
 final class ModelsScreenVM {
     private(set) var allModels: [ModelDTO] = []
+    private(set) var memoryBudget: MemoryBudgetContext = .empty
     var lastError: String?
     /// Library row the user just clicked "trash" on; non-nil drives the
     /// confirmation dialog. Cleared on cancel or after delete completes.
@@ -91,6 +92,16 @@ final class ModelsScreenVM {
                 await self.refresh()
                 try? await Task.sleep(for: .seconds(2))
             }
+        }
+        await refreshMemoryBudget(client: client)
+    }
+
+    private func refreshMemoryBudget(client: OMLXClient) async {
+        do {
+            let settings = try await client.getGlobalSettings()
+            self.memoryBudget = MemoryBudgetContext(settings: settings)
+        } catch {
+            // Non-fatal — keep the existing or empty memory budget.
         }
     }
 

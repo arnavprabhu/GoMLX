@@ -62695,6 +62695,126 @@
           }
         }
       }
+    },
+    "models.fit.safe" : {
+      "comment" : "Memory-fit badge label when a model fits comfortably within usable memory",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fits"
+          }
+        }
+      }
+    },
+    "models.fit.warning" : {
+      "comment" : "Memory-fit badge label when a model uses most of usable memory",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tight fit"
+          }
+        }
+      }
+    },
+    "models.fit.danger" : {
+      "comment" : "Memory-fit badge label when a model exceeds usable memory",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Won't fit"
+          }
+        }
+      }
+    },
+    "models.fit.tooltip.metal" : {
+      "comment" : "Tooltip on a memory-fit badge when the Metal wired cap is the binding limit",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Est. %1$@ vs %2$@ usable (Metal wired limit)"
+          }
+        }
+      }
+    },
+    "models.fit.tooltip.guard" : {
+      "comment" : "Tooltip on a memory-fit badge showing estimated vs usable memory and the active memory guard tier",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Est. %1$@ vs %2$@ usable (Memory guard: %3$@)"
+          }
+        }
+      }
+    },
+    "models.memory.usable_of_total" : {
+      "comment" : "Memory budget summary showing usable memory out of total system RAM",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@ usable of %2$@"
+          }
+        }
+      }
+    },
+    "models.memory.system_suffix" : {
+      "comment" : "Fallback memory summary showing total system RAM when usable budget is unavailable",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "for %@ system"
+          }
+        }
+      }
+    },
+    "models.sym_block.badge_prefix" : {
+      "comment" : "Prefix for GoMLX SymBlock quantization badge",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "SymBlock"
+          }
+        }
+      }
+    },
+    "models.sym_block.tooltip_prefix" : {
+      "comment" : "Prefix for GoMLX SymBlock quantization tooltip",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GoMLX SymBlock"
+          }
+        }
+      }
+    },
+    "models.sym_block.nax_prefill" : {
+      "comment" : "Kernel acceleration label in the GoMLX SymBlock tooltip",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "NAX prefill"
+          }
+        }
+      }
     }
   },
   "version" : "1.0"
