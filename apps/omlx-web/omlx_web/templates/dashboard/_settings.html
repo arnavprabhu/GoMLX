@@ -461,7 +461,7 @@
                                                       [&::-webkit-slider-thumb]:shadow-sm">
                                         <span class="text-sm text-neutral-600 w-28 text-right inline-flex items-center justify-end gap-0">
                                             <span x-text="hotCachePercent === 0 ? window.t('settings.resource.off') : hotCachePercent + '%'"></span>
-                                            <span class="text-neutral-400 ml-1">(</span><button type="button" x-ref="hotCacheBtn" x-show="!editingHotCache" @click="editingHotCache = true; $nextTick(() => { $refs.hotCacheInput?.focus(); $refs.hotCacheInput?.select(); })" :aria-label="window.t('settings.resource.hot_cache_limit') + ': ' + hotCacheSizeGB + ' GB'" class="bg-transparent border-0 p-0 text-sm text-neutral-600 cursor-pointer hover:text-neutral-900 rounded" x-text="hotCacheSizeGB"></button><input x-show="editingHotCache" x-ref="hotCacheInput"
+                                            <span class="text-neutral-400 ml-1">(</span><button type="button" x-ref="hotCacheBtn" x-show="!editingHotCache" @click="editingHotCache = true; $nextTick(() => { $refs.hotCacheInput?.focus(); $refs.hotCacheInput?.select(); })" :aria-label="window.t('settings.resource.hot_cache_limit') + ': ' + hotCacheSizeGB + ' GB'" class="min-w-6 min-h-6 inline-flex items-center justify-center bg-transparent border-0 px-1 py-0 text-sm text-neutral-600 cursor-pointer hover:text-neutral-900 rounded" x-text="hotCacheSizeGB"></button><input x-show="editingHotCache" x-ref="hotCacheInput"
                                                    aria-labelledby="settings-hot-cache-limit-label"
                                                    type="number"
                                                    :value="hotCacheSizeGB"
@@ -504,7 +504,7 @@
                                                       [&::-webkit-slider-thumb]:shadow-sm">
                                         <span class="text-sm text-neutral-600 w-28 text-right inline-flex items-center justify-end gap-0">
                                             <span x-show="globalSettings.cache.ssd_cache_max_size !== 'auto'" x-text="cachePercent + '%'"></span>
-                                            <span x-show="globalSettings.cache.ssd_cache_max_size !== 'auto'" class="text-neutral-400 ml-1">(</span><button type="button" x-ref="coldCacheBtn" x-show="!editingCache" @click="editingCache = true; $nextTick(() => { $refs.coldCacheInput?.focus(); $refs.coldCacheInput?.select(); })" :aria-label="window.t('settings.resource.cold_cache_limit') + ': ' + cacheSizeGB + ' GB'" class="bg-transparent border-0 p-0 text-sm text-neutral-600 cursor-pointer hover:text-neutral-900 rounded" x-text="cacheSizeGB"></button><input x-show="editingCache" x-ref="coldCacheInput"
+                                            <span x-show="globalSettings.cache.ssd_cache_max_size !== 'auto'" class="text-neutral-400 ml-1">(</span><button type="button" x-ref="coldCacheBtn" x-show="!editingCache" @click="editingCache = true; $nextTick(() => { $refs.coldCacheInput?.focus(); $refs.coldCacheInput?.select(); })" :aria-label="window.t('settings.resource.cold_cache_limit') + ': ' + cacheSizeGB + ' GB'" class="min-w-6 min-h-6 inline-flex items-center justify-center bg-transparent border-0 px-1 py-0 text-sm text-neutral-600 cursor-pointer hover:text-neutral-900 rounded" x-text="cacheSizeGB"></button><input x-show="editingCache" x-ref="coldCacheInput"
                                                    aria-labelledby="settings-cold-cache-limit-label"
                                                    type="number"
                                                    :value="cacheSizeGB"
@@ -1481,7 +1481,7 @@
                                                   x-text="window.t('settings.models.table.hidden_badge')"></span>
                                             <button type="button" x-data="{ copied: false }"
                                                     @click.stop="copyToClipboard(apiModelName(model.id)); copied = true; setTimeout(() => copied = false, 2000)"
-                                                    class="p-1 rounded-md transition-all flex-shrink-0"
+                                                    class="min-w-6 min-h-6 inline-flex items-center justify-center p-1 rounded-md transition-all flex-shrink-0"
                                                     :class="copied ? 'text-green-500' : 'text-neutral-300 hover:text-neutral-600 hover:bg-neutral-100'"
                                                     :title="window.t('settings.models.table.copy_model_name_tooltip')"
                                                     :aria-label="window.t('settings.models.table.copy_model_name_tooltip')">
@@ -1521,7 +1521,7 @@
                                                         :class="hover
                                                             ? 'bg-red-100 text-red-700 cursor-pointer'
                                                             : 'bg-neutral-900 text-white'"
-                                                        class="inline-flex items-center px-2 py-0.5 text-xs font-medium rounded-full gap-1 transition-all">
+                                                        class="inline-flex items-center min-h-6 px-2 py-0.5 text-xs font-medium rounded-full gap-1 transition-all">
                                                     <span :class="hover ? 'bg-red-500' : 'bg-white'" class="w-1.5 h-1.5 rounded-full"></span>
                                                     <span x-text="hover ? window.t('settings.models.table.status_unload') : window.t('settings.models.table.status_loaded')"></span>
                                                 </button>
@@ -1538,7 +1538,7 @@
                                                         :class="hover
                                                             ? 'bg-green-100 text-green-700 border-green-200 cursor-pointer'
                                                             : 'bg-white text-neutral-500 border-neutral-200'"
-                                                        class="inline-flex items-center px-2 py-0.5 text-xs font-medium rounded-lg gap-1 border transition-all">
+                                                        class="inline-flex items-center min-h-6 px-2 py-0.5 text-xs font-medium rounded-lg gap-1 border transition-all">
                                                     <span :class="hover ? 'bg-green-500' : 'bg-neutral-400'" class="w-1.5 h-1.5 rounded-full"></span>
                                                     <span x-text="hover ? window.t('settings.models.table.status_load') : window.t('settings.models.table.status_ready')"></span>
                                                 </button>
@@ -1610,12 +1610,14 @@
                                                     @focus="showTip($event.currentTarget, model.is_default ? window.t('settings.models.table.default_on_tooltip') : window.t('settings.models.table.default_off_tooltip'))"
                                                     @blur="hideTip()"
                                                     :aria-label="model.is_default ? window.t('settings.models.table.default_on_tooltip') : window.t('settings.models.table.default_off_tooltip')"
-                                                    :class="model.is_default
-                                                        ? 'bg-black border-black'
-                                                        : 'bg-white border-neutral-300 hover:border-neutral-400'"
-                                                    class="w-4 h-4 rounded-lg border-2 flex items-center justify-center transition-all duration-200 focus:ring-2 focus:ring-offset-2 focus:ring-black"
+                                                    class="group min-w-6 min-h-6 w-6 h-6 rounded-lg inline-flex items-center justify-center bg-transparent border-0 p-0 focus:ring-2 focus:ring-offset-2 focus:ring-black"
                                                 >
-                                                    <span x-show="model.is_default" class="w-1.5 h-1.5 bg-white rounded-full"></span>
+                                                    <span :class="model.is_default
+                                                              ? 'bg-black border-black'
+                                                              : 'bg-white border-neutral-300 group-hover:border-neutral-400'"
+                                                          class="w-4 h-4 rounded-lg border-2 flex items-center justify-center transition-all duration-200">
+                                                        <span x-show="model.is_default" class="w-1.5 h-1.5 bg-white rounded-full"></span>
+                                                    </span>
                                                 </button>
                                             </template>
                                             <template x-if="model.virtual || (model.model_type && model.model_type !== 'llm' && model.model_type !== 'vlm')">

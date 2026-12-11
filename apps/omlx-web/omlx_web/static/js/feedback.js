@@ -142,7 +142,7 @@
 
         const dismissBtn = document.createElement('button');
         dismissBtn.type = 'button';
-        dismissBtn.className = 'p-0.5 -mr-1 rounded opacity-70 hover:opacity-100 flex-shrink-0 transition-opacity focus-visible:ring-2';
+        dismissBtn.className = 'min-w-6 min-h-6 inline-flex items-center justify-center p-1 -mr-1 rounded opacity-70 hover:opacity-100 flex-shrink-0 transition-opacity focus-visible:ring-2';
         dismissBtn.setAttribute('aria-label', translate('feedback.dismiss', 'Dismiss notification'));
 
         const closeIcon = document.createElement('i');

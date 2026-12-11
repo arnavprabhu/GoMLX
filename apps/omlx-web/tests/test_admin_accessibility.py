@@ -959,3 +959,90 @@ def test_decorative_inline_svgs_are_hidden_from_assistive_tech():
         "decorative inline <svg> elements must set aria-hidden='true' and focusable='false':\n"
         + "\n".join(unhidden)
     )
+
+
+def test_shared_target_size_css_and_macro_contracts():
+    for selector in (r"\.target-min", r"\.target-min-icon"):
+        rule = re.search(rf"{selector}\s*\{{([^}}]*)\}}", THEME, re.DOTALL)
+        assert rule is not None, f"missing {selector} in theme.css"
+        body = rule.group(1)
+        assert "min-width: 24px;" in body
+        assert "min-height: 24px;" in body
+
+    log_action = re.search(r"\.log-action\s*\{([^}]*)\}", DASHBOARD, re.DOTALL)
+    assert log_action is not None
+    assert "min-width: 24px;" in log_action.group(1)
+    assert "min-height: 24px;" in log_action.group(1)
+
+    feedback_js = (ROOT / "omlx_web/static/js/feedback.js").read_text(encoding="utf-8")
+    assert "min-w-6 min-h-6" in feedback_js
+
+    for macro_name in ("section_copy", "icon_button", "sort_th", "sort_button"):
+        macro = re.search(
+            rf"\{{%-?\s*macro\s+{macro_name}\(.*?\)\s*-?%\}}(.*?)\{{%-?\s*endmacro\s*-?%\}}",
+            UI_MACROS,
+            re.DOTALL,
+        )
+        assert macro is not None, f"ui.{macro_name} macro missing"
+        body = macro.group(1)
+        assert "min-w-6" in body, f"ui.{macro_name} must enforce min-w-6"
+        assert "min-h-6" in body, f"ui.{macro_name} must enforce min-h-6"
+
+
+def test_modals_and_narrow_viewport_reflow_contracts():
+    assert ".max-w-\\[800px\\]{max-width:800px}" in TAILWIND
+
+    models_html = (ROOT / "omlx_web/templates/dashboard/_models.html").read_text(
+        encoding="utf-8"
+    )
+    assert "w-full max-w-[800px]" in models_html
+    assert not re.search(r'style="[^"]*\bwidth:\s*800px', models_html)
+
+    # Ban hardcoded wide pixel widths (>320px) on inline styles inside modal dialogs.
+    fixed_modal_widths = []
+    for page in PAGES:
+        if page.suffix != ".html":
+            continue
+        source = page.read_text(encoding="utf-8")
+        for modal_match in re.finditer(
+            r"\{%\s*call\s+ui\.modal_dialog\(.*?\{%\s*endcall\s*%\}",
+            source,
+            re.DOTALL,
+        ):
+            for width_match in re.finditer(
+                r'style="[^"]*(?<!min-)(?<!max-)\bwidth:\s*(\d+)px',
+                modal_match.group(0),
+            ):
+                if int(width_match.group(1)) > 320:
+                    fixed_modal_widths.append(
+                        f"{page.relative_to(ROOT)}: width: {width_match.group(1)}px"
+                    )
+    assert (
+        not fixed_modal_widths
+    ), "modal dialogs must not hardcode fixed pixel widths > 320px:\n" + "\n".join(
+        fixed_modal_widths
+    )
+
+    serving_stats = (
+        ROOT / "omlx_web/templates/dashboard/blocks/_serving_stats.html"
+    ).read_text(encoding="utf-8")
+    select_tag = re.search(
+        r'<select\b[^>]*x-model="selectedStatsModel"[^>]*>', serving_stats, re.DOTALL
+    )
+    assert select_tag is not None
+    for cls in ("w-full", "sm:w-auto", "max-w-full", "min-w-0"):
+        assert cls in select_tag.group(0), f"serving stats select missing {cls}"
+
+    toolbar = re.search(r'<div\b[^>]*class="[^"]*composer-toolbar[^"]*"[^>]*>', CHAT)
+    assert toolbar is not None
+    assert "flex-wrap" in toolbar.group(0)
+
+    right_sidebar = re.search(r"\.right-sidebar-width\s*\{([^}]*)\}", CHAT, re.DOTALL)
+    assert right_sidebar is not None
+    assert "width: min(320px, 100vw);" in right_sidebar.group(1)
+    assert "min-width: 0;" in right_sidebar.group(1)
+
+    inline_edit = re.search(r"\.inline-edit-textarea\s*\{([^}]*)\}", CHAT, re.DOTALL)
+    assert inline_edit is not None
+    assert "min-width: 0;" in inline_edit.group(1)
+    assert "max-width: 100%;" in inline_edit.group(1)

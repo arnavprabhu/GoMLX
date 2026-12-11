@@ -67,7 +67,7 @@
                             <div class="text-sm font-medium text-neutral-800 min-w-0 break-words leading-snug" x-text="m.id"></div>
                             <button type="button" x-data="{ copied: false }"
                                     @click.stop="copyToClipboard(apiModelName(m.id)); copied = true; setTimeout(() => copied = false, 2000)"
-                                    class="p-1 rounded-md transition-all flex-shrink-0"
+                                    class="min-w-6 min-h-6 inline-flex items-center justify-center p-1 rounded-md transition-all flex-shrink-0"
                                     :class="copied ? 'text-green-500' : 'text-neutral-300 hover:text-neutral-600 hover:bg-neutral-100'"
                                     :title="window.t('status.active_models.copy_model_name_tooltip')"
                                     :aria-label="window.t('status.active_models.copy_model_name_tooltip')">
@@ -132,7 +132,7 @@
                         <span class="text-sm font-medium text-neutral-800" x-text="m.id"></span>
                         <button type="button" x-data="{ copied: false }"
                                 @click.stop="copyToClipboard(apiModelName(m.id)); copied = true; setTimeout(() => copied = false, 2000)"
-                                class="p-1 rounded-md transition-all flex-shrink-0"
+                                class="min-w-6 min-h-6 inline-flex items-center justify-center p-1 rounded-md transition-all flex-shrink-0"
                                 :class="copied ? 'text-green-500' : 'text-neutral-300 hover:text-neutral-600 hover:bg-neutral-100'"
                                 :title="window.t('status.active_models.copy_model_name_tooltip')"
                                 :aria-label="window.t('status.active_models.copy_model_name_tooltip')">
@@ -198,7 +198,7 @@
                              @mouseenter="showTip = true" @mouseleave="showTip = false">
                             <button type="button" @click="unloadModel(m.id)"
                                     :aria-label="window.t('status.active_models.unload')"
-                                    class="p-1 rounded-lg text-neutral-300 hover:text-red-500 hover:bg-red-50 transition-all">
+                                    class="min-w-6 min-h-6 inline-flex items-center justify-center p-1 rounded-lg text-neutral-300 hover:text-red-500 hover:bg-red-50 transition-all">
                                 <i data-lucide="log-out" class="w-3.5 h-3.5"></i>
                             </button>
                             <div x-show="showTip" x-cloak

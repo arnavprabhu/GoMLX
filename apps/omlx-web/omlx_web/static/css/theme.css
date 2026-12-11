@@ -370,3 +370,16 @@ select:not([multiple]):not([size]):not(.select-chevron-custom) {
     outline-offset: 2px;
     scroll-margin-top: calc(var(--dashboard-topbar-height, 5rem) + var(--dashboard-subtabs-height, 0px) + 1rem);
 }
+
+/* Minimum pointer target size helpers (WCAG 2.2 SC 2.5.8 / Technique C42). */
+.target-min {
+    min-width: 24px;
+    min-height: 24px;
+}
+.target-min-icon {
+    min-width: 24px;
+    min-height: 24px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+}
