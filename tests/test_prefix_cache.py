@@ -5320,8 +5320,8 @@ def test_pool_flush_gated_on_allocator_size(tmp_path, monkeypatch):
 
     monkeypatch.setattr(mx, "get_cache_memory", lambda: threshold + 1)
     _restore(cache, total, "over")
-    # Checked after each loaded block and after each rebuilt layer.
-    assert len(cleared) == NUM_BLOCKS + len(TYPES)
+    # Checked after each loaded block and once for the single settled layer chunk.
+    assert len(cleared) == NUM_BLOCKS + 1
     ssd.close()
 
 
@@ -5472,7 +5472,7 @@ def test_bounded_path_inactive(tmp_path, monkeypatch, flush_bytes, min_tokens):
     drops = _spy_drops(monkeypatch)
     settle = MagicMock()
     monkeypatch.setattr(
-        BlockAwarePrefixCache, "_settle_restored_layer", settle, raising=False
+        BlockAwarePrefixCache, "_settle_restored_layers", settle, raising=False
     )
 
     restored, _ = _restore(cache, total, "inactive")
@@ -5483,6 +5483,194 @@ def test_bounded_path_inactive(tmp_path, monkeypatch, flush_bytes, min_tokens):
     assert drops == []
     # Lazy path leaves the KV concat unevaluated, as before the change.
     assert restored[1].keys.shape[2] == total
+    ssd.close()
+
+
+def test_bounded_restore_batches_32_layers_and_splits_by_byte_budget(
+    tmp_path, monkeypatch
+):
+    """32-layer bounded restore batches mx.eval by max layers and byte budget,
+    and matches lazy restore bit-for-bit across KVCache, ArraysCache,
+    RotatingKVCache, and CacheList."""
+    num_layers = 32
+    pattern = ["KVCache", "ArraysCache", "RotatingKVCache", "CacheList"]
+    types = [pattern[i % len(pattern)] for i in range(num_layers)]
+    cache, ssd = _make_cache(tmp_path / "ssd", num_layers=num_layers)
+    total = NUM_BLOCKS * BLOCK_SIZE
+
+    def build_layers(seq_len):
+        base = _cache_data(seq_len)
+        arrays_entry, kv_entry, cache_list_entry = base[0], base[1], base[2]
+        rotating_entry = _rotating_data(seq_len)
+        by_type = {
+            "KVCache": kv_entry,
+            "ArraysCache": arrays_entry,
+            "RotatingKVCache": rotating_entry,
+            "CacheList": cache_list_entry,
+        }
+        return [by_type[t] for t in types]
+
+    snapshots = {
+        BLOCK_SIZE * i: build_layers(BLOCK_SIZE * i) for i in range(1, NUM_BLOCKS + 1)
+    }
+    table = cache.store_cache(
+        "store-32",
+        list(range(total + 2)),
+        build_layers(total + 2),
+        model_cache_config=ModelCacheConfig.from_type_list(
+            types, model_name="test-model"
+        ),
+        boundary_snapshots=snapshots,
+    )
+    assert table is not None and len(table.block_ids) == NUM_BLOCKS
+
+    _set_flush(monkeypatch, 0)
+    lazy, lazy_tokens = _restore(cache, total, "lazy-32")
+
+    real_eval = prefix_cache_module.mx.eval
+    eval_calls: list[int] = []
+
+    def spy_eval(*args, **kwargs):
+        eval_calls.append(
+            len(args[0]) if args and isinstance(args[0], list) else len(args)
+        )
+        return real_eval(*args, **kwargs)
+
+    # High flush budget: splits strictly by _RESTORE_SETTLE_MAX_LAYERS (16) -> 2 calls.
+    _set_flush(monkeypatch, 1024**3)
+    monkeypatch.setattr(prefix_cache_module.mx, "eval", spy_eval)
+    bounded, bounded_tokens = _restore(cache, total, "bounded-32")
+    assert lazy_tokens == bounded_tokens == total
+    assert len(eval_calls) == 2
+    _assert_same(lazy, bounded)
+
+    # Tight byte budget: batch_budget = flush_bytes // 2 forces more chunks than
+    # layer-count batching alone.
+    per_layer_bytes = [
+        sum(a.nbytes for a in _restored_cache_arrays(layer)) for layer in lazy
+    ]
+    tight_budget = max(per_layer_bytes) * 3
+    eval_calls.clear()
+    _set_flush(monkeypatch, tight_budget * 2)
+    bounded_tight, tight_tokens = _restore(cache, total, "bounded-tight")
+    assert tight_tokens == total
+    assert 2 < len(eval_calls) < num_layers
+    _assert_same(lazy, bounded_tight)
+
+    # Oversized single layer (batch_budget = 1 byte): every layer flushes immediately
+    # as a 1-layer chunk.
+    settle_sizes: list[int] = []
+    real_settle = BlockAwarePrefixCache._settle_restored_layers
+
+    def spy_settle(self, all_block_data, layer_indices, arrays, flush_bytes):
+        settle_sizes.append(len(layer_indices))
+        return real_settle(self, all_block_data, layer_indices, arrays, flush_bytes)
+
+    monkeypatch.setattr(BlockAwarePrefixCache, "_settle_restored_layers", spy_settle)
+    eval_calls.clear()
+    _set_flush(monkeypatch, 1)
+    bounded_single, single_tokens = _restore(cache, total, "bounded-single")
+    assert single_tokens == total
+    assert settle_sizes == [1] * num_layers
+    assert len(eval_calls) == num_layers
+    _assert_same(lazy, bounded_single)
+    ssd.close()
+
+
+def test_bounded_restore_chunked_quantized_matches_lazy(tmp_path, monkeypatch):
+    """Chunked bounded restore matches lazy restore bit-for-bit for quantized
+    cache types (Affine4KVCache and TurboQuantKVCache)."""
+    tq_mod = pytest.importorskip("mlx_vlm.turboquant")
+    from omlx.affine4 import Affine4KVCache
+
+    types = ["Affine4KVCache", "TurboQuantKVCache", "KVCache"]
+    cache, ssd = _make_cache(tmp_path / "ssd", num_layers=len(types))
+    total = NUM_BLOCKS * BLOCK_SIZE
+
+    k_full, v_full = _position_kv(total, dim=64)
+    affine = Affine4KVCache()
+    affine.update_and_fetch(k_full, v_full)
+    tq = tq_mod.TurboQuantKVCache(bits=4.0, seed=0)
+    tq.update_and_fetch(k_full, v_full)
+    mx.eval(
+        *_restored_cache_arrays(affine), *_restored_cache_arrays(tq), k_full, v_full
+    )
+
+    cache_data = [
+        {
+            "state": affine.state,
+            "meta_state": affine.meta_state,
+            "class_name": "Affine4KVCache",
+            "cache_type": "Affine4KVCache",
+        },
+        {
+            "state": tq.state,
+            "meta_state": tq.meta_state,
+            "class_name": "TurboQuantKVCache",
+            "cache_type": "TurboQuantKVCache",
+        },
+        {
+            "state": (k_full, v_full),
+            "meta_state": (total,),
+            "class_name": "KVCache",
+            "cache_type": "KVCache",
+        },
+    ]
+    table = cache.store_cache(
+        "store-quant",
+        list(range(total)),
+        cache_data,
+        model_cache_config=ModelCacheConfig.from_type_list(
+            types, model_name="test-model"
+        ),
+    )
+    assert table is not None and len(table.block_ids) == NUM_BLOCKS
+
+    _set_flush(monkeypatch, 0)
+    lazy, lazy_tokens = _restore(cache, total, "lazy-quant")
+
+    eval_calls = 0
+    real_eval = prefix_cache_module.mx.eval
+
+    def spy_eval(*args, **kwargs):
+        nonlocal eval_calls
+        eval_calls += 1
+        return real_eval(*args, **kwargs)
+
+    _set_flush(monkeypatch, 1024**3)
+    monkeypatch.setattr(prefix_cache_module.mx, "eval", spy_eval)
+    bounded, bounded_tokens = _restore(cache, total, "bounded-quant")
+
+    assert lazy_tokens == bounded_tokens == total
+    assert eval_calls == 1
+    _assert_same(lazy, bounded)
+    ssd.close()
+
+
+def test_bounded_restore_mid_loop_none_skips_pending_eval(tmp_path, monkeypatch):
+    """If a layer returns None mid-batch, reconstruct_cache returns None without
+    evaluating pending layers in that batch."""
+    cache, ssd = _make_cache(tmp_path / "ssd")
+    total = _store(cache)
+    _set_flush(monkeypatch, 1024**3)
+
+    real_eval = prefix_cache_module.mx.eval
+    eval_calls = 0
+
+    def spy_eval(*args, **kwargs):
+        nonlocal eval_calls
+        eval_calls += 1
+        return real_eval(*args, **kwargs)
+
+    monkeypatch.setattr(prefix_cache_module.mx, "eval", spy_eval)
+    monkeypatch.setattr(
+        cache, "_reconstruct_cachelist_layer", lambda *args, **kwargs: None
+    )
+
+    table, _ = cache.fetch_cache("mid-none", list(range(total)) + [99])
+    assert table is not None
+    assert cache.reconstruct_cache(table) is None
+    assert eval_calls == 0
     ssd.close()
 
 
