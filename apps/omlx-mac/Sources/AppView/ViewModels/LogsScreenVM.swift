@@ -1,4 +1,37 @@
 import SwiftUI
+import AppKit
+import UniformTypeIdentifiers
+
+@MainActor
+enum DiagnosticBundleExporter {
+    static func defaultFilename(now: Date = Date()) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        return "omlx-diagnostics-\(formatter.string(from: now)).zip"
+    }
+
+    @discardableResult
+    static func export(client: OMLXClient, lines: Int = 2000) async throws -> Bool {
+        let data = try await client.downloadDiagnosticBundle(lines: lines, includeLogs: true)
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.zip]
+        panel.canCreateDirectories = true
+        panel.nameFieldStringValue = defaultFilename()
+        panel.title = String(
+            localized: "diagnostics.export.panel.title",
+            defaultValue: "Export Diagnostic Bundle",
+            comment: "Title of the macOS save panel when saving a redacted diagnostic .zip archive"
+        )
+        let response = await panel.begin()
+        guard response == .OK, let url = panel.url else {
+            return false
+        }
+        try data.write(to: url, options: .atomic)
+        return true
+    }
+}
 
 enum LogViewMode: Sendable {
     case table, raw
@@ -19,6 +52,12 @@ final class LogsScreenVM {
             rebuildRows()
         }
     }
+    var searchQuery: String = "" {
+        didSet {
+            selectedRowID = nil
+            rebuildRows()
+        }
+    }
     var autoScroll = true
     var selectedRowID: Int?
     private(set) var logText: String = ""
@@ -27,6 +66,7 @@ final class LogsScreenVM {
     var availableFiles: [String] = []
     var lastError: String?
     private(set) var isLoading: Bool = false
+    private(set) var isExportingDiagnostics: Bool = false
     private(set) var totalLines: Int = 0
     private(set) var refreshKey: Int = 0
 
@@ -49,13 +89,19 @@ final class LogsScreenVM {
     }
 
     var emptyMessage: String {
-        totalLines > 0
-            ? String(localized: "logs.empty.filtered",
-                     defaultValue: "No lines at this level. Lower the level filter to see more.",
-                     comment: "Empty-state text shown when the level filter hides every log line")
-            : String(localized: "logs.empty",
-                     defaultValue: "No log entries.",
-                     comment: "Empty-state text shown inside the log pane when the server has no log entries")
+        if totalLines > 0 {
+            if !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return String(localized: "logs.empty.search",
+                              defaultValue: "No log entries match your search.",
+                              comment: "Empty-state text shown when the keyword search hides every log line")
+            }
+            return String(localized: "logs.empty.filtered",
+                          defaultValue: "No lines at this level. Lower the level filter to see more.",
+                          comment: "Empty-state text shown when the level filter hides every log line")
+        }
+        return String(localized: "logs.empty",
+                      defaultValue: "No log entries.",
+                      comment: "Empty-state text shown inside the log pane when the server has no log entries")
     }
 
     var fileOptions: [(String, String)] {
@@ -104,6 +150,18 @@ final class LogsScreenVM {
         pb.setString(viewMode == .raw ? rawText : logText, forType: .string)
     }
 
+    func exportDiagnostics() async {
+        guard let client, !isExportingDiagnostics else { return }
+        isExportingDiagnostics = true
+        defer { isExportingDiagnostics = false }
+        do {
+            _ = try await DiagnosticBundleExporter.export(client: client)
+            self.lastError = nil
+        } catch {
+            self.lastError = error.omlxDescription
+        }
+    }
+
     func apply(logs: String, totalLines: Int) {
         logText = logs
         self.totalLines = totalLines
@@ -112,8 +170,8 @@ final class LogsScreenVM {
     }
 
     private func rebuildRows() {
-        rows = LogParser.rows(records, minLevel: minLevel)
-        rawText = LogParser.filter(logText, minLevel: minLevel)
+        rows = LogParser.rows(records, minLevel: minLevel, query: searchQuery)
+        rawText = LogParser.filter(logText, minLevel: minLevel, query: searchQuery)
         if let id = selectedRowID, !rows.contains(where: { $0.id == id }) {
             selectedRowID = nil
         }

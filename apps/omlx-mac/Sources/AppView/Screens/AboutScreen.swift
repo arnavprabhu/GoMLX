@@ -8,7 +8,10 @@ import SwiftUI
 import AppKit
 
 struct AboutScreen: View {
+    @Environment(AppServices.self) private var services
     @Environment(\.omlxTheme) private var theme
+    @State private var isExportingDiagnostics = false
+    @State private var exportError: String?
 
     private var version: String {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"
@@ -19,10 +22,30 @@ struct AboutScreen: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            ErrorBanner(
+                message: exportError,
+                onRetry: nil,
+                onDismiss: { exportError = nil }
+            )
             HeroCard(version: version, build: build)
-            ProjectSection()
+            ProjectSection(
+                isExportingDiagnostics: isExportingDiagnostics,
+                onExportDiagnostics: { Task { await exportDiagnostics() } }
+            )
             LicenseSection()
             CreditsSection()
+        }
+    }
+
+    private func exportDiagnostics() async {
+        guard !isExportingDiagnostics else { return }
+        isExportingDiagnostics = true
+        defer { isExportingDiagnostics = false }
+        do {
+            _ = try await DiagnosticBundleExporter.export(client: services.client)
+            exportError = nil
+        } catch {
+            exportError = error.omlxDescription
         }
     }
 }
@@ -82,6 +105,9 @@ private struct HeroCard: View {
 // MARK: - Project section
 
 private struct ProjectSection: View {
+    let isExportingDiagnostics: Bool
+    let onExportDiagnostics: () -> Void
+
     var body: some View {
         SectionHeader(String(localized: "about.section.project",
                              defaultValue: "Project",
@@ -127,9 +153,65 @@ private struct ProjectSection: View {
                                  comment: "Sublabel under the Report an Issue link on the About screen"),
                 icon: "exclamationmark.bubble",
                 url: DistributionConfig.newIssueURL(),
-                isLast: true
+                isLast: false
+            )
+            ExportDiagnosticsRow(
+                isExporting: isExportingDiagnostics,
+                action: onExportDiagnostics
             )
         }
+    }
+}
+
+private struct ExportDiagnosticsRow: View {
+    let isExporting: Bool
+    let action: () -> Void
+
+    @Environment(\.omlxTheme) private var theme
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                Image(systemName: "archivebox")
+                    .font(.system(size: 14))
+                    .frame(width: 20)
+                    .foregroundStyle(theme.textSecondary)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(String(localized: "about.project.diagnostics.label",
+                                defaultValue: "Export Diagnostics",
+                                comment: "About screen action row label to export a redacted diagnostic .zip bundle"))
+                        .font(.omlxText(DesignTokens.FontSize.body, weight: .medium))
+                        .foregroundStyle(theme.text)
+                    Text(String(localized: "about.project.diagnostics.sub",
+                                defaultValue: "Save a redacted .zip archive with logs and system info to attach to issues",
+                                comment: "Sublabel under the Export Diagnostics action on the About screen"))
+                        .font(.omlxText(DesignTokens.FontSize.subheadline))
+                        .foregroundStyle(theme.textSecondary)
+                        .lineLimit(2)
+                }
+
+                Spacer(minLength: 8)
+
+                if isExporting {
+                    ProgressView()
+                        .controlSize(.small)
+                } else {
+                    Image(systemName: "square.and.arrow.down")
+                        .font(.system(size: 14))
+                        .foregroundStyle(theme.textSecondary)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(isExporting)
+        .background(hovering ? theme.hoverBg : .clear)
+        .onHover { hovering = $0 }
     }
 }
 

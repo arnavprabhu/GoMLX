@@ -512,6 +512,9 @@
             logTotalLines: 0,
             logLastUpdated: '',
             logMinLevel: 'TRACE',
+            logSearch: '',
+            logDownloading: false,
+            logExporting: false,
             _logRefreshTimer: null,
 
             // Models sub-tab state
@@ -7139,16 +7142,36 @@
 
             // Log viewer functions
             filteredLogContent() {
+                if (window.OmlxLogs && window.OmlxLogs.filterRawText) {
+                    return window.OmlxLogs.filterRawText(this.logContent, this.logMinLevel, this.logSearch);
+                }
                 const LEVELS = ['TRACE', 'DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'];
                 const minIdx = LEVELS.indexOf(this.logMinLevel);
-                if (minIdx <= 0) return this.logContent;
+                const needle = (this.logSearch || '').trim().toLowerCase();
+                if (minIdx <= 0 && !needle) return this.logContent;
                 const levelRe = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3} - \S+ - (TRACE|DEBUG|INFO|WARNING|ERROR|CRITICAL) - /;
                 let visible = true;
                 return this.logContent.split('\n').filter(line => {
                     const m = line.match(levelRe);
                     if (m) visible = LEVELS.indexOf(m[1]) >= minIdx;
-                    return visible;
+                    return visible && (!needle || line.toLowerCase().includes(needle));
                 }).join('\n');
+            },
+
+            get logIsFiltered() {
+                return this.logMinLevel !== 'TRACE' || Boolean((this.logSearch || '').trim());
+            },
+
+            get logShownLineCount() {
+                if (!this.logIsFiltered) return Math.min(this.logLines, this.logTotalLines);
+                if (this.logView === 'table') {
+                    return this.logRows.reduce((sum, row) => sum + ((row.lines || 1) * (row.count || 1)), 0);
+                }
+                const text = this.filteredLogContent();
+                if (!text) return 0;
+                const lines = text.split('\n');
+                if (lines.length && lines[lines.length - 1] === '') lines.pop();
+                return lines.length;
             },
 
             get logWindow() {
@@ -7216,9 +7239,98 @@
             },
 
             rebuildLogRows() {
-                this.logRows = window.OmlxLogs.aggregateLogRows(this._logRecords, this.logMinLevel, this.logRows);
+                this.logRows = window.OmlxLogs.aggregateLogRows(
+                    this._logRecords, this.logMinLevel, this.logRows, this.logSearch
+                );
                 if (this.logSelectedKey && !this.logRows.some(row => row.key === this.logSelectedKey)) {
                     this.logSelectedKey = '';
+                }
+            },
+
+            onLogSearchInput() {
+                this.logSelectedKey = '';
+                this.rebuildLogRows();
+                this.$nextTick(() => this.scrollLogToEdge());
+            },
+
+            clearLogSearch() {
+                this.logSearch = '';
+                this.onLogSearchInput();
+            },
+
+            _filenameFromDisposition(header, fallback) {
+                if (!header) return fallback;
+                const match = header.match(/filename="?([^";]+)"?/i);
+                return match && match[1] ? match[1] : fallback;
+            },
+
+            async downloadLog() {
+                if (this.logDownloading) return;
+                this.logDownloading = true;
+                this.logError = '';
+                try {
+                    const params = new URLSearchParams({ redact: 'true' });
+                    if (this.logFile) params.append('file', this.logFile);
+                    const response = await fetch(`/admin/api/logs/download?${params}`);
+                    if (response.status === 401) {
+                        window.location.href = '/admin';
+                        return;
+                    }
+                    if (!response.ok) {
+                        const data = await response.json().catch(() => ({}));
+                        this.logError = data.detail || window.t('js.error.download_log_failed');
+                        return;
+                    }
+                    const blob = await response.blob();
+                    const filename = this._filenameFromDisposition(
+                        response.headers.get('Content-Disposition'),
+                        this.logFile || 'server.log'
+                    );
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = filename;
+                    a.click();
+                    URL.revokeObjectURL(url);
+                } catch (err) {
+                    console.error('Failed to download log:', err);
+                    this.logError = window.t('js.error.download_log_failed');
+                } finally {
+                    this.logDownloading = false;
+                }
+            },
+
+            async exportDiagnostics() {
+                if (this.logExporting) return;
+                this.logExporting = true;
+                this.logError = '';
+                try {
+                    const response = await fetch('/admin/api/diagnostics/bundle');
+                    if (response.status === 401) {
+                        window.location.href = '/admin';
+                        return;
+                    }
+                    if (!response.ok) {
+                        const data = await response.json().catch(() => ({}));
+                        this.logError = data.detail || window.t('js.error.export_diagnostics_failed');
+                        return;
+                    }
+                    const blob = await response.blob();
+                    const filename = this._filenameFromDisposition(
+                        response.headers.get('Content-Disposition'),
+                        'omlx-diagnostics.zip'
+                    );
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = filename;
+                    a.click();
+                    URL.revokeObjectURL(url);
+                } catch (err) {
+                    console.error('Failed to export diagnostics:', err);
+                    this.logError = window.t('js.error.export_diagnostics_failed');
+                } finally {
+                    this.logExporting = false;
                 }
             },
 

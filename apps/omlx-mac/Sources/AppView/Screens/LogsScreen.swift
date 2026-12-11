@@ -20,13 +20,32 @@ struct LogsScreen: View {
                                   defaultValue: "Server Logs",
                                   comment: "Section header above the log tail pane on the Logs screen"),
                           subtitle: vm.subtitle) {
-                Button(String(localized: "common.copy",
-                              defaultValue: "Copy",
-                              comment: "Button label to copy the visible log text to the pasteboard")) {
-                    vm.copyToPasteboard()
+                HStack(spacing: 8) {
+                    Button(String(localized: "common.copy",
+                                  defaultValue: "Copy",
+                                  comment: "Button label to copy the visible log text to the pasteboard")) {
+                        vm.copyToPasteboard()
+                    }
+                    .buttonStyle(.omlx(.normal, size: .small))
+                    .disabled(vm.lines == 0 || vm.logText.isEmpty)
+
+                    Button {
+                        Task { await vm.exportDiagnostics() }
+                    } label: {
+                        Label(
+                            vm.isExportingDiagnostics
+                                ? String(localized: "logs.exporting",
+                                         defaultValue: "Exporting…",
+                                         comment: "Button label while downloading a diagnostic bundle")
+                                : String(localized: "logs.export_diagnostics",
+                                         defaultValue: "Export Diagnostics",
+                                         comment: "Button label to export a redacted diagnostic .zip bundle"),
+                            systemImage: "archivebox"
+                        )
+                    }
+                    .buttonStyle(.omlx(.primary, size: .small))
+                    .disabled(vm.isExportingDiagnostics)
                 }
-                              .buttonStyle(.omlx(.normal, size: .small))
-                              .disabled(vm.lines == 0 || vm.logText.isEmpty)
             }
 
             LogControls(vm: vm)
@@ -133,6 +152,32 @@ private struct LogControls: View {
                     ]
                 )
                 .frame(width: 160)
+            }
+
+            Row(label: String(localized: "logs.row.search.label",
+                              defaultValue: "Search",
+                              comment: "Row label for the keyword search field on the Logs screen")) {
+                HStack(spacing: 6) {
+                    TextInput(
+                        text: $vm.searchQuery,
+                        placeholder: String(localized: "logs.search.placeholder",
+                                            defaultValue: "Filter logs by keyword…",
+                                            comment: "Placeholder text inside the keyword search box on the Logs screen"),
+                        width: .controlWide
+                    )
+                    if !vm.searchQuery.isEmpty {
+                        Button {
+                            vm.searchQuery = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help(String(localized: "logs.search.clear",
+                                     defaultValue: "Clear search",
+                                     comment: "Tooltip for the button that clears the log search field"))
+                    }
+                }
             }
 
             Row(label: String(localized: "logs.row.level.label",
@@ -270,6 +315,7 @@ private struct LogTable: View {
             if vm.autoScroll { position.scrollTo(edge: .bottom) }
         }
         .onChange(of: vm.minLevel) { _, _ in scrollToEdge() }
+        .onChange(of: vm.searchQuery) { _, _ in scrollToEdge() }
     }
 
     private func scrollToEdge() {
@@ -602,7 +648,8 @@ private struct LogRawPane: View {
 
     var body: some View {
         ZStack {
-            LogTextView(text: vm.rawText, followTail: vm.autoScroll, edgeKey: vm.minLevel.rawValue,
+            LogTextView(text: vm.rawText, followTail: vm.autoScroll,
+                        edgeKey: "\(vm.minLevel.rawValue)|\(vm.searchQuery)",
                         fgColor: NSColor(theme.text), bgColor: NSColor(theme.codeBg))
             if vm.rawText.isEmpty && !vm.isLoading {
                 Text(vm.emptyMessage)
