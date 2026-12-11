@@ -5540,12 +5540,17 @@ class PagedSSDCacheManager(CacheManager):
                 )
             }
 
-    def get_stats_for_model(self, model_name: str) -> PagedSSDCacheStats:
-        """Get model-scoped SSD cache statistics.
+    def get_stats_and_tracked_files_for_model(
+        self,
+        model_name: str,
+        *,
+        include_tracked_files: bool = True,
+    ) -> tuple[PagedSSDCacheStats, dict[Path, int]]:
+        """Get model-scoped SSD cache stats and tracked files under one lock.
 
-        The SSD cache directory can be shared across multiple loaded models, so
-        dashboard per-model rows must be filtered by block metadata rather than
-        reusing the global cache totals.
+        Combines ``get_stats_for_model()`` and ``get_tracked_files()`` so
+        dashboard observability acquires ``self._lock`` once per model and
+        scans the in-memory indexes in a single pass.
         """
         normalized_name = model_name.rstrip("/")
         basename = os.path.basename(normalized_name) if normalized_name else ""
@@ -5563,27 +5568,35 @@ class PagedSSDCacheManager(CacheManager):
         with self._lock:
             # Same files as _tracked_ssd_size(): blocks in an older layout and
             # sidecars are never read back but still fill the SSD budget.
-            tracked_entries = [
-                metadata
-                for metadata in (
-                    *self._directory_index.get_all_metadata(),
-                    *self._gdn_sidecar_index.get_all_metadata(),
-                )
-                if _matches(metadata.model_name)
-            ]
-            tracked_size = sum(metadata.file_size for metadata in tracked_entries)
+            tracked_files: dict[Path, int] = {}
+            num_files = 0
+            tracked_size = 0
+            for blk_metadata in self._directory_index.get_all_metadata():
+                if include_tracked_files:
+                    tracked_files[blk_metadata.file_path] = blk_metadata.file_size
+                if _matches(blk_metadata.model_name):
+                    num_files += 1
+                    tracked_size += blk_metadata.file_size
+            for sidecar_metadata in self._gdn_sidecar_index.get_all_metadata():
+                if include_tracked_files:
+                    tracked_files[sidecar_metadata.file_path] = (
+                        sidecar_metadata.file_size
+                    )
+                if _matches(sidecar_metadata.model_name):
+                    num_files += 1
+                    tracked_size += sidecar_metadata.file_size
 
             with self._hot_cache_lock:
-                hot_entries = []
+                hot_entries = 0
                 hot_size = 0
                 for entry in self._hot_cache.values():
                     blk_meta = entry.get("block_metadata")
                     if blk_meta is None or not _matches(blk_meta.model_name):
                         continue
-                    hot_entries.append(entry)
+                    hot_entries += 1
                     hot_size += self._hot_cache_entry_size(entry)
 
-            return PagedSSDCacheStats(
+            stats = PagedSSDCacheStats(
                 hits=self._stats["hits"],
                 misses=self._stats["misses"],
                 evictions=self._stats["evictions"],
@@ -5595,8 +5608,8 @@ class PagedSSDCacheManager(CacheManager):
                 total_size_bytes=tracked_size,
                 max_size_bytes=self._get_effective_max_size(),
                 configured_max_size_bytes=self._max_size,
-                num_files=len(tracked_entries),
-                hot_cache_entries=len(hot_entries),
+                num_files=num_files,
+                hot_cache_entries=hot_entries,
                 hot_cache_size_bytes=hot_size,
                 hot_cache_max_bytes=self._effective_hot_cache_max_bytes(),
                 hot_cache_hits=self._stats["hot_cache_hits"],
@@ -5608,6 +5621,19 @@ class PagedSSDCacheManager(CacheManager):
                 ssd_write_drops=self._stats["ssd_write_drops"],
                 ssd_inline_write_fallbacks=self._stats["ssd_inline_write_fallbacks"],
             )
+            return stats, tracked_files
+
+    def get_stats_for_model(self, model_name: str) -> PagedSSDCacheStats:
+        """Get model-scoped SSD cache statistics.
+
+        The SSD cache directory can be shared across multiple loaded models, so
+        dashboard per-model rows must be filtered by block metadata rather than
+        reusing the global cache totals.
+        """
+        stats, _ = self.get_stats_and_tracked_files_for_model(
+            model_name, include_tracked_files=False
+        )
+        return stats
 
     def get_stats_dict(self) -> dict[str, Any]:
         """

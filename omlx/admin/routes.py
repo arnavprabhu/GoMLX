@@ -6958,6 +6958,72 @@ def _scan_offline_gdn_sidecars(
     return count, total_bytes
 
 
+_DISK_CACHE_SCAN_TTL_SECONDS = 5.0
+_disk_cache_scan_lock = threading.Lock()
+_disk_cache_scan_cache: dict[tuple[Any, ...], tuple[float, tuple[int, int]]] = {}
+_disk_cache_scan_generation = 0
+
+
+def _invalidate_disk_cache_scan_cache() -> None:
+    """Clear cached SSD/Splash disk-walk results after cache mutations."""
+    global _disk_cache_scan_generation
+    with _disk_cache_scan_lock:
+        _disk_cache_scan_cache.clear()
+        _disk_cache_scan_generation += 1
+
+
+def _scan_idle_ssd_cache_dir(cache_dir: Path) -> tuple[int, int]:
+    """Scan idle 16-subdir SSD blocks and GDN sidecars with a 5-second TTL cache."""
+    cache_key: tuple[Any, ...] = ("idle_ssd", str(cache_dir))
+    now = time.monotonic()
+    with _disk_cache_scan_lock:
+        entry = _disk_cache_scan_cache.get(cache_key)
+        if entry is not None and (now - entry[0]) < _DISK_CACHE_SCAN_TTL_SECONDS:
+            return entry[1]
+        generation = _disk_cache_scan_generation
+
+    num_files = 0
+    total_bytes = 0
+    for subdir in "0123456789abcdef":
+        subdir_path = cache_dir / subdir
+        if not subdir_path.exists():
+            continue
+        for f in subdir_path.glob("*.safetensors"):
+            num_files += 1
+            total_bytes += f.stat().st_size
+    sidecar_count, sidecar_bytes = _scan_offline_gdn_sidecars(cache_dir)
+    result = (num_files + sidecar_count, total_bytes + sidecar_bytes)
+
+    with _disk_cache_scan_lock:
+        if _disk_cache_scan_generation == generation:
+            _disk_cache_scan_cache[cache_key] = (time.monotonic(), result)
+    return result
+
+
+def _scan_splash_ssd_cache_cached(
+    splash_dir: Path, exclude: set[Path]
+) -> tuple[int, int]:
+    """Scan Splash SSD cache directory with a 5-second TTL cache."""
+    cache_key: tuple[Any, ...] = (
+        "splash",
+        str(splash_dir),
+        tuple(sorted(str(p) for p in exclude)),
+    )
+    now = time.monotonic()
+    with _disk_cache_scan_lock:
+        entry = _disk_cache_scan_cache.get(cache_key)
+        if entry is not None and (now - entry[0]) < _DISK_CACHE_SCAN_TTL_SECONDS:
+            return entry[1]
+        generation = _disk_cache_scan_generation
+
+    result = scan_splash_ssd_cache(splash_dir, exclude=exclude)
+
+    with _disk_cache_scan_lock:
+        if _disk_cache_scan_generation == generation:
+            _disk_cache_scan_cache[cache_key] = (time.monotonic(), result)
+    return result
+
+
 def _to_stats_dict(value) -> dict:
     if is_dataclass(value):
         return asdict(value)
@@ -7087,19 +7153,55 @@ def _build_runtime_cache_observability(
         scheduler_model_name = getattr(
             getattr(scheduler, "config", None), "model_name", ""
         )
-        if ssd_manager is not None and hasattr(ssd_manager, "get_stats_for_model"):
-            try:
-                scoped_ssd_stats = ssd_manager.get_stats_for_model(
-                    scheduler_model_name or model_id
+        model_tracked_files: dict[Path, int] | None = None
+        if ssd_manager is not None:
+            has_consolidated = callable(
+                getattr(
+                    type(ssd_manager),
+                    "get_stats_and_tracked_files_for_model",
+                    None,
                 )
-                if is_dataclass(scoped_ssd_stats) or isinstance(scoped_ssd_stats, dict):
-                    ssd_stats = _to_stats_dict(scoped_ssd_stats)
-            except Exception as exc:
-                logger.warning(
-                    "Failed to collect model-scoped SSD cache stats for model '%s': %s",
-                    model_id,
-                    exc,
+            ) or (
+                isinstance(getattr(ssd_manager, "__dict__", None), dict)
+                and callable(
+                    ssd_manager.__dict__.get("get_stats_and_tracked_files_for_model")
                 )
+            )
+            if has_consolidated:
+                try:
+                    scoped_ssd_stats, tracked = (
+                        ssd_manager.get_stats_and_tracked_files_for_model(
+                            scheduler_model_name or model_id,
+                            include_tracked_files=not model_filter,
+                        )
+                    )
+                    if is_dataclass(scoped_ssd_stats) or isinstance(
+                        scoped_ssd_stats, dict
+                    ):
+                        ssd_stats = _to_stats_dict(scoped_ssd_stats)
+                    if not model_filter:
+                        model_tracked_files = tracked
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to collect model-scoped SSD cache stats for model '%s': %s",
+                        model_id,
+                        exc,
+                    )
+            elif hasattr(ssd_manager, "get_stats_for_model"):
+                try:
+                    scoped_ssd_stats = ssd_manager.get_stats_for_model(
+                        scheduler_model_name or model_id
+                    )
+                    if is_dataclass(scoped_ssd_stats) or isinstance(
+                        scoped_ssd_stats, dict
+                    ):
+                        ssd_stats = _to_stats_dict(scoped_ssd_stats)
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to collect model-scoped SSD cache stats for model '%s': %s",
+                        model_id,
+                        exc,
+                    )
 
         prefix_stats = _to_stats_dict(runtime_stats.get("prefix_cache"))
 
@@ -7226,7 +7328,10 @@ def _build_runtime_cache_observability(
         if ssd_manager is not None and not model_filter:
             # Managers share one SSD directory and budget, and each also tracks
             # blocks of unloaded models. Count every tracked file once.
-            ssd_files.update(ssd_manager.get_tracked_files())
+            if model_tracked_files is not None:
+                ssd_files.update(model_tracked_files)
+            else:
+                ssd_files.update(ssd_manager.get_tracked_files())
         else:
             payload["total_num_files"] += model_payload["num_files"]
             payload["total_size_bytes"] += model_payload["total_size_bytes"]
@@ -7272,24 +7377,15 @@ def _build_runtime_cache_observability(
     # directory directly so the dashboard still shows real disk usage.
     if payload["total_num_files"] == 0 and cache_dir.exists():
         try:
-            num_files = 0
-            total_bytes = 0
-            for subdir in "0123456789abcdef":
-                subdir_path = cache_dir / subdir
-                if not subdir_path.exists():
-                    continue
-                for f in subdir_path.glob("*.safetensors"):
-                    num_files += 1
-                    total_bytes += f.stat().st_size
-            sidecar_count, sidecar_bytes = _scan_offline_gdn_sidecars(cache_dir)
-            payload["total_num_files"] = num_files + sidecar_count
-            payload["total_size_bytes"] = total_bytes + sidecar_bytes
+            idle_files, idle_bytes = _scan_idle_ssd_cache_dir(cache_dir)
+            payload["total_num_files"] = idle_files
+            payload["total_size_bytes"] = idle_bytes
         except Exception as exc:
             logger.warning("Failed to scan SSD cache directory: %s", exc)
 
     try:
-        files, size = scan_splash_ssd_cache(
-            cache_dir / "splash", exclude=live_splash_dirs
+        files, size = _scan_splash_ssd_cache_cached(
+            cache_dir / "splash", live_splash_dirs
         )
         payload["total_num_files"] += files
         payload["total_size_bytes"] += size
@@ -7924,6 +8020,8 @@ async def clear_ssd_cache(is_admin: bool = Depends(require_admin)):
                 logger.warning("Failed to clean cold peer SSD cache: %s", exc)
                 distributed_failures.append(f"cold cluster peers: {exc}")
 
+    _invalidate_disk_cache_scan_cache()
+
     if distributed_failures:
         raise HTTPException(
             status_code=503,
@@ -8020,6 +8118,8 @@ async def clear_hot_cache(is_admin: bool = Depends(require_admin)):
     else:
         await loop.run_in_executor(get_mlx_executor(), _sync_and_clear_cache)
     bytes_reclaimed = max(0, footprint_before - get_phys_footprint())
+
+    _invalidate_disk_cache_scan_cache()
 
     if distributed_failures:
         raise HTTPException(
