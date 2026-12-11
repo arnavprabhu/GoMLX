@@ -1,3 +1,4 @@
+{% import "components/ui.html" as ui %}
 {# Recommended source of the Model Downloader: GoMLX and oQ builds priced against this Mac. #}
 {% macro badges(item) %}
 <span class="badge"
@@ -13,20 +14,23 @@
 {% macro meters(item) %}
 <div>
     <div class="text-xs text-neutral-500 mb-1.5">{{ t('models.recommend.smarts') }}</div>
-    <div class="flex items-center gap-1">
-        <template x-for="dot in recDots({{ item }}.smarts_level)">
-            <span class="w-2 h-2 rounded-full"
-                  :class="dot === 'full' ? 'bg-neutral-500' : (dot === 'half' ? 'rec-dot-half' : 'bg-neutral-200')"></span>
-        </template>
-    </div>
+    {{ ui.rating_meter(
+        item ~ '.smarts_level',
+        'recDots(' ~ item ~ '.smarts_level)',
+        aria_label=t('models.recommend.smarts'),
+        valuetext_expr="window.t('models.recommend.smarts_meter_value').replace('{value}', " ~ item ~ ".smarts_level).replace('{max}', 5)",
+        allow_half=True
+    ) }}
 </div>
 <div>
     <div class="text-xs text-neutral-500 mb-1.5">{{ t('models.recommend.speed') }} · <span class="text-neutral-900 font-medium" x-text="window.t('models.recommend.speed_level.' + {{ item }}.speed_level)"></span></div>
-    <div class="flex items-center gap-1">
-        <template x-for="dot in recDots({{ item }}.speed_level)">
-            <span class="w-2 h-2 rounded-full" :class="dot === 'full' ? 'bg-neutral-500' : 'bg-neutral-200'"></span>
-        </template>
-    </div>
+    {{ ui.rating_meter(
+        item ~ '.speed_level',
+        'recDots(' ~ item ~ '.speed_level)',
+        aria_label=t('models.recommend.speed'),
+        valuetext_expr="window.t('models.recommend.speed_meter_value').replace('{label}', window.t('models.recommend.speed_level.' + " ~ item ~ ".speed_level)).replace('{value}', " ~ item ~ ".speed_level).replace('{max}', 5)",
+        allow_half=False
+    ) }}
 </div>
 {% endmacro %}
 

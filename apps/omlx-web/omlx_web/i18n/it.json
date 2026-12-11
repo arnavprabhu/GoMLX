@@ -2544,5 +2544,16 @@
   "chat.open_sidebar": "Apri barra laterale",
   "navbar.mobile_menu": "Attiva/disattiva menu di navigazione",
   "settings.model.remove_directory": "Rimuovi directory",
-  "modal.model_settings.remove_kwarg": "Rimuovi parametro"
+  "modal.model_settings.remove_kwarg": "Rimuovi parametro",
+  "navbar.update_badge": "Aggiornamento",
+  "navbar.theme.custom_active": "Attivo",
+  "modal.model_settings.profiles.drift_badge": "Modificato",
+  "status.active_models.state_active": "Attivo",
+  "status.active_models.state_slow": "Lento",
+  "status.active_models.state_stalled": "Bloccato",
+  "models.recommend.smarts_meter_value": "{value} su {max}",
+  "models.recommend.speed_meter_value": "{label}, {value} su {max}",
+  "chat.image_preview_named": "Immagine allegata: {name}",
+  "chat.image_preview_numbered": "Immagine allegata {index}",
+  "usage.hourly_bar_label": "{hour} · {tokens} token"
 }

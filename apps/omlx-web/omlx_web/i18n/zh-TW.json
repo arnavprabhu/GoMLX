@@ -1569,5 +1569,16 @@
   "chat.open_sidebar": "開啟側邊欄",
   "navbar.mobile_menu": "切換導覽選單",
   "settings.model.remove_directory": "移除目錄",
-  "modal.model_settings.remove_kwarg": "移除參數"
+  "modal.model_settings.remove_kwarg": "移除參數",
+  "navbar.update_badge": "有更新",
+  "navbar.theme.custom_active": "已啟用",
+  "modal.model_settings.profiles.drift_badge": "已修改",
+  "status.active_models.state_active": "活躍",
+  "status.active_models.state_slow": "緩慢",
+  "status.active_models.state_stalled": "停滯",
+  "models.recommend.smarts_meter_value": "{value} / {max} 分",
+  "models.recommend.speed_meter_value": "{label}，{value} / {max} 分",
+  "chat.image_preview_named": "已附加圖片：{name}",
+  "chat.image_preview_numbered": "已附加圖片 {index}",
+  "usage.hourly_bar_label": "{hour} · {tokens} 個 Token"
 }

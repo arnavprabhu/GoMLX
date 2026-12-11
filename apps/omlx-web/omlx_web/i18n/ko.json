@@ -1613,5 +1613,16 @@
   "chat.open_sidebar": "사이드바 열기",
   "navbar.mobile_menu": "탐색 메뉴 전환",
   "settings.model.remove_directory": "디렉토리 제거",
-  "modal.model_settings.remove_kwarg": "매개변수 제거"
+  "modal.model_settings.remove_kwarg": "매개변수 제거",
+  "navbar.update_badge": "업데이트",
+  "navbar.theme.custom_active": "활성",
+  "modal.model_settings.profiles.drift_badge": "수정됨",
+  "status.active_models.state_active": "활성",
+  "status.active_models.state_slow": "느림",
+  "status.active_models.state_stalled": "중단됨",
+  "models.recommend.smarts_meter_value": "{max}점 중 {value}점",
+  "models.recommend.speed_meter_value": "{label}, {max}점 중 {value}점",
+  "chat.image_preview_named": "첨부 이미지: {name}",
+  "chat.image_preview_numbered": "첨부 이미지 {index}",
+  "usage.hourly_bar_label": "{hour} · {tokens} 토큰"
 }

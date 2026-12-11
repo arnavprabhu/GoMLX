@@ -1369,5 +1369,16 @@
   "chat.open_sidebar": "サイドバーを開く",
   "navbar.mobile_menu": "ナビゲーションメニューを切り替え",
   "settings.model.remove_directory": "ディレクトリを削除",
-  "modal.model_settings.remove_kwarg": "パラメータを削除"
+  "modal.model_settings.remove_kwarg": "パラメータを削除",
+  "navbar.update_badge": "更新あり",
+  "navbar.theme.custom_active": "有効",
+  "modal.model_settings.profiles.drift_badge": "変更あり",
+  "status.active_models.state_active": "稼働中",
+  "status.active_models.state_slow": "低速",
+  "status.active_models.state_stalled": "停滞",
+  "models.recommend.smarts_meter_value": "{max}中{value}",
+  "models.recommend.speed_meter_value": "{label}、{max}中{value}",
+  "chat.image_preview_named": "添付画像: {name}",
+  "chat.image_preview_numbered": "添付画像 {index}",
+  "usage.hourly_bar_label": "{hour} · {tokens} トークン"
 }
