@@ -8,7 +8,8 @@ import math
 from types import SimpleNamespace
 
 import mlx.core as mx
-from hypothesis import assume, given, strategies as st
+from hypothesis import assume, given
+from hypothesis import strategies as st
 from hypothesis.stateful import Bundle, RuleBasedStateMachine, invariant, rule
 
 from omlx.exceptions import PrefillMemoryExceededError, SchedulerQueueFullError
@@ -30,13 +31,15 @@ from omlx.request import (
 from omlx.scheduler import (
     Scheduler,
     SchedulerConfig,
+    _AdmissionEstimate,
     _PrefillEvictionNeeded,
     _ReasoningAwareStopSequences,
     _StoreCacheGate,
     _ThinkTracker,
+    junction_end,
+    system_prefix_end,
 )
 from omlx.utils.sampling import seed_request_stream
-
 
 # ---------------------------------------------------------------------------
 # Family 1.1: Scheduler Detokenizer, Stop Sequences & Generation Loop
@@ -168,6 +171,107 @@ class StoreCacheGateStateMachine(RuleBasedStateMachine):
 
 
 TestStoreCacheGateStateMachine = StoreCacheGateStateMachine.TestCase
+
+
+@given(
+    current_usage=st.integers(min_value=0, max_value=32 * 1024**3),
+    kv_exact=st.integers(min_value=0, max_value=16 * 1024**3),
+    transient=st.integers(min_value=0, max_value=8 * 1024**3),
+    hot_credit=st.integers(min_value=0, max_value=8 * 1024**3),
+    cap=st.integers(min_value=0, max_value=48 * 1024**3),
+    block_size=st.sampled_from([16, 32, 64]),
+    prefix_len=st.integers(min_value=1, max_value=96),
+    tail_len=st.integers(min_value=2, max_value=40),
+    mismatch_tail=st.integers(min_value=0, max_value=6),
+)
+def test_scheduler_preflight_safety_and_prefix_boundary_invariants(
+    current_usage: int,
+    kv_exact: int,
+    transient: int,
+    hot_credit: int,
+    cap: int,
+    block_size: int,
+    prefix_len: int,
+    tail_len: int,
+    mismatch_tail: int,
+) -> None:
+    est = _AdmissionEstimate(
+        kv_exact=kv_exact,
+        transient=transient,
+        floor_chunk=256,
+        kv_len=prefix_len + tail_len,
+        estimated=current_usage + kv_exact + transient,
+    )
+
+    class _StubScheduler(Scheduler):
+        def __init__(self) -> None:
+            self._memory_static_ceiling_bytes = cap
+            self._memory_abort_limit_bytes = cap
+            self._memory_dynamic_ceiling_bytes = cap
+            self._memory_metal_cap_bytes = cap
+            self._memory_metal_cap_raw_bytes = cap
+            self._memory_guard_tier = "balanced"
+            self._memory_hot_cache_reserved_bytes = hot_credit
+
+        def _prefill_abort_description(self) -> tuple[int, int, float]:
+            return (cap, cap, 0.9)
+
+    stub = _StubScheduler()
+    rejection = Scheduler._preflight_safety_rejection(
+        stub,
+        est=est,
+        current_usage_bytes=current_usage,
+        hot_cache_credit=hot_credit,
+    )
+    predicted_net = current_usage + kv_exact + transient - hot_credit
+    if cap <= 0 or predicted_net <= cap:
+        assert rejection is None
+    else:
+        assert rejection is not None
+        assert rejection.estimated_bytes == current_usage + kv_exact + transient
+        assert rejection.limit_bytes == cap
+        assert "preflight safety guard" in rejection.message
+
+    # Prefix boundary invariants: off-grid, before generation_prompt_start, <=4 trailing mismatch tolerance.
+    prefix_ids = list(range(100, 100 + prefix_len))
+    eff_mismatch = min(mismatch_tail, prefix_len)
+    prompt_ids = (
+        prefix_ids[: prefix_len - eff_mismatch]
+        + [9999 + i for i in range(eff_mismatch)]
+        + [5000 + i for i in range(tail_len)]
+    )
+    req = Request(
+        request_id="prop-prefix",
+        prompt="",
+        sampling_params=SamplingParams(),
+        prompt_token_ids=prompt_ids,
+    )
+    req.system_prefix_ids = prefix_ids
+    req.generation_prompt_start = len(prompt_ids) - 1
+    req.cached_tokens = 0
+    sys_end = system_prefix_end(req, block_size)
+    matched = prefix_len - eff_mismatch
+    if (
+        eff_mismatch > 4
+        or matched == 0
+        or matched % block_size == 0
+        or matched >= len(prompt_ids) - 1
+    ):
+        assert sys_end == 0
+    else:
+        assert sys_end == matched
+        assert 0 < sys_end < len(prompt_ids) - 1
+        assert sys_end % block_size != 0
+
+    j_end = junction_end(req, matched, block_size)
+    if (
+        matched < Scheduler._JUNCTION_MIN_TOKENS
+        or matched % block_size == 0
+        or matched >= len(prompt_ids) - 1
+    ):
+        assert j_end == 0
+    else:
+        assert j_end == matched
 
 
 # ---------------------------------------------------------------------------

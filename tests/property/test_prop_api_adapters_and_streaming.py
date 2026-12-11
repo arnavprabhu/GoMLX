@@ -10,7 +10,8 @@ import math
 import struct
 
 import numpy as np
-from hypothesis import given, strategies as st
+from hypothesis import given
+from hypothesis import strategies as st
 
 from omlx.api.anthropic_models import (
     AnthropicMessage,
@@ -48,8 +49,17 @@ from omlx.api.utils import (
     prepare_system_messages_for_template,
 )
 from omlx.engine.audio_utils import audio_to_wav_bytes, wav_bytes_to_pcm_frames
-from omlx.server import _chat_keepalive_chunk, _completion_keepalive_chunk
-
+from omlx.exceptions import PrefillMemoryExceededError, SchedulerQueueFullError
+from omlx.server import (
+    _chat_keepalive_chunk,
+    _completion_keepalive_chunk,
+    _error_body_for,
+    _is_anthropic_route,
+    _is_api_route,
+    _streaming_error_payload,
+    prefill_memory_exceeded_handler,
+    scheduler_queue_full_handler,
+)
 
 # ---------------------------------------------------------------------------
 # Family 5.1: HTTP Server Lifecycle, Body Limits & Middleware Validation
@@ -101,6 +111,89 @@ def test_body_size_limit_middleware_enforces_cap(limit: int, payload_size: int) 
         assert statuses == [413]
     else:
         assert statuses == [200]
+
+
+@given(
+    path=st.sampled_from(
+        [
+            "/v1/chat/completions",
+            "/v1/completions",
+            "/v1/messages",
+            "/v1/messages/count_tokens",
+            "/v1/models",
+            "/admin/api/models",
+            "/health",
+            "/metrics",
+        ]
+    ),
+    status_code=st.sampled_from([400, 401, 404, 422, 500, 503]),
+    message=st.text(min_size=1, max_size=48),
+    queue_depth=st.integers(min_value=1, max_value=64),
+    est_bytes=st.integers(min_value=1024, max_value=64 * 1024**3),
+    lim_bytes=st.integers(min_value=512, max_value=32 * 1024**3),
+)
+def test_server_http_error_envelopes_and_route_classification(
+    path: str,
+    status_code: int,
+    message: str,
+    queue_depth: int,
+    est_bytes: int,
+    lim_bytes: int,
+) -> None:
+    from fastapi import Request as FastAPIRequest
+
+    req = FastAPIRequest(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": path,
+            "headers": [],
+            "query_string": b"",
+        }
+    )
+    is_api = _is_api_route(req)
+    is_anthropic = _is_anthropic_route(req)
+    assert is_anthropic == path.startswith("/v1/messages")
+    if is_anthropic:
+        assert is_api
+
+    body = _error_body_for(req, message, status_code)
+    if not is_api:
+        assert body == {"detail": message}
+    else:
+        assert "error" in body
+        assert body["error"]["message"] == message
+        if is_anthropic:
+            assert body.get("type") == "error"
+            if status_code >= 500:
+                assert body["error"]["type"] == "api_error"
+
+    q_exc = SchedulerQueueFullError(current_depth=queue_depth, max_depth=queue_depth)
+    q_resp = asyncio.run(scheduler_queue_full_handler(req, q_exc))
+    assert q_resp.status_code == 503
+    assert q_resp.headers.get("retry-after") == "1"
+
+    mem_exc = PrefillMemoryExceededError(
+        message,
+        estimated_bytes=est_bytes,
+        limit_bytes=lim_bytes,
+    )
+    mem_resp = asyncio.run(prefill_memory_exceeded_handler(req, mem_exc))
+    assert mem_resp.status_code == 400
+    mem_body = json.loads(mem_resp.body.decode("utf-8"))
+    if is_api:
+        assert mem_body["error"]["code"] == "prefill_memory_exceeded"
+        assert mem_body["error"]["estimated_bytes"] == est_bytes
+        assert mem_body["error"]["limit_bytes"] == lim_bytes
+    else:
+        assert mem_body["omlx_code"] == "prefill_memory_exceeded"
+        assert mem_body["estimated_bytes"] == est_bytes
+        assert mem_body["limit_bytes"] == lim_bytes
+
+    stream_mem = _streaming_error_payload(mem_exc, "chat")
+    assert stream_mem["error"]["code"] == "prefill_memory_exceeded"
+    stream_generic = _streaming_error_payload(RuntimeError(message), "chat")
+    assert stream_generic == {"error": {"message": message, "type": "server_error"}}
 
 
 # ---------------------------------------------------------------------------
