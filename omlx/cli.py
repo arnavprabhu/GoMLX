@@ -2188,6 +2188,12 @@ Example directory structure:
         default=None,
         help="Optional system prompt",
     )
+    run_parser.add_argument(
+        "--thinking",
+        choices=("auto", "show", "hide", "off"),
+        default="auto",
+        help="Control model reasoning output (default: auto)",
+    )
     _add_connection_args(run_parser)
 
     # Split launch's forwarding separator before argparse. parse_known_args()
