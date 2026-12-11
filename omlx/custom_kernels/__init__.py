@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import copy
 import importlib
+import threading
 
 NATIVE_KERNEL_PACKAGES = (
     "attention",
@@ -126,11 +128,37 @@ def format_kernel_recovery_hint(install_method: str | None = None) -> str:
     )
 
 
+_DEFAULT_NATIVE_KERNEL_STATUS = native_kernel_status
+_DEFAULT_DETECT_INSTALL_METHOD = _detect_install_method
+_NATIVE_KERNEL_HEALTH_LOCK = threading.Lock()
+_NATIVE_KERNEL_HEALTH_CACHE: dict[str | None, dict[str, object]] = {}
+
+
+def clear_native_kernel_health_cache() -> None:
+    """Clear the cached native_kernel_health results (intended for tests)."""
+    with _NATIVE_KERNEL_HEALTH_LOCK:
+        _NATIVE_KERNEL_HEALTH_CACHE.clear()
+
+
 def native_kernel_health(install_method: str | None = None) -> dict[str, object]:
     """Return aggregated native Metal kernel health, affected families, and recovery guidance.
 
+    Results are cached per ``install_method`` for the process lifetime when the
+    default module-probe and install-method helpers are active. Use
+    ``clear_native_kernel_health_cache()`` in tests to force re-probing.
+
     Never raises: any unexpected error during probing is captured cleanly.
     """
+    use_cache = (
+        native_kernel_status is _DEFAULT_NATIVE_KERNEL_STATUS
+        and _detect_install_method is _DEFAULT_DETECT_INSTALL_METHOD
+    )
+    if use_cache:
+        with _NATIVE_KERNEL_HEALTH_LOCK:
+            cached = _NATIVE_KERNEL_HEALTH_CACHE.get(install_method)
+        if cached is not None:
+            return copy.deepcopy(cached)
+
     try:
         packages = native_kernel_status()
     except Exception as exc:  # noqa: BLE001 - health check must never raise
@@ -165,7 +193,7 @@ def native_kernel_health(install_method: str | None = None) -> dict[str, object]
 
     guidance = kernel_recovery_guidance(install_method=install_method)
 
-    return {
+    result: dict[str, object] = {
         "status": overall_status,
         "all_available": all_available,
         "available_count": available_count,
@@ -177,3 +205,7 @@ def native_kernel_health(install_method: str | None = None) -> dict[str, object]
         "recovery_command": guidance["recovery_command"],
         "recovery_steps": guidance["recovery_steps"],
     }
+    if use_cache:
+        with _NATIVE_KERNEL_HEALTH_LOCK:
+            _NATIVE_KERNEL_HEALTH_CACHE[install_method] = copy.deepcopy(result)
+    return result

@@ -491,6 +491,10 @@
             showClearSsdCacheConfirm: false,
             showClearHotCacheConfirm: false,
             _statsRefreshTimer: null,
+            _activityRefreshTimer: null,
+            _statsPollingActive: false,
+            _statsPollInFlight: false,
+            _activityPollInFlight: false,
 
             // Log viewer state
             logContent: '',
@@ -939,7 +943,6 @@
                     if (document.hidden) {
                         this.stopStatsRefresh();
                     } else if (this.mainTab === 'status') {
-                        this.loadStats();
                         this.startStatsRefresh();
                     }
                 });
@@ -947,8 +950,7 @@
 
             async handleMainTabChange(value) {
                 if (value === 'status') {
-                    await this.loadStats();
-                    this.startStatsRefresh();
+                    await this.startStatsRefresh();
                     this.$nextTick(() => this.ensureDashboardGrid());
                 } else {
                     this.stopStatsRefresh();
@@ -5327,6 +5329,7 @@
                         this.statsError = '';
                         this.recordThroughputSample();
                     } else if (response.status === 401) {
+                        this.stopStatsRefresh();
                         window.location.href = '/admin';
                         return;
                     } else {
@@ -5400,18 +5403,93 @@
                 await this._clearCache('/admin/api/hot-cache/clear', 'showClearHotCacheConfirm');
             },
 
+            async loadActivity() {
+                try {
+                    const response = await fetch('/admin/api/activity');
+                    if (response.ok) {
+                        const data = await response.json();
+                        if (data && data.active_models !== undefined) {
+                            this.stats = { ...this.stats, active_models: data.active_models };
+                        }
+                        this.statsStale = false;
+                        this.statsError = '';
+                        this.recordThroughputSample();
+                    } else if (response.status === 401) {
+                        this.stopStatsRefresh();
+                        window.location.href = '/admin';
+                        return;
+                    } else {
+                        this.statsStale = true;
+                        this.statsError = window.t('status.stale_metrics.message');
+                    }
+                } catch (err) {
+                    console.error('Failed to load activity:', err);
+                    this.statsStale = true;
+                    this.statsError = window.t('status.stale_metrics.message');
+                }
+            },
+
+            async _pollStats(includeAlltime = false) {
+                const isHidden = typeof document !== 'undefined' && document.hidden;
+                if (!this._statsPollingActive || isHidden || this._statsPollInFlight) {
+                    return;
+                }
+                if (this._statsRefreshTimer) {
+                    clearTimeout(this._statsRefreshTimer);
+                    this._statsRefreshTimer = null;
+                }
+                this._statsPollInFlight = true;
+                try {
+                    await this.loadStats(includeAlltime);
+                } finally {
+                    this._statsPollInFlight = false;
+                    const stillHidden = typeof document !== 'undefined' && document.hidden;
+                    if (this._statsPollingActive && !stillHidden && !this._statsRefreshTimer) {
+                        this._statsRefreshTimer = setTimeout(() => this._pollStats(false), 4000);
+                    }
+                }
+            },
+
+            async _pollActivity() {
+                const isHidden = typeof document !== 'undefined' && document.hidden;
+                if (!this._statsPollingActive || isHidden || this._activityPollInFlight) {
+                    return;
+                }
+                if (this._activityRefreshTimer) {
+                    clearTimeout(this._activityRefreshTimer);
+                    this._activityRefreshTimer = null;
+                }
+                this._activityPollInFlight = true;
+                try {
+                    await this.loadActivity();
+                } finally {
+                    this._activityPollInFlight = false;
+                    const stillHidden = typeof document !== 'undefined' && document.hidden;
+                    if (this._statsPollingActive && !stillHidden && !this._activityRefreshTimer) {
+                        this._activityRefreshTimer = setTimeout(() => this._pollActivity(), 500);
+                    }
+                }
+            },
+
             startStatsRefresh() {
                 this.stopStatsRefresh();
-                this.loadStats();
-                this._statsRefreshTimer = setInterval(() => {
-                    this.loadStats(false);
-                }, 500);
+                this._statsPollingActive = true;
+                const isHidden = typeof document !== 'undefined' && document.hidden;
+                if (!isHidden) {
+                    this._activityRefreshTimer = setTimeout(() => this._pollActivity(), 500);
+                }
+                return this._pollStats(true);
             },
 
             stopStatsRefresh() {
+                this._statsPollingActive = false;
                 if (this._statsRefreshTimer) {
-                    clearInterval(this._statsRefreshTimer);
+                    clearTimeout(this._statsRefreshTimer);
                     this._statsRefreshTimer = null;
+                }
+                if (this._activityRefreshTimer) {
+                    clearTimeout(this._activityRefreshTimer);
+                    this._activityRefreshTimer = null;
                 }
             },
 
