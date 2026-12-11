@@ -140,7 +140,11 @@ def _flush_pending_tool_calls(
         if pending_reasoning:
             messages[-1]["reasoning_content"] = pending_reasoning
     else:
-        msg: Dict[str, Any] = {"role": "assistant", "tool_calls": list(pending)}
+        msg: dict[str, Any] = {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": list(pending),
+        }
         if pending_reasoning:
             msg["reasoning_content"] = pending_reasoning
         messages.append(msg)

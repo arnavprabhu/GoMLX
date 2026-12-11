@@ -363,6 +363,204 @@ def test_responses_namespace_tools_and_vision_stripping(
         assert any(p.get("type") == "input_image" for p in content if isinstance(p, dict))
 
 
+@given(
+    user_chunks=st.lists(
+        st.text(
+            alphabet="abcdefghijklmnopqrstuvwxyz0123456789 ", min_size=1, max_size=12
+        ).filter(lambda s: s.strip() != ""),
+        min_size=1,
+        max_size=3,
+    ),
+    call_count=st.integers(min_value=1, max_value=3),
+    reverse_outputs=st.booleans(),
+    include_void_assistant=st.booleans(),
+    reasoning_text=st.one_of(
+        st.none(),
+        st.text(alphabet="abcdefghijklmnopqrstuvwxyz ", min_size=1, max_size=16).filter(
+            lambda s: s.strip() != ""
+        ),
+    ),
+    native_reasoning=st.booleans(),
+    is_vlm=st.booleans(),
+    followup_text=st.text(
+        alphabet="abcdefghijklmnopqrstuvwxyz ", min_size=1, max_size=12
+    ).filter(lambda s: s.strip() != ""),
+)
+def test_responses_and_chat_completions_normalization_parity(
+    user_chunks: list[str],
+    call_count: int,
+    reverse_outputs: bool,
+    include_void_assistant: bool,
+    reasoning_text: str | None,
+    native_reasoning: bool,
+    is_vlm: bool,
+    followup_text: str,
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from jinja2 import Environment, StrictUndefined, TemplateError
+
+    from omlx import server
+    from omlx.api.responses_utils import build_response_store_record
+
+    image_uri = "data:image/png;base64,AAAA"
+    call_ids = [f"call_{i}" for i in range(call_count)]
+    output_order = list(reversed(call_ids)) if reverse_outputs else list(call_ids)
+
+    resp_items: list[InputItem] = [
+        InputItem(type="message", role="user", content=chunk) for chunk in user_chunks
+    ]
+    if reasoning_text is not None:
+        resp_items.append(
+            InputItem.model_validate(
+                {
+                    "type": "reasoning",
+                    "summary": [{"type": "summary_text", "text": reasoning_text}],
+                }
+            )
+        )
+    for cid in call_ids:
+        resp_items.append(
+            InputItem(
+                type="function_call",
+                call_id=cid,
+                name=f"fn_{cid}",
+                arguments=json.dumps({"id": cid}),
+            )
+        )
+    for idx, cid in enumerate(output_order):
+        if is_vlm and idx == 0:
+            out_payload: str | list[dict[str, str]] = [
+                {"type": "input_text", "text": f"out_{cid}"},
+                {"type": "input_image", "image_url": image_uri},
+            ]
+        else:
+            out_payload = f"out_{cid}"
+        resp_items.append(
+            InputItem(type="function_call_output", call_id=cid, output=out_payload)
+        )
+    if include_void_assistant:
+        resp_items.append(InputItem(type="message", role="assistant", content=""))
+    resp_items.append(InputItem(type="message", role="user", content=followup_text))
+
+    resp_raw = convert_responses_input_to_messages(
+        resp_items,
+        consolidate_system_messages=False,
+        preserve_images=is_vlm,
+    )
+    record = build_response_store_record(
+        {"id": "resp_prop", "created_at": 1},
+        input_messages=resp_raw,
+        output_messages=[],
+    )
+    for stored_msg in record["input_messages"]:
+        assert "<think>" not in str(stored_msg.get("content", ""))
+
+    engine = SimpleNamespace(
+        tokenizer=SimpleNamespace(has_tool_calling=True),
+        model_type="qwen4_moe" if native_reasoning else "llama",
+        accepts_image_input=is_vlm,
+    )
+
+    with (
+        patch.object(
+            server,
+            "_resolve_native_reasoning",
+            return_value=native_reasoning,
+        ),
+        patch.object(
+            server,
+            "_engine_accepts_images",
+            return_value=is_vlm,
+        ),
+    ):
+        resp_norm, resolved_native = server._normalize_messages_for_engine(
+            resp_raw, engine, "prop-model", None, strip_gpt_oss_reasoning=True
+        )
+        assert resolved_native is native_reasoning
+
+        if not is_vlm:
+            chat_messages: list[Message] = [
+                Message(role="user", content=chunk) for chunk in user_chunks
+            ]
+            chat_messages.append(
+                Message(
+                    role="assistant",
+                    content="",
+                    reasoning_content=reasoning_text,
+                    tool_calls=[
+                        {
+                            "id": cid,
+                            "type": "function",
+                            "function": {
+                                "name": f"fn_{cid}",
+                                "arguments": json.dumps({"id": cid}),
+                            },
+                        }
+                        for cid in call_ids
+                    ],
+                )
+            )
+            for cid in output_order:
+                chat_messages.append(
+                    Message(role="tool", tool_call_id=cid, content=f"out_{cid}")
+                )
+            if include_void_assistant:
+                chat_messages.append(Message(role="assistant", content=""))
+            chat_messages.append(Message(role="user", content=followup_text))
+
+            chat_req = ChatCompletionRequest(model="prop-model", messages=chat_messages)
+            chat_norm = server._extract_chat_messages(
+                chat_req, engine, "prop-model", None
+            )
+            assert resp_norm == chat_norm.messages
+
+    # Strict template & structural invariants
+    def _raise_err(msg: str) -> str:
+        raise TemplateError(msg)
+
+    env = Environment(undefined=StrictUndefined)
+    env.globals["raise_exception"] = _raise_err
+    strict_tpl = env.from_string(
+        "{%- set ns = namespace(prev='') -%}"
+        "{%- for m in messages -%}"
+        "{%- set _c = m['content'] -%}"
+        "{%- if m['role'] == 'user' and ns.prev == 'user' -%}"
+        "{{ raise_exception('consecutive user') }}"
+        "{%- endif -%}"
+        "{{ m['role'] }}:{{ _c }}"
+        "{%- set ns.prev = m['role'] -%}"
+        "{%- endfor -%}"
+    )
+    strict_tpl.render(messages=resp_norm)
+
+    tool_msgs = [m for m in resp_norm if m["role"] == "tool"]
+    assert [m["tool_call_id"] for m in tool_msgs] == call_ids
+
+    assistant_msgs = [m for m in resp_norm if m["role"] == "assistant"]
+    assert len(assistant_msgs) == 1
+    assert isinstance(assistant_msgs[0]["content"], str)
+    if reasoning_text is not None:
+        if native_reasoning:
+            assert assistant_msgs[0]["reasoning_content"] == reasoning_text
+            assert "<think>" not in assistant_msgs[0]["content"]
+        else:
+            assert "reasoning_content" not in assistant_msgs[0]
+            assert (
+                f"<think>\n{reasoning_text}\n</think>" in assistant_msgs[0]["content"]
+            )
+
+    if is_vlm:
+        last_user = resp_norm[-1]
+        assert last_user["role"] == "user"
+        assert isinstance(last_user["content"], list)
+        assert {"type": "image_url", "image_url": {"url": image_uri}} in last_user[
+            "content"
+        ]
+        assert {"type": "text", "text": followup_text} in last_user["content"]
+
+
 # ---------------------------------------------------------------------------
 # Family 5.6: Embeddings, Reranking Scores & Multimodal Content Parts
 # ---------------------------------------------------------------------------

@@ -51,7 +51,7 @@ import os
 import shutil
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
@@ -99,10 +99,10 @@ from .api.anthropic_utils import (
     is_auto_mode_classifier_request,
     map_finish_reason_to_stop_reason,
     request_has_cache_control,
-    truncate_tool_result,
 )
 from .api.anthropic_web_search import maybe_handle_anthropic_web_search
 from .api.body_limit import RequestBodySizeLimitMiddleware
+from .api.decisions_models import DecisionRequest
 from .api.embedding_models import (
     EmbeddingData,
     EmbeddingRequest,
@@ -146,6 +146,7 @@ from .api.openai_models import (
     CompletionTokensDetails,
     DetokenizeRequest,
     DetokenizeResponse,
+    Message,
     ModelInfo,
     PromptTokensDetails,
     TokenizeChatRequest,
@@ -184,20 +185,22 @@ from .api.responses_utils import (
     normalize_response_output_to_messages,
     split_namespace_tool_name,
 )
-from .api.decisions_models import DecisionRequest
+from .api.stream_lifecycle import ResponsesStreamState as _ResponsesStreamState
 from .api.stream_lifecycle import (
-    ResponsesStreamState as _ResponsesStreamState,
     StreamProtocol,
-    aclose_async_iterator as _aclose_async_iterator,
     format_json_error_body,
     format_sse_error_frames,
-    openai_error_body as _openai_error_body,
-    prefill_memory_error_body as _prefill_memory_openai_error_body,
-    prefill_memory_error_detail as _prefill_memory_error_detail,
-    release_after_stream as _release_after_stream,
     resolve_stream_protocol,
-    status_to_openai_error_type as _status_to_error_type,
 )
+from .api.stream_lifecycle import aclose_async_iterator as _aclose_async_iterator
+from .api.stream_lifecycle import openai_error_body as _openai_error_body
+from .api.stream_lifecycle import (
+    prefill_memory_error_body as _prefill_memory_openai_error_body,
+)
+from .api.stream_lifecycle import (
+    prefill_memory_error_detail as _prefill_memory_error_detail,
+)
+from .api.stream_lifecycle import release_after_stream as _release_after_stream
 from .api.systemone_models import SystemOneRequest
 from .api.thinking import (
     ThinkingParser,
@@ -207,8 +210,8 @@ from .api.thinking import (
 )
 from .api.tool_calling import (
     ToolCallExtraction,
-    ToolCallStreamSegment,
     ToolCallStreamFilter,
+    ToolCallStreamSegment,
     build_json_system_prompt,
     convert_tools_for_template,
     enrich_tool_params_for_gemma4,
@@ -219,6 +222,7 @@ from .api.tool_calling import (
     sanitize_tool_call_markup,
 )
 from .api.utils import (
+    cache_reasoning_output,
     clean_special_tokens,
     detect_and_strip_partial,
     extract_multimodal_content,
@@ -227,7 +231,6 @@ from .api.utils import (
     has_nonleading_system_message,
     merge_reasoning_effort_chat_template_kwargs,
     prepare_system_messages_for_template,
-    cache_reasoning_output,
     uses_native_reasoning_content,
 )
 from .engine_pool import (
@@ -5033,9 +5036,9 @@ def _record_stream_generation_metrics(
 
 def _apply_message_extractor(
     engine: BaseEngine,
-    messages: list,
+    messages: Sequence[Any],
     max_tool_result_tokens: int | None,
-) -> list | None:
+) -> list[dict[str, Any]] | None:
     extractor = getattr(engine, "message_extractor", None)
     if extractor is None:
         return None
@@ -5699,25 +5702,33 @@ def _resolve_native_reasoning(
     )
 
 
-def _extract_chat_messages(
-    request: ChatCompletionRequest,
+def _normalize_messages_for_engine(
+    raw_messages: Sequence[Message | dict[str, Any]],
     engine: BaseEngine,
     resolved_model: str | None,
     max_tool_result_tokens: int | None,
-) -> _ChatTemplateMessages:
-    """Convert request messages into the dicts the engine chat template takes."""
-    # Extract messages - different engines need different content handling.
-    # Templates that expose message.reasoning_content natively (Qwen 3.6+)
-    # get reasoning as a separate field; others fall back to <think> inlined
-    # in content.
+    *,
+    strip_gpt_oss_reasoning: bool = False,
+) -> tuple[list[dict[str, Any]], bool]:
     native_reasoning = _resolve_native_reasoning(resolved_model, engine)
-    extracted = _apply_message_extractor(engine, request.messages, max_tool_result_tokens)
+    extracted = _apply_message_extractor(engine, raw_messages, max_tool_result_tokens)
     if extracted is not None:
-        messages = extracted
-    elif _engine_accepts_images(engine):
-        # VLM: preserve image_url content parts
+        return extracted, native_reasoning
+    normalized_input: Sequence[Message | dict[str, Any]] = raw_messages
+    if strip_gpt_oss_reasoning and getattr(engine, "model_type", None) == "gpt_oss":
+        # Same history shape as extract_harmony_messages. The Harmony template
+        # can reject reasoning_content, which transformers renders as thinking.
+        normalized_input = [
+            (
+                {k: v for k, v in msg.items() if k != "reasoning_content"}
+                if isinstance(msg, dict)
+                else msg
+            )
+            for msg in raw_messages
+        ]
+    if _engine_accepts_images(engine):
         messages = extract_multimodal_content(
-            request.messages,
+            normalized_input,
             max_tool_result_tokens,
             engine.tokenizer,
             native_reasoning_content=native_reasoning,
@@ -5725,12 +5736,28 @@ def _extract_chat_messages(
         )
     else:
         messages = extract_text_content(
-            request.messages,
+            normalized_input,
             max_tool_result_tokens,
             engine.tokenizer,
             native_reasoning_content=native_reasoning,
             consolidate_system_messages=False,
         )
+    return messages, native_reasoning
+
+
+def _extract_chat_messages(
+    request: ChatCompletionRequest,
+    engine: BaseEngine,
+    resolved_model: str | None,
+    max_tool_result_tokens: int | None,
+) -> _ChatTemplateMessages:
+    """Convert request messages into the dicts the engine chat template takes."""
+    messages, native_reasoning = _normalize_messages_for_engine(
+        request.messages,
+        engine,
+        resolved_model,
+        max_tool_result_tokens,
+    )
 
     # Detect and strip partial mode at the API boundary — exactly once,
     # before any chat template application.  The boolean result is forwarded
@@ -8829,25 +8856,13 @@ async def create_response(
 
         ms = get_model_settings_for_request(request.model)
         max_tool_result_tokens = ms.max_tool_result_tokens if ms else None
-        extracted = _apply_message_extractor(engine, messages, max_tool_result_tokens)
-        if extracted is not None:
-            messages = extracted
-        else:
-            if engine.model_type == "gpt_oss":
-                # Same history shape as extract_harmony_messages. The Harmony template
-                # can reject reasoning_content, which transformers renders as thinking.
-                for msg in messages:
-                    msg.pop("reasoning_content", None)
-            if max_tool_result_tokens and engine.tokenizer:
-                for msg in messages:
-                    if (
-                        msg.get("role") == "tool"
-                        and isinstance(msg.get("content"), str)
-                        and msg["content"]
-                    ):
-                        msg["content"] = truncate_tool_result(
-                            msg["content"], max_tool_result_tokens, engine.tokenizer
-                        )
+        messages, _ = _normalize_messages_for_engine(
+            messages,
+            engine,
+            resolved_model,
+            max_tool_result_tokens,
+            strip_gpt_oss_reasoning=True,
+        )
 
         if (
             getattr(engine, "is_diffusion_model", False)
