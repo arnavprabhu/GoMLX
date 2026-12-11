@@ -9,7 +9,7 @@ GRAMMAR_DEPS = $(shell $(PYTHON) -c "import tomllib; \
 	reqs = tomllib.load(open('pyproject.toml', 'rb'))['project']['optional-dependencies']['grammar']; \
 	print(' '.join(repr(r) for r in reqs))")
 
-.PHONY: install install-no-kernels mcp dev dev-no-kernels hooks pre-commit kernels clean-kernels lint format-check typecheck web app check-guardrails
+.PHONY: install install-no-kernels mcp dev dev-no-kernels hooks pre-commit kernels clean-kernels lint format-check typecheck web test-web app check-guardrails
 
 # Editable install of the server and the web UI, then the native custom kernels.
 install: install-no-kernels
@@ -70,6 +70,10 @@ typecheck:
 # Rebuild the web UI CSS and normalize its translation files.
 web:
 	cd apps/omlx-web && $(PYTHON) build_css.py && $(PYTHON) normalize_i18n.py
+
+# Run web UI JavaScript tests with Node.
+test-web:
+	cd apps/omlx-web/tests && node --test
 
 # Build a runnable macOS app bundle with freshly compiled native custom kernels.
 app:
