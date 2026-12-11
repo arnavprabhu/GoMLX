@@ -469,3 +469,65 @@ def test_generation_metrics_decode_speed_denominator_invariants(
     assert math.isclose(tps, completion_tokens / expected_denom, rel_tol=1e-9, abs_tol=1e-9)
     if not is_diffusion:
         assert tps > completion_tokens / total_dur
+
+
+@given(
+    vocab_size=st.integers(min_value=8, max_value=64),
+    entries=st.dictionaries(
+        keys=st.integers(min_value=0, max_value=7),
+        values=st.floats(
+            min_value=-100.0,
+            max_value=100.0,
+            allow_nan=False,
+            allow_infinity=False,
+        ),
+        min_size=1,
+        max_size=8,
+    ),
+    out_of_range_bias=st.one_of(
+        st.floats(
+            min_value=100.01, max_value=500.0, allow_nan=False, allow_infinity=False
+        ),
+        st.floats(
+            min_value=-500.0, max_value=-100.01, allow_nan=False, allow_infinity=False
+        ),
+    ),
+)
+def test_prop_logit_bias_validation_and_ban_semantics(
+    vocab_size: int,
+    entries: dict[int, float],
+    out_of_range_bias: float,
+) -> None:
+    """Property: _parse_logit_bias validates bounds and make_logit_bias_processor bans <= -100."""
+    from types import SimpleNamespace
+
+    import mlx.core as mx
+    import pytest
+
+    from omlx.exceptions import InvalidRequestError
+    from omlx.server import _parse_logit_bias
+    from omlx.utils.sampling import make_logit_bias_processor
+
+    engine = SimpleNamespace(
+        _model=SimpleNamespace(config=SimpleNamespace(vocab_size=vocab_size))
+    )
+    raw = {str(tid): val for tid, val in entries.items()}
+    parsed = _parse_logit_bias(SimpleNamespace(logit_bias=raw), engine)
+    assert parsed == {"logit_bias": {tid: float(val) for tid, val in entries.items()}}
+
+    proc = make_logit_bias_processor(parsed["logit_bias"])
+    logits = mx.zeros((1, vocab_size), dtype=mx.float32)
+    out = proc(mx.array([0]), logits)
+    mx.eval(out)
+    assert out.dtype == mx.float32
+    vals = out[0].tolist()
+    for tid, val in entries.items():
+        if val <= -100.0:
+            assert vals[tid] == -float("inf")
+        else:
+            assert math.isclose(vals[tid], float(val), rel_tol=1e-5, abs_tol=1e-5)
+
+    for bad in ({"-1": 1.0}, {str(vocab_size): 1.0}, {"0": out_of_range_bias}):
+        with pytest.raises(InvalidRequestError) as exc_info:
+            _parse_logit_bias(SimpleNamespace(logit_bias=bad), engine)
+        assert exc_info.value.field == "logit_bias"

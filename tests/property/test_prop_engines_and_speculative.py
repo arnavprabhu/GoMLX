@@ -978,3 +978,57 @@ def test_tts_cfg_scale_validation_and_build_generate_kwargs_gating(
         assert gen_kwargs["cfg_scale"] == cfg_scale
     else:
         assert "cfg_scale" not in gen_kwargs
+
+
+@given(
+    layers=st.integers(min_value=1, max_value=64),
+    kv_heads=st.integers(min_value=1, max_value=16),
+    head_dim=st.sampled_from([64, 128, 256]),
+    family=st.sampled_from(["Qwen4-35B-A3B", "Qwen3.8-27B", "Flint", "Inkling-2-Mini"]),
+    major=st.integers(min_value=1, max_value=2),
+    minor=st.integers(min_value=3, max_value=10),
+    patch_v=st.integers(min_value=0, max_value=9),
+)
+def test_prop_splash_nvfp4_kv_bytes_ordering_and_gating(
+    layers: int,
+    kv_heads: int,
+    head_dim: int,
+    family: str,
+    major: int,
+    minor: int,
+    patch_v: int,
+) -> None:
+    """Property: nvfp4 KV bytes < int8 < bf16 and nvfp4 gating requires Qwen4 + Splash >= 1.8.0."""
+    from pathlib import Path
+
+    from omlx.engine.splash import SplashBinary, SplashTarget, _kv_bytes_per_token
+
+    text = {
+        "num_hidden_layers": layers,
+        "num_key_value_heads": kv_heads,
+        "head_dim": head_dim,
+    }
+    values = layers * 2 * kv_heads * head_dim
+    nvfp4 = _kv_bytes_per_token(text, "nvfp4")
+    int8 = _kv_bytes_per_token(text, "int8")
+    bf16 = _kv_bytes_per_token(text, "bf16")
+    assert nvfp4 == values // 2 + values // 16
+    assert int8 == values + values // 64
+    assert bf16 == values * 2
+    assert 0 < nvfp4 < int8 < bf16
+
+    target = SplashTarget(
+        SplashBinary(
+            Path("/opt/homebrew/bin/splash"), f"{major}.{minor}.{patch_v}", True
+        ),
+        family,
+        Path("/tmp/draft"),
+    )
+    expected = (
+        "nvfp4"
+        if family == "Qwen4-35B-A3B" and (major, minor, patch_v) >= (1, 8, 0)
+        else "int8"
+    )
+    assert target.kv_format_for("nvfp4") == expected
+    assert target.kv_format_for("int8") == "int8"
+    assert target.kv_format_for("bf16") == "bf16"

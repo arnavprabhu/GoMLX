@@ -293,6 +293,7 @@
                                         {% endfor %}
                                     </select>
                                 {% endcall %}
+                                {{ ui.setting_switch('settings.server.save_logs', 'globalSettings.logging.save_to_disk', 'settings.server.save_logs_hint', badge_key='settings.global.restart_badge', extra_cls='shrink-0') }}
                             </div>
                         </div>
 
@@ -1012,6 +1013,7 @@
                                             class="w-full sm:w-64 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
                                         <option value="int8">int8</option>
                                         <option value="bf16">bf16</option>
+                                        <option value="nvfp4">nvfp4</option>
                                     </select>
                                 {% endcall %}
                                 {% call(input_id, label_id) ui.setting_row('settings.integrations.splash.activations', 'settings.integrations.splash.activations_hint') %}
@@ -1078,7 +1080,7 @@
                                                 <span class="text-neutral-500 shrink-0"
                                                       x-text="formatSizeBytes(m.memory_bytes) + ' / ' + formatSizeBytes(m.memory_budget_bytes)"></span>
                                             </div>
-                                            <p class="text-neutral-400 font-mono break-all mt-0.5" x-text="m.log_path"></p>
+                                            <p x-show="m.log_path" class="text-neutral-400 font-mono break-all mt-0.5" x-text="m.log_path"></p>
                                         </div>
                                     </template>
                                 </div>

@@ -47,6 +47,7 @@ import importlib.util
 import inspect
 import json
 import logging
+import math
 import os
 import shutil
 import time
@@ -2089,6 +2090,57 @@ def _no_repeat_ngram_kwargs(request) -> dict[str, int]:
         return {}
     window = getattr(request, "ngram_window", None) or 0
     return {"no_repeat_ngram_size": size, "ngram_window": window}
+
+
+_MAX_LOGIT_BIAS_ENTRIES = 300
+
+
+def _parse_logit_bias(
+    request: object, engine: BaseEngine
+) -> dict[str, dict[int, float]]:
+    raw = getattr(request, "logit_bias", None)
+    if not raw:
+        return {}
+    if not isinstance(raw, dict):
+        raise InvalidRequestError(
+            "logit_bias must be a JSON object mapping token ids to biases.",
+            field="logit_bias",
+        )
+    if len(raw) > _MAX_LOGIT_BIAS_ENTRIES:
+        raise InvalidRequestError(
+            f"logit_bias names {len(raw)} tokens; at most {_MAX_LOGIT_BIAS_ENTRIES} are allowed.",
+            field="logit_bias",
+        )
+    from .utils.tokenizer import resolve_vocab_size
+
+    vocab_size = resolve_vocab_size(
+        getattr(engine, "_vlm_model", None) or getattr(engine, "_model", None)
+    )
+    bias: dict[int, float] = {}
+    for key, value in raw.items():
+        if not (isinstance(key, str) and key.isascii() and key.isdigit()):
+            raise InvalidRequestError(
+                f"logit_bias key {key!r} is not a non-negative integer token id.",
+                field="logit_bias",
+            )
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or not -100.0 <= float(value) <= 100.0
+        ):
+            raise InvalidRequestError(
+                f"logit_bias value for token {key!r} must be between -100 and 100.",
+                field="logit_bias",
+            )
+        token_id = int(key)
+        if vocab_size is not None and token_id >= vocab_size:
+            raise InvalidRequestError(
+                f"logit_bias token id {token_id} is out of range for vocabulary size {vocab_size}.",
+                field="logit_bias",
+            )
+        bias[token_id] = float(value)
+    return {"logit_bias": bias}
 
 
 def _ignore_eos_kwargs(request) -> dict[str, bool]:
@@ -4411,7 +4463,8 @@ async def create_systemone(
 
     TypeSafe System One compatible endpoint. Every answer carries a
     probability for each option of a ``noul`` (yes/no), ``choice`` or
-    ``score`` question.
+    ``score`` question. With d1, a ``text`` question returns an extracted
+    span and a probability that the value was found.
 
     Example request:
     ```json
@@ -4430,10 +4483,13 @@ async def create_systemone(
     # Tokenize and preprocess images before the keepalive response starts, so
     # request errors keep their real status codes.
     # The lease keeps the model loaded from encode() to the response.
+    reads_text = any(question.type == "text" for question in request.questions.values())
     lease = _LLMEngineLease()
     try:
         if _is_decision_model(request.model):
             engine = await get_decision_engine(request.model, lease)
+            if reads_text and engine.kind != "d1":
+                raise HTTPException(400, detail="Text questions require a d1 model.")
             try:
                 plan = await engine.encode(
                     request.model_dump(), truncate=request.truncate
@@ -4454,6 +4510,8 @@ async def create_systemone(
                 )
 
         else:
+            if reads_text:
+                raise HTTPException(400, detail="Text questions require a d1 model.")
             try:
                 decision_request = _lazy_import("decisions_request")(request)
             except _lazy_import("DecisionsRequestError") as e:
@@ -4712,6 +4770,7 @@ def _build_sampling_generation_kwargs(
         gen_kwargs["repetition_context_size"] = repetition_context_size
     gen_kwargs.update(_no_repeat_ngram_kwargs(request))
     gen_kwargs.update(_ignore_eos_kwargs(request))
+    gen_kwargs.update(_parse_logit_bias(request, engine))
     if http_request is not None:
         gen_kwargs.update(_cache_store_kwargs(http_request))
     elif skip_cache_store:
@@ -5512,8 +5571,25 @@ async def create_completion(
             await engine.preflight_completion(prompt, request_id=upstream_request_id)
         await _raise_if_llm_lease_abort_requested(lease)
         inference_request_id = str(uuid.uuid4())
+        _reject_diffusion_structured_outputs(engine, guided_grammar=request.grammar)
+        compiled_grammar = _compile_grammar_for_request(
+            engine,
+            structured_outputs=_normalize_structured_outputs(None, request.grammar),
+        )
 
         if request.stream:
+            gen_kwargs, _temperature, _top_p, max_tokens = (
+                _build_sampling_generation_kwargs(
+                    request,
+                    engine,
+                    resolved_model,
+                    http_request=http_request,
+                    req_max_tokens=request.max_tokens,
+                )
+            )
+            _apply_compiled_grammar_kwargs(
+                gen_kwargs, compiled_grammar, None, max_tokens
+            )
             response_id = f"cmpl-{uuid.uuid4().hex[:8]}"
             keepalive = _resolve_keepalive("openai_completion")
             if keepalive == _KEEPALIVE_COMPLETION_CHUNK:
@@ -5529,6 +5605,8 @@ async def create_completion(
                     response_id=response_id,
                     inference_request_id=inference_request_id,
                     skip_cache_store=bool(_cache_store_kwargs(http_request)),
+                    compiled_grammar=compiled_grammar,
+                    gen_kwargs=gen_kwargs,
                 ),
                 http_request,
                 engine,
@@ -5547,12 +5625,15 @@ async def create_completion(
             total_prompt_tokens = 0
             total_cached_tokens = 0
 
-            gen_kwargs, _, _, _ = _build_sampling_generation_kwargs(
+            gen_kwargs, _, _, max_tokens = _build_sampling_generation_kwargs(
                 request,
                 engine,
                 resolved_model,
                 http_request=http_request,
                 req_max_tokens=request.max_tokens,
+            )
+            _apply_compiled_grammar_kwargs(
+                gen_kwargs, compiled_grammar, None, max_tokens
             )
             thinking_budget = _resolve_thinking_budget(request, request.model)
             if thinking_budget is not None:
@@ -6740,6 +6821,8 @@ async def stream_completion(
     response_id: str | None = None,
     inference_request_id: str | None = None,
     skip_cache_store: bool = False,
+    compiled_grammar: object | None = None,
+    gen_kwargs: dict[str, object] | None = None,
 ) -> AsyncIterator[str]:
     """Stream completion response."""
     response_id = response_id or f"cmpl-{uuid.uuid4().hex[:8]}"
@@ -6754,13 +6837,15 @@ async def stream_completion(
         getattr(engine, "tokenizer", None), prompt, prompt_token_ids=prompt_token_ids
     )
 
-    gen_kwargs, _, _, _ = _build_sampling_generation_kwargs(
-        request,
-        engine,
-        resolved_model,
-        req_max_tokens=request.max_tokens,
-        skip_cache_store=skip_cache_store,
-    )
+    if gen_kwargs is None:
+        gen_kwargs, _, _, max_tokens = _build_sampling_generation_kwargs(
+            request,
+            engine,
+            resolved_model,
+            req_max_tokens=request.max_tokens,
+            skip_cache_store=skip_cache_store,
+        )
+        _apply_compiled_grammar_kwargs(gen_kwargs, compiled_grammar, None, max_tokens)
     thinking_budget = _resolve_thinking_budget(request, request.model)
     if thinking_budget is not None:
         gen_kwargs["thinking_budget"] = thinking_budget

@@ -2326,12 +2326,14 @@ class EnginePool:
             return wanted
 
         def estimate(context: int | None) -> int:
-            return _lazy_import('splash_memory_estimate')(
-                entry.model_path,
-                target.draft_path,
-                context,
-                settings.splash_kv_format,
-                target.binary.version,
+            return int(
+                _lazy_import("splash_memory_estimate")(
+                    entry.model_path,
+                    target.draft_path,
+                    context,
+                    target.kv_format_for(settings.splash_kv_format),
+                    target.binary.version,
+                )
             )
 
         context = self._splash_sizing_context(entry, model_settings, target)
@@ -2525,11 +2527,12 @@ class EnginePool:
         if requested_context:
             requested_context = min(requested_context, target.max_context)
         budget = self._splash_memory_budget(entry, model_settings, target)
-        if requested_context and budget < _lazy_import('splash_memory_estimate')(
+        kv_format = target.kv_format_for(integrations.splash_kv_format)
+        if requested_context and budget < _lazy_import("splash_memory_estimate")(
             entry.model_path,
             target.draft_path,
             requested_context,
-            integrations.splash_kv_format,
+            kv_format,
             target.binary.version,
         ):
             # The budget cannot hold the explicit limit (the room under the
@@ -2553,16 +2556,20 @@ class EnginePool:
                 entry.model_id,
                 target.native_context,
             )
-        return _lazy_import('SplashEngine')(
+        return _lazy_import("SplashEngine")(
             model_name=entry.model_path,
             model_id=entry.model_id,
             target=target,
             hub_dir=settings.base_path / "splash" / "hub",
-            log_dir=settings.logging.get_log_dir(settings.base_path) / "splash",
-            options=_lazy_import('SplashOptions')(
+            log_dir=(
+                settings.logging.get_log_dir(settings.base_path) / "splash"
+                if settings.logging.save_to_disk
+                else None
+            ),
+            options=_lazy_import("SplashOptions")(
                 max_context=requested_context,
                 max_memory_bytes=budget,
-                kv_format=integrations.splash_kv_format,
+                kv_format=kv_format,
                 activations=integrations.splash_activations,
                 ane_prefill=integrations.splash_ane_prefill,
                 cache_disk_bytes=cache_disk_bytes,

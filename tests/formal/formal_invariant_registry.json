@@ -2,10 +2,10 @@
   "metadata": {
     "schema_version": 1,
     "total_runtime_invariants": 39,
-    "total_math_api_invariants": 46,
+    "total_math_api_invariants": 48,
     "total_quantization_invariants": 29,
-    "total_api_invariants": 17,
-    "total_invariants": 85
+    "total_api_invariants": 19,
+    "total_invariants": 87
   },
   "invariants": {
     "INV-SCH-01": {
@@ -602,6 +602,20 @@
       "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_a17_reasoning_effort_harmony_normalization",
       "live_test_node": null,
       "production_target": "omlx/api/openai_models.py"
+    },
+    "INV-A18": {
+      "category": "api",
+      "subsystem": "splash",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_a18_splash_nvfp4_kv_byte_sizing",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_a18_splash_nvfp4_kv_bytes_and_gating",
+      "production_target": "omlx/engine/splash.py"
+    },
+    "INV-A19": {
+      "category": "api",
+      "subsystem": "api",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_a19_logit_bias_validation_bounds",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_a19_logit_bias_bounds_and_ban",
+      "production_target": "omlx/server.py"
     }
   }
 }

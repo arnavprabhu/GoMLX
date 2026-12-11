@@ -819,3 +819,30 @@ def test_benchmark_run_releases_drafter_objects_before_unload(
     assert retained_during_unload == [False]
     features_event = next(e for e in run.events if e["type"] == "features")
     assert features_event["drafter"] == draft_name
+
+
+@given(
+    log_dir=st.one_of(st.none(), st.text(min_size=1, max_size=32)),
+    retention_days=st.integers(min_value=1, max_value=365),
+    save_to_disk=st.booleans(),
+)
+def test_prop_logging_settings_save_to_disk_roundtrip(
+    log_dir: str | None,
+    retention_days: int,
+    save_to_disk: bool,
+) -> None:
+    """Property: LoggingSettings.to_dict / from_dict preserves save_to_disk and defaults to True."""
+    from omlx.settings import LoggingSettings
+
+    original = LoggingSettings(
+        log_dir=log_dir,
+        retention_days=retention_days,
+        save_to_disk=save_to_disk,
+    )
+    restored = LoggingSettings.from_dict(original.to_dict())
+    assert restored == original
+
+    defaulted = LoggingSettings.from_dict(
+        {"log_dir": log_dir, "retention_days": retention_days}
+    )
+    assert defaulted.save_to_disk is True
