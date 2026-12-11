@@ -216,20 +216,20 @@ class TestSkipAdminAuth:
         finally:
             admin_auth._get_global_settings = original
 
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "/admin/api/models/nonexistent/load",
+            "/admin/api/models/nonexistent/import-mtplx",
+        ],
+    )
+    def test_load_auth_bypass_is_restricted_to_loopback(self, monkeypatch, path):
+        from fastapi.testclient import TestClient
 
-    def test_load_auth_bypass_is_restricted_to_loopback(self):
         gs = self._mock_gs(skip=True, host="0.0.0.0")
-        original = _patch_getter(gs)
-        try:
-            mock_request = MagicMock()
-            mock_request.cookies.get.return_value = None
-            mock_request.headers.get.return_value = ""
-            with pytest.raises(HTTPException) as exc_info:
-                asyncio.run(admin_routes._require_admin_or_bearer(mock_request))
-
-            assert exc_info.value.status_code == 401
-        finally:
-            _restore_getter(original)
+        monkeypatch.setattr(admin_auth, "_get_global_settings", lambda: gs)
+        response = TestClient(omlx.server.app, follow_redirects=False).post(path)
+        assert response.status_code == 401
 
 
 class TestInitAuth:
