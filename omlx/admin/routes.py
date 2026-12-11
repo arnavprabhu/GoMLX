@@ -89,22 +89,22 @@ from ..model_profiles import (
 )
 from ..model_settings import (
     MAX_LIGHTNING_MTP_DRAFT_TOKENS,
+    MOE_OFFLOAD_MTP_MODEL_TYPES,
     ModelSettings,
     ModelSettingsManager,
     ane_prefill_backend,
     ane_prefill_fraction,
+    is_qwen4_exp_model_type,
     lora_adapter_conflict,
+    merge_chat_template_kwargs,
+    oq_a8_model_supported,
     resolve_lora_conflicts,
     resolve_qwen35_prefill_conflicts,
     resolve_vlm_mtp_conflicts,
     specprefill_draft,
     validate_ane_prefill,
-    validate_moe_expert_offload,
-    MOE_OFFLOAD_MTP_MODEL_TYPES,
-    is_qwen4_exp_model_type,
-    merge_chat_template_kwargs,
-    oq_a8_model_supported,
     validate_kv_compression_settings,
+    validate_moe_expert_offload,
 )
 from ..oqh.format import is_oqh_checkpoint, is_oqh_config
 from ..patches.deepseek_v41.encoding import REASONING_EFFORT_MAPPINGS
@@ -112,11 +112,10 @@ from ..patches.inkling2 import INKLING2_MODEL_TYPES
 from ..patches.k2_horizon import REASONING_EFFORTS
 from ..patches.moe_offload_compat import moe_offload_compatibility
 from ..prefill_helper.adapters import adapter_for_model as stage_adapter_for
-from ..prefill_helper.routes import helper_status as prefill_helper_status
 from ..prefill_helper.manager import release_helper as release_prefill_helper
+from ..prefill_helper.routes import helper_status as prefill_helper_status
 from ..prefill_helper.routes import prepare_unloaded as prepare_prefill_helper
 from ..request import live_decode_rate
-from ..torch_runtime import latest_transformers, torch_runtime
 from ..settings import (
     BURST_DECODE_MODES,
     SPLASH_ACTIVATIONS,
@@ -127,8 +126,8 @@ from ..settings import (
     SubKeyEntry,
     burst_decode_env,
 )
+from ..torch_runtime import latest_transformers, torch_runtime
 from ..utils import gpu_power
-from ._path_confinement import resolve_confined_model_path
 from ..utils.fatal import is_command_buffer_error
 from ..utils.hardware import (
     compute_owner_hash,
@@ -153,15 +152,21 @@ from ..websearch import (
 )
 from ..websearch import SUPPORTED_PROVIDERS as SUPPORTED_WEB_SEARCH_PROVIDERS
 from . import model_recommender
+from ._path_confinement import resolve_confined_model_path
 from .auth import (
+    AUTO_LOGIN_CODE_TTL_SECONDS,
     REMEMBER_ME_MAX_AGE,
     SESSION_MAX_AGE,
-    KeyLockout,
+    _bearer_token,
     check_api_key,
+    clear_session_cookie,
     compare_keys,
+    consume_auto_login_code,
+    create_auto_login_code,
     create_session_token,
     is_local_origin,
     require_admin,
+    set_session_cookie,
     validate_api_key,
     verify_any_api_key,
     verify_api_key,
@@ -2479,13 +2484,7 @@ async def login(request: LoginRequest, response: Response, http_request: Request
     # Create session token and set cookie
     token = create_session_token(remember=request.remember)
     cookie_max_age = REMEMBER_ME_MAX_AGE if request.remember else SESSION_MAX_AGE
-    response.set_cookie(
-        key="omlx_admin_session",
-        value=token,
-        httponly=True,
-        samesite="lax",
-        max_age=cookie_max_age,
-    )
+    set_session_cookie(response, token, http_request, max_age=cookie_max_age)
 
     return {"success": True}
 
@@ -2556,13 +2555,7 @@ async def setup_api_key(
     logger.info("API key configured via initial setup")
 
     token = create_session_token()
-    response.set_cookie(
-        key="omlx_admin_session",
-        value=token,
-        httponly=True,
-        samesite="lax",
-        max_age=86400,
-    )
+    set_session_cookie(response, token, http_request)
 
     return {"success": True, "message": "API key configured successfully"}
 
@@ -2577,67 +2570,108 @@ async def reveal_api_key(is_admin: bool = Depends(require_admin)):
 
 
 @router.post("/api/logout")
-async def logout(response: Response):
+async def logout(response: Response, http_request: Request):
     """
     Clear session cookie and logout.
 
     Args:
         response: FastAPI response object for clearing cookies.
+        http_request: Incoming request used to match cookie security flags.
 
     Returns:
         JSON response with success status.
     """
-    response.delete_cookie(key="omlx_admin_session")
+    clear_session_cookie(response, http_request)
     return {"success": True}
+
+
+@router.post("/api/auto-login-code")
+async def create_auto_login_handoff_code(http_request: Request):
+    """Issue a short-lived, single-use auto-login code for local desktop apps.
+
+    Restricted to loopback requests authenticated with the main admin API key
+    via Authorization: Bearer or X-API-Key.
+    """
+    global_settings = _get_global_settings() if callable(_get_global_settings) else None
+    if global_settings is None:
+        raise HTTPException(status_code=503, detail="Server not initialized")
+
+    peer_host = getattr(getattr(http_request, "client", None), "host", None)
+    if (
+        not isinstance(peer_host, str)
+        or not is_loopback_bind_host(peer_host)
+        or not is_local_origin(http_request)
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Auto-login code generation is only available over loopback.",
+        )
+
+    server_api_key = global_settings.auth.api_key
+    if not server_api_key:
+        raise HTTPException(
+            status_code=400,
+            detail="No API key configured. Please set up an API key first.",
+        )
+
+    provided_key = _bearer_token(http_request)
+    if provided_key is None:
+        raw_header_key = http_request.headers.get("x-api-key")
+        provided_key = (
+            raw_header_key.strip() if isinstance(raw_header_key, str) else None
+        )
+
+    if not provided_key or not check_api_key(
+        http_request, lambda: verify_api_key(provided_key, server_api_key)
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid API key",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    code = create_auto_login_code()
+    return JSONResponse(
+        {"code": code, "expires_in": AUTO_LOGIN_CODE_TTL_SECONDS},
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @router.get("/auto-login")
 async def auto_login(
-    http_request: Request, key: str = "", redirect: str = "/admin/dashboard"
+    http_request: Request, code: str = "", redirect: str = "/admin/dashboard"
 ):
     """
-    Auto-login using API key and redirect to the target admin page.
+    Auto-login using a single-use handoff code and redirect to the target admin page.
 
     Used by the macOS menubar app to open admin pages with automatic
-    authentication, bypassing the manual login form.
+    authentication without placing the main API key in URL query strings.
 
     Args:
-        http_request: Incoming request, used for the client's key budget.
-        key: The API key for authentication.
+        http_request: Incoming request used for query inspection and cookie flags.
+        code: Short-lived, single-use code minted via POST /admin/api/auto-login-code.
         redirect: The path to redirect to after login. Must start with /admin.
 
     Returns:
-        HTTP 302 redirect with session cookie set.
+        HTTP 302 redirect with session cookie set on valid code redemption.
     """
     if not web_ui_enabled():
         raise HTTPException(status_code=404, detail="Not Found")
     if not redirect.startswith("/admin"):
         raise HTTPException(status_code=400, detail="Invalid redirect path")
 
+    query_params = getattr(http_request, "query_params", {})
+    if "key" in query_params:
+        return RedirectResponse(url="/admin", status_code=302)
+
     global_settings = _get_global_settings()
     server_api_key = global_settings.auth.api_key if global_settings else None
-
-    # Main key only — sub keys must not grant admin login
-    try:
-        key_ok = (
-            bool(key)
-            and bool(server_api_key)
-            and check_api_key(http_request, lambda: verify_api_key(key, server_api_key))
-        )
-    except KeyLockout:
-        key_ok = False
-    if not key_ok:
+    if not server_api_key or not code or not consume_auto_login_code(code):
         return RedirectResponse(url="/admin", status_code=302)
 
     token = create_session_token()
     response = RedirectResponse(url=redirect, status_code=302)
-    response.set_cookie(
-        key="omlx_admin_session",
-        value=token,
-        httponly=True,
-        samesite="lax",
-        max_age=86400,
-    )
+    set_session_cookie(response, token, http_request)
     return response
 
 

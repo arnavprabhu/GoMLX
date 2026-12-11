@@ -230,6 +230,15 @@ class TestStaticFiles:
 
 
 class TestSessionFlows:
+
+    def _loopback_client(self, base_url="http://127.0.0.1:8000"):
+        return TestClient(
+            server.app,
+            base_url=base_url,
+            client=("127.0.0.1", 50000),
+            follow_redirects=False,
+        )
+
     def test_login_cookie_attributes(self, web):
         client, _ = web
         cookie = _login(client).headers["set-cookie"]
@@ -237,26 +246,136 @@ class TestSessionFlows:
         assert "HttpOnly" in cookie
         assert "SameSite=lax" in cookie
         assert "Max-Age=86400" in cookie
+        assert "Secure" not in cookie
+
+    def test_login_cookie_sets_secure_over_https_and_forwarded_proto(self, web):
+        client, _ = web
+        forwarded = client.post(
+            "/admin/api/login",
+            json={"api_key": MAIN_KEY},
+            headers={"X-Forwarded-Proto": "https"},
+        )
+        assert forwarded.status_code == 200
+        assert "Secure" in forwarded.headers["set-cookie"]
+
+        chained = client.post(
+            "/admin/api/login",
+            json={"api_key": MAIN_KEY},
+            headers={"X-Forwarded-Proto": "https, http"},
+        )
+        assert chained.status_code == 200
+        assert "Secure" in chained.headers["set-cookie"]
+
+        direct_https = self._loopback_client(base_url="https://127.0.0.1:8000").post(
+            "/admin/api/login",
+            json={"api_key": MAIN_KEY},
+        )
+        assert direct_https.status_code == 200
+        assert "Secure" in direct_https.headers["set-cookie"]
+
+    def test_setup_api_key_cookie_sets_secure_over_forwarded_proto(self, web):
+        _, settings = web
+        settings.auth.api_key = None
+        client = self._loopback_client()
+        resp = client.post(
+            "/admin/api/setup-api-key",
+            json={"api_key": MAIN_KEY, "api_key_confirm": MAIN_KEY},
+            headers={"X-Forwarded-Proto": "https"},
+        )
+        assert resp.status_code == 200
+        cookie = resp.headers["set-cookie"]
+        assert "omlx_admin_session=" in cookie
+        assert "HttpOnly" in cookie
+        assert "SameSite=lax" in cookie
+        assert "Secure" in cookie
+
+    def test_logout_cookie_matches_secure_attribute(self, web):
+        client, _ = web
+        plain = client.post("/admin/api/logout")
+        assert plain.status_code == 200
+        assert "Secure" not in plain.headers["set-cookie"]
+
+        proxied = client.post(
+            "/admin/api/logout", headers={"X-Forwarded-Proto": "https"}
+        )
+        assert proxied.status_code == 200
+        assert "Secure" in proxied.headers["set-cookie"]
 
     def test_remember_login_extends_cookie(self, web):
         client, _ = web
         cookie = _login(client, remember=True).headers["set-cookie"]
         assert "Max-Age=2592000" in cookie
 
-    def test_auto_login_with_main_key(self, web):
-        client, _ = web
+    def test_auto_login_with_minted_one_time_code_and_no_replay(self, web):
+        client = self._loopback_client()
+        mint = client.post(
+            "/admin/api/auto-login-code",
+            headers={"Authorization": f"Bearer {MAIN_KEY}"},
+        )
+        assert mint.status_code == 200
+        code = mint.json()["code"]
+        assert code and code != MAIN_KEY
+
         resp = client.get(
             "/admin/auto-login",
-            params={"key": MAIN_KEY, "redirect": "/admin/chat"},
+            params={"code": code, "redirect": "/admin/chat"},
         )
         assert resp.status_code == 302
         assert resp.headers["location"] == "/admin/chat"
         assert "omlx_admin_session=" in resp.headers["set-cookie"]
+        assert "Secure" not in resp.headers["set-cookie"]
 
-    @pytest.mark.parametrize("key", [SUB_KEY, "wrong-key", ""])
-    def test_auto_login_rejects_other_keys(self, web, key):
+        replay = client.get(
+            "/admin/auto-login",
+            params={"code": code, "redirect": "/admin/chat"},
+        )
+        assert replay.status_code == 302
+        assert replay.headers["location"] == "/admin"
+        assert "set-cookie" not in replay.headers
+
+    def test_auto_login_sets_secure_over_forwarded_https(self, web):
+        client = self._loopback_client()
+        mint = client.post(
+            "/admin/api/auto-login-code",
+            headers={"X-API-Key": MAIN_KEY},
+        )
+        assert mint.status_code == 200
+        code = mint.json()["code"]
+
+        resp = client.get(
+            "/admin/auto-login",
+            params={"code": code, "redirect": "/admin/dashboard"},
+            headers={"X-Forwarded-Proto": "https"},
+        )
+        assert resp.status_code == 302
+        assert resp.headers["location"] == "/admin/dashboard"
+        assert "Secure" in resp.headers["set-cookie"]
+
+    def test_auto_login_code_endpoint_requires_loopback_and_main_key(self, web):
+        non_loopback, _ = web
+        remote_resp = non_loopback.post(
+            "/admin/api/auto-login-code",
+            headers={"Authorization": f"Bearer {MAIN_KEY}"},
+        )
+        assert remote_resp.status_code == 403
+
+        loopback = self._loopback_client()
+        for headers in (
+            {},
+            {"Authorization": f"Bearer {SUB_KEY}"},
+            {"X-API-Key": SUB_KEY},
+            {"Authorization": "Bearer wrong-key"},
+        ):
+            resp = loopback.post("/admin/api/auto-login-code", headers=headers)
+            assert resp.status_code == 401
+
+    @pytest.mark.parametrize("key", [MAIN_KEY, SUB_KEY, "wrong-key", ""])
+    def test_auto_login_rejects_raw_query_keys(self, web, key):
         client, _ = web
-        resp = client.get("/admin/auto-login", params={"key": key})
+        resp = client.get(
+            "/admin/auto-login",
+            params={"key": key, "redirect": "/admin/dashboard"},
+        )
         assert resp.status_code == 302
         assert resp.headers["location"] == "/admin"
         assert "set-cookie" not in resp.headers
@@ -265,7 +384,7 @@ class TestSessionFlows:
         client, _ = web
         resp = client.get(
             "/admin/auto-login",
-            params={"key": MAIN_KEY, "redirect": "https://example.com"},
+            params={"code": "any-code", "redirect": "https://example.com"},
         )
         assert resp.status_code == 400
 

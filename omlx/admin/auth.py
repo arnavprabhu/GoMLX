@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from typing import Optional
 from urllib.parse import urlsplit
 
-from fastapi import HTTPException, Request
+from fastapi import HTTPException, Request, Response
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 from starlette.requests import HTTPConnection
 
@@ -30,6 +30,11 @@ logger = logging.getLogger(__name__)
 SESSION_COOKIE_NAME = "omlx_admin_session"
 SESSION_MAX_AGE = 86400  # 24 hours in seconds
 REMEMBER_ME_MAX_AGE = 2592000  # 30 days in seconds
+AUTO_LOGIN_CODE_TTL_SECONDS = 30
+_MAX_AUTO_LOGIN_CODES = 128
+
+_auto_login_codes: dict[str, float] = {}
+_auto_login_codes_lock = threading.Lock()
 
 # Secret key for signing session tokens
 # Use environment variable if set, otherwise generate a random key
@@ -357,6 +362,79 @@ def validate_api_key(api_key: str) -> tuple[bool, str]:
     if not api_key.isascii():
         return False, "API key must contain only ASCII characters"
     return True, ""
+
+
+def is_https_request(request: HTTPConnection) -> bool:
+    """Return whether a request arrived over HTTPS directly or via proxy."""
+    url = getattr(request, "url", None)
+    scheme = getattr(url, "scheme", "")
+    if isinstance(scheme, str) and scheme.lower() == "https":
+        return True
+    headers = getattr(request, "headers", None)
+    if headers is None:
+        return False
+    forwarded_proto = headers.get("x-forwarded-proto") or headers.get(
+        "X-Forwarded-Proto"
+    )
+    if isinstance(forwarded_proto, str):
+        return forwarded_proto.split(",", 1)[0].strip().lower() == "https"
+    return False
+
+
+def set_session_cookie(
+    response: Response,
+    token: str,
+    request: HTTPConnection,
+    *,
+    max_age: int = SESSION_MAX_AGE,
+) -> None:
+    """Set the admin session cookie with consistent security attributes."""
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        samesite="lax",
+        secure=is_https_request(request),
+        max_age=max_age,
+    )
+
+
+def clear_session_cookie(response: Response, request: HTTPConnection) -> None:
+    """Clear the admin session cookie using matching security attributes."""
+    response.delete_cookie(
+        key=SESSION_COOKIE_NAME,
+        httponly=True,
+        samesite="lax",
+        secure=is_https_request(request),
+    )
+
+
+def create_auto_login_code(ttl_seconds: float = AUTO_LOGIN_CODE_TTL_SECONDS) -> str:
+    """Issue a short-lived, single-use opaque code for browser auto-login."""
+    code = secrets.token_urlsafe(32)
+    now = time.monotonic()
+    with _auto_login_codes_lock:
+        expired = [k for k, exp in _auto_login_codes.items() if exp <= now]
+        for k in expired:
+            del _auto_login_codes[k]
+        if len(_auto_login_codes) >= _MAX_AUTO_LOGIN_CODES:
+            oldest = next(iter(_auto_login_codes))
+            del _auto_login_codes[oldest]
+        _auto_login_codes[code] = now + ttl_seconds
+    return code
+
+
+def consume_auto_login_code(code: str) -> bool:
+    """Redeem and immediately invalidate a one-time auto-login code."""
+    if not code or not isinstance(code, str):
+        return False
+    now = time.monotonic()
+    with _auto_login_codes_lock:
+        expired = [k for k, exp in _auto_login_codes.items() if exp <= now]
+        for k in expired:
+            del _auto_login_codes[k]
+        expires_at = _auto_login_codes.pop(code, None)
+    return expires_at is not None and expires_at > now
 
 
 def verify_session(request: Request) -> bool:
