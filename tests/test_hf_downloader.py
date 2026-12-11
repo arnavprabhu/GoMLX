@@ -2526,7 +2526,6 @@ class TestGetRecommendedModels:
             assert "mlx-community/low-downloads" not in repo_ids
 
 
-
 # =============================================================================
 # Search Models Tests
 # =============================================================================
@@ -5668,3 +5667,341 @@ class TestHFModelInfoRoute:
             token="hf_secret_token",
         )
 
+
+class TestDiskPreflightAndReservations:
+    """Disk space preflight, 5% safety buffer, local resume credit, and queue reservations."""
+
+    @pytest.mark.asyncio
+    async def test_rejects_download_when_required_plus_buffer_exceeds_free(
+        self, tmp_path
+    ):
+        downloader = HFDownloader(model_dir=str(tmp_path))
+        download_calls = []
+
+        def fake_snapshot(**kwargs):
+            if kwargs.get("dry_run"):
+                return [SimpleNamespace(file_size=10 * 1024**3)]
+            download_calls.append(kwargs)
+            return str(tmp_path)
+
+        disk_usage = SimpleNamespace(
+            total=100 * 1024**3, used=90 * 1024**3, free=10 * 1024**3
+        )
+        with (
+            patch("omlx.admin.hf_downloader.HfApi") as mock_api_cls,
+            patch(
+                "omlx.admin.hf_downloader.snapshot_download",
+                side_effect=fake_snapshot,
+            ),
+            patch(
+                "omlx.admin._disk_preflight.shutil.disk_usage", return_value=disk_usage
+            ),
+        ):
+            mock_api = MagicMock()
+            mock_api.model_info.return_value = SimpleNamespace(
+                safetensors=None, siblings=[]
+            )
+            mock_api_cls.return_value = mock_api
+
+            task = await downloader.start_download("owner/huge-model")
+            await _wait_for_downloads(downloader)
+
+        assert task.status == DownloadStatus.FAILED
+        assert download_calls == []
+        # 10.0 GB + 5% = 10.5 GB required, 10.0 GB available, short by 512.0 MB
+        assert "10.5 GB" in task.error
+        assert "10.0 GB" in task.error
+        assert "512.0 MB" in task.error
+        assert "5% buffer" in task.error
+
+    @pytest.mark.asyncio
+    async def test_resume_subtracts_already_downloaded_local_bytes(self, tmp_path):
+        downloader = HFDownloader(model_dir=str(tmp_path))
+        target_dir = tmp_path / "owner" / "resumed-model"
+        target_dir.mkdir(parents=True)
+        # 8 MB already on disk, 10 MB total -> only 2 MB remaining (+5% = 2.1 MB)
+        (target_dir / "part1.safetensors").write_bytes(b"x" * (8 * 1024**2))
+
+        download_calls = []
+
+        def fake_snapshot(**kwargs):
+            if kwargs.get("dry_run"):
+                return [SimpleNamespace(file_size=10 * 1024**2)]
+            download_calls.append(kwargs)
+            return str(target_dir)
+
+        # Free space is 5 MB: enough for 2.1 MB remaining, NOT enough for 10.5 MB total.
+        disk_usage = SimpleNamespace(
+            total=100 * 1024**2, used=95 * 1024**2, free=5 * 1024**2
+        )
+        with (
+            patch("omlx.admin.hf_downloader.HfApi") as mock_api_cls,
+            patch(
+                "omlx.admin.hf_downloader.snapshot_download",
+                side_effect=fake_snapshot,
+            ),
+            patch(
+                "omlx.admin._disk_preflight.shutil.disk_usage", return_value=disk_usage
+            ),
+        ):
+            mock_api = MagicMock()
+            mock_api.model_info.return_value = SimpleNamespace(
+                safetensors=None, siblings=[]
+            )
+            mock_api_cls.return_value = mock_api
+
+            task = await downloader.start_download("owner/resumed-model")
+            await _wait_for_downloads(downloader)
+
+        assert task.status == DownloadStatus.COMPLETED
+        assert len(download_calls) == 1
+
+    @pytest.mark.asyncio
+    async def test_preflight_subtracts_reserved_bytes_from_queued_and_peer_tasks(
+        self, tmp_path
+    ):
+        downloader = HFDownloader(model_dir=str(tmp_path))
+        peer = HFDownloader(model_dir=str(tmp_path))
+        downloader.set_peer_downloaders([peer])
+
+        # Peer has an active download with 22 GB remaining (38 GB total - 16 GB downloaded).
+        peer._tasks["peer-1"] = DownloadTask(
+            task_id="peer-1",
+            repo_id="org/active-model",
+            status=DownloadStatus.DOWNLOADING,
+            total_size=38 * 1024**3,
+            downloaded_size=16 * 1024**3,
+        )
+        # Same downloader has a pending task with 5 GB remaining.
+        downloader._tasks["pending-1"] = DownloadTask(
+            task_id="pending-1",
+            repo_id="org/pending-model",
+            status=DownloadStatus.PENDING,
+            total_size=5 * 1024**3,
+            downloaded_size=0,
+        )
+        assert downloader.reserved_bytes() == 27 * 1024**3
+
+        download_calls = []
+
+        def fake_snapshot(**kwargs):
+            if kwargs.get("dry_run"):
+                return [SimpleNamespace(file_size=15 * 1024**3)]
+            download_calls.append(kwargs)
+            return str(tmp_path)
+
+        # 38 GB free - 27 GB reserved = 11 GB available; 15 GB + 5% = 15.8 GB needed.
+        disk_usage = SimpleNamespace(
+            total=100 * 1024**3, used=62 * 1024**3, free=38 * 1024**3
+        )
+        with (
+            patch("omlx.admin.hf_downloader.HfApi") as mock_api_cls,
+            patch(
+                "omlx.admin.hf_downloader.snapshot_download",
+                side_effect=fake_snapshot,
+            ),
+            patch(
+                "omlx.admin._disk_preflight.shutil.disk_usage", return_value=disk_usage
+            ),
+        ):
+            mock_api = MagicMock()
+            mock_api.model_info.return_value = SimpleNamespace(
+                safetensors=None, siblings=[]
+            )
+            mock_api_cls.return_value = mock_api
+
+            task = await downloader.start_download("org/second-model")
+            await _wait_for_downloads(downloader)
+
+        assert task.status == DownloadStatus.FAILED
+        assert download_calls == []
+        assert "after queued downloads" in task.error
+        assert "11.0 GB" in task.error
+
+    @pytest.mark.asyncio
+    async def test_disk_usage_oserror_falls_back_with_warning(self, tmp_path, caplog):
+        downloader = HFDownloader(model_dir=str(tmp_path))
+        download_calls = []
+
+        def fake_snapshot(**kwargs):
+            if kwargs.get("dry_run"):
+                return [SimpleNamespace(file_size=10 * 1024**3)]
+            download_calls.append(kwargs)
+            return str(tmp_path)
+
+        with (
+            caplog.at_level("WARNING", logger="omlx.admin._disk_preflight"),
+            patch("omlx.admin.hf_downloader.HfApi") as mock_api_cls,
+            patch(
+                "omlx.admin.hf_downloader.snapshot_download",
+                side_effect=fake_snapshot,
+            ),
+            patch(
+                "omlx.admin._disk_preflight.shutil.disk_usage",
+                side_effect=OSError("unsupported volume"),
+            ),
+        ):
+            mock_api = MagicMock()
+            mock_api.model_info.return_value = SimpleNamespace(
+                safetensors=None, siblings=[]
+            )
+            mock_api_cls.return_value = mock_api
+
+            task = await downloader.start_download("owner/model-oserror")
+            await _wait_for_downloads(downloader)
+
+        assert task.status == DownloadStatus.COMPLETED
+        assert len(download_calls) == 1
+        assert any(
+            "Failed to query free disk space" in r.message for r in caplog.records
+        )
+
+
+class TestPartialDiskUsageAndShardCleanup:
+    """Partial disk usage reporting and opt-in delete_files cleanup."""
+
+    def test_get_tasks_reports_partial_bytes_only_for_stopped_tasks(self, tmp_path):
+        downloader = HFDownloader(model_dir=str(tmp_path))
+        partial_dir = tmp_path / "owner" / "partial-model"
+        partial_dir.mkdir(parents=True)
+        (partial_dir / "shard.safetensors").write_bytes(b"a" * 4096)
+
+        done_dir = tmp_path / "owner" / "done-model"
+        done_dir.mkdir(parents=True)
+        (done_dir / "weights.safetensors").write_bytes(b"b" * 8192)
+
+        downloader._tasks["t-cancelled"] = DownloadTask(
+            task_id="t-cancelled",
+            repo_id="owner/partial-model",
+            status=DownloadStatus.CANCELLED,
+            created_at=1.0,
+        )
+        downloader._tasks["t-completed"] = DownloadTask(
+            task_id="t-completed",
+            repo_id="owner/done-model",
+            status=DownloadStatus.COMPLETED,
+            created_at=2.0,
+        )
+
+        tasks = {t["task_id"]: t for t in downloader.get_tasks()}
+        assert tasks["t-cancelled"]["partial_bytes_on_disk"] == 4096
+        assert tasks["t-completed"]["partial_bytes_on_disk"] == 0
+
+    def test_remove_task_default_preserves_files_and_delete_files_removes_empty_owner(
+        self, tmp_path
+    ):
+        downloader = HFDownloader(model_dir=str(tmp_path))
+        keep_dir = tmp_path / "owner-keep" / "model-a"
+        keep_dir.mkdir(parents=True)
+        (keep_dir / "shard.bin").write_bytes(b"1" * 1024)
+
+        del_dir = tmp_path / "owner-del" / "model-b"
+        del_dir.mkdir(parents=True)
+        (del_dir / "shard.bin").write_bytes(b"2" * 2048)
+
+        downloader._tasks["t-keep"] = DownloadTask(
+            task_id="t-keep",
+            repo_id="owner-keep/model-a",
+            status=DownloadStatus.FAILED,
+        )
+        downloader._tasks["t-del"] = DownloadTask(
+            task_id="t-del",
+            repo_id="owner-del/model-b",
+            status=DownloadStatus.CANCELLED,
+        )
+
+        assert downloader.remove_task("t-keep") is True
+        assert keep_dir.exists()
+
+        assert downloader.remove_task("t-del", delete_files=True) is True
+        assert not del_dir.exists()
+        assert not (tmp_path / "owner-del").exists()
+
+    def test_delete_files_rejects_escape_active_and_completed_entries(self, tmp_path):
+        downloader = HFDownloader(model_dir=str(tmp_path / "models"))
+        (tmp_path / "models").mkdir()
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "secret.txt").write_text("keep")
+
+        downloader._tasks["t-escape"] = DownloadTask(
+            task_id="t-escape",
+            repo_id="../outside",
+            status=DownloadStatus.FAILED,
+        )
+        with pytest.raises(ValueError):
+            downloader.remove_task("t-escape", delete_files=True)
+        assert outside.exists()
+        assert "t-escape" in downloader._tasks
+
+        active_dir = tmp_path / "models" / "org" / "shared"
+        active_dir.mkdir(parents=True)
+        (active_dir / "part.bin").write_bytes(b"x" * 100)
+        downloader._tasks["t-failed"] = DownloadTask(
+            task_id="t-failed",
+            repo_id="org/shared",
+            status=DownloadStatus.FAILED,
+        )
+        downloader._tasks["t-active"] = DownloadTask(
+            task_id="t-active",
+            repo_id="org/shared",
+            status=DownloadStatus.DOWNLOADING,
+        )
+        with pytest.raises(ValueError, match="active download"):
+            downloader.remove_task("t-failed", delete_files=True)
+        assert active_dir.exists()
+
+        del downloader._tasks["t-active"]
+        with pytest.raises(ValueError, match="completed model"):
+            downloader.remove_task(
+                "t-failed",
+                delete_files=True,
+                completed_model_paths={active_dir.resolve()},
+            )
+        assert active_dir.exists()
+
+    def test_delete_route_query_param_and_tasks_disk_totals(self, tmp_path):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from omlx.admin.auth import require_admin
+
+        downloader = HFDownloader(model_dir=str(tmp_path))
+        partial_dir = tmp_path / "org" / "aborted"
+        partial_dir.mkdir(parents=True)
+        (partial_dir / "part.safetensors").write_bytes(b"z" * 4096)
+
+        downloader._tasks["t-aborted"] = DownloadTask(
+            task_id="t-aborted",
+            repo_id="org/aborted",
+            status=DownloadStatus.CANCELLED,
+        )
+        downloader._tasks["t-active"] = DownloadTask(
+            task_id="t-active",
+            repo_id="org/running",
+            status=DownloadStatus.DOWNLOADING,
+            total_size=10 * 1024**3,
+            downloaded_size=4 * 1024**3,
+        )
+
+        app = FastAPI()
+        app.include_router(admin_routes.router)
+        app.dependency_overrides[require_admin] = lambda: True
+        client = TestClient(app)
+
+        with (
+            patch.object(admin_routes, "_hf_downloader", downloader),
+            patch.object(admin_routes, "_get_engine_pool", None),
+        ):
+            tasks_resp = client.get("/admin/api/hf/tasks")
+            assert tasks_resp.status_code == 200
+            body = tasks_resp.json()
+            assert body["disk_reserved_bytes"] == 6 * 1024**3
+            assert isinstance(body["disk_free_bytes"], int)
+
+            del_resp = client.delete(
+                "/admin/api/hf/task/t-aborted", params={"delete_files": "true"}
+            )
+            assert del_resp.status_code == 200
+            assert not partial_dir.exists()
+            assert not (tmp_path / "org").exists()

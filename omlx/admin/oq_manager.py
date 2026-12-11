@@ -30,6 +30,13 @@ except ImportError:
     HAS_MLX = False
 
 from ..model_discovery import _decode_hf_cache_model_id, _has_vision_subconfig
+from ._disk_preflight import (
+    DISK_SAFETY_MARGIN as DISK_SAFETY_MARGIN,
+)
+from ._disk_preflight import (
+    compute_disk_required_bytes,
+    get_host_disk_free_bytes,
+)
 from ._path_confinement import resolve_confined_model_path
 
 logger = logging.getLogger(__name__)
@@ -59,27 +66,6 @@ _ACTIVE_STATUSES = {
     QuantStatus.QUANTIZING,
     QuantStatus.SAVING,
 }
-
-DISK_SAFETY_MARGIN = 0.05
-
-
-def compute_disk_required_bytes(estimated_output_bytes: int) -> int:
-    """Return required free disk bytes including the 5% safety buffer."""
-    return int(
-        math.ceil(max(0, int(estimated_output_bytes)) * (1.0 + DISK_SAFETY_MARGIN))
-    )
-
-
-def get_host_disk_free_bytes(target_dir: Path | str) -> int | None:
-    """Return live free disk bytes on the volume backing target_dir."""
-    try:
-        check_path = Path(target_dir).expanduser().resolve()
-        while not check_path.exists() and check_path.parent != check_path:
-            check_path = check_path.parent
-        return int(shutil.disk_usage(check_path).free)
-    except OSError as exc:
-        logger.warning("Failed to query free disk space for %s: %s", target_dir, exc)
-        return None
 
 
 def get_host_ram_available_bytes() -> int | None:

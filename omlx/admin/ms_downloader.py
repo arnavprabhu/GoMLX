@@ -17,16 +17,18 @@ from typing import Callable, Optional
 
 import requests
 
+from ._disk_preflight import InsufficientDiskSpaceError
+from ._path_confinement import resolve_confined_model_path
 from .hf_downloader import (
     _ETA_WARMUP,
     _ETA_WINDOW,
     DownloadStatus,
     DownloadTask,
     _BaseDownloader,
-    _SpeedMeter,
-    _WireSpeedMeter,
     _format_model_size,
     _format_param_count,
+    _SpeedMeter,
+    _WireSpeedMeter,
 )
 
 logger = logging.getLogger(__name__)
@@ -704,6 +706,36 @@ class MSDownloader(_BaseDownloader):
         """Retry a failed or cancelled download, resuming from existing files."""
         return await self._retry_task(task_id, ms_token)
 
+    def _cleanup_cancelled_target(self, target_dir: Path, repo_id: str) -> None:
+        """Delete partial files and empty org folder after a cancelled MS download."""
+        try:
+            resolved = resolve_confined_model_path(
+                target_dir, [self._model_dir], label="MS download target path"
+            )
+        except ValueError as exc:
+            logger.warning("Skipping unsafe MS cleanup for %s: %s", repo_id, exc)
+            return
+        if resolved.exists():
+            try:
+                shutil.rmtree(resolved)
+                logger.info("Cleaned up cancelled download: %s", resolved)
+            except Exception as cleanup_err:
+                logger.warning("Failed to clean up %s: %s", resolved, cleanup_err)
+        model_root = self._model_dir.resolve()
+        parent = resolved.parent
+        if (
+            parent != model_root
+            and parent.is_relative_to(model_root)
+            and parent.exists()
+            and not any(parent.iterdir())
+        ):
+            try:
+                parent.rmdir()
+            except OSError as cleanup_err:
+                logger.debug(
+                    "Could not remove empty org folder %s: %s", parent, cleanup_err
+                )
+
     async def _run_download(self, task_id: str, ms_token: str) -> None:
         """Execute a download task.
 
@@ -727,7 +759,7 @@ class MSDownloader(_BaseDownloader):
                 # when sharing a model directory.
                 target_dir = self._model_dir / task.repo_id
 
-                # Get total file size for progress estimation
+                # Get total file size for progress estimation and disk preflight
                 try:
                     api = _get_ms_api()
                     if api:
@@ -736,14 +768,15 @@ class MSDownloader(_BaseDownloader):
                             timeout=_MS_API_TIMEOUT,
                         )
                         if file_list:
-                            task.total_size = _extract_model_size_from_files(
-                                file_list
-                            )
+                            task.total_size = _extract_model_size_from_files(file_list)
                 except Exception as e:
                     logger.warning(
                         f"Could not fetch file info for {task.repo_id}: {e}. "
                         "Progress estimation will be unavailable."
                     )
+
+                local_bytes = await asyncio.to_thread(self._get_dir_size, target_dir)
+                await asyncio.to_thread(self._check_disk_preflight, task, local_bytes)
 
                 # Start progress polling
                 self._progress_tasks[task_id] = asyncio.create_task(
@@ -780,34 +813,18 @@ class MSDownloader(_BaseDownloader):
                         with contextlib.suppress(asyncio.CancelledError):
                             await asyncio.wait({payload})
                     payload.exception()  # Retrieved, so asyncio does not log it.
+                    if task_id in self._cancelled:
+                        self._cleanup_cancelled_target(target_dir, task.repo_id)
                     raise
 
                 # Check if cancelled while downloading - clean up downloaded files
                 if task_id in self._cancelled:
                     logger.info(
-                        f"MS Download was cancelled during execution: {task.repo_id}. "
-                        "Cleaning up downloaded files..."
+                        "MS Download was cancelled during execution: %s. "
+                        "Cleaning up downloaded files...",
+                        task.repo_id,
                     )
-                    if target_dir.exists():
-                        try:
-                            shutil.rmtree(target_dir)
-                            logger.info(f"Cleaned up cancelled download: {target_dir}")
-                        except Exception as cleanup_err:
-                            logger.warning(f"Failed to clean up {target_dir}: {cleanup_err}")
-                    # Drop empty org folder left behind by the cancelled download.
-                    parent = target_dir.parent
-                    if (
-                        parent != self._model_dir
-                        and parent.exists()
-                        and not any(parent.iterdir())
-                    ):
-                        try:
-                            parent.rmdir()
-                        except OSError as cleanup_err:
-                            logger.debug(
-                                f"Could not remove empty org folder {parent}: "
-                                f"{cleanup_err}"
-                            )
+                    self._cleanup_cancelled_target(target_dir, task.repo_id)
                     return
 
                 await self._complete_download(
@@ -822,6 +839,11 @@ class MSDownloader(_BaseDownloader):
                 DownloadStatus.FAILED,
             ):
                 task.status = DownloadStatus.CANCELLED
+        except InsufficientDiskSpaceError as e:
+            if task_id not in self._cancelled and task.status != DownloadStatus.FAILED:
+                task.status = DownloadStatus.FAILED
+                task.error = str(e)
+                logger.warning("MS disk preflight failed for %s: %s", task.repo_id, e)
         except Exception as e:
             if task_id not in self._cancelled:
                 task.status = DownloadStatus.FAILED
