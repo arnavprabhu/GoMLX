@@ -146,38 +146,3 @@ def validate_config(data: Dict[str, Any]) -> MCPConfig:
         max_tool_calls=max_tool_calls,
         default_timeout=default_timeout,
     )
-
-
-def create_example_config() -> str:
-    """
-    Create an example MCP configuration.
-
-    Returns:
-        JSON string with example configuration
-    """
-    example = {
-        "servers": {
-            "filesystem": {
-                "transport": "stdio",
-                "command": "npx",
-                "args": ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"],
-                "enabled": True,
-                "timeout": 30
-            },
-            "web-search": {
-                "transport": "sse",
-                "url": "http://localhost:3001/sse",
-                "enabled": True,
-                "timeout": 60
-            },
-            "sqlite": {
-                "transport": "stdio",
-                "command": "uvx",
-                "args": ["mcp-server-sqlite", "--db-path", "data.db"],
-                "enabled": True
-            }
-        },
-        "max_tool_calls": 10,
-        "default_timeout": 30.0
-    }
-    return json.dumps(example, indent=2)

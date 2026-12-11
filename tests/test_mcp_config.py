@@ -15,7 +15,6 @@ import pytest
 from omlx.mcp import config as mcp_config
 from omlx.mcp.config import (
     CONFIG_ENV_VAR,
-    create_example_config,
     load_mcp_config,
     validate_config,
 )
@@ -365,34 +364,3 @@ class TestFileFormats:
         cfg_path.write_text("servers:\n  fs:\n    transport: stdio\n    command: x\n")
         cfg = load_mcp_config(cfg_path)
         assert "fs" in cfg.servers
-
-
-# =============================================================================
-# create_example_config
-# =============================================================================
-
-
-class TestCreateExampleConfig:
-    def test_returns_valid_json_string(self):
-        example = create_example_config()
-        data = json.loads(example)  # would raise if not valid JSON
-        assert isinstance(data, dict)
-
-    def test_example_round_trips_through_validate(self):
-        """The example written to disk by ``omlx mcp init`` (or similar)
-        must be a valid config — otherwise the bootstrap UX is broken."""
-        example = create_example_config()
-        data = json.loads(example)
-        cfg = validate_config(data)
-        assert isinstance(cfg, MCPConfig)
-        assert len(cfg.servers) >= 1
-        # The example showcases multiple transports — keep a guard so
-        # future edits don't shrink it to just stdio.
-        transports = {s.transport for s in cfg.servers.values()}
-        assert MCPTransport.STDIO in transports
-        assert MCPTransport.SSE in transports
-
-    def test_example_has_top_level_global_options(self):
-        data = json.loads(create_example_config())
-        assert "max_tool_calls" in data
-        assert "default_timeout" in data
