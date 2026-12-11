@@ -61,6 +61,7 @@ struct DownloadsScreen: View {
                     searchLoading: vm.searchLoading,
                     searchError: vm.searchError,
                     searchDismissed: vm.searchDismissed,
+                    memoryBudget: vm.memoryBudget,
                     onSubmit: { vm.requestDownload(client: services.client) },
                     onSaveMirror: { vm.saveMirror(client: services.client) },
                     onResetMirror: { vm.resetMirror(client: services.client) },
@@ -89,6 +90,7 @@ struct DownloadsScreen: View {
                     searchLoading: vm.msSearchLoading,
                     searchError: vm.msSearchError,
                     searchDismissed: vm.msSearchDismissed,
+                    memoryBudget: vm.memoryBudget,
                     onSubmit: { vm.startDownload(client: services.client) },
                     onSaveMirror: { vm.saveMsMirror(client: services.client) },
                     onResetMirror: { vm.resetMsMirror(client: services.client) },
@@ -128,6 +130,7 @@ struct DownloadsScreen: View {
             } else {
                 SuggestedSection(
                     models: vm.sortedRecommended,
+                    memoryBudget: vm.memoryBudget,
                     sort: $vm.recommendedSort,
                     format: vm.source == .hf ? $vm.hfModelFormat : nil,
                     isLoading: vm.recommendedLoading,
@@ -209,6 +212,7 @@ private struct AddFromHFSection: View {
     let searchLoading: Bool
     let searchError: String?
     let searchDismissed: Bool
+    let memoryBudget: MemoryBudgetContext
     let onSubmit: () -> Void
     let onSaveMirror: () -> Void
     let onResetMirror: () -> Void
@@ -263,6 +267,7 @@ private struct AddFromHFSection: View {
                             isLoading: searchLoading,
                             searchError: searchError,
                             sourceLabel: DownloadSource.hf.label,
+                            memoryBudget: memoryBudget,
                             onPick: onPickResult,
                             onDismiss: onDismissSearch,
                             onRetry: onRetrySearch,
@@ -370,6 +375,7 @@ private struct AddFromMSSection: View {
     let searchLoading: Bool
     let searchError: String?
     let searchDismissed: Bool
+    let memoryBudget: MemoryBudgetContext
     let onSubmit: () -> Void
     let onSaveMirror: () -> Void
     let onResetMirror: () -> Void
@@ -424,6 +430,7 @@ private struct AddFromMSSection: View {
                             isLoading: searchLoading,
                             searchError: searchError,
                             sourceLabel: DownloadSource.ms.label,
+                            memoryBudget: memoryBudget,
                             onPick: onPickResult,
                             onDismiss: onDismissSearch,
                             onRetry: onRetrySearch,
@@ -521,6 +528,7 @@ private struct SearchDropdown: View {
     let isLoading: Bool
     let searchError: String?
     let sourceLabel: String
+    let memoryBudget: MemoryBudgetContext
     let onPick: (HFModelInfo) -> Void
     let onDismiss: () -> Void
     let onRetry: () -> Void
@@ -638,11 +646,17 @@ private struct SearchDropdown: View {
                     .foregroundStyle(theme.text)
                     .lineLimit(1)
                     .truncationMode(.middle)
-                if let detail = secondaryLine(m) {
-                    Text(detail)
-                        .font(.omlxText(10.5))
-                        .foregroundStyle(theme.textTertiary)
-                        .lineLimit(1)
+                let detail = secondaryLine(m)
+                if detail != nil || memoryBudget.status(for: m.size) != .unknown {
+                    HStack(spacing: 6) {
+                        if let detail {
+                            Text(detail)
+                                .font(.omlxText(10.5))
+                                .foregroundStyle(theme.textTertiary)
+                                .lineLimit(1)
+                        }
+                        MemoryFitBadge(sizeBytes: m.size, budget: memoryBudget, dense: true)
+                    }
                 }
             }
             Spacer(minLength: 6)
@@ -1158,6 +1172,7 @@ private struct HardwareRecommendedSection: View {
 
 private struct SuggestedSection: View {
     let models: [HFModelInfo]
+    let memoryBudget: MemoryBudgetContext
     @Binding var sort: SuggestedSort
     /// HF repo format filter; nil hides the picker (ModelScope).
     let format: Binding<HFModelFormat>?
@@ -1235,11 +1250,14 @@ private struct SuggestedSection: View {
                                     .foregroundStyle(theme.text)
                                     .lineLimit(1)
                                     .truncationMode(.tail)
-                                Text(secondaryLine(for: m))
-                                    .font(.omlxMono(DesignTokens.FontSize.subheadline))
-                                    .foregroundStyle(theme.textSecondary)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
+                                HStack(spacing: 6) {
+                                    Text(secondaryLine(for: m))
+                                        .font(.omlxMono(DesignTokens.FontSize.subheadline))
+                                        .foregroundStyle(theme.textSecondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    MemoryFitBadge(sizeBytes: m.size, budget: memoryBudget, dense: true)
+                                }
                             }
                             Spacer(minLength: 8)
                             Button {
@@ -1270,8 +1288,11 @@ private struct SuggestedSection: View {
     }
 
     private var hint: String? {
+        if let budgetLabel = memoryBudget.browseMemoryLabel {
+            return budgetLabel
+        }
         // GGUF repos are sized by the files picked, not filtered by RAM.
-        models.isEmpty || format?.wrappedValue == .gguf
+        return models.isEmpty || format?.wrappedValue == .gguf
             ? nil
             : String(localized: "downloads.suggested.hint.filtered_by_ram",
                      defaultValue: "Filtered by free RAM",

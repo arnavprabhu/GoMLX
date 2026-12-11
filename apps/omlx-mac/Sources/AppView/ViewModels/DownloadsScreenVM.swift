@@ -87,6 +87,7 @@ final class DownloadsScreenVM {
 
     // MARK: - Cross-source
 
+    private(set) var memoryBudget: MemoryBudgetContext = .empty
     private(set) var isStarting: Bool = false
     private(set) var recommendedLoading: Bool = false
     var recommendedSort: SuggestedSort = .downloads
@@ -260,6 +261,7 @@ final class DownloadsScreenVM {
             let settings = try await client.getGlobalSettings()
             self.mirrorEndpoint = settings.huggingface?.endpoint ?? ""
             self.msMirrorEndpoint = settings.modelscope?.endpoint ?? ""
+            self.memoryBudget = MemoryBudgetContext(settings: settings)
         } catch {
             // Non-fatal — leave mirrors as defaults.
         }
