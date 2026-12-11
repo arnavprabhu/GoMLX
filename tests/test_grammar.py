@@ -163,6 +163,51 @@ class TestBuildFormatElement:
         so = StructuredOutputOptions()
         assert self._call(structured_outputs=so) is None
 
+    def test_chat_completion_request_accepts_valid_structured_outputs(self):
+        from omlx.api.openai_models import ChatCompletionRequest
+
+        schema = {"type": "object", "properties": {"a": {"type": "string"}}}
+        req_alias = ChatCompletionRequest(
+            model="test-model",
+            messages=[{"role": "user", "content": "hi"}],
+            structured_outputs={"json": json.dumps(schema)},
+        )
+        assert isinstance(req_alias.structured_outputs, StructuredOutputOptions)
+        assert req_alias.structured_outputs.json_schema == schema
+
+        req_name = ChatCompletionRequest(
+            model="test-model",
+            messages=[{"role": "user", "content": "hi"}],
+            structured_outputs={"json_schema": schema},
+        )
+        assert isinstance(req_name.structured_outputs, StructuredOutputOptions)
+        assert req_name.structured_outputs.json_schema == schema
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {"choice": "not-a-list"},
+            {"regex": 123},
+            {"json": "{not valid json"},
+            {"json": "[1, 2, 3]"},
+            {"json": '"scalar"'},
+            {"json_schema": "123"},
+        ],
+    )
+    def test_chat_completion_request_rejects_malformed_structured_outputs(
+        self, payload
+    ):
+        from pydantic import ValidationError
+
+        from omlx.api.openai_models import ChatCompletionRequest
+
+        with pytest.raises(ValidationError):
+            ChatCompletionRequest(
+                model="test-model",
+                messages=[{"role": "user", "content": "hi"}],
+                structured_outputs=payload,
+            )
+
 
 # =========================================================================
 # _normalize_structured_outputs / _settings_guided_grammar
@@ -855,6 +900,40 @@ class TestCompileGrammarForRequest:
         compiler.compile_json_schema.side_effect = RuntimeError("bad schema")
         engine = _make_engine(grammar_compiler=compiler)
         assert self._call(engine, response_format=self._strict_rf(True)) is None
+
+    @pytest.mark.parametrize(
+        "raw_structured_outputs",
+        [
+            {"choice": 123},
+            {"json": "{bad json"},
+            {"json": "[1, 2]"},
+        ],
+    )
+    def test_invalid_raw_structured_outputs_dict_raises_400(
+        self, raw_structured_outputs
+    ):
+        from fastapi import HTTPException
+
+        engine = _make_engine(grammar_compiler=MagicMock())
+        with pytest.raises(HTTPException) as exc_info:
+            self._call(engine, structured_outputs=raw_structured_outputs)
+        assert exc_info.value.status_code == 400
+        assert "Invalid structured_outputs" in exc_info.value.detail
+
+    def test_build_format_element_error_degrades_response_format(self):
+        engine = _make_engine(grammar_compiler=MagicMock())
+        rf = {"type": "json_object"}
+        with (
+            patch(
+                "omlx.server._build_format_element",
+                side_effect=ValueError("malformed format"),
+            ),
+            patch("omlx.server._warn_response_format_not_enforced") as mock_warn,
+        ):
+            assert self._call(engine, response_format=rf) is None
+        mock_warn.assert_called_once()
+        assert mock_warn.call_args.args[0] == rf
+        assert isinstance(mock_warn.call_args.kwargs["error"], ValueError)
 
 
 class TestResponseFormatRequestsStrict:

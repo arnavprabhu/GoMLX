@@ -321,6 +321,19 @@ class StructuredOutputOptions(BaseModel):
     choice: Optional[List[str]] = None
     grammar: Optional[str] = None
 
+    @field_validator("json_schema")
+    @classmethod
+    def validate_json_schema(cls, v: str | dict | None) -> dict | None:
+        if isinstance(v, str):
+            try:
+                parsed = json.loads(v)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"Invalid JSON schema string: {exc}") from exc
+            if not isinstance(parsed, dict):
+                raise ValueError("json_schema must be a JSON object")
+            return parsed
+        return v
+
 
 # =============================================================================
 # Chat Completion
@@ -375,7 +388,7 @@ class ChatCompletionRequest(BaseModel):
     # Structured output
     response_format: Optional[Union[ResponseFormat, dict]] = None
     # vLLM-compatible structured output (grammar, regex, choice, json)
-    structured_outputs: Optional[Union[StructuredOutputOptions, dict]] = None
+    structured_outputs: StructuredOutputOptions | None = None
     # vLLM/OpenAI-compatible grammar alias, normalized to structured_outputs
     guided_grammar: Optional[str] = None
     # Chat template kwargs (e.g. enable_thinking, reasoning_effort)

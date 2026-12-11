@@ -9,6 +9,7 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
+from ..exceptions import InvalidRequestError
 from .responses_models import (
     InputItem,
     InputTokensDetails,
@@ -276,7 +277,16 @@ def convert_responses_input_to_messages(
                 for part in content:
                     if isinstance(part, dict):
                         if part.get("type") in ("input_text", "text", "output_text"):
-                            text = part.get("text", "")
+                            raw_text = part.get("text")
+                            if raw_text is None:
+                                text = ""
+                            elif isinstance(raw_text, str):
+                                text = raw_text
+                            else:
+                                raise InvalidRequestError(
+                                    "Content part 'text' must be a string or null",
+                                    field="input",
+                                )
                             text_parts.append(text)
                             converted_parts.append({"type": "text", "text": text})
                         elif part.get("type") == "input_image":
