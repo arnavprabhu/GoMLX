@@ -1,17 +1,48 @@
 {#- Shared dashboard macros. Import per template:
       {% import "components/ui.html" as ui %} -#}
 
-{#- Segmented control. `items` is a list of (value, label) pairs, `active` the
-    Alpine expression holding the current value, and `setter` the expression
-    that selects a value ({value} is substituted). -#}
-{% macro segmented(items, active, setter, aria_label=None, attrs='') -%}
-<div class="segmented" role="group"{% if aria_label %} aria-label="{{ aria_label }}"{% endif %} {{ attrs | safe }}>
-    {%- for value, label in items %}
-    <button type="button" class="segmented__item"
+{#- Segmented control. `items` is a list of (value, label) or
+    (value, label, extra_html) tuples, `active` the Alpine expression holding
+    the current value, and `setter` the expression that selects a value
+    ({value} is substituted). -#}
+{% macro segmented(items, active, setter, aria_label=None, attrs='', cls='', item_cls='') -%}
+<div class="segmented{% if cls %} {{ cls }}{% endif %}" role="group"{% if aria_label %} aria-label="{{ aria_label }}"{% endif %}{% if attrs %} {{ attrs | safe }}{% endif %}>
+    {%- for item in items %}
+    {%- set value = item[0] %}
+    {%- set label = item[1] %}
+    {%- set extra_html = item[2] if item|length > 2 else '' %}
+    {%- set this_item_cls = item[3] if item|length > 3 else item_cls %}
+    <button type="button" class="segmented__item{% if this_item_cls %} {{ this_item_cls }}{% endif %}"
             :class="{{ active }} === '{{ value }}' ? 'segmented__item--active' : ''"
             :aria-pressed="{{ active }} === '{{ value }}' ? 'true' : 'false'"
-            @click="{{ setter | replace('{value}', value) }}">{{ label }}</button>
+            @click="{{ setter | replace('{value}', value) }}">{{ label }}{% if extra_html %}{{ extra_html | safe }}{% endif %}</button>
     {%- endfor %}
+</div>
+{%- endmacro %}
+
+{#- Shared brand logo, product title, version link, update dot, and hover tooltip. -#}
+{% macro brand_header(version, title_text, repo_url='https://github.com/arnavprabhu/GoMLX', logo_cls='w-9 h-9', logo_link_cls='flex items-center gap-2', link_title='', link_aria_label='', text_wrap_cls='flex items-center gap-2', title_cls='inline-flex items-center min-h-6 min-w-6 font-bold tracking-tight text-xl leading-none', version_cls='text-neutral-500 dark:text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-300', version_style='') -%}
+<div class="flex items-center gap-2">
+    <a href="/admin/dashboard"{% if logo_link_cls %} class="{{ logo_link_cls }}"{% endif %}{% if link_title %} title="{{ link_title }}"{% endif %}{% if link_aria_label %} aria-label="{{ link_aria_label }}"{% endif %}>
+        <img x-show="activeTheme === 'light'" src="/admin/static/navbar-logo-light.svg" alt="oMLX" class="{{ logo_cls }}">
+        <img x-show="activeTheme === 'dark'" src="/admin/static/navbar-logo-dark.svg" alt="oMLX" class="{{ logo_cls }}" x-cloak>
+    </a>
+    <div class="{{ text_wrap_cls }}">
+        <a href="/admin/dashboard" class="{{ title_cls }}"{% if link_title %} title="{{ link_title }}"{% endif %}>{{ title_text }}</a>
+        <a :href="updateAvailable && releaseUrl ? releaseUrl : '{{ repo_url }}'" target="_blank"
+           class="relative inline-flex items-center min-h-6 min-w-6 text-caption leading-none {{ version_cls }}"
+           {% if version_style %}style="{{ version_style }}"{% endif %}
+           @mouseenter="versionHover = true" @mouseleave="versionHover = false">
+            v{{ version }}
+            <span x-show="updateAvailable" x-cloak
+                  class="inline-block w-1.5 h-1.5 bg-green-500 rounded-full ml-0.5 align-middle"></span>
+            <span x-show="versionHover" x-cloak
+                  class="absolute left-1/2 -translate-x-1/2 top-full mt-1 px-2 py-1 text-caption text-white bg-neutral-800 rounded whitespace-nowrap z-50"
+                  x-text="updateAvailable && latestVersion
+                      ? window.t('navbar.update_available').replace('{version}', latestVersion)
+                      : window.t('navbar.go_to_github')"></span>
+        </a>
+    </div>
 </div>
 {%- endmacro %}
 
@@ -26,7 +57,7 @@
 {%- endmacro %}
 
 {#- Accessible icon-only button. Requires a non-empty `aria_label` or `aria_label_expr`. -#}
-{% macro icon_button(icon, click_expr, aria_label='', aria_label_expr='', cls='p-1.5 text-neutral-400 hover:text-neutral-600 hover:bg-neutral-100 rounded-lg transition-all', icon_cls='w-4 h-4', icon_style='', title='', title_expr='', disabled_expr='', show_expr='', attrs='') -%}
+{% macro icon_button(icon, click_expr, aria_label='', aria_label_expr='', cls='p-1.5 text-neutral-400 hover:text-neutral-600 hover:bg-neutral-100 rounded-lg transition-all', icon_cls='w-4 h-4', icon_style='', title='', title_expr='', disabled_expr='', show_expr='', attrs='', class_expr='', style_expr='') -%}
 {%- if not (aria_label | trim) and not (aria_label_expr | trim) -%}
     {{ missing_aria_label_on_icon_button() }}
 {%- endif -%}
@@ -38,25 +69,31 @@
         {% if title_expr %}:title="{{ title_expr }}"{% endif %}
         {% if disabled_expr %}:disabled="{{ disabled_expr }}"{% endif %}
         {% if show_expr %}x-show="{{ show_expr }}"{% endif %}
+        {% if class_expr %}:class="{{ class_expr }}"{% endif %}
+        {% if style_expr %}:style="{{ style_expr }}"{% endif %}
         class="{{ cls }}"{% if attrs %} {{ attrs | safe }}{% endif %}>
     <i data-lucide="{{ icon }}" class="{{ icon_cls }}"{% if icon_style %} style="{{ icon_style }}"{% endif %} aria-hidden="true"></i>
 </button>
 {%- endmacro %}
 
-{% macro switch(expr, click_expr, disabled_expr='', active_class='bg-black', focus_ring='', extra_cls='', aria_label='', aria_labelledby='', id_attr='', title_expr='') -%}
+{% macro switch(expr, click_expr, disabled_expr='', active_class='bg-black', focus_ring='', extra_cls='', aria_label='', aria_labelledby='', id_attr='', title_expr='', aria_label_expr='', attrs='', size='md', inactive_class='bg-neutral-200') -%}
+{%- set track_cls = 'w-9 h-5' if size == 'sm' else 'w-11 h-6' -%}
+{%- set thumb_cls = 'w-4 h-4' if size == 'sm' else 'w-5 h-5' -%}
+{%- set thumb_on = 'translate-x-4' if size == 'sm' else 'translate-x-5' -%}
 <button type="button"
         {% if id_attr %}id="{{ id_attr }}"{% endif %}
         @click="{{ click_expr }}"
         {% if aria_label %}aria-label="{{ aria_label }}"{% endif %}
+        {% if aria_label_expr %}:aria-label="{{ aria_label_expr }}"{% endif %}
         {% if aria_labelledby %}aria-labelledby="{{ aria_labelledby }}"{% endif %}
         {% if disabled_expr %}:disabled="{{ disabled_expr }}"{% endif %}
         {% if title_expr %}:title="{{ title_expr }}"{% endif %}
-        {% if disabled_expr %}:class="[({{ expr }}) ? '{{ active_class }}' : 'bg-neutral-200', ({{ disabled_expr }}) ? 'opacity-40 cursor-not-allowed' : '']"{% else %}:class="({{ expr }}) ? '{{ active_class }}' : 'bg-neutral-200'"{% endif %}
+        {% if disabled_expr %}:class="[({{ expr }}) ? '{{ active_class }}' : '{{ inactive_class }}', ({{ disabled_expr }}) ? 'opacity-40 cursor-not-allowed' : '']"{% else %}:class="({{ expr }}) ? '{{ active_class }}' : '{{ inactive_class }}'"{% endif %}
         role="switch"
         :aria-checked="({{ expr }}) ? 'true' : 'false'"
-        class="relative w-11 h-6 rounded-full transition-colors duration-300 {{ extra_cls }}">
-    <span :class="({{ expr }}) ? 'translate-x-5' : 'translate-x-0'"
-          class="block w-5 h-5 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"></span>
+        class="relative {{ track_cls }} rounded-full transition-colors duration-300 {{ extra_cls }}"{% if attrs %} {{ attrs | safe }}{% endif %}>
+    <span :class="({{ expr }}) ? '{{ thumb_on }}' : 'translate-x-0'"
+          class="block {{ thumb_cls }} bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"></span>
 </button>
 {%- endmacro %}
 
@@ -94,7 +131,7 @@
 {% endcall %}
 {%- endmacro %}
 
-{% macro dropdown_panel(show_expr, extra_cls='left-1/2 -translate-x-1/2 w-44', id_attr='') -%}
+{% macro dropdown_panel(show_expr, extra_cls='left-1/2 -translate-x-1/2 w-44', id_attr='', attrs='', outer_cls='') -%}
 <div
     {% if id_attr %}id="{{ id_attr }}"{% endif %}
     x-show="{{ show_expr }}"
@@ -104,9 +141,10 @@
     x-transition:leave="transition ease-in duration-100"
     x-transition:leave-start="opacity-100 translate-y-0"
     x-transition:leave-end="opacity-0 translate-y-1"
-    class="absolute {{ extra_cls }} mt-1.5 bg-white rounded-xl shadow-lg border border-neutral-200 py-1.5 z-[60]"
+    {% if attrs %}{{ attrs | safe }}{% endif %}
+    class="absolute {% if outer_cls %}{{ outer_cls }}{% else %}{{ extra_cls }} mt-1.5 bg-white rounded-xl shadow-lg border border-neutral-200 py-1.5{% endif %} z-[60]"
     x-cloak
->{{ caller() }}</div>
+>{% if outer_cls %}<div class="bg-white rounded-xl shadow-lg border border-neutral-200 py-1.5">{{ caller() }}</div>{% else %}{{ caller() }}{% endif %}</div>
 {%- endmacro %}
 
 {% macro sort_th(col, label, th_cls='max-md:hidden px-4 py-3 text-left') -%}
@@ -132,12 +170,12 @@
 </button>
 {%- endmacro %}
 
-{% macro setting_row(label_key, hint_key='', row_cls='px-4 sm:px-6 py-4', gap='gap-3', input_id='', link_label=True) -%}
+{% macro setting_row(label_key, hint_key='', row_cls='px-4 sm:px-6 py-4', gap='gap-3', input_id='', link_label=True, attrs='', label_cls='text-sm text-neutral-700') -%}
 {% set ctrl_id = input_id or ('setting-' ~ label_key|replace('.', '-')) -%}
 {% set lbl_id = ctrl_id ~ '-label' -%}
-<div class="flex flex-col sm:flex-row sm:items-center sm:justify-between {{ gap }} {{ row_cls }}">
+<div class="flex flex-col sm:flex-row sm:items-center sm:justify-between {{ gap }} {{ row_cls }}"{% if attrs %} {{ attrs | safe }}{% endif %}>
     <div>
-        <label id="{{ lbl_id }}"{% if link_label %} for="{{ ctrl_id }}"{% endif %} class="text-sm text-neutral-700">{{ t(label_key) }}</label>
+        <label id="{{ lbl_id }}"{% if link_label %} for="{{ ctrl_id }}"{% endif %} class="{{ label_cls }}">{{ t(label_key) }}</label>
         {% if hint_key %}<p class="text-xs text-neutral-400 mt-0.5">{{ t(hint_key) }}</p>{% endif %}
     </div>
     {% if caller.arguments %}{{ caller(ctrl_id, lbl_id) }}{% else %}{{ caller() }}{% endif %}
@@ -160,14 +198,15 @@
 {% endfor %}
 {%- endmacro %}
 
-{% macro section_head(icon, label_key, copy_id='', badge_key='', badge_cls='bg-green-50 text-green-700 border-green-200') -%}
-<div class="flex items-center justify-between px-6 py-4 bg-neutral-100 border-b border-neutral-200">
+{% macro section_head(icon, label_key='', copy_id='', badge_key='', badge_cls='bg-green-50 text-green-700 border-green-200', pad_cls='px-6 py-4', cls='', label_expr='', icon_cls='w-4 h-4 text-neutral-500', attrs='') -%}
+<div class="flex items-center justify-between {{ pad_cls }} bg-neutral-100 border-b border-neutral-200{% if cls %} {{ cls }}{% endif %}"{% if attrs %} {{ attrs | safe }}{% endif %}>
     <div class="flex items-center gap-3">
-        <i data-lucide="{{ icon }}" class="w-4 h-4 text-neutral-500"></i>
-        <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t(label_key) }}</span>
+        <i data-lucide="{{ icon }}" class="{{ icon_cls }}"></i>
+        <span class="text-xs font-bold uppercase tracking-wider text-neutral-600"{% if label_expr %} x-text="{{ label_expr }}"{% endif %}>{% if label_key %}{{ t(label_key) }}{% endif %}</span>
         {% if copy_id %}{{ section_copy(copy_id) }}{% endif %}
     </div>
     {% if badge_key %}<span class="badge {{ badge_cls }}">{{ t(badge_key) }}</span>{% endif %}
+    {% if caller is defined %}{{ caller() }}{% endif %}
 </div>
 {%- endmacro %}
 

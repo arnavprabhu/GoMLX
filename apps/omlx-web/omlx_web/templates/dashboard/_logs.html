@@ -10,18 +10,13 @@
 
                     <!-- Controls -->
                     <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden mb-4">
-                        <div class="flex items-center justify-between px-6 py-4 bg-neutral-100 border-b border-neutral-200">
-                            <div class="flex items-center gap-3">
-                                <i data-lucide="terminal" class="w-4 h-4 text-neutral-500"></i>
-                                <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('logs.viewer_label') }}</span>
-                            </div>
-
+                        {% call ui.section_head('terminal', 'logs.viewer_label') %}
                             <!-- Auto-refresh indicator -->
                             <div x-show="logAutoRefresh" class="flex items-center gap-2 text-sm text-green-700">
                                 <span class="w-2 h-2 bg-green-500 rounded-full animate-pulse"></span>
                                 {{ t('logs.auto_refresh') }}
                             </div>
-                        </div>
+                        {% endcall %}
 
                         <div class="flex flex-wrap items-center gap-4 px-4 sm:px-6 py-4">
                             <!-- Lines input -->

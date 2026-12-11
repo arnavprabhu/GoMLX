@@ -8319,50 +8319,65 @@
             async submitHFDownload(files) {
                 const repoId = this.hfModelDetail?.repo_id;
                 if (!repoId) return;
+                await this._submitHubDownload('hf', {
+                    repoId,
+                    body: {
+                        repo_id: repoId,
+                        hf_token: this.hfToken.trim(),
+                        files,
+                    },
+                    timeoutMs: 15000,
+                    onSuccess: () => {
+                        const { [repoId.toLowerCase()]: _done, ...updates } = this.hfUpdates;
+                        this.hfUpdates = updates;
+                        if (this.hfRepoId.trim().toLowerCase() === repoId.toLowerCase()) this.hfRepoId = '';
+                        this.closeModelDetail();
+                    },
+                });
+            },
 
-                this.hfError = '';
-                this.hfSuccess = '';
-                this.hfDownloading = true;
+            async _submitHubDownload(kind, { repoId, body, timeoutMs = 15000, onSuccess = null } = {}) {
+                const errorKey = `${kind}Error`;
+                const successKey = `${kind}Success`;
+                const downloadingKey = `${kind}Downloading`;
+                const refreshFn = kind === 'hf' ? 'startHFRefresh' : 'startMSRefresh';
+
+                this[errorKey] = '';
+                this[successKey] = '';
+                this[downloadingKey] = true;
                 const controller = new AbortController();
-                const timeoutId = setTimeout(() => controller.abort(), 15000);
+                const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
                 try {
-                    const response = await fetch('/admin/api/hf/download', {
+                    const response = await fetch(`/admin/api/${kind}/download`, {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({
-                            repo_id: repoId,
-                            hf_token: this.hfToken.trim(),
-                            files,
-                        }),
+                        body: JSON.stringify(body),
                         signal: controller.signal,
                     });
 
                     if (response.ok) {
-                        const { [repoId.toLowerCase()]: _done, ...updates } = this.hfUpdates;
-                        this.hfUpdates = updates;
-                        this.hfSuccess = window.t('js.success.download_started').replace('{repo_id}', repoId);
-                        if (this.hfRepoId.trim().toLowerCase() === repoId.toLowerCase()) this.hfRepoId = '';
-                        this.closeModelDetail();
-                        await this.loadHFTasks();
-                        this.startHFRefresh();
-                        setTimeout(() => { this.hfSuccess = ''; }, 5000);
+                        this[successKey] = window.t('js.success.download_started').replace('{repo_id}', repoId);
+                        if (onSuccess) onSuccess();
+                        await this._loadHubTasks(kind);
+                        this[refreshFn]();
+                        setTimeout(() => { this[successKey] = ''; }, 5000);
                     } else if (response.status === 401) {
                         window.location.href = '/admin';
                     } else {
                         const data = await response.json().catch(() => ({}));
-                        this.hfError = data.detail || window.t('js.error.start_download_failed');
+                        this[errorKey] = data.detail || window.t('js.error.start_download_failed');
                     }
                 } catch (err) {
                     if (err.name === 'AbortError') {
-                        this.hfError = window.t('js.error.hf_timeout');
+                        this[errorKey] = window.t(`js.error.${kind}_timeout`);
                     } else {
-                        this.hfError = window.t('js.error.start_download_connection');
+                        this[errorKey] = window.t('js.error.start_download_connection');
                     }
-                    console.error('Failed to start download:', err);
+                    console.error(`Failed to start ${kind.toUpperCase()} download:`, err);
                 } finally {
                     clearTimeout(timeoutId);
-                    this.hfDownloading = false;
+                    this[downloadingKey] = false;
                 }
             },
 
@@ -9822,46 +9837,17 @@
                     repoId = 'mlx-community/' + repoId;
                 }
 
-                this.msError = '';
-                this.msSuccess = '';
-                this.msDownloading = true;
-                const controller = new AbortController();
-                const timeoutId = setTimeout(() => controller.abort(), 20000);
-
-                try {
-                    const response = await fetch('/admin/api/ms/download', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({
-                            model_id: repoId,
-                            ms_token: this.msToken || '',
-                        }),
-                        signal: controller.signal,
-                    });
-
-                    if (response.ok) {
-                        this.msSuccess = window.t('js.success.download_started').replace('{repo_id}', repoId);
+                await this._submitHubDownload('ms', {
+                    repoId,
+                    body: {
+                        model_id: repoId,
+                        ms_token: this.msToken || '',
+                    },
+                    timeoutMs: 20000,
+                    onSuccess: () => {
                         this.msRepoId = '';
-                        await this.loadMSTasks();
-                        this.startMSRefresh();
-                        setTimeout(() => { this.msSuccess = ''; }, 5000);
-                    } else if (response.status === 401) {
-                        window.location.href = '/admin';
-                    } else {
-                        const data = await response.json().catch(() => ({}));
-                        this.msError = data.detail || window.t('js.error.start_download_failed');
-                    }
-                } catch (err) {
-                    if (err.name === 'AbortError') {
-                        this.msError = window.t('js.error.ms_timeout');
-                    } else {
-                        this.msError = window.t('js.error.start_download_connection');
-                    }
-                    console.error('Failed to start MS download:', err);
-                } finally {
-                    clearTimeout(timeoutId);
-                    this.msDownloading = false;
-                }
+                    },
+                });
             },
 
             async loadMSTasks() { return this._loadHubTasks('ms'); },

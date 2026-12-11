@@ -133,13 +133,9 @@
 
                     <!-- Result Card -->
                     <div x-show="ctxBenchResult" x-cloak class="bg-white rounded-2xl border border-neutral-200 overflow-hidden mb-6">
-                        <div class="flex items-center justify-between px-6 py-4 bg-neutral-100 border-b border-neutral-200">
-                            <div class="flex items-center gap-3">
-                                <i data-lucide="ruler" class="w-4 h-4 text-neutral-500"></i>
-                                <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('ctx_bench.result.section_label') }}</span>
-                            </div>
+                        {% call ui.section_head('ruler', 'ctx_bench.result.section_label') %}
                             <span class="text-xs text-neutral-500" x-text="ctxBenchResult?.model_id"></span>
-                        </div>
+                        {% endcall %}
                         <div class="px-6 py-5">
                             <div class="flex items-baseline gap-2 mb-4">
                                 <span class="text-3xl font-bold tracking-tight text-neutral-900"
