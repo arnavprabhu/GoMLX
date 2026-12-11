@@ -48,11 +48,12 @@ def test_complete_text_cache_hit_keeps_gathered_decode_and_verify(cached_tokens,
     assert scheduled == [request]
     assert not rejected
     prefill.assert_not_called()
-    assert request.batch_uid in adapter._uid_text_positions
+    uid = scheduler.request_id_to_uid[request.request_id]
+    assert uid in adapter._uid_text_positions
 
     cache = MagicMock()
     cache.offset = 40000
-    _bind_step_rope_deltas(adapter, mx.array([0.0]), [request.batch_uid])
+    _bind_step_rope_deltas(adapter, mx.array([0.0]), [uid])
     for width in (1, 4):
         adapter(mx.zeros((1, width), dtype=mx.int32), cache=[cache])
         positions = adapter._language_model.call_args.kwargs["position_ids"]
@@ -61,11 +62,11 @@ def test_complete_text_cache_hit_keeps_gathered_decode_and_verify(cached_tokens,
 
     # A marked request must still use the general position form in a batch.
     cache.offset = mx.array([40000, 40000])
-    _bind_step_rope_deltas(adapter, mx.array([0.0, 0.0]), [request.batch_uid, 99])
+    _bind_step_rope_deltas(adapter, mx.array([0.0, 0.0]), [uid, 99])
     adapter(mx.zeros((2, 1), dtype=mx.int32), cache=[cache])
     assert adapter._language_model.call_args.kwargs["position_ids"].shape == (3, 2, 1)
-    adapter.unregister_rope_delta(request.batch_uid)
-    assert request.batch_uid not in adapter._uid_text_positions
+    adapter.unregister_rope_delta(uid)
+    assert uid not in adapter._uid_text_positions
 
 
 @pytest.mark.parametrize(

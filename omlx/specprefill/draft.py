@@ -239,7 +239,6 @@ def run_specprefill_draft_scoring(
 
         selected_token_count = selected_indices.shape[0]
         request.specprefill_indices = selected_indices
-        request.specprefill_total_tokens = n_to_score
         request.specprefill_position_offset = (
             request.cached_tokens + plan.effective_system
         )

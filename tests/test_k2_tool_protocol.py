@@ -202,7 +202,6 @@ def test_malformed_output_does_not_fail_its_batch_request(mock_model, mock_token
             num_prompt_tokens=2,
             sampling_params=SamplingParams(max_tokens=10),
             status=RequestStatus.RUNNING,
-            batch_uid=uid,
             output_text=text,
         )
         scheduler.running[request_id] = scheduler.requests[request_id] = request

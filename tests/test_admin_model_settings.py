@@ -28,7 +28,6 @@ def _failed_pool() -> tuple[EnginePool, EngineEntry]:
         estimated_size=1,
         load_failed=True,
         load_failure_message="trust_remote_code=True required",
-        load_failure_at=123.0,
     )
     pool._entries[entry.model_id] = entry
     return pool, entry
@@ -194,7 +193,6 @@ async def test_load_time_setting_change_clears_cached_failure():
     assert settings.trust_remote_code is True
     assert entry.load_failed is False
     assert entry.load_failure_message is None
-    assert entry.load_failure_at is None
     assert result["requires_reload"] is False
 
 
@@ -266,7 +264,6 @@ async def test_unchanged_load_time_setting_keeps_cached_failure():
 
     assert entry.load_failed is True
     assert entry.load_failure_message == "trust_remote_code=True required"
-    assert entry.load_failure_at == 123.0
 
 
 @pytest.mark.asyncio
@@ -283,7 +280,6 @@ async def test_sampling_setting_change_keeps_cached_failure():
     assert settings.temperature == 0.25
     assert entry.load_failed is True
     assert entry.load_failure_message == "trust_remote_code=True required"
-    assert entry.load_failure_at == 123.0
 
 
 @pytest.mark.asyncio

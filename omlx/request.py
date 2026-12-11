@@ -182,7 +182,6 @@ class Request:
         arrival_time: When the request was received
         status: Current status of the request
         num_prompt_tokens: Number of tokens in the prompt
-        num_computed_tokens: Number of tokens processed so far
         output_token_ids: Generated token ids
         output_text: Generated text (decoded)
     """
@@ -199,7 +198,6 @@ class Request:
 
     # Generation state
     status: RequestStatus = RequestStatus.WAITING
-    num_computed_tokens: int = 0
     output_token_ids: List[int] = field(default_factory=list)
     output_text: str = ""
     generation_started_at: Optional[float] = None
@@ -207,9 +205,6 @@ class Request:
     last_activity_at: Optional[float] = None
     # (time, output tokens) checkpoints for the live decode rate, oldest first.
     decode_marks: DecodeMarks = ()
-
-    # For BatchGenerator integration
-    batch_uid: Optional[int] = None  # UID assigned by BatchGenerator
 
     # Prefix cache fields
     prompt_cache: Optional[List[Any]] = None  # Cached KV state from prefix cache
@@ -310,12 +305,8 @@ class Request:
     # Close-think token matched to the prompt's opener for multi-marker parsers
     think_end_token_id: int | None = None
 
-    # Harmony model support (gpt-oss models)
-    is_harmony_model: bool = False  # True if model uses Harmony format
-
     # SpecPrefill (sparse prefill for MoE models)
     specprefill_indices: Optional[Any] = None  # mx.array of selected token indices
-    specprefill_total_tokens: int = 0  # Original total token count (M)
     specprefill_position_offset: int = 0  # RoPE offset = M - N
     specprefill_system_end: int = 0  # Token index where system prompt ends
 
@@ -378,7 +369,6 @@ class Request:
     def append_output_token(self, token_id: int) -> None:
         """Append a generated token to the output."""
         self.output_token_ids.append(token_id)
-        self.num_computed_tokens += 1
 
     def set_finished(self, status: RequestStatus, reason: Optional[str] = None) -> None:
         """Mark the request as finished."""

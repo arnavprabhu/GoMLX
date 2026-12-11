@@ -704,7 +704,6 @@ class TestParserBackedThinkingBudgetWiring:
             },
         )
         request = self._make_request()
-        request.is_harmony_model = True
         request.sampling_params.thinking_budget = 1
 
         _, processors = scheduler._build_sampler_and_processors(
