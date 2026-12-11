@@ -13,17 +13,37 @@ from omlx.engine.vlm import VLMBatchedEngine, _audio_feature_cache_key_ranges
 from omlx.utils.image import compute_image_hash
 
 
-def prepare_case(full, prefixes, *, grid=None, counts=(1, 1), model_type="qwen3_5"):
+def prepare_case(
+    full,
+    prefixes=None,
+    *,
+    grid=None,
+    counts=(1, 1),
+    model_type="qwen3_5",
+    image_token_id=99,
+    image_token_index=None,
+    processor_image_token_id=None,
+    image_break_token_id=None,
+    mm_token_type_ids=None,
+):
+    prefixes = prefixes or {}
     engine = VLMBatchedEngine(model_name="boundary-test")
     engine._processor = MagicMock()
     engine._processor.image_processor.merge_size = 2
+    engine._processor.image_token_id = processor_image_token_id
+    engine._processor.image_break_token_id = image_break_token_id
     engine._processor.apply_chat_template.side_effect = lambda messages, **kwargs: str(
         len(messages)
+    )
+    engine._processor.tokenizer.apply_chat_template.side_effect = (
+        engine._processor.apply_chat_template.side_effect
     )
     engine._vlm_model = MagicMock()
     engine._vlm_model.__contains__.return_value = True
     engine._vlm_model.config.model_type = model_type
-    engine._vlm_model.config.image_token_id = 99
+    engine._vlm_model.config.image_token_id = image_token_id
+    engine._vlm_model.config.image_token_index = image_token_index
+    engine._vlm_model.config.image_break_token_id = None
     engine._vlm_model.get_input_embeddings.return_value = SimpleNamespace(
         inputs_embeds=mx.zeros((1, len(full), 1))
     )
@@ -41,6 +61,8 @@ def prepare_case(full, prefixes, *, grid=None, counts=(1, 1), model_type="qwen3_
         data = {"input_ids": mx.array([ids]), "pixel_values": mx.zeros((1, 1))}
         if grid is not None and index == len(messages):
             data["image_grid_thw"] = mx.array(grid)
+        if mm_token_type_ids is not None and index == len(messages):
+            data["mm_token_type_ids"] = mx.array([mm_token_type_ids])
         return data
 
     with patch("mlx_vlm.utils.prepare_inputs", side_effect=prepare) as mocked:
@@ -133,18 +155,54 @@ def test_adjacent_images_and_multiple_images_per_turn():
 
 
 @pytest.mark.parametrize(
-    "prefixes, expected",
+    "model_type, full, kwargs, expected",
     [
-        ({1: [1, 1, 7] * 10, 3: [1, 1, 99, 99, 7]}, [2, 4]),
-        ({1: [1, 1, 99], 3: [1, 7]}, [1, 1]),
-        ({1: [1, 1], 3: [1, 1, 99, 99, 2, 2]}, [2, 6]),
+        (
+            "gemma3",
+            [1, 1, 99, 99, 2, 2, 99, 99, 3, 3],
+            {"image_token_id": 99},
+            [2, 6],
+        ),
+        (
+            "gemma4",
+            [1, 1, 99, 99, 2, 2, 99, 99, 3, 3],
+            {"image_token_id": 99},
+            [2, 6],
+        ),
+        (
+            "llava",
+            [1, 1, 99, 99, 2, 2, 99, 99, 3, 3],
+            {"image_token_id": None, "image_token_index": 99},
+            [2, 6],
+        ),
+        (
+            "pixtral",
+            [1, 10, 10, 12, 10, 10, 13, 2, 10, 12, 10, 13, 3],
+            {
+                "image_token_id": None,
+                "processor_image_token_id": 10,
+                "image_break_token_id": 12,
+            },
+            [1, 8],
+        ),
     ],
 )
-def test_non_grid_boundaries_use_only_matching_final_tokens(prefixes, expected):
-    full = [1, 1, 99, 99, 2, 2, 99, 99, 3, 3]
-    result, _, _ = prepare_case(full, prefixes, model_type="gemma3")
-    assert [a for a, _ in result[5]] == expected
+def test_non_grid_boundaries_use_only_matching_final_tokens(
+    model_type, full, kwargs, expected
+):
+    result, images, calls = prepare_case(
+        full,
+        {1: [1, 1, 7] * 10, 3: [1, 7]},
+        model_type=model_type,
+        **kwargs,
+    )
+    assert calls == 1
     assert result[0] == full
+    assert result[4] == expected[0]
+    assert result[5] == [
+        (expected[0], compute_image_hash(images[:1])),
+        (expected[1], compute_image_hash(images)),
+    ]
 
 
 def test_grid_layout_mismatch_does_not_publish_partial_ranges():
@@ -184,17 +242,111 @@ def test_qwen4_exp_image_keys_skip_kv_without_hw_mrope():
 
 
 def test_generic_receding_boundary_salts_with_all_images():
-    result, images, _ = prepare_case(
-        [1] * 4 + [99] * 4 + [2] * 4 + [99] * 4,
+    full = [1] * 4 + [99] * 4 + [2] * 4 + [99] * 4
+    result, images, calls = prepare_case(
+        full,
         {1: [1] * 4, 3: [1, 7]},
         model_type="gemma3",
     )
     from omlx.cache.paged_cache import resolve_block_extra_keys
 
-    ranges = [(start, (key,)) for start, key in result[5]]
-    assert resolve_block_extra_keys(4, extra_key_ranges=ranges) == (
+    assert calls == 1
+    tokens, _, _, whole_hash, start, raw_ranges = result
+    assert start == 4
+    assert [a for a, _ in raw_ranges] == [4, 12]
+    ranges = [(s, (key,)) for s, key in raw_ranges]
+    assert resolve_block_extra_keys(4, extra_key_ranges=ranges) is None
+    assert resolve_block_extra_keys(8, extra_key_ranges=ranges) == (
+        compute_image_hash(images[:1]),
+    )
+    assert resolve_block_extra_keys(16, extra_key_ranges=ranges) == (
         compute_image_hash(images),
     )
+    later = [raw_ranges[0], (raw_ranges[1][0], "later-image")]
+    assert reused_tokens(tokens, raw_ranges, later, whole_hash, "later") == 12
+
+
+def test_non_grid_missing_image_token_id_uses_mm_token_type_ids():
+    full = [1, 1, 50, 50, 2, 2, 50, 50, 3, 3]
+    mm_types = [0, 0, 1, 1, 0, 0, 1, 1, 0, 0]
+    result, images, calls = prepare_case(
+        full,
+        model_type="gemma4",
+        image_token_id=None,
+        mm_token_type_ids=mm_types,
+    )
+    assert calls == 1
+    assert result[4] == 2
+    assert result[5] == [
+        (2, compute_image_hash(images[:1])),
+        (6, compute_image_hash(images)),
+    ]
+
+
+@pytest.mark.parametrize("bad_token_id", [None, True, "99"])
+def test_non_grid_missing_image_token_id_falls_back_to_whole_request(bad_token_id):
+    full = [1, 1, 99, 99, 2, 2, 99, 99, 3, 3]
+    result, _, calls = prepare_case(
+        full,
+        model_type="llava",
+        image_token_id=bad_token_id,
+    )
+    assert calls == 1
+    assert result[4] == 0
+    assert result[5] == []
+    assert result[3] is not None
+
+
+def test_non_grid_merged_adjacent_runs_falls_back_safely():
+    full = [1] * 4 + [99] * 8 + [2] * 4
+    result, images, calls = prepare_case(full, model_type="gemma3", counts=(1, 1))
+    tokens, _, _, whole_hash, start, ranges = result
+    assert calls == 1
+    assert start == 4
+    assert ranges == [(4, compute_image_hash(images))]
+    changed = [(4, "different-images")]
+    assert reused_tokens(tokens, ranges, changed, whole_hash, "different-images") == 4
+    assert reused_tokens(tokens, ranges, ranges, whole_hash, whole_hash) == 16
+
+
+def test_non_grid_multi_tile_split_runs_falls_back_safely():
+    # Multi-tile processors (e.g. SmolVLM) emit more runs than images.
+    full = (
+        [1] * 4
+        + [99] * 2
+        + [8]
+        + [99] * 2
+        + [2] * 2
+        + [99] * 2
+        + [8]
+        + [99] * 2
+        + [3] * 4
+    )
+    result, images, calls = prepare_case(full, model_type="idefics3", counts=(1, 1))
+    tokens, _, _, whole_hash, start, ranges = result
+    assert calls == 1
+    assert start == 4
+    assert ranges == [(4, compute_image_hash(images))]
+    changed = [(4, "different-images")]
+    assert reused_tokens(tokens, ranges, changed, whole_hash, "different-images") == 4
+    assert reused_tokens(tokens, ranges, ranges, whole_hash, whole_hash) == len(full)
+
+
+def test_pixtral_stray_break_token_does_not_start_image_run():
+    full = [1, 12, 10, 12, 10, 13, 2, 10, 12, 10, 13]
+    result, images, calls = prepare_case(
+        full,
+        model_type="pixtral",
+        image_token_id=None,
+        processor_image_token_id=10,
+        image_break_token_id=12,
+    )
+    assert calls == 1
+    assert result[4] == 2
+    assert result[5] == [
+        (2, compute_image_hash(images[:1])),
+        (7, compute_image_hash(images)),
+    ]
 
 
 @pytest.mark.parametrize(
