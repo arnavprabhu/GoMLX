@@ -928,6 +928,145 @@ def test_live_inv_q23_hessian_rollback_knapsack_and_stacked_input_dims():
             mx.eval(q_out, s_out)
             np.testing.assert_array_equal(np.array(q_out), np.array(q_init))
 
+    # (a2) _hessian_refine_nonuniform_gpu rolls back on worsening and non-finite sweeps.
+    from omlx import _sym_vq, sym_block_int
+    from omlx.sym_block_int import (
+        SYM_CODEBOOKS,
+        _hessian_refine_nonuniform_gpu,
+        _solve_bit_knapsack,
+        _sym_lut_array,
+    )
+
+    for nu_bits in (2, 3, 5, 14):
+        n_lev = len(SYM_CODEBOOKS[nu_bits])
+        mid_idx = n_lev // 2
+        idx_init = mx.full((4, 1, 128), mid_idx, dtype=mx.int32)
+        lut = _sym_lut_array(nu_bits)
+        bad_code = float(n_lev - 1)
+        bad_delta_val = float(lut[n_lev - 1].item() - lut[mid_idx].item())
+
+        def _make_nu_bad_kernel(delta_mode: str, code_val: float, delta_val: float):
+            def _kernel(*, inputs, **_kwargs):
+                u_blk = inputs[0]
+                if delta_mode == "worsen":
+                    return (
+                        mx.full(u_blk.shape, code_val, dtype=mx.float32),
+                        mx.full(u_blk.shape, delta_val, dtype=mx.float32),
+                    )
+                if delta_mode == "nan":
+                    return (
+                        mx.full(u_blk.shape, float("nan"), dtype=mx.float32),
+                        mx.full(u_blk.shape, float("nan"), dtype=mx.float32),
+                    )
+                return (
+                    mx.full(u_blk.shape, code_val, dtype=mx.float32),
+                    mx.full(u_blk.shape, float("inf"), dtype=mx.float32),
+                )
+
+            return _kernel
+
+        for mode in ("worsen", "nan", "inf"):
+            with patch.object(
+                sym_block_int,
+                "_nu_code_refine_kernel",
+                return_value=_make_nu_bad_kernel(mode, bad_code, bad_delta_val),
+            ):
+                idx_out, s_nu = _hessian_refine_nonuniform_gpu(
+                    wf,
+                    scales_f,
+                    idx_init,
+                    h_eye,
+                    bits=nu_bits,
+                    scale_dtype=mx.float16,
+                    rounds=1,
+                    refit_scales=False,
+                )
+                mx.eval(idx_out, s_nu)
+                np.testing.assert_array_equal(np.array(idx_out), np.array(idx_init))
+
+    # (a3) pack_vq_weights rolls back on worsening and non-finite sweeps without mutating q2/idx/sgn.
+    mx.random.seed(1234)
+    wf_vq = mx.random.normal((4, 1, 128), dtype=mx.float32) * 0.05
+    for vq_bits in (22, 23, 25):
+        packed_base, scales_base = _sym_vq.pack_vq_weights(
+            wf_vq,
+            vq_bits,
+            mx.float16,
+            mse_clip=False,
+            hessian=None,
+            is_full_gram=False,
+            chan_weights=None,
+        )
+        mx.eval(packed_base, scales_base)
+
+        def _make_vq_bad_kernel(delta_mode: str):
+            def _kernel(*, inputs, **_kwargs):
+                q_blk, i_blk, s_blk, s64_blk = (
+                    inputs[0],
+                    inputs[1],
+                    inputs[2],
+                    inputs[3],
+                )
+                if delta_mode == "worsen":
+                    # Large perturbation in q2 with matching delta = s * (nq - q_blk)
+                    nq = q_blk + 50.0
+                    delta = (nq - q_blk) * s64_blk[:, None]
+                    return (
+                        nq,
+                        delta,
+                        mx.zeros_like(i_blk),
+                        mx.zeros_like(s_blk),
+                    )
+                fill_val = float("nan") if delta_mode == "nan" else float("inf")
+                return (
+                    mx.full(q_blk.shape, fill_val, dtype=mx.float32),
+                    mx.full(q_blk.shape, fill_val, dtype=mx.float32),
+                    mx.zeros_like(i_blk),
+                    mx.zeros_like(s_blk),
+                )
+
+            return _kernel
+
+        for mode in ("worsen", "nan", "inf"):
+            with patch.object(
+                _sym_vq,
+                "_vq_cd_kernel",
+                return_value=_make_vq_bad_kernel(mode),
+            ):
+                packed_out, scales_out = _sym_vq.pack_vq_weights(
+                    wf_vq,
+                    vq_bits,
+                    mx.float16,
+                    mse_clip=False,
+                    hessian=h_eye,
+                    is_full_gram=True,
+                    chan_weights=None,
+                )
+                mx.eval(packed_out, scales_out)
+                np.testing.assert_array_equal(
+                    np.array(packed_out), np.array(packed_base)
+                )
+                np.testing.assert_array_equal(
+                    np.array(scales_out), np.array(scales_base)
+                )
+
+    # (a4) _solve_bit_knapsack exact half-bit accounting: zero byte drift between
+    # 22->25->23 and direct 22->23 for non-multiple-of-16 element counts.
+    for elems in (8, 12, 24, 128):
+        sens_step = {"l0": ({22: 1.0, 25: 0.4, 23: 0.0}, elems)}
+        sens_direct = {"l0": ({22: 1.0, 23: 0.0}, elems)}
+        # Budget of 0 extra bytes must reject both 22->25->23 and direct 22->23.
+        assert _solve_bit_knapsack(sens_step, target_bpw=2.125, tiers=(22, 25, 23)) == {
+            "l0": 22
+        }
+        assert _solve_bit_knapsack(sens_direct, target_bpw=2.125, tiers=(22, 23)) == {
+            "l0": 22
+        }
+        # Budget of exactly 1.0 bpw above base (2.125 + 1.0 = 3.125) allows both paths identically.
+        p_step = _solve_bit_knapsack(sens_step, target_bpw=3.125, tiers=(22, 25, 23))
+        p_direct = _solve_bit_knapsack(sens_direct, target_bpw=3.125, tiers=(22, 23))
+        assert p_step == p_direct == {"l0": 23}
+
     # Non-finite scale refit candidate (float16 overflow) must be rejected cleanly.
     wf_huge = mx.full((2, 1, 128), 1e5, dtype=mx.float32)
     scales_small = mx.ones((2, 1), dtype=mx.float32)

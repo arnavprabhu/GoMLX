@@ -267,6 +267,44 @@ def test_diff_scoped_ruff_and_mypy_catch_new_errors(tmp_path: Path) -> None:
     )
 
 
+@_REQUIRES_MYPY
+def test_diff_scoped_mypy_handles_subpackage_under_namespace_dir(
+    tmp_path: Path,
+) -> None:
+    repo = _init_repo(
+        tmp_path,
+        {
+            "tests/formal/__init__.py": "",
+            "tests/formal/helpers.py": "def helper(x: int) -> int:\n    return x + 1\n",
+            "tests/formal/test_one.py": (
+                "from tests.formal.helpers import helper\n\n"
+                "def test_ok() -> None:\n"
+                "    assert helper(1) == 2\n"
+            ),
+        },
+    )
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    (repo / "tests/formal/test_one.py").write_text(
+        "from tests.formal.helpers import helper\n\n"
+        "def test_ok() -> None:\n"
+        "    assert helper(1) == 2\n\n"
+        "def test_two() -> None:\n"
+        "    assert helper(2) == 3\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "edit subpackage test under namespace dir")
+
+    policy = _GUARDRAILS.load_policy(_POLICY_PATH)
+    result = _GUARDRAILS.run_checks(
+        repo, policy, base=base_sha, head="HEAD", skip_tools=False
+    )
+
+    assert not result.failed
+    assert result.mypy_violations == []
+
+
 def test_denylist_blocks_reintroduced_cf7d927d_file(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path, {"README.md": "hello\n"})
     base_sha = _git(repo, "rev-parse", "HEAD")
