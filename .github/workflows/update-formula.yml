@@ -4,9 +4,8 @@ on:
   release:
     types: [published]
 
-# Two releases landing back-to-back race the direct push to main: the loser
-# fails on a non-fast-forward and the formula stays stale at the older tag.
-# Serialize the runs; never cancel an in-flight update midway.
+# Two releases landing back-to-back race the formula update: serialize the runs
+# and never cancel an in-flight update midway.
 concurrency:
   group: update-formula
   cancel-in-progress: false
@@ -21,6 +20,7 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write
+      pull-requests: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -49,13 +49,46 @@ jobs:
           FORMULA_SHA256: ${{ steps.sha.outputs.sha256 }}
         run: python3 .github/scripts/update_formula.py Formula/omlx.rb
 
-      - name: Commit and push
+      - name: Validate formula syntax
+        run: ruby -c Formula/omlx.rb
+
+      - name: Create or update formula bump PR
         env:
           FORMULA_VERSION: ${{ steps.version.outputs.version }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
+          if git diff --quiet Formula/omlx.rb; then
+            echo "no changes"
+            exit 0
+          fi
+
+          branch="chore/formula-bump-${FORMULA_VERSION}"
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$branch"
           git add Formula/omlx.rb
-          git diff --cached --quiet && echo "no changes" && exit 0
-          git commit -m "formula: bump to $FORMULA_VERSION"
-          git push
+          git commit -m "formula: bump to ${FORMULA_VERSION}"
+
+          git fetch origin "refs/heads/${branch}:refs/remotes/origin/${branch}" 2>/dev/null || true
+          git push --force-with-lease origin "HEAD:refs/heads/${branch}"
+
+          title="formula: bump to ${FORMULA_VERSION}"
+          body=$(cat <<EOF
+          Automated Homebrew formula update for release \`${RELEASE_TAG}\`.
+
+          - Updated \`Formula/omlx.rb\` \`url\` and \`sha256\` for \`${GITHUB_REPOSITORY}\` \`${RELEASE_TAG}\`.
+          - Verified Ruby syntax with \`ruby -c Formula/omlx.rb\`.
+
+          > Note: Pull requests created with \`GITHUB_TOKEN\` do not trigger \`pull_request\` CI workflows automatically. Close and reopen this PR (or trigger CI manually) if required checks need to run before merging.
+          EOF
+          )
+
+          existing_pr=$(gh pr list --repo "$GITHUB_REPOSITORY" --base main --head "$branch" --state open --json number --jq '.[0].number // empty')
+          if [ -n "$existing_pr" ]; then
+            gh pr edit "$existing_pr" --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+          else
+            gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" --title "$title" --body "$body"
+          fi

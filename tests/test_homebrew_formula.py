@@ -25,6 +25,7 @@ assertions that the guards stay present.
 """
 
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -35,6 +36,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 FORMULA_PATH = REPO_ROOT / "Formula" / "omlx.rb"
 WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "update-formula.yml"
 BUILD_WHEELS_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "build-wheels.yml"
+CI_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 UPDATER_SCRIPT_PATH = REPO_ROOT / ".github" / "scripts" / "update_formula.py"
 
 MACOS_27_GUARD = 'MacOS.version >= "27"'
@@ -140,8 +142,28 @@ class TestFormulaReleaseUpdate:
         self, formula_update_workflow
     ):
         assert "\npermissions:\n  contents: read\n" in formula_update_workflow
-        assert "    permissions:\n      contents: write\n" in formula_update_workflow
-        assert "python3 .github/scripts/update_formula.py Formula/omlx.rb" in formula_update_workflow
+        assert (
+            "    permissions:\n      contents: write\n      pull-requests: write\n"
+            in formula_update_workflow
+        )
+        assert (
+            "\nconcurrency:\n  group: update-formula\n  cancel-in-progress: false\n"
+            in formula_update_workflow
+        )
+
+        update_idx = formula_update_workflow.index(
+            "python3 .github/scripts/update_formula.py Formula/omlx.rb"
+        )
+        syntax_idx = formula_update_workflow.index("ruby -c Formula/omlx.rb")
+        push_idx = formula_update_workflow.index("git push ")
+        pr_create_idx = formula_update_workflow.index("gh pr create ")
+        assert update_idx < syntax_idx < push_idx < pr_create_idx
+
+        assert (
+            'branch="chore/formula-bump-${FORMULA_VERSION}"' in formula_update_workflow
+        )
+        assert "git push\n" not in formula_update_workflow
+        assert "--base main" in formula_update_workflow
 
         for path in (WORKFLOW_PATH, BUILD_WHEELS_WORKFLOW_PATH):
             lines = path.read_text(encoding="utf-8").splitlines()
@@ -160,6 +182,22 @@ class TestFormulaReleaseUpdate:
                         run_indent = indent
                 elif in_run:
                     assert "${{" not in line, f"expression in run: block in {path.name}: {line}"
+
+    def test_ci_workflow_validates_formula_syntax(self):
+        ci_workflow = CI_WORKFLOW_PATH.read_text(encoding="utf-8")
+        assert "run: ruby -c Formula/omlx.rb" in ci_workflow
+
+    def test_formula_passes_ruby_syntax_check(self):
+        ruby = shutil.which("ruby")
+        if ruby is None:
+            pytest.skip("ruby is not installed")
+        result = subprocess.run(
+            [ruby, "-c", str(FORMULA_PATH)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr or result.stdout
 
     def test_spacy_model_checksum_is_independent(self, formula):
         """The bundled spaCy wheel checksum must survive source version bumps."""
