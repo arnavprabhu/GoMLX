@@ -61,6 +61,7 @@ from typing import TYPE_CHECKING, Any, Optional, Union
 
 if TYPE_CHECKING:
     from .engine import BaseEngine, GenerationOutput
+    from .model_settings import ModelSettingsManager
 
 import anyio
 from fastapi import Depends, FastAPI, HTTPException, Response
@@ -372,7 +373,7 @@ class ServerState:
     # Bind address snapshot for security checks. Unlike GlobalSettings.server.host,
     # this remains unchanged until the process restarts on the new address.
     bind_host: str | None = None
-    settings_manager: Optional[object] = None  # ModelSettingsManager
+    settings_manager: ModelSettingsManager | None = None
     global_settings: Optional[object] = None  # GlobalSettings
     hf_downloader: Optional[object] = None  # HFDownloader
     ms_downloader: Optional[object] = None  # MSDownloader
@@ -3855,16 +3856,11 @@ async def _list_visible_models() -> list[ModelInfo]:
         # Set of draft-model references (paths / repo ids) pointed at by other
         # models' speculative settings — used to flag "helper" drafters that
         # only differ from a chat model by being referenced elsewhere.
-        referenced_drafts: set[str] = set()
-        if hide_helpers and settings_manager:
-            for _ms in settings_manager.get_all_settings().values():
-                for ref in (
-                    _ms.specprefill_draft_model,
-                    _ms.dflash_draft_model,
-                    _ms.vlm_mtp_draft_model,
-                ):
-                    if ref:
-                        referenced_drafts.add(ref)
+        referenced_drafts: set[str] = (
+            settings_manager.get_referenced_draft_models()
+            if hide_helpers and settings_manager
+            else set()
+        )
 
         excluded_model_ids: set[str] = set()
         for m in status["models"]:
@@ -3937,11 +3933,9 @@ async def _list_visible_models() -> list[ModelInfo]:
         # a stale or aliased tier would list a slot no request can serve.
         tier_aliases = get_claude_tier_aliases()
         if tier_aliases:
-            custom_aliases = set()
-            if settings_manager:
-                for _ms in settings_manager.get_all_settings().values():
-                    if _ms.model_alias:
-                        custom_aliases.add(_ms.model_alias)
+            custom_aliases = (
+                settings_manager.get_custom_aliases() if settings_manager else set()
+            )
             created_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
             for slot_id, tier_model in tier_aliases.items():
                 if (

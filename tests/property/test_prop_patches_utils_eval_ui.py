@@ -571,6 +571,46 @@ def test_eval_extract_answer_cjk_adjacency_and_sandbox_cmd_invariants(
     assert cmd[-3:] == [str(mem_bytes), str(cpu_sec), "/tmp/run_eval.py"]
 
 
+@settings(max_examples=30)
+@given(
+    choice=st.sampled_from(["A", "B", "C", "D"]),
+    distractor=st.sampled_from(["A", "B", "C", "D"]),
+    style=st.sampled_from(
+        [
+            "boxed",
+            "boxed_text",
+            "markdown_answer_is",
+            "markdown_answer_colon",
+            "leading_dot",
+            "leading_paren",
+            "uppercase_over_article_a",
+        ]
+    ),
+)
+def test_eval_extract_mc_answer_boxed_markdown_and_precedence_invariants(
+    choice: str,
+    distractor: str,
+    style: str,
+) -> None:
+    """Boxed, markdown-cued, leading-letter, and uppercase choices extract reliably."""
+    letters = ["A", "B", "C", "D"]
+    if style == "boxed":
+        text = f"Option {distractor} is wrong. Therefore $\\boxed{{{choice}}}$."
+    elif style == "boxed_text":
+        text = f"First \\boxed{{{distractor}}}, then \\boxed{{\\text{{{choice}}}}}."
+    elif style == "markdown_answer_is":
+        text = f"Not {distractor}. The answer is **{choice}**."
+    elif style == "markdown_answer_colon":
+        text = f"**Answer:** **{choice}** (better than {distractor})"
+    elif style == "leading_dot":
+        text = f"{choice}. Option {distractor} is a distractor."
+    elif style == "leading_paren":
+        text = f"({choice}) Because {distractor} does not hold."
+    else:
+        text = f"Option {choice} is a clear winner."
+    assert MMLUBenchmark._extract_mc_answer(text, letters) == choice
+
+
 # ---------------------------------------------------------------------------
 # Family 12.5: MCP Client/Executor Transport & Tool Discovery
 # ---------------------------------------------------------------------------

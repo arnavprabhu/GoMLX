@@ -581,7 +581,15 @@ def test_active_models_includes_engine_live_request_rows():
         def get_live_requests(self):
             return {"prefilling": [prefill_row], "generating": [generating_row]}
 
-    data = _build_with_pool(FakeLivePool(Engine()))
+    from omlx.prefill_progress import get_prefill_tracker
+
+    tracker = get_prefill_tracker()
+    tracker.clear()
+    tracker.update("req-pre-1", 40, 100, "test-model")
+    try:
+        data = _build_with_pool(FakeLivePool(Engine()))
+    finally:
+        tracker.clear()
 
     model = data["models"][0]
     assert data["total_active_requests"] == 2

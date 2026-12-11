@@ -360,3 +360,47 @@ def test_mixed_length_sound_clips_key_each_run():
     # The padded short row hashes as the same clip sent alone.
     solo = prepare_sound_clips_case([1] * 4 + [AUDIO] * 2 + [3] * 4, [short])
     assert a[5][0] == solo[5][0]
+
+
+def test_deepseek_v41_uses_image_spans_in_single_pass():
+    engine = VLMBatchedEngine(model_name="deepseek-v41-boundary-test")
+    engine._processor = MagicMock()
+    engine._processor.apply_chat_template.side_effect = lambda messages, **kwargs: str(
+        len(messages)
+    )
+    engine._vlm_model = MagicMock()
+    engine._vlm_model.__contains__.return_value = True
+    engine._vlm_model.config.model_type = "deepseek_v41"
+    engine._vlm_model.config.image_token_id = 99
+    full = [1] * 4 + [99] * 4 + [2] * 4 + [99] * 4 + [3] * 4
+    engine._vlm_model.get_input_embeddings.return_value = SimpleNamespace(
+        inputs_embeds=mx.zeros((1, len(full), 1))
+    )
+    engine._vision_cache = None
+    messages = [{"role": "user", "content": "text"}] * 5
+    ranges = [(1, 1), (3, 1)]
+    engine._format_messages_for_vlm_template = MagicMock(
+        return_value=(messages, ranges)
+    )
+    images = [Image.new("RGB", (4, 4), (i * 40, 0, 0)) for i in range(2)]
+
+    def prepare(processor, images=None, prompts=None, **kwargs):
+        return {
+            "input_ids": mx.array([full]),
+            "pixel_values": mx.zeros((1, 1)),
+            "image_spans": [(4, 4), (12, 4)],
+        }
+
+    with patch("mlx_vlm.utils.prepare_inputs", side_effect=prepare) as mocked:
+        tokens, _, _, whole_hash, start, key_ranges = engine._prepare_vision_inputs(
+            messages, images
+        )
+
+    assert mocked.call_count == 1
+    assert tokens == full
+    assert start == 4
+    assert [pos for pos, _ in key_ranges] == [4, 12]
+    assert key_ranges[0][1] == compute_image_hash(images[:1])
+    assert key_ranges[1][1] == compute_image_hash(images[:2])
+    later = [key_ranges[0], (key_ranges[1][0], "later-image")]
+    assert reused_tokens(tokens, key_ranges, later, whole_hash, "later") == 12

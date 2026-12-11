@@ -819,3 +819,54 @@ def test_benchmark_run_releases_drafter_objects_before_unload(
     assert retained_during_unload == [False]
     features_event = next(e for e in run.events if e["type"] == "features")
     assert features_event["drafter"] == draft_name
+
+
+@settings(max_examples=25)
+@given(
+    entries=st.lists(
+        st.tuples(
+            st.from_regex(r"model-[a-z0-9]{1,8}", fullmatch=True),
+            st.one_of(st.none(), st.from_regex(r"alias-[a-z0-9]{1,8}", fullmatch=True)),
+            st.one_of(st.none(), st.from_regex(r"draft-[a-z0-9]{1,6}", fullmatch=True)),
+        ),
+        min_size=0,
+        max_size=12,
+        unique_by=lambda row: row[0],
+    ),
+    probe_alias=st.from_regex(r"alias-[a-z0-9]{1,8}", fullmatch=True),
+)
+def test_model_settings_manager_zero_copy_lookup_invariants(
+    entries: list[tuple[str, str | None, str | None]],
+    probe_alias: str,
+) -> None:
+    """Zero-copy alias and draft helpers match get_all_settings() without deep copying."""
+    from omlx.model_settings import ModelSettings as PerModelSettings
+    from omlx.model_settings import ModelSettingsManager
+
+    with tempfile.TemporaryDirectory() as tmp:
+        manager = ModelSettingsManager(base_path=Path(tmp))
+        seen_aliases: set[str] = set()
+        expected_alias_to_model: dict[str, str] = {}
+        expected_drafts: set[str] = set()
+
+        for model_id, alias, draft in entries:
+            if alias is not None and alias in seen_aliases:
+                alias = None
+            if alias is not None:
+                seen_aliases.add(alias)
+                expected_alias_to_model[alias] = model_id
+            if draft is not None:
+                expected_drafts.add(draft)
+            manager.set_settings(
+                model_id,
+                PerModelSettings(model_alias=alias, dflash_draft_model=draft),
+            )
+
+        assert manager.get_model_id_for_alias("") is None
+        for alias, model_id in expected_alias_to_model.items():
+            assert manager.get_model_id_for_alias(alias) == model_id
+        assert manager.get_model_id_for_alias(
+            probe_alias
+        ) == expected_alias_to_model.get(probe_alias)
+        assert manager.get_custom_aliases() == set(expected_alias_to_model.keys())
+        assert manager.get_referenced_draft_models() == expected_drafts

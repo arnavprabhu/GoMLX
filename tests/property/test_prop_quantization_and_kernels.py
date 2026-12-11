@@ -1208,3 +1208,44 @@ StreamingQuantizerStateMachine.TestCase.settings = settings(
     deadline=None,
 )
 TestStreamingQuantizerStateMachine = StreamingQuantizerStateMachine.TestCase
+
+
+@settings(max_examples=40)
+@given(
+    zero_counts=st.lists(
+        st.integers(min_value=0, max_value=256), min_size=0, max_size=8
+    ),
+    has_prev_counts=st.booleans(),
+    has_curr_counts=st.booleans(),
+)
+def test_imatrix_coverage_stalled_monotonicity_invariants(
+    zero_counts: list[int],
+    has_prev_counts: bool,
+    has_curr_counts: bool,
+) -> None:
+    """_imatrix_coverage_stalled triggers iff >=2 counted rounds show non-decreasing >0 zero experts."""
+    rounds: list[dict[str, object]] = []
+    for idx, zero_count in enumerate(zero_counts):
+        has_counts = True
+        if len(zero_counts) >= 2 and idx == len(zero_counts) - 2:
+            has_counts = has_prev_counts
+        elif len(zero_counts) >= 1 and idx == len(zero_counts) - 1:
+            has_counts = has_curr_counts
+        rounds.append(
+            {
+                "processed_samples": (idx + 1) * 32,
+                "coverage": {
+                    "has_expert_counts": has_counts,
+                    "zero_count_experts": zero_count,
+                },
+            }
+        )
+
+    expected = (
+        len(zero_counts) >= 2
+        and has_prev_counts
+        and has_curr_counts
+        and zero_counts[-1] > 0
+        and zero_counts[-1] >= zero_counts[-2]
+    )
+    assert oq._imatrix_coverage_stalled(rounds) is expected
