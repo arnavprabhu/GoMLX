@@ -9,6 +9,7 @@ import base64
 import json
 import logging
 import uuid
+from collections.abc import Iterator
 from typing import Any
 
 from .anthropic_models import (
@@ -23,9 +24,16 @@ from .anthropic_models import (
     SystemContent,
 )
 from .openai_models import ToolCall
-from .utils import _strip_client_budget_markers
+from .utils import (
+    _PRESERVE_BOUNDARY_KEY,
+    _chat_template_supports_tool_role,
+    _convert_anthropic_image_block,
+    _format_harmony_tool_result,
+    _merge_consecutive_roles,
+    _sort_tool_messages_by_call_order,
+    _strip_client_budget_markers,
+)
 
-_PRESERVE_ROLE_BOUNDARY = "_preserve_role_boundary"
 logger = logging.getLogger(__name__)
 
 
@@ -103,28 +111,9 @@ def _content_block_to_dict(block: Any) -> dict[str, Any] | None:
 def _append_anthropic_image_part(
     image_parts: list[dict], block_dict: dict[str, Any]
 ) -> None:
-    """Convert Anthropic image blocks to OpenAI-style image_url parts."""
-    source = block_dict.get("source", {})
-    if source.get("type") == "base64":
-        media_type = source.get("media_type", "image/jpeg")
-        data = source.get("data", "")
-        image_parts.append(
-            {
-                "type": "image_url",
-                "image_url": {
-                    "url": f"data:{media_type};base64,{data}",
-                },
-            }
-        )
-    elif source.get("type") == "url":
-        image_parts.append(
-            {
-                "type": "image_url",
-                "image_url": {
-                    "url": source.get("url", ""),
-                },
-            }
-        )
+    image_part = _convert_anthropic_image_block(block_dict)
+    if image_part is not None:
+        image_parts.append(image_part)
 
 
 def _append_anthropic_audio_part(
@@ -234,41 +223,39 @@ def _parse_harmony_tool_result(
     tokenizer: Any | None,
 ) -> Any:
     if isinstance(raw_content, str):
-        parsed_json = None
-        try:
-            parsed_json = json.loads(raw_content)
-        except (json.JSONDecodeError, ValueError):
-            pass
-        if parsed_json is not None and max_tool_result_tokens and tokenizer:
-            pretty = json.dumps(parsed_json, indent=2, ensure_ascii=False)
-            truncated = truncate_tool_result(pretty, max_tool_result_tokens, tokenizer)
-            if "<truncated " in truncated:
-                from .utils import _wrap_truncated_for_harmony
-
-                return _wrap_truncated_for_harmony(truncated)
-            return parsed_json
-        if parsed_json is not None:
-            return parsed_json
-        return _extract_tool_result_content(
-            raw_content, max_tokens=max_tool_result_tokens, tokenizer=tokenizer
+        return _format_harmony_tool_result(
+            raw_content, max_tool_result_tokens, tokenizer
         )
     if isinstance(raw_content, list):
-        extracted = _extract_tool_result_content(
-            raw_content, max_tokens=max_tool_result_tokens, tokenizer=tokenizer
-        )
-        if isinstance(extracted, str) and "<truncated " not in extracted:
-            try:
-                return json.loads(extracted)
-            except (json.JSONDecodeError, ValueError):
-                return extracted
-        if isinstance(extracted, str) and "<truncated " in extracted:
-            content_part = extracted.split("\n\n<truncated")[0].strip()
-            if content_part and content_part[0] in "{[":
-                from .utils import _wrap_truncated_for_harmony
-
-                return _wrap_truncated_for_harmony(extracted)
-        return extracted
+        extracted = _extract_tool_result_content(raw_content)
+        return _format_harmony_tool_result(extracted, max_tool_result_tokens, tokenizer)
     return raw_content
+
+
+def _iter_anthropic_list_messages(
+    request: MessagesRequest,
+    processed_messages: list[dict[str, Any]],
+    *,
+    consolidate_system_messages: bool,
+) -> Iterator[tuple[str, list[Any]]]:
+    system_text, normalized_messages = _normalize_in_messages_system(
+        request,
+        consolidate_system_messages=consolidate_system_messages,
+    )
+    if system_text:
+        processed_messages.append({"role": "system", "content": system_text})
+
+    for msg in normalized_messages:
+        role = msg.role
+        content = msg.content
+
+        if isinstance(content, str):
+            processed_messages.append({"role": role, "content": content})
+            continue
+        if not isinstance(content, list):
+            processed_messages.append({"role": role, "content": str(content)})
+            continue
+        yield role, content
 
 
 # =============================================================================
@@ -311,33 +298,16 @@ def convert_anthropic_to_internal(
     Returns:
         List of {"role": str, "content": str or list}
     """
-    from .utils import _chat_template_supports_tool_role
-
     processed_messages: list[dict[str, Any]] = []
     native_tool_calling = bool(
         tokenizer and _chat_template_supports_tool_role(tokenizer)
     )
 
-    # Normalize: extract any role="system" entries from messages[] and merge
-    # with the canonical request.system field (claude-code 2.1.154+ sends
-    # system content inline instead of using the separate field).
-    system_text, normalized_messages = _normalize_in_messages_system(
+    for role, content in _iter_anthropic_list_messages(
         request,
+        processed_messages,
         consolidate_system_messages=consolidate_system_messages,
-    )
-    if system_text:
-        processed_messages.append({"role": "system", "content": system_text})
-
-    for msg in normalized_messages:
-        role = msg.role
-        content = msg.content
-
-        if isinstance(content, str):
-            processed_messages.append({"role": role, "content": content})
-            continue
-        if not isinstance(content, list):
-            processed_messages.append({"role": role, "content": str(content)})
-            continue
+    ):
 
         text_parts: list[str] = []
         image_parts: list[dict] = []
@@ -433,14 +403,12 @@ def convert_anthropic_to_internal(
             msg_dict["reasoning_content"] = "\n".join(thinking_parts)
         if tool_calls:
             msg_dict["tool_calls"] = tool_calls
-            msg_dict[_PRESERVE_ROLE_BOUNDARY] = True
+            msg_dict[_PRESERVE_BOUNDARY_KEY] = True
         elif saw_tool_markup:
-            msg_dict[_PRESERVE_ROLE_BOUNDARY] = True
+            msg_dict[_PRESERVE_BOUNDARY_KEY] = True
         processed_messages.append(msg_dict)
 
     _strip_inline_system_budget_markers(processed_messages)
-
-    from .utils import _merge_consecutive_roles, _sort_tool_messages_by_call_order
 
     processed_messages = _sort_tool_messages_by_call_order(processed_messages)
     messages = _merge_consecutive_roles(processed_messages)
@@ -449,7 +417,7 @@ def convert_anthropic_to_internal(
     if (
         last.get("role") == "assistant"
         and last.get("content")
-        and not last.get(_PRESERVE_ROLE_BOUNDARY)
+        and not last.get(_PRESERVE_BOUNDARY_KEY)
     ):
         last["partial"] = True
     return messages
@@ -479,23 +447,11 @@ def convert_anthropic_to_internal_harmony(
     """
     processed_messages: list[dict[str, Any]] = []
 
-    system_text, normalized_messages = _normalize_in_messages_system(
+    for role, content in _iter_anthropic_list_messages(
         request,
+        processed_messages,
         consolidate_system_messages=consolidate_system_messages,
-    )
-    if system_text:
-        processed_messages.append({"role": "system", "content": system_text})
-
-    for msg in normalized_messages:
-        role = msg.role
-        content = msg.content
-
-        if isinstance(content, str):
-            processed_messages.append({"role": role, "content": content})
-            continue
-        if not isinstance(content, list):
-            processed_messages.append({"role": role, "content": str(content)})
-            continue
+    ):
 
         text_parts: list[str] = []
         tool_calls: list[dict] = []
@@ -531,6 +487,7 @@ def convert_anthropic_to_internal_harmony(
             }
             if tool_calls:
                 msg_dict["tool_calls"] = tool_calls
+                msg_dict[_PRESERVE_BOUNDARY_KEY] = True
             processed_messages.append(msg_dict)
         elif role == "user":
             if text_parts:
@@ -555,8 +512,7 @@ def convert_anthropic_to_internal_harmony(
 
     _strip_inline_system_budget_markers(processed_messages)
 
-    from .utils import _merge_consecutive_roles
-
+    processed_messages = _sort_tool_messages_by_call_order(processed_messages)
     return _merge_consecutive_roles(processed_messages)
 
 

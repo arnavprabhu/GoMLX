@@ -26,6 +26,7 @@ from omlx.api.anthropic_models import (
 from omlx.api.anthropic_utils import (
     _extract_system_text,
     convert_anthropic_to_internal,
+    convert_anthropic_to_internal_harmony,
     convert_anthropic_tools_to_internal,
     convert_internal_to_anthropic_response,
     create_content_block_start_event,
@@ -4831,3 +4832,201 @@ class TestFindLoneSurrogate:
             {"type": "text", "text": "mixed ascii \udfff"},
         )
         assert find_lone_surrogate(payload) == "messages[1].content[1].text"
+
+
+class TestConsolidatedApiConversionHelpers:
+    def test_anthropic_harmony_preserves_consecutive_assistant_tool_calls(self):
+        request = MessagesRequest(
+            model="gpt-oss",
+            max_tokens=128,
+            messages=[
+                AnthropicMessage(role="user", content="Run tools"),
+                AnthropicMessage(
+                    role="assistant",
+                    content=[
+                        ContentBlockText(type="text", text="First call"),
+                        ContentBlockToolUse(
+                            type="tool_use",
+                            id="call_1",
+                            name="lookup",
+                            input={"q": "alpha"},
+                        ),
+                    ],
+                ),
+                AnthropicMessage(
+                    role="assistant",
+                    content=[
+                        ContentBlockText(type="text", text="Second call"),
+                        ContentBlockToolUse(
+                            type="tool_use",
+                            id="call_2",
+                            name="fetch",
+                            input={"id": 2},
+                        ),
+                    ],
+                ),
+            ],
+        )
+
+        result = convert_anthropic_to_internal_harmony(request)
+
+        assistant_msgs = [m for m in result if m["role"] == "assistant"]
+        assert len(assistant_msgs) == 2
+        assert assistant_msgs[0]["tool_calls"] == [
+            {
+                "id": "call_1",
+                "function": {"name": "lookup", "arguments": {"q": "alpha"}},
+            }
+        ]
+        assert assistant_msgs[1]["tool_calls"] == [
+            {
+                "id": "call_2",
+                "function": {"name": "fetch", "arguments": {"id": 2}},
+            }
+        ]
+
+    def test_anthropic_harmony_sorts_tool_results_by_call_order(self):
+        request = MessagesRequest(
+            model="gpt-oss",
+            max_tokens=128,
+            messages=[
+                AnthropicMessage(role="user", content="Run both"),
+                AnthropicMessage(
+                    role="assistant",
+                    content=[
+                        ContentBlockToolUse(
+                            type="tool_use", id="call_a", name="fn_a", input={"x": 1}
+                        ),
+                        ContentBlockToolUse(
+                            type="tool_use", id="call_b", name="fn_b", input={"y": 2}
+                        ),
+                    ],
+                ),
+                AnthropicMessage(
+                    role="user",
+                    content=[
+                        ContentBlockToolResult(
+                            type="tool_result", tool_use_id="call_b", content="res_b"
+                        ),
+                        ContentBlockToolResult(
+                            type="tool_result", tool_use_id="call_a", content="res_a"
+                        ),
+                    ],
+                ),
+            ],
+        )
+
+        result = convert_anthropic_to_internal_harmony(request)
+        tool_msgs = [m for m in result if m["role"] == "tool"]
+        assert [m["tool_call_id"] for m in tool_msgs] == ["call_a", "call_b"]
+        assert [m["content"] for m in tool_msgs] == ["res_a", "res_b"]
+
+    def test_extract_harmony_messages_sorts_tools_and_preserves_metadata(self):
+        from types import SimpleNamespace
+
+        messages = [
+            Message(role="user", content="Check weather", name="alice"),
+            SimpleNamespace(
+                role="assistant",
+                content="Checking",
+                reasoning_content="Need both cities.",
+                name="helper",
+                partial=True,
+                tool_calls=[
+                    ToolCall(
+                        id="call_1",
+                        function=FunctionCall(
+                            name="weather", arguments='{"city": "Tokyo"}'
+                        ),
+                    ),
+                    ToolCall(
+                        id="call_2",
+                        function=FunctionCall(
+                            name="weather", arguments='{"city": "Paris"}'
+                        ),
+                    ),
+                ],
+            ),
+            Message(role="tool", tool_call_id="call_2", content='{"temp": 18}'),
+            Message(role="tool", tool_call_id="call_1", content='{"temp": 24}'),
+            Message(role="user", content="Thanks"),
+        ]
+
+        result = extract_harmony_messages(messages)
+
+        assert result[0]["name"] == "alice"
+        assert "reasoning_content" not in result[0]
+        assert "partial" not in result[0]
+
+        assistant_msg = result[1]
+        assert assistant_msg["reasoning_content"] == "Need both cities."
+        assert assistant_msg["name"] == "helper"
+        assert assistant_msg["partial"] is True
+
+        tool_msgs = [m for m in result if m["role"] == "tool"]
+        assert [m["tool_call_id"] for m in tool_msgs] == ["call_1", "call_2"]
+        assert [m["content"] for m in tool_msgs] == [{"temp": 24}, {"temp": 18}]
+
+        # Ordinary trailing message should not gain empty metadata keys.
+        assert set(result[-1].keys()) == {"role", "content"}
+
+    def test_non_native_tool_calls_fallback_supports_pydantic_tool_call(self):
+        messages = [
+            Message.model_construct(
+                role="assistant",
+                content="Let me check.",
+                tool_calls=[
+                    ToolCall(
+                        id="call_1",
+                        function=FunctionCall(
+                            name="get_weather", arguments='{"city": "Tokyo"}'
+                        ),
+                    )
+                ],
+            )
+        ]
+
+        result = extract_text_content(messages, tokenizer=None)
+
+        assert len(result) == 1
+        assert result[0]["role"] == "assistant"
+        assert (
+            result[0]["content"]
+            == 'Let me check.\n[Calling tool: get_weather({"city": "Tokyo"})]'
+        )
+
+    def test_extract_multimodal_content_supports_anthropic_url_image_block(self):
+        content = [
+            {"type": "text", "text": "Describe this"},
+            {
+                "type": "image",
+                "source": {
+                    "type": "url",
+                    "url": "https://example.com/photo.png",
+                },
+            },
+        ]
+
+        assert _extract_multimodal_content_list(content) == [
+            {"type": "text", "text": "Describe this"},
+            {
+                "type": "image_url",
+                "image_url": {"url": "https://example.com/photo.png"},
+            },
+        ]
+
+        result = extract_multimodal_content(
+            [Message.model_construct(role="user", content=content)]
+        )
+        assert result == [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Describe this"},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": "https://example.com/photo.png"},
+                    },
+                ],
+            }
+        ]

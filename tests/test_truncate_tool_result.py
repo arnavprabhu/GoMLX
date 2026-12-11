@@ -332,6 +332,26 @@ class TestHarmonyTruncation:
         assert isinstance(content, str)
         assert "<truncated " in content
 
+    def test_list_json_truncation_wrapped_for_harmony(self, tokenizer):
+        """List-form JSON tool results should use shared Harmony truncation."""
+        from omlx.api.anthropic_utils import convert_anthropic_to_internal_harmony
+
+        data = {"key": "value " * 50}
+        list_content = [{"type": "text", "text": json.dumps(data)}]
+
+        request = self._make_request(list_content)
+        messages = convert_anthropic_to_internal_harmony(
+            request, max_tool_result_tokens=10, tokenizer=tokenizer
+        )
+
+        tool_msgs = [m for m in messages if m.get("role") == "tool"]
+        assert len(tool_msgs) == 1
+        content = tool_msgs[0]["content"]
+        assert isinstance(content, dict)
+        assert "output" in content
+        assert "truncated" in content
+        assert "Showing" in content["truncated"]
+
 
 # =============================================================================
 # OpenAI Path Integration Tests

@@ -243,6 +243,35 @@ def _extract_text_from_content_list(content: list) -> str:
     return "\n".join(text_parts) if text_parts else ""
 
 
+def _extract_media_url(value: Any) -> str | None:
+    if isinstance(value, str):
+        return value or None
+    if isinstance(value, dict):
+        url = value.get("url")
+        return url if url else None
+    return None
+
+
+def _convert_anthropic_image_block(block_dict: dict[str, Any]) -> dict[str, Any] | None:
+    source = block_dict.get("source")
+    if not isinstance(source, dict):
+        return None
+    source_type = source.get("type")
+    if source_type == "base64":
+        media_type = source.get("media_type", "image/jpeg")
+        data = source.get("data", "")
+        return {
+            "type": "image_url",
+            "image_url": {"url": f"data:{media_type};base64,{data}"},
+        }
+    if source_type == "url":
+        return {
+            "type": "image_url",
+            "image_url": {"url": source.get("url", "")},
+        }
+    return None
+
+
 def _extract_multimodal_content_list(content: list) -> list:
     """Extract text, image, and audio parts from a content array.
 
@@ -258,37 +287,17 @@ def _extract_multimodal_content_list(content: list) -> list:
             if item_type in ("text", "input_text"):
                 text = item.get("text") or item.get("content") or ""
                 parts.append({"type": "text", "text": text})
-            elif item_type == "image_url":
-                image_url_value = item.get("image_url")
-                url = None
-                if isinstance(image_url_value, str):
-                    url = image_url_value
-                elif isinstance(image_url_value, dict):
-                    url = image_url_value.get("url")
+            elif item_type in ("image_url", "input_image"):
+                raw_url = (
+                    item.get("image_url")
+                    if item_type == "image_url"
+                    else (item.get("image_url") or item.get("input_image"))
+                )
+                url = _extract_media_url(raw_url)
                 if url:
-                    parts.append(
-                        {
-                            "type": "image_url",
-                            "image_url": {"url": url},
-                        }
-                    )
-            elif item_type == "input_image":
-                image_url_value = item.get("image_url", item.get("input_image"))
-                url = None
-                if isinstance(image_url_value, str):
-                    url = image_url_value
-                elif isinstance(image_url_value, dict):
-                    url = image_url_value.get("url")
-                if url:
-                    parts.append(
-                        {
-                            "type": "image_url",
-                            "image_url": {"url": url},
-                        }
-                    )
+                    parts.append({"type": "image_url", "image_url": {"url": url}})
             elif item_type == "image":
                 image_value = item.get("image")
-                source = item.get("source", {})
                 if isinstance(image_value, str) and image_value:
                     # Hugging Face / mlx-vlm format: {"type": "image", "image": url}
                     parts.append(
@@ -297,18 +306,10 @@ def _extract_multimodal_content_list(content: list) -> list:
                             "image_url": {"url": image_value},
                         }
                     )
-                elif source.get("type") == "base64":
-                    # Anthropic format: convert to OpenAI image_url format
-                    media_type = source.get("media_type", "image/jpeg")
-                    data = source.get("data", "")
-                    parts.append(
-                        {
-                            "type": "image_url",
-                            "image_url": {
-                                "url": f"data:{media_type};base64,{data}",
-                            },
-                        }
-                    )
+                else:
+                    image_part = _convert_anthropic_image_block(item)
+                    if image_part is not None:
+                        parts.append(image_part)
             elif item_type == "input_audio":
                 # OpenAI audio format: pass through for engine-side decoding
                 input_audio = item.get("input_audio")
@@ -321,19 +322,11 @@ def _extract_multimodal_content_list(content: list) -> list:
                     )
             elif item_type in ("video_url", "input_video"):
                 # model_dump() keeps video_url=None on input_video parts.
-                video_url_value = item.get("video_url") or item.get("input_video")
-                url = None
-                if isinstance(video_url_value, str):
-                    url = video_url_value
-                elif isinstance(video_url_value, dict):
-                    url = video_url_value.get("url")
+                url = _extract_media_url(
+                    item.get("video_url") or item.get("input_video")
+                )
                 if url:
-                    parts.append(
-                        {
-                            "type": "video_url",
-                            "video_url": {"url": url},
-                        }
-                    )
+                    parts.append({"type": "video_url", "video_url": {"url": url}})
     return parts
 
 
@@ -1080,6 +1073,43 @@ def _apply_reasoning_reconstruction(
     return f"<think>\n{reasoning}\n</think>\n\n{text}", None
 
 
+def _extract_tool_call_fields(
+    tc: Any, *, default_name: str = ""
+) -> tuple[str, str, Any]:
+    if isinstance(tc, dict):
+        func = tc.get("function") or {}
+        tc_id = tc.get("id", "")
+        if isinstance(func, dict):
+            return tc_id, func.get("name", default_name), func.get("arguments", "{}")
+        return tc_id, default_name, "{}"
+    func = getattr(tc, "function", None)
+    tc_id = getattr(tc, "id", "")
+    if func is None:
+        return tc_id, default_name, "{}"
+    if isinstance(func, dict):
+        return tc_id, func.get("name", default_name), func.get("arguments", "{}")
+    return (
+        tc_id,
+        getattr(func, "name", default_name),
+        getattr(func, "arguments", "{}"),
+    )
+
+
+def _normalize_tool_call(tc: Any) -> dict[str, Any]:
+    tc_id, name, args = _extract_tool_call_fields(tc)
+    return {
+        "id": tc_id,
+        "function": {
+            "name": name,
+            "arguments": _try_parse_json(args),
+        },
+    }
+
+
+def _normalize_tool_calls(tool_calls: list[Any]) -> list[dict[str, Any]]:
+    return [_normalize_tool_call(tc) for tc in tool_calls]
+
+
 def _extract_message_content(
     messages: List[Message],
     *,
@@ -1147,49 +1177,14 @@ def _extract_message_content(
                 msg_dict["partial"] = True
 
             if _chat_template_supports_tool_role(tokenizer):
-                tool_calls_list = []
-                for tc in msg.tool_calls:
-                    if isinstance(tc, dict):
-                        func = tc.get("function", {})
-                        tool_calls_list.append(
-                            {
-                                "id": tc.get("id", ""),
-                                "function": {
-                                    "name": func.get("name", ""),
-                                    "arguments": _try_parse_json(
-                                        func.get("arguments", "{}")
-                                    ),
-                                },
-                            }
-                        )
-                    else:
-                        args_str = (
-                            getattr(tc.function, "arguments", "{}")
-                            if hasattr(tc, "function")
-                            else "{}"
-                        )
-                        tool_calls_list.append(
-                            {
-                                "id": getattr(tc, "id", ""),
-                                "function": {
-                                    "name": (
-                                        getattr(tc.function, "name", "")
-                                        if hasattr(tc, "function")
-                                        else ""
-                                    ),
-                                    "arguments": _try_parse_json(args_str),
-                                },
-                            }
-                        )
-                msg_dict["tool_calls"] = tool_calls_list
+                msg_dict["tool_calls"] = _normalize_tool_calls(msg.tool_calls)
             else:
                 tool_calls_text = []
                 for tc in msg.tool_calls:
-                    if isinstance(tc, dict):
-                        func = tc.get("function", {})
-                        name = func.get("name", "unknown")
-                        args = func.get("arguments", "{}")
-                        tool_calls_text.append(f"[Calling tool: {name}({args})]")
+                    _, name, args = _extract_tool_call_fields(
+                        tc, default_name="unknown"
+                    )
+                    tool_calls_text.append(f"[Calling tool: {name}({args})]")
                 text = msg_dict["content"]
                 if tool_calls_text:
                     text = (text + "\n" if text else "") + "\n".join(tool_calls_text)
@@ -1411,6 +1406,25 @@ def extract_k2_horizon_messages(
     return processed
 
 
+def _format_harmony_tool_result(
+    tool_content: str,
+    max_tool_result_tokens: int | None,
+    tokenizer: Any | None,
+) -> Any:
+    parsed_json = _try_parse_json(tool_content)
+    if max_tool_result_tokens and tokenizer and tool_content:
+        from .anthropic_utils import truncate_tool_result
+
+        if isinstance(parsed_json, (dict, list)):
+            pretty = json.dumps(parsed_json, indent=2, ensure_ascii=False)
+            truncated = truncate_tool_result(pretty, max_tool_result_tokens, tokenizer)
+            if "<truncated " in truncated:
+                return _wrap_truncated_for_harmony(truncated)
+            return parsed_json
+        return truncate_tool_result(tool_content, max_tool_result_tokens, tokenizer)
+    return parsed_json
+
+
 def extract_harmony_messages(
     messages: list,
     max_tool_result_tokens: int | None = None,
@@ -1459,12 +1473,16 @@ def extract_harmony_messages(
                 "role": getattr(msg, "role", "user"),
                 "content": getattr(msg, "content", ""),
             }
-            tool_call_id = getattr(msg, "tool_call_id", None)
-            if tool_call_id is not None:
-                d["tool_call_id"] = tool_call_id
-            tool_calls = getattr(msg, "tool_calls", None)
-            if tool_calls is not None:
-                d["tool_calls"] = tool_calls
+            for field in (
+                "tool_call_id",
+                "tool_calls",
+                "reasoning_content",
+                "name",
+                "partial",
+            ):
+                val = getattr(msg, field, None)
+                if val is not None:
+                    d[field] = val
             raw.append(d)
 
     for msg in raw:
@@ -1483,33 +1501,9 @@ def extract_harmony_messages(
                 tool_content = _extract_text_from_content_list(content)
             else:
                 tool_content = content if content else ""
-            if max_tool_result_tokens and tokenizer and tool_content:
-                from .anthropic_utils import truncate_tool_result
-
-                # Parse JSON BEFORE truncation for better line-boundary cuts.
-                # Harmony chat_template applies |tojson to content, so content
-                # must be a dict (not a string) to avoid double-encoding.
-                parsed_json = _try_parse_json(tool_content)
-                if isinstance(parsed_json, (dict, list)):
-                    # Valid JSON - pretty-print for line-boundary truncation
-                    pretty = json.dumps(parsed_json, indent=2, ensure_ascii=False)
-                    truncated = truncate_tool_result(
-                        pretty, max_tool_result_tokens, tokenizer
-                    )
-                    if "<truncated " in truncated:
-                        # Truncation broke JSON - wrap in dict for |tojson
-                        parsed_content = _wrap_truncated_for_harmony(truncated)
-                    else:
-                        # Not truncated - use parsed dict/list
-                        parsed_content = parsed_json
-                else:
-                    # Not JSON - truncate raw text, keep as string
-                    parsed_content = truncate_tool_result(
-                        tool_content, max_tool_result_tokens, tokenizer
-                    )
-            else:
-                # No truncation configured - just parse JSON if possible
-                parsed_content = _try_parse_json(tool_content)
+            parsed_content = _format_harmony_tool_result(
+                tool_content, max_tool_result_tokens, tokenizer
+            )
             processed_messages.append(
                 {
                     "role": "tool",
@@ -1519,9 +1513,17 @@ def extract_harmony_messages(
             )
             continue
 
+        extra: dict[str, Any] = {}
+        if msg.get("reasoning_content"):
+            extra["reasoning_content"] = msg["reasoning_content"]
+        if msg.get("name"):
+            extra["name"] = msg["name"]
+        if msg.get("partial"):
+            extra["partial"] = True
+
         # Assistant messages - preserve tool_calls field
         if role == "assistant":
-            msg_dict = {"role": role}
+            msg_dict: dict[str, Any] = {"role": role}
 
             # Handle content (may be string or list)
             if content is None:
@@ -1534,43 +1536,13 @@ def extract_harmony_messages(
             else:
                 msg_dict["content"] = str(content)
 
+            if extra:
+                msg_dict.update(extra)
+
             # Preserve tool_calls field for chat_template
             # Parse arguments as JSON if possible (chat_template applies |tojson)
             if msg.get("tool_calls"):
-                tool_calls_list = []
-                for tc in msg["tool_calls"]:
-                    if isinstance(tc, dict):
-                        args_str = tc.get("function", {}).get("arguments", "{}")
-                        tool_calls_list.append(
-                            {
-                                "id": tc.get("id", ""),
-                                "function": {
-                                    "name": tc.get("function", {}).get("name", ""),
-                                    "arguments": _try_parse_json(args_str),
-                                },
-                            }
-                        )
-                    else:
-                        # Pydantic model
-                        args_str = (
-                            getattr(tc.function, "arguments", "{}")
-                            if hasattr(tc, "function")
-                            else "{}"
-                        )
-                        tool_calls_list.append(
-                            {
-                                "id": getattr(tc, "id", ""),
-                                "function": {
-                                    "name": (
-                                        getattr(tc.function, "name", "")
-                                        if hasattr(tc, "function")
-                                        else ""
-                                    ),
-                                    "arguments": _try_parse_json(args_str),
-                                },
-                            }
-                        )
-                msg_dict["tool_calls"] = tool_calls_list
+                msg_dict["tool_calls"] = _normalize_tool_calls(msg["tool_calls"])
                 msg_dict[_PRESERVE_BOUNDARY_KEY] = True
 
             processed_messages.append(msg_dict)
@@ -1578,18 +1550,23 @@ def extract_harmony_messages(
 
         # Other messages (user, system, developer)
         if content is None:
-            processed_messages.append({"role": role, "content": ""})
+            processed_messages.append({"role": role, "content": "", **extra})
         elif isinstance(content, str):
-            processed_messages.append({"role": role, "content": content})
+            processed_messages.append({"role": role, "content": content, **extra})
         elif isinstance(content, list):
             # Extract text parts from content array
             processed_messages.append(
-                {"role": role, "content": _extract_text_from_content_list(content)}
+                {
+                    "role": role,
+                    "content": _extract_text_from_content_list(content),
+                    **extra,
+                }
             )
         else:
-            processed_messages.append({"role": role, "content": str(content)})
+            processed_messages.append({"role": role, "content": str(content), **extra})
 
     processed_messages = _drop_void_assistant_messages(processed_messages)
     if consolidate_system_messages:
         processed_messages = _consolidate_system_messages(processed_messages)
+    processed_messages = _sort_tool_messages_by_call_order(processed_messages)
     return _merge_consecutive_roles(processed_messages)
