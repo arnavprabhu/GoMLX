@@ -52,10 +52,25 @@ def register_vendored_module(
     rollback_on_error: bool = True,
 ) -> Any:
     """Load ``file_path`` as ``qualname`` under ``package`` and attach package attrs."""
-    if skip_if_present and qualname in sys.modules:
-        return sys.modules[qualname]
     existing = sys.modules.get(qualname)
-    if skip_if_same_file and existing is not None and getattr(existing, "__file__", None) == str(file_path):
+    if skip_if_present and existing is not None:
+        for alias in aliases:
+            register_module_alias(
+                alias, existing, warn_replace=warn_replace, skip_if_present=True
+            )
+        return existing
+    if (
+        skip_if_same_file
+        and existing is not None
+        and getattr(existing, "__file__", None) == str(file_path)
+    ):
+        for alias in aliases:
+            register_module_alias(
+                alias,
+                existing,
+                warn_replace=warn_replace,
+                skip_if_present=skip_if_present,
+            )
         return existing
     if warn_replace and existing is not None:
         logger.warning("Replacing %s (%s) with the vendored module", qualname, getattr(existing, "__file__", "?"))
@@ -109,9 +124,13 @@ def register_module_alias(
     module: Any,
     *,
     warn_replace: bool = True,
+    skip_if_present: bool = False,
+    ensure_parent: bool = True,
 ) -> Any:
     """Install ``module`` at ``sys.modules[qualname]`` and evict stale submodules."""
     existing = sys.modules.get(qualname)
+    if skip_if_present and existing is not None:
+        return existing
     prefix = f"{qualname}."
     if existing is not None and existing is not module:
         if warn_replace:
@@ -128,6 +147,11 @@ def register_module_alias(
     if "." in qualname:
         parent_name, leaf = qualname.rsplit(".", 1)
         parent = sys.modules.get(parent_name)
+        if parent is None and ensure_parent:
+            try:
+                parent = importlib.import_module(parent_name)
+            except ImportError:
+                parent = None
         if parent is not None:
             setattr(parent, leaf, module)
 
@@ -221,7 +245,11 @@ def register_vendored_package(
 def patch_prompt_utils_get_message_json(
     prompt_utils: Any,
     marker_attr: str,
-    build_message: Callable[[Any, str, Any, str, bool, int], dict[str, Any] | None],
+    build_message: (
+        Callable[[Any, str, Any, str, bool, int], dict[str, Any] | None] | None
+    ) = None,
+    *,
+    rewrite_model_name: Callable[[str], str] | None = None,
 ) -> None:
     """Wrap ``mlx_vlm.prompt_utils.get_message_json`` once using ``marker_attr``."""
     original = getattr(prompt_utils, "get_message_json", None)
@@ -238,9 +266,14 @@ def patch_prompt_utils_get_message_json(
         num_audios: int = 0,
         **kwargs,
     ):
-        custom = build_message(prompt_utils, model_name, prompt, role, skip_image_token, num_images)
-        if custom is not None:
-            return custom
+        if rewrite_model_name is not None:
+            model_name = rewrite_model_name(model_name)
+        if build_message is not None:
+            custom = build_message(
+                prompt_utils, model_name, prompt, role, skip_image_token, num_images
+            )
+            if custom is not None:
+                return custom
         return original(
             model_name,
             prompt,
@@ -266,8 +299,11 @@ def grouped_topk_expert_select(
     routed_scaling_factor: float,
     norm_topk_prob: bool,
     score_function: str = "sigmoid",
-):
-    """Shared group-partitioned top-k MoE routing for MiMo-V2 and Bailing Hybrid."""
+    *,
+    dropped_group_value: float = 0.0,
+    require_multi_topk_for_norm: bool = True,
+) -> tuple[Any, Any]:
+    """Shared group-partitioned top-k MoE routing for MiMo-V2, Bailing Hybrid, and Hy4."""
     import mlx.core as mx
 
     scores = (
@@ -283,30 +319,65 @@ def grouped_topk_expert_select(
         group_scores = mx.topk(scores, 2, axis=-1).sum(axis=-1, keepdims=True)
         k = n_group - topk_group
         group_idx = mx.argpartition(group_scores, kth=k - 1, axis=-2)[..., :k, :]
-        scores = mx.put_along_axis(scores, mx.stop_gradient(group_idx), mx.array(0.0), axis=-2)
+        scores = mx.put_along_axis(
+            scores,
+            mx.stop_gradient(group_idx),
+            mx.array(dropped_group_value),
+            axis=-2,
+        )
         scores = mx.flatten(scores, -2, -1)
     inds = mx.argpartition(-scores, kth=top_k - 1, axis=-1)[..., :top_k]
     scores = mx.take_along_axis(orig_scores, inds, axis=-1)
-    if top_k > 1 and norm_topk_prob:
+    if norm_topk_prob and (not require_multi_topk_for_norm or top_k > 1):
         scores = scores / (scores.sum(axis=-1, keepdims=True) + 1e-20)
     return inds, scores * routed_scaling_factor
 
 
-def gather_sparse_mla_decode_kv(q_pe, k_pe, kv_latent, mask, topk, scale: float):
+def gather_sparse_mla_decode_kv(
+    q_pe,
+    k_pe,
+    kv_latent,
+    mask,
+    topk,
+    scale: float,
+    *,
+    clamp_bounds: bool = False,
+):
     """Gather top-k latent/RoPE KV slices and compute masked decode PE scores."""
     import mlx.core as mx
 
     if topk is not None:
-        idx = topk[:, :, 0, :, None]
+        if clamp_bounds:
+            total = kv_latent.shape[2]
+            idx = mx.minimum(topk[:, :, 0, :, None], total - 1)
+            valid = topk[:, :, 0, :] < total
+        else:
+            idx = topk[:, :, 0, :, None]
         kv_latent = mx.take_along_axis(
-            kv_latent, mx.broadcast_to(idx, idx.shape[:-1] + (kv_latent.shape[-1],)), axis=2
+            kv_latent,
+            mx.broadcast_to(idx, idx.shape[:-1] + (kv_latent.shape[-1],)),
+            axis=2,
         )
         k_pe = mx.take_along_axis(
-            k_pe, mx.broadcast_to(idx, idx.shape[:-1] + (k_pe.shape[-1],)), axis=2
+            k_pe,
+            mx.broadcast_to(idx, idx.shape[:-1] + (k_pe.shape[-1],)),
+            axis=2,
         )
-        if mask is not None:
+        if clamp_bounds:
+            keep = valid[:, :, None, :]
+            if mask is not None:
+                mask = mx.broadcast_to(
+                    mask, (topk.shape[0],) + mask.shape[1:3] + (total,)
+                )
+                keep = keep & mx.take_along_axis(
+                    mask, mx.minimum(topk[:, :, :1, :], total - 1), axis=-1
+                )
+            mask = keep
+        elif mask is not None:
             mask = mx.take_along_axis(mask, topk, axis=-1)
     pe_scores = (q_pe * scale) @ k_pe.swapaxes(-1, -2)
     if mask is not None:
-        pe_scores = mx.where(mask, pe_scores, mx.array(mx.finfo(pe_scores.dtype).min, pe_scores.dtype))
+        pe_scores = mx.where(
+            mask, pe_scores, mx.array(mx.finfo(pe_scores.dtype).min, pe_scores.dtype)
+        )
     return kv_latent, pe_scores, mask

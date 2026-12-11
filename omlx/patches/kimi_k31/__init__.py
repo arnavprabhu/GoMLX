@@ -8,9 +8,7 @@ full-attention layers.
 
 from __future__ import annotations
 
-import importlib
-import sys
-
+from .._shared_layers import register_module_alias
 from . import model
 
 _QUALNAME = "mlx_lm.models.kimi_k31"
@@ -19,8 +17,7 @@ _QUALNAME = "mlx_lm.models.kimi_k31"
 def apply_kimi_k31_patch() -> bool:
     """Make ``kimi_k31`` loadable by mlx-lm. Safe to call repeatedly."""
 
-    sys.modules[_QUALNAME] = model
-    importlib.import_module("mlx_lm.models").kimi_k31 = model
+    register_module_alias(_QUALNAME, model)
     return True
 
 
