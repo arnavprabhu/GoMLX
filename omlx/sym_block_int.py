@@ -3395,36 +3395,50 @@ def _apply_foldable_rmsnorm_scaling(
 ) -> int:
     """Fold exact equivalent diagonal scales ``S`` into RMSNorm -> 4-bit consumers."""
     mods = dict(layer.named_modules())
-    subpaths = [sp for sp, m in mods.items() if sp and isinstance(m, nn.Linear)]
-    norm_groups = [
+    norm_groups: list[tuple[Any, tuple[str, ...], tuple[str, ...]]] = [
         (
-            getattr(layer, "operator_norm", None) or getattr(layer, "input_layernorm", None),
-            [
-                sp
-                for sp in subpaths
-                if sp.startswith(("self_attn.", "attn.", "conv.", "linear_attn."))
-                and not sp.endswith((".o_proj", ".out_proj"))
-            ],
+            getattr(layer, "operator_norm", None)
+            or getattr(layer, "input_layernorm", None),
+            ("self_attn.", "attn.", "conv.", "linear_attn."),
+            (".o_proj", ".out_proj"),
         ),
         (
-            getattr(layer, "ffn_norm", None) or getattr(layer, "post_attention_layernorm", None),
-            [
-                sp
-                for sp in subpaths
-                if sp.startswith(("feed_forward.", "mlp."))
-                and not sp.endswith((".w2", ".down_proj"))
-            ],
+            getattr(layer, "ffn_norm", None)
+            or getattr(layer, "post_attention_layernorm", None),
+            ("feed_forward.", "mlp."),
+            (".w2", ".down_proj"),
         ),
     ]
     eligible_groups: list[tuple[nn.RMSNorm, list[str], list[str]]] = []
     probe_paths: list[str] = []
-    for norm, consumers in norm_groups:
-        if not isinstance(norm, nn.RMSNorm) or not consumers:
+    for norm, prefixes, excluded_suffixes in norm_groups:
+        if not isinstance(norm, nn.RMSNorm):
             continue
         k_dim = int(norm.weight.shape[0])
         if k_dim % SYM_GROUP_SIZE != 0:
             continue
-        if not all(int(mods[sp].weight.shape[1]) == k_dim for sp in consumers):
+        prefix_roots = tuple(p[:-1] for p in prefixes)
+        consumers: list[str] = []
+        group_ok = True
+        for sp, mod in mods.items():
+            if not sp or not (sp.startswith(prefixes) or sp in prefix_roots):
+                continue
+            children = mod.children()
+            direct_params = {
+                k: v for k, v in mod.parameters().items() if k not in children
+            }
+            if not tree_flatten(direct_params):
+                continue
+            if not isinstance(mod, nn.Linear):
+                group_ok = False
+                break
+            if sp.endswith(excluded_suffixes):
+                continue
+            if int(mod.weight.shape[1]) != k_dim:
+                group_ok = False
+                break
+            consumers.append(sp)
+        if not group_ok or not consumers:
             continue
         q_consumers = [sp for sp in consumers if sp in bits_map]
         if not q_consumers or any(_sym_eff_bits(bits_map[sp]) > max_bits for sp in q_consumers):

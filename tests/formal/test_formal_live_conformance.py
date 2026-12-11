@@ -1944,38 +1944,136 @@ def test_live_inv_q23_full_h_scale_refit_and_knapsack_budget():
 
 def test_live_inv_q24_direct_gptaq_foldable_norm_and_yaqa_knapsack():
     """Live conformance for INV-Q24 (direct-gradient GPTAQ, foldable RMSNorm, multi-step knapsack)."""
+    import mlx.nn as nn
+    from mlx_lm.models.switch_layers import SwitchLinear
+
     from omlx.custom_kernels.quant_matmul import fast
     from omlx.sym_block_int import (
+        _apply_foldable_rmsnorm_scaling,
         _shrink_sym_gram,
         _solve_bit_knapsack,
         pack_sym_weights,
     )
 
-    if not fast.sym_int_available():
-        pytest.skip("sym_int native kernels unavailable")
-
     mx.random.seed(2027)
-    N, K = 64, 256
-    w = mx.random.normal((N, K)).astype(mx.bfloat16) * 0.05
-    x_b = mx.random.normal((96, K)).astype(mx.float32)
-    x_q = x_b + 0.1 * mx.random.normal((96, K)).astype(mx.float32)
-    xb_r = mx.hadamard_transform(x_b.reshape(96, 2, 128)).reshape(96, K)
-    xq_r = mx.hadamard_transform(x_q.reshape(96, 2, 128)).reshape(96, K)
-    h_qq = (xq_r.T @ xq_r) / 96.0
-    h_qb = (xq_r.T @ xb_r) / 96.0
-    h_reg = _shrink_sym_gram(h_qq, 1.0)
-    w_rot = mx.hadamard_transform(w.astype(mx.float32).reshape(N, 2, 128)).reshape(N, K)
-    asym_rhs = 0.5 * (w_rot @ (h_qb.T - h_qq))
+    k_fold = 256
+    scale_vec = mx.where(mx.arange(k_fold) % 16 == 0, 8.0, 0.5).astype(mx.bfloat16)
+    x_fold = mx.random.normal((2, 16, k_fold)).astype(mx.bfloat16) * scale_vec
 
-    pw0, sc0 = pack_sym_weights(w, 4, hadamard=True, mse_clip=True)
-    pw1, sc1 = pack_sym_weights(
-        w, 4, hadamard=True, mse_clip=True, hessian=h_reg, asym_rhs=asym_rhs
+    class _DenseBlock(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.post_attention_layernorm = nn.RMSNorm(k_fold)
+            self.mlp = nn.Module()
+            self.mlp.gate_proj = nn.Linear(k_fold, 128, bias=False)
+            self.mlp.up_proj = nn.Linear(k_fold, 128, bias=False)
+            self.mlp.down_proj = nn.Linear(128, k_fold, bias=False)
+
+        def __call__(self, x):
+            h = self.post_attention_layernorm(x)
+            return x + self.mlp.down_proj(
+                nn.silu(self.mlp.gate_proj(h)) * self.mlp.up_proj(h)
+            )
+
+    class _MixedMoEBlock(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.post_attention_layernorm = nn.RMSNorm(k_fold)
+            self.mlp = nn.Module()
+            self.mlp.shared_experts = nn.Module()
+            self.mlp.shared_experts.gate_proj = nn.Linear(k_fold, 128, bias=False)
+            self.mlp.shared_experts.up_proj = nn.Linear(k_fold, 128, bias=False)
+            self.mlp.shared_experts.down_proj = nn.Linear(128, k_fold, bias=False)
+            self.mlp.switch_mlp = nn.Module()
+            self.mlp.switch_mlp.gate_proj = SwitchLinear(k_fold, 128, 4, bias=False)
+
+        def __call__(self, x):
+            h = self.post_attention_layernorm(x)
+            shared = self.mlp.shared_experts.down_proj(
+                nn.silu(self.mlp.shared_experts.gate_proj(h))
+                * self.mlp.shared_experts.up_proj(h)
+            )
+            idx = mx.zeros(h.shape[:-1], dtype=mx.uint32)
+            routed = self.mlp.switch_mlp.gate_proj(h[..., None, :], idx).squeeze(-2)
+            return x + shared + mx.concatenate([routed, routed], axis=-1)
+
+    dense_blk = _DenseBlock()
+    y_dense_before = dense_blk(x_fold)
+    mx.eval(y_dense_before)
+    folded_dense = _apply_foldable_rmsnorm_scaling(
+        dense_blk,
+        [x_fold],
+        (),
+        {},
+        {"mlp.gate_proj": 4, "mlp.up_proj": 4, "mlp.down_proj": 4},
+        hadamard=True,
+        max_bits=4,
     )
-    d0 = fast.sym_dequant(pw0, sc0, 4).astype(mx.float32) - w_rot
-    d1 = fast.sym_dequant(pw1, sc1, 4).astype(mx.float32) - w_rot
-    obj0 = float(mx.sum(d0 * (d0 @ h_reg[0] - 2.0 * asym_rhs)).item())
-    obj1 = float(mx.sum(d1 * (d1 @ h_reg[0] - 2.0 * asym_rhs)).item())
-    assert obj1 <= obj0 + 1e-5
+    y_dense_after = dense_blk(x_fold)
+    mx.eval(y_dense_after)
+    assert folded_dense == 1
+    rel_err = float(
+        mx.sqrt(
+            mx.mean(
+                (y_dense_after.astype(mx.float32) - y_dense_before.astype(mx.float32))
+                ** 2
+            )
+        )
+        / mx.maximum(
+            mx.sqrt(mx.mean(y_dense_before.astype(mx.float32) ** 2)), mx.array(1e-6)
+        )
+    )
+    assert rel_err < 0.015
+
+    moe_blk = _MixedMoEBlock()
+    moe_norm_before = mx.array(moe_blk.post_attention_layernorm.weight)
+    y_moe_before = moe_blk(x_fold)
+    mx.eval(moe_norm_before, y_moe_before)
+    folded_moe = _apply_foldable_rmsnorm_scaling(
+        moe_blk,
+        [x_fold],
+        (),
+        {},
+        {
+            "mlp.shared_experts.gate_proj": 4,
+            "mlp.shared_experts.up_proj": 4,
+            "mlp.shared_experts.down_proj": 4,
+        },
+        hadamard=True,
+        max_bits=4,
+    )
+    y_moe_after = moe_blk(x_fold)
+    mx.eval(moe_blk.post_attention_layernorm.weight, y_moe_after)
+    assert folded_moe == 0
+    assert bool(
+        mx.array_equal(moe_blk.post_attention_layernorm.weight, moe_norm_before).item()
+    )
+    assert bool(mx.array_equal(y_moe_after, y_moe_before).item())
+
+    if fast.sym_int_available():
+        n_dim, k_dim = 64, 256
+        w = mx.random.normal((n_dim, k_dim)).astype(mx.bfloat16) * 0.05
+        x_b = mx.random.normal((96, k_dim)).astype(mx.float32)
+        x_q = x_b + 0.1 * mx.random.normal((96, k_dim)).astype(mx.float32)
+        xb_r = mx.hadamard_transform(x_b.reshape(96, 2, 128)).reshape(96, k_dim)
+        xq_r = mx.hadamard_transform(x_q.reshape(96, 2, 128)).reshape(96, k_dim)
+        h_qq = (xq_r.T @ xq_r) / 96.0
+        h_qb = (xq_r.T @ xb_r) / 96.0
+        h_reg = _shrink_sym_gram(h_qq, 1.0)
+        w_rot = mx.hadamard_transform(
+            w.astype(mx.float32).reshape(n_dim, 2, 128)
+        ).reshape(n_dim, k_dim)
+        asym_rhs = 0.5 * (w_rot @ (h_qb.T - h_qq))
+
+        pw0, sc0 = pack_sym_weights(w, 4, hadamard=True, mse_clip=True)
+        pw1, sc1 = pack_sym_weights(
+            w, 4, hadamard=True, mse_clip=True, hessian=h_reg, asym_rhs=asym_rhs
+        )
+        d0 = fast.sym_dequant(pw0, sc0, 4).astype(mx.float32) - w_rot
+        d1 = fast.sym_dequant(pw1, sc1, 4).astype(mx.float32) - w_rot
+        obj0 = float(mx.sum(d0 * (d0 @ h_reg[0] - 2.0 * asym_rhs)).item())
+        obj1 = float(mx.sum(d1 * (d1 @ h_reg[0] - 2.0 * asym_rhs)).item())
+        assert obj1 <= obj0 + 1e-5
 
     # Multi-step knapsack budget conservation
     sens = {

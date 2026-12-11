@@ -1309,8 +1309,8 @@ def quantize_checkpoint_v4_streaming(
                 )
                 sw_targets.append((sp, full_path, E, out_d, in_d, b))
 
-        # Foldable RMSNorm scaling on dense <=4-bit norm groups (Qwen3.8)
-        if family != "qwen4_exp" and fold_norms_max_bits > 0 and bits_map:
+        # Foldable RMSNorm scaling on dense <=4-bit norm groups
+        if fold_norms_max_bits > 0 and bits_map:
             fa_m0, ssm_m0 = _make_masks(family, lm_model, H_q[0])
             is_lin0 = bool(getattr(lyr, "is_linear", False))
             lmask0 = ssm_m0 if is_lin0 else fa_m0
