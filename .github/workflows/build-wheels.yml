@@ -64,43 +64,7 @@ jobs:
           # run from outside the checkout so `import omlx` resolves to the
           # installed wheel, not the source tree in cwd
           cd /tmp
-          /tmp/wheel-smoke/bin/python - <<'PY'
-          import mlx.core as mx
-
-          from omlx.custom_kernels import native_kernel_status
-
-          failed = []
-          for pkg, report in native_kernel_status().items():
-              ok = bool(report["available"])
-              print(f"{pkg}: native_available={ok} import_error={report['import_error']}")
-              if not ok:
-                  failed.append(pkg)
-          if failed:
-              raise SystemExit(f"native kernels missing from wheel: {failed}")
-
-          # Exercise a real primitive, not just the nanobind ABI probe, so the
-          # wheel also proves dylib/metallib lookup and MLX 0.32.5 runtime
-          # dispatch.
-          from omlx.custom_kernels.attention import fast as attention_fast
-
-          mx.random.seed(3142)
-          q = mx.random.normal((1, 4, 1, 64)).astype(mx.float16)
-          k = mx.random.normal((1, 2, 128, 64)).astype(mx.float16)
-          v = mx.random.normal((1, 2, 128, 64)).astype(mx.float16)
-          if not attention_fast._ext.sdpa_decode_supported(q, k, v):
-              raise SystemExit("sdpa_decode rejected the wheel smoke shape")
-          out = attention_fast.sdpa_decode(q, k, v, 64 ** -0.5)
-          ref = mx.fast.scaled_dot_product_attention(
-              q, k, v, scale=64 ** -0.5
-          )
-          mx.eval(out, ref)
-          error = mx.max(
-              mx.abs(out.astype(mx.float32) - ref.astype(mx.float32))
-          ).item()
-          print(f"sdpa_decode: shape={out.shape} max_abs={error}")
-          if error >= 5e-3:
-              raise SystemExit(f"sdpa_decode mismatch: max_abs={error}")
-          PY
+          /tmp/wheel-smoke/bin/python "$GITHUB_WORKSPACE/scripts/verify_custom_kernels.py"
 
       - name: Upload wheel artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

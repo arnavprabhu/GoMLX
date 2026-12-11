@@ -1,0 +1,395 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Tests for the shared custom-kernel verification script and CI workflow."""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+import re
+import subprocess
+import sys
+import types
+from pathlib import Path
+
+import pytest
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+CI_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+BUILD_WHEELS_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "build-wheels.yml"
+VERIFY_SCRIPT_PATH = REPO_ROOT / "scripts" / "verify_custom_kernels.py"
+
+EXPECTED_KERNEL_PACKAGES = (
+    "attention",
+    "lowbit",
+    "oqh",
+    "quant_matmul",
+    "sparse_index",
+)
+
+
+def _load_verify_module() -> types.ModuleType:
+    spec = importlib.util.spec_from_file_location(
+        "verify_custom_kernels_under_test", VERIFY_SCRIPT_PATH
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class _FakeScalar:
+    def __init__(self, value: float) -> None:
+        self._value = value
+
+    def item(self) -> float:
+        return self._value
+
+
+class _FakeArray:
+    def __init__(self, value: float, shape: tuple[int, ...] = (1, 4, 1, 64)) -> None:
+        self.value = value
+        self.shape = shape
+
+    def astype(self, _dtype: object) -> _FakeArray:
+        return self
+
+    def __sub__(self, other: _FakeArray) -> _FakeArray:
+        return _FakeArray(self.value - other.value, self.shape)
+
+
+def _install_fake_mlx(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    supported: bool = True,
+    out_value: float = 1.0,
+    ref_value: float = 1.0,
+    has_ext: bool = True,
+) -> None:
+    fake_mx = types.ModuleType("mlx.core")
+    fake_mx.__dict__.update(
+        {
+            "float16": "float16",
+            "float32": "float32",
+            "random": types.SimpleNamespace(
+                seed=lambda _s: None,
+                normal=lambda shape: _FakeArray(0.0, shape),
+            ),
+            "fast": types.SimpleNamespace(
+                scaled_dot_product_attention=lambda _q, _k, _v, scale: _FakeArray(
+                    ref_value
+                ),
+            ),
+            "eval": lambda *_args: None,
+            "abs": lambda arr: _FakeArray(abs(arr.value), arr.shape),
+            "max": lambda arr: _FakeScalar(arr.value),
+        }
+    )
+
+    fake_mlx = types.ModuleType("mlx")
+    fake_mlx.__dict__["core"] = fake_mx
+
+    ext = (
+        types.SimpleNamespace(sdpa_decode_supported=lambda _q, _k, _v: supported)
+        if has_ext
+        else None
+    )
+    fake_attention_fast = types.ModuleType("omlx.custom_kernels.attention.fast")
+    fake_attention_fast.__dict__.update(
+        {
+            "_ext": ext,
+            "sdpa_decode": lambda _q, _k, _v, _scale: _FakeArray(out_value),
+        }
+    )
+    fake_attention = types.ModuleType("omlx.custom_kernels.attention")
+    fake_attention.__dict__["fast"] = fake_attention_fast
+
+    monkeypatch.setitem(sys.modules, "mlx", fake_mlx)
+    monkeypatch.setitem(sys.modules, "mlx.core", fake_mx)
+    monkeypatch.setitem(sys.modules, "omlx.custom_kernels.attention", fake_attention)
+    monkeypatch.setitem(
+        sys.modules, "omlx.custom_kernels.attention.fast", fake_attention_fast
+    )
+
+
+def _install_fake_custom_kernels(
+    monkeypatch: pytest.MonkeyPatch,
+    status: dict[str, dict[str, object]],
+    quant_init_path: Path | None = None,
+) -> None:
+    fake_ck = types.ModuleType("omlx.custom_kernels")
+    fake_ck.__dict__.update(
+        {
+            "NATIVE_KERNEL_PACKAGES": EXPECTED_KERNEL_PACKAGES,
+            "native_kernel_status": lambda: status,
+        }
+    )
+    monkeypatch.setitem(sys.modules, "omlx.custom_kernels", fake_ck)
+
+    if quant_init_path is not None:
+        fake_qm = types.ModuleType("omlx.custom_kernels.quant_matmul")
+        fake_qm.__file__ = str(quant_init_path)
+        fake_ck.__dict__["quant_matmul"] = fake_qm
+        monkeypatch.setitem(sys.modules, "omlx.custom_kernels.quant_matmul", fake_qm)
+
+
+def _git(repo: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+def _init_temp_repo(tmp_path: Path) -> tuple[Path, str]:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.email", "ci@example.com")
+    _git(repo, "config", "user.name", "CI")
+    (repo / "README.md").write_text("initial\n", encoding="utf-8")
+    _git(repo, "add", "README.md")
+    _git(repo, "commit", "-m", "initial")
+    base_sha = _git(repo, "rev-parse", "HEAD")
+    return repo, base_sha
+
+
+def _run_change_detector(
+    repo: Path,
+    *,
+    event_name: str,
+    pr_base_sha: str = "",
+    push_before_sha: str = "",
+) -> str:
+    workflow = yaml.safe_load(CI_WORKFLOW_PATH.read_text(encoding="utf-8"))
+    steps = workflow["jobs"]["custom-kernels"]["steps"]
+    detect_step = next(step for step in steps if step.get("id") == "changes")
+    output_file = repo / ".github_output"
+    output_file.write_text("", encoding="utf-8")
+    env = {
+        **os.environ,
+        "EVENT_NAME": event_name,
+        "PR_BASE_SHA": pr_base_sha,
+        "PUSH_BEFORE_SHA": push_before_sha,
+        "GITHUB_OUTPUT": str(output_file),
+    }
+    proc = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", detect_step["run"]],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+    outputs: dict[str, str] = {}
+    for line in output_file.read_text(encoding="utf-8").splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            outputs[key] = value
+    return outputs["run"]
+
+
+class TestVerifyCustomKernelsScript:
+    def test_verify_native_packages_passes_when_all_available(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        verify = _load_verify_module()
+        status: dict[str, dict[str, object]] = {
+            pkg: {"available": True, "import_error": None}
+            for pkg in EXPECTED_KERNEL_PACKAGES
+        }
+        _install_fake_custom_kernels(monkeypatch, status)
+        verify.verify_native_packages()
+
+    def test_verify_native_packages_fails_when_package_unavailable(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        verify = _load_verify_module()
+        status: dict[str, dict[str, object]] = {
+            pkg: {
+                "available": pkg != "oqh",
+                "import_error": "boom" if pkg == "oqh" else None,
+            }
+            for pkg in EXPECTED_KERNEL_PACKAGES
+        }
+        _install_fake_custom_kernels(monkeypatch, status)
+        with pytest.raises(SystemExit, match="oqh"):
+            verify.verify_native_packages()
+
+    def test_verify_nax_metallib_passes_when_present_and_non_empty(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        verify = _load_verify_module()
+        qm_dir = tmp_path / "quant_matmul"
+        qm_dir.mkdir()
+        init_file = qm_dir / "__init__.py"
+        init_file.write_text("", encoding="utf-8")
+        metallib = qm_dir / verify.NAX_METALLIB_NAME
+        metallib.write_bytes(b"MTLB\x00\x01")
+        _install_fake_custom_kernels(monkeypatch, {}, quant_init_path=init_file)
+        assert verify.verify_nax_metallib() == metallib.resolve()
+
+    def test_verify_nax_metallib_fails_when_missing_or_empty(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        verify = _load_verify_module()
+        qm_dir = tmp_path / "quant_matmul"
+        qm_dir.mkdir()
+        init_file = qm_dir / "__init__.py"
+        init_file.write_text("", encoding="utf-8")
+        _install_fake_custom_kernels(monkeypatch, {}, quant_init_path=init_file)
+        with pytest.raises(SystemExit, match="NAX Metal library"):
+            verify.verify_nax_metallib()
+
+        metallib = qm_dir / verify.NAX_METALLIB_NAME
+        metallib.write_bytes(b"")
+        with pytest.raises(SystemExit, match="NAX Metal library"):
+            verify.verify_nax_metallib()
+
+    def test_verify_sdpa_decode_checks_support_and_tolerance(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        verify = _load_verify_module()
+        _install_fake_mlx(monkeypatch, supported=True, out_value=1.0, ref_value=1.001)
+        err = verify.verify_sdpa_decode()
+        assert err == pytest.approx(0.001)
+
+        _install_fake_mlx(monkeypatch, supported=False)
+        with pytest.raises(SystemExit, match="rejected"):
+            verify.verify_sdpa_decode()
+
+        _install_fake_mlx(monkeypatch, supported=True, out_value=1.0, ref_value=1.01)
+        with pytest.raises(SystemExit, match="mismatch"):
+            verify.verify_sdpa_decode()
+
+        _install_fake_mlx(
+            monkeypatch, supported=True, out_value=float("nan"), ref_value=1.0
+        )
+        with pytest.raises(SystemExit, match="mismatch"):
+            verify.verify_sdpa_decode()
+
+
+class TestCustomKernelsWorkflow:
+    def test_workflows_parse_and_preserve_guardrails(self) -> None:
+        ci = yaml.safe_load(CI_WORKFLOW_PATH.read_text(encoding="utf-8"))
+        wheels = yaml.safe_load(BUILD_WHEELS_WORKFLOW_PATH.read_text(encoding="utf-8"))
+
+        assert ci["permissions"] == {"contents": "read"}
+        on_section = ci.get("on", ci.get(True))
+        assert "paths" not in on_section["pull_request"]
+        assert "paths" not in on_section["push"]
+
+        jobs = ci["jobs"]
+        for existing_job in (
+            "governance",
+            "lint",
+            "test",
+            "mac-app-build",
+            "custom-kernels",
+        ):
+            assert existing_job in jobs
+
+        ck_job = jobs["custom-kernels"]
+        assert ck_job["runs-on"] == "macos-26"
+        assert (
+            ck_job["env"]["DEVELOPER_DIR"]
+            == "/Applications/Xcode_26.5.app/Contents/Developer"
+        )
+
+        ck_runs = [step["run"] for step in ck_job["steps"] if "run" in step]
+        assert any("scripts/verify_custom_kernels.py" in cmd for cmd in ck_runs)
+        for test_path in (
+            "tests/test_custom_kernel_abi_probe.py",
+            "tests/test_custom_kernel_import_warning.py",
+            "tests/test_oqh.py",
+            "tests/formal/test_formal_live_conformance.py",
+        ):
+            assert any(test_path in cmd for cmd in ck_runs)
+            assert (REPO_ROOT / test_path).is_file()
+
+        wheel_runs = [
+            step["run"]
+            for step in wheels["jobs"]["build-wheels"]["steps"]
+            if "run" in step
+        ]
+        assert any("scripts/verify_custom_kernels.py" in cmd for cmd in wheel_runs)
+        assert VERIFY_SCRIPT_PATH.is_file()
+
+        for path in (CI_WORKFLOW_PATH, BUILD_WHEELS_WORKFLOW_PATH):
+            data = yaml.safe_load(path.read_text(encoding="utf-8"))
+            for job in data["jobs"].values():
+                for step in job.get("steps", []):
+                    run_cmd = step.get("run", "")
+                    assert "${{" not in run_cmd, f"expression in run: in {path.name}"
+                    for ref in re.findall(
+                        r"(?:\.github/scripts|scripts)/[A-Za-z0-9_.-]+\.(?:py|js|sh)",
+                        run_cmd,
+                    ):
+                        assert (REPO_ROOT / ref).is_file(), f"missing script: {ref}"
+
+    @pytest.mark.parametrize(
+        "changed_path",
+        [
+            "omlx/custom_kernels/quant_matmul/csrc/affine_qmm_nax.metal",
+            "setup.py",
+            "pyproject.toml",
+            "Makefile",
+            ".github/workflows/ci.yml",
+            ".github/workflows/build-wheels.yml",
+            "scripts/verify_custom_kernels.py",
+            "tests/test_custom_kernel_abi_probe.py",
+            "tests/test_oqh.py",
+            "tests/formal/test_formal_live_conformance.py",
+        ],
+    )
+    def test_path_filter_runs_on_kernel_relevant_pr_changes(
+        self, tmp_path: Path, changed_path: str
+    ) -> None:
+        repo, base_sha = _init_temp_repo(tmp_path)
+        target = repo / changed_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("changed\n", encoding="utf-8")
+        _git(repo, "add", changed_path)
+        _git(repo, "commit", "-m", f"edit {changed_path}")
+
+        assert (
+            _run_change_detector(repo, event_name="pull_request", pr_base_sha=base_sha)
+            == "true"
+        )
+        assert (
+            _run_change_detector(repo, event_name="push", push_before_sha=base_sha)
+            == "true"
+        )
+
+    @pytest.mark.parametrize(
+        "changed_path",
+        [
+            "README.md",
+            "docs/TESTING.md",
+            "apps/omlx-web/README.md",
+        ],
+    )
+    def test_path_filter_skips_unrelated_pr_and_runs_schedule(
+        self, tmp_path: Path, changed_path: str
+    ) -> None:
+        repo, base_sha = _init_temp_repo(tmp_path)
+        target = repo / changed_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("docs update\n", encoding="utf-8")
+        _git(repo, "add", changed_path)
+        _git(repo, "commit", "-m", f"edit {changed_path}")
+
+        assert (
+            _run_change_detector(repo, event_name="pull_request", pr_base_sha=base_sha)
+            == "false"
+        )
+        assert (
+            _run_change_detector(repo, event_name="push", push_before_sha=base_sha)
+            == "false"
+        )
+        assert _run_change_detector(repo, event_name="schedule") == "true"
+        assert _run_change_detector(repo, event_name="workflow_dispatch") == "true"
