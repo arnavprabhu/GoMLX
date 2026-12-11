@@ -2268,13 +2268,108 @@ class TestCLIModelCommands:
     @pytest.mark.parametrize(
         ("argv", "expected_attrs"),
         [
-            (["ls", "--json", "--host", "10.0.0.2", "--port", "9000", "--api-key", "k"], {"command": "ls", "json": True, "host": "10.0.0.2", "port": 9000, "api_key": "k"}),
+            (
+                [
+                    "ls",
+                    "--json",
+                    "--host",
+                    "10.0.0.2",
+                    "--port",
+                    "9000",
+                    "--api-key",
+                    "k",
+                ],
+                {
+                    "command": "ls",
+                    "json": True,
+                    "host": "10.0.0.2",
+                    "port": 9000,
+                    "api_key": "k",
+                },
+            ),
             (["ps", "--json"], {"command": "ps", "json": True}),
-            (["pull", "mlx-community/Qwen3-8B-4bit", "--source", "ms", "--token", "tok"], {"command": "pull", "repo_id": "mlx-community/Qwen3-8B-4bit", "source": "ms", "token": "tok"}),
-            (["load", "Qwen3-8B-4bit"], {"command": "load", "model_id": "Qwen3-8B-4bit"}),
-            (["unload", "Qwen3-8B-4bit"], {"command": "unload", "model_id": "Qwen3-8B-4bit"}),
-            (["rm", "Qwen3-8B-4bit", "-y"], {"command": "rm", "model_id": "Qwen3-8B-4bit", "yes": True}),
-            (["run", "Qwen3-8B-4bit", "Hi", "--system", "Be brief"], {"command": "run", "model_id": "Qwen3-8B-4bit", "prompt": "Hi", "system": "Be brief"}),
+            (
+                [
+                    "pull",
+                    "mlx-community/Qwen3-8B-4bit",
+                    "--source",
+                    "ms",
+                    "--token",
+                    "tok",
+                ],
+                {
+                    "command": "pull",
+                    "repo_id": "mlx-community/Qwen3-8B-4bit",
+                    "source": "ms",
+                    "token": "tok",
+                },
+            ),
+            (
+                ["load", "Qwen3-8B-4bit"],
+                {
+                    "command": "load",
+                    "model_id": "Qwen3-8B-4bit",
+                    "context_length": None,
+                    "ttl": None,
+                    "kv_bits": None,
+                    "pin": None,
+                },
+            ),
+            (
+                [
+                    "load",
+                    "Qwen3-8B-4bit",
+                    "--context-length",
+                    "8192",
+                    "--ttl",
+                    "300",
+                    "--kv-bits",
+                    "4",
+                    "--pin",
+                ],
+                {
+                    "command": "load",
+                    "model_id": "Qwen3-8B-4bit",
+                    "context_length": 8192,
+                    "ttl": 300,
+                    "kv_bits": 4.0,
+                    "pin": True,
+                },
+            ),
+            (
+                ["load", "Qwen3-8B-4bit", "--kv-bits", "2.5", "--no-pin"],
+                {
+                    "command": "load",
+                    "model_id": "Qwen3-8B-4bit",
+                    "kv_bits": 2.5,
+                    "pin": False,
+                },
+            ),
+            (
+                ["unload", "Qwen3-8B-4bit"],
+                {
+                    "command": "unload",
+                    "model_id": "Qwen3-8B-4bit",
+                    "unload_all": False,
+                },
+            ),
+            (
+                ["unload", "--all"],
+                {"command": "unload", "model_id": None, "unload_all": True},
+            ),
+            (
+                ["rm", "Qwen3-8B-4bit", "-y"],
+                {"command": "rm", "model_id": "Qwen3-8B-4bit", "yes": True},
+            ),
+            (
+                ["run", "Qwen3-8B-4bit", "Hi", "--system", "Be brief"],
+                {
+                    "command": "run",
+                    "model_id": "Qwen3-8B-4bit",
+                    "prompt": "Hi",
+                    "system": "Be brief",
+                },
+            ),
         ],
     )
     def test_model_subcommand_argument_parsing(self, argv, expected_attrs):
@@ -2388,10 +2483,32 @@ class TestCLIModelCommandsEndToEnd:
             "requests": [],
             "pull_polls": 0,
             "pull_status_sequence": [
-                {"task_id": "t-1", "repo_id": "mlx-community/Qwen3-8B-4bit", "status": "downloading", "progress": 50.0, "total_size": 1000, "downloaded_size": 500},
-                {"task_id": "t-1", "repo_id": "mlx-community/Qwen3-8B-4bit", "status": "completed", "progress": 100.0, "total_size": 1000, "downloaded_size": 1000},
+                {
+                    "task_id": "t-1",
+                    "repo_id": "mlx-community/Qwen3-8B-4bit",
+                    "status": "downloading",
+                    "progress": 50.0,
+                    "total_size": 1000,
+                    "downloaded_size": 500,
+                },
+                {
+                    "task_id": "t-1",
+                    "repo_id": "mlx-community/Qwen3-8B-4bit",
+                    "status": "completed",
+                    "progress": 100.0,
+                    "total_size": 1000,
+                    "downloaded_size": 1000,
+                },
             ],
             "unload_queued": False,
+            "unload_all_response": {
+                "status": "ok",
+                "unloaded": ["model-idle"],
+                "queued": ["model-busy"],
+                "skipped": ["model-loading"],
+                "message": "Unloaded 1: model-idle; Queued 1: model-busy; Skipped 1: model-loading",
+            },
+            "activity_models": None,
             "load_error": None,
             "cancelled_tasks": [],
             "deleted_models": [],
@@ -2468,20 +2585,31 @@ class TestCLIModelCommandsEndToEnd:
                     )
                     return
                 if self.path == "/admin/api/activity":
+                    models_payload = (
+                        state["activity_models"]
+                        if state["activity_models"] is not None
+                        else [
+                            {
+                                "id": "Qwen3-8B-4bit",
+                                "is_loading": False,
+                                "actual_size_formatted": "4.28GB",
+                                "estimated_size_formatted": "4.19GB",
+                                "active_requests": 2,
+                                "waiting_requests": 1,
+                                "pinned": False,
+                                "ttl_remaining_seconds": 299.4,
+                                "generating": [
+                                    {"request_id": "r1", "tokens_per_second": 42.5}
+                                ],
+                                "prefilling": [],
+                            }
+                        ]
+                    )
                     self._send_json(
                         200,
                         {
                             "active_models": {
-                                "models": [
-                                    {
-                                        "id": "Qwen3-8B-4bit",
-                                        "is_loading": False,
-                                        "actual_size_formatted": "4.28GB",
-                                        "estimated_size_formatted": "4.19GB",
-                                        "active_requests": 2,
-                                        "waiting_requests": 1,
-                                    }
-                                ],
+                                "models": models_payload,
                                 "model_memory_used": 4 * 1024**3,
                                 "model_memory_max": 16 * 1024**3,
                                 "total_active_requests": 2,
@@ -2518,6 +2646,9 @@ class TestCLIModelCommandsEndToEnd:
                         self._send_json(code, {"detail": detail})
                         return
                     self._send_json(200, {"status": "ok", "message": "Loaded model"})
+                    return
+                if self.path == "/admin/api/models/unload-all":
+                    self._send_json(200, state["unload_all_response"])
                     return
                 if self.path.startswith("/admin/api/models/") and self.path.endswith("/unload"):
                     if state["unload_queued"]:
@@ -2640,6 +2771,223 @@ class TestCLIModelCommandsEndToEnd:
         state["unload_queued"] = True
         assert unload_command(args) == 0
         assert "Aborting active requests" in capsys.readouterr().out
+
+    def test_load_overrides_payload_and_validation(self, mock_server, capsys):
+        from omlx.cli_models import load_command
+
+        port, state = mock_server
+        args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen3-8B-4bit",
+            context_length=8192,
+            ttl=300,
+            kv_bits=4.0,
+            pin=True,
+        )
+        assert load_command(args) == 0
+        assert (
+            "POST",
+            "/admin/api/models/Qwen3-8B-4bit/load",
+            {
+                "max_context_window": 8192,
+                "ttl_seconds": 300,
+                "turboquant_kv_bits": 4,
+                "is_pinned": True,
+            },
+        ) in state["requests"]
+
+        # Fractional kv_bits and --no-pin
+        args_frac = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen3-8B-4bit",
+            context_length=None,
+            ttl=0,
+            kv_bits=2.5,
+            pin=False,
+        )
+        assert load_command(args_frac) == 0
+        assert (
+            "POST",
+            "/admin/api/models/Qwen3-8B-4bit/load",
+            {
+                "ttl_seconds": 0,
+                "turboquant_kv_bits": 2.5,
+                "is_pinned": False,
+            },
+        ) in state["requests"]
+
+        # Invalid client-side bounds
+        bad_ctx = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen3-8B-4bit",
+            context_length=0,
+            ttl=None,
+            kv_bits=None,
+            pin=None,
+        )
+        assert load_command(bad_ctx) == 1
+        assert "positive integer" in capsys.readouterr().err
+
+        bad_ttl = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen3-8B-4bit",
+            context_length=None,
+            ttl=-5,
+            kv_bits=None,
+            pin=None,
+        )
+        assert load_command(bad_ttl) == 1
+        assert "non-negative integer" in capsys.readouterr().err
+
+    def test_unload_all_and_usage_errors(self, mock_server, capsys):
+        from omlx.cli_models import unload_command
+
+        port, state = mock_server
+
+        # Both model_id and --all rejected with exit code 2
+        both = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen3-8B-4bit",
+            unload_all=True,
+        )
+        assert unload_command(both) == 2
+        assert "Cannot specify both" in capsys.readouterr().err
+
+        # Neither model_id nor --all rejected with exit code 2
+        neither = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id=None,
+            unload_all=False,
+        )
+        assert unload_command(neither) == 2
+        assert "Specify a model_id or pass --all" in capsys.readouterr().err
+
+        # Bulk unload prints per-model outcomes
+        bulk = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id=None,
+            unload_all=True,
+        )
+        assert unload_command(bulk) == 0
+        out = capsys.readouterr().out
+        assert ("POST", "/admin/api/models/unload-all", {}) in state["requests"]
+        assert "Unloaded (1): model-idle" in out
+        assert "Queued (1): model-busy" in out
+        assert "Skipped (1): model-loading" in out
+
+        # Empty server exits 0 with friendly message
+        state["unload_all_response"] = {
+            "status": "ok",
+            "unloaded": [],
+            "queued": [],
+            "skipped": [],
+            "message": "No models currently loaded.",
+        }
+        assert unload_command(bulk) == 0
+        assert "No models currently loaded." in capsys.readouterr().out
+
+    def test_ps_columns_ttl_pin_and_speed(self, mock_server, capsys):
+        from omlx.cli_models import ps_command
+
+        port, state = mock_server
+        state["activity_models"] = [
+            {
+                "id": "model-gen",
+                "is_loading": False,
+                "actual_size_formatted": "4.28GB",
+                "active_requests": 1,
+                "waiting_requests": 0,
+                "pinned": False,
+                "ttl_remaining_seconds": 299.2,
+                "generating": [{"request_id": "g1", "tokens_per_second": 42.5}],
+                "prefilling": [],
+            },
+            {
+                "id": "model-pin",
+                "is_loading": False,
+                "actual_size_formatted": "8.00GB",
+                "active_requests": 1,
+                "waiting_requests": 0,
+                "pinned": True,
+                "ttl_remaining_seconds": 600.0,
+                "generating": [],
+                "prefilling": [{"request_id": "p1", "speed": 1200.0}],
+            },
+            {
+                "id": "model-idle",
+                "is_loading": False,
+                "actual_size_formatted": "2.00GB",
+                "active_requests": 0,
+                "waiting_requests": 0,
+                "pinned": False,
+                "ttl_remaining_seconds": None,
+                "generating": [],
+                "prefilling": [],
+            },
+        ]
+        args = SimpleNamespace(
+            host="127.0.0.1", port=port, api_key="test-secret-key", json=False
+        )
+        assert ps_command(args) == 0
+        out = capsys.readouterr().out
+        for header in (
+            "ID",
+            "STATE",
+            "MEMORY",
+            "ACTIVE",
+            "WAITING",
+            "TTL",
+            "PIN",
+            "SPEED",
+        ):
+            assert header in out
+        assert "4m 59s" in out
+        assert "42.5 tok/s" in out
+        assert "yes" in out
+        assert "1200.0 tok/s" in out
+        lines = {line.split()[0]: line for line in out.splitlines() if line.strip()}
+        assert "4m 59s" in lines["model-gen"]
+        assert "yes" in lines["model-pin"]
+        assert "1200.0 tok/s" in lines["model-pin"]
+        assert "600" not in lines["model-pin"]
+        assert (
+            lines["model-idle"].endswith("-        -      -")
+            or " - " in lines["model-idle"]
+        )
+
+        # --json preserves exact server schema
+        args_json = SimpleNamespace(
+            host="127.0.0.1", port=port, api_key="test-secret-key", json=True
+        )
+        assert ps_command(args_json) == 0
+        parsed = json.loads(capsys.readouterr().out)
+        assert [m["id"] for m in parsed["active_models"]["models"]] == [
+            "model-gen",
+            "model-pin",
+            "model-idle",
+        ]
+
+    def test_load_rejects_conflicting_pin_flags(self):
+        from omlx import cli
+
+        with patch.object(sys, "argv", ["omlx", "load", "m", "--pin", "--no-pin"]):
+            with pytest.raises(SystemExit) as exc:
+                cli.main()
+            assert exc.value.code == 2
 
     def test_pull_hf_and_ms_and_ctrl_c_cancel(self, mock_server, capsys):
         from omlx.cli_models import pull_command

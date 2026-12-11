@@ -218,3 +218,64 @@ async def test_admin_abort_stops_one_request_or_returns_404(found):
         error_code="admin_abort",
     )
     pool.request_unload.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_unload_all_models_partitions_unloaded_queued_and_skipped():
+    from omlx.exceptions import ModelLoadingError
+
+    idle_entry = MagicMock(engine=object(), is_loading=False)
+    busy_entry = MagicMock(engine=object(), is_loading=False)
+    loading_entry = MagicMock(engine=None, is_loading=True)
+    race_entry = MagicMock(engine=object(), is_loading=False)
+    unloaded_entry = MagicMock(engine=None, is_loading=False)
+
+    entries = {
+        "a-idle": idle_entry,
+        "b-busy": busy_entry,
+        "c-loading": loading_entry,
+        "d-race": race_entry,
+        "e-unloaded": unloaded_entry,
+    }
+    pool = MagicMock()
+    pool._entries = entries
+    pool.get_entry.side_effect = entries.get
+
+    async def _request_unload(model_id, *, reason=""):
+        if model_id == "a-idle":
+            return True
+        if model_id == "b-busy":
+            return False
+        if model_id == "d-race":
+            raise ModelLoadingError(model_id)
+        raise AssertionError(f"Unexpected unload for {model_id}")
+
+    pool.request_unload = AsyncMock(side_effect=_request_unload)
+
+    with patch.object(admin_routes, "_get_engine_pool", return_value=pool):
+        res = await admin_routes.unload_all_models(is_admin=True)
+
+    assert res["status"] == "ok"
+    assert res["unloaded"] == ["a-idle"]
+    assert res["queued"] == ["b-busy"]
+    assert res["skipped"] == ["c-loading", "d-race"]
+
+
+@pytest.mark.asyncio
+async def test_unload_all_models_when_none_loaded():
+    pool = MagicMock()
+    pool._entries = {"unloaded": MagicMock(engine=None, is_loading=False)}
+    pool.get_entry.side_effect = pool._entries.get
+    pool.request_unload = AsyncMock()
+
+    with patch.object(admin_routes, "_get_engine_pool", return_value=pool):
+        res = await admin_routes.unload_all_models(is_admin=True)
+
+    assert res == {
+        "status": "ok",
+        "unloaded": [],
+        "queued": [],
+        "skipped": [],
+        "message": "No models currently loaded.",
+    }
+    pool.request_unload.assert_not_awaited()

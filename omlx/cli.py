@@ -2134,17 +2134,59 @@ Example directory structure:
         type=str,
         help="Model ID to load",
     )
+    load_parser.add_argument(
+        "--context-length",
+        type=int,
+        default=None,
+        help="Temporary max context window override for this load",
+    )
+    load_parser.add_argument(
+        "--ttl",
+        type=int,
+        default=None,
+        help="Temporary idle TTL override in seconds for this load",
+    )
+    load_parser.add_argument(
+        "--kv-bits",
+        type=float,
+        default=None,
+        help="Temporary KV cache quantization bits (2, 2.5, 3, 3.5, 4, 6, 8)",
+    )
+    pin_group = load_parser.add_mutually_exclusive_group()
+    pin_group.add_argument(
+        "--pin",
+        action="store_true",
+        default=None,
+        dest="pin",
+        help="Temporarily pin the model in memory until unloaded",
+    )
+    pin_group.add_argument(
+        "--no-pin",
+        action="store_false",
+        default=None,
+        dest="pin",
+        help="Temporarily unpin the model for this load",
+    )
     _add_connection_args(load_parser)
 
     unload_parser = subparsers.add_parser(
         "unload",
         help="Unload a model from server memory",
-        description="Manually unload a loaded model from memory on the running server.",
+        description="Manually unload a loaded model (or all models with --all) from memory on the running server.",
     )
     unload_parser.add_argument(
         "model_id",
+        nargs="?",
+        default=None,
         type=str,
-        help="Model ID to unload",
+        help="Model ID to unload (omit when using --all)",
+    )
+    unload_parser.add_argument(
+        "--all",
+        action="store_true",
+        dest="unload_all",
+        default=False,
+        help="Unload all currently loaded models",
     )
     _add_connection_args(unload_parser)
 
