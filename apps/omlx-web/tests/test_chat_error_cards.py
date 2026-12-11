@@ -33,7 +33,7 @@ def test_chat_template_wires_error_card_and_resend_controls():
     html = CHAT_TEMPLATE.read_text(encoding="utf-8")
 
     for snippet in (
-        "class=\"chat-error-card\"",
+        'class="chat-error-card"',
         "parseStructuredError(",
         "createStructuredError(",
         "extractStructuredError(",
