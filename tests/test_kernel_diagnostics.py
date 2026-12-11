@@ -87,8 +87,11 @@ class TestNativeKernelHealth:
     @pytest.mark.parametrize(
         ("method", "expected_snippet"),
         [
-            ("dmg", "releases"),
-            ("homebrew", "brew reinstall jundot/omlx/omlx --with-custom-kernel"),
+            ("dmg", "open https://github.com/arnavprabhu/GoMLX/releases"),
+            (
+                "homebrew",
+                "brew reinstall --HEAD arnavprabhu/GoMLX/omlx --with-custom-kernel",
+            ),
             ("pip", "OMLX_WITH_CUSTOM_KERNEL=1"),
         ],
     )
@@ -100,8 +103,13 @@ class TestNativeKernelHealth:
         guidance = custom_kernels.kernel_recovery_guidance(install_method=method)
         assert guidance["install_method"] == method
         assert expected_snippet in str(guidance["recovery_command"])
+        assert "jundot/omlx" not in str(guidance["recovery_command"])
+        steps = guidance["recovery_steps"]
+        assert isinstance(steps, list)
+        assert all("jundot/omlx" not in str(step) for step in steps)
         hint = custom_kernels.format_kernel_recovery_hint(install_method=method)
         assert expected_snippet in hint
+        assert "jundot/omlx" not in hint
 
     def test_health_never_raises_and_completes_under_200ms(self):
         from omlx import custom_kernels
@@ -138,7 +146,9 @@ class TestCliKernelDiagnostics:
             "missing_packages": ["attention", "quant_matmul"],
             "affected_model_families": ["GLM-5.2", "Qwen3.5", "gomlx_sym_block_int"],
             "install_method": "homebrew",
-            "recovery_command": "brew reinstall jundot/omlx/omlx --with-custom-kernel",
+            "recovery_command": (
+                "brew reinstall --HEAD arnavprabhu/GoMLX/omlx --with-custom-kernel"
+            ),
             "recovery_steps": [],
         }
         with patch.object(
@@ -149,7 +159,9 @@ class TestCliKernelDiagnostics:
         out = capsys.readouterr().out
         assert "attention, quant_matmul" in out
         assert "GLM-5.2" in out
-        assert "brew reinstall jundot/omlx/omlx --with-custom-kernel" in out
+        assert (
+            "brew reinstall --HEAD arnavprabhu/GoMLX/omlx --with-custom-kernel" in out
+        )
         assert "omlx diagnose kernels" in out
 
         ok_health = {**missing_health, "status": "ok", "all_available": True, "available_count": 5}
@@ -170,6 +182,92 @@ class TestCliKernelDiagnostics:
             # Must not raise or block server startup
             cli._print_startup_kernel_warning()
 
+    def test_probe_metal_toolchain_success(self):
+        from omlx import cli
+
+        fake_proc = subprocess.CompletedProcess(
+            args=["xcrun", "metal", "--version"],
+            returncode=0,
+            stdout=(
+                "Apple metal version 32023.850 (metalfe-32023.850.1)\n"
+                "Target: air64-apple-darwin25.0.0\n"
+                "InstalledDir: /Applications/Xcode.app/Contents/Developer/Toolchains/"
+                "XcodeDefault.xctoolchain/usr/metal/32023/bin\n"
+            ),
+            stderr="",
+        )
+        with patch.object(subprocess, "run", return_value=fake_proc) as run_mock:
+            result = cli._probe_metal_toolchain()
+
+        run_mock.assert_called_once_with(
+            ["xcrun", "metal", "--version"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        assert result["available"] is True
+        assert (
+            result["version"] == "Apple metal version 32023.850 (metalfe-32023.850.1)"
+        )
+        assert result["path"] == (
+            "/Applications/Xcode.app/Contents/Developer/Toolchains/"
+            "XcodeDefault.xctoolchain/usr/metal/32023/bin"
+        )
+        assert result["error"] is None
+
+    def test_probe_metal_toolchain_xcode26_shim_failure(self):
+        from omlx import cli
+
+        fake_proc = subprocess.CompletedProcess(
+            args=["xcrun", "metal", "--version"],
+            returncode=72,
+            stdout="",
+            stderr=(
+                "metal: error: cannot execute tool 'metal' due to missing Metal "
+                "Toolchain; use: xcodebuild -downloadComponent MetalToolchain"
+            ),
+        )
+        with patch.object(subprocess, "run", return_value=fake_proc) as run_mock:
+            result = cli._probe_metal_toolchain()
+
+        run_mock.assert_called_once_with(
+            ["xcrun", "metal", "--version"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        assert result["available"] is False
+        assert result["version"] is None
+        assert "missing Metal Toolchain" in str(result["error"])
+
+    def test_probe_metal_toolchain_timeout(self):
+        from omlx import cli
+
+        with patch.object(
+            subprocess,
+            "run",
+            side_effect=subprocess.TimeoutExpired(
+                cmd=["xcrun", "metal", "--version"], timeout=2
+            ),
+        ):
+            result = cli._probe_metal_toolchain()
+
+        assert result["available"] is False
+        assert result["version"] is None
+        assert "timed out" in str(result["error"])
+
+    def test_probe_metal_toolchain_missing_xcrun(self):
+        from omlx import cli
+
+        with patch.object(subprocess, "run", side_effect=FileNotFoundError):
+            result = cli._probe_metal_toolchain()
+
+        assert result["available"] is False
+        assert result["version"] is None
+        assert "xcrun not found" in str(result["error"])
+
     def test_diagnose_kernels_exits_1_when_missing_and_prints_details(self, capsys):
         from omlx import cli, custom_kernels
 
@@ -178,21 +276,30 @@ class TestCliKernelDiagnostics:
             for name in custom_kernels.NATIVE_KERNEL_PACKAGES
         }
         fake_proc = subprocess.CompletedProcess(
-            args=["xcrun", "-f", "metal"],
-            returncode=1,
+            args=["xcrun", "metal", "--version"],
+            returncode=72,
             stdout="",
-            stderr='xcrun: error: unable to find utility "metal"',
+            stderr='metal: error: cannot execute tool "metal" (missing MetalToolchain)',
         )
         with (
             patch.object(custom_kernels, "native_kernel_status", return_value=none_ok),
             patch.object(custom_kernels, "_detect_install_method", return_value="pip"),
-            patch.object(subprocess, "run", return_value=fake_proc),
+            patch.object(subprocess, "run", return_value=fake_proc) as run_mock,
         ):
             rc = cli.diagnose_kernels(as_json=False)
 
         assert rc == 1
+        run_mock.assert_called_once_with(
+            ["xcrun", "metal", "--version"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
         out = capsys.readouterr().out
         assert "Metal toolchain: MISSING" in out
+        assert "xcodebuild -downloadComponent MetalToolchain" in out
+        assert 'rm -f "${TMPDIR:-/tmp}/xcrun_db"' in out
         for name in custom_kernels.NATIVE_KERNEL_PACKAGES:
             assert name in out
         assert "OMLX_WITH_CUSTOM_KERNEL=1" in out
@@ -205,9 +312,13 @@ class TestCliKernelDiagnostics:
             for name in custom_kernels.NATIVE_KERNEL_PACKAGES
         }
         fake_proc = subprocess.CompletedProcess(
-            args=["xcrun", "-f", "metal"],
+            args=["xcrun", "metal", "--version"],
             returncode=0,
-            stdout="/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/metal\n",
+            stdout=(
+                "Apple metal version 32023.850 (metalfe-32023.850.1)\n"
+                "InstalledDir: /Applications/Xcode.app/Contents/Developer/Toolchains/"
+                "XcodeDefault.xctoolchain/usr/bin\n"
+            ),
             stderr="",
         )
         with (
@@ -219,7 +330,7 @@ class TestCliKernelDiagnostics:
 
         assert rc == 0
         out = capsys.readouterr().out
-        assert "Metal toolchain: OK" in out
+        assert "Metal toolchain: OK (Apple metal version 32023.850" in out
         assert "All native Metal custom kernel packages are active." in out
 
     def test_diagnose_kernels_json_output_and_exit_code(self, capsys):
@@ -250,8 +361,13 @@ class TestCliKernelDiagnostics:
         assert payload["total_count"] == 5
         assert payload["install_method"] == "homebrew"
         assert payload["metal_toolchain"]["available"] is False
+        assert "error" in payload["metal_toolchain"]
+        assert payload["metal_toolchain"]["version"] is None
         assert set(payload["packages"]) == set(custom_kernels.NATIVE_KERNEL_PACKAGES)
-        assert "brew reinstall" in payload["recovery_command"]
+        assert (
+            payload["recovery_command"]
+            == "brew reinstall --HEAD arnavprabhu/GoMLX/omlx --with-custom-kernel"
+        )
 
 
 # ---------------------------------------------------------------------------
