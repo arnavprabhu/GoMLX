@@ -62695,6 +62695,174 @@
           }
         }
       }
+    },
+    "askai.error.copied" : {
+      "comment" : "Short confirmation label shown briefly after copying an error message",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copied"
+          }
+        }
+      }
+    },
+    "askai.error.copy" : {
+      "comment" : "Button that copies the full error message of a failed Ask AI turn",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copy error"
+          }
+        }
+      }
+    },
+    "askai.error.hide_details" : {
+      "comment" : "Button that collapses an expanded error message on a failed Ask AI turn",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hide details"
+          }
+        }
+      }
+    },
+    "askai.error.show_details" : {
+      "comment" : "Button that expands a long error message on a failed Ask AI turn",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Show details"
+          }
+        }
+      }
+    },
+    "models.error.copied" : {
+      "comment" : "Short confirmation label shown briefly after copying a model error",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copied"
+          }
+        }
+      }
+    },
+    "models.error.copy.help" : {
+      "comment" : "Tooltip on the Copy button inside an inline model error strip",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copy error message"
+          }
+        }
+      }
+    },
+    "quant.estimate.memory_mode.full" : {
+      "comment" : "Badge indicating quantization loads the full model in memory",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Full-model"
+          }
+        }
+      }
+    },
+    "quant.estimate.memory_mode.streaming" : {
+      "comment" : "Badge indicating quantization streams layers through memory",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Streaming"
+          }
+        }
+      }
+    },
+    "quant.fit.disk.badge" : {
+      "comment" : "Hardware fit badge showing free vs required disk space",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Disk: %1$@ free (%2$@ needed w/ 5%% buffer)"
+          }
+        }
+      }
+    },
+    "quant.fit.disk.low" : {
+      "comment" : "Hard-block warning when free disk space is insufficient for quantization",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Not enough free disk space on output volume: need %1$@ (includes 5%% safety buffer), only %2$@ free."
+          }
+        }
+      }
+    },
+    "quant.fit.ram.badge" : {
+      "comment" : "Hardware fit badge showing available vs estimated RAM",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RAM: %1$@ available (%2$@ est. %3$@)"
+          }
+        }
+      }
+    },
+    "quant.fit.ram.low" : {
+      "comment" : "Soft guardrail warning when estimated RAM exceeds currently available host memory",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Estimated %1$@ RAM (%2$@) exceeds currently available memory (%3$@). macOS purgeable cache may free memory, or quantization may swap."
+          }
+        }
+      }
+    },
+    "quant.fit.ram.override" : {
+      "comment" : "Checkbox label allowing the user to override the low-memory guardrail",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "I understand memory is tight — start quantization anyway"
+          }
+        }
+      }
+    },
+    "quant.sym.experts.sub_locked" : {
+      "comment" : "Toggle sublabel when MoE expert quantization is locked on by the selected preset",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Locked on for MoE presets. Quantizes routed expert layers in Mixture-of-Experts models for smaller size and faster inference."
+          }
+        }
+      }
     }
   },
   "version" : "1.0"

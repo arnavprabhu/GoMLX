@@ -187,6 +187,116 @@ final class DTOFixtureTests: XCTestCase {
         XCTAssertEqual(OQSymPresetInfo.fallbackManifest.count, 20)
     }
 
+    func testOQEstimateResponseDecodesHardwareFitAndLegacyPayload() throws {
+        let full = """
+        {
+          "effective_bpw": 4.2,
+          "output_size_bytes": 16000000000,
+          "output_size_formatted": "14.9 GB",
+          "memory_streaming_formatted": "12.0 GB",
+          "fits_disk": false,
+          "fits_ram": false,
+          "disk_free_formatted": "10.0 GB",
+          "disk_required_formatted": "15.6 GB",
+          "ram_available_formatted": "8.0 GB",
+          "ram_required_formatted": "12.0 GB",
+          "memory_mode": "streaming"
+        }
+        """
+        let decoded = try Self.makeDecoder().decode(OQEstimateResponse.self, from: Data(full.utf8))
+        XCTAssertEqual(decoded.fitsDisk, false)
+        XCTAssertEqual(decoded.fitsRam, false)
+        XCTAssertEqual(decoded.diskFreeFormatted, "10.0 GB")
+        XCTAssertEqual(decoded.diskRequiredFormatted, "15.6 GB")
+        XCTAssertEqual(decoded.ramAvailableFormatted, "8.0 GB")
+        XCTAssertEqual(decoded.ramRequiredFormatted, "12.0 GB")
+        XCTAssertEqual(decoded.memoryMode, "streaming")
+
+        let legacy = """
+        {
+          "effective_bpw": 4.0,
+          "output_size_bytes": 4000000000,
+          "output_size_formatted": "3.7 GB"
+        }
+        """
+        let legacyDecoded = try Self.makeDecoder().decode(OQEstimateResponse.self, from: Data(legacy.utf8))
+        XCTAssertNil(legacyDecoded.fitsDisk)
+        XCTAssertNil(legacyDecoded.fitsRam)
+        XCTAssertNil(legacyDecoded.memoryMode)
+    }
+
+    func testOQStartRequestEncodesAllowLowMemory() throws {
+        let request = OQStartRequest(
+            modelPath: "/Users/test/models/model",
+            oqLevel: 4,
+            groupSize: 64,
+            sensitivityModelPath: "",
+            textOnly: false,
+            dtype: "bfloat16",
+            preserveMtp: false,
+            preserveNgramTable: false,
+            enhanced: false,
+            hadamard: false,
+            imatrixCachePath: "",
+            imatrixReuseCache: true,
+            imatrixStrict: false,
+            allowLowMemory: true
+        )
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        let body = try JSONSerialization.jsonObject(with: encoder.encode(request)) as? [String: Any]
+        XCTAssertEqual(body?["allow_low_memory"] as? Bool, true)
+    }
+
+    @MainActor
+    func testQuantizationScreenVMPreflightAndMoELock() {
+        let vm = QuantizationScreenVM()
+        XCTAssertFalse(vm.canStart)
+
+        vm.selectedModelPath = "/Users/test/models/Qwen3-32B"
+        XCTAssertTrue(vm.canStart)
+
+        // Disk failure hard-blocks start even when allowLowMemory is checked.
+        vm.applyEstimate(OQEstimateResponse(
+            effectiveBpw: 4.5,
+            outputSizeBytes: 20_000_000_000,
+            outputSizeFormatted: "18.6 GB",
+            fitsDisk: false,
+            fitsRam: true
+        ))
+        vm.allowLowMemory = true
+        XCTAssertFalse(vm.fitsDisk)
+        XCTAssertFalse(vm.canStart)
+
+        // RAM warning blocks start until allowLowMemory is explicitly enabled.
+        vm.applyEstimate(OQEstimateResponse(
+            effectiveBpw: 4.5,
+            outputSizeBytes: 20_000_000_000,
+            outputSizeFormatted: "18.6 GB",
+            fitsDisk: true,
+            fitsRam: false,
+            memoryMode: "full_model"
+        ))
+        vm.allowLowMemory = false
+        XCTAssertFalse(vm.fitsRam)
+        XCTAssertFalse(vm.canStart)
+        vm.allowLowMemory = true
+        XCTAssertTrue(vm.canStart)
+
+        // MoE presets lock Quantize MoE experts on.
+        vm.symPreset = "w6s"
+        vm.symQuantizeExperts = false
+        XCTAssertFalse(vm.symExpertsLockedOn)
+        XCTAssertFalse(vm.effectiveSymQuantizeExperts)
+
+        for preset in ["moe_w6_w4", "moe_w8_w4"] {
+            vm.symPreset = preset
+            vm.symQuantizeExperts = false
+            XCTAssertTrue(vm.symExpertsLockedOn)
+            XCTAssertTrue(vm.effectiveSymQuantizeExperts)
+        }
+    }
+
     // MARK: - Stats
 
     func testStatsSessionFixtureDecodes() throws {

@@ -2,6 +2,7 @@
 // shape, tolerant preference decoding, and Ask AI voice turn detection and
 // realtime event decoding.
 
+import AppKit
 @preconcurrency import AVFoundation
 import Carbon.HIToolbox
 import XCTest
@@ -580,12 +581,96 @@ final class AskAITests: XCTestCase {
     }
 
     @MainActor
+    func testRetryRemovesFailedTurnAndResendsQuestionAndImages() async throws {
+        let chat = FailingOnceChat(
+            error: ChatStreamError.server("Server overloaded — please retry"),
+            reply: [.content("Recovered answer.")]
+        )
+        let profile = AskAIProfile(model: "vlm", systemPrompt: "", allowThinking: false, autoCopy: false)
+        let conversation = AskAIConversation()
+        conversation.begin(profile: profile, command: nil)
+
+        // Create a tiny valid 1x1 JPEG image for attachment roundtrip.
+        let rep = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: 2,
+            pixelsHigh: 2,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ))
+        let pngData = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+        let image = try XCTUnwrap(await AskAIImage.make(from: .data(pngData)))
+
+        XCTAssertTrue(conversation.send("Describe this image", images: [image], using: chat))
+        try await waitUntilDone(conversation)
+
+        let failedTurn = try XCTUnwrap(conversation.turns.first)
+        XCTAssertNotNil(failedTurn.error)
+        XCTAssertEqual(failedTurn.question, "Describe this image")
+        XCTAssertEqual(failedTurn.images, [image])
+
+        // Retrying removes the failed turn and resends the exact prompt + image.
+        XCTAssertTrue(conversation.retry(failedTurn.id, using: chat))
+        try await waitUntilDone(conversation)
+
+        XCTAssertEqual(conversation.turns.count, 1)
+        let retried = try XCTUnwrap(conversation.turns.first)
+        XCTAssertNotEqual(retried.id, failedTurn.id)
+        XCTAssertNil(retried.error)
+        XCTAssertEqual(retried.question, "Describe this image")
+        XCTAssertEqual(retried.images, [image])
+        XCTAssertEqual(retried.reply, "Recovered answer.")
+        XCTAssertEqual(chat.bodies.count, 2)
+
+        // Retrying a succeeded turn returns false and leaves turns untouched.
+        XCTAssertFalse(conversation.retry(retried.id, using: chat))
+        XCTAssertEqual(conversation.turns.count, 1)
+    }
+
+    @MainActor
     private func waitUntilDone(_ conversation: AskAIConversation) async throws {
         let deadline = ContinuousClock.now + .seconds(5)
         while conversation.isStreaming, ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(5))
         }
         XCTAssertFalse(conversation.isStreaming)
+    }
+}
+
+private final class FailingOnceChat: ChatStreaming, @unchecked Sendable {
+    private let lock = NSLock()
+    private let error: Error
+    private let reply: [ChatStreamEvent]
+    private var attempts = 0
+    private var sent: [[String: Any]] = []
+
+    init(error: Error, reply: [ChatStreamEvent]) {
+        self.error = error
+        self.reply = reply
+    }
+
+    var bodies: [[String: Any]] { lock.withLock { sent } }
+
+    func stream(_ body: ChatCompletionBody) -> AsyncThrowingStream<ChatStreamEvent, Error> {
+        let json = (try? body.encoded()).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        let shouldFail = lock.withLock {
+            sent.append(json ?? [:])
+            attempts += 1
+            return attempts == 1
+        }
+        return AsyncThrowingStream { continuation in
+            if shouldFail {
+                continuation.finish(throwing: self.error)
+            } else {
+                self.reply.forEach { continuation.yield($0) }
+                continuation.finish()
+            }
+        }
     }
 }
 

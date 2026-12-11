@@ -70,8 +70,10 @@ final class LocalizationSmokeTests: XCTestCase {
         // High-density screens
         "models.active.title", "models.library.title",
         "models.updates.check", "models.updates.available",
+        "models.error.copied", "askai.error.show_details", "askai.error.copy",
         "downloads.hf.section.title", "downloads.active.title",
         "quant.header.title", "quant.about.title",
+        "quant.fit.disk.low", "quant.fit.ram.override", "quant.sym.experts.sub_locked",
         // Profile + bench
         "profile.scope.preset", "profile.detail.section.sampling",
         "bench.accuracy.header.title", "bench.accuracy.section.queue",
