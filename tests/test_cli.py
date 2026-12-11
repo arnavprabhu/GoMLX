@@ -2978,3 +2978,283 @@ class TestCLIQuantizeAndHelpOverhaul:
         err = capsys.readouterr().err
         assert "Traceback" not in err
         assert str(exc) in err
+
+    def test_quantize_help_has_plain_english_flags_and_allow_low_memory(self):
+        result = subprocess.run(
+            [sys.executable, "-m", "omlx.cli", "quantize", "--help"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert result.returncode == 0
+        out = result.stdout
+        assert "--allow-low-memory" in out
+        for jargon in ("YAQA", "Fisher", "block-Hadamard", "MTP"):
+            assert jargon not in out
+
+    def test_quantize_preset_choices_populate_dynamically_from_presets(
+        self, monkeypatch
+    ):
+        from omlx import cli, sym_block_int
+
+        custom_presets = dict(sym_block_int.PRESETS)
+        custom_presets["custom_test_preset"] = (6, 4)
+        custom_meta = dict(sym_block_int.PRESET_METADATA)
+        custom_meta["custom_test_preset"] = {
+            "description": "Custom dynamic test preset",
+            "requires_calibration": False,
+        }
+        monkeypatch.setattr(sym_block_int, "PRESETS", custom_presets)
+        monkeypatch.setattr(sym_block_int, "PRESET_METADATA", custom_meta)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["omlx", "quantize", "src", "dst", "--preset", "custom_test_preset"],
+        )
+
+        with patch.object(cli, "quantize_command", return_value=0) as mock_quant:
+            with pytest.raises(SystemExit) as exc:
+                cli.main()
+            assert exc.value.code == 0
+            mock_quant.assert_called_once()
+            assert mock_quant.call_args[0][0].preset == "custom_test_preset"
+
+    @pytest.mark.parametrize("argv", [["--help"], ["ls", "--help"], ["ps", "--help"]])
+    def test_non_quantize_commands_do_not_import_sym_block_int_or_mlx(self, argv):
+        code = (
+            "import sys; "
+            f"sys.argv = ['omlx', *{argv!r}]; "
+            "from omlx import cli\n"
+            "try:\n"
+            "    cli.main()\n"
+            "except SystemExit:\n"
+            "    pass\n"
+            "assert 'omlx.sym_block_int' not in sys.modules, 'imported sym_block_int'\n"
+            "assert 'mlx.core' not in sys.modules, 'imported mlx.core'\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", code],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert result.returncode == 0, result.stderr
+
+    def test_quantize_command_blocks_low_disk_before_quantize_checkpoint(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        import shutil
+        from types import SimpleNamespace
+
+        from omlx import sym_block_int
+        from omlx.cli import quantize_command
+
+        src = tmp_path / "src-model"
+        src.mkdir()
+        (src / "config.json").write_text('{"model_type": "llama"}\n')
+        out_dir = tmp_path / "out-model"
+
+        monkeypatch.setattr(
+            sym_block_int,
+            "estimate_sym_block_int",
+            lambda *_a, **_kw: {
+                "preset": "w6s",
+                "effective_bpw": 6.1,
+                "estimated_size_bytes": 2_000_000_000,
+                "source_size_bytes": 4_000_000_000,
+                "converted_tensors": 10,
+                "total_tensors": 12,
+                "memory_streaming": 4_000_000_000,
+                "memory_mode": "full_model",
+            },
+        )
+        monkeypatch.setattr(
+            shutil,
+            "disk_usage",
+            lambda _p: shutil._ntuple_diskusage(
+                total=5_000_000_000, used=3_500_000_000, free=1_500_000_000
+            ),
+        )
+        monkeypatch.setattr(
+            "omlx.utils.psutil_compat.virtual_memory",
+            lambda: SimpleNamespace(available=64_000_000_000),
+        )
+
+        args = argparse.Namespace(
+            model_path=str(src),
+            output_dir=str(out_dir),
+            preset="w6s",
+            no_hadamard=False,
+            no_mse_clip=False,
+            include_quantized=False,
+            quantize_experts=False,
+            hessian_refine=False,
+            target_bpw=None,
+            streaming=False,
+            no_preserve_mtp=False,
+            allow_low_memory=True,
+        )
+        with patch.object(sym_block_int, "quantize_checkpoint") as mock_quant:
+            rc = quantize_command(args)
+
+        assert rc == 1
+        mock_quant.assert_not_called()
+        err = capsys.readouterr().err
+        assert "Traceback" not in err
+        assert "Insufficient free disk space" in err
+        assert "2.0 GB" in err
+        assert "1.4 GB" in err
+
+    @pytest.mark.parametrize(
+        ("preset", "hessian_refine", "expect_streaming_hint"),
+        [
+            ("w6s", False, True),
+            ("w6s", True, False),
+            ("v4_4bpw", False, False),
+        ],
+    )
+    def test_quantize_command_ram_guardrail_and_override(
+        self,
+        tmp_path,
+        capsys,
+        monkeypatch,
+        preset,
+        hessian_refine,
+        expect_streaming_hint,
+    ):
+        import shutil
+        from types import SimpleNamespace
+
+        from omlx import sym_block_int
+        from omlx.cli import quantize_command
+
+        src = tmp_path / "src-model"
+        src.mkdir()
+        (src / "config.json").write_text('{"model_type": "llama"}\n')
+        out_dir = tmp_path / "out-model"
+
+        monkeypatch.setattr(
+            sym_block_int,
+            "estimate_sym_block_int",
+            lambda *_a, **_kw: {
+                "preset": preset,
+                "effective_bpw": 4.2,
+                "estimated_size_bytes": 1_000_000_000,
+                "source_size_bytes": 8_000_000_000,
+                "converted_tensors": 10,
+                "total_tensors": 12,
+                "memory_streaming": 8_000_000_000,
+                "memory_mode": "full_model",
+            },
+        )
+        monkeypatch.setattr(
+            shutil,
+            "disk_usage",
+            lambda _p: shutil._ntuple_diskusage(
+                total=100_000_000_000, used=20_000_000_000, free=80_000_000_000
+            ),
+        )
+        monkeypatch.setattr(
+            "omlx.utils.psutil_compat.virtual_memory",
+            lambda: SimpleNamespace(available=2_000_000_000),
+        )
+
+        args = argparse.Namespace(
+            model_path=str(src),
+            output_dir=str(out_dir),
+            preset=preset,
+            no_hadamard=False,
+            no_mse_clip=False,
+            include_quantized=False,
+            quantize_experts=False,
+            hessian_refine=hessian_refine,
+            target_bpw=None,
+            streaming=False,
+            no_preserve_mtp=False,
+            allow_low_memory=False,
+        )
+        with patch.object(sym_block_int, "quantize_checkpoint") as mock_quant:
+            rc = quantize_command(args)
+        assert rc == 1
+        mock_quant.assert_not_called()
+        err = capsys.readouterr().err
+        assert "Traceback" not in err
+        assert "--allow-low-memory" in err
+        if expect_streaming_hint:
+            assert "--streaming" in err
+        else:
+            assert "--streaming" not in err
+
+        args.allow_low_memory = True
+        with patch.object(
+            sym_block_int,
+            "quantize_checkpoint",
+            return_value={
+                "layers": {"layers.0.self_attn.q_proj": {"bits": 6}},
+                "switch_layers": {},
+                "hadamard": True,
+                "mse_clip": True,
+            },
+        ) as mock_quant:
+            rc_override = quantize_command(args)
+        assert rc_override == 0
+        mock_quant.assert_called_once()
+
+    @pytest.mark.parametrize(
+        ("exc", "expected_rc", "expected_err"),
+        [
+            (
+                RuntimeError(
+                    "native Metal kernels (quant_matmul / sym_int) are required"
+                ),
+                1,
+                "native Metal kernels",
+            ),
+            (MemoryError(), 1, "Out of memory"),
+            (KeyboardInterrupt(), 130, "cancelled"),
+        ],
+    )
+    def test_quantize_command_handles_runtime_memory_and_interrupt_with_tty_flush(
+        self, tmp_path, capsys, exc, expected_rc, expected_err
+    ):
+        from omlx import sym_block_int
+        from omlx.cli import quantize_command
+
+        src = tmp_path / "src-model"
+        src.mkdir()
+        (src / "config.json").write_text('{"model_type": "llama"}\n')
+        out_dir = tmp_path / "out-model"
+
+        def _failing_quantize(_src, _dst, **kwargs):
+            kwargs["progress_cb"]("quantizing", 42.0, "Layer 4/10")
+            raise exc
+
+        args = argparse.Namespace(
+            model_path=str(src),
+            output_dir=str(out_dir),
+            preset="w6s",
+            no_hadamard=False,
+            no_mse_clip=False,
+            include_quantized=False,
+            quantize_experts=False,
+            hessian_refine=False,
+            target_bpw=None,
+            streaming=False,
+            no_preserve_mtp=False,
+            allow_low_memory=False,
+        )
+        with (
+            patch.object(
+                sym_block_int, "quantize_checkpoint", side_effect=_failing_quantize
+            ),
+            patch.object(sys.stdout, "isatty", return_value=True),
+        ):
+            rc = quantize_command(args)
+
+        assert rc == expected_rc
+        captured = capsys.readouterr()
+        assert captured.out.endswith("\n")
+        assert "Traceback" not in captured.err
+        assert expected_err in captured.err
+        if isinstance(exc, KeyboardInterrupt):
+            assert str(out_dir) in captured.err
