@@ -32,12 +32,14 @@
 
                             <!-- Target context window -->
                             <div>
-                                <label class="block text-sm font-medium text-neutral-700 mb-2">{{ t('ctx_bench.config.target') }}</label>
-                                <div class="flex flex-wrap items-center gap-2">
+                                <label id="ctx-bench-target-label" class="block text-sm font-medium text-neutral-700 mb-2">{{ t('ctx_bench.config.target') }}</label>
+                                <div class="flex flex-wrap items-center gap-2" role="group" aria-labelledby="ctx-bench-target-label">
                                     <template x-for="t in ctxBenchTargetOptions()" :key="t">
                                         <button
+                                            type="button"
                                             @click="ctxBenchTarget = t"
                                             :disabled="ctxBenchRunning"
+                                            :aria-pressed="ctxBenchTarget === t ? 'true' : 'false'"
                                             :class="ctxBenchTarget === t
                                                 ? 'bg-neutral-900 text-white'
                                                 : 'text-neutral-600 hover:text-neutral-900 hover:bg-neutral-100 border border-neutral-200'"
@@ -50,25 +52,29 @@
 
                             <!-- Prefill priority (mirrors the global setting) -->
                             <div>
-                                <label class="block text-sm font-medium text-neutral-700 mb-2">{{ t('settings.resource.prefill_priority.label') }}</label>
-                                <div class="segmented segmented--sm w-fit">
+                                <label id="ctx-bench-prefill-priority-label" class="block text-sm font-medium text-neutral-700 mb-2">{{ t('settings.resource.prefill_priority.label') }}</label>
+                                {% call ui.segmented_group(aria_labelledby='ctx-bench-prefill-priority-label', size='sm', extra_cls='w-fit') %}
                                     <button
+                                        type="button"
                                         @click="saveCtxBenchPriority('context')"
                                         :disabled="ctxBenchRunning"
                                         :class="globalSettings.scheduler.prefill_priority !== 'speed' ? 'segmented__item--active' : ''"
+                                        :aria-pressed="globalSettings.scheduler.prefill_priority !== 'speed' ? 'true' : 'false'"
                                         class="segmented__item inline-flex items-center gap-1.5 disabled:opacity-50">
                                         <i data-lucide="maximize-2" class="w-3.5 h-3.5"></i>
                                         {{ t('settings.resource.prefill_priority.max_context') }}
                                     </button>
                                     <button
+                                        type="button"
                                         @click="saveCtxBenchPriority('speed')"
                                         :disabled="ctxBenchRunning"
                                         :class="globalSettings.scheduler.prefill_priority === 'speed' ? 'segmented__item--active' : ''"
+                                        :aria-pressed="globalSettings.scheduler.prefill_priority === 'speed' ? 'true' : 'false'"
                                         class="segmented__item inline-flex items-center gap-1.5 disabled:opacity-50">
                                         <i data-lucide="gauge" class="w-3.5 h-3.5"></i>
                                         {{ t('settings.resource.prefill_priority.speed') }}
                                     </button>
-                                </div>
+                                {% endcall %}
                                 <p class="text-xs text-neutral-500 mt-2">{{ t('ctx_bench.config.priority_hint') }}</p>
                             </div>
 

@@ -2570,5 +2570,12 @@
   "chat.open_sidebar": "打开侧边栏",
   "navbar.mobile_menu": "切换导航菜单",
   "settings.model.remove_directory": "移除目录",
-  "modal.model_settings.remove_kwarg": "移除参数"
+  "modal.model_settings.remove_kwarg": "移除参数",
+  "models.downloader.source_label": "模型下载来源",
+  "models.detail.tabs_label": "模型详情分区",
+  "cluster.plan.node_role_label": "节点角色",
+  "status.scope_label": "服务统计范围",
+  "modal.model_settings.profiles.scope_label": "配置范围",
+  "chat.response_variants_label": "回复变体",
+  "chat.settings_tabs_label": "设置面板标签页"
 }

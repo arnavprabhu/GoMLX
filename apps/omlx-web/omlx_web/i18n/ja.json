@@ -1369,5 +1369,12 @@
   "chat.open_sidebar": "サイドバーを開く",
   "navbar.mobile_menu": "ナビゲーションメニューを切り替え",
   "settings.model.remove_directory": "ディレクトリを削除",
-  "modal.model_settings.remove_kwarg": "パラメータを削除"
+  "modal.model_settings.remove_kwarg": "パラメータを削除",
+  "models.downloader.source_label": "モデルダウンロード元",
+  "models.detail.tabs_label": "モデル詳細セクション",
+  "cluster.plan.node_role_label": "ノードの役割",
+  "status.scope_label": "サービング統計の範囲",
+  "modal.model_settings.profiles.scope_label": "プロファイル範囲",
+  "chat.response_variants_label": "応答バリエーション",
+  "chat.settings_tabs_label": "設定パネルタブ"
 }

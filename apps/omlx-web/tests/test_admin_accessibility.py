@@ -5,7 +5,8 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 import pytest
-from jinja2 import Environment, FileSystemLoader
+from jinja2 import Environment, FileSystemLoader, StrictUndefined
+from jinja2.exceptions import UndefinedError
 
 ROOT = Path(__file__).parents[1]
 BASE = (ROOT / "omlx_web/templates/base.html").read_text(encoding="utf-8")
@@ -382,16 +383,31 @@ def test_start_tags_close_before_the_next_element():
 
 SWITCH = re.compile(r"<button\b[^>]*\bw-11 h-6\b[^>]*>", re.DOTALL)
 DTYPE = re.compile(r"<button\b[^>]*\boqDtype\b[^>]*>", re.DOTALL)
+SEGMENTED_ITEM = re.compile(r"<button\b[^>]*\bsegmented__item\b[^>]*>", re.DOTALL)
+COMPOSER_SWITCH_BTN = re.compile(
+    r"<button\b[^>]*>(?:(?!</button>).)*?\bcomposer-switch\b(?:(?!</button>).)*?</button>",
+    re.DOTALL,
+)
 
 
 def test_toggle_controls_expose_their_state():
-    # Switches and the dtype buttons paint their state in colour only, so a
-    # screen reader hears "button" whatever their state.
+    # Switches, segmented options, and dtype buttons must expose their state
+    # programmatically so screen readers announce pressed/checked state.
     unexposed = []
     for page in PAGES:
+        if page.suffix != ".html":
+            continue
         source = page.read_text(encoding="utf-8")
         tags = [tag for tag in SWITCH.findall(source) if "aria-checked" not in tag]
         tags += [tag for tag in DTYPE.findall(source) if "aria-pressed" not in tag]
+        tags += [
+            tag for tag in SEGMENTED_ITEM.findall(source) if "aria-pressed" not in tag
+        ]
+        tags += [
+            tag
+            for tag in COMPOSER_SWITCH_BTN.findall(source)
+            if 'role="switch"' not in tag or "aria-checked" not in tag
+        ]
         unexposed += [
             f"{page.relative_to(ROOT)} {' '.join(tag.split())}" for tag in tags
         ]
@@ -959,3 +975,218 @@ def test_decorative_inline_svgs_are_hidden_from_assistive_tech():
         "decorative inline <svg> elements must set aria-hidden='true' and focusable='false':\n"
         + "\n".join(unhidden)
     )
+
+
+def test_segmented_macros_fail_fast_without_accessible_group_name():
+    env = Environment(
+        loader=FileSystemLoader(str(ROOT / "omlx_web/templates")),
+        undefined=StrictUndefined,
+    )
+    with pytest.raises(UndefinedError, match="missing_aria_label_on_segmented"):
+        env.from_string(
+            '{% import "components/ui.html" as ui %}'
+            "{{ ui.segmented([('a', 'A')], 'tab', \"tab = '{value}'\") }}"
+        ).render()
+
+    with pytest.raises(UndefinedError, match="missing_aria_label_on_segmented_group"):
+        env.from_string(
+            '{% import "components/ui.html" as ui %}'
+            '{% call ui.segmented_group() %}<button type="button" class="segmented__item">A</button>{% endcall %}'
+        ).render()
+
+    rendered = env.from_string(
+        '{% import "components/ui.html" as ui %}'
+        "{{ ui.segmented([('a', 'A')], 'tab', \"tab = '{value}'\", aria_labelledby='lbl', size='sm', extra_cls='w-fit', disabled_expr='busy') }}"
+    ).render()
+    assert 'class="segmented segmented--sm w-fit"' in rendered
+    assert 'role="group"' in rendered
+    assert 'aria-labelledby="lbl"' in rendered
+    assert ':disabled="busy"' in rendered
+    assert ":aria-pressed=\"tab === 'a' ? 'true' : 'false'\"" in rendered
+
+
+def test_dashboard_templates_have_no_hand_rolled_segmented_containers():
+    hand_rolled = []
+    for page in sorted((ROOT / "omlx_web/templates/dashboard").rglob("*.html")):
+        source = page.read_text(encoding="utf-8")
+        for line_no, line in enumerate(source.splitlines(), start=1):
+            if re.search(r'<div\b[^>]*class="[^"]*\bsegmented\b', line):
+                hand_rolled.append(
+                    f"{page.relative_to(ROOT)}:{line_no}: {line.strip()}"
+                )
+    assert not hand_rolled, (
+        "use ui.segmented or ui.segmented_group instead of hand-rolled .segmented divs:\n"
+        + "\n".join(hand_rolled)
+    )
+
+
+class _CustomControlAriaParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.ids: set[str] = set()
+        self.segmented_groups: list[dict] = []
+        self.composer_switches: list[dict] = []
+        self.buttons: list[dict] = []
+        self.groups: list[dict] = []
+        self._stack: list[tuple[str, dict[str, str], dict | None]] = []
+
+    def handle_starttag(self, tag, attrs):
+        attr_map = {k: (v or "") for k, v in attrs}
+        line = self.getpos()[0]
+        elem_id = attr_map.get("id", "").strip()
+        if elem_id:
+            self.ids.add(elem_id)
+
+        classes = set(attr_map.get("class", "").split())
+        group_record = None
+        if "segmented" in classes:
+            group_record = {"line": line, "tag": tag, "attrs": attr_map, "items": []}
+            self.segmented_groups.append(group_record)
+        if attr_map.get("role") == "group":
+            self.groups.append(
+                {"line": line, "tag": tag, "attrs": attr_map, "classes": classes}
+            )
+
+        if tag == "button":
+            btn = {"line": line, "attrs": attr_map, "classes": classes}
+            self.buttons.append(btn)
+            if "segmented__item" in classes:
+                for _, _, ancestor_group in reversed(self._stack):
+                    if ancestor_group is not None:
+                        ancestor_group["items"].append(btn)
+                        break
+
+        if "composer-switch" in classes:
+            parent_btn = None
+            for p_tag, p_attrs, _ in reversed(self._stack):
+                if p_tag == "button":
+                    parent_btn = p_attrs
+                    break
+            self.composer_switches.append(
+                {"line": line, "attrs": attr_map, "parent_button": parent_btn}
+            )
+
+        self._stack.append((tag, attr_map, group_record))
+
+    def handle_endtag(self, tag):
+        for idx in range(len(self._stack) - 1, -1, -1):
+            if self._stack[idx][0] == tag:
+                del self._stack[idx:]
+                break
+
+
+@pytest.mark.parametrize("template_name", ["dashboard.html", "chat.html"])
+def test_rendered_segmented_and_custom_controls_expose_aria_semantics(
+    template_name: str,
+):
+    parser = _CustomControlAriaParser()
+    parser.feed(_render_template(template_name))
+
+    def _has_group_name(attrs: dict[str, str]) -> bool:
+        if (
+            attrs.get("aria-label", "").strip()
+            or attrs.get(":aria-label", "").strip()
+            or attrs.get("x-bind:aria-label", "").strip()
+        ):
+            return True
+        labelledby = attrs.get("aria-labelledby", "").split()
+        return bool(labelledby) and all(ref in parser.ids for ref in labelledby)
+
+    for seg in parser.segmented_groups:
+        attrs = seg["attrs"]
+        assert (
+            attrs.get("role") == "group"
+        ), f"{template_name}:{seg['line']} .segmented missing role='group'"
+        assert _has_group_name(
+            attrs
+        ), f"{template_name}:{seg['line']} .segmented missing valid aria-label/aria-labelledby"
+        assert seg["items"], f"{template_name}:{seg['line']} .segmented has no items"
+        for btn in seg["items"]:
+            b_attrs = btn["attrs"]
+            assert (
+                b_attrs.get("type") == "button"
+            ), f"{template_name}:{btn['line']} .segmented__item missing type='button'"
+            assert (
+                ":aria-pressed" in b_attrs or "aria-pressed" in b_attrs
+            ), f"{template_name}:{btn['line']} .segmented__item missing aria-pressed"
+
+    if template_name == "dashboard.html":
+        assert len(parser.segmented_groups) >= 20
+        # Recommendations unlock disclosure exposes :aria-expanded
+        unlock_btns = [
+            b
+            for b in parser.buttons
+            if "recUnlockOpen()" in b["attrs"].get("@click", "")
+        ]
+        assert unlock_btns, "recommendations unlock button not found"
+        for b in unlock_btns:
+            assert ":aria-expanded" in b["attrs"]
+            controls = b["attrs"].get("aria-controls", "")
+            assert controls and controls in parser.ids
+
+        # Navbar desktop & mobile theme buttons expose :aria-pressed
+        theme_btns = [
+            b for b in parser.buttons if "setTheme(" in b["attrs"].get("@click", "")
+        ]
+        assert len(theme_btns) >= 6
+        for b in theme_btns:
+            assert b["attrs"].get("type") == "button"
+            assert ":aria-pressed" in b["attrs"]
+
+        # Navbar mobile nav buttons expose :aria-current
+        mobile_nav_btns = [
+            b
+            for b in parser.buttons
+            if "setMainTab(" in b["attrs"].get("@click", "")
+            and "mobileMenuOpen = false" in b["attrs"].get("@click", "")
+        ]
+        assert len(mobile_nav_btns) >= 6
+        for b in mobile_nav_btns:
+            assert b["attrs"].get("type") == "button"
+            assert ":aria-current" in b["attrs"]
+
+    if template_name == "chat.html":
+        assert len(parser.composer_switches) >= 2
+        for sw in parser.composer_switches:
+            assert sw["attrs"].get("aria-hidden") == "true"
+            parent = sw["parent_button"]
+            assert (
+                parent is not None
+            ), f"chat.html:{sw['line']} .composer-switch not inside <button>"
+            assert parent.get("type") == "button"
+            assert parent.get("role") == "switch"
+            assert ":aria-checked" in parent
+
+        # Response variants expose :aria-pressed inside a labeled group
+        variant_groups = [g for g in parser.groups if "response-tabs" in g["classes"]]
+        assert variant_groups and all(
+            _has_group_name(g["attrs"]) for g in variant_groups
+        )
+        variant_btns = [b for b in parser.buttons if "response-tab" in b["classes"]]
+        assert variant_btns and all(":aria-pressed" in b["attrs"] for b in variant_btns)
+
+        # Right sidebar tabs expose :aria-pressed
+        sidebar_tab_btns = [
+            b
+            for b in parser.buttons
+            if b["attrs"].get("@click", "")
+            in ("rightSidebarTab = 'profile'", "rightSidebarTab = 'chat'")
+        ]
+        assert len(sidebar_tab_btns) == 2
+        for b in sidebar_tab_btns:
+            assert b["attrs"].get("type") == "button"
+            assert ":aria-pressed" in b["attrs"]
+
+        # Timeline & error details disclosures expose :aria-expanded
+        disclosure_selectors = (
+            lambda b: "msg._perfVisible = !msg._perfVisible"
+            in b["attrs"].get("@click", ""),
+            lambda b: "toggleCurrentStreamTimeline()" in b["attrs"].get("@click", ""),
+            lambda b: "data-chat-error-details-toggle" in b["attrs"],
+        )
+        for matcher in disclosure_selectors:
+            matched = [b for b in parser.buttons if matcher(b)]
+            assert matched, "expected chat disclosure button not found"
+            for b in matched:
+                assert b["attrs"].get("type") == "button"
+                assert ":aria-expanded" in b["attrs"]

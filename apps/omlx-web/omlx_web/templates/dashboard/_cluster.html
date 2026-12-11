@@ -872,16 +872,17 @@
                      server-driven "Recommended" pill from the catalogue. -->
                 <div class="mt-4" data-cluster-strategy-picker>
                     <div class="flex items-center justify-between gap-3 mb-2">
-                        <div class="text-caption font-bold uppercase tracking-wider text-neutral-400">{{ t('cluster.strategy.title') }}</div>
+                        <div id="cluster-strategy-label" class="text-caption font-bold uppercase tracking-wider text-neutral-400">{{ t('cluster.strategy.title') }}</div>
                         <span class="text-caption text-neutral-400" x-text="strategyHint()"></span>
                     </div>
-                    <div class="segmented segmented--sm">
+                    {% call ui.segmented_group(aria_labelledby='cluster-strategy-label', size='sm') %}
                         <template x-for="option in strategyOptions()" :key="option.key">
                             <button type="button"
                                     @click="setPlanStrategy(option.key)"
                                     :disabled="option.disabled"
                                     :title="option.disabledReason"
                                     :data-selected="planStrategy === option.key ? 'true' : 'false'"
+                                    :aria-pressed="planStrategy === option.key ? 'true' : 'false'"
                                     class="segmented__item inline-flex items-center gap-1.5"
                                     :class="[
                                         planStrategy === option.key ? 'segmented__item--active' : '',
@@ -895,7 +896,7 @@
                                       x-text="window.t('cluster.strategy.recommended')"></span>
                             </button>
                         </template>
-                    </div>
+                    {% endcall %}
                     <div class="text-caption text-neutral-500 mt-1.5"
                          x-show="selectedStrategyOption().disabledReason"
                          x-text="selectedStrategyOption().disabledReason"></div>
@@ -907,15 +908,16 @@
                      are continuously batched automatically. -->
                 <div class="mt-4" data-cluster-serving-profile>
                     <div class="flex items-center justify-between gap-3 mb-2">
-                        <div class="text-caption font-bold uppercase tracking-wider text-neutral-400">{{ t('cluster.plan.serving_profile') }}</div>
+                        <div id="cluster-serving-profile-label" class="text-caption font-bold uppercase tracking-wider text-neutral-400">{{ t('cluster.plan.serving_profile') }}</div>
                         <span class="text-caption text-neutral-400">{{ t('cluster.plan.auto_tuned') }}</span>
                     </div>
-                    <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <div class="grid grid-cols-1 sm:grid-cols-3 gap-2" role="group" aria-labelledby="cluster-serving-profile-label">
                         <template x-for="option in executionProfileOptions()" :key="option.key">
                             <button type="button"
                                     @click="setExecutionProfile(option.key)"
                                     :disabled="planLoading"
                                     :data-selected="executionProfile === option.key ? 'true' : 'false'"
+                                    :aria-pressed="executionProfile === option.key ? 'true' : 'false'"
                                     :data-cluster-serving-profile-option="option.key"
                                     class="rounded-xl border px-3 py-2 text-left transition-colors disabled:opacity-40"
                                     :class="executionProfile === option.key
@@ -1012,21 +1014,22 @@
                                          x-text="deviceRamLabel(device) + ' · ' + usableGbLabel(device)"
                                          data-cluster-usable-budget></div>
                                 </div>
-                                <div class="segmented segmented--sm flex-shrink-0"
-                                     data-cluster-role-picker>
+                                {% call ui.segmented_group(aria_label=t('cluster.plan.node_role_label'), size='sm', extra_cls='flex-shrink-0', attrs='data-cluster-role-picker') %}
                                     <button type="button" @click="setNodeRole(device, 'workstation')"
                                             :class="nodeRole(device.node_id, !!device.is_self) === 'workstation'
                                                 ? 'segmented__item--active'
                                                 : ''"
+                                            :aria-pressed="nodeRole(device.node_id, !!device.is_self) === 'workstation' ? 'true' : 'false'"
                                             class="segmented__item"
                                             data-cluster-role-workstation>{{ t('cluster.plan.role_workstation') }}</button>
                                     <button type="button" @click="setNodeRole(device, 'headless')"
                                             :class="nodeRole(device.node_id, !!device.is_self) === 'headless'
                                                 ? 'segmented__item--active'
                                                 : ''"
+                                            :aria-pressed="nodeRole(device.node_id, !!device.is_self) === 'headless' ? 'true' : 'false'"
                                             class="segmented__item"
                                             data-cluster-role-headless>{{ t('cluster.plan.role_headless') }}</button>
-                                </div>
+                                {% endcall %}
                             </div>
                         </template>
                     </div>
@@ -1249,15 +1252,16 @@
                          data-cluster-serving-replan>
                         <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
                             <div>
-                                <div class="text-caption font-semibold text-neutral-700">{{ t('cluster.active.change_profile') }}</div>
+                                <div id="cluster-active-change-profile-label" class="text-caption font-semibold text-neutral-700">{{ t('cluster.active.change_profile') }}</div>
                                 <div class="text-caption text-neutral-600 mt-0.5">{{ t('cluster.active.change_profile_blurb') }}</div>
                             </div>
-                            <div class="segmented segmented--sm self-start sm:self-auto">
+                            {% call ui.segmented_group(aria_labelledby='cluster-active-change-profile-label', size='sm', extra_cls='self-start sm:self-auto') %}
                                 <template x-for="option in executionProfileOptions()" :key="'active-' + option.key">
                                     <button type="button"
                                             @click="previewExecutionProfile(option.key)"
                                             :disabled="executionReplanBusy || deploymentExecution()?.profile === option.key"
                                             :data-selected="executionReplan?.profile === option.key ? 'true' : 'false'"
+                                            :aria-pressed="executionReplan?.profile === option.key ? 'true' : 'false'"
                                             :data-cluster-active-profile="option.key"
                                             class="segmented__item disabled:opacity-40"
                                             :class="executionReplan?.profile === option.key
@@ -1265,7 +1269,7 @@
                                                 : ''"
                                             x-text="option.label"></button>
                                 </template>
-                            </div>
+                            {% endcall %}
                         </div>
                         <div x-show="executionReplan" x-cloak
                              class="mt-2 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2"
