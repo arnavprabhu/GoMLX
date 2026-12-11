@@ -2526,7 +2526,6 @@ class TestGetRecommendedModels:
             assert "mlx-community/low-downloads" not in repo_ids
 
 
-
 # =============================================================================
 # Search Models Tests
 # =============================================================================
@@ -5668,3 +5667,249 @@ class TestHFModelInfoRoute:
             token="hf_secret_token",
         )
 
+
+class TestHFDownloaderThreadOffloading:
+    """Verify blocking filesystem scans and cleanup run off the event loop."""
+
+    @pytest.mark.asyncio
+    async def test_poll_progress_offloads_scans_and_stale_bytes(
+        self, tmp_path, monkeypatch
+    ):
+        model_dir = tmp_path / "owner" / "model"
+        model_dir.mkdir(parents=True)
+        payload = model_dir / "model.safetensors"
+        payload.write_bytes(b"x" * 100)
+        stat = payload.stat()
+        stale = {str(payload): (stat.st_ino, stat.st_size)}
+
+        downloader, task = _downloading_task(
+            tmp_path, task_id="t-offload", total_size=200
+        )
+        loop_thread = threading.get_ident()
+        scan_threads: list[int] = []
+        stale_threads: list[int] = []
+
+        real_scan = HFDownloader._get_download_activity
+        real_stale = hf_downloader_mod._stale_bytes
+
+        def tracked_scan(path, only=None):
+            scan_threads.append(threading.get_ident())
+            return real_scan(path, only)
+
+        def tracked_stale(stale_map, files):
+            stale_threads.append(threading.get_ident())
+            return real_stale(stale_map, files)
+
+        monkeypatch.setattr(hf_downloader_mod, "_PROGRESS_POLL_INTERVAL", 0.01)
+        monkeypatch.setattr(hf_downloader_mod, "_stale_bytes", tracked_stale)
+        with patch.object(
+            downloader, "_get_download_activity", side_effect=tracked_scan
+        ):
+            poll = asyncio.create_task(
+                downloader._poll_progress(task.task_id, model_dir, None, stale)
+            )
+            try:
+                deadline = asyncio.get_running_loop().time() + 5.0
+                while len(scan_threads) < 2:
+                    assert asyncio.get_running_loop().time() < deadline
+                    await asyncio.sleep(0.01)
+            finally:
+                task.status = DownloadStatus.COMPLETED
+                await poll
+
+        assert len(scan_threads) >= 2
+        assert all(tid != loop_thread for tid in scan_threads)
+        assert len(stale_threads) >= 2
+        assert all(tid != loop_thread for tid in stale_threads)
+
+    @pytest.mark.asyncio
+    async def test_poll_progress_cancels_cleanly_during_inflight_scan(self, tmp_path):
+        model_dir = tmp_path / "owner" / "model"
+        model_dir.mkdir(parents=True)
+        downloader, task = _downloading_task(
+            tmp_path, task_id="t-cancel-scan", total_size=100
+        )
+        task.speed_bps = 42.0
+        task.eta_speed_bps = 21.0
+
+        scan_entered = threading.Event()
+        release_scan = threading.Event()
+
+        def blocking_scan(_path, _only=None):
+            scan_entered.set()
+            release_scan.wait(timeout=5.0)
+            return _DownloadActivity()
+
+        with patch.object(
+            downloader, "_get_download_activity", side_effect=blocking_scan
+        ):
+            poll = asyncio.create_task(
+                downloader._poll_progress(task.task_id, model_dir)
+            )
+            deadline = asyncio.get_running_loop().time() + 5.0
+            while not scan_entered.is_set():
+                assert asyncio.get_running_loop().time() < deadline
+                await asyncio.sleep(0.01)
+            poll.cancel()
+            release_scan.set()
+            await poll
+
+        assert task.speed_bps == 0.0
+        assert task.eta_speed_bps == 0.0
+
+    @pytest.mark.asyncio
+    async def test_poll_progress_skips_update_when_completed_during_scan(
+        self, tmp_path, monkeypatch
+    ):
+        model_dir = tmp_path / "owner" / "model"
+        model_dir.mkdir(parents=True)
+        downloader, task = _downloading_task(
+            tmp_path, task_id="t-race", total_size=1000
+        )
+        scan_count = 0
+        second_entered = threading.Event()
+        release_second = threading.Event()
+
+        def racing_scan(_path, _only=None):
+            nonlocal scan_count
+            scan_count += 1
+            if scan_count == 2:
+                second_entered.set()
+                release_second.wait(timeout=5.0)
+                return _DownloadActivity(
+                    file_count=1,
+                    logical_size=500,
+                    allocated_size=500,
+                    latest_mtime_ns=1,
+                    files={"a": 500},
+                )
+            return _DownloadActivity()
+
+        monkeypatch.setattr(hf_downloader_mod, "_PROGRESS_POLL_INTERVAL", 0.01)
+        with patch.object(
+            downloader, "_get_download_activity", side_effect=racing_scan
+        ):
+            poll = asyncio.create_task(
+                downloader._poll_progress(task.task_id, model_dir)
+            )
+            deadline = asyncio.get_running_loop().time() + 5.0
+            while not second_entered.is_set():
+                assert asyncio.get_running_loop().time() < deadline
+                await asyncio.sleep(0.01)
+            task.status = DownloadStatus.COMPLETED
+            task.downloaded_size = 1000
+            task.progress = 100.0
+            release_second.set()
+            await poll
+
+        assert task.downloaded_size == 1000
+        assert task.progress == 100.0
+
+    @pytest.mark.asyncio
+    async def test_run_download_offloads_dir_size_and_cleanup(self, tmp_path):
+        loop_thread = threading.get_ident()
+
+        # 1. Completion _get_dir_size runs off the event loop thread.
+        downloader = HFDownloader(model_dir=str(tmp_path))
+        size_threads: list[int] = []
+        mock_api = MagicMock()
+        mock_api.model_info.return_value = MagicMock(siblings=[])
+
+        def tracked_dir_size(path, only=None):
+            size_threads.append(threading.get_ident())
+            return 256
+
+        def fake_snapshot_download(**kwargs):
+            if kwargs.get("dry_run"):
+                return []
+            target = Path(kwargs["local_dir"])
+            target.mkdir(parents=True, exist_ok=True)
+            (target / "config.json").write_text("{}")
+            return str(target)
+
+        with (
+            patch(
+                "omlx.admin.hf_downloader._get_hf_api",
+                return_value=(mock_api, None),
+            ),
+            patch(
+                "omlx.admin.hf_downloader.snapshot_download",
+                side_effect=fake_snapshot_download,
+            ),
+            patch.object(downloader, "_get_dir_size", side_effect=tracked_dir_size),
+        ):
+            task = await downloader.start_download("owner/complete-model")
+            await _wait_for_downloads(downloader)
+
+        assert task.status == DownloadStatus.COMPLETED
+        assert task.downloaded_size == 256
+        assert size_threads
+        assert all(tid != loop_thread for tid in size_threads)
+
+        # 2. Cancelled _cleanup_partial runs off the event loop thread.
+        cancel_cleanup_threads: list[int] = []
+
+        def tracked_cancel_cleanup(t, *, orphans_only=False):
+            if not orphans_only:
+                cancel_cleanup_threads.append(threading.get_ident())
+
+        def cancelling_snapshot(**kwargs):
+            if kwargs.get("dry_run"):
+                return []
+            raise _DownloadCancelled()
+
+        with (
+            patch(
+                "omlx.admin.hf_downloader._get_hf_api",
+                return_value=(mock_api, None),
+            ),
+            patch(
+                "omlx.admin.hf_downloader.snapshot_download",
+                side_effect=cancelling_snapshot,
+            ),
+            patch.object(
+                downloader, "_cleanup_partial", side_effect=tracked_cancel_cleanup
+            ),
+        ):
+            cancelled_task = await downloader.start_download("owner/cancel-model")
+            await _wait_for_downloads(downloader)
+
+        assert cancelled_task.status == DownloadStatus.CANCELLED
+        assert cancel_cleanup_threads
+        assert all(tid != loop_thread for tid in cancel_cleanup_threads)
+
+        # 3. Failed _cleanup_partial(orphans_only=True) runs off the event loop thread.
+        fail_cleanup_threads: list[int] = []
+        fail_calls = 0
+
+        def tracked_fail_cleanup(t, *, orphans_only=False):
+            nonlocal fail_calls
+            fail_calls += 1
+            # First call is startup cleanup; second call is failure-path cleanup.
+            if fail_calls >= 2:
+                fail_cleanup_threads.append(threading.get_ident())
+
+        def failing_snapshot(**kwargs):
+            if kwargs.get("dry_run"):
+                return []
+            raise RuntimeError("network failure")
+
+        with (
+            patch(
+                "omlx.admin.hf_downloader._get_hf_api",
+                return_value=(mock_api, None),
+            ),
+            patch(
+                "omlx.admin.hf_downloader.snapshot_download",
+                side_effect=failing_snapshot,
+            ),
+            patch.object(
+                downloader, "_cleanup_partial", side_effect=tracked_fail_cleanup
+            ),
+        ):
+            failed_task = await downloader.start_download("owner/fail-model")
+            await _wait_for_downloads(downloader)
+
+        assert failed_task.status == DownloadStatus.FAILED
+        assert fail_cleanup_threads
+        assert all(tid != loop_thread for tid in fail_cleanup_threads)

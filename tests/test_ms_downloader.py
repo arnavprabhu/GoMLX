@@ -1197,3 +1197,189 @@ class TestRecommendedEnrichmentEndToEnd:
         names = [m["name"] for m in result["trending"]]
         assert "small" in names
         assert "huge" not in names
+
+
+class TestMSDownloaderThreadOffloading:
+    """Verify blocking filesystem scans and cleanup run off the event loop."""
+
+    @pytest.mark.asyncio
+    async def test_poll_progress_offloads_scans_and_handles_cancel(
+        self, tmp_path, monkeypatch
+    ):
+        import omlx.admin.ms_downloader as ms_downloader_mod
+
+        downloader = MSDownloader(model_dir=str(tmp_path))
+        target = tmp_path / "owner" / "model"
+        target.mkdir(parents=True)
+        task = DownloadTask(
+            task_id="t-ms-offload",
+            repo_id="owner/model",
+            status=DownloadStatus.DOWNLOADING,
+            total_size=500,
+        )
+        task.speed_bps = 10.0
+        task.eta_speed_bps = 5.0
+        downloader._tasks[task.task_id] = task
+
+        loop_thread = threading.get_ident()
+        scan_threads: list[int] = []
+        second_entered = threading.Event()
+        release_second = threading.Event()
+
+        def tracked_scan(_path):
+            scan_threads.append(threading.get_ident())
+            if len(scan_threads) == 2:
+                second_entered.set()
+                release_second.wait(timeout=5.0)
+            return _DownloadActivity(
+                file_count=1,
+                logical_size=100,
+                allocated_size=100,
+                latest_mtime_ns=int(time.time() * 1e9),
+                files={"a": 100},
+            )
+
+        monkeypatch.setattr(ms_downloader_mod, "_PROGRESS_POLL_INTERVAL", 0.01)
+        with patch.object(
+            downloader, "_get_download_activity", side_effect=tracked_scan
+        ):
+            poll = asyncio.create_task(downloader._poll_progress(task.task_id, target))
+            await _wait_for(second_entered.is_set)
+            poll.cancel()
+            release_second.set()
+            await poll
+
+        assert len(scan_threads) == 2
+        assert all(tid != loop_thread for tid in scan_threads)
+        assert task.speed_bps == 0.0
+        assert task.eta_speed_bps == 0.0
+
+    @pytest.mark.asyncio
+    async def test_poll_progress_skips_update_when_completed_during_scan(
+        self, tmp_path, monkeypatch
+    ):
+        import omlx.admin.ms_downloader as ms_downloader_mod
+
+        downloader = MSDownloader(model_dir=str(tmp_path))
+        target = tmp_path / "owner" / "model"
+        target.mkdir(parents=True)
+        task = DownloadTask(
+            task_id="t-ms-race",
+            repo_id="owner/model",
+            status=DownloadStatus.DOWNLOADING,
+            total_size=1000,
+        )
+        downloader._tasks[task.task_id] = task
+
+        scan_count = 0
+        second_entered = threading.Event()
+        release_second = threading.Event()
+
+        def racing_scan(_path):
+            nonlocal scan_count
+            scan_count += 1
+            if scan_count == 2:
+                second_entered.set()
+                release_second.wait(timeout=5.0)
+                return _DownloadActivity(
+                    file_count=1,
+                    logical_size=400,
+                    allocated_size=400,
+                    latest_mtime_ns=int(time.time() * 1e9),
+                    files={"a": 400},
+                )
+            return _DownloadActivity()
+
+        monkeypatch.setattr(ms_downloader_mod, "_PROGRESS_POLL_INTERVAL", 0.01)
+        with patch.object(
+            downloader, "_get_download_activity", side_effect=racing_scan
+        ):
+            poll = asyncio.create_task(downloader._poll_progress(task.task_id, target))
+            await _wait_for(second_entered.is_set)
+            task.status = DownloadStatus.COMPLETED
+            task.downloaded_size = 1000
+            task.progress = 100.0
+            release_second.set()
+            await poll
+
+        assert task.downloaded_size == 1000
+        assert task.progress == 100.0
+
+    @pytest.mark.asyncio
+    async def test_run_download_offloads_dir_size_and_rmtree(self, tmp_path):
+        import shutil
+
+        loop_thread = threading.get_ident()
+        downloader = MSDownloader(model_dir=str(tmp_path))
+        mock_api = MagicMock()
+        mock_api.get_model_files.return_value = []
+
+        # 1. Completion _get_dir_size runs off the event loop thread.
+        size_threads: list[int] = []
+
+        def tracked_dir_size(path):
+            size_threads.append(threading.get_ident())
+            return 512
+
+        def complete_snapshot(**kwargs):
+            from pathlib import Path
+
+            target = Path(kwargs["local_dir"])
+            target.mkdir(parents=True, exist_ok=True)
+            (target / "config.json").write_text("{}")
+
+        with (
+            patch("omlx.admin.ms_downloader.MS_SDK_AVAILABLE", True),
+            patch("omlx.admin.ms_downloader._get_ms_api", return_value=mock_api),
+            patch(
+                "omlx.admin.ms_downloader.ms_snapshot_download",
+                side_effect=complete_snapshot,
+            ),
+            patch.object(downloader, "_get_dir_size", side_effect=tracked_dir_size),
+        ):
+            task = await downloader.start_download("owner/ms-complete")
+            await _wait_for(lambda: task.status == DownloadStatus.COMPLETED)
+
+        assert task.downloaded_size == 512
+        assert size_threads
+        assert all(tid != loop_thread for tid in size_threads)
+
+        # 2. Cancelled shutil.rmtree runs off the event loop thread.
+        rmtree_threads: list[int] = []
+        real_rmtree = shutil.rmtree
+
+        def tracked_rmtree(path, *args, **kwargs):
+            rmtree_threads.append(threading.get_ident())
+            return real_rmtree(path, *args, **kwargs)
+
+        created_task_id: list[str] = []
+        task_ready = threading.Event()
+
+        def cancelled_snapshot(**kwargs):
+            from pathlib import Path
+
+            target = Path(kwargs["local_dir"])
+            target.mkdir(parents=True, exist_ok=True)
+            (target / "weights.bin").write_bytes(b"1234")
+            assert task_ready.wait(timeout=5.0)
+            downloader._cancelled.add(created_task_id[0])
+
+        with (
+            patch("omlx.admin.ms_downloader.MS_SDK_AVAILABLE", True),
+            patch("omlx.admin.ms_downloader._get_ms_api", return_value=mock_api),
+            patch(
+                "omlx.admin.ms_downloader.ms_snapshot_download",
+                side_effect=cancelled_snapshot,
+            ),
+            patch("omlx.admin.ms_downloader.shutil.rmtree", side_effect=tracked_rmtree),
+        ):
+            cancelled_task = await downloader.start_download("owner/ms-cancel")
+            created_task_id.append(cancelled_task.task_id)
+            task_ready.set()
+            await _wait_for(
+                lambda: cancelled_task.task_id not in downloader._active_tasks
+            )
+
+        assert rmtree_threads
+        assert all(tid != loop_thread for tid in rmtree_threads)
+        assert not (tmp_path / "owner" / "ms-cancel").exists()
