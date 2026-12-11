@@ -103,6 +103,7 @@ from .api.anthropic_utils import (
 )
 from .api.anthropic_web_search import maybe_handle_anthropic_web_search
 from .api.body_limit import RequestBodySizeLimitMiddleware
+from .api.decisions_models import DecisionRequest
 from .api.embedding_models import (
     EmbeddingData,
     EmbeddingRequest,
@@ -184,18 +185,31 @@ from .api.responses_utils import (
     normalize_response_output_to_messages,
     split_namespace_tool_name,
 )
-from .api.decisions_models import DecisionRequest
 from .api.stream_lifecycle import (
     ResponsesStreamState as _ResponsesStreamState,
+)
+from .api.stream_lifecycle import (
     StreamProtocol,
-    aclose_async_iterator as _aclose_async_iterator,
     format_json_error_body,
     format_sse_error_frames,
-    openai_error_body as _openai_error_body,
-    prefill_memory_error_body as _prefill_memory_openai_error_body,
-    prefill_memory_error_detail as _prefill_memory_error_detail,
-    release_after_stream as _release_after_stream,
     resolve_stream_protocol,
+)
+from .api.stream_lifecycle import (
+    aclose_async_iterator as _aclose_async_iterator,
+)
+from .api.stream_lifecycle import (
+    openai_error_body as _openai_error_body,
+)
+from .api.stream_lifecycle import (
+    prefill_memory_error_body as _prefill_memory_openai_error_body,
+)
+from .api.stream_lifecycle import (
+    prefill_memory_error_detail as _prefill_memory_error_detail,
+)
+from .api.stream_lifecycle import (
+    release_after_stream as _release_after_stream,
+)
+from .api.stream_lifecycle import (
     status_to_openai_error_type as _status_to_error_type,
 )
 from .api.systemone_models import SystemOneRequest
@@ -204,11 +218,13 @@ from .api.thinking import (
     extract_thinking,
     leading_thinking_only,
     prompt_opens_thinking,
+    resolve_thinking_budget,
+    resolve_thinking_intent_and_budget,
 )
 from .api.tool_calling import (
     ToolCallExtraction,
-    ToolCallStreamSegment,
     ToolCallStreamFilter,
+    ToolCallStreamSegment,
     build_json_system_prompt,
     convert_tools_for_template,
     enrich_tool_params_for_gemma4,
@@ -219,15 +235,14 @@ from .api.tool_calling import (
     sanitize_tool_call_markup,
 )
 from .api.utils import (
+    cache_reasoning_output,
     clean_special_tokens,
     detect_and_strip_partial,
     extract_multimodal_content,
     extract_text_content,
     find_lone_surrogate,
     has_nonleading_system_message,
-    merge_reasoning_effort_chat_template_kwargs,
     prepare_system_messages_for_template,
-    cache_reasoning_output,
     uses_native_reasoning_content,
 )
 from .engine_pool import (
@@ -253,7 +268,6 @@ from .exceptions import (
 from .model_settings import (
     ModelSettings,
     forced_ct_keys,
-    merge_chat_template_request_kwargs,
     specprefill_draft,
 )
 from .patches.inkling2 import INKLING2_MODEL_TYPES
@@ -2051,20 +2065,8 @@ def _strip_synthetic_think_prefix(chunk_text: str, think_tag: str) -> str:
 
 def _resolve_thinking_budget(request, model_id: str | None) -> int | None:
     """Resolve thinking budget: request param > model settings > None."""
-    thinking = getattr(request, "thinking", None)
-    if getattr(thinking, "type", None) == "disabled":
-        return None
-    # Check request-level override (OpenAI format)
-    req_budget = getattr(request, "thinking_budget", None)
-    # For Anthropic: check thinking.budget_tokens
-    if req_budget is None and thinking:
-        req_budget = getattr(thinking, "budget_tokens", None)
-    if req_budget is not None:
-        return req_budget
     ms = get_model_settings_for_request(model_id)
-    if ms and ms.thinking_budget_enabled and ms.thinking_budget_tokens:
-        return ms.thinking_budget_tokens
-    return None
+    return resolve_thinking_budget(request, ms)
 
 
 def _resolve_gpu_power_limit(request, model_id: str | None) -> int | None:
@@ -5640,28 +5642,8 @@ def _merge_chat_template_kwargs(
     request, ms, *, effort: str | None = None
 ) -> tuple[dict, int | None]:
     """Return the merged chat template kwargs and the thinking budget."""
-    if effort is None:
-        effort = getattr(request, "reasoning_effort", None)
-    merged_ct_kwargs = merge_chat_template_request_kwargs(
-        ms,
-        merge_reasoning_effort_chat_template_kwargs(
-            request.chat_template_kwargs,
-            effort,
-        ),
-    )
-
-    # Auto-set enable_thinking in chat template kwargs when a positive thinking
-    # budget is active (from request or model settings).  Some chat
-    # templates (e.g. Gemma 4) explicitly suppress thinking unless this
-    # kwarg is True.  Set it before grammar compilation, which reads the
-    # thinking state to build the reasoning phase.
-    thinking_budget = _resolve_thinking_budget(request, request.model)
-    if thinking_budget is not None and "enable_thinking" not in merged_ct_kwargs:
-        if thinking_budget > 0:
-            merged_ct_kwargs["enable_thinking"] = True
-        elif thinking_budget == 0:
-            merged_ct_kwargs["enable_thinking"] = False
-    return merged_ct_kwargs, thinking_budget
+    resolved = resolve_thinking_intent_and_budget(request, ms, effort=effort)
+    return resolved.chat_template_kwargs, resolved.thinking_budget
 
 
 @dataclass
@@ -8136,32 +8118,26 @@ async def _prepare_anthropic_prompt(
     ms = get_model_settings_for_request(request.model)
     if ms:
         max_tool_result_tokens = ms.max_tool_result_tokens
-    effort = request.output_config.effort if request.output_config else None
-    if getattr(request.thinking, "type", None) == "disabled":
-        effort = None
-    merged_ct_kwargs = merge_chat_template_request_kwargs(
-        ms,
-        merge_reasoning_effort_chat_template_kwargs(
-            request.chat_template_kwargs, effort
-        ),
-    )
     forced_keys = forced_ct_keys(ms)
     _entry = get_engine_pool().get_entry(resolved_model)
 
-    if hasattr(request, "thinking") and request.thinking:
-        if "enable_thinking" not in forced_keys:
-            thinking_type = getattr(request.thinking, "type", None)
-            if thinking_type in ("enabled", "adaptive"):
-                merged_ct_kwargs["enable_thinking"] = True
-            elif thinking_type == "disabled":
-                merged_ct_kwargs["enable_thinking"] = False
-            if (
-                thinking_type == "adaptive"
-                and "thinking_mode" not in forced_keys
-                and getattr(_entry, "config_model_type", None)
-                in _lazy_import("MINIMAX_M3_MODEL_TYPES")
-            ):
-                merged_ct_kwargs.setdefault("thinking_mode", "adaptive")
+    thinking_budget = _resolve_thinking_budget(request, request.model)
+    resolved_thinking = resolve_thinking_intent_and_budget(
+        request,
+        ms,
+        budget_override=thinking_budget,
+        has_budget_override=True,
+    )
+    merged_ct_kwargs = resolved_thinking.chat_template_kwargs
+    thinking_budget = resolved_thinking.thinking_budget
+    if (
+        getattr(request.thinking, "type", None) == "adaptive"
+        and "enable_thinking" not in forced_keys
+        and "thinking_mode" not in forced_keys
+        and getattr(_entry, "config_model_type", None)
+        in _lazy_import("MINIMAX_M3_MODEL_TYPES")
+    ):
+        merged_ct_kwargs.setdefault("thinking_mode", "adaptive")
 
     logger.debug(
         f"Tool result truncation config: max_tokens={max_tool_result_tokens}, "
@@ -8199,16 +8175,6 @@ async def _prepare_anthropic_prompt(
 
     # Detect and strip partial mode at the API boundary — exactly once.
     is_partial = detect_and_strip_partial(messages)
-
-    # Auto-set enable_thinking in chat template kwargs when a thinking budget
-    # is active but enable_thinking was not already set (e.g. via the
-    # Anthropic thinking.type field above or model settings).
-    thinking_budget = _resolve_thinking_budget(request, request.model)
-    if thinking_budget is not None and "enable_thinking" not in merged_ct_kwargs:
-        if thinking_budget > 0:
-            merged_ct_kwargs["enable_thinking"] = True
-        elif thinking_budget == 0:
-            merged_ct_kwargs["enable_thinking"] = False
 
     _apply_preserve_thinking_default(resolved_model, merged_ct_kwargs)
 
