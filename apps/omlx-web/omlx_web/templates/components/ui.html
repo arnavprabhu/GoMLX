@@ -232,8 +232,35 @@
 
 {#- Persistent live-region wrapper around an Alpine x-show status or error banner.
     The outer region stays mounted so screen readers announce updates reliably. -#}
-{% macro status_banner(show_expr, kind='status', cls='', transitions=False, attrs='', wrapper_cls='', wrapper_attrs='', tag='div') -%}
+{% macro status_banner(show_expr, kind='status', cls='', transitions=False, attrs='', wrapper_cls='', wrapper_attrs='', tag='div', id_attr='') -%}
 <{{ tag }}{% if wrapper_cls %} class="{{ wrapper_cls }}"{% endif %}{% if wrapper_attrs %} {{ wrapper_attrs | safe }}{% endif %} role="{{ 'alert' if kind == 'alert' else 'status' }}" aria-live="{{ 'assertive' if kind == 'alert' else 'polite' }}" aria-atomic="true">
-    <{{ tag }} x-show="{{ show_expr }}" x-cloak{% if transitions %} x-transition:enter="transition ease-out duration-200" x-transition:leave="transition ease-in duration-150"{% endif %}{% if cls %} class="{{ cls }}"{% endif %}{% if attrs %} {{ attrs | safe }}{% endif %}>{{ caller() }}</{{ tag }}>
+    <{{ tag }}{% if id_attr %} id="{{ id_attr }}"{% endif %} x-show="{{ show_expr }}" x-cloak{% if transitions %} x-transition:enter="transition ease-out duration-200" x-transition:leave="transition ease-in duration-150"{% endif %}{% if cls %} class="{{ cls }}"{% endif %}{% if attrs %} {{ attrs | safe }}{% endif %}>{{ caller() }}</{{ tag }}>
 </{{ tag }}>
+{%- endmacro %}
+
+{#- Accessible credential password input with autocomplete, aria-invalid, and aria-describedby bindings. -#}
+{% macro credential_input(id, model_expr, autocomplete, type_expr='', placeholder='', cls='', disabled_expr='', required=False, invalid_expr='', error_expr='', error_id='', hint_id='', aria_label='', input_expr='', style='', attrs='') -%}
+{%- if not (id | trim) or not (model_expr | trim) -%}
+    {{ missing_required_arg_on_credential_input() }}
+{%- endif -%}
+{%- if autocomplete not in ('new-password', 'current-password') -%}
+    {{ invalid_autocomplete_on_credential_input() }}
+{%- endif -%}
+{%- set desc_error_expr = error_expr or invalid_expr -%}
+<input
+    {% if type_expr %}:type="{{ type_expr }}"{% else %}type="password"{% endif %}
+    id="{{ id }}"
+    x-model="{{ model_expr }}"
+    autocomplete="{{ autocomplete }}"
+    {% if input_expr %}@input="{{ input_expr }}"{% endif %}
+    {% if aria_label %}aria-label="{{ aria_label }}"{% endif %}
+    {% if placeholder %}placeholder="{{ placeholder }}"{% endif %}
+    {% if invalid_expr %}:aria-invalid="{{ invalid_expr }} ? 'true' : 'false'"{% else %}aria-invalid="false"{% endif %}
+    {% if hint_id and error_id and desc_error_expr %}:aria-describedby="{{ desc_error_expr }} ? '{{ hint_id }} {{ error_id }}' : '{{ hint_id }}'"{% elif error_id and desc_error_expr %}:aria-describedby="{{ desc_error_expr }} ? '{{ error_id }}' : null"{% elif hint_id %}aria-describedby="{{ hint_id }}"{% endif %}
+    {% if cls %}class="{{ cls }}"{% endif %}
+    {% if style %}style="{{ style }}"{% endif %}
+    {% if disabled_expr %}:disabled="{{ disabled_expr }}"{% endif %}
+    {% if required %}required{% endif %}
+    {% if attrs %}{{ attrs | safe }}{% endif %}
+>
 {%- endmacro %}
