@@ -2445,3 +2445,228 @@ def test_live_inv_gdn_02_verify_metal_state_offset_and_keep_bounds():
 
     max_win_idx = ((b_val - 1) * (3 + s_val) + (3 + s_val - 1)) * c_dim + (c_dim - 1)
     assert 0 <= max_win_idx < win_cap
+
+
+def test_live_inv_q29_oqh_scale_refit_finiteness_and_monotonicity():
+    """Live conformance for INV-Q29: _refit_scales stays finite/monotonic and quantize rolls back."""
+    import math
+
+    from omlx import oq
+    from omlx.oqh import quantize as oqh_q
+
+    # 1. Overflow witness: num/den overflows BF16 to +inf while objective stays finite.
+    n_in = 64
+    wr_ovf = mx.full((1, 1, n_in), 2e38, dtype=mx.float32)
+    codes_ovf = mx.full((1, 1, n_in), 8.0, dtype=mx.float32)  # c = codes - 7.5 = 0.5
+    scale_ovf = mx.array([[1.0]], dtype=mx.float32)
+    hr_ovf = mx.eye(n_in, dtype=mx.float32)[None] * 1e-42
+    before_ovf = oqh_q._objective(wr_ovf, codes_ovf, scale_ovf, hr_ovf, 4)
+    new_scale_ovf = oqh_q._refit_scales(wr_ovf, codes_ovf, scale_ovf, hr_ovf, 4)
+    mx.eval(new_scale_ovf)
+    assert bool(mx.all(mx.isfinite(new_scale_ovf)).item())
+    assert float(new_scale_ovf.item()) == 1.0
+    after_ovf = oqh_q._objective(wr_ovf, codes_ovf, new_scale_ovf, hr_ovf, 4)
+    assert math.isfinite(before_ovf) and math.isfinite(after_ovf)
+    assert after_ovf <= before_ovf
+
+    # 2. Positive-definite Hessian BF16-rounding regression witness:
+    # BF16 rounding of num/den increases objective; _refit_scales must reject it.
+    codes_reg = mx.full((1, 1, n_in), 8.0, dtype=mx.float32)
+    s_reg = mx.array([[1.00390625]], dtype=mx.float32)
+    wr_reg = mx.full((1, 1, n_in), 0.5 * 1.00390625, dtype=mx.float32)
+    hr_reg = mx.eye(n_in, dtype=mx.float32)[None] * 1024.0
+    before_reg = oqh_q._objective(wr_reg, codes_reg, s_reg, hr_reg, 4)
+    new_scale_reg = oqh_q._refit_scales(wr_reg, codes_reg, s_reg, hr_reg, 4)
+    mx.eval(new_scale_reg)
+    after_reg = oqh_q._objective(wr_reg, codes_reg, new_scale_reg, hr_reg, 4)
+    assert bool(mx.all(mx.isfinite(new_scale_reg)).item())
+    assert after_reg <= before_reg
+
+    # 3. quantize() rollback when _refine_affine_codes returns None or worse codes
+    mx.random.seed(29)
+    w = mx.random.normal((16, 128), dtype=mx.float32) * 0.1
+    gram = mx.eye(128, dtype=mx.float32)[None]
+    signs = mx.ones((128,), dtype=mx.float32)
+    with patch.object(oq, "_refine_affine_codes", return_value=None):
+        p_none, rs_none, b_none, a_none = oqh_q.quantize(w, gram, 4, signs, 128)
+    assert math.isfinite(a_none) and a_none == b_none
+    assert bool(mx.all(mx.isfinite(rs_none)).item())
+
+    bad_packed = mx.zeros_like(p_none)
+    with patch.object(
+        oq,
+        "_refine_affine_codes",
+        return_value=(bad_packed, b_none, b_none * 10.0 + 1.0),
+    ):
+        p_bad, rs_bad, b_bad, a_bad = oqh_q.quantize(w, gram, 4, signs, 128)
+    assert math.isfinite(a_bad) and a_bad <= b_bad
+    assert bool(mx.array_equal(p_bad, p_none).item())
+    assert bool(mx.array_equal(rs_bad, rs_none).item())
+
+
+def test_live_inv_q30_oqh_fwht4_hadamard_orthogonality_and_involution():
+    """Live conformance for INV-Q30: oqh.metal FWHT4 source & rotate() orthogonality/involution."""
+    from pathlib import Path
+
+    from omlx.oqh import format as fmt
+    from omlx.oqh import quantize as oqh_q
+
+    metal_path = (
+        Path(__file__).resolve().parents[2] / "omlx/custom_kernels/oqh/csrc/oqh.metal"
+    )
+    metal_src = metal_path.read_text(encoding="utf-8")
+    assert "void oqh_bfly4(" in metal_src
+    assert "void oqh_fwht4(" in metal_src
+    assert "sh[e ^ 128]" in metal_src
+
+    mx.random.seed(30)
+    for block in (128, 256):
+        n_in = block * 2
+        signs = mx.array(fmt.make_signs(f"inv_q30_{block}", n_in)).astype(mx.float32)
+        x = mx.random.normal((4, n_in), dtype=mx.float32)
+        y = mx.random.normal((4, n_in), dtype=mx.float32)
+        rx = oqh_q.rotate(x, signs, block)
+        ry = oqh_q.rotate(y, signs, block)
+        # R^T R = I where R = H_b diag(signs), R^T = diag(signs) H_b
+        inv_x = oqh_q.rotate(rx, mx.ones_like(signs), block) * signs
+        mx.eval(rx, ry, inv_x)
+        assert float(mx.max(mx.abs(inv_x - x)).item()) < 1e-4
+        dot_orig = mx.sum(x * y, axis=-1)
+        dot_rot = mx.sum(rx * ry, axis=-1)
+        mx.eval(dot_orig, dot_rot)
+        assert float(mx.max(mx.abs(dot_rot - dot_orig)).item()) < 1e-3
+
+
+def test_live_inv_q31_oqh_reinvest_budget_and_partner_coupling():
+    """Live conformance for INV-Q31: reinvest obeys byte budget and couples gate/up & w1/w3."""
+    from omlx.oqh import format as fmt
+    from omlx.oqh import targets as oqh_targets
+
+    named_shapes = {
+        "model.layers.0.mlp.gate_proj": (256, 256),
+        "model.layers.0.mlp.up_proj": (256, 256),
+        "model.layers.0.mlp.down_proj": (256, 256),
+        "model.layers.1.mlp.w1": (256, 256),
+        "model.layers.1.mlp.w3": (256, 256),
+        "model.layers.1.mlp.w2": (256, 256),
+    }
+    planned = {k: {"bits": 3, "group_size": 64} for k in named_shapes}
+    scores = {"0": 2.0, "1": 1.0}
+
+    for gs in (None, 128):
+        init_cost = sum(
+            oqh_targets.price(named_shapes[p], planned[p]["bits"], gs) for p in planned
+        )
+        affine_budget = sum(
+            oqh_targets._affine_bytes(named_shapes[p], planned[p]) for p in planned
+        )
+        out = oqh_targets.reinvest(named_shapes, planned, scores, group_size=gs)
+        final_cost = sum(
+            oqh_targets.price(named_shapes[p], out[p], gs) for p in planned
+        )
+        if affine_budget >= init_cost:
+            assert final_cost <= affine_budget
+        else:
+            assert final_cost == init_cost
+        assert out["model.layers.0.mlp.gate_proj"] == out["model.layers.0.mlp.up_proj"]
+        assert out["model.layers.1.mlp.w1"] == out["model.layers.1.mlp.w3"]
+        for p, b in out.items():
+            assert b in fmt.SUPPORTED_BITS
+            assert b >= planned[p]["bits"]
+
+
+def test_live_inv_q32_oqh_block_for_power_of_two_sizing():
+    """Live conformance for INV-Q32: block_for validates positive in_dim and returns power-of-two."""
+    from omlx.oqh import format as fmt
+
+    for bad in (0, -1, -128):
+        with pytest.raises(ValueError, match="positive"):
+            fmt.block_for(bad)
+
+    for in_dim in (1, 2, 3, 64, 128, 256, 384, 512, 768, 1024, 1536, 4096):
+        for row_parallel in (False, True):
+            blk = fmt.block_for(in_dim, row_parallel=row_parallel)
+            assert 1 <= blk <= fmt.MAX_BLOCK
+            assert (blk & (blk - 1)) == 0
+            assert in_dim % blk == 0
+            if row_parallel and in_dim % fmt.TP_BLOCK_RANKS == 0:
+                assert (in_dim // fmt.TP_BLOCK_RANKS) % blk == 0
+
+
+def test_live_inv_q33_oqh_from_tensors_validation_and_inference():
+    """Live conformance for INV-Q33: from_tensors infers bits accurately and rejects malformed tensors."""
+    from omlx.oqh import format as fmt
+    from omlx.oqh import modules as oqh_mod
+
+    in_dims, out_dims, block = 256, 64, 128
+    signs = mx.ones((in_dims // block, block), dtype=mx.bfloat16)
+
+    for bits in fmt.SUPPORTED_BITS:
+        packed_cols = (in_dims * bits) // 32
+        w_dense = mx.zeros((out_dims, packed_cols), dtype=mx.uint32)
+        mod = oqh_mod.from_tensors(
+            "p",
+            {
+                "p.weight": w_dense,
+                "p.oqh_signs": signs,
+                "p.rscale": mx.ones((out_dims,), dtype=mx.bfloat16),
+            },
+        )
+        assert isinstance(mod, oqh_mod.OqhLinear)
+        assert mod.bits == bits
+        assert mod.input_dims == in_dims
+
+        mod_aff = oqh_mod.from_tensors(
+            "p",
+            {
+                "p.weight": w_dense,
+                "p.oqh_signs": signs,
+                "p.oqh_scales": mx.ones((out_dims, in_dims // 128), dtype=mx.bfloat16),
+                "p.oqh_biases": mx.zeros((out_dims, in_dims // 128), dtype=mx.bfloat16),
+            },
+        )
+        assert isinstance(mod_aff, oqh_mod.OqhAffineLinear)
+        assert mod_aff.bits == bits
+        assert mod_aff.group_size == 128
+
+    # Reject in_dims == 0
+    with pytest.raises(ValueError):
+        oqh_mod.from_tensors(
+            "p",
+            {
+                "p.weight": mx.zeros((out_dims, 8), dtype=mx.uint32),
+                "p.oqh_signs": mx.zeros((0, 128), dtype=mx.bfloat16),
+            },
+        )
+
+    # Reject non-divisible packed width
+    with pytest.raises(ValueError, match="not divisible"):
+        oqh_mod.from_tensors(
+            "p",
+            {
+                "p.weight": mx.zeros((out_dims, 33), dtype=mx.uint32),
+                "p.oqh_signs": signs,
+            },
+        )
+
+    # Reject unsupported inferred bit width (bits == 7)
+    with pytest.raises(ValueError, match="inferred bits"):
+        oqh_mod.from_tensors(
+            "p",
+            {
+                "p.weight": mx.zeros((out_dims, (in_dims * 7) // 32), dtype=mx.uint32),
+                "p.oqh_signs": signs,
+            },
+        )
+
+    # Reject misaligned scale groups (256 % 3 != 0)
+    with pytest.raises(ValueError, match="scale groups"):
+        oqh_mod.from_tensors(
+            "p",
+            {
+                "p.weight": mx.zeros((out_dims, (in_dims * 4) // 32), dtype=mx.uint32),
+                "p.oqh_signs": signs,
+                "p.oqh_scales": mx.ones((out_dims, 3), dtype=mx.bfloat16),
+                "p.oqh_biases": mx.zeros((out_dims, 3), dtype=mx.bfloat16),
+            },
+        )
