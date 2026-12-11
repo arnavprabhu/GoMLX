@@ -2217,10 +2217,10 @@
                                 </svg>
                             </button>
                             <div class="thinking-content markdown-content thinking-markdown"
-                                :class="{ collapsed: !currentStream()?.streamingThinkingOpen }" data-math-pending="true"
-                                :data-math-version="String((currentStream()?.streamingThinking || '').length)"
+                                :class="{ collapsed: !currentStream()?.streamingThinkingOpen }"
+                                x-ref="streamingThinkingOutput"
                                 aria-live="off"
-                                x-html="renderMarkdown(currentStream()?.streamingThinking || '')"></div>
+                                x-effect="updateStreamingThinkingDOM(currentStream()?.streamingThinking, currentStream()?.streamingThinkingOpen)"></div>
                         </div>
                         <div x-show="currentStream()?.streamingContent" class="markdown-content" x-ref="streamingOutput"
                             aria-live="off"
@@ -4413,6 +4413,17 @@
                 };
             },
 
+            createStreamRenderState(renderEpoch = 0) {
+                return {
+                    stableIndex: 0,
+                    renderEpoch,
+                    lastRenderedLength: -1,
+                    thinkBlockIndex: 0,
+                    activeThinkId: null,
+                    activeThinkStart: -1,
+                };
+            },
+
             createStreamSession(chatId = null) {
                 return {
                     chatId,
@@ -4426,10 +4437,10 @@
                     thinkingState: this.createThinkingState(),
                     streamingThinking: '',
                     streamingThinkingOpen: false,
-                    streamRenderState: {
-                        stableIndex: 0,
-                        stableText: ''
-                    },
+                    streamRenderState: this.createStreamRenderState(),
+                    thinkingRenderState: this.createStreamRenderState(),
+                    _domUpdateRaf: null,
+                    _thinkingDomUpdateRaf: null,
                     engineStatus: null,
                     statusLog: [],
                     finalContent: false,
@@ -4679,8 +4690,16 @@
 
             toggleCurrentStreamThinking() {
                 const stream = this.currentStream();
-                if (stream) {
-                    stream.streamingThinkingOpen = !stream.streamingThinkingOpen;
+                if (!stream) return;
+                stream.streamingThinkingOpen = !stream.streamingThinkingOpen;
+                if (stream._thinkingDomUpdateRaf) {
+                    if (typeof cancelAnimationFrame === 'function') {
+                        cancelAnimationFrame(stream._thinkingDomUpdateRaf);
+                    }
+                    stream._thinkingDomUpdateRaf = null;
+                }
+                if (stream.streamingThinkingOpen) {
+                    this._updateStreamingThinkingDOMImpl();
                 }
             },
 
@@ -4694,10 +4713,34 @@
                 stream.thinkingState = this.createThinkingState();
                 stream.streamingThinking = '';
                 stream.streamingThinkingOpen = false;
-                stream.streamRenderState = {
-                    stableIndex: 0,
-                    stableText: ''
-                };
+                if (typeof this.resetStreamRenderState === 'function') {
+                    this.resetStreamRenderState(stream);
+                } else {
+                    if (stream._domUpdateRaf && typeof cancelAnimationFrame === 'function') {
+                        cancelAnimationFrame(stream._domUpdateRaf);
+                    }
+                    stream._domUpdateRaf = null;
+                    if (stream._thinkingDomUpdateRaf && typeof cancelAnimationFrame === 'function') {
+                        cancelAnimationFrame(stream._thinkingDomUpdateRaf);
+                    }
+                    stream._thinkingDomUpdateRaf = null;
+                    stream.streamRenderState = {
+                        stableIndex: 0,
+                        renderEpoch: (stream.streamRenderState?.renderEpoch || 0) + 1,
+                        lastRenderedLength: -1,
+                        thinkBlockIndex: 0,
+                        activeThinkId: null,
+                        activeThinkStart: -1,
+                    };
+                    stream.thinkingRenderState = {
+                        stableIndex: 0,
+                        renderEpoch: (stream.thinkingRenderState?.renderEpoch || 0) + 1,
+                        lastRenderedLength: -1,
+                        thinkBlockIndex: 0,
+                        activeThinkId: null,
+                        activeThinkStart: -1,
+                    };
+                }
                 stream.engineStatus = null;
                 if (!preserveStatusLog) {
                     stream.statusLog = [];
@@ -4714,10 +4757,6 @@
                 stream.replacingVariantsAt = null;
                 stream._statsRequestId = null;
                 stream._liveFooterStats = null;
-                if (stream._domUpdateRaf) {
-                    cancelAnimationFrame(stream._domUpdateRaf);
-                    stream._domUpdateRaf = null;
-                }
                 if (stream.chatId !== this.currentChatId && this.chatSessions[stream.chatId]?.temporary) {
                     delete this.chatSessions[stream.chatId];
                 }
@@ -7291,6 +7330,7 @@
         stream.streamingContent = '';
         stream.streamingThinking = '';
         stream.streamingThinkingOpen = false;
+        this.resetStreamRenderState(stream);
         stream.abortController = new AbortController();
         this.autoScrollEnabled = true;
               
@@ -8435,24 +8475,7 @@
                 const thinkingContent = remaining.substring(incompleteThinkIndex + '<think>'.length);
                 if (this.hasVisibleThinking(thinkingContent)) {
                     const streamThinkId = `think_${++this._thinkingDomSeq}`;
-
-                    html += `
-                            <div class="thinking-container" id="streaming-thinking-container">
-                                <button type="button" class="thinking-header" aria-expanded="false" onclick="const c = document.getElementById('thinking-content-${streamThinkId}'); c.classList.toggle('collapsed'); document.getElementById('thinking-toggle-${streamThinkId}').classList.toggle('collapsed'); this.setAttribute('aria-expanded', String(!c.classList.contains('collapsed')));">
-                                    <svg aria-hidden="true" focusable="false" class="thinking-icon" viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
-                                        <circle cx="10" cy="10" r="9" stroke="currentColor" stroke-width="1.5"/>
-                                        <path d="M10 6v4l2.5 2.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
-                                    </svg>
-                                    <span class="thinking-text">${window.t('chat.thinking_progress')}</span>
-                                    <svg aria-hidden="true" focusable="false" class="thinking-toggle collapsed" id="thinking-toggle-${streamThinkId}" viewBox="0 0 10 6" fill="none" xmlns="http://www.w3.org/2000/svg">
-                                        <path d="M1 1l4 4 4-4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
-                                    </svg>
-                                </button>
-                                <div class="thinking-content collapsed" id="thinking-content-${streamThinkId}" style="white-space: pre-wrap;">
-                                    ${this.escapeHtml(thinkingContent)}
-                                </div>
-                            </div>
-                        `;
+                    html += this._buildActiveThinkContainerHtml(streamThinkId, thinkingContent);
                 }
             } else if (remaining.trim()) {
                 html += DOMPurify.sanitize(marked.parse(remaining));
@@ -8468,92 +8491,300 @@
     updateStreamingDOM(_contentTick) {
         const stream = this.currentStream();
         if (!stream?.isStreaming) return;
-        if (stream._domUpdateRaf) cancelAnimationFrame(stream._domUpdateRaf);
+        if (stream._domUpdateRaf && typeof cancelAnimationFrame === 'function') {
+            cancelAnimationFrame(stream._domUpdateRaf);
+        }
         stream._domUpdateRaf = requestAnimationFrame(() => {
             stream._domUpdateRaf = null;
             this._updateStreamingDOMImpl();
         });
     },
 
-    _updateStreamingDOMImpl() {
-        const container = this.$refs.streamingOutput;
+    updateStreamingThinkingDOM(_thinkingTick, _openTick) {
         const stream = this.currentStream();
-        if (!container) return;
-
-        // The stable/tail roots are a single shared DOM node across chats.
-        // If we last painted a different chat, wipe and re-render from scratch
-        // so the previous chat's stable portion doesn't leak into this one.
-        const activeChat = this.currentChatId || '';
-        if (container.dataset.streamChatId !== activeChat) {
-            container.innerHTML = '';
-            this.resetStreamRenderState(stream);
-            container.dataset.streamChatId = activeChat;
-        }
-
-        if (!stream?.streamingContent) {
-            container.innerHTML = '';
-            this.resetStreamRenderState(stream);
+        if (!stream?.isStreaming || !stream.streamingThinkingOpen) {
+            if (stream?._thinkingDomUpdateRaf) {
+                if (typeof cancelAnimationFrame === 'function') {
+                    cancelAnimationFrame(stream._thinkingDomUpdateRaf);
+                }
+                stream._thinkingDomUpdateRaf = null;
+            }
             return;
         }
-
-        const text = stream.streamingContent;
-
-        if (text.includes('<think>')) {
-            container.innerHTML = this.renderStreamingMarkdown(text);
-
-            this.$nextTick(() => {
-                this.addCodeCopyButtons(container);
-                this.renderMathInRoot(container);
-                this.scrollToBottom();
-            });
-            return;
+        if (stream._thinkingDomUpdateRaf && typeof cancelAnimationFrame === 'function') {
+            cancelAnimationFrame(stream._thinkingDomUpdateRaf);
         }
-
-        const { stableRoot, tailRoot } = this.ensureStreamingRoots(container, stream);
-        const cutoff = this.findStableRenderCutoff(text);
-        const safeCutoff = Math.max(cutoff, stream.streamRenderState.stableIndex);
-
-        if (safeCutoff > stream.streamRenderState.stableIndex) {
-            stream.streamRenderState.stableText = text.slice(0, safeCutoff);
-            stableRoot.innerHTML = stream.streamRenderState.stableText
-                ? DOMPurify.sanitize(marked.parse(stream.streamRenderState.stableText))
-                : '';
-            this.addCodeCopyButtons(stableRoot);
-            this.renderMathInRoot(stableRoot);
-            stream.streamRenderState.stableIndex = safeCutoff;
-        }
-
-        const tailText = text.slice(stream.streamRenderState.stableIndex);
-        tailRoot.innerHTML = tailText ? DOMPurify.sanitize(marked.parse(tailText)) : '';
-
-        this.$nextTick(() => {
-            this.scrollToBottom();
+        stream._thinkingDomUpdateRaf = requestAnimationFrame(() => {
+            stream._thinkingDomUpdateRaf = null;
+            this._updateStreamingThinkingDOMImpl();
         });
     },
 
-    ensureStreamingRoots(container, stream = this.currentStream()) {
+    _appendStableMarkdownChunk(stableRoot, html) {
+        if (!html) return null;
+        const chunkEl = document.createElement('div');
+        chunkEl.className = 'streaming-stable-chunk';
+        chunkEl.innerHTML = html;
+        stableRoot.appendChild(chunkEl);
+        this.addCodeCopyButtons(chunkEl);
+        this.renderMathInRoot(chunkEl);
+        return chunkEl;
+    },
+
+    _buildActiveThinkContainerHtml(streamThinkId, thinkingContent) {
+        return `
+                    <div class="thinking-container" id="streaming-thinking-container">
+                        <button type="button" class="thinking-header" aria-expanded="false" onclick="const c = document.getElementById('thinking-content-${streamThinkId}'); c.classList.toggle('collapsed'); document.getElementById('thinking-toggle-${streamThinkId}').classList.toggle('collapsed'); this.setAttribute('aria-expanded', String(!c.classList.contains('collapsed')));">
+                            <svg aria-hidden="true" focusable="false" class="thinking-icon" viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
+                                <circle cx="10" cy="10" r="9" stroke="currentColor" stroke-width="1.5"/>
+                                <path d="M10 6v4l2.5 2.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+                            </svg>
+                            <span class="thinking-text">${window.t('chat.thinking_progress')}</span>
+                            <svg aria-hidden="true" focusable="false" class="thinking-toggle collapsed" id="thinking-toggle-${streamThinkId}" viewBox="0 0 10 6" fill="none" xmlns="http://www.w3.org/2000/svg">
+                                <path d="M1 1l4 4 4-4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+                            </svg>
+                        </button>
+                        <div class="thinking-content collapsed" id="thinking-content-${streamThinkId}" style="white-space: pre-wrap;">${this.escapeHtml(thinkingContent)}</div>
+                    </div>
+                `;
+    },
+
+    _renderActiveThinkTail(tailRoot, thinkingContent, renderState, thinkStart) {
+        if (!this.hasVisibleThinking(thinkingContent)) {
+            if (renderState.activeThinkId !== null || tailRoot.innerHTML) {
+                tailRoot.innerHTML = '';
+            }
+            renderState.activeThinkId = null;
+            renderState.activeThinkStart = -1;
+            return;
+        }
+
+        const existingContent = (renderState.activeThinkStart === thinkStart && renderState.activeThinkId)
+            ? tailRoot.querySelector(`#thinking-content-${renderState.activeThinkId}`)
+            : null;
+        if (existingContent) {
+            existingContent.textContent = thinkingContent;
+            return;
+        }
+
+        const streamThinkId = `think_${++this._thinkingDomSeq}`;
+        renderState.activeThinkId = streamThinkId;
+        renderState.activeThinkStart = thinkStart;
+        tailRoot.innerHTML = this._buildActiveThinkContainerHtml(streamThinkId, thinkingContent);
+    },
+
+    _renderIncrementalMarkdownToContainer(container, text, renderState, { allowInlineThink = false } = {}) {
+        if (!container || !renderState) return false;
+        if (!container.dataset) container.dataset = {};
+
+        // The stable/tail roots are a single shared DOM node across chats.
+        // If we last painted a different chat or render epoch, wipe and re-render
+        // from scratch so previous chat/round chunks do not leak into this one.
+        const activeChat = this.currentChatId || '';
+        const epochStr = String(renderState.renderEpoch || 0);
+        if (container.dataset.streamChatId !== activeChat || container.dataset.streamRenderEpoch !== epochStr) {
+            container.innerHTML = '';
+            this._resetRenderStateCursors(renderState);
+            container.dataset.streamChatId = activeChat;
+            container.dataset.streamRenderEpoch = epochStr;
+        }
+
+        if (!text) {
+            if (container.innerHTML) container.innerHTML = '';
+            this._resetRenderStateCursors(renderState);
+            return false;
+        }
+
+        if (renderState.lastRenderedLength === text.length
+            && container.querySelector('[data-streaming-stable-root]')
+            && container.querySelector('[data-streaming-tail-root]')) {
+            return false;
+        }
+
+        const { stableRoot, tailRoot } = this.ensureStreamingRoots(container, renderState);
+        let tailHandled = false;
+
+        while (renderState.stableIndex < text.length) {
+            const thinkStart = allowInlineThink ? text.indexOf('<think>', renderState.stableIndex) : -1;
+
+            if (thinkStart === -1) {
+                const prevStableIndex = renderState.stableIndex;
+                const cutoff = this.findStableRenderCutoff(text, prevStableIndex);
+                const safeCutoff = Math.max(cutoff, prevStableIndex);
+
+                if (safeCutoff > prevStableIndex) {
+                    const delta = text.slice(prevStableIndex, safeCutoff);
+                    if (delta.trim()) {
+                        this._appendStableMarkdownChunk(stableRoot, DOMPurify.sanitize(marked.parse(delta)));
+                    }
+                    renderState.stableIndex = safeCutoff;
+                }
+
+                renderState.activeThinkId = null;
+                renderState.activeThinkStart = -1;
+                const tailText = text.slice(renderState.stableIndex);
+                tailRoot.innerHTML = tailText ? DOMPurify.sanitize(marked.parse(tailText)) : '';
+                tailHandled = true;
+                break;
+            }
+
+            if (thinkStart > renderState.stableIndex) {
+                const beforeThink = text.slice(renderState.stableIndex, thinkStart);
+                if (beforeThink.trim()) {
+                    this._appendStableMarkdownChunk(stableRoot, DOMPurify.sanitize(marked.parse(beforeThink)));
+                }
+                renderState.stableIndex = thinkStart;
+            }
+
+            const closeRegex = /<\/think(?:\s+data-elapsed="(\d+)")?>/g;
+            closeRegex.lastIndex = thinkStart + '<think>'.length;
+            const closeMatch = closeRegex.exec(text);
+
+            if (closeMatch !== null) {
+                const thinkingContent = text.slice(thinkStart + '<think>'.length, closeMatch.index).trim();
+                const elapsed = closeMatch[1] ? parseInt(closeMatch[1], 10) : null;
+                if (thinkingContent) {
+                    const thinkingHtml = this.renderThinkingBlock(
+                        thinkingContent,
+                        renderState.thinkBlockIndex++,
+                        'streaming',
+                        elapsed
+                    );
+                    this._appendStableMarkdownChunk(stableRoot, thinkingHtml);
+                }
+                renderState.stableIndex = closeMatch.index + closeMatch[0].length;
+                renderState.activeThinkId = null;
+                renderState.activeThinkStart = -1;
+                continue;
+            }
+
+            const unclosedThinking = text.slice(thinkStart + '<think>'.length);
+            this._renderActiveThinkTail(tailRoot, unclosedThinking, renderState, thinkStart);
+            tailHandled = true;
+            break;
+        }
+
+        if (!tailHandled) {
+            renderState.activeThinkId = null;
+            renderState.activeThinkStart = -1;
+            tailRoot.innerHTML = '';
+        }
+
+        renderState.lastRenderedLength = text.length;
+        return true;
+    },
+
+    _updateStreamingDOMImpl() {
+        const container = this.$refs?.streamingOutput;
+        const stream = this.currentStream();
+        if (!container) return;
+
+        if (!stream) {
+            container.innerHTML = '';
+            return;
+        }
+        if (!stream.streamRenderState) {
+            stream.streamRenderState = this.createStreamRenderState();
+        }
+
+        const updated = this._renderIncrementalMarkdownToContainer(
+            container,
+            stream.streamingContent || '',
+            stream.streamRenderState,
+            { allowInlineThink: true }
+        );
+        if (updated) {
+            this.$nextTick(() => {
+                this.scrollToBottom();
+            });
+        }
+    },
+
+    _updateStreamingThinkingDOMImpl() {
+        const container = this.$refs?.streamingThinkingOutput;
+        const stream = this.currentStream();
+        if (!container) return;
+        if (!container.dataset) container.dataset = {};
+
+        const activeChat = this.currentChatId || '';
+        if (!stream) {
+            if (container.dataset.streamChatId !== activeChat || container.innerHTML) {
+                container.innerHTML = '';
+                container.dataset.streamChatId = activeChat;
+            }
+            return;
+        }
+        if (!stream.thinkingRenderState) {
+            stream.thinkingRenderState = this.createStreamRenderState();
+        }
+        if (!stream.streamingThinkingOpen) {
+            return;
+        }
+
+        this._renderIncrementalMarkdownToContainer(
+            container,
+            stream.streamingThinking || '',
+            stream.thinkingRenderState,
+            { allowInlineThink: false }
+        );
+    },
+
+    ensureStreamingRoots(container, renderState = this.currentStream()?.streamRenderState) {
         let stableRoot = container.querySelector('[data-streaming-stable-root]');
         let tailRoot = container.querySelector('[data-streaming-tail-root]');
         if (!stableRoot || !tailRoot) {
-            this.resetStreamingRoots(container, stream);
+            this.resetStreamingRoots(container, renderState);
             stableRoot = container.querySelector('[data-streaming-stable-root]');
             tailRoot = container.querySelector('[data-streaming-tail-root]');
         }
         return { stableRoot, tailRoot };
     },
 
-    resetStreamingRoots(container, stream = this.currentStream()) {
+    resetStreamingRoots(container, renderState = this.currentStream()?.streamRenderState) {
         container.innerHTML = `
                     <div data-streaming-stable-root="true"></div>
                     <div data-streaming-tail-root="true"></div>
                 `;
-        this.resetStreamRenderState(stream);
+        const targetState = renderState?.streamRenderState || renderState;
+        this._resetRenderStateCursors(targetState);
+    },
+
+    _resetRenderStateCursors(renderState, { bumpEpoch = false } = {}) {
+        if (!renderState) return;
+        renderState.stableIndex = 0;
+        renderState.lastRenderedLength = -1;
+        renderState.thinkBlockIndex = 0;
+        renderState.activeThinkId = null;
+        renderState.activeThinkStart = -1;
+        if (bumpEpoch) {
+            renderState.renderEpoch = (renderState.renderEpoch || 0) + 1;
+        }
     },
 
     resetStreamRenderState(stream = this.currentStream()) {
         if (!stream) return;
-        stream.streamRenderState.stableIndex = 0;
-        stream.streamRenderState.stableText = '';
+        if (stream._domUpdateRaf) {
+            if (typeof cancelAnimationFrame === 'function') {
+                cancelAnimationFrame(stream._domUpdateRaf);
+            }
+            stream._domUpdateRaf = null;
+        }
+        if (stream._thinkingDomUpdateRaf) {
+            if (typeof cancelAnimationFrame === 'function') {
+                cancelAnimationFrame(stream._thinkingDomUpdateRaf);
+            }
+            stream._thinkingDomUpdateRaf = null;
+        }
+        if (!stream.streamRenderState) {
+            stream.streamRenderState = this.createStreamRenderState(1);
+        } else {
+            this._resetRenderStateCursors(stream.streamRenderState, { bumpEpoch: true });
+        }
+        if (!stream.thinkingRenderState) {
+            stream.thinkingRenderState = this.createStreamRenderState(1);
+        } else {
+            this._resetRenderStateCursors(stream.thinkingRenderState, { bumpEpoch: true });
+        }
     },
 
     setAllowSvg(enabled) {
@@ -8874,8 +9105,9 @@
         return slashes % 2 === 1;
     },
 
-    findStableRenderCutoff(text) {
+    findStableRenderCutoff(text, startIndex = 0) {
         if (!text) return 0;
+        const start = Math.max(0, Math.min(startIndex || 0, text.length));
 
         let inFence = false;
         let inInlineCode = false;
@@ -8883,11 +9115,11 @@
         let inDisplayMath = false;
         let inParenMath = false;
         let inBracketMath = false;
-        let lastSafeBoundary = 0;
-        let lastWasNewline = false;
-        let lastPromotedBoundary = 0;
+        let lastSafeBoundary = start;
+        let lastWasNewline = start > 0 && text[start - 1] === '\n';
+        let lastPromotedBoundary = start;
 
-        for (let i = 0; i < text.length; i++) {
+        for (let i = start; i < text.length; i++) {
             const ch = text[i];
             const nextTwo = text.slice(i, i + 2);
             const escaped = this._isMarkdownCharEscaped(text, i);
