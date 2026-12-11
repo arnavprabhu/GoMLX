@@ -398,9 +398,11 @@ def test_http_probe_falls_back_to_system_python_carrier(monkeypatch):
 
     monkeypatch.setattr(
         discovery.urllib.request,
-        "urlopen",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(
-            OSError("macOS denied direct subnet")
+        "build_opener",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            open=lambda *_a, **_kw: (_ for _ in ()).throw(
+                OSError("macOS denied direct subnet")
+            )
         ),
     )
     expected = {
@@ -424,8 +426,10 @@ def test_tailscale_probe_failure_does_not_spawn_direct_subnet_proxy(monkeypatch)
 
     monkeypatch.setattr(
         discovery.urllib.request,
-        "urlopen",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("connection refused")),
+        "build_opener",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            open=lambda *_a, **_kw: (_ for _ in ()).throw(OSError("connection refused"))
+        ),
     )
     monkeypatch.setattr(
         discovery,
@@ -436,6 +440,78 @@ def test_tailscale_probe_failure_does_not_spawn_direct_subnet_proxy(monkeypatch)
     )
 
     assert _http_probe_node_id("100.64.0.2", 8000, 3.0) is None
+
+
+def test_http_probe_blocks_redirects():
+    import http.server
+    import threading
+
+    canary_hits: list[str] = []
+
+    class CanaryHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            canary_hits.append(self.path)
+            body = json.dumps({"node_id": "canary-node"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            pass
+
+    canary_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), CanaryHandler)
+    canary_port = canary_server.server_address[1]
+
+    class RedirectHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(302)
+            self.send_header(
+                "Location", f"http://127.0.0.1:{canary_port}/canary-redirect-ssrf"
+            )
+            self.end_headers()
+
+        def log_message(self, format, *args):
+            pass
+
+    redirect_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+    redirect_port = redirect_server.server_address[1]
+
+    canary_thread = threading.Thread(target=canary_server.serve_forever, daemon=True)
+    redirect_thread = threading.Thread(
+        target=redirect_server.serve_forever, daemon=True
+    )
+    canary_thread.start()
+    redirect_thread.start()
+    try:
+        assert _http_probe_node_id("127.0.0.1", redirect_port, 2.0) is None
+        assert canary_hits == []
+    finally:
+        redirect_server.shutdown()
+        redirect_server.server_close()
+        canary_server.shutdown()
+        canary_server.server_close()
+
+
+def test_http_probe_rejects_invalid_ip_and_port(monkeypatch):
+    from omlx.cluster import discovery
+
+    monkeypatch.setattr(
+        discovery.urllib.request,
+        "build_opener",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("invalid probe target must not open a connection")
+        ),
+    )
+
+    assert _http_probe_node_id("not-an-ip", 8000, 1.0) is None
+    assert _http_probe_node_id("10.0.0.1/extra", 8000, 1.0) is None
+    assert _http_probe_node_id("", 8000, 1.0) is None
+    assert _http_probe_node_id("10.0.0.1", 0, 1.0) is None
+    assert _http_probe_node_id("10.0.0.1", -1, 1.0) is None
+    assert _http_probe_node_id("10.0.0.1", 65536, 1.0) is None
+    assert _http_probe_node_id("10.0.0.1", True, 1.0) is None
 
 
 def test_system_python_carrier_parses_bounded_node_probe(monkeypatch):
@@ -869,6 +945,143 @@ def test_mdns_handler_exception_is_contained():
 
     service._handle_mdns_service(BadInfo())  # must not raise
     assert service.peers() == []
+
+
+def test_mdns_service_filters_disallowed_addresses_and_invalid_ports():
+    service, _ = _service("aaaa-node")
+
+    class MixedInfo:
+        port = 8000
+        properties = {b"id": b"bbbb-node", b"cl": b"omlx"}
+
+        def parsed_addresses(self):
+            return [
+                "127.0.0.1",
+                "127.0.1.5",
+                "::1",
+                "0.0.0.0",
+                "::",
+                "224.0.0.251",
+                "ff12::6f6d:6c78",
+                "169.254.169.254",
+                "169.254.1.2",
+                "fe80::1",
+                "::ffff:127.0.0.1",
+                "::ffff:169.254.169.254",
+                "::ffff:0.0.0.0",
+                "not-an-ip",
+                "10.0.0.7",
+                "100.64.0.2",
+                "fe80::2",
+            ]
+
+    service._handle_mdns_service(MixedInfo())
+
+    peer = service.peers()[0]
+    assert peer.addrs == [
+        {"ip": "10.0.0.7", "if_type": "mdns"},
+        {"ip": "100.64.0.2", "if_type": "mdns"},
+        {"ip": "fe80::2", "if_type": "mdns"},
+    ]
+    assert set(service._candidates) == {
+        ("10.0.0.7", 8000),
+        ("100.64.0.2", 8000),
+        ("fe80::2", 8000),
+    }
+
+    for bad_port in (0, -1, 65536, 70000, True):
+        bad_service, _ = _service("aaaa-node")
+
+        class BadPortInfo:
+            port = bad_port
+            properties = {b"id": b"cccc-node", b"cl": b"omlx"}
+
+            def parsed_addresses(self):
+                return ["10.0.0.8"]
+
+        bad_service._handle_mdns_service(BadPortInfo())
+        assert bad_service._candidates == {}
+        assert bad_service.peers()[0].http_port == 0
+
+
+def test_discovery_blocks_wassup_redirect_and_mdns_loopback_probes():
+    import http.server
+    import threading
+
+    redirect_hits: list[str] = []
+    mdns_hits: list[str] = []
+
+    class CanaryHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            redirect_hits.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, format, *args):
+            pass
+
+    class MdnsCanaryHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            mdns_hits.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, format, *args):
+            pass
+
+    canary_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), CanaryHandler)
+    canary_port = canary_server.server_address[1]
+    mdns_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MdnsCanaryHandler)
+    mdns_canary_port = mdns_server.server_address[1]
+
+    class PeerRedirectHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(302)
+            self.send_header(
+                "Location", f"http://127.0.0.1:{canary_port}/canary-redirect-ssrf"
+            )
+            self.end_headers()
+
+        def log_message(self, format, *args):
+            pass
+
+    peer_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), PeerRedirectHandler)
+    peer_port = peer_server.server_address[1]
+
+    for srv in (canary_server, mdns_server, peer_server):
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    try:
+        config = DiscoveryConfig(cluster_name="omlx", http_port=8000, probe_timeout=2.0)
+        service = DiscoveryService(
+            identity=_identity("zzzz-local-node"),
+            registry=None,
+            config=config,
+        )
+        nonce = 42
+        service._nonces.append(nonce)
+        service._handle_datagram(
+            encode_wassup(nonce, "aaaa-unpaired-lan-peer", peer_port, False),
+            ("127.0.0.1", 53413),
+        )
+
+        class FakeMdnsInfo:
+            port = mdns_canary_port
+            properties = {b"id": b"bbbb-mdns-loopback-peer", b"cl": b"omlx"}
+
+            def parsed_addresses(self):
+                return ["127.0.0.1"]
+
+        service._handle_mdns_service(FakeMdnsInfo())
+        service._probe_sweep()
+
+        assert "/canary-redirect-ssrf" not in redirect_hits
+        assert ("127.0.0.1", mdns_canary_port) not in service._candidates
+        assert not mdns_hits
+    finally:
+        for srv in (peer_server, mdns_server, canary_server):
+            srv.shutdown()
+            srv.server_close()
 
 
 # -- interface joins ------------------------------------------------------------

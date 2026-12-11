@@ -10,6 +10,7 @@ import shutil
 import socket
 import subprocess
 import time
+import urllib.error
 from collections.abc import Callable, Sequence
 from typing import Any, Protocol
 
@@ -574,19 +575,85 @@ def local_addr_dicts() -> list[dict[str, str]]:
     return addrs
 
 
+class _NoProbeRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        # Discovery probes must only contact the announced peer address.
+        return None
+
+
+_IPV6_LOOPBACK_ISH = ipaddress.IPv6Address("fe80::1")
+
+
+def _parse_probe_ip(ip: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """Parse an IP literal (stripping any %scope suffix); ``None`` if invalid."""
+
+    if not isinstance(ip, str):
+        return None
+    raw = ip.split("%", 1)[0]
+    try:
+        return ipaddress.ip_address(raw)
+    except ValueError:
+        return None
+
+
+def _is_valid_port(port: Any) -> bool:
+    return isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535
+
+
+def _is_allowed_mdns_address(ip: str) -> bool:
+    """Return True if an mDNS-announced IP is safe to record and probe."""
+
+    parsed = _parse_probe_ip(ip)
+    if parsed is None:
+        return False
+    if isinstance(parsed, ipaddress.IPv6Address) and parsed.ipv4_mapped is not None:
+        parsed = parsed.ipv4_mapped
+    if parsed.is_loopback or parsed.is_unspecified or parsed.is_multicast:
+        return False
+    if isinstance(parsed, ipaddress.IPv4Address):
+        if parsed.is_link_local:
+            return False
+    elif parsed == _IPV6_LOOPBACK_ISH:
+        return False
+    return True
+
+
 def _http_probe_node_id(ip: str, port: int, timeout: float) -> dict[str, Any] | None:
     """GET http://ip:port/api/cluster/node_id; ``None`` on any failure."""
 
-    host = f"[{ip}]" if ":" in ip else ip
+    parsed_ip = _parse_probe_ip(ip)
+    if parsed_ip is None or not _is_valid_port(port):
+        _probe_diagnostics.value = {
+            "transport": "direct",
+            "error": "invalid probe address or port",
+        }
+        return None
+    normalized_ip = str(parsed_ip)
+    host = f"[{normalized_ip}]" if parsed_ip.version == 6 else normalized_ip
     url = f"http://{host}:{port}/api/cluster/node_id"
     _probe_diagnostics.value = {"transport": "direct", "error": ""}
+    opener = urllib.request.build_opener(_NoProbeRedirects())
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as response:  # noqa: S310 - cluster LAN probe of an announced address
+        with opener.open(url, timeout=timeout) as response:
             payload = json.loads(response.read(65536).decode("utf-8"))
     except ValueError as exc:
         _probe_diagnostics.value = {
             "transport": "direct",
             "error": f"invalid response: {exc}",
+        }
+        return None
+    except urllib.error.HTTPError as exc:
+        _probe_diagnostics.value = {
+            "transport": "direct",
+            "error": str(exc),
         }
         return None
     except OSError as direct_exc:
@@ -595,12 +662,7 @@ def _http_probe_node_id(ip: str, port: int, timeout: float) -> dict[str, Any] | 
         # same address. Rank control and JACCL bootstrap already use this
         # bounded carrier. Reuse it for persisted-pair reboot recovery so a
         # verified 10.0.0.x address does not require another manual seed.
-        try:
-            is_tailscale = ipaddress.ip_address(ip) in ipaddress.ip_network(
-                "100.64.0.0/10"
-            )
-        except ValueError:
-            is_tailscale = False
+        is_tailscale = parsed_ip in ipaddress.ip_network("100.64.0.0/10")
         if is_tailscale:
             _probe_diagnostics.value = {
                 "transport": "direct",
@@ -608,7 +670,7 @@ def _http_probe_node_id(ip: str, port: int, timeout: float) -> dict[str, Any] | 
             }
             return None
         try:
-            payload = _system_proxy_probe_node_id(ip, port, timeout)
+            payload = _system_proxy_probe_node_id(normalized_ip, port, timeout)
         except (OSError, RuntimeError, TimeoutError, ValueError) as proxy_exc:
             _probe_diagnostics.value = {
                 "transport": "system-proxy",
@@ -1775,11 +1837,21 @@ class DiscoveryService:
                 caps = PeerCaps.from_dict(json.loads(props.get("caps") or "{}"))
             except json.JSONDecodeError:
                 caps = PeerCaps()
-            port = int(getattr(info, "port", 0) or 0)
+            try:
+                raw_port = getattr(info, "port", 0) or 0
+                port = int(raw_port) if not isinstance(raw_port, bool) else 0
+            except (TypeError, ValueError):
+                port = 0
+            if not _is_valid_port(port):
+                port = 0
             addresses: list[str] = []
             parsed = getattr(info, "parsed_addresses", None)
             if callable(parsed):
-                addresses = [a for a in parsed() if isinstance(a, str)]
+                addresses = [
+                    a.split("%", 1)[0]
+                    for a in parsed()
+                    if isinstance(a, str) and _is_allowed_mdns_address(a)
+                ]
             now = self._clock()
             with self._lock:
                 peer = self._peers.get(node_id)
