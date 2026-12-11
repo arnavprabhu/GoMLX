@@ -12253,6 +12253,18 @@
         }
       }
     },
+    "downloads.card.memory_warning" : {
+      "comment" : "Non-blocking warning beside the download buttons when selected files exceed usable unified memory",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Exceeds usable memory — may fail to load"
+          }
+        }
+      }
+    },
     "downloads.card.not_enough_space" : {
       "comment" : "Warning beside the download buttons when the selection does not fit on disk",
       "extractionState" : "manual",
@@ -12717,6 +12729,66 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "从 Hugging Face 添加模型"
+          }
+        }
+      }
+    },
+    "downloads.memory_fit.badge.fits" : {
+      "comment" : "Compact badge label indicating a model fits comfortably in unified memory",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fits"
+          }
+        }
+      }
+    },
+    "downloads.memory_fit.badge.tight" : {
+      "comment" : "Compact badge label indicating a model fits tightly in unified memory",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tight fit"
+          }
+        }
+      }
+    },
+    "downloads.memory_fit.badge.wont_fit" : {
+      "comment" : "Compact badge label indicating a model exceeds usable unified memory",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Won't fit"
+          }
+        }
+      }
+    },
+    "downloads.memory_fit.tooltip.guard" : {
+      "comment" : "Tooltip on a memory fit badge when the memory guard tier is binding. Placeholders: estimated model memory, usable memory budget, guard tier name.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Est. %@ vs %@ usable (Memory guard: %@)"
+          }
+        }
+      }
+    },
+    "downloads.memory_fit.tooltip.metal" : {
+      "comment" : "Tooltip on a memory fit badge when the Metal wired memory limit is binding. Placeholders: estimated model memory, usable memory budget.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Est. %@ vs %@ usable (Metal wired limit)"
           }
         }
       }
@@ -13545,6 +13617,18 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "按可用 RAM 筛选"
+          }
+        }
+      }
+    },
+    "downloads.suggested.hint.usable_memory" : {
+      "comment" : "Usable unified memory budget shown in the Suggested Models header subtitle. Placeholder: formatted memory size such as 24.0 GB",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ usable"
           }
         }
       }

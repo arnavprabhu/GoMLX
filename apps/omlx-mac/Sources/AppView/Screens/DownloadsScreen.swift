@@ -61,6 +61,7 @@ struct DownloadsScreen: View {
                     searchLoading: vm.searchLoading,
                     searchError: vm.searchError,
                     searchDismissed: vm.searchDismissed,
+                    memoryFitBudget: vm.memoryFitBudget,
                     onSubmit: { vm.requestDownload(client: services.client) },
                     onSaveMirror: { vm.saveMirror(client: services.client) },
                     onResetMirror: { vm.resetMirror(client: services.client) },
@@ -89,6 +90,7 @@ struct DownloadsScreen: View {
                     searchLoading: vm.msSearchLoading,
                     searchError: vm.msSearchError,
                     searchDismissed: vm.msSearchDismissed,
+                    memoryFitBudget: vm.memoryFitBudget,
                     onSubmit: { vm.startDownload(client: services.client) },
                     onSaveMirror: { vm.saveMsMirror(client: services.client) },
                     onResetMirror: { vm.resetMsMirror(client: services.client) },
@@ -131,6 +133,7 @@ struct DownloadsScreen: View {
                     sort: $vm.recommendedSort,
                     format: vm.source == .hf ? $vm.hfModelFormat : nil,
                     isLoading: vm.recommendedLoading,
+                    memoryFitBudget: vm.memoryFitBudget,
                     onGet: { repo in vm.requestDownload(repo: repo, client: services.client) },
                     onRefresh: { Task { await vm.loadRecommended(client: services.client) } },
                     onShowCard: { repo in vm.showModelCard(repoId: repo) }
@@ -143,6 +146,7 @@ struct DownloadsScreen: View {
             ModelCardSheet(
                 target: target,
                 client: services.client,
+                memoryFitBudget: vm.memoryFitBudget,
                 onDownload: { repo, files in
                     // Sheet dismisses itself before this fires; the
                     // download lands in the Active section under
@@ -209,6 +213,7 @@ private struct AddFromHFSection: View {
     let searchLoading: Bool
     let searchError: String?
     let searchDismissed: Bool
+    let memoryFitBudget: MemoryFitBudget?
     let onSubmit: () -> Void
     let onSaveMirror: () -> Void
     let onResetMirror: () -> Void
@@ -263,6 +268,7 @@ private struct AddFromHFSection: View {
                             isLoading: searchLoading,
                             searchError: searchError,
                             sourceLabel: DownloadSource.hf.label,
+                            memoryFitBudget: memoryFitBudget,
                             onPick: onPickResult,
                             onDismiss: onDismissSearch,
                             onRetry: onRetrySearch,
@@ -370,6 +376,7 @@ private struct AddFromMSSection: View {
     let searchLoading: Bool
     let searchError: String?
     let searchDismissed: Bool
+    let memoryFitBudget: MemoryFitBudget?
     let onSubmit: () -> Void
     let onSaveMirror: () -> Void
     let onResetMirror: () -> Void
@@ -424,6 +431,7 @@ private struct AddFromMSSection: View {
                             isLoading: searchLoading,
                             searchError: searchError,
                             sourceLabel: DownloadSource.ms.label,
+                            memoryFitBudget: memoryFitBudget,
                             onPick: onPickResult,
                             onDismiss: onDismissSearch,
                             onRetry: onRetrySearch,
@@ -521,6 +529,7 @@ private struct SearchDropdown: View {
     let isLoading: Bool
     let searchError: String?
     let sourceLabel: String
+    let memoryFitBudget: MemoryFitBudget?
     let onPick: (HFModelInfo) -> Void
     let onDismiss: () -> Void
     let onRetry: () -> Void
@@ -646,10 +655,19 @@ private struct SearchDropdown: View {
                 }
             }
             Spacer(minLength: 6)
+            let fitAssessment = MemoryFitEvaluator.evaluate(
+                sizeBytes: m.size,
+                budget: memoryFitBudget
+            )
+            let showsDownloads = !isHovered && (m.downloads ?? 0) > 0
+            if fitAssessment.status != .unknown {
+                MemoryFitBadge(assessment: fitAssessment)
+                    .padding(.trailing, isHovered ? 4 : (showsDownloads ? 0 : 12))
+            }
             // Hide the downloads count on hover so the trailing slot is
             // free for the info button (rendered as a sibling outside
             // this row Button so its tap doesn't fall through to onPick).
-            if !isHovered, let downloads = m.downloads, downloads > 0 {
+            if showsDownloads, let downloads = m.downloads {
                 Text(CountFormat.count(downloads))
                     .font(.omlxMono(10.5))
                     .foregroundStyle(theme.textTertiary)
@@ -1162,6 +1180,7 @@ private struct SuggestedSection: View {
     /// HF repo format filter; nil hides the picker (ModelScope).
     let format: Binding<HFModelFormat>?
     let isLoading: Bool
+    let memoryFitBudget: MemoryFitBudget?
     let onGet: (String) -> Void
     let onRefresh: () -> Void
     /// Open the model-card sheet for a row. Same intent as the equivalent
@@ -1242,6 +1261,7 @@ private struct SuggestedSection: View {
                                     .truncationMode(.middle)
                             }
                             Spacer(minLength: 8)
+                            MemoryFitBadge(sizeBytes: m.size, budget: memoryFitBudget)
                             Button {
                                 onShowCard(m.repoId)
                             } label: {
@@ -1270,12 +1290,23 @@ private struct SuggestedSection: View {
     }
 
     private var hint: String? {
+        var parts: [String] = []
+        if let usable = memoryFitBudget?.displayUsableMemory {
+            parts.append(String(
+                localized: "downloads.suggested.hint.usable_memory",
+                defaultValue: "\(usable) usable",
+                comment: "Usable unified memory budget shown in the Suggested Models header subtitle. Placeholder: formatted memory size such as 24.0 GB"
+            ))
+        }
         // GGUF repos are sized by the files picked, not filtered by RAM.
-        models.isEmpty || format?.wrappedValue == .gguf
-            ? nil
-            : String(localized: "downloads.suggested.hint.filtered_by_ram",
-                     defaultValue: "Filtered by free RAM",
-                     comment: "Subtitle hint on the Suggested Models header explaining the filter")
+        if !models.isEmpty && format?.wrappedValue != .gguf {
+            parts.append(String(
+                localized: "downloads.suggested.hint.filtered_by_ram",
+                defaultValue: "Filtered by free RAM",
+                comment: "Subtitle hint on the Suggested Models header explaining the filter"
+            ))
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     private func secondaryLine(for m: HFModelInfo) -> String {

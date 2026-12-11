@@ -132,6 +132,12 @@ struct GlobalSettingsDTO: Codable, Equatable, Sendable {
         /// What oMLX asked Metal to allow at start (static ceiling clamped
         /// below physical RAM). Kernel cap below this = red warning.
         let omlxWiredLimitRequestBytes: Int64?
+        /// Effective usable memory budget for models + KV cache (server-side enforcer math).
+        var usableMemoryBytes: Int64? = nil
+        var usableMemoryFormatted: String? = nil
+        var memoryCeilingBytes: Int64? = nil
+        /// Binding memory limit source: `"metal"` or guard tier limit.
+        var memoryBindingLimit: String? = nil
         /// Ceiling each memory guard tier would set right now, keyed by tier.
         var memoryGuardPreview: [String: MemoryGuardTierPreview]? = nil
     }
