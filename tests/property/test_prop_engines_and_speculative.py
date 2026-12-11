@@ -13,7 +13,8 @@ from unittest.mock import MagicMock, patch
 import mlx.core as mx
 import numpy as np
 import pytest
-from hypothesis import assume, given, settings, strategies as st
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from hypothesis.stateful import Bundle, RuleBasedStateMachine, invariant, rule
 from PIL import Image
 
@@ -24,19 +25,29 @@ from omlx.engine.splash import (
     resolve_splash_target,
     splash_family,
 )
-from omlx.engine.stt import RealtimeTranscriptionSession, STTEngine, _WhisperRealtimeBackend
+from omlx.engine.stt import (
+    RealtimeTranscriptionSession,
+    STTEngine,
+    _WhisperRealtimeBackend,
+)
+from omlx.engine.vlm import (
+    _apply_template_thinking_mode,
+    _is_audio_weight_key,
+    _is_vision_tensor_key,
+    _is_vision_tower_key,
+)
 from omlx.engine_core import _EngineTeardown
 from omlx.engine_pool import EngineEntry, EnginePool, build_claude_tier_aliases
 from omlx.exceptions import InvalidRequestError
 from omlx.model_settings import ModelSettings
+from omlx.patches.mlx_lm_mtp import batch_generator as mtp_bg
+from omlx.patches.mlx_lm_mtp import fused_batch as mtp_fused_batch
 from omlx.patches.mlx_lm_mtp.batch_generator import (
     _MTP_REENTRY_INITIAL_COOLDOWN_TOKENS,
     _MTP_REENTRY_MAX_COOLDOWN_TOKENS,
     _DepthController,
     _MtpParkState,
 )
-from omlx.patches.mlx_lm_mtp import batch_generator as mtp_bg
-from omlx.patches.mlx_lm_mtp import fused_batch as mtp_fused_batch
 from omlx.patches.mlx_lm_mtp.prompt_priming import _head_cache_arrays
 from omlx.patches.mlx_vlm_mtp._qwen35_vlm_shared import make_mtp_mlp
 from omlx.specprefill.draft import _last_reachable_boundary
@@ -134,6 +145,85 @@ def test_vlm_image_data_uri_validation_and_per_image_hashes(
 
     clear_image_decode_cache()
     assert image_utils._image_decode_cache_bytes == 0
+
+
+@settings(max_examples=25)
+@given(
+    model_type=st.sampled_from(
+        [
+            "minimax_m3",
+            "hy_v4_vl",
+            "hy_v4_flash",
+            "inkling2",
+            "ernie5_5_moe",
+            "qwen4_moe",
+            "llama",
+        ]
+    ),
+    enable_thinking=st.sampled_from([None, True, False]),
+    effort=st.sampled_from([None, "none", "off", "low", "medium", "high", "max"]),
+    prefix=st.sampled_from(["", "model."]),
+    component=st.sampled_from(
+        [
+            "vision_tower.encoder.weight",
+            "audio_tower.conv1.weight",
+            "language_model.layers.0.weight",
+        ]
+    ),
+)
+def test_vlm_multimodal_thinking_mode_and_weight_key_routing(
+    model_type: str,
+    enable_thinking: bool | None,
+    effort: str | None,
+    prefix: str,
+    component: str,
+) -> None:
+    kwargs: dict[str, object] = {}
+    if enable_thinking is not None:
+        kwargs["enable_thinking"] = enable_thinking
+    if effort is not None:
+        kwargs["reasoning_effort"] = effort
+
+    _apply_template_thinking_mode(model_type, kwargs)
+
+    if model_type == "minimax_m3":
+        assert "enable_thinking" not in kwargs
+        if enable_thinking is True:
+            assert kwargs.get("thinking_mode") == "enabled"
+        elif enable_thinking is False or effort == "none":
+            assert kwargs.get("thinking_mode") == "disabled"
+    elif model_type in ("hy_v4_vl", "hy_v4_flash"):
+        assert "enable_thinking" not in kwargs
+        if effort in ("none", "off") or (effort is None and enable_thinking is False):
+            assert kwargs.get("reasoning_effort") == "no_think"
+    elif model_type == "inkling2":
+        if effort == "off" or (effort is None and enable_thinking is False):
+            assert kwargs.get("reasoning_effort") == "none"
+    elif model_type == "ernie5_5_moe":
+        if effort in ("none", "off"):
+            assert kwargs.get("enable_thinking") is False
+            assert "reasoning_effort" not in kwargs
+    elif model_type == "qwen4_moe" and effort is not None:
+        assert "enable_thinking" not in kwargs
+        assert kwargs.get("reasoning_effort") in {"off", "low", "high", "xhigh"}
+    elif model_type == "llama":
+        if enable_thinking is not None:
+            assert kwargs.get("enable_thinking") is enable_thinking
+        if effort is not None:
+            assert kwargs.get("reasoning_effort") == effort
+
+    full_key = f"{prefix}{component}"
+    if component.startswith("vision_tower"):
+        assert _is_vision_tensor_key(full_key)
+        assert _is_vision_tower_key(full_key)
+        assert not _is_audio_weight_key(full_key)
+    elif component.startswith("audio_tower"):
+        assert _is_audio_weight_key(full_key)
+        assert not _is_vision_tower_key(full_key)
+    else:
+        assert not _is_vision_tensor_key(full_key)
+        assert not _is_vision_tower_key(full_key)
+        assert not _is_audio_weight_key(full_key)
 
 
 # ---------------------------------------------------------------------------

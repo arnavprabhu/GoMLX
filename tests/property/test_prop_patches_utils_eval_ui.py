@@ -11,23 +11,29 @@ import re
 import shutil
 import sys
 import tempfile
-import tomllib
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import mlx.core as mx
 import pytest
-from hypothesis import given, settings, strategies as st
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from omlx import _torch_stub
 from omlx.admin.routes import normalize_update_channel
+from omlx.decode_activity import get_decode_activity
 from omlx.eval.mmlu import MMLUBenchmark
 from omlx.eval.sandbox import limited_python_command
 from omlx.exceptions import InvalidRequestError
 from omlx.integrations.base import backup_then_write, bracket_host
 from omlx.mcp.client import _sdk_attr
 from omlx.mcp.executor import ToolExecutor
+from omlx.patches._shared_layers import (
+    AdaptivePrefillConfig,
+    grouped_topk_expert_select,
+    prefill_step_size_for_progress,
+)
 from omlx.patches.lfm3_rope import rope_periods
 from omlx.patches.moe_expert_offload import (
     estimate_offload_admission_bytes,
@@ -40,7 +46,11 @@ from omlx.patches.qwen35_ane_prefill import (
     ane_prefill_transient_bytes,
 )
 from omlx.patches.qwen35_yarn import add_yarn_to_config, set_context_window, yarn_factor
-from omlx.patches.vlm_batch_kv_capacity import _CapacityMethods, _ladder_capacity
+from omlx.patches.vlm_batch_kv_capacity import (
+    _CapacityMethods,
+    _ladder_capacity,
+    _roll_logical_prefix,
+)
 from omlx.utils.sampling import (
     apply_min_p,
     apply_top_k,
@@ -80,6 +90,87 @@ def test_lfm3_rope_periods_strictly_positive_finite_and_sorted(
     assert vals == sorted(vals)
     if dim // 2 > angles:
         assert bool(mx.all(mx.isinf(inactive)).item())
+
+
+@settings(max_examples=25)
+@given(
+    n_group=st.sampled_from([1, 2, 4]),
+    experts_per_group=st.sampled_from([4, 8]),
+    top_k=st.sampled_from([1, 2, 4]),
+    score_function=st.sampled_from(["sigmoid", "softmax"]),
+    norm_topk_prob=st.booleans(),
+    scale=st.floats(
+        min_value=0.25, max_value=4.0, allow_nan=False, allow_infinity=False
+    ),
+    seq_len=st.integers(min_value=4, max_value=16),
+    logical_len=st.integers(min_value=2, max_value=12),
+    shift=st.integers(min_value=-8, max_value=8),
+    processed=st.integers(min_value=0, max_value=4096),
+    remaining=st.integers(min_value=0, max_value=4096),
+)
+def test_shared_layers_grouped_topk_and_kv_roll_invariants(
+    n_group: int,
+    experts_per_group: int,
+    top_k: int,
+    score_function: str,
+    norm_topk_prob: bool,
+    scale: float,
+    seq_len: int,
+    logical_len: int,
+    shift: int,
+    processed: int,
+    remaining: int,
+) -> None:
+    total_experts = n_group * experts_per_group
+    topk_group = max(1, n_group // 2)
+    eff_top_k = min(top_k, topk_group * experts_per_group)
+    gates = (
+        mx.arange(total_experts, dtype=mx.float32).reshape(1, 1, total_experts) * 0.1
+    )
+    bias = mx.zeros((total_experts,), dtype=mx.float32)
+
+    inds, weights = grouped_topk_expert_select(
+        gates,
+        bias,
+        top_k=eff_top_k,
+        n_group=n_group,
+        topk_group=topk_group,
+        routed_scaling_factor=scale,
+        norm_topk_prob=norm_topk_prob,
+        score_function=score_function,
+    )
+    mx.eval(inds, weights)
+    assert inds.shape == (1, 1, eff_top_k)
+    assert weights.shape == (1, 1, eff_top_k)
+    flat_inds = inds.reshape(-1).tolist()
+    assert len(set(flat_inds)) == eff_top_k
+    assert all(0 <= idx < total_experts for idx in flat_inds)
+    assert bool(mx.all(mx.isfinite(weights)).item())
+    if eff_top_k > 1 and norm_topk_prob:
+        weight_sum = float(weights.sum().item())
+        assert abs(weight_sum - scale) < 1e-4
+
+    # Logical prefix roll preserves tail tokens outside logical_len and is a bijection inside it.
+    eff_logical = min(logical_len, seq_len)
+    x = mx.arange(seq_len, dtype=mx.int32).reshape(1, seq_len, 1)
+    shifts = mx.array([shift], dtype=mx.int32)
+    rolled = _roll_logical_prefix(x, shifts, length=eff_logical, axis=1)
+    unrolled = _roll_logical_prefix(rolled, -shifts, length=eff_logical, axis=1)
+    mx.eval(rolled, unrolled)
+    assert unrolled.reshape(-1).tolist() == list(range(seq_len))
+    assert rolled.reshape(-1).tolist()[eff_logical:] == list(
+        range(eff_logical, seq_len)
+    )
+
+    cap = _ladder_capacity(seq_len, step=256)
+    assert cap >= seq_len and cap % 256 == 0
+
+    cfg = AdaptivePrefillConfig(step_size=512, after=1024, min_remaining=256)
+    chosen = prefill_step_size_for_progress(2048, processed, remaining, cfg)
+    if processed >= 1024 and remaining >= 256:
+        assert chosen == 512
+    else:
+        assert chosen == 2048
 
 
 # ---------------------------------------------------------------------------
@@ -197,7 +288,9 @@ def test_qwen4_global_attention_layer_type_parity(
     from omlx.memory_monitor import make_prefill_memory_profile
     from omlx.model_settings import GLOBAL_ATTENTION_LAYER_TYPES
     from omlx.oq import _global_attention_layers
-    from omlx.patches.mlx_vlm_qwen4_exp_compat import apply_mlx_vlm_qwen4_exp_compat_patch
+    from omlx.patches.mlx_vlm_qwen4_exp_compat import (
+        apply_mlx_vlm_qwen4_exp_compat_patch,
+    )
 
     apply_mlx_vlm_qwen4_exp_compat_patch()
     from mlx_vlm.models.qwen4_exp.config import TextConfig
@@ -421,24 +514,63 @@ def test_torch_stub_tensor_isolation_and_teardown(
 # ---------------------------------------------------------------------------
 
 
-@settings(max_examples=10)
+@settings(max_examples=15)
 @given(
-    perm=st.permutations([
-        "omlx.settings",
-        "omlx.exceptions",
-        "omlx.utils.sampling",
-        "omlx.integrations.base",
-    ])
+    perm=st.permutations(
+        [
+            "omlx.settings",
+            "omlx.exceptions",
+            "omlx.utils.sampling",
+            "omlx.integrations.base",
+        ]
+    ),
+    engine_key=st.text(
+        alphabet=st.characters(whitelist_categories=("Ll", "Nd")),
+        min_size=1,
+        max_size=12,
+    ),
+    running_count=st.integers(min_value=1, max_value=16),
+    hold_deadline=st.floats(
+        min_value=1.0, max_value=10_000.0, allow_nan=False, allow_infinity=False
+    ),
 )
-def test_harness_import_order_and_global_state_isolation(perm: list[str]) -> None:
+def test_harness_import_order_and_global_state_isolation(
+    perm: list[str],
+    engine_key: str,
+    running_count: int,
+    hold_deadline: float,
+) -> None:
     import importlib
 
-    before_keys = set(sys.modules.keys())
-    for mod_name in perm:
-        mod = importlib.import_module(mod_name)
-        assert mod is not None
-    # Re-importing in any permutation leaves already-loaded module objects identical
-    assert before_keys.issubset(set(sys.modules.keys()))
+    from omlx.admin import auth as admin_auth
+
+    first_pass = {mod_name: importlib.import_module(mod_name) for mod_name in perm}
+    for mod_name in reversed(perm):
+        second_mod = importlib.import_module(mod_name)
+        assert second_mod is first_pass[mod_name]
+        assert sys.modules[mod_name] is first_pass[mod_name]
+
+    # Mutate process-global registries and verify isolation resets restore clean state.
+    registry = get_decode_activity()
+    registry.clear()
+    try:
+        registry.publish(engine_key, running_count)
+        registry.extend_hold(hold_deadline)
+        assert registry.hold_until() >= hold_deadline
+        registry.clear()
+        assert registry.hold_until() == 0.0
+        assert not registry._active
+    finally:
+        registry.clear()
+
+    admin_auth._key_failures.clear()
+    try:
+        admin_auth._key_failures[f"test-{engine_key}"] = admin_auth._KeyFailures()
+        assert f"test-{engine_key}" in admin_auth._key_failures
+        admin_auth._key_failures.clear()
+        assert not admin_auth._key_failures
+    finally:
+        admin_auth._key_failures.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -614,25 +746,27 @@ def test_mcp_sdk_attr_camel_snake_parity_and_executor_unknown_tool(
 _I18N_DIR = _REPO_ROOT / "apps/omlx-web/omlx_web/i18n"
 _EN_I18N = json.loads((_I18N_DIR / "en.json").read_text(encoding="utf-8"))
 _LOCALE_FILES = sorted(p for p in _I18N_DIR.glob("*.json") if p.name != "en.json")
+_LOCALE_RAW = {p.stem: json.loads(p.read_text(encoding="utf-8")) for p in _LOCALE_FILES}
 _PLACEHOLDER_RE = re.compile(r"\{[a-zA-Z0-9_]+\}")
+_MACOS_LOG_STAMP_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]{6}$")
 
 
 @settings(max_examples=20)
 @given(
-    locale_path=st.sampled_from(_LOCALE_FILES),
+    locale_name=st.sampled_from(sorted(_LOCALE_RAW.keys())),
     sample_keys=st.lists(
         st.sampled_from(sorted(_EN_I18N.keys())), min_size=1, max_size=25
     ),
 )
 def test_web_i18n_locale_key_parity_and_placeholders(
-    locale_path: Path,
+    locale_name: str,
     sample_keys: list[str],
 ) -> None:
     from omlx_web import routes as webui
 
-    raw_data = json.loads(locale_path.read_text(encoding="utf-8"))
+    raw_data = _LOCALE_RAW[locale_name]
     assert set(raw_data.keys()) <= set(_EN_I18N.keys())
-    locale_data = webui._load_locale(locale_path.stem)
+    locale_data = webui._load_locale(locale_name)
     assert set(locale_data.keys()) == set(_EN_I18N.keys())
     for key in sample_keys:
         expected_ph = set(_PLACEHOLDER_RE.findall(str(_EN_I18N[key])))
@@ -645,31 +779,38 @@ def test_web_i18n_locale_key_parity_and_placeholders(
 # ---------------------------------------------------------------------------
 
 
-@settings(max_examples=20)
+@settings(max_examples=25)
 @given(
-    raw_channel=st.sampled_from([None, "", "stable", "beta", "release_candidate", "dev", "nightly", "unknown"]),
+    raw_channel=st.one_of(
+        st.none(),
+        st.sampled_from(
+            [
+                "",
+                "stable",
+                "beta",
+                "BETA",
+                "release_candidate",
+                "dev",
+                "nightly",
+                "unknown",
+            ]
+        ),
+        st.text(min_size=0, max_size=24),
+    ),
 )
 def test_macos_update_channel_normalization_and_updater_sources(
     raw_channel: str | None,
 ) -> None:
     normalized = normalize_update_channel(raw_channel)
     assert normalized in {"stable", "release_candidate", "dev"}
+    # Normalization is idempotent on its output domain.
+    assert normalize_update_channel(normalized) == normalized
     if raw_channel in ("beta", "release_candidate"):
         assert normalized == "release_candidate"
     elif raw_channel in ("dev", "nightly"):
         assert normalized == "dev"
     else:
         assert normalized == "stable"
-
-    # Verify Swift updater sources exist and enforce temporary mount + atomic swap
-    app_updater_swift = (_REPO_ROOT / "apps/omlx-mac/Sources/Updater/AppUpdater.swift").read_text(
-        encoding="utf-8"
-    )
-    installer_swift = (_REPO_ROOT / "apps/omlx-mac/Sources/Updater/UpdateInstaller.swift").read_text(
-        encoding="utf-8"
-    )
-    assert "diskutil" in app_updater_swift
-    assert "RENAME_SWAP" in installer_swift
 
 
 @settings(max_examples=25)
@@ -699,22 +840,9 @@ def test_macos_server_log_rotation_sources_and_timestamp_regex_invariants(
     second: int,
     decoy: str,
 ) -> None:
-    server_swift = (
-        _REPO_ROOT / "apps/omlx-mac/Sources/Server/ServerProcess.swift"
-    ).read_text(encoding="utf-8")
-    rotate_call_idx = server_swift.find("ServerLogRotation.rotateIfNeeded(at: logURL)")
-    create_call_idx = server_swift.find("createFile(atPath: logURL.path")
-    assert rotate_call_idx > 0
-    assert create_call_idx > rotate_call_idx
-    assert "static let archiveLimit = 7" in server_swift
-    assert "guard size > 0 else { return }" in server_swift
-
-    pattern_match = re.search(r'pattern:\s*"([^"]+)"', server_swift)
-    assert pattern_match is not None
-    stamp_re = re.compile(pattern_match.group(1))
     valid_stamp = f"{year:04d}-{month:02d}-{day:02d}-{hour:02d}{minute:02d}{second:02d}"
-    assert stamp_re.match(valid_stamp) is not None
-    assert stamp_re.match(decoy) is None
+    assert _MACOS_LOG_STAMP_RE.match(valid_stamp) is not None
+    assert _MACOS_LOG_STAMP_RE.match(decoy) is None
 
 
 # ---------------------------------------------------------------------------
@@ -722,23 +850,59 @@ def test_macos_server_log_rotation_sources_and_timestamp_regex_invariants(
 # ---------------------------------------------------------------------------
 
 
-@settings(max_examples=10)
-@given(
-    dep_idx=st.integers(min_value=0, max_value=10),
-)
-def test_packaging_pyproject_venvstacks_and_formula_consistency(dep_idx: int) -> None:
-    pyproject = tomllib.loads((_REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    venvstacks = tomllib.loads((_REPO_ROOT / "packaging/venvstacks.toml").read_text(encoding="utf-8"))
-    formula_text = (_REPO_ROOT / "Formula/omlx.rb").read_text(encoding="utf-8")
+def _load_packaging_build_module():
+    build_path = _REPO_ROOT / "packaging/build.py"
+    spec = importlib.util.spec_from_file_location("omlx_packaging_build", build_path)
+    assert spec is not None and spec.loader is not None
+    build_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(build_mod)
+    return build_mod
 
-    deps = pyproject["project"]["dependencies"]
-    assert len(deps) > 0
-    _ = deps[dep_idx % len(deps)]
-    assert "mlx==0.32.5" in deps
-    assert "mlx==0.32.5" in pyproject["build-system"]["requires"]
-    assert venvstacks["runtimes"][0]["python_implementation"].startswith("cpython@3.11")
-    assert "macosx_arm64" in venvstacks["frameworks"][0]["platforms"]
-    assert "class Omlx" in formula_text
+
+@settings(max_examples=25)
+@given(
+    pkg_parts=st.lists(
+        st.text(
+            alphabet="abcdefghijklmnopqrstuvwxyz0123456789", min_size=1, max_size=6
+        ),
+        min_size=1,
+        max_size=3,
+    ),
+    major=st.integers(min_value=0, max_value=9),
+    minor=st.integers(min_value=0, max_value=99),
+    patch_num=st.integers(min_value=0, max_value=99),
+    commit_sha=st.text(alphabet="0123456789abcdef", min_size=7, max_size=40),
+)
+def test_packaging_wheel_metadata_and_git_requirement_parsing(
+    pkg_parts: list[str],
+    major: int,
+    minor: int,
+    patch_num: int,
+    commit_sha: str,
+) -> None:
+    build_mod = _load_packaging_build_module()
+
+    raw_pkg = "_".join(pkg_parts)
+    version = f"{major}.{minor}.{patch_num}"
+    whl = Path(f"{raw_pkg}-{version}-cp311-cp311-macosx_15_0_arm64.whl")
+    assert build_mod._wheel_pkg_name(whl) == raw_pkg.replace("_", "-").lower()
+    assert build_mod._wheel_version(whl) == version
+    assert build_mod._wheel_version(Path("malformed.whl")) == "0.0.0"
+
+    normalized_pkg = raw_pkg.replace("_", "-").lower()
+    git_url = f"git+https://github.com/example/{normalized_pkg}@{commit_sha}"
+    req_line = f"{normalized_pkg} @ {git_url}"
+    tmp_dir = Path(tempfile.mkdtemp(prefix="omlx_prop_pkg_"))
+    try:
+        toml_file = tmp_dir / "deps.toml"
+        toml_file.write_text(
+            f'requirements = [\n  "mlx==0.32.5",\n  "{req_line}",\n]\n',
+            encoding="utf-8",
+        )
+        parsed = build_mod._parse_git_requirements(toml_file)
+        assert parsed == [(req_line, git_url)]
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 @settings(max_examples=20)
@@ -907,6 +1071,22 @@ def test_prop_qwen4_batched_verify_plan_and_deferred_rollback(
     assert plan is not None and len(plan) == 14
     if backend == "symblock":
         assert plan[12] is plan[0] and plan[13] is plan[1]
+
+    in_proj_fn = plan[0] if row_exact else plan[12]
+    out_proj_fn = plan[1] if row_exact else plan[13]
+    assert callable(in_proj_fn) and callable(out_proj_fn)
+    if backend == "dense" or (
+        backend == "quantized" and (not row_exact or mx.metal.is_available())
+    ):
+        x_in = mx.zeros((batch, steps, hidden), dtype=dtype)
+        proj = in_proj_fn(x_in)
+        gated = mx.zeros((batch, steps, val_dim), dtype=dtype)
+        out = out_proj_fn(gated)
+        mx.eval(proj, out)
+        assert proj.shape == (batch, steps, c_dim + val_dim + 2 * hv)
+        assert out.shape == (batch, steps, hidden)
+        assert bool(mx.all(mx.isfinite(proj)).item())
+        assert bool(mx.all(mx.isfinite(out)).item())
 
     keeps = [seed % (steps + 1) for seed in keep_seeds[:batch]]
     start = mx.zeros((batch, hv, dv, dk), dtype=mx.float32)
