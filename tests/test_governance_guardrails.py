@@ -267,6 +267,174 @@ def test_diff_scoped_ruff_and_mypy_catch_new_errors(tmp_path: Path) -> None:
     )
 
 
+def test_ratchet_blocks_expanded_suppressions_and_allows_fmt_on_and_strings(
+    tmp_path: Path,
+) -> None:
+    repo = _init_repo(
+        tmp_path,
+        {"omlx/directives.py": "VALUE = 1\n"},
+    )
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    ruff_noqa = "#" + " ruff: noqa"
+    ruff_noqa_code = "#" + " ruff: noqa: F401"
+    fmt_off = "#" + " fmt: off"
+    fmt_skip = "#" + " fmt: skip"
+    fmt_on = "#" + " fmt: on"
+    pyright_ignore = "#" + " pyright: ignore[reportGeneralTypeIssues]"
+
+    (repo / "omlx/directives.py").write_text(
+        "VALUE = 1\n"
+        f"{ruff_noqa}\n"
+        f"A = 1  {ruff_noqa_code}\n"
+        f"{fmt_off}\n"
+        f"B = [1, 2]  {fmt_skip}\n"
+        f"C = 'ok'  {pyright_ignore}\n"
+        f"{fmt_on}\n"
+        f'LITERAL_A = "{ruff_noqa}"\n'
+        f'LITERAL_B = "{fmt_off} {pyright_ignore}"\n',
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "add expanded suppression directives")
+
+    policy = _GUARDRAILS.load_policy(_POLICY_PATH)
+    result = _GUARDRAILS.run_checks(
+        repo, policy, base=base_sha, head="HEAD", skip_tools=True
+    )
+
+    assert result.failed
+    assert len(result.suppression_violations) == 5
+    for lineno in (2, 3, 4, 5, 6):
+        assert any(
+            f"omlx/directives.py:{lineno}:" in v for v in result.suppression_violations
+        )
+    for allowed_lineno in (7, 8, 9):
+        assert not any(
+            f"omlx/directives.py:{allowed_lineno}:" in v
+            for v in result.suppression_violations
+        )
+
+
+@_REQUIRES_RUFF
+def test_diff_scoped_ruff_catches_multiline_span_overlapping_added_line(
+    tmp_path: Path,
+) -> None:
+    repo = _init_repo(
+        tmp_path,
+        {
+            "omlx/imports_mod.py": (
+                "import sys\n"
+                "import os\n\n"
+                "def use() -> tuple[str, str]:\n"
+                "    return sys.version, os.name\n"
+            )
+        },
+    )
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    (repo / "omlx/imports_mod.py").write_text(
+        "import sys\n"
+        "import os\n"
+        "import json\n\n"
+        "def use() -> tuple[str, str, str]:\n"
+        "    return sys.version, os.name, json.dumps(1)\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "add import inside unsorted block")
+
+    policy = _GUARDRAILS.load_policy(_POLICY_PATH)
+    result = _GUARDRAILS.run_checks(
+        repo, policy, base=base_sha, head="HEAD", skip_tools=False
+    )
+
+    assert result.failed
+    assert any(
+        "omlx/imports_mod.py:1:" in v and "I001" in v for v in result.ruff_violations
+    )
+
+
+@_REQUIRES_RUFF
+@_REQUIRES_MYPY
+def test_vendor_paths_are_excluded_from_ruff_and_mypy(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path, {"README.md": "hello\n"})
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    vendored = repo / "omlx/patches/demo_compat/vendor/demo/mod.py"
+    vendored.parent.mkdir(parents=True, exist_ok=True)
+    vendored.write_text(
+        "import unused_vendor_dep\n\n"
+        "def broken(x: int) -> int:\n"
+        "    return 'not-an-int'\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "add vendored module with lint and type errors")
+
+    policy = _GUARDRAILS.load_policy(_POLICY_PATH)
+    result = _GUARDRAILS.run_checks(
+        repo, policy, base=base_sha, head="HEAD", skip_tools=False
+    )
+
+    assert not result.failed
+    assert result.ruff_violations == []
+    assert result.mypy_violations == []
+
+
+@_REQUIRES_MYPY
+def test_mypy_uses_explicit_package_bases_for_non_package_dirs(tmp_path: Path) -> None:
+    repo = _init_repo(
+        tmp_path,
+        {
+            "scripts/helper.py": "def one() -> int:\n    return 1\n",
+            "tools/helper.py": "def two() -> int:\n    return 2\n",
+        },
+    )
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    (repo / "scripts/helper.py").write_text(
+        "def one() -> int:\n    return 1\n\ndef three() -> int:\n    return 3\n",
+        encoding="utf-8",
+    )
+    (repo / "tools/helper.py").write_text(
+        "def two() -> int:\n    return 2\n\ndef four() -> int:\n    return 4\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "touch duplicate-named scripts in non-package dirs")
+
+    policy = _GUARDRAILS.load_policy(_POLICY_PATH)
+    result = _GUARDRAILS.run_checks(
+        repo, policy, base=base_sha, head="HEAD", skip_tools=False
+    )
+
+    assert not result.failed
+    assert result.mypy_violations == []
+
+
+def test_markdown_summary_marks_skipped_tools(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path, {"README.md": "hello\n"})
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    (repo / "README.md").write_text("hello world\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "update readme")
+
+    policy = _GUARDRAILS.load_policy(_POLICY_PATH)
+    skipped_result = _GUARDRAILS.run_checks(
+        repo, policy, base=base_sha, head="HEAD", skip_tools=True
+    )
+    skipped_summary = _GUARDRAILS.format_markdown_summary(skipped_result)
+    assert "| Diff-scoped `ruff` | SKIPPED | - |" in skipped_summary
+    assert "| Diff-scoped `mypy` | SKIPPED | - |" in skipped_summary
+
+    ran_result = _GUARDRAILS.CheckResult(tools_skipped=False)
+    ran_summary = _GUARDRAILS.format_markdown_summary(ran_result)
+    assert "| Diff-scoped `ruff` | PASS | 0 |" in ran_summary
+    assert "| Diff-scoped `mypy` | PASS | 0 |" in ran_summary
+
+
 def test_denylist_blocks_reintroduced_cf7d927d_file(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path, {"README.md": "hello\n"})
     base_sha = _git(repo, "rev-parse", "HEAD")
