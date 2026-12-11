@@ -464,6 +464,11 @@ final class OMLXClient: ObservableObject {
         ))
     }
 
+    @discardableResult
+    func setupKeylessLocal() async throws -> SimpleStatusResponse {
+        try await postEmpty(AdminAPI.setupKeylessLocal)
+    }
+
     func revealApiKey() async throws -> String {
         let response: RevealApiKeyResponse = try await postEmpty(AdminAPI.revealApiKey)
         return response.apiKey

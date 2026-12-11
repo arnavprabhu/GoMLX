@@ -140,6 +140,7 @@ final class WelcomeViewModel: ObservableObject {
     @Published var modelDir: String
     @Published var portText: String
     @Published var apiKey: String = ""
+    @Published var keylessLocalMode: Bool = false
     @Published var lastError: String?
     @Published var apiKeyWarning: String?
     @Published var startupFailed: Bool = false
@@ -165,10 +166,20 @@ final class WelcomeViewModel: ObservableObject {
         self.apiKey = existingKey.isEmpty ? APIKeyGenerator.random() : existingKey
     }
 
+    /// Non-empty API key configured for this server, or `nil` in keyless mode.
+    var configuredApiKey: String? {
+        guard !keylessLocalMode else { return nil }
+        let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
     /// Single-page validation gate — runs Storage + API-key checks in
     /// sequence and surfaces the first failure into `lastError`.
     func validateSetup() -> Bool {
-        validateStorage() && validateApiKey()
+        if keylessLocalMode {
+            return validateStorage()
+        }
+        return validateStorage() && validateApiKey()
     }
 
     func beginSetup() {
@@ -304,7 +315,7 @@ final class WelcomeViewModel: ObservableObject {
         // hf_endpoint is set later from Downloads → "HF Mirror" — we don't
         // touch the existing value here so a returning user's mirror choice
         // survives a re-entry into the wizard.
-        config.apiKey = trimmedKey
+        config.apiKey = keylessLocalMode ? nil : trimmedKey
 
         // Ensure the base directory exists before spawning the server. The
         // Python child creates `<base>/settings.json` on first start; if the
@@ -408,11 +419,20 @@ final class WelcomeViewModel: ObservableObject {
             return false
         }
 
-        let apiKeyConfigured = await setupServerApiKey(client: services.client, key: trimmedKey)
-        if !apiKeyConfigured {
-            apiKeyWarning = String(localized: "welcome.warning.api_key_setup_failed",
-                                   defaultValue: "The server started, but applying the API key failed. You can verify or update it in Security settings.",
-                                   comment: "Warning shown on the Welcome completion step when setup-api-key failed")
+        if keylessLocalMode {
+            let keylessConfigured = await setupServerKeylessLocal(client: services.client)
+            if !keylessConfigured {
+                apiKeyWarning = String(localized: "welcome.warning.keyless_setup_failed",
+                                       defaultValue: "The server started, but enabling localhost keyless access failed. You can enable it in Security settings.",
+                                       comment: "Warning shown on the Welcome completion step when setup-keyless-local failed")
+            }
+        } else {
+            let apiKeyConfigured = await setupServerApiKey(client: services.client, key: trimmedKey)
+            if !apiKeyConfigured {
+                apiKeyWarning = String(localized: "welcome.warning.api_key_setup_failed",
+                                       defaultValue: "The server started, but applying the API key failed. You can verify or update it in Security settings.",
+                                       comment: "Warning shown on the Welcome completion step when setup-api-key failed")
+            }
         }
 
         startCompleted = true
@@ -454,6 +474,15 @@ final class WelcomeViewModel: ObservableObject {
         // explicit login round-trip here.
         do {
             _ = try await client.setupApiKey(key, confirm: key)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private func setupServerKeylessLocal(client: OMLXClient) async -> Bool {
+        do {
+            _ = try await client.setupKeylessLocal()
             return true
         } catch {
             return false
@@ -593,10 +622,15 @@ private struct WelcomeIntroBody: View {
 private struct WelcomeSetupBody: View {
     @ObservedObject var vm: WelcomeViewModel
     @State private var keyVisible: Bool = false
+    @State private var keyCopied: Bool = false
+
+    private var trimmedKey: String {
+        vm.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 
     var body: some View {
-        VStack(spacing: 22) {
-            WelcomeIcon(size: 70)
+        VStack(spacing: 16) {
+            WelcomeIcon(size: 58)
 
             VStack(spacing: 6) {
                 Text(String(localized: "welcome.setup.title",
@@ -605,7 +639,7 @@ private struct WelcomeSetupBody: View {
                     .font(.omlxDisplay(24, weight: .semibold))
                     .foregroundStyle(WelcomeStyle.text)
                 Text(String(localized: "welcome.intro",
-                            defaultValue: "Choose where models live, pick a port, and create the API key you'll use from apps and the web dashboard.",
+                            defaultValue: "Choose where models live, pick a port, and configure authentication for apps and the web dashboard.",
                             comment: "Intro paragraph at the top of the Welcome wizard's setup body"))
                     .font(.omlxText(DesignTokens.FontSize.body))
                     .foregroundStyle(WelcomeStyle.muted)
@@ -614,7 +648,7 @@ private struct WelcomeSetupBody: View {
                     .frame(maxWidth: 480)
             }
 
-            VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 14) {
                 WelcomeNotice(
                     icon: "memorychip.fill",
                     title: String(localized: "welcome.setup.local.title",
@@ -675,47 +709,84 @@ private struct WelcomeSetupBody: View {
                     WelcomeDivider()
 
                     SettingRow(
-                        icon: "key",
-                        title: String(localized: "welcome.api_key.label",
-                                  defaultValue: "API Key",
-                                  comment: "Row label for the primary API key field in Welcome wizard"),
-                        subtitle: String(localized: "welcome.api_key.sub",
-                                         defaultValue: "This key is also your Web Dashboard login password.",
-                                         comment: "Sublabel explaining API key usage")
+                        icon: "lock.open",
+                        title: String(localized: "welcome.keyless.label",
+                                      defaultValue: "Continue without API key (localhost only)",
+                                      comment: "Toggle label allowing keyless localhost-only setup in Welcome wizard"),
+                        subtitle: String(localized: "welcome.keyless.sub",
+                                         defaultValue: "Allow keyless local requests on 127.0.0.1. An API key is still required for LAN access.",
+                                         comment: "Sublabel explaining localhost-only keyless mode")
                     ) {
-                        HStack(spacing: 4) {
-                            TextInput("welcome.api_key.placeholder", text: $vm.apiKey, placeholder: "sk-omlx-…", isSecure: !keyVisible, mono: true, width: 170)
-                            Button {
-                                keyVisible.toggle()
-                            } label: {
-                                Image(systemName: keyVisible ? "eye.slash" : "eye")
-                                    .font(.system(size: 13, weight: .semibold))
-                            }
-                            .buttonStyle(.omlx(.plain, size: .small))
+                        Toggle("", isOn: $vm.keylessLocalMode)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
                             .disabled(vm.isStarting)
-                            .help(keyVisible
-                                  ? String(localized: "welcome.api_key.hide",
-                                           defaultValue: "Hide key",
-                                           comment: "Tooltip on the eye-slash button that masks the API key field")
-                                  : String(localized: "welcome.api_key.show",
-                                           defaultValue: "Show key",
-                                           comment: "Tooltip on the eye button that unmasks the API key field"))
+                    }
 
-                            Button {
-                                vm.apiKey = APIKeyGenerator.random()
-                                keyVisible = true
-                            } label: {
-                                Label(String(localized: "welcome.api_key.generate_button",
-                                             defaultValue: "Generate",
-                                             comment: "Button label to generate a new random API key in the Welcome wizard"),
-                                      systemImage: "arrow.triangle.2.circlepath")
-                                    .labelStyle(.titleAndIcon)
+                    if !vm.keylessLocalMode {
+                        WelcomeDivider()
+
+                        SettingRow(
+                            icon: "key",
+                            title: String(localized: "welcome.api_key.label",
+                                      defaultValue: "API Key",
+                                      comment: "Row label for the primary API key field in Welcome wizard"),
+                            subtitle: String(localized: "welcome.api_key.sub",
+                                             defaultValue: "This key is also your Web Dashboard login password.",
+                                             comment: "Sublabel explaining API key usage")
+                        ) {
+                            HStack(spacing: 4) {
+                                TextInput("welcome.api_key.placeholder", text: $vm.apiKey, placeholder: "sk-omlx-…", isSecure: !keyVisible, mono: true, width: 146)
+                                Button {
+                                    keyVisible.toggle()
+                                } label: {
+                                    Image(systemName: keyVisible ? "eye.slash" : "eye")
+                                        .font(.system(size: 13, weight: .semibold))
+                                }
+                                .buttonStyle(.omlx(.plain, size: .small))
+                                .disabled(vm.isStarting)
+                                .help(keyVisible
+                                      ? String(localized: "welcome.api_key.hide",
+                                               defaultValue: "Hide key",
+                                               comment: "Tooltip on the eye-slash button that masks the API key field")
+                                      : String(localized: "welcome.api_key.show",
+                                               defaultValue: "Show key",
+                                               comment: "Tooltip on the eye button that unmasks the API key field"))
+
+                                Button {
+                                    copyApiKey()
+                                } label: {
+                                    Image(systemName: keyCopied ? "checkmark" : "document.on.document")
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundStyle(keyCopied ? Color(nsColor: .systemGreen) : WelcomeStyle.muted)
+                                }
+                                .buttonStyle(.omlx(.plain, size: .small))
+                                .disabled(vm.isStarting || trimmedKey.isEmpty)
+                                .help(keyCopied
+                                      ? String(localized: "welcome.api_key.copied",
+                                               defaultValue: "Copied!",
+                                               comment: "Tooltip shown after copying the API key")
+                                      : String(localized: "welcome.api_key.copy",
+                                               defaultValue: "Copy to clipboard",
+                                               comment: "Tooltip on the API key copy button in Welcome wizard"))
+
+                                Button {
+                                    vm.apiKey = APIKeyGenerator.random()
+                                    keyVisible = true
+                                    keyCopied = false
+                                } label: {
+                                    Label(String(localized: "welcome.api_key.generate_button",
+                                                 defaultValue: "Generate",
+                                                 comment: "Button label to generate a new random API key in the Welcome wizard"),
+                                          systemImage: "arrow.triangle.2.circlepath")
+                                        .labelStyle(.titleAndIcon)
+                                }
+                                .buttonStyle(.omlx(.normal, size: .small))
+                                .disabled(vm.isStarting)
+                                .help(String(localized: "security.api_key.generate",
+                                             defaultValue: "Generate a random key",
+                                             comment: "Tooltip on the API key regenerate button"))
                             }
-                            .buttonStyle(.omlx(.normal, size: .small))
-                            .disabled(vm.isStarting)
-                            .help(String(localized: "security.api_key.generate",
-                                         defaultValue: "Generate a random key",
-                                         comment: "Tooltip on the API key regenerate button"))
                         }
                     }
                 }
@@ -736,22 +807,36 @@ private struct WelcomeSetupBody: View {
             .frame(width: 560)
         }
         .padding(.horizontal, 48)
-        .padding(.top, 18)
+        .padding(.top, 14)
         .padding(.bottom, 6)
         .disabled(vm.isStarting)
+    }
+
+    private func copyApiKey() {
+        let value = trimmedKey
+        guard !value.isEmpty else { return }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(value, forType: .string)
+        keyCopied = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            keyCopied = false
+        }
     }
 }
 
 private struct WelcomeCompleteBody: View {
     @ObservedObject var vm: WelcomeViewModel
+    @State private var keyVisible: Bool = false
+    @State private var keyCopied: Bool = false
 
     var body: some View {
-        VStack(spacing: 24) {
-            Spacer(minLength: 34)
-            WelcomeIcon(size: 84)
+        VStack(spacing: 20) {
+            Spacer(minLength: 24)
+            WelcomeIcon(size: 76)
 
             Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: 42, weight: .semibold))
+                .font(.system(size: 40, weight: .semibold))
                 .foregroundStyle(WelcomeStyle.accent)
                 .accessibilityHidden(true)
 
@@ -769,6 +854,59 @@ private struct WelcomeCompleteBody: View {
                     .multilineTextAlignment(.center)
                     .lineSpacing(3)
                     .frame(maxWidth: 500)
+                if let configuredKey = vm.configuredApiKey {
+                    HStack(spacing: 10) {
+                        Image(systemName: "key")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(WelcomeStyle.muted)
+                        Text(keyVisible ? configuredKey : String(repeating: "•", count: min(max(configuredKey.count, 12), 20)))
+                            .font(.omlxMono(DesignTokens.FontSize.subheadline))
+                            .foregroundStyle(WelcomeStyle.text)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .textSelection(.enabled)
+                        Spacer(minLength: 8)
+                        Button {
+                            keyVisible.toggle()
+                        } label: {
+                            Image(systemName: keyVisible ? "eye.slash" : "eye")
+                                .font(.system(size: 13, weight: .semibold))
+                        }
+                        .buttonStyle(.omlx(.plain, size: .small))
+                        .help(keyVisible
+                              ? String(localized: "welcome.api_key.hide",
+                                       defaultValue: "Hide key",
+                                       comment: "Tooltip on the eye-slash button that masks the API key field")
+                              : String(localized: "welcome.api_key.show",
+                                       defaultValue: "Show key",
+                                       comment: "Tooltip on the eye button that unmasks the API key field"))
+
+                        Button {
+                            copyKey(configuredKey)
+                        } label: {
+                            Label(keyCopied
+                                  ? String(localized: "welcome.api_key.copied",
+                                           defaultValue: "Copied!",
+                                           comment: "Button label shown after copying the API key")
+                                  : String(localized: "welcome.api_key.copy_button",
+                                           defaultValue: "Copy",
+                                           comment: "Button label to copy the API key on the Welcome completion page"),
+                                  systemImage: keyCopied ? "checkmark" : "document.on.document")
+                                .labelStyle(.titleAndIcon)
+                        }
+                        .buttonStyle(.omlx(.normal, size: .small))
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .frame(width: 460)
+                    .background(WelcomeStyle.panel)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(WelcomeStyle.panelBorder.opacity(0.45), lineWidth: 0.5)
+                    )
+                    .padding(.top, 4)
+                }
                 if let warning = vm.apiKeyWarning {
                     ErrorBanner(
                         message: warning,
@@ -777,18 +915,32 @@ private struct WelcomeCompleteBody: View {
                     .frame(maxWidth: 520)
                     .padding(.top, 6)
                 } else {
-                    Text(String(localized: "welcome.complete.status",
-                                defaultValue: "Server started. Ready to use.",
-                                comment: "Short success status on the Welcome completion page"))
+                    Text(vm.keylessLocalMode
+                         ? String(localized: "welcome.complete.status_keyless",
+                                  defaultValue: "Running on localhost without an API key.",
+                                  comment: "Short success status on the Welcome completion page when keyless localhost mode is enabled")
+                         : String(localized: "welcome.complete.status",
+                                  defaultValue: "Server started. Ready to use.",
+                                  comment: "Short success status on the Welcome completion page"))
                         .font(.omlxText(DesignTokens.FontSize.callout, weight: .medium))
                         .foregroundStyle(WelcomeStyle.faint)
                         .padding(.top, 4)
                 }
             }
-            Spacer(minLength: 40)
+            Spacer(minLength: 28)
         }
         .frame(maxWidth: .infinity)
         .padding(.horizontal, 54)
+    }
+
+    private func copyKey(_ value: String) {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(value, forType: .string)
+        keyCopied = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            keyCopied = false
+        }
     }
 }
 

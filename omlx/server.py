@@ -894,6 +894,7 @@ from .admin.auth import (
     verify_any_api_key,
 )
 from .admin.routes import (
+    can_setup_keyless_local,
     configured_api_key,
     configured_custom_theme,
     configured_ui_language,
@@ -941,6 +942,7 @@ else:
             main_api_key=configured_api_key,
             custom_theme=configured_custom_theme,
             accepts_keyless_api=_accepts_requests_without_key,
+            can_setup_keyless_local=can_setup_keyless_local,
             product_name=PRODUCT_NAME,
             repo_url=REPO_URL,
             homebrew_install_command=HOMEBREW_INSTALL_COMMAND,

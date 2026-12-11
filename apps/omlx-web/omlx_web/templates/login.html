@@ -27,6 +27,8 @@
     [data-theme="dark"] button.hover\:bg-neutral-800:hover { background-color: var(--btn-primary-hover) !important; }
     [data-theme="dark"] button.bg-neutral-900 span { color: var(--btn-primary-text) !important; }
     [data-theme="dark"] button.bg-neutral-900 svg { color: var(--btn-primary-text) !important; }
+    [data-theme="dark"] button.bg-white { background-color: var(--bg-secondary) !important; color: var(--text-primary) !important; border-color: var(--border-faint) !important; }
+    [data-theme="dark"] button.bg-white:hover { background-color: var(--bg-tertiary) !important; }
     [data-theme="dark"] .shadow-xl { box-shadow: 0 20px 25px -5px rgb(var(--palette-black) / 0.4) !important; }
     [data-theme="dark"] ::selection { background-color: rgb(var(--palette-zinc-700)); color: rgb(var(--palette-night-50)); }
     [data-theme="dark"] input[type="checkbox"] { background-color: var(--bg-secondary) !important; border-color: var(--border-faint) !important; }
@@ -40,7 +42,7 @@
     <div class="absolute inset-0 bg-grain pointer-events-none z-0"></div>
     <div class="absolute top-1/4 left-1/2 -translate-x-1/2 w-[600px] h-[300px] bg-gradient-to-b from-neutral-100 to-transparent rounded-full blur-3xl -z-10 opacity-50"></div>
 
-    <main id="main-content" tabindex="-1" class="w-full max-w-sm relative z-10 focus:outline-none">
+    <main id="main-content" tabindex="-1" class="w-full max-w-md relative z-10 focus:outline-none">
         <!-- Logo and Title -->
         <div class="text-center mb-10 animate-fade-in-up">
             <div class="flex flex-col items-center justify-center mb-3">
@@ -76,7 +78,7 @@
                                 x-model="apiKey"
                                 x-init="$el.focus()"
                                 placeholder="{{ t('login.setup.placeholder_new') }}"
-                                class="flex-1 px-4 py-3 border border-neutral-200 rounded-lg text-sm
+                                class="flex-1 min-w-0 px-4 py-3 border border-neutral-200 rounded-lg text-sm
                                        placeholder-neutral-400 focus:ring-2 focus:ring-neutral-900
                                        focus:border-transparent transition-all duration-200"
                                 :disabled="loading"
@@ -96,6 +98,31 @@
                                     <svg aria-hidden="true" focusable="false" class="w-4 h-4" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49"/><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242"/><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143"/><path d="m2 2 20 20"/></svg>
                                 </template>
                             </button>
+                            <div class="relative shrink-0">
+                                <button type="button" id="setup_copy_api_key" @click="copySetupKey()"
+                                        class="px-2.5 py-3 text-neutral-400 bg-neutral-50
+                                               border border-neutral-200 rounded-lg hover:bg-neutral-100
+                                               hover:text-neutral-600 transition-colors
+                                               disabled:opacity-50 disabled:cursor-not-allowed"
+                                        :disabled="loading || !apiKey"
+                                        :title="copied ? '{{ t('login.setup.copied') }}' : '{{ t('login.setup.copy_tooltip') }}'"
+                                        :aria-label="copied ? '{{ t('login.setup.copied') }}' : '{{ t('login.setup.copy_tooltip') }}'">
+                                    <template x-if="!copied">
+                                        <svg aria-hidden="true" focusable="false" class="w-4 h-4" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
+                                    </template>
+                                    <template x-if="copied">
+                                        <svg aria-hidden="true" focusable="false" class="w-4 h-4 text-neutral-900" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>
+                                    </template>
+                                </button>
+                                <span
+                                    x-show="copied"
+                                    x-cloak
+                                    x-transition.opacity
+                                    role="status"
+                                    aria-live="polite"
+                                    class="pointer-events-none absolute -top-8 left-1/2 -translate-x-1/2 px-2 py-0.5 rounded bg-neutral-900 text-white text-xs font-medium whitespace-nowrap"
+                                >{{ t('login.setup.copied') }}</span>
+                            </div>
                             <button type="button" @click="generateRandomKey()"
                                     class="px-2.5 py-3 text-neutral-400 bg-neutral-50
                                            border border-neutral-200 rounded-lg hover:bg-neutral-100
@@ -138,8 +165,8 @@
                                disabled:opacity-50 disabled:cursor-not-allowed disabled:transform-none"
                         :disabled="loading"
                     >
-                        <span x-show="!loading">{{ t('login.setup.button_set') }}</span>
-                        <span x-show="loading" class="flex items-center justify-center">
+                        <span x-show="!setupLoading">{{ t('login.setup.button_set') }}</span>
+                        <span x-show="setupLoading" x-cloak class="flex items-center justify-center">
                             <svg aria-hidden="true" focusable="false" class="animate-spin -ml-1 mr-2 h-4 w-4 text-white" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
                                 <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
                                 <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
@@ -148,6 +175,38 @@
                         </span>
                     </button>
                 </form>
+
+                {% if can_setup_keyless_local %}
+                <div class="relative flex items-center my-5">
+                    <div class="flex-grow border-t border-neutral-200"></div>
+                    <span class="px-3 text-xs text-neutral-400">{{ t('login.setup.or') }}</span>
+                    <div class="flex-grow border-t border-neutral-200"></div>
+                </div>
+
+                <button
+                    type="button"
+                    id="setup_keyless_local"
+                    @click="setupKeylessLocal()"
+                    class="w-full py-3 px-6 bg-white text-neutral-700 text-sm font-semibold
+                           border border-neutral-200 rounded-full hover:bg-neutral-50
+                           transition-all duration-200
+                           disabled:opacity-50 disabled:cursor-not-allowed"
+                    :disabled="loading"
+                >
+                    <span x-show="!keylessLoading">{{ t('login.setup.button_continue_keyless') }}</span>
+                    <span x-show="keylessLoading" x-cloak class="flex items-center justify-center">
+                        <svg aria-hidden="true" focusable="false" class="animate-spin -ml-1 mr-2 h-4 w-4 text-neutral-700" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+                            <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                            <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                        </svg>
+                        {{ t('login.setup.button_setting_up') }}
+                    </span>
+                </button>
+
+                <p class="text-xs text-neutral-400 text-center mt-4">
+                    {{ t('login.setup.keyless_lan_note') }}
+                </p>
+                {% endif %}
             </div>
         </template>
 
@@ -234,7 +293,11 @@
             remember: false,
             error: '',
             loading: false,
+            setupLoading: false,
+            keylessLoading: false,
             showSetupKey: false,
+            copied: false,
+            copyTimer: null,
 
             generateRandomKey() {
                 const chars = 'abcdefghijklmnopqrstuvwxyz0123456789';
@@ -244,6 +307,43 @@
                 this.apiKey = key;
                 this.apiKeyConfirm = key;
                 this.showSetupKey = true;
+            },
+
+            _copyFallback(text) {
+                const el = document.createElement('textarea');
+                el.value = text;
+                el.setAttribute('readonly', '');
+                el.style.position = 'fixed';
+                el.style.opacity = '0';
+                document.body.appendChild(el);
+                el.select();
+                document.execCommand('copy');
+                document.body.removeChild(el);
+            },
+
+            async copySetupKey() {
+                if (!this.apiKey) return;
+                const markCopied = () => {
+                    this.copied = true;
+                    if (typeof window.omlxAnnounce === 'function') {
+                        window.omlxAnnounce(window.t('login.setup.copied'), 'polite');
+                    }
+                    if (this.copyTimer) clearTimeout(this.copyTimer);
+                    this.copyTimer = setTimeout(() => {
+                        this.copied = false;
+                    }, 1500);
+                };
+                if (navigator.clipboard && window.isSecureContext) {
+                    try {
+                        await navigator.clipboard.writeText(this.apiKey);
+                        markCopied();
+                        return;
+                    } catch (_) {
+                        // Fall back to execCommand when Clipboard API rejects.
+                    }
+                }
+                this._copyFallback(this.apiKey);
+                markCopied();
             },
 
             async login() {
@@ -294,6 +394,7 @@
                 }
 
                 this.loading = true;
+                this.setupLoading = true;
 
                 try {
                     const response = await fetch('/admin/api/setup-api-key', {
@@ -319,7 +420,34 @@
                     console.error('Setup error:', err);
                 } finally {
                     this.loading = false;
+                    this.setupLoading = false;
                     if (this.error) this.$nextTick(() => document.getElementById('setup_api_key').focus());
+                }
+            },
+
+            async setupKeylessLocal() {
+                this.error = '';
+                this.loading = true;
+                this.keylessLoading = true;
+
+                try {
+                    const response = await fetch('/admin/api/setup-keyless-local', {
+                        method: 'POST',
+                    });
+
+                    const data = await response.json();
+
+                    if (response.ok && data.success) {
+                        window.location.href = '/admin/dashboard';
+                    } else {
+                        this.error = data.detail || data.message || window.t('login.error.setup_failed');
+                    }
+                } catch (err) {
+                    this.error = window.t('login.error.connect_failed');
+                    console.error('Keyless setup error:', err);
+                } finally {
+                    this.loading = false;
+                    this.keylessLoading = false;
                 }
             }
         }
