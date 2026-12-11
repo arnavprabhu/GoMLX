@@ -3,9 +3,9 @@
                 <div class="animate-fade-in-up">
                     <!-- Header -->
                     <div class="mb-8">
-                        <p class="text-xs font-bold uppercase tracking-widest text-neutral-400 mb-2">{{ t('logs.section_label') }}</p>
-                        <h2 class="text-2xl font-bold tracking-tight text-neutral-900">{{ t('logs.heading') }}</h2>
-                        <p class="text-sm text-neutral-500 mt-2">{{ t('logs.description') }}</p>
+                        <p class="text-xs font-bold uppercase tracking-widest text-neutral-400 mb-2">{{ t_html('logs.section_label') }}</p>
+                        <h2 class="text-2xl font-bold tracking-tight text-neutral-900">{{ t_html('logs.heading') }}</h2>
+                        <p class="text-sm text-neutral-500 mt-2">{{ t_html('logs.description') }}</p>
                     </div>
 
                     <!-- Controls -->
@@ -13,36 +13,36 @@
                         <div class="flex items-center justify-between px-6 py-4 bg-neutral-100 border-b border-neutral-200">
                             <div class="flex items-center gap-3">
                                 <i data-lucide="terminal" class="w-4 h-4 text-neutral-500"></i>
-                                <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('logs.viewer_label') }}</span>
+                                <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t_html('logs.viewer_label') }}</span>
                             </div>
 
                             <!-- Auto-refresh indicator -->
                             <div x-show="logAutoRefresh" class="flex items-center gap-2 text-sm text-green-700">
                                 <span class="w-2 h-2 bg-green-500 rounded-full animate-pulse"></span>
-                                {{ t('logs.auto_refresh') }}
+                                {{ t_html('logs.auto_refresh') }}
                             </div>
                         </div>
 
                         <div class="flex flex-wrap items-center gap-4 px-4 sm:px-6 py-4">
                             <!-- Lines input -->
                             <div class="flex items-center gap-2">
-                                <label for="logs-lines-input" class="text-sm text-neutral-600">{{ t('logs.lines_label') }}</label>
+                                <label for="logs-lines-input" class="text-sm text-neutral-600">{{ t_html('logs.lines_label') }}</label>
                                 <input id="logs-lines-input" type="number" x-model.number="logLines" min="10" max="10000" step="100"
                                        class="w-24 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent">
                             </div>
 
                             <!-- Refresh interval input -->
                             <div class="flex items-center gap-2">
-                                <label for="logs-refresh-interval" class="text-sm text-neutral-600">{{ t('logs.refresh_label') }}</label>
+                                <label for="logs-refresh-interval" class="text-sm text-neutral-600">{{ t_html('logs.refresh_label') }}</label>
                                 <input id="logs-refresh-interval" type="number" x-model.number="logRefreshInterval" min="0" max="300" step="1"
                                        @change="restartLogRefresh()"
                                        class="w-20 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent">
-                                <span class="text-sm text-neutral-400">{{ t('logs.refresh_unit') }}</span>
+                                <span class="text-sm text-neutral-400">{{ t_html('logs.refresh_unit') }}</span>
                             </div>
 
                             <!-- Log file selector -->
                             <div class="flex items-center gap-2">
-                                <label for="logs-file-select" class="text-sm text-neutral-600">{{ t('logs.file_label') }}</label>
+                                <label for="logs-file-select" class="text-sm text-neutral-600">{{ t_html('logs.file_label') }}</label>
                                 <select id="logs-file-select" x-model="logFile" @change="changeLogFile()"
                                         class="px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent bg-white">
                                     <template x-for="f in logAvailableFiles" :key="f">
@@ -55,20 +55,20 @@
                             <button @click="loadLogs()"
                                     :disabled="logLoading"
                                     class="px-4 py-2 bg-neutral-900 text-white text-sm font-medium rounded-full hover:bg-neutral-800 transition-all disabled:opacity-50">
-                                <span x-show="!logLoading">{{ t('logs.refresh_button') }}</span>
-                                <span x-show="logLoading">{{ t('logs.loading') }}</span>
+                                <span x-show="!logLoading">{{ t_html('logs.refresh_button') }}</span>
+                                <span x-show="logLoading">{{ t_html('logs.loading') }}</span>
                             </button>
 
                             <!-- Auto-scroll toggle -->
                             <div class="flex items-center gap-2">
                                 {{ ui.switch('logAutoScroll', 'logAutoScroll = !logAutoScroll', extra_cls='flex-shrink-0', id_attr='logs-auto-scroll', aria_labelledby='logs-auto-scroll-label') }}
-                                <label id="logs-auto-scroll-label" for="logs-auto-scroll" class="text-sm text-neutral-600">{{ t('logs.auto_scroll') }}</label>
+                                <label id="logs-auto-scroll-label" for="logs-auto-scroll" class="text-sm text-neutral-600">{{ t_html('logs.auto_scroll') }}</label>
                             </div>
 
                             <!-- Level filter -->
                             <div class="flex items-center gap-2">
                                 <div class="flex items-center gap-1.5">
-                                    <span class="text-sm text-neutral-600">{{ t('logs.level_label') }}</span>
+                                    <span class="text-sm text-neutral-600">{{ t_html('logs.level_label') }}</span>
                                     <span class="text-neutral-400 cursor-help" :title="window.t('logs.level_tooltip')">
                                         <svg aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg" class="w-3.5 h-3.5 inline" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                                             <circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/>
@@ -87,7 +87,7 @@
                             <span class="text-xs text-neutral-500" x-text="window.t('logs.showing_lines').replace('{lines}', Math.min(logLines, logTotalLines)).replace('{total}', logTotalLines)"></span>
                             <div class="flex items-center gap-3">
                                 <span class="text-xs text-neutral-500" x-text="logFile"></span>
-                                {{ ui.segmented([('table', t('logs.view.table')), ('raw', t('logs.view.raw'))],
+                                {{ ui.segmented([('table', t_html('logs.view.table')), ('raw', t_html('logs.view.raw'))],
                                                 'logView', "setLogView('{value}')", aria_label=t('logs.view.label')) }}
                             </div>
                         </div>
@@ -107,7 +107,7 @@
                         <div x-show="logView === 'table'">
                             <div class="log-detail" x-show="logSelectedRow" x-cloak>
                                 <div class="log-detail__head">
-                                    <span class="font-semibold uppercase tracking-wider">{{ t('logs.detail.title') }}</span>
+                                    <span class="font-semibold uppercase tracking-wider">{{ t_html('logs.detail.title') }}</span>
                                     <span class="log-time" x-text="logSelectedRow ? logSelectedRow.time : ''"></span>
                                     <span class="badge log-level" :class="logSelectedRow ? logLevelTone(logSelectedRow.level) : ''"
                                           x-text="logSelectedRow && logSelectedRow.level ? logSelectedRow.level : '-'"></span>
@@ -115,7 +115,7 @@
                                     <span class="flex-grow"></span>
                                     <button type="button" @click="selectLogRow(null)"
                                             class="px-3 py-1 text-xs font-medium rounded-full text-neutral-600 hover:text-neutral-900 hover:bg-neutral-200 transition-colors">
-                                        {{ t('logs.detail.close') }}
+                                        {{ t_html('logs.detail.close') }}
                                     </button>
                                 </div>
                                 <pre class="log-detail__body" x-text="logSelectedRow ? logSelectedRow.message : ''"></pre>
@@ -132,10 +132,10 @@
                             </div>
 
                             <div class="log-head log-grid" aria-hidden="true">
-                                <span>{{ t('logs.col.time') }}</span>
-                                <span>{{ t('logs.col.level') }}</span>
-                                <span class="log-grid__module">{{ t('logs.col.module') }}</span>
-                                <span>{{ t('logs.col.message') }}</span>
+                                <span>{{ t_html('logs.col.time') }}</span>
+                                <span>{{ t_html('logs.col.level') }}</span>
+                                <span class="log-grid__module">{{ t_html('logs.col.module') }}</span>
+                                <span>{{ t_html('logs.col.message') }}</span>
                             </div>
                             <div class="log-viewport h-[400px] sm:h-[600px]" x-ref="logViewport"
                                  @scroll="onLogScroll($event)" @resize.window="measureLogViewport()">

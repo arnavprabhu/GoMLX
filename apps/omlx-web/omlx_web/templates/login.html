@@ -54,8 +54,8 @@
         <template x-if="!apiKeyConfigured">
             <div class="bg-white rounded-2xl shadow-xl border border-neutral-200 p-8 card-hover animate-fade-in-up" style="animation-delay: 0.1s;">
                 <div class="mb-6 text-center">
-                    <h2 class="text-lg font-bold text-neutral-900 mb-1">{{ t('login.setup.heading') }}</h2>
-                    <p class="text-xs text-neutral-500">{{ t('login.setup.description') }}</p>
+                    <h2 class="text-lg font-bold text-neutral-900 mb-1">{{ t_html('login.setup.heading') }}</h2>
+                    <p class="text-xs text-neutral-500">{{ t_html('login.setup.description') }}</p>
                 </div>
 
                 <form @submit.prevent="setup">
@@ -67,7 +67,7 @@
                     <!-- API Key Input -->
                     <div class="mb-4">
                         <label for="setup_api_key" class="block text-xs font-bold uppercase tracking-wider text-neutral-500 mb-3">
-                            {{ t('login.setup.label_api_key') }}
+                            {{ t_html('login.setup.label_api_key') }}
                         </label>
                         <div class="flex gap-1.5">
                             <input
@@ -111,7 +111,7 @@
                     <!-- Confirm API Key Input -->
                     <div class="mb-2">
                         <label for="setup_api_key_confirm" class="block text-xs font-bold uppercase tracking-wider text-neutral-500 mb-3">
-                            {{ t('login.setup.label_confirm') }}
+                            {{ t_html('login.setup.label_confirm') }}
                         </label>
                         <input
                             :type="showSetupKey ? 'text' : 'password'"
@@ -127,7 +127,7 @@
                     </div>
 
                     <!-- Validation Hints -->
-                    <p class="text-xs text-neutral-400 mb-6">{{ t('login.setup.validation_hint') }}</p>
+                    <p class="text-xs text-neutral-400 mb-6">{{ t_html('login.setup.validation_hint') }}</p>
 
                     <!-- Submit Button -->
                     <button
@@ -138,13 +138,13 @@
                                disabled:opacity-50 disabled:cursor-not-allowed disabled:transform-none"
                         :disabled="loading"
                     >
-                        <span x-show="!loading">{{ t('login.setup.button_set') }}</span>
+                        <span x-show="!loading">{{ t_html('login.setup.button_set') }}</span>
                         <span x-show="loading" class="flex items-center justify-center">
                             <svg aria-hidden="true" focusable="false" class="animate-spin -ml-1 mr-2 h-4 w-4 text-white" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
                                 <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
                                 <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
                             </svg>
-                            {{ t('login.setup.button_setting_up') }}
+                            {{ t_html('login.setup.button_setting_up') }}
                         </span>
                     </button>
                 </form>
@@ -163,7 +163,7 @@
                     <!-- API Key Input -->
                     <div class="mb-6">
                         <label for="api_key" class="block text-xs font-bold uppercase tracking-wider text-neutral-500 mb-3">
-                            {{ t('login.login.label_api_key') }}
+                            {{ t_html('login.login.label_api_key') }}
                         </label>
                         <input
                             type="password"
@@ -190,7 +190,7 @@
                             :disabled="loading"
                         >
                         <label for="remember" class="text-xs text-neutral-500 cursor-pointer select-none">
-                            {{ t('login.login.remember') }}
+                            {{ t_html('login.login.remember') }}
                         </label>
                     </div>
 
@@ -203,13 +203,13 @@
                                disabled:opacity-50 disabled:cursor-not-allowed disabled:transform-none"
                         :disabled="loading"
                     >
-                        <span x-show="!loading">{{ t('login.login.button_sign_in') }}</span>
+                        <span x-show="!loading">{{ t_html('login.login.button_sign_in') }}</span>
                         <span x-show="loading" class="flex items-center justify-center">
                             <svg aria-hidden="true" focusable="false" class="animate-spin -ml-1 mr-2 h-4 w-4 text-white" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
                                 <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
                                 <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
                             </svg>
-                            {{ t('login.login.button_signing_in') }}
+                            {{ t_html('login.login.button_signing_in') }}
                         </span>
                     </button>
                 </form>
@@ -218,7 +218,7 @@
 
         <!-- Footer -->
         <p class="mt-8 text-center text-xs text-neutral-400 animate-fade-in-up" style="animation-delay: 0.2s;">
-            {{ t('app.tagline') }}
+            {{ t_html('app.tagline') }}
         </p>
     </main>
 </div>

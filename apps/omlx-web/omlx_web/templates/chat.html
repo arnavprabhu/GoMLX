@@ -1407,8 +1407,8 @@
     {% call ui.modal_dialog('!apiKeySet && !apiKeyDismissed', 'apiKeyDismissed = true', aria_labelledby='api-key-modal-title', z_cls='z-[1000]') %}
         <div class="flex min-h-full items-center justify-center p-4">
             <div class="relative bg-surface rounded-2xl p-8 max-w-[400px] w-[90%] shadow-2xl" @click.stop>
-                <h2 id="api-key-modal-title" class="text-xl font-bold mb-2">{{ t('login.login.label_api_key') }}</h2>
-                <p class="text-sm text-fg-tertiary mb-4">{{ t('chat.api_key_prompt') }}</p>
+                <h2 id="api-key-modal-title" class="text-xl font-bold mb-2">{{ t_html('login.login.label_api_key') }}</h2>
+                <p class="text-sm text-fg-tertiary mb-4">{{ t_html('chat.api_key_prompt') }}</p>
                 <div x-show="apiKeyError" x-cloak role="alert"
                     class="mb-4 px-3.5 py-2.5 rounded-xl border text-sm"
                     style="background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text);"
@@ -1421,7 +1421,7 @@
                 <button type="button" @click="saveApiKey"
                     class="w-full bg-accent text-accent-fg px-6 py-3 rounded-xl font-medium transition-all hover:bg-accent-hover disabled:opacity-50 disabled:cursor-not-allowed"
                     :disabled="!apiKeyInput.trim()">
-                    {{ t('chat.api_key_continue') }}
+                    {{ t_html('chat.api_key_continue') }}
                 </button>
             </div>
         </div>
@@ -1445,7 +1445,7 @@
                             class="w-[30px] h-[30px]" x-cloak>
                     </a>
                     <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                        <a href="/admin/dashboard" class="inline-flex items-center min-h-6 min-w-6 font-semibold leading-tight" title="{{ t('chat.go_to_admin') }}">{{ t('chat.brand') }}</a>
+                        <a href="/admin/dashboard" class="inline-flex items-center min-h-6 min-w-6 font-semibold leading-tight" title="{{ t('chat.go_to_admin') }}">{{ t_html('chat.brand') }}</a>
                         <a :href="updateAvailable && releaseUrl ? releaseUrl : '{{ repo_url | default('https://github.com/arnavprabhu/GoMLX') }}'" target="_blank"
                            class="relative inline-flex items-center min-h-6 min-w-6 text-caption leading-none hover:opacity-80 transition-opacity"
                            style="color: var(--text-muted);"
@@ -1471,7 +1471,7 @@
                 class="w-full flex items-center gap-2 px-3 py-2 bg-surface-muted hover:bg-surface-alt rounded-lg text-sm font-medium transition-colors"
                 style="color: var(--text-primary);">
                 <i data-lucide="plus" class="w-4 h-4"></i>
-                {{ t('chat.new_chat') }}
+                {{ t_html('chat.new_chat') }}
             </button>
             <!-- Search chats -->
             <div x-show="chatHistory.length > 0" class="relative">
@@ -1489,7 +1489,7 @@
         <div x-ref="chatList" class="flex-1 min-h-0 overflow-y-auto custom-scrollbar px-3">
             <div x-show="chatSearchQuery && filteredChatHistory().length === 0"
                 class="px-3 py-4 text-center text-xs" style="color: var(--text-tertiary);">
-                <span x-text="window.t('chat.no_chats_match')"></span>
+                <span x-text="window.t('chat.no_chats_match')" :lang="window.tLang('chat.no_chats_match') || null"></span>
                 "<span x-text="chatSearchQuery"></span>"
             </div>
             <template x-for="chat in filteredChatHistory()" :key="chat.id">
@@ -1562,12 +1562,12 @@
                                         class="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-left hover:bg-surface-muted"
                                         style="color: var(--text-primary);">
                                         <i data-lucide="pencil" class="w-3.5 h-3.5"></i>
-                                        {{ t('chat.rename_tooltip') }}
+                                        {{ t_html('chat.rename_tooltip') }}
                                     </button>
                                     <button @click.stop="chatMenuId = null; deleteChat(chat.id)"
                                         class="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-left text-danger hover:bg-danger-bg">
                                         <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
-                                        {{ t('chat.delete_tooltip') }}
+                                        {{ t_html('chat.delete_tooltip') }}
                                     </button>
                                 </div>
                             </div>
@@ -1582,14 +1582,14 @@
             <button type="button" @click="rightSidebarTab = 'chat'; openRightDrawer()"
                 class="w-full flex items-center gap-1.5 px-2 py-1 text-xs text-fg-tertiary hover:bg-surface-muted rounded">
                 <i data-lucide="settings" class="w-3 h-3"></i>
-                {{ t('chat.chat_settings') }}
+                {{ t_html('chat.chat_settings') }}
             </button>
         </div>
     </nav>
 
     <!-- Main Content -->
     <main id="main-content" tabindex="-1" class="flex-1 flex flex-col bg-surface overflow-hidden min-w-0 relative focus:outline-none">
-        <h1 class="sr-only" x-text="activeChatHeading()">{{ t('chat.welcome_heading') }}</h1>
+        <h1 class="sr-only" x-text="activeChatHeading()">{{ t_html('chat.welcome_heading') }}</h1>
         <!-- Floating Sidebar Toggles -->
         <button type="button" @click="sidebarOpen = true"
             class="absolute p-1.5 bg-surface hover:bg-surface-muted rounded-lg border border-line z-[100] shadow-sm"
@@ -1627,8 +1627,8 @@
                 class="absolute left-1/2 -translate-x-1/2 z-20 flex items-center gap-1.5 px-3 py-1 bg-surface-alt border border-line rounded-full text-xs text-fg-secondary whitespace-nowrap shadow-sm pointer-events-none"
                 style="top: 1rem;" role="status">
                 <i data-lucide="message-square-dashed" class="w-3.5 h-3.5"></i>
-                <span class="md:hidden">{{ t('chat.temporary_chat') }}</span>
-                <span class="max-md:hidden">{{ t('chat.temporary_chat_notice') }}</span>
+                <span class="md:hidden">{{ t_html('chat.temporary_chat') }}</span>
+                <span class="max-md:hidden">{{ t_html('chat.temporary_chat_notice') }}</span>
             </div>
             <!-- Messages Container -->
             <div class="absolute inset-0 overflow-y-auto overflow-x-hidden custom-scrollbar" id="messagesContainer"
@@ -1641,7 +1641,7 @@
                             class="w-[60px] h-[60px]">
                         <img x-show="activeTheme === 'dark'" src="/admin/static/navbar-logo-dark.svg" alt="oMLX"
                             class="w-[60px] h-[60px]" x-cloak>
-                        <h2 class="text-2xl font-bold">{{ t('chat.welcome_heading') }}</h2>
+                        <h2 class="text-2xl font-bold">{{ t_html('chat.welcome_heading') }}</h2>
                     </div>
                     <!-- Diagnostic empty or error state when no chat models loaded -->
                     <div x-show="modelsLoadState === 'empty' || modelsLoadState === 'error'" x-cloak
@@ -1660,20 +1660,20 @@
                         <div class="flex items-center justify-center gap-2.5 flex-wrap">
                             <a href="/admin/dashboard?tab=models&modelsTab=downloader"
                                 class="inline-flex items-center justify-center bg-accent text-accent-fg hover:bg-accent-hover rounded-lg px-4 py-2 text-sm font-medium transition-colors">
-                                {{ t('chat.models_open_models') }}
+                                {{ t_html('chat.models_open_models') }}
                             </a>
                             <button type="button" @click="retryLoadModels()" :disabled="modelsLoadState === 'loading'"
                                 class="inline-flex items-center justify-center bg-surface text-fg border border-line hover:bg-surface-muted rounded-lg px-4 py-2 text-sm font-medium transition-colors disabled:opacity-50">
-                                {{ t('chat.models_retry') }}
+                                {{ t_html('chat.models_retry') }}
                             </button>
                         </div>
                     </div>
                     <!-- Default welcome copy when models are ready or loading -->
                     <div x-show="modelsLoadState !== 'empty' && modelsLoadState !== 'error'">
-                        <p class="text-fg-tertiary mb-6 whitespace-pre-line">{{ t('chat.welcome_description') }}</p>
+                        <p class="text-fg-tertiary mb-6 whitespace-pre-line">{{ t_html('chat.welcome_description') }}</p>
                         <div class="p-4 bg-surface-alt rounded-xl text-sm text-fg-secondary">
                             <i data-lucide="shield-check" class="w-4 h-4 inline mr-1"></i>
-                            {{ t('chat.welcome_privacy') }}
+                            {{ t_html('chat.welcome_privacy') }}
                         </div>
                     </div>
                 </div>
@@ -1696,7 +1696,7 @@
                                         class="user-message-resend-btn"
                                         title="{{ t('chat.resend_tooltip') }}">
                                         <i data-lucide="rotate-cw" class="w-3.5 h-3.5"></i>
-                                        <span>{{ t('chat.resend') }}</span>
+                                        <span>{{ t_html('chat.resend') }}</span>
                                     </button>
                                     <button type="button" @click="copyMessage(msg.content)" class="user-message-action-btn"
                                         title="{{ t('chat.copy_tooltip') }}" aria-label="{{ t('chat.copy_tooltip') }}">
@@ -1716,18 +1716,18 @@
     class="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-left hover:bg-surface-muted"
     style="color: var(--text-primary);">
     <i data-lucide="git-branch" class="w-3.5 h-3.5"></i>
-    {{ t('chat.branch_here') }}
+    {{ t_html('chat.branch_here') }}
 </button>
 <button @click="deleteMessage(index); contextOpen = false"
     class="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-danger hover:bg-danger-bg">
     <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
-    {{ t('chat.delete_message') }}
+    {{ t_html('chat.delete_message') }}
 </button>
 <button @click="copyMarkdown(msg); contextOpen = false"
     class="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-left hover:bg-surface-muted"
     style="color: var(--text-primary);">
     <i data-lucide="file-text" class="w-3.5 h-3.5"></i>
-    {{ t('chat.copy_markdown') }}
+    {{ t_html('chat.copy_markdown') }}
 </button>
 {%- endmacro %}
 {% macro thinking_bubble() -%}
@@ -1739,7 +1739,7 @@
             <svg aria-hidden="true" focusable="false" class="thinking-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                 <circle cx="12" cy="12" r="10" /><path d="M12 8v4M12 16h.01" />
             </svg>
-            <span class="thinking-text">{{ t('chat.thinking_label') }}</span>
+            <span class="thinking-text">{{ t_html('chat.thinking_label') }}</span>
             <svg aria-hidden="true" focusable="false" class="thinking-toggle" :class="{ collapsed: !msg._thinkingOpen }"
                 viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                 <polyline points="18 15 12 9 6 15" />
@@ -1783,7 +1783,7 @@
                                                         class="w-20 h-20 bg-surface-muted border border-dashed border-line-strong rounded-lg flex flex-col items-center justify-center text-fg-muted text-caption gap-0.5">
                                                         <i data-lucide="image" class="w-5 h-5"></i>
                                                         <span
-                                                            x-text="window.t('chat.image_not_available')"></span>
+                                                            x-text="window.t('chat.image_not_available')" :lang="window.tLang('chat.image_not_available') || null"></span>
                                                     </div>
                                                 </template>
                                             </div>
@@ -1833,10 +1833,10 @@
                                             <button @click="cancelEdit"
                                                 class="px-3 py-1.5 text-sm border rounded-lg hover:bg-surface-muted"
                                                 style="border-color: var(--border-normal); color: var(--text-secondary);">{{
-                                                t('chat.edit_cancel') }}</button>
+                                                t_html('chat.edit_cancel') }}</button>
                                             <button @click="saveEdit(index)"
                                                 class="px-3 py-1.5 text-sm bg-accent text-accent-fg rounded-lg hover:bg-accent-hover"
-                                                style="color: var(--btn-primary-text);">{{ t('chat.edit_save')
+                                                style="color: var(--btn-primary-text);">{{ t_html('chat.edit_save')
                                                 }}</button>
                                         </div>
                                     </div>
@@ -2016,13 +2016,13 @@
                                                 class="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-left hover:bg-surface-muted"
                                                 style="color: var(--text-primary);">
                                                 <i data-lucide="sparkles" class="w-3.5 h-3.5"></i>
-                                                <span x-text="window.t('chat.regenerate_creative')"></span>
+                                                <span x-text="window.t('chat.regenerate_creative')" :lang="window.tLang('chat.regenerate_creative') || null"></span>
                                             </button>
                                             <template x-if="availableModels.length > 1">
                                                 <div class="max-h-40 overflow-y-auto custom-scrollbar">
                                                     <div class="px-3 pt-1 pb-0.5 text-caption font-bold uppercase tracking-wider"
                                                         style="color: var(--text-tertiary);"
-                                                        x-text="window.t('chat.regenerate_with')"></div>
+                                                        x-text="window.t('chat.regenerate_with')" :lang="window.tLang('chat.regenerate_with') || null"></div>
                                                     <template x-for="m in availableModels" :key="m.id">
                                                         <button x-show="m.id !== currentModel"
                                                             @click="regenerateMessage(index, { model: m.id }); contextOpen = false"
@@ -2076,7 +2076,7 @@
                             <div class="chat-error-card-header">
                                 <div class="chat-error-card-title">
                                     <i data-lucide="alert-circle" class="w-4 h-4 chat-error-card-icon"></i>
-                                    <span>{{ t('chat.error_card.title') }}</span>
+                                    <span>{{ t_html('chat.error_card.title') }}</span>
                                 </div>
                                 <div class="chat-error-card-meta">
                                     <span class="chat-error-card-model" x-text="variantModelLabel(msg)"></span>
@@ -2095,13 +2095,13 @@
                                     :title="msg._transcription ? window.t('chat.error_card.retry_disabled_audio') : window.t('chat.error_card.retry')"
                                     @click="retryFailedMessage(index)">
                                     <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>
-                                    <span>{{ t('chat.error_card.retry') }}</span>
+                                    <span>{{ t_html('chat.error_card.retry') }}</span>
                                 </button>
                                 <button type="button"
                                     class="chat-error-btn-dismiss"
                                     :disabled="isCurrentChatStreaming()"
                                     @click="dismissErrorMessage(index)">
-                                    {{ t('chat.error_card.dismiss') }}
+                                    {{ t_html('chat.error_card.dismiss') }}
                                 </button>
                                 <button type="button"
                                     x-show="Boolean(msg._error?.raw)"
@@ -2271,7 +2271,7 @@
                     style="color: var(--text-primary);"
                     :title="window.t('chat.jump_to_latest')">
                     <i data-lucide="arrow-down" class="w-3.5 h-3.5"></i>
-                    <span x-text="window.t('chat.jump_to_latest')"></span>
+                    <span x-text="window.t('chat.jump_to_latest')" :lang="window.tLang('chat.jump_to_latest') || null"></span>
                 </button>
             </div>
             <div class="max-w-4xl mx-auto">
@@ -2294,7 +2294,7 @@
                             class="mx-2 mt-2 px-2.5 py-1.5 rounded-lg text-xs flex items-center gap-1.5 border"
                             style="color: var(--text-secondary); background-color: var(--bg-tertiary); border-color: var(--border-faint);">
                             <i data-lucide="alert-triangle" class="w-3.5 h-3.5 flex-shrink-0" style="color: var(--text-tertiary);"></i>
-                            <span><span x-text="uploadImages.length"></span> <span x-text="window.t('chat.many_images_warning')"></span></span>
+                            <span><span x-text="uploadImages.length"></span> <span x-text="window.t('chat.many_images_warning')" :lang="window.tLang('chat.many_images_warning') || null"></span></span>
                         </div>
                     </div>
 
@@ -2372,26 +2372,26 @@
                                     @click="open = false; $refs.imageInput.click()"
                                     :disabled="isCurrentChatStreaming() || imageLimitReached()">
                                     <i data-lucide="image" class="w-4 h-4" style="color: var(--text-tertiary);"></i>
-                                    <span>{{ t('chat.upload_image') }}</span>
+                                    <span>{{ t_html('chat.upload_image') }}</span>
                                 </button>
                                 <button x-show="hasDocumentSupport() && !hasAsrSupport()" class="composer-menu-item"
                                     @click="open = false; $refs.documentInput.click()"
                                     :disabled="isCurrentChatStreaming() || uploadDocuments.length >= markitdownSettings.max_files_per_request">
                                     <i data-lucide="file-text" class="w-4 h-4" style="color: var(--text-tertiary);"></i>
-                                    <span>{{ t('chat.upload_document') }}</span>
+                                    <span>{{ t_html('chat.upload_document') }}</span>
                                 </button>
                                 <button x-show="hasAsrSupport()" class="composer-menu-item"
                                     @click="open = false; $refs.audioInput.click()"
                                     :disabled="isCurrentChatStreaming() || micActive() || uploadAudio">
                                     <i data-lucide="audio-lines" class="w-4 h-4" style="color: var(--text-tertiary);"></i>
-                                    <span>{{ t('chat.upload_audio') }}</span>
+                                    <span>{{ t_html('chat.upload_audio') }}</span>
                                 </button>
                                 <div x-show="!hasAsrSupport() && (hasVisionSupport() || hasDocumentSupport())"
                                     class="my-1 border-t border-line"></div>
                                 <button x-show="!hasAsrSupport()" class="composer-menu-item" @click="toggleWebSearch()"
                                     :title="window.t(chatSettings.webSearchEnabled ? 'chat.web_search_on' : 'chat.web_search_off')">
                                     <i data-lucide="globe" class="w-4 h-4" style="color: var(--text-tertiary);"></i>
-                                    <span class="flex-1">{{ t('chat.composer.web_search') }}</span>
+                                    <span class="flex-1">{{ t_html('chat.composer.web_search') }}</span>
                                     <span class="composer-switch" :class="{ 'is-on': chatSettings.webSearchEnabled }"></span>
                                 </button>
                             </div>
@@ -2402,7 +2402,7 @@
                             @click="toggleWebSearch()" class="composer-pill composer-pill--active"
                             :title="window.t('chat.web_search_on')">
                             <i data-lucide="globe" class="w-3.5 h-3.5"></i>
-                            <span>{{ t('chat.composer.search_chip') }}</span>
+                            <span>{{ t_html('chat.composer.search_chip') }}</span>
                             <i data-lucide="x" class="w-3 h-3"></i>
                         </button>
 
@@ -2422,10 +2422,10 @@
                                 <div class="space-y-1">
                                     <div class="flex items-center justify-between">
                                         <label for="chat-active-profile-select" class="text-caption font-bold uppercase tracking-wider"
-                                            style="color: var(--text-secondary);">{{ t('chat.active_profile') }}</label>
+                                            style="color: var(--text-secondary);">{{ t_html('chat.active_profile') }}</label>
                                         <button @click="open = false; rightSidebarTab = 'profile'; openRightDrawer()"
                                             class="text-caption hover:underline" style="color: var(--text-tertiary);">
-                                            {{ t('chat.composer.edit_profile') }}
+                                            {{ t_html('chat.composer.edit_profile') }}
                                         </button>
                                     </div>
                                     <div class="relative">
@@ -2436,7 +2436,7 @@
                                                 <option :value="p.name" :selected="p.name === activePromptProfile"
                                                     x-text="profileLabel(p.name)"></option>
                                             </template>
-                                            <option value="__custom__" :selected="!activePromptProfile">{{ t('chat.profile_custom') }}</option>
+                                            <option value="__custom__" :selected="!activePromptProfile"{% if t_lang('chat.profile_custom') %} lang="en"{% endif %}>{{ t('chat.profile_custom') }}</option>
                                         </select>
                                         <i data-lucide="chevron-down"
                                             class="w-4 h-4 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none"
@@ -2468,7 +2468,7 @@
                                 <div class="flex items-center justify-end pt-2 border-t border-line">
                                     <button @click="open = false; rightSidebarTab = 'chat'; openRightDrawer()"
                                         class="flex items-center gap-1 text-xs hover:underline" style="color: var(--text-secondary);">
-                                        <span>{{ t('chat.composer.all_settings') }}</span>
+                                        <span>{{ t_html('chat.composer.all_settings') }}</span>
                                         <i data-lucide="chevron-right" class="w-3.5 h-3.5"></i>
                                     </button>
                                 </div>
@@ -2559,7 +2559,7 @@
                                     </template>
                                 </div>
                                 <p x-show="reasoningLevel() === 'auto'" class="mt-2 text-caption text-center"
-                                    style="color: var(--text-tertiary);">{{ t('chat.reasoning.model_default') }}</p>
+                                    style="color: var(--text-tertiary);">{{ t_html('chat.reasoning.model_default') }}</p>
 
                                 <!-- Advanced: thinking budget -->
                                 <div x-show="advanced" x-cloak class="mt-3 pt-3 border-t border-line space-y-2">
@@ -2567,7 +2567,7 @@
                                         :disabled="!thinkingModes().includes('on_limit') || reasoningLevel() === 'off'"
                                         @click="setThinkingBudgetEnabled(thinkingModeValue() !== 'on_limit')"
                                         style="color: var(--text-primary);">
-                                        <span>{{ t('chat.reasoning.budget') }}</span>
+                                        <span>{{ t_html('chat.reasoning.budget') }}</span>
                                         <span class="composer-switch" :class="{ 'is-on': thinkingModeValue() === 'on_limit' }"></span>
                                     </button>
                                     <div x-show="thinkingModeValue() === 'on_limit'" class="flex items-center gap-2">
@@ -2581,15 +2581,15 @@
                                             placeholder="4096" min="0" step="1024"
                                             class="flex-1 px-3 py-1.5 text-xs border border-line rounded-lg bg-surface-muted thinking-budget-input"
                                             style="color: var(--text-primary);">
-                                        <span class="text-caption" style="color: var(--text-tertiary);">{{ t('chat.thinking_tokens') }}</span>
+                                        <span class="text-caption" style="color: var(--text-tertiary);">{{ t_html('chat.thinking_tokens') }}</span>
                                     </div>
-                                    <p x-show="currentModelInfo()?.thinking_forced" class="text-caption" style="color: var(--text-tertiary);">{{ t('modal.model_settings.k2_thinking_hint') }}</p>
+                                    <p x-show="currentModelInfo()?.thinking_forced" class="text-caption" style="color: var(--text-tertiary);">{{ t_html('modal.model_settings.k2_thinking_hint') }}</p>
                                 </div>
 
                                 <p x-show="messages.some(m => m.role === 'assistant')"
                                     class="mt-3 flex items-start gap-1.5 text-caption" style="color: var(--text-tertiary);">
                                     <span class="flex-shrink-0 mt-px"><i data-lucide="info" class="w-3 h-3"></i></span>
-                                    <span>{{ t('chat.reasoning.cache_hint') }}</span>
+                                    <span>{{ t_html('chat.reasoning.cache_hint') }}</span>
                                 </p>
                             </div>
                         </div>
@@ -2662,7 +2662,7 @@
                 <!-- Placeholder when no token count exists yet (new chat, or cut off mid-prefill) -->
                 <div x-show="currentModel && contextTokensUsed() === 0 && !isCurrentChatStreaming()" x-cloak
                     class="mt-1.5 px-1 text-caption" style="color: var(--text-tertiary);"
-                    x-text="window.t('chat.context_pending')"></div>
+                    x-text="window.t('chat.context_pending')" :lang="window.tLang('chat.context_pending') || null"></div>
             </div>
         </div>
     </main>
@@ -2690,7 +2690,7 @@
                             ? 'bg-neutral-200 dark:bg-neutral-700 text-neutral-900 dark:text-neutral-100'
                             : 'text-neutral-500 hover:bg-neutral-100 dark:hover:bg-neutral-800'">
                         <i data-lucide="user" class="w-3 h-3"></i>
-                        <span>{{ t('chat.profile_tab') }}</span>
+                        <span>{{ t_html('chat.profile_tab') }}</span>
                     </button>
                     <button @click="rightSidebarTab = 'chat'"
                         class="flex-1 flex items-center justify-center gap-2 px-3 py-1.5 rounded-lg text-caption font-bold uppercase tracking-wider transition-colors"
@@ -2698,7 +2698,7 @@
                             ? 'bg-neutral-200 dark:bg-neutral-700 text-neutral-900 dark:text-neutral-100'
                             : 'text-neutral-500 hover:bg-neutral-100 dark:hover:bg-neutral-800'">
                         <i data-lucide="sliders" class="w-3 h-3"></i>
-                        <span>{{ t('chat.chat_tab') }}</span>
+                        <span>{{ t_html('chat.chat_tab') }}</span>
                     </button>
                 </div>
                 <button @click="rightSidebarOpen = false"
@@ -2797,20 +2797,20 @@
                     :class="!activePromptProfile ? 'bg-surface-muted' : 'hover:bg-surface-muted'">
                     <span class="w-2 h-2 rounded-full flex-shrink-0"
                         :class="!activePromptProfile ? 'bg-blue-500' : 'border border-line'"></span>
-                    <span class="flex-1 text-xs font-medium truncate" style="color: var(--text-primary);">{{ t('chat.profile_custom') }}</span>
+                    <span class="flex-1 text-xs font-medium truncate" style="color: var(--text-primary);">{{ t_html('chat.profile_custom') }}</span>
                 </button>
                 <!-- Add Profile button -->
                 <button @click="addNewPromptProfile()"
                     class="w-full flex items-center gap-2 px-3 py-2 mt-2 rounded-lg text-xs transition-colors hover:bg-surface-muted"
                     style="color: var(--text-tertiary);">
                     <i data-lucide="plus" class="w-3.5 h-3.5"></i>
-                    <span>{{ t('chat.add_profile') }}</span>
+                    <span>{{ t_html('chat.add_profile') }}</span>
                 </button>
 
                 <!-- Prompt textarea -->
                 <div class="space-y-1">
                     <label for="chat-system-prompt" class="text-caption font-bold uppercase tracking-wider block"
-                        style="color: var(--text-secondary);">{{ t('chat.prompt_content_label') }}</label>
+                        style="color: var(--text-secondary);">{{ t_html('chat.prompt_content_label') }}</label>
                     <textarea id="chat-system-prompt" x-model="systemPrompt" rows="5"
                         @input="updateProfileDirty(); const s = getChatSession(currentChatId, true); if (s) s.systemPrompt = systemPrompt;"
                         placeholder="{{ t('chat.prompt_content_placeholder') }}"
@@ -2821,7 +2821,7 @@
                 <!-- Sampling -->
                 <div class="space-y-2">
                     <label class="text-caption font-bold uppercase tracking-wider block"
-                        style="color: var(--text-secondary);">{{ t('chat.sampling.title') }}</label>
+                        style="color: var(--text-secondary);">{{ t_html('chat.sampling.title') }}</label>
                     <div class="grid grid-cols-2 gap-2">
                         <template x-for="f in samplingFields()" :key="f.key">
                             <div class="space-y-1">
@@ -2857,7 +2857,7 @@
                             ? 'bg-accent text-accent-fg hover:bg-accent-hover'
                             : 'bg-neutral-200 text-neutral-500 cursor-not-allowed'">
                         <i data-lucide="save" class="w-3 h-3"></i>
-                        <span>{{ t('chat.save_settings') }}</span>
+                        <span>{{ t_html('chat.save_settings') }}</span>
                     </button>
                 </div>
             </div>
@@ -2868,32 +2868,32 @@
                 <!-- Keyboard shortcuts -->
                 <div class="space-y-1">
                     <label class="text-caption font-bold uppercase tracking-wider block"
-                        style="color: var(--text-secondary);">{{ t('chat.shortcuts') }}</label>
+                        style="color: var(--text-secondary);">{{ t_html('chat.shortcuts') }}</label>
                     <button @click="showShortcutsHelp = true"
                         class="w-full px-3 py-2 text-xs border border-line rounded-xl font-medium bg-surface-muted hover:bg-surface-alt transition-colors flex items-center justify-center gap-2"
                         style="color: var(--text-primary);">
                         <i data-lucide="keyboard" class="w-3.5 h-3.5"></i>
-                        <span>{{ t('chat.view_shortcuts') }}</span>
+                        <span>{{ t_html('chat.view_shortcuts') }}</span>
                     </button>
                 </div>
 
                 <!-- Attachments -->
                 <div class="space-y-2">
                     <label class="text-caption font-bold uppercase tracking-wider block"
-                        style="color: var(--text-secondary);">{{ t('chat.attachments') }}</label>
+                        style="color: var(--text-secondary);">{{ t_html('chat.attachments') }}</label>
                     <div class="grid grid-cols-2 gap-3">
                         <div class="space-y-1">
                             <label for="chat-max-images" class="text-caption font-bold uppercase tracking-wider"
-                                style="color: var(--text-secondary);">{{ t('chat.max_images') }}</label>
+                                style="color: var(--text-secondary);">{{ t_html('chat.max_images') }}</label>
                             <input id="chat-max-images" type="number" min="0" step="1" x-model.number="chatSettings.maxImages"
                                 @change="saveChatSettings()"
                                 class="w-full px-3 py-2 text-xs border border-line rounded-xl focus:border-line-strong bg-surface-muted"
                                 style="color: var(--text-primary);">
-                            <p class="text-caption" style="color: var(--text-tertiary);">{{ t('chat.unlimited_hint') }}</p>
+                            <p class="text-caption" style="color: var(--text-tertiary);">{{ t_html('chat.unlimited_hint') }}</p>
                         </div>
                         <div class="space-y-1">
                             <label for="chat-max-image-size" class="text-caption font-bold uppercase tracking-wider"
-                                style="color: var(--text-secondary);">{{ t('chat.max_image_size') }}</label>
+                                style="color: var(--text-secondary);">{{ t_html('chat.max_image_size') }}</label>
                             <input id="chat-max-image-size" type="number" min="1" step="1" x-model.number="chatSettings.maxImageSizeMb"
                                 @change="saveChatSettings()"
                                 class="w-full px-3 py-2 text-xs border border-line rounded-xl focus:border-line-strong bg-surface-muted"
@@ -2905,17 +2905,17 @@
                 <!-- Appearance -->
                 <div class="space-y-2">
                     <label class="text-caption font-bold uppercase tracking-wider block"
-                        style="color: var(--text-secondary);">{{ t('chat.appearance') }}</label>
+                        style="color: var(--text-secondary);">{{ t_html('chat.appearance') }}</label>
                     <div class="p-3 bg-surface-muted rounded-xl border border-line space-y-3">
                         <div class="flex items-center justify-between gap-3">
                             <label class="text-xs font-medium" style="color: var(--text-primary);"
-                                for="chat-theme-select">{{ t('chat.theme_label') }}</label>
+                                for="chat-theme-select">{{ t_html('chat.theme_label') }}</label>
                             <select id="chat-theme-select" @change="setTheme($event.target.value)" x-model="theme"
                                 class="px-2.5 py-1.5 text-xs border border-line rounded-lg focus:border-line-strong bg-surface"
                                 style="color: var(--text-primary);">
-                                <option value="auto">{{ t('navbar.theme.auto') }}</option>
-                                <option value="light">{{ t('navbar.theme.light_mode') }}</option>
-                                <option value="dark">{{ t('navbar.theme.dark_mode') }}</option>
+                                <option value="auto"{% if t_lang('navbar.theme.auto') %} lang="en"{% endif %}>{{ t('navbar.theme.auto') }}</option>
+                                <option value="light"{% if t_lang('navbar.theme.light_mode') %} lang="en"{% endif %}>{{ t('navbar.theme.light_mode') }}</option>
+                                <option value="dark"{% if t_lang('navbar.theme.dark_mode') %} lang="en"{% endif %}>{{ t('navbar.theme.dark_mode') }}</option>
                             </select>
                         </div>
                         <div class="pt-3 border-t border-line">
@@ -2923,7 +2923,7 @@
                                 <div class="svg-allow-label">
                                     <i data-lucide="wand-sparkles" class="w-4 h-4 shrink-0" style="color: var(--text-tertiary);"></i>
                                     <span class="text-xs font-medium truncate" style="color: var(--text-primary);"
-                                        x-text="window.t('chat.allow_svg')"></span>
+                                        x-text="window.t('chat.allow_svg')" :lang="window.tLang('chat.allow_svg') || null"></span>
                                 </div>
                                 <button type="button" role="switch" class="svg-allow-switch"
                                     :class="{ 'is-on': allowSvg }"
@@ -2933,7 +2933,7 @@
                                     <span class="svg-allow-switch-knob" aria-hidden="true"></span>
                                 </button>
                             </div>
-                            <p class="svg-allow-warning" x-text="window.t('chat.allow_svg_warning')"></p>
+                            <p class="svg-allow-warning" x-text="window.t('chat.allow_svg_warning')" :lang="window.tLang('chat.allow_svg_warning') || null"></p>
                         </div>
                     </div>
                 </div>
@@ -2941,12 +2941,12 @@
                 <!-- Behavior -->
                 <div class="space-y-2">
                     <label class="text-caption font-bold uppercase tracking-wider block"
-                        style="color: var(--text-secondary);">{{ t('chat.behavior') }}</label>
+                        style="color: var(--text-secondary);">{{ t_html('chat.behavior') }}</label>
                     <div class="p-3 bg-surface-muted rounded-xl border border-line space-y-3">
                         <div class="svg-allow-row">
                             <div class="svg-allow-label">
                                 <i data-lucide="arrow-down-to-line" class="w-4 h-4 shrink-0" style="color: var(--text-tertiary);"></i>
-                                <span class="text-xs font-medium truncate" style="color: var(--text-primary);" x-text="window.t('chat.show_jump_button')"></span>
+                                <span class="text-xs font-medium truncate" style="color: var(--text-primary);" x-text="window.t('chat.show_jump_button')" :lang="window.tLang('chat.show_jump_button') || null"></span>
                             </div>
                             <button type="button" role="switch" class="svg-allow-switch"
                                 :class="{ 'is-on': chatSettings.showScrollButton }"
@@ -2956,11 +2956,11 @@
                                 <span class="svg-allow-switch-knob" aria-hidden="true"></span>
                             </button>
                         </div>
-                        <p class="svg-allow-warning" x-text="window.t('chat.scroll_behavior_hint')"></p>
+                        <p class="svg-allow-warning" x-text="window.t('chat.scroll_behavior_hint')" :lang="window.tLang('chat.scroll_behavior_hint') || null"></p>
                         <div class="pt-3 border-t border-line space-y-1.5">
                             <div class="flex items-center justify-between gap-3">
                                 <label class="text-xs font-medium" style="color: var(--text-primary);"
-                                    for="max-tool-rounds" x-text="window.t('chat.max_tool_rounds')">{{ t('chat.max_tool_rounds') }}</label>
+                                    for="max-tool-rounds" x-text="window.t('chat.max_tool_rounds')" :lang="window.tLang('chat.max_tool_rounds') || null">{{ t_html('chat.max_tool_rounds') }}</label>
                                 <input id="max-tool-rounds" type="number" min="1" max="100" step="1"
                                     x-model.number="chatSettings.maxToolRounds"
                                     @change="chatSettings.maxToolRounds = normalizeMaxToolRounds(chatSettings.maxToolRounds); saveChatSettings()"
@@ -2968,7 +2968,7 @@
                                     style="color: var(--text-primary);">
                             </div>
                             <p class="text-caption" style="color: var(--text-tertiary);"
-                                x-text="window.t('chat.max_tool_rounds_hint')"></p>
+                                x-text="window.t('chat.max_tool_rounds_hint')" :lang="window.tLang('chat.max_tool_rounds_hint') || null"></p>
                         </div>
                     </div>
                 </div>
@@ -2976,7 +2976,7 @@
                 <!-- Chat History -->
                 <div class="space-y-2">
                     <label class="text-caption font-bold uppercase tracking-wider block"
-                        style="color: var(--text-secondary);">{{ t('chat.chat_history_label') }}</label>
+                        style="color: var(--text-secondary);">{{ t_html('chat.chat_history_label') }}</label>
                     <input type="file" accept=".json,application/json" x-ref="importChatsInput"
                         aria-label="{{ t('chat.import_chats') }}"
                         @change="importChats($event)" class="hidden">
@@ -2984,18 +2984,18 @@
                         <button type="button" @click="downloadChats()"
                             class="w-full flex items-center justify-between px-3 py-2 text-xs font-medium hover:bg-surface-alt transition-colors"
                             style="color: var(--text-primary);">
-                            <span>{{ t('chat.download_chats') }}</span>
+                            <span>{{ t_html('chat.download_chats') }}</span>
                             <i data-lucide="download" class="w-3.5 h-3.5" style="color: var(--text-tertiary);"></i>
                         </button>
                         <button type="button" @click="$refs.importChatsInput.click()"
                             class="w-full flex items-center justify-between px-3 py-2 text-xs font-medium hover:bg-surface-alt transition-colors"
                             style="color: var(--text-primary);">
-                            <span>{{ t('chat.import_chats') }}</span>
+                            <span>{{ t_html('chat.import_chats') }}</span>
                             <i data-lucide="upload" class="w-3.5 h-3.5" style="color: var(--text-tertiary);"></i>
                         </button>
                         <button type="button" @click="clearAllHistory()" x-show="chatHistory.length > 0"
                             class="w-full flex items-center justify-between px-3 py-2 text-xs font-medium text-danger hover:bg-danger-bg transition-colors">
-                            <span>{{ t('chat.clear_all_history') }}</span>
+                            <span>{{ t_html('chat.clear_all_history') }}</span>
                             <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
                         </button>
                     </div>
@@ -3010,7 +3010,7 @@
             <div class="grid grid-cols-2 gap-2">
                 <div class="bg-surface-muted p-2 rounded-xl border border-line flex flex-col justify-between">
                     <span class="text-caption font-bold uppercase tracking-wider"
-                        style="color: var(--text-tertiary);">{{ t('chat.stats.prefill') }}</span>
+                        style="color: var(--text-tertiary);">{{ t_html('chat.stats.prefill') }}</span>
                     <div class="flex items-end justify-between">
                         <div class="text-sm font-semibold" style="color: var(--text-primary);"
                             x-text="recentStats?.avg_prefill_tps ? Number(recentStats.avg_prefill_tps).toFixed(1) : '0.0'">
@@ -3021,7 +3021,7 @@
                 </div>
                 <div class="bg-surface-muted p-2 rounded-xl border border-line flex flex-col justify-between">
                     <span class="text-caption font-bold uppercase tracking-wider"
-                        style="color: var(--text-tertiary);">{{ t('chat.stats.token_generation') }}</span>
+                        style="color: var(--text-tertiary);">{{ t_html('chat.stats.token_generation') }}</span>
                     <div class="flex items-end justify-between">
                         <div class="text-sm font-semibold" style="color: var(--text-primary);"
                             x-text="recentStats?.avg_generation_tps ? Number(recentStats.avg_generation_tps).toFixed(1) : '0.0'">
@@ -3032,7 +3032,7 @@
                 </div>
                 <div class="bg-surface-muted p-2 rounded-xl border border-line flex flex-col justify-between">
                     <span class="text-caption font-bold uppercase tracking-wider"
-                        style="color: var(--text-tertiary);">{{ t('chat.stats.thinking') }}</span>
+                        style="color: var(--text-tertiary);">{{ t_html('chat.stats.thinking') }}</span>
                     <div class="flex items-end justify-between">
                         <div class="text-sm font-semibold" style="color: var(--text-primary);"
                             x-text="recentStats?.thinking_time ? Number(recentStats.thinking_time).toFixed(1) : '-'">
@@ -3044,7 +3044,7 @@
                 </div>
                 <div class="bg-surface-muted p-2 rounded-xl border border-line flex flex-col justify-between">
                     <span class="text-caption font-bold uppercase tracking-wider"
-                        style="color: var(--text-tertiary);">{{ t('chat.stats.duration') }}</span>
+                        style="color: var(--text-tertiary);">{{ t_html('chat.stats.duration') }}</span>
                     <div class="flex items-end justify-between">
                         <div class="text-sm font-semibold" style="color: var(--text-primary);"
                             x-text="recentStats?.total_time ? Number(recentStats.total_time).toFixed(1) : '-'"></div>
@@ -3067,24 +3067,24 @@
         <div class="flex min-h-full items-center justify-center px-4">
             <div class="relative w-full max-w-sm rounded-2xl border border-line bg-surface shadow-2xl overflow-hidden" @click.stop>
                 <div class="flex items-center justify-between px-5 py-3.5 border-b border-line">
-                    <h3 id="chat-shortcuts-modal-title" class="text-sm font-bold" style="color: var(--text-primary);">{{ t('chat.keyboard_shortcuts') }}</h3>
+                    <h3 id="chat-shortcuts-modal-title" class="text-sm font-bold" style="color: var(--text-primary);">{{ t_html('chat.keyboard_shortcuts') }}</h3>
                     {{ ui.icon_button('x', 'showShortcutsHelp = false', aria_label=t('models.detail.close'), cls='p-1.5 -mr-1.5 hover:bg-surface-muted rounded-lg transition-colors', icon_cls='w-4 h-4', icon_style='color: var(--text-tertiary);') }}
                 </div>
             <div class="px-5 py-4 space-y-3 text-sm" style="color: var(--text-primary);">
                 <div class="flex items-center justify-between gap-4">
-                    <span>{{ t('chat.shortcut_send') }}</span>
-                    <kbd class="text-xs px-2 py-1 rounded-md border border-line bg-surface-muted flex-shrink-0">{{ t('chat.shortcut_key_enter') }}</kbd>
+                    <span>{{ t_html('chat.shortcut_send') }}</span>
+                    <kbd class="text-xs px-2 py-1 rounded-md border border-line bg-surface-muted flex-shrink-0">{{ t_html('chat.shortcut_key_enter') }}</kbd>
                 </div>
                 <div class="flex items-center justify-between gap-4">
-                    <span>{{ t('chat.shortcut_newline') }}</span>
-                    <kbd class="text-xs px-2 py-1 rounded-md border border-line bg-surface-muted flex-shrink-0">{{ t('chat.shortcut_shift_enter') }}</kbd>
+                    <span>{{ t_html('chat.shortcut_newline') }}</span>
+                    <kbd class="text-xs px-2 py-1 rounded-md border border-line bg-surface-muted flex-shrink-0">{{ t_html('chat.shortcut_shift_enter') }}</kbd>
                 </div>
                 <div class="flex items-center justify-between gap-4">
-                    <span>{{ t('chat.shortcut_stop') }}</span>
-                    <kbd class="text-xs px-2 py-1 rounded-md border border-line bg-surface-muted flex-shrink-0">{{ t('chat.shortcut_key_esc') }}</kbd>
+                    <span>{{ t_html('chat.shortcut_stop') }}</span>
+                    <kbd class="text-xs px-2 py-1 rounded-md border border-line bg-surface-muted flex-shrink-0">{{ t_html('chat.shortcut_key_esc') }}</kbd>
                 </div>
                 <div class="flex items-center justify-between gap-4">
-                    <span>{{ t('chat.shortcut_help') }}</span>
+                    <span>{{ t_html('chat.shortcut_help') }}</span>
                     <kbd class="text-xs px-2 py-1 rounded-md border border-line bg-surface-muted flex-shrink-0">?</kbd>
                 </div>
             </div>

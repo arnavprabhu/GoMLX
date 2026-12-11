@@ -3,10 +3,10 @@
     <div class="flex flex-wrap items-center justify-between gap-2 px-6 py-4 bg-neutral-100 border-b border-neutral-200">
         <div class="flex items-center gap-3">
             <i data-lucide="link" class="w-4 h-4 text-neutral-500"></i>
-            <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('status.api.section_label') }}</span>
+            <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t_html('status.api.section_label') }}</span>
         </div>
         <div x-show="serverAliases.length > 1" class="flex items-center gap-2 min-w-0 max-w-full">
-            <label for="server-alias-select" class="text-xs font-medium uppercase tracking-wider text-neutral-500">{{ t('status.api.host') }}</label>
+            <label for="server-alias-select" class="text-xs font-medium uppercase tracking-wider text-neutral-500">{{ t_html('status.api.host') }}</label>
             <select id="server-alias-select"
                     x-model="selectedAlias"
                     class="min-w-0 text-xs font-mono bg-white border border-neutral-300 rounded-lg px-2 py-1 text-neutral-700 focus:ring-2 focus:ring-neutral-400">
@@ -18,7 +18,7 @@
     </div>
     <div class="divide-y divide-neutral-100">
         <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
-            <label class="text-sm text-neutral-700 font-medium">{{ t('status.api.openai') }}</label>
+            <label class="text-sm text-neutral-700 font-medium">{{ t_html('status.api.openai') }}</label>
             <div class="flex items-center gap-2">
                 <code class="px-3 py-1.5 bg-neutral-50 rounded-lg text-sm font-mono"
                       x-text="stats.scheme + '://' + displayHost + ':' + stats.port + '/v1'"></code>
@@ -34,7 +34,7 @@
             </div>
         </div>
         <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
-            <label class="text-sm text-neutral-700 font-medium">{{ t('status.api.claude') }}</label>
+            <label class="text-sm text-neutral-700 font-medium">{{ t_html('status.api.claude') }}</label>
             <div class="flex items-center gap-2">
                 <code class="px-3 py-1.5 bg-neutral-50 rounded-lg text-sm font-mono"
                       x-text="stats.scheme + '://' + displayHost + ':' + stats.port"></code>

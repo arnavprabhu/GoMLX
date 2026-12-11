@@ -6,8 +6,11 @@
     that selects a value ({value} is substituted). -#}
 {% macro segmented(items, active, setter, aria_label=None, attrs='') -%}
 <div class="segmented" role="group"{% if aria_label %} aria-label="{{ aria_label }}"{% endif %} {{ attrs | safe }}>
-    {%- for value, label in items %}
-    <button type="button" class="segmented__item"
+    {%- for item in items %}
+    {%- set value = item[0] %}
+    {%- set label = item[1] %}
+    {%- set item_lang = item[2] if item|length > 2 else None %}
+    <button type="button" class="segmented__item"{% if item_lang %} lang="{{ item_lang }}"{% endif %}
             :class="{{ active }} === '{{ value }}' ? 'segmented__item--active' : ''"
             :aria-pressed="{{ active }} === '{{ value }}' ? 'true' : 'false'"
             @click="{{ setter | replace('{value}', value) }}">{{ label }}</button>
@@ -78,15 +81,19 @@
 {%- endmacro %}
 
 {% macro confirm_dialog(show_expr, cancel_fn, confirm_fn, title_id, msg_id, title_key, msg_key, confirm_key) -%}
+{% set title_lang = t_lang(title_key) -%}
+{% set msg_lang = t_lang(msg_key) -%}
+{% set cancel_lang = t_lang('settings.global.reset_cancel') -%}
+{% set confirm_lang = t_lang(confirm_key) -%}
 {% call modal_dialog(show_expr, cancel_fn, aria_labelledby=title_id, aria_describedby=msg_id, z_cls='z-[60]') %}
     <div class="flex min-h-full items-center justify-center p-4">
         <div class="relative bg-white rounded-2xl shadow-2xl w-full max-w-md p-6" @click.stop>
-            <h4 id="{{ title_id }}" class="text-lg font-bold text-neutral-900 mb-3">{{ t(title_key) }}</h4>
-            <p id="{{ msg_id }}" class="text-sm text-neutral-600">{{ t(msg_key) }}</p>
+            <h4 id="{{ title_id }}"{% if title_lang %} lang="{{ title_lang }}"{% endif %} class="text-lg font-bold text-neutral-900 mb-3">{{ t(title_key) }}</h4>
+            <p id="{{ msg_id }}"{% if msg_lang %} lang="{{ msg_lang }}"{% endif %} class="text-sm text-neutral-600">{{ t(msg_key) }}</p>
             <div class="flex justify-end gap-3 mt-6">
-                <button type="button" autofocus @click="{{ cancel_fn }}"
+                <button type="button" autofocus @click="{{ cancel_fn }}"{% if cancel_lang %} lang="{{ cancel_lang }}"{% endif %}
                         class="px-5 py-2.5 text-sm font-medium text-neutral-600 rounded-full hover:bg-neutral-100">{{ t('settings.global.reset_cancel') }}</button>
-                <button type="button" @click="{{ confirm_fn }}"
+                <button type="button" @click="{{ confirm_fn }}"{% if confirm_lang %} lang="{{ confirm_lang }}"{% endif %}
                         class="px-5 py-2.5 text-sm font-medium text-white bg-neutral-900 rounded-full hover:bg-neutral-700">{{ t(confirm_key) }}</button>
             </div>
         </div>
@@ -109,10 +116,10 @@
 >{{ caller() }}</div>
 {%- endmacro %}
 
-{% macro sort_th(col, label, th_cls='max-md:hidden px-4 py-3 text-left') -%}
+{% macro sort_th(col, label, th_cls='max-md:hidden px-4 py-3 text-left', label_lang=None) -%}
 <th class="{{ th_cls }}"
     :aria-sort="hfTableSort === '{{ col }}' ? (hfTableSortDir === 'asc' ? 'ascending' : 'descending') : 'none'">
-    <button type="button" @click="toggleTableSort('{{ col }}')" class="flex items-center gap-1 bg-transparent border-0 p-0 text-xs font-bold uppercase tracking-wider text-neutral-500 hover:text-neutral-900 transition-colors rounded">
+    <button type="button" @click="toggleTableSort('{{ col }}')"{% if label_lang %} lang="{{ label_lang }}"{% endif %} class="flex items-center gap-1 bg-transparent border-0 p-0 text-xs font-bold uppercase tracking-wider text-neutral-500 hover:text-neutral-900 transition-colors rounded">
         {{ label }}
         <span x-show="hfTableSort === '{{ col }}'" aria-hidden="true" class="text-neutral-700">
             <i x-show="hfTableSortDir === 'asc'" data-lucide="chevron-up" class="w-3 h-3"></i>
@@ -122,9 +129,10 @@
 </th>
 {%- endmacro %}
 
-{% macro sort_button(col, label, toggle_fn, sort_by_expr, sort_order_expr, cls='') -%}
+{% macro sort_button(col, label, toggle_fn, sort_by_expr, sort_order_expr, cls='', label_lang=None) -%}
 <button type="button"
         @click="{{ toggle_fn }}('{{ col }}')"
+        {% if label_lang %}lang="{{ label_lang }}"{% endif %}
         :aria-pressed="{{ sort_by_expr }} === '{{ col }}' ? 'true' : 'false'"
         class="{{ cls }} bg-transparent border-0 p-0 text-xs font-bold uppercase tracking-wider text-neutral-500 hover:text-neutral-700 cursor-pointer select-none transition-colors rounded">
     {{ label }}
@@ -135,10 +143,12 @@
 {% macro setting_row(label_key, hint_key='', row_cls='px-4 sm:px-6 py-4', gap='gap-3', input_id='', link_label=True) -%}
 {% set ctrl_id = input_id or ('setting-' ~ label_key|replace('.', '-')) -%}
 {% set lbl_id = ctrl_id ~ '-label' -%}
+{% set label_lang = t_lang(label_key) -%}
+{% set hint_lang = t_lang(hint_key) if hint_key else None -%}
 <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between {{ gap }} {{ row_cls }}">
     <div>
-        <label id="{{ lbl_id }}"{% if link_label %} for="{{ ctrl_id }}"{% endif %} class="text-sm text-neutral-700">{{ t(label_key) }}</label>
-        {% if hint_key %}<p class="text-xs text-neutral-400 mt-0.5">{{ t(hint_key) }}</p>{% endif %}
+        <label id="{{ lbl_id }}"{% if link_label %} for="{{ ctrl_id }}"{% endif %}{% if label_lang %} lang="{{ label_lang }}"{% endif %} class="text-sm text-neutral-700">{{ t(label_key) }}</label>
+        {% if hint_key %}<p{% if hint_lang %} lang="{{ hint_lang }}"{% endif %} class="text-xs text-neutral-400 mt-0.5">{{ t(hint_key) }}</p>{% endif %}
     </div>
     {% if caller.arguments %}{{ caller(ctrl_id, lbl_id) }}{% else %}{{ caller() }}{% endif %}
 </div>
@@ -147,8 +157,9 @@
 {% macro external_endpoint_fields(prefix='external') -%}
 {% for field in [('url', 'externalBaseUrl', 'bench.config.external_base_url', 'https://api.openai.com/v1', '', 'base-url'), ('password', 'externalApiKey', 'bench.config.external_api_key', '', 'autocomplete="off"', 'api-key'), ('text', 'externalModel', 'bench.config.external_model', 'gpt-4o-mini', '', 'model')] %}
 {% set field_id = prefix ~ '-' ~ field[5] %}
+{% set field_lang = t_lang(field[2]) %}
 <div>
-    <label for="{{ field_id }}" class="block text-xs font-medium text-neutral-600 mb-1">{{ t(field[2]) }}</label>
+    <label for="{{ field_id }}"{% if field_lang %} lang="{{ field_lang }}"{% endif %} class="block text-xs font-medium text-neutral-600 mb-1">{{ t(field[2]) }}</label>
     <input id="{{ field_id }}"
            type="{{ field[0] }}"
            {{ field[4] | safe }}
@@ -161,13 +172,15 @@
 {%- endmacro %}
 
 {% macro section_head(icon, label_key, copy_id='', badge_key='', badge_cls='bg-green-50 text-green-700 border-green-200') -%}
+{% set label_lang = t_lang(label_key) -%}
+{% set badge_lang = t_lang(badge_key) if badge_key else None -%}
 <div class="flex items-center justify-between px-6 py-4 bg-neutral-100 border-b border-neutral-200">
     <div class="flex items-center gap-3">
         <i data-lucide="{{ icon }}" class="w-4 h-4 text-neutral-500"></i>
-        <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t(label_key) }}</span>
+        <span class="text-xs font-bold uppercase tracking-wider text-neutral-600"{% if label_lang %} lang="{{ label_lang }}"{% endif %}>{{ t(label_key) }}</span>
         {% if copy_id %}{{ section_copy(copy_id) }}{% endif %}
     </div>
-    {% if badge_key %}<span class="badge {{ badge_cls }}">{{ t(badge_key) }}</span>{% endif %}
+    {% if badge_key %}<span class="badge {{ badge_cls }}"{% if badge_lang %} lang="{{ badge_lang }}"{% endif %}>{{ t(badge_key) }}</span>{% endif %}
 </div>
 {%- endmacro %}
 
@@ -179,10 +192,12 @@
 
 {% macro modal_switch(title_key, hint_key, expr, click_expr='', disabled_expr='', extra_cls='flex-shrink-0 mt-0.5', title_expr='', aria_label='', id_attr='') -%}
 {% set lbl_id = (id_attr or ('modal-switch-' ~ title_key|replace('.', '-'))) ~ '-label' -%}
+{% set title_lang = t_lang(title_key) -%}
+{% set hint_lang = t_lang(hint_key) -%}
 <div class="flex items-start justify-between gap-3">
     <div class="min-w-0">
-        <span id="{{ lbl_id }}" class="text-sm font-medium text-neutral-700">{{ t(title_key) }}</span>
-        <p class="text-xs text-neutral-500 mt-0.5">{{ t(hint_key) }}</p>
+        <span id="{{ lbl_id }}"{% if title_lang %} lang="{{ title_lang }}"{% endif %} class="text-sm font-medium text-neutral-700">{{ t(title_key) }}</span>
+        <p{% if hint_lang %} lang="{{ hint_lang }}"{% endif %} class="text-xs text-neutral-500 mt-0.5">{{ t(hint_key) }}</p>
     </div>
     {{ switch(expr, click_expr or (expr ~ ' = !' ~ expr), disabled_expr=disabled_expr, extra_cls=extra_cls, title_expr=title_expr, aria_label=aria_label, aria_labelledby='' if aria_label else lbl_id) }}
 </div>
@@ -220,10 +235,12 @@
             <button type="button"
                     @click.stop="retryModelAction({{ model_id_expr }})"
                     class="px-2.5 py-1 rounded-md bg-white border border-red-200 text-red-700 font-medium hover:bg-red-100 transition-colors"
+                    :lang="window.tLang('models.error.retry') || null"
                     x-text="window.t('models.error.retry')"></button>
             <button type="button"
                     @click.stop="clearModelActionError({{ model_id_expr }})"
                     class="px-2 py-1 rounded-md text-red-600 hover:text-red-800 hover:bg-red-100/60 font-medium transition-colors"
+                    :lang="window.tLang('models.error.dismiss') || null"
                     x-text="window.t('models.error.dismiss')"></button>
         </div>
     </div>

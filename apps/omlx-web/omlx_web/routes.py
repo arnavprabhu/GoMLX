@@ -74,8 +74,11 @@ try:
 except Exception:
     pass
 templates.env.globals["t"] = lambda key: _en_locale.get(key, key)
+templates.env.globals["t_lang"] = lambda key: None
+templates.env.globals["t_html"] = lambda key: _en_locale.get(key, key)
 templates.env.globals["custom_theme"] = lambda: None
 templates.env.globals["locale_data"] = _en_locale
+templates.env.globals["locale_fallback_keys"] = []
 templates.env.globals["current_lang"] = "en"
 templates.env.globals["product_name"] = "GoMLX"
 templates.env.globals["repo_url"] = "https://github.com/arnavprabhu/GoMLX"
@@ -139,25 +142,33 @@ def _refresh_coverage_globals(current_lang: str) -> None:
 _refresh_coverage_globals("en")
 
 
-def _load_locale(language: str) -> dict:
-    """Load locale dict and fill missing keys from English."""
+def _load_locale_with_fallbacks(language: str) -> tuple[dict, frozenset[str]]:
+    """Load locale dict filled from English and return the set of fallback keys."""
     fallback = dict(_en_locale)
     if language not in SUPPORTED_LOCALES or language == "en":
-        return fallback
+        return fallback, frozenset()
     path = _i18n_dir / f"{language}.json"
     if not path.resolve().is_relative_to(_i18n_dir.resolve()):
-        return fallback
+        return fallback, frozenset(fallback.keys())
     try:
         locale = json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         try:
-            return json.loads((_i18n_dir / "en.json").read_text(encoding="utf-8"))
+            en_data = json.loads((_i18n_dir / "en.json").read_text(encoding="utf-8"))
+            return en_data, frozenset(en_data.keys())
         except Exception:
-            return {}
+            return {}, frozenset()
     if not isinstance(locale, dict):
-        return fallback
+        return fallback, frozenset(fallback.keys())
+    fallback_keys = frozenset(key for key in _en_locale if key not in locale)
     fallback.update(locale)
-    return fallback
+    return fallback, fallback_keys
+
+
+def _load_locale(language: str) -> dict:
+    """Load locale dict and fill missing keys from English."""
+    locale, _ = _load_locale_with_fallbacks(language)
+    return locale
 
 
 def _make_t(locale: dict):
@@ -169,6 +180,30 @@ def _make_t(locale: dict):
     return t
 
 
+def _make_t_lang(current_lang: str, fallback_keys: frozenset[str]):
+    """Return 'en' when key fell back to English in a non-English locale, else None."""
+
+    def t_lang(key: str) -> str | None:
+        if current_lang != "en" and key in fallback_keys:
+            return "en"
+        return None
+
+    return t_lang
+
+
+def _make_t_html(locale: dict, current_lang: str, fallback_keys: frozenset[str]):
+    """Return escaped text wrapped in <span lang="en"> only for English fallbacks."""
+    from markupsafe import Markup, escape
+
+    def t_html(key: str) -> str | Markup:
+        text = locale.get(key, key)
+        if current_lang != "en" and key in fallback_keys:
+            return Markup(f'<span lang="en">{escape(text)}</span>')
+        return text
+
+    return t_html
+
+
 def _sync_locale() -> None:
     """Load the host UI language into the template globals if it changed."""
     lang = _host.ui_language()
@@ -176,9 +211,12 @@ def _sync_locale() -> None:
         lang = "en"
     if lang == templates.env.globals["current_lang"]:
         return
-    locale = _load_locale(lang)
+    locale, fallback_keys = _load_locale_with_fallbacks(lang)
     templates.env.globals["t"] = _make_t(locale)
+    templates.env.globals["t_lang"] = _make_t_lang(lang, fallback_keys)
+    templates.env.globals["t_html"] = _make_t_html(locale, lang, fallback_keys)
     templates.env.globals["locale_data"] = locale
+    templates.env.globals["locale_fallback_keys"] = sorted(fallback_keys)
     templates.env.globals["current_lang"] = lang
     _refresh_coverage_globals(lang)
 

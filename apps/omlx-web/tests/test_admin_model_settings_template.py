@@ -758,7 +758,12 @@ def test_dashboard_layout_template_contract():
     root = Path(__file__).resolve().parents[1]
     admin = root / "omlx_web"
     env = Environment(loader=FileSystemLoader(str(admin / "templates")))
-    env.globals.update(t=lambda key: key, static=lambda path: path)
+    env.globals.update(
+        t=lambda key: key,
+        t_lang=lambda key: None,
+        t_html=lambda key: key,
+        static=lambda path: path,
+    )
     status = env.get_template("dashboard/_status.html").render()
     dashboard = (admin / "templates/dashboard.html").read_text()
     dashboard_js = _dashboard_script()

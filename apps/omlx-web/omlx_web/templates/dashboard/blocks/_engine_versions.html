@@ -3,7 +3,7 @@
     <div class="flex items-center justify-between px-6 py-4 bg-neutral-100 border-b border-neutral-200">
         <div class="flex items-center gap-3">
             <i data-lucide="cpu" class="w-4 h-4 text-neutral-500"></i>
-            <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('status.engines.section_label') }}</span>
+            <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t_html('status.engines.section_label') }}</span>
         </div>
     </div>
     <div class="divide-y divide-neutral-100">
@@ -28,7 +28,7 @@
     <template x-if="stats.custom_kernels">
         <div class="border-t border-neutral-200" data-testid="engine-native-kernels">
             <div class="flex items-center justify-between px-6 py-3 bg-neutral-50 border-b border-neutral-100">
-                <span class="text-xs font-semibold uppercase tracking-wider text-neutral-600">{{ t('status.kernels.section_label') }}</span>
+                <span class="text-xs font-semibold uppercase tracking-wider text-neutral-600">{{ t_html('status.kernels.section_label') }}</span>
                 <span class="badge gap-1"
                       :class="stats.custom_kernels.all_available ? 'bg-green-50 text-green-700 border-green-200' : 'bg-amber-50 text-amber-700 border-amber-200'"
                       data-testid="engine-native-kernels-summary">

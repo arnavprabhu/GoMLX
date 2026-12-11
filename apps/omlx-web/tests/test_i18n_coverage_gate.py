@@ -5,9 +5,11 @@ from __future__ import annotations
 import ast
 import importlib.util
 import json
+from html.parser import HTMLParser
 from pathlib import Path
 
 from fastapi import Request
+from markupsafe import Markup
 from omlx_web import routes as webui
 
 WEB_ROOT = Path(__file__).resolve().parents[1]
@@ -231,32 +233,56 @@ def test_audited_templates_and_scripts_have_no_hardcoded_english_regressions():
         assert expected_key in en_data
 
 
-def _render_settings_for_locale(lang: str) -> str:
+def _render_template_for_locale(
+    template_name: str, lang: str, extra_context: dict | None = None
+) -> str:
     prev_t = webui.templates.env.globals["t"]
+    prev_t_lang = webui.templates.env.globals["t_lang"]
+    prev_t_html = webui.templates.env.globals["t_html"]
     prev_data = webui.templates.env.globals["locale_data"]
+    prev_fallbacks = webui.templates.env.globals["locale_fallback_keys"]
     prev_lang = webui.templates.env.globals["current_lang"]
     assert isinstance(prev_lang, str)
     try:
-        locale = webui._load_locale(lang)
+        locale, fallback_keys = webui._load_locale_with_fallbacks(lang)
         webui.templates.env.globals["t"] = webui._make_t(locale)
+        webui.templates.env.globals["t_lang"] = webui._make_t_lang(lang, fallback_keys)
+        webui.templates.env.globals["t_html"] = webui._make_t_html(
+            locale, lang, fallback_keys
+        )
         webui.templates.env.globals["locale_data"] = locale
+        webui.templates.env.globals["locale_fallback_keys"] = sorted(fallback_keys)
         webui.templates.env.globals["current_lang"] = lang
         webui._refresh_coverage_globals(lang)
-        template = webui.templates.get_template("dashboard/_settings.html")
+        template = webui.templates.get_template(template_name)
         scope = {
             "type": "http",
             "method": "GET",
             "path": "/admin/dashboard",
             "headers": [],
         }
-        return str(
-            template.render({"request": Request(scope), "version": "0.0.0-test"})
-        )
+        context = {
+            "request": Request(scope),
+            "version": "0.0.0-test",
+            "api_key": "",
+            "api_key_configured": True,
+            "keyless_allowed": False,
+        }
+        if extra_context:
+            context.update(extra_context)
+        return str(template.render(context))
     finally:
         webui.templates.env.globals["t"] = prev_t
+        webui.templates.env.globals["t_lang"] = prev_t_lang
+        webui.templates.env.globals["t_html"] = prev_t_html
         webui.templates.env.globals["locale_data"] = prev_data
+        webui.templates.env.globals["locale_fallback_keys"] = prev_fallbacks
         webui.templates.env.globals["current_lang"] = prev_lang
         webui._refresh_coverage_globals(prev_lang)
+
+
+def _render_settings_for_locale(lang: str) -> str:
+    return _render_template_for_locale("dashboard/_settings.html", lang)
 
 
 def test_settings_language_ui_groups_locales_and_renders_partial_notice():
@@ -284,3 +310,140 @@ def test_routes_module_remains_decoupled_from_omlx():
                 assert alias.name != "omlx" and not alias.name.startswith("omlx.")
         elif isinstance(node, ast.ImportFrom) and node.module:
             assert node.module != "omlx" and not node.module.startswith("omlx.")
+
+
+def test_fallback_helpers_track_missing_keys_and_escape_html():
+    en_locale, en_fallbacks = webui._load_locale_with_fallbacks("en")
+    assert en_fallbacks == frozenset()
+    en_t_lang = webui._make_t_lang("en", en_fallbacks)
+    en_t_html = webui._make_t_html(en_locale, "en", en_fallbacks)
+    assert en_t_lang("dashboard.title") is None
+    assert en_t_html("dashboard.title") == en_locale["dashboard.title"]
+
+    ja_raw = _read_json(I18N_DIR / "ja.json")
+    ja_locale, ja_fallbacks = webui._load_locale_with_fallbacks("ja")
+    assert ja_fallbacks == frozenset(k for k in en_locale if k not in ja_raw)
+    assert len(ja_fallbacks) > 0
+
+    ja_t = webui._make_t(ja_locale)
+    ja_t_lang = webui._make_t_lang("ja", ja_fallbacks)
+    ja_t_html = webui._make_t_html(ja_locale, "ja", ja_fallbacks)
+
+    translated_key = next(iter(ja_raw))
+    fallback_key = next(iter(ja_fallbacks))
+    assert ja_t_lang(translated_key) is None
+    assert ja_t_html(translated_key) == ja_locale[translated_key]
+    assert not isinstance(ja_t_html(translated_key), Markup)
+
+    assert ja_t_lang(fallback_key) == "en"
+    assert ja_t(fallback_key) == en_locale[fallback_key]
+    assert "<span" not in ja_t(fallback_key)
+    rendered_fallback = ja_t_html(fallback_key)
+    assert isinstance(rendered_fallback, Markup)
+    assert str(rendered_fallback).startswith('<span lang="en">')
+    assert str(rendered_fallback).endswith("</span>")
+
+    # Strict HTML escaping inside t_html prevents XSS
+    xss_locale = {"danger": '<script>alert("x")</script> & ok'}
+    xss_html = webui._make_t_html(xss_locale, "ja", frozenset({"danger"}))
+    assert str(xss_html("danger")) == (
+        '<span lang="en">&lt;script&gt;alert(&#34;x&#34;)&lt;/script&gt; &amp; ok</span>'
+    )
+
+
+class _LangAuditParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.in_language_select = False
+        self.in_title = False
+        self.language_options: dict[str, str] = {}
+        self.title_chunks: list[str] = []
+        self.attr_span_leaks: list[str] = []
+        self.descendant_en_langs: list[tuple[str, dict[str, str]]] = []
+        self.html_lang: str | None = None
+
+    def handle_starttag(self, tag, attrs):
+        attr_map = {k: (v or "") for k, v in attrs}
+        if tag == "html":
+            self.html_lang = attr_map.get("lang")
+            return
+        if tag == "title":
+            self.in_title = True
+        if tag == "select" and attr_map.get("id") == "settings-ui-language":
+            self.in_language_select = True
+        if tag == "option" and self.in_language_select:
+            self.language_options[attr_map.get("value", "")] = attr_map.get("lang", "")
+        for name, value in attrs:
+            val = value or ""
+            if "<span lang=" in val or "&lt;span lang=" in val:
+                self.attr_span_leaks.append(f"<{tag} {name}={val!r}>")
+        if attr_map.get("lang") == "en" and not (
+            tag == "option"
+            and self.in_language_select
+            and attr_map.get("value") == "en"
+        ):
+            self.descendant_en_langs.append((tag, attr_map))
+
+    def handle_data(self, data):
+        if self.in_title:
+            self.title_chunks.append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "select" and self.in_language_select:
+            self.in_language_select = False
+        if tag == "title" and self.in_title:
+            self.in_title = False
+
+
+def test_language_picker_options_set_bcp47_lang_across_all_locales():
+    expected_codes = set(webui.SUPPORTED_LANGUAGES)
+    for lang in webui.SUPPORTED_LANGUAGES:
+        html = _render_template_for_locale("dashboard.html", lang)
+        parser = _LangAuditParser()
+        parser.feed(html)
+        assert parser.html_lang == lang
+        assert set(parser.language_options.keys()) == expected_codes
+        for code, opt_lang in parser.language_options.items():
+            assert (
+                opt_lang == code
+            ), f"Locale {lang!r}: option {code!r} had lang={opt_lang!r}"
+
+
+def test_english_pages_emit_zero_fallback_lang_markers():
+    for template_name in ("dashboard.html", "chat.html", "login.html"):
+        html = _render_template_for_locale(template_name, "en")
+        parser = _LangAuditParser()
+        parser.feed(html)
+        assert parser.html_lang == "en"
+        assert (
+            not parser.descendant_en_langs
+        ), f"{template_name} in 'en' emitted unexpected fallback lang='en': {parser.descendant_en_langs[:5]}"
+        assert not parser.attr_span_leaks
+        title_text = "".join(parser.title_chunks)
+        assert "<span" not in title_text and "&lt;span" not in title_text
+
+
+def test_partial_locales_mark_fallbacks_without_leaking_markup_into_attributes():
+    for lang in ("ja", "fr"):
+        raw = _read_json(I18N_DIR / f"{lang}.json")
+        for template_name in ("dashboard.html", "chat.html", "login.html"):
+            html = _render_template_for_locale(template_name, lang)
+            parser = _LangAuditParser()
+            parser.feed(html)
+            assert parser.html_lang == lang
+            assert (
+                not parser.attr_span_leaks
+            ), f"{template_name} ({lang}) leaked span into attrs: {parser.attr_span_leaks[:5]}"
+            title_text = "".join(parser.title_chunks)
+            assert "<span" not in title_text and "&lt;span" not in title_text
+            if template_name in ("dashboard.html", "chat.html"):
+                assert (
+                    len(parser.descendant_en_langs) > 0
+                ), f"{template_name} ({lang}) expected fallback lang='en' markers"
+
+        # Translated strings must not be wrapped in <span lang="en">
+        dashboard_html = _render_template_for_locale("dashboard.html", lang)
+        translated_heading = raw.get("settings.global.heading")
+        if translated_heading:
+            assert f'<span lang="en">{translated_heading}</span>' not in dashboard_html
+            assert translated_heading in dashboard_html

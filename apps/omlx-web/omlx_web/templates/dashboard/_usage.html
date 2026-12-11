@@ -1,28 +1,28 @@
 <section x-data="usageHistory()" aria-labelledby="usage-heading">
     <div class="flex flex-wrap items-center justify-between gap-3 mb-4">
-        <h3 id="usage-heading" class="text-xl font-bold">{{ t('usage.heading') }}</h3>
+        <h3 id="usage-heading" class="text-xl font-bold">{{ t_html('usage.heading') }}</h3>
         <div class="flex flex-wrap gap-2 min-w-0 max-w-full">
             <select x-model="range" @change="model = ''; load()" aria-label="{{ t('usage.range') }}" class="border rounded-lg px-3 py-2 text-sm">
-                <option value="today">{{ t('usage.today') }}</option>
-                <option value="yesterday">{{ t('usage.yesterday') }}</option>
-                <option value="7d">{{ t('usage.7d') }}</option>
-                <option value="30d">{{ t('usage.30d') }}</option>
-                <option value="90d">{{ t('usage.90d') }}</option>
-                <option value="month">{{ t('usage.month') }}</option>
+                <option value="today"{% if t_lang('usage.today') %} lang="en"{% endif %}>{{ t('usage.today') }}</option>
+                <option value="yesterday"{% if t_lang('usage.yesterday') %} lang="en"{% endif %}>{{ t('usage.yesterday') }}</option>
+                <option value="7d"{% if t_lang('usage.7d') %} lang="en"{% endif %}>{{ t('usage.7d') }}</option>
+                <option value="30d"{% if t_lang('usage.30d') %} lang="en"{% endif %}>{{ t('usage.30d') }}</option>
+                <option value="90d"{% if t_lang('usage.90d') %} lang="en"{% endif %}>{{ t('usage.90d') }}</option>
+                <option value="month"{% if t_lang('usage.month') %} lang="en"{% endif %}>{{ t('usage.month') }}</option>
             </select>
             <select x-model="model" @change="load()" aria-label="{{ t('usage.model') }}" class="border rounded-lg px-3 py-2 text-sm min-w-0 max-w-48">
-                <option value="">{{ t('usage.all_models') }}</option>
+                <option value=""{% if t_lang('usage.all_models') %} lang="en"{% endif %}>{{ t('usage.all_models') }}</option>
                 <template x-for="id in modelIds" :key="id"><option :value="id" x-text="id"></option></template>
             </select>
         </div>
     </div>
-    <p class="text-xs text-neutral-500 mb-4">{{ t('usage.note') }}</p>
+    <p class="text-xs text-neutral-500 mb-4">{{ t_html('usage.note') }}</p>
     <p x-show="error" x-text="error" role="status" class="text-sm text-amber-700 mb-3"></p>
     <div x-show="disabled" role="status" class="flex flex-wrap items-center gap-3 bg-neutral-50 rounded-xl border border-neutral-200 p-4 mb-3 text-sm text-neutral-600">
-        <span>{{ t('usage.disabled') }}</span>
-        <button type="button" @click="setSettingsTab('global')" class="font-medium text-neutral-900 underline">{{ t('usage.open_settings') }}</button>
+        <span>{{ t_html('usage.disabled') }}</span>
+        <button type="button" @click="setSettingsTab('global')" class="font-medium text-neutral-900 underline">{{ t_html('usage.open_settings') }}</button>
     </div>
-    <div x-show="loading && !data && !disabled" class="text-sm text-neutral-500">{{ t('usage.loading') }}</div>
+    <div x-show="loading && !data && !disabled" class="text-sm text-neutral-500">{{ t_html('usage.loading') }}</div>
     <template x-if="data">
         <div :aria-busy="loading">
             <div class="grid grid-cols-2 lg:grid-cols-5 gap-3 mb-5">
@@ -33,19 +33,19 @@
                     </div>
                 </template>
             </div>
-            <p class="text-sm text-neutral-500 mb-3" x-show="data.totals.requests === 0">{{ t('usage.empty') }}</p>
+            <p class="text-sm text-neutral-500 mb-3" x-show="data.totals.requests === 0">{{ t_html('usage.empty') }}</p>
             <div class="border border-neutral-200 rounded-xl overflow-hidden mb-5">
                 <div class="overflow-x-auto" tabindex="0" role="region" aria-label="{{ t('usage.heading') }}">
                     <table class="usage-model-table w-full text-sm text-right">
                         <thead class="bg-neutral-50 text-xs text-neutral-500">
                             <tr>
-                                <th class="p-3 text-left">{{ t('usage.model') }}</th>
-                                <th class="p-3">{{ t('usage.requests') }}</th>
-                                <th class="p-3">{{ t('usage.prompt') }}</th>
-                                <th class="p-3">{{ t('usage.output') }}</th>
-                                <th class="p-3">{{ t('usage.cached') }}</th>
-                                <th class="p-3">{{ t('usage.total') }}</th>
-                                <th class="p-3">{{ t('usage.speed') }}</th>
+                                <th class="p-3 text-left">{{ t_html('usage.model') }}</th>
+                                <th class="p-3">{{ t_html('usage.requests') }}</th>
+                                <th class="p-3">{{ t_html('usage.prompt') }}</th>
+                                <th class="p-3">{{ t_html('usage.output') }}</th>
+                                <th class="p-3">{{ t_html('usage.cached') }}</th>
+                                <th class="p-3">{{ t_html('usage.total') }}</th>
+                                <th class="p-3">{{ t_html('usage.speed') }}</th>
                             </tr>
                         </thead>
                         <tbody>
@@ -76,13 +76,13 @@
                 </div>
             </div>
             <div class="border border-neutral-200 rounded-xl p-4">
-                <h4 class="text-sm font-semibold mb-2">{{ t('usage.heatmap') }}</h4>
-                <p class="text-xs text-neutral-500 mb-3">{{ t('usage.heatmap_note') }}</p>
+                <h4 class="text-sm font-semibold mb-2">{{ t_html('usage.heatmap') }}</h4>
+                <p class="text-xs text-neutral-500 mb-3">{{ t_html('usage.heatmap_note') }}</p>
                 <div class="overflow-auto" style="max-height: 300px">
                     <div style="min-width: 600px">
                         <!-- Hourly totals over the selected range, on the same 24 columns -->
                         <div class="flex items-center justify-between mb-1 text-xs text-neutral-500">
-                            <span>{{ t('usage.trend') }}</span>
+                            <span>{{ t_html('usage.trend') }}</span>
                             <span class="tabular-nums" x-show="hourlyPeak() > 0" x-text="hourlyPeak().toLocaleString()"></span>
                         </div>
                         <div class="heat-strip mb-2">
