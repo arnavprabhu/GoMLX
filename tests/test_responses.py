@@ -1441,3 +1441,558 @@ class TestResponsesStreamErrorFraming:
             "message": f"responses {phase} failure",
         }
         assert state.prefilling is False
+
+
+def _render_strict_chat_template(messages: list[dict]) -> str:
+    """Render messages with a strict Jinja2 template (Gemma/Mistral/Llama rules).
+
+    Enforces:
+    - Every message has a string or list `content` key (StrictUndefined).
+    - No consecutive `user` roles (alternating role rule).
+    - No void assistant turns (empty content without tool_calls or reasoning_content).
+    - Tool outputs follow the preceding assistant tool_calls ID order.
+    """
+    from jinja2 import Environment, StrictUndefined, TemplateError
+
+    def _raise_error(msg: str) -> str:
+        raise TemplateError(msg)
+
+    env = Environment(undefined=StrictUndefined)
+    env.globals["raise_exception"] = _raise_error
+    template = env.from_string(
+        "{%- set ns = namespace(prev_role='', expected_ids=[], tool_idx=0) -%}"
+        "{%- for m in messages -%}"
+        "{%- set _content = m['content'] -%}"
+        "{%- if m['role'] == 'user' and ns.prev_role == 'user' -%}"
+        "{{ raise_exception('Conversation roles must alternate: consecutive user') }}"
+        "{%- endif -%}"
+        "{%- if m['role'] == 'assistant' -%}"
+        "{%- set tcs = m.get('tool_calls') or [] -%}"
+        "{%- set rc = m.get('reasoning_content') or '' -%}"
+        "{%- if (not _content) and (not tcs) and (not rc) -%}"
+        "{{ raise_exception('Void assistant message') }}"
+        "{%- endif -%}"
+        "{%- set ns.expected_ids = [] -%}"
+        "{%- for tc in tcs -%}"
+        "{%- set ns.expected_ids = ns.expected_ids + [tc['id']] -%}"
+        "{%- endfor -%}"
+        "{%- set ns.tool_idx = 0 -%}"
+        "<|assistant|>{%- if rc -%}<|thought|>{{ rc }}</|thought|>{%- endif -%}"
+        "{{ _content }}{%- for tc in tcs -%}<|call:{{ tc['function']['name'] }}|>{{ tc['function']['arguments'] }}{%- endfor -%}"
+        "{%- elif m['role'] == 'tool' -%}"
+        "{%- if ns.tool_idx < ns.expected_ids|length and m['tool_call_id'] != ns.expected_ids[ns.tool_idx] -%}"
+        "{{ raise_exception('Tool output out of order: ' ~ m['tool_call_id']) }}"
+        "{%- endif -%}"
+        "{%- set ns.tool_idx = ns.tool_idx + 1 -%}"
+        "<|tool:{{ m['tool_call_id'] }}|>{{ _content }}"
+        "{%- else -%}"
+        "<|{{ m['role'] }}|>{{ _content }}"
+        "{%- endif -%}"
+        "{%- set ns.prev_role = m['role'] -%}"
+        "{%- endfor -%}"
+    )
+    return template.render(messages=messages)
+
+
+class TestResponsesMessageNormalization:
+    """Regression tests for routing /v1/responses through shared normalization."""
+
+    def test_flush_pending_tool_calls_sets_empty_string_content(self):
+        items = [
+            InputItem(type="message", role="user", content="Check weather"),
+            InputItem(
+                type="function_call",
+                call_id="call_1",
+                name="get_weather",
+                arguments='{"city": "Paris"}',
+            ),
+        ]
+        input_msgs = convert_responses_input_to_messages(items)
+        assert input_msgs[1]["role"] == "assistant"
+        assert input_msgs[1]["content"] == ""
+        assert input_msgs[1]["tool_calls"][0]["function"]["arguments"] == {
+            "city": "Paris"
+        }
+
+        output_msgs = normalize_response_output_to_messages(
+            [
+                {
+                    "type": "function_call",
+                    "call_id": "call_1",
+                    "name": "get_weather",
+                    "arguments": '{"city": "Paris"}',
+                }
+            ]
+        )
+        assert output_msgs[0]["role"] == "assistant"
+        assert output_msgs[0]["content"] == ""
+
+    def test_extract_text_content_preserves_parsed_args_and_namespace(self):
+        from types import SimpleNamespace
+
+        from omlx.api.utils import extract_text_content
+
+        items = [
+            InputItem(type="message", role="user", content="Run search"),
+            InputItem(
+                type="function_call",
+                call_id="call_ns",
+                name="search",
+                namespace="docs_mcp",
+                arguments='{"tags": ["a", "b"]}',
+            ),
+            InputItem(type="function_call_output", call_id="call_ns", output="ok"),
+        ]
+        raw_msgs = convert_responses_input_to_messages(
+            items, consolidate_system_messages=False
+        )
+        tokenizer = SimpleNamespace(has_tool_calling=True)
+        normalized = extract_text_content(
+            raw_msgs, tokenizer=tokenizer, consolidate_system_messages=False
+        )
+        tc_func = normalized[1]["tool_calls"][0]["function"]
+        assert tc_func["name"] == "search"
+        assert tc_func["arguments"] == {"tags": ["a", "b"]}
+        assert tc_func["namespace"] == "docs_mcp"
+
+    @pytest.mark.parametrize("native_reasoning", [False, True])
+    def test_strict_template_multi_turn_normalization(
+        self, monkeypatch, native_reasoning
+    ):
+        from types import SimpleNamespace
+
+        from omlx import server
+
+        engine = SimpleNamespace(
+            tokenizer=SimpleNamespace(has_tool_calling=True),
+            model_type="qwen4_moe" if native_reasoning else "llama",
+            accepts_image_input=False,
+        )
+        monkeypatch.setattr(
+            server,
+            "_resolve_native_reasoning",
+            lambda resolved_model, eng, entry=None: native_reasoning,
+        )
+        monkeypatch.setattr(
+            server,
+            "_engine_accepts_images",
+            lambda eng: bool(getattr(eng, "accepts_image_input", False)),
+        )
+
+        items = [
+            InputItem(type="message", role="user", content="First question"),
+            InputItem(type="message", role="user", content="Extra context"),
+            InputItem(
+                type="reasoning",
+                summary=[{"type": "summary_text", "text": "plan two calls"}],
+            ),
+            InputItem(
+                type="function_call",
+                call_id="call_1",
+                name="read_file",
+                arguments='{"path": "a.py"}',
+            ),
+            InputItem(
+                type="function_call",
+                call_id="call_2",
+                name="read_file",
+                arguments='{"path": "b.py"}',
+            ),
+            InputItem(type="function_call_output", call_id="call_2", output="B"),
+            InputItem(type="function_call_output", call_id="call_1", output="A"),
+            InputItem(type="message", role="assistant", content=""),
+            InputItem(type="message", role="user", content="Now summarize"),
+        ]
+        raw_msgs = convert_responses_input_to_messages(
+            items, consolidate_system_messages=False
+        )
+        normalized, resolved_native = server._normalize_messages_for_engine(
+            raw_msgs, engine, "test-model", None, strip_gpt_oss_reasoning=True
+        )
+        assert resolved_native is native_reasoning
+
+        rendered = _render_strict_chat_template(normalized)
+        assert "First question\n\nExtra context" in rendered
+        assert [m["role"] for m in normalized] == [
+            "user",
+            "assistant",
+            "tool",
+            "tool",
+            "user",
+        ]
+        assert [m["tool_call_id"] for m in normalized[2:4]] == ["call_1", "call_2"]
+        if native_reasoning:
+            assert normalized[1]["reasoning_content"] == "plan two calls"
+            assert normalized[1]["content"] == ""
+        else:
+            assert "reasoning_content" not in normalized[1]
+            assert "<think>\nplan two calls\n</think>" in normalized[1]["content"]
+
+    def test_vlm_tool_images_merged_with_following_user_turn(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from omlx import server
+
+        engine = SimpleNamespace(
+            tokenizer=SimpleNamespace(has_tool_calling=True),
+            model_type="qwen2_vl",
+            accepts_image_input=True,
+        )
+        monkeypatch.setattr(
+            server,
+            "_resolve_native_reasoning",
+            lambda resolved_model, eng, entry=None: False,
+        )
+        monkeypatch.setattr(
+            server,
+            "_engine_accepts_images",
+            lambda eng: bool(getattr(eng, "accepts_image_input", False)),
+        )
+
+        items = [
+            InputItem(type="message", role="user", content="Inspect screen"),
+            InputItem(
+                type="function_call",
+                call_id="call_img",
+                name="screenshot",
+                arguments="{}",
+            ),
+            InputItem(
+                type="function_call_output",
+                call_id="call_img",
+                output=[
+                    {"type": "input_text", "text": "captured"},
+                    {"type": "input_image", "image_url": IMAGE_URI},
+                ],
+            ),
+            InputItem(type="message", role="user", content="What is shown?"),
+        ]
+        raw_msgs = convert_responses_input_to_messages(
+            items, consolidate_system_messages=False, preserve_images=True
+        )
+        normalized, _ = server._normalize_messages_for_engine(
+            raw_msgs, engine, "vlm-model", None, strip_gpt_oss_reasoning=True
+        )
+
+        _render_strict_chat_template(normalized)
+        assert [m["role"] for m in normalized] == ["user", "assistant", "tool", "user"]
+        user_content = normalized[-1]["content"]
+        assert isinstance(user_content, list)
+        assert {"type": "image_url", "image_url": {"url": IMAGE_URI}} in user_content
+        assert {"type": "text", "text": "What is shown?"} in user_content
+
+    def test_gpt_oss_strips_reasoning_without_inlining(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from omlx import server
+
+        engine = SimpleNamespace(
+            tokenizer=SimpleNamespace(has_tool_calling=True),
+            model_type="gpt_oss",
+            accepts_image_input=False,
+        )
+        monkeypatch.setattr(
+            server,
+            "_resolve_native_reasoning",
+            lambda resolved_model, eng, entry=None: False,
+        )
+        monkeypatch.setattr(
+            server,
+            "_engine_accepts_images",
+            lambda eng: bool(getattr(eng, "accepts_image_input", False)),
+        )
+
+        raw_msgs = [
+            {"role": "user", "content": "Hi"},
+            {
+                "role": "assistant",
+                "content": "Answer",
+                "reasoning_content": "secret chain",
+            },
+            {"role": "user", "content": "Next"},
+        ]
+        normalized, _ = server._normalize_messages_for_engine(
+            raw_msgs, engine, "gpt-oss-model", None, strip_gpt_oss_reasoning=True
+        )
+        assert "reasoning_content" not in normalized[1]
+        assert normalized[1]["content"] == "Answer"
+        assert "<think>" not in normalized[1]["content"]
+        # Caller dict must not be mutated
+        assert raw_msgs[1]["reasoning_content"] == "secret chain"
+
+    def test_engine_message_extractor_takes_precedence(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from omlx import server
+
+        sentinel = [{"role": "user", "content": "from-custom-extractor"}]
+        called = {}
+
+        def custom_extractor(
+            messages,
+            max_tool_result_tokens,
+            tokenizer,
+            consolidate_system_messages=True,
+        ):
+            called["consolidate"] = consolidate_system_messages
+            return sentinel
+
+        engine = SimpleNamespace(
+            tokenizer=SimpleNamespace(has_tool_calling=True),
+            model_type="gemma4",
+            accepts_image_input=False,
+            message_extractor=custom_extractor,
+        )
+        monkeypatch.setattr(
+            server,
+            "_resolve_native_reasoning",
+            lambda resolved_model, eng, entry=None: False,
+        )
+
+        normalized, _ = server._normalize_messages_for_engine(
+            [{"role": "user", "content": "hello"}],
+            engine,
+            "gemma4",
+            None,
+            strip_gpt_oss_reasoning=True,
+        )
+        assert normalized is sentinel
+        assert called["consolidate"] is False
+
+    def test_responses_and_chat_completions_normalization_parity(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from omlx import server
+        from omlx.api.openai_models import ChatCompletionRequest, Message
+
+        engine = SimpleNamespace(
+            tokenizer=SimpleNamespace(has_tool_calling=True),
+            model_type="llama",
+            accepts_image_input=False,
+        )
+        monkeypatch.setattr(
+            server,
+            "_resolve_native_reasoning",
+            lambda resolved_model, eng, entry=None: False,
+        )
+        monkeypatch.setattr(
+            server,
+            "_engine_accepts_images",
+            lambda eng: bool(getattr(eng, "accepts_image_input", False)),
+        )
+
+        resp_items = [
+            InputItem(type="message", role="user", content="Part 1"),
+            InputItem(type="message", role="user", content="Part 2"),
+            InputItem(
+                type="reasoning",
+                summary=[{"type": "summary_text", "text": "think step"}],
+            ),
+            InputItem(
+                type="function_call",
+                call_id="call_a",
+                name="tool_a",
+                arguments='{"x": 1}',
+            ),
+            InputItem(
+                type="function_call",
+                call_id="call_b",
+                name="tool_b",
+                arguments='{"y": 2}',
+            ),
+            InputItem(type="function_call_output", call_id="call_b", output="res_b"),
+            InputItem(type="function_call_output", call_id="call_a", output="res_a"),
+            InputItem(type="message", role="assistant", content=""),
+            InputItem(type="message", role="user", content="Final"),
+        ]
+        resp_raw = convert_responses_input_to_messages(
+            resp_items, consolidate_system_messages=False
+        )
+        resp_norm, _ = server._normalize_messages_for_engine(
+            resp_raw, engine, "llama", None, strip_gpt_oss_reasoning=True
+        )
+
+        chat_req = ChatCompletionRequest(
+            model="llama",
+            messages=[
+                Message(role="user", content="Part 1"),
+                Message(role="user", content="Part 2"),
+                Message(
+                    role="assistant",
+                    content="",
+                    reasoning_content="think step",
+                    tool_calls=[
+                        {
+                            "id": "call_a",
+                            "type": "function",
+                            "function": {"name": "tool_a", "arguments": '{"x": 1}'},
+                        },
+                        {
+                            "id": "call_b",
+                            "type": "function",
+                            "function": {"name": "tool_b", "arguments": '{"y": 2}'},
+                        },
+                    ],
+                ),
+                Message(role="tool", tool_call_id="call_b", content="res_b"),
+                Message(role="tool", tool_call_id="call_a", content="res_a"),
+                Message(role="assistant", content=""),
+                Message(role="user", content="Final"),
+            ],
+        )
+        chat_norm = server._extract_chat_messages(chat_req, engine, "llama", None)
+        assert resp_norm == chat_norm.messages
+
+    @pytest.mark.asyncio
+    async def test_create_response_normalizes_and_keeps_stored_state_un_inlined(
+        self, monkeypatch
+    ):
+        from types import SimpleNamespace
+
+        from omlx import server
+        from omlx.engine.base import GenerationOutput
+
+        store = ResponseStore()
+        captured_messages: list[list[dict]] = []
+
+        class _FakeLease:
+            def limit_gpu_power(self, _limit):
+                return None
+
+            async def release(self):
+                return None
+
+        engine = SimpleNamespace(
+            tokenizer=SimpleNamespace(
+                has_tool_calling=True,
+                encode=lambda text, add_special_tokens=False: text.split(),
+            ),
+            model_type="llama",
+            accepts_image_input=False,
+        )
+
+        async def _fake_get_engine(_model, lease=None):
+            return engine
+
+        async def _fake_prepare_prompt(
+            _engine, messages, _tools, _ct_kwargs, **_kwargs
+        ):
+            captured_messages.append([dict(m) for m in messages])
+            _render_strict_chat_template(messages)
+            return messages, None
+
+        async def _fake_preflight(_engine, _lease, _messages, _http_req, _kwargs):
+            return "req_test_1"
+
+        async def _fake_nonstream(*_args, **_kwargs):
+            return SimpleNamespace(
+                output=GenerationOutput(
+                    text="Done",
+                    new_text="Done",
+                    prompt_tokens=10,
+                    completion_tokens=2,
+                    finished=True,
+                ),
+                cleaned_text="Done",
+                tool_calls=[],
+                cleaned_thinking="model thought",
+                elapsed=0.01,
+                speed_text="200 tok/s",
+            )
+
+        async def _fake_json_or_keepalive(
+            _http_req, coro, lease=None, headers=None, protocol=None
+        ):
+            return json.loads(await coro)
+
+        monkeypatch.setattr(server._server_state, "responses_store", store)
+        monkeypatch.setattr(
+            server,
+            "_engine_accepts_images",
+            lambda eng: bool(getattr(eng, "accepts_image_input", False)),
+        )
+        monkeypatch.setattr(
+            server, "get_engine_pool", lambda: SimpleNamespace(get_entry=lambda _: None)
+        )
+        monkeypatch.setattr(server, "_LLMEngineLease", lambda *_a, **_k: _FakeLease())
+        monkeypatch.setattr(server, "get_engine_for_model", _fake_get_engine)
+        monkeypatch.setattr(server, "_serving_model_id", lambda _l, m: m)
+        monkeypatch.setattr(server, "get_model_settings_for_request", lambda _m: None)
+        monkeypatch.setattr(
+            server, "_prepare_and_validate_prompt", _fake_prepare_prompt
+        )
+        monkeypatch.setattr(server, "_preflight_chat_request", _fake_preflight)
+        monkeypatch.setattr(server, "_run_nonstream_chat_and_extract", _fake_nonstream)
+        monkeypatch.setattr(
+            server, "_json_response_or_keepalive", _fake_json_or_keepalive
+        )
+        monkeypatch.setattr(
+            server,
+            "_resolve_native_reasoning",
+            lambda resolved_model, eng, entry=None: False,
+        )
+
+        req1 = ResponsesRequest(
+            model="llama-strict",
+            input=[
+                InputItem(type="message", role="user", content="Turn 1a"),
+                InputItem(type="message", role="user", content="Turn 1b"),
+                InputItem(
+                    type="reasoning",
+                    summary=[{"type": "summary_text", "text": "prior thought"}],
+                ),
+                InputItem(
+                    type="function_call",
+                    call_id="call_1",
+                    name="fn_a",
+                    arguments='{"k": 1}',
+                ),
+                InputItem(
+                    type="function_call",
+                    call_id="call_2",
+                    name="fn_b",
+                    arguments='{"k": 2}',
+                ),
+                InputItem(type="function_call_output", call_id="call_2", output="r2"),
+                InputItem(type="function_call_output", call_id="call_1", output="r1"),
+                InputItem(type="message", role="assistant", content=""),
+                InputItem(type="message", role="user", content="Continue"),
+            ],
+            store=True,
+            stream=False,
+        )
+        resp1 = await server.create_response(req1, SimpleNamespace(headers={}))
+        assert len(captured_messages) == 1
+        prompt_msgs_1 = captured_messages[0]
+        assert [m["tool_call_id"] for m in prompt_msgs_1 if m["role"] == "tool"] == [
+            "call_1",
+            "call_2",
+        ]
+        assert "<think>\nprior thought\n</think>" in prompt_msgs_1[1]["content"]
+
+        # Stored record must remain model-agnostic (no <think> inlining)
+        stored_1 = store.get_record(resp1["id"])
+        assert stored_1 is not None
+        for msg in stored_1["input_messages"]:
+            assert "<think>" not in str(msg.get("content", ""))
+        assert stored_1["input_messages"][2]["content"] == ""
+        assert stored_1["input_messages"][2]["reasoning_content"] == "prior thought"
+        for msg in stored_1["output_messages"]:
+            assert "<think>" not in str(msg.get("content", ""))
+
+        # Second turn chained via previous_response_id renders cleanly on strict template
+        req2 = ResponsesRequest(
+            model="llama-strict",
+            previous_response_id=resp1["id"],
+            input="Follow up question",
+            store=True,
+            stream=False,
+        )
+        await server.create_response(req2, SimpleNamespace(headers={}))
+        assert len(captured_messages) == 2
+        prompt_msgs_2 = captured_messages[1]
+        assert any(
+            "<think>\nmodel thought\n</think>" in str(m.get("content", ""))
+            for m in prompt_msgs_2
+            if m["role"] == "assistant"
+        )

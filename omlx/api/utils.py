@@ -6,6 +6,7 @@ Utility functions for text processing.
 
 import json
 import re
+from collections.abc import Sequence
 from typing import Any, List
 
 from .openai_models import Message
@@ -1081,22 +1082,35 @@ def _apply_reasoning_reconstruction(
 
 
 def _extract_message_content(
-    messages: List[Message],
+    messages: Sequence[Message | dict[str, Any]],
     *,
     preserve_multimodal: bool,
     max_tool_result_tokens: int | None = None,
     tokenizer: Any | None = None,
     native_reasoning_content: bool = False,
     consolidate_system_messages: bool = True,
-) -> List[dict]:
+) -> list[dict[str, Any]]:
     processed_messages = []
     multimodal_types = {"image_url", "video_url", "input_audio"}
 
     for msg in messages:
-        role = msg.role
-        content = msg.content
+        if isinstance(msg, dict):
+            role = msg.get("role", "")
+            content = msg.get("content")
+            reasoning = msg.get("reasoning_content")
+            tool_call_id_raw = msg.get("tool_call_id")
+            tool_calls = msg.get("tool_calls")
+            name = msg.get("name")
+            partial = bool(msg.get("partial", False))
+        else:
+            role = msg.role
+            content = msg.content
+            reasoning = getattr(msg, "reasoning_content", None)
+            tool_call_id_raw = getattr(msg, "tool_call_id", None)
+            tool_calls = getattr(msg, "tool_calls", None)
+            name = getattr(msg, "name", None)
+            partial = bool(getattr(msg, "partial", False))
 
-        reasoning = getattr(msg, "reasoning_content", None)
         content, reasoning_out = _apply_reasoning_reconstruction(
             role, content, reasoning, native_reasoning_content
         )
@@ -1105,7 +1119,7 @@ def _extract_message_content(
             role = "system"
 
         if role == "tool":
-            tool_call_id = getattr(msg, "tool_call_id", None) or ""
+            tool_call_id = tool_call_id_raw or ""
             tool_content = (
                 _extract_text_from_content_list(content)
                 if isinstance(content, list)
@@ -1135,61 +1149,90 @@ def _extract_message_content(
                 )
             continue
 
-        if role == "assistant" and hasattr(msg, "tool_calls") and msg.tool_calls:
+        if role == "assistant" and tool_calls:
             if isinstance(content, list):
                 content = _extract_text_from_content_list(content)
-            msg_dict = {"role": role, "content": content if content else ""}
+            msg_dict: dict[str, Any] = {
+                "role": role,
+                "content": content if content else "",
+            }
             if reasoning_out is not None:
                 msg_dict["reasoning_content"] = reasoning_out
-            if getattr(msg, "name", None):
-                msg_dict["name"] = msg.name
-            if getattr(msg, "partial", False):
+            if name:
+                msg_dict["name"] = name
+            if partial:
                 msg_dict["partial"] = True
 
             if _chat_template_supports_tool_role(tokenizer):
                 tool_calls_list = []
-                for tc in msg.tool_calls:
+                for tc in tool_calls:
                     if isinstance(tc, dict):
                         func = tc.get("function", {})
+                        raw_args = func.get("arguments", "{}")
+                        parsed_args = (
+                            raw_args
+                            if isinstance(raw_args, (dict, list))
+                            else _try_parse_json(raw_args)
+                        )
+                        func_dict: dict[str, Any] = {
+                            "name": func.get("name", ""),
+                            "arguments": parsed_args,
+                        }
+                        if func.get("namespace"):
+                            func_dict["namespace"] = func["namespace"]
                         tool_calls_list.append(
                             {
                                 "id": tc.get("id", ""),
-                                "function": {
-                                    "name": func.get("name", ""),
-                                    "arguments": _try_parse_json(
-                                        func.get("arguments", "{}")
-                                    ),
-                                },
+                                "function": func_dict,
                             }
                         )
                     else:
-                        args_str = (
-                            getattr(tc.function, "arguments", "{}")
-                            if hasattr(tc, "function")
-                            else "{}"
+                        tc_func = getattr(tc, "function", None)
+                        raw_args = (
+                            getattr(tc_func, "arguments", "{}") if tc_func else "{}"
                         )
+                        parsed_args = (
+                            raw_args
+                            if isinstance(raw_args, (dict, list))
+                            else _try_parse_json(raw_args)
+                        )
+                        func_dict = {
+                            "name": getattr(tc_func, "name", "") if tc_func else "",
+                            "arguments": parsed_args,
+                        }
+                        tc_namespace = (
+                            getattr(tc_func, "namespace", None) if tc_func else None
+                        )
+                        if tc_namespace:
+                            func_dict["namespace"] = tc_namespace
                         tool_calls_list.append(
                             {
                                 "id": getattr(tc, "id", ""),
-                                "function": {
-                                    "name": (
-                                        getattr(tc.function, "name", "")
-                                        if hasattr(tc, "function")
-                                        else ""
-                                    ),
-                                    "arguments": _try_parse_json(args_str),
-                                },
+                                "function": func_dict,
                             }
                         )
                 msg_dict["tool_calls"] = tool_calls_list
             else:
                 tool_calls_text = []
-                for tc in msg.tool_calls:
+                for tc in tool_calls:
                     if isinstance(tc, dict):
                         func = tc.get("function", {})
-                        name = func.get("name", "unknown")
+                        tc_name = func.get("name", "unknown")
                         args = func.get("arguments", "{}")
-                        tool_calls_text.append(f"[Calling tool: {name}({args})]")
+                        if isinstance(args, (dict, list)):
+                            args = json.dumps(args)
+                        tool_calls_text.append(f"[Calling tool: {tc_name}({args})]")
+                    else:
+                        tc_func = getattr(tc, "function", None)
+                        tc_name = (
+                            getattr(tc_func, "name", "unknown")
+                            if tc_func
+                            else "unknown"
+                        )
+                        args = getattr(tc_func, "arguments", "{}") if tc_func else "{}"
+                        if isinstance(args, (dict, list)):
+                            args = json.dumps(args)
+                        tool_calls_text.append(f"[Calling tool: {tc_name}({args})]")
                 text = msg_dict["content"]
                 if tool_calls_text:
                     text = (text + "\n" if text else "") + "\n".join(tool_calls_text)
@@ -1199,10 +1242,10 @@ def _extract_message_content(
             processed_messages.append(msg_dict)
             continue
 
-        _extra: dict = {}
-        if getattr(msg, "name", None):
-            _extra["name"] = msg.name
-        if getattr(msg, "partial", False):
+        _extra: dict[str, Any] = {}
+        if name:
+            _extra["name"] = name
+        if partial:
             _extra["partial"] = True
         if reasoning_out is not None:
             _extra["reasoning_content"] = reasoning_out
@@ -1234,12 +1277,12 @@ def _extract_message_content(
 
 
 def extract_text_content(
-    messages: List[Message],
+    messages: Sequence[Message | dict[str, Any]],
     max_tool_result_tokens: int | None = None,
     tokenizer: Any | None = None,
     native_reasoning_content: bool = False,
     consolidate_system_messages: bool = True,
-) -> List[dict]:
+) -> list[dict[str, Any]]:
     """
     Extract text content from OpenAI-format messages.
 
@@ -1275,12 +1318,12 @@ def extract_text_content(
 
 
 def extract_multimodal_content(
-    messages: List[Message],
+    messages: Sequence[Message | dict[str, Any]],
     max_tool_result_tokens: int | None = None,
     tokenizer: Any | None = None,
     native_reasoning_content: bool = False,
     consolidate_system_messages: bool = True,
-) -> List[dict]:
+) -> list[dict[str, Any]]:
     """
     Extract content from messages, preserving image_url parts for VLM.
 
