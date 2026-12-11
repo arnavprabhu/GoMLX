@@ -18,6 +18,7 @@ from .responses_models import (
     ResponseUsage,
 )
 from .shared_models import IDPrefix, generate_id
+from .utils import _consolidate_system_messages, _try_parse_json
 
 logger = logging.getLogger(__name__)
 
@@ -32,19 +33,6 @@ class ResponseStateNotFoundError(ResponseStateError):
 
 class ResponseStateCorruptError(ResponseStateError):
     """Raised when a stored response chain is incomplete or invalid."""
-
-
-def _try_parse_json(s: str):
-    """Try to parse a string as JSON dict/list, return original string on failure."""
-    if not isinstance(s, str):
-        return s
-    s = s.strip()
-    if not s or not (s.startswith("{") or s.startswith("[")):
-        return s
-    try:
-        return json.loads(s)
-    except (json.JSONDecodeError, ValueError):
-        return s
 
 
 _TOOL_OUTPUT_TEXT_TYPES = ("input_text", "text", "output_text")
@@ -146,26 +134,6 @@ def _flush_pending_tool_calls(
         messages.append(msg)
     pending.clear()
     return ""
-
-
-def _consolidate_system_messages(
-    messages: List[Dict[str, Any]],
-) -> List[Dict[str, Any]]:
-    """Move all system messages to the front and merge them into one."""
-    system_parts: List[str] = []
-    non_system: List[Dict[str, Any]] = []
-    for msg in messages:
-        if msg.get("role") == "system":
-            content = msg.get("content", "")
-            if content:
-                system_parts.append(content)
-        else:
-            non_system.append(msg)
-
-    if not system_parts:
-        return messages
-
-    return [{"role": "system", "content": "\n\n".join(system_parts)}] + non_system
 
 
 # =============================================================================

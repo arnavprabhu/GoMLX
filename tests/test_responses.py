@@ -1441,3 +1441,28 @@ class TestResponsesStreamErrorFraming:
             "message": f"responses {phase} failure",
         }
         assert state.prefilling is False
+
+
+class TestResponsesDeveloperSystemConsolidation:
+    def test_consolidates_previous_developer_role_and_list_system_content(self):
+        previous_messages = [
+            {
+                "role": "developer",
+                "content": [{"type": "text", "text": "Prior developer rule"}],
+            },
+            {"role": "user", "content": "First turn"},
+            {"role": "assistant", "content": "First reply"},
+        ]
+
+        messages = convert_responses_input_to_messages(
+            input_data="Follow up",
+            instructions="Top instruction",
+            previous_messages=previous_messages,
+            consolidate_system_messages=True,
+        )
+
+        assert messages[0] == {
+            "role": "system",
+            "content": "Top instruction\n\nPrior developer rule",
+        }
+        assert [m["role"] for m in messages[1:]] == ["user", "assistant", "user"]
