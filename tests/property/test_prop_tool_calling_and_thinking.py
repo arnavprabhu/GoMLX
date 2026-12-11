@@ -157,6 +157,86 @@ def test_repair_json_value_and_parameter_open_tags(
     assert repair_parameter_open_tags(fixed_xml) == fixed_xml
 
 
+@given(
+    raw_val=st.one_of(
+        st.sampled_from(["null", "NULL", " Null ", '""', '"null"', '"foo"', '"a\\nb"']),
+        st.text(
+            alphabet=st.characters(blacklist_categories=("Cs",)),
+            min_size=0,
+            max_size=40,
+        ),
+    ),
+    inner=st.text(
+        alphabet=st.characters(blacklist_categories=("Cs",), blacklist_characters="<>"),
+        min_size=0,
+        max_size=30,
+    ),
+    non_string_type=st.sampled_from(
+        ["integer", "number", "boolean", "array", "object"]
+    ),
+)
+def test_coerce_param_value_preserves_literal_strings_and_null(
+    raw_val: str,
+    inner: str,
+    non_string_type: str,
+) -> None:
+    from omlx.api.tool_calling import (
+        _coerce_param_value,
+        _parse_namespaced_tool_calls,
+        _parse_xml_tool_calls,
+    )
+
+    str_props = {"text": {"type": "string"}}
+    quoted = json.dumps(inner)
+
+    assert _coerce_param_value(raw_val, "text", str_props, "echo") == raw_val
+    assert _coerce_param_value(quoted, "text", str_props, "echo") == quoted
+
+    assert (
+        _coerce_param_value(
+            quoted, "text", str_props, "echo", decode_quoted_strings=True
+        )
+        == inner
+    )
+    assert (
+        _coerce_param_value(
+            "null", "text", str_props, "echo", decode_quoted_strings=True
+        )
+        == "null"
+    )
+
+    other_props = {"val": {"type": non_string_type}}
+    assert _coerce_param_value("null", "val", other_props, "echo") is None
+
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "echo",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"text": {"type": "string"}},
+                },
+            },
+        }
+    ]
+    xml_payload = f"<tool_call><function=echo><parameter=text>{quoted}</parameter></function></tool_call>"
+    _, xml_calls = _parse_xml_tool_calls(xml_payload, tools=tools)
+    assert xml_calls is not None and len(xml_calls) == 1
+    assert json.loads(xml_calls[0].function.arguments)["text"] == quoted
+
+    ns_payload = (
+        "<minimax:tool_call>"
+        '<invoke name="echo">'
+        f'<parameter name="text">{quoted}</parameter>'
+        "</invoke>"
+        "</minimax:tool_call>"
+    )
+    _, ns_calls = _parse_namespaced_tool_calls(ns_payload, "minimax", tools=tools)
+    assert ns_calls is not None and len(ns_calls) == 1
+    assert json.loads(ns_calls[0].function.arguments)["text"] == inner
+
+
 # ---------------------------------------------------------------------------
 # Family 4.2: Thinking/Reasoning Tag Extraction, Budget & Streaming State
 # ---------------------------------------------------------------------------
