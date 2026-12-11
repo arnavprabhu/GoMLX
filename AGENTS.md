@@ -47,7 +47,9 @@ Every change in GoMLX should advance four core engineering priorities:
 - `python -m pytest tests/test_<area>.py` runs the tests for the code you changed. Run those first, then `python -m pytest tests/formal/`, `python -m pytest tests/property/`, and `python -m pytest`. The default run skips tests marked `slow` and `integration`. Full verification requires the `test` group (`pytest-asyncio`, `hypothesis`, `z3-solver`), optional `mcp`, and the `--no-deps` grammar pins (installed by `make dev-no-kernels` or the CI commands above).
 - `make lint`, `make format-check`, and `make typecheck` run the diff-scoped Ruff, Black, and Mypy checks enforced by CI (checking newly added Python files in full and modified lines in existing files). Pass `FILES="path/to/file.py"` to check specific files in full.
 - `make web` rebuilds the web UI CSS and normalizes the translation files. Run it after you edit a template, JavaScript or `apps/omlx-web/omlx_web/i18n/en.json`.
-- `make app` builds the macOS app. Run it when you change `apps/omlx-mac/`.
+- `make app` builds the macOS app using the tracked SwiftPM lockfile (`apps/omlx-mac/oMLX.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved`). Run it when you change `apps/omlx-mac/`.
+- To run the locked macOS app tests locally matching CI: `xcodebuild -project apps/omlx-mac/oMLX.xcodeproj -scheme oMLX -configuration Debug -destination 'platform=macOS,arch=arm64' -clonedSourcePackagesDirPath apps/omlx-mac/build/SourcePackages -onlyUsePackageVersionsFromResolvedFile -testLanguage en -testRegion US CODE_SIGNING_ALLOWED=NO test`.
+- To intentionally refresh `Package.resolved` within the version ranges in `apps/omlx-mac/oMLX.xcodeproj/project.pbxproj`, run `apps/omlx-mac/Scripts/build.sh --refresh-spm` (or remove `Package.resolved` and run `xcodebuild -resolvePackageDependencies -project apps/omlx-mac/oMLX.xcodeproj -scheme oMLX -clonedSourcePackagesDirPath apps/omlx-mac/build/SourcePackages`), review the diff in `Package.resolved`, and commit the updated lockfile.
 
 ## Layout
 
