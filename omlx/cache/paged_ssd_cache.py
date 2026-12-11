@@ -19,6 +19,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import hashlib
+import heapq
 import itertools
 import json
 import logging
@@ -32,6 +33,7 @@ import time
 import uuid
 import weakref
 from collections import Counter, OrderedDict
+from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -1666,6 +1668,7 @@ class _HotCacheBudgetEntry:
     size_bytes: int
     parent_hash: bytes | None = None
     rooted: bool = True
+    order: int = 0
 
 
 class SharedHotCacheBudget:
@@ -1678,6 +1681,9 @@ class SharedHotCacheBudget:
         )
         # Entries per parent.
         self._children: Counter[tuple[int, bytes | None]] = Counter()
+        self._leaf_heap: list[tuple[int, tuple[int, bytes]]] = []
+        self._next_order = 0
+        self._min_order = 0
         self._total_bytes = 0
         self._lock = threading.RLock()
 
@@ -1700,15 +1706,40 @@ class SharedHotCacheBudget:
         with self._lock:
             self._touch(self._key(owner, block_hash))
 
+    def _push_leaf(self, order: int, key: tuple[int, bytes]) -> None:
+        heapq.heappush(self._leaf_heap, (order, key))
+        if len(self._leaf_heap) > max(64, 4 * len(self._entries)):
+            self._rebuild_leaf_heap()
+
+    def _rebuild_leaf_heap(self) -> None:
+        self._leaf_heap = [
+            (entry.order, key)
+            for key, entry in self._entries.items()
+            if key not in self._children
+        ]
+        heapq.heapify(self._leaf_heap)
+
     def _touch(self, key: tuple[int, bytes]) -> None:
         entry = self._entries.get(key)
         if entry is not None:
-            parent = self._entries.get((key[0], entry.parent_hash))
+            parent = (
+                self._entries.get((key[0], entry.parent_hash))
+                if entry.parent_hash is not None
+                else None
+            )
             entry.rooted = entry.parent_hash is None or (
                 parent is not None and parent.rooted
             )
             # Evict a block with a missing ancestor first.
             self._entries.move_to_end(key, last=entry.rooted)
+            if entry.rooted:
+                self._next_order += 1
+                entry.order = self._next_order
+            else:
+                self._min_order -= 1
+                entry.order = self._min_order
+            if key not in self._children:
+                self._push_leaf(entry.order, key)
 
     def _pop(self, key: tuple[int, bytes]) -> _HotCacheBudgetEntry | None:
         entry = self._entries.pop(key, None)
@@ -1718,24 +1749,79 @@ class SharedHotCacheBudget:
             self._children[parent] -= 1
             if not self._children[parent]:
                 del self._children[parent]
+                if entry.parent_hash is not None:
+                    parent_key = (key[0], entry.parent_hash)
+                    parent_entry = self._entries.get(parent_key)
+                    if parent_entry is not None:
+                        self._push_leaf(parent_entry.order, parent_key)
         return entry
 
-    def _oldest(self, protected_hashes: set[bytes]) -> tuple[int, bytes] | None:
-        # A prefix match starts at the root and stops at the first miss, so
-        # evict each chain from its tail.
-        fallback = None
-        for key in self._entries:
-            if key[1] in protected_hashes:
+    def _pop_oldest_leaf(
+        self,
+        protected_hashes: set[bytes],
+        deferred_leaves: list[tuple[int, tuple[int, bytes]]] | None = None,
+    ) -> tuple[int, bytes] | None:
+        while self._leaf_heap:
+            order, key = heapq.heappop(self._leaf_heap)
+            entry = self._entries.get(key)
+            if entry is None or entry.order != order or key in self._children:
                 continue
-            if key not in self._children:
-                return key
-            fallback = fallback or key
-        return fallback
+            if key[1] in protected_hashes:
+                if deferred_leaves is not None:
+                    deferred_leaves.append((order, key))
+                continue
+            return key
+        return None
+
+    def _evict_until(
+        self,
+        target_bytes: int,
+        protected_hashes: set[bytes],
+    ) -> list[_HotCacheBudgetEntry]:
+        evicted: list[_HotCacheBudgetEntry] = []
+        if self._total_bytes <= target_bytes or not self._entries:
+            return evicted
+
+        deferred_leaves: list[tuple[int, tuple[int, bytes]]] = []
+        fallback_iter: Iterator[tuple[int, bytes]] | None = None
+        try:
+            while self._total_bytes > target_bytes and self._entries:
+                victim_key = self._pop_oldest_leaf(protected_hashes, deferred_leaves)
+                if victim_key is None:
+                    if fallback_iter is None:
+                        fallback_iter = iter(list(self._entries))
+                    for candidate in fallback_iter:
+                        if (
+                            candidate in self._entries
+                            and candidate[1] not in protected_hashes
+                        ):
+                            victim_key = candidate
+                            break
+                if victim_key is None:
+                    break
+
+                victim = self._pop(victim_key)
+                if victim is not None:
+                    evicted.append(victim)
+        finally:
+            for order, key in deferred_leaves:
+                entry = self._entries.get(key)
+                if (
+                    entry is not None
+                    and entry.order == order
+                    and key not in self._children
+                ):
+                    heapq.heappush(self._leaf_heap, (order, key))
+            if len(self._leaf_heap) > max(64, 4 * len(self._entries)):
+                self._rebuild_leaf_heap()
+        return evicted
 
     def forget(self, owner: Any, block_hash: bytes) -> None:
         """Remove one entry from budget accounting if present."""
         with self._lock:
             self._pop(self._key(owner, block_hash))
+            if len(self._leaf_heap) > max(64, 4 * len(self._entries)):
+                self._rebuild_leaf_heap()
 
     def forget_owner(self, owner: Any) -> None:
         """Remove all entries owned by a cache manager."""
@@ -1744,6 +1830,8 @@ class SharedHotCacheBudget:
             keys = [key for key in self._entries if key[0] == owner_id]
             for key in keys:
                 self._pop(key)
+            if len(self._leaf_heap) > max(64, 4 * len(self._entries)):
+                self._rebuild_leaf_heap()
 
     def clear_all_owners(self) -> int:
         """Clear the hot cache of every manager the budget still references.
@@ -1799,16 +1887,12 @@ class SharedHotCacheBudget:
         """
         target_bytes = max(0, int(target_bytes))
         protected_hashes = protected_hashes or set()
-        victims: list[tuple[Any, bytes, int]] = []
 
         with self._lock:
-            while self._total_bytes > target_bytes and self._entries:
-                victim_key = self._oldest(protected_hashes)
-                if victim_key is None:
-                    break
-
-                victim = self._pop(victim_key)
-                victims.append((victim.owner, victim.block_hash, victim.size_bytes))
+            victims = [
+                (victim.owner, victim.block_hash, victim.size_bytes)
+                for victim in self._evict_until(target_bytes, protected_hashes)
+            ]
 
         freed = 0
         for owner, block_hash, size_bytes in victims:
@@ -1826,7 +1910,6 @@ class SharedHotCacheBudget:
         parent_hash: bytes | None = None,
     ) -> list[tuple[Any, bytes]]:
         """Account an entry and return globally-evicted owners/block hashes."""
-        victims: list[tuple[Any, bytes]] = []
         size_bytes = max(0, int(size_bytes))
         with self._lock:
             key = self._key(owner, block_hash)
@@ -1844,14 +1927,13 @@ class SharedHotCacheBudget:
 
             self._touch(key)
 
-            while self._total_bytes > self.max_bytes:
-                victim_key = self._oldest(set())
-                if victim_key is None:
-                    break
-                victim = self._pop(victim_key)
-                victims.append((victim.owner, victim.block_hash))
+            if self._total_bytes <= self.max_bytes:
+                return []
 
-        return victims
+            return [
+                (victim.owner, victim.block_hash)
+                for victim in self._evict_until(self.max_bytes, set())
+            ]
 
 
 class _SSDDirectory:
@@ -5388,22 +5470,24 @@ class PagedSSDCacheManager(CacheManager):
 
         evicted_entries: list[tuple[bytes, dict, int]] = []
         with self._hot_cache_lock:
-            while self._hot_cache_total_bytes > target_bytes and self._hot_cache:
-                victim_hash = None
-                for block_hash in self._hot_cache:
-                    if block_hash in protected_hashes:
+            remaining_bytes = self._hot_cache_total_bytes
+            if remaining_bytes > target_bytes and self._hot_cache:
+                victims_to_pop: list[tuple[bytes, int]] = []
+                for block_hash, entry in self._hot_cache.items():
+                    if remaining_bytes <= target_bytes:
+                        break
+                    if block_hash in protected_hashes or entry.get("staging"):
                         continue
-                    if self._hot_cache[block_hash].get("staging"):
-                        continue
-                    victim_hash = block_hash
-                    break
-                if victim_hash is None:
-                    break
+                    size = self._hot_cache_entry_size(entry)
+                    victims_to_pop.append((block_hash, size))
+                    remaining_bytes = max(0, remaining_bytes - size)
 
-                evicted = self._hot_cache.pop(victim_hash)
-                size = self._hot_cache_entry_size(evicted)
-                self._hot_cache_total_bytes = max(0, self._hot_cache_total_bytes - size)
-                evicted_entries.append((victim_hash, evicted, size))
+                for victim_hash, size in victims_to_pop:
+                    evicted = self._hot_cache.pop(victim_hash)
+                    self._hot_cache_total_bytes = max(
+                        0, self._hot_cache_total_bytes - size
+                    )
+                    evicted_entries.append((victim_hash, evicted, size))
 
         freed = 0
         for block_hash, evicted, size in evicted_entries:
