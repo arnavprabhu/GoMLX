@@ -573,7 +573,7 @@ class TestHFUploaderTaskLifecycle:
             mock_api = MockApi.return_value
             # Make upload_folder block
             mock_api.create_repo.return_value = None
-            future = asyncio.get_event_loop().create_future()
+            future = asyncio.get_running_loop().create_future()
             mock_api.upload_folder.side_effect = lambda **kwargs: future
 
             await uploader.start_upload(
@@ -598,7 +598,7 @@ class TestHFUploaderTaskLifecycle:
         with patch("huggingface_hub.HfApi") as MockApi:
             mock_api = MockApi.return_value
             mock_api.create_repo.return_value = None
-            future = asyncio.get_event_loop().create_future()
+            future = asyncio.get_running_loop().create_future()
             mock_api.upload_folder.side_effect = lambda **kwargs: future
 
             task = await uploader.start_upload(
@@ -640,7 +640,7 @@ class TestHFUploaderTaskLifecycle:
         with patch("huggingface_hub.HfApi") as MockApi:
             mock_api = MockApi.return_value
             mock_api.create_repo.return_value = None
-            future = asyncio.get_event_loop().create_future()
+            future = asyncio.get_running_loop().create_future()
             mock_api.upload_folder.side_effect = lambda **kwargs: future
 
             task = await uploader.start_upload(

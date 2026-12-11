@@ -935,9 +935,7 @@ class TestQueueChainOwnership:
                         # Simulate an in-flight generation batch: it keeps
                         # running past the cancel and only notices it at the
                         # next on_progress checkpoint.
-                        with contextlib.suppress(
-                            asyncio.TimeoutError, asyncio.CancelledError
-                        ):
+                        with contextlib.suppress(TimeoutError, asyncio.CancelledError):
                             await asyncio.wait_for(asyncio.Event().wait(), 0.05)
                         await b_release.wait()
                         # Checkpoint: raises CancelledError, run is cancelled.
