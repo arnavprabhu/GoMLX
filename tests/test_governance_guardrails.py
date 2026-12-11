@@ -267,6 +267,48 @@ def test_diff_scoped_ruff_and_mypy_catch_new_errors(tmp_path: Path) -> None:
     )
 
 
+@_REQUIRES_RUFF
+@_REQUIRES_MYPY
+def test_diff_scoped_mypy_handles_namespace_package_cross_imports(
+    tmp_path: Path,
+) -> None:
+    repo = _init_repo(
+        tmp_path,
+        {
+            "tests/test_unit.py": "def helper() -> int:\n    return 1\n",
+            "tests/formal/__init__.py": "",
+            "tests/formal/test_sub.py": (
+                "from tests.test_unit import helper\n\n"
+                "def check() -> int:\n"
+                "    return helper()\n"
+            ),
+        },
+    )
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    (repo / "tests/test_unit.py").write_text(
+        "def helper() -> int:\n    return 2\n",
+        encoding="utf-8",
+    )
+    (repo / "tests/formal/test_sub.py").write_text(
+        "from tests.test_unit import helper\n\n"
+        "def check() -> int:\n"
+        "    return helper() + 1\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "edit namespace test and subpackage test")
+
+    policy = _GUARDRAILS.load_policy(_POLICY_PATH)
+    result = _GUARDRAILS.run_checks(
+        repo, policy, base=base_sha, head="HEAD", skip_tools=False
+    )
+
+    assert not result.failed
+    assert result.mypy_violations == []
+    assert result.ruff_violations == []
+
+
 def test_denylist_blocks_reintroduced_cf7d927d_file(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path, {"README.md": "hello\n"})
     base_sha = _git(repo, "rev-parse", "HEAD")
