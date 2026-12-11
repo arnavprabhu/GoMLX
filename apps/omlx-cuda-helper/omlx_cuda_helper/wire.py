@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import os
 import socket
 import struct
@@ -104,17 +105,24 @@ def recv(
     try:
         parsed = json.loads(header)
         meta, specs = parsed["meta"], parsed["arrays"]
-        shapes = [
-            (s["name"], s["dtype"], np.dtype(s["np"]), tuple(s["shape"])) for s in specs
-        ]
     except (KeyError, TypeError, ValueError) as error:
         raise ProtocolError("malformed frame header") from error
-    if not isinstance(meta, dict):
+    if not isinstance(meta, dict) or not isinstance(specs, list):
         raise ProtocolError("malformed frame header")
+    shapes: list[tuple[Any, Any, np.dtype[Any], tuple[int, ...]]] = []
+    try:
+        for s in specs:
+            raw_shape = s["shape"]
+            if not isinstance(raw_shape, list) or any(
+                isinstance(d, bool) or not isinstance(d, int) or d < 0
+                for d in raw_shape
+            ):
+                raise ProtocolError("malformed frame header")
+            shapes.append((s["name"], s["dtype"], np.dtype(s["np"]), tuple(raw_shape)))
+    except (KeyError, TypeError, ValueError) as error:
+        raise ProtocolError("malformed frame header") from error
     if max_bytes is not None:
-        total = sum(
-            dtype.itemsize * int(np.prod(shape)) for _, _, dtype, shape in shapes
-        )
+        total = sum(dtype.itemsize * math.prod(shape) for _, _, dtype, shape in shapes)
         if total > max_bytes:
             raise ProtocolError("frame payload too large")
     arrays: dict[str, HostArray] = {}
