@@ -457,6 +457,7 @@ def _check_mypy(repo_root: Path, diff_data: DiffData) -> list[str]:
     proc = subprocess.run(
         [
             *tool,
+            "--explicit-package-bases",
             "--follow-imports=silent",
             "--show-error-codes",
             "--no-error-summary",

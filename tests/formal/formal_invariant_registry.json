@@ -286,6 +286,9 @@
       "subsystem": "sym_block_int",
       "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_q1_sym_block_int_bitpacking_bijectivity",
       "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q1_sym_block_int_bitpacking_bijectivity",
+      "extra_live_test_nodes": [
+        "tests/formal/test_formal_live_conformance.py::test_live_v2_packer_bounds_w8s_bijectivity_and_zero_dim_rejection"
+      ],
       "production_target": "omlx/sym_block_int.py"
     },
     "INV-Q2": {
@@ -293,6 +296,9 @@
       "subsystem": "sym_block_int",
       "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_q2_sym_scale_nonneg_zero_guard_and_symmetry",
       "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q2_sym_scale_nonneg_zero_guard_and_symmetry",
+      "extra_live_test_nodes": [
+        "tests/formal/test_formal_live_conformance.py::test_live_v2_packer_bounds_w8s_bijectivity_and_zero_dim_rejection"
+      ],
       "production_target": "omlx/sym_block_int.py"
     },
     "INV-Q3": {
@@ -447,6 +453,9 @@
       "subsystem": "sym_block_int",
       "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_q23_full_h_scale_refit_and_knapsack_budget_invariants",
       "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q23_full_h_scale_refit_and_knapsack_budget",
+      "extra_live_test_nodes": [
+        "tests/formal/test_formal_live_conformance.py::test_live_inv_q23_hessian_rollback_knapsack_and_stacked_input_dims"
+      ],
       "production_target": "omlx/sym_block_int.py"
     },
     "INV-Q24": {
@@ -495,14 +504,14 @@
       "category": "api",
       "subsystem": "api",
       "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_a2_leading_only_tags_done_monotonicity",
-      "live_test_node": null,
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_a2_leading_only_tags_done_monotonicity",
       "production_target": "omlx/api/thinking.py"
     },
     "INV-A3": {
       "category": "api",
       "subsystem": "api",
       "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_a3_tool_call_stream_filter_chunk_split_invariance",
-      "live_test_node": null,
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_a3_tool_call_stream_filter_chunk_split_invariance",
       "production_target": "omlx/api/tool_calling.py"
     },
     "INV-A4": {
@@ -516,28 +525,28 @@
       "category": "api",
       "subsystem": "api",
       "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_a5_bounded_envelope_queue_and_index_bijection",
-      "live_test_node": null,
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_a5_bounded_envelope_queue_and_index_bijection",
       "production_target": "omlx/api/tool_calling.py"
     },
     "INV-A6": {
       "category": "api",
       "subsystem": "api",
       "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_a6_naked_function_orphan_wrapper_suppression",
-      "live_test_node": null,
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_a6_naked_function_orphan_wrapper_suppression",
       "production_target": "omlx/api/parser_tool_calls.py"
     },
     "INV-A7": {
       "category": "api",
       "subsystem": "api",
       "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_a7_withheld_recovery_vs_incomplete_failure_mutex",
-      "live_test_node": null,
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_a7_withheld_recovery_vs_incomplete_failure_mutex",
       "production_target": "omlx/api/tool_calling.py"
     },
     "INV-A8": {
       "category": "api",
       "subsystem": "api",
       "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_a8_gemma4_arg_transcoder_bounds_and_fallback_isolation",
-      "live_test_node": null,
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_a8_gemma4_arg_transcoder_bounds_and_fallback_isolation",
       "production_target": "omlx/api/parser_tool_calls.py"
     },
     "INV-A9": {
@@ -558,21 +567,21 @@
       "category": "api",
       "subsystem": "api",
       "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_a11_reasoning_aware_matcher_copy_and_reset",
-      "live_test_node": null,
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_a11_reasoning_aware_matcher_copy_and_reset",
       "production_target": "omlx/api/thinking.py"
     },
     "INV-A12": {
       "category": "api",
       "subsystem": "api",
       "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_a12_output_collector_conservation_and_stream_interval",
-      "live_test_node": null,
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_a12_output_collector_conservation_and_stream_interval",
       "production_target": "omlx/api/utils.py"
     },
     "INV-A13": {
       "category": "api",
       "subsystem": "api",
       "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_a13_token_usage_conservation_and_anthropic_partition",
-      "live_test_node": null,
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_a13_token_usage_conservation_and_anthropic_partition",
       "production_target": "omlx/api/anthropic_utils.py"
     },
     "INV-A14": {
@@ -593,14 +602,14 @@
       "category": "api",
       "subsystem": "api",
       "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_a16_request_validation_and_body_limit",
-      "live_test_node": null,
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_a16_request_validation_and_body_limit",
       "production_target": "omlx/api/body_limit.py"
     },
     "INV-A17": {
       "category": "api",
       "subsystem": "api",
       "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_a17_reasoning_effort_harmony_normalization",
-      "live_test_node": null,
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_a17_reasoning_effort_harmony_normalization",
       "production_target": "omlx/api/openai_models.py"
     }
   }

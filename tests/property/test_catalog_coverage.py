@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ast
 import importlib
 import json
 import re
@@ -150,3 +151,51 @@ def test_catalog_coverage_fails_on_shallow_checkout(monkeypatch) -> None:
         assert "git fetch --unshallow" in str(exc)
     else:
         raise AssertionError("Expected shallow repository check to fail")
+
+
+def _is_unconditional_skip_decorator(decorator: ast.expr) -> bool:
+    target = decorator.func if isinstance(decorator, ast.Call) else decorator
+    return (isinstance(target, ast.Attribute) and target.attr == "skip") or (
+        isinstance(target, ast.Name) and target.id == "skip"
+    )
+
+
+def test_property_suite_has_zero_xfails_or_unconditional_skips() -> None:
+    """No test file in tests/property/ may use xfail or unconditional skip decorators."""
+    for test_file in sorted(_PROP_DIR.glob("test_*.py")):
+        tree = ast.parse(test_file.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and node.attr == "xfail":
+                raise AssertionError(
+                    f"Forbidden xfail reference in {test_file.name}:{node.lineno}"
+                )
+            if isinstance(node, ast.Name) and node.id == "xfail":
+                raise AssertionError(
+                    f"Forbidden xfail reference in {test_file.name}:{node.lineno}"
+                )
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                for dec in node.decorator_list:
+                    if _is_unconditional_skip_decorator(dec):
+                        raise AssertionError(
+                            f"Forbidden unconditional skip decorator in "
+                            f"{test_file.name}:{dec.lineno}"
+                        )
+            if isinstance(node, (ast.Assign, ast.AnnAssign)):
+                targets = (
+                    node.targets if isinstance(node, ast.Assign) else [node.target]
+                )
+                is_pytestmark = any(
+                    isinstance(t, ast.Name) and t.id == "pytestmark" for t in targets
+                )
+                if is_pytestmark and node.value is not None:
+                    marks = (
+                        node.value.elts
+                        if isinstance(node.value, (ast.List, ast.Tuple))
+                        else [node.value]
+                    )
+                    for mark in marks:
+                        if _is_unconditional_skip_decorator(mark):
+                            raise AssertionError(
+                                f"Forbidden unconditional skip pytestmark in "
+                                f"{test_file.name}:{mark.lineno}"
+                            )
