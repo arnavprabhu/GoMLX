@@ -132,12 +132,19 @@
 </button>
 {%- endmacro %}
 
-{% macro setting_row(label_key, hint_key='', row_cls='px-4 sm:px-6 py-4', gap='gap-3', input_id='', link_label=True) -%}
+{% macro setting_row(label_key, hint_key='', row_cls='px-4 sm:px-6 py-4', gap='gap-3', input_id='', link_label=True, badge_key='', badge_cls='bg-amber-50 text-amber-700 border-amber-200') -%}
 {% set ctrl_id = input_id or ('setting-' ~ label_key|replace('.', '-')) -%}
 {% set lbl_id = ctrl_id ~ '-label' -%}
 <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between {{ gap }} {{ row_cls }}">
     <div>
+        {% if badge_key -%}
+        <div class="flex items-center gap-2">
+            <label id="{{ lbl_id }}"{% if link_label %} for="{{ ctrl_id }}"{% endif %} class="text-sm text-neutral-700">{{ t(label_key) }}</label>
+            <span class="badge {{ badge_cls }}">{{ t(badge_key) }}</span>
+        </div>
+        {%- else -%}
         <label id="{{ lbl_id }}"{% if link_label %} for="{{ ctrl_id }}"{% endif %} class="text-sm text-neutral-700">{{ t(label_key) }}</label>
+        {%- endif %}
         {% if hint_key %}<p class="text-xs text-neutral-400 mt-0.5">{{ t(hint_key) }}</p>{% endif %}
     </div>
     {% if caller.arguments %}{{ caller(ctrl_id, lbl_id) }}{% else %}{{ caller() }}{% endif %}
@@ -171,8 +178,8 @@
 </div>
 {%- endmacro %}
 
-{% macro setting_switch(label_key, expr, hint_key='', click_expr='', row_cls='px-4 sm:px-6 py-4', gap='gap-2', extra_cls='', disabled_expr='', input_id='') -%}
-{% call(ctrl_id, lbl_id) setting_row(label_key, hint_key, row_cls=row_cls, gap=gap, input_id=input_id) %}
+{% macro setting_switch(label_key, expr, hint_key='', click_expr='', row_cls='px-4 sm:px-6 py-4', gap='gap-2', extra_cls='', disabled_expr='', input_id='', badge_key='', badge_cls='bg-amber-50 text-amber-700 border-amber-200') -%}
+{% call(ctrl_id, lbl_id) setting_row(label_key, hint_key, row_cls=row_cls, gap=gap, input_id=input_id, badge_key=badge_key, badge_cls=badge_cls) %}
     {{ switch(expr, click_expr or (expr ~ ' = !' ~ expr), disabled_expr=disabled_expr, extra_cls=extra_cls, id_attr=ctrl_id, aria_labelledby=lbl_id) }}
 {% endcall %}
 {%- endmacro %}

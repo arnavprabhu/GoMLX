@@ -160,6 +160,7 @@ _PLE_TENSOR = "per_layer_token_embd.weight"
 # Older launchers reject --max-concurrent-requests.
 MAX_CONCURRENT_REQUESTS_VERSION = (1, 7, 1)
 SPARSE_KV_MEMORY_VERSION = (1, 4, 0)
+NVFP4_KV_VERSION = (1, 8, 0)
 _PRUNED_EXPERTS_MULTIPLE = 8
 _MODELOPT_ALGOS = frozenset({"NVFP4", "W4A16_NVFP4", "FP8"})
 _COMPRESSED_TENSORS_FORMATS = frozenset({"nvfp4-pack-quantized", "float-quantized"})
@@ -357,6 +358,10 @@ class SplashBinary:
     @property
     def accepts_sparse_kv_memory(self) -> bool:
         return self.version_tuple >= SPARSE_KV_MEMORY_VERSION
+
+    @property
+    def accepts_nvfp4_kv(self) -> bool:
+        return self.version_tuple >= NVFP4_KV_VERSION
 
 
 def _version_tuple(version: str) -> tuple[int, int, int] | None:
@@ -684,6 +689,19 @@ class SplashTarget:
             return self.native_context
         return SPLASH_YARN_CONTEXT
 
+    def kv_format_for(self, requested: str) -> str:
+        """``requested`` when Splash starts this model with it, else ``int8``.
+
+        Splash stops on every family but Qwen4-35B-A3B under ``nvfp4``, the
+        4-bit KV that model was trained with, and on every launcher before
+        1.8.0.
+        """
+        if requested == "nvfp4" and (
+            self.family != _QWEN4_FAMILY or not self.binary.accepts_nvfp4_kv
+        ):
+            return "int8"
+        return requested
+
 
 def _tokenizer_dir(model_path: Path, family: str | None) -> Path:
     if family == _QWEN4_FAMILY and not (model_path / "tokenizer.json").is_file():
@@ -856,9 +874,13 @@ def _kv_bytes_per_token(text: dict, kv_format: str) -> int:
         layers = _INKLING2_FULL_ATTENTION_VISITS
     elif not layers:
         layers = text["num_hidden_layers"] // text.get("full_attention_interval", 1)
-    values = layers * 2 * text["num_key_value_heads"] * text["head_dim"]
+    values = int(layers * 2 * text["num_key_value_heads"] * text["head_dim"])
+    if kv_format == "bf16":
+        return values * 2
     # int8 pages carry one 1-byte scale per 64 values.
-    return values * 2 if kv_format == "bf16" else values + values // 64
+    if kv_format == "int8":
+        return values + values // 64
+    return values // 2 + values // 16
 
 
 def splash_memory_estimate(
@@ -1354,7 +1376,7 @@ class SplashEngine(BaseEngine):
         model_id: str,
         target: SplashTarget,
         hub_dir: Path,
-        log_dir: Path,
+        log_dir: Path | None,
         options: SplashOptions,
     ) -> None:
         self._path = Path(model_name)
@@ -1366,7 +1388,9 @@ class SplashEngine(BaseEngine):
         self._client: httpx.AsyncClient | None = None
         self._base_url = ""
         self._api_key = secrets.token_urlsafe(32)
-        self._log_path = log_dir / (self._repo_id.replace("/", "--") + ".log")
+        self._log_path = (
+            log_dir / (self._repo_id.replace("/", "--") + ".log") if log_dir else None
+        )
         self._log_offset = 0
         self._active = 0
         self._requests = 0
@@ -1399,8 +1423,16 @@ class SplashEngine(BaseEngine):
         return self._vision
 
     @property
-    def log_path(self) -> Path:
+    def log_path(self) -> Path | None:
         return self._log_path
+
+    def _log_excerpt(self) -> str:
+        if self._log_path is None:
+            return "(logs are not saved to disk)"
+        return (
+            f"{_failure_summary(self._log_path, self._log_offset)} "
+            f"(log: {self._log_path})"
+        )
 
     @property
     def max_context_tokens(self) -> int | None:
@@ -1428,11 +1460,7 @@ class SplashEngine(BaseEngine):
         process = self._process
         if process is None or process.poll() is None:
             return None
-        return (
-            f"Splash exited with code {process.returncode}: "
-            f"{_failure_summary(self._log_path, self._log_offset)} "
-            f"(log: {self._log_path})"
-        )
+        return f"Splash exited with code {process.returncode}: {self._log_excerpt()}"
 
     @contextlib.contextmanager
     def outside_requests(self, count: int = 1):
@@ -1547,10 +1575,13 @@ class SplashEngine(BaseEngine):
         command = self._serve_command(port)
         if self._options.cache_dir is not None and self._options.cache_disk_bytes:
             self._options.cache_dir.mkdir(parents=True, exist_ok=True)
-        self._log_path.parent.mkdir(parents=True, exist_ok=True)
         logger.info("Splash: starting %s (log: %s)", " ".join(command), self._log_path)
-        with open(self._log_path, "ab") as log:
-            self._log_offset = log.tell()
+        with contextlib.ExitStack() as stack:
+            log = None
+            if self._log_path is not None:
+                self._log_path.parent.mkdir(parents=True, exist_ok=True)
+                log = stack.enter_context(open(self._log_path, "ab"))
+                self._log_offset = log.tell()
             self._process = subprocess.Popen(
                 _watchdog_command(command),
                 stdout=log,
@@ -1612,9 +1643,7 @@ class SplashEngine(BaseEngine):
             if self._process.poll() is not None:
                 raise RuntimeError(
                     f"Splash exited with code {self._process.returncode} "
-                    f"while loading {self._path.name}: "
-                    f"{_failure_summary(self._log_path, self._log_offset)} "
-                    f"(log: {self._log_path})"
+                    f"while loading {self._path.name}: {self._log_excerpt()}"
                 )
             if await self._serves_model():
                 logger.info("Splash: serving %s at %s", self._repo_id, self._base_url)
@@ -1622,7 +1651,7 @@ class SplashEngine(BaseEngine):
             await asyncio.sleep(STARTUP_POLL_SECONDS)
         raise RuntimeError(
             f"Splash did not serve {self._path.name} within "
-            f"{STARTUP_TIMEOUT_SECONDS}s; see {self._log_path}"
+            f"{STARTUP_TIMEOUT_SECONDS}s; see {self._log_path or 'the server output'}"
         )
 
     async def stop(self) -> None:
@@ -1909,7 +1938,7 @@ class SplashEngine(BaseEngine):
             "splash_version": self._target.binary.version,
             "model_name": self.model_name,
             "server": self._base_url,
-            "log_path": str(self._log_path),
+            "log_path": str(self._log_path) if self._log_path else None,
             "running": self._process is not None and self._process.poll() is None,
             "requests": self._requests,
             "active_requests": self._active,

@@ -9490,6 +9490,12 @@ class Scheduler:
                     sampling_params.ngram_window,
                 )
             )
+        if sampling_params.logit_bias:
+            from .utils.sampling import make_logit_bias_processor
+
+            logits_processors.append(
+                make_logit_bias_processor(sampling_params.logit_bias)
+            )
 
         # Bare grammars constrain the answer from its first token. Forcing a
         # thinking close into them can leave every logit masked to -inf. Only

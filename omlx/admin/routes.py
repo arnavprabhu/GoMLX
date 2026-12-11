@@ -921,6 +921,8 @@ class GlobalSettingsRequest(BaseModel):
     # Usage history settings
     usage_history: bool | None = None
 
+    save_logs_to_disk: bool | None = None
+
     # HuggingFace settings
     hf_endpoint: str | None = None
     hf_token: str | None = None
@@ -5413,6 +5415,7 @@ def _global_settings_response(global_settings):
         "cache": cache_dict,
         "mcp": _copy_attrs(global_settings.mcp, ("config_path", "expose_tools")),
         "usage": {"usage_history": global_settings.usage.usage_history},
+        "logging": {"save_to_disk": global_settings.logging.save_to_disk},
         "huggingface": {
             "endpoint": global_settings.huggingface.endpoint,
             "hf_cache_enabled": global_settings.huggingface.hf_cache_enabled,
@@ -5558,7 +5561,13 @@ def _sync_env_vars(env_keys: tuple[str, ...], value: str) -> None:
 _GLOBAL_SIMPLE_FIELDS: tuple[tuple[str, str, str, str | None, Any], ...] = (
     ("host", "server", "host", None, None),
     ("port", "server", "port", None, None),
-    ("auto_start_on_launch", "server", "auto_start_on_launch", "auto_start_on_launch", None),
+    (
+        "auto_start_on_launch",
+        "server",
+        "auto_start_on_launch",
+        "auto_start_on_launch",
+        None,
+    ),
     (
         "preserve_mid_system_cache",
         "server",
@@ -5589,6 +5598,7 @@ _GLOBAL_SIMPLE_FIELDS: tuple[tuple[str, str, str, str | None, Any], ...] = (
     ("tls_port", "tls", "port", None, None),
     ("tls_cert_file", "tls", "cert_file", None, normalize_tls_path),
     ("tls_key_file", "tls", "key_file", None, normalize_tls_path),
+    ("save_logs_to_disk", "logging", "save_to_disk", None, None),
 )
 
 _GLOBAL_ENV_SPECS: tuple[tuple[str, str, str, tuple[str, ...], str | None], ...] = (

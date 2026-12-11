@@ -2445,3 +2445,80 @@ def test_live_inv_gdn_02_verify_metal_state_offset_and_keep_bounds():
 
     max_win_idx = ((b_val - 1) * (3 + s_val) + (3 + s_val - 1)) * c_dim + (c_dim - 1)
     assert 0 <= max_win_idx < win_cap
+
+
+def test_live_inv_a18_splash_nvfp4_kv_bytes_and_gating():
+    """Live conformance for INV-A18: _kv_bytes_per_token and SplashTarget.kv_format_for."""
+    from pathlib import Path
+
+    from omlx.engine.splash import SplashBinary, SplashTarget, _kv_bytes_per_token
+
+    for layers, kv_heads, head_dim in ((16, 4, 256), (40, 2, 256), (8, 8, 128)):
+        text = {
+            "num_hidden_layers": layers,
+            "num_key_value_heads": kv_heads,
+            "head_dim": head_dim,
+        }
+        values = layers * 2 * kv_heads * head_dim
+        nvfp4 = _kv_bytes_per_token(text, "nvfp4")
+        int8 = _kv_bytes_per_token(text, "int8")
+        bf16 = _kv_bytes_per_token(text, "bf16")
+        assert nvfp4 * 16 == values * 9
+        assert 0 < nvfp4 < int8 < bf16
+
+    qwen4_ok = SplashTarget(
+        SplashBinary(Path("/opt/homebrew/bin/splash"), "1.8.0", True),
+        "Qwen4-35B-A3B",
+        Path("/tmp/draft"),
+    )
+    qwen4_old = SplashTarget(
+        SplashBinary(Path("/opt/homebrew/bin/splash"), "1.7.8", True),
+        "Qwen4-35B-A3B",
+        Path("/tmp/draft"),
+    )
+    other_new = SplashTarget(
+        SplashBinary(Path("/opt/homebrew/bin/splash"), "1.8.0", True),
+        "Qwen3.8-27B",
+        Path("/tmp/draft"),
+    )
+    assert qwen4_ok.kv_format_for("nvfp4") == "nvfp4"
+    assert qwen4_old.kv_format_for("nvfp4") == "int8"
+    assert other_new.kv_format_for("nvfp4") == "int8"
+
+
+def test_live_inv_a19_logit_bias_bounds_and_ban():
+    """Live conformance for INV-A19: _parse_logit_bias bounds and -100 ban semantics."""
+    import mlx.core as mx
+
+    from omlx.exceptions import InvalidRequestError
+    from omlx.server import _parse_logit_bias
+    from omlx.utils.sampling import make_logit_bias_processor
+
+    engine = SimpleNamespace(
+        _model=SimpleNamespace(config=SimpleNamespace(vocab_size=32))
+    )
+    parsed = _parse_logit_bias(
+        SimpleNamespace(logit_bias={"0": 100.0, "31": -100.0, "5": 1.5}), engine
+    )
+    assert parsed == {"logit_bias": {0: 100.0, 31: -100.0, 5: 1.5}}
+
+    proc = make_logit_bias_processor(parsed["logit_bias"])
+    out = proc(mx.array([0]), mx.zeros((1, 32), dtype=mx.float32))
+    mx.eval(out)
+    vals = out[0].tolist()
+    assert vals[0] == 100.0
+    assert vals[31] == -float("inf")
+    assert vals[5] == 1.5
+
+    for bad in ({"-1": 0.0}, {"32": 0.0}, {"0": 100.1}, {"0": -100.1}):
+        with pytest.raises(InvalidRequestError) as exc_info:
+            _parse_logit_bias(SimpleNamespace(logit_bias=bad), engine)
+        assert exc_info.value.field == "logit_bias"
+
+    too_many = {str(i): 0.0 for i in range(301)}
+    big_engine = SimpleNamespace(
+        _model=SimpleNamespace(config=SimpleNamespace(vocab_size=1024))
+    )
+    with pytest.raises(InvalidRequestError) as exc_info:
+        _parse_logit_bias(SimpleNamespace(logit_bias=too_many), big_engine)
+    assert exc_info.value.field == "logit_bias"

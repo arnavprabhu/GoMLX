@@ -12,6 +12,7 @@ This module provides centralized logging configuration with support for:
 
 import logging
 import os
+import sys
 from contextvars import ContextVar
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
@@ -64,6 +65,22 @@ def console_log_level(level: int) -> int:
     if os.environ.get("OMLX_SUPERVISED"):
         return max(level, logging.WARNING)
     return level
+
+
+def discard_unwatched_output() -> None:
+    """Send stdout and stderr to /dev/null unless they are a terminal.
+
+    Supervisors such as the macOS app and launchd write them to a file. This
+    works on the file descriptors, so native code and child processes that
+    inherit them are covered too.
+    """
+    sys.stdout.flush()
+    sys.stderr.flush()
+    devnull = os.open(os.devnull, os.O_WRONLY)
+    for fd in (1, 2):
+        if not os.isatty(fd):
+            os.dup2(devnull, fd)
+    os.close(devnull)
 
 
 def configure_file_logging(

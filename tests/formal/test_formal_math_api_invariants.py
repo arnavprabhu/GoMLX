@@ -2361,3 +2361,79 @@ def test_bug_q9_and_inv_q28_estimate_u32_logical_params_and_auto_bpw():
                 violation=violation,
                 mutated_violation=mutated_violation,
             )
+
+
+def test_inv_a18_splash_nvfp4_kv_byte_sizing():
+    """INV-A18: Splash nvfp4 KV bytes/token strictly beats int8 and bf16 with exact 9/16 ratio."""
+    layers, kv_heads, head_dim = z3.Ints("layers kv_heads head_dim")
+    values = layers * 2 * kv_heads * head_dim
+    premises = [
+        layers >= 1,
+        kv_heads >= 1,
+        head_dim >= 64,
+        head_dim % 64 == 0,
+    ]
+    nvfp4_bytes = values / 2 + values / 16
+    int8_bytes = values + values / 64
+    bf16_bytes = values * 2
+    violation = z3.Or(
+        nvfp4_bytes <= 0,
+        nvfp4_bytes >= int8_bytes,
+        int8_bytes >= bf16_bytes,
+        nvfp4_bytes * 16 != values * 9,
+    )
+    # Mutation: mistakenly using full byte per value (values + values/16) instead of nibble packing.
+    mut_nvfp4 = values + values / 16
+    mutated_violation = z3.Or(
+        mut_nvfp4 <= 0,
+        mut_nvfp4 >= int8_bytes,
+        int8_bytes >= bf16_bytes,
+        mut_nvfp4 * 16 != values * 9,
+    )
+    assert_proven_invariant(
+        name="INV-A18-splash-nvfp4-kv-bytes",
+        premises=premises,
+        violation=violation,
+        mutated_violation=mutated_violation,
+    )
+
+
+def test_inv_a19_logit_bias_validation_bounds():
+    """INV-A19: Accepted logit_bias entries stay within count <= 300, [0, vocab_size), and [-100, 100]."""
+    entry_count, token_id, vocab_size = z3.Ints("entry_count token_id vocab_size")
+    bias = z3.Real("bias")
+    premises = [vocab_size >= 1]
+    accepted = z3.And(
+        entry_count >= 0,
+        entry_count <= 300,
+        token_id >= 0,
+        token_id < vocab_size,
+        bias >= -100,
+        bias <= 100,
+    )
+    is_ban = bias <= -100
+    bad_state = z3.Or(
+        entry_count > 300,
+        token_id < 0,
+        token_id >= vocab_size,
+        bias < -100,
+        bias > 100,
+        z3.And(bias == -100, z3.Not(is_ban)),
+    )
+    violation = z3.And(accepted, bad_state)
+    # Mutation: off-by-one upper bound (token_id <= vocab_size) allows OOB token index.
+    mut_accepted = z3.And(
+        entry_count >= 0,
+        entry_count <= 300,
+        token_id >= 0,
+        token_id <= vocab_size,
+        bias >= -100,
+        bias <= 100,
+    )
+    mutated_violation = z3.And(mut_accepted, bad_state)
+    assert_proven_invariant(
+        name="INV-A19-logit-bias-bounds",
+        premises=premises,
+        violation=violation,
+        mutated_violation=mutated_violation,
+    )

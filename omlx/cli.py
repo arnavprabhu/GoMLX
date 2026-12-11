@@ -242,6 +242,7 @@ def serve_command(args):
         AdminStatsAccessFilter,
         configure_file_logging,
         console_log_level,
+        discard_unwatched_output,
         is_console_handler,
     )
     from .settings import (
@@ -374,13 +375,21 @@ def serve_command(args):
 
     # Configure file logging (writes to {base_path}/logs/server.log)
     log_dir = settings.logging.get_log_dir(settings.base_path)
-    configure_file_logging(
-        log_dir=log_dir,
-        level=settings.server.log_level,
-        include_request_id=True,
-        retention_days=settings.logging.retention_days,
-    )
-    print(f"Log directory: {log_dir}")
+    if settings.logging.save_to_disk:
+        configure_file_logging(
+            log_dir=log_dir,
+            level=settings.server.log_level,
+            include_request_id=True,
+            retention_days=settings.logging.retention_days,
+        )
+        print(f"Log directory: {log_dir}")
+        _crash_fd = os.open(
+            log_dir / "crash.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644
+        )
+        _crash_file = os.fdopen(_crash_fd, "a")
+    else:
+        print("Logs: not saved to disk")
+        _crash_file = sys.stderr
     for change in saved_overrides:
         logging.getLogger("omlx.cli").info(
             "CLI flag changed a saved setting, it also applies to future runs: %s",
@@ -390,8 +399,6 @@ def serve_command(args):
     # Enable native crash diagnostics (SIGABRT, SIGSEGV, SIGFPE, SIGBUS).
     # On Metal/MLX crashes (#511, #520), this dumps all Python thread
     # tracebacks to the server log before the process terminates.
-    crash_log_path = log_dir / "crash.log"
-    _crash_file = open(crash_log_path, "a")
     faulthandler.enable(file=_crash_file, all_threads=True)
 
     # Bind the socket before importing/initializing the server. Uvicorn's
@@ -448,6 +455,9 @@ def serve_command(args):
             ssl_keyfile=str(Path(settings.tls.key_file).expanduser()),
             lifespan="off",
         )
+
+    if not settings.logging.save_to_disk:
+        discard_unwatched_output()
 
     # Read by omlx.server at import time.
     if getattr(args, "headless", False):
