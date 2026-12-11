@@ -750,14 +750,10 @@
                                                               }"
                                                               x-text="task.status"></span>
                                                     </div>
-                                                    <p x-show="task.error" x-cloak class="text-xs text-red-500 mt-1.5 truncate" x-text="task.error"></p>
+                                                    {% call ui.status_banner('task.error', kind='alert', cls='text-xs text-red-500 mt-1.5 truncate', attrs='x-text="task.error"') %}{% endcall %}
                                                     <template x-if="task.status === 'downloading'">
                                                         <div class="mt-2.5">
-                                                            <div class="h-1.5 bg-neutral-100 rounded-full overflow-hidden">
-                                                                <div class="h-full bg-neutral-900 rounded-full transition-all duration-500"
-                                                                     :style="'width: ' + (task.total_size > 0 ? task.progress : 100) + '%'"
-                                                                     :class="task.total_size <= 0 ? 'animate-pulse' : ''"></div>
-                                                            </div>
+                                                            {{ ui.progress_bar('task.total_size > 0 ? task.progress : 100', aria_label=t('models.queue.downloading'), valuenow_expr='task.total_size > 0 ? Math.round(task.progress) : null', track_cls='h-1.5 bg-neutral-100 rounded-full overflow-hidden', fill_class_expr="task.total_size <= 0 ? 'animate-pulse' : ''") }}
                                                             <div class="flex items-center gap-3 mt-1.5 text-xs text-neutral-400">
                                                                 <template x-if="task.total_size > 0">{{ progress_el | safe }}</template>
                                                                 <template x-if="task.total_size <= 0"><span>{{ t('models.queue.downloading') }} &middot; <span x-text="formatSpeed(task)"></span></span></template>
@@ -1187,14 +1183,12 @@
                                             </span>
                                         </div>
                                         <!-- Hard Disk Block Warning -->
-                                        <div x-show="!oqFitsDisk()" x-cloak role="alert"
-                                             class="px-3 py-2 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700 flex items-center gap-2">
+                                        {% call ui.status_banner('!oqFitsDisk()', kind='alert', cls='px-3 py-2 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700 flex items-center gap-2') %}
                                             <svg aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="shrink-0"><circle cx="12" cy="12" r="10"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/></svg>
                                             <span x-text="window.t('models.oq.fit_disk_low').replace('{required}', oqEstimate?.disk_required_formatted || formatFileSize(oqEstimate?.disk_required_bytes)).replace('{free}', oqEstimate?.disk_free_formatted || formatFileSize(oqEstimate?.disk_free_bytes))"></span>
-                                        </div>
+                                        {% endcall %}
                                         <!-- Soft RAM Guardrail Warning + Confirmation Checkbox -->
-                                        <div x-show="!oqFitsRam()" x-cloak role="status"
-                                             class="px-3 py-2.5 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-800 space-y-2">
+                                        {% call ui.status_banner('!oqFitsRam()', kind='status', cls='px-3 py-2.5 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-800 space-y-2') %}
                                             <div class="flex items-start gap-2">
                                                 <svg aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="shrink-0 mt-0.5"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" x2="12" y1="9" y2="13"/><line x1="12" x2="12.01" y1="17" y2="17"/></svg>
                                                 <span x-text="window.t('models.oq.fit_ram_low').replace('{mode}', oqMemoryModeLabel()).replace('{required}', oqEstimate?.ram_required_formatted || oqEstimatedMemory()).replace('{available}', oqEstimate?.ram_available_formatted || formatFileSize(oqEstimate?.ram_available_bytes))"></span>
@@ -1204,9 +1198,9 @@
                                                        class="rounded border-amber-400 text-neutral-900 focus:ring-neutral-900">
                                                 <span>{{ t('models.oq.fit_ram_confirm') }}</span>
                                             </label>
-                                        </div>
+                                        {% endcall %}
                                     </div>
-                                    <p x-show="oqEstimateError" x-text="oqEstimateError" role="status" class="text-xs text-amber-700"></p>
+                                    {% call ui.status_banner('oqEstimateError', kind='status', cls='text-xs text-amber-700', attrs='x-text="oqEstimateError"') %}{% endcall %}
                                 </div>
                                 <!-- GoMLX SymBlock Options -->
                                 <div x-show="quantFormat === 'gomlx_sym'" x-cloak class="mt-4 border-t border-neutral-100 pt-3 space-y-3">
@@ -1412,15 +1406,11 @@
                                                        class="text-xs text-neutral-500 mt-1" x-text="task.phase"></p>
                                                     <p x-show="task.progress_detail && !['completed','failed','cancelled'].includes(task.status)"
                                                        class="text-xs text-neutral-400 mt-1 break-words" x-text="task.progress_detail"></p>
-                                                    <p x-show="task.error"
-                                                       class="text-xs text-red-500 mt-1.5 break-all" x-text="task.error"></p>
+                                                    {% call ui.status_banner('task.error', kind='alert', cls='text-xs text-red-500 mt-1.5 break-all', attrs='x-text="task.error"') %}{% endcall %}
                                                     <!-- Progress bar -->
                                                     <template x-if="['loading','quantizing','saving'].includes(task.status)">
                                                         <div class="mt-2.5">
-                                                            <div class="h-1.5 bg-neutral-100 rounded-full overflow-hidden">
-                                                                <div class="h-full bg-neutral-900 rounded-full transition-all duration-500"
-                                                                     :style="'width: ' + task.progress + '%'"></div>
-                                                            </div>
+                                                            {{ ui.progress_bar('task.progress', aria_label=t('models.oq.section_label'), valuenow_expr='Math.round(task.progress ?? 0)', track_cls='h-1.5 bg-neutral-100 rounded-full overflow-hidden') }}
                                                             <div class="mt-1.5 text-xs text-neutral-400" x-text="formatOQProgress(task)"></div>
                                                         </div>
                                                     </template>
@@ -1739,15 +1729,10 @@
                                         </div>
                                         <!-- Progress bar (for uploading) -->
                                         <div x-show="task.status === 'uploading' || task.status === 'pending'" class="mt-2">
-                                            <div class="w-full bg-neutral-100 rounded-full h-1.5 overflow-hidden">
-                                                <div class="h-full rounded-full transition-all duration-500"
-                                                     :class="task.status === 'pending' ? 'bg-amber-400 animate-pulse' : 'bg-blue-500'"
-                                                     :style="'width: ' + (task.status === 'pending' ? 100 : Math.max(task.progress, 5)) + '%'"></div>
-                                            </div>
+                                            {{ ui.progress_bar("task.status === 'pending' ? 100 : Math.max(task.progress, 5)", aria_label=t('models.uploader.section_label'), valuenow_expr="task.status === 'pending' ? null : Math.round(task.progress ?? 0)", fill_cls='h-full rounded-full transition-all duration-500', fill_class_expr="task.status === 'pending' ? 'bg-amber-400 animate-pulse' : 'bg-blue-500'") }}
                                         </div>
                                         <!-- Error message -->
-                                        <div x-show="task.status === 'failed' && task.error" x-cloak
-                                             class="mt-2 text-xs text-red-600 truncate" x-text="task.error"></div>
+                                        {% call ui.status_banner("task.status === 'failed' && task.error", kind='alert', cls='mt-2 text-xs text-red-600 truncate', attrs='x-text="task.error"') %}{% endcall %}
                                         <!-- Completed: HF repo link -->
                                         <div x-show="task.status === 'completed' && task.repo_url" x-cloak class="mt-2">
                                             <a :href="task.repo_url" target="_blank" rel="noopener noreferrer"
