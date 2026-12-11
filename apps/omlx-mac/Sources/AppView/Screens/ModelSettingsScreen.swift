@@ -135,7 +135,7 @@ private struct Header: View {
         HStack(spacing: 12) {
             ModelIconTile(modelType: model?.modelType, size: 44)
             VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 4) {
+                HStack(spacing: 6) {
                     Text(model?.displayTitle ?? "—")
                         .font(.omlxText(DesignTokens.FontSize.title2, weight: .semibold))
                         .foregroundStyle(theme.text)
@@ -143,6 +143,9 @@ private struct Header: View {
                         .truncationMode(.tail)
                     if let id = model?.id {
                         CopyIconButton(value: id)
+                    }
+                    if let symBlock = model?.symBlock {
+                        SymBlockBadgeView(symBlock: symBlock)
                     }
                 }
                 if let m = model {
