@@ -2329,7 +2329,7 @@
                                 </span>
                                 <span class="truncate max-w-48 font-medium" x-text="doc.filename"></span>
                                 <span x-show="doc.badge"
-                                    class="px-1.5 py-0.5 rounded border border-line bg-surface text-[10px] font-medium uppercase leading-none flex-shrink-0"
+                                    class="px-1.5 py-0.5 rounded border border-line bg-surface text-caption font-medium uppercase leading-none flex-shrink-0"
                                     style="color: var(--text-tertiary);"
                                     x-text="doc.badge"></span>
                                 <span x-show="doc.size != null && doc.base64"
@@ -2401,7 +2401,7 @@
                                     <span>{{ t('chat.upload_document') }}</span>
                                 </button>
                                 <div x-show="hasDocumentSupport() && !hasAsrSupport()"
-                                    class="px-2.5 pb-1 text-[11px] leading-snug"
+                                    class="px-2.5 pb-1 text-xs leading-snug"
                                     style="color: var(--text-tertiary);">
                                     {{ t('chat.attach_hint') }}
                                 </div>
