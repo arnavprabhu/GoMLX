@@ -186,6 +186,25 @@
                     </div>
                 </section>
 
+                <!-- Model State -->
+                <section id="ms-state" class="model-settings-section mt-8" x-show="selectedModel && !selectedModel.virtual" x-cloak>
+                    <h3 class="text-xs font-bold uppercase tracking-widest text-neutral-400 mb-3">{{ t('modal.model_settings.state_label') }}</h3>
+                    <div class="{{ ms_rows }}">
+                        <div class="px-4 py-3.5">
+                            {{ ui.modal_switch('modal.model_settings.state_favorite', 'modal.model_settings.state_favorite_hint', 'selectedModel?.is_favorite', "updateModelSetting(selectedModel.id, 'is_favorite', !selectedModel.is_favorite)", id_attr='mms-state-favorite') }}
+                        </div>
+                        <div class="px-4 py-3.5">
+                            {{ ui.modal_switch('modal.model_settings.state_pin', 'modal.model_settings.state_pin_hint', 'selectedModel?.pinned', "updateModelSetting(selectedModel.id, 'is_pinned', !selectedModel.pinned)", id_attr='mms-state-pin') }}
+                        </div>
+                        <div class="px-4 py-3.5">
+                            {{ ui.modal_switch('modal.model_settings.state_api_visible', 'modal.model_settings.state_api_visible_hint', '!selectedModel?.is_hidden', "updateModelSetting(selectedModel.id, 'is_hidden', !selectedModel.is_hidden)", id_attr='mms-state-api-visible') }}
+                        </div>
+                        <div class="px-4 py-3.5" x-show="{{ ms_llm }}" x-cloak>
+                            {{ ui.modal_switch('modal.model_settings.state_default', 'modal.model_settings.state_default_hint', 'selectedModel?.is_default', "if (!selectedModel?.is_default) updateModelSetting(selectedModel.id, 'is_default', true)", disabled_expr='selectedModel?.is_default', id_attr='mms-state-default') }}
+                        </div>
+                    </div>
+                </section>
+
                 <!-- Generation defaults (LLM/VLM only) -->
                 <template x-if="{{ ms_llm }}">
                     <section id="ms-generation" class="model-settings-section mt-8">

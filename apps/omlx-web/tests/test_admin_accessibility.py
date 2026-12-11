@@ -413,8 +413,12 @@ def test_shared_sort_macros_render_native_buttons():
     assert "{{ ui.sort_button('name'" in models
     assert "{{ ui.sort_button('type'" in models
     assert "{{ ui.sort_button('size'" in models
+    assert "{{ ui.sort_button('status'" in models
+    assert "{{ ui.sort_button('pinned'" in models
+    assert "{{ ui.sort_button('is_hidden'" in models
+    assert "{{ ui.sort_button('is_default'" in models
     assert not re.search(r"<div\b[^>]*toggleManagerSort", models)
-    assert "{{ ui.sort_button(sort_col," in settings
+    assert "activeTab === 'models'" not in settings
     assert not re.search(r"<div\b[^>]*toggleSort\(", settings)
 
 

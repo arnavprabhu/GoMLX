@@ -92,16 +92,14 @@
         'muse_glimmer_assistant',
     ]);
     const DASHBOARD_MAIN_TABS = new Set(['status', 'cluster', 'settings', 'models', 'logs', 'bench']);
-    const DASHBOARD_SETTINGS_TABS = new Set(['global', 'integrations', 'models', 'theme']);
+    const DASHBOARD_SETTINGS_TABS = new Set(['global', 'integrations', 'theme']);
     const DASHBOARD_MODELS_TABS = new Set(['manager', 'downloader', 'quantizer', 'uploader']);
     const DASHBOARD_BENCH_TABS = new Set(['throughput', 'accuracy', 'context']);
     const DASHBOARD_DOWNLOADER_SOURCES = new Set(['hf', 'ms', 'recommended']);
     const THEME_STORAGE_KEY = 'omlx-chat-theme';
     const ENHANCED_READABILITY_KEY = 'omlx-enhanced-readability';
 
-    // Default sort for the settings and manager model tables. Also the target
-    // state for the "reset sort" action.
-    const MODELS_SORT_DEFAULT = { by: 'id', order: 'asc' };
+    // Default sort for the manager model table. Also the target state for the "reset sort" action.
     const MANAGER_SORT_DEFAULT = { by: 'name', order: 'asc' };
     // A global settings section anchor, e.g. `settings-server`.
     const SETTINGS_SECTION_ID = /^settings-[a-z][a-z-]*$/;
@@ -277,11 +275,7 @@
             modelActionErrors: {},
             loadingModels: false,
             reloading: false,
-            // Sort state persists across refreshes/restarts via localStorage.
-            sortBy: localStorage.getItem('omlx_models_sort_by') || MODELS_SORT_DEFAULT.by,
-            sortOrder: localStorage.getItem('omlx_models_sort_order') || MODELS_SORT_DEFAULT.order,
-            modelSearch: '',
-            // Manager tab (Browse Models > Local) sort + search state.
+            // Manager tab (Models > Manager) sort + search state.
             managerSortBy: localStorage.getItem('omlx_manager_sort_by') || MANAGER_SORT_DEFAULT.by,
             managerSortOrder: localStorage.getItem('omlx_manager_sort_order') || MANAGER_SORT_DEFAULT.order,
             managerSearch: '',
@@ -1014,6 +1008,17 @@
 
                 const benchTab = params.get('benchTab');
 
+                if (settingsTab === 'models' && (!mainTab || mainTab === 'settings')) {
+                    this.mainTab = 'models';
+                    this.activeTab = 'global';
+                    this.modelsTab = 'manager';
+                    this.benchTab = DASHBOARD_BENCH_TABS.has(benchTab) ? benchTab : 'throughput';
+                    const source = params.get('source');
+                    if (DASHBOARD_DOWNLOADER_SOURCES.has(source)) this.downloaderSource = source;
+                    this.syncTabStateToUrl();
+                    return;
+                }
+
                 this.mainTab = DASHBOARD_MAIN_TABS.has(mainTab) ? mainTab : 'status';
                 this.activeTab = DASHBOARD_SETTINGS_TABS.has(settingsTab) ? settingsTab : 'global';
                 if (this.activeTab === 'theme') this.initCustomThemeEditor();
@@ -1166,6 +1171,10 @@
             },
 
             setSettingsTab(tab) {
+                if (tab === 'models') {
+                    this.setModelsTab('manager');
+                    return;
+                }
                 if (!DASHBOARD_SETTINGS_TABS.has(tab)) return;
                 this.activeTab = tab;
                 this.mainTab = 'settings';
@@ -1876,9 +1885,15 @@
                 const key = field === 'is_pinned' ? 'pinned' : field;
                 if (key === 'is_default' && value === true) {
                     this.models.forEach(m => { m.is_default = (m.id === modelId); });
+                    if (this.selectedModel) {
+                        this.selectedModel.is_default = (this.selectedModel.id === modelId);
+                    }
                 } else {
                     const model = this.models.find(m => m.id === modelId);
                     if (model) model[key] = value;
+                    if (this.selectedModel && this.selectedModel.id === modelId) {
+                        this.selectedModel[key] = value;
+                    }
                 }
             },
 
@@ -7635,82 +7650,53 @@
                 return `${gb}GB`;
             },
 
-            // Filter + sort models
-            get sortedModels() {
-                return [...this.filterModelsByName(this.models, this.modelSearch)].sort((a, b) => {
-                    // Favorites always sort first, regardless of the active column.
-                    const favDiff = (b.is_favorite ? 1 : 0) - (a.is_favorite ? 1 : 0);
-                    if (favDiff !== 0) return favDiff;
+            // ---- Manager (Models > Manager) unified list, filter + sort ----
 
-                    let aVal, bVal;
-
-                    switch (this.sortBy) {
-                        case 'id':
-                            aVal = (a.display_name || a.id || '').toLowerCase();
-                            bVal = (b.display_name || b.id || '').toLowerCase();
-                            break;
-                        case 'type':
-                            aVal = (a.model_type || 'llm').toLowerCase();
-                            bVal = (b.model_type || 'llm').toLowerCase();
-                            break;
-                        case 'size':
-                            aVal = a.estimated_size || 0;
-                            bVal = b.estimated_size || 0;
-                            break;
-                        case 'loaded':
-                            aVal = a.loaded ? 1 : 0;
-                            bVal = b.loaded ? 1 : 0;
-                            break;
-                        case 'pinned':
-                            aVal = a.pinned ? 1 : 0;
-                            bVal = b.pinned ? 1 : 0;
-                            break;
-                        case 'is_default':
-                            aVal = a.is_default ? 1 : 0;
-                            bVal = b.is_default ? 1 : 0;
-                            break;
-                        case 'is_hidden':
-                            aVal = a.is_hidden ? 1 : 0;
-                            bVal = b.is_hidden ? 1 : 0;
-                            break;
-                        default:
-                            return 0;
-                    }
-
-                    if (aVal < bVal) return this.sortOrder === 'asc' ? -1 : 1;
-                    if (aVal > bVal) return this.sortOrder === 'asc' ? 1 : -1;
-                    return 0;
-                });
-            },
-
-            toggleSort(column) {
-                if (this.sortBy === column) {
-                    this.sortOrder = this.sortOrder === 'asc' ? 'desc' : 'asc';
-                } else {
-                    this.sortBy = column;
-                    this.sortOrder = 'asc';
+            // Merge /admin/api/hf/models (disk, HF cache, LoRA) with /admin/api/models
+            // (runtime state, settings, virtual models) into a single list.
+            get unifiedManagerModels() {
+                const modelsById = new Map();
+                for (const m of this.models || []) {
+                    if (m && m.id) modelsById.set(m.id, m);
                 }
-                this.persistSort('omlx_models_sort_by', this.sortBy, 'omlx_models_sort_order', this.sortOrder);
+                const seen = new Set();
+                const merged = [];
+                for (const hf of this.hfModels || []) {
+                    if (!hf || !hf.name || seen.has(hf.name)) continue;
+                    seen.add(hf.name);
+                    const info = modelsById.get(hf.name);
+                    merged.push({
+                        ...(info || {}),
+                        ...hf,
+                        id: hf.name,
+                        name: hf.name,
+                        display_name: hf.display_name || info?.display_name || hf.name,
+                        model_format: hf.model_format || info?.model_format || null,
+                        size: hf.size ?? info?.estimated_size ?? 0,
+                        size_formatted: hf.size_formatted || info?.estimated_size_formatted || '-',
+                        estimated_size: info?.estimated_size ?? hf.size ?? 0,
+                        estimated_size_formatted: info?.estimated_size_formatted || hf.size_formatted || '-',
+                        actual_size_formatted: info?.actual_size_formatted || null,
+                        has_disk_entry: true,
+                    });
+                }
+                for (const m of this.models || []) {
+                    if (!m || !m.id || seen.has(m.id)) continue;
+                    seen.add(m.id);
+                    merged.push({
+                        ...m,
+                        name: m.id,
+                        display_name: m.display_name || m.id,
+                        size: m.estimated_size || 0,
+                        size_formatted: m.estimated_size_formatted || '-',
+                        repo_id: m.source_repo_id || null,
+                        source_type: m.source_type || 'local',
+                        has_disk_entry: false,
+                    });
+                }
+                return merged;
             },
 
-            resetSort() {
-                this.sortBy = MODELS_SORT_DEFAULT.by;
-                this.sortOrder = MODELS_SORT_DEFAULT.order;
-                try {
-                    localStorage.removeItem('omlx_models_sort_by');
-                    localStorage.removeItem('omlx_models_sort_order');
-                } catch (e) { /* storage disabled */ }
-            },
-
-            get isModelsSortDefault() {
-                return this.sortBy === MODELS_SORT_DEFAULT.by
-                    && this.sortOrder === MODELS_SORT_DEFAULT.order;
-            },
-
-            // ---- Manager (Browse Models > Local) filter + sort ----
-
-            // Cross-reference the richer /api/models entry (has model_type,
-            // settings) for a manager row keyed by its model name.
             // Loaded state of a manager row. Requests can load and unload models
             // on their own, so the list refreshes while the Models tab is open.
             managerModelStatus(name) {
@@ -7757,11 +7743,11 @@
             },
 
             get sortedManagerModels() {
-                const list = this.filterModelsByName(this.hfModels, this.managerSearch);
+                const list = this.filterModelsByName(this.unifiedManagerModels, this.managerSearch);
                 return [...list].sort((a, b) => {
                     // Favorites always sort first, regardless of the active column.
-                    const aFav = this.managerModelInfo(a.name)?.is_favorite ? 1 : 0;
-                    const bFav = this.managerModelInfo(b.name)?.is_favorite ? 1 : 0;
+                    const aFav = (a.is_favorite || this.managerModelInfo(a.name)?.is_favorite) ? 1 : 0;
+                    const bFav = (b.is_favorite || this.managerModelInfo(b.name)?.is_favorite) ? 1 : 0;
                     if (aFav !== bFav) return bFav - aFav;
 
                     let aVal, bVal;
@@ -7771,12 +7757,12 @@
                             bVal = (b.display_name || b.name || '').toLowerCase();
                             break;
                         case 'type':
-                            aVal = (this.managerModelInfo(a.name)?.model_type || 'llm').toLowerCase();
-                            bVal = (this.managerModelInfo(b.name)?.model_type || 'llm').toLowerCase();
+                            aVal = (a.model_format === 'lora' ? 'lora' : (a.model_type || this.managerModelInfo(a.name)?.model_type || 'llm')).toLowerCase();
+                            bVal = (b.model_format === 'lora' ? 'lora' : (b.model_type || this.managerModelInfo(b.name)?.model_type || 'llm')).toLowerCase();
                             break;
                         case 'size':
-                            aVal = a.size || 0;
-                            bVal = b.size || 0;
+                            aVal = a.size || a.estimated_size || 0;
+                            bVal = b.size || b.estimated_size || 0;
                             break;
                         case 'status': {
                             const rank = s => (s === 'loaded' ? 2 : s === 'loading' ? 1 : s === 'unloaded' ? 0 : -1);
@@ -7784,6 +7770,18 @@
                             bVal = rank(this.managerModelStatus(b.name));
                             break;
                         }
+                        case 'pinned':
+                            aVal = a.pinned ? 1 : 0;
+                            bVal = b.pinned ? 1 : 0;
+                            break;
+                        case 'is_hidden':
+                            aVal = a.is_hidden ? 1 : 0;
+                            bVal = b.is_hidden ? 1 : 0;
+                            break;
+                        case 'is_default':
+                            aVal = a.is_default ? 1 : 0;
+                            bVal = b.is_default ? 1 : 0;
+                            break;
                         default:
                             return 0;
                     }
