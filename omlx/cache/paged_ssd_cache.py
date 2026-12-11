@@ -4677,6 +4677,11 @@ class PagedSSDCacheManager(CacheManager):
             with_metadata=True,
         )
 
+    @property
+    def is_hot_cache_only(self) -> bool:
+        """Whether this manager stores blocks only in the in-memory hot cache."""
+        return self._hot_cache_only
+
     def prefetch_candidates(self, block_hashes: list[bytes]) -> list[tuple[Path, int]]:
         """Return (file, size) for the leading blocks that only the SSD holds.
 
