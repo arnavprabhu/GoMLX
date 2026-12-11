@@ -979,11 +979,270 @@ assert.equal(app.statsNumberScale, 'exact');
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_dashboard_layout_keyboard_controls_template_and_locales():
+    """Layout edit controls expose native buttons, live region, and localized labels."""
+    from jinja2 import Environment, FileSystemLoader
+
+    root = Path(__file__).resolve().parents[1]
+    admin = root / "omlx_web"
+    env = Environment(loader=FileSystemLoader(str(admin / "templates")))
+    env.globals.update(t=lambda key: key, static=lambda path: path)
+    status = env.get_template("dashboard/_status.html").render()
+
+    # Polite live region via ui.status_banner
+    assert (
+        'class="sr-only" role="status" aria-live="polite" aria-atomic="true"' in status
+    )
+    assert 'x-text="dashAnnouncement"' in status
+
+    # Decorative grips are hidden from assistive tech and non-interactive tile grip has no aria-label
+    assert 'data-lucide="grip-horizontal" class="w-4 h-4" aria-hidden="true"' in status
+    assert (
+        'data-lucide="grip-vertical" class="w-3.5 h-3.5" aria-hidden="true"' in status
+    )
+    tile_grip = status.split('class="dash-tile-grip"', 1)[1].split(">", 1)[0]
+    assert "aria-label" not in tile_grip
+
+    # Tray restore button, block move/resize buttons for every block, and tile reorder buttons
+    for block_id in DASHBOARD_BLOCK_IDS:
+        assert f"dashAddBlock('{block_id}')" in status
+        for direction in ("up", "down", "left", "right"):
+            assert f"dashMoveBlock('{block_id}', '{direction}')" in status
+            assert f"!dashCanMoveBlock('{block_id}', '{direction}')" in status
+        assert f"dashResizeBlock('{block_id}', -6)" in status
+        assert f"dashResizeBlock('{block_id}', 6)" in status
+        assert f"!dashCanResizeBlock('{block_id}', -6)" in status
+        assert f"!dashCanResizeBlock('{block_id}', 6)" in status
+
+    assert "dashMoveTile(id, -1)" in status
+    assert "dashMoveTile(id, 1)" in status
+
+    required_keys = [
+        "status.layout.editing_hint",
+        "status.layout.tiles_hint",
+        "status.layout.add_block",
+        "status.layout.move_up",
+        "status.layout.move_down",
+        "status.layout.move_left",
+        "status.layout.move_right",
+        "status.layout.narrower",
+        "status.layout.wider",
+        "status.layout.tile_move_up",
+        "status.layout.tile_move_down",
+        "status.layout.dir_up",
+        "status.layout.dir_down",
+        "status.layout.dir_left",
+        "status.layout.dir_right",
+        "status.layout.announce_added",
+        "status.layout.announce_moved",
+        "status.layout.announce_resized",
+        "status.layout.announce_tile_moved",
+    ]
+    locales = sorted((admin / "i18n").glob("*.json"))
+    assert len(locales) == 12
+    for locale_path in locales:
+        data = json.loads(locale_path.read_text(encoding="utf-8"))
+        for key in required_keys:
+            assert data.get(key, "").strip(), f"{locale_path.name} missing {key}"
+
+
+def test_dashboard_layout_keyboard_methods():
+    """dashAddBlock, dashMoveBlock, dashResizeBlock, and dashMoveTile enforce grid bounds."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required for dashboard layout tests")
+    script = r"""
+const fs = require('node:fs');
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+
+const focused = [];
+function makeEl(id) {
+    const classes = new Set(['dash-block', 'dash-block-parked']);
+    const buttons = {};
+    for (const action of ['move-up', 'move-down', 'move-left', 'move-right', 'narrower', 'wider', 'remove']) {
+        buttons[action] = { action, disabled: false, focus() { focused.push(`${id}:${action}`); } };
+    }
+    return {
+        dataset: { block: id },
+        gridstackNode: null,
+        classList: {
+            add: c => classes.add(c),
+            remove: c => classes.delete(c),
+            contains: c => classes.has(c),
+        },
+        querySelector(sel) {
+            const m = sel.match(/\[data-dash-action="([^"]+)"\]/);
+            if (m && buttons[m[1]] && !buttons[m[1]].disabled) return buttons[m[1]];
+            return Object.values(buttons).find(b => !b.disabled) || null;
+        },
+        _buttons: buttons,
+    };
+}
+
+const blocks = {};
+const gridItems = [];
+const mockGrid = {
+    getGridItems: () => [...gridItems],
+    makeWidget(el, opts) {
+        el.gridstackNode = { id: opts.id, x: opts.x, y: opts.y, w: opts.w, h: opts.h || 10 };
+        if (!gridItems.includes(el)) gridItems.push(el);
+    },
+    removeWidget(el) {
+        const idx = gridItems.indexOf(el);
+        if (idx >= 0) gridItems.splice(idx, 1);
+        el.gridstackNode = null;
+    },
+    resizeToContent() {},
+    setAnimation() {},
+    enable() {},
+    disable() {},
+    on() {},
+    onResize() {},
+    update(el, opts) {
+        Object.assign(el.gridstackNode, opts);
+    },
+    compact() {
+        gridItems.sort((a, b) => a.gridstackNode.y - b.gridstackNode.y || a.gridstackNode.x - b.gridstackNode.x);
+        const bottoms = new Array(24).fill(0);
+        for (const item of gridItems) {
+            const n = item.gridstackNode;
+            const y = Math.max(...bottoms.slice(n.x, n.x + n.w));
+            n.y = y;
+            for (let c = n.x; c < n.x + n.w; c++) bottoms[c] = y + (n.h || 10);
+        }
+    },
+};
+
+const tileButtons = {};
+const pickerEl = {
+    querySelector(sel) {
+        const m = sel.match(/\[data-dash-tile-move="([^"]+)"\]/);
+        return m ? tileButtons[m[1]] || null : null;
+    },
+};
+
+const context = {
+    localStorage: { getItem: () => null },
+    window: {
+        t: key => key,
+        matchMedia: () => ({ matches: false, addEventListener() {} }),
+    },
+    document: { documentElement: { lang: 'en' } },
+    GridStack: {
+        init: () => mockGrid,
+        setupDragIn() {},
+    },
+    requestAnimationFrame: fn => { fn(); return 1; },
+    setTimeout: () => 1,
+    clearTimeout() {},
+};
+vm.createContext(context);
+vm.runInContext(fs.readFileSync('omlx_web/static/js/dashboard_layout.js', 'utf8'), context);
+context.DashboardLayout = context.window.DashboardLayout;
+vm.runInContext(fs.readFileSync('omlx_web/static/js/count_format.js', 'utf8'), context);
+vm.runInContext(fs.readFileSync('omlx_web/static/js/dashboard.js', 'utf8'), context);
+
+const app = context.dashboard();
+for (const id of context.DashboardLayout.BLOCK_IDS) {
+    blocks[id] = makeEl(id);
+}
+app.$refs = {
+    dashGrid: {
+        offsetWidth: 1200,
+        querySelector(sel) {
+            if (sel === '.dash-tile-picker') return pickerEl;
+            const m = sel.match(/\.dash-block\[data-block="([^"]+)"\]/);
+            return m ? blocks[m[1]] || null : null;
+        },
+        querySelectorAll: () => [],
+    },
+};
+app.$nextTick = fn => fn();
+app.mainTab = 'status';
+app.dashLayout = {
+    version: 1,
+    width: 'default',
+    blocks: [
+        { id: 'serving_stats', x: 0, y: 0, w: 24 },
+        { id: 'usage_history', x: 0, y: 1, w: 12 },
+    ],
+    serving_stats_tiles: ['requests', 'prefill_tokens', 'cached_tokens', 'cache_efficiency'],
+};
+app.ensureDashboardGrid();
+app.startDashboardEdit();
+
+// Boundary checks
+assert.equal(app.dashCanMoveBlock('serving_stats', 'up'), false);
+assert.equal(app.dashCanMoveBlock('serving_stats', 'down'), true);
+assert.equal(app.dashCanMoveBlock('serving_stats', 'left'), false);
+assert.equal(app.dashCanMoveBlock('serving_stats', 'right'), false);
+assert.equal(app.dashCanResizeBlock('serving_stats', -6), true);
+assert.equal(app.dashCanResizeBlock('serving_stats', 6), false);
+
+// Add parked block and verify duplicate guard
+assert.equal(app.dashPlaced('engine_versions'), false);
+app.dashAddBlock('engine_versions');
+assert.equal(app.dashPlaced('engine_versions'), true);
+const countAfterAdd = gridItems.length;
+app.dashAddBlock('engine_versions');
+assert.equal(gridItems.length, countAfterAdd);
+assert.equal(app.dashAnnouncement, 'status.layout.announce_added');
+
+// Move right and widen a right-aligned block (clamps x so x + w <= 24)
+assert.equal(app.dashCanMoveBlock('usage_history', 'right'), true);
+app.dashMoveBlock('usage_history', 'right');
+assert.equal(blocks.usage_history.gridstackNode.x, 6);
+app.dashMoveBlock('usage_history', 'right');
+assert.equal(blocks.usage_history.gridstackNode.x, 12);
+assert.equal(app.dashCanMoveBlock('usage_history', 'right'), false);
+app.dashResizeBlock('usage_history', 6);
+assert.equal(blocks.usage_history.gridstackNode.w, 18);
+assert.equal(blocks.usage_history.gridstackNode.x, 6);
+assert.equal(blocks.usage_history.gridstackNode.x + blocks.usage_history.gridstackNode.w, 24);
+
+// Narrow down to MIN_W (6) and verify lower bound
+app.dashResizeBlock('usage_history', -6);
+app.dashResizeBlock('usage_history', -6);
+assert.equal(blocks.usage_history.gridstackNode.w, 6);
+assert.equal(app.dashCanResizeBlock('usage_history', -6), false);
+
+// Move engine_versions up above usage_history
+const yBeforeUp = blocks.engine_versions.gridstackNode.y;
+app.dashMoveBlock('engine_versions', 'up');
+assert.ok(blocks.engine_versions.gridstackNode.y < yBeforeUp);
+
+// Move serving_stats down past the next row
+app.dashMoveBlock('serving_stats', 'down');
+assert.ok(blocks.serving_stats.gridstackNode.y > 0);
+
+// Tile reorder with focus restoration
+tileButtons['prefill_tokens:up'] = { focus() { focused.push('tile:prefill_tokens:up'); } };
+app.dashMoveTile('prefill_tokens', -1);
+assert.deepEqual(
+    JSON.parse(JSON.stringify(app.dashDraft.servingTileOrder)),
+    ['prefill_tokens', 'requests', 'cached_tokens', 'cache_efficiency', 'generated_tokens'],
+);
+assert.equal(app.dashAnnouncement, 'status.layout.announce_tile_moved');
+assert.ok(focused.includes('tile:prefill_tokens:up'));
+
+// Out-of-bounds tile move is a no-op
+app.dashMoveTile('prefill_tokens', -1);
+assert.equal(app.dashDraft.servingTileOrder[0], 'prefill_tokens');
+"""
+    result = subprocess.run(
+        [node, "-e", script],
+        cwd=Path(__file__).resolve().parents[1],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_model_settings_header_wraps_only_below_sm():
     header = _section(_model_settings_template(), "<!-- Title bar;", "</h4>")
-    actions = _section(
-        _model_settings_template(), "</h4>", 'x-ref="modelSettingsBody"'
-    )
+    actions = _section(_model_settings_template(), "</h4>", 'x-ref="modelSettingsBody"')
     assert "max-sm:flex-wrap" in header
     assert "flex-shrink-0 max-sm:flex-shrink" in actions
     assert "max-sm:justify-end max-sm:ml-auto" in actions
