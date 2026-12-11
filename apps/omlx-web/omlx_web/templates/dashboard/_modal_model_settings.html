@@ -1,6 +1,6 @@
 {% import "components/ui.html" as ui %}
     <!-- Model Settings Modal -->
-    {% call ui.modal_dialog('showModelSettingsModal', 'handleModelSettingsEscape()', aria_labelledby='model-settings-modal-title', z_cls='z-50') %}
+    {% call ui.modal_dialog('showModelSettingsModal', 'handleModelSettingsEscape()', aria_labelledby='model-settings-modal-title', z_cls='z-50', attrs='@keydown.escape="if (presetsDrawerOpen || settingsApply.open) { $event.preventDefault(); handleModelSettingsEscape(); }"') %}
         <!-- Modal -->
         <div class="flex min-h-full items-center justify-center p-4">
             <div class="relative bg-white rounded-2xl shadow-2xl w-full ms-modal-shell flex flex-col max-h-[calc(100vh-2rem)] overflow-hidden"
@@ -13,7 +13,7 @@
                         <h4 id="model-settings-modal-title" tabindex="-1" autofocus class="text-xl font-bold tracking-tight text-neutral-900 break-words focus:outline-none" x-text="selectedModel?.display_name || selectedModel?.name || selectedModel?.id"></h4>
                     </div>
                     <div class="flex items-center gap-2 flex-shrink-0 max-sm:flex-shrink max-sm:min-w-0 max-sm:max-w-full max-sm:justify-end max-sm:ml-auto max-sm:pr-9">
-                        <button type="button" @click="togglePresetsDrawer()"
+                        <button type="button" x-ref="presetsDrawerToggle" @click="togglePresetsDrawer()"
                                 :aria-expanded="presetsDrawerOpen ? 'true' : 'false'"
                                 aria-controls="ms-presets-drawer"
                                 :class="presetsDrawerOpen
@@ -93,6 +93,7 @@
                 <div class="flex flex-1 min-h-0 relative">
                 <div class="flex-1 min-w-0 overflow-y-auto px-4 sm:px-6 py-5"
                      x-ref="modelSettingsBody"
+                     :inert="presetsDrawerOpen && presetsDrawerOverlay"
                      @input="clearModelSettingsValidation()"
                      @change="clearModelSettingsValidation()">
 
@@ -1291,8 +1292,13 @@
 
                 <!-- Right Inline Slide-Over Drawer: Presets & Snapshots -->
                 <aside id="ms-presets-drawer"
+                       x-init="initPresetsDrawerOverlay()"
                        x-show="presetsDrawerOpen" x-cloak
+                       :role="presetsDrawerOverlay ? 'dialog' : null"
+                       :aria-modal="presetsDrawerOverlay ? 'true' : null"
+                       :tabindex="presetsDrawerOverlay ? -1 : null"
                        aria-label="{{ t('modal.model_settings.presets_drawer_title') }}"
+                       @keydown.tab="if (presetsDrawerOverlay) { $event.stopPropagation(); trapDialogFocus($event); }"
                        class="ms-drawer p-5 flex flex-col gap-5">
                     <!-- Drawer Header -->
                     <div class="flex items-center justify-between gap-2">
