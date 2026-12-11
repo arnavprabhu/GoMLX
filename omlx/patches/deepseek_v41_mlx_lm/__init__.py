@@ -8,9 +8,9 @@ implementation, loaded one pipeline stage or tensor-parallel slice at a time.
 
 from __future__ import annotations
 
-import importlib
 import logging
-import sys
+
+from .._shared_layers import register_module_alias
 
 logger = logging.getLogger(__name__)
 
@@ -26,8 +26,7 @@ def apply_deepseek_v41_mlx_lm_patch() -> bool:
         logger.warning("Could not register %s: %s", _QUALNAME, exc)
         return False
     # Replaces mlx-lm's module even when a capability probe imported it first.
-    sys.modules[_QUALNAME] = model
-    importlib.import_module("mlx_lm.models").deepseek_v41 = model
+    register_module_alias(_QUALNAME, model)
     return True
 
 

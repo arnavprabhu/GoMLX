@@ -2,7 +2,8 @@
 """Register K2 Horizon until mlx-lm provides native support."""
 
 import importlib
-import sys
+
+from .._shared_layers import register_module_alias
 
 REASONING_EFFORTS = ("low", "medium", "high")
 
@@ -23,9 +24,7 @@ def apply_k2_horizon_patch() -> bool:
             if error.name != target:
                 raise
             module = importlib.import_module(source, __name__)
-            sys.modules[target] = module
-            package, name = target.rsplit(".", 1)
-            setattr(importlib.import_module(package), name, module)
+            register_module_alias(target, module)
     from .checkpoint import apply_checkpoint_patch
 
     apply_checkpoint_patch()

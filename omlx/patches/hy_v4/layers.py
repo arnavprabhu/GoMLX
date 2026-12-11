@@ -19,6 +19,10 @@ from mlx_vlm.models.base import create_attention_mask
 
 from ...custom_kernels.attention import fast as attn_fast
 from ...oqh.modules import exact_rows as oqh_exact_rows
+from .._shared_layers import (
+    gather_sparse_mla_decode_kv,
+    grouped_topk_expert_select,
+)
 from .._shared_metal import nax_available
 from ..deepseek_v4.switch_layers import SwitchGLU, _sort_threshold
 from ..glm_moe_dsa.sparse_mla_nax import sparse_mla_attention_nax
@@ -288,21 +292,17 @@ class Router(nn.Module):
             logits = exact.rowwise(lambda r: r.astype(mx.float32) @ weight_t, x)
         else:
             logits = x.astype(mx.float32) @ weight_t
-        scores = mx.sigmoid(logits)
-        choice = scores + self.e_score_correction_bias.astype(mx.float32)
-        if self._n_group > 1:
-            grouped = mx.unflatten(choice, -1, (self._n_group, -1))
-            best = mx.topk(grouped, 2, axis=-1).sum(axis=-1, keepdims=True)
-            drop = self._n_group - self._topk_group
-            groups = mx.argpartition(best, kth=drop - 1, axis=-2)[..., :drop, :]
-            grouped = mx.put_along_axis(grouped, groups, mx.array(-mx.inf), axis=-2)
-            choice = mx.flatten(grouped, -2, -1)
-        k = self._top_k
-        inds = mx.argpartition(-choice, kth=k - 1, axis=-1)[..., :k]
-        weights = mx.take_along_axis(scores, inds, axis=-1)
-        if self._norm:
-            weights = weights / (weights.sum(axis=-1, keepdims=True) + 1e-20)
-        return inds, weights * self._scale
+        return grouped_topk_expert_select(
+            logits,
+            self.e_score_correction_bias.astype(mx.float32),
+            self._top_k,
+            self._n_group,
+            self._topk_group,
+            self._scale,
+            self._norm,
+            dropped_group_value=-mx.inf,
+            require_multi_topk_for_norm=False,
+        )
 
 
 class MoE(nn.Module):
@@ -732,29 +732,10 @@ class Attention(nn.Module):
 
     def _decode(self, q_nope, q_pe, latent, k_pe, topk, mask, sinks):
         if topk is not None:
-            total = latent.shape[2]
-            index = topk[:, :, 0, :, None]
-            valid = topk[:, :, 0, :] < total
-            safe = mx.minimum(index, total - 1)
-            latent = mx.take_along_axis(
-                latent, mx.broadcast_to(safe, safe.shape[:-1] + (latent.shape[-1],)), 2
-            )
-            k_pe = mx.take_along_axis(
-                k_pe, mx.broadcast_to(safe, safe.shape[:-1] + (k_pe.shape[-1],)), 2
-            )
-            keep = valid[:, :, None, :]
             mask = as_4d_mask(mask)
-            if mask is not None:
-                mask = mx.broadcast_to(
-                    mask, (topk.shape[0],) + mask.shape[1:3] + (total,)
-                )
-                keep = keep & mx.take_along_axis(
-                    mask, mx.minimum(topk[:, :, :1, :], total - 1), axis=-1
-                )
-            mask = keep
-        pe_scores = (q_pe * self.scale) @ k_pe.swapaxes(-1, -2)
-        if mask is not None:
-            pe_scores = mx.where(mask, pe_scores, masked_min(pe_scores.dtype))
+        latent, pe_scores, _ = gather_sparse_mla_decode_kv(
+            q_pe, k_pe, latent, mask, topk, self.scale, clamp_bounds=True
+        )
         q_latent = self.embed_q(q_nope)
         out = mx.fast.scaled_dot_product_attention(
             q_latent, latent, latent, scale=self.scale, mask=pe_scores, sinks=sinks

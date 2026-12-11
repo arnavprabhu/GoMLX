@@ -28,6 +28,8 @@ try:
 except ImportError:
     HAS_MLX = False
 
+from ._shared_layers import gather_sparse_mla_decode_kv
+
 logger = logging.getLogger(__name__)
 
 # Sentinel for supported model types
@@ -148,23 +150,17 @@ def _make_patched_attention_call(original_call):
             ]
         # --- end IndexCache ---
 
-        if topk_indices is not None:
-            if L == 1:
-                idx = topk_indices[:, :, 0, :, None]
-                kv_latent = mx.take_along_axis(
-                    kv_latent,
-                    mx.broadcast_to(
-                        idx, idx.shape[:-1] + (kv_latent.shape[-1],)
-                    ),
-                    axis=2,
-                )
-                k_pe = mx.take_along_axis(
-                    k_pe,
-                    mx.broadcast_to(idx, idx.shape[:-1] + (k_pe.shape[-1],)),
-                    axis=2,
-                )
-                mask = None
-            else:
+        # Ensure the indexer cache is evaluated even if unused
+        if cache is not None and cache[0] is not None:
+            cache[0].keys = mx.depends(cache[0].keys, (cache[1].keys, cache[1].values))
+
+        if L == 1:
+            decode_mask = None if topk_indices is not None else mask
+            kv_latent, pe_scores, mask = gather_sparse_mla_decode_kv(
+                q_pe, k_pe, kv_latent, decode_mask, topk_indices, self.scale
+            )
+        else:
+            if topk_indices is not None:
                 shape = list(topk_indices.shape)
                 shape[-1] = kv_latent.shape[2]
                 sparse_mask = mx.zeros(shape, dtype=mx.bool_)
@@ -174,20 +170,13 @@ def _make_patched_attention_call(original_call):
                 if mask is not None:
                     sparse_mask = sparse_mask & mask
                 mask = sparse_mask
-
-        # Ensure the indexer cache is evaluated even if unused
-        if cache is not None and cache[0] is not None:
-            cache[0].keys = mx.depends(
-                cache[0].keys, (cache[1].keys, cache[1].values)
-            )
-
-        pe_scores = (q_pe * self.scale) @ k_pe.swapaxes(-1, -2)
-        if mask is not None:
-            pe_scores = mx.where(
-                mask,
-                pe_scores,
-                mx.array(mx.finfo(pe_scores.dtype).min, pe_scores.dtype),
-            )
+            pe_scores = (q_pe * self.scale) @ k_pe.swapaxes(-1, -2)
+            if mask is not None:
+                pe_scores = mx.where(
+                    mask,
+                    pe_scores,
+                    mx.array(mx.finfo(pe_scores.dtype).min, pe_scores.dtype),
+                )
 
         if L == 1:
             q_nope = self.embed_q(q_nope)

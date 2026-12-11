@@ -8,7 +8,8 @@ Retains JSON tool calls and schema-aware string arguments.
 from __future__ import annotations
 
 import logging
-import sys
+
+from .._shared_layers import register_module_alias
 
 logger = logging.getLogger(__name__)
 
@@ -26,13 +27,9 @@ def apply_laguna_patch() -> bool:
 
     # Upstream lacks compressed FP8/INT4/NVFP4 loading and oMLX's fused paths.
     from . import laguna_model, tool_parser
-    import mlx_lm.models
-    import mlx_lm.tool_parsers
 
-    sys.modules["mlx_lm.models.laguna"] = laguna_model
-    mlx_lm.models.laguna = laguna_model
-    sys.modules["mlx_lm.tool_parsers.laguna"] = tool_parser
-    mlx_lm.tool_parsers.laguna = tool_parser
+    register_module_alias("mlx_lm.models.laguna", laguna_model)
+    register_module_alias("mlx_lm.tool_parsers.laguna", tool_parser)
     _APPLIED = True
     return True
 

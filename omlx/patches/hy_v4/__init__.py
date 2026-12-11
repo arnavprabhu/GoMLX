@@ -3,10 +3,7 @@
 
 from __future__ import annotations
 
-import logging
-import sys
-
-logger = logging.getLogger(__name__)
+from .._shared_layers import register_module_alias
 
 _MODEL_TYPES = ("hy_v4_vl", "hy_v4_flash")
 _MODEL_ALIASES = tuple(f"mlx_vlm.models.{t}" for t in _MODEL_TYPES)
@@ -17,14 +14,7 @@ _PROCESSOR_INSTALLED = False
 
 def _register(aliases, module) -> None:
     for alias in aliases:
-        existing = sys.modules.get(alias)
-        if existing is not None and existing is not module:
-            logger.warning(
-                "%s (%s) replaced by the oMLX Hy4 module",
-                alias,
-                getattr(existing, "__file__", "?"),
-            )
-        sys.modules[alias] = module
+        register_module_alias(alias, module)
 
 
 def _register_processor() -> None:

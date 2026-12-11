@@ -5,7 +5,8 @@ from __future__ import annotations
 
 import importlib
 import logging
-import sys
+
+from .._shared_layers import register_module_alias
 
 logger = logging.getLogger(__name__)
 
@@ -21,8 +22,7 @@ def apply_inkling2_patch() -> bool:
     except Exception as exc:  # noqa: BLE001 - a missing dependency must not abort
         logger.warning("Could not register %s: %s", _QUALNAME, exc)
         return False
-    sys.modules[_QUALNAME] = model
-    importlib.import_module("mlx_lm.models").inkling2 = model
+    register_module_alias(_QUALNAME, model)
     remapping = importlib.import_module("mlx_lm.utils").MODEL_REMAPPING
     remapping["inkling2_loop"] = "inkling2"
     return True

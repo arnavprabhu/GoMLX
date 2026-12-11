@@ -30,6 +30,7 @@ from ...custom_kernels.attention import fast as attention_fast
 from ...custom_kernels.quant_matmul import fast as quant_fast
 from ...custom_kernels.sparse_index import fast as index_fast
 from .. import fp4_expert_rows
+from .._shared_layers import gather_sparse_mla_decode_kv
 from .._shared_metal import nax_available
 from ..deepseek_v4.sparse_attention_nax import sparse_topk_attention_nax
 from ..deepseek_v4.verify_attention import rowwise_gemm
@@ -859,14 +860,9 @@ class MLAAttention(nn.Module):
     ):
         decode = x.shape[1] == 1
         mask, indices = self.indexer(x, qr, mask, index_cache)
-        if indices is not None:
-            take = indices[:, :, 0, :, None]
-            kv = mx.take_along_axis(kv, take, axis=2)
-            k_pe = mx.take_along_axis(k_pe, take, axis=2)
-            mask = mx.take_along_axis(mask, indices, axis=-1)
-        pe_scores = (q_pe * self.scale) @ k_pe.swapaxes(-1, -2)
-        if mask is not None:
-            pe_scores = mx.where(mask, pe_scores, -mx.inf)
+        kv, pe_scores, mask = gather_sparse_mla_decode_kv(
+            q_pe, k_pe, kv, mask, indices, self.scale
+        )
         if decode:
             q_nope = self.embed_q(q_nope)
             k = v = kv

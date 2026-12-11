@@ -15,6 +15,7 @@ import importlib
 import logging
 import sys
 
+from .._shared_layers import register_module_alias
 from .kernels import fast as glm_fast
 
 logger = logging.getLogger(__name__)
@@ -47,11 +48,7 @@ def _register_module() -> None:
         module = importlib.import_module(f"{__name__}.glm_moe_dsa_model")
         module._OMLX_GLM_DSA_OPTIMIZED = True
 
-    sys.modules[qualname] = module
-
-    import mlx_lm.models as models_pkg
-
-    models_pkg.glm_moe_dsa = module
+    register_module_alias(qualname, module)
     logger.info("Registered %s from oMLX optimized vendored module", qualname)
 
 
