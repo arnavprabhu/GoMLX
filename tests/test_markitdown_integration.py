@@ -25,11 +25,15 @@ from omlx.api.markitdown import (
     MarkItDownRequestError,
     convert_attachment_to_markdown_async,
     convert_file_to_markdown,
+    decode_plain_text_attachment,
+    is_utf8_text_bytes,
+    markitdown_attachment_capabilities,
     parse_file_part,
     preprocess_markitdown_file_parts,
     preprocess_markitdown_file_parts_async,
     quiet_pdf_parser_loggers,
     stream_attachment_to_markdown_async,
+    validate_utf8_text_bytes,
 )
 from omlx.api.markitdown_pdf_fallback import (
     convert_pdf_with_ocr_engine,
@@ -729,11 +733,27 @@ def test_generic_attachment_mime_uses_supported_filename(
     assert parsed.data == b"document"
 
 
-@pytest.mark.parametrize("filename", ["sheet.xlsx", "page.html", "sample"])
-def test_generic_attachment_mime_does_not_allow_unsupported_filename(filename):
-    with pytest.raises(MarkItDownRequestError, match="not supported|Unsupported"):
+@pytest.mark.parametrize(
+    ("filename", "payload"),
+    [
+        ("sheet.xlsx", b"doc"),
+        ("sheet.xls", b"doc"),
+        ("archive.bin", b"\x00\x01\x02\x03"),
+        ("page.html", b"\xff\xfe\x00\x01"),
+        ("sample", b"hello\x00world"),
+    ],
+)
+def test_generic_attachment_mime_does_not_allow_unsupported_filename(filename, payload):
+    with pytest.raises(
+        MarkItDownRequestError,
+        match="not supported|Unsupported|not valid UTF-8",
+    ):
         parse_file_part(
-            _file_part(filename=filename, mime_type="application/octet-stream"),
+            _file_part(
+                filename=filename,
+                data=_data_uri(payload, mime_type="application/octet-stream"),
+                mime_type="application/octet-stream",
+            ),
             max_file_size_mb=25,
         )
 
@@ -1174,3 +1194,121 @@ def test_unload_if_idle_unpinned_skips_pinned_and_unloads_idle(monkeypatch):
     pool._entries["OCR-Model"].is_pinned = False
     assert asyncio.run(pool.unload_if_idle_unpinned("OCR-Model")) is True
     assert unloaded == ["OCR-Model"]
+
+
+@pytest.mark.parametrize(
+    ("filename", "payload", "expected_lang"),
+    [
+        ("server.py", b"def ping():\n    return 'ok'\n", "python"),
+        ("app.ts", b"export const version: number = 1;\n", "typescript"),
+        ("config.json", b'{"host": "127.0.0.1", "port": 8000}\n', "json"),
+        ("config.yaml", b"server:\n  port: 8000\n", "yaml"),
+        ("metrics.csv", b"ts,latency_ms\n1,12.4\n", "csv"),
+        ("server.log", b"2026-12-11 INFO started\n", "log"),
+        ("Dockerfile", b"FROM python:3.12-slim\nRUN echo ok\n", "dockerfile"),
+        ("Makefile", b"all:\n\techo build\n", "makefile"),
+    ],
+)
+def test_utf8_code_config_data_and_extensionless_files_are_fenced_markdown(
+    filename, payload, expected_lang
+):
+    state = ServerState()
+    state.engine_pool = _EmptyPool()
+    state.global_settings = _settings_with_markitdown_model()
+
+    part = _file_part(
+        filename=filename,
+        data=_data_uri(payload, mime_type="application/octet-stream"),
+        mime_type="application/octet-stream",
+    )
+    with patch("omlx.server._server_state", state):
+        client = TestClient(app, raise_server_exceptions=False)
+        response = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": MARKITDOWN_MODEL_ID,
+                "messages": [{"role": "user", "content": [part]}],
+            },
+        )
+
+    assert response.status_code == 200
+    content = response.json()["choices"][0]["message"]["content"]
+    assert f"## Attached file: {filename}" in content
+    assert f"```{expected_lang}\n" in content
+    assert payload.decode("utf-8").strip("\r\n") in content
+    assert content.rstrip().endswith("```")
+
+
+def test_fenced_text_attachment_uses_longer_fence_when_content_has_backticks():
+    payload = b'const snippet = "```js\\nconsole.log(1)\\n```";\n'
+    parsed = parse_file_part(
+        _file_part(
+            filename="example.js",
+            data=_data_uri(payload, mime_type="application/octet-stream"),
+            mime_type="application/octet-stream",
+        ),
+        max_file_size_mb=25,
+    )
+    rendered = decode_plain_text_attachment(parsed)
+    assert rendered.startswith("````javascript\n")
+    assert rendered.endswith("\n````")
+    assert "```js" in rendered
+
+
+@pytest.mark.parametrize(
+    ("filename", "payload", "expected_error"),
+    [
+        ("binary.bin", b"\x7fELF\x02\x01\x01\x00\x00", "NUL"),
+        ("bad_utf8.py", b"\xff\xfe\xfd\xfc", "UTF-8"),
+        ("control.dat", bytes(range(1, 20)) * 4, "control"),
+        ("workbook.xls", b"col1,col2\n1,2\n", "Spreadsheet"),
+        ("workbook.xlsx", b"col1,col2\n1,2\n", "Spreadsheet"),
+    ],
+)
+def test_binary_and_spreadsheet_attachments_return_400(
+    filename, payload, expected_error
+):
+    state = ServerState()
+    state.engine_pool = _EmptyPool()
+    state.global_settings = _settings_with_markitdown_model()
+
+    part = _file_part(
+        filename=filename,
+        data=_data_uri(payload, mime_type="application/octet-stream"),
+        mime_type="application/octet-stream",
+    )
+    with patch("omlx.server._server_state", state):
+        client = TestClient(app, raise_server_exceptions=False)
+        response = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": MARKITDOWN_MODEL_ID,
+                "messages": [{"role": "user", "content": [part]}],
+            },
+        )
+
+    assert response.status_code == 400
+    assert expected_error.lower() in response.json()["error"]["message"].lower()
+
+
+def test_utf8_sniffer_helpers_handle_bom_and_binary():
+    assert is_utf8_text_bytes(b"\xef\xbb\xbfprint('hello')\n") is True
+    assert (
+        validate_utf8_text_bytes(b"\xef\xbb\xbfprint('hello')\n") == "print('hello')\n"
+    )
+    assert is_utf8_text_bytes(b"abc\x00def") is False
+    assert is_utf8_text_bytes(b"\x80\x81\x82") is False
+
+
+def test_admin_settings_exposes_markitdown_attachment_capabilities():
+    settings = GlobalSettings()
+    settings.integrations.markitdown_max_file_size_mb = 40
+    settings.integrations.markitdown_max_files_per_request = 8
+    caps = markitdown_attachment_capabilities(settings)
+    assert caps == {
+        "document_extensions": [".docx", ".pdf", ".pptx"],
+        "blocked_extensions": [".xls", ".xlsx"],
+        "utf8_text_sniffing": True,
+        "max_file_size_mb": 40,
+        "max_files_per_request": 8,
+    }

@@ -469,3 +469,69 @@ def test_generation_metrics_decode_speed_denominator_invariants(
     assert math.isclose(tps, completion_tokens / expected_denom, rel_tol=1e-9, abs_tol=1e-9)
     if not is_diffusion:
         assert tps > completion_tokens / total_dur
+
+
+@given(payload=st.binary(min_size=0, max_size=2048))
+def test_utf8_text_sniffer_rejects_nul_and_invalid_utf8_bytes(payload: bytes) -> None:
+    from omlx.api.markitdown import (
+        MarkItDownRequestError,
+        is_utf8_text_bytes,
+        validate_utf8_text_bytes,
+    )
+
+    accepted = is_utf8_text_bytes(payload)
+    if b"\x00" in payload:
+        assert accepted is False
+        return
+
+    try:
+        decoded = payload.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        assert accepted is False
+        return
+
+    if accepted:
+        assert validate_utf8_text_bytes(payload) == decoded
+    else:
+        try:
+            validate_utf8_text_bytes(payload)
+        except MarkItDownRequestError as exc:
+            assert exc.status_code == 400
+            assert "control" in exc.detail.lower()
+        else:
+            raise AssertionError("Expected MarkItDownRequestError for rejected payload")
+
+
+@given(
+    text=st.text(
+        alphabet=st.characters(
+            blacklist_categories=("Cc", "Cs"),
+            whitelist_characters="\t\n\r",
+        ),
+        min_size=1,
+        max_size=512,
+    ).filter(lambda s: bool(s.strip())),
+    filename=st.sampled_from(
+        ["app.py", "data.json", "metrics.csv", "Dockerfile", "Makefile"]
+    ),
+)
+def test_utf8_text_sniffer_accepts_printable_utf8_and_fences_safely(
+    text: str,
+    filename: str,
+) -> None:
+    from omlx.api.markitdown import (
+        MarkItDownFile,
+        decode_plain_text_attachment,
+        is_utf8_text_bytes,
+    )
+
+    raw = text.encode("utf-8")
+    assert is_utf8_text_bytes(raw) is True
+    rendered = decode_plain_text_attachment(
+        MarkItDownFile(filename=filename, mime_type="text/plain", data=raw)
+    )
+    lines = rendered.splitlines()
+    assert lines[0].startswith("```")
+    assert lines[-1].startswith("```")
+    assert len(lines[-1]) == len(lines[0]) - len(lines[0].lstrip("`"))
+    assert text.strip("\r\n") in rendered
