@@ -2281,7 +2281,7 @@
                     <input type="file" id="imageInput" accept="image/*" multiple x-ref="imageInput"
                         aria-label="{{ t('chat.upload_image') }}"
                         @change="handleImageSelect($event)" class="hidden">
-                    <input type="file" id="documentInput" accept=".pdf,.docx,.pptx,.txt,.md,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.presentationml.presentation,text/plain,text/markdown,text/x-markdown" multiple x-ref="documentInput"
+                    <input type="file" id="documentInput" multiple x-ref="documentInput"
                         aria-label="{{ t('chat.upload_document') }}"
                         @change="handleDocumentSelect($event)" class="hidden">
                     <input type="file" id="audioInput" accept="audio/*,video/*,.wav,.mp3,.m4a,.flac,.ogg,.opus,.aac,.mp4,.mkv,.mov,.m4v,.webm,.avi" x-ref="audioInput"
@@ -2317,19 +2317,39 @@
                     </div>
                     <div x-show="uploadDocuments.length > 0" class="flex flex-wrap gap-2 px-2 pt-2" x-cloak>
                         <template x-for="(doc, idx) in uploadDocuments" :key="doc.id">
-                            <div class="relative group flex items-center gap-2 max-w-full px-2.5 py-1.5 rounded-lg border border-line bg-surface-muted text-xs">
-                                <i data-lucide="file-text" class="w-4 h-4 flex-shrink-0" style="color: var(--text-tertiary);"></i>
-                                <span class="truncate max-w-48" x-text="doc.filename"></span>
+                            <div class="relative group flex items-center gap-1.5 max-w-full px-2.5 py-1.5 rounded-lg border border-line bg-surface-muted text-xs">
+                                <span x-show="doc.category === 'code'" class="flex-shrink-0 flex items-center">
+                                    <i data-lucide="code" class="w-4 h-4" style="color: var(--text-tertiary);"></i>
+                                </span>
+                                <span x-show="doc.category === 'data'" class="flex-shrink-0 flex items-center">
+                                    <i data-lucide="table" class="w-4 h-4" style="color: var(--text-tertiary);"></i>
+                                </span>
+                                <span x-show="doc.category !== 'code' && doc.category !== 'data'" class="flex-shrink-0 flex items-center">
+                                    <i data-lucide="file-text" class="w-4 h-4" style="color: var(--text-tertiary);"></i>
+                                </span>
+                                <span class="truncate max-w-48 font-medium" x-text="doc.filename"></span>
+                                <span x-show="doc.badge"
+                                    class="px-1.5 py-0.5 rounded border border-line bg-surface text-[10px] font-medium uppercase leading-none flex-shrink-0"
+                                    style="color: var(--text-tertiary);"
+                                    x-text="doc.badge"></span>
+                                <span x-show="doc.size != null && doc.base64"
+                                    class="text-caption flex-shrink-0"
+                                    style="color: var(--text-tertiary);"
+                                    x-text="formatAttachmentSize(doc.size)"></span>
                                 <span x-show="!doc.base64" class="text-caption" style="color: var(--text-tertiary);">...</span>
                                 <button type="button" @click="removeDocument(idx)"
-                                    class="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full flex items-center justify-center bg-surface-alt border border-line-strong text-fg-tertiary cursor-pointer transition-all opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 hover:bg-surface-muted hover:text-fg"
+                                    class="ml-0.5 w-4 h-4 rounded flex items-center justify-center text-fg-tertiary cursor-pointer transition-colors hover:bg-surface-alt hover:text-fg flex-shrink-0"
                                     :title="window.t('chat.remove_document')"
-                                    :aria-label="window.t('chat.remove_document')">
+                                    :aria-label="window.t('chat.remove_document') + ' ' + doc.filename">
                                     <i data-lucide="x" class="w-3 h-3"></i>
                                 </button>
                             </div>
                         </template>
                     </div>
+                    <div x-show="isDragOver && hasDocumentSupport() && !hasAsrSupport()" x-cloak
+                        class="pointer-events-none mx-2 mt-2 px-3 py-1.5 rounded-lg border border-dashed border-line-strong bg-surface-muted text-center text-xs"
+                        style="color: var(--text-secondary);"
+                        x-text="documentDropHint()"></div>
                     <div x-show="uploadAudio" class="flex flex-wrap gap-2 px-2 pt-2" x-cloak>
                         <div class="relative group flex items-center gap-2 max-w-full px-2.5 py-1.5 rounded-lg border border-line bg-surface-muted text-xs">
                             <i data-lucide="audio-lines" class="w-4 h-4 flex-shrink-0" style="color: var(--text-tertiary);"></i>
@@ -2380,6 +2400,11 @@
                                     <i data-lucide="file-text" class="w-4 h-4" style="color: var(--text-tertiary);"></i>
                                     <span>{{ t('chat.upload_document') }}</span>
                                 </button>
+                                <div x-show="hasDocumentSupport() && !hasAsrSupport()"
+                                    class="px-2.5 pb-1 text-[11px] leading-snug"
+                                    style="color: var(--text-tertiary);">
+                                    {{ t('chat.attach_hint') }}
+                                </div>
                                 <button x-show="hasAsrSupport()" class="composer-menu-item"
                                     @click="open = false; $refs.audioInput.click()"
                                     :disabled="isCurrentChatStreaming() || micActive() || uploadAudio">
@@ -3223,11 +3248,14 @@
 
             // Image Upload State
             uploadImages: [],            // Array of { id, base64 } for pending images (limit via chatSettings.maxImages; 0 = unlimited)
-            uploadDocuments: [],         // Array of { id, filename, mimeType, base64 }
+            uploadDocuments: [],         // Array of { id, filename, mimeType, size, category, badge, base64 }
             markitdownSettings: {
                 enabled: true,
                 max_file_size_mb: 25,
                 max_files_per_request: 5,
+                document_extensions: ['.docx', '.pdf', '.pptx'],
+                blocked_extensions: ['.xls', '.xlsx'],
+                utf8_text_sniffing: true,
             },
             webSearchSettings: {
                 provider: 'ddgs',
@@ -5194,9 +5222,9 @@
                 } else {
                     unsupported = true;
                 }
-            } else if (this.hasVisionSupport() && file.type.startsWith('image/')) {
+            } else if (this.hasVisionSupport() && (file.type || '').startsWith('image/')) {
                 this.loadImageFile(file);
-            } else if (this.hasDocumentSupport() && this.isSupportedDocumentFile(file)) {
+            } else if (this.hasDocumentSupport()) {
                 this.loadDocumentFile(file);
             } else {
                 unsupported = true;
@@ -5260,23 +5288,149 @@
         event.target.value = '';
     },
 
-    isSupportedDocumentFile(file) {
+    isBlockedSpreadsheetFile(file) {
         const name = (file.name || '').toLowerCase();
         const type = (file.type || '').toLowerCase();
-        return name.endsWith('.pdf')
-            || name.endsWith('.docx')
-            || name.endsWith('.pptx')
-            || name.endsWith('.txt')
-            || name.endsWith('.md')
+        const blocked = this.markitdownSettings.blocked_extensions || ['.xls', '.xlsx'];
+        return blocked.some(ext => name.endsWith(ext))
+            || type === 'application/vnd.ms-excel'
+            || type === 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+    },
+
+    isBinaryDocumentFile(file) {
+        const name = (file.name || '').toLowerCase();
+        const type = (file.type || '').toLowerCase();
+        const docExts = this.markitdownSettings.document_extensions || ['.docx', '.pdf', '.pptx'];
+        return docExts.some(ext => name.endsWith(ext))
             || type === 'application/pdf'
             || type === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
-            || type === 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
+            || type === 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
+    },
+
+    isSupportedDocumentFile(file) {
+        if (this.isBlockedSpreadsheetFile(file)) return false;
+        if (this.isBinaryDocumentFile(file)) return true;
+        if (this.markitdownSettings.utf8_text_sniffing !== false) return true;
+        const name = (file.name || '').toLowerCase();
+        const type = (file.type || '').toLowerCase();
+        return name.endsWith('.txt')
+            || name.endsWith('.md')
             || type === 'text/plain'
             || type === 'text/markdown'
             || type === 'text/x-markdown';
     },
 
-    loadDocumentFile(file) {
+    async sniffFilePrefixUtf8(file) {
+        const maxPrefixBytes = 8192;
+        const slice = typeof file.slice === 'function' ? file.slice(0, maxPrefixBytes) : file;
+        let buffer;
+        if (typeof slice.arrayBuffer === 'function') {
+            buffer = await slice.arrayBuffer();
+        } else {
+            buffer = await new Promise((resolve, reject) => {
+                const reader = new FileReader();
+                reader.onload = (e) => resolve(e.target.result);
+                reader.onerror = () => reject(new Error('Failed to read file prefix'));
+                reader.readAsArrayBuffer(slice);
+            });
+        }
+        const bytes = new Uint8Array(buffer);
+        if (bytes.length === 0) return true;
+
+        let controlCount = 0;
+        for (let i = 0; i < bytes.length; i++) {
+            const b = bytes[i];
+            if (b === 0x00) return false;
+            if ((b < 0x20 && b !== 0x09 && b !== 0x0a && b !== 0x0b && b !== 0x0c && b !== 0x0d) || b === 0x7f) {
+                controlCount++;
+            }
+        }
+        if (controlCount / bytes.length > 0.05) return false;
+
+        let view = bytes;
+        if (typeof file.size === 'number' && file.size > bytes.length) {
+            let end = bytes.length;
+            let back = 0;
+            while (end > 0 && back < 3 && (bytes[end - 1] & 0xc0) === 0x80) {
+                end--;
+                back++;
+            }
+            if (end > 0 && (bytes[end - 1] & 0x80) !== 0) {
+                const lead = bytes[end - 1];
+                const expectedLen = (lead & 0xe0) === 0xc0 ? 2
+                    : (lead & 0xf0) === 0xe0 ? 3
+                    : (lead & 0xf8) === 0xf0 ? 4 : 1;
+                if (bytes.length - (end - 1) < expectedLen) {
+                    end--;
+                }
+            }
+            view = bytes.subarray(0, end);
+        }
+        try {
+            new TextDecoder('utf-8', { fatal: true }).decode(view);
+            return true;
+        } catch {
+            return false;
+        }
+    },
+
+    classifyDocumentAttachment(filename) {
+        const name = (filename || '').trim();
+        const lower = name.toLowerCase();
+        const dotIdx = lower.lastIndexOf('.');
+        const ext = dotIdx > 0 ? lower.slice(dotIdx) : '';
+        const codeNames = new Set([
+            'dockerfile', 'containerfile', 'makefile', 'gnumakefile', 'justfile',
+            'gemfile', 'rakefile', 'podfile', 'fastfile', 'vagrantfile', 'jenkinsfile',
+            'procfile', 'brewfile', '.bashrc', '.zshrc', '.env',
+        ]);
+        const codeExts = new Set([
+            '.py', '.pyi', '.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs',
+            '.rs', '.go', '.java', '.kt', '.kts', '.swift', '.c', '.h', '.cpp', '.cc',
+            '.cxx', '.hpp', '.cs', '.rb', '.php', '.sh', '.bash', '.zsh', '.fish',
+            '.sql', '.html', '.htm', '.css', '.scss', '.sass', '.less', '.vue', '.svelte',
+            '.lua', '.zig', '.pl', '.ex', '.exs', '.erl', '.hs', '.ml', '.scala', '.dart',
+            '.tf', '.hcl', '.proto', '.graphql', '.gql', '.ps1', '.bat', '.cmd', '.r',
+            '.cmake', '.nix', '.prisma', '.diff', '.patch',
+        ]);
+        const dataExts = new Set([
+            '.json', '.jsonl', '.yaml', '.yml', '.csv', '.tsv', '.toml', '.ini',
+            '.cfg', '.conf', '.xml', '.log', '.env',
+        ]);
+        let category = 'document';
+        if (codeNames.has(lower) || codeExts.has(ext)) {
+            category = 'code';
+        } else if (dataExts.has(ext)) {
+            category = 'data';
+        }
+        let badge = 'TEXT';
+        if (ext) {
+            const raw = ext.slice(1).toUpperCase();
+            badge = raw.length <= 6 ? raw : raw.slice(0, 6);
+        }
+        return { category, badge };
+    },
+
+    formatAttachmentSize(bytes) {
+        if (bytes == null || Number.isNaN(bytes)) return '';
+        if (bytes < 1024) return `${bytes} B`;
+        if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+        return `${(bytes / 1048576).toFixed(1)} MB`;
+    },
+
+    documentDropHint() {
+        const maxFiles = this.markitdownSettings.max_files_per_request || 5;
+        const maxMb = this.markitdownSettings.max_file_size_mb || 25;
+        return window.t('chat.drop_hint')
+            .replace('{max_files}', maxFiles)
+            .replace('{max_mb}', maxMb);
+    },
+
+    async loadDocumentFile(file) {
+        if (this.isBlockedSpreadsheetFile(file)) {
+            window.omlxToast?.('warning', window.t('chat.error.spreadsheet_not_supported'));
+            return;
+        }
         if (!this.isSupportedDocumentFile(file)) {
             window.omlxToast?.('warning', window.t('chat.error.invalid_document_type'));
             return;
@@ -5294,11 +5448,33 @@
             return;
         }
 
+        if (!this.isBinaryDocumentFile(file)) {
+            let isUtf8 = false;
+            try {
+                isUtf8 = await this.sniffFilePrefixUtf8(file);
+            } catch {
+                window.omlxToast?.('error', window.t('chat.error.document_load_failed'));
+                return;
+            }
+            if (!isUtf8) {
+                window.omlxToast?.('warning', window.t('chat.error.binary_file_not_supported'));
+                return;
+            }
+            if (this.uploadDocuments.length >= maxFiles) {
+                window.omlxToast?.('warning', window.t('chat.error.too_many_documents'));
+                return;
+            }
+        }
+
         const id = `doc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+        const { category, badge } = this.classifyDocumentAttachment(file.name);
         this.uploadDocuments.push({
             id,
             filename: file.name,
             mimeType: file.type || this.mimeTypeForDocumentName(file.name),
+            size: file.size,
+            category,
+            badge,
             base64: null,
             _pending: true,
         });
@@ -5323,9 +5499,8 @@
         if (lower.endsWith('.pdf')) return 'application/pdf';
         if (lower.endsWith('.docx')) return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
         if (lower.endsWith('.pptx')) return 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
-        if (lower.endsWith('.txt')) return 'text/plain';
         if (lower.endsWith('.md')) return 'text/markdown';
-        return 'application/octet-stream';
+        return 'text/plain';
     },
 
     removeDocument(index) {
@@ -5711,10 +5886,18 @@
             if (settingsResponse.ok) {
                 const settingsData = await settingsResponse.json();
                 const integrations = settingsData.integrations || {};
+                const attachments = integrations.markitdown_attachments || {};
                 this.markitdownSettings = {
                     enabled: integrations.markitdown_enabled !== false,
-                    max_file_size_mb: integrations.markitdown_max_file_size_mb || 25,
-                    max_files_per_request: integrations.markitdown_max_files_per_request || 5,
+                    max_file_size_mb: attachments.max_file_size_mb || integrations.markitdown_max_file_size_mb || 25,
+                    max_files_per_request: attachments.max_files_per_request || integrations.markitdown_max_files_per_request || 5,
+                    document_extensions: Array.isArray(attachments.document_extensions) && attachments.document_extensions.length > 0
+                        ? attachments.document_extensions.map(ext => String(ext).toLowerCase())
+                        : ['.docx', '.pdf', '.pptx'],
+                    blocked_extensions: Array.isArray(attachments.blocked_extensions)
+                        ? attachments.blocked_extensions.map(ext => String(ext).toLowerCase())
+                        : ['.xls', '.xlsx'],
+                    utf8_text_sniffing: attachments.utf8_text_sniffing !== false,
                 };
                 this.webSearchSettings = {
                     provider: integrations.web_search_provider || 'ddgs',

@@ -7,6 +7,7 @@ import base64
 import binascii
 import io
 import logging
+import re
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -61,6 +62,112 @@ MARKITDOWN_EMPTY_PDF_MESSAGE = (
 MARKITDOWN_EMPTY_MESSAGE = "No extractable text found in the attached document."
 PDF_PROCESSING_MARKITDOWN = "markitdown"
 DEFAULT_PDF_PROCESSING_ENGINE = PDF_PROCESSING_MARKITDOWN
+UTF8_MAX_CONTROL_BYTE_RATIO = 0.05
+_DISALLOWED_CONTROL_BYTES = bytes(
+    b for b in range(0x20) if b not in (0x09, 0x0A, 0x0B, 0x0C, 0x0D)
+) + bytes([0x7F])
+_BACKTICK_RUN_RE = re.compile(r"`+")
+_FILENAME_LANGUAGE_MAP = {
+    "dockerfile": "dockerfile",
+    "containerfile": "dockerfile",
+    "makefile": "makefile",
+    "gnumakefile": "makefile",
+    "justfile": "makefile",
+    "gemfile": "ruby",
+    "rakefile": "ruby",
+    "podfile": "ruby",
+    "fastfile": "ruby",
+    "vagrantfile": "ruby",
+    "jenkinsfile": "groovy",
+    "brewfile": "ruby",
+    ".bashrc": "bash",
+    ".zshrc": "bash",
+    ".bash_profile": "bash",
+    ".profile": "sh",
+    ".env": "dotenv",
+}
+_EXTENSION_LANGUAGE_MAP = {
+    ".py": "python",
+    ".pyi": "python",
+    ".ts": "typescript",
+    ".tsx": "tsx",
+    ".mts": "typescript",
+    ".cts": "typescript",
+    ".js": "javascript",
+    ".jsx": "jsx",
+    ".mjs": "javascript",
+    ".cjs": "javascript",
+    ".json": "json",
+    ".jsonl": "json",
+    ".yaml": "yaml",
+    ".yml": "yaml",
+    ".csv": "csv",
+    ".tsv": "tsv",
+    ".log": "log",
+    ".sh": "bash",
+    ".bash": "bash",
+    ".zsh": "bash",
+    ".fish": "fish",
+    ".rs": "rust",
+    ".go": "go",
+    ".rb": "ruby",
+    ".java": "java",
+    ".kt": "kotlin",
+    ".kts": "kotlin",
+    ".swift": "swift",
+    ".c": "c",
+    ".h": "c",
+    ".cpp": "cpp",
+    ".cc": "cpp",
+    ".cxx": "cpp",
+    ".hpp": "cpp",
+    ".hh": "cpp",
+    ".cs": "csharp",
+    ".php": "php",
+    ".sql": "sql",
+    ".html": "html",
+    ".htm": "html",
+    ".xml": "xml",
+    ".svg": "xml",
+    ".css": "css",
+    ".scss": "scss",
+    ".sass": "sass",
+    ".less": "less",
+    ".toml": "toml",
+    ".ini": "ini",
+    ".cfg": "ini",
+    ".conf": "ini",
+    ".env": "dotenv",
+    ".diff": "diff",
+    ".patch": "diff",
+    ".proto": "protobuf",
+    ".graphql": "graphql",
+    ".gql": "graphql",
+    ".tf": "hcl",
+    ".hcl": "hcl",
+    ".lua": "lua",
+    ".zig": "zig",
+    ".pl": "perl",
+    ".ex": "elixir",
+    ".exs": "elixir",
+    ".erl": "erlang",
+    ".hs": "haskell",
+    ".ml": "ocaml",
+    ".scala": "scala",
+    ".dart": "dart",
+    ".vue": "vue",
+    ".svelte": "svelte",
+    ".ps1": "powershell",
+    ".bat": "batch",
+    ".cmd": "batch",
+    ".r": "r",
+    ".m": "objectivec",
+    ".mm": "objectivec",
+    ".cmake": "cmake",
+    ".nix": "nix",
+    ".prisma": "prisma",
+    ".dockerfile": "dockerfile",
+}
 
 _converter_lock = threading.Lock()
 _converter: Any | None = None
@@ -71,6 +178,7 @@ class MarkItDownFile:
     filename: str
     mime_type: str
     data: bytes
+    decoded_text: str | None = None
 
     @property
     def extension(self) -> str:
@@ -114,6 +222,56 @@ def markitdown_limits(global_settings: Any | None) -> tuple[int, int]:
     max_mb = getattr(integrations, "markitdown_max_file_size_mb", 25)
     max_files = getattr(integrations, "markitdown_max_files_per_request", 5)
     return int(max_mb or 25), int(max_files or 5)
+
+
+def markitdown_attachment_capabilities(
+    global_settings: Any | None = None,
+) -> dict[str, Any]:
+    """Return server-driven attachment capability metadata for Web Chat."""
+    max_file_size_mb, max_files_per_request = markitdown_limits(global_settings)
+    return {
+        "document_extensions": sorted(MARKITDOWN_SUPPORTED_EXTENSIONS),
+        "blocked_extensions": sorted(MARKITDOWN_UNSUPPORTED_SPREADSHEET_EXTENSIONS),
+        "utf8_text_sniffing": True,
+        "max_file_size_mb": max_file_size_mb,
+        "max_files_per_request": max_files_per_request,
+    }
+
+
+def validate_utf8_text_bytes(data: bytes, *, filename: str = "") -> str:
+    """Validate and decode UTF-8 text bytes in a single O(N) pass."""
+    suffix = f": {filename}" if filename else ""
+    if b"\x00" in data:
+        raise MarkItDownRequestError(
+            f"Binary attachment is not supported (contains NUL bytes){suffix}",
+            status_code=400,
+        )
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise MarkItDownRequestError(
+            f"Attachment is not valid UTF-8 text{suffix}",
+            status_code=400,
+        ) from exc
+
+    if data:
+        control_bytes = len(data) - len(data.translate(None, _DISALLOWED_CONTROL_BYTES))
+        if control_bytes / len(data) > UTF8_MAX_CONTROL_BYTE_RATIO:
+            raise MarkItDownRequestError(
+                "Binary attachment is not supported "
+                f"(excessive non-printable control bytes){suffix}",
+                status_code=400,
+            )
+    return text
+
+
+def is_utf8_text_bytes(data: bytes) -> bool:
+    """Return True if bytes represent valid UTF-8 text without binary markers."""
+    try:
+        validate_utf8_text_bytes(data)
+    except MarkItDownRequestError:
+        return False
+    return True
 
 
 def quiet_pdf_parser_loggers() -> None:
@@ -456,11 +614,25 @@ def parse_file_part(part: dict[str, Any], *, max_file_size_mb: int) -> MarkItDow
             status_code=400,
         )
 
-    # Browser MIME types come from OS file associations, so the extension decides.
-    if mime_type not in SUPPORTED_ATTACHMENT_MIME_TYPES:
-        mime_type = _mime_type_for_extension(extension)
+    if extension in MARKITDOWN_SUPPORTED_EXTENSIONS:
+        # Browser MIME types come from OS file associations, so the extension decides.
+        if mime_type not in MARKITDOWN_SUPPORTED_MIME_TYPES:
+            mime_type = _mime_type_for_extension(extension)
+        return MarkItDownFile(filename=filename, mime_type=mime_type, data=data)
 
-    return MarkItDownFile(filename=filename, mime_type=mime_type, data=data)
+    decoded_text = validate_utf8_text_bytes(data, filename=filename)
+    if extension in PLAIN_TEXT_SUPPORTED_EXTENSIONS:
+        if mime_type not in PLAIN_TEXT_SUPPORTED_MIME_TYPES:
+            mime_type = _mime_type_for_extension(extension)
+    elif not mime_type or mime_type == "application/octet-stream":
+        mime_type = "text/plain"
+
+    return MarkItDownFile(
+        filename=filename,
+        mime_type=mime_type,
+        data=data,
+        decoded_text=decoded_text,
+    )
 
 
 def _latest_user_index(messages: list[Message]) -> int:
@@ -577,18 +749,17 @@ async def stream_attachment_to_markdown_async(
 
 
 def decode_plain_text_attachment(file: MarkItDownFile) -> str:
-    try:
-        text = file.data.decode("utf-8-sig")
-    except UnicodeDecodeError as exc:
-        raise MarkItDownRequestError(
-            f"Text attachment must be UTF-8 encoded: {file.filename}",
-            status_code=400,
-        ) from exc
+    text = (
+        file.decoded_text
+        if file.decoded_text is not None
+        else validate_utf8_text_bytes(file.data, filename=file.filename)
+    )
 
-    markdown = text.strip()
-    if not markdown:
+    if not text.strip():
         raise MarkItDownRequestError(MARKITDOWN_EMPTY_MESSAGE, status_code=400)
-    return markdown
+    if file.extension in PLAIN_TEXT_SUPPORTED_EXTENSIONS:
+        return text.strip()
+    return _format_fenced_text_attachment(file.filename, text)
 
 
 def convert_file_to_markdown(
@@ -754,6 +925,33 @@ def _format_attachment_markdown(filename: str, markdown: str) -> str:
     return f"## Attached file: {filename}\n\n{markdown.strip()}"
 
 
+def _markdown_language_for_filename(filename: str) -> str:
+    path = Path(filename)
+    basename = path.name.lower()
+    if basename in _FILENAME_LANGUAGE_MAP:
+        return _FILENAME_LANGUAGE_MAP[basename]
+    extension = path.suffix.lower()
+    if extension in _EXTENSION_LANGUAGE_MAP:
+        return _EXTENSION_LANGUAGE_MAP[extension]
+    if extension:
+        candidate = extension.lstrip(".")
+        if candidate.isalnum():
+            return candidate
+    return "text"
+
+
+def _markdown_fence_for_text(text: str) -> str:
+    max_run = max((len(m.group(0)) for m in _BACKTICK_RUN_RE.finditer(text)), default=0)
+    return "`" * max(3, max_run + 1)
+
+
+def _format_fenced_text_attachment(filename: str, text: str) -> str:
+    body = text.strip("\r\n")
+    lang = _markdown_language_for_filename(filename)
+    fence = _markdown_fence_for_text(body)
+    return f"{fence}{lang}\n{body}\n{fence}"
+
+
 def _validate_supported_file(filename: str, mime_type: str) -> None:
     extension = Path(filename).suffix.lower()
     if (
@@ -762,13 +960,7 @@ def _validate_supported_file(filename: str, mime_type: str) -> None:
     ):
         raise MarkItDownRequestError(
             "Spreadsheet attachments are not supported. "
-            "Supported formats are PDF, DOCX, PPTX, TXT, and MD.",
-            status_code=400,
-        )
-    if extension not in SUPPORTED_ATTACHMENT_EXTENSIONS:
-        raise MarkItDownRequestError(
-            "Unsupported attachment type. "
-            "Supported formats are PDF, DOCX, PPTX, TXT, and MD.",
+            "Supported formats are PDF, DOCX, PPTX, and UTF-8 text files.",
             status_code=400,
         )
 
@@ -798,11 +990,17 @@ def _extension_for_mime_type(mime_type: str) -> str:
         return ".txt"
     if mime_type in {"text/markdown", "text/x-markdown"}:
         return ".md"
+    if mime_type == "application/json":
+        return ".json"
+    if mime_type == "text/csv":
+        return ".csv"
+    if mime_type in {"application/yaml", "application/x-yaml", "text/yaml"}:
+        return ".yaml"
     return ""
 
 
 def _is_plain_text_attachment(file: MarkItDownFile) -> bool:
-    return file.extension in PLAIN_TEXT_SUPPORTED_EXTENSIONS
+    return file.extension not in MARKITDOWN_SUPPORTED_EXTENSIONS
 
 
 def _decode_data(value: str) -> bytes:
