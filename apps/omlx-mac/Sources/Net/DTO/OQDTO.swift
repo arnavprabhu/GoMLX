@@ -99,13 +99,78 @@ struct OQModelsResponse: Codable, Sendable {
 
 // MARK: - Estimate
 
-/// Response from `GET /admin/api/oq/estimate`. The Python side may also
-/// include `memory_streaming_formatted` so we surface it as optional.
+/// Response from `GET /admin/api/oq/estimate`. Hardware fit fields are optional
+/// so older servers omitting them continue decoding as fit-passing.
 struct OQEstimateResponse: Codable, Equatable, Sendable {
     let effectiveBpw: Double
     let outputSizeBytes: Int64
     let outputSizeFormatted: String
     let memoryStreamingFormatted: String?
+    let fitsDisk: Bool?
+    let fitsRam: Bool?
+    let diskFreeBytes: Int64?
+    let diskRequiredBytes: Int64?
+    let diskFreeFormatted: String?
+    let diskRequiredFormatted: String?
+    let ramAvailableBytes: Int64?
+    let ramRequiredBytes: Int64?
+    let ramAvailableFormatted: String?
+    let ramRequiredFormatted: String?
+    let memoryMode: String?
+
+    init(
+        effectiveBpw: Double,
+        outputSizeBytes: Int64,
+        outputSizeFormatted: String,
+        memoryStreamingFormatted: String? = nil,
+        fitsDisk: Bool? = nil,
+        fitsRam: Bool? = nil,
+        diskFreeBytes: Int64? = nil,
+        diskRequiredBytes: Int64? = nil,
+        diskFreeFormatted: String? = nil,
+        diskRequiredFormatted: String? = nil,
+        ramAvailableBytes: Int64? = nil,
+        ramRequiredBytes: Int64? = nil,
+        ramAvailableFormatted: String? = nil,
+        ramRequiredFormatted: String? = nil,
+        memoryMode: String? = nil
+    ) {
+        self.effectiveBpw = effectiveBpw
+        self.outputSizeBytes = outputSizeBytes
+        self.outputSizeFormatted = outputSizeFormatted
+        self.memoryStreamingFormatted = memoryStreamingFormatted
+        self.fitsDisk = fitsDisk
+        self.fitsRam = fitsRam
+        self.diskFreeBytes = diskFreeBytes
+        self.diskRequiredBytes = diskRequiredBytes
+        self.diskFreeFormatted = diskFreeFormatted
+        self.diskRequiredFormatted = diskRequiredFormatted
+        self.ramAvailableBytes = ramAvailableBytes
+        self.ramRequiredBytes = ramRequiredBytes
+        self.ramAvailableFormatted = ramAvailableFormatted
+        self.ramRequiredFormatted = ramRequiredFormatted
+        self.memoryMode = memoryMode
+    }
+
+    var effectiveFitsDisk: Bool { fitsDisk ?? true }
+    var effectiveFitsRam: Bool { fitsRam ?? true }
+    var isFullModelMemory: Bool { memoryMode == "full_model" }
+
+    var hasDiskFitInfo: Bool {
+        fitsDisk != nil
+            || diskFreeFormatted != nil
+            || diskRequiredFormatted != nil
+            || diskFreeBytes != nil
+            || diskRequiredBytes != nil
+    }
+
+    var hasRamFitInfo: Bool {
+        fitsRam != nil
+            || ramAvailableFormatted != nil
+            || ramRequiredFormatted != nil
+            || ramAvailableBytes != nil
+            || ramRequiredBytes != nil
+    }
 }
 
 // MARK: - Start quantization
@@ -133,6 +198,7 @@ struct OQStartRequest: Encodable, Sendable {
     let symQuantizeExperts: Bool
     let symHessianRefine: Bool
     let symIncludeQuantized: Bool
+    let allowLowMemory: Bool
 
     init(
         modelPath: String,
@@ -153,7 +219,8 @@ struct OQStartRequest: Encodable, Sendable {
         symMseClip: Bool = true,
         symQuantizeExperts: Bool = false,
         symHessianRefine: Bool = false,
-        symIncludeQuantized: Bool = false
+        symIncludeQuantized: Bool = false,
+        allowLowMemory: Bool = false
     ) {
         self.modelPath = modelPath
         self.quantFormat = quantFormat
@@ -174,6 +241,7 @@ struct OQStartRequest: Encodable, Sendable {
         self.symQuantizeExperts = symQuantizeExperts
         self.symHessianRefine = symHessianRefine
         self.symIncludeQuantized = symIncludeQuantized
+        self.allowLowMemory = allowLowMemory
     }
 }
 

@@ -136,6 +136,93 @@ final class DTOFixtureTests: XCTestCase {
         XCTAssertEqual(body?["sym_quantize_experts"] as? Bool, false)
         XCTAssertEqual(body?["sym_hessian_refine"] as? Bool, true)
         XCTAssertEqual(body?["sym_include_quantized"] as? Bool, true)
+        XCTAssertEqual(body?["allow_low_memory"] as? Bool, false)
+    }
+
+    func testOQStartRequestEncodesAllowLowMemoryOverride() throws {
+        let request = OQStartRequest(
+            modelPath: "/Users/test/models/Qwen3-235B",
+            quantFormat: "gomlx_sym",
+            oqLevel: 4,
+            groupSize: 64,
+            sensitivityModelPath: "",
+            textOnly: false,
+            dtype: "bfloat16",
+            preserveMtp: false,
+            preserveNgramTable: false,
+            enhanced: false,
+            hadamard: true,
+            imatrixCachePath: "",
+            imatrixReuseCache: true,
+            imatrixStrict: false,
+            symPreset: "moe_w6_w4",
+            symMseClip: true,
+            symQuantizeExperts: true,
+            symHessianRefine: true,
+            symIncludeQuantized: false,
+            allowLowMemory: true
+        )
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        let body = try JSONSerialization.jsonObject(with: encoder.encode(request)) as? [String: Any]
+
+        XCTAssertEqual(body?["allow_low_memory"] as? Bool, true)
+    }
+
+    func testOQEstimateResponseDecodesHardwareFitAndLegacyPayloads() throws {
+        let withFit = """
+        {
+          "effective_bpw": 4.3,
+          "output_size_bytes": 137868456755,
+          "output_size_formatted": "128.4 GB",
+          "memory_streaming_formatted": "18.5 GB",
+          "fits_disk": true,
+          "fits_ram": false,
+          "disk_free_bytes": 263066746880,
+          "disk_required_bytes": 144740397875,
+          "disk_free_formatted": "245.0 GB",
+          "disk_required_formatted": "134.8 GB",
+          "ram_available_bytes": 103079215104,
+          "ram_required_bytes": 152471339008,
+          "ram_available_formatted": "96.0 GB",
+          "ram_required_formatted": "142.0 GB",
+          "memory_mode": "full_model"
+        }
+        """
+        let decoded = try Self.makeDecoder().decode(OQEstimateResponse.self, from: Data(withFit.utf8))
+        XCTAssertEqual(decoded.effectiveBpw, 4.3)
+        XCTAssertEqual(decoded.outputSizeFormatted, "128.4 GB")
+        XCTAssertEqual(decoded.fitsDisk, true)
+        XCTAssertEqual(decoded.fitsRam, false)
+        XCTAssertEqual(decoded.diskFreeFormatted, "245.0 GB")
+        XCTAssertEqual(decoded.diskRequiredFormatted, "134.8 GB")
+        XCTAssertEqual(decoded.ramAvailableFormatted, "96.0 GB")
+        XCTAssertEqual(decoded.ramRequiredFormatted, "142.0 GB")
+        XCTAssertEqual(decoded.memoryMode, "full_model")
+        XCTAssertTrue(decoded.effectiveFitsDisk)
+        XCTAssertFalse(decoded.effectiveFitsRam)
+        XCTAssertTrue(decoded.isFullModelMemory)
+        XCTAssertTrue(decoded.hasDiskFitInfo)
+        XCTAssertTrue(decoded.hasRamFitInfo)
+
+        let legacy = """
+        {
+          "effective_bpw": 4.0,
+          "output_size_bytes": 21474836480,
+          "output_size_formatted": "20.0 GB",
+          "memory_streaming_formatted": "4.2 GB"
+        }
+        """
+        let legacyDecoded = try Self.makeDecoder().decode(OQEstimateResponse.self, from: Data(legacy.utf8))
+        XCTAssertNil(legacyDecoded.fitsDisk)
+        XCTAssertNil(legacyDecoded.fitsRam)
+        XCTAssertNil(legacyDecoded.ramRequiredFormatted)
+        XCTAssertNil(legacyDecoded.memoryMode)
+        XCTAssertTrue(legacyDecoded.effectiveFitsDisk)
+        XCTAssertTrue(legacyDecoded.effectiveFitsRam)
+        XCTAssertFalse(legacyDecoded.isFullModelMemory)
+        XCTAssertFalse(legacyDecoded.hasDiskFitInfo)
+        XCTAssertFalse(legacyDecoded.hasRamFitInfo)
     }
 
     func testOQModelsResponseDecodesSymPresetManifestAndLegacyFallback() throws {
