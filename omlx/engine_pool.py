@@ -446,9 +446,19 @@ class EngineEntry:
     # produced the engine, even when an optional accelerator fails soft and the
     # engine falls back, so identical requests keep reusing that fallback.
     runtime_settings_signature: tuple[tuple[str, str], ...] | None = None
+    runtime_ttl_seconds: int | None = None
+    runtime_pin_override: bool | None = None
+    runtime_max_context_window: int | None = None
     load_failed: bool = False  # Sticky until the next discovery refresh
     load_failure_message: str | None = None
     load_failure_at: float | None = None
+
+    @property
+    def effective_is_pinned(self) -> bool:
+        """Return transient pin override when active, else persisted pin state."""
+        if self.runtime_pin_override is not None:
+            return self.runtime_pin_override
+        return self.is_pinned
 
 
 class EnginePool:
@@ -2651,7 +2661,7 @@ class EnginePool:
             entry is None
             or entry.engine is None
             or entry.is_loading
-            or (entry.is_pinned and not allow_pinned)
+            or (entry.effective_is_pinned and not allow_pinned)
         ):
             return False
         entry.pending_unload_reason = reason
@@ -2668,7 +2678,7 @@ class EnginePool:
             if (
                 entry.engine is None
                 or entry.is_loading
-                or (entry.is_pinned and not entry.pending_unload_allow_pinned)
+                or (entry.effective_is_pinned and not entry.pending_unload_allow_pinned)
                 or not self._entry_is_quiescent(entry)
             ):
                 continue
@@ -2690,7 +2700,7 @@ class EnginePool:
             or not entry.pending_unload_reason
             or entry.is_loading
             or model_id in self._unloading_models
-            or (entry.is_pinned and not entry.pending_unload_allow_pinned)
+            or (entry.effective_is_pinned and not entry.pending_unload_allow_pinned)
             or not self._entry_is_quiescent(entry)
         ):
             return False
@@ -3362,7 +3372,7 @@ class EnginePool:
                 entry is None
                 or entry.engine is None
                 or entry.is_loading
-                or entry.is_pinned
+                or entry.effective_is_pinned
                 or entry.in_use > 0
             ):
                 return False
@@ -3400,7 +3410,7 @@ class EnginePool:
         """
         candidates = []
         for mid, e in self._entries.items():
-            if e.engine is None or e.is_pinned:
+            if e.engine is None or e.effective_is_pinned:
                 continue
             if e.in_use > 0:
                 continue
@@ -3425,7 +3435,12 @@ class EnginePool:
 
     def _is_idle_for_prefill_eviction(self, entry: EngineEntry) -> bool:
         engine = entry.engine
-        if engine is None or entry.is_pinned or entry.is_loading or entry.in_use > 0:
+        if (
+            engine is None
+            or entry.effective_is_pinned
+            or entry.is_loading
+            or entry.in_use > 0
+        ):
             return False
         if self._entry_has_active_requests(entry):
             return False
@@ -4066,6 +4081,9 @@ class EnginePool:
         entry.pending_unload_reason = None
         entry.pending_unload_allow_pinned = False
         entry.runtime_settings_signature = None
+        entry.runtime_ttl_seconds = None
+        entry.runtime_pin_override = None
+        entry.runtime_max_context_window = None
         entry.runtime_estimated_size = None
         entry.runtime_settle_size = None
 
@@ -5077,7 +5095,7 @@ class EnginePool:
                     ),
                     "actual_size": actual_size,
                     "external_engine": external_engine,
-                    "pinned": e.is_pinned,
+                    "pinned": e.effective_is_pinned,
                     "engine_type": e.engine_type,
                     "model_type": e.model_type,
                     "config_model_type": e.config_model_type,
@@ -5162,11 +5180,18 @@ class EnginePool:
             # _unload_engine awaits, and cluster registration mutates _entries
             # without this lock.
             for model_id, entry in list(self._entries.items()):
-                if entry.engine is None or entry.is_loading or entry.is_pinned:
+                if (
+                    entry.engine is None
+                    or entry.is_loading
+                    or entry.effective_is_pinned
+                ):
                     continue
 
-                settings = settings_manager.get_settings(model_id)
-                effective_ttl = settings.ttl_seconds
+                if entry.runtime_ttl_seconds is not None:
+                    effective_ttl: int | None = entry.runtime_ttl_seconds
+                else:
+                    settings = settings_manager.get_settings(model_id)
+                    effective_ttl = settings.ttl_seconds
                 if effective_ttl is None:
                     effective_ttl = global_idle_timeout_seconds
                 if effective_ttl is None:

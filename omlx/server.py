@@ -2336,12 +2336,21 @@ def _configured_max_context_window(model_id: str | None = None) -> int | None:
     model_settings = get_model_settings_for_request(requested_model_id)
     model_id = resolve_model_id(model_id)
 
-    # Priority 1: explicit per-model override (not capped by policy)
+    # Priority 1: transient load override, then explicit per-model override (not capped by policy)
+    pool = _server_state.engine_pool
+    if model_id and pool is not None:
+        entry = pool.get_entry(model_id)
+        runtime_ctx = (
+            getattr(entry, "runtime_max_context_window", None)
+            if entry is not None and entry.engine is not None
+            else None
+        )
+        if isinstance(runtime_ctx, int):
+            return runtime_ctx
     if model_settings and model_settings.max_context_window is not None:
         return model_settings.max_context_window
 
     # Priority 2: model-native context, optionally clamped by policy
-    pool = _server_state.engine_pool
     if model_id and pool is not None:
         entry = pool.get_entry(model_id)
         if entry is not None and entry.model_context_length is not None:

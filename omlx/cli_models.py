@@ -332,6 +332,47 @@ def ls_command(args) -> int:
     return _run_with_error_handling(_ls_impl, args)
 
 
+def _format_ttl(ttl_remaining_seconds: float | int | None, pinned: bool = False) -> str:
+    if pinned or ttl_remaining_seconds is None:
+        return "-"
+    total = max(0, int(round(ttl_remaining_seconds)))
+    if total < 60:
+        return f"{total}s"
+    if total < 3600:
+        mins, secs = divmod(total, 60)
+        return f"{mins}m {secs}s" if secs else f"{mins}m"
+    hours, rem = divmod(total, 3600)
+    mins = rem // 60
+    return f"{hours}h {mins}m" if mins else f"{hours}h"
+
+
+def _format_pin(model: dict) -> str:
+    return "yes" if model.get("pinned") else "-"
+
+
+def _format_speed(model: dict) -> str:
+    gen_tps = 0.0
+    for item in model.get("generating") or ():
+        rate = item.get("tokens_per_second") if isinstance(item, dict) else None
+        if isinstance(rate, (int, float)) and rate > 0:
+            gen_tps += float(rate)
+    if gen_tps > 0:
+        return f"{gen_tps:.1f} tok/s"
+
+    prefill_tps = 0.0
+    for item in model.get("prefilling") or ():
+        if not isinstance(item, dict):
+            continue
+        rate = item.get("speed")
+        if rate is None:
+            rate = item.get("tokens_per_second")
+        if isinstance(rate, (int, float)) and rate > 0:
+            prefill_tps += float(rate)
+    if prefill_tps > 0:
+        return f"{prefill_tps:.1f} tok/s"
+    return "-"
+
+
 def _ps_impl(args) -> int:
     client = CLIModelClient.from_args(args)
     client.check_health()
@@ -353,13 +394,28 @@ def _ps_impl(args) -> int:
                 _model_size_label(m),
                 m.get("active_requests", 0),
                 m.get("waiting_requests", 0),
+                _format_ttl(
+                    m.get("ttl_remaining_seconds"),
+                    pinned=bool(m.get("pinned")),
+                ),
+                _format_pin(m),
+                _format_speed(m),
             ]
             for m in models
         ]
         print(
             tabulate(
                 rows,
-                headers=["ID", "STATE", "MEMORY", "ACTIVE", "WAITING"],
+                headers=[
+                    "ID",
+                    "STATE",
+                    "MEMORY",
+                    "ACTIVE",
+                    "WAITING",
+                    "TTL",
+                    "PIN",
+                    "SPEED",
+                ],
                 tablefmt="plain",
             )
         )
@@ -478,11 +534,34 @@ def pull_command(args, *, poll_interval: float = 0.5) -> int:
 
 
 def _load_impl(args) -> int:
+    body: dict[str, object] = {}
+    context_length = getattr(args, "context_length", None)
+    if context_length is not None:
+        if context_length <= 0:
+            raise CLIError("--context-length must be a positive integer.")
+        body["max_context_window"] = context_length
+    ttl = getattr(args, "ttl", None)
+    if ttl is not None:
+        if ttl < 0:
+            raise CLIError("--ttl must be a non-negative integer.")
+        body["ttl_seconds"] = ttl
+    kv_bits = getattr(args, "kv_bits", None)
+    if kv_bits is not None:
+        body["turboquant_kv_bits"] = (
+            int(kv_bits) if kv_bits == int(kv_bits) else kv_bits
+        )
+    pin = getattr(args, "pin", None)
+    if pin is not None:
+        body["is_pinned"] = pin
+
     client = CLIModelClient.from_args(args)
     client.check_health()
     encoded = quote(args.model_id, safe="")
     _, data = client.request_json(
-        "POST", f"/admin/api/models/{encoded}/load", timeout=_LOAD_TIMEOUT
+        "POST",
+        f"/admin/api/models/{encoded}/load",
+        json_body=body or None,
+        timeout=_LOAD_TIMEOUT,
     )
     print(data.get("message") or f"Loaded {args.model_id}")
     return 0
@@ -494,16 +573,42 @@ def load_command(args) -> int:
 
 
 def _unload_impl(args) -> int:
+    unload_all = bool(getattr(args, "unload_all", False) or getattr(args, "all", False))
+    model_id = getattr(args, "model_id", None)
+    if unload_all and model_id:
+        raise CLIError("Cannot specify both a model_id and --all.", exit_code=2)
+    if not unload_all and not model_id:
+        raise CLIError(
+            "Specify a model_id or pass --all to unload all models.",
+            exit_code=2,
+        )
+
     client = CLIModelClient.from_args(args)
     client.check_health()
-    encoded = quote(args.model_id, safe="")
+    if unload_all:
+        _, data = client.request_json("POST", "/admin/api/models/unload-all")
+        unloaded = data.get("unloaded") or []
+        queued = data.get("queued") or []
+        skipped = data.get("skipped") or []
+        if not unloaded and not queued and not skipped:
+            print(data.get("message") or "No models currently loaded.")
+            return 0
+        if unloaded:
+            print(f"Unloaded ({len(unloaded)}): {', '.join(unloaded)}")
+        if queued:
+            print(f"Queued ({len(queued)}): {', '.join(queued)}")
+        if skipped:
+            print(f"Skipped ({len(skipped)}): {', '.join(skipped)}")
+        return 0
+
+    encoded = quote(str(model_id), safe="")
     status_code, data = client.request_json(
         "POST", f"/admin/api/models/{encoded}/unload"
     )
     if status_code == 202:
-        print(data.get("message") or f"Queued unload for {args.model_id}")
+        print(data.get("message") or f"Queued unload for {model_id}")
         return 0
-    print(data.get("message") or f"Unloaded {args.model_id}")
+    print(data.get("message") or f"Unloaded {model_id}")
     return 0
 
 
