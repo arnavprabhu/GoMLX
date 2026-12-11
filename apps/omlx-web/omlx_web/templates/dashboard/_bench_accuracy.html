@@ -42,8 +42,7 @@
                             </div>
 
                             <!-- Batch Size -->
-                            <div>
-                                <label class="block text-sm font-medium text-neutral-700 mb-2">{{ t('acc_bench.config.batch_size') }}</label>
+                            {% call ui.fieldset_group('acc_bench.config.batch_size', 'acc_bench.config.batch_size_hint') %}
                                 <div class="flex items-center gap-4">
                                     <template x-for="bs in [1, 2, 4, 8, 16, 32]" :key="bs">
                                         <label class="flex items-center gap-2 cursor-pointer">
@@ -54,8 +53,7 @@
                                         </label>
                                     </template>
                                 </div>
-                                <p class="text-xs text-neutral-400 mt-1.5">{{ t('acc_bench.config.batch_size_hint') }}</p>
-                            </div>
+                            {% endcall %}
 
                             <!-- Advanced Options -->
                             <div class="pt-2 border-t border-neutral-100">

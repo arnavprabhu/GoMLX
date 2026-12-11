@@ -18,7 +18,7 @@
     </div>
     <div class="divide-y divide-neutral-100">
         <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
-            <label class="text-sm text-neutral-700 font-medium">{{ t('status.api.openai') }}</label>
+            <span class="text-sm text-neutral-700 font-medium">{{ t('status.api.openai') }}</span>
             <div class="flex items-center gap-2">
                 <code class="px-3 py-1.5 bg-neutral-50 rounded-lg text-sm font-mono"
                       x-text="stats.scheme + '://' + displayHost + ':' + stats.port + '/v1'"></code>
@@ -34,7 +34,7 @@
             </div>
         </div>
         <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
-            <label class="text-sm text-neutral-700 font-medium">{{ t('status.api.claude') }}</label>
+            <span class="text-sm text-neutral-700 font-medium">{{ t('status.api.claude') }}</span>
             <div class="flex items-center gap-2">
                 <code class="px-3 py-1.5 bg-neutral-50 rounded-lg text-sm font-mono"
                       x-text="stats.scheme + '://' + displayHost + ':' + stats.port"></code>
