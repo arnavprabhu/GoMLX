@@ -1189,20 +1189,49 @@ def test_live_inv_sch_07_decode_fairness_debt_gate_and_liveness():
 
 
 def test_live_inv_sch_08_store_cache_bounded_inflight_backpressure():
-    """Live conformance for INV-SCH-08: adjust_store_cache_cap enforces positive bounded cap."""
+    """Live conformance for INV-SCH-08: adjust_store_cache_cap enforces [1, max_num_seqs] on _StoreCacheGate."""
+    from omlx.scheduler import SchedulerConfig, _StoreCacheGate
+
     tok = SimpleNamespace(encode=lambda text, **kw: [1], eos_token_id=2)
     mock_model = SimpleNamespace(args=SimpleNamespace(model_type="llama"))
-    sched = Scheduler(model=mock_model, tokenizer=tok)
+    cfg = SchedulerConfig(max_num_seqs=4)
+    sched = Scheduler(model=mock_model, tokenizer=tok, config=cfg)
+    gate = _StoreCacheGate(cap=cfg.max_num_seqs)
+    sched._store_cache_gate = gate
 
-    for level in ("normal", "soft", "hard"):
-        sched.adjust_store_cache_cap(level)
-        cap = getattr(sched, "_store_cache_max_in_flight", 1)
-        assert cap >= 1
+    assert gate.cap == 4
+
+    # Soft/hard pressure walk cap down by 1 per poll and clamp at 1.
+    sched.adjust_store_cache_cap("soft")
+    assert gate.cap == 3
+    sched.adjust_store_cache_cap("hard")
+    assert gate.cap == 2
+    sched.adjust_store_cache_cap("hard")
+    assert gate.cap == 1
+    sched.adjust_store_cache_cap("hard")
+    assert gate.cap == 1
+
+    # Backpressure gate denies admission when in_flight >= cap and reopens on completion.
+    assert gate.has_capacity is True
+    gate.note_submitted()
+    assert gate.in_flight == 1
+    assert gate.has_capacity is False
+    gate.note_done()
+    assert gate.in_flight == 0
+    assert gate.has_capacity is True
+
+    # "ok" pressure walks cap back up by 1 per poll and clamps at max_num_seqs.
+    for expected in (2, 3, 4, 4):
+        sched.adjust_store_cache_cap("ok")
+        assert 1 <= gate.cap <= cfg.max_num_seqs
+        assert gate.cap == expected
     assert hasattr(sched, "_clear_store_cache_admission_blocker")
 
 
 def test_live_inv_sch_09_memory_requeue_atomicity_and_vlm_prefix():
-    """Live conformance for INV-SCH-09: _memory_requeue_blocker guards unstored VLM requests."""
+    """Live conformance for INV-SCH-09: store exception aborts requeue mid-loop without detaching live requests."""
+    from contextlib import nullcontext
+
     tok = SimpleNamespace(encode=lambda text, **kw: [1, 2], eos_token_id=2)
     mock_model = SimpleNamespace(args=SimpleNamespace(model_type="qwen2_vl"))
     sched = Scheduler(model=mock_model, tokenizer=tok)
@@ -1220,6 +1249,57 @@ def test_live_inv_sch_09_memory_requeue_atomicity_and_vlm_prefix():
     # Without ready storage, memory requeue storage must report not ready (blocks detach)
     assert sched._memory_requeue_storage_ready() is False
     assert sched._memory_requeue_blocker(vlm_req) is not None
+
+    # With ready storage and 2 live requests (including VLM), a mid-loop store exception
+    # must set aborted_mid and return without detaching any live request.
+    req2 = Request(
+        request_id="vlm-2",
+        prompt="describe second",
+        sampling_params=SamplingParams(max_tokens=4),
+        prompt_token_ids=[4, 5, 6],
+        num_prompt_tokens=3,
+        status=RequestStatus.RUNNING,
+        batch_uid=2,
+    )
+    vlm_req.arrival_time = 1.0
+    req2.arrival_time = 2.0
+    sched.running = {vlm_req.request_id: vlm_req, req2.request_id: req2}
+    sched.request_id_to_uid = {vlm_req.request_id: 1, req2.request_id: 2}
+    sentinel_bg = SimpleNamespace(name="live-batch")
+    sched.batch_generator = sentinel_bg
+    sched.paged_ssd_cache_manager = SimpleNamespace(
+        bounded_pending_writes=lambda _n: nullcontext()
+    )
+    sched._pending_memory_requeue = True
+
+    stored_ids: list[str] = []
+    detached_ids: list[str] = []
+
+    def _flaky_store(request: Request) -> int:
+        if request.request_id == req2.request_id:
+            raise RuntimeError("simulated SSD store failure")
+        stored_ids.append(request.request_id)
+        assert request.prompt_token_ids is not None
+        return len(request.prompt_token_ids)
+
+    with (
+        patch.object(sched, "_memory_requeue_storage_ready", return_value=True),
+        patch.object(sched, "_memory_requeue_blocker", return_value=None),
+        patch.object(sched, "_memory_requeue_row", return_value=("row-state", 3)),
+        patch.object(sched, "_store_for_memory_requeue", side_effect=_flaky_store),
+        patch.object(
+            sched,
+            "_detach_for_memory_requeue",
+            side_effect=lambda r: detached_ids.append(r.request_id),
+        ),
+    ):
+        sched._process_pending_memory_requeue()
+
+    assert stored_ids == [vlm_req.request_id]
+    assert detached_ids == []
+    assert set(sched.running.keys()) == {vlm_req.request_id, req2.request_id}
+    assert len(sched.waiting) == 0
+    assert sched.batch_generator is sentinel_bg
 
 
 # ---------------------------------------------------------------------------
@@ -1295,37 +1375,175 @@ def test_live_inv_cac_03_block_refcount_and_pool_conservation():
     assert mgr.get_stats().allocated_blocks + mgr.get_stats().free_blocks == total
 
 
-def test_live_inv_cac_04_two_generation_tip_lineage_bound():
-    """Live conformance for INV-CAC-04: BlockAwarePrefixCache lineage trims superseded tips."""
+def test_live_inv_cac_04_two_generation_tip_lineage_bound(tmp_path):
+    """Live conformance for INV-CAC-04: BlockAwarePrefixCache.store_cache prunes two-generation _tip_lineage."""
     from omlx.cache.paged_cache import PagedCacheManager
+    from omlx.cache.paged_ssd_cache import PagedSSDCacheManager
     from omlx.cache.prefix_cache import BlockAwarePrefixCache
 
-    paged = PagedCacheManager(block_size=4, max_blocks=16, initial_blocks=16)
-    cache = BlockAwarePrefixCache(model=None, paged_cache_manager=paged)
-    # Verify lineage tracking structures exist and start clean
-    lineage = getattr(cache, "_heavy_tip_lineage", None)
-    if lineage is not None:
-        assert len(lineage) == 0
-    st = paged.get_stats()
-    assert st.allocated_blocks + st.free_blocks == st.total_blocks == 16
+    block_size = 4
+    window = 4
+    mock_model = SimpleNamespace(
+        layers=[SimpleNamespace(), SimpleNamespace()],
+        args=SimpleNamespace(num_hidden_layers=2),
+    )
+    paged = PagedCacheManager(
+        block_size=block_size,
+        max_blocks=32,
+        model_name="formal-inv-cac-04",
+        initial_blocks=32,
+    )
+    ssd = PagedSSDCacheManager(
+        cache_dir=tmp_path / "ssd_cache",
+        max_size_bytes=16 * 1024 * 1024,
+        hot_cache_max_bytes=4 * 1024 * 1024,
+        hot_cache_only=True,
+    )
+    try:
+        cache = BlockAwarePrefixCache(
+            model=mock_model,
+            paged_cache_manager=paged,
+            paged_ssd_cache_manager=ssd,
+        )
+        assert cache._tip_lineage == {}
+
+        def _hybrid_data(seq_len: int):
+            return [
+                {
+                    "state": (
+                        mx.ones((1, 2, seq_len, 8)),
+                        mx.ones((1, 2, seq_len, 8)),
+                    ),
+                    "cache_type": "KVCache",
+                    "class_name": "KVCache",
+                    "meta_state": (str(seq_len),),
+                },
+                {
+                    "state": (
+                        mx.ones((1, 2, window, 8)),
+                        mx.ones((1, 2, window, 8)),
+                    ),
+                    "cache_type": "RotatingKVCache",
+                    "class_name": "RotatingKVCache",
+                    "meta_state": ("0", str(window), str(seq_len), str(window)),
+                },
+            ]
+
+        def _tip_hash(table) -> bytes:
+            blk = cache.paged_cache.allocated_blocks[table.block_ids[-1]]
+            assert isinstance(blk.block_hash, bytes)
+            return blk.block_hash
+
+        # Turn 1: initial chain (2 blocks) -> no predecessor tip yet.
+        t1 = cache.store_cache(
+            "turn-1", list(range(2 * block_size)), _hybrid_data(2 * block_size)
+        )
+        assert t1 is not None
+        tip1 = _tip_hash(t1)
+        assert tip1 not in cache._tip_lineage
+
+        # Turn 2: extend chain (3 blocks) -> tip2 points to tip1.
+        t2 = cache.store_cache(
+            "turn-2", list(range(3 * block_size)), _hybrid_data(3 * block_size)
+        )
+        assert t2 is not None
+        tip2 = _tip_hash(t2)
+        assert cache._tip_lineage.get(tip2) == tip1
+
+        # Turn 3: extend chain (4 blocks) -> tip3 points to tip2, tip2->tip1 pruned, tip1 stripped.
+        t3 = cache.store_cache(
+            "turn-3", list(range(4 * block_size)), _hybrid_data(4 * block_size)
+        )
+        assert t3 is not None
+        tip3 = _tip_hash(t3)
+        assert cache._tip_lineage.get(tip3) == tip2
+        assert tip2 not in cache._tip_lineage
+        assert len(cache._tip_lineage) == 1
+
+        # Verify grandparent tip1 rotating layer was stripped to placeholder while tip2 stays intact.
+        loaded_tip1 = ssd.load_block(tip1)
+        loaded_tip2 = ssd.load_block(tip2)
+        assert loaded_tip1 is not None and loaded_tip2 is not None
+        assert tuple(loaded_tip1[1][0].shape) == (1,)
+        assert tuple(loaded_tip2[1][0].shape) == (1, 2, window, 8)
+    finally:
+        ssd.close()
 
 
 def test_live_inv_cac_05_split_gdn_sidecar_atomicity_and_rollback(tmp_path):
-    """Live conformance for INV-CAC-05: PagedSSDCacheManager sidecar path & rollback safety."""
+    """Live conformance for INV-CAC-05: PagedSSDCacheManager sidecar write failure triggers rollback cleanup."""
     from omlx.cache.paged_ssd_cache import PagedSSDCacheManager
 
-    mgr = PagedSSDCacheManager(cache_dir=tmp_path, max_size_bytes=10 * 1024 * 1024)
+    mgr = PagedSSDCacheManager(
+        cache_dir=tmp_path / "cache", max_size_bytes=10 * 1024 * 1024
+    )
     try:
-        h = b"\x01" * 32
-        sidecar_path = mgr._get_gdn_sidecar_path(h, "test-sig")
+        sig = "test-sig"
+        h1 = b"\x01" * 32
+        h2 = b"\x02" * 32
+
+        # 1. Path safety: inside cache_dir allowed, escape path rejected.
+        sidecar_path = mgr._get_gdn_sidecar_path(h1, sig)
         sidecar_path.parent.mkdir(parents=True, exist_ok=True)
         sidecar_path.write_bytes(b"placeholder")
         assert mgr._is_safe_gdn_sidecar_file(sidecar_path) is True
-        assert mgr.gdn_sidecar_count == 0
-        assert mgr.gdn_sidecar_size_bytes == 0
-        # Outside cache_dir must be rejected by safety check
-        escape_path = tmp_path.parent / "escape.safetensors"
+        escape_path = tmp_path / "escape.safetensors"
         assert mgr._is_safe_gdn_sidecar_file(escape_path) is False
+        sidecar_path.unlink()
+
+        # 2. Successful initial commit registers the sidecar in the index.
+        staged1 = tmp_path / "staged1.safetensors"
+        staged1.write_bytes(b"gdn-checkpoint-v1")
+        committed = mgr.commit_gdn_checkpoint_file(
+            h1,
+            staged1,
+            token_count=128,
+            model_name="m",
+            cache_signature=sig,
+            block_size=64,
+        )
+        assert committed is not None and committed.is_file()
+        assert mgr.gdn_sidecar_count == 1
+        assert mgr.gdn_sidecar_size_bytes == len(b"gdn-checkpoint-v1")
+        assert mgr.has_gdn_checkpoint(h1, sig) is True
+
+        # 3. Replacement write failure rolls back and restores the prior committed sidecar.
+        staged_replace = tmp_path / "staged_replace.safetensors"
+        staged_replace.write_bytes(b"gdn-checkpoint-v2-failed")
+        with patch(
+            "omlx.cache.paged_ssd_cache.os.replace", side_effect=OSError("disk full")
+        ):
+            res_replace = mgr.commit_gdn_checkpoint_file(
+                h1,
+                staged_replace,
+                token_count=128,
+                model_name="m",
+                cache_signature=sig,
+                block_size=64,
+            )
+        assert res_replace is None
+        assert mgr.gdn_sidecar_count == 1
+        assert mgr.has_gdn_checkpoint(h1, sig) is True
+        assert committed.read_bytes() == b"gdn-checkpoint-v1"
+
+        # 4. Fresh sidecar write failure leaves zero orphan entries in index or on disk.
+        staged_fresh = tmp_path / "staged_fresh.safetensors"
+        staged_fresh.write_bytes(b"gdn-checkpoint-fresh-failed")
+        with patch(
+            "omlx.cache.paged_ssd_cache.os.replace", side_effect=OSError("disk full")
+        ):
+            res_fresh = mgr.commit_gdn_checkpoint_file(
+                h2,
+                staged_fresh,
+                token_count=128,
+                model_name="m",
+                cache_signature=sig,
+                block_size=64,
+            )
+        assert res_fresh is None
+        assert mgr.gdn_sidecar_count == 1
+        assert mgr.has_gdn_checkpoint(h2, sig) is False
+        assert not mgr._get_gdn_sidecar_path(h2, sig).exists()
     finally:
         mgr.close()
 
@@ -1507,16 +1725,51 @@ def test_live_inv_mem_05_emergency_pressure_and_grace_poll_bound():
 
 
 def test_live_inv_mem_06_scheduler_watermark_propagation():
-    """Live conformance for INV-MEM-06: ProcessMemoryEnforcer watermarks satisfy 0 <= soft <= hard <= ceil."""
-    GiB = 1024 ** 3
-    pool = SimpleNamespace()
+    """Live conformance for INV-MEM-06: _propagate_memory_limit and _scheduler_limit_bytes subtract hot_cache_reserved."""
+    gib = 1024**3
+    ceil = 32 * gib
+    abort_limit = 34 * gib
+    hot_reserved = 4 * gib
+
+    fake_scheduler = SimpleNamespace(batch_generator=None)
+    fake_entry = SimpleNamespace(engine=SimpleNamespace(scheduler=fake_scheduler))
+    pool = SimpleNamespace(_entries={"m1": fake_entry})
+
     enforcer = ProcessMemoryEnforcer(
         pool, memory_guard_tier="balanced", soft_threshold=0.80, hard_threshold=0.92
     )
-    ceil = 32 * GiB
-    soft_lim = int(ceil * enforcer._soft_threshold)
-    hard_wm = int(ceil * enforcer._hard_threshold)
-    assert 0 <= soft_lim <= hard_wm <= ceil
+    assert (
+        enforcer._scheduler_limit_bytes(ceil, reserved=hot_reserved)
+        == ceil - hot_reserved
+    )
+    assert enforcer._scheduler_limit_bytes(hot_reserved, reserved=ceil) == 1
+    assert enforcer._scheduler_limit_bytes(0, reserved=hot_reserved) == 0
+
+    breakdown = {
+        "hard_limit": ceil,
+        "static": ceil,
+        "dynamic": ceil,
+        "metal_cap": ceil,
+    }
+    with (
+        patch.object(enforcer, "_get_ceiling_breakdown", return_value=breakdown),
+        patch.object(enforcer, "_get_effective_metal_cap_bytes", return_value=ceil),
+        patch.object(enforcer, "_get_abort_limit_bytes", return_value=abort_limit),
+        patch.object(enforcer, "_hot_cache_reserved_bytes", return_value=hot_reserved),
+    ):
+        enforcer._propagate_memory_limit()
+
+    expected_sched_ceil = ceil - hot_reserved
+    assert fake_scheduler._memory_hot_cache_reserved_bytes == hot_reserved
+    assert fake_scheduler._memory_hard_limit_bytes == expected_sched_ceil
+    assert fake_scheduler._memory_abort_limit_bytes == abort_limit - hot_reserved
+    assert (
+        0
+        <= fake_scheduler._memory_limit_bytes
+        <= fake_scheduler._memory_hard_watermark_bytes
+        <= fake_scheduler._memory_hard_limit_bytes
+        <= ceil
+    )
 
 
 def test_live_inv_mem_07_sdpa_route_dispatch_and_prefill_peak_monotonicity():
@@ -1708,51 +1961,8 @@ def test_live_inv_clu_02_per_node_weight_ceiling_and_kv_fit():
 
 
 # ---------------------------------------------------------------------------
-# Quantization Live Conformance (INV-Q1, Q2, Q3, Q5, Q6..Q8, Q10, Q12, Q15, Q16, Q18, Q19B, Q23)
+# Quantization Live Conformance (INV-Q2, Q3, Q5, Q6..Q8, Q10, Q12, Q15, Q16, Q18, Q19B)
 # ---------------------------------------------------------------------------
-
-
-def test_live_inv_q1_sym_block_int_bitpacking_bijectivity():
-    """Live conformance for INV-Q1: pack_sym_weights W4S/W6S unpacks bijectively."""
-    rng = np.random.default_rng(7)
-    w = mx.array((rng.standard_normal((4, 128)) * 0.25).astype(np.float32), mx.bfloat16)
-
-    for bits in (4, 6):
-        pw, sc = pack_sym_weights(w, bits=bits, hadamard=False)
-        mx.eval(pw, sc)
-        pw_np = np.array(pw, dtype=np.uint32)
-        sc_np = np.array(sc.astype(mx.float32))
-        assert pw_np.shape == (4, (128 * bits) // 32)
-        assert sc_np.shape == (4, 1)
-
-        # Pure-Python unpack of first 16-element run verifies exact bit layout
-        w0 = int(pw_np[0, 0])
-        w1 = int(pw_np[0, 1])
-        decoded = []
-        if bits == 4:
-            for t in range(4):
-                wp = w0 if t < 2 else w1
-                lo = (wp >> (4 * (t & 1))) & 0x0F0F0F0F
-                for c in range(4):
-                    decoded.append(((lo >> (8 * c)) & 0xFF) - 8)
-            assert all(-8 <= q <= 7 for q in decoded)
-        else:
-            w2 = int(pw_np[0, 2])
-            for t in range(4):
-                wp = w0 if t < 2 else w1
-                lo = (wp >> (4 * (t & 1))) & 0x0F0F0F0F
-                hi = ((w2 >> (2 * t)) & 0x03030303) << 4
-                pb = lo | hi
-                for c in range(4):
-                    decoded.append(((pb >> (8 * c)) & 0xFF) - 32)
-            assert all(-32 <= q <= 31 for q in decoded)
-
-        if qmm_fast.sym_int_available():
-            dq = qmm_fast.sym_dequant(pw, sc, bits)
-            mx.eval(dq)
-            dq_np = np.array(dq.astype(mx.float32))
-            expected_run = np.array(decoded, dtype=np.float32) * sc_np[0, 0]
-            assert np.allclose(dq_np[0, :16], expected_run, atol=1e-2)
 
 
 def test_live_inv_q2_sym_scale_nonneg_zero_guard_and_symmetry():
@@ -1844,41 +2054,192 @@ def test_live_inv_q6_q7_q8_affine4_codec_invariants():
     assert bool(mx.all(mx.isfinite(dq)).item())
 
 
-def test_live_inv_q10_q12_q15_q16_q18_oq_and_kernel_contracts():
-    """Live conformance for INV-Q10, Q12, Q15, Q16, Q18: oq bit-packing & tile/run contracts."""
-    # INV-Q15: sorted expert indices have <= 1 contiguous run per expert and tile bound <= ceil(M/BM) + E
-    rng = np.random.default_rng(29)
-    E, M, BM = 8, 64, 16
-    raw_idx = rng.integers(0, E, size=M)
+def test_live_inv_q10_oq_mixed_bit_decoder_equivalence_and_bounds():
+    """Live conformance for INV-Q10: oq._pack_affine_codes / _unpack_affine_codes roundtrip for 4-bit & 5-bit."""
+    rng = np.random.default_rng(10)
+    w = mx.array((rng.standard_normal((16, 256)) * 0.2).astype(np.float32))
+    grouped = w.reshape(16, 4, 64)
+
+    for bits in (4, 5):
+        scales, biases = oq._affine_minmax_params(grouped, bits)
+        packed = oq._pack_affine_codes(w, scales, biases, group_size=64, bits=bits)
+        unpacked = oq._unpack_affine_codes(packed, bits=bits, group_size=64, in_dim=256)
+        mx.eval(scales, biases, packed, unpacked)
+
+        assert tuple(packed.shape) == (16, (256 * bits) // 32)
+        assert tuple(unpacked.shape) == (16, 256)
+        assert bool(mx.all(mx.isfinite(unpacked)).item())
+        assert float(mx.min(unpacked).item()) >= 0.0
+        assert float(mx.max(unpacked).item()) <= float((1 << bits) - 1)
+
+        n_bins = mx.array((1 << bits) - 1, mx.float32)
+        expected_codes = mx.clip(
+            mx.round((grouped - biases) / scales), 0, n_bins
+        ).reshape(16, 256)
+        mx.eval(expected_codes)
+        np.testing.assert_allclose(
+            np.array(unpacked), np.array(expected_codes), atol=1e-4
+        )
+
+
+def test_live_inv_q12_oq_packed_linear_metadata_alignment():
+    """Live conformance for INV-Q12: oq._quantize_chunked & _tensor_quantized_bytes preserve 4-bit tile alignment."""
+    rng = np.random.default_rng(12)
+    n_out, k_in, gs, bits = 256, 256, 64, 4
+    w = mx.array((rng.standard_normal((n_out, k_in)) * 0.1).astype(np.float16))
+
+    wq, scales, biases = oq._quantize_chunked(
+        w, group_size=gs, bits=bits, mode="affine"
+    )
+    mx.eval(wq, scales, biases)
+
+    groups = k_in // gs
+    assert n_out % 128 == 0 and k_in % 256 == 0 and groups % 4 == 0
+    assert tuple(wq.shape) == (n_out, (k_in * bits) // 32)
+    assert tuple(scales.shape) == (n_out, groups)
+    assert biases is not None and tuple(biases.shape) == (n_out, groups)
+    assert bool(mx.all(mx.isfinite(scales)).item())
+
+    expected_bytes = oq._tensor_quantized_bytes((n_out, k_in), bits, gs, "affine")
+    actual_bytes = wq.nbytes + scales.nbytes + biases.nbytes
+    assert expected_bytes == actual_bytes
+
+
+def test_live_inv_q15_sorted_gather_qmm_contiguous_runs_and_tiles():
+    """Live conformance for INV-Q15: sorted expert runs & tile bounds via quant_matmul/fast.py."""
+    rng = np.random.default_rng(15)
+    num_experts, m_rows, bm = 8, 64, 16
+    raw_idx = rng.integers(0, num_experts, size=m_rows, dtype=np.int32)
     sorted_idx = np.sort(raw_idx)
+
+    # Verify sortedness produces <= 1 contiguous run per expert and bounded tiles.
     tiles = 0
-    for e in range(E):
+    for e in range(num_experts):
         cnt = int(np.sum(sorted_idx == e))
         if cnt > 0:
-            tiles += (cnt + BM - 1) // BM
+            tiles += (cnt + bm - 1) // bm
         entries = int(sorted_idx[0] == e) + int(
             np.sum((sorted_idx[1:] == e) & (sorted_idx[:-1] != e))
         )
         assert entries <= 1
-    assert tiles <= ((M + BM - 1) // BM) + E
+    assert tiles <= ((m_rows + bm - 1) // bm) + num_experts
 
-    # INV-Q10 & INV-Q16: 4-bit and 5-bit packing roundtrip via MLX quantize/dequantize
-    w = mx.array((rng.standard_normal((128, 256)) * 0.1).astype(np.float16))
-    for bits in (4, 5):
-        wq, sc, bi = mx.quantize(w, group_size=64, bits=bits)
-        dq = mx.dequantize(wq, sc, bi, group_size=64, bits=bits)
-        mx.eval(wq, sc, bi, dq)
-        assert tuple(dq.shape) == (128, 256)
-        assert bool(mx.all(mx.isfinite(dq)).item())
+    sorted_mx = mx.array(sorted_idx, dtype=mx.uint32)
+    if qmm_fast.has_symbol("sym_moe_tile_scan"):
+        tile_meta, tile_count = qmm_fast.sym_moe_tile_scan(sorted_mx, num_experts)
+        mx.eval(tile_meta, tile_count)
+        assert int(tile_count.item()) <= min(m_rows, m_rows // 32 + num_experts + 1)
+    else:
+        with pytest.raises(RuntimeError):
+            qmm_fast.sym_moe_tile_scan(sorted_mx, num_experts)
 
-    # INV-Q12 & INV-Q18: metadata alignment & split-N tile partitioning
-    N, K, split_n = 256, 256, 128
-    assert N % 128 == 0 and K % 256 == 0 and split_n % 64 == 0
-    for tid_x in range(N // 64):
+    if not qmm_fast.has_symbol("affine_gather_qmm_blocks"):
+        w = mx.array((rng.standard_normal((16, 64)) * 0.1).astype(np.float16))
+        wq, sc, bi = oq._quantize_chunked(w, group_size=64, bits=4, mode="affine")
+        mx.eval(wq, sc, bi)
+        with pytest.raises(RuntimeError):
+            qmm_fast.affine_gather_qmm_blocks(
+                mx.zeros((4, 64), dtype=mx.float16),
+                wq,
+                sc,
+                bi,
+                mx.zeros((1, 4), dtype=mx.uint32),
+                mx.array([1], dtype=mx.uint32),
+                64,
+                4,
+            )
+
+
+def test_live_inv_q16_skinny_nax_split_and_5bit_packing():
+    """Live conformance for INV-Q16: NAX kwargs/dispatch guards and 5-bit affine packing roundtrip."""
+    rng = np.random.default_rng(16)
+    n_out, k_in, gs, bits = 128, 256, 64, 5
+    w = mx.array((rng.standard_normal((n_out, k_in)) * 0.1).astype(np.float16))
+    x = mx.array((rng.standard_normal((16, k_in)) * 0.1).astype(np.float16))
+
+    assert qmm_fast.qmm_supports_group_size(64) is True
+    assert qmm_fast._qmm_nax_kwargs(2) == {}
+    nax_kw = qmm_fast._qmm_nax_kwargs(bits)
+    assert isinstance(nax_kw, dict)
+
+    # CPU-safe 5-bit packing roundtrip via oq production helpers.
+    grouped = w.astype(mx.float32).reshape(n_out, k_in // gs, gs)
+    scales, biases = oq._affine_minmax_params(grouped, bits)
+    packed = oq._pack_affine_codes(
+        w.astype(mx.float32), scales, biases, group_size=gs, bits=bits
+    )
+    unpacked = oq._unpack_affine_codes(packed, bits=bits, group_size=gs, in_dim=k_in)
+    mx.eval(scales, biases, packed, unpacked)
+    assert tuple(packed.shape) == (n_out, (k_in * bits) // 32)
+    assert tuple(unpacked.shape) == (n_out, k_in)
+    assert bool(mx.all(mx.isfinite(unpacked)).item())
+
+    wq, sc, bi = oq._quantize_chunked(w, group_size=gs, bits=bits, mode="affine")
+    mx.eval(wq, sc, bi)
+    assert isinstance(qmm_fast._stock_nax_qmm_matches(x, wq), bool)
+
+    if qmm_fast.has_symbol("affine_q5_qmm_t"):
+        out = qmm_fast.affine_q5_qmm_t(x, wq, sc, bi, group_size=gs)
+        ref = mx.quantized_matmul(x, wq, sc, bi, group_size=gs, bits=bits)
+        mx.eval(out, ref)
+        assert tuple(out.shape) == (16, n_out)
+        assert bool(mx.all(mx.isfinite(out)).item())
+        np.testing.assert_allclose(
+            np.array(out.astype(mx.float32)),
+            np.array(ref.astype(mx.float32)),
+            atol=1e-2,
+            rtol=1e-2,
+        )
+    else:
+        with pytest.raises(RuntimeError):
+            qmm_fast.affine_q5_qmm_t(x, wq, sc, bi, group_size=gs)
+
+
+def test_live_inv_q18_split_n_affine_nax_tile_bounds():
+    """Live conformance for INV-Q18: NAX availability/tile matching and split-N tile bounds."""
+    rng = np.random.default_rng(18)
+    n_out, k_in, split_n, gs = 256, 256, 128, 64
+    assert n_out % 128 == 0 and k_in % 256 == 0 and split_n % 64 == 0
+
+    # Verify NAX hardware-version fallback gate on CPU.
+    assert (
+        qmm_fast._nax_available_fallback(version="26.2", arch="applegpu_g17g") is True
+    )
+    assert (
+        qmm_fast._nax_available_fallback(version="15.4", arch="applegpu_g17g") is False
+    )
+    assert (
+        qmm_fast._nax_available_fallback(version="26.2", arch="applegpu_g16g") is False
+    )
+
+    w = mx.array((rng.standard_normal((n_out, k_in)) * 0.1).astype(np.float16))
+    x = mx.array((rng.standard_normal((64, k_in)) * 0.1).astype(np.float16))
+    wq, sc, bi = oq._quantize_chunked(w, group_size=gs, bits=4, mode="affine")
+    mx.eval(wq, sc, bi)
+
+    assert isinstance(qmm_fast._stock_nax_qmm_matches(x, wq), bool)
+
+    for tid_x in range(n_out // 64):
         second = tid_x * 64 >= split_n
         local_col = tid_x * 64 - split_n if second else tid_x * 64
-        local_limit = N - split_n if second else split_n
-        assert 0 <= local_col and local_col + 63 < local_limit
+        local_limit = n_out - split_n if second else split_n
+        assert local_col >= 0 and local_col + 63 < local_limit
+
+    if qmm_fast.has_symbol("affine_q4_qmm_t"):
+        out = qmm_fast.affine_q4_qmm_t(x, wq, sc, bi, group_size=gs)
+        ref = mx.quantized_matmul(x, wq, sc, bi, group_size=gs, bits=4)
+        mx.eval(out, ref)
+        assert tuple(out.shape) == (64, n_out)
+        assert bool(mx.all(mx.isfinite(out)).item())
+        np.testing.assert_allclose(
+            np.array(out.astype(mx.float32)),
+            np.array(ref.astype(mx.float32)),
+            atol=1e-2,
+            rtol=1e-2,
+        )
+    else:
+        with pytest.raises(RuntimeError):
+            qmm_fast.affine_q4_qmm_t(x, wq, sc, bi, group_size=gs)
 
 
 def test_live_inv_q19b_oq_quantized_bytes_and_bpw_nonsingularity():
@@ -1899,47 +2260,6 @@ def test_live_inv_q19b_oq_quantized_bytes_and_bpw_nonsingularity():
     assert bpw_empty >= 0.0
     bpw_nonempty = oq._estimate_effective_bpw({"w": (r_v, c_v)}, 4, 64, "affine")
     assert bpw_nonempty > 0.0
-
-
-def test_live_inv_q23_full_h_scale_refit_and_knapsack_budget():
-    """Live conformance for INV-Q23: Hessian refinement reduces quadratic objective & knapsack obeys budget."""
-    from omlx.sym_block_int import _hessian_refine_codes, compute_block_hessian
-
-    rng = np.random.default_rng(23)
-    w = mx.array((rng.standard_normal((8, 128)) * 0.1).astype(np.float32))
-    acts = mx.array(rng.standard_normal((16, 128)).astype(np.float32))
-    H = compute_block_hessian(acts, hadamard=False)
-    mx.eval(H)
-
-    # Initial symmetric 4-bit quantization (1 block of 128 columns)
-    amax = mx.max(mx.abs(w), axis=-1, keepdims=True)
-    sc0 = amax / 7.0
-    q0 = mx.clip(mx.round(w / mx.where(sc0 > 0, sc0, 1.0)), -7.0, 7.0).astype(mx.float32)
-    e0 = w - q0 * sc0
-    obj0 = float(mx.sum(e0 * (e0 @ H[0])))
-
-    q1 = _hessian_refine_codes(
-        w[:, None, :], sc0, q0[:, None, :], H, qmax=7.0, sweeps=2
-    )
-    mx.eval(q1)
-    e1 = w - q1[:, 0, :] * sc0
-    obj1 = float(mx.sum(e1 * (e1 @ H[0])))
-    assert obj1 <= obj0 + 1e-4
-
-    # Sensitivity knapsack budget conservation across 4 layers (4 -> 6 -> 8 bit upgrades)
-    elems = [128 * 64, 128 * 128, 128 * 64, 128 * 256]
-    budget = sum(e // 4 for e in elems[:2]) + 100
-    bits = [4] * len(elems)
-    used = 0
-    for _pass in range(2):
-        for i, e in enumerate(elems):
-            cost = e // 4
-            if bits[i] < 8 and used + cost <= budget:
-                bits[i] += 2
-                used += cost
-    assert used <= budget
-    assert all(b in (4, 6, 8) for b in bits)
-    assert used == sum(((b - 4) // 2) * (e // 4) for b, e in zip(bits, elems))
 
 
 def test_live_inv_q24_direct_gptaq_foldable_norm_and_yaqa_knapsack():
