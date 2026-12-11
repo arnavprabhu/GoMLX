@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import copy
 import importlib
 import importlib.util
 import inspect
@@ -8768,7 +8769,7 @@ def _store_response_state(
         input_messages=input_messages,
         output_messages=output_messages,
     )
-    _server_state.responses_store.put(public_response["id"], record)
+    _server_state.responses_store.put(public_response["id"], record, copy_record=False)
 
 
 @app.post("/v1/responses")
@@ -8798,11 +8799,15 @@ async def create_response(
         # can extract them; text engines get a placeholder instead so base64
         # payloads never reach the prompt (#2989).
         preserve_tool_images = _engine_accepts_images(engine)
+        should_store = _should_store_response(request.store)
 
-        current_input_messages = convert_responses_input_to_messages(
+        converted_input_messages = convert_responses_input_to_messages(
             request.input,
             consolidate_system_messages=False,
             preserve_images=preserve_tool_images,
+        )
+        current_input_messages = (
+            copy.deepcopy(converted_input_messages) if should_store else []
         )
 
         # Build previous context from previous_response_id
@@ -8812,14 +8817,12 @@ async def create_response(
                 request.previous_response_id
             )
 
-        # Convert Responses API input → internal messages
-        messages = convert_responses_input_to_messages(
-            request.input,
-            request.instructions,
-            previous_messages,
-            consolidate_system_messages=False,
-            preserve_images=preserve_tool_images,
-        )
+        messages: list[dict[str, Any]] = []
+        if request.instructions:
+            messages.append({"role": "system", "content": request.instructions})
+        if previous_messages:
+            messages.extend(previous_messages)
+        messages.extend(converted_input_messages)
 
         # Convert tools: flat → nested. namespace_aliases maps each expanded
         # namespace member's wire name back for the return path.
@@ -8972,7 +8975,7 @@ async def create_response(
                     messages,
                     request,
                     input_messages=current_input_messages,
-                    store_response=_should_store_response(request.store),
+                    store_response=should_store,
                     model_load_duration=model_load_duration,
                     resolved_model=resolved_model,
                     response_format=response_format,
@@ -9078,7 +9081,7 @@ async def create_response(
             )
 
             # Store response
-            if _should_store_response(request.store):
+            if should_store:
                 _store_response_state(
                     response_obj.model_dump(exclude_none=True),
                     input_messages=current_input_messages,
