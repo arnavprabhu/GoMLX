@@ -1037,7 +1037,112 @@ class TestLoopbackOriginEnforcement:
             client=("127.0.0.1", 50000),
         )
         assert client.get("/v1/responses/resp_test", headers=headers).status_code == 200
-        assert client.post("/v1/models/nonexistent-marker/unload", headers=headers).status_code != 401
+        assert (
+            client.post(
+                "/v1/models/nonexistent-marker/load", headers=headers
+            ).status_code
+            != 401
+        )
+        assert (
+            client.post(
+                "/v1/models/nonexistent-marker/unload", headers=headers
+            ).status_code
+            != 401
+        )
+
+
+class TestV1ModelLifecycleAdminAuth:
+    """v1 model load/unload routes require the main admin API key, not sub-keys."""
+
+    @pytest.fixture
+    def auth_client(self, monkeypatch, tmp_path):
+        settings = GlobalSettings(base_path=tmp_path)
+        settings.server.host = "127.0.0.1"
+        settings.auth.api_key = "main-admin-key"
+        settings.auth.skip_api_key_verification = False
+        settings.auth.sub_keys = [
+            SubKeyEntry(key="inference-sub-key", name="inference-only")
+        ]
+
+        engine_pool = SimpleNamespace(
+            get_entry=lambda model_id: None,
+            get_status=lambda: {"models": [], "loaded_count": 0},
+            model_count=0,
+            loaded_model_count=0,
+            get_loaded_model_ids=lambda: [],
+            current_model_memory=0,
+            _entries={},
+        )
+        monkeypatch.setattr(server._server_state, "global_settings", settings)
+        monkeypatch.setattr(server._server_state, "api_key", "main-admin-key")
+        monkeypatch.setattr(server._server_state, "bind_host", "127.0.0.1")
+        monkeypatch.setattr(server._server_state, "engine_pool", engine_pool)
+        monkeypatch.setattr(auth, "_get_global_settings", lambda: settings)
+
+        client = TestClient(
+            server.app,
+            base_url="http://127.0.0.1:8000",
+            client=("127.0.0.1", 50000),
+        )
+        return client, settings
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "/v1/models/nonexistent-marker/unload",
+            "/v1/models/nonexistent-marker/load",
+        ],
+    )
+    @pytest.mark.parametrize(
+        "headers",
+        [
+            {"Authorization": "Bearer inference-sub-key"},
+            {"x-api-key": "inference-sub-key"},
+        ],
+        ids=["bearer", "x_api_key"],
+    )
+    def test_sub_key_rejected_on_v1_model_lifecycle_routes(
+        self, auth_client, path, headers, caplog
+    ):
+        import logging
+
+        client, _ = auth_client
+        with caplog.at_level(logging.WARNING, logger="omlx.server"):
+            response = client.post(path, headers=headers)
+        assert response.status_code == 401
+        assert response.json()["error"]["message"] == "Invalid API key"
+        assert "inference-sub-key" not in caplog.text
+        assert auth.fingerprint_key("inference-sub-key") in caplog.text
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "/v1/models/nonexistent-marker/unload",
+            "/v1/models/nonexistent-marker/load",
+        ],
+    )
+    @pytest.mark.parametrize(
+        "headers",
+        [
+            {"Authorization": "Bearer main-admin-key"},
+            {"x-api-key": "main-admin-key"},
+        ],
+        ids=["bearer", "x_api_key"],
+    )
+    def test_main_key_reaches_v1_model_lifecycle_routes(
+        self, auth_client, path, headers
+    ):
+        client, _ = auth_client
+        response = client.post(path, headers=headers)
+        assert response.status_code == 404
+
+    @pytest.mark.parametrize("path", ["/api/status", "/v1/models/status"])
+    def test_status_routes_still_accept_sub_key(self, auth_client, path):
+        client, _ = auth_client
+        response = client.get(
+            path, headers={"Authorization": "Bearer inference-sub-key"}
+        )
+        assert response.status_code == 200
 
 
 class TestRealtimeWebSocketAuth:

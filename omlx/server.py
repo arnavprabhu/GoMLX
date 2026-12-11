@@ -478,6 +478,43 @@ async def verify_api_key(
     return True
 
 
+_SECURITY_CREDENTIALS = Depends(security)
+
+
+async def verify_admin_api_key(
+    request: FastAPIRequest,
+    credentials: HTTPAuthorizationCredentials | None = _SECURITY_CREDENTIALS,
+) -> bool:
+    """Verify the main admin API key unless loopback no-auth mode is active.
+
+    Accepts the main API key via Bearer token or x-api-key header and rejects
+    inference-only sub-keys.
+    """
+    if _accepts_requests_without_key() and is_local_origin(request):
+        return True
+    main_key = _server_state.api_key
+    if main_key is None:
+        raise HTTPException(status_code=401, detail="API key required")
+
+    if credentials is not None:
+        api_key_value = credentials.credentials
+    else:
+        api_key_value = request.headers.get("x-api-key")
+        if api_key_value is None:
+            raise HTTPException(status_code=401, detail="API key required")
+
+    from .admin.auth import verify_api_key as _verify_main_api_key
+
+    if not check_api_key(
+        request,
+        lambda: _verify_main_api_key(api_key_value, main_key),
+    ):
+        logger.warning("Rejected admin API key (fp=%s)", fingerprint_key(api_key_value))
+        raise HTTPException(status_code=401, detail="Invalid API key")
+
+    return True
+
+
 def allows_unauthenticated_inference() -> bool:
     settings = _server_state.global_settings
     return (
@@ -4083,7 +4120,7 @@ async def retrieve_model(
 
 
 @app.post("/v1/models/{model_id}/unload")
-async def unload_model(model_id: str, _: bool = Depends(verify_api_key)):
+async def unload_model(model_id: str, _: bool = Depends(verify_admin_api_key)):
     """Manually unload a model from memory."""
     if _server_state.engine_pool is None:
         raise HTTPException(status_code=503, detail="Server not initialized")
@@ -4124,7 +4161,7 @@ _MODEL_LOAD_STATUS: tuple[tuple[type[Exception], int], ...] = (
 
 
 @app.post("/v1/models/{model_id}/load")
-async def load_model_public(model_id: str, _: bool = Depends(verify_api_key)):
+async def load_model_public(model_id: str, _: bool = Depends(verify_admin_api_key)):
     """Load a discovered model into memory. Blocks until loading completes."""
     if _server_state.engine_pool is None:
         raise HTTPException(status_code=503, detail="Server not initialized")
