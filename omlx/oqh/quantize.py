@@ -22,7 +22,15 @@ _RTN_FACTORS = np.linspace(0.6, 1.4, 41)
 _REFIT_ROW_ELEMS = 1 << 25
 _GROUP = 64
 
-_LEVEL_STEPS: dict[int, float] = {}
+# Precomputed level_step(bits) values for SUPPORTED_BITS (default_rng(0), 1M draws).
+_LEVEL_STEPS: dict[int, float] = {
+    2: 0.996,
+    3: 0.587,
+    4: 0.336,
+    5: 0.189,
+    6: 0.104,
+    8: 0.05,
+}
 
 
 def rotate(x: mx.array, signs: mx.array, block: int) -> mx.array:
@@ -101,8 +109,14 @@ def _refit_scales(
         num = mx.sum(hc * wr[:, r0 : r0 + rows], axis=-1)
         den = mx.sum(hc * c, axis=-1)
         s = scale[:, r0 : r0 + rows]
-        fit = mx.where(den > 0, num / mx.where(den > 0, den, mx.ones_like(den)), s)
-        out.append(_bf16(mx.where(fit > 0, fit, s)))
+        safe_den = mx.where(den > 0, den, mx.ones_like(den))
+        fit = mx.where(den > 0, num / safe_den, s)
+        s_cand = _bf16(mx.where(fit > 0, fit, s))
+        d_obj = (s_cand - s) * ((s_cand + s) * den - 2.0 * num)
+        accept = (
+            mx.isfinite(s_cand) & (s_cand > 0.0) & mx.isfinite(d_obj) & (d_obj < 0.0)
+        )
+        out.append(mx.where(accept, s_cand, s))
         mx.eval(out[-1])
     return mx.concatenate(out, axis=1)
 
@@ -138,16 +152,24 @@ def quantize(weight: mx.array, gram: mx.array, bits: int, signs: mx.array, block
     packed = oq._pack_affine_codes(
         codes.reshape(-1, n_in), one, mx.zeros_like(one), gs, bits
     )
+    init_packed = packed
+    init_scale = scale
     refined = oq._refine_affine_codes(
         wr, packed, group_scale, -center * group_scale, hr, bits, gs
     )
-    if refined is not None:
-        packed = refined[0].reshape(-1, packed.shape[-1])
-        codes = oq._unpack_affine_codes(packed, bits, gs, n_in).reshape(
+    if refined is None:
+        after = before
+    else:
+        cand_packed = refined[0].reshape(-1, packed.shape[-1])
+        cand_codes = oq._unpack_affine_codes(cand_packed, bits, gs, n_in).reshape(
             n_exp, n_rows, n_in
         )
-    scale = _refit_scales(wr, codes, scale, hr, bits)
-    after = _objective(wr, codes, scale, hr, bits)
+        cand_scale = _refit_scales(wr, cand_codes, init_scale, hr, bits)
+        after = _objective(wr, cand_codes, cand_scale, hr, bits)
+        if math.isfinite(after) and after <= before:
+            packed, scale = cand_packed, cand_scale
+        else:
+            packed, scale, after = init_packed, init_scale, before
     packed = packed.reshape(*lead, -1)
     rscale = scale.reshape(*lead).astype(mx.bfloat16)
     mx.eval(packed, rscale)

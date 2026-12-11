@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import shutil
 import struct
 import tempfile
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -40,7 +42,15 @@ from omlx.oq import (
     universal_quant_predicate,
     validate_gemma4_assistant_pair,
 )
-from omlx.oqh.quantize import dequantize, quantize
+from omlx.oqh import format as oqh_fmt
+from omlx.oqh import modules as oqh_modules
+from omlx.oqh import targets as oqh_targets
+from omlx.oqh.quantize import (
+    dequantize,
+    dequantize_affine,
+    quantize,
+    quantize_affine,
+)
 from omlx.sym_block_int import (
     _AUTO_BUDGET_BPW,
     SymBlockLinear,
@@ -61,7 +71,20 @@ from omlx.sym_block_int import (
 # ---------------------------------------------------------------------------
 
 
-@settings(max_examples=8)
+def _oqh_refine_ctx():
+    """Use real Metal refinement on GPU, or a monotonic CPU noop when Metal is unavailable."""
+    if mx.metal.is_available():
+        return nullcontext()
+
+    def _cpu_noop_refine(w3, u3, s64, b64, h, b, gs):
+        err = mx.repeat(s64, gs, axis=-1) * u3 + mx.repeat(b64, gs, axis=-1) - w3
+        obj = float(mx.sum(err * (err @ h)).item())
+        return u3, obj, obj
+
+    return patch.object(oq, "_refine_code_block", side_effect=_cpu_noop_refine)
+
+
+@settings(max_examples=8, deadline=None)
 @given(
     out_dim=st.sampled_from([64, 128]),
     in_dim=st.sampled_from([128, 256]),
@@ -83,15 +106,19 @@ def test_oqh_quantize_dequantize_and_pack_sym_weights_invariants(
     assert packed.shape[0] == out_dim
     assert bool(mx.all(mx.isfinite(scales)).item())
 
-    if bits == 4 and mx.metal.is_available():
-        gram = mx.eye(in_dim, dtype=mx.float32)[None]
-        signs = mx.ones((in_dim,), dtype=mx.float32)
-        q_packed, rscale, before, after = quantize(w, gram, bits=bits, signs=signs, block=128)
-        assert after <= before + 1e-4
-        recon = dequantize(q_packed, rscale, bits=bits, signs=signs, block=128)
-        mx.eval(recon)
-        assert recon.shape == w.shape
-        assert bool(mx.all(mx.isfinite(recon)).item())
+    gram = mx.eye(in_dim, dtype=mx.float32)[None]
+    signs = mx.ones((in_dim,), dtype=mx.float32)
+    with _oqh_refine_ctx():
+        q_packed, rscale, before, after = quantize(
+            w, gram, bits=bits, signs=signs, block=128
+        )
+    assert math.isfinite(before) and math.isfinite(after)
+    assert after <= before + 1e-4
+    assert bool(mx.all(mx.isfinite(rscale)).item())
+    recon = dequantize(q_packed, rscale, bits=bits, signs=signs, block=128)
+    mx.eval(recon)
+    assert recon.shape == w.shape
+    assert bool(mx.all(mx.isfinite(recon)).item())
 
     out_name = resolve_output_name("org/MyModel", oq_level=oq_level, hadamard=True)
     assert f"oQ{oq_level}" in out_name or "MyModel" in out_name
@@ -118,6 +145,217 @@ def test_oqh_quantize_dequantize_and_pack_sym_weights_invariants(
         raise AssertionError("Expected ValueError on mismatched backbone_hidden_size")
     except ValueError:
         pass
+
+
+@settings(max_examples=12, deadline=None)
+@given(
+    out_dim=st.sampled_from([16, 32]),
+    in_dim=st.sampled_from([128, 256]),
+    bits=st.sampled_from(oqh_fmt.SUPPORTED_BITS),
+    seed=st.integers(min_value=0, max_value=2**31 - 1),
+)
+def test_oqh_all_supported_bits_row_scale_and_affine_invariants(
+    out_dim: int,
+    in_dim: int,
+    bits: int,
+    seed: int,
+) -> None:
+    mx.random.seed(seed)
+    block = oqh_fmt.block_for(in_dim)
+    signs = mx.array(oqh_fmt.make_signs(f"prop_{seed}", in_dim)).astype(mx.float32)
+    w = mx.random.normal((out_dim, in_dim), dtype=mx.float32) * 0.1
+    gram = mx.eye(in_dim, dtype=mx.float32)[None]
+
+    with _oqh_refine_ctx():
+        packed, rscale, before, after = quantize(
+            w, gram, bits=bits, signs=signs, block=block
+        )
+        apacked, ascales, abiases, abefore, aafter = quantize_affine(
+            w, gram, bits=bits, signs=signs, block=block, group_size=128
+        )
+
+    assert math.isfinite(before) and math.isfinite(after)
+    assert after <= before + 1e-4
+    assert bool(mx.all(mx.isfinite(rscale)).item())
+    recon = dequantize(packed, rscale, bits=bits, signs=signs, block=block)
+    mx.eval(recon)
+    assert recon.shape == w.shape
+    assert bool(mx.all(mx.isfinite(recon)).item())
+
+    assert math.isfinite(abefore) and math.isfinite(aafter)
+    assert aafter <= abefore + 1e-4
+    assert bool(mx.all(mx.isfinite(ascales)).item())
+    assert bool(mx.all(mx.isfinite(abiases)).item())
+    arecon = dequantize_affine(
+        apacked, ascales, abiases, bits=bits, signs=signs, block=block
+    )
+    mx.eval(arecon)
+    assert arecon.shape == w.shape
+    assert bool(mx.all(mx.isfinite(arecon)).item())
+
+    # Round-trip tensor loading through from_tensors
+    signs_2d = signs.reshape(in_dim // block, block).astype(mx.bfloat16)
+    row_mod = oqh_modules.from_tensors(
+        "layer",
+        {"layer.weight": packed, "layer.oqh_signs": signs_2d, "layer.rscale": rscale},
+    )
+    assert isinstance(row_mod, oqh_modules.OqhLinear)
+    assert row_mod.bits == bits
+    assert row_mod.input_dims == in_dim
+
+    aff_mod = oqh_modules.from_tensors(
+        "layer",
+        {
+            "layer.weight": apacked,
+            "layer.oqh_signs": signs_2d,
+            "layer.oqh_scales": ascales,
+            "layer.oqh_biases": abiases,
+        },
+    )
+    assert isinstance(aff_mod, oqh_modules.OqhAffineLinear)
+    assert aff_mod.bits == bits
+    assert aff_mod.group_size == 128
+
+
+@settings(max_examples=12, deadline=None)
+@given(
+    bits=st.sampled_from(oqh_fmt.SUPPORTED_BITS),
+    scale_mag=st.sampled_from([0.0, 1e-6, 1e4, 1e14]),
+    cond_exp=st.sampled_from([0.0, 3.0, 6.0]),
+    seed=st.integers(min_value=0, max_value=2**31 - 1),
+)
+def test_oqh_adversarial_extreme_scales_and_ill_conditioned_hessian(
+    bits: int,
+    scale_mag: float,
+    cond_exp: float,
+    seed: int,
+) -> None:
+    mx.random.seed(seed)
+    out_dim, in_dim, block = 8, 128, 128
+    signs = mx.array(oqh_fmt.make_signs(f"adv_{seed}", in_dim)).astype(mx.float32)
+    if scale_mag == 0.0:
+        w = mx.zeros((out_dim, in_dim), dtype=mx.float32)
+    else:
+        w = mx.random.normal((out_dim, in_dim), dtype=mx.float32) * scale_mag
+
+    # Ill-conditioned PSD Hessian with diagonal spectrum spanning 1..10**cond_exp
+    diag = mx.array(np.geomspace(1.0, 10.0**cond_exp, in_dim, dtype=np.float32))
+    gram = mx.diag(diag)[None]
+
+    with _oqh_refine_ctx():
+        packed, rscale, before, after = quantize(
+            w, gram, bits=bits, signs=signs, block=block
+        )
+    mx.eval(packed, rscale)
+    assert bool(mx.all(mx.isfinite(rscale)).item())
+    if math.isfinite(before):
+        assert math.isfinite(after)
+        assert after <= before + 1e-4 * max(1.0, abs(before))
+    recon = dequantize(packed, rscale, bits=bits, signs=signs, block=block)
+    mx.eval(recon)
+    assert bool(mx.all(mx.isfinite(recon)).item())
+
+
+@settings(max_examples=16, deadline=None)
+@given(
+    in_dim=st.sampled_from([64, 128, 256, 384, 512, 768, 1024]),
+    row_parallel=st.booleans(),
+    bits=st.sampled_from(oqh_fmt.SUPPORTED_BITS),
+    base_bits=st.sampled_from(oqh_fmt.SUPPORTED_BITS),
+    group_size=st.sampled_from([None, 128]),
+    score0=st.floats(
+        min_value=0.0, max_value=10.0, allow_nan=False, allow_infinity=False
+    ),
+    score1=st.floats(
+        min_value=0.0, max_value=10.0, allow_nan=False, allow_infinity=False
+    ),
+)
+def test_oqh_reinvest_block_for_and_from_tensors_invariants(
+    in_dim: int,
+    row_parallel: bool,
+    bits: int,
+    base_bits: int,
+    group_size: int | None,
+    score0: float,
+    score1: float,
+) -> None:
+    # 1. block_for invariants and rejection of non-positive widths
+    blk = oqh_fmt.block_for(in_dim, row_parallel=row_parallel)
+    assert 1 <= blk <= oqh_fmt.MAX_BLOCK
+    assert (blk & (blk - 1)) == 0
+    assert in_dim % blk == 0
+    if row_parallel and in_dim % oqh_fmt.TP_BLOCK_RANKS == 0:
+        assert (in_dim // oqh_fmt.TP_BLOCK_RANKS) % blk == 0
+    with pytest.raises(ValueError):
+        oqh_fmt.block_for(0, row_parallel=row_parallel)
+    with pytest.raises(ValueError):
+        oqh_fmt.block_for(-in_dim, row_parallel=row_parallel)
+
+    # 2. reinvest byte-budget conservation and partner coupling
+    dim = max(128, (in_dim // 128) * 128)
+    named_shapes = {
+        "model.layers.0.mlp.gate_proj": (128, dim),
+        "model.layers.0.mlp.up_proj": (128, dim),
+        "model.layers.0.mlp.down_proj": (dim, 128),
+        "model.layers.1.mlp.w1": (128, dim),
+        "model.layers.1.mlp.w3": (128, dim),
+        "model.layers.1.mlp.w2": (dim, 128),
+    }
+    planned = {k: {"bits": base_bits, "group_size": 64} for k in named_shapes}
+    init_cost = sum(
+        oqh_targets.price(named_shapes[p], base_bits, group_size) for p in planned
+    )
+    affine_budget = sum(
+        oqh_targets._affine_bytes(named_shapes[p], planned[p]) for p in planned
+    )
+    out = oqh_targets.reinvest(
+        named_shapes, planned, {"0": score0, "1": score1}, group_size=group_size
+    )
+    final_cost = sum(
+        oqh_targets.price(named_shapes[p], out[p], group_size) for p in planned
+    )
+    if affine_budget >= init_cost:
+        assert final_cost <= affine_budget
+    else:
+        assert final_cost == init_cost
+    assert out["model.layers.0.mlp.gate_proj"] == out["model.layers.0.mlp.up_proj"]
+    assert out["model.layers.1.mlp.w1"] == out["model.layers.1.mlp.w3"]
+    for b in out.values():
+        assert b in oqh_fmt.SUPPORTED_BITS
+        assert b >= base_bits
+
+    # 3. from_tensors valid construction & malformed-input rejection
+    signs = mx.ones((dim // 128, 128), dtype=mx.bfloat16)
+    packed_cols = (dim * bits) // 32
+    w_dense = mx.zeros((16, packed_cols), dtype=mx.uint32)
+    mod = oqh_modules.from_tensors(
+        "m",
+        {
+            "m.weight": w_dense,
+            "m.oqh_signs": signs,
+            "m.rscale": mx.ones((16,), dtype=mx.bfloat16),
+        },
+    )
+    assert isinstance(mod, oqh_modules.OqhLinear)
+    assert mod.bits == bits
+    with pytest.raises(ValueError):
+        oqh_modules.from_tensors(
+            "m",
+            {
+                "m.weight": mx.zeros((16, (dim * 7) // 32), dtype=mx.uint32),
+                "m.oqh_signs": signs,
+            },
+        )
+    with pytest.raises(ValueError):
+        oqh_modules.from_tensors(
+            "m",
+            {
+                "m.weight": w_dense,
+                "m.oqh_signs": signs,
+                "m.oqh_scales": mx.ones((16, 7), dtype=mx.bfloat16),
+                "m.oqh_biases": mx.zeros((16, 7), dtype=mx.bfloat16),
+            },
+        )
 
 
 # ---------------------------------------------------------------------------

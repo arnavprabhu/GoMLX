@@ -211,6 +211,13 @@ def reinvest(
     the narrowest target gets one more bit first (water-filling), ties broken
     by _REINVEST_RANK, then the most sensitive layer. Gate and up of one MLP at
     the same width rise together, so they still fuse into one projection.
+
+    Invariants:
+    - Upgrades commit only when ``slack >= delta`` (non-negative remaining
+      byte slack whenever initial slack is non-negative).
+    - Coupled ``(gate_proj, up_proj)`` and ``(w1, w3)`` partners at equal bit
+      width are upgraded together or skipped together, keeping their widths
+      identical.
     """
     bits = {p: int(v["bits"]) for p, v in planned.items()}
 
@@ -239,7 +246,7 @@ def reinvest(
         partner = _partner(p, bits)
         group = (p, partner) if partner and bits[partner] == bits[p] else (p,)
         delta = sum(cost(q, wider) - cost(q, bits[q]) for q in group)
-        if delta > slack:
+        if delta < 0 or slack < delta:
             continue
         slack -= delta
         for q in group:

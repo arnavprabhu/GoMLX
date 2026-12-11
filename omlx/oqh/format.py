@@ -55,6 +55,8 @@ TENSOR_PARALLEL_TYPES = frozenset({"glm5_next", "deepseek_v41"})
 
 def block_for(in_dim: int, row_parallel: bool = False) -> int:
     """Largest power-of-two block dividing the input width (and one rank's share)."""
+    if in_dim <= 0:
+        raise ValueError(f"oQh in_dim must be positive, got {in_dim}")
     width = in_dim // TP_BLOCK_RANKS if row_parallel else in_dim
     if width <= 0 or (row_parallel and in_dim % TP_BLOCK_RANKS):
         width = in_dim

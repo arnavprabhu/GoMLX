@@ -414,14 +414,32 @@ def from_tensors(prefix: str, weights: dict[str, mx.array]) -> nn.Module:
     w = weights[f"{prefix}.weight"]
     signs = weights[f"{prefix}.oqh_signs"]
     block = int(signs.shape[-1])
-    if block > fmt.MAX_BLOCK:
-        raise ValueError(f"oQh {prefix}: rotation block {block} > {fmt.MAX_BLOCK}")
+    if block <= 0 or block > fmt.MAX_BLOCK:
+        raise ValueError(
+            f"oQh {prefix}: rotation block {block} out of range (1..{fmt.MAX_BLOCK})"
+        )
     in_dims = int(signs.size)
-    bits = int(w.shape[-1]) * 32 // in_dims
+    if in_dims <= 0:
+        raise ValueError(f"oQh {prefix}: input width must be positive, got {in_dims}")
+    packed_bits = int(w.shape[-1]) * 32
+    if packed_bits % in_dims != 0:
+        raise ValueError(
+            f"oQh {prefix}: packed width {int(w.shape[-1])} * 32 is not divisible by in_dims {in_dims}"
+        )
+    bits = packed_bits // in_dims
+    if bits not in fmt.SUPPORTED_BITS:
+        raise ValueError(
+            f"oQh {prefix}: inferred bits {bits} not in {fmt.SUPPORTED_BITS}"
+        )
     scales = weights.get(f"{prefix}.oqh_scales")
     bias = f"{prefix}.bias" in weights
     if scales is not None:
-        group_size = in_dims // int(scales.shape[-1])
+        n_groups = int(scales.shape[-1])
+        if n_groups <= 0 or in_dims % n_groups != 0:
+            raise ValueError(
+                f"oQh {prefix}: in_dims {in_dims} is not divisible by scale groups {n_groups}"
+            )
+        group_size = in_dims // n_groups
         if w.ndim == 3:
             return OqhAffineSwitchLinear(
                 in_dims, int(w.shape[1]), int(w.shape[0]), bits, group_size, block
