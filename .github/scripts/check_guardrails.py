@@ -30,6 +30,14 @@ _MYPY_ERROR_RE = re.compile(
 )
 
 
+@dataclass(frozen=True)
+class AdaptedCommit:
+    """Record mapping an upstream commit to its adapted GoMLX commit and PR."""
+
+    local_commit: str
+    pr: int | None = None
+
+
 @dataclass
 class Policy:
     """Checked-in governance rules loaded from .github/governance_policy.json."""
@@ -38,6 +46,9 @@ class Policy:
     deleted_files_denylist: frozenset[str]
     legacy_flags: frozenset[str]
     protected_capabilities: dict[str, tuple[str, ...]]
+    excluded_upstream_paths: tuple[str, ...] = ()
+    excluded_upstream_commits: dict[str, str] = field(default_factory=dict)
+    adapted_upstream_commits: dict[str, AdaptedCommit] = field(default_factory=dict)
 
 
 @dataclass
@@ -77,11 +88,26 @@ def load_policy(policy_path: Path) -> Policy:
         name: tuple(patterns)
         for name, patterns in raw["protected_capabilities"].items()
     }
+    excluded_paths = tuple(raw.get("excluded_upstream_paths", ()))
+    excluded_commits = {
+        str(sha).lower(): str(reason)
+        for sha, reason in raw.get("excluded_upstream_commits", {}).items()
+    }
+    adapted_commits = {
+        str(sha).lower(): AdaptedCommit(
+            local_commit=str(entry["local_commit"]),
+            pr=int(entry["pr"]) if entry.get("pr") is not None else None,
+        )
+        for sha, entry in raw.get("adapted_upstream_commits", {}).items()
+    }
     return Policy(
         production_roots=tuple(raw["production_roots"]),
         deleted_files_denylist=frozenset(raw["deleted_files_denylist"]),
         legacy_flags=frozenset(raw["legacy_omlx_flags"]),
         protected_capabilities=protected,
+        excluded_upstream_paths=excluded_paths,
+        excluded_upstream_commits=excluded_commits,
+        adapted_upstream_commits=adapted_commits,
     )
 
 
