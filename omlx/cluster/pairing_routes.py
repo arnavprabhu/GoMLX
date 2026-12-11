@@ -29,6 +29,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .discovery_routes import ProbeRateLimiter, discovery_service_or_none
 from .pairing import (
     CODE_DIGITS,
+    PAIR_STATUS_TOKEN_HEADER,
     EnrollmentDriveError,
     PairingCodeError,
     PairingError,
@@ -70,6 +71,7 @@ class PairRequestBody(BaseModel):
     caps: dict[str, Any] = Field(default_factory=dict)
     code_hash: str = Field(pattern=r"^[a-f0-9]{64}$")
     cancel_token_hash: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    status_token_hash: str = Field(pattern=r"^[a-f0-9]{64}$")
     code_salt: str = Field(min_length=24, max_length=64)
     http_port: int | None = Field(default=None, ge=1, le=65535)
     addrs: list[str] = Field(default_factory=list, max_length=8)
@@ -275,17 +277,41 @@ async def cluster_pair_cancel_request(body: PairCancelRequestBody):
         raise _pairing_http_error(exc) from exc
 
 
+def _extract_status_token(request: Request) -> str | None:
+    token = request.headers.get(PAIR_STATUS_TOKEN_HEADER)
+    if isinstance(token, str) and token.strip():
+        return token.strip()
+    auth = request.headers.get("Authorization")
+    if isinstance(auth, str):
+        scheme, _, value = auth.partition(" ")
+        if scheme.lower() == "bearer" and value.strip():
+            return value.strip()
+    return None
+
+
 @pair_router.get("/pair/status/{node_id}")
-async def cluster_pair_status(node_id: str, request: Request):
+async def cluster_pair_status(node_id: str, request: Request, response: Response):
     """Joiner poll: pending/approved/denied plus the wrapped cluster key."""
 
+    response.headers["Cache-Control"] = "no-store"
     manager = _manager()
     source = request.client.host if request.client is not None else ""
     if not pair_status_rate_limiter.allow(source or "unknown"):
         raise HTTPException(status_code=429, detail="pair status rate limit exceeded")
     if not node_id or len(node_id) > 255:
         raise HTTPException(status_code=400, detail="invalid node_id")
-    return await asyncio.to_thread(manager.join_status, node_id)
+    token = _extract_status_token(request)
+    if not token:
+        raise HTTPException(status_code=403, detail="missing status token")
+    try:
+        return await asyncio.to_thread(
+            manager.join_status,
+            node_id,
+            status_token=token,
+            client_host=source or None,
+        )
+    except PairingError as exc:
+        raise _pairing_http_error(exc) from exc
 
 
 @pair_admin_router.post("/pair/approve")

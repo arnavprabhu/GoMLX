@@ -77,33 +77,44 @@ def host(tmp_path):
 
     client = TestClient(app)
 
-    def http(url, body=None, timeout=5.0):
+    def http(url, body=None, timeout=5.0, headers=None):
         path = url.split("/", 3)[3]
         response = (
-            client.get(f"/{path}")
+            client.get(f"/{path}", headers=headers)
             if body is None
-            else client.post(f"/{path}", json=body)
+            else client.post(f"/{path}", json=body, headers=headers)
         )
         if response.status_code >= 400:
             raise OSError(f"HTTP {response.status_code}: {response.text}")
         return response.json()
 
-    yield manager, http, calls
+    yield manager, http, calls, client
     pairing_routes.set_pairing_manager_getter(None)
 
 
 def test_helper_pairs_with_the_code_from_its_log(tmp_path, host, caplog):
-    manager, http, ssh_calls = host
+    manager, http, ssh_calls, client = host
     state = State(tmp_path / "helper", name="nvidia1")
     joiner = Joiner(state, lambda: CAPS, 8765, http=http, poll_seconds=0.01)
 
     with caplog.at_level(logging.INFO, logger="omlx_cuda_helper.pairing"):
         joiner.join("192.0.2.1", 8000, node_id="host-node")
+    status_token = joiner._attempt["status_token"]
     code = caplog.messages[-1].split("PAIRING CODE ")[1][:6]
     pending = manager.pending_requests()[0]
     assert (pending["friendly_name"], pending["caps"]["control"]) == (
         "nvidia1",
         "agent",
+    )
+
+    # Unauthenticated and wrong-token status polls return 403.
+    assert client.get(f"/api/cluster/pair/status/{state.node_id}").status_code == 403
+    assert (
+        client.get(
+            f"/api/cluster/pair/status/{state.node_id}",
+            headers={"X-Pair-Status-Token": "0" * 64},
+        ).status_code
+        == 403
     )
 
     with pytest.raises(Exception, match="code does not match"):
@@ -117,9 +128,18 @@ def test_helper_pairs_with_the_code_from_its_log(tmp_path, host, caplog):
     assert ssh_calls == []
     assert (state.root / "pairing-keys.json").stat().st_mode & 0o777 == 0o600
 
+    # A second poll with the helper's token omits cluster_key_package (single-use).
+    repoll = client.get(
+        f"/api/cluster/pair/status/{state.node_id}",
+        headers={"X-Pair-Status-Token": status_token},
+    )
+    assert repoll.status_code == 200
+    assert repoll.json()["state"] == "approved"
+    assert "cluster_key_package" not in repoll.json()
+
 
 def test_helper_refuses_another_host_than_the_one_that_invited(tmp_path, host):
-    _, http, _ = host
+    _, http, _, _ = host
     joiner = Joiner(State(tmp_path / "helper"), lambda: CAPS, 8765, http=http)
     with pytest.raises(PairingError, match="not the oMLX that sent the invite"):
         joiner.join("192.0.2.1", 8000, node_id="someone-else")
@@ -370,7 +390,7 @@ def test_invite_endpoint_rate_limits_validates_and_protects_active_session(tmp_p
     cancelled: list[str] = []
     pair_requests: list[str] = []
 
-    def fake_http(url: str, body=None, timeout: float = 5.0):
+    def fake_http(url: str, body=None, timeout: float = 5.0, headers=None):
         if url.endswith("/node_id"):
             if ":18001/" in url:
                 return {"node_id": "legit-host"}
@@ -507,7 +527,7 @@ def test_joiner_protects_active_attempt_and_allows_refresh_or_expiry(tmp_path):
     cancelled: list[str] = []
     requests_sent: list[str] = []
 
-    def fake_http(url: str, body=None, timeout: float = 5.0):
+    def fake_http(url: str, body=None, timeout: float = 5.0, headers=None):
         if url.endswith("/node_id"):
             if "192.0.2.1:8000" in url:
                 return {"node_id": "host-a"}
