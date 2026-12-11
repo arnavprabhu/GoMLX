@@ -3,21 +3,6 @@
 (function () {
     const THEME_STORAGE_KEY = 'omlx-chat-theme';
 
-    function trapDialogFocus(event) {
-        const container = event.currentTarget;
-        const controls = Array.from(container.querySelectorAll(
-            'a[href], button, input, select, textarea, [tabindex]'
-        )).filter((el) => el.tabIndex >= 0 && !el.matches(':disabled')
-            && el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden');
-        const index = controls.indexOf(document.activeElement);
-        if (!controls.length || index < 0
-            || (event.shiftKey ? index <= 0 : index === controls.length - 1)) {
-            event.preventDefault();
-            const target = event.shiftKey ? controls.at(-1) : controls[0];
-            (target || container.querySelector('[autofocus]') || container).focus();
-        }
-    }
-
     async function checkForUpdate(ctx) {
         try {
             const resp = await fetch('/admin/api/update-check');
@@ -50,6 +35,33 @@
             window.omlxToast?.('error', window.t?.('js.error.copy_failed') || 'Failed to copy to clipboard.');
         }
         document.body.removeChild(textarea);
+    }
+
+    function copyText(text, { announceKey = null, politeness = 'polite', fallback = null } = {}) {
+        const announce = () => {
+            if (announceKey && typeof window.omlxAnnounce === 'function') {
+                const msg = typeof window.t === 'function' ? window.t(announceKey) : announceKey;
+                window.omlxAnnounce(msg, politeness);
+            }
+        };
+        const runFallback = () => {
+            if (typeof fallback === 'function') {
+                const ok = fallback(text) !== false;
+                if (ok) announce();
+                return ok;
+            }
+            copyFallback(text);
+            announce();
+            return true;
+        };
+        if (typeof navigator !== 'undefined' && navigator.clipboard
+            && typeof navigator.clipboard.writeText === 'function' && window.isSecureContext) {
+            return navigator.clipboard.writeText(text).then(() => {
+                announce();
+                return true;
+            }).catch(() => runFallback());
+        }
+        return Promise.resolve(runFallback());
     }
 
     function setTheme(ctx, theme, storageKey = THEME_STORAGE_KEY) {
@@ -86,10 +98,10 @@
     }
 
     window.omlxCommon = {
-        trapDialogFocus,
         checkForUpdate,
         startUpdateCheckTimer,
         copyFallback,
+        copyText,
         setTheme,
         applyTheme,
     };

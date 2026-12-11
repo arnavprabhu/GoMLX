@@ -734,9 +734,14 @@ def test_cluster_toasts_use_region_without_duplicate_live_roles():
         "window.omlxAnnounce(message, type === 'error' ? 'assertive' : 'polite')"
         in cluster_js
     )
+    common_js = (ROOT / "omlx_web/static/js/common.js").read_text(encoding="utf-8")
+    assert "window.omlxAnnounce(" in common_js
     assert (
-        cluster_js.count(
-            "window.omlxAnnounce(window.t('cluster.common.copied'), 'polite')"
+        len(
+            re.findall(
+                r"window\.omlxCommon\.copyText\([^;]*announceKey:\s*'cluster\.common\.copied'",
+                cluster_js,
+            )
         )
         >= 2
     )
@@ -780,9 +785,14 @@ def test_benchmark_progress_bars_and_milestones():
         "acc_bench.progress.starting",
         "acc_bench.progress.completed",
         "acc_bench.progress.cancelled",
-        "cluster.common.copied",
     ):
         assert f"window.omlxAnnounce(window.t('{key}'), 'polite')" in dashboard_js
+    common_js = (ROOT / "omlx_web/static/js/common.js").read_text(encoding="utf-8")
+    assert "window.omlxAnnounce(" in common_js
+    assert re.search(
+        r"window\.omlxCommon\.copyText\([^;]*announceKey:\s*'cluster\.common\.copied'",
+        dashboard_js,
+    )
 
 
 def test_chat_streaming_and_warnings_expose_status_semantics():
@@ -808,8 +818,11 @@ def test_chat_streaming_and_warnings_expose_status_semantics():
     )
     assert "window.omlxAnnounce(window.t('chat.status.stopped'), 'polite')" in chat_html
     assert "window.omlxAnnounce(error.message || 'Error', 'assertive')" in chat_html
-    assert (
-        "window.omlxAnnounce(window.t('cluster.common.copied'), 'polite')" in chat_html
+    common_js = (ROOT / "omlx_web/static/js/common.js").read_text(encoding="utf-8")
+    assert "window.omlxAnnounce(" in common_js
+    assert re.search(
+        r"window\.omlxCommon\.copyText\([^;]*announceKey:\s*'cluster\.common\.copied'",
+        chat_html,
     )
 
 
