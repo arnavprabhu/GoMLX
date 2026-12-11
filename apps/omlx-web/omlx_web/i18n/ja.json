@@ -1369,5 +1369,14 @@
   "chat.open_sidebar": "サイドバーを開く",
   "navbar.mobile_menu": "ナビゲーションメニューを切り替え",
   "settings.model.remove_directory": "ディレクトリを削除",
-  "modal.model_settings.remove_kwarg": "パラメータを削除"
+  "modal.model_settings.remove_kwarg": "パラメータを削除",
+  "models.oq.sym_preset.w3v4": "W3V4 — ベクトル 3ビット（4重みグループ）",
+  "models.oq.sym_preset.w25v4": "W25V4 — ベクトル 2.5ビット（4重みグループ）",
+  "models.oq.sym_preset.w2v8": "W2V8 — ベクトル 2ビット（8重みグループ）",
+  "models.oq.sym_group.v4_auto": "V4 自動ビット配分",
+  "models.oq.sym_group.v4_vq": "V4.6 ベクトル量子化",
+  "models.oq.sym_group.v4_nonuniform": "V4 非均一量子化",
+  "models.oq.sym_group.standard": "標準",
+  "models.oq.sym_group.hybrid_moe": "ハイブリッド・MoE",
+  "models.oq.sym_group.auto": "自動ビット配分"
 }

@@ -64,16 +64,29 @@ class _QuantSpec:
 _GOMLX_VARIANTS: dict[str, _QuantSpec] = {
     "W8S": _QuantSpec(level=8.0, retention=1.00, nax=True),
     "W6S": _QuantSpec(level=6.0, retention=0.99, nax=True),
+    "W5N": _QuantSpec(level=5.0, retention=0.985, nax=True),
     "W4S": _QuantSpec(level=4.0, retention=0.96, nax=True),
+    "W4N": _QuantSpec(level=4.0, retention=0.97, nax=True),
+    "W3N": _QuantSpec(level=3.0, retention=0.91, nax=True),
+    "W2N": _QuantSpec(level=2.0, retention=0.76, nax=True),
+    "W3V4": _QuantSpec(level=3.0, retention=0.93, nax=True),
+    "W25V4": _QuantSpec(level=2.5, retention=0.87, nax=True),
+    "W2V8": _QuantSpec(level=2.0, retention=0.80, nax=True),
+    "V4-2BPW": _QuantSpec(level=2.5, retention=0.89, nax=True),
+    "V4-4BPW": _QuantSpec(level=4.0, retention=0.975, nax=True),
+    "V4-8BPW": _QuantSpec(level=8.0, retention=1.00, nax=True),
     "W8S-Q4": _QuantSpec(level=4.0, retention=0.97, nax=True),
     "Hybrid-W6-W4": _QuantSpec(level=5.0, retention=0.97, nax=True),
 }
 
+_GOMLX_VARIANT_PATTERN = "|".join(
+    re.escape(variant) for variant in sorted(_GOMLX_VARIANTS, key=len, reverse=True)
+)
 _BUILD_NAME = re.compile(
     r"^(?P<family>.+)-oQ(?P<level>\d+(?:\.\d+)?)e(?P<fp16>-fp16)?(?P<mtp>-mtp)?$"
 )
 _GOMLX_BUILD_NAME = re.compile(
-    r"^(?P<family>.+)-GoMLX-(?P<variant>W8S-Q4|Hybrid-W6-W4|W8S|W6S|W4S)"
+    rf"^(?P<family>.+)-GoMLX-(?P<variant>{_GOMLX_VARIANT_PATTERN})"
     r"(?P<fp16>-fp16)?(?P<mtp>-mtp)?$"
 )
 # Share of a model's quality an oQe level keeps, by level.
@@ -166,6 +179,7 @@ class ParsedBuild(NamedTuple):
     quant_label: str
     quant_family: str
     nax: bool
+    retention: float | None = None
 
 
 @dataclass(frozen=True)
@@ -736,6 +750,7 @@ def parse_build_name(repo_id: str) -> ParsedBuild | None:
             quant_label=variant,
             quant_family="gomlx",
             nax=spec.nax,
+            retention=spec.retention,
         )
     match = _BUILD_NAME.match(repo_name)
     if match is None:
@@ -749,6 +764,7 @@ def parse_build_name(repo_id: str) -> ParsedBuild | None:
         quant_label=f"oQ{level:g}e",
         quant_family="oq",
         nax=False,
+        retention=_RETENTION.get(level),
     )
 
 

@@ -35,9 +35,16 @@ test('loadOQModels populates symPresets from server manifest and falls back for 
         data: { models: [{ path: '/fp/a', name: 'A', num_experts: 0 }], all_models: [] },
     });
     await app.loadOQModels();
-    assert.equal(app.symPresets.length, 20);
-    assert.equal(app.symPresetList().length, 20);
+    assert.equal(app.symPresets.length, 23);
+    assert.equal(app.symPresetList().length, 23);
     assert.equal(app.symPresetList()[0].id, 'w6s');
+    const groupIds = app.symPresetGroups().map(g => g.id);
+    assert.ok(groupIds.includes('v4_auto'));
+    assert.ok(groupIds.includes('v4_vq'));
+    assert.equal(app.symPresetIsVq('w3v4'), true);
+    assert.equal(app.symPresetIsVq('w25v4'), true);
+    assert.equal(app.symPresetIsVq('w2v8'), true);
+    assert.equal(app.symPresetIsVq('w6s'), false);
 
     // New server with sym_presets manifest
     const serverManifest = [
@@ -136,7 +143,8 @@ test('templates and dashboard.js have zero hardcoded English presets and wire em
 
     assert.equal(html.includes('W6S — Beats FP8'), false);
     assert.equal(html.includes('SymSwitchLinear'), false);
-    assert.equal(html.includes('x-for="preset in symPresets"'), true);
+    assert.equal(html.includes('x-for="group in symPresetGroups()"'), true);
+    assert.equal(html.includes('x-for="preset in group.presets"'), true);
     assert.equal(html.includes('symPresetLabel(preset.id)'), true);
     assert.equal(html.includes('symSelectedModelHasExperts()'), true);
     assert.equal(html.includes('symSourceModels().length === 0'), true);
@@ -167,6 +175,9 @@ test('all 12 locales have plain-language translated SymBlock strings with zero k
         'models.oq.sym_preset.w4n',
         'models.oq.sym_preset.w3n',
         'models.oq.sym_preset.w2n',
+        'models.oq.sym_preset.w3v4',
+        'models.oq.sym_preset.w25v4',
+        'models.oq.sym_preset.w2v8',
         'models.oq.sym_preset.hybrid_w6_w4',
         'models.oq.sym_preset.hybrid_w8_w4',
         'models.oq.sym_preset.moe_w6_w4',
@@ -223,7 +234,7 @@ test('fallback manifests in dashboard.js and OQDTO.swift match PRESETS in sym_bl
     const presetsMatch = symPy.match(/PRESETS:\s*dict\[str,\s*tuple\[int,\s*int\]\]\s*=\s*\{([\s\S]*?)\}/);
     assert.ok(presetsMatch, 'PRESETS dict not found in sym_block_int.py');
     const backendIds = [...presetsMatch[1].matchAll(/"([a-z0-9_]+)"\s*:/g)].map(m => m[1]);
-    assert.equal(backendIds.length, 20);
+    assert.equal(backendIds.length, 23);
 
     const { app } = createDashboard();
     const jsIds = app.symPresetList().map(p => p.id);

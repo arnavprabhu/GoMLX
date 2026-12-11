@@ -2353,5 +2353,14 @@
   "chat.open_sidebar": "Otevřít postranní panel",
   "navbar.mobile_menu": "Přepnout navigační nabídku",
   "settings.model.remove_directory": "Odebrat adresář",
-  "modal.model_settings.remove_kwarg": "Odebrat parametr"
+  "modal.model_settings.remove_kwarg": "Odebrat parametr",
+  "models.oq.sym_preset.w3v4": "W3V4 — Vektorová 3bitová (skupiny po 4)",
+  "models.oq.sym_preset.w25v4": "W25V4 — Vektorová 2,5bitová (skupiny po 4)",
+  "models.oq.sym_preset.w2v8": "W2V8 — Vektorová 2bitová (skupiny po 8)",
+  "models.oq.sym_group.v4_auto": "V4 automatický rozpočet",
+  "models.oq.sym_group.v4_vq": "V4.6 vektorově kvantizované",
+  "models.oq.sym_group.v4_nonuniform": "V4 nerovnoměrné",
+  "models.oq.sym_group.standard": "Standardní",
+  "models.oq.sym_group.hybrid_moe": "Hybridní a MoE",
+  "models.oq.sym_group.auto": "Automatický rozpočet"
 }

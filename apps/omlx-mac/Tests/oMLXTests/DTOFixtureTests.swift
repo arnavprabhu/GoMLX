@@ -184,7 +184,10 @@ final class DTOFixtureTests: XCTestCase {
         """
         let legacyDecoded = try Self.makeDecoder().decode(OQModelsResponse.self, from: Data(legacy.utf8))
         XCTAssertNil(legacyDecoded.symPresets)
-        XCTAssertEqual(OQSymPresetInfo.fallbackManifest.count, 20)
+        XCTAssertEqual(OQSymPresetInfo.fallbackManifest.count, 23)
+        XCTAssertTrue(OQSymPresetInfo.fallbackManifest.contains(where: { $0.id == "w3v4" && $0.isVectorQuantized }))
+        XCTAssertTrue(OQSymPresetInfo.fallbackManifest.contains(where: { $0.id == "w25v4" && $0.isVectorQuantized }))
+        XCTAssertTrue(OQSymPresetInfo.fallbackManifest.contains(where: { $0.id == "w2v8" && $0.isVectorQuantized }))
     }
 
     // MARK: - Stats

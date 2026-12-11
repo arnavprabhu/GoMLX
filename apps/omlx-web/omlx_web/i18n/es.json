@@ -1390,5 +1390,14 @@
   "chat.open_sidebar": "Abrir barra lateral",
   "navbar.mobile_menu": "Alternar menú de navegación",
   "settings.model.remove_directory": "Eliminar directorio",
-  "modal.model_settings.remove_kwarg": "Eliminar parámetro"
+  "modal.model_settings.remove_kwarg": "Eliminar parámetro",
+  "models.oq.sym_preset.w3v4": "W3V4 — Vector 3 bits (grupos de 4)",
+  "models.oq.sym_preset.w25v4": "W25V4 — Vector 2.5 bits (grupos de 4)",
+  "models.oq.sym_preset.w2v8": "W2V8 — Vector 2 bits (grupos de 8)",
+  "models.oq.sym_group.v4_auto": "V4 Presupuesto automático",
+  "models.oq.sym_group.v4_vq": "V4.6 Cuantización vectorial",
+  "models.oq.sym_group.v4_nonuniform": "V4 No uniforme",
+  "models.oq.sym_group.standard": "Estándar",
+  "models.oq.sym_group.hybrid_moe": "Híbrido y MoE",
+  "models.oq.sym_group.auto": "Presupuesto automático"
 }

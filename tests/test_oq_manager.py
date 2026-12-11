@@ -1325,6 +1325,9 @@ class TestSymPresetManifest:
             assert entry["mlp_bits"] == mlp_bits
             assert entry["target_bpw"] == _AUTO_BUDGET_BPW.get(pid)
             assert entry["supports_experts"] is (not is_dense_only)
+            assert isinstance(entry["group"], str) and entry["group"]
+            assert entry["group_i18n_key"] == f"models.oq.sym_group.{entry['group']}"
+            assert entry["is_vq"] is (pid in ("w2v8", "w25v4", "w3v4"))
             assert entry["defaults"] == {
                 "hadamard": True,
                 "mse_clip": True,
@@ -1332,6 +1335,14 @@ class TestSymPresetManifest:
                 "hessian_refine": False,
                 "include_quantized": is_dense_only,
             }
+        by_id = {entry["id"]: entry for entry in manifest}
+        for vq_id, expected_bits in (("w2v8", 22), ("w25v4", 25), ("w3v4", 23)):
+            assert by_id[vq_id]["group"] == "v4_vq"
+            assert by_id[vq_id]["is_vq"] is True
+            assert by_id[vq_id]["dense_bits"] == expected_bits
+            assert by_id[vq_id]["mlp_bits"] == expected_bits
+        for auto_id in ("v4_2bpw", "v4_4bpw", "v4_8bpw"):
+            assert by_id[auto_id]["group"] == "v4_auto"
 
     @pytest.mark.asyncio
     async def test_list_oq_models_includes_sym_presets(self, fp_model_dir, monkeypatch):

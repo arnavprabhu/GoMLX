@@ -2397,5 +2397,14 @@
   "chat.open_sidebar": "Seitenleiste öffnen",
   "navbar.mobile_menu": "Navigationsmenü umschalten",
   "settings.model.remove_directory": "Verzeichnis entfernen",
-  "modal.model_settings.remove_kwarg": "Parameter entfernen"
+  "modal.model_settings.remove_kwarg": "Parameter entfernen",
+  "models.oq.sym_preset.w3v4": "W3V4 — Vektor 3-Bit (4er-Gruppen)",
+  "models.oq.sym_preset.w25v4": "W25V4 — Vektor 2,5-Bit (4er-Gruppen)",
+  "models.oq.sym_preset.w2v8": "W2V8 — Vektor 2-Bit (8er-Gruppen)",
+  "models.oq.sym_group.v4_auto": "V4 Auto-Budget (kalibriert)",
+  "models.oq.sym_group.v4_vq": "V4.6 Vektorquantisiert",
+  "models.oq.sym_group.v4_nonuniform": "V4 Nicht-gleichförmig",
+  "models.oq.sym_group.standard": "Standard-Formate",
+  "models.oq.sym_group.hybrid_moe": "Hybrid & MoE-Formate",
+  "models.oq.sym_group.auto": "Automatisches Budget"
 }

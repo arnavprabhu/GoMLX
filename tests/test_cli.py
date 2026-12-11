@@ -2978,3 +2978,46 @@ class TestCLIQuantizeAndHelpOverhaul:
         err = capsys.readouterr().err
         assert "Traceback" not in err
         assert str(exc) in err
+
+    @pytest.mark.parametrize("preset", ["w3v4", "w25v4", "w2v8", "v4_2bpw", "v4_4bpw"])
+    def test_quantize_cli_accepts_vq_presets_and_honors_streaming(
+        self, tmp_path, preset
+    ):
+        from omlx import _sym_streaming, cli
+
+        src = tmp_path / "qwen35"
+        out = tmp_path / "out"
+        src.mkdir()
+        (src / "config.json").write_text('{"model_type": "qwen3_5"}\n')
+
+        captured: dict[str, object] = {}
+
+        def _fake_v4_streaming(s_dir, o_dir, **kwargs):
+            captured["preset"] = kwargs["preset"]
+            return {"layers": {}, "hadamard": True, "mse_clip": True}
+
+        with (
+            patch.object(
+                sys,
+                "argv",
+                [
+                    "omlx",
+                    "quantize",
+                    str(src),
+                    str(out),
+                    "--preset",
+                    preset,
+                    "--streaming",
+                ],
+            ),
+            patch.object(
+                _sym_streaming,
+                "quantize_checkpoint_v4_streaming",
+                side_effect=_fake_v4_streaming,
+            ),
+            pytest.raises(SystemExit) as exc_info,
+        ):
+            cli.main()
+
+        assert exc_info.value.code == 0
+        assert captured["preset"] == preset

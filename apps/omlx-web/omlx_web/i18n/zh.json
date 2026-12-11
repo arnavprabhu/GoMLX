@@ -2570,5 +2570,14 @@
   "chat.open_sidebar": "打开侧边栏",
   "navbar.mobile_menu": "切换导航菜单",
   "settings.model.remove_directory": "移除目录",
-  "modal.model_settings.remove_kwarg": "移除参数"
+  "modal.model_settings.remove_kwarg": "移除参数",
+  "models.oq.sym_preset.w3v4": "W3V4 — 3 位矢量量化（4 权重分组）",
+  "models.oq.sym_preset.w25v4": "W25V4 — 2.5 位矢量量化（4 权重分组）",
+  "models.oq.sym_preset.w2v8": "W2V8 — 2 位矢量量化（8 权重分组）",
+  "models.oq.sym_group.v4_auto": "V4 自动比特分配",
+  "models.oq.sym_group.v4_vq": "V4.6 矢量量化",
+  "models.oq.sym_group.v4_nonuniform": "V4 非均匀量化",
+  "models.oq.sym_group.standard": "标准",
+  "models.oq.sym_group.hybrid_moe": "混合与 MoE",
+  "models.oq.sym_group.auto": "自动比特分配"
 }

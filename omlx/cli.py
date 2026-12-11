@@ -1987,30 +1987,11 @@ Example directory structure:
         "output_dir",
         help="Directory where the quantized checkpoint will be written",
     )
+    from .sym_block_int import PRESETS as _SYM_PRESETS
+
     quantize_parser.add_argument(
         "--preset",
-        choices=(
-            "w8s",
-            "w6s",
-            "w5n",
-            "w4s",
-            "w4n",
-            "w3n",
-            "w2n",
-            "hybrid_w6_w4",
-            "hybrid_w8_w4",
-            "moe_w6_w4",
-            "moe_w8_w4",
-            "dense_w6s",
-            "dense_w8s",
-            "auto_45",
-            "auto_47",
-            "auto_50",
-            "auto_60",
-            "v4_2bpw",
-            "v4_4bpw",
-            "v4_8bpw",
-        ),
+        choices=tuple(_SYM_PRESETS.keys()),
         default="w6s",
         help="Quality-vs-size quantization preset (default: w6s; see Presets below)",
     )

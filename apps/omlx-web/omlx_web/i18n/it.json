@@ -2544,5 +2544,14 @@
   "chat.open_sidebar": "Apri barra laterale",
   "navbar.mobile_menu": "Attiva/disattiva menu di navigazione",
   "settings.model.remove_directory": "Rimuovi directory",
-  "modal.model_settings.remove_kwarg": "Rimuovi parametro"
+  "modal.model_settings.remove_kwarg": "Rimuovi parametro",
+  "models.oq.sym_preset.w3v4": "W3V4 — Vettoriale 3 bit (gruppi di 4)",
+  "models.oq.sym_preset.w25v4": "W25V4 — Vettoriale 2,5 bit (gruppi di 4)",
+  "models.oq.sym_preset.w2v8": "W2V8 — Vettoriale 2 bit (gruppi di 8)",
+  "models.oq.sym_group.v4_auto": "V4 Budget automatico",
+  "models.oq.sym_group.v4_vq": "V4.6 Quantizzazione vettoriale",
+  "models.oq.sym_group.v4_nonuniform": "V4 Non uniforme",
+  "models.oq.sym_group.standard": "Standard (uniforme)",
+  "models.oq.sym_group.hybrid_moe": "Ibrido e MoE",
+  "models.oq.sym_group.auto": "Budget automatico"
 }

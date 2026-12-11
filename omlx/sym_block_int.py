@@ -89,6 +89,9 @@ PRESETS: dict[str, tuple[int, int]] = {
     "w4n": (14, 14),
     "w3n": (3, 3),
     "w2n": (2, 2),
+    "w3v4": (23, 23),
+    "w25v4": (25, 25),
+    "w2v8": (22, 22),
     "hybrid_w6_w4": (6, 4),
     "hybrid_w8_w4": (8, 4),
     "moe_w6_w4": (6, 4),
@@ -105,7 +108,58 @@ PRESETS: dict[str, tuple[int, int]] = {
 }
 _DENSE_ONLY_PRESETS = frozenset(("dense_w6s", "dense_w8s"))
 _MOE_EXPERT_PRESETS = frozenset(("moe_w6_w4", "moe_w8_w4"))
-_V4_PRESETS = frozenset(("w2n", "w3n", "w4n", "w5n", "v4_2bpw", "v4_4bpw", "v4_8bpw"))
+_V4_PRESETS = frozenset(
+    (
+        "w2n",
+        "w3n",
+        "w4n",
+        "w5n",
+        "w2v8",
+        "w25v4",
+        "w3v4",
+        "v4_2bpw",
+        "v4_4bpw",
+        "v4_8bpw",
+    )
+)
+_V4_VQ_PRESETS = frozenset(("w2v8", "w25v4", "w3v4"))
+
+
+def _v4_yaqa_tiers(target_bpw: float | None) -> tuple[int, ...]:
+    if target_bpw is not None and target_bpw < 3.5:
+        return (22, 25, 23, 14, 5, 6, 8)
+    return (23, 14, 5, 6, 8)
+
+
+def supports_v4_streaming(model_path_or_config: str | Path | dict[str, Any]) -> bool:
+    """Return True if the checkpoint family is supported by V4 layer streaming."""
+    if isinstance(model_path_or_config, dict):
+        config = model_path_or_config
+    else:
+        cfg_path = Path(model_path_or_config) / "config.json"
+        if not cfg_path.is_file():
+            return False
+        try:
+            config = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return False
+    if not isinstance(config, dict):
+        return False
+    from omlx.model_settings import is_qwen4_exp_model_type
+
+    text_cfg = config.get("text_config")
+    model_types = [config.get("model_type")]
+    if isinstance(text_cfg, dict):
+        model_types.append(text_cfg.get("model_type"))
+    for mt in model_types:
+        if not isinstance(mt, str) or not mt:
+            continue
+        norm = mt.lower().replace("-", "_")
+        if is_qwen4_exp_model_type(norm) or norm.startswith(("qwen3_5", "qwen3_6")):
+            return True
+    return False
+
+
 _AUTO_BUDGET_BPW: dict[str, float] = {
     "auto_45": 4.50,
     "auto_47": 4.71,
@@ -179,6 +233,24 @@ PRESET_METADATA: dict[str, dict[str, Any]] = {
     "w2n": {
         "label": "W2N - Extreme Compression (2-bit)",
         "description": "2-bit non-uniform quantization across all layers for minimum model size",
+        "target_model_type": "general",
+        "requires_calibration": False,
+    },
+    "w3v4": {
+        "label": "W3V4 - Vector 3-bit (groups of 4)",
+        "description": "3-bit vector quantization in 4-weight groups across all layers for strong quality at ~3.1 bpw",
+        "target_model_type": "general",
+        "requires_calibration": False,
+    },
+    "w25v4": {
+        "label": "W25V4 - Vector 2.5-bit (groups of 4)",
+        "description": "2.5-bit vector quantization in 4-weight groups across all layers for compact ~2.6 bpw size",
+        "target_model_type": "general",
+        "requires_calibration": False,
+    },
+    "w2v8": {
+        "label": "W2V8 - Vector 2-bit (groups of 8)",
+        "description": "2-bit vector quantization in 8-weight groups across all layers for minimum ~2.1 bpw size",
         "target_model_type": "general",
         "requires_calibration": False,
     },
@@ -2824,11 +2896,29 @@ def estimate_sym_block_int(
             total_params += n
 
     effective_bpw = round((est_bytes * 8.0) / max(1, total_params), 2)
-    if hessian_refine:
+    wants_v4_streaming = (
+        preset in _V4_PRESETS or hessian_refine
+    ) and not include_quantized
+    if wants_v4_streaming and supports_v4_streaming(config):
+        text_cfg = config.get("text_config")
+        num_layers = max(
+            1,
+            int(
+                (text_cfg if isinstance(text_cfg, dict) else config).get(
+                    "num_hidden_layers"
+                )
+                or 32
+            ),
+        )
+        per_layer_bytes = source_bytes // num_layers
+        v4_est = int(per_layer_bytes * 4 + est_bytes * 0.15 + 512 * 1024 * 1024)
+        memory_streaming = max(256 * 1024 * 1024, min(source_bytes, v4_est))
+        memory_mode = "streaming"
+    elif hessian_refine:
         # Hessian refinement falls back to full-model loading plus rotated Gram buffers.
         memory_streaming = int(source_bytes * 1.35) + 512 * 1024 * 1024
         memory_mode = "full_model"
-    elif auto_bpw is not None:
+    elif auto_bpw is not None or preset in _V4_PRESETS:
         memory_streaming = max(256 * 1024 * 1024, source_bytes)
         memory_mode = "full_model"
     else:
@@ -3834,13 +3924,40 @@ def quantize_checkpoint_streaming(
     quantize_experts: bool = False,
     hessian_refine: bool = False,
     include_quantized: bool = False,
+    target_bpw: float | None = None,
     preserve_mtp: bool = True,
     is_vlm: bool | None = None,
     progress_cb: Callable[..., None] | None = None,
     max_shard_bytes: int = 4_500_000_000,
 ) -> dict[str, Any]:
     """Stream safetensors shards into a ``gomlx_sym_block_int`` checkpoint without full-model RAM."""
-    if hessian_refine or preset in _AUTO_BUDGET_BPW:
+    wants_v4_streaming = (
+        preset in _V4_PRESETS or hessian_refine
+    ) and not include_quantized
+    if wants_v4_streaming and supports_v4_streaming(src_dir):
+        from . import _sym_streaming
+
+        return _sym_streaming.quantize_checkpoint_v4_streaming(
+            src_dir,
+            out_dir,
+            preset=preset,
+            hadamard=hadamard,
+            mse_clip=mse_clip,
+            target_bpw=target_bpw,
+            preserve_mtp=preserve_mtp,
+            max_shard_bytes=max_shard_bytes,
+            progress_cb=progress_cb,
+        )
+
+    if wants_v4_streaming or preset in _AUTO_BUDGET_BPW or target_bpw is not None:
+        if wants_v4_streaming:
+            warn_msg = (
+                f"V4 streaming is unsupported for model in {src_dir}; "
+                "falling back to Full-model RAM quantization."
+            )
+            logger.warning(warn_msg)
+            if progress_cb is not None:
+                progress_cb("loading", 2.0, warn_msg)
         return quantize_checkpoint(
             src_dir,
             out_dir,
@@ -3851,6 +3968,8 @@ def quantize_checkpoint_streaming(
             include_quantized=include_quantized,
             quantize_experts=quantize_experts,
             hessian_refine=hessian_refine,
+            target_bpw=target_bpw,
+            streaming=False,
             preserve_mtp=preserve_mtp,
             progress_cb=progress_cb,
             max_shard_bytes=max_shard_bytes,
@@ -4098,20 +4217,33 @@ def quantize_checkpoint(
         else _AUTO_BUDGET_BPW.get(preset)
     )
     use_auto = resolved_bpw is not None
-    if streaming and not hessian_refine and not use_auto:
-        return quantize_checkpoint_streaming(
-            src_dir,
-            out_dir,
-            preset=preset,
-            hadamard=hadamard,
-            mse_clip=mse_clip,
-            quantize_experts=quantize_experts,
-            include_quantized=include_quantized,
-            preserve_mtp=preserve_mtp,
-            is_vlm=is_vlm,
-            progress_cb=progress_cb,
-            max_shard_bytes=max_shard_bytes,
+    wants_v4_streaming = (
+        preset in _V4_PRESETS or hessian_refine
+    ) and not include_quantized
+    if streaming and ((not hessian_refine and not use_auto) or wants_v4_streaming):
+        if not wants_v4_streaming or supports_v4_streaming(src_dir):
+            return quantize_checkpoint_streaming(
+                src_dir,
+                out_dir,
+                preset=preset,
+                hadamard=hadamard,
+                mse_clip=mse_clip,
+                quantize_experts=quantize_experts,
+                hessian_refine=hessian_refine,
+                include_quantized=include_quantized,
+                target_bpw=target_bpw,
+                preserve_mtp=preserve_mtp,
+                is_vlm=is_vlm,
+                progress_cb=progress_cb,
+                max_shard_bytes=max_shard_bytes,
+            )
+        warn_msg = (
+            f"V4 streaming is unsupported for model in {src_dir}; "
+            "falling back to Full-model RAM quantization."
         )
+        logger.warning(warn_msg)
+        if progress_cb is not None:
+            progress_cb("loading", 2.0, warn_msg)
 
     src_path = Path(src_dir)
     src_cfg = json.loads((src_path / "config.json").read_text())
@@ -4166,11 +4298,7 @@ def quantize_checkpoint(
             batches = _load_sym_calibration_batches(tok)
             is_v4 = preset in _V4_PRESETS
             sc_dt = mx.float16 if is_v4 else None
-            tiers = (
-                (2, 3, 14, 6, 8)
-                if (is_v4 and resolved_bpw is not None and resolved_bpw < 3.5)
-                else ((3, 14, 6, 8) if is_v4 else (4, 6, 8))
-            )
+            tiers = _v4_yaqa_tiers(resolved_bpw) if is_v4 else (4, 6, 8)
             if use_auto and resolved_bpw is not None and batches:
                 if progress_cb is not None:
                     progress_cb(

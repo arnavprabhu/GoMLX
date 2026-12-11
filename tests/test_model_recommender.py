@@ -751,6 +751,122 @@ class TestGoMLXSupport:
         assert parsed.nax is expected_nax
 
     @pytest.mark.parametrize(
+        "repo_id, expected_family, expected_label, expected_level, expected_retention, expected_fp16, expected_mtp",
+        [
+            (
+                "arnavprabhu/Qwen3.8-27B-GoMLX-W5N",
+                "Qwen3.8-27B",
+                "W5N",
+                5.0,
+                0.985,
+                False,
+                False,
+            ),
+            (
+                "arnavprabhu/Qwen3.8-27B-GoMLX-W4N",
+                "Qwen3.8-27B",
+                "W4N",
+                4.0,
+                0.97,
+                False,
+                False,
+            ),
+            (
+                "arnavprabhu/Qwen3.8-27B-GoMLX-W3N",
+                "Qwen3.8-27B",
+                "W3N",
+                3.0,
+                0.91,
+                False,
+                False,
+            ),
+            (
+                "arnavprabhu/Qwen3.8-27B-GoMLX-W2N",
+                "Qwen3.8-27B",
+                "W2N",
+                2.0,
+                0.76,
+                False,
+                False,
+            ),
+            (
+                "arnavprabhu/Qwen3.8-27B-GoMLX-W2V8",
+                "Qwen3.8-27B",
+                "W2V8",
+                2.0,
+                0.80,
+                False,
+                False,
+            ),
+            (
+                "arnavprabhu/Qwen3.8-27B-GoMLX-W25V4",
+                "Qwen3.8-27B",
+                "W25V4",
+                2.5,
+                0.87,
+                False,
+                False,
+            ),
+            (
+                "arnavprabhu/Qwen3.8-27B-GoMLX-W3V4",
+                "Qwen3.8-27B",
+                "W3V4",
+                3.0,
+                0.93,
+                False,
+                False,
+            ),
+            (
+                "arnavprabhu/Qwen4-35B-A3B-GoMLX-V4-2BPW-mtp",
+                "Qwen4-35B-A3B",
+                "V4-2BPW",
+                2.5,
+                0.89,
+                False,
+                True,
+            ),
+            (
+                "arnavprabhu/Qwen4-35B-A3B-GoMLX-V4-4BPW-fp16-mtp",
+                "Qwen4-35B-A3B",
+                "V4-4BPW",
+                4.0,
+                0.975,
+                True,
+                True,
+            ),
+            (
+                "arnavprabhu/Qwen3.8-27B-GoMLX-V4-8BPW",
+                "Qwen3.8-27B",
+                "V4-8BPW",
+                8.0,
+                1.00,
+                False,
+                False,
+            ),
+        ],
+    )
+    def test_parse_build_name_v4_and_v46_variants(
+        self,
+        repo_id,
+        expected_family,
+        expected_label,
+        expected_level,
+        expected_retention,
+        expected_fp16,
+        expected_mtp,
+    ):
+        parsed = rec.parse_build_name(repo_id)
+        assert parsed is not None
+        assert parsed.family == expected_family
+        assert parsed.quant_label == expected_label
+        assert parsed.quant_family == "gomlx"
+        assert parsed.level == expected_level
+        assert parsed.retention == expected_retention
+        assert parsed.fp16 is expected_fp16
+        assert parsed.mtp is expected_mtp
+        assert parsed.nax is True
+
+    @pytest.mark.parametrize(
         "chip, expected_bw, expected_nax",
         [
             ("Apple M5", 153, True),

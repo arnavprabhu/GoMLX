@@ -1613,5 +1613,14 @@
   "chat.open_sidebar": "사이드바 열기",
   "navbar.mobile_menu": "탐색 메뉴 전환",
   "settings.model.remove_directory": "디렉토리 제거",
-  "modal.model_settings.remove_kwarg": "매개변수 제거"
+  "modal.model_settings.remove_kwarg": "매개변수 제거",
+  "models.oq.sym_preset.w3v4": "W3V4 — 벡터 3비트 (4개 그룹)",
+  "models.oq.sym_preset.w25v4": "W25V4 — 벡터 2.5비트 (4개 그룹)",
+  "models.oq.sym_preset.w2v8": "W2V8 — 벡터 2비트 (8개 그룹)",
+  "models.oq.sym_group.v4_auto": "V4 자동 예산",
+  "models.oq.sym_group.v4_vq": "V4.6 벡터 양자화",
+  "models.oq.sym_group.v4_nonuniform": "V4 비균일",
+  "models.oq.sym_group.standard": "표준",
+  "models.oq.sym_group.hybrid_moe": "하이브리드 및 MoE",
+  "models.oq.sym_group.auto": "자동 예산"
 }
