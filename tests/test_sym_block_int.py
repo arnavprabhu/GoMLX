@@ -1748,6 +1748,126 @@ def test_foldable_rmsnorm_scaling_preserves_output_and_skips_high_bits():
     assert rel_err < 0.015
 
 
+def test_foldable_rmsnorm_scaling_skips_mixed_switch_linear_and_router():
+    """Norm groups with non-Linear sibling consumers (SwitchLinear or custom Router) are skipped."""
+    from mlx_lm.models.switch_layers import SwitchLinear
+
+    mx.random.seed(17)
+    k_dim = 256
+    scale_vec = mx.where(mx.arange(k_dim) % 16 == 0, 8.0, 0.5).astype(mx.bfloat16)
+    x = mx.random.normal((2, 16, k_dim)).astype(mx.bfloat16) * scale_vec
+
+    class _SwitchMoEBlock(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.post_attention_layernorm = nn.RMSNorm(k_dim)
+            self.mlp = nn.Module()
+            self.mlp.shared_mlp = nn.Module()
+            self.mlp.shared_mlp.gate_proj = nn.Linear(k_dim, 128, bias=False)
+            self.mlp.shared_mlp.up_proj = nn.Linear(k_dim, 128, bias=False)
+            self.mlp.shared_mlp.down_proj = nn.Linear(128, k_dim, bias=False)
+            self.mlp.switch_mlp = nn.Module()
+            self.mlp.switch_mlp.gate_proj = SwitchLinear(k_dim, 128, 4, bias=False)
+
+        def __call__(self, h_in):
+            h = self.post_attention_layernorm(h_in)
+            shared = self.mlp.shared_mlp.down_proj(
+                nn.silu(self.mlp.shared_mlp.gate_proj(h))
+                * self.mlp.shared_mlp.up_proj(h)
+            )
+            idx = mx.zeros(h.shape[:-1], dtype=mx.uint32)
+            routed = self.mlp.switch_mlp.gate_proj(h[..., None, :], idx).squeeze(-2)
+            return h_in + shared + mx.concatenate([routed, routed], axis=-1)
+
+    class _CustomRouter(nn.Module):
+        def __init__(self, width: int):
+            super().__init__()
+            self.weight = mx.random.normal((4, width)) * 0.05
+
+        def __call__(self, h_in):
+            return h_in.astype(mx.float32) @ self.weight.astype(mx.float32).T
+
+    class _RouterMoEBlock(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.post_attention_layernorm = nn.RMSNorm(k_dim)
+            self.mlp = nn.Module()
+            self.mlp.gate = _CustomRouter(k_dim)
+            self.mlp.shared_experts = nn.Module()
+            self.mlp.shared_experts.gate_proj = nn.Linear(k_dim, 128, bias=False)
+            self.mlp.shared_experts.up_proj = nn.Linear(k_dim, 128, bias=False)
+            self.mlp.shared_experts.down_proj = nn.Linear(128, k_dim, bias=False)
+
+        def __call__(self, h_in):
+            h = self.post_attention_layernorm(h_in)
+            score = (
+                mx.sigmoid(self.mlp.gate(h))
+                .mean(axis=-1, keepdims=True)
+                .astype(h.dtype)
+            )
+            shared = self.mlp.shared_experts.down_proj(
+                nn.silu(self.mlp.shared_experts.gate_proj(h))
+                * self.mlp.shared_experts.up_proj(h)
+            )
+            return h_in + shared * score
+
+    class _MismatchedWidthBlock(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.post_attention_layernorm = nn.RMSNorm(k_dim)
+            self.mlp = nn.Module()
+            self.mlp.gate_proj = nn.Linear(k_dim, 128, bias=False)
+            self.mlp.up_proj = nn.Linear(k_dim, 128, bias=False)
+            self.mlp.extra_proj = nn.Linear(128, k_dim, bias=False)
+            self.mlp.down_proj = nn.Linear(128, k_dim, bias=False)
+
+        def __call__(self, h_in):
+            h = self.post_attention_layernorm(h_in)
+            mid = nn.silu(self.mlp.gate_proj(h)) * self.mlp.up_proj(h)
+            return h_in + self.mlp.down_proj(mid) + self.mlp.extra_proj(mid)
+
+    cases = [
+        (
+            _SwitchMoEBlock(),
+            {
+                "mlp.shared_mlp.gate_proj": 4,
+                "mlp.shared_mlp.up_proj": 4,
+                "mlp.shared_mlp.down_proj": 4,
+            },
+        ),
+        (
+            _RouterMoEBlock(),
+            {
+                "mlp.shared_experts.gate_proj": 4,
+                "mlp.shared_experts.up_proj": 4,
+                "mlp.shared_experts.down_proj": 4,
+            },
+        ),
+        (
+            _MismatchedWidthBlock(),
+            {
+                "mlp.gate_proj": 4,
+                "mlp.up_proj": 4,
+                "mlp.down_proj": 4,
+            },
+        ),
+    ]
+    for blk, bits_map in cases:
+        norm_before = mx.array(blk.post_attention_layernorm.weight)
+        y_before = blk(x)
+        mx.eval(norm_before, y_before)
+        folded = sbi._apply_foldable_rmsnorm_scaling(
+            blk, [x], (), {}, bits_map, hadamard=True, max_bits=4
+        )
+        y_after = blk(x)
+        mx.eval(blk.post_attention_layernorm.weight, y_after)
+        assert folded == 0
+        assert bool(
+            mx.array_equal(blk.post_attention_layernorm.weight, norm_before).item()
+        )
+        assert bool(mx.array_equal(y_after, y_before).item())
+
+
 @requires_sym_kernels
 def test_yaqa_fisher_knapsack_and_quantize_model_gptaq_end_to_end():
     """YAQA Fisher knapsack + 4-stage quantize_model_gptaq convert a mini decoder cleanly."""

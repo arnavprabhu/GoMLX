@@ -732,19 +732,29 @@ def test_inv_q23_full_h_scale_refit_and_knapsack_budget_invariants():
 
 def test_inv_q24_direct_gptaq_foldable_norm_and_multistep_knapsack():
     """INV-Q24: Direct-gradient GPTAQ monotonicity, foldable RMSNorm equivalence, and multi-step knapsack."""
-    # (a) Direct-gradient asymmetric GPTAQ CD step monotonicity:
-    # For f(D) = Tr(D H D^T) - 2 Tr(D R^T) with gradient r = D H - R,
-    # a single coordinate update D_j -> D_j + delta changes f by delta * (H_jj * delta + 2 * r_j).
-    # Accepting iff d_obj < 0 strictly lowers f(D) without inverting H.
-    d0, delta, h_jj, rhs_j = z3.Reals("d0 delta h_jj rhs_j")
-    f_before = h_jj * d0 * d0 - 2 * rhs_j * d0
-    r_j = h_jj * d0 - rhs_j
-    f_after = h_jj * (d0 + delta) * (d0 + delta) - 2 * rhs_j * (d0 + delta)
-    d_obj = delta * (h_jj * delta + 2 * r_j)
-    d_obj_bad = delta * (h_jj * delta + r_j)
+    # (a) Direct-gradient asymmetric GPTAQ CD step monotonicity (2D coupled Hessian):
+    # For f(D) = Tr(D H D^T) - 2 Tr(D R^T) with symmetric positive-definite 2x2 H
+    # and gradient g_0 = (D H - R)_0 = h_11 * d0 + h_12 * d1 - rhs_0,
+    # updating d0 -> d0 + delta changes f by delta * (h_11 * delta + 2 * g_0).
+    d0, d1, delta = z3.Reals("d0_q24 d1_q24 delta_q24")
+    h_11, h_12, h_22 = z3.Reals("h_11_q24 h_12_q24 h_22_q24")
+    rhs_0, rhs_1 = z3.Reals("rhs_0_q24 rhs_1_q24")
+
+    def asym_quad(a, b):
+        return (h_11 * a * a + 2 * h_12 * a * b + h_22 * b * b) - 2 * (
+            rhs_0 * a + rhs_1 * b
+        )
+
+    f_before = asym_quad(d0, d1)
+    f_after = asym_quad(d0 + delta, d1)
+    g_0 = h_11 * d0 + h_12 * d1 - rhs_0
+    g_0_bad = h_11 * d0 - rhs_0
+    d_obj = delta * (h_11 * delta + 2 * g_0)
+    d_obj_bad = delta * (h_11 * delta + 2 * g_0_bad)
+    spd_premises_q24 = [h_11 > 0, h_22 > 0, h_11 * h_22 - h_12 * h_12 > 0]
     assert_proven_invariant(
         name="INV-Q24-direct-gptaq-mono",
-        premises=[h_jj > 0],
+        premises=spd_premises_q24,
         violation=z3.Or(
             f_after - f_before != d_obj,
             z3.And(d_obj < 0, f_after >= f_before),
@@ -755,17 +765,22 @@ def test_inv_q24_direct_gptaq_foldable_norm_and_multistep_knapsack():
         ),
     )
 
-    # (b) Foldable RMSNorm diagonal scaling exactness:
-    # For any s in [0.25, 4.0], (W * s) * ((gamma / s) * x_hat) == W * (gamma * x_hat).
-    w, gamma, x_hat, scale = z3.Reals("w gamma x_hat scale")
-    lhs = (w * scale) * ((gamma / scale) * x_hat)
-    lhs_bad = (w * scale) * ((gamma * scale) * x_hat)
-    rhs = w * (gamma * x_hat)
+    # (b) Foldable RMSNorm diagonal scaling exactness across sibling consumers:
+    # Both consumers reading the same RMSNorm output must scale by s in [0.25, 4.0].
+    w_lin, w_sib, gamma, x_hat, scale = z3.Reals("w_lin w_sib gamma x_hat scale")
+    y_norm = gamma * x_hat
+    y_norm_scaled = (gamma / scale) * x_hat
+    out1_ref = w_lin * y_norm
+    out2_ref = w_sib * y_norm
+    out1_folded = (w_lin * scale) * y_norm_scaled
+    out2_folded = (w_sib * scale) * y_norm_scaled
+    out2_unscaled = w_sib * y_norm_scaled
     assert_proven_invariant(
         name="INV-Q24-foldable-norm-equiv",
         premises=[scale >= z3.Q(1, 4), scale <= 4],
-        violation=lhs != rhs,
-        mutated_violation=lhs_bad != rhs,
+        violation=z3.Or(out1_folded != out1_ref, out2_folded != out2_ref),
+        mutated_premises=[scale >= z3.Q(1, 4), scale <= 4, scale != 1],
+        mutated_violation=z3.Or(out1_folded != out1_ref, out2_unscaled != out2_ref),
     )
 
     # (c) Multi-step rate-distortion knapsack (4->6, 6->8, and direct 4->8) budget conservation:
