@@ -5,8 +5,8 @@
 # legacy Python/PyObjC `oMLX.app` until the Swift app becomes the primary
 # release channel.
 # Pipeline:
-#   1. xcodebuild with `-resolvePackageDependencies` so SPM deps pick up
-#      any new minor/patch within the pin range each build
+#   1. xcodebuild using the tracked Package.resolved lockfile (pass
+#      `--refresh-spm` to intentionally re-resolve and update it)
 #   2. (auto) rebuild the venvstacks export if sources have drifted
 #   3. stage the Swift `.app` and copy the venvstacks-produced Python
 #      layers into Contents/Resources/Python/ verbatim
@@ -43,6 +43,8 @@
 #   apps/omlx-mac/Scripts/build.sh --rebuild-donor    # force venvstacks rebuild
 #   apps/omlx-mac/Scripts/build.sh --no-rebuild-donor # never rebuild; use
 #                                                       existing donor even if stale
+#   apps/omlx-mac/Scripts/build.sh --refresh-spm      # refresh Package.resolved
+#                                                       within pbxproj version ranges
 #
 # Env overrides:
 #   OMLX_DONOR_APP=/path/to/oMLX.app    # explicit donor (bypasses venvstacks)
@@ -85,11 +87,13 @@ if [ $# -gt 0 ]; then
 fi
 
 BARE=0
+REFRESH_SPM=0
 WITH_CUSTOM_KERNEL="${OMLX_WITH_CUSTOM_KERNEL:-0}"
 REBUILD_DONOR=auto    # auto | force | never
 for arg in "$@"; do
     case "$arg" in
         --bare) BARE=1 ;;
+        --refresh-spm) REFRESH_SPM=1 ;;
         --with-custom-kernel) WITH_CUSTOM_KERNEL=1 ;;
         --rebuild-donor) REBUILD_DONOR=force ;;
         --no-rebuild-donor) REBUILD_DONOR=never ;;
@@ -127,6 +131,8 @@ OMLX_DONOR_APP_SET="${OMLX_DONOR_APP+1}"
 OMLX_DONOR_APP="${OMLX_DONOR_APP:-/Applications/oMLX.app}"
 OUTPUT_DIR="${OMLX_NEXT_OUT:-$PROJECT_DIR/build/Stage}"
 BUILD_DIR="$PROJECT_DIR/build"
+SPM_PACKAGES_DIR="$BUILD_DIR/SourcePackages"
+PACKAGE_RESOLVED="$PROJECT_DIR/oMLX.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"
 
 LIGHT_BLUE="\033[1;34m"
 GREEN="\033[1;32m"
@@ -520,12 +526,27 @@ log "Bundle version: $APP_VERSION (build $BUILD_NUMBER) — from omlx/_version.p
 log "Building oMLX ($CONFIG)…"
 mkdir -p "$BUILD_DIR"
 
-log "Resolving Swift package dependencies…"
-xcodebuild -resolvePackageDependencies \
-    -project "$PROJECT_DIR/oMLX.xcodeproj" \
-    -scheme oMLX \
-    >"$BUILD_DIR/spm-resolve.log" 2>&1 \
-        || warn "SPM resolve emitted warnings; continuing with existing Package.resolved (see $BUILD_DIR/spm-resolve.log)."
+if [ "$REFRESH_SPM" -eq 1 ]; then
+    log "Refreshing Swift package dependencies (--refresh-spm)…"
+    PACKAGE_RESOLVED_BAK=""
+    if [ -f "$PACKAGE_RESOLVED" ]; then
+        PACKAGE_RESOLVED_BAK="$BUILD_DIR/Package.resolved.bak"
+        cp "$PACKAGE_RESOLVED" "$PACKAGE_RESOLVED_BAK"
+        rm -f "$PACKAGE_RESOLVED"
+    fi
+    if ! xcodebuild -resolvePackageDependencies \
+        -project "$PROJECT_DIR/oMLX.xcodeproj" \
+        -scheme oMLX \
+        -clonedSourcePackagesDirPath "$SPM_PACKAGES_DIR" \
+        >"$BUILD_DIR/spm-resolve.log" 2>&1; then
+        if [ -n "$PACKAGE_RESOLVED_BAK" ] && [ -f "$PACKAGE_RESOLVED_BAK" ]; then
+            mv "$PACKAGE_RESOLVED_BAK" "$PACKAGE_RESOLVED"
+        fi
+        tail -40 "$BUILD_DIR/spm-resolve.log" >&2
+        die "SPM package resolution failed; full log: $BUILD_DIR/spm-resolve.log"
+    fi
+    rm -f "$PACKAGE_RESOLVED_BAK"
+fi
 
 xcodebuild \
     -project "$PROJECT_DIR/oMLX.xcodeproj" \
@@ -533,6 +554,8 @@ xcodebuild \
     -configuration "$CONFIG" \
     -destination 'platform=macOS' \
     -derivedDataPath "$BUILD_DIR" \
+    -clonedSourcePackagesDirPath "$SPM_PACKAGES_DIR" \
+    -onlyUsePackageVersionsFromResolvedFile \
     CODE_SIGN_IDENTITY="-" \
     CODE_SIGNING_REQUIRED=NO \
     CODE_SIGNING_ALLOWED=NO \

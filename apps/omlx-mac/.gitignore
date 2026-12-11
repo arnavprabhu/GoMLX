@@ -9,4 +9,3 @@ xcuserdata/
 # Swift Package Manager artifacts
 .swiftpm/
 .build/
-Package.resolved
