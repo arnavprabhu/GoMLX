@@ -3834,8 +3834,11 @@ class VLMBatchedEngine(_BatchedEngineBase):
         # reasoning_effort).  This mirrors the text-only _apply_chat_template().
         if tools:
             template_kwargs["tools"] = tools
-        if chat_template_kwargs:
-            template_kwargs.update(chat_template_kwargs)
+        from ..model_settings import sanitize_chat_template_kwargs
+
+        safe_ct_kwargs = sanitize_chat_template_kwargs(chat_template_kwargs)
+        if safe_ct_kwargs:
+            template_kwargs.update(safe_ct_kwargs)
         _apply_template_thinking_mode(model_type, template_kwargs)
 
         template_target = self._chat_template_target(model_type)
@@ -3851,8 +3854,8 @@ class VLMBatchedEngine(_BatchedEngineBase):
                 )
             except TypeError:
                 # Fallback: template doesn't support some kwargs
-                if chat_template_kwargs:
-                    for key in chat_template_kwargs:
+                if safe_ct_kwargs:
+                    for key in safe_ct_kwargs:
                         template_kwargs.pop(key, None)
                 template_kwargs.pop("enable_thinking", None)
                 prompt = template_target.apply_chat_template(
@@ -4024,8 +4027,8 @@ class VLMBatchedEngine(_BatchedEngineBase):
                     prefix_template_kwargs["enable_thinking"] = self._enable_thinking
                 if tools:
                     prefix_template_kwargs["tools"] = tools
-                if chat_template_kwargs:
-                    prefix_template_kwargs.update(chat_template_kwargs)
+                if safe_ct_kwargs:
+                    prefix_template_kwargs.update(safe_ct_kwargs)
                 _apply_template_thinking_mode(model_type, prefix_template_kwargs)
 
                 images_consumed = 0
@@ -4046,8 +4049,8 @@ class VLMBatchedEngine(_BatchedEngineBase):
                             )
                         except TypeError:
                             local_kwargs = dict(prefix_template_kwargs)
-                            if chat_template_kwargs:
-                                for key in chat_template_kwargs:
+                            if safe_ct_kwargs:
+                                for key in safe_ct_kwargs:
                                     local_kwargs.pop(key, None)
                             local_kwargs.pop("enable_thinking", None)
                             prefix_prompt = template_target.apply_chat_template(
@@ -5226,8 +5229,11 @@ class VLMBatchedEngine(_BatchedEngineBase):
             template_kwargs["enable_thinking"] = self._enable_thinking
         if tools:
             template_kwargs["tools"] = tools
-        if chat_template_kwargs:
-            template_kwargs.update(chat_template_kwargs)
+        from ..model_settings import sanitize_chat_template_kwargs
+
+        safe_ct_kwargs = sanitize_chat_template_kwargs(chat_template_kwargs)
+        if safe_ct_kwargs:
+            template_kwargs.update(safe_ct_kwargs)
         _apply_template_thinking_mode(model_type, template_kwargs)
 
         template_target = self._chat_template_target(model_type)
@@ -5236,8 +5242,8 @@ class VLMBatchedEngine(_BatchedEngineBase):
                 formatted_messages, **template_kwargs
             )
         except TypeError:
-            if chat_template_kwargs:
-                for key in chat_template_kwargs:
+            if safe_ct_kwargs:
+                for key in safe_ct_kwargs:
                     template_kwargs.pop(key, None)
             template_kwargs.pop("tools", None)
             template_kwargs.pop("enable_thinking", None)
@@ -5253,8 +5259,8 @@ class VLMBatchedEngine(_BatchedEngineBase):
                     formatted_messages, **template_kwargs
                 )
             except TypeError:
-                if chat_template_kwargs:
-                    for key in chat_template_kwargs:
+                if safe_ct_kwargs:
+                    for key in safe_ct_kwargs:
                         template_kwargs.pop(key, None)
                 template_kwargs.pop("tools", None)
                 template_kwargs.pop("enable_thinking", None)

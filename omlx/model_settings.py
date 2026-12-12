@@ -2135,6 +2135,57 @@ class ModelSettingsManager:
             raise
 
 
+RESERVED_CHAT_TEMPLATE_KWARGS: frozenset[str] = frozenset(
+    {
+        "chat_template",
+        "conversation",
+        "tokenize",
+        "return_tensors",
+        "return_dict",
+        "return_assistant_tokens_mask",
+        "tools",
+        "documents",
+        "add_generation_prompt",
+        "continue_final_message",
+        "padding",
+        "truncation",
+        "max_length",
+        "tokenizer_kwargs",
+    }
+)
+
+
+def validate_chat_template_kwargs(
+    value: "dict[str, Any] | None",
+) -> "dict[str, Any] | None":
+    """Reject caller-supplied chat_template_kwargs containing reserved keys."""
+    if not value:
+        return value
+    reserved = sorted(k for k in value if k in RESERVED_CHAT_TEMPLATE_KWARGS)
+    if reserved:
+        keys = ", ".join(repr(k) for k in reserved)
+        raise ValueError(
+            f"Reserved chat_template_kwargs key(s) are not allowed: {keys}."
+        )
+    return value
+
+
+def sanitize_chat_template_kwargs(
+    kwargs: "dict[str, Any] | None",
+    *,
+    allow: "frozenset[str]" = frozenset(),
+) -> "dict[str, Any]":
+    """Return a copy of kwargs with reserved apply_chat_template keys removed."""
+    if not kwargs:
+        return {}
+    blocked = (
+        RESERVED_CHAT_TEMPLATE_KWARGS - allow
+        if allow
+        else RESERVED_CHAT_TEMPLATE_KWARGS
+    )
+    return {k: v for k, v in kwargs.items() if k not in blocked}
+
+
 def forced_ct_keys(settings: "ModelSettings | None") -> set[str]:
     """Chat-template keys a request is not allowed to override."""
     if settings is None:
@@ -2149,16 +2200,17 @@ def merge_chat_template_request_kwargs(
     """Merge model/profile defaults with per-request chat-template kwargs.
 
     Precedence, lowest to highest:
-      1. ``settings.chat_template_kwargs``
+      1. ``settings.chat_template_kwargs`` (excluding reserved keys)
       2. the dedicated ``enable_thinking`` / ``preserve_thinking`` toggles
-      3. per-request kwargs, except keys listed in ``forced_ct_kwargs``
+      3. per-request kwargs, except keys listed in ``forced_ct_kwargs`` or
+         ``RESERVED_CHAT_TEMPLATE_KWARGS``
     """
     merged: dict[str, Any] = {}
     forced_keys = forced_ct_keys(settings)
 
     if settings is not None:
         if settings.chat_template_kwargs:
-            merged.update(settings.chat_template_kwargs)
+            merged.update(sanitize_chat_template_kwargs(settings.chat_template_kwargs))
         # Dedicated toggles take precedence over chat_template_kwargs.
         if settings.enable_thinking is not None:
             merged["enable_thinking"] = settings.enable_thinking
@@ -2167,7 +2219,7 @@ def merge_chat_template_request_kwargs(
             merged["preserve_thinking"] = settings.preserve_thinking
 
     if request_ct_kwargs:
-        for key, value in request_ct_kwargs.items():
+        for key, value in sanitize_chat_template_kwargs(request_ct_kwargs).items():
             if key not in forced_keys:
                 merged[key] = value
 
