@@ -295,7 +295,7 @@ def _attention_constant(value: float | int, dtype: mx.Dtype) -> mx.array:
 def block_attention_eligible(queries: mx.array, mask: mx.array) -> bool:
     """One row of block queries with a per-position mask over ring and block keys."""
     dim = queries.shape[-1]
-    return (
+    return bool(
         queries.shape[0] == 1
         and dim % 32 == 0
         and dim <= 32 * _ATTENTION_STRIPES
