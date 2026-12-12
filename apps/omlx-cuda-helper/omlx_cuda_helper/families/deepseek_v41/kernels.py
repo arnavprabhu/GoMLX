@@ -15,7 +15,7 @@ from functools import cache
 import mlx.core as mx
 import numpy as np
 
-from .._kernel_base import cuda_available, rel_l2_error, third_party_text
+from .._kernel_base import cached_kernel, cuda_available, rel_l2_error, third_party_text
 from . import ops, quant
 
 logger = logging.getLogger(__name__)
@@ -871,9 +871,13 @@ def available() -> bool:
     return cuda_available()
 
 
-@cache
+_KERNELS: dict[tuple[object, ...], object] = {}
+
+
 def _kernel(name: str, source: str, inputs: tuple[str, ...], outputs: tuple[str, ...]):
-    return mx.fast.cuda_kernel(
+    return cached_kernel(
+        _KERNELS,
+        ("kernel", name, inputs, outputs),
         name="deepseek_v41_" + name,
         input_names=list(inputs),
         output_names=list(outputs),
@@ -882,7 +886,6 @@ def _kernel(name: str, source: str, inputs: tuple[str, ...], outputs: tuple[str,
     )
 
 
-@cache
 def _tile_kernel(
     name: str,
     body: str,
@@ -890,7 +893,9 @@ def _tile_kernel(
     outputs: tuple[str, ...],
     shared: int = _TILE_SHARED,
 ):
-    return mx.fast.cuda_kernel(
+    return cached_kernel(
+        _KERNELS,
+        ("tile", name, body, inputs, outputs, shared),
         name="deepseek_v41_" + name,
         input_names=list(inputs),
         output_names=list(outputs),
@@ -1377,9 +1382,10 @@ def _attention_tc_shared(width: int) -> int:
     return 64 * width * 2 + 3 * 64 * 64 * 2 + 64 * 64 * 2 + 4 * 64 * 4
 
 
-@cache
 def _attention_tc_kernel(width: int):
-    return mx.fast.cuda_kernel(
+    return cached_kernel(
+        _KERNELS,
+        ("attention_tc", width),
         name="deepseek_v41_attention_tc",
         input_names=["q", "table", "ids", "sink", "scale", "meta"],
         output_names=["o"],

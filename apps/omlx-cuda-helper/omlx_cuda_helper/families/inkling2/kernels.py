@@ -10,12 +10,11 @@ expert GEMMs the MiniMax family already ships. A kernel is used only after
 
 from __future__ import annotations
 
-import functools
 import logging
 
 import mlx.core as mx
 
-from .._kernel_base import cuda_available, rel_l2_error
+from .._kernel_base import cached_kernel, cuda_available, rel_l2_error
 from ..deepseek_v41 import kernels as deepseek
 from ..minimax_m3_vl import kernels as minimax
 from . import layers
@@ -30,6 +29,7 @@ _FORMATS = ("nvfp4", "mxfp8")
 # writes for Inkling 2 experts below 4 bits, and requantized MXFP8 layers.
 _AFFINE_BITS = (2, 3, 4, 8)
 _on: set[str] = set()
+_KERNELS: dict[object, object] = {}
 
 
 def available() -> bool:
@@ -234,9 +234,10 @@ for (int n = 0; n < D / 8; ++n) {
 """
 
 
-@functools.cache
 def _attention_kernel():
-    return mx.fast.cuda_kernel(
+    return cached_kernel(
+        _KERNELS,
+        "attention",
         name="omlx_inkling2_attention",
         input_names=["q", "k", "v", "rel", "sink", "dims", "scale"],
         output_names=["out"],
@@ -345,11 +346,12 @@ for (int c = tid; c < H; c += TG) {
 """
 
 
-@functools.cache
 def _mix_kernel(sources: int, queries: int):
     names = [f"b{i}" for i in range(sources - 1)] + ["p"]
     loads = " ".join(f"s[{i}] = {n}[base + c];" for i, n in enumerate(names))
-    return mx.fast.cuda_kernel(
+    return cached_kernel(
+        _KERNELS,
+        ("mix", sources, queries),
         name=f"omlx_inkling2_mix_{sources}_{queries}",
         input_names=[*names, "query", "scale"],
         output_names=["out"],
@@ -428,9 +430,10 @@ if (lane == 0) {
 """
 
 
-@functools.cache
 def _route_kernel():
-    return mx.fast.cuda_kernel(
+    return cached_kernel(
+        _KERNELS,
+        "route",
         name="omlx_inkling2_route",
         input_names=["logits", "bias", "route_scale", "rows"],
         output_names=["inds", "weights"],
@@ -493,9 +496,10 @@ for (int r = 0; r < ROWS; ++r)
 _ROUTER_ROWS = 4
 
 
-@functools.cache
 def _router_kernel(shared: int):
-    return mx.fast.cuda_kernel(
+    return cached_kernel(
+        _KERNELS,
+        ("router", shared),
         name="omlx_inkling2_router",
         input_names=["x", "w", "runs"],
         output_names=["out"],
@@ -549,9 +553,10 @@ act[id] = __float2bfloat16_rn(out);
 """
 
 
-@functools.cache
 def _activation_kernel():
-    return mx.fast.cuda_kernel(
+    return cached_kernel(
+        _KERNELS,
+        "activation",
         name="omlx_inkling2_activation",
         input_names=["y", "experts", "post", "caps"],
         output_names=["act"],
@@ -612,23 +617,22 @@ for (int j = 1; j < TAPS; ++j) acc = __fadd_rn(acc, __fmul_rn(ink_f(w[(size_t)c 
 const float rounded = ink_round(acc, w[0]);
 ink_put(__fmul_rn(__fadd_rn(rounded, xp(t + TAPS - 1)), scale[0]), y + id);
 """
-_CONV_KERNELS: dict = {}
 
 
 def static_conv(x, w, state, scale: float):
     """(``layers.static_conv`` output, the next state [1, K - 1, C])."""
     key = (x.dtype, w.dtype)
-    kernel = _CONV_KERNELS.get(key)
-    if kernel is None:
-        # A kernel object compiles for the dtypes of its first call only.
-        names = "_".join(str(d).rsplit(".", 1)[-1] for d in key)
-        kernel = _CONV_KERNELS[key] = mx.fast.cuda_kernel(
-            name=f"omlx_inkling2_conv_{names}",
-            input_names=["x", "w", "state", "scale"],
-            output_names=["y", "window"],
-            source=_CONV,
-            header=_CONV_HEADER,
-        )
+    # A kernel object compiles for the dtypes of its first call only.
+    names = "_".join(str(d).rsplit(".", 1)[-1] for d in key)
+    kernel = cached_kernel(
+        _KERNELS,
+        ("conv", *key),
+        name=f"omlx_inkling2_conv_{names}",
+        input_names=["x", "w", "state", "scale"],
+        output_names=["y", "window"],
+        source=_CONV,
+        header=_CONV_HEADER,
+    )
     _, length, channels = x.shape
     taps = w.shape[-1]
     count = (length + taps - 1) * channels

@@ -9,11 +9,9 @@ float32 results in the order of oMLX's Metal backend.
 
 from __future__ import annotations
 
-import functools
-
 import mlx.core as mx
 
-from .._kernel_base import cuda_available, third_party_text
+from .._kernel_base import cached_kernel, cuda_available, third_party_text
 from . import Config
 
 # Dynamic shared memory of an expert tile: two A stages, one B tile, the table.
@@ -32,11 +30,15 @@ def _source(project: str, name: str) -> str:
     return third_party_text(project, "minimax_m3_vl", name)
 
 
-@functools.cache
+_KERNELS: dict[object, object] = {}
+
+
 def _sparse_kernel(
     name: str, inputs: tuple[str, ...], outputs: tuple[str, ...], shared: int = 0
 ):
-    return mx.fast.cuda_kernel(
+    return cached_kernel(
+        _KERNELS,
+        ("sparse", name, inputs, outputs, shared),
         name=f"omlx_minimax_{name}",
         input_names=list(inputs),
         output_names=list(outputs),
@@ -46,9 +48,10 @@ def _sparse_kernel(
     )
 
 
-@functools.cache
 def _expert_kernel(name: str, inputs: tuple[str, ...], output: str, shared: int):
-    return mx.fast.cuda_kernel(
+    return cached_kernel(
+        _KERNELS,
+        ("expert", name, inputs, output, shared),
         name=f"omlx_minimax_{name}",
         input_names=list(inputs),
         output_names=[output],
@@ -188,9 +191,10 @@ for (int d = 2 * half + i; d < dim; d += half) mm3_store(to + d, in[d]);
 """
 
 
-@functools.cache
 def _router_kernel(shared: int):
-    return mx.fast.cuda_kernel(
+    return cached_kernel(
+        _KERNELS,
+        ("router", shared),
         name="omlx_minimax_router",
         input_names=["x", "w", "runs"],
         output_names=["out"],
@@ -199,9 +203,10 @@ def _router_kernel(shared: int):
     )
 
 
-@functools.cache
 def _rope_kernel():
-    return mx.fast.cuda_kernel(
+    return cached_kernel(
+        _KERNELS,
+        "rope",
         name="omlx_minimax_rope",
         input_names=["x", "cs", "sn"],
         output_names=["out"],
