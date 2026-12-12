@@ -983,14 +983,20 @@ def test_tts_cfg_scale_validation_and_build_generate_kwargs_gating(
 @settings(max_examples=40)
 @given(
     conf=st.lists(
-        st.floats(min_value=0.01, max_value=0.999, allow_nan=False, allow_infinity=False),
+        st.floats(
+            min_value=0.01, max_value=0.999, allow_nan=False, allow_infinity=False
+        ),
         min_size=7,
         max_size=7,
     ),
-    row_ms=st.floats(min_value=0.2, max_value=10.0, allow_nan=False, allow_infinity=False),
+    row_ms=st.floats(
+        min_value=0.2, max_value=10.0, allow_nan=False, allow_infinity=False
+    ),
     greedy=st.booleans(),
     tail_override=st.lists(
-        st.floats(min_value=0.01, max_value=0.999, allow_nan=False, allow_infinity=False),
+        st.floats(
+            min_value=0.01, max_value=0.999, allow_nan=False, allow_infinity=False
+        ),
         min_size=7,
         max_size=7,
     ),

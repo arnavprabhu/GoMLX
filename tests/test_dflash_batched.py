@@ -1138,9 +1138,7 @@ def test_wide_block_is_drafted_only_with_the_default_block_size():
     assert not dd.reports_confidence(model)
 
     drafter = _tiny_drafter()
-    gen_batch = SimpleNamespace(
-        samplers=[None], fallback_sampler=None, prompt_cache=[]
-    )
+    gen_batch = SimpleNamespace(samplers=[None], fallback_sampler=None, prompt_cache=[])
     assert drafter.fixed_block == drafter.block_size == BLOCK
     assert drafter.depth_sizer(gen_batch, drafter.depth) is None
 
@@ -1194,11 +1192,15 @@ def test_block_attention_kernel_matches_the_stock_op(ring, block):
 
     queries = draw(1, heads, block, dim)
     ring_keys, ring_values = draw(1, kv_heads, ring, dim), draw(1, kv_heads, ring, dim)
-    block_keys, block_values = draw(1, kv_heads, block, dim), draw(1, kv_heads, block, dim)
+    block_keys, block_values = draw(1, kv_heads, block, dim), draw(
+        1, kv_heads, block, dim
+    )
     slots = mx.arange(ring)
     history = mx.broadcast_to(((slots >= 9) & (slots < ring - 13))[None], (block, ring))
     steps = mx.arange(block)
-    mask = mx.concatenate([history, steps[None, :] <= steps[:, None]], axis=1)[None, None]
+    mask = mx.concatenate([history, steps[None, :] <= steps[:, None]], axis=1)[
+        None, None
+    ]
     assert kernels.block_attention_eligible(queries, mask)
     got = kernels.block_attention(
         queries, ring_keys, ring_values, block_keys, block_values, mask[0, 0], dim**-0.5
@@ -1225,17 +1227,29 @@ def test_faster_on_this_gpu_gates_deterministically_by_arch_and_shape(monkeypatc
     monkeypatch.setattr(mx.metal, "is_available", lambda: True)
     monkeypatch.setattr(kernels, "gpu_arch_generation", lambda: 17)
     monkeypatch.setattr(kernels, "gpu_arch_class", lambda: "d")
-    assert kernels.faster_on_this_gpu(("block_attention", 8, 1), fail_build, fail_build) is True
-    assert kernels.faster_on_this_gpu(("block_attention", 4, 1), fail_build, fail_build) is False
+    assert (
+        kernels.faster_on_this_gpu(("block_attention", 8, 1), fail_build, fail_build)
+        is True
+    )
+    assert (
+        kernels.faster_on_this_gpu(("block_attention", 4, 1), fail_build, fail_build)
+        is False
+    )
 
     monkeypatch.setattr(kernels, "_FASTER", {})
     monkeypatch.setattr(kernels, "gpu_arch_generation", lambda: 13)
     monkeypatch.setattr(kernels, "gpu_arch_class", lambda: "g")
-    assert kernels.faster_on_this_gpu(("block_attention", 8, 1), fail_build, fail_build) is False
+    assert (
+        kernels.faster_on_this_gpu(("block_attention", 8, 1), fail_build, fail_build)
+        is False
+    )
 
     monkeypatch.setattr(kernels, "_FASTER", {})
     monkeypatch.setattr(mx.metal, "is_available", lambda: False)
-    assert kernels.faster_on_this_gpu(("block_attention", 8, 1), fail_build, fail_build) is False
+    assert (
+        kernels.faster_on_this_gpu(("block_attention", 8, 1), fail_build, fail_build)
+        is False
+    )
     assert calls == []
 
 

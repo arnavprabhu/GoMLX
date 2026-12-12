@@ -2047,9 +2047,7 @@ def test_inv_dflash_02_live_row_guard_and_gdn_state_final_soundness():
     settled = z3.If(active, live_count, -1)
 
     def build_violation(check_settled: bool):
-        use_shortcut = (
-            z3.And(active, keep == settled) if check_settled else active
-        )
+        use_shortcut = z3.And(active, keep == settled) if check_settled else active
         returned_steps = z3.If(
             keep == 0,
             0,

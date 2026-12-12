@@ -96,10 +96,7 @@ class DepthStats:
     def context_range(cls, context: int) -> int:
         """Index of ``context``'s range; each range is 4x wider."""
         index = 0
-        while (
-            index < cls.CONTEXT_RANGES - 1
-            and context >= cls.CONTEXT_STEP * 4**index
-        ):
+        while index < cls.CONTEXT_RANGES - 1 and context >= cls.CONTEXT_STEP * 4**index:
             index += 1
         return index
 

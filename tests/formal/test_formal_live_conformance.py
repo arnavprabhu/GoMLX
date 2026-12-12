@@ -2504,9 +2504,22 @@ def test_live_inv_dflash_02_live_row_guard_and_gdn_state_final_soundness():
     try:
         assert live_rows.settled() == live_val
         got = prework_mod._qwen4_state_after(
-            proj, conv_start, zero, zero, zero, zero,
-            state_start, state_final, zero, zero,
-            1, 2, 4, 4, True, keep_val,
+            proj,
+            conv_start,
+            zero,
+            zero,
+            zero,
+            zero,
+            state_start,
+            state_final,
+            zero,
+            zero,
+            1,
+            2,
+            4,
+            4,
+            True,
+            keep_val,
         )
         assert got is state_final
     finally:

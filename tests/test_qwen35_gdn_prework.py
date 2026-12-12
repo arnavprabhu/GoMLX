@@ -19,7 +19,6 @@ from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantFor
 from mlx_vlm.speculative.cache_state import start_speculative_cache
 from mlx_vlm.speculative.ops import linear as linear_ops
 
-
 from omlx.patches import live_rows
 from omlx.patches import qwen35_gdn_prework as prework_mod
 from omlx.utils.hardware import get_apple_gpu_generation
@@ -2113,9 +2112,22 @@ def test_qwen4_state_after_uses_state_final_when_live_matches_settled():
     live_rows.settle(5)
     try:
         got = prework_mod._qwen4_state_after(
-            proj, conv_start, zero, zero, zero, zero,
-            state_start, state_final, zero, zero,
-            1, 2, 4, 4, True, 5,
+            proj,
+            conv_start,
+            zero,
+            zero,
+            zero,
+            zero,
+            state_start,
+            state_final,
+            zero,
+            zero,
+            1,
+            2,
+            4,
+            4,
+            True,
+            5,
         )
     finally:
         live_rows.settle(None)

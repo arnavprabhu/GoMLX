@@ -176,6 +176,8 @@ _SELECT_SOURCE = """
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 """
+
+
 def select_kernel():
     return get_or_compile_kernel(
         _KERNELS,
@@ -359,7 +361,9 @@ _FASTER: dict[object, bool] = {}
 _WIDE_GPU_CLASSES = frozenset({"c", "d", "s", "p"})
 
 
-def faster_on_this_gpu(key: object, candidate: object = None, stock: object = None) -> bool:
+def faster_on_this_gpu(
+    key: object, candidate: object = None, stock: object = None
+) -> bool:
     """Deterministic shape and Apple GPU architecture gate for ``block_attention``.
 
     Uses ``gpu_arch_generation()`` and ``gpu_arch_class()`` from ``_shared_metal``
@@ -374,7 +378,9 @@ def faster_on_this_gpu(key: object, candidate: object = None, stock: object = No
             arch_class = gpu_arch_class()
             if gen is None or gen < 14:
                 verdict = False
-            elif isinstance(key, tuple) and len(key) >= 3 and key[0] == "block_attention":
+            elif (
+                isinstance(key, tuple) and len(key) >= 3 and key[0] == "block_attention"
+            ):
                 block = int(key[1])
                 ring_bucket = int(key[2])
                 verdict = block >= 5 and (

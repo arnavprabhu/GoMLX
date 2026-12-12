@@ -480,7 +480,9 @@ def _build_qwen4_step_source(mode: str, *, live: bool = False) -> str:
             if is_state_after
             else f"    threadgroup T tq[{step_sz} * DK], tk[{step_sz} * DK], tv[{step_sz} * DV], ty[{step_sz} * DV];"
         )
-        keep_decl = "\n    const uint keep = uint(keeps[b]);" if is_state_after else live_decl
+        keep_decl = (
+            "\n    const uint keep = uint(keeps[b]);" if is_state_after else live_decl
+        )
         window_decls = (
             ""
             if is_state_after
@@ -1896,10 +1898,28 @@ def _qwen4_verify(plan, inputs, cache, *, row_exact: bool = True):
     cache[0] = conv_state
     if deferred:
         qwen35_gdn_verify_fused.record_deferred_states(
-            cache, 1, start, state, steps,
+            cache,
+            1,
+            start,
+            state,
+            steps,
             functools.partial(
-                _qwen4_state_after, proj, conv_start, conv_w, q_scale, A_log, dt_bias,
-                start, state, norm_w, eps, hk, hv, dk, dv, live_rows.active(steps),
+                _qwen4_state_after,
+                proj,
+                conv_start,
+                conv_w,
+                q_scale,
+                A_log,
+                dt_bias,
+                start,
+                state,
+                norm_w,
+                eps,
+                hk,
+                hv,
+                dk,
+                dv,
+                live_rows.active(steps),
             ),
         )
     else:
@@ -1909,8 +1929,22 @@ def _qwen4_verify(plan, inputs, cache, *, row_exact: bool = True):
 
 
 def _qwen4_state_after(
-    proj, conv_state, conv_w, q_scale, a_log, dt_bias, state, state_final, norm_w, eps,
-    hk, hv, dk, dv, live, keep,
+    proj,
+    conv_state,
+    conv_w,
+    q_scale,
+    a_log,
+    dt_bias,
+    state,
+    state_final,
+    norm_w,
+    eps,
+    hk,
+    hv,
+    dk,
+    dv,
+    live,
+    keep,
 ):
     """The recurrent state after the first ``keep`` rows (or per-row ``keep``
     sequence) of a verify block."""
@@ -1919,11 +1953,34 @@ def _qwen4_state_after(
         if live and keep == live_rows.settled():
             return state_final
         return qwen4_verify_step_fused(
-            proj[:, :keep], conv_state, conv_w, q_scale, a_log, dt_bias, state, norm_w,
-            eps, hk, hv, dk, dv, False,
+            proj[:, :keep],
+            conv_state,
+            conv_w,
+            q_scale,
+            a_log,
+            dt_bias,
+            state,
+            norm_w,
+            eps,
+            hk,
+            hv,
+            dk,
+            dv,
+            False,
         )[3]
     return qwen4_verify_state_after_batch(
-        proj, conv_state, conv_w, q_scale, a_log, dt_bias, state, keep, hk, hv, dk, dv,
+        proj,
+        conv_state,
+        conv_w,
+        q_scale,
+        a_log,
+        dt_bias,
+        state,
+        keep,
+        hk,
+        hv,
+        dk,
+        dv,
     )
 
 

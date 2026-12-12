@@ -635,7 +635,9 @@ def _run_decode_select_rows(
                 input_names=input_names,
                 output_names=["masks"],
                 header=_DECODE_SELECT_HEADER,
-                source=prologue_src + _DECODE_SELECT_RADIX_CORE + _DECODE_SELECT_ROWS_MASK_EPILOGUE,
+                source=prologue_src
+                + _DECODE_SELECT_RADIX_CORE
+                + _DECODE_SELECT_ROWS_MASK_EPILOGUE,
                 ensure_row_contiguous=True,
             )
             _DECODE_SELECT_KERNELS[kind] = kernel
@@ -909,13 +911,21 @@ def _run_two_pass_sdpa(
                 if kernels is None:
                     suffix = "_rows" if is_rows else ""
                     mask_name = "masks" if is_rows else "mask"
-                    p2_inputs = ["partials", "sums", "maxs"] + (["gate"] if is_rows else [])
+                    p2_inputs = ["partials", "sums", "maxs"] + (
+                        ["gate"] if is_rows else []
+                    )
                     if is_rows:
                         pass_1 = live_rows.kernel(
                             row="int(threadgroup_position_in_grid.y) * RPB",
                             rows=_sdpa_pass1_rows,
                             name=f"omlx_qwen4_masked_decode_sdpa{suffix}_1",
-                            input_names=["queries", "keys", "values", mask_name, "scale"],
+                            input_names=[
+                                "queries",
+                                "keys",
+                                "values",
+                                mask_name,
+                                "scale",
+                            ],
                             output_names=["partials", "sums", "maxs"],
                             source=_DECODE_SDPA_ROWS_PASS1_SOURCE,
                             ensure_row_contiguous=False,
