@@ -14,6 +14,7 @@ import re
 from pathlib import Path
 
 from omlx._distribution import (
+    CUDA_HELPER_IMAGE,
     DEFAULT_REPO_SLUG,
     HOMEBREW_INSTALL_COMMAND,
     PRODUCT_NAME,
@@ -25,9 +26,7 @@ from omlx._distribution import (
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
-# Match upstream repo slug jundot/omlx without matching the Docker Hub image
-# jundot/omlx-cuda-helper.
-UPSTREAM_REPO_RE = re.compile(r"jundot/omlx(?![-\w])", re.IGNORECASE)
+UPSTREAM_REPO_RE = re.compile(r"jundot/omlx", re.IGNORECASE)
 UPSTREAM_TEAM_ID_RE = re.compile(r"PSK5Q5T46L")
 
 USER_FACING_FILES = [
@@ -39,8 +38,10 @@ USER_FACING_FILES = [
     "README.fr.md",
     "SECURITY.md",
     "packaging/README.md",
+    "apps/omlx-cuda-helper/README.md",
     "Formula/omlx.rb",
     "omlx/cli.py",
+    "omlx/prefill_helper/agent.py",
     "omlx/admin/routes.py",
     "omlx/admin/hf_uploader.py",
     ".github/ISSUE_TEMPLATE/config.yml",
@@ -136,6 +137,7 @@ class TestDistributionMetadata:
         assert DEFAULT_REPO_SLUG == "arnavprabhu/GoMLX"
         assert REPO_URL == "https://github.com/arnavprabhu/GoMLX"
         assert HOMEBREW_INSTALL_COMMAND == "brew install arnavprabhu/GoMLX/omlx"
+        assert CUDA_HELPER_IMAGE == "ghcr.io/arnavprabhu/omlx-cuda-helper"
 
     def test_releases_api_url_default_and_env_override(self, monkeypatch):
         monkeypatch.delenv(RELEASE_REPO_ENV_VAR, raising=False)
@@ -173,8 +175,7 @@ class TestUpstreamReferenceGuardrails:
             "apps/omlx-mac/Sources/Updater/AppUpdater.swift",
             'certificate leaf[subject.OU] = "PSK5Q5T46L"',
         )
-        # Docker image name for the CUDA helper is intentionally allowed.
-        assert not find_forbidden_upstream_references(
+        assert find_forbidden_upstream_references(
             "apps/omlx-web/omlx_web/static/js/cluster.js",
             "const image = 'jundot/omlx-cuda-helper';",
         )

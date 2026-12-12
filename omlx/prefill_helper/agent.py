@@ -28,6 +28,7 @@ from typing import Any
 import numpy as np
 from packaging.version import InvalidVersion, Version
 
+from .._distribution import CUDA_HELPER_IMAGE
 from ..cluster.identity import get_node_identity
 from ..cluster.pairing import get_pairing_manager
 from ..cluster.registry import get_device_registry
@@ -376,7 +377,7 @@ def outdated(info: dict) -> str | None:
         pass
     return (
         f"This oMLX comes with helper {MIN_HELPER_VERSION}; this helper runs "
-        f"{version}. To update, run docker pull jundot/omlx-cuda-helper, then "
+        f"{version}. To update, run docker pull {CUDA_HELPER_IMAGE}, then "
         "remove the omlx-helper container and start it again with the same "
         "docker run command."
     )

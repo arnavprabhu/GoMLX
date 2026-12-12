@@ -11,6 +11,7 @@ REPO_URL = f"https://github.com/{DEFAULT_REPO_SLUG}"
 RELEASES_URL = f"{REPO_URL}/releases"
 HOMEBREW_TAP_COMMAND = f"brew tap {DEFAULT_REPO_SLUG} {REPO_URL}"
 HOMEBREW_INSTALL_COMMAND = f"brew install {DEFAULT_REPO_SLUG}/omlx"
+CUDA_HELPER_IMAGE = "ghcr.io/arnavprabhu/omlx-cuda-helper"
 
 RELEASE_REPO_ENV_VAR = "OMLX_RELEASES_REPO"
 

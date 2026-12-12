@@ -10,13 +10,13 @@ See `docs/experimental/prefill-accelerator.md` for the feature as a whole.
 
 ## Run with Docker
 
-`jundot/omlx-cuda-helper` has images for linux/amd64 (Linux, and Docker Desktop on Windows) and linux/arm64 (DGX Spark); Docker picks the one for the machine. They need an NVIDIA driver of version 580 or later (CUDA 13) and GPU access for containers: the NVIDIA Container Toolkit on Linux (DGX OS has it), the WSL 2 backend on Windows.
+`ghcr.io/arnavprabhu/omlx-cuda-helper` has images for linux/amd64 (Linux, and Docker Desktop on Windows) and linux/arm64 (DGX Spark); Docker picks the one for the machine. They need an NVIDIA driver of version 580 or later (CUDA 13) and GPU access for containers: the NVIDIA Container Toolkit on Linux (DGX OS has it), the WSL 2 backend on Windows.
 
 Linux and DGX Spark:
 
 ```bash
 docker run -d --name omlx-helper --restart unless-stopped --gpus all --network host \
-  -v omlx-helper:/data jundot/omlx-cuda-helper
+  -v omlx-helper:/data ghcr.io/arnavprabhu/omlx-cuda-helper
 docker logs -f omlx-helper
 ```
 
@@ -26,7 +26,7 @@ Windows (Docker Desktop):
 
 ```powershell
 docker run -d --name omlx-helper --restart unless-stopped --gpus all `
-  -p 8850-8852:8850-8852 -v omlx-helper:/data jundot/omlx-cuda-helper `
+  -p 8850-8852:8850-8852 -v omlx-helper:/data ghcr.io/arnavprabhu/omlx-cuda-helper `
   --name gpu-box --no-mdns --pair MAC_ADDRESS
 ```
 
@@ -34,7 +34,13 @@ Docker Desktop does not pass discovery through to the container, so the helper a
 
 The volume holds the helper's identity, its pairings, the model files oMLX copies to it and the compiled kernels. To use model folders already on the machine, mount them at `/data/models`. Other commands run in the container, for example `docker exec omlx-helper omlx-cuda-helper --state-dir /data status`.
 
-To update, run `docker pull jundot/omlx-cuda-helper`, then `docker rm -f omlx-helper` and the same `docker run` command. The volume keeps the pairing and the model files. The Prefill Accelerator checks warn when the helper is older than the one the Mac's oMLX comes with.
+To verify the published container image's SLSA build provenance before running it:
+
+```bash
+gh attestation verify oci://ghcr.io/arnavprabhu/omlx-cuda-helper:latest --owner arnavprabhu
+```
+
+To update, run `docker pull ghcr.io/arnavprabhu/omlx-cuda-helper`, then `docker rm -f omlx-helper` and the same `docker run` command. The volume keeps the pairing and the model files. The Prefill Accelerator checks warn when the helper is older than the one the Mac's oMLX comes with.
 
 The amd64 image runs on GPUs from the Ampere generation on (RTX 30, 40 and 50, RTX A and Ada, A100, H100), the arm64 image on GB10. Only 2x RTX A6000 on Linux has been tested so far, not Windows or DGX Spark.
 

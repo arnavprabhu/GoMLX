@@ -48,6 +48,7 @@ Every change in GoMLX should advance four core engineering priorities:
 - `make lint`, `make format-check`, and `make typecheck` run the diff-scoped Ruff, Black, and Mypy checks enforced by CI (checking newly added Python files in full and modified lines in existing files). Pass `FILES="path/to/file.py"` to check specific files in full.
 - `make web` rebuilds the web UI CSS and normalizes the translation files. Run it after you edit a template, JavaScript or `apps/omlx-web/omlx_web/i18n/en.json`.
 - `make app` builds the macOS app. Run it when you change `apps/omlx-mac/`.
+- `docker buildx build --platform linux/amd64 --build-arg CMAKE_BUILD_PARALLEL_LEVEL=2 -t omlx-cuda-helper apps/omlx-cuda-helper` builds the CUDA helper container locally (use `--platform linux/arm64` on arm64 hosts such as Apple silicon or DGX Spark).
 
 ## Layout
 

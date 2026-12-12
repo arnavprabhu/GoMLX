@@ -1,0 +1,208 @@
+name: Release CUDA helper
+
+# Builds multi-arch (linux/amd64, linux/arm64) omlx-cuda-helper container images
+# natively, publishes a merged OCI manifest list to GHCR, attests SLSA build
+# provenance, and attaches a digest checksum file to published GitHub Releases.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ghcr.io/arnavprabhu/omlx-cuda-helper
+
+jobs:
+  build:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+            arch_slug: amd64
+            cmake_parallel: "2"
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            arch_slug: arm64
+            cmake_parallel: "2"
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Build and push platform image by digest
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: apps/omlx-cuda-helper
+          file: apps/omlx-cuda-helper/Dockerfile
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            CMAKE_BUILD_PARALLEL_LEVEL=${{ matrix.cmake_parallel }}
+          outputs: type=image,name=${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=cuda-helper-${{ matrix.arch_slug }}
+          cache-to: type=gha,mode=max,scope=cuda-helper-${{ matrix.arch_slug }}
+          provenance: false
+
+      - name: Export platform digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          ARCH_SLUG: ${{ matrix.arch_slug }}
+        run: |
+          mkdir -p /tmp/digests
+          digest="${DIGEST#sha256:}"
+          if [ -z "$digest" ]; then
+            echo "Missing image digest from build step" >&2
+            exit 1
+          fi
+          printf 'sha256:%s\n' "$digest" > "/tmp/digests/${ARCH_SLUG}.digest"
+          cat "/tmp/digests/${ARCH_SLUG}.digest"
+
+      - name: Upload platform digest artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cuda-helper-digest-${{ matrix.arch_slug }}
+          path: /tmp/digests/${{ matrix.arch_slug }}.digest
+          if-no-files-found: error
+          retention-days: 1
+
+  merge-and-attest:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download platform digest artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: cuda-helper-digest-*
+          path: /tmp/digests
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Create multi-arch manifest list and record digests
+        id: merge
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          IS_PRERELEASE: ${{ github.event.release.prerelease }}
+          GIT_SHA: ${{ github.sha }}
+          TARGET_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          amd64_digest="$(tr -d '[:space:]' < /tmp/digests/amd64.digest)"
+          arm64_digest="$(tr -d '[:space:]' < /tmp/digests/arm64.digest)"
+          if [ -z "$amd64_digest" ] || [ -z "$arm64_digest" ]; then
+            echo "Missing platform digest files" >&2
+            exit 1
+          fi
+
+          helper_version="$(python3 -c "import tomllib; print(tomllib.load(open('apps/omlx-cuda-helper/pyproject.toml', 'rb'))['project']['version'])")"
+          if [ -z "$helper_version" ]; then
+            echo "Could not determine helper version from apps/omlx-cuda-helper/pyproject.toml" >&2
+            exit 1
+          fi
+
+          raw_tags=()
+          if [ "$EVENT_NAME" = "release" ] && [ -n "$RELEASE_TAG" ]; then
+            raw_tags+=("$RELEASE_TAG")
+          else
+            raw_tags+=("sha-${GIT_SHA:0:12}")
+          fi
+          raw_tags+=("$helper_version")
+          if [ "$EVENT_NAME" = "release" ] && [ "$IS_PRERELEASE" != "true" ]; then
+            raw_tags+=("latest")
+          fi
+
+          declare -A seen=()
+          tag_args=()
+          published_tags=()
+          for tag in "${raw_tags[@]}"; do
+            if [ -z "${seen[$tag]+x}" ]; then
+              seen[$tag]=1
+              full_tag="${IMAGE_NAME}:${tag}"
+              tag_args+=(-t "$full_tag")
+              published_tags+=("$full_tag")
+            fi
+          done
+
+          docker buildx imagetools create \
+            --annotation "index:org.opencontainers.image.source=https://github.com/${TARGET_REPO}" \
+            "${tag_args[@]}" \
+            "${IMAGE_NAME}@${amd64_digest}" \
+            "${IMAGE_NAME}@${arm64_digest}"
+
+          primary_tag="${published_tags[0]}"
+          merged_digest="$(docker buildx imagetools inspect "$primary_tag" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          if [[ ! "$merged_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "Unexpected merged manifest digest: ${merged_digest}" >&2
+            exit 1
+          fi
+
+          {
+            printf '%s  %s (multi-arch)\n' "$merged_digest" "$IMAGE_NAME"
+            printf '%s  %s (linux/amd64)\n' "$amd64_digest" "$IMAGE_NAME"
+            printf '%s  %s (linux/arm64)\n' "$arm64_digest" "$IMAGE_NAME"
+            for full_tag in "${published_tags[@]}"; do
+              printf '%s  %s\n' "$merged_digest" "$full_tag"
+            done
+          } > CUDA_HELPER_DIGESTS.txt
+          cat CUDA_HELPER_DIGESTS.txt
+
+          printf 'digest=%s\n' "$merged_digest" >> "$GITHUB_OUTPUT"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.merge.outputs.digest }}
+          push-to-registry: true
+
+      - name: Attach CUDA helper digests to the release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          TARGET_REPO: ${{ github.repository }}
+        run: |
+          gh release upload "$RELEASE_TAG" CUDA_HELPER_DIGESTS.txt \
+            --repo "$TARGET_REPO" --clobber

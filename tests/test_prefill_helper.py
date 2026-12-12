@@ -1703,7 +1703,7 @@ def test_helper_daemon_checks_and_layers_over_two_gpus(monkeypatch, caplog):
     # This Mac's port is 10 Gb, the helper's 1 Gb: the slower end is the link.
     assert rows[1]["speed_mbps"] == 1000
     assert rows[2]["families"] == ["qwen4_exp"] and "expected" not in rows[2]
-    assert "docker pull jundot/omlx-cuda-helper" in rows[2]["fix"]
+    assert "docker pull ghcr.io/arnavprabhu/omlx-cuda-helper" in rows[2]["fix"]
     assert (rows[3]["bytes"], rows[3]["gpus"]) == (84 * gib, 2)
     # Starting a model on it logs the same steps.
     monkeypatch.setattr(manager_module, "forget_host", lambda node: None)
