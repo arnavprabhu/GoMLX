@@ -14,7 +14,13 @@ import logging
 
 import mlx.core as mx
 
-from .._kernel_base import cached_kernel, cuda_available, rel_l2_error
+from .._kernel_base import (
+    CUDA_FUNCTORS_HEADER,
+    CUDA_SCALAR_HEADER,
+    cached_kernel,
+    cuda_available,
+    rel_l2_error,
+)
 from ..deepseek_v41 import kernels as deepseek
 from ..minimax_m3_vl import kernels as minimax
 from . import layers
@@ -525,11 +531,6 @@ def router_logits(x: mx.array, columns: mx.array) -> mx.array:
     )[0]
 
 
-# MLX's own sigmoid and tanh, so the fused ops round as the plain ones do.
-_MLX_OPS = """
-#include "mlx/backend/cuda/device/unary_ops.cuh"
-#include <cuda_bf16.h>
-"""
 # The NVFP4 post-scale (the product rounds to BF16) and the softcapped SwiGLU
 # of the interleaved gate (even) and up (odd) columns, one output each.
 _ACTIVATION = """
@@ -561,7 +562,7 @@ def _activation_kernel():
         input_names=["y", "experts", "post", "caps"],
         output_names=["act"],
         source=_ACTIVATION,
-        header=_MLX_OPS,
+        header=CUDA_FUNCTORS_HEADER,
     )
 
 
@@ -587,35 +588,24 @@ def activation(y: mx.array, experts: mx.array, post, caps) -> mx.array:
 
 # ``layers.static_conv`` in one launch: the taps multiply and add separately
 # in float32, round to the weight dtype, add the input and scale.
-_CONV_HEADER = """
-#include <cuda_bf16.h>
-__device__ inline float ink_f(float x) { return x; }
-__device__ inline float ink_f(__nv_bfloat16 x) { return __bfloat162float(x); }
-__device__ inline void ink_put(float x, float* out) { *out = x; }
-__device__ inline void ink_put(float x, __nv_bfloat16* out) { *out = __float2bfloat16_rn(x); }
-__device__ inline float ink_round(float x, float) { return x; }
-__device__ inline float ink_round(float x, __nv_bfloat16) {
-  return __bfloat162float(__float2bfloat16_rn(x));
-}
-"""
 _CONV = """
 const int L = x_shape[1], C = x_shape[2];
 const size_t id = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
 if (id >= (size_t)(L + TAPS - 1) * C) return;
 const int t = id / C, c = id % C;
 auto xp = [&](int j) -> float {
-  return j < TAPS - 1 ? state[(size_t)j * C + c] : ink_f(x[(size_t)(j - TAPS + 1) * C + c]);
+  return j < TAPS - 1 ? state[(size_t)j * C + c] : to_float(x[(size_t)(j - TAPS + 1) * C + c]);
 };
 if (t >= L) {
   // The last TAPS - 1 rows of [state, x] are the next state.
   window[(size_t)(t - L) * C + c] = xp(t);
   return;
 }
-float acc = __fmul_rn(ink_f(w[(size_t)c * TAPS]), xp(t));
+float acc = __fmul_rn(to_float(w[(size_t)c * TAPS]), xp(t));
 #pragma unroll
-for (int j = 1; j < TAPS; ++j) acc = __fadd_rn(acc, __fmul_rn(ink_f(w[(size_t)c * TAPS + j]), xp(t + j)));
-const float rounded = ink_round(acc, w[0]);
-ink_put(__fmul_rn(__fadd_rn(rounded, xp(t + TAPS - 1)), scale[0]), y + id);
+for (int j = 1; j < TAPS; ++j) acc = __fadd_rn(acc, __fmul_rn(to_float(w[(size_t)c * TAPS + j]), xp(t + j)));
+const float conv = rounded(acc, w);
+from_float(__fmul_rn(__fadd_rn(conv, xp(t + TAPS - 1)), scale[0]), y + id);
 """
 
 
@@ -631,7 +621,7 @@ def static_conv(x, w, state, scale: float):
         input_names=["x", "w", "state", "scale"],
         output_names=["y", "window"],
         source=_CONV,
-        header=_CONV_HEADER,
+        header=CUDA_SCALAR_HEADER,
     )
     _, length, channels = x.shape
     taps = w.shape[-1]

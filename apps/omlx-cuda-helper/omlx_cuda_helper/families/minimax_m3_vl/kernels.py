@@ -11,7 +11,12 @@ from __future__ import annotations
 
 import mlx.core as mx
 
-from .._kernel_base import cached_kernel, cuda_available, third_party_text
+from .._kernel_base import (
+    CUDA_SCALAR_HEADER,
+    cached_kernel,
+    cuda_available,
+    third_party_text,
+)
 from . import Config
 
 # Dynamic shared memory of an expert tile: two A stages, one B tile, the table.
@@ -170,11 +175,6 @@ for (int p = 0; p < parts; ++p) {
 }
 out[(size_t)row * outputs + e] = total;
 """
-_ROPE_HEADER = """
-#include <cuda_bf16.h>
-__device__ __forceinline__ void mm3_store(__nv_bfloat16* p, float v) { *p = __float2bfloat16_rn(v); }
-__device__ __forceinline__ void mm3_store(float* p, float v) { *p = v; }
-"""
 _ROPE = """
 const int rows = x_shape[0], heads = x_shape[1], dim = x_shape[2], half = cs_shape[1];
 const size_t id = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -185,9 +185,9 @@ const float* in = x + (l * heads + h) * dim;
 OUT* to = out + ((size_t)h * rows + l) * dim;
 const float c = cs[l * half + i], s = sn[l * half + i];
 const float x1 = in[i], x2 = in[i + half];
-mm3_store(to + i, fmaf(x1, c, -__fmul_rn(x2, s)));
-mm3_store(to + i + half, fmaf(x1, s, __fmul_rn(x2, c)));
-for (int d = 2 * half + i; d < dim; d += half) mm3_store(to + d, in[d]);
+from_float(fmaf(x1, c, -__fmul_rn(x2, s)), to + i);
+from_float(fmaf(x1, s, __fmul_rn(x2, c)), to + i + half);
+for (int d = 2 * half + i; d < dim; d += half) from_float(in[d], to + d);
 """
 
 
@@ -211,7 +211,7 @@ def _rope_kernel():
         input_names=["x", "cs", "sn"],
         output_names=["out"],
         source=_ROPE,
-        header=_ROPE_HEADER,
+        header=CUDA_SCALAR_HEADER,
     )
 
 
