@@ -13,7 +13,7 @@ import functools
 
 import mlx.core as mx
 
-from .._kernel_base import third_party_text
+from .._kernel_base import cuda_available, third_party_text
 from . import Config
 
 # Dynamic shared memory of an expert tile: two A stages, one B tile, the table.
@@ -25,7 +25,7 @@ _ATTENTION_SHARED = 2 * 128 * 136 * 2
 
 
 def available() -> bool:
-    return mx.cuda.is_available()
+    return cuda_available()
 
 
 def _source(project: str, name: str) -> str:

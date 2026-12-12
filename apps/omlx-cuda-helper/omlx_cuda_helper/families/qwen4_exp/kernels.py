@@ -17,6 +17,7 @@ from .._kernel_base import CUDA_SCALAR_HEADER as _HEADER
 from .._kernel_base import (
     arrays_close,
     cached_kernel,
+    cuda_available,
     run_depthwise_conv_kernel,
     third_party_text,
 )
@@ -29,7 +30,7 @@ def _borrowed(name: str) -> str:
 
 
 def available() -> bool:
-    return mx.cuda.is_available()
+    return cuda_available()
 
 
 def close(got: mx.array, want: mx.array, what: str) -> bool:

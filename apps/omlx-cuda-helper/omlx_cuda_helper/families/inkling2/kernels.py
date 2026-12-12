@@ -15,6 +15,7 @@ import logging
 
 import mlx.core as mx
 
+from .._kernel_base import cuda_available, rel_l2_error
 from ..deepseek_v41 import kernels as deepseek
 from ..minimax_m3_vl import kernels as minimax
 from . import layers
@@ -32,7 +33,7 @@ _on: set[str] = set()
 
 
 def available() -> bool:
-    return mx.cuda.is_available()
+    return cuda_available()
 
 
 def enabled(name: str) -> bool:
@@ -677,11 +678,6 @@ def weighted_sum(down: mx.array, inverse: mx.array, weights: mx.array) -> mx.arr
     return minimax.weighted_sum(down, inverse, weights)
 
 
-def _relative(got: mx.array, want: mx.array) -> float:
-    a, b = got.astype(mx.float32), want.astype(mx.float32)
-    return (mx.linalg.norm(a - b) / mx.maximum(mx.linalg.norm(b), 1e-30)).item()
-
-
 def _check(name: str, ok: bool, detail: str) -> None:
     if ok:
         _on.add(name)
@@ -715,7 +711,7 @@ def enable(cfg, dtype: mx.Dtype) -> None:
         want = layers.masked_attention(
             q.transpose(0, 2, 1, 3), k, v, rel, sink, dim**-0.5, window
         ).transpose(0, 2, 1, 3)
-        worst = max(worst, _relative(got, want))
+        worst = max(worst, rel_l2_error(got, want))
     _check("attention", worst <= 1e-2, f"relative error {worst:.2e}")
     # Depth mix: a full layer's three queries over every block.
     blocks = [
@@ -727,7 +723,7 @@ def enable(cfg, dtype: mx.Dtype) -> None:
     scale = cfg.hidden**-0.5
     src = mx.stack([*blocks, partial], axis=-2)
     weights = mx.softmax((src @ query.T) * scale, axis=-2, precise=True)
-    error = _relative(
+    error = rel_l2_error(
         mix(blocks, partial, query, scale), weights.swapaxes(-1, -2) @ src
     )
     _check("mix", error <= 1e-5, f"relative error {error:.2e}")
@@ -740,7 +736,7 @@ def enable(cfg, dtype: mx.Dtype) -> None:
     want_w = mx.take_along_axis(scores, order, axis=-1)
     want_w = want_w / (mx.sum(want_w, axis=-1, keepdims=True) + 1e-20) * cfg.route_scale
     same = mx.array_equal(inds, order.astype(mx.uint32)).item()
-    error = _relative(w, want_w)
+    error = rel_l2_error(w, want_w)
     _check("route", same and error <= 1e-6, f"same={same}, error {error:.2e}")
     # Router logits: the MiniMax kernel's sums, a few rows per block.
     x = mx.random.normal((70, cfg.hidden)).astype(dtype)
@@ -785,7 +781,7 @@ def enable(cfg, dtype: mx.Dtype) -> None:
         quant = layers.expert_spec(spec if spec["mode"] == "affine" else spec["mode"])
         bank = layers.Experts.Bank(named, "b", quant)
         want = bank(x[:, None], rows)[:, 0]
-        error = _relative(gather(x, bank, rows), want)
+        error = rel_l2_error(gather(x, bank, rows), want)
         _check(f"experts:{_format(bank)}", error <= 1e-3, f"relative error {error:.2e}")
     # The weighted sum of each token's expert rows, a thread per 8 columns.
     if cfg.hidden <= 8192 and cfg.hidden % 8 == 0:
@@ -794,5 +790,5 @@ def enable(cfg, dtype: mx.Dtype) -> None:
         weights = mx.random.uniform(0.1, 2.0, (70, cfg.top_k))
         want = down[inverse].reshape(70, cfg.top_k, -1).astype(mx.float32)
         want = mx.sum(want * weights[..., None], axis=-2).astype(dtype)
-        error = _relative(weighted_sum(down, inverse, weights), want)
+        error = rel_l2_error(weighted_sum(down, inverse, weights), want)
         _check("weighted_sum", error <= 1e-3, f"relative error {error:.2e}")

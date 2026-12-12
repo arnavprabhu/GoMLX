@@ -11,11 +11,11 @@ from __future__ import annotations
 
 import logging
 from functools import cache
-from pathlib import Path
 
 import mlx.core as mx
 import numpy as np
 
+from .._kernel_base import cuda_available, rel_l2_error, third_party_text
 from . import ops, quant
 
 logger = logging.getLogger(__name__)
@@ -865,12 +865,10 @@ _TILE_MX_PASS = 2
 _TILE_STAGES, _TILE_PREFETCH = 2, 4
 _TILE_MX_SHARED = _TILE_STAGES * _TILE_MX_PASS * 64 * (128 + 4) + 128 * (128 + 4)
 _TILE_BUDGET = 16384
-_BORROWED = Path(__file__).resolve().parents[2] / "third_party/mlx-serve/deepseek_v41"
 
 
 def available() -> bool:
-    cuda = getattr(mx, "cuda", None)
-    return cuda is not None and cuda.is_available()
+    return cuda_available()
 
 
 @cache
@@ -896,8 +894,9 @@ def _tile_kernel(
         name="deepseek_v41_" + name,
         input_names=list(inputs),
         output_names=list(outputs),
-        source=(_BORROWED / body).read_text(),
-        header=(_BORROWED / "moe_prefill_header.cu").read_text() + _HEADER,
+        source=third_party_text("mlx-serve", "deepseek_v41", body),
+        header=third_party_text("mlx-serve", "deepseek_v41", "moe_prefill_header.cu")
+        + _HEADER,
         shared_memory=shared,
     )
 
@@ -1467,10 +1466,7 @@ def sparse_attention(q, window, pooled, wi, ci, sink, scale):
     return mx.concatenate(out, 0)[None]
 
 
-def relative_error(got: mx.array, want: mx.array) -> float:
-    """Relative L2 distance of ``got`` from ``want``."""
-    got, want = got.astype(mx.float32), want.astype(mx.float32)
-    return (mx.linalg.norm(got - want) / mx.maximum(mx.linalg.norm(want), 1e-30)).item()
+relative_error = rel_l2_error
 
 
 def _differ(got: mx.array, want: mx.array) -> float:
@@ -1519,7 +1515,7 @@ def _attention_tc_check(dtype: mx.Dtype, heads: int, width: int) -> bool:
     for top, rows in ((None, None), (ci, pooled)):
         want = ops.sparse_attention(q, window, rows, wi, top, sink, scale)
         got = sparse_attention_tc(q, window, rows, wi, top, sink, scale)
-        error = relative_error(got, want)
+        error = rel_l2_error(got, want)
         if not error <= _ATTENTION_TC_ERROR:
             logger.warning("DeepSeek V4.1 tensor-core attention differs by %.2e", error)
             return False
@@ -1615,7 +1611,7 @@ def _hc_mixes_check(config, width: int) -> bool:
     want = ops.hc_mixes(x, fn_t, scale, base, config)
     got = hc_mixes(x, fn_t, scale, base, config)
     # Float32 sums over the width in another order.
-    return all(relative_error(a, b) < 1e-5 for a, b in zip(got, want))
+    return all(rel_l2_error(a, b) < 1e-5 for a, b in zip(got, want))
 
 
 _HC_MIXES_CHECKED: dict[tuple, bool] = {}
