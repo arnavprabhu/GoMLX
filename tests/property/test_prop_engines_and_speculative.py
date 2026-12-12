@@ -978,3 +978,77 @@ def test_tts_cfg_scale_validation_and_build_generate_kwargs_gating(
         assert gen_kwargs["cfg_scale"] == cfg_scale
     else:
         assert "cfg_scale" not in gen_kwargs
+
+
+@settings(max_examples=40)
+@given(
+    conf=st.lists(
+        st.floats(min_value=0.01, max_value=0.999, allow_nan=False, allow_infinity=False),
+        min_size=7,
+        max_size=7,
+    ),
+    row_ms=st.floats(min_value=0.2, max_value=10.0, allow_nan=False, allow_infinity=False),
+    greedy=st.booleans(),
+    tail_override=st.lists(
+        st.floats(min_value=0.01, max_value=0.999, allow_nan=False, allow_infinity=False),
+        min_size=7,
+        max_size=7,
+    ),
+)
+def test_prop_confidence_sizer_depth_bounds_and_cut_independence(
+    conf: list[float],
+    row_ms: float,
+    greedy: bool,
+    tail_override: list[float],
+) -> None:
+    from omlx.speculative.dflash.depth import ConfidenceSizer, SizerStats
+
+    stats = SizerStats()
+    stats.table(0)[1].update({d: [10.0 + row_ms * d, 16] for d in range(1, 8)})
+    stats.tokens, stats.ms = 64.0, 256.0
+    sizer = ConfidenceSizer(stats, 7, 3, greedy=greedy)
+
+    depth_arr = sizer.depth(mx.array(conf, dtype=mx.float32))
+    assert depth_arr.shape == (1,)
+    assert depth_arr.dtype == mx.int32
+    d = depth_arr.item()
+    assert isinstance(d, int)
+    assert 1 <= d <= 7
+
+    if not greedy and d < 7:
+        other = conf[: d + 1] + tail_override[d + 1 :]
+        other_d = sizer.depth(mx.array(other, dtype=mx.float32)).item()
+        assert other_d == d
+
+
+@settings(max_examples=40)
+@given(
+    total=st.integers(min_value=2, max_value=16),
+    live_n=st.integers(min_value=1, max_value=16),
+    other_total=st.integers(min_value=2, max_value=16),
+)
+def test_prop_live_rows_window_pause_and_settle_nesting(
+    total: int,
+    live_n: int,
+    other_total: int,
+) -> None:
+    from omlx.patches import live_rows
+
+    live_clamped = min(live_n, total)
+    arr = mx.array([live_clamped], dtype=mx.uint32)
+    assert not live_rows.active(total)
+    assert live_rows.settled() is None
+    with live_rows.window(arr, total):
+        assert live_rows.active(total)
+        if other_total != total:
+            assert not live_rows.active(other_total)
+        with live_rows.paused():
+            assert not live_rows.active(total)
+        assert live_rows.active(total)
+    assert not live_rows.active(total)
+    live_rows.settle(live_clamped)
+    try:
+        assert live_rows.settled() == live_clamped
+    finally:
+        live_rows.settle(None)
+    assert live_rows.settled() is None

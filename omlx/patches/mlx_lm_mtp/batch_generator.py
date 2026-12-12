@@ -16,7 +16,9 @@ import contextlib
 import inspect
 import logging
 import math
+import struct
 import time
+import typing
 import weakref
 from collections import deque
 from dataclasses import dataclass, field
@@ -30,9 +32,15 @@ from omlx.patches._shared_metal import get_or_compile_kernel
 from omlx.prefill_progress import get_prefill_tracker
 from omlx.utils.sampling import fused_topk_logprobs
 
+from .. import live_rows
 from . import cache_rollback as _rollback_mod
 from . import context_copy as _context_copy
 from . import prompt_priming as _prompt_priming
+
+if typing.TYPE_CHECKING:
+    import mlx.core as mx
+
+    from omlx.speculative.dflash.depth import ConfidenceSizer
 
 logger = logging.getLogger(__name__)
 
@@ -910,6 +918,10 @@ class _MtpState:
     # the window's).
     context_copy: Optional[Any] = None
     copy_drafts: bool = False
+    depth_sizer: ConfidenceSizer | None = None
+    live_depth: mx.array | None = None
+    verifies_alone: bool = True
+    earlier_conf: list[float] | None = None
     copy_untimed: bool = False
     draft_untimed: bool = False
 
@@ -3714,6 +3726,11 @@ def _post_init_mtp(gen_batch: Any, *, verify_result=None, priming_offset=None) -
             )
             if factory is None and hasattr(drafter, "depth_controller_factory"):
                 factory = drafter.depth_controller_factory(gen_batch)
+            maker = getattr(drafter, "depth_sizer", None)
+            if maker is not None and _live_window_ready(gen_batch):
+                state.depth_sizer = maker(gen_batch, depth)
+            if state.depth_sizer is not None:
+                depth = state.depth_sizer.base_depth
             if factory is not None:
                 state.controller = factory(depth)
             else:
@@ -3856,6 +3873,9 @@ def _run_verify_cycle_batched(gen_batch: Any, batch_state: _MtpBatchState) -> An
         # Clip before grouping so rows that share a window verify together. A shared
         # verify host also drops drafts made deeper than the policy's (capped) depth.
         for state in states:
+            state.verifies_alone = len(states) == 1
+            if state.verifies_alone and state.depth_sizer is not None:
+                continue
             if state.chain:
                 _clip_block_drafts(
                     state,
@@ -4360,6 +4380,7 @@ class SparseDraftQ:
         self.ids = ids
         self.logq = logq
         self.vocab = int(vocab)
+        self.conf: mx.array | None = None
 
     def __len__(self) -> int:
         return int(self.ids.shape[0])
@@ -4378,6 +4399,28 @@ def _dense_q_rows(draft_accept_lps) -> list:
     if isinstance(draft_accept_lps, SparseDraftQ):
         return [draft_accept_lps[i] for i in range(len(draft_accept_lps))]
     return list(draft_accept_lps)
+
+
+def _live_window_ready(gen_batch) -> bool:
+    return _proc_list(gen_batch) is None and bool(
+        _is_greedy(gen_batch) or _sparse_top_k(_resolve_sampler(gen_batch))
+    )
+
+
+@contextlib.contextmanager
+def _verify_window(depth, rows: int):
+    if depth is None:
+        yield
+        return
+    live_rows.settle(None)
+    with live_rows.window(depth + 1, rows):
+        yield
+
+
+def _unpack_conf_bits(bits: list[int]) -> list[float]:
+    if not bits:
+        return []
+    return list(struct.unpack(f"{len(bits)}f", struct.pack(f"{len(bits)}i", *bits)))
 
 
 def _clip_block_drafts(state: _MtpState, limit: int) -> None:
@@ -4433,7 +4476,14 @@ def _sparse_top_k(sampler) -> int:
 
 
 def _stochastic_verify_tokens_sparse(
-    sampler, combined_lp, drafts, draft_accept_lps, top_k, *, normalize: bool = False
+    sampler,
+    combined_lp,
+    drafts,
+    draft_accept_lps,
+    top_k,
+    *,
+    normalize: bool = False,
+    limit=None,
 ):
     """``_stochastic_verify_tokens`` on the target's top-k support only.
 
@@ -4452,10 +4502,10 @@ def _stochastic_verify_tokens_sparse(
         vals = mx.where(mx.cumsum(probs, axis=-1) - probs < top_p, vals, -float("inf"))
     scaled = vals * (1.0 / temp)
     logp = scaled - mx.logsumexp(scaled, axis=-1, keepdims=True)  # (k+1, top_k)
-    return _verify_on_support(ids, logp, drafts, draft_accept_lps)
+    return _verify_on_support(ids, logp, drafts, draft_accept_lps, limit)
 
 
-def _verify_on_support(ids, logp, drafts, draft_accept_lps):
+def _verify_on_support(ids, logp, drafts, draft_accept_lps, limit=None):
     """Verify drafts against a target density that is zero outside ``ids``."""
     import mlx.core as mx
 
@@ -4482,6 +4532,8 @@ def _verify_on_support(ids, logp, drafts, draft_accept_lps):
     ratio = p_at - q_at
     u = mx.random.uniform(shape=(k,))
     acc = mx.logical_or(ratio >= 0, mx.log(u) < ratio)
+    if limit is not None:
+        acc = mx.logical_and(acc, mx.arange(k) < limit)
     m_arr = mx.cumprod(acc.astype(mx.int32)).sum().reshape(1)
     p_sup = mx.exp(logp[:k])
     if isinstance(draft_accept_lps, SparseDraftQ):
@@ -4492,6 +4544,8 @@ def _verify_on_support(ids, logp, drafts, draft_accept_lps):
     res = mx.maximum(p_sup - q_sup, 0.0)
     z = res.sum(axis=-1, keepdims=True)
     res_dist = mx.where(z > 0, res, p_sup)
+    if limit is not None:
+        res_dist = mx.where((mx.arange(k) == limit)[:, None], p_sup, res_dist)
     res_pos = mx.random.categorical(mx.log(res_dist))
     res_samples = mx.take_along_axis(ids[:k], res_pos[:, None], axis=-1).squeeze(-1)
     bonus_pos = mx.random.categorical(logp[k : k + 1])
@@ -4785,6 +4839,8 @@ def _run_verify_cycle_chain(
     procs = _proc_list(gen_batch)
     is_greedy = _is_greedy(gen_batch)
     drafter = _drafter_for(gen_batch.model)
+    state.live_depth = None
+    live_conf = None
     if (
         drafter is not None
         and verify_result is None
@@ -4792,10 +4848,33 @@ def _run_verify_cycle_chain(
     ):
         # A shared verify was already built from the drafts it was given. A
         # copy longer than the block is not the drafter's block to clip.
-        _clip_block_drafts(
-            state,
-            state.controller.cur if state.controller is not None else state.depth,
-        )
+        limit = state.controller.cur if state.controller is not None else state.depth
+        sizer = state.depth_sizer
+        if sizer is not None:
+            conf = getattr(state.draft_accept_lps, "conf", None)
+            if (
+                conf is None
+                or state.copy_drafts
+                or sync is not None
+                or limit < 1
+                or not state.verifies_alone
+            ):
+                sizer.interrupt()
+                state.earlier_conf = None
+            elif int(state.drafts.shape[0]) != sizer.max_depth:
+                sizer.begin_fixed()
+                state.earlier_conf = None
+            else:
+                earlier = state.earlier_conf
+                state.earlier_conf = None
+                sizer.begin(earlier)
+                state.live_depth = sizer.depth(conf)
+                live_conf = conf[: sizer.max_depth]
+                limit = sizer.max_depth
+        _clip_block_drafts(state, limit)
+    elif state.depth_sizer is not None:
+        state.depth_sizer.interrupt()
+        state.earlier_conf = None
     # Adaptive depth: the chain may have drafted fewer than state.depth
     # tokens this cycle — the verify window follows the actual drafts.
     k = int(state.drafts.shape[0])
@@ -4821,15 +4900,21 @@ def _run_verify_cycle_chain(
     # --- backbone verify forward + single host sync ---
     t0 = time.perf_counter()
     if verify_result is None:
-        verify_result = _call_backbone_captured(
-            gen_batch.model,
-            inputs[None, :],
-            gen_batch.prompt_cache,
-            n_confirmed=1,
-            capture_layer_ids=_drafter_capture_ids(gen_batch.model),
-        )
+        with _verify_window(state.live_depth, k + 1):
+            verify_result = _call_backbone_captured(
+                gen_batch.model,
+                inputs[None, :],
+                gen_batch.prompt_cache,
+                n_confirmed=1,
+                capture_layer_ids=_drafter_capture_ids(gen_batch.model),
+            )
+    verified = k
     logits, hidden, gdn_states = verify_result[:3]
     captured = verify_result[3] if len(verify_result) > 3 else None
+    if state.live_depth is not None and captured:
+        # Invariant: rows past the live depth are unwritten; the drafter reads zeros.
+        live = (mx.arange(k + 1) <= state.live_depth)[None, :, None]
+        captured = [mx.where(live, c, mx.zeros((), dtype=c.dtype)) for c in captured]
     if drafter is not None and captured is None:
         raise _MtpStepFallback("block drafter verify returned no layer captures")
     state.stats.backbone_ms += verify_ms
@@ -4906,10 +4991,31 @@ def _run_verify_cycle_chain(
         if greedy_result is None:
             targets = _greedy_targets(combined_lp)  # (k+1,)
             matches = (targets[:k] == state.drafts.astype(mx.int32)).astype(mx.int32)
+            tail: list[mx.array] = []
+            n_conf = 0
+            if state.live_depth is not None:
+                matches = matches * (mx.arange(k) < state.live_depth).astype(mx.int32)
+                tail = [state.live_depth]
+                if live_conf is not None:
+                    n_conf = int(live_conf.shape[0])
+                    tail.append(live_conf.astype(mx.float32).view(mx.int32))
             m_arr = mx.cumprod(matches).sum().reshape(1)
-            host_arr = mx.concatenate([m_arr, targets, state.drafts.astype(mx.int32)])
+            host_arr = mx.concatenate(
+                [m_arr, targets, state.drafts.astype(mx.int32), *tail]
+            )
             _predraft_or_prepare(host_arr, m_arr, mx.take(targets, m_arr), greedy=True)
-            host = host_arr.tolist()
+            raw_host = host_arr.tolist()
+            assert isinstance(raw_host, list)
+            host = raw_host
+            if state.live_depth is not None:
+                if n_conf:
+                    state.earlier_conf = _unpack_conf_bits(
+                        [x for x in host[-n_conf:] if isinstance(x, int)]
+                    )
+                    del host[-n_conf:]
+                raw_verified = host.pop()
+                assert isinstance(raw_verified, int)
+                verified = raw_verified
         else:
             host = greedy_result
         m = int(host[0])
@@ -4928,6 +5034,7 @@ def _run_verify_cycle_chain(
         host = stochastic_result
         if host is None:
             sparse_k = _sparse_top_k(sampler)
+            n_conf = 0
             if sparse_k and k > 0:
                 packet = _stochastic_verify_tokens_sparse(
                     sampler,
@@ -4936,8 +5043,15 @@ def _run_verify_cycle_chain(
                     state.draft_accept_lps,
                     sparse_k,
                     normalize=True,
+                    limit=state.live_depth,
                 )
                 result = mx.concatenate([packet, mx.ones((1,), dtype=mx.int32)])
+                if state.live_depth is not None:
+                    tail_parts: list[mx.array] = [result, state.live_depth]
+                    if live_conf is not None:
+                        n_conf = int(live_conf.shape[0])
+                        tail_parts.append(live_conf.astype(mx.float32).view(mx.int32))
+                    result = mx.concatenate(tail_parts)
             else:
                 result = _verify_stochastic(
                     sampler,
@@ -4952,7 +5066,18 @@ def _run_verify_cycle_chain(
                 result[2 * k + 1 : 2 * k + 2],
             )
             _predraft_or_prepare(result, m_arr, anchor, greedy=False)
-            verify_packet = result.tolist()
+            raw_packet = result.tolist()
+            assert isinstance(raw_packet, list)
+            verify_packet = raw_packet
+            if state.live_depth is not None:
+                if n_conf:
+                    state.earlier_conf = _unpack_conf_bits(
+                        [x for x in verify_packet[-n_conf:] if isinstance(x, int)]
+                    )
+                    del verify_packet[-n_conf:]
+                raw_verified = verify_packet.pop()
+                assert isinstance(raw_verified, int)
+                verified = raw_verified
             if not verify_packet[-1]:
                 # The dense redraw can choose a different row or correction.
                 prepared_block = None
@@ -5141,9 +5266,16 @@ def _run_verify_cycle_chain(
 
     def finish(shared_commit_ms=0.0):
         finish_t0 = time.perf_counter()
+        sized = state.live_depth is not None
+        live_rows.settle(verified + 1 if sized else None)
+        if state.depth_sizer is not None:
+            if copy_cycle:
+                state.depth_sizer.interrupt()
+            else:
+                state.depth_sizer.note(verified, m)
         note_block = getattr(state.controller, "note_block", None)
         if note_block is not None and not copy_cycle:
-            note_block(state, k, m_gpu if m == m_gpu else None, emit_last_id)
+            note_block(state, verified, m_gpu if m == m_gpu else None, emit_last_id)
         # --- commit: queue emits + cache rollback ---
         for j in range(m):
             # Report the target row each accepted draft was verified against.
@@ -5161,12 +5293,12 @@ def _run_verify_cycle_chain(
             and commit_cache is None
             and _drafts_before_commit(gen_batch.model)
         )
-        observed = (
+        observed = sized or (
             state.controller is not None
             and not copy_cycle
             and getattr(state.controller, "observe_before_draft", False)
         )
-        if observed:
+        if observed and not sized:
             state.controller.observe(k, m, 0.0, time_sample=False)
         if draft_first:
             draft_next()

@@ -86,6 +86,8 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from . import live_rows
+from ._shared_metal import get_or_compile_kernel
 from .module_cache import cached_per_module
 from .moe_verify_gather import _GROUP_SIZES, qmv_fast_layout
 from .moe_verify_gather import _HEADER as _QMV_HEADER
@@ -676,10 +678,14 @@ def _name(fmt: _Format) -> str:
     return f"b{fmt.bits}g{fmt.group_size}{'f' if fmt.fast else 's'}"
 
 
+_KERNELS: dict[str, object] = {}
+
+
 def _build_gate_up_kernel(
     routed: _Format, shared: _Format | None, gate: _Format | None,
     prefix: str, route_in: str, head: str, body: str,
-    extra_hdr: str = "", unshared_head: str = "", outputs: tuple[str, ...] = ("y",), close: str = "",
+    extra_hdr: str = "", unshared_head: str = "", outputs: tuple[str, ...] = ("y",),
+    close: str = "", row: str | None = None,
 ):
     header = _COMMON + extra_hdr + _format_header("rt", routed)
     inputs = ["x", "w", "scales", "biases", route_in]
@@ -692,9 +698,19 @@ def _build_gate_up_kernel(
         inputs += ["sg_w", "sg_s", "sg_b", "su_w", "su_s", "su_b", "g_w", "g_s", "g_b"]
         source += _GATE_UP_SHARED
         name += f"_shared_{_name(shared)}_gate_{_name(gate)}"
-    return mx.fast.metal_kernel(
-        name=name, input_names=inputs, output_names=list(outputs),
-        header=header, source=source + body + close,
+    if row is not None:
+        return live_rows.kernel(
+            row=row,
+            rows=live_rows.template_rows("M"),
+            name=name,
+            input_names=inputs,
+            output_names=list(outputs),
+            header=header,
+            source=source + body + close,
+            cache=_KERNELS,
+        )
+    return get_or_compile_kernel(
+        _KERNELS, name, inputs, list(outputs), source + body + close, header
     )
 
 
@@ -738,18 +754,22 @@ def _gate_up_window_kernel(routed: _Format, shared: _Format, gate: _Format):
     return _build_gate_up_kernel(
         routed, shared, gate, "omlx_qwen35_moe_gate_up_window", "rhs",
         _GATE_UP_WINDOW_HEAD, _GATE_UP_ROUTED, close="    }\n",
+        row="int(threadgroup_position_in_grid.y) % M",
     )
 
 
 @cache
 def _down_window_kernel(routed: _Format, shared: _Format):
     """The folded down/combine launch for every row of a verify window."""
-    return mx.fast.metal_kernel(
+    return live_rows.kernel(
+        row="int(threadgroup_position_in_grid.y) % M",
+        rows=live_rows.template_rows("M"),
         name=f"omlx_qwen35_moe_down_combine_window_{_name(routed)}_shared_{_name(shared)}",
         input_names=["x", "w", "scales", "biases", "sd_w", "sd_s", "sd_b", "rhs", "scores"],
         output_names=["y"],
         header=_COMMON + _format_header("rd", routed) + _format_header("sd", shared),
         source=_DOWN_WINDOW_HEAD + _DOWN_SHARED_ROWS + _down_shared_tail() + "    }\n",
+        cache=_KERNELS,
     )
 
 

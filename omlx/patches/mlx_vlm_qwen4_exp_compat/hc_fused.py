@@ -33,6 +33,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx_vlm.speculative.ops.linear import _target_verify_linear
 
+from omlx.patches import live_rows
 from omlx.patches._shared_metal import HC_TG_LOAD_HEADER as _TG_HEADER
 from omlx.patches._shared_metal import get_or_compile_kernel
 from omlx.patches._shared_metal import gpu_arch_class as _gpu_class
@@ -553,6 +554,8 @@ _TI_SOURCE = r"""
 
 _V2_HEADER = _HEADER
 _DECODE_HEADER = _HEADER
+_GRID_ROW = "int(threadgroup_position_in_grid.z)"
+_LIVE_KERNELS: dict[str, live_rows._LiveKernel] = {}
 
 
 def _kernel(
@@ -561,8 +564,26 @@ def _kernel(
     output_names: list[str],
     source: str,
     header: str = "",
+    row: str | None = None,
 ):
-    return get_or_compile_kernel(_KERNELS, name, input_names, output_names, source, header)
+    if row is None:
+        return get_or_compile_kernel(
+            _KERNELS, name, input_names, output_names, source, header
+        )
+    kernel = _LIVE_KERNELS.get(name)
+    if kernel is None:
+        kernel = _LIVE_KERNELS[name] = live_rows.kernel(
+            row=row,
+            rows=live_rows.grid_rows(2),
+            name=name,
+            input_names=input_names,
+            output_names=output_names,
+            header=header,
+            source=source,
+            ensure_row_contiguous=True,
+            cache=_KERNELS,
+        )
+    return kernel
 
 
 def enabled() -> bool:
@@ -877,7 +898,7 @@ def _decode_v2(rows: int, hc: int, hidden: int, lowrank: int, up_bits: int, inje
     chunks = _up_chunks(up_bits, lowrank)
     return (
         _DECODE_V2
-        and rows <= _V2_MAX_ROWS
+        and (rows <= _V2_MAX_ROWS or live_rows.active(rows))
         and hc == 4
         and lowrank % (8 * rps) == 0
         and -(-hidden // 256) <= _down_row_groups(lowrank, inject, rps)
@@ -930,6 +951,7 @@ def _kernel_norm_down(module, flat, operands, rows, hc, hidden, lowrank, dtype, 
             ["xn", "parts"],
             _NDN_SOURCE,
             header=_V2_HEADER,
+            row=_GRID_ROW,
         )(inputs=[flat, *inputs], output_shapes=shapes, output_dtypes=types, **launch)
         return None, normed, parts
     written, normed, parts = _kernel(
@@ -938,6 +960,7 @@ def _kernel_norm_down(module, flat, operands, rows, hc, hidden, lowrank, dtype, 
         ["y_out", "xn", "parts"],
         _NDNW_SOURCE,
         header=_V2_HEADER,
+        row=_GRID_ROW,
     )(
         inputs=[flat, *operands, *inputs],
         output_shapes=[(rows, width), *shapes],
@@ -958,6 +981,7 @@ def _kernel_up_mix(normed, parts, rows, hc, hidden, lowrank, dtype, up, inject: 
         ["mixed", "inj"],
         _U2_SOURCE,
         header=_V2_HEADER,
+        row=_GRID_ROW,
     )(
         inputs=[normed, parts, up["weight"], up["scales"], up["biases"]],
         template=[

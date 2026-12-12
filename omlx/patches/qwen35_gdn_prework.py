@@ -47,7 +47,7 @@ from ..sym_block_int import (
     sym_block_shared_call,
     sym_block_stacked_call,
 )
-from . import qwen35_gdn_verify_fused, qwen35_verify_qmm, row_exact_gemv
+from . import live_rows, qwen35_gdn_verify_fused, qwen35_verify_qmm, row_exact_gemv
 from ._shared_metal import get_or_compile_kernel, gpu_arch_class
 from .module_cache import cached_per_module, stacked_weights
 from .qwen35_oq_a8 import oq_a8_shared_linears
@@ -391,12 +391,18 @@ _QWEN4_NORM_GATE_SOURCE = _QWEN4_NORM_GATE_MACRO + """
 # Every value takes the three-launch path's arithmetic in the same order;
 # only where the intermediates live changes (threadgroup memory instead of
 # q/k/v/g/beta/y device buffers).
-def _build_qwen4_step_source(mode: str) -> str:
+def _build_qwen4_step_source(mode: str, *, live: bool = False) -> str:
     """Build fused GDN prework+recurrence(+normgate) source for decode, batched verify, or state_after."""
     if mode not in ("decode", "verify", "state_after"):
         raise ValueError(f"Unsupported Qwen4 step mode: {mode!r}")
     is_decode = mode == "decode"
     is_state_after = mode == "state_after"
+    steps_expr = "live_steps" if (mode == "verify" and live) else "uint(S)"
+    live_decl = (
+        "\n    const uint live_steps = min(uint(S), uint(live_row_count[0]));"
+        if (mode == "verify" and live)
+        else ""
+    )
 
     step_sz = "1" if is_decode else "S"
     t_idx = "0" if is_decode else "t"
@@ -406,7 +412,7 @@ def _build_qwen4_step_source(mode: str) -> str:
         else (
             "    for (uint t = 0; t < keep; ++t) {"
             if is_state_after
-            else "    for (uint t = 0; t < uint(S); ++t) {"
+            else f"    for (uint t = 0; t < {steps_expr}; ++t) {{"
         )
     )
     if is_decode:
@@ -474,7 +480,7 @@ def _build_qwen4_step_source(mode: str) -> str:
             if is_state_after
             else f"    threadgroup T tq[{step_sz} * DK], tk[{step_sz} * DK], tv[{step_sz} * DV], ty[{step_sz} * DV];"
         )
-        keep_decl = "\n    const uint keep = uint(keeps[b]);" if is_state_after else ""
+        keep_decl = "\n    const uint keep = uint(keeps[b]);" if is_state_after else live_decl
         window_decls = (
             ""
             if is_state_after
@@ -518,28 +524,28 @@ def _build_qwen4_step_source(mode: str) -> str:
             out_stage = ""
         else:
             pre_hdr = (
-                "    for (uint task = sg; task < 3 * uint(S); task += simdgroups) {\n"
+                f"    for (uint task = sg; task < 3 * {steps_expr}; task += simdgroups) {{\n"
                 "        const uint t = task / 3;\n"
                 "        const bool is_q = task % 3 == 0, is_k = task % 3 == 1;"
             )
-            conv_write = """
-            if (write_conv) {
+            conv_write = f"""
+            if (write_conv) {{
                 window_b[(3 + t) * uint(C) + channel] = x_t;
-                if (t == 0) {
-                    for (uint row = 0; row < 3; ++row) {
+                if (t == 0) {{
+                    for (uint row = 0; row < 3; ++row) {{
                         window_b[row * uint(C) + channel] = conv_b[row * uint(C) + channel];
-                        const uint src = uint(S) + row;
+                        const uint src = {steps_expr} + row;
                         conv_out_b[row * uint(C) + channel] = src < 3 ? conv_b[src * uint(C) + channel] : proj_b[(src - 3) * P + channel];
-                    }
-                }
-            }"""
+                    }}
+                }}
+            }}"""
             qk_store = """
             for (uint i = 0; i < 4; ++i) {
                 const T l2 = T(float(activated[i]) * float(inv));
                 if (is_q) tq[t * DK + lane * 4 + i] = T(float(l2) * float(q_scale));
                 else tk[t * DK + lane * 4 + i] = l2;
             }"""
-            gate_bound = "uint(S)"
+            gate_bound = steps_expr
             q_ptr_decl = (
                 "        const threadgroup T* q_ = tq + t * DK + lane_in_row * values_per_lane;"
             )
@@ -559,13 +565,13 @@ def _build_qwen4_step_source(mode: str) -> str:
             state_store = """__STATES__
     }
     for (int i = 0; i < values_per_lane; ++i) state_out[state_offset + i] = static_cast<float>(state[i]);"""
-            out_stage = """    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg < uint(S)) {
+            out_stage = f"""    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg < {steps_expr}) {{
         const uint t = sg;
         uint base = ((b * uint(S) + t) * uint(HV) + hv) * uint(DV) + lane * 4;
         uint z_base = t * P + z_off + hv * uint(DV) + lane * 4;
         OMLX_QWEN4_NORM_GATE_STORE(ty[t * DV + lane * 4 + i], proj_b[z_base + i], out[base + i])
-    }"""
+    }}"""
         conv_loop = """
             for (uint tap = 0; tap < 3; ++tap) {
                 const uint src = t + tap;
@@ -647,6 +653,7 @@ def _build_qwen4_step_source(mode: str) -> str:
 
 _QWEN4_DECODE_STEP_SOURCE = _build_qwen4_step_source("decode")
 _QWEN4_VERIFY_STEP_SOURCE = _build_qwen4_step_source("verify")
+_QWEN4_VERIFY_STEP_LIVE_SOURCE = _build_qwen4_step_source("verify", live=True)
 _QWEN4_VERIFY_STATE_AFTER_SOURCE = _build_qwen4_step_source("state_after")
 
 # The state after step t < S - 1, [B, S - 1, HV, DV, DK] (S > 1 only).
@@ -1123,11 +1130,12 @@ def qwen4_batch_decode_step_fused(
     )
 
 
+@functools.cache
 def _qwen4_verify_step_kernel(states: bool):
-    return get_or_compile_kernel(
-        _KERNELS,
-        "omlx_qwen4_gdn_verify_step" + ("_states" if states else ""),
-        [
+    written = _QWEN4_VERIFY_STATES_WRITE if states else ""
+    return live_rows.kernel(
+        name="omlx_qwen4_gdn_verify_step" + ("_states" if states else ""),
+        input_names=[
             "proj",
             "conv_state",
             "conv_w",
@@ -1138,13 +1146,14 @@ def _qwen4_verify_step_kernel(states: bool):
             "norm_w",
             "eps",
         ],
-        ["conv_out", "window", "state_out"]
+        output_names=["conv_out", "window", "state_out"]
         + (["states"] if states else [])
         + ["out"],
-        lambda: _QWEN4_VERIFY_STEP_SOURCE.replace(
-            "__STATES__", _QWEN4_VERIFY_STATES_WRITE if states else ""
-        ),
-        _QWEN4_DECODE_HEADER,
+        source=_QWEN4_VERIFY_STEP_SOURCE.replace("__STATES__", written),
+        live_source=_QWEN4_VERIFY_STEP_LIVE_SOURCE.replace("__STATES__", written),
+        header=_QWEN4_DECODE_HEADER,
+        rows=live_rows.template_rows("S"),
+        cache=_KERNELS,
     )
 
 
@@ -1890,7 +1899,7 @@ def _qwen4_verify(plan, inputs, cache, *, row_exact: bool = True):
             cache, 1, start, state, steps,
             functools.partial(
                 _qwen4_state_after, proj, conv_start, conv_w, q_scale, A_log, dt_bias,
-                start, norm_w, eps, hk, hv, dk, dv,
+                start, state, norm_w, eps, hk, hv, dk, dv, live_rows.active(steps),
             ),
         )
     else:
@@ -1900,18 +1909,21 @@ def _qwen4_verify(plan, inputs, cache, *, row_exact: bool = True):
 
 
 def _qwen4_state_after(
-    proj, conv_state, conv_w, q_scale, A_log, dt_bias, state, norm_w, eps, hk, hv, dk, dv,
-    keep,
+    proj, conv_state, conv_w, q_scale, a_log, dt_bias, state, state_final, norm_w, eps,
+    hk, hv, dk, dv, live, keep,
 ):
     """The recurrent state after the first ``keep`` rows (or per-row ``keep``
     sequence) of a verify block."""
     if isinstance(keep, int):
+        # Invariant: a live window's final state is the state after its live rows.
+        if live and keep == live_rows.settled():
+            return state_final
         return qwen4_verify_step_fused(
-            proj[:, :keep], conv_state, conv_w, q_scale, A_log, dt_bias, state, norm_w,
+            proj[:, :keep], conv_state, conv_w, q_scale, a_log, dt_bias, state, norm_w,
             eps, hk, hv, dk, dv, False,
         )[3]
     return qwen4_verify_state_after_batch(
-        proj, conv_state, conv_w, q_scale, A_log, dt_bias, state, keep, hk, hv, dk, dv,
+        proj, conv_state, conv_w, q_scale, a_log, dt_bias, state, keep, hk, hv, dk, dv,
     )
 
 

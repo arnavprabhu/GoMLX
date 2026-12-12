@@ -50,11 +50,13 @@ from functools import wraps
 
 import mlx.core as mx
 
+from . import live_rows
 from ._shared_metal import get_or_compile_kernel
 
 logger = logging.getLogger(__name__)
 
 _KERNELS: dict[str, object] = {}
+_LIVE_KERNELS: dict[str, live_rows._LiveKernel] = {}
 _ENGAGED_LOGGED = False
 _MAX_ROWS = 8
 # Top-k widths whose k-sum order was checked against mlx's reduction.
@@ -467,14 +469,21 @@ def router_gemv(weight):
     n, k = weight.shape
     if not 64 < k < 16 * n or k % 128 or n % _GEMV_SIMDGROUPS:
         return None
-    kernel = get_or_compile_kernel(
-        _KERNELS,
-        "omlx_qwen35_moe_router_gemv",
-        ["x", "w"],
-        ["y"],
-        _GEMV_SOURCE,
-        _GEMV_ROWS_HEADER,
-    )
+    kernel = _LIVE_KERNELS.get("router_gemv")
+    if kernel is None:
+        kernel = _LIVE_KERNELS["router_gemv"] = live_rows.kernel(
+            name="omlx_qwen35_moe_router_gemv",
+            input_names=["x", "w"],
+            output_names=["y"],
+            header=_GEMV_ROWS_HEADER,
+            source=_GEMV_SOURCE,
+            row=(
+                "(int(threadgroup_position_in_grid.y) * NSG"
+                " + int(simdgroup_index_in_threadgroup)) % M"
+            ),
+            rows=live_rows.template_rows("M"),
+            cache=_KERNELS,
+        )
 
     def launch(x):
         rows = x.size // k
@@ -579,14 +588,18 @@ def softmax_topk_rows(logits, top_k: int, max_rows: int = _MAX_ROWS):
         return softmax_topk_row(logits, top_k)
     if not softmax_topk_eligible(logits, max_rows):
         return None
-    kernel = get_or_compile_kernel(
-        _KERNELS,
-        "omlx_qwen35_moe_router_softmax_topk_rows",
-        ["logits"],
-        ["indices", "scores"],
-        _SOFTMAX_TOPK_ROWS_SOURCE,
-        TOPK_HEADER,
-    )
+    kernel = _LIVE_KERNELS.get("softmax_topk_rows")
+    if kernel is None:
+        kernel = _LIVE_KERNELS["softmax_topk_rows"] = live_rows.kernel(
+            name="omlx_qwen35_moe_router_softmax_topk_rows",
+            input_names=["logits"],
+            output_names=["indices", "scores"],
+            header=TOPK_HEADER,
+            source=_SOFTMAX_TOPK_ROWS_SOURCE,
+            row="int(threadgroup_position_in_grid.y)",
+            rows=live_rows.grid_rows(1),
+            cache=_KERNELS,
+        )
     lead = logits.shape[:-1]
     return kernel(
         inputs=[logits],

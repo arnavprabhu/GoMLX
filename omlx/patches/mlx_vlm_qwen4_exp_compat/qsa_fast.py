@@ -15,7 +15,8 @@ from collections.abc import Callable
 
 import mlx.core as mx
 
-from omlx.patches._shared_metal import build_sdpa_pass2_source
+from omlx.patches import live_rows
+from omlx.patches._shared_metal import build_sdpa_pass2_source, get_or_compile_kernel
 from omlx.patches._shared_metal import gpu_arch_class as _gpu_class
 from omlx.patches.glm_moe_dsa.indexer_nax import (
     indexer_scores_nax,
@@ -627,7 +628,9 @@ def _run_decode_select_rows(
     try:
         kernel = _DECODE_SELECT_KERNELS.get(kind)
         if kernel is None:
-            kernel = mx.fast.metal_kernel(
+            kernel = live_rows.kernel(
+                row="int(threadgroup_position_in_grid.y)",
+                rows=live_rows.grid_rows(1),
                 name=kernel_name,
                 input_names=input_names,
                 output_names=["masks"],
@@ -871,6 +874,17 @@ def _sdpa_scale_array(scale: float) -> mx.array:
     return scale_array
 
 
+_DECODE_SDPA_KERNEL_CACHE: dict[str, object] = {}
+
+
+def _sdpa_pass1_rows(launch: dict[str, object]) -> int:
+    shapes = launch["output_shapes"]
+    assert isinstance(shapes, list)
+    first = shapes[0]
+    assert isinstance(first, tuple)
+    return int(first[0])
+
+
 def _run_two_pass_sdpa(
     is_rows: bool,
     queries: mx.array,
@@ -896,20 +910,44 @@ def _run_two_pass_sdpa(
                     suffix = "_rows" if is_rows else ""
                     mask_name = "masks" if is_rows else "mask"
                     p2_inputs = ["partials", "sums", "maxs"] + (["gate"] if is_rows else [])
-                    pass_1 = mx.fast.metal_kernel(
-                        name=f"omlx_qwen4_masked_decode_sdpa{suffix}_1",
-                        input_names=["queries", "keys", "values", mask_name, "scale"],
-                        output_names=["partials", "sums", "maxs"],
-                        source=_DECODE_SDPA_ROWS_PASS1_SOURCE if is_rows else _DECODE_SDPA_PASS1_SOURCE,
-                        ensure_row_contiguous=False,
-                    )
-                    pass_2 = mx.fast.metal_kernel(
-                        name=f"omlx_qwen4_masked_decode_sdpa{suffix}_2",
-                        input_names=p2_inputs,
-                        output_names=["out"],
-                        source=_DECODE_SDPA_ROWS_PASS2_SOURCE if is_rows else _DECODE_SDPA_PASS2_SOURCE,
-                        ensure_row_contiguous=is_rows,
-                    )
+                    if is_rows:
+                        pass_1 = live_rows.kernel(
+                            row="int(threadgroup_position_in_grid.y) * RPB",
+                            rows=_sdpa_pass1_rows,
+                            name=f"omlx_qwen4_masked_decode_sdpa{suffix}_1",
+                            input_names=["queries", "keys", "values", mask_name, "scale"],
+                            output_names=["partials", "sums", "maxs"],
+                            source=_DECODE_SDPA_ROWS_PASS1_SOURCE,
+                            ensure_row_contiguous=False,
+                            cache=_DECODE_SDPA_KERNEL_CACHE,
+                        )
+                        pass_2 = live_rows.kernel(
+                            row="int(threadgroup_position_in_grid.y)",
+                            rows=live_rows.grid_rows(1),
+                            name=f"omlx_qwen4_masked_decode_sdpa{suffix}_2",
+                            input_names=p2_inputs,
+                            output_names=["out"],
+                            source=_DECODE_SDPA_ROWS_PASS2_SOURCE,
+                            ensure_row_contiguous=True,
+                            cache=_DECODE_SDPA_KERNEL_CACHE,
+                        )
+                    else:
+                        pass_1 = get_or_compile_kernel(
+                            _DECODE_SDPA_KERNEL_CACHE,
+                            f"omlx_qwen4_masked_decode_sdpa{suffix}_1",
+                            ["queries", "keys", "values", mask_name, "scale"],
+                            ["partials", "sums", "maxs"],
+                            _DECODE_SDPA_PASS1_SOURCE,
+                            ensure_row_contiguous=False,
+                        )
+                        pass_2 = get_or_compile_kernel(
+                            _DECODE_SDPA_KERNEL_CACHE,
+                            f"omlx_qwen4_masked_decode_sdpa{suffix}_2",
+                            p2_inputs,
+                            ["out"],
+                            _DECODE_SDPA_PASS2_SOURCE,
+                            ensure_row_contiguous=False,
+                        )
                     kernels = (pass_1, pass_2)
                     if is_rows:
                         _DECODE_SDPA_ROWS_KERNELS = kernels

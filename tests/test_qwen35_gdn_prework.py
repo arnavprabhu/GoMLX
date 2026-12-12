@@ -20,6 +20,7 @@ from mlx_vlm.speculative.cache_state import start_speculative_cache
 from mlx_vlm.speculative.ops import linear as linear_ops
 
 
+from omlx.patches import live_rows
 from omlx.patches import qwen35_gdn_prework as prework_mod
 from omlx.utils.hardware import get_apple_gpu_generation
 
@@ -2060,3 +2061,62 @@ def test_qwen4_batched_verify_and_state_after_match_serial_b1(batch, steps):
             else (b_fin if k == steps else b_hist[:, k - 1])
         )
         assert _same(want_state, rolled[sl]), (b, k)
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("live", [1, 2, 5, 8])
+def test_qwen4_verify_step_in_a_live_window_stops_after_the_live_rows(live):
+    dtype = mx.bfloat16
+    mx.random.seed(live)
+    conv_w = (mx.random.normal((C, 4, 1)) * 0.3).astype(dtype)
+    q_scale = mx.array(DK**-0.5, dtype=dtype)
+    a_log = (mx.random.normal((HV,)) * 0.5).astype(dtype)
+    dt_bias = (mx.random.normal((HV,)) * 0.5).astype(dtype)
+    norm_w = (1 + mx.random.normal((DV,)) * 0.1).astype(dtype)
+    eps = mx.array(1e-6, dtype=mx.float32)
+    conv_state = (mx.random.normal((1, 3, C)) * 0.5).astype(dtype)
+    state = mx.random.normal((1, HV, DV, DK)) * 0.1
+    proj = (mx.random.normal((1, 8, P)) * 0.8).astype(dtype)
+
+    def step(rows):
+        return prework_mod.qwen4_verify_step_fused(
+            rows,
+            conv_state,
+            conv_w,
+            q_scale,
+            a_log,
+            dt_bias,
+            state,
+            norm_w,
+            eps,
+            HK,
+            HV,
+            DK,
+            DV,
+        )
+
+    _, _, want_history, want_final, want_out = step(proj[:, :live])
+    with live_rows.window(mx.array([live], dtype=mx.uint32), 8):
+        _, _, history, final, out = step(proj)
+    assert _same(out[:, :live], want_out)
+    assert _same(final, want_final)
+    if live > 1:
+        assert _same(history[:, : live - 1], want_history)
+
+
+def test_qwen4_state_after_uses_state_final_when_live_matches_settled():
+    state_start = mx.zeros((1, 2, 4, 4), dtype=mx.float32)
+    state_final = mx.ones((1, 2, 4, 4), dtype=mx.float32) * 7.0
+    proj = mx.zeros((1, 8, 8), dtype=mx.bfloat16)
+    conv_start = mx.zeros((1, 3, 4), dtype=mx.bfloat16)
+    zero = mx.zeros((1,), dtype=mx.float32)
+    live_rows.settle(5)
+    try:
+        got = prework_mod._qwen4_state_after(
+            proj, conv_start, zero, zero, zero, zero,
+            state_start, state_final, zero, zero,
+            1, 2, 4, 4, True, 5,
+        )
+    finally:
+        live_rows.settle(None)
+    assert got is state_final

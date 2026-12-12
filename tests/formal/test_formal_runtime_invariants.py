@@ -1938,3 +1938,133 @@ def test_inv_gdn_02_verify_metal_state_offset_and_keep_bounds():
         violation=violation,
         mutated_premises=mutated_premises,
     )
+
+
+# ---------------------------------------------------------------------------
+# 10. DFlash Confidence Sizing & Live-Row Windowing (INV-DFLASH-01 .. 02)
+# ---------------------------------------------------------------------------
+
+
+def test_inv_dflash_01_confidence_sizer_depth_cost_and_widening_bounds():
+    """INV-DFLASH-01: ConfidenceSizer depth bounds, greedy optimality, and capped widening EMA."""
+    max_depth = z3.Int("max_depth")
+    base_depth = z3.Int("base_depth")
+    accepted = z3.Int("accepted")
+    acc_ema = z3.Real("acc_ema")
+    alpha = z3.RealVal("0.2")
+
+    # 3-position symbolic confidence and cost model for argmax optimality.
+    p0, p1, p2 = z3.Reals("p0 p1 p2")
+    c1, c2, c3 = z3.Reals("c1 c2 c3")
+
+    surv1 = p0
+    surv2 = p0 * p1
+    surv3 = p0 * p1 * p2
+    e1 = z3.RealVal(1) + surv1
+    e2 = e1 + surv2
+    e3 = e2 + surv3
+    r1, r2, r3 = e1 / c1, e2 / c2, e3 / c3
+
+    chosen = z3.If(
+        z3.And(r1 >= r2, r1 >= r3),
+        1,
+        z3.If(r2 >= r3, 2, 3),
+    )
+    chosen_rate = z3.If(chosen == 1, r1, z3.If(chosen == 2, r2, r3))
+
+    base_premises = [
+        base_depth >= 1,
+        max_depth > base_depth,
+        max_depth <= 16,
+        accepted >= 0,
+        accepted <= max_depth,
+        acc_ema >= 0,
+        acc_ema <= z3.ToReal(base_depth),
+        p0 >= 0,
+        p0 <= 1,
+        p1 >= 0,
+        p1 <= 1,
+        p2 >= 0,
+        p2 <= 1,
+        c1 > 0,
+        c2 > 0,
+        c3 > 0,
+    ]
+
+    def build_violation(cap_accepted: bool):
+        obs = z3_min(accepted, base_depth) if cap_accepted else accepted
+        acc_next = (z3.RealVal(1) - alpha) * acc_ema + alpha * z3.ToReal(obs)
+        low = z3.RealVal("0.65") * z3.ToReal(base_depth)
+        high = z3.RealVal("0.80") * z3.ToReal(base_depth)
+        return z3.Or(
+            chosen < 1,
+            chosen > 3,
+            chosen_rate < r1,
+            chosen_rate < r2,
+            chosen_rate < r3,
+            acc_next < 0,
+            acc_next > z3.ToReal(base_depth),
+            z3.And(acc_next >= high, acc_next <= low),
+        )
+
+    assert_proven_invariant(
+        name="INV-DFLASH-01",
+        premises=base_premises,
+        violation=build_violation(cap_accepted=True),
+        mutated_violation=build_violation(cap_accepted=False),
+    )
+
+
+def test_inv_dflash_02_live_row_guard_and_gdn_state_final_soundness():
+    """INV-DFLASH-02: Live-row kernel guard and GDN state_final shortcut soundness."""
+    total_rows = z3.Int("total_rows")
+    active_total = z3.Int("active_total")
+    live_count = z3.Int("live_count")
+    row = z3.Int("row")
+    keep = z3.Int("keep")
+    paused = z3.Bool("paused")
+    in_window = z3.Bool("in_window")
+
+    base_premises = [
+        total_rows >= 1,
+        total_rows <= 16,
+        active_total >= 1,
+        active_total <= 16,
+        live_count >= 1,
+        live_count <= total_rows,
+        row >= 0,
+        row < total_rows,
+        keep >= 0,
+        keep <= live_count,
+    ]
+
+    active = z3.And(in_window, z3.Not(paused), active_total == total_rows)
+    row_executes = z3.If(active, row < live_count, z3.BoolVal(True))
+
+    # GDN verify kernel runs min(live_count, total_rows) == live_count steps when active,
+    # so state_final represents state_after(live_count).
+    state_final_steps = z3.If(active, live_count, total_rows)
+    settled = z3.If(active, live_count, -1)
+
+    def build_violation(check_settled: bool):
+        use_shortcut = (
+            z3.And(active, keep == settled) if check_settled else active
+        )
+        returned_steps = z3.If(
+            keep == 0,
+            0,
+            z3.If(use_shortcut, state_final_steps, keep),
+        )
+        return z3.Or(
+            z3.And(active, row >= live_count, row_executes),
+            z3.And(active, row < live_count, z3.Not(row_executes)),
+            z3.And(z3.Not(active), z3.Not(row_executes)),
+            returned_steps != keep,
+        )
+
+    assert_proven_invariant(
+        name="INV-DFLASH-02",
+        premises=base_premises,
+        violation=build_violation(check_settled=True),
+        mutated_violation=build_violation(check_settled=False),
+    )

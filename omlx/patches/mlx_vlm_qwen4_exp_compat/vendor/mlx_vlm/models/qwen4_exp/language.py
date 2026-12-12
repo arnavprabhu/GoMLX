@@ -33,7 +33,7 @@ from omlx.memory_monitor import (
 from omlx.patches.mlx_vlm_qwen4_exp_compat.ple_load_resources import register_ple_resource
 from omlx.patches.kv_roll import _roll_logical_prefix
 from omlx.patches.vlm_batch_kv_capacity import _ladder_capacity
-from omlx.patches import row_exact_gemv, row_exact_qmv
+from omlx.patches import live_rows, row_exact_gemv, row_exact_qmv
 from omlx.patches.module_cache import stacked_weights
 from omlx.patches.qwen35_oq_a8 import oq_a8_shared_linears
 from omlx.sym_block_int import SymBlockLinear, sym_block_shared_call
@@ -5178,7 +5178,7 @@ _DEPTHWISE_CONV_SOURCE = r"""
     }
     y[((size_t)b * t_out + t) * C + c] = static_cast<T>(acc);
 """
-_DEPTHWISE_CONV_STATE = {
+_DEPTHWISE_CONV_STATE: dict[str, object] = {
     "enabled": True,
     "kernel": None,
     "validated": False,
@@ -5213,33 +5213,43 @@ def _depthwise_conv1d(conv: nn.Conv1d, x: mx.array) -> mx.array:
         return conv(x)
     try:
         if state["kernel"] is None:
-            state["kernel"] = mx.fast.metal_kernel(
+            state["kernel"] = live_rows.kernel(
                 name="omlx_qwen4_depthwise_conv1d",
                 input_names=["x", "w"],
                 output_names=["y"],
                 source=_DEPTHWISE_CONV_SOURCE,
+                row="int(threadgroup_position_in_grid.y)",
+                rows=live_rows.grid_rows(1),
             )
-        output = state["kernel"](
-            inputs=[x, weight],
-            template=[
-                ("T", x.dtype),
-                ("C", channels),
-                ("K", taps),
-                ("DIL", conv.dilation),
-            ],
-            grid=(channels, out_rows, batch),
-            threadgroup=(min(256, channels), 1, 1),
-            output_shapes=[(batch, out_rows, channels)],
-            output_dtypes=[x.dtype],
-        )[0]
-        if not state["validated"]:
+
+        def launch() -> mx.array:
+            kernel_fn = state["kernel"]
+            assert callable(kernel_fn)
+            out: mx.array = kernel_fn(
+                inputs=[x, weight],
+                template=[
+                    ("T", x.dtype),
+                    ("C", channels),
+                    ("K", taps),
+                    ("DIL", conv.dilation),
+                ],
+                grid=(channels, out_rows, batch),
+                threadgroup=(min(256, channels), 1, 1),
+                output_shapes=[(batch, out_rows, channels)],
+                output_dtypes=[x.dtype],
+            )[0]
+            return out
+
+        if state["validated"]:
+            return launch()
+        with live_rows.paused():
+            output = launch()
             reference = conv(x)
             mx.eval(output, reference)
             if not mx.array_equal(output, reference).item():
                 raise RuntimeError("depthwise conv kernel differs from mx.conv1d")
             state["validated"] = True
             return reference
-        return output
     except Exception as exc:  # noqa: BLE001 - optional fast path
         state["enabled"] = False
         logger.warning("Qwen4 PLE depthwise conv kernel disabled: %s", exc)

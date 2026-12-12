@@ -2445,3 +2445,70 @@ def test_live_inv_gdn_02_verify_metal_state_offset_and_keep_bounds():
 
     max_win_idx = ((b_val - 1) * (3 + s_val) + (3 + s_val - 1)) * c_dim + (c_dim - 1)
     assert 0 <= max_win_idx < win_cap
+
+
+def test_live_inv_dflash_01_confidence_sizer_depth_cost_and_widening_bounds():
+    """INV-DFLASH-01 live: ConfidenceSizer enforces depth bounds, optimality, and capped EMA."""
+    from omlx.speculative.dflash.depth import ConfidenceSizer, SizerStats
+
+    s = z3.Solver()
+    base_d, max_d, accepted = z3.Ints("base_d max_d accepted")
+    s.add(base_d == 3, max_d == 7, accepted > base_d, accepted <= max_d)
+    m = assert_sat_counterexample(s, "INV-DFLASH-01-live-synth")
+    base_val = eval_int(m, base_d)
+    max_val = eval_int(m, max_d)
+    acc_val = eval_int(m, accepted)
+
+    stats = SizerStats()
+    stats.table(0)[1].update({d: [10.0 + 1.1 * d, 16] for d in range(1, max_val + 1)})
+    sizer = ConfidenceSizer(stats, max_val, base_val, greedy=True)
+
+    for conf in ([0.99] * max_val, [0.05] * max_val, [0.99, 0.99, 0.05] + [0.99] * 4):
+        d = int(sizer.depth(mx.array(conf, dtype=mx.float32)).item())
+        assert 1 <= d <= max_val
+
+    for _ in range(12):
+        sizer.note(max_val, acc_val)
+    assert 0.0 <= sizer._accepted <= float(base_val)
+
+
+def test_live_inv_dflash_02_live_row_guard_and_gdn_state_final_soundness():
+    """INV-DFLASH-02 live: live_rows window/pause nesting and GDN state_final shortcut."""
+    from omlx.patches import live_rows
+    from omlx.patches import qwen35_gdn_prework as prework_mod
+
+    s = z3.Solver()
+    total, live_n, keep = z3.Ints("total live_n keep")
+    s.add(total == 8, live_n >= 2, live_n < total, keep == live_n)
+    m = assert_sat_counterexample(s, "INV-DFLASH-02-live-synth")
+    total_val = eval_int(m, total)
+    live_val = eval_int(m, live_n)
+    keep_val = eval_int(m, keep)
+
+    assert not live_rows.active(total_val)
+    live_arr = mx.array([live_val], dtype=mx.uint32)
+    with live_rows.window(live_arr, total_val):
+        assert live_rows.active(total_val)
+        assert not live_rows.active(total_val + 1)
+        with live_rows.paused():
+            assert not live_rows.active(total_val)
+        assert live_rows.active(total_val)
+    assert not live_rows.active(total_val)
+
+    state_start = mx.zeros((1, 2, 4, 4), dtype=mx.float32)
+    state_final = mx.ones((1, 2, 4, 4), dtype=mx.float32) * 3.0
+    proj = mx.zeros((1, total_val, 8), dtype=mx.bfloat16)
+    conv_start = mx.zeros((1, 3, 4), dtype=mx.bfloat16)
+    zero = mx.zeros((1,), dtype=mx.float32)
+    live_rows.settle(live_val)
+    try:
+        assert live_rows.settled() == live_val
+        got = prework_mod._qwen4_state_after(
+            proj, conv_start, zero, zero, zero, zero,
+            state_start, state_final, zero, zero,
+            1, 2, 4, 4, True, keep_val,
+        )
+        assert got is state_final
+    finally:
+        live_rows.settle(None)
+    assert live_rows.settled() is None
