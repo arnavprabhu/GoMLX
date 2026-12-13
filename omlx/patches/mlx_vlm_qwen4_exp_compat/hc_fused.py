@@ -566,13 +566,14 @@ def _kernel(
     header: str = "",
     row: str | None = None,
 ):
+    key = live_rows.cache_key(name, source, header, row)
     if row is None:
         return get_or_compile_kernel(
-            _KERNELS, name, input_names, output_names, source, header
+            _KERNELS, name, input_names, output_names, source, header, key=key
         )
-    kernel = _LIVE_KERNELS.get(name)
+    kernel = _LIVE_KERNELS.get(key)
     if kernel is None:
-        kernel = _LIVE_KERNELS[name] = live_rows.kernel(
+        kernel = _LIVE_KERNELS[key] = live_rows.kernel(
             row=row,
             rows=live_rows.grid_rows(2),
             name=name,

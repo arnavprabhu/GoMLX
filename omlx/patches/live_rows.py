@@ -10,6 +10,7 @@ queued. A live row's values do not depend on the count.
 
 from __future__ import annotations
 
+import hashlib
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -22,6 +23,15 @@ _COUNT_INPUT = "live_row_count"
 
 _STATE = threading.local()
 _KERNELS: dict[str, object] = {}
+
+
+def cache_key(name: str, *parts: str | None) -> str:
+    """Cache key for a kernel built from ``parts`` (source, header, row, ...)."""
+    digest = hashlib.sha256()
+    for part in parts:
+        digest.update((part or "").encode())
+        digest.update(b"\0")
+    return f"{name}:{digest.hexdigest()}"
 
 
 def _current() -> tuple[mx.array, int] | None:
@@ -139,6 +149,11 @@ def kernel(
     ``live_row_count[0]`` itself.
     """
     target_cache = _KERNELS if cache is None else cache
+    if live_source is None:
+        live_source = (
+            f"\n    if (({row}) >= int({_COUNT_INPUT}[0])) {{ return; }}\n" + source
+        )
+    key = cache_key(name, source, live_source, header, row)
     plain = get_or_compile_kernel(
         target_cache,
         name,
@@ -147,11 +162,8 @@ def kernel(
         source,
         header,
         ensure_row_contiguous=ensure_row_contiguous,
+        key=key,
     )
-    if live_source is None:
-        live_source = (
-            f"\n    if (({row}) >= int({_COUNT_INPUT}[0])) {{ return; }}\n" + source
-        )
 
     def make() -> Callable[..., list[mx.array]]:
         compiled: Callable[..., list[mx.array]] = get_or_compile_kernel(
@@ -162,6 +174,7 @@ def kernel(
             live_source,
             header,
             ensure_row_contiguous=ensure_row_contiguous,
+            key=key + ":live",
         )
         return compiled
 

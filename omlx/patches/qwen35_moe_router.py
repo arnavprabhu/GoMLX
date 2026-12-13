@@ -469,9 +469,10 @@ def router_gemv(weight):
     n, k = weight.shape
     if not 64 < k < 16 * n or k % 128 or n % _GEMV_SIMDGROUPS:
         return None
-    kernel = _LIVE_KERNELS.get("router_gemv")
+    key = live_rows.cache_key("router_gemv", _GEMV_SOURCE, _GEMV_ROWS_HEADER)
+    kernel = _LIVE_KERNELS.get(key)
     if kernel is None:
-        kernel = _LIVE_KERNELS["router_gemv"] = live_rows.kernel(
+        kernel = _LIVE_KERNELS[key] = live_rows.kernel(
             name="omlx_qwen35_moe_router_gemv",
             input_names=["x", "w"],
             output_names=["y"],
@@ -588,9 +589,12 @@ def softmax_topk_rows(logits, top_k: int, max_rows: int = _MAX_ROWS):
         return softmax_topk_row(logits, top_k)
     if not softmax_topk_eligible(logits, max_rows):
         return None
-    kernel = _LIVE_KERNELS.get("softmax_topk_rows")
+    key = live_rows.cache_key(
+        "softmax_topk_rows", _SOFTMAX_TOPK_ROWS_SOURCE, TOPK_HEADER
+    )
+    kernel = _LIVE_KERNELS.get(key)
     if kernel is None:
-        kernel = _LIVE_KERNELS["softmax_topk_rows"] = live_rows.kernel(
+        kernel = _LIVE_KERNELS[key] = live_rows.kernel(
             name="omlx_qwen35_moe_router_softmax_topk_rows",
             input_names=["logits"],
             output_names=["indices", "scores"],

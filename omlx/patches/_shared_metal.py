@@ -578,9 +578,15 @@ def get_or_compile_kernel(
     header: str = "",
     *,
     ensure_row_contiguous: bool = True,
+    key: str | None = None,
 ):
-    """Return a cached Metal kernel compiled with ``mx.fast.metal_kernel``."""
-    kernel = cache.get(name)
+    """Return a cached Metal kernel compiled with ``mx.fast.metal_kernel``.
+
+    ``key`` extends the cache identity past ``name`` for callers whose source
+    can change under one name; ``name`` stays an alias of the latest kernel.
+    """
+    cache_key = name if key is None else key
+    kernel = cache.get(cache_key)
     if kernel is None:
         src = source() if callable(source) else source
         kernel = mx.fast.metal_kernel(
@@ -591,7 +597,9 @@ def get_or_compile_kernel(
             source=src,
             ensure_row_contiguous=ensure_row_contiguous,
         )
-        cache[name] = kernel
+        cache[cache_key] = kernel
+        if cache_key != name:
+            cache[name] = kernel
     return kernel
 
 
