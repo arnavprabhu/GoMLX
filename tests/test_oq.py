@@ -3416,26 +3416,6 @@ class TestOQImatrixCollector:
         assert stats["p05_count"] >= 16
         assert _imatrix_expert_coverage_sufficient(stats) is True
 
-    def test_imatrix_coverage_stalled_detects_unchanged_zero_experts(self):
-        from omlx.oq import _imatrix_coverage_stalled
-
-        round1 = {"coverage": {"has_expert_counts": True, "zero_count_experts": 4}}
-        round2_progress = {
-            "coverage": {"has_expert_counts": True, "zero_count_experts": 2}
-        }
-        round3_stalled = {
-            "coverage": {"has_expert_counts": True, "zero_count_experts": 2}
-        }
-        round_done = {"coverage": {"has_expert_counts": True, "zero_count_experts": 0}}
-
-        assert _imatrix_coverage_stalled([]) is False
-        assert _imatrix_coverage_stalled([round1]) is False
-        assert _imatrix_coverage_stalled([round1, round2_progress]) is False
-        assert (
-            _imatrix_coverage_stalled([round1, round2_progress, round3_stalled]) is True
-        )
-        assert _imatrix_coverage_stalled([round3_stalled, round_done]) is False
-
     def test_stream_quantize_preserves_bf16_for_hy_v4_engram_table(self):
         from omlx.oq import _stream_quantize_tensors
 

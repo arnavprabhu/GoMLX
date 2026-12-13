@@ -28,8 +28,10 @@ def plan_specprefill_scoring(
     default_keep_pct: float,
 ) -> SpecPrefillScoringPlan | None:
     """Return scoring inputs when both admission checks accept the request."""
-    threshold = requested_threshold or default_threshold
-    keep_pct = requested_keep_pct or default_keep_pct
+    threshold = (
+        default_threshold if requested_threshold is None else requested_threshold
+    )
+    keep_pct = default_keep_pct if requested_keep_pct is None else requested_keep_pct
 
     # First admission applies to all remaining prompt tokens.
     if len(remaining_tokens) <= threshold:

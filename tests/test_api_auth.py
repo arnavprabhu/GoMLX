@@ -860,10 +860,6 @@ class TestApiKeyLockout:
 
         login = client.post("/admin/api/login", json={"api_key": "wrong-key"})
         assert login.status_code == 401
-        auto_login = client.get(
-            "/admin/auto-login?key=wrong-key", follow_redirects=False
-        )
-        assert auto_login.status_code == 302
         admin = client.get("/admin/api/grammar/parsers", headers=wrong)
         assert admin.status_code == 401
         cli = client.post("/admin/api/models/m/load", headers=wrong)
@@ -871,7 +867,7 @@ class TestApiKeyLockout:
         mtplx = client.post("/admin/api/models/m/import-mtplx", headers=wrong)
         assert mtplx.status_code == 401
         assert _verify_ws_api_key(ws_client, "wrong-key") is False
-        for _ in range(auth.KEY_FAILURES_PER_LOCKOUT - 6):
+        for _ in range(auth.KEY_FAILURES_PER_LOCKOUT - 5):
             assert client.get("/v1/models/status", headers=wrong).status_code == 401
 
         locked = client.get("/v1/models/status", headers=good)

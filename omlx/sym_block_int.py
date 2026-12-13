@@ -701,11 +701,17 @@ def _hessian_refine_nonuniform_gpu(
                 blocks.append(new_codes.reshape(1, N, gs_cd))
                 if g % 16 == 15:
                     mx.eval(r, blocks)
-            u3 = mx.concatenate(blocks, axis=-1)
-            err_now = s_full * lut[u3.astype(mx.int32)] - w3
-            obj = float(
-                mx.sum(err_now * (r - rhs3 if rhs3 is not None else r)).item()
+            u3_cand = mx.concatenate(blocks, axis=-1)
+            u3_idx = mx.clip(u3_cand.astype(mx.int32), 0, n_lev - 1)
+            err_now = (
+                s_full * lut[u3_idx]
+                - w3
+                + mx.where(mx.isfinite(u3_cand), 0.0, float("nan"))
             )
+            obj = float(mx.sum(err_now * (r - rhs3 if rhs3 is not None else r)))
+            if not math.isfinite(obj) or obj > last:
+                break
+            u3 = u3_cand
             if last - obj <= 1e-4 * base_scale:
                 break
             last = obj
@@ -3166,40 +3172,41 @@ def _solve_bit_knapsack(
 ) -> dict[str, int]:
     """Greedy marginal sensitivity-per-byte knapsack over sorted bit tiers."""
     ordered = tuple(sorted(tiers, key=_sym_eff_bits))
+    eff_hb = {b: int(round(_sym_eff_bits(b) * 2)) for b in ordered}
     base_b = ordered[0]
     base_eff = _sym_eff_bits(base_b)
     total_elems = sum(elems for _, elems in sens.values())
     plan = {p: base_b for p in sens}
     # Base tier uses eff_bits + 0.125 bpw (weight bits + 16-bit scale per 128 elements).
     extra_bpw = max(0.0, float(target_bpw) - (base_eff + 0.125))
-    extra_bytes_budget = int((extra_bpw * total_elems) / 8.0)
-    used = 0
+    extra_half_bits_budget = int(extra_bpw * total_elems * 2.0)
+    used_hb = 0
     while True:
         best_p: str | None = None
         best_next_b = base_b
         best_ratio = 0.0
-        best_cost = 0
+        best_cost_hb = 0
         for p, (errs, elems) in sens.items():
             cur_b = plan[p]
-            cur_eff = _sym_eff_bits(cur_b)
+            cur_hb = eff_hb[cur_b]
             for nxt_b in ordered:
-                nxt_eff = _sym_eff_bits(nxt_b)
-                if nxt_eff <= cur_eff or nxt_b not in errs or cur_b not in errs:
+                nxt_hb = eff_hb[nxt_b]
+                if nxt_hb <= cur_hb or nxt_b not in errs or cur_b not in errs:
                     continue
-                cost = int(((nxt_eff - cur_eff) * elems) / 8.0)
-                if used + cost > extra_bytes_budget:
+                cost_hb = (nxt_hb - cur_hb) * elems
+                if used_hb + cost_hb > extra_half_bits_budget:
                     continue
                 gain = max(0.0, errs[cur_b] - errs[nxt_b])
-                ratio = gain / max(1, cost)
+                ratio = gain / max(1, cost_hb)
                 if ratio > best_ratio:
                     best_ratio = ratio
                     best_p = p
                     best_next_b = nxt_b
-                    best_cost = cost
+                    best_cost_hb = cost_hb
         if best_p is None:
             break
         plan[best_p] = best_next_b
-        used += best_cost
+        used_hb += best_cost_hb
     return plan
 
 
@@ -3495,36 +3502,62 @@ def _apply_foldable_rmsnorm_scaling(
 ) -> int:
     """Fold exact equivalent diagonal scales ``S`` into RMSNorm -> 4-bit consumers."""
     mods = dict(layer.named_modules())
-    subpaths = [sp for sp, m in mods.items() if sp and isinstance(m, nn.Linear)]
-    norm_groups = [
+    norm_groups: list[tuple[Any, tuple[str, ...], tuple[str, ...]]] = [
         (
-            getattr(layer, "operator_norm", None) or getattr(layer, "input_layernorm", None),
-            [
-                sp
-                for sp in subpaths
-                if sp.startswith(("self_attn.", "attn.", "conv.", "linear_attn."))
-                and not sp.endswith((".o_proj", ".out_proj"))
-            ],
+            getattr(layer, "operator_norm", None)
+            or getattr(layer, "input_layernorm", None),
+            ("self_attn.", "attn.", "conv.", "linear_attn."),
+            (".o_proj", ".out_proj"),
         ),
         (
-            getattr(layer, "ffn_norm", None) or getattr(layer, "post_attention_layernorm", None),
-            [
-                sp
-                for sp in subpaths
-                if sp.startswith(("feed_forward.", "mlp."))
-                and not sp.endswith((".w2", ".down_proj"))
-            ],
+            getattr(layer, "ffn_norm", None)
+            or getattr(layer, "post_attention_layernorm", None),
+            ("feed_forward.", "mlp."),
+            (".w2", ".down_proj"),
         ),
     ]
     eligible_groups: list[tuple[nn.RMSNorm, list[str], list[str]]] = []
     probe_paths: list[str] = []
-    for norm, consumers in norm_groups:
-        if not isinstance(norm, nn.RMSNorm) or not consumers:
+    for norm, prefixes, excluded_suffixes in norm_groups:
+        if not isinstance(norm, nn.RMSNorm):
             continue
         k_dim = int(norm.weight.shape[0])
         if k_dim % SYM_GROUP_SIZE != 0:
             continue
-        if not all(int(mods[sp].weight.shape[1]) == k_dim for sp in consumers):
+        prefix_roots = tuple(p[:-1] for p in prefixes)
+        consumers: list[str] = []
+        group_ok = True
+        for sp, mod in mods.items():
+            if not sp or not (sp.startswith(prefixes) or sp in prefix_roots):
+                continue
+            children = mod.children()
+            direct_params = {
+                k: v
+                for k, v in mod.parameters().items()
+                if k not in children and k not in ("A_log", "dt_bias")
+            }
+            if not tree_flatten(direct_params):
+                continue
+            if isinstance(mod, (nn.RMSNorm, nn.Conv1d)):
+                # q/k norm, gated norm and GDN conv read projected tensors, not the
+                # norm output; a k_dim-wide input would mean they read it directly.
+                in_width = int(mod.weight.shape[-1])
+                if isinstance(mod, nn.Conv1d):
+                    in_width *= int(mod.groups)
+                if in_width == k_dim:
+                    group_ok = False
+                    break
+                continue
+            if not isinstance(mod, nn.Linear):
+                group_ok = False
+                break
+            if sp.endswith(excluded_suffixes):
+                continue
+            if int(mod.weight.shape[1]) != k_dim:
+                group_ok = False
+                break
+            consumers.append(sp)
+        if not group_ok or not consumers:
             continue
         q_consumers = [sp for sp in consumers if sp in bits_map]
         if not q_consumers or any(_sym_eff_bits(bits_map[sp]) > max_bits for sp in q_consumers):
