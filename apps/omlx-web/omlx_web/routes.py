@@ -29,6 +29,7 @@ class WebUIHost:
     # Saved color token overrides, painted with the first frame of every page.
     custom_theme: Callable[[], dict | None] = lambda: None
     accepts_keyless_api: Callable[[], bool] = lambda: False
+    can_setup_keyless_local: Callable[[Request], bool] = lambda request: False
     product_name: str = "GoMLX"
     repo_url: str = "https://github.com/arnavprabhu/GoMLX"
     homebrew_install_command: str = "brew install arnavprabhu/GoMLX/omlx"
@@ -219,6 +220,7 @@ async def login_page(request: Request):
     Returns:
         HTML login/setup page.
     """
+    assert _host is not None
     if _host.is_admin(request):
         return RedirectResponse(url="/admin/dashboard", status_code=302)
 
@@ -226,7 +228,10 @@ async def login_page(request: Request):
     return templates.TemplateResponse(
         request,
         "login.html",
-        {"api_key_configured": bool(_host.main_api_key())},
+        {
+            "api_key_configured": bool(_host.main_api_key()),
+            "can_setup_keyless_local": bool(_host.can_setup_keyless_local(request)),
+        },
     )
 
 

@@ -1748,6 +1748,238 @@ def test_foldable_rmsnorm_scaling_preserves_output_and_skips_high_bits():
     assert rel_err < 0.015
 
 
+def test_foldable_rmsnorm_scaling_skips_mixed_switch_linear_and_router():
+    """Norm groups with non-Linear sibling consumers (SwitchLinear or custom Router) are skipped."""
+    from mlx_lm.models.switch_layers import SwitchLinear
+
+    mx.random.seed(17)
+    k_dim = 256
+    scale_vec = mx.where(mx.arange(k_dim) % 16 == 0, 8.0, 0.5).astype(mx.bfloat16)
+    x = mx.random.normal((2, 16, k_dim)).astype(mx.bfloat16) * scale_vec
+
+    class _SwitchMoEBlock(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.post_attention_layernorm = nn.RMSNorm(k_dim)
+            self.mlp = nn.Module()
+            self.mlp.shared_mlp = nn.Module()
+            self.mlp.shared_mlp.gate_proj = nn.Linear(k_dim, 128, bias=False)
+            self.mlp.shared_mlp.up_proj = nn.Linear(k_dim, 128, bias=False)
+            self.mlp.shared_mlp.down_proj = nn.Linear(128, k_dim, bias=False)
+            self.mlp.switch_mlp = nn.Module()
+            self.mlp.switch_mlp.gate_proj = SwitchLinear(k_dim, 128, 4, bias=False)
+
+        def __call__(self, h_in):
+            h = self.post_attention_layernorm(h_in)
+            shared = self.mlp.shared_mlp.down_proj(
+                nn.silu(self.mlp.shared_mlp.gate_proj(h))
+                * self.mlp.shared_mlp.up_proj(h)
+            )
+            idx = mx.zeros(h.shape[:-1], dtype=mx.uint32)
+            routed = self.mlp.switch_mlp.gate_proj(h[..., None, :], idx).squeeze(-2)
+            return h_in + shared + mx.concatenate([routed, routed], axis=-1)
+
+    class _CustomRouter(nn.Module):
+        def __init__(self, width: int):
+            super().__init__()
+            self.weight = mx.random.normal((4, width)) * 0.05
+
+        def __call__(self, h_in):
+            return h_in.astype(mx.float32) @ self.weight.astype(mx.float32).T
+
+    class _RouterMoEBlock(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.post_attention_layernorm = nn.RMSNorm(k_dim)
+            self.mlp = nn.Module()
+            self.mlp.gate = _CustomRouter(k_dim)
+            self.mlp.shared_experts = nn.Module()
+            self.mlp.shared_experts.gate_proj = nn.Linear(k_dim, 128, bias=False)
+            self.mlp.shared_experts.up_proj = nn.Linear(k_dim, 128, bias=False)
+            self.mlp.shared_experts.down_proj = nn.Linear(128, k_dim, bias=False)
+
+        def __call__(self, h_in):
+            h = self.post_attention_layernorm(h_in)
+            score = (
+                mx.sigmoid(self.mlp.gate(h))
+                .mean(axis=-1, keepdims=True)
+                .astype(h.dtype)
+            )
+            shared = self.mlp.shared_experts.down_proj(
+                nn.silu(self.mlp.shared_experts.gate_proj(h))
+                * self.mlp.shared_experts.up_proj(h)
+            )
+            return h_in + shared * score
+
+    class _MismatchedWidthBlock(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.post_attention_layernorm = nn.RMSNorm(k_dim)
+            self.mlp = nn.Module()
+            self.mlp.gate_proj = nn.Linear(k_dim, 128, bias=False)
+            self.mlp.up_proj = nn.Linear(k_dim, 128, bias=False)
+            self.mlp.extra_proj = nn.Linear(128, k_dim, bias=False)
+            self.mlp.down_proj = nn.Linear(128, k_dim, bias=False)
+
+        def __call__(self, h_in):
+            h = self.post_attention_layernorm(h_in)
+            mid = nn.silu(self.mlp.gate_proj(h)) * self.mlp.up_proj(h)
+            return h_in + self.mlp.down_proj(mid) + self.mlp.extra_proj(mid)
+
+    cases = [
+        (
+            _SwitchMoEBlock(),
+            {
+                "mlp.shared_mlp.gate_proj": 4,
+                "mlp.shared_mlp.up_proj": 4,
+                "mlp.shared_mlp.down_proj": 4,
+            },
+        ),
+        (
+            _RouterMoEBlock(),
+            {
+                "mlp.shared_experts.gate_proj": 4,
+                "mlp.shared_experts.up_proj": 4,
+                "mlp.shared_experts.down_proj": 4,
+            },
+        ),
+        (
+            _MismatchedWidthBlock(),
+            {
+                "mlp.gate_proj": 4,
+                "mlp.up_proj": 4,
+                "mlp.down_proj": 4,
+            },
+        ),
+    ]
+    for blk, bits_map in cases:
+        norm_before = mx.array(blk.post_attention_layernorm.weight)
+        y_before = blk(x)
+        mx.eval(norm_before, y_before)
+        folded = sbi._apply_foldable_rmsnorm_scaling(
+            blk, [x], (), {}, bits_map, hadamard=True, max_bits=4
+        )
+        y_after = blk(x)
+        mx.eval(blk.post_attention_layernorm.weight, y_after)
+        assert folded == 0
+        assert bool(
+            mx.array_equal(blk.post_attention_layernorm.weight, norm_before).item()
+        )
+        assert bool(mx.array_equal(y_after, y_before).item())
+
+
+def test_foldable_rmsnorm_scaling_ignores_non_consuming_attention_params():
+    """q/k norm, GDN conv/A_log/dt_bias do not disqualify the attention norm group."""
+    mx.random.seed(13)
+    k_dim = 256
+    x = mx.random.normal((2, 16, k_dim)).astype(mx.bfloat16) * mx.where(
+        mx.arange(k_dim) % 16 == 0, 8.0, 0.5
+    ).astype(mx.bfloat16)
+
+    class _GDNBlock(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.input_layernorm = nn.RMSNorm(k_dim)
+            self.self_attn = nn.Module()
+            self.self_attn.q_proj = nn.Linear(k_dim, 128, bias=False)
+            self.self_attn.k_proj = nn.Linear(k_dim, 128, bias=False)
+            self.self_attn.q_norm = nn.RMSNorm(128)
+            self.self_attn.k_norm = nn.RMSNorm(128)
+            self.linear_attn = nn.Module()
+            self.linear_attn.in_proj_qkv = nn.Linear(k_dim, 128, bias=False)
+            self.linear_attn.in_proj_z = nn.Linear(k_dim, 128, bias=False)
+            self.linear_attn.conv1d = nn.Conv1d(128, 128, kernel_size=3, padding=1)
+            self.linear_attn.norm = nn.RMSNorm(128)
+            self.linear_attn.A_log = mx.zeros((128,))
+            self.linear_attn.dt_bias = mx.zeros((128,))
+            self.linear_attn.out_proj = nn.Linear(128, k_dim, bias=False)
+
+        def __call__(self, h_in):
+            h = self.input_layernorm(h_in)
+            a = self.self_attn.q_norm(self.self_attn.q_proj(h)) * self.self_attn.k_norm(
+                self.self_attn.k_proj(h)
+            )
+            g = self.linear_attn.conv1d(self.linear_attn.in_proj_qkv(h)) + (
+                self.linear_attn.in_proj_z(h)
+            )
+            g = self.linear_attn.norm(g) * mx.sigmoid(
+                self.linear_attn.A_log + self.linear_attn.dt_bias
+            )
+            return h_in + self.linear_attn.out_proj(g) + mx.concatenate([a, a], axis=-1)
+
+    blk = _GDNBlock()
+    bits_map = {
+        "self_attn.q_proj": 4,
+        "self_attn.k_proj": 4,
+        "linear_attn.in_proj_qkv": 4,
+        "linear_attn.in_proj_z": 4,
+    }
+    y_before = blk(x)
+    norm_before = mx.array(blk.input_layernorm.weight)
+    mx.eval(y_before, norm_before)
+
+    folded = sbi._apply_foldable_rmsnorm_scaling(
+        blk, [x], (), {}, bits_map, hadamard=False, max_bits=4
+    )
+    y_after = blk(x)
+    mx.eval(y_after, blk.input_layernorm.weight)
+
+    assert folded == 1
+    assert not bool(mx.array_equal(blk.input_layernorm.weight, norm_before).item())
+    rel_err = float(
+        mx.sqrt(
+            mx.mean((y_after.astype(mx.float32) - y_before.astype(mx.float32)) ** 2)
+        )
+        / mx.maximum(mx.sqrt(mx.mean(y_before.astype(mx.float32) ** 2)), mx.array(1e-6))
+    )
+    assert rel_err < 0.015
+
+
+def test_foldable_rmsnorm_scaling_rejects_k_dim_wide_conv_and_norm():
+    """A k_dim-wide Conv1d or RMSNorm under the attention prefix may read the norm output."""
+    mx.random.seed(19)
+    k_dim = 128
+    x = mx.random.normal((2, 8, k_dim)).astype(mx.bfloat16)
+
+    class _ConvConsumerBlock(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.input_layernorm = nn.RMSNorm(k_dim)
+            self.self_attn = nn.Module()
+            self.self_attn.q_proj = nn.Linear(k_dim, k_dim, bias=False)
+            self.self_attn.conv = nn.Conv1d(k_dim, k_dim, kernel_size=3, padding=1)
+
+        def __call__(self, h_in):
+            h = self.input_layernorm(h_in)
+            return self.self_attn.q_proj(h) + self.self_attn.conv(h)
+
+    class _NormConsumerBlock(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.input_layernorm = nn.RMSNorm(k_dim)
+            self.self_attn = nn.Module()
+            self.self_attn.q_proj = nn.Linear(k_dim, k_dim, bias=False)
+            self.self_attn.extra_norm = nn.RMSNorm(k_dim)
+
+        def __call__(self, h_in):
+            h = self.input_layernorm(h_in)
+            return self.self_attn.q_proj(h) + self.self_attn.extra_norm(h)
+
+    for blk in (_ConvConsumerBlock(), _NormConsumerBlock()):
+        bits_map = {"self_attn.q_proj": 4}
+        norm_before = mx.array(blk.input_layernorm.weight)
+        y_before = blk(x)
+        mx.eval(norm_before, y_before)
+        folded = sbi._apply_foldable_rmsnorm_scaling(
+            blk, [x], (), {}, bits_map, hadamard=False, max_bits=4
+        )
+        y_after = blk(x)
+        mx.eval(blk.input_layernorm.weight, y_after)
+        assert folded == 0
+        assert bool(mx.array_equal(blk.input_layernorm.weight, norm_before).item())
+        assert bool(mx.array_equal(y_after, y_before).item())
+
+
 @requires_sym_kernels
 def test_yaqa_fisher_knapsack_and_quantize_model_gptaq_end_to_end():
     """YAQA Fisher knapsack + 4-stage quantize_model_gptaq convert a mini decoder cleanly."""
