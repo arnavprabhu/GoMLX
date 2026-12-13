@@ -757,11 +757,11 @@ def test_web_i18n_locale_key_parity_and_placeholders(
         actual_ph = set(_PLACEHOLDER_RE.findall(str(raw_data.get(key, _EN_I18N[key]))))
         assert (
             expected_ph <= actual_ph
-        ), f"{locale_path.name}:{key} drops {sorted(expected_ph - actual_ph)}"
+        ), f"{locale_name}:{key} drops {sorted(expected_ph - actual_ph)}"
         # A translation may name the product where English does not; every
         # other token must still match English.
         assert actual_ph - expected_ph <= {"{product_name}"}, (
-            f"{locale_path.name}:{key} invents "
+            f"{locale_name}:{key} invents "
             f"{sorted(actual_ph - expected_ph - {'{product_name}'})}"
         )
 
