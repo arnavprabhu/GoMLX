@@ -1051,9 +1051,8 @@ def _error_body_for(
     return content
 
 
-def _record_http_error(request: FastAPIRequest | None, status_code: int) -> None:
-    url = getattr(request, "url", None)
-    path = getattr(url, "path", "") if url is not None else ""
+def _record_http_error(request: FastAPIRequest, status_code: int) -> None:
+    path = request.url.path
     if (
         status_code == 401
         and path.startswith("/admin/")
