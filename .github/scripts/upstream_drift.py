@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import argparse
+import re
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -42,6 +43,24 @@ def _run_git(repo_root: Path, *args: str) -> str:
     return proc.stdout
 
 
+_GIT_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
+
+
+def _validate_git_ref(ref: str, *, name: str) -> str:
+    if (
+        not ref
+        or ref.startswith("-")
+        or any(ch.isspace() for ch in ref)
+        or ".." in ref
+        or "//" in ref
+        or ref.endswith("/")
+        or ref.endswith(".lock")
+        or not _GIT_REF_RE.fullmatch(ref)
+    ):
+        raise ValueError(f"Invalid {name}: {ref!r}")
+    return ref
+
+
 def _parse_commit_numstat(output: str) -> tuple[list[str], int, int]:
     """Parse `git diff-tree --numstat` output into (files, added_lines, deleted_lines)."""
     files: list[str] = []
@@ -71,6 +90,8 @@ def collect_upstream_drift(
     upstream_ref: str = "upstream/main",
 ) -> list[UpstreamCommit]:
     """Return unmerged commits on upstream_ref classified against policy."""
+    local_ref = _validate_git_ref(local_ref, name="local_ref")
+    upstream_ref = _validate_git_ref(upstream_ref, name="upstream_ref")
     log_out = _run_git(
         repo_root,
         "log",
@@ -78,7 +99,9 @@ def collect_upstream_drift(
         "--cherry-pick",
         "--right-only",
         "--format=%H%x1f%h%x1f%cs%x1f%s",
+        "--end-of-options",
         f"{local_ref}...{upstream_ref}",
+        "--",
     )
     commits: list[UpstreamCommit] = []
     for line in log_out.splitlines():

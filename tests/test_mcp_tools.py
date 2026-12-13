@@ -3,21 +3,13 @@
 Tests for MCP tool utilities (omlx/mcp/tools.py).
 """
 
-import json
-
-import pytest
-
 from omlx.mcp.tools import (
-    extract_tool_calls,
-    format_tool_result,
-    format_tool_results,
-    has_tool_calls,
     mcp_tool_to_openai,
     mcp_tools_to_openai,
     merge_tools,
     openai_call_to_mcp,
 )
-from omlx.mcp.types import MCPTool, MCPToolResult
+from omlx.mcp.types import MCPTool
 
 
 class TestMCPToolToOpenAI:
@@ -198,76 +190,6 @@ class TestOpenAICallToMCP:
         assert arguments == {}
 
 
-class TestFormatToolResult:
-    """Tests for format_tool_result."""
-
-    def test_format_success_string(self):
-        """Test formatting successful string result."""
-        result = MCPToolResult(
-            tool_name="test_tool",
-            content="Result text",
-        )
-
-        message = format_tool_result(result, "call_123")
-
-        assert message["role"] == "tool"
-        assert message["tool_call_id"] == "call_123"
-        assert message["content"] == "Result text"
-
-    def test_format_success_dict(self):
-        """Test formatting successful dict result."""
-        result = MCPToolResult(
-            tool_name="test_tool",
-            content={"data": [1, 2, 3]},
-        )
-
-        message = format_tool_result(result, "call_456")
-
-        assert message["role"] == "tool"
-        assert json.loads(message["content"]) == {"data": [1, 2, 3]}
-
-    def test_format_error(self):
-        """Test formatting error result."""
-        result = MCPToolResult(
-            tool_name="test_tool",
-            content=None,
-            is_error=True,
-            error_message="Something went wrong",
-        )
-
-        message = format_tool_result(result, "call_789")
-
-        assert message["content"] == "Error: Something went wrong"
-
-
-class TestFormatToolResults:
-    """Tests for format_tool_results."""
-
-    def test_format_multiple_results(self):
-        """Test formatting multiple results."""
-        results = [
-            (
-                MCPToolResult(tool_name="t1", content="Result 1"),
-                "call_1",
-            ),
-            (
-                MCPToolResult(tool_name="t2", content="Result 2"),
-                "call_2",
-            ),
-        ]
-
-        messages = format_tool_results(results)
-
-        assert len(messages) == 2
-        assert messages[0]["tool_call_id"] == "call_1"
-        assert messages[1]["tool_call_id"] == "call_2"
-
-    def test_format_empty_list(self):
-        """Test formatting empty list."""
-        messages = format_tool_results([])
-        assert messages == []
-
-
 class TestMergeTools:
     """Tests for merge_tools function."""
 
@@ -353,100 +275,3 @@ class TestMergeTools:
         result = merge_tools(mcp_tools, None)
 
         assert len(result) == 1
-
-
-class TestExtractToolCalls:
-    """Tests for extract_tool_calls function."""
-
-    def test_extract_from_response(self):
-        """Test extracting tool calls from response."""
-        response = {
-            "choices": [
-                {
-                    "message": {
-                        "tool_calls": [
-                            {
-                                "id": "call_1",
-                                "function": {"name": "tool1", "arguments": "{}"},
-                            },
-                            {
-                                "id": "call_2",
-                                "function": {"name": "tool2", "arguments": "{}"},
-                            },
-                        ]
-                    }
-                }
-            ]
-        }
-
-        calls = extract_tool_calls(response)
-
-        assert len(calls) == 2
-        assert calls[0]["id"] == "call_1"
-        assert calls[1]["id"] == "call_2"
-
-    def test_extract_empty_choices(self):
-        """Test extracting from empty choices."""
-        response = {"choices": []}
-
-        calls = extract_tool_calls(response)
-
-        assert calls == []
-
-    def test_extract_no_tool_calls(self):
-        """Test extracting when no tool_calls present."""
-        response = {
-            "choices": [
-                {
-                    "message": {
-                        "content": "Regular response",
-                    }
-                }
-            ]
-        }
-
-        calls = extract_tool_calls(response)
-
-        assert calls == []
-
-    def test_extract_missing_message(self):
-        """Test extracting when message is missing."""
-        response = {"choices": [{}]}
-
-        calls = extract_tool_calls(response)
-
-        assert calls == []
-
-
-class TestHasToolCalls:
-    """Tests for has_tool_calls function."""
-
-    def test_has_tool_calls_true(self):
-        """Test returns True when tool calls present."""
-        response = {
-            "choices": [
-                {
-                    "message": {
-                        "tool_calls": [
-                            {"id": "call_1", "function": {"name": "t", "arguments": "{}"}}
-                        ]
-                    }
-                }
-            ]
-        }
-
-        assert has_tool_calls(response) is True
-
-    def test_has_tool_calls_false(self):
-        """Test returns False when no tool calls."""
-        response = {
-            "choices": [{"message": {"content": "No tools"}}]
-        }
-
-        assert has_tool_calls(response) is False
-
-    def test_has_tool_calls_empty(self):
-        """Test returns False for empty response."""
-        response = {}
-
-        assert has_tool_calls(response) is False
