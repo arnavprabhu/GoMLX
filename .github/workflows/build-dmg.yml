@@ -80,7 +80,7 @@ jobs:
               codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$bin_path"
             fi
           done < <(
-            find "$APP_PATH/Contents/Resources/Python" "$APP_PATH/Contents/Resources/omlx" \
+            find "$APP_PATH/Contents" \
               \( -path "*/.dSYM/*" -o -path "*/__pycache__/*" \) -prune -o \
               -type f \( -name "*.so" -o -name "*.dylib" -o -name "*.bundle" -o -perm -100 -o -perm -010 -o -perm -001 \) -print0
           )
