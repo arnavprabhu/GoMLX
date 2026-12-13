@@ -2269,12 +2269,111 @@ def test_live_inv_q19b_oq_quantized_bytes_and_bpw_nonsingularity():
 
 def test_live_inv_q24_direct_gptaq_foldable_norm_and_yaqa_knapsack():
     """Live conformance for INV-Q24 (direct-gradient GPTAQ, foldable RMSNorm, multi-step knapsack)."""
+    import mlx.nn as nn
+    from mlx_lm.models.switch_layers import SwitchLinear
+
     from omlx.custom_kernels.quant_matmul import fast
     from omlx.sym_block_int import (
+        _apply_foldable_rmsnorm_scaling,
         _shrink_sym_gram,
         _solve_bit_knapsack,
         pack_sym_weights,
     )
+
+    mx.random.seed(2027)
+    k_fold = 256
+    scale_vec = mx.where(mx.arange(k_fold) % 16 == 0, 8.0, 0.5).astype(mx.bfloat16)
+    x_fold = mx.random.normal((2, 16, k_fold)).astype(mx.bfloat16) * scale_vec
+
+    class _DenseBlock(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.post_attention_layernorm = nn.RMSNorm(k_fold)
+            self.mlp = nn.Module()
+            self.mlp.gate_proj = nn.Linear(k_fold, 128, bias=False)
+            self.mlp.up_proj = nn.Linear(k_fold, 128, bias=False)
+            self.mlp.down_proj = nn.Linear(128, k_fold, bias=False)
+
+        def __call__(self, x):
+            h = self.post_attention_layernorm(x)
+            return x + self.mlp.down_proj(
+                nn.silu(self.mlp.gate_proj(h)) * self.mlp.up_proj(h)
+            )
+
+    class _MixedMoEBlock(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.post_attention_layernorm = nn.RMSNorm(k_fold)
+            self.mlp = nn.Module()
+            self.mlp.shared_experts = nn.Module()
+            self.mlp.shared_experts.gate_proj = nn.Linear(k_fold, 128, bias=False)
+            self.mlp.shared_experts.up_proj = nn.Linear(k_fold, 128, bias=False)
+            self.mlp.shared_experts.down_proj = nn.Linear(128, k_fold, bias=False)
+            self.mlp.switch_mlp = nn.Module()
+            self.mlp.switch_mlp.gate_proj = SwitchLinear(k_fold, 128, 4, bias=False)
+
+        def __call__(self, x):
+            h = self.post_attention_layernorm(x)
+            shared = self.mlp.shared_experts.down_proj(
+                nn.silu(self.mlp.shared_experts.gate_proj(h))
+                * self.mlp.shared_experts.up_proj(h)
+            )
+            idx = mx.zeros(h.shape[:-1], dtype=mx.uint32)
+            routed = self.mlp.switch_mlp.gate_proj(h[..., None, :], idx).squeeze(-2)
+            return x + shared + mx.concatenate([routed, routed], axis=-1)
+
+    dense_blk = _DenseBlock()
+    y_dense_before = dense_blk(x_fold)
+    mx.eval(y_dense_before)
+    folded_dense = _apply_foldable_rmsnorm_scaling(
+        dense_blk,
+        [x_fold],
+        (),
+        {},
+        {"mlp.gate_proj": 4, "mlp.up_proj": 4, "mlp.down_proj": 4},
+        hadamard=True,
+        max_bits=4,
+    )
+    y_dense_after = dense_blk(x_fold)
+    mx.eval(y_dense_after)
+    assert folded_dense == 1
+    rel_err = float(
+        mx.sqrt(
+            mx.mean(
+                (y_dense_after.astype(mx.float32) - y_dense_before.astype(mx.float32))
+                ** 2
+            )
+        )
+        / mx.maximum(
+            mx.sqrt(mx.mean(y_dense_before.astype(mx.float32) ** 2)), mx.array(1e-6)
+        )
+    )
+    assert rel_err < 0.015
+
+    moe_blk = _MixedMoEBlock()
+    moe_norm_before = mx.array(moe_blk.post_attention_layernorm.weight)
+    y_moe_before = moe_blk(x_fold)
+    mx.eval(moe_norm_before, y_moe_before)
+    folded_moe = _apply_foldable_rmsnorm_scaling(
+        moe_blk,
+        [x_fold],
+        (),
+        {},
+        {
+            "mlp.shared_experts.gate_proj": 4,
+            "mlp.shared_experts.up_proj": 4,
+            "mlp.shared_experts.down_proj": 4,
+        },
+        hadamard=True,
+        max_bits=4,
+    )
+    y_moe_after = moe_blk(x_fold)
+    mx.eval(moe_blk.post_attention_layernorm.weight, y_moe_after)
+    assert folded_moe == 0
+    assert bool(
+        mx.array_equal(moe_blk.post_attention_layernorm.weight, moe_norm_before).item()
+    )
+    assert bool(mx.array_equal(y_moe_after, y_moe_before).item())
 
     if fast.sym_int_available():
         mx.random.seed(2027)
