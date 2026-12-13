@@ -501,6 +501,54 @@ test('findStableRenderCutoff with startIndex matches full scan and keeps unbalan
     assert.equal(h.app.findStableRenderCutoff(splitNewline, 'Line one\n'.length), 'Line one\n\n'.length);
 });
 
+test('long paragraphs and tables are promoted whole at blank-line boundaries', () => {
+    const longParagraph = Array.from(
+        { length: 8 },
+        (_, i) => `Sentence ${i} keeps the paragraph running well past the old 240 character cutoff.`
+    ).join(' ');
+    assert.ok(longParagraph.length > 240, 'fixture paragraph must exceed 240 characters');
+
+    const paragraphHarness = createStreamingHarness();
+    const paragraphStream = paragraphHarness.app.getStreamSession('chat-1', true);
+    paragraphStream.isStreaming = true;
+    const paragraphRoot = () => paragraphHarness.streamingOutput.querySelector('[data-streaming-stable-root]');
+
+    for (const sentence of longParagraph.match(/[^.]+\.\s*/g)) {
+        paragraphStream.streamingContent += sentence;
+        paragraphHarness.app.updateStreamingDOM(paragraphStream.streamingContent);
+        assert.equal(paragraphRoot().children.length, 0, 'an unfinished paragraph must stay in the tail');
+    }
+    paragraphStream.streamingContent += '\n\n';
+    paragraphHarness.app.updateStreamingDOM(paragraphStream.streamingContent);
+    assert.equal(paragraphRoot().children.length, 1, 'the paragraph is promoted once, whole');
+    assert.ok(paragraphRoot().children[0].innerHTML.includes(longParagraph));
+
+    const tableRows = [
+        '| model | tokens | latency |',
+        '| --- | --- | --- |',
+        ...Array.from({ length: 10 }, (_, i) => `| model-${i} | ${1000 + i} | ${12.5 + i}ms |`),
+    ];
+    const table = tableRows.join('\n');
+    assert.ok(table.length > 240, 'fixture table must exceed 240 characters');
+
+    const tableHarness = createStreamingHarness();
+    const tableStream = tableHarness.app.getStreamSession('chat-1', true);
+    tableStream.isStreaming = true;
+    const tableRoot = () => tableHarness.streamingOutput.querySelector('[data-streaming-stable-root]');
+
+    for (const row of tableRows) {
+        tableStream.streamingContent += `${row}\n`;
+        tableHarness.app.updateStreamingDOM(tableStream.streamingContent);
+        assert.equal(tableRoot().children.length, 0, 'a partial table must stay in the tail');
+    }
+    tableStream.streamingContent += '\n';
+    tableHarness.app.updateStreamingDOM(tableStream.streamingContent);
+    assert.equal(tableRoot().children.length, 1, 'the table is promoted once, whole');
+    for (const row of tableRows) {
+        assert.ok(tableRoot().children[0].innerHTML.includes(row));
+    }
+});
+
 test('inline <think> promotes completed blocks once and preserves unclosed tail expand/collapse state', () => {
     const h = createStreamingHarness();
     const stream = h.app.getStreamSession('chat-1', true);

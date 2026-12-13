@@ -4713,34 +4713,7 @@
                 stream.thinkingState = this.createThinkingState();
                 stream.streamingThinking = '';
                 stream.streamingThinkingOpen = false;
-                if (typeof this.resetStreamRenderState === 'function') {
-                    this.resetStreamRenderState(stream);
-                } else {
-                    if (stream._domUpdateRaf && typeof cancelAnimationFrame === 'function') {
-                        cancelAnimationFrame(stream._domUpdateRaf);
-                    }
-                    stream._domUpdateRaf = null;
-                    if (stream._thinkingDomUpdateRaf && typeof cancelAnimationFrame === 'function') {
-                        cancelAnimationFrame(stream._thinkingDomUpdateRaf);
-                    }
-                    stream._thinkingDomUpdateRaf = null;
-                    stream.streamRenderState = {
-                        stableIndex: 0,
-                        renderEpoch: (stream.streamRenderState?.renderEpoch || 0) + 1,
-                        lastRenderedLength: -1,
-                        thinkBlockIndex: 0,
-                        activeThinkId: null,
-                        activeThinkStart: -1,
-                    };
-                    stream.thinkingRenderState = {
-                        stableIndex: 0,
-                        renderEpoch: (stream.thinkingRenderState?.renderEpoch || 0) + 1,
-                        lastRenderedLength: -1,
-                        thinkBlockIndex: 0,
-                        activeThinkId: null,
-                        activeThinkStart: -1,
-                    };
-                }
+                this.resetStreamRenderState(stream);
                 stream.engineStatus = null;
                 if (!preserveStatusLog) {
                     stream.statusLog = [];
@@ -8436,57 +8409,6 @@
         }
     },
 
-    // Render markdown for streaming content (pure HTML generator, no side effects)
-    renderStreamingMarkdown(text) {
-        if (!text) return '';
-
-        try {
-            let html = '';
-            let remaining = text;
-
-            // Process complete think blocks first
-            const completeThinkRegex = /<think>([\s\S]*?)<\/think(?:\s+data-elapsed="(\d+)")?>/g;
-            let lastIndex = 0;
-            let match;
-            let blockIndex = 0;
-
-            while ((match = completeThinkRegex.exec(text)) !== null) {
-                const beforeContent = text.substring(lastIndex, match.index);
-                if (beforeContent.trim()) {
-                    html += DOMPurify.sanitize(marked.parse(beforeContent));
-                }
-                const elapsed = match[2] ? parseInt(match[2]) : null;
-                const thinkingContent = match[1].trim();
-                if (thinkingContent) {
-                    html += this.renderThinkingBlock(thinkingContent, blockIndex++, 'streaming', elapsed);
-                }
-                lastIndex = match.index + match[0].length;
-            }
-
-            remaining = text.substring(lastIndex);
-
-            const incompleteThinkIndex = remaining.indexOf('<think>');
-            if (incompleteThinkIndex !== -1) {
-                const beforeIncomplete = remaining.substring(0, incompleteThinkIndex);
-                if (beforeIncomplete.trim()) {
-                    html += DOMPurify.sanitize(marked.parse(beforeIncomplete));
-                }
-
-                const thinkingContent = remaining.substring(incompleteThinkIndex + '<think>'.length);
-                if (this.hasVisibleThinking(thinkingContent)) {
-                    const streamThinkId = `think_${++this._thinkingDomSeq}`;
-                    html += this._buildActiveThinkContainerHtml(streamThinkId, thinkingContent);
-                }
-            } else if (remaining.trim()) {
-                html += DOMPurify.sanitize(marked.parse(remaining));
-            }
-
-            return html;
-        } catch (e) {
-            return text.replace(/</g, '&lt;').replace(/>/g, '&gt;');
-        }
-    },
-
     // Efficiently update streaming DOM without destroying thinking container
     updateStreamingDOM(_contentTick) {
         const stream = this.currentStream();
@@ -8745,8 +8667,7 @@
                     <div data-streaming-stable-root="true"></div>
                     <div data-streaming-tail-root="true"></div>
                 `;
-        const targetState = renderState?.streamRenderState || renderState;
-        this._resetRenderStateCursors(targetState);
+        this._resetRenderStateCursors(renderState);
     },
 
     _resetRenderStateCursors(renderState, { bumpEpoch = false } = {}) {
@@ -9117,7 +9038,6 @@
         let inBracketMath = false;
         let lastSafeBoundary = start;
         let lastWasNewline = start > 0 && text[start - 1] === '\n';
-        let lastPromotedBoundary = start;
 
         for (let i = start; i < text.length; i++) {
             const ch = text[i];
@@ -9185,14 +9105,8 @@
 
             const balanced = !inFence && !inInlineCode && !inInlineMath && !inDisplayMath && !inParenMath && !inBracketMath;
 
-            if (balanced) {
-                if (ch === '\n' && lastWasNewline) {
-                    lastSafeBoundary = i + 1;
-                    lastPromotedBoundary = lastSafeBoundary;
-                } else if ((ch === '.' || ch === '!' || ch === '?' || ch === '\n') && (i + 1 - lastPromotedBoundary) >= 240) {
-                    lastSafeBoundary = i + 1;
-                    lastPromotedBoundary = lastSafeBoundary;
-                }
+            if (balanced && ch === '\n' && lastWasNewline) {
+                lastSafeBoundary = i + 1;
             }
 
             lastWasNewline = ch === '\n';
