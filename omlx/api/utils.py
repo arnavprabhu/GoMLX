@@ -476,14 +476,17 @@ def _apply_mid_system_probe_template(
         template_kwargs["continue_final_message"] = True
     if has_tools:
         template_kwargs["tools"] = _MID_SYSTEM_PROBE_TOOL
-    if chat_template_kwargs:
-        template_kwargs.update(chat_template_kwargs)
+    from ..model_settings import sanitize_chat_template_kwargs
+
+    safe_ct_kwargs = sanitize_chat_template_kwargs(chat_template_kwargs)
+    if safe_ct_kwargs:
+        template_kwargs.update(safe_ct_kwargs)
 
     try:
         rendered = tokenizer.apply_chat_template(probe_messages, **template_kwargs)
     except TypeError:
-        if chat_template_kwargs:
-            for key in chat_template_kwargs:
+        if safe_ct_kwargs:
+            for key in safe_ct_kwargs:
                 template_kwargs.pop(key, None)
         template_kwargs.pop("tools", None)
         template_kwargs.pop("enable_thinking", None)
