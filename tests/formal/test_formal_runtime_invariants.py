@@ -979,26 +979,34 @@ def test_inv_cac_10_batched_ssd_flush_and_reverse_rollback():
             premises.append(in_bt_after[i] == committed[i])
 
         # Reverse block_table rollback stack discipline:
-        # _rollback_allocated_block pops the tail of block_table.block_ids and frees
-        # rollback_item.block. At rollback step r (0 <= r < batch_len - fail_idx),
-        # the tail element is batch_len - 1 - r; reverse order frees batch_len - 1 - r,
-        # whereas forward order frees fail_idx + r (mismatching the popped tail when
-        # rolling back >= 2 blocks).
+        # _rollback_allocated_block frees rollback_item.block, then pops the
+        # tail of block_table.block_ids. The table holds the resident prefix
+        # followed by the batch, so batch slot i sits at index base_len + i.
+        # block_at models the table's contents; a pop only removes the tail,
+        # so the tail at rollback step r is still block_at of its initial index.
+        block_at = z3.Function(f"block_at_{tag}", z3.IntSort(), z3.IntSort())
         fail_idx_expr = z3.Int(f"fail_idx_{tag}")
         for i in range(max_chunk):
             premises.append(z3.Implies(first_fail[i], fail_idx_expr == i))
         premises.append(z3.Implies(z3.Not(any_fail), fail_idx_expr == batch_len))
 
         rollback_len = batch_len - fail_idx_expr
+        # reversed(batch[idx:]) frees batch slot batch_len - 1 - r, exactly the
+        # tail popped at step r. Forward iteration frees fail_idx + r, which
+        # stops matching the popped tail once two or more blocks roll back.
         pop_matches_freed = z3.And(
             *[
                 z3.Implies(
                     r < rollback_len,
-                    (
-                        (batch_len - 1 - r) == (batch_len - 1 - r)
-                        if reverse_rollback_order
-                        else (fail_idx_expr + r) == (batch_len - 1 - r)
-                    ),
+                    block_at(
+                        base_len
+                        + (
+                            fail_idx_expr + r
+                            if not reverse_rollback_order
+                            else batch_len - 1 - r
+                        )
+                    )
+                    == block_at(base_len + batch_len - 1 - r),
                 )
                 for r in range(max_chunk)
             ]
