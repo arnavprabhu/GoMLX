@@ -2304,25 +2304,37 @@ class TestCLIModelCommands:
         for key, val in expected_attrs.items():
             assert getattr(parsed, key) == val
 
-    def test_run_subcommand_flags_and_mutual_exclusion(self):
+    @pytest.mark.parametrize(
+        ("extra_argv", "expected_thinking"),
+        [
+            ([], "auto"),
+            (["--thinking", "auto"], "auto"),
+            (["--thinking", "show"], "show"),
+            (["--thinking", "hide"], "hide"),
+            (["--thinking", "off"], "off"),
+        ],
+    )
+    def test_run_thinking_argument_parsing(self, extra_argv, expected_thinking):
         from omlx import cli
+        captured = {}
 
-        help_res = subprocess.run(
-            [sys.executable, "-m", "omlx.cli", "run", "--help"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        assert help_res.returncode == 0
-        for flag in (
-            "--think",
-            "--no-think",
-            "--temperature",
-            "--max-tokens",
-            "--verbose",
-            "--no-pull",
+        def _capture(args):
+            captured["args"] = args
+            return 0
+
+        argv = ["omlx", "run", "Qwen3-8B-4bit", "Hi", *extra_argv]
+        with (
+            patch.object(sys, "argv", argv),
+            patch("omlx.cli_models.run_command", _capture),
         ):
-            assert flag in help_res.stdout
+            with pytest.raises(SystemExit) as exc:
+                cli.main()
+            assert exc.value.code == 0
+
+        assert captured["args"].thinking == expected_thinking
+
+    def test_run_subcommand_generation_flags(self):
+        from omlx import cli
 
         captured = {}
 
@@ -2330,7 +2342,6 @@ class TestCLIModelCommands:
             captured["args"] = args
             return 0
 
-        # Defaults when optional flags are omitted
         with (
             patch.object(sys, "argv", ["omlx", "run", "Qwen3-8B-4bit", "Hi"]),
             patch("omlx.cli_models.run_command", _capture),
@@ -2338,13 +2349,11 @@ class TestCLIModelCommands:
         ):
             cli.main()
         assert exc.value.code == 0
-        assert captured["args"].enable_thinking is None
         assert captured["args"].temperature is None
         assert captured["args"].max_tokens is None
         assert captured["args"].verbose is False
         assert captured["args"].no_pull is False
 
-        # Explicit flags
         with (
             patch.object(
                 sys,
@@ -2354,7 +2363,6 @@ class TestCLIModelCommands:
                     "run",
                     "Qwen3-8B-4bit",
                     "Hi",
-                    "--no-think",
                     "--temperature",
                     "0.2",
                     "--max-tokens",
@@ -2368,41 +2376,10 @@ class TestCLIModelCommands:
         ):
             cli.main()
         assert exc.value.code == 0
-        assert captured["args"].enable_thinking is False
         assert captured["args"].temperature == pytest.approx(0.2)
         assert captured["args"].max_tokens == 128
         assert captured["args"].verbose is True
         assert captured["args"].no_pull is True
-
-        # --think sets enable_thinking=True
-        with (
-            patch.object(
-                sys, "argv", ["omlx", "run", "Qwen3-8B-4bit", "Hi", "--think"]
-            ),
-            patch("omlx.cli_models.run_command", _capture),
-            pytest.raises(SystemExit) as exc,
-        ):
-            cli.main()
-        assert exc.value.code == 0
-        assert captured["args"].enable_thinking is True
-
-        # --think and --no-think are mutually exclusive
-        conflict_res = subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "omlx.cli",
-                "run",
-                "Qwen3-8B-4bit",
-                "--think",
-                "--no-think",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        assert conflict_res.returncode == 2
-        assert "not allowed with argument" in conflict_res.stderr
 
     def test_resolve_connection_precedence_and_tls_loopback(self, monkeypatch):
         from omlx.cli_models import resolve_connection
@@ -2660,19 +2637,21 @@ class TestCLIModelCommandsEndToEnd:
                     self.send_header("Content-Type", "text/event-stream")
                     self.end_headers()
                     self.wfile.write(b": keep-alive\n\n")
-                    if state["chat_events"] is not None:
-                        for event in state["chat_events"]:
-                            self.wfile.write(f"data: {json.dumps(event)}\n\n".encode())
+                    if state.get("chat_turns"):
+                        events = state["chat_turns"].pop(0)
+                    elif state.get("chat_events") is not None:
+                        events = state["chat_events"]
                     else:
-                        for chunk in state["chat_chunks"]:
-                            event = {"choices": [{"delta": {"content": chunk}}]}
-                            self.wfile.write(f"data: {json.dumps(event)}\n\n".encode())
+                        events = [
+                            {"choices": [{"delta": {"content": chunk}}]}
+                            for chunk in state.get("chat_chunks") or []
+                        ]
+                    for event in events:
+                        self.wfile.write(f"data: {json.dumps(event)}\n\n".encode())
                     stream_opts = body.get("stream_options") or {}
-                    if (
-                        stream_opts.get("include_usage")
-                        and state["chat_usage"] is not None
-                    ):
-                        usage_event = {"choices": [], "usage": state["chat_usage"]}
+                    chat_usage = state.get("chat_usage")
+                    if stream_opts.get("include_usage") and chat_usage is not None:
+                        usage_event = {"choices": [], "usage": chat_usage}
                         self.wfile.write(
                             f"data: {json.dumps(usage_event)}\n\n".encode()
                         )
@@ -2900,59 +2879,295 @@ class TestCLIModelCommandsEndToEnd:
             {"role": "user", "content": "summarize this piped input"}
         ]
 
-    def test_run_streams_reasoning_on_tty_and_non_tty_pipe(
+    def test_run_one_shot_sse_error_exits_nonzero_with_details(
         self, mock_server, capsys, monkeypatch
     ):
         from omlx.cli_models import run_command
 
-        port, state = mock_server
         monkeypatch.delenv("NO_COLOR", raising=False)
+        port, state = mock_server
         state["chat_events"] = [
-            {"choices": [{"delta": {"reasoning_content": "Step 1: add 2+2."}}]},
-            {"choices": [{"delta": {"reasoning_content": " Result is 4."}}]},
-            {"choices": [{"delta": {"content": "4"}}]},
+            {"choices": [{"delta": {"reasoning_content": "Thinking..."}}]},
+            {"choices": [{"delta": {"content": "Partial"}}]},
+            {
+                "type": "error",
+                "error": {
+                    "message": "Prefill exceeds memory limit",
+                    "type": "invalid_request_error",
+                    "param": None,
+                    "code": "prefill_memory_exceeded",
+                    "omlx_code": "prefill_memory_exceeded",
+                    "estimated_bytes": 12 * 1024**3,
+                    "limit_bytes": 8 * 1024**3,
+                },
+            },
         ]
         args = SimpleNamespace(
             host="127.0.0.1",
             port=port,
             api_key="test-secret-key",
             model_id="Qwen3-8B-4bit",
-            prompt="What is 2+2?",
+            prompt="Large prompt",
             system=None,
+            thinking="auto",
         )
-
-        # Interactive TTY: dimmed thinking block with markers followed by final answer on stdout
         with (
             patch.object(sys.stdin, "isatty", return_value=True),
-            patch.object(sys.stdout, "isatty", return_value=True),
+            patch.object(sys.stderr, "isatty", return_value=True),
         ):
-            assert run_command(args) == 0
-        captured = capsys.readouterr()
-        assert captured.out == (
-            "\x1b[2mThinking...\n"
-            "Step 1: add 2+2. Result is 4.\n"
-            "...done thinking.\x1b[0m\n\n"
-            "4\n"
-        )
-        assert captured.err == ""
+            assert run_command(args) == 1
 
-        # Non-TTY pipe: stdout has ONLY clean final answer; reasoning goes to stderr
+        captured = capsys.readouterr()
+        assert captured.out == "Partial\n"
+        assert "Prefill exceeds memory limit" in captured.err
+        assert "prefill_memory_exceeded" in captured.err
+        assert "12.00GB" in captured.err
+        assert "8.00GB" in captured.err
+        assert "\x1b[0m\nError:" in captured.err
+
+        # SSE error arriving mid-reasoning (before any content) resets dim and adds newline
+        state["chat_events"] = [
+            {"choices": [{"delta": {"reasoning_content": "Still thinking"}}]},
+            {
+                "error": {
+                    "message": "Generation failed",
+                    "type": "server_error",
+                    "code": "runtime_failure",
+                }
+            },
+        ]
         with (
             patch.object(sys.stdin, "isatty", return_value=True),
-            patch.object(sys.stdout, "isatty", return_value=False),
+            patch.object(sys.stderr, "isatty", return_value=True),
+        ):
+            assert run_command(args) == 1
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert captured.err.startswith(
+            "\x1b[2mStill thinking\x1b[0m\nError: Generation failed (runtime_failure)\n"
+        )
+
+    def test_run_repl_sse_error_rolls_back_failed_turn(self, mock_server, capsys):
+        from omlx.cli_models import run_command
+
+        port, state = mock_server
+        state["chat_turns"] = [
+            [
+                {
+                    "error": {
+                        "message": "Prefill exceeds memory ceiling",
+                        "omlx_code": "prefill_memory_exceeded",
+                    }
+                }
+            ],
+            [{"choices": [{"delta": {"content": "Recovered!"}}]}],
+        ]
+        repl_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen3-8B-4bit",
+            prompt=None,
+            system=None,
+            thinking="auto",
+        )
+        inputs = iter(["failing prompt", "second prompt", "/exit"])
+        with (
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(sys.stderr, "isatty", return_value=False),
+            patch("builtins.input", side_effect=lambda _: next(inputs)),
+        ):
+            assert run_command(repl_args) == 0
+
+        captured = capsys.readouterr()
+        assert "Prefill exceeds memory ceiling" in captured.err
+        assert "prefill_memory_exceeded" in captured.err
+        assert "Recovered!\n" in captured.out
+        chat_posts = [r[2] for r in state["requests"] if r[1] == "/v1/chat/completions"]
+        assert len(chat_posts) == 2
+        assert chat_posts[1]["messages"] == [
+            {"role": "user", "content": "second prompt"}
+        ]
+
+    def test_run_mid_stream_disconnect_converts_to_cli_error(
+        self, mock_server, capsys, monkeypatch
+    ):
+        import requests as req_mod
+
+        from omlx.cli_models import run_command
+
+        monkeypatch.delenv("NO_COLOR", raising=False)
+        port, _ = mock_server
+
+        class _BrokenStreamResponse:
+            status_code = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def iter_lines(self, decode_unicode=True):
+                yield f"data: {json.dumps({'choices': [{'delta': {'reasoning_content': 'step'}}]})}"
+                yield f"data: {json.dumps({'choices': [{'delta': {'content': 'Halfway'}}]})}"
+                raise req_mod.ConnectionError("peer reset connection")
+
+        args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen3-8B-4bit",
+            prompt="Hi",
+            system=None,
+            thinking="auto",
+        )
+        with (
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(sys.stderr, "isatty", return_value=True),
+            patch(
+                "omlx.cli_models.requests.post", return_value=_BrokenStreamResponse()
+            ),
+        ):
+            assert run_command(args) == 1
+
+        captured = capsys.readouterr()
+        assert captured.out == "Halfway\n"
+        assert "Stream interrupted" in captured.err
+        assert "peer reset connection" in captured.err
+        assert "Traceback" not in captured.err
+
+    def test_run_reasoning_modes_and_repl_history(
+        self, mock_server, capsys, monkeypatch
+    ):
+        from omlx.cli_models import run_command
+
+        port, state = mock_server
+        state["chat_events"] = [
+            {"choices": [{"delta": {"reasoning_content": "Let me "}}]},
+            {"choices": [{"delta": {"reasoning_content": "think."}}]},
+            {"choices": [{"delta": {"content": "Final "}}]},
+            {"choices": [{"delta": {"content": "answer"}}]},
+        ]
+
+        def _make_args(thinking: str, prompt: str | None = "Hi"):
+            return SimpleNamespace(
+                host="127.0.0.1",
+                port=port,
+                api_key="test-secret-key",
+                model_id="Qwen3-8B-4bit",
+                prompt=prompt,
+                system=None,
+                thinking=thinking,
+            )
+
+        # auto + TTY: dimmed reasoning on stderr, clean answer on stdout
+        monkeypatch.delenv("NO_COLOR", raising=False)
+        with (
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(sys.stderr, "isatty", return_value=True),
+        ):
+            assert run_command(_make_args("auto")) == 0
+        captured = capsys.readouterr()
+        assert captured.out == "Final answer\n"
+        assert captured.err == "\x1b[2mLet me think.\x1b[0m\n"
+
+        # auto + TTY + NO_COLOR: plain reasoning on stderr without ANSI escapes
+        monkeypatch.setenv("NO_COLOR", "1")
+        with (
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(sys.stderr, "isatty", return_value=True),
+        ):
+            assert run_command(_make_args("auto")) == 0
+        captured = capsys.readouterr()
+        assert captured.out == "Final answer\n"
+        assert captured.err == "Let me think.\n"
+        assert "\x1b[" not in captured.err
+        monkeypatch.delenv("NO_COLOR", raising=False)
+
+        # auto + non-TTY: suppresses reasoning on stderr
+        with (
+            patch.object(sys.stdin, "isatty", return_value=True),
             patch.object(sys.stderr, "isatty", return_value=False),
         ):
-            assert run_command(args) == 0
+            assert run_command(_make_args("auto")) == 0
         captured = capsys.readouterr()
-        assert captured.out == "4\n"
-        assert "\x1b[" not in captured.out
-        assert "Thinking..." not in captured.out
-        assert (
-            captured.err
-            == "Thinking...\nStep 1: add 2+2. Result is 4.\n...done thinking.\n"
-        )
+        assert captured.out == "Final answer\n"
+        assert captured.err == ""
 
-    def test_run_forwards_sampling_thinking_and_verbose_usage_stats(
+        # show + TTY: dimmed reasoning on stderr
+        with (
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(sys.stderr, "isatty", return_value=True),
+        ):
+            assert run_command(_make_args("show")) == 0
+        captured = capsys.readouterr()
+        assert captured.out == "Final answer\n"
+        assert captured.err == "\x1b[2mLet me think.\x1b[0m\n"
+
+        # show + non-TTY: plain reasoning on stderr without ANSI escapes
+        with (
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(sys.stderr, "isatty", return_value=False),
+        ):
+            assert run_command(_make_args("show")) == 0
+        captured = capsys.readouterr()
+        assert captured.out == "Final answer\n"
+        assert captured.err == "Let me think.\n"
+        assert "\x1b[" not in captured.err
+
+        # hide + TTY: shows and clears single-line Thinking... without ANSI codes
+        with (
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(sys.stderr, "isatty", return_value=True),
+        ):
+            assert run_command(_make_args("hide")) == 0
+        captured = capsys.readouterr()
+        assert captured.out == "Final answer\n"
+        assert captured.err == "Thinking...\r           \r"
+        assert "\x1b[" not in captured.err
+        chat_posts = [r[2] for r in state["requests"] if r[1] == "/v1/chat/completions"]
+        assert "enable_thinking" not in chat_posts[-1]
+
+        # hide + non-TTY: silent stderr
+        with (
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(sys.stderr, "isatty", return_value=False),
+        ):
+            assert run_command(_make_args("hide")) == 0
+        captured = capsys.readouterr()
+        assert captured.out == "Final answer\n"
+        assert captured.err == ""
+
+        # off: sends enable_thinking=False and suppresses reasoning tokens
+        with (
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(sys.stderr, "isatty", return_value=True),
+        ):
+            assert run_command(_make_args("off")) == 0
+        captured = capsys.readouterr()
+        assert captured.out == "Final answer\n"
+        assert captured.err == ""
+        chat_posts = [r[2] for r in state["requests"] if r[1] == "/v1/chat/completions"]
+        assert chat_posts[-1]["enable_thinking"] is False
+
+        # REPL history stores only delta.content, never delta.reasoning_content
+        inputs = iter(["turn one", "turn two", "/exit"])
+        with (
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(sys.stderr, "isatty", return_value=True),
+            patch("builtins.input", side_effect=lambda _: next(inputs)),
+        ):
+            assert run_command(_make_args("auto", prompt=None)) == 0
+        capsys.readouterr()
+        chat_posts = [r[2] for r in state["requests"] if r[1] == "/v1/chat/completions"]
+        assert chat_posts[-1]["messages"] == [
+            {"role": "user", "content": "turn one"},
+            {"role": "assistant", "content": "Final answer"},
+            {"role": "user", "content": "turn two"},
+        ]
+
+    def test_run_forwards_sampling_and_verbose_usage_stats(
         self, mock_server, capsys
     ):
         from omlx.cli_models import run_command
@@ -2974,7 +3189,7 @@ class TestCLIModelCommandsEndToEnd:
             model_id="Qwen3-8B-4bit",
             prompt="Hello!",
             system=None,
-            enable_thinking=False,
+            thinking="off",
             temperature=0.2,
             max_tokens=128,
             verbose=True,
@@ -3027,7 +3242,7 @@ class TestCLIModelCommandsEndToEnd:
             model_id="Qwen3-8B-4bit",
             prompt=None,
             system=None,
-            enable_thinking=None,
+            thinking="auto",
             temperature=None,
             max_tokens=None,
             verbose=False,
@@ -3037,10 +3252,8 @@ class TestCLIModelCommandsEndToEnd:
             [
                 "/help",
                 "turn one",
-                "/set nothink",
                 "/set verbose",
                 "turn two",
-                "/set think",
                 "/set verbose",
                 "turn three",
                 "/exit",
@@ -3055,11 +3268,7 @@ class TestCLIModelCommandsEndToEnd:
             assert run_command(repl_args) == 0
 
         captured = capsys.readouterr()
-        assert "/set think" in captured.out
-        assert "/set nothink" in captured.out
         assert "/set verbose" in captured.out
-        assert "Thinking disabled." in captured.out
-        assert "Thinking enabled." in captured.out
         assert "Verbose stats enabled." in captured.out
         assert "Verbose stats disabled." in captured.out
         assert "40.00 tokens/s" in captured.err
@@ -3071,8 +3280,7 @@ class TestCLIModelCommandsEndToEnd:
         assert "enable_thinking" not in chat_posts[0]
         assert "stream_options" not in chat_posts[0]
 
-        # Turn 2: /set nothink + /set verbose, history has only clean delta.content
-        assert chat_posts[1]["enable_thinking"] is False
+        # Turn 2: /set verbose, history has only clean delta.content
         assert chat_posts[1]["stream_options"] == {"include_usage": True}
         assert chat_posts[1]["messages"] == [
             {"role": "user", "content": "turn one"},
@@ -3080,8 +3288,7 @@ class TestCLIModelCommandsEndToEnd:
             {"role": "user", "content": "turn two"},
         ]
 
-        # Turn 3: /set think + /set verbose toggled off
-        assert chat_posts[2]["enable_thinking"] is True
+        # Turn 3: /set verbose toggled off
         assert "stream_options" not in chat_posts[2]
         assert all(
             "secret chain of thought" not in msg["content"]

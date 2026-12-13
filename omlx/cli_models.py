@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import time
+from typing import TypeGuard
 from urllib.parse import quote
 
 import requests
@@ -30,6 +31,9 @@ _HEALTH_TIMEOUT = 3
 _REQUEST_TIMEOUT = 30
 _LOAD_TIMEOUT = 600
 _CHAT_TIMEOUT = (10, 600)
+_ANSI_DIM = "\x1b[2m"
+_ANSI_RESET = "\x1b[0m"
+_THINKING_STATUS = "Thinking..."
 
 
 class CLIError(Exception):
@@ -39,10 +43,6 @@ class CLIError(Exception):
         super().__init__(message)
         self.message = message
         self.exit_code = exit_code
-
-
-_ANSI_DIM = "\x1b[2m"
-_ANSI_RESET = "\x1b[0m"
 
 
 def _is_repo_id(model_id: str) -> bool:
@@ -123,11 +123,6 @@ def _format_usage_stats(usage: dict, elapsed: float) -> str:
         lines.append(f"completion tokens: {completion_tokens}{suffix}")
 
     return "\n".join(lines)
-
-
-def _stream_is_tty(stream) -> bool:
-    isatty = getattr(stream, "isatty", None)
-    return bool(isatty()) if callable(isatty) else False
 
 
 def _format_bytes(size_bytes: int | float) -> str:
@@ -228,6 +223,44 @@ def _raise_for_http_error(resp: requests.Response) -> None:
     raise CLIError(f"Server error (HTTP {code}): {detail}")
 
 
+def _is_non_negative_number(value: object) -> TypeGuard[int | float]:
+    return (
+        isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0
+    )
+
+
+def _format_sse_error(err: object) -> str:
+    if isinstance(err, str):
+        return err.strip() or "Stream error"
+    if not isinstance(err, dict):
+        return str(err)
+
+    raw_message = err.get("message")
+    message = str(raw_message).strip() if raw_message else ""
+    base = message or str(err.get("type") or "Stream error")
+
+    raw_code = err.get("omlx_code") or err.get("code")
+    code = str(raw_code).strip() if raw_code else ""
+
+    mem_parts: list[str] = []
+    estimated_bytes = err.get("estimated_bytes")
+    if _is_non_negative_number(estimated_bytes):
+        mem_parts.append(f"estimated {_format_bytes(estimated_bytes)}")
+    limit_bytes = err.get("limit_bytes")
+    if _is_non_negative_number(limit_bytes):
+        mem_parts.append(f"limit {_format_bytes(limit_bytes)}")
+
+    details: list[str] = []
+    if code and code not in base:
+        details.append(code)
+    if mem_parts:
+        details.append(", ".join(mem_parts))
+
+    if details:
+        return f"{base} ({'; '.join(details)})"
+    return base
+
+
 class CLIModelClient:
     """Thin HTTP client for oMLX CLI model management commands."""
 
@@ -309,7 +342,7 @@ class CLIModelClient:
         model_id: str,
         messages: list[dict[str, str]],
         *,
-        enable_thinking: bool | None = None,
+        thinking: str = "auto",
         temperature: float | None = None,
         max_tokens: int | None = None,
         verbose: bool = False,
@@ -321,8 +354,8 @@ class CLIModelClient:
             "messages": messages,
             "stream": True,
         }
-        if enable_thinking is not None:
-            payload["enable_thinking"] = enable_thinking
+        if thinking == "off":
+            payload["enable_thinking"] = False
         if temperature is not None:
             payload["temperature"] = temperature
         if max_tokens is not None:
@@ -342,34 +375,40 @@ class CLIModelClient:
         except requests.RequestException as exc:
             raise self._connection_error() from exc
 
-        stdout_is_tty = _stream_is_tty(sys.stdout)
-        reasoning_stream = sys.stdout if stdout_is_tty else sys.stderr
-        use_dim = _stream_is_tty(reasoning_stream) and not os.environ.get("NO_COLOR")
+        stderr_is_tty = sys.stderr.isatty()
+        stream_reasoning = thinking == "show" or (thinking == "auto" and stderr_is_tty)
+        dim_reasoning = stderr_is_tty and not os.environ.get("NO_COLOR")
 
-        in_thinking = False
-        reasoning_ends_newline = True
-        usage_data: dict | None = None
         chunks: list[str] = []
+        usage_data: dict | None = None
+        reasoning_active = False
+        reasoning_ended_newline = True
+        thinking_status_shown = False
 
-        def _close_thinking(*, trailing_blank: bool) -> None:
-            nonlocal in_thinking, reasoning_ends_newline
-            if not in_thinking:
-                return
-            if not reasoning_ends_newline:
-                reasoning_stream.write("\n")
-            if use_dim:
-                reasoning_stream.write(f"...done thinking.{_ANSI_RESET}\n")
-            else:
-                reasoning_stream.write("...done thinking.\n")
-            if trailing_blank:
-                reasoning_stream.write("\n")
-            reasoning_stream.flush()
-            in_thinking = False
-            reasoning_ends_newline = True
+        def _finish_reasoning() -> None:
+            nonlocal reasoning_active, reasoning_ended_newline, thinking_status_shown
+            if thinking_status_shown:
+                sys.stderr.write("\r" + (" " * len(_THINKING_STATUS)) + "\r")
+                sys.stderr.flush()
+                thinking_status_shown = False
+            if reasoning_active:
+                if dim_reasoning:
+                    sys.stderr.write(_ANSI_RESET)
+                if not reasoning_ended_newline:
+                    sys.stderr.write("\n")
+                    reasoning_ended_newline = True
+                sys.stderr.flush()
+                reasoning_active = False
 
-        try:
-            with resp:
-                _raise_for_http_error(resp)
+        def _finish_partial_output() -> None:
+            _finish_reasoning()
+            if chunks and not chunks[-1].endswith("\n"):
+                sys.stdout.write("\n")
+                sys.stdout.flush()
+
+        with resp:
+            _raise_for_http_error(resp)
+            try:
                 for raw_line in resp.iter_lines(decode_unicode=True):
                     if not raw_line:
                         continue
@@ -391,34 +430,52 @@ class CLIModelClient:
                     event_usage = event.get("usage")
                     if isinstance(event_usage, dict):
                         usage_data = event_usage
+                    err = event.get("error")
+                    if err:
+                        _finish_partial_output()
+                        raise CLIError(_format_sse_error(err))
                     choices = event.get("choices")
                     if not choices or not isinstance(choices, list):
                         continue
-                    delta = choices[0].get("delta")
+                    first_choice = choices[0]
+                    if not isinstance(first_choice, dict):
+                        continue
+                    delta = first_choice.get("delta")
                     if not isinstance(delta, dict):
                         continue
                     reasoning = delta.get("reasoning_content")
                     if reasoning:
-                        if not in_thinking:
-                            if use_dim:
-                                reasoning_stream.write(f"{_ANSI_DIM}Thinking...\n")
-                            else:
-                                reasoning_stream.write("Thinking...\n")
-                            in_thinking = True
-                        reasoning_stream.write(reasoning)
-                        reasoning_stream.flush()
-                        reasoning_ends_newline = reasoning.endswith("\n")
+                        if stream_reasoning:
+                            if not reasoning_active:
+                                if dim_reasoning:
+                                    sys.stderr.write(_ANSI_DIM)
+                                reasoning_active = True
+                            sys.stderr.write(reasoning)
+                            sys.stderr.flush()
+                            reasoning_ended_newline = reasoning.endswith("\n")
+                        elif (
+                            thinking == "hide"
+                            and stderr_is_tty
+                            and not thinking_status_shown
+                            and not chunks
+                        ):
+                            sys.stderr.write(_THINKING_STATUS)
+                            sys.stderr.flush()
+                            thinking_status_shown = True
                     content = delta.get("content")
                     if content:
-                        if in_thinking:
-                            _close_thinking(trailing_blank=stdout_is_tty)
+                        _finish_reasoning()
                         sys.stdout.write(content)
                         sys.stdout.flush()
                         chunks.append(content)
-        finally:
-            if in_thinking:
-                _close_thinking(trailing_blank=False)
+            except requests.RequestException as exc:
+                _finish_partial_output()
+                raise CLIError(f"Stream interrupted: {exc}") from exc
+            except KeyboardInterrupt:
+                _finish_reasoning()
+                raise
 
+        _finish_reasoning()
         full_text = "".join(chunks)
         if full_text and not full_text.endswith("\n"):
             sys.stdout.write("\n")
@@ -717,8 +774,6 @@ def rm_command(args) -> int:
 
 
 _REPL_HELP_TEXT = """Available commands:
-  /set think     Enable model thinking
-  /set nothink   Disable model thinking
   /set verbose   Toggle token usage and speed stats
   /clear         Reset conversation history
   /help          Show this help message
@@ -771,7 +826,7 @@ def _run_impl(args, *, poll_interval: float = 0.5) -> int:
     model_id = args.model_id
     system_prompt = getattr(args, "system", None)
     prompt_arg = getattr(args, "prompt", None)
-    enable_thinking = getattr(args, "enable_thinking", None)
+    thinking = getattr(args, "thinking", "auto") or "auto"
     temperature = getattr(args, "temperature", None)
     verbose = bool(getattr(args, "verbose", False))
     no_pull = bool(getattr(args, "no_pull", False))
@@ -801,7 +856,7 @@ def _run_impl(args, *, poll_interval: float = 0.5) -> int:
         client.stream_chat(
             model_id,
             messages,
-            enable_thinking=enable_thinking,
+            thinking=thinking,
             temperature=temperature,
             max_tokens=max_tokens,
             verbose=verbose,
@@ -837,13 +892,7 @@ def _run_impl(args, *, poll_interval: float = 0.5) -> int:
         if user_input == "/set" or user_input.startswith("/set "):
             parts = user_input.split()
             option = parts[1].lower() if len(parts) >= 2 else ""
-            if option == "think" and len(parts) == 2:
-                enable_thinking = True
-                print("Thinking enabled.")
-            elif option == "nothink" and len(parts) == 2:
-                enable_thinking = False
-                print("Thinking disabled.")
-            elif option == "verbose" and len(parts) in (2, 3):
+            if option == "verbose" and len(parts) in (2, 3):
                 if len(parts) == 2:
                     verbose = not verbose
                 elif parts[2].lower() in ("on", "true", "1"):
@@ -869,7 +918,7 @@ def _run_impl(args, *, poll_interval: float = 0.5) -> int:
             assistant_reply = client.stream_chat(
                 model_id,
                 messages,
-                enable_thinking=enable_thinking,
+                thinking=thinking,
                 temperature=temperature,
                 max_tokens=max_tokens,
                 verbose=verbose,

@@ -2188,20 +2188,11 @@ Example directory structure:
         default=None,
         help="Optional system prompt",
     )
-    think_group = run_parser.add_mutually_exclusive_group()
-    think_group.add_argument(
-        "--think",
-        dest="enable_thinking",
-        action="store_true",
-        default=None,
-        help="Enable model thinking/reasoning mode",
-    )
-    think_group.add_argument(
-        "--no-think",
-        dest="enable_thinking",
-        action="store_false",
-        default=None,
-        help="Disable model thinking/reasoning mode",
+    run_parser.add_argument(
+        "--thinking",
+        choices=("auto", "show", "hide", "off"),
+        default="auto",
+        help="Control model reasoning output (default: auto)",
     )
     run_parser.add_argument(
         "--temperature",
