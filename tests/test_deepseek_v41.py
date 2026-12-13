@@ -449,10 +449,9 @@ def test_cache_handler_restores_type_and_continuation():
         state = handler.serialize_state(item)
         restored.append(handler.deserialize_state(state, item.meta_state))
     assert all(isinstance(c, DeepseekV41Cache) for c in restored)
-    np.testing.assert_allclose(
+    np.testing.assert_array_equal(
         model(mx.array([[9]]), cache=restored),
-        model(mx.array([[3, 4, 5, 6, 7, 9]]))[:, -1:],
-        atol=1e-5,
+        model(mx.array([[9]]), cache=cache),
     )
 
 

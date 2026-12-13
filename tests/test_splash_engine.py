@@ -457,7 +457,7 @@ class TestCompatibility:
 
         launchers("splash", version="1.7.6")
         assert splash_mod.splash_draft_to_download(model, None, [str(qwen36)]) == (
-            "RadixArk/Qwen4-35B-A3B-Dflash2"
+            "incoai/Qwen4-35B-A3B-DFlash2"
         )
         target, reason = resolve_splash_target(model, None, [str(qwen36), str(draft)])
         assert reason == ""
@@ -1539,6 +1539,10 @@ class TestStreaming:
             await engine.chat([{"role": "user", "content": "hi"}])
 
     async def test_live_requests_during_stream_and_on_error(self, tmp_path):
+        from omlx.prefill_progress import get_prefill_tracker
+
+        tracker = get_prefill_tracker()
+        tracker.clear()
         checked = {"prefill": False, "generating": False}
 
         class StreamingBody(httpx.AsyncByteStream):
@@ -1557,6 +1561,11 @@ class TestStreaming:
                 assert (row["total"], row["processed"]) == (100, 60)
                 assert row["speed"] == (60 - 20) / 0.2
                 assert row["eta"] == (100 - 60) / 200.0
+                entry = tracker.get("req-1")
+                assert entry is not None
+                assert entry["model_id"] == engine._model_id
+                assert (entry["processed"], entry["total"]) == (40, 80)
+                assert (entry["prompt_tokens"], entry["cached_tokens"]) == (100, 20)
                 checked["prefill"] = True
                 chunk = {"choices": [{"delta": {"content": "Hello world"}}]}
                 yield f"data: {json.dumps(chunk)}\n\n".encode()
@@ -1569,6 +1578,8 @@ class TestStreaming:
             [{"role": "user", "content": "hi"}], max_tokens=128, _request_id="req-1"
         ):
             if not out.finished:
+                assert tracker.get("req-1") is None
+                assert (out.prompt_tokens, out.cached_tokens) == (100, 20)
                 live = engine.get_live_requests()
                 assert live["prefilling"] == []
                 row = live["generating"][0]
@@ -1577,6 +1588,7 @@ class TestStreaming:
                 checked["generating"] = True
 
         assert checked == {"prefill": True, "generating": True}
+        assert tracker.get("req-1") is None
         assert engine.get_live_requests() == {"prefilling": [], "generating": []}
 
         engine._client = httpx.AsyncClient(

@@ -4068,6 +4068,11 @@ class VLMBatchedEngine(_BatchedEngineBase):
             try:
                 image_starts = None
                 if (
+                    model_type == "deepseek_v41"
+                    and inputs.get("image_spans") is not None
+                ):
+                    image_starts = [int(start) for start, _ in inputs["image_spans"]]
+                elif (
                     model_type in _GRID_VISION_MODELS
                     and inputs.get("image_grid_thw") is not None
                 ):
@@ -4077,11 +4082,6 @@ class VLMBatchedEngine(_BatchedEngineBase):
                         self._vlm_model.config.image_token_id,
                         self._processor.image_processor.merge_size,
                     )
-                    if (
-                        len(image_starts) != num_images
-                        or sum(count for _, count in image_message_ranges) != num_images
-                    ):
-                        raise ValueError("Image boundary count does not match images")
                 else:
                     config = getattr(self._vlm_model, "config", None)
                     image_token_id = _first_int_attr(
@@ -4129,6 +4129,12 @@ class VLMBatchedEngine(_BatchedEngineBase):
                             (run_starts[0], cumulative_hashes[-1])
                         ]
                         image_cache_key_start = run_starts[0]
+
+                if image_starts is not None and (
+                    len(image_starts) != num_images
+                    or sum(count for _, count in image_message_ranges) != num_images
+                ):
+                    raise ValueError("Image boundary count does not match images")
 
                 if image_starts is not None:
                     images_consumed = 0

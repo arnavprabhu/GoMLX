@@ -5971,11 +5971,16 @@ def _stream_quantize_tensors(
             if _should_quantize_tensor(tensor_name, shape) and not ngram_exempt:
                 bits, gs, qmode = get_spec(tensor_name, shape)
                 if bits is not None and len(shape) >= 2 and shape[-1] % gs == 0:
+                    tensor_dtype = (
+                        mx.bfloat16
+                        if _is_hy_v4_engram_table(tensor_name, config)
+                        else target_dtype
+                    )
                     if (
                         mx.issubdtype(w_mx.dtype, mx.floating)
-                        and w_mx.dtype != target_dtype
+                        and w_mx.dtype != tensor_dtype
                     ):
-                        w_mx = w_mx.astype(target_dtype)
+                        w_mx = w_mx.astype(tensor_dtype)
                     importance = None
                     if imatrix_data is not None and qmode == "affine":
                         importance = _lookup_imatrix_importance(
