@@ -44,15 +44,15 @@ for (int r0 = begin + (int)blockIdx.z * 64 * MT; r0 < end; r0 += (int)gridDim.z 
       float v[32];
       #pragma unroll
       for (int i = 0; i < 32; ++i) {
-        float g = v41_float(tile[row * 128 + c0 + i]);
-        float u = v41_float(tile[row * 128 + 64 + c0 + i]);
+        float g = to_float(tile[row * 128 + c0 + i]);
+        float u = to_float(tile[row * 128 + 64 + c0 + i]);
         if (LIMIT) {
           g = fminf(g, limit);
           u = fminf(fmaxf(u, -limit), limit);
         }
         const float ex = 1.0f / (1.0f + expf(fabsf(g)));
         const float value = __fmul_rn(__fmul_rn(g, g < 0.0f ? ex : 1.0f - ex), u);
-        v[i] = v41_round(__fmul_rn(value, weight), __nv_bfloat16());
+        v[i] = rounded<__nv_bfloat16>(__fmul_rn(value, weight), nullptr);
       }
       const long at = (long)(r0 + row) * I + blockIdx.x * 64 + c0;
       ascales[at / 32] = (uint8_t)v41_quantize_codes<FLOOR, INV_LIMIT>(v, acodes + at);
