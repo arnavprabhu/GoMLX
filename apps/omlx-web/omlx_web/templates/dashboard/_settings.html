@@ -1095,10 +1095,8 @@
                                         <div class="min-w-0">
                                             <label class="text-sm text-neutral-700">{{ t('settings.integrations.transformers.runtime') }}</label>
                                             <p class="text-xs text-neutral-400 mt-0.5" x-text="torchRuntimeText()"></p>
-                                            <div x-show="transformersStatus.runtime.state === 'installing'" x-cloak class="mt-2 h-1.5 w-full sm:w-64 rounded-full bg-neutral-200 overflow-hidden">
-                                                <div class="h-full bg-neutral-900 transition-all" :style="'width: ' + Math.round(100 * transformersStatus.runtime.downloaded_bytes / transformersStatus.runtime.download_bytes) + '%'"></div>
-                                            </div>
-                                            <p x-show="transformersStatus.runtime.state === 'error'" x-cloak class="text-xs text-red-500 mt-1 break-words" x-text="transformersStatus.runtime.error"></p>
+                                            {{ ui.progress_bar('transformersStatus.runtime.download_bytes > 0 ? Math.round(100 * transformersStatus.runtime.downloaded_bytes / transformersStatus.runtime.download_bytes) : 0', aria_label=t('settings.integrations.transformers.runtime'), valuenow_expr='transformersStatus.runtime.download_bytes > 0 ? Math.round(100 * transformersStatus.runtime.downloaded_bytes / transformersStatus.runtime.download_bytes) : null', track_cls='mt-2 h-1.5 w-full sm:w-64 rounded-full bg-neutral-200 overflow-hidden', fill_cls='h-full bg-neutral-900 transition-all', show_expr="transformersStatus.runtime.state === 'installing'") }}
+                                            {% call ui.status_banner("transformersStatus.runtime.state === 'error'", kind='alert', cls='text-xs text-red-500 mt-1 break-words', attrs='x-text="transformersStatus.runtime.error"') %}{% endcall %}
                                             <p x-show="transformersStatus.runtime.state === 'installed' && transformersStatus.runtime.active" x-cloak class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.transformers.remove_in_use') }}</p>
                                         </div>
                                         <div class="flex items-center gap-2 flex-shrink-0">
@@ -1130,11 +1128,9 @@
                                             </div>
                                             <p class="text-xs text-neutral-400 mt-0.5" x-text="latestTransformersText()"></p>
                                             <p x-show="latestTransformers.packages.length" x-cloak class="text-xs text-neutral-400 mt-0.5 break-words" x-text="window.t('settings.integrations.transformers.latest_packages').replace('{packages}', latestTransformers.packages.join(', '))"></p>
-                                            <div x-show="latestTransformers.state === 'installing'" x-cloak class="mt-2 h-1.5 w-full sm:w-64 rounded-full bg-neutral-200 overflow-hidden">
-                                                <div class="h-full bg-neutral-900 transition-all" :style="'width: ' + Math.round(100 * latestTransformers.downloaded_bytes / latestTransformers.download_bytes) + '%'"></div>
-                                            </div>
-                                            <p x-show="latestTransformers.state !== 'installing' && (latestTransformers.error || latestTransformersPypi?.error)" x-cloak class="text-xs text-red-500 mt-1 break-words" x-text="latestTransformers.error || latestTransformersPypi?.error"></p>
-                                            <p x-show="latestTransformers.failure" x-cloak class="text-xs text-red-500 mt-1 break-words" x-text="latestTransformers.failure"></p>
+                                            {{ ui.progress_bar('latestTransformers.download_bytes > 0 ? Math.round(100 * latestTransformers.downloaded_bytes / latestTransformers.download_bytes) : 0', aria_label=t('settings.integrations.transformers.latest'), valuenow_expr='latestTransformers.download_bytes > 0 ? Math.round(100 * latestTransformers.downloaded_bytes / latestTransformers.download_bytes) : null', track_cls='mt-2 h-1.5 w-full sm:w-64 rounded-full bg-neutral-200 overflow-hidden', fill_cls='h-full bg-neutral-900 transition-all', show_expr="latestTransformers.state === 'installing'") }}
+                                            {% call ui.status_banner("latestTransformers.state !== 'installing' && (latestTransformers.error || latestTransformersPypi?.error)", kind='alert', cls='text-xs text-red-500 mt-1 break-words', attrs='x-text="latestTransformers.error || latestTransformersPypi?.error"') %}{% endcall %}
+                                            {% call ui.status_banner('latestTransformers.failure', kind='alert', cls='text-xs text-red-500 mt-1 break-words', attrs='x-text="latestTransformers.failure"') %}{% endcall %}
                                             <p x-show="latestTransformers.state === 'installed' && latestTransformers.version === latestTransformers.active_version" x-cloak class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.transformers.latest_in_use') }}</p>
                                         </div>
                                         <div class="flex items-center gap-2 flex-shrink-0">
@@ -1732,9 +1728,7 @@
                                         <i data-lucide="image-down" class="w-3.5 h-3.5"></i>{{ t('settings.theme.save_image') }}
                                     </button>
                                 </div>
-                                <template x-if="themeImageError">
-                                    <p class="px-4 pt-3 text-xs text-red-600" x-text="themeImageError"></p>
-                                </template>
+                                {% call ui.status_banner('themeImageError', kind='alert', cls='px-4 pt-3 text-xs text-red-600', attrs='x-text="themeImageError"') %}{% endcall %}
                                 <div class="p-4 space-y-3">
                                     <div class="theme-previews">
                                         <template x-for="mode in ['light', 'dark']" :key="mode">
