@@ -696,7 +696,8 @@ def _default_http_get(
     url: str, timeout: float, headers: dict[str, str] | None = None
 ) -> Any:
     request = urllib.request.Request(url, headers=headers or {})
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    opener = urllib.request.build_opener(_NoPairingRedirects())
+    with opener.open(request, timeout=timeout) as response:
         return json.loads(response.read().decode("utf-8"))
 
 
