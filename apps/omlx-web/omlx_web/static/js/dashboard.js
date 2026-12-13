@@ -92,16 +92,14 @@
         'muse_glimmer_assistant',
     ]);
     const DASHBOARD_MAIN_TABS = new Set(['status', 'cluster', 'settings', 'models', 'logs', 'bench']);
-    const DASHBOARD_SETTINGS_TABS = new Set(['global', 'integrations', 'models', 'theme']);
+    const DASHBOARD_SETTINGS_TABS = new Set(['global', 'integrations', 'theme']);
     const DASHBOARD_MODELS_TABS = new Set(['manager', 'downloader', 'quantizer', 'uploader']);
     const DASHBOARD_BENCH_TABS = new Set(['throughput', 'accuracy', 'context']);
     const DASHBOARD_DOWNLOADER_SOURCES = new Set(['hf', 'ms', 'recommended']);
     const THEME_STORAGE_KEY = 'omlx-chat-theme';
     const ENHANCED_READABILITY_KEY = 'omlx-enhanced-readability';
 
-    // Default sort for the settings and manager model tables. Also the target
-    // state for the "reset sort" action.
-    const MODELS_SORT_DEFAULT = { by: 'id', order: 'asc' };
+    // Default sort for the manager model table. Also the target state for the "reset sort" action.
     const MANAGER_SORT_DEFAULT = { by: 'name', order: 'asc' };
     // A global settings section anchor, e.g. `settings-server`.
     const SETTINGS_SECTION_ID = /^settings-[a-z][a-z-]*$/;
@@ -166,6 +164,11 @@
             // Model settings modal navigation, drawer, validation, and banners
             modelSettingsTab: 'essentials',
             presetsDrawerOpen: false,
+            presetsDrawerOverlay: typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+                ? window.matchMedia('(max-width: 900px)').matches
+                : false,
+            _presetsDrawerOpener: null,
+            _presetsDrawerMediaBound: false,
             modelSettingsValidation: { tab: null, field: null, message: '', elementId: null },
             modelSettingsSaveError: '',
             modelSettingsStatusBanner: { visible: false, tone: 'info', message: '' },
@@ -275,13 +278,8 @@
             // Models
             models: [],
             modelActionErrors: {},
-            loadingModels: false,
             reloading: false,
-            // Sort state persists across refreshes/restarts via localStorage.
-            sortBy: localStorage.getItem('omlx_models_sort_by') || MODELS_SORT_DEFAULT.by,
-            sortOrder: localStorage.getItem('omlx_models_sort_order') || MODELS_SORT_DEFAULT.order,
-            modelSearch: '',
-            // Manager tab (Browse Models > Local) sort + search state.
+            // Manager tab (Models > Manager) sort + search state.
             managerSortBy: localStorage.getItem('omlx_manager_sort_by') || MANAGER_SORT_DEFAULT.by,
             managerSortOrder: localStorage.getItem('omlx_manager_sort_order') || MANAGER_SORT_DEFAULT.order,
             managerSearch: '',
@@ -514,6 +512,9 @@
             logTotalLines: 0,
             logLastUpdated: '',
             logMinLevel: 'TRACE',
+            logSearch: '',
+            logDownloading: false,
+            logExporting: false,
             _logRefreshTimer: null,
 
             // Models sub-tab state
@@ -530,7 +531,6 @@
             updateAvailable: false,
             latestVersion: null,
             releaseUrl: null,
-            versionHover: false,
             _updateCheckTimer: null,
 
             // HF Downloader state
@@ -538,6 +538,9 @@
             hfToken: '',
             hfDownloading: false,
             hfTasks: [],
+            hfDiskFree: null,
+            hfDiskReserved: 0,
+            queueRemoveMenuTaskId: null,
             hfModels: [],
             hfModelsLoaded: false,
             hfError: '',
@@ -623,6 +626,8 @@
             msToken: '',
             msDownloading: false,
             msTasks: [],
+            msDiskFree: null,
+            msDiskReserved: 0,
             msError: '',
             msSuccess: '',
             _msRefreshTimer: null,
@@ -1016,6 +1021,17 @@
 
                 const benchTab = params.get('benchTab');
 
+                if (settingsTab === 'models' && (!mainTab || mainTab === 'settings')) {
+                    this.mainTab = 'models';
+                    this.activeTab = 'global';
+                    this.modelsTab = 'manager';
+                    this.benchTab = DASHBOARD_BENCH_TABS.has(benchTab) ? benchTab : 'throughput';
+                    const source = params.get('source');
+                    if (DASHBOARD_DOWNLOADER_SOURCES.has(source)) this.downloaderSource = source;
+                    this.syncTabStateToUrl();
+                    return;
+                }
+
                 this.mainTab = DASHBOARD_MAIN_TABS.has(mainTab) ? mainTab : 'status';
                 this.activeTab = DASHBOARD_SETTINGS_TABS.has(settingsTab) ? settingsTab : 'global';
                 if (this.activeTab === 'theme') this.initCustomThemeEditor();
@@ -1090,7 +1106,33 @@
                 return window.t(keys[this.mainTab] || 'navbar.tab.status');
             },
 
-            openTabDropdown(name, triggerEl, focusFirst = false) {
+            ensureOverlayDismissible() {
+                if (this._overlayEscapeRegistered || !window.omlxMenuTooltip) return;
+                this._overlayEscapeRegistered = true;
+                window.omlxMenuTooltip.registerDismissible(() => {
+                    let dismissed = false;
+                    if (this.tip.visible) {
+                        this.hideTip(true);
+                        dismissed = true;
+                    }
+                    if (this.benchTip) {
+                        this.benchTip = null;
+                        dismissed = true;
+                    }
+                    if (this.modelsDropdown || this.settingsDropdown || this.benchDropdown) {
+                        this.closeTabDropdowns(false);
+                        dismissed = true;
+                    }
+                    if (this.themeDropdown) {
+                        this.closeThemeDropdown(false);
+                        dismissed = true;
+                    }
+                    return dismissed;
+                });
+            },
+
+            openTabDropdown(name, triggerEl, focusPos = false) {
+                this.ensureOverlayDismissible();
                 this.cancelCloseTabDropdown();
                 const pill = triggerEl?.closest('[data-nav-pill]');
                 if (pill && triggerEl) {
@@ -1101,12 +1143,10 @@
                 this.modelsDropdown = name === 'models';
                 this.settingsDropdown = name === 'settings';
                 this.benchDropdown = name === 'bench';
-                if (focusFirst) {
+                if (focusPos) {
+                    const position = focusPos === 'last' ? 'last' : 'first';
                     this.$nextTick(() => {
-                        requestAnimationFrame(() => {
-                            const firstItem = document.querySelector(`#${name}-dropdown-menu button`);
-                            if (firstItem) firstItem.focus();
-                        });
+                        window.omlxMenuTooltip?.focusMenuItem(`${name}-dropdown-menu`, position);
                     });
                 }
             },
@@ -1115,7 +1155,7 @@
                 this.cancelCloseTabDropdown();
                 this._tabDropdownCloseTimer = setTimeout(() => {
                     this[`${name}Dropdown`] = false;
-                }, 120);
+                }, 150);
             },
 
             cancelCloseTabDropdown() {
@@ -1137,37 +1177,81 @@
                 }
             },
 
-            handleMainTabKeydown(event) {
-                if (!event.target.matches('[role="tab"]')
-                    || event.altKey || event.ctrlKey || event.metaKey) return;
-                if (event.key === 'ArrowDown') {
-                    const dropdownTabs = {
-                        'tab-models': 'models',
-                        'tab-settings': 'settings',
-                        'tab-bench': 'bench',
-                    };
-                    const dropdownName = dropdownTabs[event.target.id];
-                    if (!dropdownName) return;
-                    event.preventDefault();
-                    this.openTabDropdown(dropdownName, event.target, true);
-                    return;
+            handleNavMenuTriggerKeydown(event, name) {
+                window.omlxMenuTooltip?.handleMenuTriggerKeydown(event, {
+                    isOpen: () => Boolean(this[`${name}Dropdown`]),
+                    open: (focusPos) => this.openTabDropdown(name, event.currentTarget, focusPos),
+                    close: (restoreFocus) => this.closeTabDropdowns(restoreFocus),
+                });
+            },
+
+            openThemeDropdown(focusPos = false) {
+                this.ensureOverlayDismissible();
+                this.cancelCloseThemeDropdown();
+                this.themeDropdown = true;
+                if (focusPos) {
+                    const position = focusPos === 'last' ? 'last' : 'first';
+                    this.$nextTick(() => {
+                        window.omlxMenuTooltip?.focusMenuItem('dashboard-theme-menu', position);
+                    });
                 }
+            },
+
+            toggleThemeDropdown() {
+                if (this.themeDropdown) {
+                    this.closeThemeDropdown(false);
+                } else {
+                    this.openThemeDropdown(false);
+                }
+            },
+
+            cancelCloseThemeDropdown() {
+                if (this._themeDropdownCloseTimer) {
+                    clearTimeout(this._themeDropdownCloseTimer);
+                    this._themeDropdownCloseTimer = null;
+                }
+            },
+
+            closeThemeDropdown(restoreFocus = false) {
+                this.cancelCloseThemeDropdown();
+                const wasOpen = this.themeDropdown;
+                this.themeDropdown = false;
+                if (restoreFocus && wasOpen) {
+                    const trigger = document.getElementById('dashboard-theme-trigger');
+                    if (trigger) trigger.focus();
+                }
+            },
+
+            handleThemeMenuTriggerKeydown(event) {
+                window.omlxMenuTooltip?.handleMenuTriggerKeydown(event, {
+                    isOpen: () => Boolean(this.themeDropdown),
+                    open: (focusPos) => this.openThemeDropdown(focusPos),
+                    close: (restoreFocus) => this.closeThemeDropdown(restoreFocus),
+                });
+            },
+
+            handleMainTabKeydown(event) {
+                if (!event.target.matches('button')
+                    || event.altKey || event.ctrlKey || event.metaKey) return;
                 if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
-                const tabs = Array.from(event.currentTarget.querySelectorAll('[role="tab"]'))
-                    .filter(tab => !tab.disabled && tab.getClientRects().length);
-                const index = tabs.indexOf(event.target);
+                const buttons = Array.from(event.currentTarget.querySelectorAll('button'))
+                    .filter(btn => !btn.disabled && btn.getClientRects().length);
+                const index = buttons.indexOf(event.target);
                 if (index < 0) return;
                 event.preventDefault();
                 let next;
                 if (event.key === 'Home') next = 0;
-                else if (event.key === 'End') next = tabs.length - 1;
-                else next = (index + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
+                else if (event.key === 'End') next = buttons.length - 1;
+                else next = (index + (event.key === 'ArrowRight' ? 1 : -1) + buttons.length) % buttons.length;
                 this.closeTabDropdowns(false);
-                tabs[next].focus();
-                tabs[next].click();
+                buttons[next].focus();
             },
 
             setSettingsTab(tab) {
+                if (tab === 'models') {
+                    this.setModelsTab('manager');
+                    return;
+                }
                 if (!DASHBOARD_SETTINGS_TABS.has(tab)) return;
                 this.activeTab = tab;
                 this.mainTab = 'settings';
@@ -1265,24 +1349,87 @@
                 tabs[next].click();
             },
 
+            initPresetsDrawerOverlay() {
+                if (this._presetsDrawerMediaBound || typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+                this._presetsDrawerMediaBound = true;
+                const mql = window.matchMedia('(max-width: 900px)');
+                const sync = () => {
+                    this.presetsDrawerOverlay = mql.matches;
+                    if (mql.matches && this.presetsDrawerOpen) {
+                        const body = this.$refs?.modelSettingsBody;
+                        const active = typeof document !== 'undefined' ? document.activeElement : null;
+                        if (body && active && typeof body.contains === 'function' && body.contains(active)) {
+                            this._focusPresetsDrawer();
+                        }
+                    }
+                };
+                mql.addEventListener('change', sync);
+                sync();
+            },
+
+            _focusPresetsDrawer() {
+                if (typeof this.$nextTick !== 'function') return;
+                this.$nextTick(() => {
+                    const drawer = typeof document !== 'undefined' ? document.getElementById('ms-presets-drawer') : null;
+                    if (!drawer) return;
+                    let target = null;
+                    if (typeof drawer.querySelectorAll === 'function') {
+                        const controls = Array.from(drawer.querySelectorAll(
+                            'button, a[href], input, select, textarea, [tabindex]'
+                        )).filter(el => !el.disabled
+                            && el.tabIndex !== -1
+                            && (typeof el.matches !== 'function' || !el.matches(':disabled'))
+                            && (typeof el.getClientRects !== 'function' || el.getClientRects().length > 0)
+                            && (typeof getComputedStyle !== 'function' || getComputedStyle(el).visibility !== 'hidden'));
+                        target = controls[0] || null;
+                    }
+                    if (!target && typeof drawer.focus === 'function') {
+                        target = drawer;
+                    }
+                    if (target && typeof target.focus === 'function') {
+                        target.focus();
+                    }
+                });
+            },
+
             togglePresetsDrawer() {
                 if (this.presetsDrawerOpen) {
                     this.closePresetsDrawer();
-                } else {
-                    this.presetsDrawerOpen = true;
+                    return;
                 }
+                const active = typeof document !== 'undefined' ? document.activeElement : null;
+                const validActive = active && active !== document.body && typeof active.focus === 'function'
+                    ? active
+                    : null;
+                this._presetsDrawerOpener = validActive || this.$refs?.presetsDrawerToggle || null;
+                this.presetsDrawerOpen = true;
+                this._focusPresetsDrawer();
             },
 
             closePresetsDrawer() {
                 if (this.settingsApply.open && this.settingsApply.phase === 'loading') return;
                 this.settingsApply.open = false;
+                this._settingsApplyOpener = null;
                 this.presetsDrawerOpen = false;
+                const opener = this._presetsDrawerOpener || this.$refs?.presetsDrawerToggle || null;
+                this._presetsDrawerOpener = null;
+                if (this.showModelSettingsModal && opener && typeof this.$nextTick === 'function') {
+                    this.$nextTick(() => {
+                        if (this.showModelSettingsModal && opener.isConnected !== false && typeof opener.focus === 'function') {
+                            opener.focus();
+                        }
+                    });
+                }
             },
 
             handleModelSettingsEscape() {
                 if (this.settingsApply.open) {
                     if (this.settingsApply.phase === 'loading') return;
                     this.closeSettingsApply();
+                    return;
+                }
+                if (this.presetsDrawerOpen) {
+                    this.closePresetsDrawer();
                     return;
                 }
                 this.closeModelSettings();
@@ -1845,13 +1992,8 @@
             },
 
             async loadModels() {
-                this.loadingModels = true;
-                try {
-                    const res = await this._apiJson('/admin/api/models');
-                    if (res.ok) this.models = res.data.models || [];
-                } finally {
-                    this.loadingModels = false;
-                }
+                const res = await this._apiJson('/admin/api/models');
+                if (res.ok) this.models = res.data.models || [];
             },
 
             async reloadModels() {
@@ -1878,9 +2020,15 @@
                 const key = field === 'is_pinned' ? 'pinned' : field;
                 if (key === 'is_default' && value === true) {
                     this.models.forEach(m => { m.is_default = (m.id === modelId); });
+                    if (this.selectedModel) {
+                        this.selectedModel.is_default = (this.selectedModel.id === modelId);
+                    }
                 } else {
                     const model = this.models.find(m => m.id === modelId);
                     if (model) model[key] = value;
+                    if (this.selectedModel && this.selectedModel.id === modelId) {
+                        this.selectedModel[key] = value;
+                    }
                 }
             },
 
@@ -2251,9 +2399,18 @@
             // Floating tooltip shared by preset/profile pills (position:fixed escapes
             // the scroll container's overflow clipping, unlike absolute+group-hover).
             tip: { visible: false, text: '', x: 0, y: 0 },
+            _tipHideTimer: null,
+            _tipTriggerEl: null,
 
             showTip(el, text) {
                 if (!text) return;
+                this.ensureOverlayDismissible();
+                this.cancelHideTip();
+                if (this._tipTriggerEl && this._tipTriggerEl !== el) {
+                    window.omlxMenuTooltip?.unlinkDescribedBy(this._tipTriggerEl, 'dashboard-floating-tooltip');
+                }
+                this._tipTriggerEl = el;
+                window.omlxMenuTooltip?.linkDescribedBy(el, 'dashboard-floating-tooltip');
                 // A tooltip must share the dialog's top layer to remain visible.
                 const tooltip = this.$refs.floatingTooltip;
                 const container = el.closest('dialog') || this.$root;
@@ -2268,8 +2425,30 @@
                     y: rect.bottom + 6,
                 };
             },
-            hideTip() {
-                this.tip.visible = false;
+            cancelHideTip() {
+                if (this._tipHideTimer) {
+                    clearTimeout(this._tipHideTimer);
+                    this._tipHideTimer = null;
+                }
+            },
+            hideTip(immediate = false) {
+                this.cancelHideTip();
+                const close = () => {
+                    this.tip.visible = false;
+                    if (this._tipTriggerEl) {
+                        window.omlxMenuTooltip?.unlinkDescribedBy(this._tipTriggerEl, 'dashboard-floating-tooltip');
+                        this._tipTriggerEl = null;
+                    }
+                };
+                if (immediate) {
+                    close();
+                    return;
+                }
+                const delay = window.omlxMenuTooltip?.DEFAULT_CLOSE_DELAY_MS ?? 150;
+                this._tipHideTimer = setTimeout(() => {
+                    this._tipHideTimer = null;
+                    close();
+                }, delay);
             },
 
             isDiffusionModel(model) {
@@ -3476,6 +3655,7 @@
             closeModelSettings() {
                 this.showModelSettingsModal = false;
                 this.presetsDrawerOpen = false;
+                this._presetsDrawerOpener = null;
                 this.settingsApply.open = false;
                 const model = this.selectedModel;
                 const body = this.prefillHelper.original;
@@ -4076,6 +4256,7 @@
                         const data = await response.json();
                         this.prefillHelper.applied = false;
                         this.presetsDrawerOpen = false;
+                        this._presetsDrawerOpener = null;
                         this.settingsApply.open = false;
                         this.showModelSettingsModal = false;
                         this.notifyModelReloadStatus(data, { inModal: false });
@@ -5692,11 +5873,23 @@
                 return parts.join(' · ');
             },
 
-            activityDotClass(seconds) {
-                if (seconds == null || !Number.isFinite(seconds)) return 'bg-green-400 animate-pulse';
-                if (seconds < 15) return 'bg-green-400 animate-pulse';
-                if (seconds < 30) return 'bg-amber-400 animate-pulse';
-                return 'bg-red-400';
+            activityState(seconds) {
+                if (seconds == null || !Number.isFinite(seconds)) return 'active';
+                if (seconds < 15) return 'active';
+                if (seconds < 30) return 'slow';
+                return 'stalled';
+            },
+
+            activityStateLabel(seconds) {
+                const state = this.activityState(seconds);
+                return window.t('status.active_models.state_' + state);
+            },
+
+            activityStateClass(seconds) {
+                const state = this.activityState(seconds);
+                if (state === 'stalled') return 'bg-red-50 text-red-700 border-red-200';
+                if (state === 'slow') return 'bg-amber-50 text-amber-700 border-amber-200';
+                return 'bg-green-50 text-green-700 border-green-200';
             },
 
             get runtimeHotCachePercent() {
@@ -7289,16 +7482,36 @@
 
             // Log viewer functions
             filteredLogContent() {
+                if (window.OmlxLogs && window.OmlxLogs.filterRawText) {
+                    return window.OmlxLogs.filterRawText(this.logContent, this.logMinLevel, this.logSearch);
+                }
                 const LEVELS = ['TRACE', 'DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'];
                 const minIdx = LEVELS.indexOf(this.logMinLevel);
-                if (minIdx <= 0) return this.logContent;
+                const needle = (this.logSearch || '').trim().toLowerCase();
+                if (minIdx <= 0 && !needle) return this.logContent;
                 const levelRe = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3} - \S+ - (TRACE|DEBUG|INFO|WARNING|ERROR|CRITICAL) - /;
                 let visible = true;
                 return this.logContent.split('\n').filter(line => {
                     const m = line.match(levelRe);
                     if (m) visible = LEVELS.indexOf(m[1]) >= minIdx;
-                    return visible;
+                    return visible && (!needle || line.toLowerCase().includes(needle));
                 }).join('\n');
+            },
+
+            get logIsFiltered() {
+                return this.logMinLevel !== 'TRACE' || Boolean((this.logSearch || '').trim());
+            },
+
+            get logShownLineCount() {
+                if (!this.logIsFiltered) return Math.min(this.logLines, this.logTotalLines);
+                if (this.logView === 'table') {
+                    return this.logRows.reduce((sum, row) => sum + ((row.lines || 1) * (row.count || 1)), 0);
+                }
+                const text = this.filteredLogContent();
+                if (!text) return 0;
+                const lines = text.split('\n');
+                if (lines.length && lines[lines.length - 1] === '') lines.pop();
+                return lines.length;
             },
 
             get logWindow() {
@@ -7366,9 +7579,98 @@
             },
 
             rebuildLogRows() {
-                this.logRows = window.OmlxLogs.aggregateLogRows(this._logRecords, this.logMinLevel, this.logRows);
+                this.logRows = window.OmlxLogs.aggregateLogRows(
+                    this._logRecords, this.logMinLevel, this.logRows, this.logSearch
+                );
                 if (this.logSelectedKey && !this.logRows.some(row => row.key === this.logSelectedKey)) {
                     this.logSelectedKey = '';
+                }
+            },
+
+            onLogSearchInput() {
+                this.logSelectedKey = '';
+                this.rebuildLogRows();
+                this.$nextTick(() => this.scrollLogToEdge());
+            },
+
+            clearLogSearch() {
+                this.logSearch = '';
+                this.onLogSearchInput();
+            },
+
+            _filenameFromDisposition(header, fallback) {
+                if (!header) return fallback;
+                const match = header.match(/filename="?([^";]+)"?/i);
+                return match && match[1] ? match[1] : fallback;
+            },
+
+            async downloadLog() {
+                if (this.logDownloading) return;
+                this.logDownloading = true;
+                this.logError = '';
+                try {
+                    const params = new URLSearchParams({ redact: 'true' });
+                    if (this.logFile) params.append('file', this.logFile);
+                    const response = await fetch(`/admin/api/logs/download?${params}`);
+                    if (response.status === 401) {
+                        window.location.href = '/admin';
+                        return;
+                    }
+                    if (!response.ok) {
+                        const data = await response.json().catch(() => ({}));
+                        this.logError = data.detail || window.t('js.error.download_log_failed');
+                        return;
+                    }
+                    const blob = await response.blob();
+                    const filename = this._filenameFromDisposition(
+                        response.headers.get('Content-Disposition'),
+                        this.logFile || 'server.log'
+                    );
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = filename;
+                    a.click();
+                    URL.revokeObjectURL(url);
+                } catch (err) {
+                    console.error('Failed to download log:', err);
+                    this.logError = window.t('js.error.download_log_failed');
+                } finally {
+                    this.logDownloading = false;
+                }
+            },
+
+            async exportDiagnostics() {
+                if (this.logExporting) return;
+                this.logExporting = true;
+                this.logError = '';
+                try {
+                    const response = await fetch('/admin/api/diagnostics/bundle');
+                    if (response.status === 401) {
+                        window.location.href = '/admin';
+                        return;
+                    }
+                    if (!response.ok) {
+                        const data = await response.json().catch(() => ({}));
+                        this.logError = data.detail || window.t('js.error.export_diagnostics_failed');
+                        return;
+                    }
+                    const blob = await response.blob();
+                    const filename = this._filenameFromDisposition(
+                        response.headers.get('Content-Disposition'),
+                        'omlx-diagnostics.zip'
+                    );
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = filename;
+                    a.click();
+                    URL.revokeObjectURL(url);
+                } catch (err) {
+                    console.error('Failed to export diagnostics:', err);
+                    this.logError = window.t('js.error.export_diagnostics_failed');
+                } finally {
+                    this.logExporting = false;
                 }
             },
 
@@ -7777,82 +8079,53 @@
                 return `${gb}GB`;
             },
 
-            // Filter + sort models
-            get sortedModels() {
-                return [...this.filterModelsByName(this.models, this.modelSearch)].sort((a, b) => {
-                    // Favorites always sort first, regardless of the active column.
-                    const favDiff = (b.is_favorite ? 1 : 0) - (a.is_favorite ? 1 : 0);
-                    if (favDiff !== 0) return favDiff;
+            // ---- Manager (Models > Manager) unified list, filter + sort ----
 
-                    let aVal, bVal;
-
-                    switch (this.sortBy) {
-                        case 'id':
-                            aVal = (a.display_name || a.id || '').toLowerCase();
-                            bVal = (b.display_name || b.id || '').toLowerCase();
-                            break;
-                        case 'type':
-                            aVal = (a.model_type || 'llm').toLowerCase();
-                            bVal = (b.model_type || 'llm').toLowerCase();
-                            break;
-                        case 'size':
-                            aVal = a.estimated_size || 0;
-                            bVal = b.estimated_size || 0;
-                            break;
-                        case 'loaded':
-                            aVal = a.loaded ? 1 : 0;
-                            bVal = b.loaded ? 1 : 0;
-                            break;
-                        case 'pinned':
-                            aVal = a.pinned ? 1 : 0;
-                            bVal = b.pinned ? 1 : 0;
-                            break;
-                        case 'is_default':
-                            aVal = a.is_default ? 1 : 0;
-                            bVal = b.is_default ? 1 : 0;
-                            break;
-                        case 'is_hidden':
-                            aVal = a.is_hidden ? 1 : 0;
-                            bVal = b.is_hidden ? 1 : 0;
-                            break;
-                        default:
-                            return 0;
-                    }
-
-                    if (aVal < bVal) return this.sortOrder === 'asc' ? -1 : 1;
-                    if (aVal > bVal) return this.sortOrder === 'asc' ? 1 : -1;
-                    return 0;
-                });
-            },
-
-            toggleSort(column) {
-                if (this.sortBy === column) {
-                    this.sortOrder = this.sortOrder === 'asc' ? 'desc' : 'asc';
-                } else {
-                    this.sortBy = column;
-                    this.sortOrder = 'asc';
+            // Merge /admin/api/hf/models (disk, HF cache, LoRA) with /admin/api/models
+            // (runtime state, settings, virtual models) into a single list.
+            get unifiedManagerModels() {
+                const modelsById = new Map();
+                for (const m of this.models || []) {
+                    if (m && m.id) modelsById.set(m.id, m);
                 }
-                this.persistSort('omlx_models_sort_by', this.sortBy, 'omlx_models_sort_order', this.sortOrder);
+                const seen = new Set();
+                const merged = [];
+                for (const hf of this.hfModels || []) {
+                    if (!hf || !hf.name || seen.has(hf.name)) continue;
+                    seen.add(hf.name);
+                    const info = modelsById.get(hf.name);
+                    merged.push({
+                        ...(info || {}),
+                        ...hf,
+                        id: hf.name,
+                        name: hf.name,
+                        display_name: hf.display_name || info?.display_name || hf.name,
+                        model_format: hf.model_format || info?.model_format || null,
+                        size: hf.size ?? info?.estimated_size ?? 0,
+                        size_formatted: hf.size_formatted || info?.estimated_size_formatted || '-',
+                        estimated_size: info?.estimated_size ?? hf.size ?? 0,
+                        estimated_size_formatted: info?.estimated_size_formatted || hf.size_formatted || '-',
+                        actual_size_formatted: info?.actual_size_formatted || null,
+                        has_disk_entry: true,
+                    });
+                }
+                for (const m of this.models || []) {
+                    if (!m || !m.id || seen.has(m.id)) continue;
+                    seen.add(m.id);
+                    merged.push({
+                        ...m,
+                        name: m.id,
+                        display_name: m.display_name || m.id,
+                        size: m.estimated_size || 0,
+                        size_formatted: m.estimated_size_formatted || '-',
+                        repo_id: m.source_repo_id || null,
+                        source_type: m.source_type || 'local',
+                        has_disk_entry: false,
+                    });
+                }
+                return merged;
             },
 
-            resetSort() {
-                this.sortBy = MODELS_SORT_DEFAULT.by;
-                this.sortOrder = MODELS_SORT_DEFAULT.order;
-                try {
-                    localStorage.removeItem('omlx_models_sort_by');
-                    localStorage.removeItem('omlx_models_sort_order');
-                } catch (e) { /* storage disabled */ }
-            },
-
-            get isModelsSortDefault() {
-                return this.sortBy === MODELS_SORT_DEFAULT.by
-                    && this.sortOrder === MODELS_SORT_DEFAULT.order;
-            },
-
-            // ---- Manager (Browse Models > Local) filter + sort ----
-
-            // Cross-reference the richer /api/models entry (has model_type,
-            // settings) for a manager row keyed by its model name.
             // Loaded state of a manager row. Requests can load and unload models
             // on their own, so the list refreshes while the Models tab is open.
             managerModelStatus(name) {
@@ -7899,11 +8172,11 @@
             },
 
             get sortedManagerModels() {
-                const list = this.filterModelsByName(this.hfModels, this.managerSearch);
+                const list = this.filterModelsByName(this.unifiedManagerModels, this.managerSearch);
                 return [...list].sort((a, b) => {
                     // Favorites always sort first, regardless of the active column.
-                    const aFav = this.managerModelInfo(a.name)?.is_favorite ? 1 : 0;
-                    const bFav = this.managerModelInfo(b.name)?.is_favorite ? 1 : 0;
+                    const aFav = (a.is_favorite || this.managerModelInfo(a.name)?.is_favorite) ? 1 : 0;
+                    const bFav = (b.is_favorite || this.managerModelInfo(b.name)?.is_favorite) ? 1 : 0;
                     if (aFav !== bFav) return bFav - aFav;
 
                     let aVal, bVal;
@@ -7913,12 +8186,12 @@
                             bVal = (b.display_name || b.name || '').toLowerCase();
                             break;
                         case 'type':
-                            aVal = (this.managerModelInfo(a.name)?.model_type || 'llm').toLowerCase();
-                            bVal = (this.managerModelInfo(b.name)?.model_type || 'llm').toLowerCase();
+                            aVal = (a.model_format === 'lora' ? 'lora' : (a.model_type || this.managerModelInfo(a.name)?.model_type || 'llm')).toLowerCase();
+                            bVal = (b.model_format === 'lora' ? 'lora' : (b.model_type || this.managerModelInfo(b.name)?.model_type || 'llm')).toLowerCase();
                             break;
                         case 'size':
-                            aVal = a.size || 0;
-                            bVal = b.size || 0;
+                            aVal = a.size || a.estimated_size || 0;
+                            bVal = b.size || b.estimated_size || 0;
                             break;
                         case 'status': {
                             const rank = s => (s === 'loaded' ? 2 : s === 'loading' ? 1 : s === 'unloaded' ? 0 : -1);
@@ -7926,6 +8199,18 @@
                             bVal = rank(this.managerModelStatus(b.name));
                             break;
                         }
+                        case 'pinned':
+                            aVal = a.pinned ? 1 : 0;
+                            bVal = b.pinned ? 1 : 0;
+                            break;
+                        case 'is_hidden':
+                            aVal = a.is_hidden ? 1 : 0;
+                            bVal = b.is_hidden ? 1 : 0;
+                            break;
+                        case 'is_default':
+                            aVal = a.is_default ? 1 : 0;
+                            bVal = b.is_default ? 1 : 0;
+                            break;
                         default:
                             return 0;
                     }
@@ -8468,7 +8753,7 @@
                 });
             },
 
-            async _submitHubDownload(kind, { repoId, body, timeoutMs, onSuccess } = {}) {
+            async _submitHubDownload(kind, { repoId, body, timeoutMs = 15000, onSuccess = null } = {}) {
                 const errorKey = `${kind}Error`;
                 const successKey = `${kind}Success`;
                 const downloadingKey = `${kind}Downloading`;
@@ -8507,7 +8792,7 @@
                     } else {
                         this[errorKey] = window.t('js.error.start_download_connection');
                     }
-                    console.error(`Failed to start ${kind} download:`, err);
+                    console.error(`Failed to start ${kind.toUpperCase()} download:`, err);
                 } finally {
                     clearTimeout(timeoutId);
                     this[downloadingKey] = false;
@@ -8522,6 +8807,8 @@
                 const { ok, data } = await this._apiJson(`/admin/api/${kind}/tasks`);
                 if (!ok) return;
                 this[tasksKey] = data.tasks || [];
+                this[`${kind}DiskFree`] = data.disk_free_bytes ?? null;
+                this[`${kind}DiskReserved`] = data.disk_reserved_bytes || 0;
                 const hasActive = this[tasksKey].some(t => t.status === 'pending' || t.status === 'downloading');
                 if (!hasActive) {
                     this[stopFn]();
@@ -8532,12 +8819,24 @@
                 }
             },
 
-            async _hubTaskAction(kind, method, path, { refresh = false, retryError = false, body = null } = {}) {
+            formatQueueDiskSummary(freeBytes, reservedBytes) {
+                if (freeBytes == null) return '';
+                const freeLabel = (window.t('models.queue.disk_free') || '{size} free')
+                    .replace('{size}', this.formatFileSize(freeBytes) || '0 B');
+                if (reservedBytes > 0) {
+                    const reservedLabel = (window.t('models.queue.disk_reserved') || '{size} reserved')
+                        .replace('{size}', this.formatFileSize(reservedBytes));
+                    return `${freeLabel} \u00b7 ${reservedLabel}`;
+                }
+                return freeLabel;
+            },
+
+            async _hubTaskAction(kind, method, path, { refresh = false, retryError = false, showError = false, body = null } = {}) {
                 const { ok, data } = await this._apiJson(`/admin/api/${kind}/${path}`, { method, ...(body !== null ? { body } : {}), redirectOn401: false });
                 if (ok) {
                     await this._loadHubTasks(kind);
                     if (refresh) this[kind === 'hf' ? 'startHFRefresh' : 'startMSRefresh']();
-                } else if (retryError) {
+                } else if (retryError || showError) {
                     this.setTimedError(`${kind}Error`, data.detail || window.t('js.error.retry_failed'));
                 }
             },
@@ -8613,8 +8912,10 @@
                 return this._hubTaskAction('hf', 'POST', `retry/${taskId}`, { refresh: true, retryError: true });
             },
 
-            async removeHFTask(taskId) {
-                return this._hubTaskAction('hf', 'DELETE', `task/${taskId}`);
+            async removeHFTask(taskId, deleteFiles = false) {
+                this.queueRemoveMenuTaskId = null;
+                const qs = deleteFiles ? '?delete_files=true' : '';
+                return this._hubTaskAction('hf', 'DELETE', `task/${taskId}${qs}`, { showError: deleteFiles });
             },
 
             async deleteHFModel(modelName) {
@@ -9924,9 +10225,18 @@
                 return this.hfModelDetail?.download_all_size || 0;
             },
 
+            fitsDisk(bytes, diskFree) {
+                if (diskFree == null || !bytes || bytes <= 0) return true;
+                if (diskFree <= 0) return false;
+                return Math.ceil(bytes * 1.05) <= diskFree;
+            },
+
             hfFitsDisk(bytes) {
-                const free = this.hfModelDetail?.disk_free;
-                return !free || bytes <= free;
+                return this.fitsDisk(bytes, this.hfModelDetail?.disk_free);
+            },
+
+            msFitsDisk(bytes) {
+                return this.fitsDisk(bytes, this.msModelDetail?.disk_free);
             },
 
             formatFileSize(bytes) {
@@ -9997,8 +10307,10 @@
                 });
             },
 
-            async removeMSTask(taskId) {
-                return this._hubTaskAction('ms', 'DELETE', `task/${taskId}`);
+            async removeMSTask(taskId, deleteFiles = false) {
+                this.queueRemoveMenuTaskId = null;
+                const qs = deleteFiles ? '?delete_files=true' : '';
+                return this._hubTaskAction('ms', 'DELETE', `task/${taskId}${qs}`, { showError: deleteFiles });
             },
 
             startMSRefresh() {

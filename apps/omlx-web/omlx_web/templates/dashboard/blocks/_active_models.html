@@ -67,7 +67,7 @@
                             <div class="text-sm font-medium text-neutral-800 min-w-0 break-words leading-snug" x-text="m.id"></div>
                             <button type="button" x-data="{ copied: false }"
                                     @click.stop="copyToClipboard(apiModelName(m.id)); copied = true; setTimeout(() => copied = false, 2000)"
-                                    class="p-1 rounded-md transition-all flex-shrink-0"
+                                    class="min-w-6 min-h-6 inline-flex items-center justify-center p-1 rounded-md transition-all flex-shrink-0"
                                     :class="copied ? 'text-green-500' : 'text-neutral-300 hover:text-neutral-600 hover:bg-neutral-100'"
                                     :title="window.t('status.active_models.copy_model_name_tooltip')"
                                     :aria-label="window.t('status.active_models.copy_model_name_tooltip')">
@@ -132,7 +132,7 @@
                         <span class="text-sm font-medium text-neutral-800" x-text="m.id"></span>
                         <button type="button" x-data="{ copied: false }"
                                 @click.stop="copyToClipboard(apiModelName(m.id)); copied = true; setTimeout(() => copied = false, 2000)"
-                                class="p-1 rounded-md transition-all flex-shrink-0"
+                                class="min-w-6 min-h-6 inline-flex items-center justify-center p-1 rounded-md transition-all flex-shrink-0"
                                 :class="copied ? 'text-green-500' : 'text-neutral-300 hover:text-neutral-600 hover:bg-neutral-100'"
                                 :title="window.t('status.active_models.copy_model_name_tooltip')"
                                 :aria-label="window.t('status.active_models.copy_model_name_tooltip')">
@@ -194,14 +194,17 @@
                         <span class="text-xs text-neutral-400 font-mono w-60 text-right" x-text="modelSizeLabel(m)"></span>
                         <!-- Unload button -->
                         <div x-show="!m.is_loading" class="relative opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-all"
-                             x-data="{ showTip: false }"
-                             @mouseenter="showTip = true" @mouseleave="showTip = false">
+                             x-data="omlxTooltip()"
+                             @mouseenter="show()" @mouseleave="scheduleHide()">
                             <button type="button" @click="unloadModel(m.id)"
+                                    @focus="show()" @blur="hide()"
+                                    :aria-describedby="tipId"
                                     :aria-label="window.t('status.active_models.unload')"
-                                    class="p-1 rounded-lg text-neutral-300 hover:text-red-500 hover:bg-red-50 transition-all">
+                                    class="min-w-6 min-h-6 inline-flex items-center justify-center p-1 rounded-lg text-neutral-300 hover:text-red-500 hover:bg-red-50 transition-all">
                                 <i data-lucide="log-out" class="w-3.5 h-3.5"></i>
                             </button>
-                            <div x-show="showTip" x-cloak
+                            <div :id="tipId" role="tooltip" x-show="open" x-cloak
+                                 @mouseenter="cancelHide()" @mouseleave="scheduleHide()"
                                  class="absolute top-1/2 -translate-y-1/2 right-full mr-1.5 px-2 py-1 text-caption font-medium text-white bg-neutral-800 rounded whitespace-nowrap z-10"
                                  x-text="window.t('status.active_models.unload')"></div>
                         </div>
@@ -258,8 +261,15 @@
                             <div class="flex flex-wrap items-center gap-x-5 gap-y-1">
                                 <span class="text-caption font-mono text-neutral-400 w-16 truncate" x-text="activity.request_id.substring(0, 8)"></span>
                                 <span class="inline-flex items-center gap-2 min-w-[120px] whitespace-nowrap">
-                                    <span class="w-2 h-2 rounded-full flex-shrink-0" :class="activityDotClass(activity.last_activity_age_seconds)"></span>
-                                    <span class="text-caption text-green-700 font-medium" x-text="activity.detail || activity.kind || window.t('status.active_models.active')"></span>
+                                    {{ ui.status_indicator(
+                                        label_expr='activityStateLabel(activity.last_activity_age_seconds)',
+                                        state_expr='activityState(activity.last_activity_age_seconds)',
+                                        state_icons=[('active', 'activity'), ('slow', 'clock'), ('stalled', 'alert-triangle')],
+                                        cls='inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full border text-caption font-medium whitespace-nowrap',
+                                        cls_expr='activityStateClass(activity.last_activity_age_seconds)',
+                                        icon_cls='w-3 h-3 flex-shrink-0'
+                                    ) }}
+                                    <span class="text-caption text-neutral-700 font-medium" x-text="activity.detail || activity.kind || window.t('status.active_models.active')"></span>
                                 </span>
                                 <span x-show="formatActivityMetadata(activity)" class="text-caption text-neutral-400 whitespace-nowrap ml-2" x-text="formatActivityMetadata(activity)"></span>
                                 <span x-show="activity.elapsed_seconds != null" class="text-caption text-neutral-400 whitespace-nowrap ml-1" x-text="formatDurationShort(activity.elapsed_seconds)"></span>
