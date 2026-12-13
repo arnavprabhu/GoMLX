@@ -8579,7 +8579,7 @@
                 });
             },
 
-            async _submitHubDownload(kind, { repoId, body, timeoutMs, onSuccess } = {}) {
+            async _submitHubDownload(kind, { repoId, body, timeoutMs = 15000, onSuccess = null } = {}) {
                 const errorKey = `${kind}Error`;
                 const successKey = `${kind}Success`;
                 const downloadingKey = `${kind}Downloading`;
@@ -8618,7 +8618,7 @@
                     } else {
                         this[errorKey] = window.t('js.error.start_download_connection');
                     }
-                    console.error(`Failed to start ${kind} download:`, err);
+                    console.error(`Failed to start ${kind.toUpperCase()} download:`, err);
                 } finally {
                     clearTimeout(timeoutId);
                     this[downloadingKey] = false;
