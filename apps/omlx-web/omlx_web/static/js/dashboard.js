@@ -1161,7 +1161,6 @@
 
             handleNavMenuTriggerKeydown(event, name) {
                 window.omlxMenuTooltip?.handleMenuTriggerKeydown(event, {
-                    menuId: `${name}-dropdown-menu`,
                     isOpen: () => Boolean(this[`${name}Dropdown`]),
                     open: (focusPos) => this.openTabDropdown(name, event.currentTarget, focusPos),
                     close: (restoreFocus) => this.closeTabDropdowns(restoreFocus),
@@ -1188,13 +1187,6 @@
                 }
             },
 
-            scheduleCloseThemeDropdown() {
-                this.cancelCloseThemeDropdown();
-                this._themeDropdownCloseTimer = setTimeout(() => {
-                    this.themeDropdown = false;
-                }, 150);
-            },
-
             cancelCloseThemeDropdown() {
                 if (this._themeDropdownCloseTimer) {
                     clearTimeout(this._themeDropdownCloseTimer);
@@ -1214,7 +1206,6 @@
 
             handleThemeMenuTriggerKeydown(event) {
                 window.omlxMenuTooltip?.handleMenuTriggerKeydown(event, {
-                    menuId: 'dashboard-theme-menu',
                     isOpen: () => Boolean(this.themeDropdown),
                     open: (focusPos) => this.openThemeDropdown(focusPos),
                     close: (restoreFocus) => this.closeThemeDropdown(restoreFocus),
