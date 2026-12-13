@@ -518,7 +518,7 @@ final class ServerProcess: @unchecked Sendable {
     @MainActor
     private func presentStartupNotice() {
         guard let message = consumeStartupNotice() else { return }
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "oMLX changed a setting at startup"
