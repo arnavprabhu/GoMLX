@@ -17,6 +17,14 @@ struct AppConfig {
     static func appSupportURL() -> URL { URL(fileURLWithPath: CommandLine.arguments[1]) }
 }
 
+enum DistributionConfig {
+    static func productName() -> String { "GoMLX" }
+}
+
+enum DistributionConfig {
+    static func productName() -> String { "GoMLX" }
+}
+
 struct HealthProbeResult: Sendable {
     let ok: Bool
     let url: String

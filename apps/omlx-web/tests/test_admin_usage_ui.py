@@ -45,6 +45,7 @@ def client(tmp_path, monkeypatch):
             main_api_key=lambda: None,
         ),
     )
+    monkeypatch.setitem(webui.templates.env.globals, "version", "test")
     app = FastAPI()
     app.include_router(webui.router)
     app.include_router(router)
