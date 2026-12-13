@@ -249,7 +249,6 @@ def test_adaptive_throttle_requests_eviction_before_shrinking():
     assert request.prefill_eviction_retries == 1
     assert exc.value.request.request_id == "r"
     assert exc.value.request.model_id == "model-b"
-    assert exc.value.request.requested_tokens == 2048
     assert exc.value.request.reason == "adaptive_prefill_throttle"
 
     # A second pause is allowed: the first pass can be satisfied by a
@@ -1521,7 +1520,6 @@ def _fake_request(rid="req-1"):
         prefill_oom_retries=0,
         prompt_token_ids=[1, 2, 3, 4],
         status=None,
-        batch_uid="u",
         prompt_cache=object(),
         cached_tokens=128,
         remaining_tokens=None,
@@ -1529,7 +1527,6 @@ def _fake_request(rid="req-1"):
         shared_prefix_blocks=2,
         output_token_ids=[9],
         output_text="x",
-        num_computed_tokens=10,
         _extracted_cache=object(),
         _model_cache_config=object(),
         think_prefix_sent=True,
@@ -2092,7 +2089,6 @@ def test_resumed_prefill_pausing_before_progress_skips_readmission():
         current_bytes=0,
         target_cap_bytes=1,
         predicted_transient_bytes=1,
-        requested_tokens=64,
         reason="adaptive_prefill_throttle",
     )
 
