@@ -1,3 +1,4 @@
+{% import "components/ui.html" as ui %}
 {# Recommended source of the Model Downloader: GoMLX and oQ builds priced against this Mac. #}
 {% macro badges(item) %}
 <span class="badge"
@@ -80,21 +81,21 @@
 {% endmacro %}
 
 <div x-show="downloaderSource === 'recommended'" x-cloak>
-    <div x-show="hfError" x-cloak class="mb-6 px-4 py-2.5 bg-red-50 border border-red-200 text-red-700 text-sm rounded-xl" x-text="hfError"></div>
-    <div x-show="hfSuccess" x-cloak class="mb-6 px-4 py-2.5 bg-green-50 border border-green-200 text-green-700 text-sm rounded-xl" x-text="hfSuccess"></div>
+    {% call ui.status_banner('hfError', kind='alert', cls='mb-6 px-4 py-2.5 bg-red-50 border border-red-200 text-red-700 text-sm rounded-xl', attrs='x-text="hfError"') %}{% endcall %}
+    {% call ui.status_banner('hfSuccess', kind='status', cls='mb-6 px-4 py-2.5 bg-green-50 border border-green-200 text-green-700 text-sm rounded-xl', attrs='x-text="hfSuccess"') %}{% endcall %}
 
     <div x-show="recommendationsLoading && !recommendations" x-cloak class="bg-white rounded-2xl border border-neutral-200 px-6 py-12 text-center">
         <div class="inline-block w-5 h-5 border-2 border-neutral-300 border-t-neutral-600 rounded-full animate-spin mb-3"></div>
         <p class="text-sm text-neutral-500">{{ t('models.recommend.loading') }}</p>
     </div>
 
-    <div x-show="recommendationsError && !recommendations" x-cloak class="bg-white rounded-2xl border border-neutral-200 px-6 py-12 text-center">
+    {% call ui.status_banner('recommendationsError && !recommendations', kind='alert', cls='bg-white rounded-2xl border border-neutral-200 px-6 py-12 text-center') %}
         <p class="text-sm text-neutral-500" x-text="recommendationsError"></p>
         <button type="button" @click="loadRecommendations(true)"
                 class="mt-3 px-4 py-2 text-xs font-medium text-neutral-600 hover:text-neutral-800 bg-neutral-100 hover:bg-neutral-200 rounded-full transition-colors">
             {{ t('models.recommend.retry') }}
         </button>
-    </div>
+    {% endcall %}
 
     <template x-if="recommendations">
         <div>
