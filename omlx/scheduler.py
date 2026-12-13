@@ -3408,7 +3408,6 @@ class Scheduler:
         self._output_parser_factory: Any | None = None
         self._output_parser_kind: str | None = None
         self._output_parser_sessions: dict[str, Any] = {}
-        self._is_harmony_model: bool = False
         if HAS_OUTPUT_PARSER and detect_output_parser is not None:
             try:
                 model_config = None
@@ -3441,7 +3440,6 @@ class Scheduler:
                 )
                 if self._output_parser_factory is not None:
                     self._output_parser_kind = self._output_parser_factory.kind
-                    self._is_harmony_model = self._output_parser_kind == "harmony"
                     logger.info(
                         "Output parser detected: %s for %s, stop_tokens=%s",
                         self._output_parser_kind,
@@ -3452,7 +3450,6 @@ class Scheduler:
                 logger.warning(f"Error detecting output parser: {e}, assuming none")
                 self._output_parser_factory = None
                 self._output_parser_kind = None
-                self._is_harmony_model = False
 
         # Statistics
         self.num_requests_processed = 0
@@ -3485,7 +3482,7 @@ class Scheduler:
         self._deferred_clear_at: int | None = None
 
         # Cache XTC special tokens (newline + EOS) — stable per tokenizer.
-        # Must be after _is_harmony_model / _generation_config_eos init
+        # Must be after _generation_config_eos init
         # since _get_xtc_special_tokens() delegates to _get_stop_tokens().
         self._xtc_special_tokens: list[int] = self._get_xtc_special_tokens()
 
