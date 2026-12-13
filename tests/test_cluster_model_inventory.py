@@ -222,21 +222,33 @@ def test_cluster_inventory_reads_a_peer_without_a_probed_python(monkeypatch):
 
 
 def test_catalogue_measures_a_peer_owned_model_on_the_peer(monkeypatch):
-    from omlx.cluster import routes
+    from omlx.cluster import planner
 
     asked = {}
 
-    def fake_layout(host, path, *, python_executable):
-        asked.update(host=host, path=path, python=python_executable)
-        return ModelLayout(
-            source=path,
-            fixed_weight_bytes=0,
-            layer_weight_bytes=(1024,) * 8,
-            supports_pipeline=True,
-            kv_bytes_per_token_per_layer=128,
+    def fake_run(ssh_target, snippet, argument, **kwargs):
+        assert snippet == planner._REMOTE_LAYOUT_BATCH_SNIPPET
+        paths = json.loads(argument)
+        asked.update(
+            host=ssh_target,
+            paths=paths,
+            python=kwargs["python_executable"],
         )
+        return {
+            path: {
+                "ok": True,
+                "layout": ModelLayout(
+                    source=path,
+                    fixed_weight_bytes=0,
+                    layer_weight_bytes=(1024,) * 8,
+                    supports_pipeline=True,
+                    kv_bytes_per_token_per_layer=128,
+                ).to_dict(),
+            }
+            for path in paths
+        }
 
-    monkeypatch.setattr(routes, "remote_model_layout", fake_layout)
+    monkeypatch.setattr(planner, "run_remote_python", fake_run)
     response = _client().post(
         "/admin/api/cluster/catalogue",
         json={
@@ -268,7 +280,7 @@ def test_catalogue_measures_a_peer_owned_model_on_the_peer(monkeypatch):
     assert response.status_code == 200
     assert asked == {
         "host": "studio",
-        "path": "/models/m3",
+        "paths": ["/models/m3"],
         "python": "/opt/omlx/bin/python",
     }
     assert response.json()["models"][0]["model_source"] == "studio"
@@ -276,20 +288,25 @@ def test_catalogue_measures_a_peer_owned_model_on_the_peer(monkeypatch):
 
 
 def test_plan_carries_the_selected_model_holder_to_remote_measurement(monkeypatch):
-    from omlx.cluster import routes
+    from omlx.cluster import planner, routes
 
     asked = {}
 
-    def fake_layout(host, path, *, python_executable):
-        asked.update(host=host, path=path, python=python_executable)
+    def fake_run(ssh_target, snippet, argument, **kwargs):
+        assert snippet == planner._REMOTE_LAYOUT_SNIPPET
+        asked.update(
+            host=ssh_target,
+            path=argument,
+            python=kwargs["python_executable"],
+        )
         return ModelLayout(
-            source=path,
+            source=argument,
             fixed_weight_bytes=0,
             layer_weight_bytes=(1024,) * 8,
             supports_pipeline=True,
-        )
+        ).to_dict()
 
-    monkeypatch.setattr(routes, "remote_model_layout", fake_layout)
+    monkeypatch.setattr(planner, "run_remote_python", fake_run)
     routes._create_cluster_plan(
         routes.ClusterPlanRequest(
             model_path="/models/m3",

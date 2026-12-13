@@ -22,7 +22,6 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..exceptions import ModelBusyError, ModelNotFoundError
-from . import planner as _planner
 from . import transport as _transport
 from .autoconfigure import (
     STRATEGIES,
@@ -2399,31 +2398,29 @@ def _catalogue_for_candidates(
     workload_profile: str,
     prefer_tensor: bool = False,
 ) -> list[dict[str, Any]]:
-    use_batched = remote_model_layout is _planner.remote_model_layout
     validation_errors: dict[int, ValueError] = {}
     candidate_remote_keys: dict[int, tuple[str, str]] = {}
     host_groups: dict[tuple[str, str], list[str]] = {}
     host_group_seen: dict[tuple[str, str], set[str]] = {}
 
-    if use_batched:
-        for index, candidate in enumerate(candidates):
-            source = candidate.model_source.strip()
-            if _local_ssh_target(source):
-                continue
-            try:
-                validated_target = validate_ssh_target(source)
-            except ValueError as exc:
-                validation_errors[index] = exc
-                continue
-            group_key = (
-                validated_target,
-                candidate.model_source_python or DEFAULT_REMOTE_PYTHON,
-            )
-            candidate_remote_keys[index] = group_key
-            seen_paths = host_group_seen.setdefault(group_key, set())
-            if candidate.model_path not in seen_paths:
-                seen_paths.add(candidate.model_path)
-                host_groups.setdefault(group_key, []).append(candidate.model_path)
+    for index, candidate in enumerate(candidates):
+        source = candidate.model_source.strip()
+        if _local_ssh_target(source):
+            continue
+        try:
+            validated_target = validate_ssh_target(source)
+        except ValueError as exc:
+            validation_errors[index] = exc
+            continue
+        group_key = (
+            validated_target,
+            candidate.model_source_python or DEFAULT_REMOTE_PYTHON,
+        )
+        candidate_remote_keys[index] = group_key
+        seen_paths = host_group_seen.setdefault(group_key, set())
+        if candidate.model_path not in seen_paths:
+            seen_paths.add(candidate.model_path)
+            host_groups.setdefault(group_key, []).append(candidate.model_path)
 
     remote_layouts: dict[tuple[str, str], dict[str, ModelLayout | PlanningError]] = {}
     if host_groups:
@@ -2432,29 +2429,20 @@ def _catalogue_for_candidates(
             item: tuple[tuple[str, str], list[str]],
         ) -> tuple[tuple[str, str], dict[str, ModelLayout | PlanningError]]:
             (target, python_exec), paths = item
-            try:
-                outcomes = remote_model_layouts_batch(
-                    target,
-                    paths,
-                    python_executable=python_exec,
-                )
-            except (
-                OSError,
-                PlanningError,
-                RuntimeError,
-                ValueError,
-                subprocess.SubprocessError,
-            ) as exc:
-                error = PlanningError(str(exc))
-                outcomes = {path: error for path in paths}
+            outcomes = remote_model_layouts_batch(
+                target,
+                paths,
+                python_executable=python_exec,
+            )
             return (target, python_exec), outcomes
 
-        batch_pairs = _map_bounded(
-            _fetch_group,
-            list(host_groups.items()),
-            max_workers=_MAX_CLUSTER_PROBE_WORKERS,
+        remote_layouts = dict(
+            _map_bounded(
+                _fetch_group,
+                list(host_groups.items()),
+                max_workers=_MAX_CLUSTER_PROBE_WORKERS,
+            )
         )
-        remote_layouts = dict(batch_pairs)
 
     rows: list[dict[str, Any]] = []
     for index, candidate in enumerate(candidates):
@@ -2463,14 +2451,6 @@ def _catalogue_for_candidates(
         try:
             if is_local:
                 layout = complete_model_layout(candidate.model_path)
-            elif not use_batched:
-                layout = remote_model_layout(
-                    validate_ssh_target(source),
-                    candidate.model_path,
-                    python_executable=(
-                        candidate.model_source_python or DEFAULT_REMOTE_PYTHON
-                    ),
-                )
             else:
                 if index in validation_errors:
                     raise validation_errors[index]
