@@ -158,16 +158,30 @@ def _active_product_name() -> str:
     return str(templates.env.globals.get("product_name", "GoMLX"))
 
 
-def _interpolate_product_name(locale: dict, product_name: str) -> dict:
-    """Replace {product_name} tokens once across all locale string values."""
-    return {
-        key: (
-            value.replace("{product_name}", product_name)
-            if isinstance(value, str) and "{product_name}" in value
-            else value
+def _active_homebrew_upgrade_command() -> str:
+    """Return the active Homebrew upgrade command from the host or template globals."""
+    if _host is not None:
+        return _host.homebrew_upgrade_command
+    return str(
+        templates.env.globals.get(
+            "homebrew_upgrade_command", "brew upgrade arnavprabhu/GoMLX/omlx"
         )
-        for key, value in locale.items()
+    )
+
+
+def _interpolate_product_name(locale: dict, product_name: str) -> dict:
+    """Replace branding tokens once across all locale string values."""
+    replacements = {
+        "{product_name}": product_name,
+        "{homebrew_upgrade_command}": _active_homebrew_upgrade_command(),
     }
+    out = {}
+    for key, value in locale.items():
+        if isinstance(value, str):
+            for token, replacement in replacements.items():
+                value = value.replace(token, replacement)
+        out[key] = value
+    return out
 
 
 def _load_locale(language: str, product_name: str | None = None) -> dict:

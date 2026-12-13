@@ -892,7 +892,7 @@
   "cluster.checks.ssh_ok": "Ogni Mac accetta la chiave del cluster.",
   "cluster.checks.title": "Controlli automatici",
   "cluster.checks.unlock_hint": "La suddivisione si sblocca quando i controlli su SSH e versioni sono superati. RDMA e benchmark incidono solo sulla velocità del risultato.",
-  "cluster.checks.version_fix": "Aggiorna il Mac meno recente alla stessa build di {product_name}. App: si aggiorna da sola. Brew: brew upgrade omlx. Sorgente: usa lo stesso commit su entrambi i Mac.",
+  "cluster.checks.version_fix": "Aggiorna il Mac meno recente alla stessa build di {product_name}. App: si aggiorna da sola. Brew: {homebrew_upgrade_command}. Sorgente: usa lo stesso commit su entrambi i Mac.",
   "cluster.checks.version_label": "Versioni di {product_name} corrispondenti",
   "cluster.checks.version_mismatch": "{name} usa la v{peer}, questo Mac la v{self}.",
   "cluster.checks.version_ok": "Tutti i Mac usano la stessa build.",
